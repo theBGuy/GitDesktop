@@ -1,7 +1,7 @@
 // Pins how one streaming agent-CLI run settles (src/lib/ai/stream-settle.ts):
 // the per-run settle machine runCliStream drives, and the channel gate that
-// runAgentReview / runAgentSession put between the Tauri channel, the command's
-// return value, and the caller's onEvent. A run settles exactly once, on a real
+// runAgentReview puts between the Tauri channel, the command's return value, and
+// the caller's onEvent. A run settles exactly once, on a real
 // terminal event; a return without one is incomplete unless a cancel was asked
 // for; a returned terminal waits (bounded) for the channel's own copy so late
 // deltas still land in order.
@@ -43,12 +43,13 @@ const error = (message, over = {}) => ({
 });
 
 /** A settle machine recording every text and status it pushes. */
-function harness() {
+function harness(over = {}) {
   const texts = [];
   const statuses = [];
   const run = createCliSettle({
     setText: (t) => texts.push(t),
     setStatus: (s) => statuses.push(s),
+    ...over,
   });
   return { run, texts, statuses };
 }
@@ -93,52 +94,42 @@ test("a terminal carried only by the return settles as done", () => {
   assert.equal(whole.texts.at(-1), FINAL);
 });
 
-test("local file links leave every text and the thoughts, and the narration still peels", () => {
-  const { run, texts } = harness();
-  const link = "[src/a.ts](file:///C:/Users/me/repo/src/a.ts#L5-L8)";
-  const answer = `### Report\nSee ${link}.`;
-  run.onEvent(delta(`Reading ${link}…`));
+test("clean rewrites every text and the thoughts, and the narration still peels", () => {
+  // Shortens the texts, so narration peeled by a cleaned length would be cut wrong.
+  const clean = (text) => text.replaceAll("<folder>/", "");
+  const { run, texts } = harness({ clean });
+  const answer = "### Report\nSee <folder>/src/a.ts.";
+  run.onEvent(delta("Reading <folder>/src/a.ts…"));
   run.onEvent(delta("\n\n"));
   run.onEvent(delta(answer));
   assert.deepEqual(run.onEvent(done(answer)), {
     kind: "done",
     costUsd: null,
-    thoughts: "Reading src/a.ts:5-8…",
+    thoughts: "Reading src/a.ts…",
   });
-  assert.equal(texts.at(-1), "### Report\nSee src/a.ts:5-8.");
-  assert.deepEqual(
-    texts.filter((t) => /file:/i.test(t)),
-    [],
-  );
+  assert.deepEqual(texts, [
+    "Reading src/a.ts…",
+    "Reading src/a.ts…\n\n",
+    "Reading src/a.ts…\n\n### Report\nSee src/a.ts.",
+    "### Report\nSee src/a.ts.",
+  ]);
+
+  const killed = harness({ clean });
+  killed.run.onEvent(error("timed out", { partialText: answer }));
+  assert.deepEqual(killed.texts, ["### Report\nSee src/a.ts."]);
+});
+
+test("without clean the text stays raw on every path", () => {
+  const answer = "[a](file:///x) file:///C:/Users/me/a";
+  const { run, texts } = harness();
+  run.onEvent(delta(answer));
+  run.onEvent(delta(answer));
+  assert.equal(run.onEvent(done(answer)).thoughts, answer);
+  assert.deepEqual(texts, [answer, answer + answer, answer]);
 
   const killed = harness();
   killed.run.onEvent(error("timed out", { partialText: answer }));
-  assert.deepEqual(killed.texts, ["### Report\nSee src/a.ts:5-8."]);
-});
-
-test("verbatim leaves the text raw on every path", () => {
-  const answer = "[a](file:///x) file:///C:/Users/me/a";
-  for (const verbatim of [true, false]) {
-    const settle = (events) => {
-      const texts = [];
-      const run = createCliSettle({
-        setText: (t) => texts.push(t),
-        setStatus: () => {},
-        verbatim,
-      });
-      const outcome = events.map((e) => run.onEvent(e)).at(-1);
-      return { texts, outcome };
-    };
-    const shown = verbatim ? answer : "a a";
-    const finished = settle([delta(answer), delta(answer), done(answer)]);
-    assert.equal(finished.texts[0], shown);
-    assert.equal(finished.texts.at(-1), shown);
-    assert.equal(finished.outcome.thoughts, shown);
-    assert.deepEqual(
-      settle([error("timed out", { partialText: answer })]).texts,
-      [shown],
-    );
-  }
+  assert.deepEqual(killed.texts, [answer]);
 });
 
 test("a cancelled bare return resolves, keeping the buffer as-is", () => {

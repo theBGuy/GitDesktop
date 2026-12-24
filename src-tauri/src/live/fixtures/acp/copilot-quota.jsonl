@@ -1,0 +1,5 @@
+{"dir":"out","m":{"id":4,"method":"session/prompt","params":{"sessionId":"00000000-0000-4000-8000-000000000004","prompt":[{"type":"text","text":"Go"}]}}}
+{"dir":"in","m":{"method":"session/update","params":{"sessionId":"00000000-0000-4000-8000-000000000004","update":{"sessionUpdate":"session_info_update","title":"Word","newField":{"from":"a later version"}}}}}
+{"dir":"in","m":{"method":"session/update","params":{"sessionId":"00000000-0000-4000-8000-000000000004","update":{"sessionUpdate":"usage_update","used":14671,"size":128000}}}}
+{"dir":"in","m":{"method":"session/update","params":{"sessionId":"00000000-0000-4000-8000-000000000004","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Error: You have no quota (Request ID: 0000:1111)"}}}}}
+{"dir":"in","m":{"id":4,"result":{"stopReason":"end_turn"}}}

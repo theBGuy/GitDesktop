@@ -36,11 +36,13 @@ import {
   repoStatusOptions,
   usePush,
 } from "@/lib/git/queries";
+import { repoIdentityStrict } from "@/lib/git/repo-identity";
 import { repoIdentityQueryOptions } from "@/lib/git/repo-identity-query";
 import type { RepoStatus, StagedDiff } from "@/lib/git/types";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { type Feed, feedingClient } from "./ai-feed-client";
+import { holdHome, settled } from "./learn-home";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -72,12 +74,12 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => {
   return {
     ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
     peekRepoIdentity: (path: string) => ids.get(path),
-    repoIdentityStrict: (path: string) => {
+    repoIdentityStrict: vi.fn((path: string) => {
       const id = ids.get(path);
       return id === undefined
         ? new Promise<string>(() => undefined)
         : Promise.resolve(id);
-    },
+    }),
   };
 });
 
@@ -235,9 +237,15 @@ const inTab = (shown: boolean, child: ReactNode) =>
     children: child,
   });
 
-function HostedHarness({ onText }: { onText: (message: string) => void }) {
+function HostedHarness({
+  onText,
+  repoPath = "/repo",
+}: {
+  onText: (message: string) => void;
+  repoPath?: string;
+}) {
   const { generate, generating, hostRef } = useGenerateSquashMessage(
-    "/repo",
+    repoPath,
     onText,
   );
   return (
@@ -273,6 +281,62 @@ describe("squash message generation through a tab hide", () => {
       expect(screen.getByTestId("generating").textContent).toBe("false"),
     );
     expect(signals[0].aborted).toBe(false);
+    expect(toastErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it("shortens the repository's folder in the message", async () => {
+    const repoPath = "C:/work/app";
+    useUiStore.setState({ repoPath });
+    vi.mocked(repoIdentityStrict).mockResolvedValueOnce(repoPath);
+    const onText = vi.fn();
+    render(inTab(true, <HostedHarness onText={onText} repoPath={repoPath} />));
+    await userEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await waitFor(() => expect(feeds).toHaveLength(1));
+    await act(async () => feeds[0].push("Fix C:/work/app/src/a.ts in `C:/wo"));
+    await act(async () => feeds[0].push("rk/app`"));
+    await act(async () => feeds[0].end());
+    expect(onText).toHaveBeenLastCalledWith("Fix src/a.ts in `app`");
+  });
+
+  it("starts once the home folder is known, and never shows it", async () => {
+    const home = await holdHome();
+    const onText = vi.fn();
+    render(inTab(true, <HostedHarness onText={onText} />));
+    await userEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await act(settled);
+    expect(createAiClient).toHaveBeenCalled();
+    expect(feeds).toHaveLength(0);
+    await act(() => home.known("C:/Users/late"));
+    await waitFor(() => expect(feeds).toHaveLength(1));
+    await act(async () => feeds[0].push("Fix C:/Users/late/a.ts"));
+    await act(async () => feeds[0].end());
+    expect(onText.mock.calls).toEqual([["Fix ~/a.ts"]]);
+  });
+
+  it("runs as before when neither folder lookup answers", async () => {
+    const repoPath = "C:/work/app";
+    useUiStore.setState({ repoPath });
+    vi.mocked(repoIdentityStrict).mockRejectedValueOnce(new Error("no git"));
+    const home = await holdHome();
+    const onText = vi.fn();
+    render(inTab(true, <HostedHarness onText={onText} repoPath={repoPath} />));
+    await userEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await act(() => home.fail());
+    await waitFor(() => expect(feeds).toHaveLength(1));
+    await act(async () => feeds[0].push("Fix C:/Users/late/a.ts"));
+    expect(onText).toHaveBeenLastCalledWith("Fix C:/Users/late/a.ts");
+    expect(toastErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it("opens no request when its host unmounts before that", async () => {
+    const home = await holdHome();
+    const view = render(inTab(true, <HostedHarness onText={vi.fn()} />));
+    await userEvent.click(screen.getByRole("button", { name: "Generate" }));
+    await act(settled);
+    view.unmount();
+    await home.known("C:/Users/late");
+    await act(settled);
+    expect(feeds).toHaveLength(0);
     expect(toastErrorSpy).not.toHaveBeenCalled();
   });
 

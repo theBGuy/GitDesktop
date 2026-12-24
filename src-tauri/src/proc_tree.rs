@@ -63,8 +63,8 @@ impl TreeGuard {
     }
 
     /// Whether dropping this guard would kill a tree. False after a failed Windows arm.
-    // Its one production caller is agent.rs's `kill_process_tree`, which picks the job
-    // terminate or the `taskkill` fallback by it; tests call it on every platform.
+    // On Windows a caller that gets false walks the tree with `taskkill /T` itself, before
+    // the child is reaped; tests call it on every platform.
     #[cfg(any(windows, test))]
     pub(crate) fn is_armed(&self) -> bool {
         self.inner.is_some()

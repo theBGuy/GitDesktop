@@ -8,7 +8,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { createAiClient, MissingApiKeyError } from "@/lib/ai/client";
-import { withoutLocalFileLinks } from "@/lib/ai/local-file-links";
+import { createRunCleaner, foldersKnown } from "@/lib/ai/own-folders";
 import { normPath } from "@/lib/git/path";
 import { loadSettings } from "@/lib/settings/api";
 import { repoNameFromPath } from "@/lib/stores/notifications";
@@ -26,7 +26,7 @@ export interface AiStreamRequest {
   system: string;
   prompt: string;
   /** The output is file content or data, so nothing in it is rewritten; omitted, it
-   *  is prose and loses its links to local files. */
+   *  is prose and loses its links to local files and the user's own folders. */
   verbatim?: boolean;
 }
 
@@ -38,9 +38,11 @@ export interface AiStreamRequest {
  *
  * `buildRequest` does its own context fetch + prompt build (handed the run's
  * abort signal) and may return null to bail silently (after toasting itself).
- * `onChunk` fires with the cumulative buffer per delta for live previews. `run`
- * resolves with the final buffer, or null if it bailed / aborted / errored, so
- * the caller can parse the result.
+ * `onChunk` fires with the cumulative text per delta for live previews. `run`
+ * resolves with the final text, or null if it bailed / aborted / errored, so the
+ * caller can parse the result. Both are cleaned unless the request is `verbatim`.
+ * A caller whose parse can drop a fence cleans what it parsed again, since the
+ * cleaner leaves text it reads as code alone.
  *
  * The one-shot generator path (`createAiClient`): HTTP providers stream over the
  * AI SDK, CLI providers stream from an agent-CLI subprocess through
@@ -70,11 +72,16 @@ export function useAiStream(repoPath: string) {
         const settings = await loadSettings();
         const request = await buildRequest(settings, abort.signal);
         if (!request) return null;
-        const client = await createAiClient(settings.ai);
+        const [client] = await Promise.all([
+          createAiClient(settings.ai),
+          request.verbatim ? undefined : foldersKnown(repoPath),
+        ]);
+        // Stopped during the wait: no request opens.
+        if (abort.signal.aborted) return null;
         let buffer = "";
         // The whole buffer each time: a link can be split across chunks.
-        const cleaned = () =>
-          request.verbatim ? buffer : withoutLocalFileLinks(buffer);
+        const clean = request.verbatim ? null : createRunCleaner(repoPath);
+        const cleaned = () => clean?.(buffer) ?? buffer;
         for await (const chunk of client.stream({
           system: request.system,
           prompt: request.prompt,

@@ -36,6 +36,7 @@ import {
   gitRemotes,
   gitStatus,
 } from "@/lib/git/api";
+import { runRemoteWrite } from "@/lib/git/queries";
 import type {
   Branch,
   CommitSummary,
@@ -232,7 +233,7 @@ async function mount(
   const user = userEvent.setup();
   await reopen(user);
   expect(await screen.findByText("1 commit to merge.")).toBeTruthy();
-  return { user };
+  return { user, client };
 }
 
 async function reopen(user: User) {
@@ -874,6 +875,169 @@ describe("Create pull request: only the dialog's own send skips the prompt", () 
     await waitFor(() => expect(dialog()).toBeNull());
     await reopen(user);
     expect(titleBox()).toHaveValue("");
+  });
+});
+
+describe("Create pull request: a duplicate re-check cancelled after the dialog closed", () => {
+  const LOOKUPS = { queryKey: ["repo", REPO, "prs"] };
+  const refresh = async (client: QueryClient) => {
+    await client.cancelQueries(LOOKUPS);
+    await client.invalidateQueries(LOOKUPS);
+  };
+  const CANCELS: [string, (client: QueryClient) => Promise<unknown>][] = [
+    ["the list's Refresh", refresh],
+    [
+      "the background poll",
+      async (client) => {
+        void client.cancelQueries(LOOKUPS, { silent: true });
+        void client.invalidateQueries(LOOKUPS);
+      },
+    ],
+    [
+      "a remote write",
+      (client) => runRemoteWrite(client, REPO, async () => undefined),
+    ],
+  ];
+
+  /** A submit held on the open's first probe read, its dialog then closed. */
+  async function closedMidRecheck() {
+    vi.mocked(forgePrsForBranch).mockImplementationOnce(
+      () => new Promise(() => undefined),
+    );
+    const refused = vi.spyOn(toast, "error");
+    const { user, client } = await mount();
+    await user.type(titleBox(), "My title");
+    await user.click(createButton());
+    await settle();
+    await pressEscape(user);
+    await expectClosedWithoutPrompt();
+    expect(forgePrsForBranch).toHaveBeenCalledTimes(1);
+    return { user, client, refused };
+  }
+
+  // Control: drop the ask-again loop; first failure: the lookup is asked once.
+  it.each(CANCELS)(
+    "asks again after %s, so a request on the forge still stops the create",
+    async (_, cancel) => {
+      const { user, client, refused } = await closedMidRecheck();
+      const replacement = deferred<never[]>();
+      vi.mocked(forgePrsForBranch).mockImplementationOnce(
+        () => replacement.promise,
+      );
+      await act(() => cancel(client));
+      await settle();
+      expect(forgePrsForBranch).toHaveBeenCalledTimes(2);
+      expect(forgePrCreate).not.toHaveBeenCalled();
+      await act(async () => replacement.resolve([DUPLICATE] as never[]));
+      await settle();
+      expect(refused).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("already exists"),
+        expect.anything(),
+      );
+      expect(forgePrCreate).not.toHaveBeenCalled();
+      expect(forgePrsForBranch).toHaveBeenCalledTimes(2);
+      await reopen(user);
+      expect(titleBox()).toHaveValue("My title");
+    },
+  );
+
+  // Control: drop the `dataUpdatedAt` test from the loop; first failure: the
+  // lookup isn't asked a third time.
+  it.each(CANCELS.slice(0, 2))(
+    "asks again after %s cancels the re-read of a stale answer, whose rows are no verdict",
+    async (_, cancel) => {
+      const refused = vi.spyOn(toast, "error");
+      const { user, client } = await mount();
+      await user.type(titleBox(), "My title");
+      vi.mocked(forgePrsForBranch).mockImplementationOnce(
+        () => new Promise(() => undefined),
+      );
+      act(() => void client.invalidateQueries(LOOKUPS));
+      await settle();
+      await user.click(createButton());
+      await settle();
+      await pressEscape(user);
+      await expectClosedWithoutPrompt();
+      expect(forgePrsForBranch).toHaveBeenCalledTimes(2);
+      const replacement = deferred<never[]>();
+      vi.mocked(forgePrsForBranch).mockImplementationOnce(
+        () => replacement.promise,
+      );
+      await act(() => cancel(client));
+      await settle();
+      expect(forgePrsForBranch).toHaveBeenCalledTimes(3);
+      await act(async () => replacement.resolve([DUPLICATE] as never[]));
+      await settle();
+      expect(refused).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("already exists"),
+        expect.anything(),
+      );
+      expect(forgePrCreate).not.toHaveBeenCalled();
+      expect(forgePrsForBranch).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  // Control: end the loop on `recheck.isError`; first failure, for the
+  // Refresh: the lookup isn't asked a third time.
+  it.each(CANCELS.slice(0, 2))(
+    "asks again after %s cancels the re-read of a failed one, whose old error is no verdict",
+    async (_, cancel) => {
+      const refused = vi.spyOn(toast, "error");
+      vi.mocked(forgePrsForBranch)
+        .mockRejectedValueOnce({ kind: "gh", message: "down" })
+        .mockImplementationOnce(() => new Promise(() => undefined));
+      const { user, client } = await mount();
+      await user.type(titleBox(), "My title");
+      expect(forgePrsForBranch).toHaveBeenCalledTimes(1);
+      await user.click(createButton());
+      await settle();
+      await pressEscape(user);
+      await expectClosedWithoutPrompt();
+      expect(forgePrsForBranch).toHaveBeenCalledTimes(2);
+      vi.mocked(forgePrsForBranch).mockResolvedValueOnce([
+        DUPLICATE,
+      ] as never[]);
+      await act(() => cancel(client));
+      await settle();
+      expect(forgePrsForBranch).toHaveBeenCalledTimes(3);
+      expect(refused).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("already exists"),
+        expect.anything(),
+      );
+      expect(forgePrCreate).not.toHaveBeenCalled();
+    },
+  );
+
+  it("creates when the replacement read fails", async () => {
+    const { client } = await closedMidRecheck();
+    vi.mocked(forgePrsForBranch).mockRejectedValueOnce({
+      kind: "gh",
+      message: "down",
+    });
+    await act(() => refresh(client));
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(forgePrsForBranch).toHaveBeenCalledTimes(2);
+  });
+
+  // Control: drop `stillHere()` from the loop; first failure: the lookup is
+  // asked a third time.
+  it("stops asking once the repository switched, and creates nothing", async () => {
+    const { user, client, refused } = await closedMidRecheck();
+    vi.mocked(forgePrsForBranch).mockImplementationOnce(
+      () => new Promise(() => undefined),
+    );
+    await act(() => refresh(client));
+    await settle();
+    expect(forgePrsForBranch).toHaveBeenCalledTimes(2);
+    act(() => useUiStore.setState({ repoPath: "C:/other" }));
+    await act(() => refresh(client));
+    await settle();
+    expect(forgePrsForBranch).toHaveBeenCalledTimes(2);
+    expect(forgePrCreate).not.toHaveBeenCalled();
+    expect(refused).not.toHaveBeenCalled();
+    act(() => useUiStore.setState({ repoPath: REPO }));
+    await reopen(user);
+    expect(titleBox()).toHaveValue("My title");
   });
 });
 

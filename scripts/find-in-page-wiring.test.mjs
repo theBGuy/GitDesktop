@@ -417,12 +417,12 @@ test("each reading-pane host wires its pane, search root and bar in JSX", {
   skip,
 }, () => {
   const hosts = roster("PANE_HOSTS");
-  assert.equal(hosts.length, 18);
+  assert.equal(hosts.length, 16);
   const counts = hosts.map((file) => [
     file,
     pinPaneHost(readSource(file), file),
   ]);
-  assert.equal(counts.length, 18, "hosts visited");
+  assert.equal(counts.length, 16, "hosts visited");
   for (const [file, n] of counts) assert.ok(n > 0, `${file}: no pane element`);
   assert.equal(Object.fromEntries(counts)[FINDING], 5);
 });

@@ -1,0 +1,16 @@
+{"id":"uuid_2","kind":"nativeId","replaces":false}
+{"item":{"final":false,"id":"msg_1:1","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_1:1","kind":"delta","text":"#"}
+{"field":"text","itemId":"msg_1:1","kind":"delta","text":" The Patient Flame\n\nLong before lighthouses became symbols of ste"}
+{"item":{"final":true,"id":"msg_1:1","text":"# The Patient Flame\n\nLong before lighthouses became symbols of ste","type":"text"},"kind":"item"}
+{"kind":"nativeTurn","nativeId":"uuid_5"}
+{"context":{"used":21712,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"costUsd":0.0052774,"error":null,"heldSteers":["steer-1"],"kind":"turnDone","outcome":"stopped","usage":{"cacheRead":0,"cacheWrite":21706,"input":2,"output":1872}}
+{"kind":"turnStarted","prompt":null,"steerIds":["steer-1"]}
+{"item":{"final":false,"id":"msg_2:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_2:0","kind":"delta","text":"QUEUED"}
+{"item":{"final":true,"id":"msg_2:0","text":"QUEUED","type":"text"},"kind":"item"}
+{"context":{"used":23739,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"context":null,"costUsd":null,"kind":"meter","limits":[{"label":"Weekly limit","resetsAt":1798254000000,"usedPercent":53.0}]}
+{"kind":"nativeTurn","nativeId":"uuid_7"}
+{"costUsd":0.00062536,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":21706,"cacheWrite":2022,"input":4,"output":7}}

@@ -32,6 +32,38 @@ test("extraction never keeps the file's last line break, on every path", () => {
     ["closing fence only, blank last line", "a\n\n```", "a\n"],
     ["closing fence only CRLF", "a\r\nb\r\n```", "a\r\nb"],
     ["plain, trimmed", "a\nb\n\n", "a\nb"],
+    ["four backticks", "````\na\nb\n````", "a\nb"],
+    ["four backticks CRLF", "````\r\na\r\nb\r\n````", "a\r\nb"],
+    [
+      "four backticks around a file ending in its own block",
+      "````markdown\n# T\n```js\nx\n```\n````",
+      "# T\n```js\nx\n```",
+    ],
+    ["last line ending in a backtick", "```\na `x`\n```", "a `x`"],
+    ["fence glued to a code span", "```md\na\nsee `x````", "a\nsee `x`"],
+    [
+      "fence glued to an open template literal",
+      "```ts\nconst s = `a\nb````",
+      "const s = `a\nb`",
+    ],
+    [
+      "fence glued to the file's own block",
+      "```md\n# T\n```js\nx\n``````",
+      "# T\n```js\nx\n```",
+    ],
+    ["four backticks glued to a code span", "````md\nsee `x`````", "see `x`"],
+    [
+      "closed with three, a longer run inside a line, prose after",
+      '````ts\nconst m = "````";\nkeep();\n```\nDone.',
+      'const m = "````";\nkeep();',
+    ],
+    [
+      "closed with three around a block of four",
+      "````md\n````md\nx\n````\nlast\n```",
+      "````md\nx\n````\nlast",
+    ],
+    ["closed with three, prose around", "Here:\n````md\nab\n```\nDone.", "ab"],
+    ["closed with three, glued", "````md\nab```", "ab"],
   ]) {
     assert.equal(extractResolvedContent(raw), want, name);
   }

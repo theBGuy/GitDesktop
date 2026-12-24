@@ -8,13 +8,16 @@ import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { Spinner } from "@/components/ui/spinner";
 import { ReconnectDialog } from "@/features/accounts/ReconnectDialog";
 import { ActivityStrip } from "@/features/activity/ActivityDock";
+import { useAgentWatch } from "@/features/agent/store/app-watch";
 import { useMacAppMenu } from "@/features/app-menu/useMacAppMenu";
 import { AutomationHistoryDialogHost } from "@/features/automations/AutomationHistoryDialog";
 import { AutomationResultDialog } from "@/features/automations/AutomationResultDialog";
 import { ExploreScreen } from "@/features/explore/ExploreScreen";
 import { HelpScreen } from "@/features/help/HelpScreen";
+import { useLaunchRequests } from "@/features/launch/useLaunchRequests";
 import { MyWorkScreen } from "@/features/mywork/MyWorkScreen";
 import { RepoNotificationsDialogHost } from "@/features/notifications/RepoNotificationsDialog";
+import { useNotificationClicks } from "@/features/notifications/useNotificationClicks";
 import { HiddenTabWatchers } from "@/features/repo-tabs/HiddenTabWatchers";
 import { RepoTabActions } from "@/features/repo-tabs/RepoTabActions";
 import { RepoTabStrip } from "@/features/repo-tabs/RepoTabStrip";
@@ -30,7 +33,10 @@ import {
 import { ShortcutsDialog } from "@/features/shortcuts/ShortcutsDialog";
 import { UpdateChecker } from "@/features/updates/UpdateChecker";
 import { WhatsNew } from "@/features/updates/WhatsNew";
-import { CloneRepoDialog } from "@/features/welcome/CloneRepoDialog";
+import {
+  type ClonePrefill,
+  CloneRepoDialog,
+} from "@/features/welcome/CloneRepoDialog";
 import { CreateRepoDialog } from "@/features/welcome/CreateRepoDialog";
 import { GitMissingScreen } from "@/features/welcome/GitMissingScreen";
 import { useRepoDrop } from "@/features/welcome/useRepoDrop";
@@ -98,7 +104,12 @@ function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const paletteOpenerRef = useRef<PaletteOpener | null>(null);
   const pickAndOpen = usePickAndOpenRepo();
-  const [cloneOpen, setCloneOpen] = useState(false);
+  // Null while closed. A launch's opening carries its prefill and the epoch it
+  // opened at; one made by hand carries neither.
+  const [clone, setClone] = useState<{
+    prefill: ClonePrefill | null;
+    keptAtEpoch: number | null;
+  } | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
 
   // SettingsScreen publishes its notifications draft while it is up, and the
@@ -114,10 +125,13 @@ function App() {
 
   // The dialogs live above the view switch, so navigation doesn't unmount them
   // (e.g. the clone dialog's "Open Settings → Accounts") — close them when the
-  // screen changes, or the new screen mounts behind a still-open modal.
+  // screen changes, or the new screen mounts behind a still-open modal. A
+  // navigator bumps the epoch at its request and applies its view later, so an
+  // unmoved epoch means this change was asked for before the dialog opened.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `view` is an intentional close trigger, not read directly
   useEffect(() => {
-    setCloneOpen(false);
+    const epoch = useUiStore.getState().interactionEpoch;
+    setClone((c) => (c?.keptAtEpoch === epoch ? c : null));
     setCreateOpen(false);
   }, [view]);
 
@@ -202,6 +216,9 @@ function App() {
   // view, welcome included); no-op unless a recent repo carries a pr-sync rule.
   useBackgroundPrSync();
 
+  // Agent sessions tell the tab badge about themselves before their tab was ever opened.
+  useAgentWatch();
+
   // Warm the work inbox's sources probe here rather than on its first render:
   // it reads two CLI configs plus the keyring over IPC, and paying for that at
   // app open keeps it off the critical path of the welcome → My work jump.
@@ -240,7 +257,7 @@ function App() {
   useHotkeyAction("add-local-repository", pickAndOpen, gitInstalled.isSuccess);
   useHotkeyAction(
     "clone-repository",
-    () => setCloneOpen(true),
+    () => setClone({ prefill: null, keptAtEpoch: null }),
     gitInstalled.isSuccess,
   );
   useHotkeyAction(
@@ -267,6 +284,11 @@ function App() {
   useHotkeyAction(
     "customize-sidebar-tabs",
     () => openSettings("appearance", "sidebar-tabs"),
+    gitInstalled.isSuccess,
+  );
+  useHotkeyAction(
+    "set-up-terminal-command",
+    () => openSettings("terminal", "terminal-command"),
     gitInstalled.isSuccess,
   );
   useHotkeyAction(
@@ -362,6 +384,18 @@ function App() {
   // The tab load holds the startup spinner for at most a second, so the first
   // frame usually has its tab row or none; a slower load adds the row late.
   const tabsLoaded = useRepoTabsLoaded();
+  useNotificationClicks({ ready: gitInstalled.isSuccess && tabsLoaded });
+
+  // The screens and dialogs a request lands on render below the early returns.
+  // A failed settings read counts as settled: the landing reads none of it.
+  useLaunchRequests({
+    ready: gitInstalled.isSuccess && tabsLoaded && !settings.isPending,
+    onClone: (prefill) =>
+      setClone({
+        prefill,
+        keptAtEpoch: useUiStore.getState().interactionEpoch,
+      }),
+  });
 
   if (gitInstalled.isPending || !tabsLoaded) {
     return (
@@ -397,7 +431,13 @@ function App() {
       <AutomationResultDialog />
       <AutomationHistoryDialogHost />
       <RepoNotificationsDialogHost />
-      <CloneRepoDialog open={cloneOpen} onOpenChange={setCloneOpen} />
+      <CloneRepoDialog
+        open={clone !== null}
+        onOpenChange={(open) => {
+          if (!open) setClone(null);
+        }}
+        prefill={clone?.prefill ?? null}
+      />
       <CreateRepoDialog open={createOpen} onOpenChange={setCreateOpen} />
       <ConfirmDialogHost />
       <AppAnnouncer />

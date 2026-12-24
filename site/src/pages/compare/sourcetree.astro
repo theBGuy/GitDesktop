@@ -167,8 +167,8 @@ const groups: Group[] = [
           note: '"stree" on Mac, once you install it from the app menu; "Sourcetree.exe -f <path>" on Windows; a "Clone in Sourcetree" button on Bitbucket',
         },
         gd: {
-          state: "no",
-          note: "clone, browse, or drop a folder in the app",
+          state: "partial",
+          note: '"gitdesktop open" in a terminal, once you add the command in Settings (the Linux .deb and .rpm include it); no button on Bitbucket',
         },
       },
       {
@@ -280,7 +280,7 @@ const groups: Group[] = [
         them: { state: "no", note: "none shipped; requests open since 2023" },
         gd: {
           state: "yes",
-          note: "commit messages, PR descriptions, review, delegated tasks — your own models",
+          note: "commit messages, PR descriptions, review, agent sessions — your own models",
         },
       },
       {
@@ -403,10 +403,10 @@ const faqs = [
           <span class="mt-px select-none text-add" aria-hidden="true">+</span>
           <span>
             <span class="text-ink">Small daily conveniences.</span> Sourcetree can push
-            as you commit, show in its repository list which ones have changes
-            or commits to sync, and open a repository from a terminal.
-            GitDesktop does neither the first nor the last today, and shows
-            changed-file counts only on up to eight background tabs.
+            as you commit, and show in its repository list which ones have
+            changes or commits to sync. GitDesktop doesn't push as you commit
+            today, and shows changed-file counts only on up to eight background
+            tabs.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">

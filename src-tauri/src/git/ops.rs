@@ -17,7 +17,7 @@ use crate::git::runner::{
 use crate::git::types::{
     CommitDate, FileDiff, RebaseStop, RepoOpState, RewriteStep, StashEntry, TagInfo,
 };
-use crate::git::worktree::{list_worktree_records, WorktreeRecord};
+use crate::git::worktree::{add_own_worktree, list_worktree_records, ToMake, WorktreeRecord};
 use crate::oplog::{ClaimRenewal, ClaimSettle, CloseOutcome, FinishClaim};
 use crate::state::AppState;
 
@@ -252,10 +252,18 @@ pub(crate) fn parse_gitdir_pointer(content: &str) -> Option<&str> {
 /// for a worktree under `worktree.useRelativePaths` / `--relative-paths`
 /// (`gitdir: ../<main>/.git/worktrees/<name>`); measured, git 2.51.1. Joining on the
 /// tree root resolves those and leaves an absolute pointer untouched.
+///
+/// A container session's folder is answered from its record, since the agent can write what
+/// its `.git` says.
 pub(crate) fn resolve_git_admin_dir(tree_root: &Path) -> Option<std::path::PathBuf> {
+    if let Some(recorded) = crate::git::container_worktree::recorded_git_folder(tree_root) {
+        return recorded;
+    }
     let dot_git = tree_root.join(".git");
     match std::fs::metadata(&dot_git) {
         Ok(meta) if meta.is_dir() => Some(dot_git),
+        // Reading a pipe would never end.
+        Ok(meta) if !meta.is_file() => None,
         Ok(_) => {
             let pointer = std::fs::read_to_string(&dot_git).ok()?;
             Some(tree_root.join(parse_gitdir_pointer(&pointer)?))
@@ -5946,15 +5954,15 @@ pub(crate) async fn merge_local_pr(
         crate::oplog::finish(repo_path, &op_id, Some(e.to_string())).await;
         return Err(AppError::Io(e));
     }
-    let add = run_git_worktree_admin(
+    let add = add_own_worktree(
         state,
         repo_path,
+        &worktree_path,
         &["worktree", "add", "--detach", &worktree_path, &base_tip],
-        WORKTREE_OP_TIMEOUT,
+        None,
     )
     .await;
     if let Err(err) = add {
-        // The worktree was never created — nothing to tear down.
         crate::oplog::finish(repo_path, &op_id, Some(err.to_string())).await;
         return Err(err);
     }
@@ -7469,11 +7477,12 @@ pub(crate) async fn update_local_pr_head(
         crate::oplog::finish(repo_path, &journal_id, Some(e.to_string())).await;
         return Err(AppError::Io(e));
     }
-    let add = run_git_worktree_admin(
+    let add = add_own_worktree(
         state,
         repo_path,
+        &worktree_path,
         &["worktree", "add", "--detach", &worktree_path, &head_tip],
-        WORKTREE_OP_TIMEOUT,
+        None,
     )
     .await;
     if let Err(err) = add {
@@ -8485,12 +8494,12 @@ pub(crate) async fn merge_remote_pr(
         drop(admin);
         return Ok(resumed_resolve(existing).await);
     }
-    run_git(
-        Some(repo_path),
-        &["worktree", "add", "--detach", &worktree_path, &head_tip],
-        WORKTREE_OP_TIMEOUT,
-    )
-    .await?;
+    // One that stayed after a failure would be resumed as a merge, with nothing merged in it.
+    let to_make = ToMake::read(repo_path, &worktree_path, None).await;
+    let add = ["worktree", "add", "--detach", &worktree_path, &head_tip];
+    if let Err(error) = run_git(Some(repo_path), &add, WORKTREE_OP_TIMEOUT).await {
+        return Err(to_make.take_folder_back(error).await);
+    }
     drop(admin);
 
     let message = match message.map(str::trim) {
@@ -8797,7 +8806,8 @@ pub(crate) async fn find_remote_pr_resolve(
     let listed = list_worktree_records(repo_path).await?;
     let prefix = pr_resolve_prefix(remote, number);
     Ok(listed_paths(listed).into_iter().find_map(|p| {
-        if !is_adoptable_pr_resolve(base, &p) {
+        // Without a `.git` it is what a removal left, and no merge is under way in it.
+        if !is_adoptable_pr_resolve(base, &p) || !Path::new(&p).join(".git").exists() {
             return None;
         }
         // The id is the segment AFTER the prefix — this module names these
@@ -26975,6 +26985,46 @@ mod tests {
                 "{lens:?}: the merge landed on {remote}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_remote_resolve_whose_checkout_failed_isnt_resumed() {
+        let (_guards, repo, _bare, base) =
+            keep_local_resolve_fixture("rpr-add-fails", "origin", true).await;
+        let root_holder = tempfile::tempdir().expect("create temp dir");
+        let (_, root) = resolve_roots(&root_holder, &repo);
+        let hooks = root_holder.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        crate::test_exec::write_executable(&hooks.join("post-checkout"), "#!/bin/sh\nexit 3\n");
+        let hooks = hooks.to_string_lossy().into_owned();
+        git(&repo, &["config", "core.hooksPath", &hooks]).await;
+        let state = AppState::default();
+        let start = || merge_remote_pr(&state, &repo, 8, &base, "feature", None, None, &root);
+        start().await.unwrap_err();
+        assert!(pr_resolves_listed(&repo).await.is_empty());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        git(&repo, &["config", "--unset", "core.hooksPath"]).await;
+        assert_eq!(start().await.unwrap().status, "conflicts", "merged anew");
+    }
+
+    /// A removal that a held file stops has taken the `.git` already.
+    #[tokio::test]
+    async fn a_half_removed_remote_resolve_isnt_resumed() {
+        let (_guards, repo, _bare, base) =
+            keep_local_resolve_fixture("rpr-half-removed", "origin", true).await;
+        let root_holder = tempfile::tempdir().expect("create temp dir");
+        let (wt_base, root) = resolve_roots(&root_holder, &repo);
+        let state = AppState::default();
+        let start = || merge_remote_pr(&state, &repo, 8, &base, "feature", None, None, &root);
+        let first = start().await.unwrap().worktree_path.unwrap();
+        let find = || find_remote_pr_resolve(&repo, 8, None, &wt_base);
+        assert!(find().await.unwrap().is_some(), "control");
+        std::fs::remove_file(Path::new(&first).join(".git")).unwrap();
+        assert_eq!(pr_resolves_listed(&repo).await.len(), 1, "control");
+        assert_eq!(find().await.unwrap(), None);
+        let again = start().await.unwrap();
+        assert_eq!(again.conflicts, ["a.txt"]);
+        assert_ne!(again.worktree_path.unwrap(), first);
     }
 
     /// A resolve left with conflicts whose head is marked afterwards is refused on resume,

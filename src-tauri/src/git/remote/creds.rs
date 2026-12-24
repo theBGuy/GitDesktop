@@ -823,6 +823,10 @@ mod tests {
                 "branches/divergence.rs",
                 include_str!("../branches/divergence.rs"),
             ),
+            cut(
+                "branches/fast_forward.rs",
+                include_str!("../branches/fast_forward.rs"),
+            ),
             cut("branches/in_use.rs", include_str!("../branches/in_use.rs")),
             cut(
                 "branches/listing.rs",

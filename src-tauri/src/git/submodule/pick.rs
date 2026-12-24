@@ -951,11 +951,12 @@ async fn build_scratch_index(real: PathBuf) -> Option<(tempfile::TempDir, PathBu
     let fault = SCRATCH_INDEX_FAULT.try_with(Arc::clone).ok();
     let built = tauri::async_runtime::spawn_blocking(move || -> std::io::Result<_> {
         use std::io::{Read, Write};
-        let dir = crate::agent_sandbox::private_temp_dir(SCRATCH_INDEX_PREFIX)?;
-        // Stale siblings sit beside the fresh folder, which is younger than the age gate.
-        if let Some(root) = dir.path().parent() {
-            sweep_stale_scratch(root, SCRATCH_SWEEP_AGE);
-        }
+        let data = crate::git::container_worktree::base_dir();
+        let root = data.ok_or(std::io::ErrorKind::NotFound)?.join(SCRATCH_ROOT);
+        std::fs::create_dir_all(&root)?;
+        let dir = crate::agent_sandbox::private_temp_dir_in(&root, SCRATCH_INDEX_PREFIX)?;
+        // The fresh folder is younger than the age gate.
+        sweep_stale_scratch(&root, SCRATCH_SWEEP_AGE);
         #[cfg(test)]
         if let Some(fault) = fault {
             *fault.lock().unwrap() = Some(dir.path().to_path_buf());
@@ -981,6 +982,8 @@ async fn build_scratch_index(real: PathBuf) -> Option<(tempfile::TempDir, PathBu
     built.ok()?.ok()
 }
 
+/// In the app's data folder, where the sweep can meet nobody else's folders.
+const SCRATCH_ROOT: &str = "pick-index";
 const SCRATCH_INDEX_PREFIX: &str = "gd-pick-index-";
 
 /// Older than any plan read runs, so a concurrent read in another instance keeps its
@@ -989,7 +992,7 @@ const SCRATCH_SWEEP_AGE: Duration = Duration::from_secs(10 * 60);
 
 /// Removes scratch folders a timed-out read left behind: a killed git can still hold
 /// the scratch when its guard drops on Windows. Best effort, every error ignored;
-/// only real directories with the scratch prefix, never a link.
+/// only real directories with the scratch prefix, never a link. `root` is the app's own.
 fn sweep_stale_scratch(root: &Path, age: Duration) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -1839,11 +1842,11 @@ mod tests {
     use super::*;
     use crate::git::runner::{run_git_raw_env, TEST_GIT_HANG_GUARD};
     use crate::git::submodule::tests::{
-        abs_git_path, allow_file_submodules, assert_invalid, child_at, commit_hook, commit_in,
-        conflict_at, detach_in, ghost_remote_ref, git, git_path, gitlink_fixture, head_of,
-        host_with_submodule, index_entries, nested_fixture, outcome_blocked, pick, pick_read,
-        plan_blocked, pointer_row, ready, rewrite_hook, row_at, seed_repo, set_at, stage_gitlink,
-        sub_dir, temp, write_hook, GitlinkFixture,
+        abs_git_path, assert_invalid, child_at, commit_hook, commit_in, conflict_at, detach_in,
+        ghost_remote_ref, git, git_path, gitlink_fixture, head_of, host_with_submodule,
+        index_entries, nested_fixture, outcome_blocked, pick, pick_read, plan_blocked, pointer_row,
+        ready, rewrite_hook, row_at, seed_repo, set_at, stage_gitlink, sub_dir, temp, write_hook,
+        GitlinkFixture,
     };
 
     #[tokio::test]
@@ -5142,7 +5145,6 @@ mod tests {
 
     #[tokio::test]
     async fn picker_reads_never_fetch_in_a_partial_clone() {
-        allow_file_submodules();
         let dir = temp("pick-partial");
         let src = seed_repo(dir.path(), "src").await;
         let old = commit_in(&src, "f.txt", "v1").await;

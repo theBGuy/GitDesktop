@@ -24,7 +24,6 @@ const DISCUSSIONS = "src/features/discussions/DiscussionsPanel.tsx";
 const HISTORY = "src/features/history/HistoryPanel.tsx";
 const CHANGES = "src/features/repository/ChangesPanel.tsx";
 const TODOS = "src/features/code-todos/CodeTodosPanel.tsx";
-const SESSIONS = "src/features/sessions/SessionList.tsx";
 const DEPS = "src/features/repository/insights/DependenciesCard.tsx";
 const ACTIONS = "src/features/actions/ActionsPanel.tsx";
 
@@ -56,8 +55,7 @@ export const ROSTER = [
   ["todosSearch", TODOS],
   ["todoMarkersOff", TODOS],
   ["projectsArchived", "src/features/projects/ProjectsBoardPanel.tsx"],
-  ["sessionsTab", SESSIONS],
-  ["sessionsSearch", SESSIONS],
+  ["sessionsSearch", "src/features/agent/list/AgentSidebar.tsx"],
   ["depsSearch", DEPS],
   ["depsDirectOnly", DEPS],
   ["insightsAllTime", "src/features/repository/insights/InsightsBoard.tsx"],

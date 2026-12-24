@@ -1,0 +1,27 @@
+{"id":"uuid_2","kind":"nativeId","replaces":false}
+{"item":{"id":"tool_1","startedAt":1000,"status":"running","stoppable":false,"title":"Bash","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_1","startedAt":1000,"status":"running","stoppable":false,"target":"node -e \"setTimeout(()=>console.log(1),2500)\"","title":"Run delayed node command in background","tool":"run","type":"tool"},"kind":"item"}
+{"context":null,"costUsd":null,"kind":"meter","limits":[{"label":"Weekly limit","resetsAt":1798254000000,"usedPercent":53.0}]}
+{"item":{"id":"tool_1","startedAt":1000,"status":"running","stoppable":true,"target":"node -e \"setTimeout(()=>console.log(1),2500)\"","title":"Run delayed node command in background","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"final":false,"id":"msg_2:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_2:0","kind":"delta","text":"STARTED"}
+{"item":{"final":true,"id":"msg_2:0","text":"STARTED","type":"text"},"kind":"item"}
+{"kind":"nativeTurn","nativeId":"uuid_5"}
+{"context":{"used":22043,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"costUsd":0.00206264,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":35574,"cacheWrite":8210,"input":4,"output":129}}
+{"item":{"endedAt":1000,"exitCode":0,"id":"tool_1","output":{"droppedBytes":0,"text":"woke"},"startedAt":1000,"status":"done","stoppable":false,"target":"node -e \"setTimeout(()=>console.log(1),2500)\"","title":"Run delayed node command in background","tool":"run","type":"tool"},"kind":"item"}
+{"kind":"turnStarted","prompt":"Background command \"Run delayed node command in background\" completed (exit code 0)","steerIds":[]}
+{"item":{"final":false,"id":"msg_3:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_3:0","kind":"delta","text":"The background command"}
+{"field":"text","itemId":"msg_3:0","kind":"delta","text":" finished with exit code 0. Its output is the `1` that the `node -e` script prints after about 2.5 seconds."}
+{"item":{"final":true,"id":"msg_3:0","text":"The background command finished with exit code 0. Its output is the `1` that the `node -e` script prints after about 2.5 seconds.","type":"text"},"kind":"item"}
+{"context":{"used":22468,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"kind":"nativeTurn","nativeId":"uuid_6"}
+{"costUsd":0.00031945,"error":null,"heldSteers":["steer-1"],"kind":"turnDone","outcome":"done","usage":{"cacheRead":22035,"cacheWrite":386,"input":4,"output":43}}
+{"kind":"turnStarted","prompt":null,"steerIds":["steer-1"]}
+{"item":{"final":false,"id":"msg_4:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_4:0","kind":"delta","text":"MINE"}
+{"item":{"final":true,"id":"msg_4:0","text":"MINE","type":"text"},"kind":"item"}
+{"context":{"used":22486,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"kind":"nativeTurn","nativeId":"uuid_8"}
+{"costUsd":0.00023831,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":22421,"cacheWrite":56,"input":4,"output":5}}

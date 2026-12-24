@@ -250,6 +250,8 @@ vi.mock("@/lib/analytics", () => ({ track: vi.fn() }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: async (p: string) => p,
+  repoIdentityStrict: async (p: string) => p,
+  repoIdentityUnmemoized: async (p: string) => p,
 }));
 
 /** The forge PR read every remote run makes, naming the PR head. */
@@ -556,6 +558,44 @@ describe("an automated review that sent warnings, then timed out", () => {
       phase: "error",
       notices: [FIRST, SECOND],
     });
+  });
+
+  it("keys a commit's failure row by the partial it opens, so two can't share one", async () => {
+    timeOutAfterWarnings();
+    const failures = () =>
+      vi
+        .mocked(emitNotification)
+        .mock.calls.map(([n]) => n.row)
+        .filter((r) => r.kind === "review-failed");
+    for (const count of [1, 2]) {
+      triggerAutomations({
+        kind: "commit",
+        repoPath: "/r-commit-twice",
+        hash: "abcdef1234567",
+        title: "t",
+        branch: "main",
+      });
+      await vi.waitFor(() => expect(failures()).toHaveLength(count), {
+        timeout: 4000,
+      });
+    }
+    const [first, second] = failures();
+    expect(first.dedupeKey).not.toBe(second.dedupeKey);
+    for (const r of [first, second])
+      expect(r.dedupeKey).toContain(
+        r.target?.type === "automation-result" ? r.target.id : "no result",
+      );
+  });
+
+  it("keys a pull request's failure row by no partial: its panel holds that", async () => {
+    timeOutAfterWarnings();
+    runRemote("/r-partial-key");
+    await failed();
+    await vi.waitFor(() =>
+      expect(postedRow("review-failed")?.dedupeKey).toMatch(
+        /^automation-failed:.r-partial-key:pr-[a-z]+:[0-9]+:general$/,
+      ),
+    );
   });
 });
 

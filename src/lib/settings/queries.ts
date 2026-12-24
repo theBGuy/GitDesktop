@@ -1,6 +1,8 @@
 import {
   hashKey,
   type QueryClient,
+  queryOptions,
+  replaceEqualDeep,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
@@ -26,21 +28,43 @@ import {
 } from "./api";
 import { settingsSeedCallbacks } from "./heal";
 import type { RepoKeys } from "./mcp";
+import { isStandIn } from "./stand-in";
 
 export const settingsKeys = {
   settings: ["settings"] as const,
   secret: (provider: AiProviderId) => ["secret-present", provider] as const,
 };
 
+/** How often a file that couldn't be read is looked at again. */
+export const STAND_IN_REREAD_MS = 3000;
+
+/** react-query's own sharing copies string keys only, so it would drop a stand-in's mark, or
+ *  keep it on read settings that equal the defaults. */
+function shareSettings(before: unknown, next: unknown) {
+  const shared = replaceEqualDeep(before, next);
+  const [was, is] = [before, next].map((one) => isStandIn(one as AppSettings));
+  if (shared === before) return was === is ? before : next;
+  return is ? next : shared;
+}
+
+/** Every read of the settings: the options of the last one count for all. */
+export const settingsOptions = queryOptions({
+  queryKey: settingsKeys.settings,
+  queryFn: loadSettings,
+  staleTime: Number.POSITIVE_INFINITY,
+  // Local reads (the settings store, the OS keychain) must not park on
+  // react-query's default "online" mode offline; the same holds for every
+  // `networkMode` in this file.
+  networkMode: "always",
+  structuralSharing: shareSettings,
+});
+
 export function useSettings() {
   return useQuery({
-    queryKey: settingsKeys.settings,
-    queryFn: loadSettings,
-    staleTime: Number.POSITIVE_INFINITY,
-    // Local reads (the settings store, the OS keychain) must not park on
-    // react-query's default "online" mode offline; the same holds for every
-    // `networkMode` in this file.
-    networkMode: "always",
+    ...settingsOptions,
+    refetchInterval: ({ state }) =>
+      isStandIn(state.data) ? STAND_IN_REREAD_MS : false,
+    refetchIntervalInBackground: true,
   });
 }
 

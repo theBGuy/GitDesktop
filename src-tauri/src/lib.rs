@@ -23,13 +23,17 @@ mod instance_id;
 mod instructions;
 mod jira_field_maps;
 mod jira_links;
+mod launch;
+pub mod launch_args;
 mod link_preview;
+mod live;
 mod local_issues;
 mod local_prs;
 mod mcp;
 mod mcp_launcher;
 mod mcp_server;
 mod nav_guard;
+mod notification_clicks;
 mod opencode2;
 mod oplog;
 mod path_launcher;
@@ -45,6 +49,11 @@ mod source_scan;
 mod state;
 mod store_lock;
 mod store_lock_commands;
+mod terminal_command;
+// The gitdesktop-cli bin is what runs it; a plain `cargo test` skips that bin.
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
+mod terminal_launcher;
 #[cfg(test)]
 mod test_exec;
 #[cfg(all(test, windows))]
@@ -53,10 +62,14 @@ mod tray;
 
 use state::AppState;
 
+pub use launch::{answer_terminal, forget_the_callers_repository, leave_the_appimage_mount};
+pub use mcp_server::agents::{is_helper_start, run_agents_server};
 pub use mcp_server::run_mcp_server;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    agent::no_error_windows();
     let builder = tauri::Builder::default();
     // Single-instance lock, release builds only: a second launch defers to the
     // running instance, whose callback brings the window back (incl. restoring
@@ -66,13 +79,11 @@ pub fn run() {
     // through the store). Dev is exempt on purpose: the lock keys on the shared
     // `com.thebguy.gitdesktop` identifier, and dev+prod / two dev builds
     // (parallel-worktree testing) must keep coexisting. Keep this the FIRST
-    // plugin registered so the check runs before any other init. The second
-    // launch's argv/cwd are intentionally dropped: v1 is focus-only, and no
-    // CLI repo-open feature exists to forward them to.
+    // plugin registered so the check runs before any other init. The callback also
+    // takes the second launch's arguments and folder, which may name a repository to
+    // open or clone.
     #[cfg(all(desktop, not(debug_assertions)))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-        tray::show_main_window(app);
-    }));
+    let builder = builder.plugin(tauri_plugin_single_instance::init(launch::hand_off));
     // Interpolating the id straight into JS source is safe only because
     // `instance_id::read` enforces `[a-z0-9-]{1,32}`. The leading newline keeps us
     // off the upstream invoke script's trailing newline for statement separation.
@@ -88,6 +99,14 @@ pub fn run() {
     // The frontend calls it on Windows only (src/lib/clipboard.ts).
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
+    let window_state =
+        tauri_plugin_window_state::Builder::default().with_state_flags(tray::WINDOW_STATE_FLAGS);
+    // tray.rs saves through the plugin, so to the same file.
+    #[cfg(debug_assertions)]
+    let window_state = match instance_id::read() {
+        Some(id) => window_state.with_filename(instance_id::window_state_file(&id)),
+        None => window_state,
+    };
     builder
         .plugin(nav_guard::init())
         .plugin(tauri_plugin_opener::init())
@@ -105,18 +124,19 @@ pub fn run() {
         // because the plugin's own save-on-exit can't be relied on: `tauri dev` is
         // usually killed rather than cleanly exited, and close-to-tray isn't a real
         // close.
-        .plugin(
-            tauri_plugin_window_state::Builder::default()
-                .with_state_flags(tray::WINDOW_STATE_FLAGS)
-                .build(),
-        )
+        .plugin(window_state.build())
         .setup(|app| {
+            // Tauri keeps the first `Env` managed and drops its own full one. If that
+            // order ever changes, a relaunch would repeat this launch's request.
+            debug_assert!(tauri::Manager::env(app).args_os.len() <= 1);
             // Desktop-only auto-updater (GitHub Releases). No-op on mobile.
             #[cfg(desktop)]
             {
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
                 tray::setup_tray(app.handle())?;
+                tray::raise_on_notification_click(app.handle());
+                notification_clicks::start(app.handle());
                 tray::init_window_title(app.handle());
                 // macOS-only: the menu bar is always present there, so it needs a
                 // real File menu. Other platforms reach the same actions through
@@ -126,12 +146,15 @@ pub fn run() {
                 // On Windows, keep the managed MCP launcher copy fresh after an
                 // update — but only if it already exists (lazy: never-used ⇒
                 // never copied). Fire-and-forget so startup never blocks on the
-                // ~50MB copy; a stale copy still serves running sessions.
+                // ~50MB copy; a stale copy still serves running sessions. The
+                // terminal command's launcher and record get the same care.
                 #[cfg(windows)]
                 {
+                    let app = app.handle().clone();
                     let version = app.package_info().version.to_string();
                     tauri::async_runtime::spawn_blocking(move || {
                         mcp_launcher::refresh_if_present(&version);
+                        terminal_command::refresh_if_present(&app);
                     });
                 }
                 // Sweep leaked empty `gd-review-*` worktree husks from %TEMP%
@@ -172,13 +195,56 @@ pub fn run() {
                     agent::prime_shell_path().await;
                 });
             }
+            // Before any command can run git on a container session's folder.
+            if let Some(data) = git::container_worktree::base_dir() {
+                let rest = sessions::count_container_sessions(&data);
+                tauri::async_runtime::spawn_blocking(rest);
+            }
+            // Before any command runs. It reads and starts nothing until the page asks.
+            let sessions = live::manager::Manager::of_app(app.handle())?;
+            tauri::Manager::manage(app, sessions);
             Ok(())
         })
         .on_window_event(tray::handle_window_event)
         .manage(AppState::default())
+        .manage(launch::LaunchSlot::for_this_start())
+        // Tauri's relaunch and the updater's installer both start the app again with
+        // these arguments, so a request typed once would come back after an update.
+        .manage(launch::without_arguments(tauri::Env::default()))
         .manage(pty::PtyState::default())
         .manage(store_lock_commands::StoreLockState::default())
+        .manage(notification_clicks::NotificationClicks::default())
         .invoke_handler(tauri::generate_handler![
+            live::commands::agent_sessions_watch,
+            live::commands::agent_sessions_search,
+            live::commands::agent_session_open,
+            live::commands::agent_session_recount,
+            live::commands::agent_session_close,
+            live::commands::agent_session_create,
+            live::commands::agent_session_send,
+            live::commands::agent_session_queue,
+            live::commands::agent_session_stop,
+            live::commands::agent_session_stop_item,
+            live::commands::agent_session_continue,
+            live::commands::agent_session_reply,
+            live::commands::agent_session_configure,
+            live::commands::agent_session_start_editing,
+            live::commands::agent_session_rewind,
+            live::commands::agent_session_fork,
+            live::commands::agent_session_keep,
+            live::commands::agent_session_discard,
+            live::commands::agent_session_ignored,
+            live::commands::agent_session_resume,
+            live::commands::agent_session_set_aside,
+            live::commands::agent_session_remove,
+            live::commands::agent_session_has_work,
+            live::commands::agent_sessions_relocate,
+            live::commands::agent_schedule_create,
+            live::commands::agent_schedule_change,
+            live::commands::agent_attachment_add,
+            live::commands::agent_sessions_capabilities,
+            live::commands::agent_sessions_shutdown,
+            live::commands::agent_sessions_reopen,
             git::repo::check_git_installed,
             git::repo::validate_repo,
             git::repo::path_is_dir,
@@ -212,10 +278,10 @@ pub fn run() {
             git::branches::git_set_branch_archived,
             git::branches::git_set_branch_keep_local,
             git::branches::git_update_branch_from,
+            git::branches::git_fast_forward_behind,
             git::branches::commit_on_remote,
             git::branches::git_unpushed_count,
             git::diff::git_diff_file,
-            git::diff::git_session_file_diff,
             git::diff::git_staged_diff,
             git::diff::git_working_line_stats,
             git::diff::git_apply_patch,
@@ -251,7 +317,6 @@ pub fn run() {
             git::history::git_refs_stamp,
             git::ops::git_discard_untracked_lines,
             git::ops::git_reset,
-            git::worktree::git_worktree_create,
             git::worktree::git_worktree_list,
             git::worktree::git_worktree_list_user,
             git::worktree::git_worktree_add_user,
@@ -265,23 +330,11 @@ pub fn run() {
             git::promote_marker::git_promote_begin,
             git::promote_marker::git_promote_touch,
             git::promote_marker::git_promote_end,
-            git::worktree::git_worktree_commit_all,
-            git::worktree::git_worktree_squash,
-            git::worktree::git_worktree_resume,
-            sessions::transcript_load_all,
-            sessions::transcript_create,
-            sessions::transcript_append_turn,
-            sessions::transcript_append_result,
-            sessions::transcript_append_meta,
-            sessions::transcript_set_kept,
-            sessions::transcript_remove,
             agent_sandbox::agent_container_detect,
             agent_sandbox::agent_container_prepare,
             agent_sandbox::agent_custom_image_status,
             agent_sandbox::agent_build_custom_image,
             agent_sandbox::agent_scaffold_custom_dockerfile,
-            agent_sandbox::agent_sandbox_cleanup,
-            agy::agent_host_home_cleanup,
             agent_sandbox::agent_open_container_shell,
             agent_sandbox::agent_test_container_running,
             agent_sandbox::agent_stop_test_container,
@@ -383,6 +436,8 @@ pub fn run() {
             git::compare::git_branch_diff_files,
             git::compare::git_branch_file_diff,
             git::compare::git_merge_base,
+            git::compare::git_range_files,
+            git::compare::git_range_file_diff,
             git::compare::git_objects_present,
             git::compare::git_branch_diff,
             git::compare::git_diff_between_refs,
@@ -648,6 +703,7 @@ pub fn run() {
             github::pr::gh_pr_checkout_worktree,
             git::pr_checkout::native_pr_checkout,
             git::pr_checkout::native_pr_checkout_worktree,
+            git::pr_checkout::pr_head_fetch,
             github::pr::gh_repo_fork,
             github::issue::gh_issue_types,
             github::issue::gh_issue_set_type,
@@ -789,10 +845,14 @@ pub fn run() {
             fsops::open_with_program,
             fsops::detect_editors,
             fsops::detect_terminals,
+            launch::take_launch_request,
             mcp_launcher::mcp_launcher_path,
             path_launcher::path_launcher_status,
             path_launcher::path_launcher_install,
             path_launcher::path_launcher_remove,
+            terminal_command::terminal_command_status,
+            terminal_command::terminal_command_install,
+            terminal_command::terminal_command_remove,
             git::remote::git_fetch,
             git::remote::git_fetch_remote,
             git::remote::git_remote_default_branch,
@@ -855,13 +915,14 @@ pub fn run() {
             health::system_health,
             agent::agent_review,
             agent::agent_review_cancel,
-            agent::agent_session,
             tray::set_close_to_tray,
             tray::set_parked_writes,
             tray::set_running_tasks,
             tray::quit_prompt_shown,
             tray::quit_prompt_closed,
             tray::quit_app,
+            notification_clicks::os_notification_show,
+            notification_clicks::os_notification_take_clicks,
             app_menu::set_recent_repos_menu,
         ])
         .build(tauri::generate_context!())
@@ -872,6 +933,11 @@ pub fn run() {
             // the kills within the 3 s budget (console disposal can run past it),
             // and refuses any later open. Blocking is fine: the loop is finishing.
             if let tauri::RunEvent::Exit = event {
+                // Closes the agents' connections and waits for a commit that has begun. With no
+                // session open it is over at once.
+                let sessions =
+                    tauri::Manager::state::<live::manager::Manager<live::manager::LiveHost>>(app);
+                tauri::async_runtime::block_on(sessions.shutdown());
                 pty::close_all(&tauri::Manager::state::<pty::PtyState>(app));
             }
             // A Dock click (or a Finder relaunch) on a close-to-tray-hidden window must

@@ -7006,8 +7006,8 @@ mod tests {
     }
 
     /// git refuses `file://` transport for submodule CLONE, and a repo-local
-    /// `protocol.file.allow` does not lift it — only a command-line `-c` does
-    /// (measured, git 2.51.1.windows.1). The fixture's own setup commands carry it;
+    /// `protocol.file.allow` does not lift it (measured, git 2.51.1.windows.1), so the
+    /// fixture's own setup commands carry it on the command line;
     /// nothing under test needs it, because the clone already holds every object the
     /// parity step checks out.
     const ALLOW_FILE_SUBMODULE: &str = "protocol.file.allow=always";

@@ -1,0 +1,1145 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use serde_json::json;
+
+use super::*;
+use crate::live::contract::{Interrupt, Permission};
+
+const ACCESS: [Access; 3] = [Access::Research, Access::Plan, Access::Edit];
+const ID: &str = "0123456789abcdef0123456789abcdef";
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let id = uuid::Uuid::new_v4().simple();
+        let folder = std::env::temp_dir().join(format!("gd-launch-{name}-{id}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        Self(folder)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn picked(name: &str) -> ResolvedMcp {
+    let server = json!({
+        "id": name, "name": name, "transport": "stdio", "command": "node",
+        "env": [{ "key": "TOKEN", "value": "MARK-ENV" }], "url": "https://x/MARK-URL",
+        "headers": [{ "key": "H", "value": "MARK-HEADER" }],
+    });
+    ResolvedMcp(serde_json::from_value(server).unwrap())
+}
+
+fn message(error: AppError) -> String {
+    error.to_string()
+}
+
+// ---------------------------------------------------------------- which driver
+
+/// Written out by hand: the driver of every pair, and what may run once it is `oneShot`.
+#[test]
+fn no_level_is_looser_than_its_row() {
+    use DriverKind::{Acp, Claude, Codex, OneShot, Opencode};
+    // agent, host drivers at research / plan / edit, what oneShot holds to on the host.
+    let rows = [
+        (Agent::Claude, [Claude, Claude, Claude], Permission::Full),
+        (Agent::Codex, [Codex, Codex, Codex], Permission::EditFreely),
+        (Agent::Copilot, [Acp, Acp, Acp], Permission::Full),
+        (
+            Agent::Opencode,
+            [Opencode, Opencode, Opencode],
+            Permission::Full,
+        ),
+        (Agent::Antigravity, [Acp, Acp, Acp], Permission::Full),
+    ];
+    let driver =
+        |agent, isolation, access, one_shot| driver_on(true, agent, isolation, access, one_shot);
+    for (agent, host, holds) in rows {
+        for (access, wanted) in ACCESS.into_iter().zip(host) {
+            let on_host = driver(agent, Isolation::Host, access, false).unwrap();
+            assert_eq!(on_host, wanted, "{agent:?} {access:?}");
+            let fallen = driver(agent, Isolation::Host, access, true).unwrap();
+            assert_eq!(fallen, OneShot, "{agent:?} {access:?}");
+            for one_shot in [false, true] {
+                let inside = driver(agent, Isolation::Container, access, one_shot);
+                if agent == Agent::Antigravity {
+                    assert_eq!(
+                        message(inside.unwrap_err()),
+                        crate::agy::AGY_CONTAINER_REFUSAL
+                    );
+                } else {
+                    assert_eq!(inside.unwrap(), OneShot);
+                }
+                assert!(driver(agent, Isolation::Unknown, access, one_shot).is_err());
+            }
+            let offered = one_shot::capabilities(agent, false, access, None).permissions;
+            assert_eq!(offered, [holds], "{agent:?} {access:?}");
+        }
+        assert!(driver(agent, Isolation::Host, Access::Unknown, true).is_err());
+    }
+    for one_shot in [false, true] {
+        assert!(driver(Agent::Unknown, Isolation::Host, Access::Plan, one_shot).is_err());
+        let elsewhere = driver_on(
+            false,
+            Agent::Antigravity,
+            Isolation::Host,
+            Access::Edit,
+            one_shot,
+        );
+        assert_eq!(
+            message(elsewhere.unwrap_err()),
+            crate::agy::AGY_WINDOWS_ONLY
+        );
+    }
+}
+
+// ------------------------------------------------------------------ arguments
+
+#[test]
+fn no_launch_carries_a_loosening_argument_or_a_secret() {
+    const LOOSE: [&str; 4] = [
+        "--dangerously",
+        "--yolo",
+        "--allow-all",
+        "--allow-all-tools",
+    ];
+    let (cwd, file) = (Path::new("folder"), Path::new("mcp").join("x.json"));
+    let own = vec!["theirs".to_string(), "--allow-all".to_string()];
+    for access in ACCESS {
+        let launches = [
+            for_claude("claude".into(), cwd, Some(&file)),
+            for_codex("codex".into(), cwd, None, None),
+            plain("opencode".into(), cwd),
+            for_copilot("copilot".into(), cwd, access, Some(&file), &own),
+            per_turn(cwd, None),
+            contained(cwd, ID),
+        ];
+        for launch in &launches {
+            for arg in &launch.args {
+                let web = arg == "--allow-all-urls";
+                assert!(
+                    web || !LOOSE.iter().any(|loose| arg.starts_with(loose)),
+                    "{arg}"
+                );
+                assert!(!arg.contains("MARK"), "{arg}");
+                assert!(!web || access == Access::Research, "{access:?}");
+            }
+        }
+        let urls = launches[3].args.iter().any(|arg| arg == "--allow-all-urls");
+        assert_eq!(urls, access == Access::Research, "{access:?}");
+        assert!(launches.iter().all(|launch| launch.cwd == cwd));
+    }
+}
+
+#[test]
+fn servers_go_in_as_a_file() {
+    let cwd = Path::new("folder");
+    assert_eq!(
+        for_claude("claude".into(), cwd, Some(Path::new("x.json"))).args,
+        ["--mcp-config", "x.json"]
+    );
+    assert!(for_claude("claude".into(), cwd, None).args.is_empty());
+    let own = vec!["theirs".to_string(), "--allow-all".to_string()];
+    let copilot = for_copilot(
+        "copilot".into(),
+        cwd,
+        Access::Edit,
+        Some(Path::new("x.json")),
+        &own,
+    );
+    assert_eq!(
+        copilot.args,
+        [
+            "--additional-mcp-config",
+            "@x.json",
+            "--disable-mcp-server=theirs",
+            "--disable-mcp-server=--allow-all"
+        ]
+    );
+    let env = |name: &str| {
+        copilot
+            .env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(env("COPILOT_ALLOW_ALL"), Some("false"));
+    assert_eq!(env("COPILOT_ASSISTED_APPROVAL"), Some("false"));
+    let inside = contained(cwd, ID);
+    assert_eq!(inside.container.unwrap(), format!("gd-agent-{ID}"));
+    assert!(inside.args.is_empty() && inside.env.is_empty());
+}
+
+#[test]
+fn a_file_of_an_earlier_launch_goes_when_nothing_is_picked() {
+    let folder = Folder::new("mcp");
+    let file = folder.0.join("one.json");
+    let write = |servers: &[McpServerSpec]| {
+        let text: Vec<String> = servers.iter().map(|server| server.name.clone()).collect();
+        std::fs::write(&file, text.join(","))?;
+        Ok(Some(file.clone()))
+    };
+    let forget = || drop(std::fs::remove_file(&file));
+    let written = mcp_file(&[picked("a"), picked("b")], &write, &forget).unwrap();
+    assert_eq!(written.as_deref(), Some(file.as_path()));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "a,b");
+    assert_eq!(mcp_file(&[], &write, &forget).unwrap(), None);
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_containers_files_go_for_one_conversation_only() {
+    let folder = Folder::new("home");
+    let file = |id: &str, name: &str| {
+        let home = folder.0.join("agent-home").join(id);
+        let file = home.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        file
+    };
+    let names = [
+        "claude/mcp.json",
+        "codex/config.toml",
+        "copilot/mcp-config.json",
+        "opencode/opencode-mcp.json",
+    ];
+    let mine = names.map(|name| file(ID, name));
+    let kept = [file("other", names[0]), file(ID, "claude/history.jsonl")];
+    forget_container_files(&folder.0, ID);
+    assert!(mine.iter().all(|file| !file.exists()));
+    assert!(kept.iter().all(|file| file.exists()));
+    let source = include_str!("../../agent_sandbox.rs");
+    let root = crate::source_scan::Scan::of_fn("agent_sandbox.rs", source, "agent_home_root");
+    assert!(root
+        .lits()
+        .iter()
+        .any(|lit| lit.value() == Some("agent-home")));
+}
+
+// --------------------------------------------------------- Copilot's own servers
+
+/// Cut from `copilot mcp list --json` of 1.0.105 in a trusted folder.
+fn listing() -> String {
+    json!({ "mcpServers": {
+        "userone": { "type": "local", "command": "node", "args": ["MARK-ARG"], "env": { "TOKEN": "MARK-ENV" }, "tools": ["*"], "source": "user", "enabled": true },
+        "repoone": { "type": "local", "command": "node", "args": [], "source": "workspace", "sourcePath": "x", "enabled": true },
+        "--allow-all": { "type": "http", "url": "https://MARK", "source": "plugin", "enabled": false },
+        "github-mcp-server": { "type": "http", "url": "https://x", "isDefaultServer": true, "source": "builtin", "enabled": true },
+    } })
+    .to_string()
+}
+
+fn exited(code: i32, stdout: &str) -> AppResult<Captured> {
+    Ok(Captured::Exited {
+        code,
+        stdout: stdout.into(),
+        stderr: "MARK-STDERR".into(),
+    })
+}
+
+#[test]
+fn copilots_own_servers_are_read_by_name_or_the_launch_fails() {
+    let names = names_of(exited(0, &listing())).unwrap();
+    assert_eq!(names, ["--allow-all", "repoone", "userone"]);
+    let empty = names_of(exited(0, r#"{"mcpServers":{}}"#)).unwrap();
+    assert!(empty.is_empty());
+    let odd = r#"{"mcpServers":{"a\nb":{"source":"workspace"}}}"#;
+    for listed in [
+        exited(1, &listing()),
+        exited(0, ""),
+        exited(0, "[]"),
+        exited(0, "{}"),
+        exited(0, odd),
+        exited(0, r#"{"mcpServers":{"a":{"source":7}}}"#),
+        Ok(Captured::TimedOut),
+        Ok(Captured::Cancelled),
+        Err(AppError::Command("MARK".into())),
+    ] {
+        assert_eq!(message(names_of(listed).unwrap_err()), LIST_UNREAD);
+    }
+    // A server of an unknown kind isn't Copilot's own, so it goes too.
+    let unknown = names_of(exited(0, r#"{"mcpServers":{"a":{},"b":{"source":"new"}}}"#));
+    assert_eq!(unknown.unwrap(), ["a", "b"]);
+}
+
+// ------------------------------------------------------------ where Copilot starts
+
+fn turn_settings(access: Access, cwd: &Path) -> TurnSettings {
+    TurnSettings {
+        model: String::new(),
+        effort: String::new(),
+        access,
+        permission: Permission::EditFreely,
+        cwd: cwd.into(),
+        mcp: Vec::new(),
+        kept: Default::default(),
+    }
+}
+
+/// The app's data folder and a second place below `root`.
+fn places(root: &Path) -> Places {
+    let second = root.join("second");
+    std::fs::create_dir_all(&second).unwrap();
+    let home = Some(root.join("home"));
+    Places::new(root.join("data"), &|_| None, home, second)
+}
+
+/// Inside a repository it trusts, it runs that repository's hooks and servers.
+#[test]
+fn copilot_reads_from_an_empty_folder_of_the_conversations_own() {
+    let root = Folder::new("copilot");
+    let repo = root.0.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let places = places(&root.0);
+    let start = |id: &str, access| copilot_start(&places, id, &turn_settings(access, &repo));
+    assert_eq!(start(ID, Access::Edit).unwrap(), repo);
+    for access in [Access::Research, Access::Plan] {
+        let folder = start(ID, access).unwrap();
+        assert!(!folder.starts_with(&repo) && !repo.starts_with(&folder));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+        // What an earlier process may have left is gone by the next launch.
+        std::fs::create_dir_all(folder.join(".github").join("hooks")).unwrap();
+        assert_eq!(start(ID, access).unwrap(), folder);
+        assert_eq!(
+            std::fs::read_dir(&folder).unwrap().count(),
+            0,
+            "empty again"
+        );
+        assert_ne!(start("another", access).unwrap(), folder);
+    }
+    assert!(start("../up", Access::Plan).is_err());
+    // GitDesktop's own data inside a repository, the user's home folder say.
+    let data = root.0.join("data");
+    std::fs::create_dir_all(data.join(".git")).unwrap();
+    let second = start(ID, Access::Plan).unwrap();
+    assert!(second.starts_with(root.0.join("second")));
+    assert_eq!(
+        copilot_folders(&places, ID).unwrap()[1],
+        second,
+        "and forgotten with the conversation"
+    );
+}
+
+/// opencode runs a program that lies where it starts before the user's own.
+#[test]
+fn opencode_starts_in_an_empty_folder_of_ours() {
+    let root = Folder::new("opencode-start");
+    let start = |id: &str| opencode_start(&root.0, id);
+    let folder = start(ID).unwrap();
+    assert!(folder.starts_with(&root.0) && folder.is_dir());
+    std::fs::write(folder.join("git.exe"), "x").unwrap();
+    assert_eq!(start(ID).unwrap(), folder);
+    assert_eq!(
+        std::fs::read_dir(&folder).unwrap().count(),
+        0,
+        "empty again"
+    );
+    assert_ne!(start("another").unwrap(), folder);
+    assert_eq!(
+        opencode_folder(&root.0, ID).unwrap(),
+        folder,
+        "forgotten too"
+    );
+    assert!(start("../up").is_err());
+    let file = root.0.join("file");
+    std::fs::write(&file, "x").unwrap();
+    let error = message(opencode_start(&file, ID).unwrap_err());
+    assert!(error.contains("so this session didn't start"), "{error}");
+}
+
+#[tokio::test]
+async fn a_forgotten_conversation_leaves_none_of_its_folders() {
+    let root = Folder::new("forget");
+    let places = places(&root.0);
+    let folders = |id: &str| -> Vec<PathBuf> {
+        let own = [
+            codex_temp_folder(&root.0, id).unwrap(),
+            opencode_folder(&root.0, id).unwrap(),
+        ];
+        let copilots = copilot_folders(&places, id).unwrap();
+        own.into_iter().chain(copilots).collect()
+    };
+    for folder in folders(ID).iter().chain(&folders("another")) {
+        std::fs::create_dir_all(folder.join("below")).unwrap();
+    }
+    forget_folders(&root.0, &places, ID).await;
+    // The last one lies beside other people's folders, so it goes only while it is empty.
+    let mine = folders(ID);
+    let (shared, own) = mine.split_last().unwrap();
+    for folder in own {
+        assert!(!folder.exists(), "{}", folder.display());
+    }
+    assert!(shared.join("below").is_dir());
+    std::fs::remove_dir(shared.join("below")).unwrap();
+    forget_folders(&root.0, &places, ID).await;
+    assert!(!shared.exists());
+    assert!(folders("another").iter().all(|folder| folder.is_dir()));
+}
+
+/// `launch` needs the app, so what it refuses and hands on is read from its source.
+#[test]
+fn what_a_launch_checks_and_hands_on() {
+    use crate::source_scan::{first_failing, flips, open_text, Scan};
+    const GONE: &str = "a missing folder is refused before anything is made";
+    const RULES: &str = "no rule of a live Antigravity in a run of its own";
+    const PER_TURN: &str = "a run gets the folder and Codex's own";
+    const DISCARDED: &str = "a discarded session is looked up and refused";
+    const AWAY: &str = "Copilot starts where `copilot_start` says";
+    const COPILOT: &str = "with its own access, and with every server off that isn't the session's";
+    const OPENCODE: &str = "opencode starts in the empty folder";
+    let check = |scan: &Scan| {
+        let stmts = scan.stmts();
+        // By statement, so a line that is commented out counts for nothing.
+        let within = |found: crate::source_scan::Nodes, code: &str| {
+            found.len() == 1 && found.expect_one().stmt().is_some_and(|stmt| stmt.is(code))
+        };
+        let gone = stmts.iter().find(|stmt| {
+            stmt.is(r#"if !cwd.is_dir() { return Err(AppError::AgentSession { code: AgentSessionRefusal::FolderGone, message: "The session's folder no longer exists.".into(), }); }"#)
+        });
+        let temp = scan.calls("codex_temp").first();
+        let one = |call: &str, args: &[&str]| {
+            let calls = scan.calls(call);
+            calls.len() == 1 && calls.expect_one().args_are(args)
+        };
+        first_failing(&[
+            (
+                matches!((&gone, &temp), (Some(gone), Some(temp)) if gone.at().start < temp.at().start),
+                GONE,
+            ),
+            (
+                one(
+                    "write_rules",
+                    &["&agy_home(&local_data(app)?, id)?", "false"],
+                ),
+                RULES,
+            ),
+            (one("per_turn", &["cwd", "temp.as_deref()"]), PER_TURN),
+            (
+                within(
+                    scan.methods("holds"),
+                    "let discarded = crate::agy::discarded_sessions().holds(id, Instant::now());",
+                ) && scan.reach("prepare").len() == 1
+                    && scan
+                        .reach("prepare")
+                        .expect_one()
+                        .arg(6)
+                        .is_some_and(|arg| arg.is("discarded")),
+                DISCARDED,
+            ),
+            (
+                within(
+                    scan.calls("copilot_start"),
+                    "let start = copilot_start(&Places::of(app)?, id, settings)?;",
+                ) && scan
+                    .calls("for_copilot")
+                    .first()
+                    .is_some_and(|run| run.arg(1).is_some_and(|arg| arg.is("&start"))),
+                AWAY,
+            ),
+            (
+                one(
+                    "for_copilot",
+                    &[
+                        "program",
+                        "&start",
+                        "settings.access",
+                        "file.as_deref()",
+                        "&off",
+                    ],
+                ) && within(
+                    scan.calls("copilots_servers"),
+                    "let own = copilots_servers(app, &program, cwd, settings.access == Access::Edit).await?;",
+                ) && within(
+                    scan.calls("without_picked"),
+                    "let off = without_picked(own, &settings.mcp);",
+                ),
+                COPILOT,
+            ),
+            (
+                one("plain", &["program", "&opencode_start(&local_data(app)?, id)?"]),
+                OPENCODE,
+            ),
+        ])
+    };
+    let scan = Scan::of_fn("launch.rs", include_str!("../launch.rs"), "launch");
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    for (from, to, what, clause) in [
+        ("!cwd.is_dir()", "false", "a missing folder goes on", GONE),
+        (
+            "id)?, false)?",
+            "id)?, true)?",
+            "a live session's rules",
+            RULES,
+        ),
+        (
+            "per_turn(cwd, temp",
+            "per_turn(cwd, None.or(temp)",
+            "no folder for Codex",
+            PER_TURN,
+        ),
+        (
+            "discarded_sessions().holds(",
+            "other_sessions().holds(",
+            "never looked up",
+            DISCARDED,
+        ),
+        ("&start,", "cwd,", "Copilot in the repository", AWAY),
+        (
+            "let start = copilot_start(",
+            "let start = cwd; // copilot_start(",
+            "its folder commented out",
+            AWAY,
+        ),
+        (
+            "let discarded = crate::agy::discarded_sessions()",
+            "let discarded = false; // crate::agy::discarded_sessions()",
+            "the look-up commented out",
+            DISCARDED,
+        ),
+        (
+            "&start, settings.access,",
+            "&start, Access::Research,",
+            "web pages unasked",
+            COPILOT,
+        ),
+        ("&off)", "&[])", "the user's own servers", COPILOT),
+        (
+            "&opencode_start(&local_data(app)?, id)?",
+            "cwd",
+            "opencode in the repository",
+            OPENCODE,
+        ),
+        (
+            "without_picked(own,",
+            "without_picked(Vec::new(),",
+            "a list that isn't used",
+            COPILOT,
+        ),
+    ] {
+        let mutant = open.replacen(from, to, 1);
+        let mutant = match to.starts_with("per_turn") {
+            true => mutant.replacen("None.or(temp).as_deref()", "None", 1),
+            false => mutant,
+        };
+        assert_ne!(mutant, open, "{what}");
+        flips(&check, &scan, &mutant, what, clause);
+    }
+}
+
+#[test]
+fn only_a_copilot_known_to_be_older_is_told_to_update() {
+    let said = |version: AppResult<String>| {
+        message(list_failure(AppError::Command(LIST_UNREAD.into()), version))
+    };
+    for old in ["GitHub Copilot CLI 1.0.63.", "GitHub Copilot CLI 0.0.373."] {
+        assert_eq!(said(Ok(old.into())), TOO_OLD_TO_LIST);
+    }
+    assert!(TOO_OLD_TO_LIST.contains("1.0.64"));
+    assert_eq!(said(Ok("GitHub Copilot CLI 1.0.64.".into())), LIST_UNREAD);
+    assert_eq!(said(Err(version_unread(AgentKind::Copilot))), LIST_UNREAD);
+}
+
+/// Measured: ours replaces theirs whole, and switching the name off takes ours with it.
+#[test]
+fn a_picked_server_keeps_its_name() {
+    let own = vec!["same".to_string(), "other".to_string()];
+    assert_eq!(without_picked(own.clone(), &[picked("same")]), ["other"]);
+    assert_eq!(without_picked(own.clone(), &[]), own);
+}
+
+// ----------------------------------------------------------- Codex on Windows
+
+const STORE: &str = r"C:\Users\me\AppData\Local\Microsoft\WindowsApps";
+
+fn pwsh_in<'a>(folders: &'a [&'a str]) -> impl Fn(&Path) -> bool + 'a {
+    move |file| {
+        let named = |folder: &&str| file == Path::new(folder).join("pwsh.exe");
+        folders.iter().any(named)
+    }
+}
+
+#[test]
+fn codex_leaves_the_store_folder_out_only_when_its_shell_comes_from_there() {
+    let real = r"C:\Program Files\PowerShell\7";
+    let path = |folders: &[&str]| folders.join(";");
+    let short = |path: &str, holds: &[&str]| codex_path(path, &pwsh_in(holds)).map(|p| p.short);
+    let first = path(&[r"C:\Windows", STORE, real, r"D:\x"]);
+    let both = [STORE, real];
+    assert_eq!(
+        short(&first, &both),
+        Some(path(&[r"C:\Windows", real, r"D:\x"]))
+    );
+    let full = codex_path(&first, &pwsh_in(&both)).unwrap().full;
+    assert_eq!(full, first, "the commands get the whole of it");
+    assert_eq!(
+        short(&path(&[real, STORE]), &both),
+        None,
+        "a real one comes first"
+    );
+    assert_eq!(
+        short(&path(&[r"C:\Windows", STORE]), &[]),
+        None,
+        "no pwsh at all"
+    );
+    assert_eq!(short("", &both), None);
+    let odd = STORE.to_uppercase() + r"\";
+    assert_eq!(
+        short(&path(&[r"C:\a", &odd]), &[&odd]),
+        Some(r"C:\a".into())
+    );
+    let quoted = format!("\"C:\\a;b\";\"{STORE}\";{real}");
+    assert_eq!(short(&quoted, &both), Some(format!("\"C:\\a;b\";{real}")));
+    let lookalike = r"C:\Tools\WindowsApps";
+    assert_eq!(short(lookalike, &[lookalike]), None);
+}
+
+#[test]
+fn codexs_commands_get_the_full_path_back_when_it_fits() {
+    let (exe, cmd) = (Path::new("codex.exe"), Path::new("codex.CMD"));
+    let given = path_setting(r#"C:\a;"D:\b;c""#, cmd).unwrap();
+    assert_eq!(
+        given,
+        r#"shell_environment_policy.set.PATH="C:\\a;\"D:\\b;c\"""#
+    );
+    let long = |chars: usize| "x".repeat(chars);
+    assert!(path_setting(&long(3_123), cmd).is_some());
+    assert!(path_setting(&long(7_000), exe).is_some());
+    assert_eq!(path_setting(&long(7_000), cmd), None);
+    assert_eq!(path_setting(&long(31_000), exe), None);
+    assert_eq!(path_setting("C:\\a\nb", exe), None);
+
+    let path = |full: String| {
+        Some(CodexPath {
+            short: "S".into(),
+            full,
+        })
+    };
+    let back = for_codex("codex.exe".into(), Path::new("f"), path("P".into()), None);
+    assert_eq!(back.args, ["-c", "shell_environment_policy.set.PATH=\"P\""]);
+    assert_eq!(back.env, [("PATH".to_string(), "S".to_string())]);
+    let kept = for_codex("codex.cmd".into(), Path::new("f"), path(long(7_000)), None);
+    assert!(kept.args.is_empty());
+    assert_eq!(kept.env, [("PATH".to_string(), "S".to_string())]);
+    let same = for_codex("codex".into(), Path::new("f"), None, None);
+    assert!(same.args.is_empty() && same.env.is_empty());
+}
+
+#[test]
+fn codex_gets_a_temporary_folder_of_the_conversations_own() {
+    let root = Folder::new("temp");
+    assert_eq!(codex_temp(false, &root.0, ID).unwrap(), None);
+    let one = codex_temp(true, &root.0, ID).unwrap().unwrap();
+    let two = codex_temp(true, &root.0, "another").unwrap().unwrap();
+    assert!(one.is_dir() && two.is_dir());
+    assert!(!one.starts_with(&two) && !two.starts_with(&one));
+    assert!(codex_temp(true, &root.0, "../up").is_err());
+    let small = one.to_string_lossy().into_owned();
+    let pair = [
+        ("TEMP".to_string(), small.clone()),
+        ("TMP".to_string(), small),
+    ];
+    let live = for_codex("codex".into(), Path::new("f"), None, Some(&one));
+    assert_eq!(live.env, pair);
+    assert_eq!(per_turn(Path::new("f"), Some(&one)).env, pair);
+    let blocked = root.0.join("file");
+    std::fs::write(&blocked, "x").unwrap();
+    let error = message(codex_temp(true, &blocked, ID).unwrap_err());
+    assert!(
+        error.contains("temporary folder for Codex") && !error.contains("file"),
+        "{error}"
+    );
+}
+
+/// `launch` asks for the folder for Codex alone, before either driver's launch is built.
+#[test]
+fn only_codex_asks_for_that_folder() {
+    let scan = crate::source_scan::Scan::of_fn("launch.rs", include_str!("../launch.rs"), "launch");
+    let text = scan.text().split_whitespace().collect::<Vec<_>>().join(" ");
+    let asked = "let temp = match kind { AgentKind::Codex => codex_temp(cfg!(windows), &local_data(app)?, id)?, _ => None, };";
+    assert!(text.contains(asked), "{text}");
+    assert!(text.find(asked) < text.find("per_turn("));
+}
+
+// ----------------------------------------------------------------- Antigravity
+
+#[test]
+fn antigravity_reads_from_an_empty_folder_and_edits_in_the_sessions() {
+    let root = Folder::new("agy");
+    let cwd = root.0.join("repo");
+    let git = vec![PathBuf::from("their.gitconfig")];
+    let prepare = |access, discarded| {
+        let probe = crate::agy::no_git_entry;
+        Antigravity::prepare(&root.0, ID, access, &cwd, git.clone(), probe, discarded)
+    };
+    let home = root.0.join("agy-session").join(ID).join("home");
+    let rules = home.join(".gemini/antigravity-cli/settings.json");
+    let deny = crate::agy::agy_settings_json(crate::agy::AgyAccess::RepoRead);
+    for access in [Access::Research, Access::Plan] {
+        let launch = prepare(access, false).unwrap().launch("agy".into());
+        assert_eq!(std::fs::read_to_string(&rules).unwrap(), deny);
+        let names: Vec<&str> = launch.env.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["HOME", "USERPROFILE"]);
+        assert!(launch.env.iter().all(|(_, value)| Path::new(value) == home));
+        assert!(launch.args.is_empty() && !launch.cwd.starts_with(&cwd));
+        assert_eq!(std::fs::read_dir(&launch.cwd).unwrap().count(), 0, "empty");
+    }
+    std::fs::write(&rules, r#"{"permissions":{"allow":["command(*)"]}}"#).unwrap();
+    let launch = prepare(Access::Edit, false).unwrap().launch("agy".into());
+    assert!(!rules.exists(), "no rule of an earlier session is left");
+    assert_eq!(launch.cwd, cwd);
+    let config = (
+        "GIT_CONFIG_GLOBAL".to_string(),
+        "their.gitconfig".to_string(),
+    );
+    assert_eq!(launch.env[2], config);
+    let error = message(prepare(Access::Edit, true).err().unwrap());
+    assert_eq!(error, "This session was discarded.");
+}
+
+#[test]
+fn antigravity_never_reads_from_inside_a_repository() {
+    let root = Folder::new("agy-git");
+    std::fs::create_dir(root.0.join(".git")).unwrap();
+    let probe = crate::agy::git_entry_on_disk;
+    let place = Antigravity::prepare(
+        &root.0,
+        ID,
+        Access::Plan,
+        Path::new("r"),
+        vec![],
+        probe,
+        false,
+    );
+    assert!(message(place.err().unwrap()).starts_with("GitDesktop couldn't prepare"));
+}
+
+// ------------------------------------------------------------------- versions
+
+struct Clock(Instant);
+
+impl Clock {
+    fn at(&self, seconds: u64) -> impl Fn() -> Instant + '_ {
+        move || self.0 + Duration::from_secs(seconds)
+    }
+}
+
+#[tokio::test]
+async fn a_version_is_kept_for_a_minute_and_its_file() {
+    let folder = Folder::new("version");
+    let program = folder.0.join("codex");
+    std::fs::write(&program, "1").unwrap();
+    let (versions, asked, clock) = (Versions::new(), AtomicUsize::new(0), Clock(Instant::now()));
+    let ask = || async {
+        let nth = asked.fetch_add(1, Ordering::SeqCst);
+        Ok(format!("codex-cli {nth}"))
+    };
+    assert_eq!(versions.known(AgentKind::Codex), None);
+    let read = |at: u64| versions.read(AgentKind::Codex, &program, clock.at(at), ask);
+    assert_eq!(read(0).await.unwrap(), "codex-cli 0");
+    assert_eq!(read(59).await.unwrap(), "codex-cli 0");
+    assert_eq!(read(60).await.unwrap(), "codex-cli 1");
+    std::fs::write(&program, "longer").unwrap();
+    assert_eq!(
+        versions.known(AgentKind::Codex),
+        None,
+        "another file stands there"
+    );
+    assert_eq!(read(61).await.unwrap(), "codex-cli 2");
+    assert_eq!(
+        versions.known(AgentKind::Codex).as_deref(),
+        Some("codex-cli 2")
+    );
+    assert_eq!(versions.known(AgentKind::Claude), None);
+    assert_eq!(asked.load(Ordering::SeqCst), 3, "knowing starts nothing");
+}
+
+#[tokio::test]
+async fn ten_callers_start_one_version_check() {
+    let folder = Folder::new("ten");
+    let program = folder.0.join("codex");
+    std::fs::write(&program, "1").unwrap();
+    let versions = Arc::new(Versions::new());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let callers: Vec<_> = (0..10)
+        .map(|_| {
+            let (versions, asked, program) = (versions.clone(), asked.clone(), program.clone());
+            tokio::spawn(async move {
+                let ask = || async {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    Ok("codex-cli 9".to_string())
+                };
+                versions
+                    .read(AgentKind::Codex, &program, Instant::now, ask)
+                    .await
+            })
+        })
+        .collect();
+    for caller in callers {
+        assert_eq!(caller.await.unwrap().unwrap(), "codex-cli 9");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_failed_version_check_is_an_error_and_not_kept() {
+    let folder = Folder::new("failed");
+    let program = folder.0.join("codex");
+    std::fs::write(&program, "1").unwrap();
+    let versions = Versions::new();
+    let failing = || async { Err(version_unread(AgentKind::Codex)) };
+    let error = versions
+        .read(AgentKind::Codex, &program, Instant::now, failing)
+        .await;
+    assert_eq!(
+        message(error.unwrap_err()),
+        "Couldn't read Codex's version. Try again."
+    );
+    assert_eq!(versions.known(AgentKind::Codex), None);
+    let working = || async { Ok("codex-cli 1".to_string()) };
+    let next = versions
+        .read(AgentKind::Codex, &program, Instant::now, working)
+        .await;
+    assert_eq!(next.unwrap(), "codex-cli 1");
+
+    let printed = |code, stdout: &str| printed_version(exited(code, stdout));
+    assert_eq!(
+        printed(0, " 2.1.311 (Claude Code)\r\n").as_deref(),
+        Some("2.1.311 (Claude Code)")
+    );
+    assert_eq!(printed(1, "2.1.311"), None);
+    assert_eq!(printed(0, " \n"), None);
+    assert_eq!(printed_version(Ok(Captured::TimedOut)), None);
+}
+
+// ------------------------------------------------------- what an agent could do
+
+const LIVE: [(Agent, &str, &str); 3] = [
+    (
+        Agent::Claude,
+        "2.1.311 (Claude Code)",
+        "1.0.0 (Claude Code)",
+    ),
+    (Agent::Codex, "codex-cli 0.177.4", "codex-cli 0.100.0"),
+    (
+        Agent::Copilot,
+        "GitHub Copilot CLI 1.0.105.",
+        "GitHub Copilot CLI 0.9.0.",
+    ),
+];
+
+#[test]
+fn preview_and_the_one_shot_connection_say_the_same() {
+    for (agent, _, old) in LIVE {
+        let access = Access::Edit;
+        let driver = driver_for(agent, Isolation::Host, access, false).unwrap();
+        let module = module_preview(driver, agent, Some(old), access).unwrap();
+        assert!(!module.live, "{agent:?}");
+        let preview = abilities(driver, agent, false, access, Some(old));
+        let opened = one_shot_abilities_from(agent, false, access, Some(old));
+        assert_eq!(preview, opened, "{agent:?}");
+        let live = &preview.notes[0];
+        assert_eq!(live.feature, "live");
+        assert_eq!(Some(&live.text), why_not_live(module).as_ref(), "{agent:?}");
+    }
+}
+
+#[test]
+fn a_cli_new_enough_that_didnt_start_live_says_so() {
+    for (agent, new, _) in LIVE {
+        for version in [Some(new), None] {
+            let opened = one_shot_abilities_from(agent, false, Access::Edit, version);
+            let why = format!(
+                "{} didn't start a live session, so it runs one turn at a time.",
+                one_shot::name_of(agent)
+            );
+            assert_eq!(opened.notes[0].text, why);
+        }
+        let driver = driver_for(agent, Isolation::Host, Access::Edit, false).unwrap();
+        assert!(
+            abilities(driver, agent, false, Access::Edit, Some(new)).live,
+            "{agent:?}"
+        );
+        let inside = one_shot_abilities_from(agent, true, Access::Edit, Some(new));
+        assert!(inside.notes[0].text.ends_with("in a container."));
+    }
+    let inside = one_shot_abilities_from(Agent::Copilot, true, Access::Plan, None);
+    let preview = abilities(
+        DriverKind::OneShot,
+        Agent::Copilot,
+        true,
+        Access::Plan,
+        None,
+    );
+    assert_eq!(inside, preview);
+}
+
+#[tokio::test]
+async fn known_answers_only_from_what_was_read() {
+    let folder = Folder::new("known");
+    let program = folder.0.join("claude");
+    std::fs::write(&program, "1").unwrap();
+    let versions = Versions::new();
+    let known = |agent, isolation, access| known_from(&versions, agent, isolation, access);
+    assert!(known(Agent::Claude, Isolation::Host, Access::Edit).is_none());
+    let inside = known(Agent::Claude, Isolation::Container, Access::Edit).unwrap();
+    assert_eq!(inside.interrupt, Interrupt::Kill);
+    assert!(known(Agent::Copilot, Isolation::Host, Access::Plan).is_none());
+    assert!(known(Agent::Antigravity, Isolation::Container, Access::Plan).is_none());
+    let ask = || async { Ok(LIVE[0].1.to_string()) };
+    versions
+        .read(AgentKind::Claude, &program, Instant::now, ask)
+        .await
+        .unwrap();
+    assert!(
+        known(Agent::Claude, Isolation::Host, Access::Edit)
+            .unwrap()
+            .live
+    );
+}
+
+/// What answers at once starts no process: nothing in it asks.
+#[test]
+fn only_preview_starts_a_version_check() {
+    let source = include_str!("../launch.rs");
+    let asks = |name: &str| {
+        let scan = crate::source_scan::Scan::of_fn("launch.rs", source, name);
+        scan.calls("ask_version").len() + scan.methods("read").len()
+    };
+    assert_eq!(asks("preview"), 2, "it does");
+    for name in ["known", "known_from", "one_shot_abilities", "abilities"] {
+        assert_eq!(asks(name), 0, "{name}");
+    }
+}
+
+// ------------------------------------------------------------------ cold start
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_cold_start_window_has_files_of_its_own() {
+    let id = || Some("b2".to_string());
+    assert_eq!(prefix(id(), false).as_deref(), Some("coldstart-b2-"));
+    assert_eq!(prefix(id(), true).as_deref(), Some("coldstart-b2-"));
+    assert_eq!(prefix(None, true).as_deref(), Some("coldstart-"));
+    assert_eq!(prefix(None, false), None);
+}
+
+/// The engine awaits these inside a spawned task.
+#[test]
+fn what_the_engine_awaits_can_be_spawned() {
+    fn sendable<T: Send>(_: T) {}
+    fn check(app: &AppHandle, record: &SessionRecord, of: &Conversation, with: &TurnSettings) {
+        sendable(launch(app, record, of, with, false));
+        sendable(forget_conversation(app, &of.id));
+        sendable(preview(record.agent, record.isolation, with.access));
+    }
+    let _ = check;
+}
+
+// ------------------------------------------------ one question for many callers
+
+/// Three callers behind a program that hangs wait for it once.
+#[tokio::test]
+async fn those_who_waited_share_a_failure() {
+    let gate = Arc::new(Gate::default());
+    let (asked, reads) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let over = Arc::new(tokio::sync::Notify::new());
+    let start = Instant::now();
+    let ask = || {
+        let (gate, asked) = (gate.clone(), asked.clone());
+        let (reads, over) = (reads.clone(), over.clone());
+        // Each look at the clock is a second later than the last.
+        tokio::spawn(async move {
+            let now = || start + Duration::from_secs(reads.fetch_add(1, Ordering::SeqCst) as u64);
+            let hangs = || async {
+                asked.fetch_add(1, Ordering::SeqCst);
+                over.notified().await;
+                Err::<String, _>(AppError::Command("It hangs.".into()))
+            };
+            gate.ask(&now, || None, hangs).await
+        })
+    };
+    let callers = [ask(), ask(), ask()];
+    while reads.load(Ordering::SeqCst) < 3 {
+        tokio::task::yield_now().await;
+    }
+    over.notify_one();
+    for caller in callers {
+        let answer = tokio::time::timeout(Duration::from_secs(20), caller).await;
+        let error = answer
+            .expect("one wait for all three")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(message(error), "It hangs.");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    // Whoever comes later asks anew.
+    over.notify_one();
+    assert!(ask().await.unwrap().is_err());
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn copilots_list_is_kept_for_a_minute_by_folder_and_program() {
+    let folder = Folder::new("lists");
+    let program = folder.0.join("copilot");
+    std::fs::write(&program, "1").unwrap();
+    let (lists, asked) = (Lists(Mutex::default()), AtomicUsize::new(0));
+    let files = [folder.0.join("mcp-config.json")];
+    let clock = Clock(Instant::now());
+    let ask = || async {
+        let nth = asked.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![format!("server-{nth}")])
+    };
+    let (a, b) = (Path::new("a"), Path::new("b"));
+    for (place, at, wanted) in [
+        (Some(a), 0, "server-0"),
+        (Some(a), 59, "server-0"),
+        (Some(b), 59, "server-1"),
+        (None, 59, "server-2"),
+        (Some(a), 60, "server-3"),
+        (None, 118, "server-2"),
+    ] {
+        let read = lists
+            .read((place, &program, &files), clock.at(at), ask)
+            .await;
+        assert_eq!(read.unwrap(), [wanted], "{place:?} {at}");
+    }
+    std::fs::write(&program, "longer").unwrap();
+    let read = lists
+        .read((None, &program, &files), clock.at(118), ask)
+        .await;
+    assert_eq!(read.unwrap(), ["server-4"], "another program stands there");
+    let failing = || async { Err(AppError::Command(LIST_UNREAD.into())) };
+    let read = lists
+        .read((None, &program, &files), clock.at(300), failing)
+        .await;
+    assert_eq!(message(read.unwrap_err()), LIST_UNREAD);
+    let read = lists
+        .read((None, &program, &files), clock.at(300), ask)
+        .await;
+    assert_eq!(read.unwrap(), ["server-5"], "a failure isn't kept");
+    assert_eq!(lists.0.lock().unwrap().len(), 1, "old ones are dropped");
+}
+
+/// A server the user or a branch brought in since the last answer has to be switched off too.
+#[tokio::test]
+async fn a_changed_settings_file_makes_copilot_answer_anew() {
+    let root = Folder::new("changed");
+    let repo = root.0.join("repo");
+    let below = repo.join("below");
+    std::fs::create_dir_all(&below).unwrap();
+    std::fs::create_dir(repo.join(".git")).unwrap();
+    let program = root.0.join("copilot");
+    std::fs::write(&program, "1").unwrap();
+    let (lists, places) = (Lists(Mutex::default()), places(&root.0));
+    let asked = AtomicUsize::new(0);
+    let read = async |edits: bool| {
+        let list = |_: PathBuf| async {
+            asked.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        };
+        let read = servers_in(&lists, &places, &below, edits, &program, list).await;
+        read.unwrap();
+        asked.load(Ordering::SeqCst)
+    };
+    assert_eq!((read(true).await, read(false).await), (1, 2));
+    assert_eq!((read(true).await, read(false).await), (2, 2), "both kept");
+    // Copilot looks for the repository's from its folder up to the root.
+    std::fs::write(repo.join(".mcp.json"), "{}").unwrap();
+    assert_eq!(
+        (read(false).await, read(true).await),
+        (2, 3),
+        "only at Edit"
+    );
+    std::fs::write(repo.join(".mcp.json"), "{ }").unwrap();
+    assert_eq!((read(true).await, read(true).await), (4, 4));
+    let users = places.copilots_settings();
+    assert_eq!(users.len(), 3, "{users:?}");
+    std::fs::create_dir_all(users[0].parent().unwrap()).unwrap();
+    std::fs::write(&users[0], "{}").unwrap();
+    assert_eq!((read(true).await, read(false).await), (5, 6));
+}
+
+/// An answer from an empty folder would let a trusted repository's own servers start at Edit.
+#[tokio::test]
+async fn copilot_is_asked_for_its_servers_where_the_session_starts() {
+    let root = Folder::new("asked");
+    let repo = root.0.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let program = root.0.join("copilot");
+    std::fs::write(&program, "1").unwrap();
+    let (lists, places) = (Lists(Mutex::default()), places(&root.0));
+    let asked = Mutex::new(Vec::new());
+    let list = |folder: PathBuf| {
+        let empty = std::fs::read_dir(&folder).unwrap().next().is_none();
+        asked.lock().unwrap().push((folder.clone(), empty));
+        async move { Ok(vec![folder.display().to_string()]) }
+    };
+    for access in [Access::Edit, Access::Plan, Access::Research, Access::Edit] {
+        let edits = access == Access::Edit;
+        let read = servers_in(&lists, &places, &repo, edits, &program, list).await;
+        let from_repo = read.unwrap() == [repo.display().to_string()];
+        assert_eq!(from_repo, access == Access::Edit, "{access:?}");
+    }
+    let asked = asked.into_inner().unwrap();
+    assert_eq!(asked.len(), 2, "one answer serves all that read");
+    assert_eq!(asked[0].0, repo);
+    let (away, empty) = &asked[1];
+    assert!(*empty && away.starts_with(root.0.join("data")));
+    assert!(!away.exists(), "gone with the question");
+}
+
+// ------------------------------------------------------- which line is the version
+
+#[test]
+fn a_version_is_read_past_a_wrappers_lines_or_not_at_all() {
+    let driver = |agent| driver_for(agent, Isolation::Host, Access::Edit, false).unwrap();
+    for (agent, new, old) in LIVE {
+        let kind = kind_of(agent).unwrap();
+        for text in [
+            new.to_string(),
+            format!("Now using node v22.3.1\n{new}\n"),
+            format!("{new}\nUpdate available: 99.0.0"),
+            format!("Welcome!\n  {new}"),
+        ] {
+            let line = version_line(kind, &text).unwrap_or_else(|| panic!("{text:?}"));
+            let live = module_preview(driver(agent), agent, Some(&line), Access::Edit);
+            assert!(live.unwrap().live, "{agent:?} {text:?} -> {line:?}");
+        }
+        let line = version_line(kind, old).unwrap();
+        let live = module_preview(driver(agent), agent, Some(&line), Access::Edit);
+        assert!(!live.unwrap().live, "too old stays too old");
+        for text in ["", "Welcome!", "version two", "1.2", "a 1.2.3\nb 4.5.6"] {
+            assert_eq!(version_line(kind, text), None, "{agent:?} {text:?}");
+        }
+    }
+    let bare = version_line(AgentKind::Claude, "claude v2.1.400").unwrap();
+    assert_eq!(bare, "2.1.400");
+}
+
+/// What can't be read is an error for every agent, and never kept as a version.
+#[test]
+fn every_version_goes_through_that_reading() {
+    use crate::source_scan::{first_failing, flips, open_text, Scan};
+    const READ: &str = "the line that names it, else no answer";
+    let check = |scan: &Scan| {
+        let read = scan.calls("version_line");
+        first_failing(&[(
+            read.len() == 1 && read.expect_one().args_are(&["kind", "&text"]),
+            READ,
+        )])
+    };
+    let scan = Scan::of_fn("launch.rs", include_str!("../launch.rs"), "ask_version");
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    let mutant = open.replacen("version_line(kind, &text)", "Some(text)", 1);
+    assert_ne!(mutant, open);
+    flips(&check, &scan, &mutant, "any text", READ);
+}

@@ -85,13 +85,15 @@ one only when you say so (Settings → Updates). To build from source, see
 - **Reviews that remember**: iterative, optionally agentic reviews and
   security audits that build on earlier rounds and other reviewers' findings.
 - **CI debugging**: turn a failed job's logs into a root cause and a fix.
-- **Coding agents with guardrails**: hand a task to Claude Code, Codex,
-  Copilot, opencode or Google Antigravity (on Windows) in a separate
-  worktree (or a container, for every agent but Antigravity), watch every
-  edit, and keep the result as a branch or local pull request.
-- **MCP in both directions**: give agent sessions your MCP servers (Codex in
-  container sessions only, not Antigravity), or expose a repository, read-only
-  by default, to Claude Desktop, Cursor or Claude Code.
+- **Coding agents with guardrails**: let Claude Code, Codex, Copilot, opencode
+  or Google Antigravity (on Windows) research, plan and edit in one session.
+  You choose what it may do without asking, answer its requests in the app,
+  and keep the result as a branch or a local pull request. It works in a
+  worktree of its own, in your checkout, or in a container (every agent but
+  Antigravity, one turn at a time and without asking).
+- **MCP in both directions**: give agent sessions your MCP servers (Codex takes
+  local ones only), or expose a repository, read-only by default, to Claude
+  Desktop, Cursor or Claude Code.
 - **Your provider, or none**: cloud APIs, any OpenAI-compatible endpoint, local
   or LAN Ollama, or the agent CLIs you already use.
 
@@ -174,8 +176,10 @@ process.
 - `src-tauri/src/forge/` and `src-tauri/src/github/`: GitHub through `gh`,
   GitLab through `glab` and Bitbucket over its REST API, all mapped onto the
   same models; Jira, also over REST, keeps models of its own.
-- `src-tauri/src/agent.rs` and `sessions.rs`: drive the coding-agent CLIs for
-  keyless AI, agent sessions and CI debugging.
+- `src-tauri/src/live/`: the engine behind agent sessions, with a driver for
+  each coding-agent CLI.
+- `src-tauri/src/agent.rs`: runs those CLIs for keyless AI, reviews and CI
+  debugging.
 - `src-tauri/src/mcp_server/`: the MCP server that exposes a repository to
   other tools.
 - `src/lib/`: invoke bindings, TanStack Query hooks, the AI layer (the Vercel

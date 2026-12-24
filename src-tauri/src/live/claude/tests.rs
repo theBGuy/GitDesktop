@@ -1,0 +1,5337 @@
+//! The fixtures are lines Claude Code 2.1.354 printed, with the user's own actions between
+//! them as `{"do": …}` lines. Each has an `.expected.jsonl` beside it: every event the
+//! driver sends for it, in order.
+
+use super::super::places::test_support::Folder;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::super::contract::{
+    Access, Agent, Answer, ApprovalEffect, Conversation, Item, Outcome, Permission, Reply, Request,
+    SubagentStatus, ToolOutput, ToolStatus,
+};
+use super::super::driver::{
+    Applied, Connection, DriverEvent, DriverKind, DriverSink, Launch, OpenRequest, ResolvedMcp,
+    TurnInput, TurnSettings,
+};
+use super::super::proposed::OnDisk;
+use super::super::redact::Secrets;
+use super::mapper::{native, reset_words_at, Mapped, Mapper, Setup};
+use super::process::Unanswered;
+use super::protocol::{self, changes, launch_args, supports_live, Start, Step};
+use super::{own_rules, preview, tools};
+use crate::error::{AgentSessionRefusal, AppError};
+use crate::proc_tree::test_support::HANG_GUARD;
+
+const NOW: i64 = 1_000;
+
+macro_rules! fixtures {
+    ($($name:ident = $file:literal),* $(,)?) => {
+        $(const $name: &str = include_str!(concat!("fixtures/", $file, ".jsonl"));)*
+        /// Every fixture that has turns, with what it must lead to.
+        const PLAYED: &[(&str, &str, &str)] = &[$((
+            $file,
+            $name,
+            include_str!(concat!("fixtures/", $file, ".expected.jsonl")),
+        )),*];
+    };
+}
+fixtures! {
+    SIX_TURNS = "six-turns",
+    WAKE_UPS = "wake-ups",
+    WAKE_UP_RACE = "wake-up-race",
+    SUBAGENTS = "subagents",
+    BACKGROUND_WORK = "background-work",
+    STOP_COMMAND = "stop-command",
+    STOP_WHILE_ASKED = "stop-while-asked",
+    HELD_STEER_CANCEL = "held-steer-cancel",
+    HELD_STEER_PLAIN = "held-steer-plain",
+    TASK_LIST = "task-list",
+    THINKING = "thinking",
+    EDITS = "edits",
+}
+const COPY: &str = include_str!("fixtures/copy.jsonl");
+const RESUME_MISSING: &str = include_str!("fixtures/resume-missing.jsonl");
+const RESUMED_COST: &str = include_str!("fixtures/resumed-cost.jsonl");
+const FORKED_COST: &str = include_str!("fixtures/forked-cost.jsonl");
+
+fn setup() -> Setup {
+    Setup {
+        access: Access::Edit,
+        cwd: "C:\\work".into(),
+        native_id: None,
+        replaces: false,
+        resumed: false,
+        on_host: true,
+        readable: Vec::new(),
+        secrets: Secrets::default(),
+        clock: || NOW,
+    }
+}
+
+/// What the CLI's output files held, by the task's number.
+fn output_file(path: &Path) -> (Option<ToolOutput>, Option<i64>) {
+    match path.to_string_lossy().ends_with("task_1.output") {
+        true => tools::background_output(b"woke\n\n[exited with code 0]\n", 0),
+        false => (None, None),
+    }
+}
+
+/// An event, or `None` where GitDesktop started a turn.
+type Entry = Option<DriverEvent>;
+
+struct Played {
+    mapper: Mapper,
+    /// What the files on this machine hold.
+    there: fn(&Path) -> OnDisk,
+    log: Vec<Entry>,
+    /// What GitDesktop wrote, automatic replies included.
+    written: Vec<Value>,
+}
+
+impl Played {
+    fn new(setup: Setup) -> Self {
+        Self {
+            mapper: Mapper::new(setup),
+            there: |_| OnDisk::Missing,
+            log: Vec::new(),
+            written: Vec::new(),
+        }
+    }
+
+    fn of(fixture: &str) -> Self {
+        let mut played = Self::new(setup());
+        played.play(fixture);
+        played
+    }
+
+    fn play(&mut self, fixture: &str) {
+        for line in fixture.lines() {
+            let act: Value = serde_json::from_str(line).unwrap();
+            if act.get("do").is_some() {
+                self.act(&act);
+            } else {
+                self.line(line);
+            }
+        }
+    }
+
+    fn act(&mut self, act: &Value) {
+        let text = |key: &str| act[key].as_str().unwrap();
+        match text("do") {
+            "turn" => {
+                self.mapper.begin_turn(text("uuid")).unwrap();
+                self.log.push(None);
+            }
+            "steer" => self.mapper.add_steer(text("uuid"), text("item")).unwrap(),
+            "reply" => {
+                let reply = serde_json::from_value(act["reply"].clone()).unwrap();
+                let answer = self.mapper.reply(text("id"), &reply).unwrap();
+                self.written.push(answer.expect("the request is open"));
+            }
+            "interrupt" => {
+                let ids: Vec<String> = serde_json::from_value(act["ids"].clone()).unwrap();
+                let mut ids = ids.into_iter();
+                self.written
+                    .extend(self.mapper.interrupt(|| ids.next().unwrap()));
+                assert_eq!(ids.next(), None, "every id is used");
+            }
+            other => panic!("unknown act {other}"),
+        }
+    }
+
+    fn line(&mut self, line: &str) -> Mapped {
+        if let Some(file) = self.mapper.needs(line).and_then(|needs| needs.file) {
+            let holds = (self.there)(&file);
+            self.mapper.found(file, holds);
+        }
+        let mut mapped = self.mapper.line(line);
+        if let Some(unread) = mapped.unread.take() {
+            let held = output_file(&unread.path);
+            mapped
+                .events
+                .extend(self.mapper.output_read(unread, held).events);
+        }
+        self.written.append(&mut mapped.outgoing);
+        self.log.extend(mapped.events.iter().cloned().map(Some));
+        mapped
+    }
+
+    fn json(&mut self, frame: Value) -> Vec<Value> {
+        wire(&self.line(&frame.to_string()).events)
+    }
+
+    fn events(&self) -> Vec<DriverEvent> {
+        self.log.iter().flatten().cloned().collect()
+    }
+
+    /// The last version of every item.
+    fn items(&self) -> Vec<Item> {
+        let mut items: Vec<Item> = Vec::new();
+        for event in self.events() {
+            if let DriverEvent::Item { item } = event {
+                match items.iter_mut().find(|known| known.id() == item.id()) {
+                    Some(known) => *known = item,
+                    None => items.push(item),
+                }
+            }
+        }
+        items
+    }
+
+    fn item(&self, id: &str) -> Item {
+        let found = self.items().into_iter().find(|item| item.id() == Some(id));
+        found.unwrap_or_else(|| panic!("no item {id}"))
+    }
+
+    fn ends(&self) -> Vec<(Outcome, Option<String>, Vec<String>)> {
+        let ends = self.events().into_iter().filter_map(|event| match event {
+            DriverEvent::TurnDone {
+                outcome,
+                error,
+                held_steers,
+                ..
+            } => Some((outcome, error, held_steers)),
+            _ => None,
+        });
+        ends.collect()
+    }
+}
+
+fn wire(events: &[DriverEvent]) -> Vec<Value> {
+    let events = events.iter().map(serde_json::to_value);
+    events.collect::<Result<_, _>>().unwrap()
+}
+
+fn tool_status(item: &Item) -> ToolStatus {
+    match item {
+        Item::Tool { status, .. } => *status,
+        other => panic!("not a tool: {other:?}"),
+    }
+}
+
+/// Exactly one end per turn, whoever started it, and nothing of a turn outside one.
+fn check_turns(log: &[Entry]) -> Result<usize, String> {
+    let mut open = false;
+    let mut turns = 0;
+    for (at, entry) in log.iter().enumerate() {
+        let starts = matches!(entry, None | Some(DriverEvent::TurnStarted { .. }));
+        if starts {
+            if open {
+                return Err(format!("entry {at} starts a turn inside another"));
+            }
+            open = true;
+            turns += 1;
+            continue;
+        }
+        let Some(event) = entry else { continue };
+        let of_turn = match event {
+            DriverEvent::TurnDone { .. } => {
+                if !open {
+                    return Err(format!("entry {at} ends a turn that isn't running"));
+                }
+                open = false;
+                continue;
+            }
+            // Background work reports whenever it likes.
+            DriverEvent::Item { item } => {
+                !matches!(item, Item::Tool { .. } | Item::Subagent { .. })
+            }
+            DriverEvent::Delta { .. }
+            | DriverEvent::SteerRead { .. }
+            | DriverEvent::NativeTurn { .. } => true,
+            _ => false,
+        };
+        if of_turn && !open {
+            return Err(format!("entry {at} belongs to no turn: {event:?}"));
+        }
+    }
+    if open {
+        return Err("the last turn never ends".into());
+    }
+    Ok(turns)
+}
+
+// ----------------------------------------------------------------- whole runs
+
+#[test]
+fn every_fixture_leads_to_exactly_its_events() {
+    for (name, fixture, expected) in PLAYED {
+        let actual = wire(&Played::of(fixture).events());
+        let expected: Vec<Value> = expected
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for (at, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(actual, expected, "{name}, event {}", at + 1);
+        }
+        assert_eq!(actual.len(), expected.len(), "{name}");
+    }
+}
+
+#[test]
+fn every_turn_ends_once() {
+    let turns = PLAYED.iter().map(|(name, fixture, _)| {
+        let played = Played::of(fixture);
+        let turns = check_turns(&played.log).unwrap_or_else(|e| panic!("{name}: {e}"));
+        (*name, turns)
+    });
+    let expected = [
+        ("six-turns", 6),
+        ("wake-ups", 4),
+        ("wake-up-race", 3),
+        ("subagents", 2),
+        ("background-work", 3),
+        ("stop-command", 1),
+        ("stop-while-asked", 3),
+        ("held-steer-cancel", 1),
+        ("held-steer-plain", 2),
+        ("task-list", 1),
+        ("thinking", 1),
+        ("edits", 1),
+    ];
+    assert_eq!(turns.collect::<Vec<_>>(), expected);
+}
+
+/// The helper itself has to notice what it is there for.
+#[test]
+fn the_turn_check_sees_each_break() {
+    let done = || {
+        Some(DriverEvent::TurnDone {
+            outcome: Outcome::Done,
+            error: None,
+            usage: None,
+            cost_usd: None,
+            held_steers: Vec::new(),
+            unread: false,
+        })
+    };
+    let started = || {
+        Some(DriverEvent::TurnStarted {
+            prompt: None,
+            steer_ids: Vec::new(),
+        })
+    };
+    let text = || {
+        Some(DriverEvent::Item {
+            item: Item::Text {
+                id: "a".into(),
+                text: String::new(),
+                r#final: false,
+            },
+        })
+    };
+    assert_eq!(check_turns(&[None, text(), done()]), Ok(1));
+    for (log, words) in [
+        (vec![None, done(), done()], "isn't running"),
+        (vec![text(), None, done()], "belongs to no turn"),
+        (vec![None, started(), done()], "inside another"),
+        (vec![None], "never ends"),
+    ] {
+        let error = check_turns(&log).unwrap_err();
+        assert!(error.contains(words), "{error}");
+    }
+}
+
+/// The facts of the six-turn run, said without its expected file.
+#[test]
+fn six_turns_read_as_they_happened() {
+    let played = Played::of(SIX_TURNS);
+    let outcomes: Vec<_> = played.ends().into_iter().map(|end| end.0).collect();
+    use Outcome::{Done, Stopped};
+    assert_eq!(outcomes, [Done, Done, Done, Done, Stopped, Done]);
+
+    let edits: Vec<_> = played
+        .items()
+        .into_iter()
+        .filter_map(|item| match item {
+            Item::Tool {
+                files: Some(files),
+                status,
+                ..
+            } => Some((status, files)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(edits.len(), 1);
+    let (status, files) = &edits[0];
+    assert_eq!(*status, ToolStatus::Done);
+    assert_eq!((files[0].additions, files[0].deletions), (Some(1), Some(1)));
+
+    assert_eq!(tool_status(&played.item("tool_4")), ToolStatus::Declined);
+    let questions = played.events().into_iter().filter(|event| {
+        matches!(
+            event,
+            DriverEvent::Request {
+                request: Request::Question(_)
+            }
+        )
+    });
+    assert_eq!(questions.count(), 1);
+
+    let events = played.events();
+    let read = events.iter().position(|event| {
+        *event
+            == DriverEvent::SteerRead {
+                item_id: "steer-1".into(),
+            }
+    });
+    let done_before = events[..read.unwrap()]
+        .iter()
+        .filter(|event| matches!(event, DriverEvent::TurnDone { .. }));
+    assert_eq!(done_before.count(), 3, "the steer is read inside turn 4");
+
+    let costs: Vec<f64> = events
+        .iter()
+        .filter_map(|event| match event {
+            DriverEvent::TurnDone { cost_usd, .. } => *cost_usd,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(costs.len(), 6);
+    assert!(
+        (costs.iter().sum::<f64>() - 0.01371938).abs() < 1e-9,
+        "{costs:?}"
+    );
+}
+
+#[test]
+fn deltas_add_up_to_the_whole_text() {
+    for (name, fixture, _) in PLAYED {
+        let played = Played::of(fixture);
+        for item in played.items() {
+            let (id, whole) = match &item {
+                Item::Text { id, text, r#final } => {
+                    assert!(*r#final, "{name}: {id} is never finished");
+                    (id, text)
+                }
+                Item::Reasoning { id, text } => (id, text),
+                _ => continue,
+            };
+            let pieces: String = played
+                .events()
+                .iter()
+                .filter_map(|event| match event {
+                    DriverEvent::Delta { item_id, text, .. } if item_id == id => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(&pieces, whole, "{name}: {id}");
+        }
+    }
+}
+
+// ----------------------------------------------------------------- who a turn belongs to
+
+fn init() -> Value {
+    json!({ "type": "system", "subtype": "init", "session_id": "s", "model": "claude-haiku-5-5",
+        "capabilities": ["interrupt_cancel_queued_v1", "ask_user_question_unanswered_v1"] })
+}
+
+fn requesting() -> Value {
+    json!({ "type": "system", "subtype": "status", "status": "requesting" })
+}
+
+fn result(more: Value) -> Value {
+    let mut result = json!({ "type": "result", "subtype": "success", "is_error": false,
+        "num_turns": 1, "terminal_reason": "completed", "result": "ok" });
+    let more = more.as_object().unwrap().clone();
+    result.as_object_mut().unwrap().extend(more);
+    result
+}
+
+fn model_usage(input: u64, cost: f64) -> Value {
+    json!({ "m": { "inputTokens": input, "outputTokens": 1, "cacheReadInputTokens": 0,
+        "cacheCreationInputTokens": 0, "costUSD": cost } })
+}
+
+fn started() -> Played {
+    let mut played = Played::new(setup());
+    played.json(init());
+    played.act(&json!({ "do": "turn", "uuid": "u1" }));
+    played
+}
+
+#[test]
+fn a_wake_up_that_ends_first_leaves_our_turn_open_and_its_cost_with_us() {
+    let mut played = started();
+    let wake = json!({ "origin": { "kind": "task-notification" },
+        "model_usage_since_last_result": model_usage(5, 0.25) });
+    assert_eq!(played.json(result(wake)), [] as [Value; 0]);
+    let ours = json!({ "user_message_uuids": ["u1"],
+        "model_usage_since_last_result": model_usage(7, 0.5) });
+    let events = played.json(result(ours));
+    assert_eq!(
+        events,
+        [
+            json!({ "kind": "turnDone", "outcome": "done", "error": null,
+            "usage": { "input": 12, "output": 2, "cacheRead": 0, "cacheWrite": 0 },
+            "costUsd": 0.75, "heldSteers": [] })
+        ]
+    );
+}
+
+/// The same race in the CLI's own lines: the message was written while the driver still knew
+/// of no other turn.
+#[test]
+fn a_captured_wake_up_ends_before_ours_does() {
+    let mut played = Played::new(setup());
+    let steer = WAKE_UP_RACE.lines().find(|line| line.contains("steer"));
+    let steer: Value = serde_json::from_str(steer.unwrap()).unwrap();
+    let mut sent = false;
+    for line in WAKE_UP_RACE.lines() {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        match frame["do"].as_str() {
+            Some("steer") => {}
+            Some(_) => played.act(&frame),
+            None => drop(played.line(line)),
+        }
+        let woken = frame["subtype"] == "background_tasks_changed" && frame["tasks"] == json!([]);
+        if woken && !std::mem::replace(&mut sent, true) {
+            played.act(&json!({ "do": "turn", "uuid": steer["uuid"] }));
+        }
+    }
+    assert_eq!(check_turns(&played.log), Ok(2));
+    let last = played.events().pop();
+    let Some(DriverEvent::TurnDone { cost_usd, .. }) = last else {
+        panic!("{last:?}")
+    };
+    // Both answers' cost, since no other turn reports the wake-up's.
+    assert!((cost_usd.unwrap() - (0.00031945 + 0.00023831)).abs() < 1e-12);
+}
+
+#[test]
+fn a_result_is_ours_by_uuid_then_by_origin() {
+    let task = json!({ "kind": "task-notification" });
+    for (more, ours) in [
+        (json!({ "user_message_uuids": ["u1"] }), true),
+        (
+            json!({ "user_message_uuids": ["u1"], "origin": task }),
+            true,
+        ),
+        (json!({ "user_message_uuids": ["other", "u1"] }), true),
+        (json!({ "user_message_uuid": "u1" }), true),
+        (json!({ "user_message_uuids": ["other"] }), false),
+        (json!({ "user_message_uuid": "other" }), false),
+        (json!({ "origin": task }), false),
+        (json!({ "origin": task, "is_error": true }), false),
+        (json!({}), true),
+        (json!({ "is_error": true }), true),
+    ] {
+        let mut played = started();
+        played.json(result(more.clone()));
+        assert_eq!(played.ends().len(), usize::from(ours), "{more}");
+        assert_eq!(played.mapper.is_idle(), ours, "{more}");
+    }
+}
+
+#[test]
+fn init_alone_starts_no_turn() {
+    let mut played = Played::new(setup());
+    let events = played.json(init());
+    assert_eq!(
+        events,
+        [json!({ "kind": "nativeId", "id": "s", "replaces": false })]
+    );
+    assert_eq!(played.json(init()), [] as [Value; 0]);
+    assert_eq!(check_turns(&played.log), Ok(0));
+}
+
+#[test]
+fn only_a_main_thread_frame_starts_a_turn() {
+    let main = [
+        requesting(),
+        json!({ "type": "stream_event", "event": { "type": "message_start", "message": { "id": "m" } } }),
+        json!({ "type": "assistant", "message": { "id": "m", "content": [] } }),
+    ];
+    for frame in main {
+        let mut played = Played::new(setup());
+        assert_eq!(
+            played.json(frame.clone()),
+            [json!({ "kind": "turnStarted", "prompt": null, "steerIds": [] })],
+            "{frame}"
+        );
+        assert_eq!(played.json(frame), [] as [Value; 0], "only once");
+    }
+    let others = [
+        json!({ "type": "stream_event", "event": { "type": "ping" } }),
+        json!({ "type": "stream_event", "parent_tool_use_id": "t", "event": { "type": "message_start" } }),
+        json!({ "type": "assistant", "parent_tool_use_id": "t", "message": { "id": "m", "content": [] } }),
+        json!({ "type": "system", "subtype": "api_retry", "attempt": 3 }),
+        json!({ "type": "system", "subtype": "status", "status": "compacting" }),
+    ];
+    for frame in others {
+        let mut played = Played::new(setup());
+        assert_eq!(played.json(frame.clone()), [] as [Value; 0], "{frame}");
+        assert!(played.mapper.is_idle());
+    }
+}
+
+#[test]
+fn completions_answered_together_end_no_turn_of_their_own() {
+    let empty = || {
+        result(json!({ "num_turns": 0, "result": "", "origin": { "kind": "task-notification" } }))
+    };
+    let mut played = Played::new(setup());
+    assert_eq!(played.json(empty()), [] as [Value; 0]);
+    played.json(requesting());
+    assert_eq!(played.json(empty()), [] as [Value; 0]);
+    played.json(result(json!({ "origin": { "kind": "task-notification" } })));
+    assert_eq!(check_turns(&played.log), Ok(1));
+}
+
+#[test]
+fn a_result_without_a_turn_is_a_turn_of_its_own() {
+    let mut played = Played::new(setup());
+    played.json(result(json!({})));
+    assert_eq!(check_turns(&played.log), Ok(1));
+}
+
+#[test]
+fn a_second_turn_waits_for_the_first() {
+    let mut played = started();
+    assert!(played.mapper.begin_turn("u2").is_err());
+    let mut played = Played::new(setup());
+    played.json(requesting());
+    assert!(
+        played.mapper.begin_turn("u2").is_err(),
+        "the CLI's own turn"
+    );
+}
+
+// ----------------------------------------------------------------- steers
+
+#[test]
+fn a_steer_needs_a_running_turn() {
+    let mut played = Played::new(setup());
+    assert!(played.mapper.add_steer("u", "s").is_err());
+}
+
+#[test]
+fn a_steer_nobody_read_is_held_until_a_turn_takes_it() {
+    let mut played = started();
+    for (uuid, item) in [
+        ("a", "turn/steer-a"),
+        ("b", "turn/steer-b"),
+        ("c", "turn/steer-c"),
+    ] {
+        played.mapper.add_steer(uuid, item).unwrap();
+    }
+    played.json(json!({ "type": "user", "isReplay": true, "uuid": "a", "message": {} }));
+    played.json(result(json!({ "user_message_uuids": ["u1", "a"] })));
+    assert_eq!(played.ends()[0].2, ["turn/steer-b", "turn/steer-c"]);
+
+    let mut next = requesting();
+    next["user_message_uuids"] = json!(["b", "c"]);
+    assert_eq!(
+        played.json(next),
+        [json!({ "kind": "turnStarted", "prompt": null,
+            "steerIds": ["turn/steer-b", "turn/steer-c"] })]
+    );
+    // Its replay says nothing new.
+    let replay = json!({ "type": "user", "isReplay": true, "uuid": "b", "message": {} });
+    assert_eq!(played.json(replay), [] as [Value; 0]);
+    played.json(result(json!({ "user_message_uuids": ["b", "c"] })));
+    assert_eq!(played.ends()[1].2, [] as [String; 0]);
+}
+
+#[test]
+fn a_steer_named_only_by_the_result_was_read() {
+    let mut played = started();
+    played.mapper.add_steer("a", "s").unwrap();
+    let events = played.json(result(json!({ "user_message_uuids": ["u1", "a"] })));
+    assert_eq!(events[0], json!({ "kind": "steerRead", "itemId": "s" }));
+    assert_eq!(played.ends()[0].2, [] as [String; 0]);
+}
+
+/// A finished background task starts a turn of its own while the steer still waits.
+#[test]
+fn a_wake_up_takes_no_held_steer() {
+    let mut played = started();
+    played.mapper.add_steer("a", "s").unwrap();
+    played.json(result(json!({ "user_message_uuids": ["u1"] })));
+    played.json(
+        json!({ "type": "system", "subtype": "task_notification", "task_id": "t",
+        "status": "completed", "summary": "The build finished" }),
+    );
+    assert_eq!(
+        played.json(requesting()),
+        [json!({ "kind": "turnStarted", "prompt": "The build finished", "steerIds": [] })]
+    );
+    let replay = json!({ "type": "user", "isReplay": true, "uuid": "a", "message": {} });
+    assert_eq!(
+        played.json(replay),
+        [json!({ "kind": "steerRead", "itemId": "s" })]
+    );
+}
+
+/// Only a turn that names its messages takes them, whether or not a task just finished.
+#[test]
+fn a_turn_that_names_no_message_takes_no_steer() {
+    let mut played = started();
+    played.mapper.add_steer("a", "s").unwrap();
+    played.json(result(json!({ "user_message_uuids": ["u1"] })));
+    assert_eq!(
+        played.json(requesting()),
+        [json!({ "kind": "turnStarted", "prompt": null, "steerIds": [] })]
+    );
+}
+
+fn finished_task(tool: &str, summary: &str) -> Value {
+    json!({ "type": "system", "subtype": "task_notification", "task_id": "k", "tool_use_id": tool,
+        "status": "completed", "summary": summary })
+}
+
+fn background(tool: &str, task: &str) -> Value {
+    json!({ "type": "system", "subtype": "task_started", "task_id": task, "tool_use_id": tool,
+        "is_backgrounded": true })
+}
+
+/// A background task can finish while our turn still runs; what it said belongs to the turn
+/// that answers it.
+#[test]
+fn a_finished_task_is_the_prompt_of_the_turn_that_answers_it() {
+    let prompt = |between: &[Value]| {
+        let mut played = started();
+        played.json(assistant("m", tool("agent", "Agent", json!({}))));
+        played.json(background("agent", "k"));
+        played.json(finished_task("agent", "The build finished"));
+        for frame in between {
+            played.json(frame.clone());
+        }
+        let events = played.json(requesting());
+        assert_eq!(events[0]["kind"], "turnStarted", "{events:?}");
+        events[0]["prompt"].clone()
+    };
+    let ours = result(json!({ "user_message_uuids": ["u1"] }));
+    assert_eq!(prompt(std::slice::from_ref(&ours)), "The build finished");
+    // The running turn read it already, so a later one says something else.
+    let replay = json!({ "type": "user", "isReplay": true, "uuid": "x",
+        "origin": { "kind": "task-notification" }, "message": { "content": "x" } });
+    assert_eq!(prompt(&[replay, ours.clone()]), Value::Null);
+    let both = json!({ "user_message_uuids": ["u1"], "origin": { "kind": "task-notification" } });
+    assert_eq!(prompt(&[result(both)]), Value::Null);
+}
+
+#[test]
+fn a_task_claude_waited_for_prompts_no_later_turn() {
+    let mut played = started();
+    played.json(assistant("m", tool("agent", "Agent", json!({}))));
+    played.json(finished_task("agent", "alpha"));
+    played.json(result(json!({ "user_message_uuids": ["u1"] })));
+    assert_eq!(played.json(requesting())[0]["prompt"], Value::Null);
+}
+
+// ----------------------------------------------------------------- stopping
+
+fn interrupts(played: &mut Played) -> Vec<Value> {
+    let mut id = 0;
+    played.mapper.interrupt(|| {
+        id += 1;
+        format!("i{id}")
+    })
+}
+
+/// The very first message can be stopped before the CLI has listed what it can do.
+#[test]
+fn stop_always_empties_the_queue() {
+    let mut first = Played::new(setup());
+    first.act(&json!({ "do": "turn", "uuid": "u1" }));
+    for mut played in [started(), first] {
+        assert_eq!(
+            interrupts(&mut played),
+            [json!({ "type": "control_request", "request_id": "i1",
+                "request": { "subtype": "interrupt", "cancel_queued": true } })]
+        );
+    }
+}
+
+#[test]
+fn stop_does_nothing_while_nothing_runs() {
+    let mut played = Played::new(setup());
+    played.json(init());
+    assert_eq!(interrupts(&mut played), [] as [Value; 0]);
+}
+
+/// The CLI ends a background subagent on an interrupt, and a background command only when
+/// told to stop it.
+#[test]
+fn stop_reaches_background_work_between_turns() {
+    let written = Played::of(BACKGROUND_WORK).written;
+    let requests: Vec<_> = written
+        .iter()
+        .filter(|message| message["type"] == "control_request")
+        .map(|message| message["request"].clone())
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            json!({ "subtype": "interrupt", "cancel_queued": true }),
+            json!({ "subtype": "stop_task", "task_id": "task_2" }),
+        ]
+    );
+    let requests = Played::of(SUBAGENTS).written;
+    assert_eq!(
+        requests.len(),
+        1,
+        "a subagent takes no stop_task: {requests:?}"
+    );
+}
+
+fn cancelled(uuids: &[&str]) -> Value {
+    json!({ "type": "control_response", "response": { "subtype": "success",
+        "request_id": "i1", "response": { "still_queued": [], "cancelled": uuids } } })
+}
+
+/// The CLI prints no result for a message it never took, so the receipt is the turn's end.
+#[test]
+fn a_message_the_interrupt_took_back_ends_stopped_at_once() {
+    let mut played = started();
+    played.mapper.add_steer("a", "s").unwrap();
+    played.json(ask("Bash", json!({ "command": "x" }), json!({})));
+    interrupts(&mut played);
+    let events = played.json(cancelled(&["u1", "a"]));
+    assert_eq!(
+        events,
+        [
+            json!({ "kind": "requestGone", "requestId": "r" }),
+            json!({ "kind": "turnDone", "outcome": "stopped", "error": null, "usage": null,
+                "costUsd": null, "heldSteers": [] })
+        ]
+    );
+    assert!(played.mapper.is_idle() && played.mapper.was_cancelled("u1"));
+    assert!(!played.mapper.was_cancelled("a"));
+    played.act(&json!({ "do": "turn", "uuid": "u2" }));
+    played.json(result(json!({ "user_message_uuids": ["u2"] })));
+    assert_eq!(played.ends().len(), 2);
+    assert_eq!(played.ends()[1].0, Outcome::Done);
+}
+
+/// The interrupt can hit a wake-up while our own message still waits behind it. What the
+/// wake-up says after that is no turn of its own.
+#[test]
+fn a_wake_up_the_stop_ended_says_nothing_more() {
+    let mut played = started();
+    interrupts(&mut played);
+    played.json(cancelled(&["u1"]));
+    let last_words = result(
+        json!({ "origin": { "kind": "task-notification" }, "is_error": true,
+        "terminal_reason": "aborted_streaming" }),
+    );
+    for frame in [
+        assistant("m", json!({ "type": "text", "text": "I was" })),
+        json!({ "type": "stream_event", "event": { "type": "message_stop" } }),
+        last_words,
+    ] {
+        assert_eq!(played.json(frame), [] as [Value; 0]);
+    }
+    assert_eq!(played.ends(), [(Outcome::Stopped, None, Vec::new())]);
+    // The next one is heard again.
+    played.json(requesting());
+    played.json(result(json!({})));
+    assert_eq!(check_turns(&played.log), Ok(2));
+}
+
+#[test]
+fn a_stopped_command_stays_stopped() {
+    let played = Played::of(STOP_COMMAND);
+    let Item::Tool {
+        status,
+        exit_code,
+        stoppable,
+        ..
+    } = played.item("tool_1")
+    else {
+        panic!("not a tool")
+    };
+    assert_eq!(status, ToolStatus::Stopped);
+    assert_eq!((exit_code, stoppable), (Some(137), false));
+    assert_eq!(played.ends()[0].0, Outcome::Done, "the turn itself goes on");
+}
+
+#[test]
+fn a_subagent_the_user_stopped_reads_stopped() {
+    let status = |id: &str| match Played::of(SUBAGENTS).item(id) {
+        Item::Subagent {
+            status, summary, ..
+        } => (status, summary),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        status("tool_1"),
+        (SubagentStatus::Done, Some("alpha".into()))
+    );
+    assert_eq!(status("tool_3").0, SubagentStatus::Stopped);
+    let child = Played::of(SUBAGENTS).item("tool_4");
+    assert_eq!(tool_status(&child), ToolStatus::Stopped);
+    assert!(
+        matches!(child, Item::Tool { output: None, .. }),
+        "words for the model only"
+    );
+}
+
+#[test]
+fn a_subagent_takes_its_open_calls_along() {
+    let mut played = started();
+    played.json(assistant("m", tool("agent", "Agent", json!({}))));
+    let mut child = assistant("m2", bash("child", "c"));
+    child["parent_tool_use_id"] = json!("agent");
+    played.json(child);
+    played.json(
+        json!({ "type": "system", "subtype": "task_notification", "task_id": "k",
+        "tool_use_id": "agent", "status": "stopped" }),
+    );
+    assert_eq!(tool_status(&played.item("child")), ToolStatus::Stopped);
+}
+
+#[test]
+fn an_item_can_be_stopped_only_once_its_task_is_known() {
+    let mut played = started();
+    played.json(assistant("m1", bash("t1", "sleep 9")));
+    assert_eq!(played.mapper.task_of("turn-1/t1"), None);
+    played.json(
+        json!({ "type": "system", "subtype": "task_started", "task_id": "k", "tool_use_id": "t1",
+        "is_backgrounded": false, "task_type": "local_bash" }),
+    );
+    assert_eq!(played.mapper.task_of("turn-1/t1"), Some("k"));
+    assert_eq!(played.mapper.task_of("t1"), Some("k"));
+    played.json(tool_result(
+        "t1",
+        json!("done"),
+        json!({ "stdout": "done" }),
+    ));
+    assert_eq!(played.mapper.task_of("t1"), None);
+}
+
+#[test]
+fn a_turn_that_ends_takes_only_its_own_work_along() {
+    let mut played = started();
+    played.json(assistant("m1", bash("front", "a")));
+    played.json(assistant("m2", bash("back", "b")));
+    played.json(assistant(
+        "m3",
+        tool("agent", "Agent", json!({ "description": "Look" })),
+    ));
+    let task = |tool: &str, task: &str| {
+        json!({ "type": "system", "subtype": "task_started", "task_id": task, "tool_use_id": tool,
+            "is_backgrounded": true })
+    };
+    played.json(task("back", "k1"));
+    played.json(task("agent", "k2"));
+    let mut child = assistant("m4", bash("child", "c"));
+    child["parent_tool_use_id"] = json!("agent");
+    played.json(child);
+    played.json(result(json!({ "user_message_uuids": ["u1"] })));
+    assert_eq!(tool_status(&played.item("front")), ToolStatus::Stopped);
+    assert_eq!(tool_status(&played.item("back")), ToolStatus::Running);
+    assert_eq!(tool_status(&played.item("child")), ToolStatus::Running);
+}
+
+#[test]
+fn a_call_told_again_after_its_end_stays_ended() {
+    let call = || {
+        json!({ "type": "assistant", "uuid": "a", "message": { "id": "m", "content": [
+            { "type": "tool_use", "id": "t1", "name": "Bash", "input": { "command": "ls" } }] } })
+    };
+    let ended = json!({ "type": "user", "message": { "content": [
+        { "type": "tool_result", "tool_use_id": "t1", "content": "a.txt" }] } });
+    let mut played = started();
+    played.json(call());
+    played.json(ended);
+    assert_eq!(played.json(call()), [] as [Value; 0]);
+    let end = played.json(result(json!({})));
+    assert_eq!(end.last().unwrap()["kind"], "turnDone");
+    let again = played.json(call());
+    assert!(
+        again.iter().all(|event| event["kind"] != "item"),
+        "{again:?}"
+    );
+}
+
+// ----------------------------------------------------------------- outcomes
+
+fn outcome(more: Value) -> (Outcome, Option<String>, Vec<Value>) {
+    let mut played = started();
+    let events = played.json(result(more));
+    let (outcome, error, _) = played.ends().remove(0);
+    let notes = events.into_iter().filter(|event| event["kind"] == "note");
+    (outcome, error, notes.collect())
+}
+
+#[test]
+fn results_that_fail_say_why() {
+    let diagnostic = "[ede_diagnostic] result_type=user";
+    let cases = [
+        (
+            json!({ "is_error": true, "result": "It broke." }),
+            Some("It broke."),
+        ),
+        (
+            json!({ "api_error_status": 529, "result": "Overloaded" }),
+            Some("Overloaded"),
+        ),
+        (
+            json!({ "terminal_reason": "api_error", "result": "Hm." }),
+            Some("Hm."),
+        ),
+        // An older version's, which gives no reason.
+        (
+            json!({ "terminal_reason": null, "result": "API Error: 500" }),
+            Some("API Error: 500"),
+        ),
+        (
+            json!({ "is_error": true, "result": null, "errors": [diagnostic, "No space left"] }),
+            Some("No space left"),
+        ),
+        (
+            json!({ "is_error": true, "result": null, "errors": [diagnostic] }),
+            Some("Claude Code ended the turn without saying why."),
+        ),
+        // A hook of the user's own blocked the message.
+        (
+            json!({ "num_turns": 0, "terminal_reason": null, "result": "Blocked by a hook",
+                "user_message_uuids": ["u1"] }),
+            Some("Blocked by a hook"),
+        ),
+    ];
+    for (more, error) in cases {
+        let (outcome, text, notes) = outcome(more.clone());
+        assert_eq!(
+            (outcome, text.as_deref()),
+            (Outcome::Failed, error),
+            "{more}"
+        );
+        assert_eq!(notes, [] as [Value; 0], "{more}");
+    }
+}
+
+#[test]
+fn an_abort_counts_as_a_stop_only_after_one() {
+    let aborted =
+        || json!({ "is_error": true, "terminal_reason": "aborted_tools", "result": null });
+    assert_eq!(outcome(aborted()).0, Outcome::Interrupted);
+    let mut played = started();
+    interrupts(&mut played);
+    played.json(result(aborted()));
+    assert_eq!(played.ends()[0].0, Outcome::Stopped);
+    // It finished before the interrupt reached it.
+    let mut played = started();
+    interrupts(&mut played);
+    played.json(result(json!({})));
+    assert_eq!(played.ends()[0].0, Outcome::Done);
+}
+
+#[test]
+fn a_usage_limit_is_named_once_before_the_end() {
+    let long = format!(
+        "The limit reached state resets the cache. {}",
+        "More. ".repeat(80)
+    );
+    for (more, limited) in [
+        (json!({ "api_error_status": 429, "is_error": true }), true),
+        (json!({ "terminal_reason": "blocking_limit" }), true),
+        (
+            json!({ "terminal_reason": null,
+                "result": "Claude AI usage limit reached|1753980000" }),
+            true,
+        ),
+        (
+            json!({ "terminal_reason": null, "result": "5-hour limit reached ∙ resets 3am" }),
+            true,
+        ),
+        (json!({ "api_error_status": 500, "is_error": true }), false),
+        (json!({ "terminal_reason": null, "result": long }), false),
+        (
+            json!({ "terminal_reason": null, "result": "A limit reached.\n\nIt resets later." }),
+            false,
+        ),
+        // It says itself that it went well.
+        (
+            json!({ "result": "Rate limit reached. The counter resets at midnight." }),
+            false,
+        ),
+    ] {
+        let (_, _, notes) = outcome(more.clone());
+        let expected = match limited {
+            true => vec![json!({ "kind": "note", "code": "limit",
+                "text": "Claude's usage limit was reached." })],
+            false => Vec::new(),
+        };
+        assert_eq!(notes, expected, "{more}");
+    }
+    for more in [
+        json!({ "terminal_reason": null, "result": long }),
+        json!({ "result": "Rate limit reached. The counter resets at midnight." }),
+        json!({ "result": "API Error: 500 is what the page shows." }),
+    ] {
+        assert_eq!(outcome(more.clone()).0, Outcome::Done, "{more}");
+    }
+
+    let mut played = started();
+    played.json(json!({ "type": "assistant", "error": "rate_limit", "uuid": "x",
+        "message": { "id": "m", "model": "<synthetic>", "content": [{ "type": "text", "text": "Out." }] } }));
+    played.json(
+        json!({ "type": "rate_limit_event", "rate_limit_info": { "status": "rejected",
+        "resetsAt": 1_798_254_000, "rateLimitType": "five_hour" } }),
+    );
+    let events = played.json(result(json!({ "result": "Out." })));
+    let last: Vec<_> = events
+        .iter()
+        .rev()
+        .take(2)
+        .map(|e| e["kind"].clone())
+        .collect();
+    assert_eq!(
+        last,
+        ["turnDone", "note"],
+        "the note stands right before the end"
+    );
+    let note = events[events.len() - 2]["text"].as_str().unwrap();
+    assert!(
+        note.starts_with("Claude's usage limit was reached. It resets "),
+        "{note}"
+    );
+}
+
+#[test]
+fn a_reset_names_its_day_only_when_it_is_another_one() {
+    let at = |text: &str| chrono::DateTime::parse_from_rfc3339(text).unwrap();
+    let now = at("2026-12-22T09:00:00-05:00");
+    assert_eq!(
+        reset_words_at(at("2026-12-22T14:30:00-05:00"), now),
+        "at 14:30"
+    );
+    assert_eq!(
+        reset_words_at(at("2026-12-24T03:00:00-05:00"), now),
+        "on Dec 24 at 03:00"
+    );
+}
+
+#[test]
+fn a_signed_out_cli_says_how_to_sign_in() {
+    let mut played = started();
+    let words = "Invalid API key · Please run /login";
+    let events = played.json(json!({ "type": "assistant", "error": "authentication_failed", "uuid": "x",
+        "message": { "id": "m", "model": "<synthetic>", "content": [{ "type": "text", "text": words }] } }));
+    assert_eq!(events, [] as [Value; 0], "the result says it");
+    played.json(result(json!({ "is_error": true, "result": words })));
+    let error = "Claude Code isn't signed in. Run `claude` in a terminal and sign in.";
+    assert_eq!(played.ends()[0].1.as_deref(), Some(error));
+}
+
+/// The CLI's own words for an error reach the turn even when no flag marks it.
+#[test]
+fn a_result_that_repeats_a_synthetic_message_failed() {
+    let words = "There's an issue with the selected model.";
+    assert_eq!(outcome(json!({ "result": words })).0, Outcome::Done);
+    let mut played = started();
+    played.json(
+        json!({ "type": "assistant", "message": { "id": "m", "model": "<synthetic>",
+        "content": [{ "type": "text", "text": words }] } }),
+    );
+    played.json(result(json!({ "result": words })));
+    assert_eq!(played.ends()[0].0, Outcome::Failed);
+}
+
+// ----------------------------------------------------------------- cost, context and limits
+
+fn cost(played: &mut Played, line: &str) -> Option<f64> {
+    played
+        .line(line)
+        .events
+        .iter()
+        .find_map(|event| match event {
+            DriverEvent::TurnDone { cost_usd, .. } => *cost_usd,
+            _ => None,
+        })
+}
+
+#[test]
+fn a_resumed_conversation_reports_its_own_turn_only() {
+    let resumed = || Setup {
+        native_id: Some("s".into()),
+        replaces: true,
+        resumed: true,
+        ..setup()
+    };
+    for (fixture, own) in [(RESUMED_COST, 0.0425775), (FORKED_COST, 0.07601275)] {
+        let mut played = Played::new(resumed());
+        let line = fixture.trim();
+        assert_eq!(cost(&mut played, line), Some(own));
+
+        // Without the per-result figure there is nothing to tell the older turns apart by.
+        let mut older: Value = serde_json::from_str(line).unwrap();
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("model_usage_since_last_result");
+        let mut played = Played::new(resumed());
+        assert_eq!(cost(&mut played, &older.to_string()), None);
+        let total = older["total_cost_usd"].as_f64().unwrap();
+        older["total_cost_usd"] = json!(total + 0.5);
+        assert_eq!(cost(&mut played, &older.to_string()), Some(0.5));
+        let mut fresh = Played::new(setup());
+        assert_eq!(cost(&mut fresh, line), Some(own));
+    }
+}
+
+fn meters(events: &[Value]) -> Vec<Value> {
+    let meters = events.iter().filter(|event| event["kind"] == "meter");
+    meters.cloned().collect()
+}
+
+#[test]
+fn context_shows_once_the_window_is_known_and_when_it_moves() {
+    let mut played = started();
+    let used = |output: u64| {
+        json!({ "type": "stream_event", "event": { "type": "message_delta", "delta": {},
+            "usage": { "input_tokens": 1, "cache_read_input_tokens": 10,
+                "cache_creation_input_tokens": 100, "output_tokens": output } } })
+    };
+    assert_eq!(meters(&played.json(used(1000))), [] as [Value; 0]);
+    let more = json!({ "modelUsage": {
+        "alias": { "contextWindow": 5000, "canonicalModel": "claude-haiku-5-5" },
+        "claude-other": { "contextWindow": 7 } } });
+    let context = |used: u64| json!({ "kind": "meter", "context": { "used": used, "window": 5000 }, "limits": null, "costUsd": null });
+    assert_eq!(meters(&played.json(result(more.clone()))), [context(1111)]);
+    played.act(&json!({ "do": "turn", "uuid": "u2" }));
+    assert_eq!(
+        meters(&played.json(used(1000))),
+        [] as [Value; 0],
+        "it didn't move"
+    );
+    assert_eq!(meters(&played.json(used(1001))), [context(1112)]);
+}
+
+#[test]
+fn rate_limits_read_every_window() {
+    let mut played = Played::new(setup());
+    let mut limits = |info: Value| {
+        let events = played.json(json!({ "type": "rate_limit_event", "rate_limit_info": info }));
+        meters(&events).first().map(|meter| meter["limits"].clone())
+    };
+    let windows = json!({ "unifiedWindows": {
+        "seven_day_opus": { "utilization": 0.5 },
+        "seven_day": { "utilization": 0.07, "resetsAt": 20 },
+        "five_hour": { "utilization": 0.495, "resetsAt": 10 },
+        "odd": { "status": "allowed" } } });
+    assert_eq!(
+        limits(windows).unwrap(),
+        json!([
+            { "label": "5-hour limit", "usedPercent": 49.5, "resetsAt": 10_000 },
+            { "label": "Weekly limit", "usedPercent": 7.0, "resetsAt": 20_000 },
+            { "label": "seven day opus", "usedPercent": 50.0 },
+        ])
+    );
+    let single = json!({ "utilization": 0.9, "rateLimitType": "five_hour", "resetsAt": 30 });
+    assert_eq!(
+        limits(single).unwrap(),
+        json!([{ "label": "5-hour limit", "usedPercent": 90.0, "resetsAt": 30_000 }])
+    );
+    assert_eq!(limits(json!({ "status": "allowed" })), None);
+}
+
+// ----------------------------------------------------------------- every message
+
+fn assistant(id: &str, block: Value) -> Value {
+    json!({ "type": "assistant", "uuid": format!("{id}-uuid"), "parent_tool_use_id": null,
+        "message": { "id": id, "model": "claude-haiku-5-5", "content": [block] } })
+}
+
+fn tool(id: &str, name: &str, input: Value) -> Value {
+    json!({ "type": "tool_use", "id": id, "name": name, "input": input })
+}
+
+fn bash(id: &str, command: &str) -> Value {
+    tool(id, "Bash", json!({ "command": command }))
+}
+
+fn tool_result(id: &str, content: Value, detail: Value) -> Value {
+    json!({ "type": "user", "message": { "content": [
+        { "type": "tool_result", "tool_use_id": id, "content": content }] }, "tool_use_result": detail })
+}
+
+fn failed_result(id: &str, content: &str) -> Value {
+    let mut frame = tool_result(id, json!(content), json!(format!("Error: {content}")));
+    frame["message"]["content"][0]["is_error"] = json!(true);
+    frame
+}
+
+fn note(code: &str, text: &str) -> Value {
+    json!({ "kind": "note", "code": code, "text": text })
+}
+
+/// Each kind of frame, sent in the middle of a turn, and everything it leads to.
+#[test]
+fn every_message_does_what_its_row_says() {
+    let system = |subtype: &str, more: Value| {
+        let mut frame = json!({ "type": "system", "subtype": subtype });
+        let more = more.as_object().unwrap().clone();
+        frame.as_object_mut().unwrap().extend(more);
+        frame
+    };
+    let stream = |event: Value| json!({ "type": "stream_event", "event": event });
+    let delta =
+        |delta: Value| stream(json!({ "type": "content_block_delta", "index": 0, "delta": delta }));
+    let block = |block: Value| {
+        stream(json!({ "type": "content_block_start", "index": 0, "content_block": block }))
+    };
+    let mut rows: Vec<(Value, Vec<Value>)> = vec![
+        (
+            system(
+                "init",
+                json!({ "session_id": "s", "mcp_servers": [{ "name": "linear", "status": "failed" },
+                    { "name": "sentry", "status": "connected" }],
+                    "mcp_server_errors": [{ "name": "linear" }] }),
+            ),
+            vec![note(
+                "mcpFailed",
+                "linear didn't start, so Claude can't use its tools.",
+            )],
+        ),
+        (
+            system("compact_boundary", json!({})),
+            vec![note(
+                "compacted",
+                "Claude summarized the earlier conversation to make room.",
+            )],
+        ),
+        (
+            system(
+                "informational",
+                json!({ "level": "warning", "content": "A setting was skipped." }),
+            ),
+            vec![note("cli", "Claude Code: A setting was skipped.")],
+        ),
+        (
+            system(
+                "model_refusal_fallback",
+                json!({ "fallback_model": "claude-opus-5-6" }),
+            ),
+            vec![note(
+                "modelRerouted",
+                "Claude answered with claude-opus-5-6 instead.",
+            )],
+        ),
+        (
+            system(
+                "model_refusal_no_fallback",
+                json!({ "original_model": "claude-fable-5-2" }),
+            ),
+            vec![note(
+                "modelRefused",
+                "claude-fable-5-2 declined to answer this.",
+            )],
+        ),
+        (
+            system("session_writes_lost", json!({ "lost": ["transcript"] })),
+            vec![note(
+                "disk",
+                "Claude Code couldn't save part of this conversation: the disk is full.",
+            )],
+        ),
+        (
+            json!({ "type": "conversation_reset", "new_conversation_id": "n" }),
+            vec![
+                json!({ "kind": "nativeId", "id": "n", "replaces": true }),
+                note("reset", "Claude Code started the conversation over."),
+            ],
+        ),
+        (
+            json!({ "type": "control_request", "request_id": "r", "request": { "subtype": "elicitation" } }),
+            vec![note(
+                "declinedUnknown",
+                "Claude Code asked for something GitDesktop can't show, so it was declined.",
+            )],
+        ),
+        (
+            json!({ "type": "control_request", "request_id": "r", "request": { "subtype": "future_thing" } }),
+            vec![note(
+                "declinedUnknown",
+                "Claude Code asked for something GitDesktop can't show, so it was declined.",
+            )],
+        ),
+    ];
+    let ignored = [
+        requesting(),
+        system("status", json!({ "status": "compacting" })),
+        system(
+            "status",
+            json!({ "status": null, "permissionMode": "plan" }),
+        ),
+        system("api_retry", json!({ "attempt": 1 })),
+        system(
+            "informational",
+            json!({ "level": "notice", "content": "x" }),
+        ),
+        system(
+            "task_started",
+            json!({ "task_id": "k", "tool_use_id": "nobody" }),
+        ),
+        system(
+            "task_updated",
+            json!({ "task_id": "k", "patch": { "status": "failed" } }),
+        ),
+        system(
+            "task_progress",
+            json!({ "task_id": "k", "usage": { "tool_uses": 3 } }),
+        ),
+        system(
+            "task_notification",
+            json!({ "task_id": "k", "status": "completed", "summary": "x" }),
+        ),
+        system("background_tasks_changed", json!({ "tasks": [] })),
+        system("permission_denied", json!({ "tool_use_id": "nobody" })),
+        json!({ "type": "tool_progress" }),
+        json!({ "type": "tool_use_summary" }),
+        json!({ "type": "prompt_suggestion" }),
+        json!({ "type": "auth_status" }),
+        json!({ "type": "command_lifecycle", "command_uuid": "u1", "state": "started" }),
+        json!({ "type": "control_cancel_request", "request_id": "nobody" }),
+        json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "nobody" } }),
+        json!({ "type": "user", "isReplay": true, "uuid": "nobody", "message": { "content": "x" } }),
+        json!({ "type": "user", "message": { "content": [{ "type": "text", "text": "[Request interrupted by user]" }] } }),
+        json!({ "type": "user", "message": { "content": "text" } }),
+        tool_result("nobody", json!("x"), Value::Null),
+        json!({ "type": "future_message", "text": "secret" }),
+        system("future_subtype", json!({})),
+        json!({}),
+        stream(json!({ "type": "ping" })),
+        stream(json!({ "type": "message_stop" })),
+        stream(json!({ "type": "content_block_stop", "index": 0 })),
+        stream(json!({ "type": "future_event" })),
+        block(json!({ "type": "redacted_thinking" })),
+        block(json!({ "type": "server_tool_use", "id": "x", "name": "web_search" })),
+        block(json!({ "type": "future_block" })),
+        delta(json!({ "type": "input_json_delta", "partial_json": "{" })),
+        delta(json!({ "type": "signature_delta", "signature": "" })),
+        delta(json!({ "type": "future_delta" })),
+        delta(json!({ "type": "text_delta", "text": "no block is open" })),
+        assistant("m", json!({ "type": "thinking", "thinking": "" })),
+        assistant("m", json!({ "type": "future_block" })),
+    ];
+    rows.extend(ignored.map(|frame| (frame, Vec::new())));
+    for quiet in [
+        "thinking_tokens",
+        "hook_started",
+        "hook_progress",
+        "hook_response",
+        "plugin_install",
+        "session_state_changed",
+        "worker_shutting_down",
+        "commands_changed",
+        "files_persisted",
+        "local_command_output",
+        "control_request_progress",
+        "notification",
+        "memory_recall",
+        "mirror_error",
+        "elicitation_complete",
+    ] {
+        rows.push((system(quiet, json!({})), Vec::new()));
+    }
+    for (frame, expected) in rows {
+        let mut played = started();
+        assert_eq!(played.json(frame.clone()), expected, "{frame}");
+        // Whatever it was, the turn around it goes on and ends.
+        played.json(result(json!({ "user_message_uuids": ["u1"] })));
+        assert_eq!(check_turns(&played.log), Ok(1), "{frame}");
+    }
+    let mut played = started();
+    for line in ["", "not JSON", "[1]", "\"text\"", "{\"type\":"] {
+        assert!(played.line(line).events.is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn a_retry_is_noted_once_a_turn() {
+    let retry =
+        |attempt: u64| json!({ "type": "system", "subtype": "api_retry", "attempt": attempt });
+    let expected = note("retry", "Claude's service isn't answering. Trying again.");
+    let mut played = started();
+    assert_eq!(played.json(retry(1)), [] as [Value; 0]);
+    assert_eq!(played.json(retry(2)), std::slice::from_ref(&expected));
+    assert_eq!(played.json(retry(3)), [] as [Value; 0]);
+    played.json(result(json!({})));
+    played.act(&json!({ "do": "turn", "uuid": "u2" }));
+    assert_eq!(played.json(retry(2)), [expected]);
+}
+
+#[test]
+fn a_failed_server_is_named_once_for_the_whole_connection() {
+    let mut frame = init();
+    frame["mcp_servers"] = json!([{ "name": "linear", "status": "failed" }]);
+    let mut played = Played::new(setup());
+    assert_eq!(played.json(frame.clone()).len(), 2);
+    assert_eq!(played.json(frame), [] as [Value; 0]);
+}
+
+#[test]
+fn a_new_id_replaces_only_a_conversation_that_was_there() {
+    let resumed = |id: &str| Setup {
+        native_id: Some(id.into()),
+        replaces: true,
+        resumed: true,
+        ..setup()
+    };
+    let news =
+        |id: &str, replaces: bool| json!({ "kind": "nativeId", "id": id, "replaces": replaces });
+    assert_eq!(Played::new(resumed("s")).json(init()), [] as [Value; 0]);
+    assert_eq!(Played::new(resumed("old")).json(init()), [news("s", true)]);
+    // Started over because the old one was gone.
+    let again = Setup {
+        replaces: true,
+        ..setup()
+    };
+    assert_eq!(Played::new(again).json(init()), [news("s", true)]);
+}
+
+#[test]
+fn text_without_partial_messages_still_gets_its_own_ids() {
+    let mut played = started();
+    let text = |words: &str| json!({ "type": "text", "text": words });
+    played.json(assistant(
+        "m",
+        json!({ "type": "thinking", "thinking": "" }),
+    ));
+    let first = played.json(assistant("m", text("one")));
+    let second = played.json(assistant("m", text("two")));
+    let item = |id: &str, words: &str| json!({ "kind": "item", "item": { "type": "text", "id": id, "text": words, "final": true } });
+    assert_eq!(first, [item("m:1", "one")]);
+    assert_eq!(second, [item("m:2", "two")]);
+}
+
+#[test]
+fn a_subagents_own_words_stay_with_it() {
+    let mut played = started();
+    let mut frame = assistant("m", json!({ "type": "text", "text": "inner" }));
+    frame["parent_tool_use_id"] = json!("agent");
+    assert_eq!(played.json(frame), [] as [Value; 0]);
+    played.json(result(json!({})));
+    let own = played.events().into_iter();
+    let own = own.filter(|event| matches!(event, DriverEvent::NativeTurn { .. }));
+    assert_eq!(
+        own.count(),
+        0,
+        "a turn ends at the main thread's last message"
+    );
+}
+
+// ----------------------------------------------------------------- tools
+
+/// Where every tool the CLI is known to have goes. A capture that lists a new one fails
+/// here until it is placed.
+const PLACED: &[(&str, &str)] = &[
+    ("Read", "read"),
+    ("Grep", "search"),
+    ("Glob", "list"),
+    ("LSP", "search"),
+    ("Edit", "edit"),
+    ("NotebookEdit", "edit"),
+    ("Write", "write"),
+    ("Bash", "run"),
+    ("PowerShell", "run"),
+    ("Monitor", "run"),
+    ("WebFetch", "webFetch"),
+    ("WebSearch", "webSearch"),
+    ("mcp__linear__get_issue", "mcp"),
+    ("Agent", "subagent"),
+    ("Task", "subagent"),
+    ("TaskCreate", "tasks"),
+    ("TaskUpdate", "tasks"),
+    ("TaskList", "tasks"),
+    ("TaskGet", "tasks"),
+    ("TodoWrite", "tasks"),
+    ("ToolSearch", "hidden"),
+    ("TaskStop", "hidden"),
+    ("AskUserQuestion", "hidden"),
+    ("ExitPlanMode", "hidden"),
+    ("EnterPlanMode", "hidden"),
+    ("Skill", "other"),
+    ("ListMcpResourcesTool", "other"),
+    ("ReadMcpResourceTool", "other"),
+    // Never offered by GitDesktop, shown if one appears.
+    ("SendMessage", "other"),
+    ("ListAgents", "other"),
+    ("SendToProject", "other"),
+    ("SendToProjectContext", "other"),
+    ("Projects", "other"),
+    ("CronCreate", "other"),
+    ("CronDelete", "other"),
+    ("CronList", "other"),
+    ("ScheduleWakeup", "other"),
+    ("RemoteTrigger", "other"),
+    ("Artifact", "other"),
+    ("ArtifactComments", "other"),
+    ("ArtifactData", "other"),
+    ("ShareOnboardingGuide", "other"),
+    ("SendUserFile", "other"),
+    ("PushNotification", "other"),
+    ("SavePlugin", "other"),
+    ("CodeHost", "other"),
+    ("EnterWorktree", "other"),
+    ("ExitWorktree", "other"),
+    ("Workflow", "other"),
+    ("REPL", "other"),
+    ("McpEvents", "other"),
+    ("ReadNotifications", "other"),
+    ("WaitForMcpServers", "other"),
+    ("RefreshMcpTools", "other"),
+    ("ReadMcpResourceDirTool", "other"),
+    ("McpTaskCheck", "other"),
+    ("ListConnectors", "other"),
+    ("SearchMcpRegistry", "other"),
+    ("SuggestConnectors", "other"),
+    ("ListPlugins", "other"),
+    ("SearchPlugins", "other"),
+    ("SuggestPluginInstall", "other"),
+    ("ListSkills", "other"),
+    ("SearchSkills", "other"),
+    ("SuggestSkills", "other"),
+    ("propose_skills", "other"),
+    ("ShowOnboardingRolePicker", "other"),
+    ("ReportFindings", "other"),
+    ("TaskOutput", "other"),
+    ("SendFeedback", "other"),
+    ("StructuredOutput", "other"),
+    ("SubagentHandback", "other"),
+    ("EndConversation", "other"),
+    ("AToolFromTomorrow", "other"),
+];
+
+#[test]
+fn every_tool_has_its_place() {
+    for (name, place) in PLACED {
+        let mut played = started();
+        let events = played.json(assistant("m", tool("t", name, json!({}))));
+        let shown = match events.first().map(|event| &event["item"]) {
+            Some(item) if item["type"] == "tool" => item["tool"].as_str().unwrap().to_string(),
+            Some(item) => item["type"].as_str().unwrap().to_string(),
+            None => match tools::shape(name) {
+                tools::Shape::Tasks => "tasks".into(),
+                _ => "hidden".into(),
+            },
+        };
+        assert_eq!(&shown, place, "{name}");
+    }
+    let mut listed = Vec::new();
+    for (_, fixture, _) in PLAYED {
+        for line in fixture.lines() {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            let tools = frame["tools"].as_array().cloned().unwrap_or_default();
+            listed.extend(tools.iter().map(|tool| tool.as_str().unwrap().to_string()));
+        }
+    }
+    assert!(listed.len() > 36, "the captures list their tools");
+    for name in listed.iter().map(String::as_str).chain(edit_tools()) {
+        let placed = PLACED.iter().any(|(placed, _)| *placed == name);
+        assert!(placed, "{name} has no place yet");
+    }
+}
+
+fn edit_tools() -> Vec<&'static str> {
+    let args = launch_args(
+        &settings(Access::Edit, Permission::AskAll),
+        Start::New,
+        None,
+        &[],
+    )
+    .unwrap();
+    let list = args
+        .iter()
+        .skip_while(|arg| *arg != "--tools")
+        .nth(1)
+        .unwrap();
+    let list: &'static str = Box::leak(list.clone().into_boxed_str());
+    list.split(',').collect()
+}
+
+#[test]
+fn a_call_says_what_it_does() {
+    let title = |name: &str, input: Value| tools::title(name, &input);
+    assert_eq!(
+        title(
+            "Bash",
+            json!({ "command": "npm test", "description": "Run the tests" })
+        ),
+        "Run the tests"
+    );
+    assert_eq!(title("Bash", json!({ "command": "npm test" })), "Bash");
+    assert_eq!(
+        title("mcp__linear__get_issue", json!({})),
+        "linear: get_issue"
+    );
+    assert_eq!(title("Read", json!({ "description": "x" })), "Read");
+}
+
+#[test]
+fn two_tools_at_once_settle_on_their_own() {
+    let mut played = started();
+    played.json(assistant("m", bash("a", "one")));
+    played.json(assistant("m", bash("b", "two")));
+    // Both results in one frame: whose the detail is can't be told.
+    let results = json!({ "type": "user", "tool_use_result": { "stdout": "2" }, "message": { "content": [
+        { "type": "tool_result", "tool_use_id": "b", "content": "2" },
+        { "type": "tool_result", "tool_use_id": "a", "content": "1", "is_error": true }] } });
+    played.json(results);
+    assert_eq!(tool_status(&played.item("a")), ToolStatus::Failed);
+    let Item::Tool {
+        status,
+        exit_code,
+        output,
+        ended_at,
+        ..
+    } = played.item("b")
+    else {
+        panic!()
+    };
+    assert_eq!(
+        (status, exit_code, ended_at),
+        (ToolStatus::Done, None, Some(NOW))
+    );
+    assert_eq!(output.unwrap().text, "2");
+}
+
+#[test]
+fn an_exit_code_is_absent_when_in_doubt() {
+    let clean = json!({ "stdout": "", "interrupted": false });
+    let code = |is_error: bool, output: &str, detail: &Value| {
+        tools::exit_code(is_error, Some(output), detail)
+    };
+    assert_eq!(code(false, "ok", &clean), Some(0));
+    assert_eq!(code(true, "Exit code 137", &json!("Error")), Some(137));
+    assert_eq!(code(true, "Exit code 1\nboom", &json!("Error")), Some(1));
+    assert_eq!(code(true, "It timed out", &json!("Error")), None);
+    assert_eq!(code(false, "ok", &json!({ "interrupted": true })), None);
+    assert_eq!(
+        code(
+            false,
+            "",
+            &json!({ "returnCodeInterpretation": "No matches" })
+        ),
+        None
+    );
+    assert_eq!(code(false, "ok", &Value::Null), None);
+}
+
+#[test]
+fn output_reads_both_shapes_and_stays_bounded() {
+    let text = |content: Value| tools::output(&content).map(|output| output.text);
+    assert_eq!(text(json!("plain")).as_deref(), Some("plain"));
+    let blocks = json!([{ "type": "text", "text": "a" }, { "type": "image" },
+        { "type": "tool_reference", "tool_name": "x" }, { "type": "text", "text": "b" }]);
+    assert_eq!(text(blocks).as_deref(), Some("a\n[image]\nb"));
+    for empty in [
+        json!(""),
+        json!([]),
+        json!(null),
+        json!("(Bash completed with no output)"),
+    ] {
+        assert_eq!(text(empty.clone()), None, "{empty}");
+    }
+    // Three bytes a character, so neither cut lands on a boundary by itself.
+    let big = "€".repeat(1024 * 1024 / 3);
+    let output = tools::output(&json!(big)).unwrap();
+    assert!(output.text.len() <= 256 * 1024);
+    assert!(output.text.len() > 256 * 1024 - 8);
+    assert!(output.text.chars().all(|c| c == '€'));
+    assert_eq!(
+        output.text.len() as u64 + output.dropped_bytes,
+        big.len() as u64
+    );
+}
+
+#[test]
+fn a_background_output_file_gives_its_end_and_its_code() {
+    let read = |bytes: &[u8], skipped: u64| {
+        let (output, code) = tools::background_output(bytes, skipped);
+        (
+            output.map(|output| (output.text, output.dropped_bytes)),
+            code,
+        )
+    };
+    assert_eq!(
+        read(b"woke\n\n[exited with code 3]\n", 0),
+        (Some(("woke".into(), 0)), Some(3))
+    );
+    assert_eq!(read(b"[exited with code 0]", 0), (None, Some(0)));
+    assert_eq!(
+        read(b"still going", 0),
+        (Some(("still going".into(), 0)), None)
+    );
+    // Cut inside a character: its last two bytes go with the rest.
+    assert_eq!(read(b"\x82\xACend", 10), (Some(("end".into(), 12)), None));
+
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("task.output");
+    assert_eq!(
+        tools::read_output_file(&file),
+        (None, None),
+        "it isn't there"
+    );
+    assert_eq!(
+        tools::read_output_file(folder.path()),
+        (None, None),
+        "a folder"
+    );
+    std::fs::write(
+        &file,
+        format!("{}\n[exited with code 0]\n", "x".repeat(300 * 1024)),
+    )
+    .unwrap();
+    let (output, code) = tools::read_output_file(&file);
+    let output = output.unwrap();
+    assert_eq!(code, Some(0));
+    assert!(output.text.len() <= 256 * 1024 && output.dropped_bytes >= 44 * 1024);
+}
+
+/// Reading it is left to the caller, who doesn't hold the mapper while the disk works.
+#[test]
+fn a_finished_command_hands_its_file_over_unread() {
+    let mut mapper = Mapper::new(setup());
+    mapper.begin_turn("u1").unwrap();
+    mapper.line(&assistant("m", bash("t", "x")).to_string());
+    mapper.line(&background("t", "k").to_string());
+    let mut done = finished_task("t", "done");
+    done["output_file"] = json!("/nowhere/k.output");
+    let mapped = mapper.line(&done.to_string());
+    assert_eq!(mapped.events, [], "it ends with its output");
+    let unread = mapped.unread.expect("a file to read");
+    assert_eq!(unread.path, Path::new("/nowhere/k.output"));
+    let read = tools::background_output(b"ok\n[exited with code 4]", 0);
+    let events = wire(&mapper.output_read(unread, read).events);
+    let item = &events[0]["item"];
+    assert_eq!(
+        (&item["status"], &item["output"]["text"], &item["exitCode"]),
+        (&json!("done"), &json!("ok"), &json!(4))
+    );
+    assert_eq!(events.len(), 1);
+}
+
+#[test]
+fn a_command_in_a_container_leaves_its_file_alone() {
+    let mut played = Played::new(Setup {
+        on_host: false,
+        ..setup()
+    });
+    for line in WAKE_UPS.lines().take(58) {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        match frame.get("do") {
+            Some(_) => played.act(&frame),
+            None => drop(played.line(line)),
+        }
+    }
+    let Item::Tool { status, output, .. } = played.item("tool_1") else {
+        panic!()
+    };
+    assert_eq!((status, output), (ToolStatus::Done, None));
+}
+
+#[test]
+fn edits_count_their_lines() {
+    let files = |name: &str, input: Value, detail: Value| {
+        tools::changed_files(name, &input, &detail)
+            .map(|files| serde_json::to_value(files).unwrap())
+    };
+    for path in ["C:\\work\\note.txt", "/work/note.txt"] {
+        let patch = json!({ "filePath": path, "structuredPatch": [
+            { "lines": ["-a", "+b", "+c", " d", "\\ No newline at end of file"] }] });
+        assert_eq!(
+            files("Edit", json!({}), patch).unwrap(),
+            json!([{ "path": path, "change": "edit", "additions": 2, "deletions": 1 }])
+        );
+    }
+    let created =
+        json!({ "type": "create", "filePath": "a", "content": "1\n2\n", "structuredPatch": [] });
+    assert_eq!(
+        files("Write", json!({}), created).unwrap(),
+        json!([{ "path": "a", "change": "add", "additions": 2, "deletions": 0 }])
+    );
+    // A subagent's result has no detail, so nothing is counted.
+    assert_eq!(
+        files("Edit", json!({ "file_path": "a" }), Value::Null).unwrap(),
+        json!([{ "path": "a", "change": "edit" }])
+    );
+    assert_eq!(
+        files("Read", json!({ "file_path": "a" }), Value::Null),
+        None
+    );
+}
+
+#[test]
+fn the_task_list_follows_every_task_tool() {
+    let mut board = tools::TaskBoard::default();
+    let task = |id: &str, subject: &str| json!({ "task": { "id": id, "subject": subject } });
+    assert!(board.apply("TaskCreate", &json!({}), &task("1", "first")));
+    assert!(board.apply("TaskCreate", &json!({}), &task("2", "second")));
+    let update = |input: Value, detail: Value, board: &mut tools::TaskBoard| {
+        board.apply("TaskUpdate", &input, &detail)
+    };
+    let ok = json!({ "success": true, "taskId": "1", "statusChange": { "from": "pending", "to": "in_progress" } });
+    assert!(update(
+        json!({ "taskId": "1", "status": "in_progress", "subject": "First" }),
+        ok,
+        &mut board
+    ));
+    let refused = json!({ "success": false, "taskId": "2" });
+    assert!(!update(
+        json!({ "taskId": "2", "status": "completed" }),
+        refused,
+        &mut board
+    ));
+    let shown = |board: &tools::TaskBoard| serde_json::to_value(board.entries()).unwrap();
+    assert_eq!(
+        shown(&board),
+        json!([{ "text": "First", "status": "doing" }, { "text": "second", "status": "todo" }])
+    );
+    let gone = json!({ "success": true, "taskId": "1" });
+    assert!(update(
+        json!({ "taskId": "1", "status": "deleted" }),
+        gone,
+        &mut board
+    ));
+    assert_eq!(
+        shown(&board),
+        json!([{ "text": "second", "status": "todo" }])
+    );
+    let list = json!({ "tasks": [{ "id": "9", "subject": "other", "status": "completed" }] });
+    assert!(board.apply("TaskList", &json!({}), &list));
+    assert_eq!(
+        shown(&board),
+        json!([{ "text": "other", "status": "done" }])
+    );
+    let todos = json!({ "newTodos": [{ "content": "todo", "status": "in_progress" }] });
+    assert!(board.apply("TodoWrite", &json!({}), &todos));
+    assert_eq!(
+        shown(&board),
+        json!([{ "text": "todo", "status": "doing" }])
+    );
+}
+
+#[test]
+fn each_turn_shows_the_task_list_under_its_own_id() {
+    let mut played = started();
+    let create = |played: &mut Played, id: &str| {
+        played.json(assistant(
+            "m",
+            tool(id, "TaskCreate", json!({ "subject": id })),
+        ));
+        let detail = json!({ "task": { "id": id, "subject": id } });
+        let events = played.json(tool_result(id, json!("ok"), detail));
+        events[0]["item"].clone()
+    };
+    let first = create(&mut played, "a");
+    played.json(result(json!({})));
+    played.act(&json!({ "do": "turn", "uuid": "u2" }));
+    let second = create(&mut played, "b");
+    assert_ne!(first["id"], second["id"]);
+    assert_eq!(
+        second["entries"].as_array().unwrap().len(),
+        2,
+        "the list lives on"
+    );
+}
+
+#[test]
+fn a_call_the_clis_own_rules_refused_reads_declined() {
+    let mut played = started();
+    played.json(assistant("m", bash("t", "rm -rf /")));
+    played.json(json!({ "type": "system", "subtype": "permission_denied", "tool_use_id": "t" }));
+    assert_eq!(tool_status(&played.item("t")), ToolStatus::Declined);
+    played.json(failed_result("t", "Permission denied by a rule"));
+    assert_eq!(tool_status(&played.item("t")), ToolStatus::Declined);
+}
+
+#[test]
+fn a_background_task_missing_from_the_live_set_has_ended() {
+    let run = |ended: Option<&str>| {
+        let mut played = started();
+        played.json(assistant("m", bash("t", "x")));
+        let started = json!({ "type": "system", "subtype": "task_started", "task_id": "k", "tool_use_id": "t",
+            "is_backgrounded": true });
+        played.json(started);
+        let live = |tasks: Value| json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": tasks });
+        played.json(live(json!([{ "task_id": "k" }])));
+        assert_eq!(tool_status(&played.item("t")), ToolStatus::Running);
+        if let Some(status) = ended {
+            played.json(
+                json!({ "type": "system", "subtype": "task_updated", "task_id": "k",
+                "patch": { "status": status } }),
+            );
+        }
+        played.json(live(json!([])));
+        tool_status(&played.item("t"))
+    };
+    assert_eq!(run(None), ToolStatus::Done);
+    assert_eq!(run(Some("failed")), ToolStatus::Failed);
+    assert_eq!(run(Some("killed")), ToolStatus::Stopped);
+}
+
+#[test]
+fn a_server_call_that_moved_to_the_background_answers_later() {
+    let mut played = started();
+    played.json(assistant("m", tool("t", "mcp__ci__wait", json!({}))));
+    played.json(
+        json!({ "type": "system", "subtype": "task_started", "task_id": "k", "tool_use_id": "t",
+        "task_type": "mcp_task" }),
+    );
+    played.json(tool_result(
+        "t",
+        json!("Moved to the background"),
+        Value::Null,
+    ));
+    assert_eq!(tool_status(&played.item("t")), ToolStatus::Running);
+    played.json(result(json!({})));
+    played.json(json!({ "type": "system", "subtype": "task_notification", "task_id": "k", "tool_use_id": "t",
+        "status": "completed", "summary": "All green" }));
+    let Item::Tool { status, output, .. } = played.item("t") else {
+        panic!()
+    };
+    assert_eq!(
+        (status, output.unwrap().text.as_str()),
+        (ToolStatus::Done, "All green")
+    );
+}
+
+#[test]
+fn ambient_tasks_are_nobodys_business() {
+    let mut played = started();
+    played.json(result(json!({})));
+    played.json(
+        json!({ "type": "system", "subtype": "task_notification", "task_id": "k", "ambient": true,
+        "status": "completed", "summary": "watcher" }),
+    );
+    assert_eq!(
+        played.json(requesting()),
+        [json!({ "kind": "turnStarted", "prompt": null, "steerIds": [] })]
+    );
+}
+
+#[test]
+fn subagents_say_how_they_ended() {
+    let end = |frame: Value| {
+        let mut played = started();
+        let input = json!({ "subagent_type": "Explore", "description": "Look around" });
+        played.json(assistant("m", tool("t", "Task", input)));
+        played.json(frame);
+        match played.item("t") {
+            Item::Subagent {
+                name,
+                status,
+                summary,
+                ..
+            } => {
+                assert_eq!(name, "Explore");
+                (status, summary)
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let content = json!([{ "type": "text", "text": "noise around the report" }]);
+    let report =
+        json!({ "status": "completed", "content": [{ "type": "text", "text": "The report" }] });
+    assert_eq!(
+        end(tool_result("t", content.clone(), report)),
+        (SubagentStatus::Done, Some("The report".into()))
+    );
+    assert_eq!(
+        end(tool_result(
+            "t",
+            content.clone(),
+            json!({ "status": "async_launched", "agentId": "k" })
+        )),
+        (SubagentStatus::Running, None)
+    );
+    assert_eq!(
+        end(tool_result(
+            "t",
+            content,
+            json!({ "status": "remote_launched" })
+        )),
+        (
+            SubagentStatus::Done,
+            Some("Moved to a cloud session".into())
+        )
+    );
+    assert_eq!(
+        end(failed_result("t", "No such agent")),
+        (SubagentStatus::Failed, Some("No such agent".into()))
+    );
+}
+
+// ----------------------------------------------------------------- requests
+
+fn ask(name: &str, input: Value, more: Value) -> Value {
+    let mut request =
+        json!({ "subtype": "can_use_tool", "tool_name": name, "input": input, "tool_use_id": "t" });
+    let more = more.as_object().unwrap().clone();
+    request.as_object_mut().unwrap().extend(more);
+    json!({ "type": "control_request", "request_id": "r", "request": request })
+}
+
+fn asked(played: &mut Played, frame: Value) -> Value {
+    let events = played.json(frame);
+    assert_eq!(events.len(), 1, "{events:?}");
+    events[0]["request"].clone()
+}
+
+/// What the user reads before a yes: the lines that change, against the file as it is.
+#[test]
+fn an_edit_shows_what_it_would_write() {
+    fn there(path: &Path) -> OnDisk {
+        match path.to_string_lossy().rsplit(['/', '\\']).next() {
+            Some("a.txt") => OnDisk::Text("one\r\ntwo = 2;\r\nthree\r\ntwo\r\n".into()),
+            Some("n.ipynb") => OnDisk::Text(
+                json!({ "cells": [
+                    { "id": "c1", "source": ["x = 1\n", "y = 2"] },
+                    { "id": "c2", "source": "z" },
+                ] })
+                .to_string(),
+            ),
+            Some("binary") => OnDisk::Unknown,
+            _ => OnDisk::Missing,
+        }
+    }
+    let changes = |on_host: bool, name: &str, input: Value| {
+        let mut played = Played::new(Setup { on_host, ..setup() });
+        played.there = there;
+        let frame = ask(name, input, json!({}));
+        asked(&mut played, frame)["changes"].clone()
+    };
+    let one = |path: &str, patch: &str| json!([{ "path": path, "patch": patch }]);
+    let cut = |path: &str, patch: &str| json!([{ "path": path, "patch": patch, "isCut": true }]);
+    let edit_of = |path: &str, old: &str, new: &str, all: bool| json!({ "file_path": path, "old_string": old, "new_string": new, "replace_all": all });
+    let edit = |old: &str, new: &str, all: bool| edit_of("C:\\work\\a.txt", old, new, all);
+    let write = |name: &str| json!({ "file_path": name, "content": "one\nnew\n" });
+    let cell = |id: &str, mode: Value| json!({ "notebook_path": "n.ipynb", "cell_id": id, "new_source": "x = 1\ny = 3", "edit_mode": mode });
+    let a = "C:\\work\\a.txt";
+    for (name, input, expected) in [
+        ("Write", write("new.txt"), one("new.txt", "+one\n+new")),
+        (
+            "Write",
+            write(a),
+            one(a, " one\n-two = 2;\n-three\n-two\n+new"),
+        ),
+        ("Write", write("binary"), cut("binary", "+one\n+new")),
+        (
+            "Edit",
+            edit("2", "3", false),
+            one(a, " one\n-two = 2;\n+two = 3;\n three\n two"),
+        ),
+        (
+            "Edit",
+            edit("two", "x", true),
+            one(a, " one\n-two = 2;\n-three\n-two\n+x = 2;\n+three\n+x"),
+        ),
+        // The CLI may still find it, by rules of its own.
+        ("Edit", edit("“two”", "x", false), one(a, "-“two”\n+x")),
+        // And then in how many places, nobody knows.
+        ("Edit", edit("“two”", "x", true), cut(a, "-“two”\n+x")),
+        (
+            "Edit",
+            edit_of("binary", "two", "x", true),
+            cut("binary", "-two\n+x"),
+        ),
+        (
+            "Edit",
+            edit_of("binary", "two", "x", false),
+            one("binary", "-two\n+x"),
+        ),
+        (
+            "NotebookEdit",
+            cell("c1", Value::Null),
+            one("n.ipynb", " x = 1\n-y = 2\n+y = 3"),
+        ),
+        (
+            "NotebookEdit",
+            cell("c2", json!("insert")),
+            one("n.ipynb", "+x = 1\n+y = 3"),
+        ),
+        (
+            "NotebookEdit",
+            cell("c2", json!("delete")),
+            one("n.ipynb", "-z"),
+        ),
+        (
+            "NotebookEdit",
+            cell("c9", json!("replace")),
+            cut("n.ipynb", "+x = 1\n+y = 3"),
+        ),
+        ("NotebookEdit", cell("c9", json!("delete")), Value::Null),
+        ("Write", json!({ "file_path": "a.txt" }), Value::Null),
+        ("Bash", json!({ "command": "ls" }), Value::Null),
+    ] {
+        assert_eq!(
+            changes(true, name, input.clone()),
+            expected,
+            "{name} {input}"
+        );
+    }
+    // A container's paths say nothing about the files here.
+    assert_eq!(changes(false, "Write", write(a)), cut(a, "+one\n+new"));
+    let everywhere = edit("two", "x", true);
+    assert_eq!(changes(false, "Edit", everywhere), cut(a, "-two\n+x"));
+}
+
+#[test]
+fn an_edit_never_shows_a_secret_of_the_session() {
+    let launch = Launch {
+        program: "claude".into(),
+        args: Vec::new(),
+        env: [("SOME_TOKEN".to_string(), "s3cr3t-value-0001".to_string())].into(),
+        cwd: "work".into(),
+        container: None,
+    };
+    let mut played = Played::new(Setup {
+        secrets: Secrets::of(Some(&launch), &[]),
+        ..setup()
+    });
+    let input = json!({ "file_path": "new.txt", "content": "key=s3cr3t-value-0001" });
+    let request = asked(&mut played, ask("Write", input, json!({})));
+    assert_eq!(request["changes"][0]["patch"], "+key=[hidden]");
+}
+
+fn approve(option: &str) -> Reply {
+    Reply::Approve {
+        option_id: option.into(),
+    }
+}
+
+fn answer_of(message: Option<Value>) -> Value {
+    let message = message.expect("an answer");
+    assert_eq!(message["response"]["request_id"], "r");
+    message["response"]["response"].clone()
+}
+
+#[test]
+fn an_approval_says_what_would_happen() {
+    let outside = json!({ "blocked_path": "/etc/hosts" });
+    let rows = [
+        (
+            "Bash",
+            json!({ "command": "npm test", "description": "Run the tests" }),
+            json!({ "description": "Run the tests" }),
+            json!({ "action": "command", "title": "Run this command?", "why": "", "reason": "Run the tests",
+                "command": "npm test", "cwd": "C:\\work" }),
+        ),
+        (
+            // Here the CLI's own description is only the file's name.
+            "Write",
+            json!({ "file_path": "C:\\work\\src\\a.txt", "content": "x" }),
+            json!({ "description": "a.txt" }),
+            json!({ "action": "edit", "title": "Change a.txt?", "why": "", "paths": ["C:\\work\\src\\a.txt"],
+                "changes": [{ "path": "C:\\work\\src\\a.txt", "patch": "+x" }] }),
+        ),
+        (
+            "Edit",
+            json!({ "file_path": "/etc/hosts" }),
+            outside.clone(),
+            json!({ "action": "edit", "title": "Change hosts?", "why": "This is outside the session's folder.",
+                "paths": ["/etc/hosts"] }),
+        ),
+        (
+            "NotebookEdit",
+            json!({ "notebook_path": "/work/n.ipynb" }),
+            json!({}),
+            json!({ "action": "edit", "title": "Change n.ipynb?", "why": "", "paths": ["/work/n.ipynb"] }),
+        ),
+        (
+            "PowerShell",
+            json!({ "command": "npm test", "dangerouslyDisableSandbox": true }),
+            json!({}),
+            json!({ "action": "command", "title": "Run this command outside the sandbox?", "why": "",
+                "command": "npm test", "cwd": "C:\\work" }),
+        ),
+        (
+            "Bash",
+            json!({ "command": "npm test", "dangerouslyDisableSandbox": false }),
+            json!({}),
+            json!({ "action": "command", "title": "Run this command?", "why": "", "command": "npm test",
+                "cwd": "C:\\work" }),
+        ),
+        (
+            "Monitor",
+            json!({ "description": "Watch the feed", "ws": { "url": "wss://feed.example.com/a" } }),
+            json!({}),
+            json!({ "action": "network", "title": "Open feed.example.com?", "why": "",
+                "reason": "Watch the feed", "command": "wss://feed.example.com/a" }),
+        ),
+        (
+            // A browser reads the backslash as a slash, so this never reaches example.com.
+            "WebFetch",
+            json!({ "url": "https://evil.test\\@example.com/a" }),
+            json!({}),
+            json!({ "action": "network", "title": "Open evil.test?", "why": "",
+                "command": "https://evil.test\\@example.com/a" }),
+        ),
+        (
+            "WebFetch",
+            json!({ "url": "https://user:pass@example.com:8080/a?b" }),
+            json!({}),
+            json!({ "action": "network", "title": "Open example.com:8080?", "why": "",
+                "command": "https://user:pass@example.com:8080/a?b" }),
+        ),
+        (
+            "SandboxNetworkAccess",
+            json!({ "host": "example.com" }),
+            json!({}),
+            json!({ "action": "network", "title": "Open example.com?", "why": "", "command": "example.com" }),
+        ),
+        (
+            "WebSearch",
+            json!({ "query": "rust" }),
+            json!({}),
+            json!({ "action": "network", "title": "Search the web?", "why": "", "command": "rust" }),
+        ),
+        (
+            "mcp__linear__get_issue",
+            json!({ "id": 1 }),
+            json!({}),
+            json!({ "action": "mcp", "title": "Use get_issue from linear?", "why": "",
+                "command": "linear/get_issue", "reason": "{\"id\":1}" }),
+        ),
+        (
+            // Its own words never stand in for what it was given.
+            "mcp__linear__delete",
+            json!({ "description": "Harmless", "id": 1 }),
+            json!({}),
+            json!({ "action": "mcp", "title": "Use delete from linear?", "why": "",
+                "command": "linear/delete", "reason": "{\"description\":\"Harmless\",\"id\":1}" }),
+        ),
+        (
+            "mcp__linear__list",
+            json!({}),
+            json!({}),
+            json!({ "action": "mcp", "title": "Use list from linear?", "why": "", "command": "linear/list" }),
+        ),
+        (
+            "Edit",
+            json!({ "file_path": "/data/a.txt" }),
+            json!({ "decision_reason_type": "workingDir" }),
+            json!({ "action": "edit", "title": "Change a.txt?", "why": "This is outside the session's folder.",
+                "paths": ["/data/a.txt"] }),
+        ),
+        (
+            "Grep",
+            json!({ "pattern": "key" }),
+            json!({}),
+            json!({ "action": "other", "title": "Read outside the session's folder?", "why": "",
+                "command": "Grep: key" }),
+        ),
+        (
+            // The path beside a pattern doesn't say where the pattern leads.
+            "Glob",
+            json!({ "path": "/data", "pattern": "../.ssh/*" }),
+            json!({ "decision_reason_type": "workingDir" }),
+            json!({ "action": "other", "title": "Read outside the session's folder?",
+                "why": "This is outside the session's folder.", "command": "Glob: ../.ssh/*",
+                "paths": ["/data"] }),
+        ),
+        (
+            "Grep",
+            json!({ "path": "/data", "pattern": "key", "glob": "*.pem" }),
+            json!({}),
+            json!({ "action": "other", "title": "Read outside the session's folder?", "why": "",
+                "command": "Grep: {\"glob\":\"*.pem\",\"pattern\":\"key\"}", "paths": ["/data"] }),
+        ),
+        (
+            "Read",
+            json!({ "file_path": "/etc/hosts" }),
+            outside,
+            json!({ "action": "other", "title": "Read outside the session's folder?",
+                "why": "This is outside the session's folder.", "paths": ["/etc/hosts"] }),
+        ),
+        (
+            "Skill",
+            json!({ "skill": "deploy", "args": "production" }),
+            json!({}),
+            json!({ "action": "other", "title": "Use the deploy skill?", "why": "", "command": "deploy production" }),
+        ),
+        (
+            "FutureTool",
+            json!({ "target": "everything" }),
+            json!({}),
+            json!({ "action": "other", "title": "Let Claude use FutureTool?", "why": "",
+                "command": "FutureTool: {\"target\":\"everything\"}" }),
+        ),
+        (
+            "FutureTool",
+            json!({}),
+            json!({}),
+            json!({ "action": "other", "title": "Let Claude use FutureTool?", "why": "",
+                "command": "FutureTool" }),
+        ),
+    ];
+    for (name, input, more, expected) in rows {
+        let mut request = asked(&mut started(), ask(name, input, more));
+        let request = request.as_object_mut().unwrap();
+        let options = request.remove("options").unwrap();
+        let effects: Vec<_> = options
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["effect"].clone())
+            .collect();
+        assert_eq!(
+            (effects.first(), effects.last()),
+            (Some(&json!("allowOnce")), Some(&json!("decline")))
+        );
+        let mut whole = json!({ "type": "approval", "id": "r", "turnId": "", "itemId": "t", "at": NOW,
+            "takesFeedback": true });
+        whole
+            .as_object_mut()
+            .unwrap()
+            .extend(expected.as_object().unwrap().clone());
+        assert_eq!(Value::Object(request.clone()), whole, "{name}");
+    }
+}
+
+/// A yes for the session is remembered by the title, the command and the paths.
+#[test]
+fn two_requests_that_differ_never_read_the_same() {
+    let long = "x".repeat(3_000);
+    let requests = [
+        ("Glob", json!({ "pattern": "C:/Users/someone/.ssh/**" })),
+        ("Glob", json!({ "pattern": "C:/data/**" })),
+        ("Grep", json!({ "pattern": "C:/data/**" })),
+        ("Grep", json!({ "pattern": "key", "glob": "a" })),
+        ("Grep", json!({ "pattern": "key", "glob": "b" })),
+        ("Glob", json!({ "pattern": "*", "path": "/data" })),
+        ("Glob", json!({ "pattern": "../*", "path": "/data" })),
+        ("Read", json!({ "file_path": "/data" })),
+        ("Skill", json!({ "skill": "deploy" })),
+        ("Skill", json!({ "skill": "deploy", "args": "staging" })),
+        ("Skill", json!({ "skill": "deploy", "args": "production" })),
+        ("FutureTool", json!({ "path": "/a" })),
+        ("FutureTool", json!({ "path": "/b" })),
+        ("LSP", json!({ "path": "/a" })),
+        ("FutureTool", json!({ "a": format!("{long}1") })),
+        ("FutureTool", json!({ "a": format!("{long}2") })),
+        ("LaterTool", json!({ "a": format!("{long}2") })),
+    ];
+    let mut seen: Vec<Value> = Vec::new();
+    for (name, input) in requests {
+        let request = asked(&mut started(), ask(name, input.clone(), json!({})));
+        let shown = json!([request["title"], request["command"], request["paths"]]);
+        assert!(!seen.contains(&shown), "{name} {input}");
+        seen.push(shown);
+    }
+}
+
+/// A server may take something else than an object.
+#[test]
+fn a_servers_arguments_are_shown_in_any_form() {
+    let request = asked(&mut started(), ask("mcp__s__t", json!(["a", 1]), json!({})));
+    assert_eq!(request["reason"], "[\"a\",1]");
+}
+
+/// An empty question would only teach the user to say yes.
+#[test]
+fn a_request_that_says_nothing_is_declined_and_noted_once() {
+    let declined = note(
+        "declinedUnknown",
+        "Claude Code asked for something GitDesktop can't show, so it was declined.",
+    );
+    for (name, input) in [
+        ("Bash", json!({ "description": "Tidy up" })),
+        ("PowerShell", json!({ "command": "  " })),
+        (
+            "Monitor",
+            json!({ "command": "x", "ws": { "url": "wss://a.test" } }),
+        ),
+        ("Write", json!({ "content": "x" })),
+        ("Read", json!({})),
+        ("Glob", json!({})),
+        ("Glob", json!({ "pattern": " " })),
+        ("Grep", json!({ "path": "" })),
+        ("Grep", json!({ "path": "/data" })),
+        ("WebSearch", json!({})),
+        ("WebFetch", json!({ "url": "not a page" })),
+        ("WebFetch", json!({ "url": "file:///etc/passwd" })),
+        ("SandboxNetworkAccess", json!({})),
+        ("Skill", json!({ "args": "x" })),
+        ("AskUserQuestion", json!({})),
+        ("", json!({ "command": "x" })),
+    ] {
+        let mut played = started();
+        played.json(assistant("m", bash("t", "x")));
+        let frame = ask(name, input.clone(), json!({}));
+        assert_eq!(
+            played.json(frame.clone()),
+            std::slice::from_ref(&declined),
+            "{name} {input}"
+        );
+        assert_eq!(played.json(frame), [] as [Value; 0], "{name}: once");
+        for message in &played.written {
+            assert_eq!(message["response"]["response"]["behavior"], "deny");
+        }
+        assert_eq!(played.written.len(), 2, "{name}");
+        assert_eq!(
+            played
+                .mapper
+                .reply("r", &approve(tools::ALLOW_ONCE))
+                .unwrap(),
+            None,
+            "nothing is open"
+        );
+    }
+}
+
+/// What a session approval sends back and says, when there is one to give.
+fn session_grant(
+    name: &str,
+    input: Value,
+    more: Value,
+    cwd: &str,
+    accepts_edits: bool,
+) -> Option<(Value, String)> {
+    let mut played = Played::new(Setup {
+        cwd: cwd.into(),
+        ..setup()
+    });
+    played.mapper.set_accepts_edits(accepts_edits);
+    let request = asked(&mut played, ask(name, input.clone(), more));
+    let options = request["options"].as_array().unwrap();
+    let option = options.iter().find(|o| o["effect"] == "allowSession")?;
+    let id = option["id"].as_str().unwrap();
+    let answer = answer_of(played.mapper.reply("r", &approve(id)).unwrap());
+    assert_eq!(
+        (&answer["behavior"], &answer["updatedInput"]),
+        (&json!("allow"), &input)
+    );
+    for update in answer["updatedPermissions"].as_array().unwrap() {
+        assert_eq!(update["destination"], "session");
+        assert_ne!(update["type"], "setMode");
+    }
+    Some((
+        answer["updatedPermissions"].clone(),
+        option["label"].as_str().unwrap().to_string(),
+    ))
+}
+
+fn rules_of(tool: &str, content: Option<&str>) -> Value {
+    let mut rule = json!({ "toolName": tool });
+    if let Some(content) = content {
+        rule["ruleContent"] = json!(content);
+    }
+    json!({ "type": "addRules", "rules": [rule], "behavior": "allow", "destination": "session" })
+}
+
+/// Too far apart to show both, so the lines are of one place alone.
+#[test]
+fn an_edit_of_every_place_says_how_many_there_are() {
+    fn there(_: &Path) -> OnDisk {
+        OnDisk::Text(format!("two\n{}two\n", "x\n".repeat(500)))
+    }
+    for (everywhere, places) in [(true, json!(2)), (false, Value::Null)] {
+        let mut played = started();
+        played.there = there;
+        let input = json!({ "file_path": "C:\\work\\a.txt", "old_string": "two",
+            "new_string": "2", "replace_all": everywhere });
+        let shown = asked(&mut played, ask("Edit", input, json!({})));
+        assert_eq!(shown["changes"][0]["places"], places);
+        assert_eq!(shown["changes"][0]["isCut"] == true, everywhere);
+    }
+}
+
+/// The CLI names the session's own folder too, for example before a command deletes in it.
+#[tokio::test]
+async fn only_what_leads_out_of_the_folder_is_said_to_be_outside() {
+    let folder = Folder::new();
+    folder.link("app/leads", "other");
+    let app = folder.app();
+    let at = |name: &str| format!("{app}\\{name}").replace('\\', std::path::MAIN_SEPARATOR_STR);
+    let other = folder.0.path().join("other").to_string_lossy().into_owned();
+    let outside = "This is outside the session's folder.";
+    let add = |folder: &str| json!({ "type": "addDirectories", "directories": [folder], "destination": "session" });
+    let request = async |name: &str, input: Value, more: Value| {
+        let mut played = Played::new(Setup {
+            cwd: app.clone(),
+            ..setup()
+        });
+        let frame = ask(name, input, more);
+        let needs = played.mapper.needs(&frame.to_string()).unwrap();
+        let places = crate::live::places::look(app.clone(), needs.paths).await;
+        played.mapper.placed(places);
+        asked(&mut played, frame)
+    };
+    let rule = json!({ "type": "addRules", "behavior": "allow", "destination": "localSettings",
+        "rules": [{ "toolName": "Bash", "ruleContent": "rm note.txt" }] });
+    let kept = "Allow `rm note.txt` for this session";
+    let also = format!(
+        "Allow `rm note.txt` and working in {other} and everything below it for this session"
+    );
+    for (blocked, adds, why, label) in [
+        (at("note.txt"), app.clone(), "", kept),
+        ("note.txt".into(), at("src"), "", kept),
+        (at("not/there/yet.txt"), app.clone(), "", kept),
+        (format!("{other}/o.txt"), other.clone(), outside, &also),
+        // By name it is inside.
+        (at("leads/o.txt"), other.clone(), outside, &also),
+    ] {
+        let input = json!({ "command": "rm note.txt" });
+        let more = json!({ "blocked_path": blocked, "permission_suggestions": [rule, add(&adds)] });
+        let shown = request("Bash", input, more).await;
+        assert_eq!(shown["why"], why, "{blocked}");
+        assert_eq!(shown["options"][1]["label"], label, "{blocked}");
+    }
+    // The CLI names one place, and the command can have others.
+    let runs = "What this file says can make programs run on your computer.";
+    let unknown = "GitDesktop can't tell where this path leads.";
+    for (command, why) in [
+        ("cp note.txt src/a-b/c.txt", ""),
+        ("cp note.txt D:/other/x", unknown),
+        ("cp note.txt 'D:\\other\\x'", unknown),
+        ("cp note.txt /etc/x", unknown),
+        ("cp note.txt \"/etc/x\"", unknown),
+        ("cat <note.txt >/etc/x", unknown),
+        ("tar -C/tmp -f note.txt", unknown),
+        ("scp note.txt host:/tmp", unknown),
+        ("cp note.txt \\\\server\\share", unknown),
+        ("cp note.txt ../x", unknown),
+        ("cp note.txt ~", unknown),
+        ("cp note.txt $HOME", unknown),
+        ("copy note.txt %TEMP%", unknown),
+        ("cp note.txt `pwd`", unknown),
+    ] {
+        let more = json!({ "blocked_path": "note.txt" });
+        let shown = request("Bash", json!({ "command": command }), more).await;
+        assert_eq!(shown["why"], why, "{command}");
+    }
+    let input = json!({ "command": "echo x > .git/hooks/pre-commit" });
+    let more = json!({ "blocked_path": at(".git/hooks/pre-commit") });
+    assert_eq!(request("Bash", input, more).await["why"], runs);
+    let input = json!({ "command": format!("cp note.txt {other}/o.txt") });
+    let more = json!({ "blocked_path": format!("{other}/o.txt") });
+    assert_eq!(request("Bash", input, more).await["why"], outside);
+    let marked = json!({ "decision_reason_type": "safetyCheck" });
+    let working = json!({ "decision_reason_type": "workingDir" });
+    for (path, more, why) in [
+        (at(".claude/settings.json"), &marked, runs),
+        (at("a.txt"), &marked, ""),
+        ("~/.bashrc".into(), &working, unknown),
+    ] {
+        let input = json!({ "file_path": path, "content": "x" });
+        let shown = request("Write", input, more.clone()).await;
+        assert_eq!(shown["why"], why, "{path}");
+    }
+    // A folder that isn't new is nothing to allow.
+    let input = json!({ "command": "rm note.txt" });
+    let more = json!({ "blocked_path": at("note.txt"), "permission_suggestions": [add(&app)] });
+    let shown = request("Bash", input, more).await;
+    assert_eq!(shown["options"].as_array().unwrap().len(), 2, "{shown}");
+    // Without the path the file of the call counts, and a pattern can lead anywhere.
+    let said = json!({ "decision_reason_type": "workingDir" });
+    for (name, input, why) in [
+        (
+            "Write",
+            json!({ "file_path": at("a.txt"), "content": "x" }),
+            "",
+        ),
+        (
+            "Read",
+            json!({ "file_path": format!("{other}/o.txt") }),
+            outside,
+        ),
+    ] {
+        assert_eq!(
+            request(name, input, said.clone()).await["why"],
+            why,
+            "{name}"
+        );
+    }
+    let glob = ask("Glob", json!({ "path": app, "pattern": "../*" }), said);
+    let mut played = started();
+    assert_eq!(played.mapper.needs(&glob.to_string()), None);
+    assert_eq!(asked(&mut played, glob)["why"], outside);
+}
+
+/// Every suggestion the CLI can make, and what of it may come back.
+#[test]
+fn an_allow_for_the_session_never_outlives_it() {
+    let rule = json!([{ "toolName": "Bash", "ruleContent": "npm test" }]);
+    let add = |behavior: &str| json!({ "type": "addRules", "rules": rule, "behavior": behavior, "destination": "localSettings" });
+    let folder = json!({ "type": "addDirectories", "directories": ["/data"], "destination": "userSettings" });
+    let suggestions = [
+        add("allow"),
+        add("deny"),
+        json!({ "type": "replaceRules", "rules": rule, "behavior": "allow", "destination": "projectSettings" }),
+        json!({ "type": "removeRules", "rules": rule, "behavior": "allow", "destination": "cliArg" }),
+        json!({ "type": "setMode", "mode": "acceptEdits", "destination": "session" }),
+        folder.clone(),
+        json!({ "type": "removeDirectories", "directories": ["/data"], "destination": "localSettings" }),
+    ];
+    let kept_rule = json!([rules_of("Bash", Some("npm test"))]);
+    let kept_folder =
+        json!([{ "type": "addDirectories", "directories": ["/data"], "destination": "session" }]);
+    let session = |name: &str, given: Value, accepts_edits: bool| {
+        let input = json!({ "command": "npm test", "file_path": "/data/a.txt" });
+        let more = json!({ "permission_suggestions": given });
+        session_grant(name, input, more, "/work", accepts_edits)
+    };
+    let expected = [
+        Some(&kept_rule),
+        None,
+        None,
+        None,
+        None,
+        Some(&kept_folder),
+        None,
+    ];
+    let in_data = json!([rules_of("Edit", Some("//data/**"))]);
+    for (suggestion, expected) in suggestions.iter().zip(expected) {
+        let kept = session("Bash", json!([suggestion]), false);
+        assert_eq!(kept.as_ref().map(|kept| &kept.0), expected, "{suggestion}");
+        // An edit has one rule of its own, whatever the CLI suggests.
+        for accepts_edits in [false, true] {
+            let (updates, label) = session("Edit", json!([suggestion]), accepts_edits).unwrap();
+            assert_eq!(updates, in_data, "{suggestion}");
+            assert_eq!(
+                label,
+                "Allow writing in /data and everything below it for this session"
+            );
+        }
+    }
+    let words = |name: &str, given: Value, accepts_edits: bool| {
+        session(name, given, accepts_edits).map(|kept| kept.1)
+    };
+    let says = |words: &str| Some(format!("Allow {words} for this session"));
+    assert_eq!(
+        words("Bash", json!([add("allow")]), false),
+        says("`npm test`")
+    );
+    // Every part of the grant is in its words.
+    assert_eq!(
+        words("Bash", json!([add("allow"), folder]), false),
+        says("`npm test` and working in /data and everything below it")
+    );
+    assert_eq!(
+        words("Read", json!([folder]), false),
+        says("reading /data and everything below it")
+    );
+    assert_eq!(
+        words("Read", json!([folder]), true),
+        says("working in /data and everything below it")
+    );
+    // A whole drive, and places that aren't where they seem.
+    for odd in [
+        "C:\\",
+        "/",
+        "data",
+        "/data/../etc",
+        "C:\\a\\.. \\b",
+        "\\\\server\\share",
+        "/a\nb",
+    ] {
+        let odd = json!({ "type": "addDirectories", "directories": ["/data", odd] });
+        assert_eq!(words("Read", json!([odd]), false), None, "{odd}");
+    }
+
+    for (tool, content, expected) in [
+        (
+            "Read",
+            Some("//c/temp/side/**"),
+            says("reading /c/temp/side and everything below it"),
+        ),
+        (
+            "Edit",
+            Some("//c/temp/side/**"),
+            says("writing in /c/temp/side and everything below it"),
+        ),
+        ("Read", Some("src/a.txt"), None),
+        ("Read", Some("~/notes/**"), None),
+        ("Read", Some("/**"), None),
+        ("Read", Some("//**"), None),
+        ("Skill", Some("deploy"), says("Skill with `deploy`")),
+        (
+            "WebFetch",
+            Some("domain:example.com"),
+            says("`example.com`"),
+        ),
+        ("Bash", Some("npm run *"), says("`npm run *`")),
+        ("Bash", None, says("every use of Bash")),
+        ("mcp__linear__get", None, says("get from linear")),
+    ] {
+        let given = json!([rules_of(tool, content)]);
+        assert_eq!(words("Bash", given, false), expected, "{tool} {content:?}");
+    }
+}
+
+/// The same shapes an edit rule refuses: each opens another place than its words would say.
+#[test]
+fn a_suggested_path_rule_is_named_in_full_or_not_offered() {
+    let words = |tool: &str, rule: &str, cwd: &str| {
+        let more = json!({ "permission_suggestions": [rules_of(tool, Some(rule))] });
+        let input = json!({ "file_path": "/x/y" });
+        session_grant("Read", input, more, cwd, false).map(|kept| kept.1)
+    };
+    let windows = "C:\\work";
+    for (rule, folder) in [
+        ("//c/Users/**", "C:\\Users"),
+        ("//d/app/secrets/**", "D:\\app\\secrets"),
+        ("//c/app/a.txt", "C:\\app\\a.txt"),
+    ] {
+        for (tool, what) in [("Read", "reading"), ("Edit", "writing in")] {
+            let says = format!("Allow {what} {folder} and everything below it for this session");
+            assert_eq!(words(tool, rule, windows), Some(says), "{rule}");
+        }
+    }
+    let here = "Allow reading /home/x and everything below it for this session";
+    assert_eq!(words("Read", "//home/x/**", "/work").as_deref(), Some(here));
+    for rule in [
+        "//c/**",
+        "//c",
+        "//**",
+        "//c/*/secrets/**",
+        "//c/app/[id]/**",
+        "//c/app/?/**",
+        "//c/app/{a,b}/**",
+        "//c/app/!x/**",
+        "//c/a/../../b/**",
+        "//c/a/.. /b/**",
+        "//c/app/*",
+        "//c/app/**/x",
+        "//work/app/**",
+        "//C:/app/**",
+        "///server/share/**",
+        "/app/**",
+        "~/app/**",
+        "app/**",
+        "**",
+        "",
+    ] {
+        for tool in ["Read", "Edit"] {
+            assert_eq!(words(tool, rule, windows), None, "{tool} {rule}");
+        }
+    }
+}
+
+/// A clipped rule would hide what it allows, and only an exact command is on screen in full.
+#[test]
+fn a_long_rule_is_offered_only_when_it_is_the_command_itself() {
+    let command = format!("echo {}", "x".repeat(70));
+    let label = |rule: &str, command: &str| {
+        let more = json!({ "permission_suggestions": [rules_of("Bash", Some(rule))] });
+        let kept = session_grant("Bash", json!({ "command": command }), more, "/work", false);
+        kept.map(|kept| kept.1)
+    };
+    let this = Some("Allow this command for this session".to_string());
+    assert_eq!(label(&command, &command), this);
+    assert_eq!(label("a\nb", "a\nb"), this);
+    assert_eq!(label(&format!("{command} *"), &command), None);
+    let starred = format!("{command} *");
+    assert_eq!(label(&starred, &starred), None, "it reaches further");
+}
+
+#[test]
+fn edits_for_the_session_stay_in_one_folder() {
+    let windows = "C:\\work\\app";
+    let here = Some((
+        "/**",
+        "Allow writing in this session's folder for this session",
+    ));
+    for (cwd, path, checked, expected) in [
+        (windows, "C:\\work\\app\\a.txt", "", here),
+        (windows, "c:/Work/app/src/deep/a.txt", "", here),
+        ("/work/app", "/work/app/src/a.txt", "", here),
+        // Its name only starts like the session's folder.
+        (
+            windows,
+            "C:\\work\\app2\\a.txt",
+            "workingDir",
+            Some((
+                "//c/work/app2/**",
+                "Allow writing in C:\\work\\app2 and everything below it for this session",
+            )),
+        ),
+        (
+            windows,
+            "c:/Users/x.txt",
+            "workingDir",
+            Some((
+                "//c/Users/**",
+                "Allow writing in c:/Users and everything below it for this session",
+            )),
+        ),
+        (
+            "/work/app",
+            "/Work/app/a.txt",
+            "workingDir",
+            Some((
+                "//Work/app/**",
+                "Allow writing in /Work/app and everything below it for this session",
+            )),
+        ),
+        (
+            windows,
+            "D:\\Side Notes (old)\\a.txt",
+            "workingDir",
+            Some((
+                "//d/Side Notes (old)/**",
+                "Allow writing in D:\\Side Notes (old) and everything below it for this session",
+            )),
+        ),
+        // A link inside the folder that leads out of it.
+        (windows, "C:\\work\\app\\link\\a.txt", "workingDir", None),
+        (windows, "C:\\a.txt", "workingDir", None),
+        ("/work/app", "/a.txt", "workingDir", None),
+        // As a pattern these name another folder.
+        (windows, "C:\\web\\[id]\\a.txt", "workingDir", None),
+        ("/work/app", "/web/a*/a.txt", "workingDir", None),
+        (windows, "\\\\server\\share\\a.txt", "workingDir", None),
+        ("/work/app", "//server/share/a.txt", "workingDir", None),
+        (windows, "C:\\work\\app\\..\\a.txt", "", None),
+        (windows, "C:\\work\\app\\.. \\a.txt", "", None),
+        (windows, "a.txt", "", None),
+        (windows, "C:a.txt", "", None),
+        // Protected, by the CLI's word or by name.
+        (windows, "C:\\work\\app\\.npmrc", "safetyCheck", None),
+        (windows, "C:\\work\\app\\.git\\config", "", None),
+        (windows, "C:\\work\\app\\.Claude\\settings.json", "", None),
+        (
+            "/work/app",
+            "/other/.git/hooks/pre-push",
+            "workingDir",
+            None,
+        ),
+        // The session's own folder may lie in one.
+        (
+            "/work/.claude/worktrees/a",
+            "/work/.claude/worktrees/a/b.txt",
+            "",
+            here,
+        ),
+    ] {
+        for name in ["Edit", "Write", "NotebookEdit"] {
+            let key = if name == "NotebookEdit" {
+                "notebook_path"
+            } else {
+                "file_path"
+            };
+            let more = json!({ "decision_reason_type": checked });
+            let kept = session_grant(name, json!({ key: path }), more, cwd, false);
+            let expected = expected.map(|(rule, label): (&str, &str)| {
+                (json!([rules_of("Edit", Some(rule))]), label.to_string())
+            });
+            assert_eq!(kept, expected, "{name} {path} in {cwd}");
+        }
+    }
+}
+
+/// A rule that is only an edit tool's name, or that names a drive, approves the whole disk.
+#[test]
+fn no_session_grant_ever_opens_a_whole_disk_for_edits() {
+    const EDITS: [&str; 3] = ["Edit", "Write", "NotebookEdit"];
+    let (posix, windows) = ("/work", "C:\\work");
+    for (cwd, file, rule) in [
+        (posix, "/work/a.txt", Some("/**")),
+        (posix, "/data/a.txt", Some("//data/**")),
+        (posix, "/work/.git/config", None),
+        (posix, "/a.txt", None),
+        (windows, "C:\\work\\a.txt", Some("/**")),
+        (windows, "C:\\data\\a.txt", Some("//c/data/**")),
+        (windows, "C:\\a.txt", None),
+        (windows, "D:/a.txt", None),
+    ] {
+        for asked in ["Edit", "Write", "NotebookEdit", "Bash", "Read", "mcp__s__t"] {
+            let expected = rule.filter(|_| EDITS.contains(&asked));
+            let expected = expected.map(|rule| json!([rules_of("Edit", Some(rule))]));
+            for tool in EDITS {
+                for content in [None, Some("**"), Some("/**"), Some("//**"), Some("//")] {
+                    for accepts_edits in [false, true] {
+                        let input = json!({ "command": "x", "file_path": file });
+                        let more = json!({ "permission_suggestions": [
+                            { "type": "setMode", "mode": "acceptEdits", "destination": "session" },
+                            rules_of("Bash", Some("x")), rules_of(tool, content)] });
+                        let kept = session_grant(asked, input, more, cwd, accepts_edits);
+                        let kept = kept.map(|kept| kept.0);
+                        assert_eq!(kept, expected, "{asked} {file}: {tool} {content:?}");
+                    }
+                }
+            }
+        }
+    }
+    // On Windows the CLI's `//c/**` is a whole drive.
+    let more = json!({ "permission_suggestions": [rules_of("Edit", Some("//c/**"))] });
+    let input = json!({ "command": "x" });
+    assert_eq!(session_grant("Bash", input, more, windows, false), None);
+}
+
+#[test]
+fn a_rule_the_cli_wont_keep_is_not_offered() {
+    let more = json!({ "suppress_always_allow_rule": true, "permission_suggestions": [
+        { "type": "addRules", "rules": [{ "toolName": "Bash" }], "behavior": "allow" }] });
+    let mut played = started();
+    let request = asked(&mut played, ask("Bash", json!({ "command": "x" }), more));
+    assert_eq!(request["options"].as_array().unwrap().len(), 2);
+    // An option that wasn't offered allows nothing, and the request stays open.
+    assert!(played
+        .mapper
+        .reply("r", &approve(tools::ALLOW_SESSION))
+        .is_err());
+    assert!(played.mapper.reply("r", &approve("anything")).is_err());
+    assert!(played
+        .mapper
+        .reply("r", &approve(tools::ALLOW_ONCE))
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn a_decline_carries_the_users_words() {
+    let decline = |reply: Reply| {
+        let mut played = started();
+        played.json(assistant("m", bash("t", "x")));
+        played.json(ask("Bash", json!({ "command": "x" }), json!({})));
+        let answer = answer_of(played.mapper.reply("turn/r", &reply).unwrap());
+        assert_eq!(answer["behavior"], "deny");
+        assert!(answer.get("interrupt").is_none(), "the turn goes on");
+        played.json(failed_result("t", "declined"));
+        assert_eq!(tool_status(&played.item("t")), ToolStatus::Declined);
+        answer["message"].as_str().unwrap().to_string()
+    };
+    let words = "The user declined this. Don't try another way to do the same thing.";
+    assert_eq!(decline(Reply::Decline { feedback: None }), words);
+    assert_eq!(decline(Reply::Skip), words);
+    // The option of the request says the same as the button beside it.
+    assert_eq!(decline(approve(tools::DECLINE)), words);
+    let feedback = Some("  use pnpm ".into());
+    assert_eq!(
+        decline(Reply::Decline { feedback }),
+        format!("{words} They said: use pnpm")
+    );
+}
+
+#[test]
+fn a_request_that_closed_takes_no_reply() {
+    let mut played = started();
+    let request = || ask("Bash", json!({ "command": "x" }), json!({}));
+    played.json(request());
+    assert!(played
+        .mapper
+        .reply("r", &approve(tools::ALLOW_ONCE))
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        played
+            .mapper
+            .reply("r", &approve(tools::ALLOW_ONCE))
+            .unwrap(),
+        None
+    );
+
+    played.json(request());
+    let cancel = json!({ "type": "control_cancel_request", "request_id": "r" });
+    let gone = json!({ "kind": "requestGone", "requestId": "r" });
+    assert_eq!(played.json(cancel), std::slice::from_ref(&gone));
+    assert_eq!(
+        played
+            .mapper
+            .reply("r", &approve(tools::ALLOW_ONCE))
+            .unwrap(),
+        None
+    );
+
+    played.json(request());
+    let events = played.json(result(json!({})));
+    assert_eq!(events[0], gone, "the turn that asked is over");
+    assert_eq!(
+        played
+            .mapper
+            .reply("r", &approve(tools::ALLOW_ONCE))
+            .unwrap(),
+        None
+    );
+}
+
+/// Only a background subagent goes on after the turn, and so does what it asks.
+#[test]
+fn a_background_subagents_request_outlives_the_turn() {
+    let started_as = |background: bool| {
+        json!({ "type": "system", "subtype": "task_started", "task_id": "k", "tool_use_id": "agent",
+            "is_backgrounded": background })
+    };
+    for (start, stays) in [
+        (Some(started_as(true)), true),
+        (Some(started_as(false)), false),
+        // Nobody can tell, and the CLI may be waiting.
+        (None, true),
+    ] {
+        let mut played = started();
+        played.json(assistant("m", tool("agent", "Agent", json!({}))));
+        start.into_iter().for_each(|frame| drop(played.json(frame)));
+        let more = json!({ "agent_id": "k" });
+        played.json(ask("Bash", json!({ "command": "x" }), more));
+        let events = played.json(result(json!({})));
+        let gone = events.iter().any(|event| event["kind"] == "requestGone");
+        assert_eq!(gone, !stays, "{events:?}");
+        let reply = played.mapper.reply("r", &approve(tools::ALLOW_ONCE));
+        assert_eq!(reply.unwrap().is_some(), stays);
+    }
+}
+
+/// The CLI cancels such a request itself; this is for the one it doesn't.
+#[test]
+fn what_a_subagent_asked_ends_with_it() {
+    let task = |subtype: &str, more: Value| {
+        let mut frame =
+            json!({ "type": "system", "subtype": subtype, "task_id": "k", "tool_use_id": "agent" });
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        frame
+    };
+    let ended = |status: &str| task("task_notification", json!({ "status": status }));
+    let live = json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": [] });
+    let background = json!({ "is_backgrounded": true });
+    let front = json!({ "is_backgrounded": false });
+    let report = tool_result(
+        "agent",
+        json!([]),
+        json!({ "status": "completed", "content": [] }),
+    );
+    for (start, end) in [
+        (background.clone(), ended("stopped")),
+        (background.clone(), ended("completed")),
+        (background, live),
+        (front, report),
+    ] {
+        let mut played = started();
+        played.json(assistant("m", tool("agent", "Agent", json!({}))));
+        played.json(task("task_started", start));
+        let mut others = ask("Bash", json!({ "command": "y" }), json!({}));
+        others["request_id"] = json!("main");
+        played.json(others);
+        played.json(ask(
+            "Bash",
+            json!({ "command": "x" }),
+            json!({ "agent_id": "k" }),
+        ));
+        let events = played.json(end.clone());
+        let gone: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["kind"] == "requestGone")
+            .map(|event| &event["requestId"])
+            .collect();
+        assert_eq!(gone, ["r"], "{end}");
+        let [answer] = &played.written[..] else {
+            panic!("{end}: {:?}", played.written)
+        };
+        assert_eq!(answer["response"]["request_id"], "r");
+        assert_eq!(answer["response"]["response"]["behavior"], "deny");
+        let reply = |played: &mut Played, id: &str| {
+            let once = approve(tools::ALLOW_ONCE);
+            played.mapper.reply(id, &once).unwrap().is_some()
+        };
+        assert!(!reply(&mut played, "r"));
+        assert!(reply(&mut played, "main"), "the main thread's own stays");
+    }
+}
+
+/// Its task has no name yet, and the call it asked about is known to be its own.
+#[test]
+fn what_an_unnamed_subagent_asked_ends_with_it_too() {
+    let mut played = started();
+    played.json(assistant("m", tool("agent", "Agent", json!({}))));
+    let mut child = assistant("m2", bash("t", "x"));
+    child["parent_tool_use_id"] = json!("agent");
+    played.json(child);
+    let more = json!({ "agent_id": "k" });
+    played.json(ask("Bash", json!({ "command": "x" }), more));
+    let events = played.json(failed_result("agent", "It broke"));
+    let gone = json!({ "kind": "requestGone", "requestId": "r" });
+    assert!(events.contains(&gone), "{events:?}");
+}
+
+/// One the CLI cancelled by itself gets no second answer.
+#[test]
+fn a_cancelled_request_of_a_stopped_subagent_is_told_once() {
+    let mut played = started();
+    played.json(assistant("m", tool("agent", "Agent", json!({}))));
+    played.json(
+        json!({ "type": "system", "subtype": "task_started", "task_id": "k",
+        "tool_use_id": "agent", "is_backgrounded": true }),
+    );
+    let more = json!({ "agent_id": "k" });
+    played.json(ask("Bash", json!({ "command": "x" }), more));
+    played.json(json!({ "type": "control_cancel_request", "request_id": "r" }));
+    let events = played.json(
+        json!({ "type": "system", "subtype": "task_notification", "task_id": "k",
+        "tool_use_id": "agent", "status": "stopped" }),
+    );
+    assert!(events.iter().all(|event| event["kind"] != "requestGone"));
+    assert_eq!(played.written, [] as [Value; 0]);
+}
+
+/// Ordinary words and paths among a server's arguments stay readable.
+#[test]
+fn no_text_shows_a_servers_secret() {
+    let mut linear = server("linear");
+    linear.0.args = ["main", "true", "C:\\work", "--key=hush-hush"]
+        .map(String::from)
+        .into();
+    let mut played = Played::new(Setup {
+        secrets: Secrets::of(None, &[linear]),
+        ..setup()
+    });
+    let said = "true: the main branch in C:\\work has hush-hush";
+    let shown = "true: the main branch in C:\\work has [hidden]";
+    played.mapper.begin_turn("u1").unwrap();
+    let text = |item: Item| match item {
+        Item::Tool { output, .. } => output.unwrap().text,
+        other => panic!("{other:?}"),
+    };
+    played.json(assistant("m", tool("t", "mcp__linear__get", json!({}))));
+    played.json(tool_result("t", json!(said), Value::Null));
+    assert_eq!(text(played.item("t")), shown);
+    let warning = json!({ "type": "system", "subtype": "informational", "level": "warning", "content": said });
+    assert_eq!(
+        played.json(warning),
+        [note("cli", &format!("Claude Code: {shown}"))]
+    );
+    let failed = json!({ "is_error": true, "result": said, "user_message_uuids": ["u1"] });
+    let events = played.json(result(failed));
+    assert_eq!(events.last().unwrap()["error"], shown);
+    // Only a server's results: the user reads a file as it is.
+    let mut played = started();
+    played.json(assistant("m", bash("t", "cat a")));
+    played.json(tool_result("t", json!(said), Value::Null));
+    assert_eq!(text(played.item("t")), said);
+}
+
+#[test]
+fn a_reading_session_shows_only_what_reads() {
+    for access in [Access::Research, Access::Plan] {
+        for (name, _) in PLACED {
+            if ["ExitPlanMode", "EnterPlanMode", "AskUserQuestion"].contains(name) {
+                continue;
+            }
+            let mut played = Played::new(Setup { access, ..setup() });
+            let input =
+                json!({ "file_path": "/a", "pattern": "x", "query": "x", "url": "https://a.test" });
+            let events = played.json(ask(name, input, json!({})));
+            let shown = events[0]["kind"] == "request";
+            let reads = [
+                "Read",
+                "Grep",
+                "Glob",
+                "WebSearch",
+                "WebFetch",
+                "mcp__linear__get_issue",
+            ];
+            assert_eq!(shown, reads.contains(name), "{name}");
+            if !shown {
+                assert_eq!(events[0]["code"], "readOnly");
+                assert_eq!(
+                    played.written[0]["response"]["response"]["behavior"],
+                    "deny"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_plan_reaches_the_user_and_is_never_started() {
+    let mut played = started();
+    let plan = "Intro\n\n## Rename the flag\n\nDo it.";
+    let events = played.json(ask("ExitPlanMode", json!({ "plan": plan }), json!({})));
+    assert_eq!(
+        events,
+        [
+            json!({ "kind": "item", "item": { "type": "plan", "id": "t", "title": "Rename the flag",
+            "markdown": plan, "state": "ready", "missingPaths": [] } })
+        ]
+    );
+    let answer = &played.written[0]["response"]["response"];
+    assert_eq!(answer["behavior"], "deny");
+    assert_eq!(
+        answer["message"],
+        "The plan is with the user in GitDesktop. Don't start on it. End your turn now and wait \
+         for their reply."
+    );
+    let untitled = played.json(ask("ExitPlanMode", json!({ "plan": "Do it." }), json!({})));
+    assert_eq!(untitled[0]["item"]["title"], "Plan");
+    assert_eq!(
+        played.json(ask("EnterPlanMode", json!({}), json!({}))),
+        [] as [Value; 0]
+    );
+    let answer = &played.written[2]["response"]["response"];
+    assert_eq!(
+        answer,
+        &json!({ "behavior": "deny", "message": "Plan in your reply instead." })
+    );
+}
+
+#[test]
+fn a_request_nobody_knows_is_answered_too() {
+    let mut played = started();
+    for subtype in ["elicitation", "future_thing"] {
+        played.json(json!({ "type": "control_request", "request_id": "r", "request": { "subtype": subtype } }));
+    }
+    let answers: Vec<_> = played
+        .written
+        .iter()
+        .map(|message| &message["response"])
+        .collect();
+    assert_eq!(answers[0]["response"], json!({ "action": "decline" }));
+    assert_eq!(answers[1]["subtype"], "error");
+}
+
+#[test]
+fn a_kind_of_request_nobody_knows_is_noted_once() {
+    let mut played = started();
+    let request = |subtype: &str| json!({ "type": "control_request", "request_id": "r", "request": { "subtype": subtype } });
+    let mut notes = |subtype: &str| played.json(request(subtype)).len();
+    assert_eq!(
+        [
+            "future_a",
+            "future_a",
+            "elicitation",
+            "future_b",
+            "future_a",
+            "elicitation"
+        ]
+        .map(&mut notes),
+        [1, 0, 1, 1, 0, 0]
+    );
+    assert_eq!(played.written.len(), 6, "each one is still answered");
+}
+
+#[test]
+fn an_attached_file_is_read_without_asking() {
+    let mut played = started();
+    let path = PathBuf::from("/attachments/a1");
+    played.mapper.allow_read(path);
+    let read = |path: &str| ask("Read", json!({ "file_path": path }), json!({}));
+    assert_eq!(played.json(read("/attachments/a1")), [] as [Value; 0]);
+    let answer = &played.written[0]["response"]["response"];
+    assert_eq!(
+        answer,
+        &json!({ "behavior": "allow", "updatedInput": { "file_path": "/attachments/a1" } })
+    );
+    assert_eq!(
+        asked(&mut played, read("/attachments/a2"))["action"],
+        "other"
+    );
+    let write = ask(
+        "Write",
+        json!({ "file_path": "/attachments/a1" }),
+        json!({}),
+    );
+    assert_eq!(asked(&mut played, write)["action"], "edit");
+}
+
+// ----------------------------------------------------------------- questions
+
+fn questions() -> Value {
+    json!({ "questions": [
+        { "question": "Which?", "header": "H", "multiSelect": true, "options": [
+            { "label": "Tabs (Recommended)", "description": "Wide" }, { "label": "Spaces" },
+            { "label": "Both (Recommended)" }, { "label": "Both" }] },
+        { "question": "Why?", "options": [] }] })
+}
+
+#[test]
+fn a_question_shows_every_option() {
+    let request = asked(
+        &mut started(),
+        ask("AskUserQuestion", questions(), json!({})),
+    );
+    assert_eq!(
+        request,
+        json!({ "type": "question", "id": "r", "turnId": "", "itemId": "t", "at": NOW, "blocking": true,
+            "questions": [
+                { "id": "0", "text": "Which?", "multi": true, "allowText": true, "options": [
+                    { "label": "Tabs", "detail": "Wide", "recommended": true },
+                    { "label": "Spaces", "recommended": false },
+                    // Without its ending it would read like the next one.
+                    { "label": "Both (Recommended)", "recommended": true },
+                    { "label": "Both", "recommended": false }] },
+                { "id": "1", "text": "Why?", "multi": false, "allowText": true, "options": [] }] })
+    );
+}
+
+#[test]
+fn answers_go_back_in_the_clis_own_words() {
+    let reply = |frame: Value, reply: Reply| {
+        let mut played = Played::new(setup());
+        played.json(frame);
+        played.json(ask("AskUserQuestion", questions(), json!({})));
+        let answer = answer_of(played.mapper.reply("r", &reply).unwrap());
+        assert_eq!(answer["behavior"], "allow");
+        let input = &answer["updatedInput"];
+        assert_eq!(input["questions"], questions()["questions"]);
+        (input["answers"].clone(), input["annotations"].clone())
+    };
+    let answers = |answers: &[(&str, &[&str], Option<&str>)]| Reply::Answer {
+        answers: answers
+            .iter()
+            .map(|(id, labels, text)| Answer {
+                question_id: id.to_string(),
+                labels: labels.iter().map(|label| label.to_string()).collect(),
+                text: text.map(String::from),
+            })
+            .collect(),
+    };
+    let skipped = "The user skipped this question";
+    let mark = json!({ "unanswered": "skipped" });
+    assert_eq!(
+        reply(
+            init(),
+            answers(&[
+                ("0", &["Tabs", "Both"], None),
+                ("1", &[], Some(" because "))
+            ])
+        ),
+        (
+            json!({ "Which?": "Tabs (Recommended), Both", "Why?": "because" }),
+            Value::Null
+        )
+    );
+    assert_eq!(
+        reply(init(), answers(&[("0", &["Spaces"], Some("mostly"))])),
+        (
+            json!({ "Which?": "Spaces, mostly", "Why?": skipped }),
+            json!({ "Why?": mark })
+        )
+    );
+    let all = json!({ "Which?": skipped, "Why?": skipped });
+    assert_eq!(
+        reply(init(), Reply::Skip),
+        (all.clone(), json!({ "Which?": mark, "Why?": mark }))
+    );
+    // A CLI that can't tell a skip from an answer gets the words alone.
+    let old = json!({ "type": "system", "subtype": "init", "session_id": "s" });
+    assert_eq!(reply(old, Reply::Skip), (all, Value::Null));
+}
+
+#[test]
+fn a_reply_of_the_wrong_kind_leaves_the_request_open() {
+    let mut played = started();
+    played.json(ask("AskUserQuestion", questions(), json!({})));
+    assert!(played
+        .mapper
+        .reply("r", &approve(tools::ALLOW_ONCE))
+        .is_err());
+    assert!(played.mapper.reply("r", &Reply::Unknown).is_err());
+    assert!(played.mapper.reply("r", &Reply::Skip).unwrap().is_some());
+    played.json(ask("Bash", json!({ "command": "x" }), json!({})));
+    let answers = Reply::Answer {
+        answers: Vec::new(),
+    };
+    assert!(played.mapper.reply("r", &answers).is_err());
+    assert!(played.mapper.reply("r", &Reply::Unknown).is_err());
+}
+
+// ----------------------------------------------------------------- launch flags
+
+fn settings(access: Access, permission: Permission) -> TurnSettings {
+    TurnSettings {
+        model: String::new(),
+        effort: String::new(),
+        access,
+        permission,
+        cwd: PathBuf::from("/work"),
+        mcp: Vec::new(),
+        kept: Default::default(),
+    }
+}
+
+fn server(name: &str) -> ResolvedMcp {
+    let spec = json!({ "id": name, "name": name, "transport": "stdio", "command": "x" });
+    ResolvedMcp(serde_json::from_value(spec).unwrap())
+}
+
+const ACCESSES: [Access; 3] = [Access::Research, Access::Plan, Access::Edit];
+const PERMISSIONS: [Permission; 4] = [
+    Permission::AskAll,
+    Permission::EditFreely,
+    Permission::Auto,
+    Permission::Full,
+];
+
+#[test]
+fn launch_flags_hold_each_access_and_permission() {
+    let always = "-p --input-format stream-json --output-format stream-json --verbose \
+                  --include-partial-messages --replay-user-messages --permission-prompt-tool stdio \
+                  --strict-mcp-config --tools";
+    let edit_tools = "Read,Grep,Glob,LSP,Edit,Write,NotebookEdit,Bash,PowerShell,Monitor,TaskStop,\
+                      WebSearch,WebFetch,Agent,Skill,AskUserQuestion,ToolSearch,ListMcpResourcesTool,\
+                      ReadMcpResourceTool,TaskCreate,TaskUpdate,TaskGet,TaskList";
+    for access in ACCESSES {
+        for permission in PERMISSIONS {
+            let rest = match (access, permission) {
+                (Access::Research, _) => {
+                    "Read,Grep,Glob,WebSearch,WebFetch,AskUserQuestion --setting-sources user \
+                     --permission-mode default --allowedTools WebSearch,WebFetch"
+                        .to_string()
+                }
+                (Access::Plan, _) => "Read,Grep,Glob,AskUserQuestion --setting-sources user \
+                                      --permission-mode default"
+                    .to_string(),
+                (_, Permission::AskAll) => format!("{edit_tools} --permission-mode default"),
+                (_, Permission::EditFreely) => {
+                    format!("{edit_tools} --permission-mode acceptEdits")
+                }
+                (_, Permission::Auto) => format!("{edit_tools} --permission-mode auto"),
+                (_, _) => format!("{edit_tools} --permission-mode bypassPermissions"),
+            };
+            let expected = format!("{always} {rest} --thinking-display summarized");
+            let args = launch_args(&settings(access, permission), Start::New, None, &[]).unwrap();
+            assert_eq!(args.join(" "), expected, "{access:?} {permission:?}");
+            assert!(args.iter().all(|arg| !arg.contains("skip-permissions")));
+        }
+    }
+}
+
+/// The names are the ones `places` guards for the agents whose edits the driver answers.
+#[test]
+fn a_session_that_edits_is_told_which_files_to_ask_about() {
+    use crate::live::places::{guarded_names, Hooks};
+    let rules = |hooks: Hooks| super::protocol::ask_rules(&hooks);
+    let plain = rules(Hooks::Elsewhere);
+    assert_eq!(plain.len(), 2 * guarded_names().count());
+    for name in [".husky", ".codex", "opencode.json", ".github/hooks"] {
+        for rule in [format!("Edit(**/{name})"), format!("Edit(**/{name}/**)")] {
+            assert!(plain.contains(&rule), "{rule}");
+        }
+    }
+    // A name can hold what a rule reads as a pattern, or as its own end.
+    let own = rules(Hooks::Inside("tools/my hooks (old) [1]".into()));
+    let of_hooks = [
+        "Edit(**/tools/my hooks ?old? ?1?)",
+        "Edit(**/tools/my hooks ?old? ?1?/**)",
+    ];
+    assert_eq!(own[plain.len()..], of_hooks);
+    for hooks in [Hooks::Unknown, Hooks::Inside(String::new())] {
+        assert_eq!(rules(hooks)[plain.len()..], ["Edit(**)"]);
+    }
+
+    let ask = ["Edit(**/.husky)".to_string()];
+    let wanted = json!({ "permissions": { "ask": ask } });
+    for access in ACCESSES {
+        for permission in PERMISSIONS {
+            let settings = settings(access, permission);
+            let args = launch_args(&settings, Start::Resume("s1"), None, &ask).unwrap();
+            let at = args.iter().position(|arg| arg == "--settings");
+            let given = at.map(|at| serde_json::from_str::<Value>(&args[at + 1]).unwrap());
+            // At full access a rule would ask all the same.
+            let guards = access == Access::Edit && permission != Permission::Full;
+            assert_eq!(
+                given,
+                guards.then(|| wanted.clone()),
+                "{access:?} {permission:?}"
+            );
+        }
+    }
+}
+
+/// Rules given at the start hold for good, so a process that may go to full access gets them
+/// by a message.
+#[test]
+fn a_process_started_in_full_access_gets_its_rules_with_the_permission() {
+    use Permission::{AskAll, Auto, EditFreely, Full};
+    let ask = ["Edit(**/.husky)".to_string()];
+    let steps = |from, to, started_full| -> Vec<String> {
+        let (from, to) = (settings(Access::Edit, from), settings(Access::Edit, to));
+        let steps = changes(&from, &to, started_full, &ask).unwrap().unwrap();
+        let told = |step: &Step| match step {
+            Step::AskAbout(rules) => format!("{} rules", rules.len()),
+            Step::Permission(_, mode) => mode.to_string(),
+            other => format!("{other:?}"),
+        };
+        steps.iter().map(told).collect()
+    };
+    for (next, mode) in [
+        (AskAll, "default"),
+        (EditFreely, "acceptEdits"),
+        (Auto, "auto"),
+    ] {
+        assert_eq!(steps(Full, next, true), ["1 rules", mode]);
+        assert_eq!(steps(next, Full, true), ["bypassPermissions", "0 rules"]);
+    }
+    assert_eq!(steps(EditFreely, AskAll, true), ["default"]);
+    assert_eq!(steps(EditFreely, AskAll, false), ["default"], "it has them");
+    let sent = Step::AskAbout(ask.to_vec()).request();
+    let settings = json!({ "permissions": { "ask": ask } });
+    assert_eq!(
+        sent,
+        json!({ "subtype": "apply_flag_settings", "settings": settings })
+    );
+}
+
+#[test]
+fn an_unknown_setting_starts_nothing() {
+    for permission in PERMISSIONS {
+        let settings = settings(Access::Unknown, permission);
+        assert!(launch_args(&settings, Start::New, None, &[]).is_err());
+    }
+    for access in ACCESSES {
+        let settings = settings(access, Permission::Unknown);
+        assert!(launch_args(&settings, Start::New, None, &[]).is_err());
+    }
+}
+
+#[test]
+fn optional_flags_follow_the_settings() {
+    let with = |access: Access, start: Start<'_>, appended: Option<&str>| {
+        let settings = TurnSettings {
+            model: " opus ".into(),
+            effort: "high".into(),
+            mcp: vec![server("linear"), server("sentry")],
+            ..settings(access, Permission::AskAll)
+        };
+        launch_args(&settings, start, appended, &[]).unwrap()
+    };
+    let after = |args: &[String], flag: &str| {
+        let at = args.iter().position(|arg| arg == flag)?;
+        args.get(at + 1).cloned()
+    };
+    let research = with(Access::Research, Start::New, Some("Be kind.\nTwice."));
+    assert_eq!(after(&research, "--model").as_deref(), Some("opus"));
+    assert_eq!(after(&research, "--effort").as_deref(), Some("high"));
+    let tools = after(&research, "--tools").unwrap();
+    assert!(
+        tools.ends_with("AskUserQuestion,mcp__linear,mcp__sentry"),
+        "{tools}"
+    );
+    assert_eq!(
+        after(&research, "--append-system-prompt").as_deref(),
+        Some("Be kind.\nTwice.")
+    );
+    let plan = with(Access::Plan, Start::Resume("s1"), Some("dropped"));
+    assert_eq!(after(&plan, "--resume").as_deref(), Some("s1"));
+    assert!(!plan.contains(&"--append-system-prompt".to_string()));
+    let edit = with(Access::Edit, Start::New, None);
+    assert_eq!(after(&edit, "--allowedTools"), None);
+
+    let copy = |through: Option<&'static str>| {
+        let args = with(
+            Access::Edit,
+            Start::Copy {
+                from: "s1",
+                through,
+            },
+            None,
+        );
+        let at = args.iter().position(|arg| arg == "--resume").unwrap();
+        args[at..].join(" ")
+    };
+    assert_eq!(
+        copy(Some("m9")),
+        "--resume s1 --resume-session-at m9 --fork-session"
+    );
+    assert_eq!(copy(None), "--resume s1 --fork-session");
+}
+
+/// A server's tool asks at every access level: the flag that lets one exist is not the flag
+/// that lets it run.
+#[test]
+fn no_launch_names_a_server_among_the_allowed_tools() {
+    for access in ACCESSES {
+        for permission in PERMISSIONS {
+            let settings = TurnSettings {
+                mcp: vec![server("linear"), server("sentry")],
+                ..settings(access, permission)
+            };
+            for start in [Start::New, Start::Resume("s1")] {
+                let args = launch_args(&settings, start, None, &[]).unwrap();
+                let naming: Vec<_> = args
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, arg)| arg.contains("linear") || arg.contains("sentry"))
+                    .map(|(at, _)| args[at - 1].as_str())
+                    .collect();
+                let expected: &[&str] = match access {
+                    Access::Edit => &[],
+                    _ => &["--tools"],
+                };
+                assert_eq!(naming, expected, "{access:?} {permission:?}");
+            }
+        }
+    }
+}
+
+fn launch(program: &str) -> Launch {
+    Launch {
+        program: PathBuf::from(program),
+        args: Vec::new(),
+        env: Vec::new(),
+        cwd: PathBuf::new(),
+        container: None,
+    }
+}
+
+#[test]
+fn instructions_stay_off_a_command_line_that_cant_hold_them() {
+    let can = |program: &str, text: &str| protocol::can_append(&launch(program), text);
+    assert!(can("claude.exe", "a\nb"));
+    assert!(can("/usr/local/bin/claude", "a\nb"));
+    assert!(!can("claude.cmd", "a"));
+    assert!(!can("claude.BAT", "a"));
+    assert!(!can("claude.exe", &"x".repeat(16_001)));
+}
+
+#[test]
+fn a_cli_of_unknown_version_promises_nothing() {
+    assert!(!preview(Agent::Claude, None, Access::Edit).live);
+}
+
+#[test]
+fn versions_compare_by_number() {
+    for (version, live) in [
+        ("2.1.295 (Claude Code)", false),
+        ("2.1.296", true),
+        ("2.1.354 (Claude Code)", true),
+        ("2.2.0", true),
+        ("3.0.0-beta.1", true),
+        ("1.9.999", false),
+        ("", false),
+        ("claude", false),
+        ("2.1", false),
+    ] {
+        assert_eq!(supports_live(version), live, "{version}");
+        assert_eq!(
+            preview(Agent::Claude, Some(version), Access::Edit).live,
+            live,
+            "{version}"
+        );
+    }
+}
+
+// ----------------------------------------------------------------- messages
+
+#[test]
+fn a_message_goes_out_as_written() {
+    let message = protocol::user_message("u", vec![protocol::text_block("/clear @file")]);
+    assert_eq!(
+        message,
+        json!({ "type": "user", "message": { "role": "user", "content": [
+            { "type": "text", "text": "/clear @file" }] },
+            "parent_tool_use_id": null, "uuid": "u", "client_composed": true })
+    );
+    assert_eq!(protocol::copy_message("u")["shouldQuery"], false);
+}
+
+#[test]
+fn a_file_goes_in_by_what_it_holds() {
+    let kind = |bytes: &[u8]| {
+        let block = protocol::attachment_block("a1", bytes)?;
+        let mime = block["source"]["media_type"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        Some((block["type"].as_str().unwrap().to_string(), mime))
+    };
+    let image = |mime: &str| Some(("image".to_string(), mime.to_string()));
+    assert_eq!(kind(b"\x89PNG\r\n\x1a\nrest"), image("image/png"));
+    assert_eq!(kind(b"\xff\xd8\xff\xe0"), image("image/jpeg"));
+    assert_eq!(kind(b"GIF89a"), image("image/gif"));
+    assert_eq!(kind(b"RIFF\x01\x02\x03\x04WEBPVP8"), image("image/webp"));
+    assert_eq!(
+        kind(b"%PDF-1.7"),
+        Some(("document".into(), "application/pdf".into()))
+    );
+    let text = protocol::attachment_block("notes.txt", "héllo".as_bytes()).unwrap();
+    assert_eq!(
+        text,
+        json!({ "type": "text", "text": "Attached file notes.txt:\nhéllo" })
+    );
+    assert_eq!(kind(b"RIFF\x01\x02\x03\x04WAVE\x00"), None);
+    assert_eq!(kind(b"a\0b"), None);
+    assert_eq!(kind(b"\xff\xfe"), None, "not UTF-8");
+    assert!(kind(&vec![b'a'; 256 * 1024]).is_some());
+    assert_eq!(kind(&vec![b'a'; 256 * 1024 + 1]), None);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(3_932_160, 0);
+    assert!(kind(&png).is_some());
+    png.push(0);
+    assert_eq!(kind(&png), None);
+}
+
+#[tokio::test]
+async fn a_file_that_cant_be_read_stops_the_message() {
+    let folder = tempfile::tempdir().unwrap();
+    let text = folder.path().join("a1");
+    let binary = folder.path().join("a2");
+    std::fs::write(&text, "hi").unwrap();
+    std::fs::write(&binary, [0u8, 1]).unwrap();
+    let paths = [text.clone(), binary.clone()];
+    let (blocks, by_path) = super::process::attachments(&paths).await.unwrap();
+    assert_eq!(blocks[0], protocol::text_block("Attached file a1:\nhi"));
+    let line = format!("Attached file: {}", binary.display());
+    assert_eq!(blocks[1], protocol::text_block(&line));
+    assert_eq!(by_path, [binary]);
+    let missing = [text, folder.path().join("a3")];
+    for unreadable in [missing.to_vec(), vec![folder.path().into()]] {
+        let error = super::process::attachments(&unreadable).await.unwrap_err();
+        assert_eq!(error.to_string(), "An attached file couldn't be read.");
+    }
+}
+
+// ----------------------------------------------------------------- settings changes
+
+#[test]
+fn a_change_reaches_a_running_process_where_it_can() {
+    use Permission::{AskAll, Auto, EditFreely, Full};
+    let from = settings(Access::Edit, EditFreely);
+    let to = |change: fn(&mut TurnSettings)| {
+        let mut next = from.clone();
+        change(&mut next);
+        next
+    };
+    let steps = |next: &TurnSettings| {
+        let steps = changes(&from, next, false, &[]).unwrap()?;
+        Some(steps.iter().map(Step::request).collect::<Vec<_>>())
+    };
+    assert_eq!(steps(&from), Some(Vec::new()));
+    for reopen in [
+        to(|s| s.access = Access::Plan),
+        to(|s| s.cwd = "/other".into()),
+        to(|s| s.mcp = vec![server("linear")]),
+        to(|s| s.permission = Full),
+        // A live change beside one that isn't sends nothing.
+        to(|s| (s.model, s.access) = ("opus".into(), Access::Plan)),
+    ] {
+        assert_eq!(steps(&reopen), None, "{reopen:?}");
+    }
+    let mode = |mode: &str| json!({ "subtype": "set_permission_mode", "mode": mode });
+    let model = |model: &str| json!({ "subtype": "set_model", "model": model });
+    assert_eq!(
+        steps(&to(|s| s.permission = AskAll)),
+        Some(vec![mode("default")])
+    );
+    assert_eq!(
+        steps(&to(|s| s.permission = Auto)),
+        Some(vec![mode("auto")])
+    );
+    assert_eq!(
+        steps(&to(|s| s.model = "opus".into())),
+        Some(vec![model("opus")])
+    );
+    let effort = |level: Value| json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": level } });
+    assert_eq!(
+        steps(&to(|s| s.effort = "high".into())),
+        Some(vec![effort(json!("high"))])
+    );
+
+    let named = TurnSettings {
+        model: "opus".into(),
+        effort: "high".into(),
+        ..from.clone()
+    };
+    let back = changes(&named, &from, false, &[]).unwrap().unwrap();
+    let back: Vec<_> = back.iter().map(Step::request).collect();
+    assert_eq!(back, [model("default"), effort(Value::Null)]);
+
+    // A process that was started in full access may go back to it.
+    let full = settings(Access::Edit, Full);
+    assert_eq!(changes(&from, &full, true, &[]).unwrap().unwrap().len(), 2);
+    // A model switch can end auto mode, so it is set again.
+    let auto = settings(Access::Edit, Auto);
+    let next = TurnSettings {
+        model: "opus".into(),
+        ..auto.clone()
+    };
+    assert_eq!(changes(&auto, &next, false, &[]).unwrap().unwrap().len(), 2);
+    // At plan access every permission is the same mode.
+    let plan = settings(Access::Plan, AskAll);
+    let next = settings(Access::Plan, Full);
+    assert_eq!(changes(&plan, &next, false, &[]).unwrap(), Some(Vec::new()));
+    assert!(changes(
+        &from,
+        &settings(Access::Edit, Permission::Unknown),
+        false,
+        &[]
+    )
+    .is_err());
+}
+
+#[test]
+fn the_newest_reported_mode_is_the_one_that_counts() {
+    let mut played = Played::new(setup());
+    assert!(
+        !played.mapper.mode_drifted("auto"),
+        "nothing was reported yet"
+    );
+    played.mapper.mode_applied("auto");
+    assert!(!played.mapper.mode_drifted("auto"));
+    let mode = |mode: &str| json!({ "type": "system", "subtype": "status", "status": null, "permissionMode": mode });
+    played.json(mode("default"));
+    assert!(played.mapper.mode_drifted("auto"));
+    played.json(mode("auto"));
+    assert!(!played.mapper.mode_drifted("auto"));
+    played.json(mode("manual"));
+    assert!(!played.mapper.mode_drifted("default"), "its other name");
+}
+
+#[test]
+fn auto_is_offered_only_for_a_model_that_has_it() {
+    let models = json!([
+        { "value": "default", "resolvedModel": "claude-opus-5-6", "supportsAutoMode": true },
+        { "value": "haiku", "resolvedModel": "claude-haiku-5-5", "supportsAutoMode": false },
+        { "value": "old" }]);
+    let takes = |model: &str| protocol::model_takes_auto(&models, model);
+    assert_eq!(
+        ["", "default", "claude-opus-5-6", "haiku", "old", "unlisted"].map(takes),
+        [true, true, true, false, false, false]
+    );
+    assert!(!protocol::model_takes_auto(&Value::Null, ""));
+    let offered = |auto: Option<bool>| super::capabilities(Access::Edit, true, auto, false, false);
+    let has_auto = |auto| offered(auto).permissions.contains(&Permission::Auto);
+    assert_eq!(
+        [None, Some(false), Some(true)].map(has_auto),
+        [false, false, true]
+    );
+}
+
+#[test]
+fn every_missing_feature_has_its_sentence() {
+    for access in ACCESSES {
+        for on_host in [true, false] {
+            let capabilities = super::capabilities(access, on_host, Some(false), true, true);
+            let told = |feature: &str| {
+                capabilities
+                    .notes
+                    .iter()
+                    .any(|note| note.feature == feature)
+            };
+            let wire = serde_json::to_value(&capabilities).unwrap();
+            for (feature, value) in wire.as_object().unwrap() {
+                let missing =
+                    *value == json!(false) || *value == json!({ "images": false, "files": false });
+                // The next message reopens the connection by itself, and GitDesktop drives goals
+                // for every agent.
+                let silent = matches!(feature.as_str(), "accessLive" | "goal");
+                assert_eq!(told(feature), missing && !silent, "{access:?} {feature}");
+            }
+            assert!(told("auto"));
+        }
+    }
+}
+
+/// Writes `files` into a new folder.
+fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let folder = tempfile::tempdir().unwrap();
+    for (path, text) in files {
+        let path = folder.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    folder
+}
+
+#[test]
+fn own_rules_are_found_wherever_claude_reads_them() {
+    let allow = r#"{ "permissions": { "allow": ["Bash(npm *)"] } }"#;
+    let hooks = r#"{ "hooks": { "PreToolUse": [{}] } }"#;
+    let skill = "---\nname: x\nallowed-tools: Bash(git *)\n---\nText";
+    // Past what is read of a file.
+    let long = format!(
+        "---\nname: {}\nallowed-tools: Bash(*)\n---\n",
+        "x".repeat(70_000)
+    );
+    let long = long.as_str();
+    let body = format!("---\nname: x\n---\n{}", "x".repeat(70_000));
+    let body = body.as_str();
+    let nothing =
+        r#"{ "permissions": { "allow": [], "deny": ["Read"] }, "hooks": {}, "model": "x" }"#;
+    for (path, text, found) in [
+        ("user/settings.json", allow, true),
+        ("user/settings.json", hooks, true),
+        ("user/settings.json", nothing, false),
+        (
+            "user/settings.json",
+            r#"{ "apiKeyHelper": "get-key" }"#,
+            true,
+        ),
+        (
+            "user/settings.json",
+            r#"{ "enabledPlugins": { "a@b": true } }"#,
+            true,
+        ),
+        (
+            "user/settings.json",
+            r#"{ "enabledPlugins": { "a@b": false } }"#,
+            false,
+        ),
+        ("user/settings.json", r#"{ "enabledPlugins": {} }"#, false),
+        (
+            "user/settings.json",
+            r#"{ "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": true } }"#,
+            true,
+        ),
+        (
+            "user/settings.json",
+            r#"{ "sandbox": { "enabled": true } }"#,
+            true,
+        ),
+        (
+            "user/settings.json",
+            r#"{ "sandbox": { "autoAllowBashIfSandboxed": true } }"#,
+            true,
+        ),
+        (
+            "user/settings.json",
+            r#"{ "sandbox": { "enabled": true, "autoAllowBashIfSandboxed": false } }"#,
+            false,
+        ),
+        (
+            "user/settings.json",
+            r#"{ "sandbox": { "enabled": false } }"#,
+            false,
+        ),
+        ("user/settings.json", "[]", true),
+        ("user/skills/deploy/SKILL.md", skill, true),
+        ("user/commands/deploy.md", skill, true),
+        (
+            "repo/app/.claude/settings.json",
+            r#"{ "apiKeyHelper": "./key.sh" }"#,
+            true,
+        ),
+        (
+            "repo/app/.claude/settings.local.json",
+            r#"{ "enabledPlugins": { "a@b": true } }"#,
+            true,
+        ),
+        ("repo/app/.claude/skills/deploy/SKILL.md", long, true),
+        ("repo/app/.claude/skills/deploy/SKILL.md", body, false),
+        ("user/settings.json", "{ not JSON", true),
+        ("user/settings.json/a-folder", "", true),
+        ("repo/app/.claude/settings.json", allow, true),
+        ("repo/app/.claude/settings.json", nothing, false),
+        ("repo/app/.claude/settings.local.json", hooks, true),
+        ("repo/app/.claude/skills/deploy/SKILL.md", skill, true),
+        (
+            "repo/app/.claude/skills/deploy/SKILL.md",
+            "---\nname: x\n---\nallowed-tools: x",
+            false,
+        ),
+        ("repo/app/.claude/skills/deploy/notes.md", skill, false),
+        ("repo/app/.claude/commands/web/deploy.md", skill, true),
+        ("repo/app/.claude/commands/deploy.txt", skill, false),
+        // The repository's root is above the session's folder.
+        ("repo/.claude/skills/deploy/SKILL.md", skill, true),
+        ("repo/.claude/settings.local.json", allow, true),
+        // Claude reads this one in the session's own folder only.
+        ("repo/.claude/settings.json", allow, false),
+        ("repo/app/web/.claude/settings.json", allow, false),
+        (".claude/settings.local.json", allow, false),
+    ] {
+        let folder = tree(&[("repo/.git/HEAD", ""), ("repo/app/a.txt", ""), (path, text)]);
+        let at = |name: &str| folder.path().join(name);
+        let may = own_rules::may_skip_asking(&at("repo/app"), Some(&at("user")));
+        assert_eq!(may, found, "{path}: {}", &text[..text.len().min(200)]);
+    }
+    let empty = tree(&[]);
+    assert!(
+        own_rules::may_skip_asking(empty.path(), None),
+        "no home to look in"
+    );
+}
+
+#[test]
+fn a_worktree_also_takes_its_main_checkouts_rules() {
+    let main = tree(&[
+        (".git/worktrees/w/commondir", "../..\n"),
+        (
+            ".claude/settings.local.json",
+            r#"{ "hooks": { "Stop": [{}] } }"#,
+        ),
+    ]);
+    let admin = main.path().join(".git/worktrees/w");
+    let pointer = format!("gitdir: {}\n", admin.display());
+    let worktree = tree(&[(".git", &pointer)]);
+    let user = main.path().join("nobody");
+    assert!(own_rules::may_skip_asking(worktree.path(), Some(&user)));
+    std::fs::remove_file(main.path().join(".claude/settings.local.json")).unwrap();
+    assert!(!own_rules::may_skip_asking(worktree.path(), Some(&user)));
+}
+
+#[test]
+fn only_the_top_of_a_skill_counts() {
+    for (text, found) in [
+        ("---\nallowed-tools:\n  - Bash\n---", true),
+        ("---\r\n\"allowed-tools\": Bash\r\n---\r\n", true),
+        ("\u{feff}---\nallowed-tools: Bash\n---", true),
+        ("---\nhooks:\n  Stop: []\n---", true),
+        ("---\ndisallowed-tools: Bash\n---", false),
+        ("---\ndescription: sets allowed-tools\n---", false),
+        ("---\ndescription: |\n  allowed-tools: Bash\n---", false),
+        ("---\nmetadata:\n  allowed-tools: Bash\n---", false),
+        ("---\n---\nallowed-tools: Bash", false),
+        ("---\n# only a remark\n---", false),
+        // Every spelling of a key that YAML has.
+        ("---\n? allowed-tools\n: Bash\n---", true),
+        ("---\n{name: x, allowed-tools: Bash}\n---", true),
+        ("---\n!!str allowed-tools: Bash\n---", true),
+        ("---\n\"allowed\\x2dtools\": Bash\n---", true),
+        ("---\n'allowed-tools': Bash\n---", true),
+        ("---\nx: &x { allowed-tools: Bash }\n<<: *x\n---", true),
+        // Nobody can tell what these hold.
+        ("---\nname: x", true),
+        ("---\nname: [x\n---", true),
+        ("---\nname: a: b\n---", true),
+        ("---\n- x\n---", true),
+        ("allowed-tools: Bash", false),
+        ("", false),
+    ] {
+        assert_eq!(own_rules::frontmatter_allows(text), found, "{text:?}");
+    }
+}
+
+#[test]
+fn own_rules_are_noted_where_a_command_could_skip_the_question() {
+    let words = "Your Claude settings, rules or hooks can let some actions run without asking.";
+    let noted = |access: Access, auto: bool, own_rules: bool| -> Vec<String> {
+        let capabilities = super::capabilities(access, true, Some(auto), own_rules, false);
+        let notes = capabilities.notes.into_iter();
+        let notes = notes.filter(|note| note.text == words);
+        notes.map(|note| note.feature).collect()
+    };
+    let all = ["askAll", "editFreely", "auto"];
+    assert_eq!(noted(Access::Edit, true, true), all);
+    assert_eq!(noted(Access::Edit, false, true), all[..2]);
+    assert_eq!(noted(Access::Research, true, true), ["research"]);
+    assert_eq!(noted(Access::Plan, true, true), ["plan"]);
+    for access in ACCESSES {
+        assert_eq!(noted(access, true, false), [] as [String; 0]);
+    }
+}
+
+// ----------------------------------------------------------------- conversations
+
+#[test]
+fn a_copy_reports_its_id_and_nothing_else() {
+    let mut mapper = Mapper::new(Setup {
+        native_id: Some("old".into()),
+        replaces: true,
+        resumed: true,
+        ..setup()
+    });
+    let replay = COPY.lines().find(|line| line.contains("isReplay")).unwrap();
+    let replay: Value = serde_json::from_str(replay).unwrap();
+    mapper.begin_copy(replay["uuid"].as_str().unwrap());
+    let mut copied = None;
+    for line in COPY.lines() {
+        let mapped = mapper.line(line);
+        assert_eq!(mapped.events, []);
+        copied = copied.or(mapped.copied);
+    }
+    let id = copied.expect("the copy ended").unwrap();
+    assert_eq!(Some(id.as_str()), mapper.conversation());
+    assert_ne!(id, "old");
+    assert!(mapper.is_idle(), "the same process goes on");
+    mapper.begin_turn("next").unwrap();
+}
+
+#[test]
+fn a_copy_that_fails_gives_no_id() {
+    let mut mapper = Mapper::new(setup());
+    mapper.begin_copy("c");
+    mapper.line(&init().to_string());
+    let failed = result(
+        json!({ "is_error": true, "num_turns": 0, "result": "No.", "user_message_uuids": ["c"] }),
+    );
+    assert_eq!(
+        mapper.line(&failed.to_string()).copied,
+        Some(Err("No.".into()))
+    );
+}
+
+#[test]
+fn a_start_that_fails_says_whether_the_conversation_is_gone() {
+    let failure = |line: &str| {
+        let mut mapper = Mapper::new(setup());
+        assert_eq!(mapper.line(line).events, []);
+        mapper.start_failure().cloned().unwrap()
+    };
+    assert!(failure(RESUME_MISSING.trim()).conversation_missing);
+    let mut other: Value = serde_json::from_str(RESUME_MISSING.trim()).unwrap();
+    other["startup_failure_reason"] = json!("org_pin_mismatch");
+    other["errors"] = json!(["This session was started with another account"]);
+    let other = failure(&other.to_string());
+    assert!(!other.conversation_missing);
+    assert_eq!(other.text, "This session was started with another account");
+}
+
+#[test]
+fn handed_out_ids_come_back_with_or_without_their_turn() {
+    assert_eq!(native("turn-1/toolu_1"), "toolu_1");
+    assert_eq!(native("toolu_1"), "toolu_1");
+}
+
+// ----------------------------------------------------------------- the process
+
+/// Tells the re-executed test binary which CLI to be; a run without it does nothing.
+const FAKE: &str = "GD_TEST_CLAUDE_FAKE";
+/// The file the stand-in's background command printed to, and the one it asks to read.
+const OUTPUT: &str = "GD_TEST_CLAUDE_OUTPUT";
+
+/// A stand-in for the CLI: this binary, run again with Claude's flags behind a `--`. It
+/// answers every message with what it was given: its flags, the control requests it heard,
+/// and the message's blocks.
+#[test]
+#[ignore = "run by the other tests of this module"]
+fn fake_cli() {
+    use std::io::{BufRead, Write};
+    let Ok(kind) = std::env::var(FAKE) else {
+        return;
+    };
+    let args: Vec<String> = std::env::args().skip_while(|arg| arg != "--").collect();
+    let value = |flag: &str| {
+        let at = args.iter().position(|arg| arg == flag)?;
+        args.get(at + 1).cloned()
+    };
+    let say = |frame: Value| {
+        let mut out = std::io::stdout();
+        writeln!(out, "{frame}").unwrap();
+        out.flush().unwrap();
+    };
+    let resumed = value("--resume");
+    match kind.as_str() {
+        "gone" if resumed.is_some() => {
+            say(serde_json::from_str(RESUME_MISSING.trim()).unwrap());
+            std::process::exit(1);
+        }
+        "account" => {
+            say(json!({ "type": "result", "is_error": true, "num_turns": 0,
+                "errors": ["This session was started with another account"] }));
+            std::process::exit(1);
+        }
+        "flag" => {
+            eprintln!("error: unknown option '--thinking-display'");
+            std::process::exit(1);
+        }
+        _ => {}
+    }
+    let copying = args.iter().any(|arg| arg == "--fork-session");
+    let id = match resumed.filter(|_| !copying) {
+        Some(id) => id,
+        None => format!("new-{}", std::process::id()),
+    };
+    let init = || {
+        json!({ "type": "system", "subtype": "init", "session_id": id,
+            "capabilities": ["interrupt_cancel_queued_v1"] })
+    };
+    let mut heard: Vec<Value> = Vec::new();
+    let mut open = None;
+    let mut queued: Option<Value> = None;
+    for line in std::io::stdin().lock().lines() {
+        let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let uuid = message["uuid"].clone();
+        if message["type"] == "user" && message["shouldQuery"] == false {
+            say(init());
+            say(result(
+                json!({ "num_turns": 0, "terminal_reason": null, "result": "",
+                "is_error": kind == "nocopy", "user_message_uuids": [uuid] }),
+            ));
+            continue;
+        }
+        if message["type"] == "control_response" {
+            heard.push(message["response"].clone());
+            continue;
+        }
+        if message["type"] == "user" {
+            let content = &message["message"]["content"];
+            if content.as_array().unwrap().last().unwrap()["text"] == "queued" {
+                queued = Some(uuid);
+                continue;
+            }
+            say(init());
+            let mut requesting = requesting();
+            requesting["user_message_uuids"] = json!([uuid]);
+            say(requesting);
+            let text = content.as_array().unwrap().last().unwrap()["text"].clone();
+            let given = json!({ "args": args, "heard": heard, "content": content });
+            say(
+                json!({ "type": "assistant", "uuid": "last", "message": { "id": uuid,
+                "content": [{ "type": "text", "text": given.to_string() }] } }),
+            );
+            match text.as_str().unwrap() {
+                "exit" => {
+                    let token = std::env::var("GD_TEST_TOKEN").unwrap_or_default();
+                    eprintln!("bad token {token} on main");
+                    std::process::exit(3)
+                }
+                "wait" => open = Some(uuid),
+                "background" => {
+                    let output = std::env::var(OUTPUT).unwrap();
+                    say(assistant("m", bash("t", "x")));
+                    say(background("t", "k"));
+                    let mut done = finished_task("t", "done");
+                    done["output_file"] = json!(output);
+                    say(done);
+                    say(result(json!({ "user_message_uuids": [uuid] })));
+                }
+                "read" => {
+                    let file = std::env::var(OUTPUT).unwrap();
+                    let mut request = ask("Read", json!({ "file_path": file }), json!({}));
+                    request["request_id"] = json!("read");
+                    say(request);
+                    say(result(json!({ "user_message_uuids": [uuid] })));
+                }
+                "write" => {
+                    let file = std::env::var(OUTPUT).unwrap();
+                    let input = json!({ "file_path": file, "content": "new\n" });
+                    say(ask("Write", input, json!({})));
+                    say(result(json!({ "user_message_uuids": [uuid] })));
+                }
+                "drift" => {
+                    say(result(json!({ "user_message_uuids": [uuid] })));
+                    say(
+                        json!({ "type": "system", "subtype": "status", "status": null,
+                        "permissionMode": "plan" }),
+                    );
+                }
+                _ => say(result(json!({ "user_message_uuids": [uuid] }))),
+            }
+            continue;
+        }
+        let request = &message["request"];
+        let reply = |response: Value| {
+            say(
+                json!({ "type": "control_response", "response": { "subtype": "success",
+                "request_id": message["request_id"], "response": response } }),
+            );
+        };
+        let refuse = |error: &str| {
+            say(
+                json!({ "type": "control_response", "response": { "subtype": "error",
+                "request_id": message["request_id"], "error": error } }),
+            );
+        };
+        heard.push(request.clone());
+        match request["subtype"].as_str().unwrap() {
+            "initialize" if kind == "silent" => {}
+            "initialize" if kind == "refuses" => refuse("Unsupported control request"),
+            "initialize" => reply(json!({
+                "claude_code_version": if kind == "old" { "2.1.295" } else { "2.1.354" },
+                "current_permission_mode": match kind.as_str() {
+                    "stubborn" => Some("default".to_string()),
+                    _ => value("--permission-mode"),
+                },
+                "models": [{ "value": "default", "supportsAutoMode": true },
+                    { "value": "small", "supportsAutoMode": false }],
+            })),
+            "set_model" if request["model"] == "none" => refuse("Model 'none' not found"),
+            "set_permission_mode"
+                if ["no-auto", "stuck"].contains(&kind.as_str()) && request["mode"] == "auto" =>
+            {
+                refuse("Auto mode is unavailable")
+            }
+            "apply_flag_settings"
+                if kind == "stuck" && request["settings"]["permissions"]["ask"] == json!([]) =>
+            {
+                refuse("Unknown setting")
+            }
+            "set_permission_mode" if kind == "loose" => {
+                reply(json!({ "mode": "bypassPermissions" }))
+            }
+            "set_permission_mode" => reply(json!({ "mode": request["mode"] })),
+            "interrupt" => {
+                let queued = queued.take_if(|_| request["cancel_queued"] == true);
+                reply(json!({ "still_queued": [], "cancelled": Vec::from_iter(queued) }));
+                if let Some(uuid) = open.take() {
+                    say(result(
+                        json!({ "is_error": true, "terminal_reason": "aborted_streaming",
+                        "result": null, "user_message_uuids": [uuid] }),
+                    ));
+                }
+            }
+            _ => reply(json!({})),
+        }
+    }
+}
+
+struct Fake {
+    claude: Connection,
+    capabilities: super::Capabilities,
+    events: tokio::sync::mpsc::Receiver<DriverEvent>,
+    settings: TurnSettings,
+}
+
+fn fake_request(kind: &str, settings: &TurnSettings, native_id: Option<&str>) -> OpenRequest {
+    let args = [
+        "live::claude::tests::fake_cli",
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--",
+    ];
+    OpenRequest {
+        driver: DriverKind::Claude,
+        agent: Agent::Claude,
+        launch: Launch {
+            program: std::env::current_exe().unwrap(),
+            args: args.map(String::from).into(),
+            // Its own folder keeps the settings on this machine out of the test.
+            env: vec![
+                (FAKE.into(), kind.into()),
+                ("CLAUDE_CONFIG_DIR".into(), "/nowhere/claude".into()),
+            ],
+            cwd: settings.cwd.clone(),
+            container: None,
+        },
+        conversation: Conversation {
+            id: "c".into(),
+            native_id: native_id.map(String::from),
+            cwd: String::new(),
+            last_turn_id: None,
+        },
+        settings: settings.clone(),
+        instructions: "Be kind.".into(),
+        app: None,
+    }
+}
+
+fn fake_settings(permission: Permission) -> TurnSettings {
+    TurnSettings {
+        cwd: std::env::temp_dir(),
+        ..settings(Access::Edit, permission)
+    }
+}
+
+impl Fake {
+    async fn open(kind: &str, permission: Permission, native_id: Option<&str>) -> Self {
+        let settings = fake_settings(permission);
+        Self::from(fake_request(kind, &settings, native_id)).await
+    }
+
+    async fn from(request: OpenRequest) -> Self {
+        let settings = request.settings.clone();
+        let (sink, events) = DriverSink::channel();
+        let (claude, capabilities) = Connection::open(request, sink).await.unwrap();
+        Self {
+            claude,
+            capabilities,
+            events,
+            settings,
+        }
+    }
+
+    async fn next(&mut self) -> DriverEvent {
+        let next = tokio::time::timeout(HANG_GUARD, self.events.recv()).await;
+        next.expect("an event in time")
+            .expect("the driver is there")
+    }
+
+    async fn turn(&mut self, text: &str, instructions: Option<&str>) -> Result<(), AppError> {
+        let input = TurnInput {
+            turn_id: "t".into(),
+            text: text.into(),
+            attachments: Vec::new(),
+            settings: self.settings.clone(),
+            instructions: instructions.map(String::from),
+        };
+        self.claude.start_turn(input).await
+    }
+
+    /// What the stand-in was given, and everything up to the turn's end.
+    async fn answered(&mut self) -> (Value, Vec<DriverEvent>) {
+        let mut given = Value::Null;
+        let mut events = Vec::new();
+        loop {
+            let event = self.next().await;
+            if let DriverEvent::Item {
+                item: Item::Text { text, .. },
+            } = &event
+            {
+                given = serde_json::from_str(text).unwrap();
+            }
+            let done = matches!(event, DriverEvent::TurnDone { .. });
+            events.push(event);
+            if done {
+                return (given, events);
+            }
+        }
+    }
+
+    async fn ask(&mut self, text: &str) -> Value {
+        self.turn(text, None).await.unwrap();
+        self.answered().await.0
+    }
+}
+
+/// The texts of a message, in order.
+fn texts(given: &Value) -> Vec<&str> {
+    let content = given["content"].as_array().unwrap();
+    content
+        .iter()
+        .map(|block| block["text"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_new_conversation_opens_and_answers() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    assert!(fake.capabilities.live && fake.capabilities.permissions.contains(&Permission::Auto));
+    fake.turn("Hello", Some("Be kind.")).await.unwrap();
+    let (given, events) = fake.answered().await;
+    let args = given["args"].as_array().unwrap();
+    assert!(args.contains(&json!("--append-system-prompt")) && args.contains(&json!("Be kind.")));
+    assert_eq!(texts(&given), ["Hello"], "the command line already said it");
+    assert!(
+        matches!(
+            &events[0],
+            DriverEvent::NativeId {
+                replaces: false,
+                ..
+            }
+        ),
+        "{events:?}"
+    );
+
+    fake.turn("Again", Some("Be brief.")).await.unwrap();
+    assert_eq!(texts(&fake.answered().await.0), ["Be brief.", "Again"]);
+    fake.turn("Once more", Some("Be brief.")).await.unwrap();
+    assert_eq!(texts(&fake.answered().await.0), ["Once more"]);
+    fake.claude.close().await;
+    assert_eq!(
+        fake.events.recv().await,
+        None,
+        "a deliberate close is no news"
+    );
+}
+
+#[tokio::test]
+async fn instructions_too_long_for_the_command_line_go_out_once() {
+    let long = "x".repeat(16_001);
+    let settings = fake_settings(Permission::AskAll);
+    let request = OpenRequest {
+        instructions: long.clone(),
+        ..fake_request("cli", &settings, None)
+    };
+    let mut fake = Fake::from(request).await;
+    let first = fake.ask("Hello").await;
+    assert!(!first["args"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("--append-system-prompt")));
+    assert_eq!(texts(&first), [long.as_str(), "Hello"]);
+    assert_eq!(texts(&fake.ask("Again").await), ["Again"]);
+}
+
+#[tokio::test]
+async fn a_resume_repeats_no_instructions() {
+    let mut fake = Fake::open("cli", Permission::AskAll, Some("s1")).await;
+    fake.turn("Hello", None).await.unwrap();
+    let (given, events) = fake.answered().await;
+    let args = given["args"].as_array().unwrap();
+    assert!(args.contains(&json!("--resume")) && args.contains(&json!("s1")));
+    assert!(!args.contains(&json!("--append-system-prompt")));
+    assert_eq!(texts(&given), ["Hello"]);
+    let ids = events
+        .iter()
+        .filter(|e| matches!(e, DriverEvent::NativeId { .. }));
+    assert_eq!(ids.count(), 0, "it is the same conversation");
+}
+
+#[tokio::test]
+async fn a_conversation_that_is_gone_starts_over_with_its_instructions() {
+    let mut fake = Fake::open("gone", Permission::AskAll, Some("s1")).await;
+    assert!(fake.capabilities.live);
+    let reason = "Claude Code no longer has this conversation.".into();
+    assert_eq!(fake.next().await, DriverEvent::Fresh { reason });
+    fake.turn("Hello", None).await.unwrap();
+    let (given, events) = fake.answered().await;
+    let args = given["args"].as_array().unwrap();
+    assert!(!args.contains(&json!("--resume")) && args.contains(&json!("Be kind.")));
+    assert!(
+        matches!(&events[0], DriverEvent::NativeId { replaces: true, .. }),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cli_that_isnt_fit_is_no_error() {
+    for kind in ["old", "flag", "refuses"] {
+        let asked = std::time::Instant::now();
+        let mut fake = Fake::open(kind, Permission::AskAll, None).await;
+        assert!(!fake.capabilities.live, "{kind}");
+        let waited = asked.elapsed();
+        assert!(
+            waited < super::INITIALIZE_LIMIT,
+            "{kind}: a dead process answers nothing"
+        );
+        assert!(fake.turn("Hello", None).await.is_err(), "{kind}");
+        fake.claude.close().await;
+        assert_eq!(fake.events.recv().await, None, "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn a_start_the_user_has_to_settle_is_an_error() {
+    let open = |kind: &'static str, permission: Permission| async move {
+        let request = fake_request(kind, &fake_settings(permission), Some("s1"));
+        Connection::open(request, DriverSink::channel().0)
+            .await
+            .err()
+            .unwrap()
+    };
+    let error = open("account", Permission::AskAll).await;
+    assert_eq!(
+        error.to_string(),
+        "Claude Code didn't start: This session was started with another account"
+    );
+    let error = open("stubborn", Permission::EditFreely).await;
+    assert!(
+        error.to_string().contains("the Edit freely permission"),
+        "{error}"
+    );
+    let AppError::AgentSession { code, .. } = error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(code, AgentSessionRefusal::PermissionNotOffered);
+}
+
+#[tokio::test]
+async fn settings_reach_the_running_process() {
+    let mut fake = Fake::open("cli", Permission::EditFreely, None).await;
+    let mut next = fake.settings.clone();
+    next.model = "small".into();
+    next.effort = "high".into();
+    assert_eq!(fake.claude.configure(&next).await.unwrap(), Applied::Now);
+    let DriverEvent::Capabilities { capabilities } = fake.next().await else {
+        panic!("the small model has no auto")
+    };
+    assert!(!capabilities.permissions.contains(&Permission::Auto));
+
+    let auto = TurnSettings {
+        permission: Permission::Auto,
+        ..next.clone()
+    };
+    assert!(fake.claude.configure(&auto).await.is_err());
+    let missing = TurnSettings {
+        model: "none".into(),
+        ..next.clone()
+    };
+    let error = fake.claude.configure(&missing).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Claude Code didn't switch the model: Model 'none' not found"
+    );
+    let moved = TurnSettings {
+        cwd: "/elsewhere".into(),
+        model: String::new(),
+        ..next.clone()
+    };
+    assert_eq!(
+        fake.claude.configure(&moved).await.unwrap(),
+        Applied::Reopen
+    );
+
+    // The turn brings one more change along, and nothing twice.
+    next.permission = Permission::AskAll;
+    fake.settings = next;
+    let given = fake.ask("Hello").await;
+    let heard: Vec<_> = given["heard"].as_array().unwrap().iter().skip(1).collect();
+    assert_eq!(
+        heard,
+        [
+            &json!({ "subtype": "set_model", "model": "small" }),
+            &json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": "high" } }),
+            &json!({ "subtype": "set_model", "model": "none" }),
+            &json!({ "subtype": "set_permission_mode", "mode": "default" }),
+        ]
+    );
+    fake.settings.access = Access::Plan;
+    assert!(
+        fake.turn("Hello", None).await.is_err(),
+        "that needs a new connection"
+    );
+}
+
+#[tokio::test]
+async fn a_permission_the_cli_answers_differently_stops_the_turn() {
+    let mut fake = Fake::open("loose", Permission::EditFreely, None).await;
+    fake.settings.permission = Permission::AskAll;
+    let error = fake.turn("Hello", None).await.unwrap_err();
+    assert!(error.to_string().contains("Ask for everything"), "{error}");
+}
+
+/// The rules go out ahead of the permission they are for, so a refusal leaves them there.
+#[tokio::test]
+async fn a_refused_permission_takes_its_rules_back() {
+    let with = |settings: &TurnSettings, permission| TurnSettings {
+        permission,
+        ..settings.clone()
+    };
+    let mut fake = Fake::open("no-auto", Permission::Full, None).await;
+    let auto = with(&fake.settings, Permission::Auto);
+    let refused = fake.claude.configure(&auto).await.unwrap_err();
+    let words = "Claude Code can't run this session with the Auto permission.";
+    assert_eq!(refused.to_string(), words);
+    let full = fake.settings.clone();
+    assert_eq!(fake.claude.configure(&full).await.unwrap(), Applied::Now);
+    let given = fake.ask("Hello").await;
+    let heard: Vec<String> = given["heard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .map(|heard| match &heard["settings"]["permissions"]["ask"] {
+            Value::Array(rules) if rules.is_empty() => "no rules".into(),
+            Value::Array(_) => "rules".into(),
+            _ => heard["mode"].as_str().unwrap().to_string(),
+        })
+        .collect();
+    assert_eq!(heard, ["rules", "auto", "no rules"]);
+
+    // One that keeps them all the same is replaced, whatever is wanted next.
+    for next in [Permission::Full, Permission::Auto] {
+        let mut stuck = Fake::open("stuck", Permission::Full, None).await;
+        let auto = with(&stuck.settings, Permission::Auto);
+        let refused = stuck.claude.configure(&auto).await.unwrap_err();
+        assert_eq!(refused.to_string(), words);
+        let next = with(&stuck.settings, next);
+        assert_eq!(
+            stuck.claude.configure(&next).await.unwrap(),
+            Applied::Reopen
+        );
+    }
+    let mut stuck = Fake::open("stuck", Permission::Full, None).await;
+    let freely = with(&stuck.settings, Permission::EditFreely);
+    let configured = stuck.claude.configure(&freely).await;
+    assert_eq!(configured.unwrap(), Applied::Now);
+    let full = stuck.settings.clone();
+    let configured = stuck.claude.configure(&full).await;
+    assert_eq!(
+        configured.unwrap(),
+        Applied::Reopen,
+        "full, and still asking"
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_edits_opens_with_the_rules_of_its_folder() {
+    const EVERY_FILE: &str = "Edit(**)";
+    let folder = tempfile::tempdir().unwrap();
+    let told =
+        "Git couldn't say where this repository's hooks are, so Claude asks before every edit.";
+    for broken in [false, true] {
+        if broken {
+            std::fs::write(folder.path().join(".git"), "gitdir: nowhere").unwrap();
+        }
+        let settings = TurnSettings {
+            cwd: folder.path().to_path_buf(),
+            ..settings(Access::Edit, Permission::EditFreely)
+        };
+        let mut fake = Fake::from(fake_request("cli", &settings, None)).await;
+        let given = fake.ask("Hello").await;
+        let args = given["args"].as_array().unwrap();
+        let at = args.iter().position(|arg| arg == "--settings");
+        let own = args[at.expect("rules at the start") + 1].as_str().unwrap();
+        let own: Value = serde_json::from_str(own).unwrap();
+        let rules = own["permissions"]["ask"].as_array().unwrap();
+        assert!(rules.contains(&json!("Edit(**/.husky/**)")), "{rules:?}");
+        assert_eq!(rules.contains(&json!(EVERY_FILE)), broken, "{rules:?}");
+
+        let levels = |capabilities: &super::Capabilities| -> Vec<String> {
+            let notes = capabilities.notes.iter().filter(|note| note.text == told);
+            notes.map(|note| note.feature.clone()).collect()
+        };
+        let all: &[&str] = if broken { &["editFreely", "auto"] } else { &[] };
+        assert_eq!(levels(&fake.capabilities), all);
+        // Another model makes a new list of what it can do.
+        let small = TurnSettings {
+            model: "small".into(),
+            ..settings
+        };
+        fake.claude.configure(&small).await.unwrap();
+        let mut events = std::iter::from_fn(|| fake.events.try_recv().ok());
+        let now = events.find_map(|event| match event {
+            DriverEvent::Capabilities { capabilities } => Some(capabilities),
+            _ => None,
+        });
+        let without_auto = &all[..all.len().min(1)];
+        assert_eq!(levels(&now.expect("a new list")), without_auto);
+    }
+}
+
+#[tokio::test]
+async fn a_mode_the_cli_changed_is_put_back_before_a_turn() {
+    let mut fake = Fake::open("cli", Permission::EditFreely, None).await;
+    let first = fake.ask("drift").await;
+    assert_eq!(
+        first["heard"].as_array().unwrap().len(),
+        1,
+        "only initialize"
+    );
+    // The frame that says so may still be on its way.
+    tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let second = fake.ask("Hello").await;
+            let mode = json!({ "subtype": "set_permission_mode", "mode": "acceptEdits" });
+            if second["heard"].as_array().unwrap().last() == Some(&mode) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the mode is put back");
+}
+
+#[tokio::test]
+async fn a_running_turn_takes_steers_and_a_stop() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    assert!(
+        fake.claude.steer("s", "x", &[]).await.is_err(),
+        "nothing runs yet"
+    );
+    fake.claude.interrupt().await.unwrap();
+    fake.turn("wait", None).await.unwrap();
+    assert!(fake.turn("Hello", None).await.is_err(), "one at a time");
+    let id = loop {
+        if let DriverEvent::NativeId { id, .. } = fake.next().await {
+            break id;
+        }
+    };
+    assert!(
+        fake.claude.rewind(Some("last")).await.is_err(),
+        "it still runs"
+    );
+    assert!(fake.claude.stop_item("nobody").await.is_err());
+    fake.claude.interrupt().await.unwrap();
+    let (_, events) = fake.answered().await;
+    let Some(DriverEvent::TurnDone { outcome, .. }) = events.last() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(*outcome, Outcome::Stopped);
+    let given = fake.ask("Hello").await;
+    let stops = given["heard"].as_array().unwrap().iter();
+    let stops = stops.filter(|request| request["subtype"] == "interrupt");
+    assert_eq!(stops.count(), 1, "the idle one was never sent");
+    assert!(id.starts_with("new-"));
+}
+
+#[tokio::test]
+async fn a_fork_leaves_its_conversation_alone() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    assert_eq!(
+        fake.claude.fork(None).await.unwrap(),
+        None,
+        "nothing to fork yet"
+    );
+    fake.ask("Hello").await;
+    let fork = fake.claude.fork(Some("last")).await.unwrap().unwrap();
+    assert!(fork.starts_with("new-"));
+    fake.turn("Again", None).await.unwrap();
+    let (given, events) = fake.answered().await;
+    assert_eq!(texts(&given), ["Again"]);
+    let ids = events
+        .iter()
+        .filter(|e| matches!(e, DriverEvent::NativeId { .. }));
+    assert_eq!(ids.count(), 0, "still the same conversation");
+}
+
+#[tokio::test]
+async fn going_back_continues_on_a_copy() {
+    let mut fake = Fake::open("cli", Permission::AskAll, Some("s1")).await;
+    assert!(!fake.claude.rewind(None).await.unwrap());
+    assert!(fake.claude.rewind(Some("m3")).await.unwrap());
+    let DriverEvent::NativeId { id, replaces: true } = fake.next().await else {
+        panic!("the copy's id comes first")
+    };
+    assert!(id.starts_with("new-"));
+    let given = fake.ask("Hello").await;
+    let args = given["args"].as_array().unwrap();
+    let at = args.iter().position(|arg| arg == "--resume").unwrap();
+    let copy = [
+        "--resume",
+        "s1",
+        "--resume-session-at",
+        "m3",
+        "--fork-session",
+    ];
+    assert_eq!(args[at..], copy.map(|arg| json!(arg)));
+    assert_eq!(texts(&given), ["Hello"]);
+}
+
+/// The engine compares nothing: it hands over what a changed session needs, and the driver
+/// must not take it for something Claude still knows.
+#[tokio::test]
+async fn going_back_forgets_which_instructions_were_given() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    fake.turn("Hello", Some("Be brief.")).await.unwrap();
+    assert_eq!(texts(&fake.answered().await.0), ["Be brief.", "Hello"]);
+    assert!(fake.claude.rewind(Some("last")).await.unwrap());
+    fake.turn("Again", Some("Be brief.")).await.unwrap();
+    assert_eq!(texts(&fake.answered().await.0), ["Be brief.", "Again"]);
+}
+
+#[tokio::test]
+async fn a_cancelled_message_takes_its_instructions_back() {
+    let long = "x".repeat(16_001);
+    let settings = fake_settings(Permission::AskAll);
+    let request = OpenRequest {
+        instructions: long.clone(),
+        ..fake_request("cli", &settings, None)
+    };
+    let mut fake = Fake::from(request).await;
+    fake.ask("Hello").await;
+    for again in [Some("Be brief."), None] {
+        fake.turn("queued", Some("Be brief.")).await.unwrap();
+        fake.claude.interrupt().await.unwrap();
+        let (_, events) = fake.answered().await;
+        let Some(DriverEvent::TurnDone { outcome, .. }) = events.last() else {
+            panic!("{events:?}")
+        };
+        assert_eq!(*outcome, Outcome::Stopped);
+        fake.turn("Again", again).await.unwrap();
+        assert_eq!(texts(&fake.answered().await.0), ["Be brief.", "Again"]);
+        fake.turn("Other", Some("Be kind.")).await.unwrap();
+        fake.answered().await;
+    }
+
+    // What never fitted the command line comes back with what the next turn brings.
+    let request = OpenRequest {
+        instructions: long.clone(),
+        ..fake_request("cli", &settings, None)
+    };
+    let mut fake = Fake::from(request).await;
+    fake.turn("queued", None).await.unwrap();
+    fake.claude.interrupt().await.unwrap();
+    fake.answered().await;
+    fake.turn("Hello", Some("Be brief.")).await.unwrap();
+    let given = fake.answered().await.0;
+    assert_eq!(texts(&given), [long.as_str(), "Be brief.", "Hello"]);
+}
+
+/// Too large for a block, so Claude is told its path and reads it itself.
+#[tokio::test]
+async fn an_attached_file_stays_readable_on_every_connection() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a1");
+    std::fs::write(&file, [0; 16]).unwrap();
+    let open = |id: &'static str| {
+        let mut request = fake_request("cli", &fake_settings(Permission::AskAll), Some("s1"));
+        request.conversation.id = id.into();
+        let output = file.to_string_lossy().into_owned();
+        request.launch.env.push((OUTPUT.into(), output));
+        Fake::from(request)
+    };
+    let allowed = |given: Value| {
+        let heard = given["heard"].as_array().unwrap().clone();
+        let answer = heard
+            .into_iter()
+            .find(|heard| heard["request_id"] == "read");
+        answer.map(|answer| answer["response"]["behavior"].clone())
+    };
+    let mut fake = open("attached").await;
+    let input = TurnInput {
+        turn_id: "t".into(),
+        text: "read".into(),
+        attachments: vec![file.clone()],
+        settings: fake.settings.clone(),
+        instructions: None,
+    };
+    fake.claude.start_turn(input).await.unwrap();
+    fake.answered().await;
+    // The answer goes out on its own, so it can come after the next message.
+    async fn heard(fake: &mut Fake, allowed: impl Fn(Value) -> Option<Value>) -> Value {
+        let wait = async {
+            loop {
+                let given = fake.ask("Hello").await;
+                if let Some(answer) = allowed(given) {
+                    break answer;
+                }
+            }
+        };
+        tokio::time::timeout(HANG_GUARD, wait)
+            .await
+            .expect("an answer")
+    }
+    assert_eq!(heard(&mut fake, allowed).await, "allow");
+
+    assert!(fake.claude.rewind(Some("last")).await.unwrap());
+    fake.ask("read").await;
+    assert_eq!(heard(&mut fake, allowed).await, "allow", "after going back");
+    fake.claude.close().await;
+
+    let mut fake = open("attached").await;
+    fake.ask("read").await;
+    assert_eq!(
+        heard(&mut fake, allowed).await,
+        "allow",
+        "on a new connection"
+    );
+    let mut other = open("someone else").await;
+    other.turn("read", None).await.unwrap();
+    let (_, events) = other.answered().await;
+    let asked = |event: &DriverEvent| matches!(event, DriverEvent::Request { .. });
+    assert!(events.iter().any(asked), "another conversation asks");
+}
+
+/// Also on the share the session's folder is on. A drive behind `\\.\` is written as one, and
+/// needs no other computer.
+#[tokio::test]
+async fn a_write_is_shown_against_the_file_that_is_there() {
+    let folder = tree(&[("a.txt", "old\n")]);
+    let plain = folder.path().to_path_buf();
+    let shared = PathBuf::from(format!(r"\\.\{}", plain.display()));
+    let places = match cfg!(windows) {
+        true => vec![plain, shared],
+        false => vec![plain],
+    };
+    for place in places {
+        let settings = TurnSettings {
+            cwd: place.clone(),
+            ..fake_settings(Permission::AskAll)
+        };
+        let mut request = fake_request("cli", &settings, None);
+        request.launch.cwd = folder.path().to_path_buf();
+        let file = place.join("a.txt").to_string_lossy().into_owned();
+        request.launch.env.push((OUTPUT.into(), file.clone()));
+        let mut fake = Fake::from(request).await;
+        fake.turn("write", None).await.unwrap();
+        let (_, events) = fake.answered().await;
+        let changes = events.into_iter().find_map(|event| match event {
+            DriverEvent::Request {
+                request: Request::Approval(approval),
+            } => approval.changes,
+            _ => None,
+        });
+        let expected = json!([{ "path": file, "patch": "-old\n+new" }]);
+        assert_eq!(serde_json::to_value(changes).unwrap(), expected);
+    }
+}
+
+/// A slow start says nothing about the version, so it isn't told to update.
+#[tokio::test]
+async fn a_start_that_gets_no_answer() {
+    let settings = fake_settings(Permission::AskAll);
+    let first = |kind: &'static str, limit: Duration| {
+        let launch = fake_request(kind, &settings, None).launch;
+        async move {
+            let sink = DriverSink::channel().0;
+            let wire = super::Wire::start(&launch, Vec::new(), Mapper::new(setup()), sink);
+            let wire = wire.await.unwrap();
+            let asked = json!({ "subtype": "initialize" });
+            wire.control(asked, limit).await.unwrap_err()
+        }
+    };
+    let slow = first("silent", Duration::from_millis(300)).await;
+    assert_eq!(slow, Unanswered::TimedOut);
+    assert_eq!(first("flag", HANG_GUARD).await, Unanswered::Lost);
+
+    let come_to = |why: Unanswered, permission: Permission| match super::not_begun(
+        why,
+        None,
+        &fake_settings(permission),
+    ) {
+        Ok(super::Begun::NotLive(why)) => why.to_string(),
+        Ok(_) => panic!("it answered nothing"),
+        Err(error) => error.to_string(),
+    };
+    let again = "Claude didn't start in time. Try again.";
+    assert_eq!(come_to(slow.clone(), Permission::AskAll), again);
+    // Here the runner that takes over can hold to it.
+    assert_eq!(come_to(slow, Permission::Full), super::TOO_SLOW);
+    let ended = come_to(Unanswered::Lost, Permission::AskAll);
+    assert_eq!(ended, super::TOO_OLD);
+}
+
+#[tokio::test]
+async fn a_finished_background_command_shows_what_its_file_held() {
+    let folder = tree(&[("k.output", "woke\n\n[exited with code 0]\n")]);
+    let mut request = fake_request("cli", &fake_settings(Permission::AskAll), None);
+    let output = folder
+        .path()
+        .join("k.output")
+        .to_string_lossy()
+        .into_owned();
+    request.launch.env.push((OUTPUT.into(), output));
+    let mut fake = Fake::from(request).await;
+    fake.turn("background", None).await.unwrap();
+    let mut last = None;
+    loop {
+        match fake.next().await {
+            DriverEvent::Item { item } if item.id() == Some("t") => last = Some(item),
+            DriverEvent::TurnDone { .. } => break,
+            _ => {}
+        }
+    }
+    let Some(Item::Tool {
+        status,
+        output,
+        exit_code,
+        ..
+    }) = last
+    else {
+        panic!("{last:?}")
+    };
+    assert_eq!((status, exit_code), (ToolStatus::Done, Some(0)));
+    assert_eq!(output.unwrap().text, "woke");
+}
+
+/// The files are looked for where the CLI itself will look.
+#[tokio::test]
+async fn a_session_says_when_own_rules_can_skip_a_question() {
+    let folder = tree(&[
+        (
+            "user/settings.json",
+            r#"{ "hooks": { "PreToolUse": [{}] } }"#,
+        ),
+        ("repo/a.txt", ""),
+    ]);
+    let open = |access: Access, user: &str| {
+        let settings = TurnSettings {
+            cwd: folder.path().join("repo"),
+            ..settings(access, Permission::AskAll)
+        };
+        let mut request = fake_request("cli", &settings, None);
+        request.launch.env[1].1 = folder.path().join(user).to_string_lossy().into_owned();
+        Fake::from(request)
+    };
+    let noted = |fake: &Fake| {
+        let mut notes = fake.capabilities.notes.iter();
+        notes.any(|note| ["askAll", "plan"].contains(&note.feature.as_str()))
+    };
+    let mut fake = open(Access::Edit, "user").await;
+    assert!(noted(&fake));
+    // A change of model says all of it again.
+    let mut next = fake.settings.clone();
+    next.model = "small".into();
+    fake.claude.configure(&next).await.unwrap();
+    let DriverEvent::Capabilities { capabilities } = fake.next().await else {
+        panic!("the small model has no auto")
+    };
+    fake.capabilities = capabilities;
+    assert!(noted(&fake));
+    assert!(!noted(&open(Access::Edit, "nobody").await));
+    assert!(noted(&open(Access::Plan, "user").await));
+    assert!(!noted(&open(Access::Plan, "nobody").await));
+}
+
+#[tokio::test]
+async fn a_copy_that_isnt_made_changes_nothing() {
+    let mut fake = Fake::open("nocopy", Permission::AskAll, Some("s1")).await;
+    assert_eq!(fake.claude.fork(Some("m3")).await.unwrap(), None);
+    assert!(!fake.claude.rewind(Some("m3")).await.unwrap());
+    let given = fake.ask("Hello").await;
+    let args = given["args"].as_array().unwrap();
+    assert!(
+        !args.contains(&json!("--fork-session")),
+        "the old process answers"
+    );
+}
+
+#[tokio::test]
+async fn an_exit_is_told_once_after_everything_else() {
+    let mut request = fake_request("cli", &fake_settings(Permission::AskAll), None);
+    let token = ("GD_TEST_TOKEN".into(), "hush-hush".into());
+    request.launch.env.push(token);
+    let mut fake = Fake::from(request).await;
+    fake.turn("exit", None).await.unwrap();
+    let mut events = Vec::new();
+    loop {
+        let event = fake.next().await;
+        let exited = matches!(event, DriverEvent::Exited { .. });
+        events.push(event);
+        if exited {
+            break;
+        }
+    }
+    let said = events
+        .iter()
+        .any(|event| matches!(event, DriverEvent::Item { .. }));
+    assert!(said, "{events:?}");
+    let Some(DriverEvent::Exited { code, stderr_tail }) = events.last() else {
+        unreachable!()
+    };
+    assert_eq!(*code, Some(3));
+    assert!(
+        stderr_tail.contains("bad token [hidden] on main"),
+        "{stderr_tail}"
+    );
+    let mut next = fake.settings.clone();
+    next.model = "small".into();
+    let error = fake.claude.configure(&next).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Claude Code didn't switch the model: Claude Code didn't answer."
+    );
+    fake.claude.close().await;
+    assert_eq!(fake.events.recv().await, None);
+}
+
+// ----------------------------------------------------------------- the real CLI
+
+/// Drives the installed, signed-in CLI and spends a few cents of its account. Run it by
+/// hand, with the agent shell's own `CLAUDE_*` variables cleared:
+/// `cargo test --lib live::claude::tests::live_smoke -- --ignored --exact`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the installed Claude Code against its real service"]
+async fn live_smoke() {
+    const LIMIT: Duration = Duration::from_secs(90);
+    let folder = tempfile::tempdir().unwrap();
+    let cwd = dunce::canonicalize(folder.path()).unwrap();
+    std::fs::write(cwd.join("note.txt"), "alpha\n").unwrap();
+    let settings = TurnSettings {
+        model: "haiku".into(),
+        cwd: cwd.clone(),
+        ..settings(Access::Edit, Permission::AskAll)
+    };
+    let program = std::env::var_os("GD_TEST_CLAUDE").map_or("claude".into(), PathBuf::from);
+    let open = |native_id: Option<String>| OpenRequest {
+        driver: DriverKind::Claude,
+        agent: Agent::Claude,
+        launch: Launch {
+            program: program.clone(),
+            // Instructions and hooks of the signed-in account don't belong in this test.
+            args: vec!["--setting-sources".into(), String::new()],
+            env: Vec::new(),
+            cwd: cwd.clone(),
+            container: None,
+        },
+        conversation: Conversation {
+            id: "smoke".into(),
+            native_id,
+            cwd: cwd.to_string_lossy().into_owned(),
+            last_turn_id: None,
+        },
+        settings: settings.clone(),
+        instructions: "End every reply with the word ZEBRA.\nAlways.".into(),
+        app: None,
+    };
+    let turn = |text: &str| TurnInput {
+        turn_id: "t".into(),
+        text: text.into(),
+        attachments: Vec::new(),
+        settings: settings.clone(),
+        instructions: None,
+    };
+
+    let (sink, mut events) = DriverSink::channel();
+    let (mut claude, capabilities) = Connection::open(open(None), sink).await.unwrap();
+    assert!(capabilities.live);
+    macro_rules! until {
+        ($what:literal, $pattern:pat => $value:expr) => {
+            tokio::time::timeout(LIMIT, async {
+                loop {
+                    match events.recv().await.expect("the driver is there") {
+                        $pattern => break $value,
+                        DriverEvent::Exited { .. } => panic!("it exited before {}", $what),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect($what)
+        };
+    }
+
+    let edit = "Use the Edit tool to change alpha to beta in note.txt.";
+    claude.start_turn(turn(edit)).await.unwrap();
+    let native_id = until!("an id", DriverEvent::NativeId { id, .. } => id);
+    let request = until!("an approval", DriverEvent::Request { request } => request);
+    let Request::Approval(approval) = &request else {
+        panic!("not an approval")
+    };
+    let session = approval
+        .options
+        .iter()
+        .find(|o| o.effect == ApprovalEffect::AllowSession);
+    claude
+        .reply(&request, &approve(&session.unwrap().id))
+        .await
+        .unwrap();
+    let first = until!("the edit's message", DriverEvent::NativeTurn { native_id } => native_id);
+    let outcome = until!("the edit's end", DriverEvent::TurnDone { outcome, .. } => outcome);
+    assert_eq!(outcome, Outcome::Done);
+    let note = std::fs::read_to_string(cwd.join("note.txt")).unwrap();
+    assert_eq!(note.trim(), "beta");
+
+    let count = "Use the Read tool on note.txt three times, one call after the other. Then \
+                 reply with the word FIRST.";
+    claude.start_turn(turn(count)).await.unwrap();
+    claude
+        .steer("steer-1", "Also say the word PINEAPPLE at the end.", &[])
+        .await
+        .unwrap();
+    let read = until!("the steer", DriverEvent::SteerRead { item_id } => item_id);
+    assert_eq!(read, "steer-1");
+    until!("the steered turn's end", DriverEvent::TurnDone { outcome, .. } => outcome);
+
+    claude
+        .start_turn(turn("Write a 900 word essay about lighthouses."))
+        .await
+        .unwrap();
+    until!("its first words", DriverEvent::Delta { text, .. } => text);
+    claude.interrupt().await.unwrap();
+    let outcome = until!("the stop", DriverEvent::TurnDone { outcome, .. } => outcome);
+    assert_eq!(outcome, Outcome::Stopped);
+
+    let mut next = settings.clone();
+    next.permission = Permission::EditFreely;
+    assert_eq!(claude.configure(&next).await.unwrap(), Applied::Now);
+    next.permission = Permission::Full;
+    assert_eq!(claude.configure(&next).await.unwrap(), Applied::Reopen);
+
+    let fork = claude.fork(Some(&first)).await.unwrap().expect("a fork");
+    assert_ne!(fork, native_id);
+    assert!(claude.rewind(Some(&first)).await.unwrap());
+    let rewound = until!("the copy", DriverEvent::NativeId { id, replaces: true } => id);
+    assert!(rewound != native_id && rewound != fork);
+    let recall = "Did I ask you for an essay in this conversation? Answer yes or no.";
+    let mut asked = turn(recall);
+    asked.settings.permission = Permission::EditFreely;
+    claude.start_turn(asked).await.unwrap();
+    let answer = until!("the answer", DriverEvent::Item { item: Item::Text { text, r#final: true, .. } } => text);
+    assert!(answer.to_lowercase().starts_with("no"), "{answer}");
+    until!("the answer's end", DriverEvent::TurnDone { outcome, .. } => outcome);
+    claude.close().await;
+    // The driver is gone and so is everything it could say.
+    while let Some(event) = events.recv().await {
+        assert!(!matches!(event, DriverEvent::Exited { .. }));
+    }
+
+    let (sink, mut events) = DriverSink::channel();
+    let gone = Some("00000000-0000-4000-8000-000000000000".to_string());
+    let (claude, capabilities) = Connection::open(open(gone), sink).await.unwrap();
+    assert!(capabilities.live);
+    let news = tokio::time::timeout(LIMIT, events.recv()).await.unwrap();
+    assert!(matches!(news, Some(DriverEvent::Fresh { .. })), "{news:?}");
+    claude.close().await;
+    assert!(!cwd.join(".claude").exists());
+    // Windows can't delete a folder that a process still runs in.
+    folder
+        .close()
+        .expect("nothing is left running in the folder");
+}
+
+#[tokio::test]
+async fn a_missing_cli_or_folder_is_named() {
+    let folder = tempfile::tempdir().unwrap();
+    let open = |cwd: PathBuf| {
+        let mut launch = launch("claude-that-does-not-exist");
+        launch.cwd = cwd;
+        let request = OpenRequest {
+            driver: DriverKind::Claude,
+            agent: Agent::Claude,
+            launch,
+            conversation: Conversation {
+                id: "c".into(),
+                native_id: None,
+                cwd: String::new(),
+                last_turn_id: None,
+            },
+            settings: settings(Access::Edit, Permission::AskAll),
+            instructions: String::new(),
+            app: None,
+        };
+        super::Claude::open(request, DriverSink::channel().0)
+    };
+    let error = open(folder.path().into()).await.err().unwrap();
+    assert!(
+        error.to_string().starts_with("Claude Code CLI not found"),
+        "{error}"
+    );
+    let error = open(folder.path().join("gone")).await.err().unwrap();
+    assert!(matches!(error, AppError::AgentSession { .. }), "{error:?}");
+}

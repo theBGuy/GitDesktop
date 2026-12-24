@@ -40,7 +40,7 @@ const source = (rel) =>
 const UI = "src/lib/stores/ui.ts";
 const SCREEN = "src/features/settings/SettingsScreen.tsx";
 const AUTOMATIONS = "src/features/automations/AutomationsSection.tsx";
-const ACTIVITY = "src/features/activity/ActivityDock.tsx";
+const OPEN_NOTIFICATION = "src/features/activity/open-notification.ts";
 const OPEN_BY_PATH = "src/features/repository/useOpenRepoByPath.ts";
 const BRANCH_SWITCHER = "src/features/repository/BranchSwitcher.tsx";
 
@@ -1001,30 +1001,37 @@ function restoreHoldProblems(text, masked, obj, restore, holds) {
 }
 
 /** Problems with the notification read-marks, `[]` when pinned: inside
- *  navigate(), only the two synchronous acks (automation result, no route) mark
- *  before the routed arm, and each of the four jump navigators marks through its
- *  `onApplied`, so a cancelled, refused or superseded jump leaves its row
- *  unread. */
+ *  openNotification(), only the arms that open no repository mark ahead of the
+ *  routed one (nothing to open, at the click; an automation result, in the
+ *  callback that shows it, which can wait for a disk read), and each of the four
+ *  jump navigators, and `openSession`, marks through its `onApplied`, so a
+ *  cancelled, refused or superseded jump leaves its row unread. `openSession` hands
+ *  it to `openAgentTab`, or in the open repository sets the tab and calls it itself,
+ *  with no navigator; either way only once it selected the session. */
 function markReadProblems(text) {
-  const masked = maskNonCode(text, true);
-  const at =
-    /const navigate = \(n: AppNotification, newTab = false\) => \{/.exec(
-      masked,
-    );
-  if (!at) return ["navigate() not found"];
-  const open = at.index + at[0].length - 1;
+  const masked = maskNonCode(text, false);
+  const at = /export function openNotification\(/.exec(masked);
+  if (!at) return ["openNotification() not found"];
+  const params = matchBrace(masked, at.index + at[0].length - 1);
+  const brace =
+    params === -1 ? null : /^\s*\{/.exec(masked.slice(params + 1));
+  if (!brace) return ["openNotification()'s body was not found"];
+  const open = params + brace[0].length;
   const close = matchBrace(masked, open);
-  if (close === -1) return ["navigate()'s body was not found"];
+  if (close === -1) return ["openNotification()'s body was not found"];
   const body = masked.slice(open, close + 1);
   const routed = body.indexOf("void (async () => {");
-  if (routed === -1) return ["navigate()'s routed arm was not found"];
+  if (routed === -1) return ["openNotification()'s routed arm was not found"];
   const problems = [];
-  const marks = [...body.matchAll(/(?<![\w$.])markNotificationRead\(/g)];
+  const marks = [
+    ...body.matchAll(/(?<![\w$.])mark(?:Notification|Click)Read\(/g),
+  ];
   const landed = marks.filter((m) =>
     /onApplied: \(\) =>\s*$/.test(body.slice(0, m.index)),
   );
   const callees = landed.map((m) => enclosingCallee(body, m.index)).sort();
-  if (JSON.stringify(callees) !== JSON.stringify([...JUMP_NAVIGATORS].sort()))
+  const jumps = [...JUMP_NAVIGATORS, "openSession"].sort();
+  if (JSON.stringify(callees) !== JSON.stringify(jumps))
     problems.push(
       `the jump navigators' onApplied read-marks are [${callees}], expected one each`,
     );
@@ -1036,7 +1043,8 @@ function markReadProblems(text) {
 
 /** Problems with the repo-open event, `[]` when pinned: `repo_opened` is
  *  tracked once, from the `onApplied` the open hands `openRepo`, and both the
- *  recorded and the worktree open forward their opts to the navigator. */
+ *  recorded and the worktree open forward their opts to the navigator. What those
+ *  opts hold is behaviour: src/test/open-by-path-applied.test.tsx. */
 function repoOpenedProblems(text) {
   const masked = maskNonCode(text, false);
   const problems = [];
@@ -1045,7 +1053,7 @@ function repoOpenedProblems(text) {
   );
   if (
     tracks.length !== 1 ||
-    !/onApplied: \(\) =>\s*$/.test(text.slice(0, tracks[0].index))
+    !/onApplied: \(\) => \{\s*$/.test(text.slice(0, tracks[0].index))
   )
     problems.push("repo_opened is no longer tracked once, at the landing");
   if ((masked.match(/(?<![\w$.])openRepo\(info, opts\);/g) ?? []).length !== 2)
@@ -1552,8 +1560,8 @@ test("a Save continues only from its success arm, live, after the Automations wr
     ),
     // A move run from the failure arm.
     once(
-      "          return;\n        }\n        // keepDefaultValues",
-      "          leaveAfterSave.current?.run();\n          return;\n        }\n        // keepDefaultValues",
+      "          return;\n        }\n        // A draft made on a stand-in",
+      "          leaveAfterSave.current?.run();\n          return;\n        }\n        // A draft made on a stand-in",
     ),
     once(
       "    automationsAtSave.current =\n      saveAutomationsRef.current?.({ quiet: true }) ?? null;",
@@ -1983,12 +1991,13 @@ test("a held cross-repo jump re-runs the leave guard before it lands", () => {
 test("a notification jump reads its row only when the landing applies", () => {
   pin(
     markReadProblems,
-    source(ACTIVITY),
+    source(OPEN_NOTIFICATION),
     once(
-      "      openPr({\n",
-      "      markNotificationRead(n.id);\n      openPr({\n",
+      "    openPr({\n",
+      "    markNotificationRead(n.id);\n    openPr({\n",
     ),
-    once("          onApplied: () => markNotificationRead(n.id),\n", ""),
+    once("    openPr({\n", "    markClickRead(n);\n    openPr({\n"),
+    once("        onApplied: () => markClickRead(n),\n", ""),
   );
 });
 
@@ -1997,7 +2006,7 @@ test("repo_opened is tracked when the open lands", () => {
     repoOpenedProblems,
     source(OPEN_BY_PATH),
     once(
-      '    ) =>\n      openRecorded(info, stillCurrent, {\n        ...opts,\n        onApplied: () => track({ name: "repo_opened", properties: { source } }),\n      }),\n',
+      '    ) =>\n      openRecorded(info, stillCurrent, {\n        ...opts,\n        onApplied: () => {\n          track({ name: "repo_opened", properties: { source } });\n          opts?.onApplied?.(info);\n        },\n      }),\n',
       '    ) => {\n      const opened = await openRecorded(info, stillCurrent);\n      if (opened) track({ name: "repo_opened", properties: { source } });\n      return opened;\n    },\n',
     ),
     once("      openRepo(info, opts);\n", "      openRepo(info);\n"),

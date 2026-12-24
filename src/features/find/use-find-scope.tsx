@@ -40,6 +40,7 @@ import {
   floatingLayerOpen,
   getSnapshot,
   highlightsSupported,
+  isInHalf,
   open,
   proseMayMove,
   registerScope,
@@ -71,6 +72,12 @@ export interface FindScopeOptions {
   /** The screen's diff pane: with focus in no usable pane and no bar open,
    *  it answers ahead of another usable scope. */
   diffPane?: boolean;
+  /** Another pane of its kind is the screen's own: this one answers only with
+   *  focus in it, or when no other can. */
+  besideAnother?: boolean;
+  /** The part of the screen the pane belongs to, read when it is needed: with
+   *  focus anywhere in it this scope answers, the filter chord included. */
+  half?: () => HTMLElement | null;
   /** Whether the filter chord pressed inside the pane opens find here (default
    *  true). False leaves it to the chord's other owner; every other route still
    *  reaches this scope. */
@@ -182,8 +189,8 @@ function escapeClosesBar(
 
 /**
  * Makes a reading pane searchable: registers `find-in-page` while the pane is
- * available, routes the filter chord by focus (pane, list filter, or a screen
- * with no live filter), answers F3 / Shift+F3, and renders the bar's row.
+ * available, routes the filter chord by focus (pane, half, list filter, or a
+ * screen with no live filter), answers F3 / Shift+F3, and renders the bar's row.
  */
 export function useFindScope({
   scopeKey,
@@ -191,6 +198,8 @@ export function useFindScope({
   rowPad,
   revealInScrollHost = false,
   diffPane = false,
+  besideAnother = false,
+  half,
   filterChord = true,
   landing,
   watchProse = false,
@@ -198,9 +207,11 @@ export function useFindScope({
   const id = useId();
   const modal = useModalScope();
   const landingRef = useRef(landing);
+  const halfRef = useRef(half);
   useLayoutEffect(() => {
     landingRef.current = landing;
-  }, [landing]);
+    halfRef.current = half;
+  }, [landing, half]);
   // Only whether the bar is open here: keystrokes, steps and re-counts in the
   // bar never re-render the host.
   const isOpen = useSyncExternalStore(
@@ -241,14 +252,33 @@ export function useFindScope({
   );
 
   useLayoutEffect(() => {
-    registerScope(id, modal, () => landingRef.current?.() ?? null);
+    registerScope(
+      id,
+      modal,
+      () => landingRef.current?.() ?? null,
+      () => halfRef.current?.() ?? null,
+    );
     return () => unregisterScope(id);
   }, [id, modal]);
 
   useLayoutEffect(() => {
-    setScopeOptions(id, answerable, revealInScrollHost, diffPane, filterChord);
+    setScopeOptions(
+      id,
+      answerable,
+      revealInScrollHost,
+      diffPane,
+      filterChord,
+      besideAnother,
+    );
     if (!answerable) closeIfOpenOn(id);
-  }, [id, answerable, revealInScrollHost, diffPane, filterChord]);
+  }, [
+    id,
+    answerable,
+    revealInScrollHost,
+    diffPane,
+    filterChord,
+    besideAnother,
+  ]);
 
   // The open's reveal, from the commit that mounts the row: the host's layout
   // effects run after its pane ref attaches, so the match is measured with the
@@ -270,11 +300,12 @@ export function useFindScope({
     if (e.defaultPrevented) return;
     // A screen with no list filter answering at the press's modal level opens
     // find on the filter chord from anywhere on it but a pane that leaves the
-    // chord to its other owner, whatever key the chord is bound to. The key
-    // test runs first: the filter read queries the document for open modals.
+    // chord to its other owner, whatever key the chord is bound to; beside a
+    // filter, a press in the scope's half does. The key test runs first: the
+    // filter read queries the document for open modals.
     if (
       takesFilterChord(e, binding, ownsChord) &&
-      !hasShortcutHandler("focus-filter")
+      (isInHalf(id, targetElement(e)) || !hasShortcutHandler("focus-filter"))
     ) {
       // One resolver per press, so only one scope's listener acts on it.
       if (chordLeftToPane(targetElement(e))) return;

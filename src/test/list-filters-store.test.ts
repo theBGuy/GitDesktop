@@ -44,7 +44,7 @@ describe("the defaults", () => {
     expect(useUiStore.getInitialState().listFilters).toEqual(
       DEFAULT_LIST_FILTERS,
     );
-    expect(Object.keys(DEFAULT_LIST_FILTERS)).toHaveLength(31);
+    expect(Object.keys(DEFAULT_LIST_FILTERS)).toHaveLength(30);
     expect(DEFAULT_LIST_FILTERS.prLimit).toBe(PAGE_SIZE);
     expect(DEFAULT_LIST_FILTERS.issueLimit).toBe(PAGE_SIZE);
     expect(DEFAULT_LIST_FILTERS.discussionsLimit).toBe(PAGE_SIZE);

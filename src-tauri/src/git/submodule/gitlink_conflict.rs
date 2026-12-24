@@ -651,9 +651,9 @@ mod tests {
     use super::*;
     use crate::git::runner::TEST_GIT_HANG_GUARD;
     use crate::git::submodule::tests::{
-        abs_git_path, allow_file_submodules, assert_invalid, commit_hook, commit_in, conflict_at,
-        exists, git, git_path, gitlink_fixture, head_of, host_with_submodule, index_entries,
-        pointer_row, rewrite_hook, row_at, seed_repo, stage_gitlink, sub_dir, temp, write_hook,
+        abs_git_path, assert_invalid, commit_hook, commit_in, conflict_at, exists, git, git_path,
+        gitlink_fixture, head_of, host_with_submodule, index_entries, pointer_row, rewrite_hook,
+        row_at, seed_repo, stage_gitlink, sub_dir, temp, write_hook,
     };
 
     #[tokio::test]
@@ -1566,7 +1566,6 @@ mod tests {
     /// submodule whose recorded commit differs between the two sides.
     #[tokio::test]
     async fn accept_leaves_a_nested_submodule_under_submodule_recurse() {
-        allow_file_submodules();
         let dir = temp("conflict-nested");
         let root = dir.path();
         let leaf = seed_repo(root, "leaf").await;

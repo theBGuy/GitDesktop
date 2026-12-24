@@ -388,26 +388,36 @@ fn c_quote_triggers(b: u8) -> bool {
 /// frontend splitter (src/lib/git/diff-split.ts) decodes these tokens back to
 /// section keys, and a raw TAB, CR or LF in a name truncates a key or forges a line.
 pub(crate) fn c_quote_body(path: &str) -> Option<String> {
-    if !path.bytes().any(c_quote_triggers) {
+    c_quote_bytes(path, c_quote_triggers)
+}
+
+/// [`c_quote_body`] under `core.quotePath=false`, which the git runner sets on every call:
+/// what isn't ASCII stays as it is, in quotes too.
+pub(crate) fn c_quote_body_raw(path: &str) -> Option<String> {
+    c_quote_bytes(path, |b| b.is_ascii() && c_quote_triggers(b))
+}
+
+fn c_quote_bytes(path: &str, triggers: fn(u8) -> bool) -> Option<String> {
+    if !path.bytes().any(triggers) {
         return None;
     }
-    let mut out = String::with_capacity(path.len() + 8);
+    let mut out = Vec::with_capacity(path.len() + 8);
     for b in path.bytes() {
         match b {
-            0x07 => out.push_str("\\a"),
-            0x08 => out.push_str("\\b"),
-            b'\t' => out.push_str("\\t"),
-            b'\n' => out.push_str("\\n"),
-            0x0b => out.push_str("\\v"),
-            0x0c => out.push_str("\\f"),
-            b'\r' => out.push_str("\\r"),
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b if c_quote_triggers(b) => out.push_str(&format!("\\{b:03o}")),
-            b => out.push(b as char),
+            0x07 => out.extend(b"\\a"),
+            0x08 => out.extend(b"\\b"),
+            b'\t' => out.extend(b"\\t"),
+            b'\n' => out.extend(b"\\n"),
+            0x0b => out.extend(b"\\v"),
+            0x0c => out.extend(b"\\f"),
+            b'\r' => out.extend(b"\\r"),
+            b'"' => out.extend(b"\\\""),
+            b'\\' => out.extend(b"\\\\"),
+            b if triggers(b) => out.extend(format!("\\{b:03o}").bytes()),
+            b => out.push(b),
         }
     }
-    Some(out)
+    String::from_utf8(out).ok()
 }
 
 /// A name as git writes it on a `rename`/`copy from`/`to` line: quoted when
@@ -494,6 +504,27 @@ pub(crate) const FORK_POLL_DELAY: std::time::Duration = std::time::Duration::fro
 /// their server for exactly this many, GitHub ranks a larger page down to it (its
 /// `/forks` endpoint can't sort by push date).
 pub(crate) const FORK_LIST_CAP: usize = 10;
+
+/// `text` without ANSI CSI escapes (ESC `[` … final byte 0x40–0x7E). An ESC that
+/// opens no sequence is dropped on its own, and a sequence that breaks off takes only
+/// its own bytes with it.
+pub(crate) fn strip_ansi_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                while it.next_if(|n| ('0'..='?').contains(n)).is_some() {}
+                while it.next_if(|n| (' '..='/').contains(n)).is_some() {}
+                it.next_if(|n| ('@'..='~').contains(n));
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
 
 /// Cap a README body at [`README_CAP`] bytes, truncating on a UTF-8 `char`
 /// boundary (never mid code-point).
@@ -6366,6 +6397,26 @@ pub(crate) async fn forge_pr_create_with_attachments(
 mod tests {
     use super::*;
     use crate::source_scan::{appended, flips, holds, open_text, spliced, Kind, Node, Scan};
+
+    #[test]
+    fn strip_ansi_escapes_drops_whole_codes_and_only_the_bytes_of_a_broken_one() {
+        for (text, want) in [
+            ("\u{1b}[31;1mred \u{1b}[0m", "red "),
+            ("a\u{1b}[0Kb", "ab"),
+            ("a\u{1b}[?25lb", "ab"),
+            ("a\u{1b}b", "ab"),
+            ("a\u{1b}", "a"),
+            ("a\u{1b}[", "a"),
+            ("\u{1b}[31❌ failed", "❌ failed"),
+            ("\u{1b}[31 404 error", "404 error"),
+            ("\u{1b}[31 failed", "ailed"),
+            ("a\u{1b}[2 qb", "ab"),
+            ("\u{1b}[31\nnext", "\nnext"),
+            ("\u{1b}[31\u{1b}[0mred", "red"),
+        ] {
+            assert_eq!(strip_ansi_escapes(text), want, "{text:?}");
+        }
+    }
 
     #[test]
     fn a_github_label_edit_refuses_names_without_ids() {

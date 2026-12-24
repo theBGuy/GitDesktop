@@ -1,0 +1,1056 @@
+use super::*;
+use crate::agy::no_git_entry;
+use crate::source_scan::{first_failing, flips, open_text, Kind, Scan};
+
+fn text_of(error: AppError) -> String {
+    error.to_string()
+}
+
+/// A folder with Copilot's own, a repository and two places to start in.
+struct World {
+    root: tempfile::TempDir,
+}
+
+impl World {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("temp dir");
+        for name in ["copilot", "repo", "one", "two"] {
+            std::fs::create_dir(root.path().join(name)).expect("fixture dir");
+        }
+        Self { root }
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn trusts(&self, file: &str, folders: &[&Path]) {
+        let config = serde_json::json!({ "trustedFolders": folders });
+        let text = format!("// Managed by Copilot.\n{config:#}\n");
+        std::fs::write(self.at("copilot").join(file), text).expect("config");
+    }
+
+    fn places(&self) -> Places {
+        Places {
+            data: self.at("one"),
+            second: self.at("two"),
+            copilot: Some(self.at("copilot")),
+            probe: no_git_entry,
+            now: SystemTime::now(),
+        }
+    }
+
+    fn open(&self) -> AppResult<Away> {
+        Away::open(&self.places(), &self.at("repo"), true)
+    }
+
+    /// How many folders are left in each place.
+    fn left(&self) -> (usize, usize) {
+        let count = |at: PathBuf| std::fs::read_dir(at).map_or(0, Iterator::count);
+        (
+            count(self.at("one").join("copilot-empty")),
+            count(self.at("two")),
+        )
+    }
+}
+
+// ------------------------------------------------------------ the empty folder
+
+#[test]
+fn a_run_starts_where_nothing_of_a_repository_is() {
+    let world = World::new();
+    let repo = world.at("repo");
+    let make = |folder: &Path| empty_folder(folder, &repo, no_git_entry, false);
+    let fresh = world.at("one").join("a").join("b");
+    make(&fresh).expect("made with its parents");
+    make(&fresh).expect("and good again while it is empty");
+    let other = empty_folder(&fresh, &repo, no_git_entry, true);
+    assert_eq!(
+        text_of(other.unwrap_err()),
+        UNPREPARED,
+        "not where others write"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&fresh)
+            .expect("folder")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+    std::fs::create_dir_all(fresh.join(".github").join("hooks")).expect("hooks");
+    assert_eq!(text_of(make(&fresh).unwrap_err()), UNPREPARED);
+    let file = world.at("file");
+    std::fs::write(&file, "x").expect("file");
+    assert_eq!(text_of(make(&file).unwrap_err()), UNPREPARED);
+    // The repository itself, a folder in it, and one that would hold it.
+    // One that isn't there can't be resolved, so this is the system's own spelling.
+    let root = world.root.path().canonicalize().expect("root");
+    let holds_it = root.join("holder");
+    for folder in [repo.clone(), repo.join("below")] {
+        assert_eq!(text_of(make(&folder).unwrap_err()), IN_A_REPOSITORY);
+    }
+    let above = empty_folder(&holds_it, &holds_it.join("gone"), no_git_entry, false);
+    assert_eq!(text_of(above.unwrap_err()), IN_A_REPOSITORY);
+}
+
+#[test]
+fn a_repository_above_the_folder_refuses_it() {
+    let world = World::new();
+    let folder = world.at("one").join("a");
+    std::fs::create_dir(world.root.path().join(".git")).expect("git dir");
+    let made = empty_folder(&folder, Path::new("elsewhere"), git_entry_on_disk, false);
+    assert_eq!(text_of(made.unwrap_err()), IN_A_REPOSITORY);
+    assert!(!folder.exists(), "refused before anything is made");
+    let unsure = |_: &Path| Err(ErrorKind::PermissionDenied.into());
+    let made = empty_folder(&folder, Path::new("elsewhere"), unsure, false);
+    assert_eq!(text_of(made.unwrap_err()), UNPREPARED);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_isnt_a_folder_of_our_own() {
+    let world = World::new();
+    let link = world.at("link");
+    std::os::unix::fs::symlink(world.at("two"), &link).expect("link");
+    let made = empty_folder(&link, &world.at("repo"), no_git_entry, false);
+    assert_eq!(text_of(made.unwrap_err()), UNPREPARED);
+}
+
+#[tokio::test]
+async fn each_run_has_a_folder_that_goes_with_it() {
+    let world = World::new();
+    let (first, second) = (world.open().expect("one"), world.open().expect("two"));
+    assert_ne!(first.path(), second.path());
+    let (one, two) = (first.path().to_path_buf(), second.path().to_path_buf());
+    assert!(one.is_dir() && one.starts_with(world.at("one")));
+    first.remove().await;
+    assert!(!one.exists() && two.is_dir());
+    drop(second);
+    assert!(!two.exists());
+}
+
+// ------------------------------------------------------------ what Copilot trusts
+
+/// In a folder it trusts, Copilot runs the hooks of the folder that `--add-dir` names.
+#[test]
+fn a_run_never_starts_in_a_folder_copilot_trusts() {
+    let world = World::new();
+    world.trusts("config.json", &[&world.at("one")]);
+    let away = world.open().expect("the other place");
+    assert!(away.path().starts_with(world.at("two")));
+    drop(away);
+    assert_eq!(world.left(), (0, 0), "nothing stays behind");
+
+    world.trusts("settings.json", &[&world.at("two")]);
+    assert_eq!(text_of(world.open().unwrap_err()), TRUSTED);
+    world.trusts("settings.json", &[world.root.path()]);
+    world.trusts("config.json", &[]);
+    assert_eq!(
+        text_of(world.open().unwrap_err()),
+        TRUSTED,
+        "a parent of both"
+    );
+    let mut places = world.places();
+    places.probe = |entry| match entry.to_string_lossy().contains("copilot-empty") {
+        true => Ok(()),
+        false => no_git_entry(entry),
+    };
+    let both = Away::open(&places, &world.at("repo"), true).unwrap_err();
+    assert_eq!(text_of(both), TRUSTED, "the reason the user can remove");
+    world.trusts("settings.json", &[&world.at("repo")]);
+    assert!(world.open().is_ok(), "the repository itself may be");
+    assert_eq!(world.left(), (0, 0));
+}
+
+/// Without `--add-dir` no hook of the repository runs, wherever Copilot starts.
+#[test]
+fn what_copilot_trusts_matters_only_to_a_run_that_adds_the_repository() {
+    let world = World::new();
+    let repo = world.at("repo");
+    let open = |places: &Places| {
+        let away = Away::open(places, &repo, false).expect("a run given all it needs");
+        assert!(away.path().starts_with(world.at("one")));
+        let live = places.start_in(places.of_conversation("c"), &repo, false);
+        assert!(live.expect("a live session").starts_with(world.at("one")));
+    };
+    world.trusts("config.json", &[world.root.path()]);
+    open(&world.places());
+    std::fs::write(world.at("copilot").join("config.json"), "{ not json").expect("config");
+    open(&world.places());
+    let mut places = world.places();
+    places.copilot = None;
+    open(&places);
+}
+
+/// Beside the last place other accounts write, so there it matters to every run.
+#[test]
+fn no_run_starts_in_the_last_place_when_copilot_trusts_it() {
+    let world = World::new();
+    let repo = world.at("repo");
+    let mut places = world.places();
+    places.probe = |entry| match entry.parent().is_some_and(|at| at.ends_with("one")) {
+        true => Ok(()),
+        false => no_git_entry(entry),
+    };
+    let live = || places.start_in(places.of_conversation("c"), &repo, false);
+    assert!(live()
+        .expect("the second place")
+        .starts_with(world.at("two")));
+    world.trusts("config.json", &[&world.at("two")]);
+    assert_eq!(text_of(live().unwrap_err()), TRUSTED);
+    std::fs::write(world.at("copilot").join("config.json"), "{ not json").expect("config");
+    assert!(text_of(live().unwrap_err()).contains("which folders Copilot trusts"));
+}
+
+/// `%ProgramData%` hands every account read access and the right to add files down to it.
+#[cfg(windows)]
+#[test]
+fn the_folder_in_the_last_place_is_the_users_alone() {
+    let world = World::new();
+    let show = |folder: &Path| {
+        let said = std::process::Command::new("icacls").arg(folder).output();
+        let said = String::from_utf8_lossy(&said.expect("icacls").stdout).into_owned();
+        let path = folder.to_string_lossy().into_owned();
+        let rights = said.lines().map(|line| line.replace(&path, ""));
+        let rights: Vec<String> = rights.map(|line| line.trim().to_string()).collect();
+        let named = |line: &&String| line.contains(":(");
+        rights.iter().filter(named).cloned().collect::<Vec<_>>()
+    };
+    let open = world.at("open");
+    create_with(&open, "D:(A;OICI;FA;;;WD)(A;OICI;FA;;;BA)").expect("open to all");
+    std::fs::create_dir(open.join("plain")).expect("plain");
+    let handed = show(&open.join("plain"));
+    assert_eq!(handed.len(), 2, "control: {handed:?}");
+    for above in [world.at("two"), open] {
+        let folder = above.join("a");
+        empty_folder(&folder, &world.at("repo"), no_git_entry, true).expect("made");
+        let only = show(&folder);
+        assert_eq!(only.len(), 1, "one entry: {only:?}");
+        assert!(only[0].ends_with(":(OI)(CI)(F)"), "{only:?}");
+        let file = folder.join("AGENTS.md");
+        std::fs::write(&file, "x").expect("the owner writes");
+        assert_eq!(show(&file).len(), 1, "and so are its files");
+        assert_eq!(std::fs::read_to_string(&file).expect("reads"), "x");
+        std::fs::remove_dir_all(&folder).expect("and removes");
+    }
+}
+
+/// The data folder of a user whose home folder is a repository.
+#[test]
+fn a_repository_above_the_data_folder_leaves_the_second_place() {
+    let world = World::new();
+    let repo = world.at("repo");
+    let mut places = world.places();
+    places.probe = |entry| match entry.parent().is_some_and(|at| at.ends_with("one")) {
+        true => Ok(()),
+        false => no_git_entry(entry),
+    };
+    for adds_repo in [true, false] {
+        let away = Away::open(&places, &repo, adds_repo).expect("the second place");
+        assert!(away.path().starts_with(world.at("two")), "{adds_repo}");
+    }
+    let live = places.start_in(places.of_conversation("c"), &repo, false);
+    assert!(live.expect("the second place").starts_with(world.at("two")));
+    places.probe = |_| Ok(());
+    let nowhere = Away::open(&places, &repo, false).unwrap_err();
+    assert_eq!(text_of(nowhere), IN_A_REPOSITORY);
+}
+
+#[test]
+fn the_places_are_read_from_the_app_and_the_variables() {
+    let of = |set: &'static [(&'static str, &'static str)]| {
+        let variable = move |name: &str| {
+            let found = set.iter().find(|(known, _)| *known == name);
+            found.map(|(_, value)| OsString::from(value))
+        };
+        Places::new("DATA".into(), &variable, Some("HOME".into()), "TEMP".into())
+    };
+    let own = Some(Path::new("HOME").join(".copilot"));
+    let unset = of(&[]);
+    assert_eq!(unset.copilot, own);
+    assert_eq!((unset.data, unset.second), ("DATA".into(), "TEMP".into()));
+    // Copilot takes an empty one for its folder in the home folder.
+    let empty = of(&[("COPILOT_HOME", ""), ("ProgramData", "")]);
+    assert_eq!((empty.copilot, empty.second), (own, "TEMP".into()));
+    let set = of(&[("COPILOT_HOME", "MINE"), ("ProgramData", "SHARED")]);
+    assert_eq!(set.copilot, Some("MINE".into()));
+    let second = if cfg!(windows) { "SHARED" } else { "TEMP" };
+    assert_eq!(set.second, PathBuf::from(second));
+    // The disk is asked for repositories, and the time is now.
+    let world = World::new();
+    std::fs::create_dir(world.root.path().join(".git")).expect("git dir");
+    assert!((set.probe)(&world.root.path().join(".git")).is_ok());
+    assert!(set
+        .now
+        .elapsed()
+        .is_ok_and(|ago| ago < Duration::from_secs(60)));
+}
+
+/// What is read there needs the app and the process's own variables.
+#[test]
+fn the_app_hands_the_places_its_own() {
+    const HANDED: &str = "the data folder, the variables, the user's home and the temporary folder";
+    let check = |scan: &Scan| {
+        let made = scan.calls("new");
+        let args = [
+            "data",
+            "&variable",
+            "super::home_dir()",
+            "std::env::temp_dir()",
+        ];
+        let let_is = |code: &str| scan.stmts().iter().any(|stmt| stmt.is(code));
+        first_failing(&[(
+            made.len() == 1
+                && made.expect_one().args_are(&args)
+                && let_is("let data = app.path().app_local_data_dir().map_err(unprepared)?;")
+                && let_is("let variable = |name: &str| std::env::var_os(name);"),
+            HANDED,
+        )])
+    };
+    let scan = Scan::of_fn("outside.rs", include_str!("../outside.rs"), "of");
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    for (from, to) in [
+        ("super::home_dir()", "None"),
+        ("std::env::var_os(name)", "None"),
+        ("app_local_data_dir()", "app_data_dir()"),
+    ] {
+        let mutant = open.replacen(from, to, 1);
+        assert_ne!(mutant, open, "{from}");
+        flips(&check, &scan, &mutant, from, HANDED);
+    }
+}
+
+#[test]
+fn a_start_clears_away_what_a_crash_left() {
+    let world = World::new();
+    let repo = world.at("repo");
+    let empty = world.at("one").join("copilot-empty");
+    let of_a_run = || format!("{RUN}{}", uuid::Uuid::new_v4().simple());
+    let old = [empty.join(of_a_run()), world.at("two").join(of_a_run())];
+    std::fs::create_dir_all(old[0].join("inside")).expect("folder");
+    std::fs::create_dir(&old[1]).expect("folder");
+    // Both places can hold a project of the user's, and the second one other people's folders.
+    let whole = of_a_run();
+    let others = [
+        world.at("two").join("gitdesktop-session-c"),
+        world.at("two").join("somebody-elses"),
+        world.at("two").join("gitdesktop-copilot-demo"),
+        world.at("two").join(&whole),
+        empty.join("gitdesktop-copilot-demo"),
+        empty.join(format!("{whole}0")),
+        empty.join(
+            whole
+                .to_uppercase()
+                .replace("GITDESKTOP-COPILOT", "gitdesktop-copilot"),
+        ),
+    ];
+    for folder in &others {
+        std::fs::create_dir_all(folder.join(".git")).expect("folder");
+    }
+    let bare = world.at("two").join("gitdesktop-copilot-empty");
+    std::fs::create_dir(&bare).expect("folder");
+    let file = world.at("two").join(of_a_run());
+    std::fs::write(&file, "x").expect("file");
+    let mut places = world.places();
+    let live = |places: &Places| {
+        let folders = places.of_conversation("another");
+        places.start_in(folders, &repo, false).expect("start");
+    };
+    places.now += LEFT_BEHIND - Duration::from_secs(600);
+    live(&places);
+    assert!(old.iter().all(|folder| folder.exists()), "it may still run");
+    places.now += Duration::from_secs(1200);
+    live(&places);
+    assert!(!old.iter().any(|folder| folder.exists()));
+    for folder in &others {
+        assert!(folder.join(".git").exists(), "{}", folder.display());
+    }
+    assert!(bare.exists() && file.exists());
+}
+
+/// Another account can have made it there first, and what it holds can be anybody's.
+#[test]
+fn what_is_in_a_conversations_folder_beside_others_stays() {
+    let world = World::new();
+    let repo = world.at("repo");
+    let mut places = world.places();
+    places.probe = |entry| match entry.parent().is_some_and(|at| at.ends_with("one")) {
+        true => Ok(()),
+        false => no_git_entry(entry),
+    };
+    let start = || places.start_in(places.of_conversation("c"), &repo, false);
+    let folder = start().expect("the second place");
+    assert!(folder.starts_with(world.at("two")));
+    assert_eq!(start().expect("again while it is empty"), folder);
+    let file = folder.join("work.txt");
+    std::fs::write(&file, "x").expect("file");
+    assert_eq!(text_of(start().unwrap_err()), IN_A_REPOSITORY);
+    assert!(file.exists());
+}
+
+/// A stray file would refuse every start from then on.
+#[test]
+fn a_folder_used_again_is_emptied_first() {
+    let world = World::new();
+    let places = world.places();
+    let start = || places.start_in(places.of_conversation("c"), &world.at("repo"), false);
+    let folder = start().expect("start");
+    std::fs::write(folder.join("AGENTS.md"), "x").expect("file");
+    assert_eq!(start().expect("again"), folder);
+    assert_eq!(std::fs::read_dir(&folder).expect("dir").count(), 0);
+}
+
+/// Held open like this, a folder can't be removed: another account's can't be either.
+#[cfg(windows)]
+#[test]
+fn a_folder_that_stays_is_used_only_in_the_apps_own_place() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let world = World::new();
+    let mut places = world.places();
+    let repo = world.at("repo");
+    let hold = |folder: &Path| {
+        std::fs::create_dir_all(folder).expect("folder");
+        // Shared for reading and writing, not for deleting; the flag opens a folder.
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true).share_mode(3).custom_flags(0x0200_0000);
+        open.open(folder).expect("held open")
+    };
+    let folders = places.of_conversation("c");
+    let _held = [hold(&folders[0]), hold(&folders[1])];
+    let start = |places: &Places| places.start_in(places.of_conversation("c"), &repo, false);
+    assert_eq!(start(&places).expect("our own"), folders[0]);
+    places.probe = |entry| match entry.parent().is_some_and(|at| at.ends_with("one")) {
+        true => Ok(()),
+        false => no_git_entry(entry),
+    };
+    assert!(start(&places).is_err(), "it may be another account's");
+}
+
+#[test]
+fn what_cant_be_read_of_copilots_trust_stops_the_run() {
+    let world = World::new();
+    for (name, other) in [
+        ("config.json", "settings.json"),
+        ("settings.json", "config.json"),
+    ] {
+        let file = world.at("copilot").join(name);
+        for text in [
+            "{ not json",
+            "[]",
+            "{} {}",
+            "{},{}",
+            "{ /* no end",
+            r#"{"trustedFolders":"C:/"}"#,
+            r#"{"trustedFolders":[7]}"#,
+            r#"{"trusted_folders":{}}"#,
+        ] {
+            std::fs::write(&file, text).expect("config");
+            let error = text_of(world.open().unwrap_err());
+            assert!(error.contains("which folders Copilot trusts"), "{error}");
+            assert!(error.contains(name) && !error.contains(other), "{error}");
+        }
+        for text in [
+            "",
+            "// only a comment\n",
+            "/* only\na comment */",
+            "// without an end",
+            "{}",
+            r#"{"trustedFolders":null,"x":1}"#,
+            "\u{FEFF}{\"trustedFolders\":[\"\"]}",
+        ] {
+            std::fs::write(&file, text).expect("config");
+            assert!(world.open().is_ok(), "{text:?}");
+        }
+    }
+    let mut places = world.places();
+    places.copilot = None;
+    assert!(Away::open(&places, &world.at("repo"), true).is_err());
+}
+
+/// Copilot reads its files with comments anywhere and with trailing commas.
+#[test]
+fn both_names_of_the_list_count_and_the_file_reads_as_copilot_reads_it() {
+    let text = "  // a\n{\"trustedFolders\":[\"C:/a\", // mine\n],/* \"trustedFolders\": 7 */\n\"url\":\"https://x/*y*/\",\n\"trusted_folders\":[\"C:/b\",],}\n// end";
+    let folders = listed(text).expect("read");
+    assert_eq!(folders, [PathBuf::from("C:/a"), PathBuf::from("C:/b")]);
+}
+
+#[test]
+fn a_trusted_folder_is_found_however_it_is_spelled() {
+    let folder = Path::new("C:/Users/me/Data/copilot-empty/x");
+    for (trusted, found) in [
+        (r"C:\Users\me", true),
+        (r"c:\users\ME\", true),
+        (r"\\?\C:\Users\me\Data", true),
+        ("C:/Users/me/Data/copilot-empty/x", true),
+        ("C:\\", true),
+        (r"C:\Users\m", false),
+        (r"C:\Users\me\Data\copilot-empty\x\y", false),
+        (r"D:\Users\me", false),
+        ("", false),
+    ] {
+        assert_eq!(
+            is_trusted(&[PathBuf::from(trusted)], folder),
+            found,
+            "{trusted}"
+        );
+    }
+}
+
+// ------------------------------------------------------------ arguments and text
+
+#[test]
+fn only_a_run_that_reads_gets_the_repository_from_outside() {
+    let world = World::new();
+    let away = world.open().expect("folder");
+    let folder = away.path().to_str().expect("utf-8").to_string();
+    let given = |away: Option<&Away>, told: bool| {
+        let mut args = vec!["-p".to_string()];
+        arguments(&mut args, away, "REPO", told).expect("arguments");
+        args.split_off(1)
+    };
+    let reads = ["--add-dir", "REPO", "--excluded-tools=task"];
+    assert_eq!(given(Some(&away), false), reads);
+    let resumed = given(Some(&away), true);
+    assert_eq!(resumed[..2], ["-C".to_string(), folder]);
+    assert_eq!(resumed[2..], reads);
+    assert!(given(None, false).is_empty());
+    assert_eq!(given(None, true), ["-C", "REPO"]);
+    // One that is given all it needs hears nothing of the repository.
+    let apart = Away::open(&world.places(), &world.at("repo"), false).expect("folder");
+    assert!(given(Some(&apart), false).is_empty());
+}
+
+/// A program that prints `says` for any argument and notes each time it was asked.
+fn program(folder: &Path, says: &str) -> PathBuf {
+    let asked = folder.join("asked");
+    if cfg!(windows) {
+        let file = folder.join("copilot.cmd");
+        let text = format!("@echo {says}\r\n@echo x>>\"{}\"\r\n", asked.display());
+        std::fs::write(&file, text).expect("program");
+        return file;
+    }
+    let file = folder.join("copilot");
+    let text = format!(
+        "#!/bin/sh\necho '{says}'\necho x >> '{}'\n",
+        asked.display()
+    );
+    crate::test_exec::write_executable(&file, &text);
+    file
+}
+
+/// Copilot before 1.0.42 ends at `-C` with an error about an unknown option.
+#[tokio::test]
+async fn an_older_copilot_isnt_told_its_folder() {
+    let world = World::new();
+    let asked = |name: &str| {
+        let text = std::fs::read_to_string(world.at(name).join("asked"));
+        text.map_or(0, |text| text.lines().count())
+    };
+    let old = program(&world.at("one"), "GitHub Copilot CLI 1.0.41.");
+    for _ in 0..2 {
+        assert!(!takes_a_folder(&old, false).await.expect("an edit goes on"));
+    }
+    let read = takes_a_folder(&old, true).await.unwrap_err();
+    assert_eq!(text_of(read), TOO_OLD_TO_CONTINUE);
+    assert_eq!(asked("one"), 3, "an update is seen at once");
+    let new = program(&world.at("two"), "GitHub Copilot CLI 1.0.42.");
+    for reads in [true, false] {
+        assert!(takes_a_folder(&new, reads).await.expect("new enough"));
+    }
+    assert_eq!(asked("two"), 1, "asked once");
+    let odd = program(&world.at("copilot"), "Hello.");
+    for reads in [true, false] {
+        assert!(takes_a_folder(&odd, reads).await.expect("no answer"));
+    }
+    // The one the user picked in Settings is the one that is asked.
+    let picked = old.to_str().expect("utf-8");
+    let read = is_told_its_folder(Some(picked), true).await.unwrap_err();
+    assert_eq!(text_of(read), TOO_OLD_TO_CONTINUE);
+}
+
+/// Everything the text forbids: a web page, a picked server and what the persona asks for are
+/// not its to refuse.
+#[test]
+fn the_text_forbids_three_things_and_overrides_nothing_else() {
+    let repo = Path::new("REPO");
+    let says = |more: &str| {
+        format!("Repository: REPO\nYou start in an empty folder outside it. Open, list and search its files by their full path. Where this message says \"working directory\", it means the repository.\nOpening files outside the repository, changing files and running commands are refused here.{more}")
+    };
+    assert_eq!(repository_text(repo, Reader::Run, false), says(""));
+    let live = "\nTrying one of these three ends your turn.";
+    assert_eq!(repository_text(repo, Reader::Live, false), says(live));
+    let resumed =
+        "\nThis replaces any folder or repository path given earlier in this conversation.";
+    assert_eq!(repository_text(repo, Reader::Run, true), says(resumed));
+    let both = format!("{live}{resumed}");
+    assert_eq!(repository_text(repo, Reader::Live, true), says(&both));
+}
+
+#[test]
+fn the_text_names_only_the_instructions_that_exist() {
+    let world = World::new();
+    let repo = world.at("repo");
+    let folder = repo.join(".github").join("instructions");
+    std::fs::create_dir_all(&folder).expect("folder");
+    std::fs::write(repo.join("AGENTS.md"), "x").expect("file");
+    std::fs::create_dir(repo.join("CLAUDE.md")).expect("not a file");
+    let named = |text: &str, path: &Path| text.contains(&path.display().to_string());
+    let text = repository_text(&repo, Reader::Run, false);
+    assert!(named(&text, &repo.join("AGENTS.md")) && !text.contains("CLAUDE.md"));
+    assert!(!named(&text, &folder), "an empty folder says nothing");
+    std::fs::write(folder.join("a.instructions.md"), "x").expect("file");
+    for reader in [Reader::Run, Reader::Live] {
+        let text = repository_text(&repo, reader, false);
+        assert!(named(&text, &folder) && text.contains("Read these first"));
+        assert!(!repository_text(&repo, reader, true).contains("AGENTS.md"));
+    }
+}
+
+// ------------------------------------------- the instructions of a run that reads nothing
+
+const FOR_PATHS: &str = ".github/instructions";
+
+/// What Copilot finds in the folder of a run that is given all it needs, for a repository with
+/// these files.
+fn told_with(files: &[(&str, &[u8])]) -> Option<String> {
+    let world = World::new();
+    for (name, bytes) in files {
+        let file = world.at("repo").join(name);
+        std::fs::create_dir_all(file.parent().expect("folder")).expect("folder");
+        std::fs::write(file, bytes).expect("file");
+    }
+    told_in(&world)
+}
+
+fn told_in(world: &World) -> Option<String> {
+    let away = Away::open(&world.places(), &world.at("repo"), false).expect("folder");
+    assert_eq!(away.add_instructions(&world.at("repo")), None);
+    let told = std::fs::read_to_string(away.path().join("AGENTS.md")).ok();
+    let files = std::fs::read_dir(away.path()).expect("folder").count();
+    assert_eq!(files, usize::from(told.is_some()), "nothing else is there");
+    let repo = world.at("repo").display().to_string();
+    assert!(!told.as_ref().is_some_and(|told| told.contains(&repo)));
+    told
+}
+
+fn own(text: &str) -> Option<String> {
+    Some(format!("{OWN}{text}\n"))
+}
+
+#[test]
+fn a_run_that_reads_nothing_finds_the_repositorys_instructions() {
+    let every: [(&str, &[u8]); 6] = [
+        (".github/instructions/a.instructions.md", b"five"),
+        (".github/copilot-instructions.md", b"four"),
+        ("GEMINI.md", b"three"),
+        ("CLAUDE.md", b"\xEF\xBB\xBFtwo\r\nlines\r\n"),
+        ("AGENTS.md", b"\n one\n\n"),
+        ("README.md", b"not one of them"),
+    ];
+    let all = "one\n\ntwo\nlines\n\nthree\n\nfour\n\nfive";
+    assert_eq!(told_with(&every), own(all));
+    for (file, text) in every
+        .iter()
+        .zip(["five", "four", "three", "two\nlines", "one"])
+    {
+        assert_eq!(told_with(&[*file]), own(text), "{}", file.0);
+    }
+}
+
+#[test]
+fn without_instructions_the_folder_stays_empty() {
+    assert_eq!(told_with(&[]), None);
+    assert_eq!(told_with(&[("AGENTS.md", b" \r\n")]), None);
+    assert_eq!(
+        told_with(&[("AGENTS.md", b"\x7FELF\0\0")]),
+        None,
+        "not text"
+    );
+}
+
+#[test]
+fn a_run_that_reads_the_repository_finds_nothing() {
+    let world = World::new();
+    std::fs::write(world.at("repo").join("AGENTS.md"), "one").expect("file");
+    let away = world.open().expect("folder");
+    assert_eq!(away.add_instructions(&world.at("repo")), None);
+    assert_eq!(std::fs::read_dir(away.path()).expect("folder").count(), 0);
+}
+
+#[test]
+fn the_same_text_goes_in_once() {
+    let copies: [(&str, &[u8]); 4] = [
+        ("AGENTS.md", b"one\ntwo\n"),
+        ("CLAUDE.md", b"three"),
+        ("GEMINI.md", b"one\r\ntwo"),
+        (
+            ".github/instructions/a.instructions.md",
+            b"---\napplyTo: '**'\n---\n\nthree\n",
+        ),
+    ];
+    assert_eq!(told_with(&copies), own("one\ntwo\n\nthree"));
+}
+
+#[test]
+fn a_file_in_utf_16_is_read_as_text() {
+    let text = "\u{FEFF}Größe\r\n日本";
+    let little: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let big: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for bytes in [little, big] {
+        assert_eq!(told_with(&[("AGENTS.md", &bytes)]), own("Größe\n日本"));
+    }
+}
+
+/// Each head as Copilot 1.0.105 took it at the start of a run in the repository.
+#[test]
+fn only_instructions_for_every_file_go_in() {
+    for (head, goes_in) in [
+        ("applyTo: \"**\"", true),
+        ("applyTo: '**'", true),
+        ("applyTo: **", true),
+        ("applyTo: \" ** \"", true),
+        ("applyTo: [\"**\"]", true),
+        ("description: \"x\"\napplyTo: \"**\" # all", true),
+        ("applyTo: \"**/*\"", true),
+        ("applyTo: \"*\"", true),
+        ("description: x", true),
+        ("applyTo: \"**\"\nexcludeAgent: \"code-review\"", true),
+        ("applyTo: \"**\"\nexcludeAgent: \"coding-agent\"", false),
+        ("applyTo: \"**/*.txt\"", false),
+        ("applyTo: \"**/*.ts,**\"", false),
+        ("applyTo:\n  - \"**\"\n  - \"src/**\"", false),
+    ] {
+        let expected = goes_in.then(|| own("Rule.")).flatten();
+        for text in [
+            format!("---\n{head}\n---\nRule.\n"),
+            format!("---\n{head}\n---\n\nRule.\n").replace('\n', "\r\n"),
+        ] {
+            let told = told_with(&[(&format!("{FOR_PATHS}/a.instructions.md"), text.as_bytes())]);
+            assert_eq!(told, expected, "{text}");
+        }
+    }
+    let files: [(&str, &[u8]); 4] = [
+        (".github/instructions/b.instructions.md", b"two"),
+        (".github/instructions/a/deep.instructions.md", b"one"),
+        (".github/instructions/c.md", b"no"),
+        (
+            ".github/instructions/empty.instructions.md",
+            b"---\napplyTo: \"**\"\n---",
+        ),
+    ];
+    assert_eq!(told_with(&files), own("one\n\ntwo"));
+}
+
+#[test]
+fn a_link_out_of_the_repository_is_left_out() {
+    let world = World::new();
+    let repo = world.at("repo");
+    std::fs::write(repo.join("AGENTS.md"), "one").expect("file");
+    let link = repo.join(".github");
+    for (folder, text) in [
+        (world.at("copilot"), "one"),
+        (repo.join("docs"), "one\n\nfour\n\nfive"),
+    ] {
+        std::fs::create_dir_all(folder.join("instructions")).expect("folder");
+        std::fs::write(folder.join("copilot-instructions.md"), "four").expect("file");
+        std::fs::write(folder.join("instructions/a.instructions.md"), "five").expect("file");
+        #[cfg(windows)]
+        crate::test_junction::make_junction(&link, &folder);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&folder, &link).expect("link");
+        assert!(link.join("copilot-instructions.md").is_file());
+        assert_eq!(told_in(&world), own(text));
+        #[cfg(windows)]
+        std::fs::remove_dir(&link).expect("only the link");
+        #[cfg(unix)]
+        std::fs::remove_file(&link).expect("only the link");
+    }
+}
+
+#[test]
+fn instructions_over_the_limit_are_cut_at_a_line() {
+    let lines = |letter: &str, lines| format!("{}\n", letter.repeat(8)).repeat(lines);
+    let before_the_cut = |files: &[(&str, &[u8])]| {
+        let told = told_with(files).expect("instructions");
+        assert!(told.len() <= OWN_BYTES);
+        let told = told.strip_prefix(OWN).expect("the heading");
+        let told = told.strip_suffix(CUT).expect("a word that it was cut");
+        told.to_string()
+    };
+    let fits = (OWN_BYTES - OWN.len() - CUT.len()) / 9;
+    let long = lines("a", 10_000);
+    let wide: Vec<u8> = format!("\u{FEFF}{long}")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for bytes in [long.as_bytes(), &wide] {
+        let files: [(&str, &[u8]); 2] = [("AGENTS.md", bytes), ("CLAUDE.md", b"never reached")];
+        assert_eq!(before_the_cut(&files), lines("a", fits));
+    }
+    // The limit is for all of them together.
+    let (a, b, c) = (lines("a", 3_000), lines("b", 3_000), lines("c", 3_000));
+    let told = before_the_cut(&[
+        ("AGENTS.md", a.as_bytes()),
+        ("CLAUDE.md", b.as_bytes()),
+        ("GEMINI.md", c.as_bytes()),
+    ]);
+    assert!(told.starts_with(&a) && told.contains(&b) && told.ends_with("\ncccccccc\n"));
+    let one_line = "a".repeat(OWN_BYTES);
+    assert_eq!(before_the_cut(&[("AGENTS.md", one_line.as_bytes())]), "");
+}
+
+#[tokio::test]
+async fn two_runs_at_once_each_have_their_own_instructions() {
+    let world = World::new();
+    std::fs::write(world.at("repo").join("AGENTS.md"), "one").expect("file");
+    let open = || {
+        let away = Away::open(&world.places(), &world.at("repo"), false).expect("folder");
+        assert_eq!(away.add_instructions(&world.at("repo")), None);
+        away
+    };
+    let (first, second) = (open(), open());
+    assert_ne!(first.path(), second.path());
+    first.remove().await;
+    let told = std::fs::read_to_string(second.path().join("AGENTS.md")).ok();
+    assert_eq!(told, own("one"), "the other run's end leaves it alone");
+    drop(second);
+    assert_eq!(world.left(), (0, 0));
+}
+
+#[test]
+fn a_folder_that_cant_be_written_to_costs_only_the_instructions() {
+    let world = World::new();
+    let away = Away::open(&world.places(), &world.at("repo"), false).expect("folder");
+    std::fs::remove_dir(away.path()).expect("folder");
+    let missing = || away.add_instructions(&world.at("repo"));
+    assert_eq!(missing(), None, "there is nothing to miss");
+    std::fs::write(world.at("repo").join("AGENTS.md"), "one").expect("file");
+    assert_eq!(missing().as_deref(), Some(UNTOLD));
+}
+
+#[test]
+fn a_review_adds_the_instructions_and_says_when_it_cant() {
+    const ADDED: &str = "between the folder and the start";
+    const SAID: &str = "a note when they are missing";
+    let check = |scan: &Scan| {
+        let stmts = scan.stmts();
+        let of = |code: &str| stmts.iter().find(|stmt| stmt.is(code));
+        let added = of("let missing = away.as_ref().and_then(|away| away.add_instructions(repo));");
+        let said = of("if let Some(text) = missing { let code = NOTICE_NO_INSTRUCTIONS; on_event.send(ReviewEvent::Notice { code, text }); }");
+        let opened = scan.calls("open").first();
+        let started = scan.calls("stream_agent").last();
+        first_failing(&[
+            (
+                matches!((&opened, &added, &started), (Some(opened), Some(added), Some(started))
+                    if opened.at().start < added.at().start && added.at().start < started.at().start),
+                ADDED,
+            ),
+            (said.is_some(), SAID),
+        ])
+    };
+    let scan = Scan::of_fn("agent.rs", include_str!("../../agent.rs"), "agent_review");
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    for (from, to, clause) in [
+        ("away.add_instructions(repo)", "None", ADDED),
+        ("if let Some(text) = missing {", "if false {", SAID),
+    ] {
+        flips(&check, &scan, &open.replacen(from, to, 1), from, clause);
+    }
+}
+
+// ------------------------------------------------------------ the runs themselves
+
+/// The core needs the app, so what it does with the folder is read from its source.
+#[test]
+fn every_host_run_that_only_reads_starts_outside() {
+    const OPENED: &str = "a folder for each run that only reads, before any file is written";
+    const GIVEN: &str = "its arguments";
+    const STARTED: &str = "the run starts there";
+    const TOLD: &str = "the text about the repository, for a run that reads it";
+    const ASKED: &str = "an older Copilot is found out before a folder is made";
+    let source = include_str!("../../agent.rs");
+    let session = "let away = if host_copilot && read_only { let places = outside::Places::of(&app)?; let repo = Path::new(&worktree_path); Some(outside::Away::open(&places, repo, true)?) } else { None };";
+    let review = "let away = match kind { AgentKind::Copilot => { let places = outside::Places::of(&app)?; let repo = Path::new(&repo_path); Some(outside::Away::open(&places, repo, repo_aware)?) } _ => None, };";
+    let told = "let told_its_folder = host_copilot && resume && outside::is_told_its_folder(None, read_only).await?;";
+    for (name, opened, repo, resumed, reads) in [
+        (
+            "agent_session",
+            session,
+            "&worktree_path",
+            "told_its_folder",
+            "away.is_some()",
+        ),
+        ("agent_review", review, "&repo_path", "false", "repo_aware"),
+    ] {
+        let live = name == "agent_session";
+        let started = format!("started_in.unwrap_or({repo})");
+        let check = |scan: &Scan| {
+            let stmts = scan.stmts();
+            let made = stmts.iter().find(|stmt| stmt.is(opened));
+            let written = scan.calls("write_copilot_config").first();
+            let given = scan.calls("arguments");
+            let last = scan.calls("stream_agent").last();
+            let text = scan.calls("repository_text");
+            let ifs = scan.nodes().kind(Kind::If);
+            let read = ifs.filter(|node| node.cond().is_some_and(|cond| cond.is(reads)));
+            let asked = stmts.iter().find(|stmt| stmt.is(told));
+            first_failing(&[
+                (
+                    matches!((&made, &written), (Some(made), Some(written)) if made.at().start < written.at().start),
+                    OPENED,
+                ),
+                (
+                    given.len() == 1
+                        && given
+                            .expect_one()
+                            .args_are(&["&mut args", "away.as_ref()", repo, resumed]),
+                    GIVEN,
+                ),
+                (
+                    last.is_some_and(|run| run.arg(5).is_some_and(|cwd| cwd.is(&started)))
+                        && scan.stmts().iter().any(|stmt| {
+                            stmt.is("let started_in = away.as_ref().and_then(|away| away.path().to_str());")
+                        }),
+                    STARTED,
+                ),
+                (
+                    text.len() == 1 && read.iter().any(|when| text.within(&when).len() == 1),
+                    TOLD,
+                ),
+                (
+                    !live || matches!((&asked, &made), (Some(asked), Some(made)) if asked.at().start < made.at().start),
+                    ASKED,
+                ),
+            ])
+        };
+        let scan = Scan::of_fn("agent.rs", source, name);
+        assert_eq!(check(&scan), Ok(()), "{name}");
+        let open = open_text(&scan);
+        let adds = if live {
+            ("repo, true)", "repo, false)")
+        } else {
+            ("repo, repo_aware)", "repo, true)")
+        };
+        for (from, to, what, clause) in [
+            (
+                "Some(outside::Away::open(",
+                "None.or(outside::Away::open(",
+                "no folder",
+                OPENED,
+            ),
+            (adds.0, adds.1, "the wrong kind of run", OPENED),
+            ("away.as_ref(),", "None,", "no arguments", GIVEN),
+            (
+                "started_in.unwrap_or(",
+                "None.unwrap_or(",
+                "in the repository",
+                STARTED,
+            ),
+            ("outside::repository_text(", "other_text(", "no text", TOLD),
+            (
+                "if away.is_some() {",
+                "if true {",
+                "the text at Edit too",
+                TOLD,
+            ),
+            (
+                "if repo_aware {",
+                "if true {",
+                "the text for every run",
+                TOLD,
+            ),
+            (
+                "is_told_its_folder(None, read_only)",
+                "is_told_its_folder(None, false)",
+                "a gone folder",
+                ASKED,
+            ),
+        ] {
+            let mutant = open.replacen(from, to, 1);
+            let of_the_other = match from {
+                "if repo_aware {" => live,
+                "if away.is_some() {" | "is_told_its_folder(None, read_only)" => !live,
+                _ => false,
+            };
+            assert_eq!(mutant == open, of_the_other, "{name}: {what}");
+            if !of_the_other {
+                flips(&check, &scan, &mutant, what, clause);
+            }
+        }
+    }
+}
+
+/// Runs Copilot (`GD_ACP_PROGRAM`) over the repository `GD_ACP_REPO` as one kind of one-shot run
+/// (`GD_ACP_KIND`): "given", "review", "plan" or "research". `GD_ACP_PLACE` is a folder that
+/// several runs start in.
+#[tokio::test]
+#[ignore = "starts a real CLI; run by hand"]
+async fn live_review() {
+    use crate::agent::{
+        copilot_review_args, copilot_session_args, stream_agent, AgentKind, EventSink, ReviewEvent,
+    };
+    struct Print;
+    impl EventSink for Print {
+        fn send(&self, event: ReviewEvent) {
+            println!("{event:?}");
+        }
+    }
+    let Ok(repo) = std::env::var("GD_ACP_REPO") else {
+        return;
+    };
+    let kind = std::env::var("GD_ACP_KIND").unwrap_or("review".into());
+    let parent = tempfile::tempdir().expect("temp dir");
+    let place = std::env::var("GD_ACP_PLACE").map_or(parent.path().into(), PathBuf::from);
+    let copilot = std::env::var("COPILOT_HOME").expect("a home of its own");
+    let places = Places {
+        data: place.clone(),
+        second: place,
+        copilot: Some(copilot.into()),
+        probe: git_entry_on_disk,
+        now: SystemTime::now(),
+    };
+    let reads = kind != "given";
+    let away = Away::open(&places, Path::new(&repo), reads).expect("folder");
+    let mut prompt = std::env::var("GD_ACP_PROMPT").expect("prompt");
+    if reads {
+        let text = repository_text(Path::new(&repo), Reader::Run, false);
+        prompt = format!("{text}\n\n{prompt}");
+    }
+    let mut args = match kind.as_str() {
+        "given" | "review" => copilot_review_args("", &prompt, reads, "", None),
+        _ => {
+            let id = uuid::Uuid::new_v4().to_string();
+            let web = kind == "research";
+            copilot_session_args("", &id, false, &repo, &prompt, "", true, web, None)
+        }
+    };
+    arguments(&mut args, Some(&away), &repo, false).expect("arguments");
+    assert_eq!(away.add_instructions(Path::new(&repo)), None);
+    let ended = stream_agent(
+        Default::default(),
+        AgentKind::Copilot,
+        Path::new(&std::env::var("GD_ACP_PROGRAM").expect("program")),
+        args,
+        String::new(),
+        away.path().to_str().expect("utf-8"),
+        std::time::Duration::from_secs(120),
+        "review",
+        false,
+        None,
+        true,
+        &[],
+        &Print,
+        None,
+        None,
+    )
+    .await;
+    println!("{ended:?}");
+    let folder = away.path().to_path_buf();
+    away.remove().await;
+    assert!(!folder.exists());
+}

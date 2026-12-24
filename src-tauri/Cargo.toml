@@ -5,6 +5,8 @@ description = "A fast, native desktop Git client"
 authors = ["theBGuy"]
 edition = "2021"
 license = "Apache-2.0"
+# With a second bin declared, `cargo run` (so `tauri dev`) can't choose on its own.
+default-run = "gitdesktop"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -14,6 +16,16 @@ license = "Apache-2.0"
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "gitdesktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+# The Windows terminal launcher. Only tauri.windows.conf.json turns the feature on for a
+# bundle, so the macOS and Linux packages gain no file.
+[[bin]]
+name = "gitdesktop-cli"
+path = "src/bin/gitdesktop-cli.rs"
+required-features = ["terminal-launcher"]
+
+[features]
+terminal-launcher = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -40,7 +52,7 @@ trash = "5"
 tokio = { version = "1", features = ["process", "time", "macros", "sync", "rt-multi-thread", "io-std", "net"] }
 thiserror = "2"
 base64 = "0.23.1"
-tauri-plugin-notification = "2.3.3"
+tauri-plugin-notification = "2.6"
 os_info = "3"
 portable-pty = "0.9"
 # Tier-3 "GitDesktop AS an MCP server" — the read-only stdio server reached via the
@@ -82,18 +94,48 @@ tauri-plugin-updater = "2"
 # pushes PATH edits into a running process). See agent.rs `registry_path_dirs`.
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
-# Broadcasting WM_SETTINGCHANGE so a freshly-added PATH entry (the "add gitdesktop
-# to PATH" launcher) reaches new terminals without a logout (path_launcher.rs), and
-# job objects so an abandoned child takes its whole process tree with it (proc_tree.rs).
+# Broadcasting WM_SETTINGCHANGE so a freshly-added PATH entry reaches new terminals
+# without a logout (path_launcher.rs), expanding the registry's PATH values, job objects
+# so an abandoned child takes its whole process tree with it (proc_tree.rs), and the
+# terminal launcher's handle flags and foreground right (terminal_launcher.rs).
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Environment",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
+# Toasts whose clicks reach us from Action Center need our own COM activator
+# (notification_clicks/windows.rs); `#[implement]` expands to `windows_core` paths.
+windows = { version = "0.62", features = [
+  "Data_Xml_Dom",
+  "Foundation",
+  "UI_Notifications",
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_UI_Notifications",
+] }
+windows-core = "0.62"
 # Windows-only because WebView2's web clipboard adds CRs (src/lib/clipboard.ts);
 # the other platforms keep the web API.
 tauri-plugin-clipboard-manager = "2"
+
+# macOS-only, for the version floors alone: tauri-plugin-notification's own range still
+# allows a notify-rust that reports no click for a notification without buttons, and a
+# mac-notification-sys that polls the main thread once per notification.
+[target.'cfg(target_os = "macos")'.dependencies]
+notify-rust = "4.19"
+mac-notification-sys = "0.6.16"
+
+# Linux-only, both already in tauri's tree: raising the window with an X11 server time,
+# which tao's own focus call doesn't pass (tray.rs `present_window`).
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+gdkx11 = "0.19"
 
 # Unix-only: `killpg`, so an abandoned or cancelled child takes its whole process
 # group with it (proc_tree.rs `kill_process_group`). A spawned `kill -KILL -<pgid>` is

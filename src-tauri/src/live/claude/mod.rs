@@ -1,0 +1,831 @@
+//! Drives Claude Code over a live connection: one long-lived `claude` per session, spoken to
+//! in JSON lines both ways.
+//!
+//! It runs the user's own installed and signed-in CLI. It never offers a login and never
+//! reads a credential.
+
+mod mapper;
+mod own_rules;
+mod process;
+mod protocol;
+#[cfg(test)]
+mod tests;
+mod tools;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+pub use self::protocol::supports_live;
+
+use self::mapper::{Mapper, Setup, StartFailure};
+use self::process::{attachments, exited, Unanswered, Wire};
+use self::protocol::{same_mode, Start, Step};
+use super::contract::{
+    Access, Agent, AttachmentSupport, Capabilities, CapabilityNote, Interrupt, Permission,
+    QuestionSupport, Reply, Request,
+};
+use super::driver::{
+    Applied, DriverEvent, DriverSink, Launch, OpenRequest, TurnInput, TurnSettings,
+};
+use super::one_shot::{cant_take_over, NotReady};
+use super::places::{hooks_seen_from, Hooks};
+use super::redact::Secrets;
+use crate::error::{AgentSessionRefusal, AppError, AppResult};
+
+const INITIALIZE_LIMIT: Duration = Duration::from_secs(30);
+const CONTROL_LIMIT: Duration = Duration::from_secs(10);
+
+pub struct Claude {
+    /// `None` when the CLI can't hold a live session: the manager opens another driver.
+    live: Option<Box<Live>>,
+}
+
+/// The attached files each conversation was given by path. They outlive a connection, since
+/// Claude can ask for one again after the next one opened.
+static ATTACHED: Mutex<BTreeMap<String, Vec<PathBuf>>> = Mutex::new(BTreeMap::new());
+
+fn attached_to(conversation: &str) -> Vec<PathBuf> {
+    let all = ATTACHED.lock().unwrap_or_else(PoisonError::into_inner);
+    all.get(conversation).cloned().unwrap_or_default()
+}
+
+fn remember_attached(conversation: &str, path: PathBuf) {
+    let mut all = ATTACHED.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = all.entry(conversation.to_string()).or_default();
+    if !known.contains(&path) {
+        known.push(path);
+    }
+}
+
+struct Live {
+    wire: Wire,
+    /// GitDesktop's own id of the conversation, the same across connections.
+    conversation: String,
+    launch: Launch,
+    sink: DriverSink,
+    /// What the process runs with now.
+    settings: TurnSettings,
+    /// It may only return to full access when it was started in it.
+    started_full: bool,
+    /// What it asks about below full access, as found when it opened.
+    ask: Vec<String>,
+    /// Whether it asks about those now. `None` when a message about it, or about the permission,
+    /// went unanswered.
+    asks: Option<bool>,
+    /// Git didn't say where the hooks are, so `ask` is every file.
+    hooks_unknown: bool,
+    /// The `models` list of the `initialize` reply.
+    models: Value,
+    capabilities: Capabilities,
+    /// What `has_own_rules` found when it opened.
+    own_rules: bool,
+    /// Instructions Claude still has to get: too long for the command line, or lost with a
+    /// message that was cancelled.
+    pending_instructions: Vec<String>,
+    last_instructions: Option<String>,
+    /// The last message that carried instructions, and which.
+    carrier: Option<(String, Vec<String>)>,
+}
+
+enum Begun {
+    Live(Wire, Value),
+    /// Not answering as this driver needs, and in the user's words why that is.
+    NotLive(&'static str),
+    /// The conversation to resume is gone.
+    ConversationMissing,
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// What a session would be able to do, before one is open. It never lists `auto`: only the
+/// open connection knows whether the model has it.
+pub fn preview(_agent: Agent, version: Option<&str>, access: Access) -> Capabilities {
+    if version.is_some_and(supports_live) {
+        capabilities(access, true, None, false, false)
+    } else {
+        not_live(TOO_OLD)
+    }
+}
+
+const TOO_OLD: &str =
+    "This Claude Code can't be steered or answered while it works. Updating it may help.";
+const TOO_SLOW: &str = "Claude Code didn't start as a live session.";
+
+/// `auto` is `None` while nobody has asked the CLI; `own_rules` is what `has_own_rules` found.
+fn capabilities(
+    access: Access,
+    on_host: bool,
+    auto: Option<bool>,
+    own_rules: bool,
+    hooks_unknown: bool,
+) -> Capabilities {
+    let edits = access == Access::Edit;
+    let web = access != Access::Plan;
+    let mut permissions = vec![Permission::AskAll, Permission::EditFreely];
+    if auto == Some(true) {
+        permissions.push(Permission::Auto);
+    }
+    permissions.push(Permission::Full);
+    const OWN_RULES: &str =
+        "Your Claude settings, rules or hooks can let some actions run without asking.";
+    const HOOKS_UNKNOWN: &str =
+        "Git couldn't say where this repository's hooks are, so Claude asks before every edit.";
+    let notes = [
+        // Full access never asks anyway.
+        (
+            access == Access::Research && own_rules,
+            "research",
+            OWN_RULES,
+        ),
+        (access == Access::Plan && own_rules, "plan", OWN_RULES),
+        (edits && own_rules, "askAll", OWN_RULES),
+        (edits && own_rules, "editFreely", OWN_RULES),
+        (edits && own_rules && auto == Some(true), "auto", OWN_RULES),
+        (edits && hooks_unknown, "editFreely", HOOKS_UNKNOWN),
+        (
+            edits && hooks_unknown && auto == Some(true),
+            "auto",
+            HOOKS_UNKNOWN,
+        ),
+        (
+            auto == Some(false),
+            "auto",
+            "This model can't run with the Auto permission.",
+        ),
+        (
+            !web,
+            "web",
+            "Claude reads only this repository while it plans.",
+        ),
+        (
+            !edits,
+            "tasks",
+            "Claude keeps a task list only in sessions that edit.",
+        ),
+        (
+            !edits,
+            "subagents",
+            "Claude starts subagents only in sessions that edit.",
+        ),
+        (
+            !on_host,
+            "attachments",
+            "Files can't be attached while the session runs in a container.",
+        ),
+    ];
+    Capabilities {
+        live: true,
+        steer: true,
+        interrupt: Interrupt::Clean,
+        stop_item: true,
+        approvals: true,
+        questions: QuestionSupport::Blocking,
+        decline_feedback: true,
+        permissions,
+        permission_live: true,
+        model_live: true,
+        access_live: false,
+        move_folder: true,
+        fork: true,
+        rewind: true,
+        tasks: edits,
+        subagents: edits,
+        reasoning: true,
+        tool_output: true,
+        attachments: AttachmentSupport {
+            images: on_host,
+            files: on_host,
+        },
+        mcp: true,
+        web,
+        goal: false,
+        usage: true,
+        limits: true,
+        notes: notes
+            .into_iter()
+            .filter(|(applies, ..)| *applies)
+            .map(|(_, feature, text)| CapabilityNote {
+                feature: feature.into(),
+                text: text.into(),
+            })
+            .collect(),
+    }
+}
+
+fn not_live(why: &str) -> Capabilities {
+    Capabilities {
+        live: false,
+        steer: false,
+        interrupt: Interrupt::Kill,
+        stop_item: false,
+        approvals: false,
+        questions: QuestionSupport::None,
+        decline_feedback: false,
+        permissions: Vec::new(),
+        permission_live: false,
+        model_live: false,
+        access_live: false,
+        move_folder: false,
+        fork: false,
+        rewind: false,
+        tasks: false,
+        subagents: false,
+        reasoning: false,
+        tool_output: false,
+        attachments: AttachmentSupport {
+            images: false,
+            files: false,
+        },
+        mcp: false,
+        web: false,
+        goal: false,
+        usage: false,
+        limits: false,
+        notes: vec![CapabilityNote {
+            feature: "live".into(),
+            text: why.into(),
+        }],
+    }
+}
+
+fn not_held(permission: Permission) -> AppError {
+    AppError::AgentSession {
+        code: AgentSessionRefusal::PermissionNotOffered,
+        message: format!(
+            "Claude Code can't run this session with the {} permission.",
+            protocol::permission_name(permission)
+        ),
+    }
+}
+
+/// Starts a process and waits until it has said what it is.
+async fn begin(
+    launch: &Launch,
+    settings: &TurnSettings,
+    start: Start<'_>,
+    appended: Option<&str>,
+    ask: &[String],
+    setup: Setup,
+    sink: DriverSink,
+) -> AppResult<Begun> {
+    let args = protocol::launch_args(settings, start, appended, ask)?;
+    let wire = Wire::start(launch, args, Mapper::new(setup), sink).await?;
+    let request = json!({ "subtype": "initialize" });
+    let reply = match wire.control(request, INITIALIZE_LIMIT).await {
+        Ok(reply) => reply,
+        Err(why) => {
+            let failure = wire.mapper().start_failure().cloned();
+            return not_begun(why, failure, settings);
+        }
+    };
+    let version = tools::str_of(&reply, "claude_code_version");
+    if !version.is_some_and(supports_live) {
+        return Ok(Begun::NotLive(TOO_OLD));
+    }
+    let mode = protocol::permission_mode(settings.access, settings.permission)?;
+    if !same_mode(tools::str_of(&reply, "current_permission_mode"), mode) {
+        return Err(not_held(settings.permission));
+    }
+    {
+        let mut mapper = wire.mapper();
+        mapper.mode_applied(mode);
+        mapper.set_accepts_edits(mode == "acceptEdits");
+    }
+    Ok(Begun::Live(wire, reply["models"].clone()))
+}
+
+/// What a start comes to whose first request got no answer.
+fn not_begun(
+    why: Unanswered,
+    failure: Option<StartFailure>,
+    settings: &TurnSettings,
+) -> AppResult<Begun> {
+    match (why, failure) {
+        (Unanswered::Refused(_), _) => Ok(Begun::NotLive(TOO_OLD)),
+        (_, Some(failure)) if failure.conversation_missing => Ok(Begun::ConversationMissing),
+        // The conversation is still there: the user decides what to do about it.
+        (_, Some(failure)) => Err(AppError::Command(format!(
+            "Claude Code didn't start: {}",
+            failure.text
+        ))),
+        // One that doesn't know our options ends at once.
+        (Unanswered::Lost, None) => Ok(Begun::NotLive(TOO_OLD)),
+        // It says nothing about the version, so the permission stays on offer.
+        (Unanswered::TimedOut, None) => {
+            let failed = cant_take_over(Agent::Claude, settings, NotReady::TimedOut);
+            failed.map_or(Ok(Begun::NotLive(TOO_SLOW)), Err)
+        }
+    }
+}
+
+/// Whether settings outside GitDesktop's hand can skip a question. In a container they are
+/// out of reach, so they count as doing it.
+async fn has_own_rules(launch: &Launch, settings: &TurnSettings) -> bool {
+    if launch.container.is_some() {
+        return true;
+    }
+    let moved = launch
+        .env
+        .iter()
+        .find(|(key, _)| key == "CLAUDE_CONFIG_DIR");
+    let moved = moved.map(|(_, folder)| folder.into());
+    let moved = moved.or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR"));
+    let user = moved
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| Some(dirs::home_dir()?.join(".claude")));
+    let cwd = settings.cwd.clone();
+    let search = move || own_rules::may_skip_asking(&cwd, user.as_deref());
+    tokio::task::spawn_blocking(search).await.unwrap_or(true)
+}
+
+fn setup(
+    launch: &Launch,
+    settings: &TurnSettings,
+    conversation: &str,
+    native_id: Option<&str>,
+) -> Setup {
+    Setup {
+        access: settings.access,
+        cwd: settings.cwd.to_string_lossy().into_owned(),
+        native_id: native_id.map(String::from),
+        replaces: native_id.is_some(),
+        resumed: native_id.is_some(),
+        on_host: launch.container.is_none(),
+        readable: attached_to(conversation),
+        secrets: Secrets::of(Some(launch), &settings.mcp),
+        clock: now_ms,
+    }
+}
+
+fn is_full(settings: &TurnSettings) -> bool {
+    settings.access == Access::Edit && settings.permission == Permission::Full
+}
+
+impl Claude {
+    pub async fn open(request: OpenRequest, sink: DriverSink) -> AppResult<(Self, Capabilities)> {
+        let OpenRequest {
+            launch,
+            conversation,
+            settings,
+            instructions,
+            ..
+        } = request;
+        let instructions = Some(instructions).filter(|text| !text.trim().is_empty());
+        let appended = instructions
+            .as_deref()
+            .filter(|text| protocol::can_append(&launch, text));
+        let native_id = conversation.native_id.filter(|id| !id.trim().is_empty());
+        let (ask, hooks_unknown) = match settings.access {
+            Access::Edit => {
+                let hooks = hooks_seen_from(&settings.cwd).await;
+                (protocol::ask_rules(&hooks), hooks == Hooks::Unknown)
+            }
+            _ => (Vec::new(), false),
+        };
+
+        let mut fresh = native_id.is_none();
+        let start = native_id.as_deref().map_or(Start::New, Start::Resume);
+        let first = setup(&launch, &settings, &conversation.id, native_id.as_deref());
+        let mut begun = begin(
+            &launch,
+            &settings,
+            start,
+            appended,
+            &ask,
+            first,
+            sink.clone(),
+        )
+        .await?;
+        if matches!(begun, Begun::ConversationMissing) {
+            fresh = true;
+            let again = Setup {
+                replaces: true,
+                ..setup(&launch, &settings, &conversation.id, None)
+            };
+            begun = begin(
+                &launch,
+                &settings,
+                Start::New,
+                appended,
+                &ask,
+                again,
+                sink.clone(),
+            )
+            .await?;
+            if matches!(begun, Begun::Live(..)) {
+                let reason = "Claude Code no longer has this conversation.".to_string();
+                sink.send(DriverEvent::Fresh { reason }).await;
+            }
+        }
+        let (wire, models) = match begun {
+            Begun::Live(wire, models) => (wire, models),
+            Begun::NotLive(why) => return Ok((Self { live: None }, not_live(why))),
+            Begun::ConversationMissing => return Ok((Self { live: None }, not_live(TOO_OLD))),
+        };
+
+        let auto = protocol::model_takes_auto(&models, &settings.model);
+        let own_rules = has_own_rules(&launch, &settings).await;
+        let on_host = launch.container.is_none();
+        let capabilities = capabilities(
+            settings.access,
+            on_host,
+            Some(auto),
+            own_rules,
+            hooks_unknown,
+        );
+        if let Some(info) = wire.announce_end() {
+            sink.send(exited(info)).await;
+        }
+        // A resumed conversation already holds its instructions.
+        let (pending_instructions, last_instructions) = match (fresh, appended.is_some()) {
+            (true, true) => (Vec::new(), instructions),
+            (true, false) => (instructions.into_iter().collect(), None),
+            (false, _) => (Vec::new(), None),
+        };
+        let live = Live {
+            wire,
+            conversation: conversation.id,
+            launch,
+            sink,
+            started_full: is_full(&settings),
+            ask,
+            asks: Some(protocol::is_guarded(&settings)),
+            hooks_unknown,
+            settings,
+            models,
+            capabilities: capabilities.clone(),
+            own_rules,
+            pending_instructions,
+            last_instructions,
+            carrier: None,
+        };
+        let live = Some(Box::new(live));
+        Ok((Self { live }, capabilities))
+    }
+
+    fn live(&mut self) -> AppResult<&mut Live> {
+        self.live.as_deref_mut().ok_or_else(|| {
+            AppError::Command("This version of Claude Code can't hold a live session.".into())
+        })
+    }
+
+    pub async fn start_turn(&mut self, input: TurnInput) -> AppResult<()> {
+        self.live()?.start_turn(input).await
+    }
+
+    pub async fn steer(
+        &mut self,
+        item_id: &str,
+        text: &str,
+        attached: &[PathBuf],
+    ) -> AppResult<()> {
+        self.live()?.steer(item_id, text, attached).await
+    }
+
+    /// Returns once the CLI has been told. What stops arrives as events.
+    pub async fn interrupt(&mut self) -> AppResult<()> {
+        let wire = &self.live()?.wire;
+        let messages = wire.mapper().interrupt(|| wire.next_id());
+        for message in &messages {
+            wire.write(message).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn stop_item(&mut self, item_id: &str) -> AppResult<()> {
+        let wire = &self.live()?.wire;
+        let task = wire.mapper().task_of(item_id).map(String::from);
+        let Some(task) = task else {
+            return Err(AppError::AgentSession {
+                code: AgentSessionRefusal::NotStoppable,
+                message: "Claude Code can't stop this by itself.".into(),
+            });
+        };
+        let request = json!({ "subtype": "stop_task", "task_id": task });
+        let answer = wire.control(request, CONTROL_LIMIT).await;
+        answer.map_err(|e| e.into_error("Claude Code didn't stop it"))?;
+        Ok(())
+    }
+
+    pub async fn reply(&mut self, request: &Request, reply: &Reply) -> AppResult<()> {
+        let Some(id) = request.id() else {
+            return Ok(());
+        };
+        let wire = &self.live()?.wire;
+        let answer = wire.mapper().reply(id, reply)?;
+        match answer {
+            Some(answer) => wire.write(&answer).await,
+            None => Ok(()),
+        }
+    }
+
+    pub async fn configure(&mut self, next: &TurnSettings) -> AppResult<Applied> {
+        self.live()?.configure(next).await
+    }
+
+    pub async fn fork(&mut self, after_native_turn: Option<&str>) -> AppResult<Option<String>> {
+        let live = self.live()?;
+        // Nobody listens to the process that makes the copy.
+        let (sink, _) = DriverSink::channel();
+        let Some((wire, id)) = live.copy(after_native_turn, sink).await? else {
+            return Ok(None);
+        };
+        wire.close().await;
+        Ok(Some(id))
+    }
+
+    pub async fn rewind(&mut self, to_native_turn: Option<&str>) -> AppResult<bool> {
+        let live = self.live()?;
+        // With nothing left to keep there is nothing to copy.
+        let Some(message) = to_native_turn else {
+            return Ok(false);
+        };
+        if !live.wire.mapper().is_idle() {
+            return Err(AppError::Command(
+                "Claude is still working. Stop it before going back.".into(),
+            ));
+        }
+        // Going back in place isn't safe: until a turn is written, a plain resume would
+        // bring the hidden ones back. A copy never held them.
+        let sink = live.sink.clone();
+        let Some((wire, id)) = live.copy(Some(message), sink).await? else {
+            return Ok(false);
+        };
+        live.recall_instructions();
+        // The copy may end before they were given.
+        live.last_instructions = None;
+        live.carrier = None;
+        let old = std::mem::replace(&mut live.wire, wire);
+        live.started_full = is_full(&live.settings);
+        live.asks = Some(protocol::is_guarded(&live.settings));
+        old.close().await;
+        let news = DriverEvent::NativeId { id, replaces: true };
+        live.sink.send(news).await;
+        if let Some(info) = live.wire.announce_end() {
+            live.sink.send(exited(info)).await;
+        }
+        Ok(true)
+    }
+
+    /// Returns once the process is gone.
+    pub async fn close(self) {
+        if let Some(live) = self.live {
+            live.wire.close().await;
+        }
+    }
+}
+
+impl Live {
+    async fn start_turn(&mut self, input: TurnInput) -> AppResult<()> {
+        let TurnInput {
+            text,
+            attachments: attached,
+            settings,
+            instructions,
+            ..
+        } = input;
+        // Before anything is sent: a refused turn changes nothing.
+        self.wire.mapper().check_idle()?;
+        let Some(steps) =
+            protocol::changes(&self.settings, &settings, self.started_full, &self.ask)?
+        else {
+            return Err(AppError::Command(
+                "These settings need a new connection to Claude Code.".into(),
+            ));
+        };
+        self.apply(steps, &settings).await?;
+        // The CLI can change its mode by itself. A turn never runs under another one.
+        let mode = protocol::permission_mode(settings.access, settings.permission)?;
+        if self.wire.mapper().mode_drifted(mode) {
+            self.apply(vec![Step::Permission(settings.permission, mode)], &settings)
+                .await?;
+        }
+
+        self.recall_instructions();
+        let given = instructions
+            .filter(|text| !text.trim().is_empty())
+            .filter(|text| self.last_instructions.as_ref() != Some(text));
+        let mut instructions = self.pending_instructions.clone();
+        instructions.extend(given.filter(|text| !self.pending_instructions.contains(text)));
+        let mut content: Vec<Value> = instructions
+            .iter()
+            .map(|text| protocol::text_block(text))
+            .collect();
+        let uuid = self.compose(&mut content, &text, &attached).await?;
+        let message = protocol::user_message(&uuid, content);
+        self.wire.mapper().begin_turn(&uuid)?;
+        if let Err(e) = self.wire.write(&message).await {
+            self.wire.mapper().abandon_turn();
+            return Err(e);
+        }
+        if let Some(last) = instructions.last() {
+            self.last_instructions = Some(last.clone());
+            self.pending_instructions.clear();
+            self.carrier = Some((uuid, instructions));
+        }
+        Ok(())
+    }
+
+    /// Takes back the instructions of a message that was cancelled before Claude read it.
+    fn recall_instructions(&mut self) {
+        let mapper = self.wire.mapper();
+        let lost = self.carrier.take_if(|(uuid, _)| mapper.was_cancelled(uuid));
+        drop(mapper);
+        if let Some((_, instructions)) = lost {
+            self.pending_instructions = instructions;
+            self.last_instructions = None;
+        }
+    }
+
+    /// Adds the files and the text, and returns the message's new id.
+    async fn compose(
+        &self,
+        content: &mut Vec<Value>,
+        text: &str,
+        attached: &[PathBuf],
+    ) -> AppResult<String> {
+        if self.launch.container.is_some() && !attached.is_empty() {
+            return Err(AppError::Command(
+                "Files can't be attached while the session runs in a container.".into(),
+            ));
+        }
+        let (blocks, by_path) = attachments(attached).await?;
+        content.extend(blocks);
+        content.push(protocol::text_block(text));
+        let mut mapper = self.wire.mapper();
+        for path in by_path {
+            remember_attached(&self.conversation, path.clone());
+            mapper.allow_read(path);
+        }
+        Ok(uuid::Uuid::new_v4().to_string())
+    }
+
+    async fn steer(&mut self, item_id: &str, text: &str, attached: &[PathBuf]) -> AppResult<()> {
+        let mut content = Vec::new();
+        let uuid = self.compose(&mut content, text, attached).await?;
+        self.wire.mapper().add_steer(&uuid, item_id)?;
+        let sent = self
+            .wire
+            .write(&protocol::user_message(&uuid, content))
+            .await;
+        if sent.is_err() {
+            self.wire.mapper().drop_steer(&uuid);
+        }
+        sent
+    }
+
+    async fn configure(&mut self, next: &TurnSettings) -> AppResult<Applied> {
+        let edits = next.access == Access::Edit;
+        if edits
+            && next.permission == Permission::Auto
+            && !protocol::model_takes_auto(&self.models, &next.model)
+        {
+            return Err(not_held(next.permission));
+        }
+        if !self.asks_as_it_should() {
+            return Ok(Applied::Reopen);
+        }
+        let changes = protocol::changes(&self.settings, next, self.started_full, &self.ask)?;
+        let Some(steps) = changes else {
+            return Ok(Applied::Reopen);
+        };
+        match self.apply(steps, next).await {
+            Ok(()) => Ok(Applied::Now),
+            // It took the permission and still asks as before, which a new process doesn't.
+            Err(_) if self.settings.permission == next.permission && !self.asks_as_it_should() => {
+                Ok(Applied::Reopen)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether the rules in force are those of the permission in force. A process that wasn't
+    /// started in full access has them for good, and never leaves the permissions they are for.
+    fn asks_as_it_should(&self) -> bool {
+        !self.started_full || self.asks == Some(protocol::is_guarded(&self.settings))
+    }
+
+    /// After a refused permission, whose rules went out ahead of it. When this fails too,
+    /// `configure` asks for a new process.
+    async fn put_rules_back(&mut self) {
+        if self.asks_as_it_should() {
+            return;
+        }
+        let wanted = protocol::is_guarded(&self.settings);
+        let rules = if wanted { self.ask.clone() } else { Vec::new() };
+        let request = Step::AskAbout(rules).request();
+        if self.wire.control(request, CONTROL_LIMIT).await.is_ok() {
+            self.asks = Some(wanted);
+        }
+    }
+
+    /// Takes each step in turn, so what a refused one leaves behind is still known.
+    async fn apply(&mut self, steps: Vec<Step>, next: &TurnSettings) -> AppResult<()> {
+        for step in steps {
+            let answer = self.wire.control(step.request(), CONTROL_LIMIT).await;
+            match step {
+                Step::Model(model) => {
+                    answer.map_err(|e| e.into_error("Claude Code didn't switch the model"))?;
+                    self.settings.model = model;
+                    self.refresh_capabilities().await;
+                }
+                Step::Effort(effort) => {
+                    answer.map_err(|e| e.into_error("Claude Code didn't change the effort"))?;
+                    self.settings.effort = effort;
+                }
+                Step::Permission(permission, mode) => {
+                    match answer {
+                        Ok(a) if same_mode(tools::str_of(&a, "mode"), mode) => {}
+                        Err(e @ (Unanswered::Lost | Unanswered::TimedOut)) => {
+                            self.asks = None;
+                            return Err(e.into_error("Claude Code didn't change the permission"));
+                        }
+                        _ => {
+                            self.put_rules_back().await;
+                            return Err(not_held(permission));
+                        }
+                    }
+                    self.settings.permission = permission;
+                    let mut mapper = self.wire.mapper();
+                    mapper.mode_applied(mode);
+                    mapper.set_accepts_edits(mode == "acceptEdits");
+                }
+                Step::AskAbout(rules) => {
+                    match &answer {
+                        Ok(_) => self.asks = Some(!rules.is_empty()),
+                        Err(Unanswered::Refused(_)) => {}
+                        Err(_) => self.asks = None,
+                    }
+                    let failed = "Claude Code didn't change what it asks about";
+                    answer.map_err(|e| e.into_error(failed))?;
+                }
+            }
+        }
+        // A permission that changes no mode, as at plan access, takes no step.
+        self.settings = next.clone();
+        Ok(())
+    }
+
+    async fn refresh_capabilities(&mut self) {
+        let auto = protocol::model_takes_auto(&self.models, &self.settings.model);
+        let on_host = self.launch.container.is_none();
+        let now = capabilities(
+            self.settings.access,
+            on_host,
+            Some(auto),
+            self.own_rules,
+            self.hooks_unknown,
+        );
+        if now != self.capabilities {
+            self.capabilities = now.clone();
+            let news = DriverEvent::Capabilities { capabilities: now };
+            self.sink.send(news).await;
+        }
+    }
+
+    /// A second process on a copy of this conversation that ends at the message `through`,
+    /// ready to go on. `None` when the CLI can't make one.
+    async fn copy(
+        &self,
+        through: Option<&str>,
+        sink: DriverSink,
+    ) -> AppResult<Option<(Wire, String)>> {
+        let from = self.wire.mapper().conversation().map(String::from);
+        let Some(from) = from else {
+            return Ok(None);
+        };
+        let start = Start::Copy {
+            from: &from,
+            through,
+        };
+        let setup = setup(
+            &self.launch,
+            &self.settings,
+            &self.conversation,
+            Some(&from),
+        );
+        let begun = begin(
+            &self.launch,
+            &self.settings,
+            start,
+            None,
+            &self.ask,
+            setup,
+            sink,
+        )
+        .await;
+        // Whatever went wrong, the conversation itself is untouched.
+        let Ok(Begun::Live(wire, _)) = begun else {
+            return Ok(None);
+        };
+        let id = wire.copy().await;
+        Ok(id.map(|id| (wire, id)))
+    }
+}

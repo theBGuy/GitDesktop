@@ -39,10 +39,6 @@ export const WHITESPACE_ANNOUNCEMENT: { hidden: string; shown: string } = {
   shown: "Whitespace changes are shown.",
 };
 
-/** An agent transcript's step diff read with whitespace hidden: it has no hunk
- *  or line actions to switch off, so it says only what the diff leaves out. */
-export const WHITESPACE_HIDDEN_NOTE = "Whitespace changes are hidden.";
-
 export const WHITESPACE_COMPOSER_HELD =
   "Finish or close the comment you're writing (here or in another tab), then change the whitespace view.";
 

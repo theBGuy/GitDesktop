@@ -6,6 +6,7 @@ import {
 import { useCallback } from "react";
 import {
   forgeAwaitingFirstAnswer,
+  forgeStatusOptions,
   remotesOptions,
   useForgeStatus,
   useRemotes,
@@ -51,6 +52,12 @@ const lensReadSettled = (q: { isPending: boolean; isFetching: boolean }) =>
 const offersUpstream = (remotes: readonly string[] | undefined) =>
   Boolean(remotes?.includes("upstream"));
 
+/** The forge half of the gate. Signed out, the status still names a github.com
+ *  repo, but resolving the parent needs `gh repo view`, so the upstream lens can't
+ *  be offered. */
+const forgeOffersUpstream = (forge: ForgeStatus | undefined) =>
+  forge?.provider === "github" && Boolean(forge.authenticated);
+
 /** The gate and lens from the three reads' data, shared by {@link useLensState} and
  *  {@link cachedRepoLens} so the two can't drift. A read with no data counts as
  *  failing its gate input, so a cold cache yields "origin". */
@@ -59,12 +66,7 @@ export function lensFromReads(
   remotes: readonly string[] | undefined,
   raw: RemoteLens | undefined,
 ): { gate: boolean; lens: RemoteLens } {
-  // Signed out, the status still names a github.com repo, but resolving the
-  // parent needs `gh repo view`, so the upstream lens can't be offered.
-  const gate =
-    forge?.provider === "github" &&
-    Boolean(forge.authenticated) &&
-    offersUpstream(remotes);
+  const gate = forgeOffersUpstream(forge) && offersUpstream(remotes);
   return { gate, lens: gate && raw === "upstream" ? "upstream" : "origin" };
 }
 
@@ -119,10 +121,66 @@ export function cachedLensGone(
 }
 
 /** A remotes list that has answered without `upstream`: the one predicate behind
- *  {@link cachedLensGone} and {@link useUpstreamRemoteGone}, so the imperative and
- *  the subscribed reads can't drift. No data is not evidence. */
+ *  {@link cachedLensGone}, {@link upstreamLensGap} and
+ *  {@link useUpstreamRemoteGone}, so the imperative and the subscribed reads can't
+ *  drift. No data is not evidence. */
 const upstreamGoneFrom = (remotes: readonly string[] | undefined) =>
   remotes !== undefined && !offersUpstream(remotes);
+
+/** Brings the caches {@link upstreamLensGap} reads up to date for a landing under
+ *  the upstream lens. The remotes are always re-read, since one can have been removed
+ *  since the cached list; the forge status only when the cached one is missing or
+ *  shuts the gate, so a click into a repository in use waits for no network. Rejects
+ *  when a read the gap still depends on fails. */
+export async function refreshUpstreamLens(
+  queryClient: QueryClient,
+  repo: string,
+): Promise<void> {
+  const options = forgeStatusOptions(repo);
+  const forge = forgeOffersUpstream(queryClient.getQueryData(options.queryKey))
+    ? undefined
+    : queryClient.fetchQuery({ ...options, staleTime: 0 });
+  // Claimed now: the remotes can fail, or settle the gap, ahead of it. A status that
+  // failed with nothing loaded is dropped unless a view observes it, since
+  // `retryOnMount: false` would show the next visit this outage without asking.
+  forge?.catch(() =>
+    queryClient.removeQueries({
+      queryKey: options.queryKey,
+      exact: true,
+      predicate: (query) =>
+        query.state.data === undefined && query.getObserversCount() === 0,
+    }),
+  );
+  const remotes = await queryClient.fetchQuery({
+    ...remotesOptions(repo),
+    staleTime: 0,
+  });
+  if (!upstreamGoneFrom(remotes)) await forge;
+}
+
+/** Why {@link upstreamLensGap} says the upstream lens won't hold. "unread" is a cache
+ *  with no answer. "unconfirmed" is a status that shuts the gate without saying why:
+ *  a null provider is any repository lookup that didn't answer, never proof of
+ *  another host, and a signed-out one can be a failed check. */
+export type UpstreamLensGap =
+  "noRemote" | "notGitHub" | "rateLimited" | "unconfirmed" | "unread";
+
+/** What keeps `repo`'s view from resolving a lens of "upstream" now, or null when it
+ *  would: the gate {@link useRepoLens} applies, over the same caches. Without it the
+ *  view reads the number on the fork, which is another pull request. */
+export function upstreamLensGap(
+  queryClient: QueryClient,
+  repo: string,
+): UpstreamLensGap | null {
+  const [forge, remotes] = cachedLensInputs(queryClient, repo);
+  if (lensFromReads(forge, remotes, "upstream").lens === "upstream")
+    return null;
+  if (upstreamGoneFrom(remotes)) return "noRemote";
+  if (forge === undefined || remotes === undefined) return "unread";
+  if (forge.provider !== null && forge.provider !== "github")
+    return "notGitHub";
+  return forge.probeError === "rateLimited" ? "rateLimited" : "unconfirmed";
+}
 
 /** The subscribed twin of {@link cachedLensGone}'s remotes half: true once `repo`'s
  *  remotes list has answered without an `upstream` remote. Re-renders when the list
@@ -190,6 +248,13 @@ export function useRepoLens(repo: string): RemoteLens {
   return useLensState(repo).lens;
 }
 
+/** Stops a stored-lens read still running, or between retries, which would answer on
+ *  top of a cache write made meanwhile. The cancel and its revert take effect in this
+ *  call; the promise only reports the read's settle, so it isn't awaited. */
+function cancelLensRead(queryClient: QueryClient, repo: string): void {
+  void queryClient.cancelQueries({ queryKey: lensKey(repo), exact: true });
+}
+
 /**
  * Point a repo at `lens`: persist it to disk when asked (fire-and-forget with an
  * error toast), write the query cache synchronously so the UI flips instantly,
@@ -214,23 +279,23 @@ export function useRepoLens(repo: string): RemoteLens {
  * where disk still holds the other one — hence the unconditional write, which
  * is safe because `saveRepoLens` is idempotent.
  *
- * The cache write keeps its own short-circuit, and a cache MISS is unknown
- * there, never "origin": the cache is cold for any repo the window hasn't
- * opened this session (and after gc), while disk may hold "upstream" — so
- * defaulting the read would let a target of "origin" skip the write and leave
- * the stored value to win once it loads, opening the wrong pull request. A
- * cache-only write still settles the session — {@link lensKey} sits outside the
- * ["repo", …] subtree, so no repo mutation's invalidation can refetch it back
- * to the stored value.
+ * The cache is written even when it already holds `lens`: the write also drops
+ * an invalidation left on the entry (a GitHub account switch marks every query),
+ * which would have the next view to mount read the stored lens over this one.
+ *
+ * A cache-only write holds while the entry stays cached and until an account switch,
+ * after which a mounted view reads the stored lens again. No repo mutation refetches it
+ * ({@link lensKey}), nor does a read still running land on it ({@link cancelLensRead}).
  *
  * `clearSelections` drops any REMOTE PR/issue selection, and only when the
- * lens actually flips — it rides the cache short-circuit, so re-applying the
- * lens already showing never touches the user's selection. Pass true whenever
- * a sibling selection minted under the old lens would outlive the flip: the
- * switcher, and any navigation whose own selection lands after this call
- * (openPr/openIssue run `beforeSelect` inside the navigator's transition
- * callback, before its set(), so the clear can't fight the landing). False
- * only where nothing re-selects afterwards.
+ * lens actually flips, so re-applying the lens already showing never touches
+ * the user's selection. A cache MISS counts as a flip: it is unknown, never
+ * "origin", since the entry can be collected or never read while disk holds
+ * either lens. Pass true whenever a sibling selection minted under the old lens
+ * would outlive the flip: the switcher, and any navigation whose own selection
+ * lands after this call (openPr/openIssue run `beforeSelect` inside the
+ * navigator's transition callback, before its set(), so the clear can't fight
+ * the landing). False only where nothing re-selects afterwards.
  */
 export function applyRepoLens(
   queryClient: QueryClient,
@@ -238,8 +303,8 @@ export function applyRepoLens(
   lens: RemoteLens,
   { clearSelections, persist }: { clearSelections: boolean; persist: boolean },
 ): void {
-  // Ahead of the cache short-circuit, never behind it: an explicit choice has to
-  // reach disk even when the cache already shows that lens.
+  // Never decided by the cached lens: an explicit choice has to reach disk even
+  // when the cache already shows it.
   if (persist) {
     // `saveRepoLens` refuses to write under a transiently unknown identity, so the
     // toast names the state left behind: the cache write below keeps the lens for
@@ -251,10 +316,10 @@ export function applyRepoLens(
       );
     });
   }
+  cancelLensRead(queryClient, repo);
   const current = queryClient.getQueryData<RemoteLens>(lensKey(repo));
-  if (current !== undefined && current === lens) return;
   queryClient.setQueryData(lensKey(repo), lens);
-  if (!clearSelections) return;
+  if (!clearSelections || current === lens) return;
   // A remote number selected under the old lens would resolve against the
   // wrong repo — drop it. Local + Jira selections are lens-independent. A prune,
   // so it never bumps the interaction epoch: every caller bumps for itself (a
@@ -294,11 +359,13 @@ export function useSetRepoLens(repo: string) {
  *  `deleteRepoLens` for the detach path. Because {@link lensKey} sits outside
  *  the ["repo", …] subtree, no mutation's invalidation reconciles the cache with
  *  the deleted disk entry: without this, re-adding the upstream remote in the
- *  same session would resurrect the preference the delete dropped. */
+ *  same session would resurrect the preference the delete dropped. So would a read
+ *  begun before the delete, hence the cancel. */
 export function clearRepoLensCache(
   queryClient: QueryClient,
   repo: string,
 ): void {
+  cancelLensRead(queryClient, repo);
   queryClient.setQueryData<RemoteLens>(lensKey(repo), "origin");
 }
 

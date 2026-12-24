@@ -4,8 +4,7 @@
 // the notice in every content render with detailNoticeMessage copy, no raw
 // `isError` swap, an error arm with the failure reason and a rescue-wired
 // Retry, and the arm-or-record focus key (or its absence where a site opts
-// out with `frameEffect: false`). It also pins the transcript diff's poll
-// stopping while its read is errored, which keeps that pane's notice steady.
+// out with `frameEffect: false`).
 // remote-list-state.test.mjs pins the helpers' own transitions, and
 // detail-pane-retry.test.mjs keeps every rescue-wired Retry free of a disabled
 // state.
@@ -28,6 +27,28 @@ import { lineOf, maskNonCode, matchBrace, tagEnd } from "./lib/ts-mask.mjs";
 const squash = (s) => s.replace(/\s+/g, "");
 
 const SITES = [
+  {
+    file: "src/features/agent/panel/ChangesPane.tsx",
+    component: "RangePane",
+    // The list keeps polling after a failure, so the failure is held through
+    // each refetch and the ladder pends only on a first read.
+    inputs: {
+      pending: "files.isPending && !failed",
+      error: "failed",
+      hasData: "files.data !== undefined",
+      paused: "files.isPaused",
+      fetching: "false",
+    },
+    failed: { name: "failed", init: "failedSinceLastSuccess(files)" },
+    rescue: 'pane === "error" && failed',
+    retry: { inline: "() => void files.refetch()" },
+    noun: "file list",
+    noticeNoun: "this file list",
+    stale: "files.isPlaceholderData",
+    identity: ["entity"],
+    shell: "content",
+    exemptIf: ['view.kind === "none"', "from === null && statusFailed"],
+  },
   {
     file: "src/features/history/CommitDetailView.tsx",
     component: "CommitDetailView",
@@ -116,20 +137,6 @@ const SITES = [
     stale: "activeQ.isPlaceholderData",
     identity: ["filePath", 'revs.newRev ?? ""', "oldPath", 'revs.oldRev ?? ""'],
     shell: "notice",
-  },
-  {
-    file: "src/features/sessions/AgentTranscript.tsx",
-    component: "InlineDiff",
-    read: "diff",
-    noun: "diff",
-    noticeNoun: "this diff",
-    stale: "diff.isPlaceholderData",
-    // The step's kept answer: a whitespace flip's read paints the last one.
-    hasData: "loaded !== null",
-    shell: "notice",
-    // No arm-swap refocus: several steps' diffs can be open at once, so one
-    // landing while focus sits on <body> would take focus it never held.
-    frameEffect: false,
   },
   {
     file: "src/features/issues/JiraIssueView.tsx",
@@ -1071,32 +1078,6 @@ test("Blame keeps list semantics through a degraded refresh, the notice outside 
   );
 });
 
-test("the transcript diff's notice sits above its scroller, which the host wraps", () => {
-  const file = "src/features/sessions/AgentTranscript.tsx";
-  const { raw, masked } = load(file);
-  const body = componentBody(file, masked, "InlineDiff");
-  const m = /(?<![\w$.-])ref=\{\s*paneRef\s*\}/.exec(
-    masked.slice(body.open, body.close),
-  );
-  assert.ok(m, `${file}: no element takes ref={paneRef}`);
-  let start = body.open + m.index;
-  while (!(masked[start] === "<" && /[A-Za-z]/.test(masked[start + 1])))
-    start--;
-  const { attrs } = tagAttrs(masked, raw, start);
-  assert.match(
-    attrs.get("className") ?? "",
-    /(?<![\w-])max-h-96(?![\w-]).*(?<![\w-])overflow-auto(?![\w-])/,
-    `${file}: the paneRef element is the max-h-96 scroller`,
-  );
-  assert.ok(!attrs.has("tabIndex"), `${file}: the scroller takes no tabIndex`);
-  const shell = shellSpan({ file, component: "InlineDiff" }, masked, body);
-  const notice = masked.indexOf("<DegradedListNotice", shell.from);
-  assert.ok(
-    notice > shell.from && notice < start && start < shell.to,
-    `${file}: the notice must precede the scroller inside the shell`,
-  );
-});
-
 test("shellSpan finds a shell with an optional note, and only a shell", () => {
   const site = { file: "x.tsx", component: "X" };
   const span = (code) => shellSpan(site, code, { open: 0, close: code.length });
@@ -1309,46 +1290,5 @@ test("Branch compare holds the skeleton over an empty placeholder list", () => {
     squash(skel[0].maskedCond),
     /\|\|\(files\.isPlaceholderData&&files\.data\?\.length===0\)$/,
     `${file}: the skeleton arm must hold over an empty placeholder list`,
-  );
-});
-
-test("the transcript diff's live poll stops while its read is errored", () => {
-  const file = "src/lib/git/queries/workingtree.ts";
-  const { raw, masked } = load(file);
-  const m = /\bexport\s+function\s+useSessionFileDiff\s*\(/.exec(masked);
-  assert.ok(
-    m,
-    `${file}: anchor \`export function useSessionFileDiff(\` missing`,
-  );
-  const paramsClose = matchBrace(masked, m.index + m[0].length - 1);
-  const open = masked.indexOf("{", paramsClose);
-  const close = matchBrace(masked, open);
-  assert.ok(close > open, `${file}: useSessionFileDiff's body never closes`);
-  const keys = [
-    ...masked.slice(open, close).matchAll(/(?<![\w$.])refetchInterval\s*:/g),
-  ];
-  assert.equal(
-    keys.length,
-    1,
-    `${file}: expected one refetchInterval in useSessionFileDiff`,
-  );
-  const at = open + keys[0].index + keys[0][0].length;
-  let end = at;
-  for (let depth = 0; end < close; end++) {
-    const c = masked[end];
-    if (c === "(" || c === "[" || c === "{") depth++;
-    else if (c === ")" || c === "]" || c === "}") {
-      if (depth === 0) break;
-      depth--;
-    } else if (c === "," && depth === 0) break;
-  }
-  const value = squash(raw.slice(at, end));
-  const fn =
-    /^\(([\w$]+)\)=>\(?enabled&&live&&([\w$]+)\.state\.status!=="error"\?1500:false\)?$/.exec(
-      value,
-    );
-  assert.ok(
-    fn && fn[1] === fn[2],
-    `${file}: refetchInterval must be \`(query) => enabled && live && query.state.status !== "error" ? 1500 : false\`, got \`${value}\``,
   );
 });

@@ -1,9 +1,10 @@
 // Pins the click-time open claim of the six sites that await before calling a
 // ui-store navigator: My work's `openItem`, its review clone's `cloneForReview`
-// and that clone's toast action `openClonedPr` (MyWorkScreen.tsx), the Activity
-// dock's `navigate` and its task row's `openTaskRun` (ActivityDock.tsx, the
-// second below the first, so the first's mutants still hit `navigate`'s text)
-// and the Projects board's `openInClone`
+// and that clone's toast action `openClonedPr` (MyWorkScreen.tsx), the
+// Activity dock's and the OS notification click's `openNotification` and the
+// dock's task row's `openTaskRun` (open-notification.ts, the second below the
+// first, so the first's mutants still hit `openNotification`'s text) and the
+// Projects board's `openInClone`
 // (use-card-open.ts), whose file holds no other claim. Each declares
 // `const claimed = claimRepoOpen();` once, as a top-level statement of its body,
 // ahead of its first `await`, `throw` and navigator call, and after its early
@@ -16,8 +17,9 @@
 // open at that call; and EVERY navigator call, a store-qualified or optional
 // (`openIssue?.(`) one included, passes, as the shorthand property named once
 // with no spread after it, the one `stillValid`, which is exactly the click's
-// generation and the navigator's own epoch and declared once (a nested
-// `const stillValid` fails). Each also declares
+// generation and the navigator's own epoch, plus the refusals `openNotification`
+// alone re-asks as its landing applies (its `refusals` below), and declared once
+// (a nested `const stillValid` fails). Each also declares
 // `const departure = captureDeparture(useUiStore.getState().repoPath);` once,
 // as a top-level statement ahead of its first `await`, and every navigator call
 // passes that `departure` the way it passes `stillValid`, each shorthand a
@@ -75,16 +77,21 @@ const SITES = {
     params: true,
     generation: "openGen",
   },
-  navigate: {
-    file: "src/features/activity/ActivityDock.tsx",
-    head: /\bconst navigate = \(n: AppNotification, newTab = false\) => \{/g,
-    params: false,
+  openNotification: {
+    file: "src/features/activity/open-notification.ts",
+    head: /\bexport function openNotification\s*\(/g,
+    params: true,
     generation: "clickGen",
+    refusals: [
+      "!refusedByHiddenAi(queryClient, n)",
+      "!refusedByDialog(n, true)",
+      "!(needsUpstream && refusedByLens(queryClient, target))",
+    ],
   },
   openTaskRun: {
-    file: "src/features/activity/ActivityDock.tsx",
-    head: /\bconst openTaskRun = \(run: ActiveRun, newTab = false\) => \{/g,
-    params: false,
+    file: "src/features/activity/open-notification.ts",
+    head: /\bexport function openTaskRun\s*\(/g,
+    params: true,
     generation: "clickGen",
   },
   openInClone: {
@@ -189,7 +196,7 @@ function claimProblems(name, text) {
       );
     // The other claim routes, and an alias the count above can't see.
     for (const m of masked.matchAll(
-      /(?<![\w$.])(reserveRepoOpen|claimRepoOpenOrder|claimWarmRepoShell)\s*\(/g,
+      /(?<![\w$.])(reserveRepoOpen|reserveRepoOpenOrder|claimRepoOpenOrder|claimWarmRepoShell)\s*\(/g,
     ))
       problems.push(`${site.file} takes another claim through ${m[1]}`);
     if (/(?<![\w$.])claimRepoOpen\s+as(?![\w$])/.test(masked))
@@ -356,15 +363,20 @@ function claimProblems(name, text) {
     if (firstAwait !== -1 && firstAwait < (depEnd === -1 ? dep : depEnd))
       problems.push(`${name} can await before it captures its departure`);
   }
+  const clauses = [
+    `gen === ${site.generation}`,
+    "useUiStore.getState().interactionEpoch === epochAtRequest",
+    ...(site.refusals ?? []),
+  ].map((clause) => clause.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   const predicate = new RegExp(
-    `(?<![\\w$.])const stillValid = \\(epochAtRequest: number\\) =>\\s*gen === ${site.generation} &&\\s*useUiStore\\.getState\\(\\)\\.interactionEpoch === epochAtRequest;`,
+    `(?<![\\w$.])const stillValid = \\(epochAtRequest: number\\) =>\\s*${clauses.join(" &&\\s*")};`,
   );
   if (
     !predicate.test(body) ||
     [...body.matchAll(/(?<![\w$.])const stillValid(?![\w$])/g)].length !== 1
   )
     problems.push(
-      `${name}'s stillValid isn't exactly its generation and the navigator's epoch`,
+      `${name}'s stillValid isn't exactly its generation, the navigator's epoch and its own refusals`,
     );
   return problems;
 }
@@ -373,6 +385,11 @@ function claimProblems(name, text) {
 const once = (from, to) => (s) => s.replace(from, () => to);
 
 const CLAIM = "    const claimed = claimRepoOpen();\n";
+/** The claim in open-notification.ts's two routes. */
+const DOCK_CLAIM = "  const claimed = claimRepoOpen();\n";
+/** openNotification's stillValid below its generation; openTaskRun has no refusals. */
+const NOTIFICATION_VALID =
+  "      useUiStore.getState().interactionEpoch === epochAtRequest &&\n      !refusedByHiddenAi(queryClient, n) &&\n      !refusedByDialog(n, true) &&\n      !(needsUpstream && refusedByLens(queryClient, target));\n";
 
 /** `anchor`'s `stillValid,` line passed through a ternary that can drop it. */
 const ternary = (anchor, cond) =>
@@ -427,7 +444,7 @@ const CLONE_ISSUE =
 /** The navigator calls inside a branch (openItem's and openInClone's else, the
  *  dock's repo arm), each below the site's last await and its check. */
 const ITEM_ISSUE_CALL = "      openIssue({\n        repoPath: targetPath,\n";
-const NAV_REPO_CALL = "        openRepoView({\n          ...target,\n";
+const NAV_REPO_CALL = "      openRepoView({\n        ...target,\n";
 
 /** cloneForReview's claim and the lines around it. */
 const REVIEW_CLAIM =
@@ -445,19 +462,19 @@ const REVIEW_CALL = "    openPr({\n      ...clonedPrTarget(";
 const TOAST_CALL = "  useUiStore.getState().openPr({\n";
 /** openTaskRun's claim with the close above it, the end of its superseded, the
  *  end of the validate's catch and the check after it, its stillValid through
- *  the call, and the call. Each holds a line `navigate` lacks, so a mutant
- *  never lands in `navigate`, which sits above it. */
-const TASK_HEAD = "    onClose();\n    const claimed = claimRepoOpen();\n";
+ *  the call, and the call. Each holds a line `openNotification` lacks, so a
+ *  mutant never lands in `openNotification`, which sits above it. */
+const TASK_HEAD = "  onClose();\n  const claimed = claimRepoOpen();\n";
 const TASK_SUPERSEDED =
-  "      useUiStore.getState().interactionEpoch !== startEpoch ||\n      !claimed();\n    const missing = () =>\n";
+  "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    !claimed();\n  const missing = () =>\n";
 const TASK_VALIDATE =
-  '        tabReady = tab !== "late" && tab !== "failed";\n      }\n      if (superseded()) return;\n      const key = taskFolderKey(run.folder);\n';
+  '      tabReady = tab !== "late" && tab !== "failed";\n    }\n    if (superseded()) return;\n    const key = taskFolderKey(run.folder);\n';
 const TASK_VALID =
-  '      const stillValid = (epochAtRequest: number) =>\n        gen === clickGen &&\n        useUiStore.getState().interactionEpoch === epochAtRequest;\n      openRepoView({\n        ...target,\n        tab: "tasks",\n';
+  '    const stillValid = (epochAtRequest: number) =>\n      gen === clickGen &&\n      useUiStore.getState().interactionEpoch === epochAtRequest;\n    openRepoView({\n      ...target,\n      tab: "tasks",\n';
 const TASK_CALL =
-  '      openRepoView({\n        ...target,\n        tab: "tasks",\n';
+  '    openRepoView({\n      ...target,\n      tab: "tasks",\n';
 const TASK_LAND =
-  '        tab: "tasks",\n        carryHistory: true,\n        stillValid,\n';
+  '      tab: "tasks",\n      carryHistory: true,\n      stillValid,\n';
 
 /** Each mutant breaks one clause of the contract. */
 const MUTANTS = {
@@ -666,131 +683,166 @@ const MUTANTS = {
       "        ...(opts ?? {}),\n",
     ),
   },
-  navigate: {
-    "the claim removed": once(CLAIM, ""),
+  openNotification: {
+    "the claim removed": once(DOCK_CLAIM, ""),
     "the claim inside a conditional": once(
-      CLAIM,
-      `    if (gen > 0) {\n  ${CLAIM}    }\n`,
+      DOCK_CLAIM,
+      `  if (gen > 0) {\n${DOCK_CLAIM}    }\n`,
     ),
-    "the claim after the first await": once(CLAIM, `    await null;\n${CLAIM}`),
+    "the claim after the first await": once(DOCK_CLAIM, `  await null;\n${DOCK_CLAIM}`),
     "a throw ahead of the claim": once(
-      CLAIM,
-      `    if (!n) throw new Error("no row");\n${CLAIM}`,
+      DOCK_CLAIM,
+      `  if (!n) throw new Error("no row");\n${DOCK_CLAIM}`,
     ),
     "a navigator call ahead of the claim": once(
-      CLAIM,
-      `    openRepoView({ repoPath: "", repoName: "" });\n${CLAIM}`,
+      DOCK_CLAIM,
+      `  openRepoView({ repoPath: "", repoName: "" });\n${DOCK_CLAIM}`,
     ),
     "the claim above the arms that never open a repo": (s) =>
       once(
-        '    onClose();\n    if (t?.type === "automation-result") {\n',
-        `${CLAIM}    onClose();\n    if (t?.type === "automation-result") {\n`,
-      )(once(CLAIM, "")(s)),
+        '  onClose();\n  if (t.type === "automation-result") {\n',
+        `${DOCK_CLAIM}    onClose();\n  if (t.type === "automation-result") {\n`,
+      )(once(DOCK_CLAIM, "")(s)),
     "superseded no longer reads the claim": once(
-      "      useUiStore.getState().interactionEpoch !== startEpoch ||\n      !claimed();\n",
-      "      useUiStore.getState().interactionEpoch !== startEpoch;\n",
+      "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    !claimed();\n",
+      "    useUiStore.getState().interactionEpoch !== startEpoch;\n",
     ),
     "the claim read inside stillValid": once(
-      "        gen === clickGen &&\n",
-      "        gen === clickGen &&\n        claimed() &&\n",
+      "      gen === clickGen &&\n",
+      "      gen === clickGen &&\n      claimed() &&\n",
     ),
-    "no superseded check after the resolve": once(
-      "      }\n      if (superseded()) return;\n      if (!target) {",
-      "      }\n      if (!target) {",
+    // The last await is the new-tab add's; the check ahead of the notices is
+    // not the one the navigators need.
+    "no superseded check after the last await": once(
+      "    }\n    if (superseded()) return;\n    if (!tabReady) return;\n    // The checks above",
+      "    }\n    if (!tabReady) return;\n    // The checks above",
     ),
     "an await just before openPr without a re-check": once(
-      "      openPr({\n",
-      "      await null;\n      openPr({\n",
+      "    openPr({\n",
+      "    await null;\n    openPr({\n",
     ),
     "the openPr call drops stillValid": once(
-      "        stillValid,\n        departure,\n        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
-      "        departure,\n        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
+      "      stillValid,\n      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+      "      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
     ),
+    // The session arm above has the same first lines in its own check.
     "stillValid without the generation": once(
-      "        gen === clickGen &&\n",
-      "",
+      `      gen === clickGen &&\n${NOTIFICATION_VALID}`,
+      NOTIFICATION_VALID,
     ),
-    "navigate renamed": once(
-      "const navigate = (n: AppNotification, newTab = false) => {",
-      "const go = (n: AppNotification, newTab = false) => {",
+    "stillValid without the epoch": once(
+      NOTIFICATION_VALID,
+      NOTIFICATION_VALID.replace(
+        "      useUiStore.getState().interactionEpoch === epochAtRequest &&\n",
+        () => "",
+      ),
+    ),
+    "stillValid without the hidden-AI refusal": once(
+      NOTIFICATION_VALID,
+      NOTIFICATION_VALID.replace(
+        "      !refusedByHiddenAi(queryClient, n) &&\n",
+        () => "",
+      ),
+    ),
+    "stillValid without the dialog refusal": once(
+      NOTIFICATION_VALID,
+      NOTIFICATION_VALID.replace(
+        "      !refusedByDialog(n, true) &&\n",
+        () => "",
+      ),
+    ),
+    "stillValid asking for dialogs as at the click": once(
+      NOTIFICATION_VALID,
+      NOTIFICATION_VALID.replace("(n, true)", () => "(n)"),
+    ),
+    "stillValid without the upstream lens": once(
+      NOTIFICATION_VALID,
+      NOTIFICATION_VALID.replace(
+        " &&\n      !(needsUpstream && refusedByLens(queryClient, target));",
+        () => ";",
+      ),
+    ),
+    "openNotification renamed": once(
+      "export function openNotification(",
+      "export function openRow(",
     ),
     "the openRun call's stillValid behind a ternary": ternary(
-      "runId: t.runId,\n          carryHistory: true,\n          stillValid,\n",
+      "runId: t.runId,\n        carryHistory: true,\n        stillValid,\n",
       "gen > 0",
     ),
     "the openAgentTab call's stillValid behind a ternary": ternary(
-      "openAgentTab({\n          ...target,\n          carryHistory: true,\n          stillValid,\n",
+      "openAgentTab({\n        ...target,\n        carryHistory: true,\n        stillValid,\n",
       "gen > 0",
     ),
     "the openRepoView call's stillValid behind a ternary": ternary(
-      "tab: isRepoTab(t.tab) ? t.tab : undefined,\n          carryHistory: true,\n          stillValid,\n",
+      "tab: isRepoTab(t.tab) ? t.tab : undefined,\n        carryHistory: true,\n        stillValid,\n",
       "gen > 0",
     ),
     "the openPr call's stillValid behind a ternary": ternary(
-      "        stillValid,\n        departure,\n        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
+      "      stillValid,\n      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
       "gen > 0",
     ),
     "the openRun call's target spread after its stillValid": once(
-      "openRun({\n          ...target,\n          runId: t.runId,\n          carryHistory: true,\n          stillValid,\n",
-      "openRun({\n          runId: t.runId,\n          carryHistory: true,\n          stillValid,\n          ...target,\n",
+      "openRun({\n        ...target,\n        runId: t.runId,\n        carryHistory: true,\n        stillValid,\n",
+      "openRun({\n        runId: t.runId,\n        carryHistory: true,\n        stillValid,\n        ...target,\n",
     ),
     "superseded reads the claim only on a stale generation": once(
-      "      useUiStore.getState().interactionEpoch !== startEpoch ||\n      !claimed();\n",
-      "      useUiStore.getState().interactionEpoch !== startEpoch ||\n      (gen !== clickGen && !claimed());\n",
+      "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    !claimed();\n",
+      "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    (gen !== clickGen && !claimed());\n",
     ),
     "a nested const shadow of stillValid": once(
       NAV_REPO_CALL,
-      `        const stillValid = () => true;\n${NAV_REPO_CALL}`,
+      `      const stillValid = () => true;\n${NAV_REPO_CALL}`,
     ),
-    [QUALIFIED]: qualified(NAV_REPO_CALL, "        "),
-    [AWAIT_CAPTURE]: once(CLAIM, `${CLAIM}    await null;\n`),
+    [QUALIFIED]: qualified(NAV_REPO_CALL, "      "),
+    [AWAIT_CAPTURE]: once(DOCK_CLAIM, `${DOCK_CLAIM}    await null;\n`),
     [CAPTURE_ELSEWHERE]: elsewhere(
-      "    const superseded = () =>\n      gen !== clickGen ||",
+      "  const superseded = () =>\n    gen !== clickGen ||",
     ),
     "the openRun call drops departure": dropDeparture(
-      "runId: t.runId,\n          carryHistory: true,\n          stillValid,\n",
-      "          ",
+      "runId: t.runId,\n        carryHistory: true,\n        stillValid,\n",
+      "        ",
     ),
     "the openAgentTab call drops departure": dropDeparture(
-      "openAgentTab({\n          ...target,\n          carryHistory: true,\n          stillValid,\n",
-      "          ",
+      "openAgentTab({\n        ...target,\n        carryHistory: true,\n        stillValid,\n",
+      "        ",
     ),
     "the openRepoView call drops departure": dropDeparture(
-      "tab: isRepoTab(t.tab) ? t.tab : undefined,\n          carryHistory: true,\n          stillValid,\n",
-      "          ",
+      "tab: isRepoTab(t.tab) ? t.tab : undefined,\n        carryHistory: true,\n        stillValid,\n",
+      "        ",
     ),
     "the openPr call drops departure": once(
-      "        stillValid,\n        departure,\n        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
-      "        stillValid,\n        onApplied: () => markNotificationRead(n.id),\n      });\n    })()",
+      "      stillValid,\n      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+      "      stillValid,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
     ),
   },
   openTaskRun: {
     "the claim removed": once(
       TASK_HEAD,
-      TASK_HEAD.replace(CLAIM, () => ""),
+      TASK_HEAD.replace(DOCK_CLAIM, () => ""),
     ),
     "the claim after the first await": once(
       TASK_HEAD,
-      TASK_HEAD.replace(CLAIM, () => `    await null;\n${CLAIM}`),
+      TASK_HEAD.replace(DOCK_CLAIM, () => `  await null;\n${DOCK_CLAIM}`),
     ),
     "a return between the claim and the first await": once(
       TASK_HEAD,
-      TASK_HEAD.replace(CLAIM, () => `${CLAIM}    if (gen < 0) return;\n`),
+      TASK_HEAD.replace(DOCK_CLAIM, () => `${DOCK_CLAIM}    if (gen < 0) return;\n`),
     ),
     "superseded no longer reads the claim": once(
       TASK_SUPERSEDED,
       TASK_SUPERSEDED.replace(
-        "startEpoch ||\n      !claimed();\n",
+        "startEpoch ||\n    !claimed();\n",
         () => "startEpoch;\n",
       ),
     ),
     "the superseded check after the validate removed": once(
       TASK_VALIDATE,
-      '        tabReady = tab !== "late" && tab !== "failed";\n      }\n      const key = taskFolderKey(run.folder);\n',
+      '      tabReady = tab !== "late" && tab !== "failed";\n    }\n    const key = taskFolderKey(run.folder);\n',
     ),
     "the openRepoView call drops stillValid": once(
       TASK_LAND,
-      '        tab: "tasks",\n        carryHistory: true,\n',
+      '      tab: "tasks",\n      carryHistory: true,\n',
     ),
     "the openRepoView call's stillValid behind a ternary": ternary(
       TASK_LAND,
@@ -798,35 +850,35 @@ const MUTANTS = {
     ),
     "a spread after the openRepoView call's stillValid": below(
       TASK_LAND,
-      "        ...(opts ?? {}),\n",
+      "      ...(opts ?? {}),\n",
     ),
     "the claim read inside stillValid": once(
       TASK_VALID,
       TASK_VALID.replace(
         "gen === clickGen &&\n",
-        () => "gen === clickGen &&\n        claimed() &&\n",
+        () => "gen === clickGen &&\n      claimed() &&\n",
       ),
     ),
     "stillValid without the generation": once(
       TASK_VALID,
-      TASK_VALID.replace("        gen === clickGen &&\n", () => ""),
+      TASK_VALID.replace("      gen === clickGen &&\n", () => ""),
     ),
     "openTaskRun renamed": once(
-      "const openTaskRun = (run: ActiveRun, newTab = false) => {",
-      "const openRow = (run: ActiveRun, newTab = false) => {",
+      "export function openTaskRun(",
+      "export function openRow(",
     ),
     "a nested const shadow of stillValid": once(
       TASK_CALL,
-      `      const stillValid = () => true;\n${TASK_CALL}`,
+      `    const stillValid = () => true;\n${TASK_CALL}`,
     ),
-    [QUALIFIED]: qualified(TASK_CALL, "      "),
+    [QUALIFIED]: qualified(TASK_CALL, "    "),
     [AWAIT_CAPTURE]: once(TASK_HEAD, `${TASK_HEAD}    await null;\n`),
     [CAPTURE_ELSEWHERE]: elsewhere(
-      `    const superseded = () =>\n      gen !== clickGen ||\n${TASK_SUPERSEDED}`,
+      `  const superseded = () =>\n    gen !== clickGen ||\n${TASK_SUPERSEDED}`,
     ),
     "the openRepoView call drops departure": dropDeparture(
       TASK_LAND,
-      "        ",
+      "      ",
     ),
   },
   openInClone: {
@@ -893,6 +945,10 @@ const MUTANTS = {
     "a second claim in the file, through reserveRepoOpen": once(
       "    const gen = bumpBoardOpenGen();\n",
       "    const gen = bumpBoardOpenGen();\n    reserveRepoOpen();\n",
+    ),
+    "a second claim in the file, through reserveRepoOpenOrder": once(
+      "    const gen = bumpBoardOpenGen();\n",
+      "    const gen = bumpBoardOpenGen();\n    reserveRepoOpenOrder().claim();\n",
     ),
     "a second claim in the file, through claimRepoOpenOrder": once(
       "    const gen = bumpBoardOpenGen();\n",

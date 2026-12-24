@@ -135,11 +135,19 @@ function pairingProblems(text) {
   if (f.body.includes("ignore_whitespace") || wCount(f.body) > 0) {
     problems.push("diff_with_rename_pairing's body carries the flag");
   }
+  const env = fnParts(
+    DIFF,
+    text,
+    "pub(super) async fn diff_with_rename_pairing_env(",
+  );
+  if (env.whole.includes("ignore_whitespace") || wCount(env.whole) > 0) {
+    problems.push("diff_with_rename_pairing_env carries the flag");
+  }
   return problems;
 }
 
 // P3: every helper call's own argv holds no probe flag.
-const HELPER_CALLS = { [DIFF]: 5, [HISTORY]: 1, [COMPARE]: 1, [OPS]: 2 };
+const HELPER_CALLS = { [DIFF]: 3, [HISTORY]: 1, [COMPARE]: 4, [OPS]: 2 };
 function probeProblems(texts) {
   const problems = [];
   let total = 0;
@@ -167,7 +175,7 @@ function probeProblems(texts) {
       problems.push(`${file}: ${calls} helper calls, expected ${expected}`);
     total += calls;
   }
-  if (total < 9) problems.push(`${total} helper calls in all, expected 9`);
+  if (total < 10) problems.push(`${total} helper calls in all, expected 10`);
   return problems;
 }
 
@@ -175,6 +183,7 @@ function probeProblems(texts) {
 const SELF_PUSH = [
   [HISTORY, "pub async fn git_commit_file_diff("],
   [COMPARE, "pub async fn git_branch_file_diff("],
+  [COMPARE, "pub async fn git_range_file_diff("],
   [OPS, "async fn stash_file_diff_at("],
 ];
 function selfPushProblems(texts) {
@@ -191,6 +200,7 @@ const NON_VIEW = [
   [DIFF, "pub fn build_partial_patch("],
   [COMPARE, "pub async fn git_branch_diff("],
   [COMPARE, "pub async fn git_diff_between_refs("],
+  [COMPARE, "pub async fn git_range_files("],
   [HISTORY, "pub async fn git_commit_diff("],
   [OPS, "pub async fn git_discard_untracked_lines("],
   [OPS, "pub(crate) async fn git_discard_untracked_lines_core("],
@@ -211,12 +221,12 @@ function mcpProblems(text) {
     : [];
 }
 
-// P7: the seven view functions take the parameter and route it.
+// P7: the view functions take the parameter and route it.
 const VIEW = [
   [DIFF, "pub async fn git_diff_file(", "helper"],
-  [DIFF, "pub async fn git_session_file_diff(", "helper"],
   [HISTORY, "pub async fn git_commit_file_diff(", "helper"],
   [COMPARE, "pub async fn git_branch_file_diff(", "helper"],
+  [COMPARE, "pub async fn git_range_file_diff(", "helper"],
   [OPS, "async fn stash_file_diff_at(", "helper"],
   [OPS, "pub async fn git_stash_file_diff(", "forward"],
   [OPS, "pub async fn git_orphaned_stash_file_diff(", "forward"],
@@ -314,6 +324,10 @@ test("P4 mutation controls: a view command pushing -w itself goes red", () => {
       "    validate_hash(&hash)?;\n    // The helper passes literal pathspecs",
     ],
     [COMPARE, '    let range = format!("{base}...{compare}");\n'],
+    [
+      COMPARE,
+      "    let content = with_ignore_whitespace(&content, ignore_whitespace);\n",
+    ],
     [
       OPS,
       '    let base = format!("{spec}^1");\n    let out = crate::git::diff::diff_with_rename_pairing(',

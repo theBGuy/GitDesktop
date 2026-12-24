@@ -1,6 +1,7 @@
 import { useCallback } from "react";
 import { toast } from "sonner";
 import { useAiStream } from "@/features/conversations/useAiStream";
+import { createRunCleaner } from "@/lib/ai/own-folders";
 import { buildIssueDraftPrompt, extractIssueDraft } from "@/lib/ai/prompt";
 import { readIssueTemplates, readRepoInstructions } from "@/lib/git/api";
 
@@ -33,7 +34,11 @@ export function useGenerateIssueDraft(repoPath: string) {
       });
       if (buffer === null) return;
       const draft = extractIssueDraft(buffer);
-      if (draft.body.trim()) opts.onResult(draft);
+      // The parse drops a fence the stream's own clean read as code.
+      const clean = createRunCleaner(repoPath);
+      const title = clean(draft.title);
+      const body = clean(draft.body);
+      if (body.trim()) opts.onResult({ title, body });
       else toast.error("Couldn't draft an issue — try again.");
     },
     [repoPath, run],

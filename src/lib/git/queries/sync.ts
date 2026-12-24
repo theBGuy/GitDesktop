@@ -202,6 +202,7 @@ export type UpstreamUpdateOutcome =
 export function useUpdateFromUpstream(repo: string) {
   return useRepoMutation<void, UpstreamUpdateOutcome>(repo, async () => {
     await api.gitFetchRemote(repo, "upstream");
+    await api.gitFastForwardBehind(repo);
     const branch = await api.gitRemoteDefaultBranch(repo, "upstream");
     const ref = `upstream/${branch}`;
     // Strategy-free preview: only used to short-circuit the already-current

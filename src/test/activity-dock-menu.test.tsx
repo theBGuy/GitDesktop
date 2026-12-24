@@ -8,6 +8,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { toast } from "sonner";
 import {
   afterAll,
   afterEach,
@@ -29,8 +30,8 @@ import {
   TASK_STOP_REASON,
 } from "@/features/terminal/task-stop-copy";
 import { openAutomationResult } from "@/lib/automations/results";
-import { validateRepo } from "@/lib/git/api";
-import type { RepoInfo } from "@/lib/git/types";
+import { forgeStatus, gitRemotes, validateRepo } from "@/lib/git/api";
+import type { ForgeStatus, RepoInfo } from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
 import type { RepoTabEntry } from "@/lib/repo-tabs/list";
 import type { TaskDef } from "@/lib/scripts/types";
@@ -40,6 +41,7 @@ import {
   type NotificationSource,
 } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { settingsKeys } from "@/lib/settings/queries";
 import { __resetNavHistoryForTests } from "@/lib/stores/nav-history";
 import {
   clearAllNotifications,
@@ -94,9 +96,16 @@ vi.mock("@/features/repo-tabs/use-tab-open", async (importOriginal) => ({
 }));
 // The dock suites' mock set: git reads, settings and plugin stores, and the
 // dock's open claim (a call-through spy) without the app's repo-shell warm-up.
+// Its store reads the disk as soon as it loads.
+vi.mock("@/features/agent/agentNumber", () => ({
+  useAgentNumbers: { getState: () => ({ ensure: () => undefined }) },
+}));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  forgeStatus: vi.fn(),
+  gitRemotes: vi.fn(),
   pathIsDir: vi.fn(async () => false),
+  repoOriginPath: vi.fn(async () => ({ path: "up/one", provider: "github" })),
   validateRepo: vi.fn(),
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
@@ -127,8 +136,11 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
     "@/features/repository/open-claims"
   );
   const { useUiStore: store } = await import("@/lib/stores/ui");
-  const claim = createOpenClaims(() => store.getState().interactionEpoch).claim;
-  return { claimRepoOpen: vi.fn(claim) };
+  const claims = createOpenClaims(() => store.getState().interactionEpoch);
+  return {
+    claimRepoOpen: vi.fn(claims.claim),
+    repoOpenWatermark: claims.watermark,
+  };
 });
 vi.mock("@/features/terminal/sessions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/terminal/sessions")>()),
@@ -261,7 +273,11 @@ function emitRow(row: RowSpec) {
 
 /** Alpha open on History; the dock open over these notification rows and task
  *  runs. Every navigator is a spy, so no jump lands. */
-async function mountDock(rows: RowSpec[], runs: ActiveRun[] = []) {
+async function mountDock(
+  rows: RowSpec[],
+  runs: ActiveRun[] = [],
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
   await act(async () => {
     st().openRepo({ root: REPO, name: "alpha" });
     st().setRepoTab("history");
@@ -280,11 +296,7 @@ async function mountDock(rows: RowSpec[], runs: ActiveRun[] = []) {
     await new Promise((r) => setTimeout(r, 0));
   });
   const view = render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+    <QueryClientProvider client={client}>
       <ActivityDock />
     </QueryClientProvider>,
   );
@@ -476,6 +488,83 @@ describe("N4: a late or failed add opens nothing", () => {
     await act(async () => add.resolve(outcome));
     await flush();
     expect(navs.openRepoView).not.toHaveBeenCalled();
+  });
+});
+
+describe("a refused jump adds no tab", () => {
+  it("an upstream pull request whose checkout lost its upstream remote", async () => {
+    vi.mocked(gitRemotes).mockResolvedValueOnce(["origin"]);
+    vi.mocked(forgeStatus).mockResolvedValueOnce({
+      provider: "github",
+      authenticated: true,
+    } as ForgeStatus);
+    await mountDock([
+      {
+        kind: "pr-opened",
+        title: "the beta event",
+        target: { type: "pr", kind: "remote", ref: "7", lens: "upstream" },
+      },
+    ]);
+    middleClick(await notifRow("the beta event"));
+    await waitFor(() => expect(gitRemotes).toHaveBeenCalledWith(OTHER));
+    await flush();
+    expect(nt.keep).not.toHaveBeenCalled();
+    for (const nav of NAVS) expect(navs[nav]).not.toHaveBeenCalled();
+  });
+
+  it("an AI notification whose features were hidden during its folder check", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    await mountDock(
+      [{ kind: "agent-done", title: "the agent", target: TYPES[2][2] }],
+      [],
+      client,
+    );
+    const check = deferred<RepoInfo>();
+    vi.mocked(validateRepo).mockImplementationOnce(() => check.promise);
+    middleClick(await notifRow("the agent"));
+    act(() => {
+      client.setQueryData(settingsKeys.settings, {
+        ...structuredClone(DEFAULT_SETTINGS),
+        hideAi: true,
+      });
+    });
+    await act(async () =>
+      check.resolve({ root: OTHER, name: "beta" } as RepoInfo),
+    );
+    await flush();
+    expect(nt.keep).not.toHaveBeenCalled();
+    expect(navs.openAgentTab).not.toHaveBeenCalled();
+  });
+});
+
+describe("a dialog opened while a middle-click resolves", () => {
+  it.each(TYPES)("%s: no tab is added", async (_n, kind, target) => {
+    const info = vi.spyOn(toast, "info");
+    await mountDock([
+      { kind, title: "the beta event", target: target as NotificationTarget },
+    ]);
+    const check = deferred<RepoInfo>();
+    vi.mocked(validateRepo).mockImplementationOnce(() => check.promise);
+    middleClick(await notifRow("the beta event"));
+    const modal = document.createElement("div");
+    modal.setAttribute("data-slot", "dialog-content");
+    modal.setAttribute("data-open", "");
+    document.body.append(modal);
+    await act(async () =>
+      check.resolve({ root: OTHER, name: "beta" } as RepoInfo),
+    );
+    await flush();
+    modal.remove();
+    expect(nt.keep).not.toHaveBeenCalled();
+    for (const nav of NAVS) expect(navs[nav]).not.toHaveBeenCalled();
+    expect(info.mock.calls).toEqual([
+      [
+        "A dialog is open, so the notification wasn't opened. Close the dialog, then open it from the bell.",
+      ],
+    ]);
+    info.mockRestore();
   });
 });
 

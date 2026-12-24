@@ -260,6 +260,8 @@ describe("the page's Image during a render", () => {
     expect(built[0]).toBe(image);
     expect([image.width, image.height]).toEqual([4, 3]);
     image.src = "https://example.test/a.png";
+    expect(image.src).toBe("https://example.test/a.png");
+    await Promise.resolve();
     expect(image.getAttribute("src")).toBe("https://example.test/a.png");
     const onload = vi.fn();
     const onerror = vi.fn();
@@ -270,6 +272,24 @@ describe("the page's Image during a render", () => {
     expect(onload).toHaveBeenCalledTimes(1);
     expect(onerror).toHaveBeenCalledTimes(1);
     await finish();
+  });
+
+  it("leaves the page's own elements alone while a render is held", async () => {
+    const finish = await holdRender();
+    const picture = document.createElementNS(
+      "http://www.w3.org/2000/svg",
+      "image",
+    );
+    const style = document.createElement("style");
+    planted.push(picture, style);
+    document.body.append(picture, style);
+    picture.setAttribute("href", "https://example.test/a.png");
+    style.innerHTML = "a { cursor: url(https://example.test/c.cur), auto }";
+    expect(picture.getAttribute("href")).toBe("https://example.test/a.png");
+    expect(style.innerHTML).toContain("example.test/c.cur");
+    await finish();
+    expect(Object.keys(document)).not.toContain("createElement");
+    expect(Object.keys(document)).not.toContain("createElementNS");
   });
 
   it("mounts the app's avatar while a render is held", async () => {
@@ -306,11 +326,10 @@ describe("the page's Image during a render", () => {
     await vi.advanceTimersByTimeAsync(MERMAID_RENDER_BOUND_MS - 1);
     expect(outcome).toBe("Diagram images are not loaded");
     expect(globalThis.Image).toBe(pageImage);
-    // The image was a real one, built by the page's constructor.
+    // The image was a real one, built by the page's constructor. It never got its
+    // address: the request alone can carry data out.
     expect(built).toHaveLength(1);
-    expect(built[0].getAttribute("src")).toBe(
-      "https://example.test/never-answers.png",
-    );
+    expect(built[0].getAttribute("src")).toBeNull();
     await vi.runAllTimersAsync();
 
     // A later render proceeds.

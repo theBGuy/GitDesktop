@@ -334,7 +334,7 @@ function loadTerminal(s: Session): void {
       if (s.term || s.disposing) return;
       // The failure first showing retires a focus request armed before it (a
       // launch's): a later load lands after the user may have moved on. One
-      // armed while it shows (a Retry's handoff, a dock gesture) is kept.
+      // armed while it shows (a Retry's handoff, a pane gesture) is kept.
       if (s.display === "ok") s.focusArmed = false;
       setDisplay(s, "failed");
     },
@@ -361,7 +361,7 @@ function materialize(s: Session, x: XtermModules): void {
 }
 
 /** Fits the terminal to `host` when the host has a size; reports whether it
- *  did. A zero-size host (a collapsed dock, a hidden tab) has no grid to fit. */
+ *  did. A zero-size host (a hidden tab) has no grid to fit. */
 function fitTo(s: Session, host: HTMLElement): boolean {
   const term = s.term;
   if (s.disposing || !term || !s.fit) return false;
@@ -590,7 +590,7 @@ export function requestTerminalFocus(id: string): void {
 }
 
 /** Drops session `id`'s armed focus request: a view hidden before its next
- *  placement (a collapsed dock) doesn't take focus from it (a request armed
+ *  placement (a closed pane) doesn't take focus from it (a request armed
  *  later still can), and a request that predates a display failure
  *  (LazyTerminal's chunk load) never lands after it. */
 export function cancelTerminalFocus(id: string): void {

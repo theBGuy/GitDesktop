@@ -66,8 +66,27 @@ export function fromOtherModal(
   return el.closest(MODAL_BOUNDARY) !== currentTarget.closest(MODAL_BOUNDARY);
 }
 
+/** Marks Settings' unsaved-changes prompt. A move that prompt held resumes in the
+ *  tick it was answered, while its element is still open. */
+export const LEAVE_PROMPT_ATTR = "data-leave-prompt";
+
 /** Whether any modal dialog, sheet or drawer is open and on screen. Read from
- *  the DOM, never focus, so focus on <body> under a dialog still counts. */
-export function anyOpenModal(): boolean {
-  return hasOpenModal(document, isRendered);
+ *  the DOM, never focus, so focus on <body> under a dialog still counts.
+ *  `except` is one popup element to leave out, for a caller asking about every
+ *  dialog but its own. `ignoreLeavePrompt` leaves out the
+ *  {@link LEAVE_PROMPT_ATTR} one, for a check made as a move lands. */
+export function anyOpenModal({
+  except = null,
+  ignoreLeavePrompt = false,
+}: {
+  except?: Element | null;
+  ignoreLeavePrompt?: boolean;
+} = {}): boolean {
+  return hasOpenModal(
+    document,
+    (el) =>
+      el !== except &&
+      isRendered(el) &&
+      !(ignoreLeavePrompt && el.hasAttribute(LEAVE_PROMPT_ATTR)),
+  );
 }

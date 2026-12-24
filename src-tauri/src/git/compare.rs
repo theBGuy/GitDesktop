@@ -2,13 +2,15 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
-use crate::git::diff::{parse_numstat_z, truncate_at_char_boundary};
+use crate::git::diff::{
+    parse_numstat_z, truncate_at_char_boundary, with_ignore_whitespace, PathDiff, VIEWER_MAX_BYTES,
+};
 use crate::git::history::{parse_commit_log, validate_hash, LOG_FORMAT};
 use crate::git::runner::{
-    run_git, run_git_raw, try_acquire_repo_lock, DEFAULT_TIMEOUT, NETWORK_TIMEOUT,
-    WORKTREE_OP_TIMEOUT,
+    run_git, run_git_input, run_git_raw, run_git_raw_env, run_git_raw_input_env,
+    try_acquire_repo_lock, DEFAULT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
-use crate::git::types::{CommitSummary, DiffStatEntry, FileDiff, StagedDiff};
+use crate::git::types::{ChangeKind, CommitSummary, DiffStatEntry, FileDiff, StagedDiff};
 use crate::state::AppState;
 
 /// Commits that distinguish two branches, from the current branch's point of
@@ -310,6 +312,640 @@ pub async fn git_merge_base(
     Ok(CompareSides {
         merge_base: out.stdout_lossy().trim().to_string(),
         compare_rev: compare,
+    })
+}
+
+/// One file of a direct diff between two trees.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RangeFile {
+    #[serde(flatten)]
+    pub stat: DiffStatEntry,
+    /// From `--raw`'s status letter; untracked files are `Untracked`.
+    pub kind: ChangeKind,
+    /// The source of a rename or copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orig_path: Option<String>,
+}
+
+/// The two ends of a range read, as revisions git may see.
+struct RangeEnds {
+    /// `<id>^{tree}`: an id of the repository's own width, which git reads as an object
+    /// before any ref of that name, and which must name a tree.
+    from: String,
+    /// The same for `to`; `None` is the working tree.
+    to: Option<String>,
+    /// A copy of the index for the working-tree reads, `None` when `to` is given.
+    index: Option<PrivateIndex>,
+}
+
+impl RangeEnds {
+    fn env(&self) -> Vec<(&str, &str)> {
+        let index = self.index.as_ref();
+        index.map(|i| vec![i.env()]).unwrap_or_default()
+    }
+}
+
+fn is_full_object_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Checks both ends of a range before any git run, then resolves them. A `to` ref is
+/// pinned to the id it names, by its exact full name, so a file read's runs see one
+/// snapshot and a missing ref never falls through to another one git would guess.
+async fn range_ends(repo: &str, from: &str, to: Option<&str>) -> AppResult<RangeEnds> {
+    if !from.is_empty() && !is_full_object_id(from) {
+        return Err(AppError::InvalidArgument(format!(
+            "the start of the range is not a full commit id: {from}"
+        )));
+    }
+    let to_ref = to.filter(|to| !is_full_object_id(to));
+    if let Some(name) = to_ref {
+        if !name.starts_with("refs/") || crate::git::branches::validate_branch_name(name).is_err() {
+            return Err(AppError::InvalidArgument(format!(
+                "the end of the range is neither a full commit id nor a full ref name: {name}"
+            )));
+        }
+    }
+    let args = [
+        "rev-parse",
+        "--show-object-format",
+        "--path-format=absolute",
+        "--git-path",
+        "index",
+    ];
+    let facts = run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?;
+    let facts = facts.stdout_lossy();
+    let (format, index) = facts
+        .split_once('\n')
+        .ok_or_else(|| AppError::Command(format!("unexpected rev-parse output: {facts}")))?;
+    // An id of the other width is only a name here, which a branch or tag could hold.
+    let width = if format.trim() == "sha256" { 64 } else { 40 };
+    for id in [Some(from), to.filter(|_| to_ref.is_none())]
+        .into_iter()
+        .flatten()
+    {
+        if !id.is_empty() && id.len() != width {
+            return Err(AppError::InvalidArgument(format!(
+                "not a commit id of this {} repository: {id}",
+                format.trim()
+            )));
+        }
+    }
+    let tree = |id: &str| format!("{id}^{{tree}}");
+    let from = if from.is_empty() {
+        // The empty tree's id depends on the repository's object format.
+        let args = ["hash-object", "-t", "tree", "--stdin"];
+        let out = run_git_input(Some(repo), &args, Some(""), DEFAULT_TIMEOUT).await?;
+        tree(out.stdout_lossy().trim())
+    } else {
+        tree(from)
+    };
+    let to = match (to, to_ref) {
+        (_, Some(name)) => {
+            let args = ["show-ref", "--verify", "--hash", name];
+            let out = run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?;
+            Some(tree(out.stdout_lossy().trim()))
+        }
+        (Some(id), None) => Some(tree(id)),
+        (None, None) => None,
+    };
+    let index = match to {
+        Some(_) => None,
+        None => Some(PrivateIndex::copy(index.trim_end_matches(['\r', '\n'])).await?),
+    };
+    Ok(RangeEnds { from, to, index })
+}
+
+/// The pins every read through a [`PrivateIndex`] leads with. Writing an index, a
+/// refreshed one included, runs the repository's `post-index-change` hook, and a split one
+/// writes its shared half into the repository. `diff.autoRefreshIndex` off would list a
+/// touched binary file that didn't change.
+const INDEX_PINS: [&str; 6] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.splitIndex=false",
+    "-c",
+    "diff.autoRefreshIndex=true",
+];
+
+/// Index files of our own, for reads that repeat while an agent works in the folder:
+/// `git diff` refreshes the index it reads under `index.lock`, whatever
+/// `GIT_OPTIONAL_LOCKS` says, so on the live one a poll could fail the agent's `git add`.
+struct PrivateIndex {
+    dir: tempfile::TempDir,
+    path: String,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many of this thread's next index copies fail.
+    static INDEX_COPY_FAULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl PrivateIndex {
+    /// Copies the index at `real`. A repository without one yet copies nothing, which git
+    /// reads as empty. A failed copy is tried once more, then an error: never a read of
+    /// the live index.
+    async fn copy(real: &str) -> AppResult<Self> {
+        let mut tried = false;
+        loop {
+            #[cfg(test)]
+            let fault = INDEX_COPY_FAULTS.with(|left| {
+                let now = left.get();
+                left.set(now.saturating_sub(1));
+                now > 0
+            });
+            #[cfg(not(test))]
+            let fault = false;
+            let source = std::path::PathBuf::from(real);
+            let copied = tauri::async_runtime::spawn_blocking(move || {
+                if fault {
+                    return Err(std::io::Error::other("index copy fault"));
+                }
+                copy_index(&source)
+            })
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            match copied {
+                Ok(dir) => {
+                    let path = dir.path().join("index").to_string_lossy().into_owned();
+                    return Ok(Self { dir, path });
+                }
+                Err(e) if tried => {
+                    return Err(AppError::Command(format!(
+                        "couldn't copy the repository's index to compare the working tree: {e}"
+                    )))
+                }
+                Err(_) => {
+                    tried = true;
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn env(&self) -> (&'static str, &str) {
+        ("GIT_INDEX_FILE", &self.path)
+    }
+
+    /// A second index beside the copy, holding only `back`: each `path -> (mode, id)` is
+    /// what a diff through it compares with the disk, git itself deciding the counts,
+    /// filters and modes, in one run however many there are.
+    async fn holding(&self, repo: &str, back: &OldEntries) -> AppResult<String> {
+        let path = self.dir.path().join("back").to_string_lossy().into_owned();
+        let entries: String = back
+            .iter()
+            .map(|(path, (mode, id))| format!("{mode} {id}\t{path}\0"))
+            .collect();
+        let mut fill = INDEX_PINS.to_vec();
+        fill.extend(["update-index", "--add", "-z", "--index-info"]);
+        let env = [("GIT_INDEX_FILE", path.as_str())];
+        run_git_raw_input_env(Some(repo), &fill, Some(&entries), &env, DEFAULT_TIMEOUT)
+            .await?
+            .exit_verdict()?;
+        Ok(path)
+    }
+}
+
+/// Paths to the mode and object id they had.
+type OldEntries = std::collections::BTreeMap<String, (String, String)>;
+
+/// Copies the index file into a private folder of its own. Opened once: on Windows a
+/// handle of `File::open` lets git replace the real file meanwhile. The mtime comes
+/// along, since git compares entries with it to tell which ones it must re-read.
+fn copy_index(real: &std::path::Path) -> std::io::Result<tempfile::TempDir> {
+    let dir = crate::agent_sandbox::private_temp_dir("gd-range-index-")?;
+    let mut source = match std::fs::File::open(real) {
+        Ok(source) => source,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(dir),
+        Err(e) => return Err(e),
+    };
+    let modified = source.metadata()?.modified()?;
+    let mut copy = std::fs::File::create_new(dir.path().join("index"))?;
+    std::io::copy(&mut source, &mut copy)?;
+    copy.set_modified(modified)?;
+    Ok(dir)
+}
+
+/// A range row with the old side git compared: the path it had, its mode and blob id.
+struct RangeRow {
+    file: RangeFile,
+    old_mode: String,
+    old_id: String,
+}
+
+/// Runs a `git diff --raw --no-abbrev --numstat -z` argv and pairs its two blocks.
+/// `worktree` says the new side is the working tree.
+async fn range_rows(
+    repo: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    worktree: bool,
+) -> AppResult<Vec<RangeRow>> {
+    let out = run_git_raw_env(Some(repo), args, envs, DEFAULT_TIMEOUT)
+        .await?
+        .exit_verdict()?;
+    let text = out.stdout_lossy();
+    let (mut stats, raw) = crate::git::diff::raw_numstat_rows(&text);
+    if worktree {
+        crate::git::diff::prove_unstaged_modes(repo, &mut stats, &raw).await;
+    }
+    let mut rows = Vec::with_capacity(stats.len());
+    for stat in stats {
+        let unreadable = || AppError::Command(format!("unexpected diff listing: {}", stat.path));
+        let record = raw.get(stat.path.as_str()).ok_or_else(unreadable)?;
+        let kind = match record.status.as_bytes().first() {
+            Some(b'A') => ChangeKind::Added,
+            Some(b'M') => ChangeKind::Modified,
+            Some(b'D') => ChangeKind::Deleted,
+            Some(b'R') => ChangeKind::Renamed,
+            Some(b'C') => ChangeKind::Copied,
+            Some(b'T') => ChangeKind::Typechange,
+            Some(b'U') => ChangeKind::Conflicted,
+            _ => return Err(unreadable()),
+        };
+        let (old_mode, old_id) = (record.old_mode.to_string(), record.old_id.to_string());
+        let orig_path = record.source.map(str::to_string);
+        rows.push(RangeRow {
+            file: RangeFile {
+                stat,
+                kind,
+                orig_path,
+            },
+            old_mode,
+            old_id,
+        });
+    }
+    Ok(rows)
+}
+
+/// The rows of `back`, paths `from` holds that the index lost and the disk has again, each
+/// compared with what is on disk.
+async fn back_on_disk_rows(
+    repo: &str,
+    index: &PrivateIndex,
+    back: &OldEntries,
+) -> AppResult<Vec<RangeRow>> {
+    let index = index.holding(repo, back).await?;
+    let mut list = INDEX_PINS.to_vec();
+    list.extend([
+        "diff",
+        "--no-ext-diff",
+        "--raw",
+        "--no-abbrev",
+        "--numstat",
+        "-z",
+        "--no-renames",
+        "--submodule=short",
+        "--",
+    ]);
+    range_rows(repo, &list, &[("GIT_INDEX_FILE", &index)], true).await
+}
+
+/// Every path a merge left unmerged in the index.
+async fn unmerged_paths(
+    repo: &str,
+    envs: &[(&str, &str)],
+) -> AppResult<std::collections::HashSet<String>> {
+    let mut args = INDEX_PINS.to_vec();
+    args.extend(["diff-files", "--name-status", "-z", "--diff-filter=U"]);
+    let out = run_git_raw_env(Some(repo), &args, envs, DEFAULT_TIMEOUT)
+        .await?
+        .exit_verdict()?;
+    // Pairs of status and path.
+    let text = out.stdout_lossy();
+    Ok(text
+        .split('\0')
+        .skip(1)
+        .step_by(2)
+        .map(String::from)
+        .collect())
+}
+
+const GITLINK_MODE: &str = "160000";
+
+/// The entry `others` lists for `path` itself: git ends a folder it lists whole with `/`,
+/// which is what a submodule's own folder (`mode` of a gitlink) reads as once the index
+/// lost it. Any other folder at the path doesn't stand for it.
+fn listed_again<'a>(
+    others: &std::collections::HashSet<&'a str>,
+    path: &str,
+    mode: &str,
+) -> Option<&'a str> {
+    others.get(path).copied().or_else(|| {
+        let folder = format!("{path}/");
+        others
+            .get(folder.as_str())
+            .copied()
+            .filter(|_| mode == GITLINK_MODE)
+    })
+}
+
+/// `others` without the names that already have a row, so a path is never listed twice.
+fn without_listed(others: &str, listed: &std::collections::HashSet<String>) -> String {
+    others
+        .split_inclusive('\0')
+        .filter(|entry| !listed.contains(entry.trim_end_matches('\0')))
+        .collect()
+}
+
+/// One `Untracked` row per name in `ls_files_z`, counted as the Changes list counts
+/// them. A file that count leaves blank (one git would convert, one past the read
+/// budget, a link, a nested repository) keeps its row at zero.
+async fn untracked_rows(repo: &str, ls_files_z: String) -> Vec<RangeFile> {
+    use crate::git::diff as d;
+    let paths: Vec<&str> = ls_files_z.split('\0').filter(|p| !p.is_empty()).collect();
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let (attrs, big_file_bytes, drivers, filters) = tokio::join!(
+        d::untracked_attr_output(repo, &paths),
+        d::untracked_big_file_threshold(repo),
+        d::diff_driver_binary_flags(repo),
+        d::configured_filter_drivers(repo)
+    );
+    let resolved = match (attrs, big_file_bytes, drivers, filters) {
+        (Some(attrs), Some(big), Some(drivers), Some(filters)) => {
+            d::parse_path_attrs(&attrs, &drivers, &filters).map(|attrs| (attrs, big))
+        }
+        _ => None,
+    };
+    let mut counted = std::collections::HashMap::new();
+    if let Some((attrs, big)) = resolved {
+        let (repo, names) = (repo.to_string(), ls_files_z.clone());
+        let stats = tauri::async_runtime::spawn_blocking(move || {
+            d::untracked_line_stats(&repo, &names, d::UNTRACKED_READ_BUDGET, big, &attrs)
+        })
+        .await
+        .unwrap_or_default();
+        counted.extend(stats.into_iter().map(|stat| (stat.path.clone(), stat)));
+    }
+    paths
+        .into_iter()
+        .map(|path| RangeFile {
+            stat: counted.remove(path).unwrap_or_else(|| DiffStatEntry {
+                path: path.to_string(),
+                added: 0,
+                deleted: 0,
+                is_binary: false,
+                binary_kind: None,
+            }),
+            kind: ChangeKind::Untracked,
+            orig_path: None,
+        })
+        .collect()
+}
+
+/// The files that differ between two trees, or between `from` and the working tree
+/// when `to` is absent. `from` is a full commit id, or `""` for the empty tree; `to` a
+/// full commit id or a full ref name. A direct diff, never against a merge base.
+/// `repo_path` is the worktree's top folder: git names a diff's files from there but its
+/// untracked files from the folder it runs in.
+///
+/// Against the working tree git reads the index's paths alone, so untracked files join
+/// from their own listing, and a path the index lost but the disk still has is one row
+/// comparing the old blob with that file instead of a deletion beside an untracked one.
+#[tauri::command]
+pub async fn git_range_files(
+    repo_path: String,
+    from: String,
+    to: Option<String>,
+) -> AppResult<Vec<RangeFile>> {
+    let ends = range_ends(&repo_path, &from, to.as_deref()).await?;
+    let env = ends.env();
+    let listing = |pairing: &'static str| {
+        let mut args = INDEX_PINS.to_vec();
+        args.extend([
+            "diff",
+            "--no-ext-diff",
+            "--raw",
+            "--no-abbrev",
+            "--numstat",
+            "-z",
+            // Said either way, so `diff.renames` never decides.
+            pairing,
+            "--submodule=short",
+            &ends.from,
+        ]);
+        args.extend(ends.to.as_deref());
+        args.push("--");
+        args
+    };
+    let Some(index) = &ends.index else {
+        let rows = range_rows(&repo_path, &listing("-M"), &env, false).await?;
+        return Ok(rows.into_iter().map(|row| row.file).collect());
+    };
+    let args = listing("-M");
+    let (mut rows, others, unmerged) = tokio::try_join!(
+        range_rows(&repo_path, &args, &env, true),
+        async {
+            let args = ["ls-files", "--others", "--exclude-standard", "-z"];
+            run_git_raw_env(Some(&repo_path), &args, &env, DEFAULT_TIMEOUT)
+                .await?
+                .exit_verdict()
+        },
+        unmerged_paths(&repo_path, &env)
+    )?;
+    let others = others.stdout_lossy();
+    let untracked: std::collections::HashSet<&str> =
+        others.split('\0').filter(|p| !p.is_empty()).collect();
+    let mut back = OldEntries::new();
+    let mut listed = std::collections::HashSet::new();
+    let mut source_is_back = false;
+    for row in &rows {
+        let old_path = match row.file.kind {
+            ChangeKind::Deleted => &row.file.stat.path,
+            ChangeKind::Renamed | ChangeKind::Copied => match &row.file.orig_path {
+                Some(source) => source,
+                None => continue,
+            },
+            _ => continue,
+        };
+        if let Some(name) = listed_again(&untracked, old_path, &row.old_mode) {
+            listed.insert(name.to_string());
+            source_is_back |= row.file.kind != ChangeKind::Deleted;
+            let old = (row.old_mode.clone(), row.old_id.clone());
+            back.insert(old_path.clone(), old);
+        }
+    }
+    // A source that is still on disk was never renamed away: its target is a plain add.
+    if source_is_back {
+        let unpaired = range_rows(&repo_path, &listing("--no-renames"), &env, true).await?;
+        let mut unpaired: std::collections::HashMap<_, _> = unpaired
+            .into_iter()
+            .map(|row| (row.file.stat.path.clone(), row))
+            .collect();
+        for row in &mut rows {
+            let source = row.file.orig_path.as_ref();
+            if source.is_some_and(|source| back.contains_key(source)) {
+                if let Some(add) = unpaired.remove(&row.file.stat.path) {
+                    *row = add;
+                }
+            }
+        }
+    }
+    let mut files: Vec<_> = rows
+        .into_iter()
+        .map(|row| row.file)
+        .filter(|file| !(file.kind == ChangeKind::Deleted && back.contains_key(&file.stat.path)))
+        .collect();
+    if !back.is_empty() {
+        let compared = back_on_disk_rows(&repo_path, index, &back).await?;
+        files.extend(compared.into_iter().map(|row| row.file));
+    }
+    // Compared with a tree, git reports an unmerged path as an ordinary change.
+    for file in &mut files {
+        if unmerged.contains(&file.stat.path) {
+            file.kind = ChangeKind::Conflicted;
+        }
+    }
+    listed.extend(files.iter().map(|file| file.stat.path.clone()));
+    files.extend(untracked_rows(&repo_path, without_listed(&others, &listed)).await);
+    Ok(files)
+}
+
+/// The untracked entries git lists at `path` or below it.
+async fn untracked_at(repo: &str, envs: &[(&str, &str)], path: &str) -> AppResult<String> {
+    let spec = crate::git::pathspec::literal(path);
+    let args = [
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z",
+        "--",
+        &spec,
+    ];
+    let out = run_git_raw_env(Some(repo), &args, envs, DEFAULT_TIMEOUT)
+        .await?
+        .exit_verdict()?;
+    Ok(out.stdout_lossy())
+}
+
+/// `path`'s entry in the tree `from` when the index lost the path and the disk has it
+/// again, by the rule the list folds such rows on.
+async fn back_on_disk(repo: &str, ends: &RangeEnds, path: &str) -> AppResult<Option<OldEntries>> {
+    let others = untracked_at(repo, &ends.env(), path).await?;
+    let others: std::collections::HashSet<&str> = others.split('\0').collect();
+    if listed_again(&others, path, GITLINK_MODE).is_none() {
+        return Ok(None);
+    }
+    let spec = crate::git::pathspec::literal(path);
+    let args = ["ls-tree", "-z", &ends.from, "--", &spec];
+    let out = run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?;
+    let text = out.stdout_lossy();
+    // Mode, type and id, then a TAB and the path.
+    let entry = text.split('\0').find_map(|entry| {
+        let (facts, name) = entry.split_once('\t')?;
+        let [mode, _, id] = facts.split(' ').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        (name == path && listed_again(&others, path, mode).is_some())
+            .then(|| (mode.to_string(), id.to_string()))
+    });
+    Ok(entry.map(|entry| OldEntries::from([(path.to_string(), entry)])))
+}
+
+/// One file's diff between the trees [`git_range_files`] lists, under the same rules
+/// for `repo_path`, `from`, `to`, untracked files and a deleted path that is back on disk.
+#[tauri::command]
+pub async fn git_range_file_diff(
+    repo_path: String,
+    from: String,
+    to: Option<String>,
+    file_path: String,
+    ignore_whitespace: Option<bool>,
+) -> AppResult<FileDiff> {
+    let ends = range_ends(&repo_path, &from, to.as_deref()).await?;
+    let env = ends.env();
+    let read = |pairing: &'static str| {
+        let mut content = INDEX_PINS.to_vec();
+        content.extend(["diff", "--no-ext-diff", "--no-color", "--submodule=short"]);
+        content.extend([pairing, &ends.from]);
+        content.extend(ends.to.as_deref());
+        let content = with_ignore_whitespace(&content, ignore_whitespace);
+        let mut probe = INDEX_PINS.to_vec();
+        probe.extend(["diff", "--no-ext-diff", "--name-status", "-z"]);
+        probe.extend([pairing, &ends.from]);
+        probe.extend(ends.to.as_deref());
+        let (repo, path, env) = (&repo_path, &file_path, &env);
+        async move {
+            crate::git::diff::diff_with_rename_pairing_env(repo, path, &content, &probe, env).await
+        }
+    };
+    let PathDiff {
+        mut stdout,
+        mut old_path,
+    } = read("-M").await?;
+
+    if let Some(index) = &ends.index {
+        // Hunk lines carry a prefix, so a line-start match can only be a header.
+        let deletion = stdout
+            .split(|&b| b == b'\n')
+            .any(|line| line.starts_with(b"deleted file mode "));
+        if let Some(source) = &old_path {
+            // A source that is still on disk was never renamed away.
+            if back_on_disk(&repo_path, &ends, source).await?.is_some() {
+                PathDiff { stdout, old_path } = read("--no-renames").await?;
+            }
+        } else if deletion {
+            if let Some(entry) = back_on_disk(&repo_path, &ends, &file_path).await? {
+                let index = index.holding(&repo_path, &entry).await?;
+                let spec = crate::git::pathspec::literal(&file_path);
+                let mut args = INDEX_PINS.to_vec();
+                args.extend(["diff", "--no-ext-diff", "--no-color", "--submodule=short"]);
+                let mut args = with_ignore_whitespace(&args, ignore_whitespace);
+                args.extend(["--", &spec]);
+                let env = [("GIT_INDEX_FILE", index.as_str())];
+                stdout = run_git_raw_env(Some(&repo_path), &args, &env, DEFAULT_TIMEOUT)
+                    .await?
+                    .exit_verdict()?
+                    .stdout;
+            }
+        } else if stdout.is_empty()
+            // Given a folder, a link to one included, `--no-index` reads the file named like
+            // the other side inside it: `<folder>/null`, which may lie outside the repository.
+            && !std::path::Path::new(&repo_path).join(&file_path).is_dir()
+            && untracked_at(&repo_path, &env, &file_path)
+                .await?
+                .split('\0')
+                .any(|name| name == file_path)
+        {
+            // `--no-index` takes a FILESYSTEM path, not a pathspec, exits 1 for
+            // "differences found", and reads a bare `-` as standard input.
+            let on_disk = match file_path.as_str() {
+                "-" => "./-",
+                path => path,
+            };
+            let mut args = with_ignore_whitespace(
+                &["diff", "--no-ext-diff", "--no-color", "--no-index"],
+                ignore_whitespace,
+            );
+            args.extend(["--", "/dev/null", on_disk]);
+            let out = run_git_raw(Some(&repo_path), &args, DEFAULT_TIMEOUT).await?;
+            if out.code > 1 {
+                return Err(AppError::Git {
+                    code: out.code,
+                    stderr: out.stderr,
+                });
+            }
+            stdout = out.stdout;
+        }
+    }
+
+    let text = String::from_utf8_lossy(&stdout).into_owned();
+    let is_binary = text
+        .lines()
+        .any(|l| l.starts_with("Binary files ") && l.ends_with(" differ"));
+    let (text, is_truncated) = truncate_at_char_boundary(text, VIEWER_MAX_BYTES);
+    Ok(FileDiff {
+        file_path,
+        is_binary,
+        is_truncated,
+        text,
+        undecodable: false,
+        old_path,
     })
 }
 
@@ -910,25 +1546,66 @@ static REVIEW_WORKTREE_CLAIMS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::fs::File>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// How long a claim keeps asking for a sidecar lock that reads as taken, and how often.
+/// On Unix the lock rides `fork()` into any program being started until its `exec`, so
+/// it can read as taken for a moment after its holder let go.
+const REVIEW_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+const REVIEW_CLAIM_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Tries [`claim_review_worktree`] found the OS lock taken, so a test can let go of
+/// the lock only once a claim has met it. Test-only.
+#[cfg(test)]
+static TEST_CONTENDED_CLAIMS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// What one [`try_claim_review_worktree`] found.
+enum ReviewClaim {
+    Taken,
+    /// Outside this process's claims, yet the OS lock reads as taken: worth asking again.
+    Contended,
+    /// This process holds it, or the sidecar is unusable: asking again can't help.
+    Refused,
+}
+
 /// Claims the persistent worktree at `dir` for one review. `false` when another
-/// review holds it — in this process or another — or when the sidecar is unusable,
-/// in which case the caller mints an ephemeral worktree instead.
-fn try_claim_review_worktree(dir: &std::path::Path) -> bool {
+/// review holds it — in this process or, past [`REVIEW_CLAIM_WAIT`], another — or when
+/// the sidecar is unusable, in which case the caller mints an ephemeral worktree instead.
+async fn claim_review_worktree(dir: &std::path::Path) -> bool {
+    let deadline = std::time::Instant::now() + REVIEW_CLAIM_WAIT;
+    loop {
+        match try_claim_review_worktree(dir) {
+            ReviewClaim::Taken => return true,
+            ReviewClaim::Refused => return false,
+            ReviewClaim::Contended => {
+                #[cfg(test)]
+                TEST_CONTENDED_CLAIMS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(REVIEW_CLAIM_POLL).await;
+            }
+        }
+    }
+}
+
+/// One try at the claim. The map check, the OS lock and the insert are one step under
+/// the map's mutex, so two reviews in this process can't both win.
+fn try_claim_review_worktree(dir: &std::path::Path) -> ReviewClaim {
     let Some(lock_path) = persistent_review_lock_path(dir) else {
-        return false;
+        return ReviewClaim::Refused;
     };
     let Some(parent) = lock_path.parent() else {
-        return false;
+        return ReviewClaim::Refused;
     };
     let key = crate::git::worktree::normalize_wt_path(&dir.to_string_lossy());
     let mut claims = REVIEW_WORKTREE_CLAIMS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if claims.contains_key(&key) {
-        return false;
+        return ReviewClaim::Refused;
     }
     if std::fs::create_dir_all(parent).is_err() {
-        return false;
+        return ReviewClaim::Refused;
     }
     // `create`, never `create_new`: the sidecar outlives every claim, so a leftover
     // from an earlier review has to be re-lockable rather than fatal. No truncate —
@@ -939,13 +1616,16 @@ fn try_claim_review_worktree(dir: &std::path::Path) -> bool {
         .truncate(false)
         .open(&lock_path)
     else {
-        return false;
+        return ReviewClaim::Refused;
     };
-    if file.try_lock().is_err() {
-        return false;
+    match file.try_lock() {
+        Ok(()) => {
+            claims.insert(key, file);
+            ReviewClaim::Taken
+        }
+        Err(std::fs::TryLockError::WouldBlock) => ReviewClaim::Contended,
+        Err(std::fs::TryLockError::Error(_)) => ReviewClaim::Refused,
     }
-    claims.insert(key, file);
-    true
 }
 
 /// Drops this process's claim on `path`, releasing the OS lock. `true` when a claim
@@ -1084,7 +1764,11 @@ fn review_mint_short(sha: &str) -> String {
 /// A throwaway detached worktree in the OS temp dir, deleted whole by
 /// `git_remove_worktree`. The fallback whenever the persistent one is unavailable
 /// or already hosting a review.
-async fn ephemeral_review_worktree(repo_path: &str, sha: &str) -> AppResult<Option<String>> {
+async fn ephemeral_review_worktree(
+    repo_path: &str,
+    sha: &str,
+    timeout: std::time::Duration,
+) -> AppResult<Option<String>> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1092,26 +1776,33 @@ async fn ephemeral_review_worktree(repo_path: &str, sha: &str) -> AppResult<Opti
     let short = review_mint_short(sha);
     let path = std::env::temp_dir().join(format!("gd-review-{short}-{nanos}"));
     let path_str = path.to_string_lossy().into_owned();
+    // No sweep takes one that holds files, and it would show among the user's own worktrees.
+    let to_make = crate::git::worktree::ToMake::read(repo_path, &path_str, None).await;
     let out = run_git_raw(
         Some(repo_path),
         &["worktree", "add", "--detach", &path_str, sha],
-        NETWORK_TIMEOUT,
+        timeout,
     )
-    .await?;
+    .await;
+    let out = match out {
+        Ok(out) => out,
+        Err(error) => return Err(to_make.take_folder_back(error).await),
+    };
     if out.code != 0 {
         let reason = out
             .stderr
             .lines()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("");
-        return Err(AppError::Command(format!(
+        let error = AppError::Command(format!(
             "GitDesktop couldn't check out {sha} for the review: {}",
             if reason.is_empty() {
                 format!("git worktree add exited with code {}", out.code)
             } else {
                 reason.trim().to_string()
             }
-        )));
+        ));
+        return Err(to_make.take_folder_back(error).await);
     }
     Ok(Some(path_str))
 }
@@ -1160,22 +1851,38 @@ async fn git_review_worktree_core(
     }
     if let Some(persistent) = persistent_review_path(&repo_path).await {
         let path_str = persistent.to_string_lossy().into_owned();
-        if try_claim_review_worktree(&persistent) {
+        if claim_review_worktree(&persistent).await {
             if prepare_persistent_review_worktree(state, &repo_path, &persistent, &sha).await {
                 return Ok(Some(path_str));
             }
             release_review_worktree(&path_str);
         }
     }
-    ephemeral_review_worktree(&repo_path, &sha).await
+    ephemeral_review_worktree(&repo_path, &sha, NETWORK_TIMEOUT).await
+}
+
+/// Whether `name` is one [`ephemeral_review_worktree`] gives, to the last character: the temp
+/// dir is everybody's, and a folder of the user's can begin with the same words. Letter case is
+/// ignored, as Windows does.
+fn is_review_mint(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let parts = name
+        .strip_prefix("gd-review-")
+        .and_then(|rest| rest.split_once('-'));
+    parts.is_some_and(|(short, nanos)| {
+        short.len() <= 8
+            && short.bytes().all(|b| b.is_ascii_hexdigit())
+            && !nanos.is_empty()
+            && nanos.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// Whether `path` is a `git_review_worktree`-shaped review temp dir: DIRECTLY under
-/// the OS temp dir with a basename starting `gd-review-`. This gates everything
+/// the OS temp dir with a whole name of ours ([`is_review_mint`]). This gates everything
 /// destructive in `git_remove_worktree` (its forcing `worktree remove` and its
 /// `remove_dir_all` fallback), so the command can never widen into removing a worktree
 /// or directory it did not hand out. Comparison is component-wise (trailing-separator
-/// safe) and case-insensitive on the file name, to match Windows.
+/// safe).
 fn is_review_worktree_temp_path(path: &std::path::Path) -> bool {
     let temp = std::env::temp_dir();
     // The path's parent must be exactly the temp dir. Compare component sequences
@@ -1189,9 +1896,7 @@ fn is_review_worktree_temp_path(path: &std::path::Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    // Windows temp paths are case-insensitive; a lowercased compare is safe here
-    // because the prefix is pure ASCII.
-    name.to_ascii_lowercase().starts_with("gd-review-")
+    is_review_mint(name)
 }
 
 /// Releases the review workspace `git_review_worktree` handed out. The persistent
@@ -1306,7 +2011,7 @@ fn sweep_review_husks_in(dir: &std::path::Path) -> std::io::Result<usize> {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !name.starts_with("gd-review-") {
+        if !is_review_mint(name) {
             continue;
         }
         // NEVER remove_dir_all here: `remove_dir` refuses a non-empty dir, which is
@@ -1345,26 +2050,30 @@ pub(crate) fn sweep_stale_persistent_review_worktrees() {
     let _ = sweep_stale_persistent_reviews_in(&roots, now_ms);
 }
 
-/// Whether the sidecar at `lock_path` shows NO live claim. SHARED like
-/// `update_marker::probe_lock`, so two concurrent probes never read each other as a
-/// holder. Every doubt — an unreadable file, a lock error — answers `false`: this
-/// verdict authorizes a delete, so it fails toward leaving bytes on disk.
-fn persistent_review_lock_is_free(lock_path: &std::path::Path) -> bool {
-    match std::fs::File::open(lock_path) {
-        // The probe's own shared hold is released when `file` closes at end of scope,
-        // which also has to happen before any caller unlinks it on Windows.
-        Ok(file) => matches!(file.try_lock_shared(), Ok(())),
-        // No sidecar at all: nothing can be holding a claim.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-    }
+#[cfg(test)]
+type ReviewSweepHook = Box<dyn Fn(&std::path::Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called with a checkout the sweep is deleting, before the deletion and after it, so a
+    /// test can ask for its claim at both ends.
+    static REVIEW_SWEEP_HOOK: std::cell::RefCell<Option<ReviewSweepHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn review_sweep_deleting(dir: &std::path::Path) {
+    REVIEW_SWEEP_HOOK.with_borrow(|hook| {
+        if let Some(hook) = hook {
+            hook(dir);
+        }
+    });
 }
 
 /// The testable core of [`sweep_stale_persistent_review_worktrees`], over an explicit
 /// worktrees root so a test never scans real app data. Only `<hash>/gd-review-persistent`
 /// is ever considered — the exact basename, one level down — and only when its git
-/// activity is older than [`PERSISTENT_REVIEW_MAX_IDLE_MS`] AND its sidecar carries no
-/// live claim.
+/// activity is older than [`PERSISTENT_REVIEW_MAX_IDLE_MS`] AND the sweep gets its claim.
 ///
 /// Age comes from git activity, falling back to the `.git` pointer file's mtime and
 /// finally to the directory's own. Each fallback covers a shape that would otherwise
@@ -1396,16 +2105,20 @@ fn sweep_stale_persistent_reviews_in(
         if now_ms.saturating_sub(last_ms) < PERSISTENT_REVIEW_MAX_IDLE_MS {
             continue;
         }
-        let Some(lock_path) = persistent_review_lock_path(&dir) else {
-            continue;
-        };
-        if !persistent_review_lock_is_free(&lock_path) {
+        // Held over the deletion, so no review is handed a checkout that is going away. The
+        // sidecar stays: were it deleted, a process that had just opened it could lock the
+        // deleted file while another locks a new one, and both would own the checkout.
+        if !matches!(try_claim_review_worktree(&dir), ReviewClaim::Taken) {
             continue;
         }
+        #[cfg(test)]
+        review_sweep_deleting(&dir);
         if std::fs::remove_dir_all(&dir).is_ok() {
-            let _ = std::fs::remove_file(&lock_path);
             removed += 1;
         }
+        #[cfg(test)]
+        review_sweep_deleting(&dir);
+        release_review_worktree(&dir.to_string_lossy());
     }
     Ok(removed)
 }
@@ -2574,10 +3287,12 @@ mod tests {
         let live = base.join("gd-review-def456-7");
         std::fs::create_dir(&live).unwrap();
         std::fs::write(live.join("file.txt"), b"content").unwrap();
-        // The reused per-repo review worktree matches the `gd-review-` prefix too, so
-        // the NAME filter does NOT spare it — being non-empty does, exactly as for any
-        // live review. (In production it is unreachable anyway: this sweep only ever
-        // scans the OS temp dir, and that worktree lives under app data.)
+        // An empty folder of the user's whose name begins like ours → kept.
+        let users = ["notes", "abc123-42-old", "abc123-", "xyz-42", "123456789-1"]
+            .map(|rest| base.join(format!("gd-review-{rest}")));
+        for folder in &users {
+            std::fs::create_dir(folder).unwrap();
+        }
         let persistent = base.join(super::PERSISTENT_REVIEW_DIR);
         std::fs::create_dir(&persistent).unwrap();
         std::fs::write(persistent.join("file.txt"), b"content").unwrap();
@@ -2594,6 +3309,9 @@ mod tests {
         assert!(live.exists(), "non-empty gd-review-* (live review) is kept");
         assert!(persistent.exists(), "the reused review worktree is kept");
         assert!(other.exists(), "non-matching name is kept");
+        for folder in &users {
+            assert!(folder.exists(), "{}", folder.display());
+        }
     }
 
     /// Seeds a repo whose HEAD is on NEITHER review target — a commit on the default
@@ -2761,6 +3479,67 @@ mod tests {
             .unwrap();
     }
 
+    /// The commit under review can be anybody's, and `core.hooksPath` can name a folder in it.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn no_hook_of_the_reviewed_commit_runs() {
+        let (base, repo, sha1, _) = seed_review_repo("hooks-of-a-review").await;
+        let marker = base.path().join("marker");
+        let hooks = std::path::Path::new(&repo).join(".husky");
+        std::fs::create_dir(&hooks).unwrap();
+        let echo = marker.to_string_lossy().replace('\\', "/");
+        for hook in [
+            "post-checkout",
+            "post-index-change",
+            "reference-transaction",
+        ] {
+            let body = format!("#!/bin/sh\necho {hook} >> '{echo}'\n");
+            crate::test_exec::write_executable(&hooks.join(hook), &body);
+        }
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-q", "-m", "hooks"]).await;
+        let theirs = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        run(&repo, &["reset", "-q", "--hard", "HEAD~1"]).await;
+        run(&repo, &["config", "core.hooksPath", ".husky"]).await;
+        assert!(!marker.exists());
+
+        let root = base.path().join("worktrees/0123456789abcdef");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        // Made at the commit, re-pointed away from it and back.
+        for sha in [&theirs, &sha1, &theirs] {
+            let made = git_review_worktree_core(&state, repo.clone(), sha.clone());
+            let made = made.await.unwrap().unwrap();
+            assert!(!marker.exists(), "{sha}");
+            let hooks = std::path::Path::new(&made).join(".husky");
+            assert_eq!(hooks.is_dir(), *sha == theirs, "control");
+            let gone = git_remove_worktree_core(&state, repo.clone(), made);
+            gone.await.unwrap();
+        }
+        // While the kept one is in use the next is made in the temp folder.
+        let held = git_review_worktree_core(&state, repo.clone(), theirs.clone());
+        let held = held.await.unwrap().unwrap();
+        let other = ephemeral_review_worktree(&repo, &theirs, NETWORK_TIMEOUT)
+            .await
+            .unwrap();
+        let other = other.unwrap();
+        assert!(!marker.exists(), "one in the temp folder");
+        let gone = git_remove_worktree_core(&state, repo.clone(), other);
+        gone.await.unwrap();
+        let gone = git_remove_worktree_core(&state, repo.clone(), held);
+        gone.await.unwrap();
+
+        let plain = base.path().join("plain").to_string_lossy().into_owned();
+        run(
+            &repo,
+            &["worktree", "add", "-q", "--detach", &plain, &theirs],
+        )
+        .await;
+        assert!(marker.exists(), "control: any other checkout");
+    }
+
     /// A re-review of the SAME sha re-checks the tree out rather than trusting it: a
     /// tracked file a previous run left modified is restored, so a review can never
     /// read content the PR does not contain. The untracked stray beside it is cleaned.
@@ -2912,6 +3691,127 @@ mod tests {
         git_remove_worktree_core(&state, repo, again).await.unwrap();
     }
 
+    /// The sidecar lock of the persistent worktree under `root`, held through its own
+    /// handle as another process would hold it.
+    fn foreign_review_hold(root: &std::path::Path) -> std::fs::File {
+        let sidecar = persistent_review_lock_path(&root.join(PERSISTENT_REVIEW_DIR)).unwrap();
+        let foreign = std::fs::File::create(sidecar).unwrap();
+        foreign.try_lock().expect("the foreign hold takes the lock");
+        foreign
+    }
+
+    fn contended_claims() -> usize {
+        TEST_CONTENDED_CLAIMS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A lock let go just after a claim met it still yields the persistent worktree.
+    /// The release waits on the claim's own refused try, polled right after it, so no
+    /// timer race decides the outcome.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_worktree_waits_out_a_lock_let_go_in_time() {
+        let (base, repo, sha1, _sha2) = seed_review_repo("review-freed").await;
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+
+        let mut foreign = Some(foreign_review_hold(&root));
+        let before = contended_claims();
+        let release = std::future::poll_fn(|_| {
+            if contended_claims() == before {
+                return std::task::Poll::Pending;
+            }
+            drop(foreign.take());
+            std::task::Poll::Ready(())
+        });
+        let (path, ()) = tokio::time::timeout(TEST_GIT_HANG_GUARD, async {
+            tokio::join!(
+                biased;
+                git_review_worktree_core(&state, repo.clone(), sha1),
+                release
+            )
+        })
+        .await
+        .expect("the claim met the foreign hold");
+        let path = path.unwrap().expect("the review gets a workspace");
+        assert_eq!(
+            std::path::Path::new(&path),
+            root.join(PERSISTENT_REVIEW_DIR),
+            "the freed persistent worktree is handed out"
+        );
+        git_remove_worktree_core(&state, repo, path).await.unwrap();
+    }
+
+    /// Another process's review keeps its lock for minutes, so the claim gives up at the
+    /// bound and the review gets a temp mint.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_worktree_gives_up_on_a_lock_that_stays_taken() {
+        let (base, repo, sha1, _sha2) = seed_review_repo("review-kept").await;
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let foreign = foreign_review_hold(&root);
+
+        // Timed on the claim alone: the review's git calls would blur both ends.
+        let started = std::time::Instant::now();
+        let claimed = tokio::time::timeout(
+            REVIEW_CLAIM_WAIT + std::time::Duration::from_secs(5),
+            claim_review_worktree(&root.join(PERSISTENT_REVIEW_DIR)),
+        )
+        .await
+        .expect("the claim gives up at its bound");
+        assert!(!claimed, "a lock held elsewhere is never claimed");
+        assert!(
+            started.elapsed() >= REVIEW_CLAIM_WAIT,
+            "{:?}",
+            started.elapsed()
+        );
+
+        let before = contended_claims();
+        let path = tokio::time::timeout(
+            TEST_GIT_HANG_GUARD,
+            git_review_worktree_core(&state, repo.clone(), sha1),
+        )
+        .await
+        .expect("the review doesn't wait for the holder")
+        .unwrap()
+        .expect("the review gets a workspace");
+        assert!(
+            is_review_worktree_temp_path(std::path::Path::new(&path)),
+            "{path}"
+        );
+        assert!(
+            contended_claims() - before >= 2,
+            "the review asked again before it fell back"
+        );
+        git_remove_worktree_core(&state, repo, path).await.unwrap();
+        drop(foreign);
+    }
+
+    /// A path this process holds is refused on the claim's first poll: it never sleeps.
+    #[tokio::test]
+    async fn a_review_worktree_held_here_is_refused_without_waiting() {
+        let base = tempfile::Builder::new()
+            .prefix("gd-claim-held-test-")
+            .tempdir()
+            .unwrap();
+        let dir = base.path().join(PERSISTENT_REVIEW_DIR);
+        assert!(claim_review_worktree(&dir).await);
+
+        let mut second = std::pin::pin!(claim_review_worktree(&dir));
+        let first_poll = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(second.as_mut(), cx))
+        })
+        .await;
+        assert_eq!(first_poll, std::task::Poll::Ready(false));
+        assert!(release_review_worktree(&dir.to_string_lossy()));
+    }
+
     /// The claim is keyed on the exact path, so the release arms can't reach past
     /// their own worktree: a same-BASENAME checkout under another parent fails the
     /// review-shape gate and is refused untouched, and another root's persistent
@@ -3046,7 +3946,7 @@ mod tests {
     }
 
     /// The idle sweep reclaims only what it can prove is idle AND unclaimed: a
-    /// week-old unclaimed checkout goes, sidecar included, and so does one whose
+    /// week-old unclaimed checkout goes, its sidecar left, and so does one whose
     /// source repo was deleted (its age comes from the dangling `.git` pointer). A
     /// fresh checkout, one a live review still holds, and a differently-named sibling
     /// in the SAME hash dir all survive.
@@ -3105,7 +4005,7 @@ mod tests {
             .open(&locked_sidecar)
             .unwrap();
         claim.try_lock().expect("the fixture takes the claim");
-        // The aged one gets an UNCLAIMED sidecar, which the sweep must delete with it.
+        // The aged one gets an UNCLAIMED sidecar, which the sweep must take and leave.
         let aged_sidecar = persistent_review_lock_path(aged).unwrap();
         std::fs::write(&aged_sidecar, b"").unwrap();
 
@@ -3119,7 +4019,10 @@ mod tests {
             !aged.exists(),
             "a week-idle unclaimed review worktree is reclaimed"
         );
-        assert!(!aged_sidecar.exists(), "its sidecar goes with it");
+        assert!(
+            aged_sidecar.exists(),
+            "its sidecar stays for the next claim"
+        );
         assert!(
             !dangling.exists(),
             "a checkout whose source repo is gone still ages out"
@@ -3154,6 +4057,64 @@ mod tests {
         assert!(!bare.exists());
     }
 
+    /// The sweep takes the review claim first: one held here, or through another handle as
+    /// another process would, keeps the checkout; while it deletes, a review of this process
+    /// is refused the checkout; and it leaves the sidecar, with no claim on it.
+    #[test]
+    fn stale_review_worktree_sweep_holds_the_claim_while_it_deletes() {
+        let base = tempfile::Builder::new()
+            .prefix("gd-claim-sweep-test-")
+            .tempdir()
+            .unwrap();
+        // A root of its own for each part: on Unix a sidecar just let go can still read as
+        // taken while another test starts a program, and the sweep asks once.
+        let checkout = |root: &str| {
+            let dir = base
+                .path()
+                .join(root)
+                .join("hash")
+                .join(PERSISTENT_REVIEW_DIR);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let sweep = |root: &str| {
+            let later_ms = now_epoch_ms() + PERSISTENT_REVIEW_MAX_IDLE_MS + 1;
+            sweep_stale_persistent_reviews_in(&base.path().join(root), later_ms).unwrap()
+        };
+        let claim =
+            |dir: &std::path::Path| matches!(try_claim_review_worktree(dir), ReviewClaim::Taken);
+
+        let here = checkout("here");
+        assert!(claim(&here));
+        assert_eq!(sweep("here"), 0, "claimed here");
+        assert!(here.exists());
+        assert!(release_review_worktree(&here.to_string_lossy()));
+
+        let elsewhere = checkout("elsewhere");
+        let foreign = foreign_review_hold(elsewhere.parent().unwrap());
+        assert_eq!(sweep("elsewhere"), 0, "claimed elsewhere");
+        assert!(elsewhere.exists());
+        drop(foreign);
+
+        let dir = checkout("idle");
+        let sidecar = persistent_review_lock_path(&dir).unwrap();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        let hook: ReviewSweepHook = Box::new(move |dir| {
+            let on_disk = (dir.exists(), sidecar.exists());
+            let refused = matches!(try_claim_review_worktree(dir), ReviewClaim::Refused);
+            sink.borrow_mut().push((refused, on_disk));
+        });
+        REVIEW_SWEEP_HOOK.set(Some(hook));
+        assert_eq!(sweep("idle"), 1);
+        REVIEW_SWEEP_HOOK.set(None);
+        let steps = [(true, (true, true)), (true, (false, true))];
+        assert_eq!(*seen.borrow(), steps, "(refused, (checkout, sidecar))");
+
+        let released = release_review_worktree(&dir.to_string_lossy());
+        assert!(!released, "no claim is left behind");
+    }
+
     /// The removal gate admits only `gd-review-*` dirs directly under the OS temp dir,
     /// so `git_remove_worktree` can neither force-remove nor recursively delete any
     /// other caller-supplied path.
@@ -3171,6 +4132,10 @@ mod tests {
         ));
         assert!(!super::is_review_worktree_temp_path(
             &temp.join("random-dir")
+        ));
+        // A worktree of the user's there whose name only begins like ours → false.
+        assert!(!super::is_review_worktree_temp_path(
+            &temp.join("gd-review-notes")
         ));
         // A gd-review-* name OUTSIDE the temp dir → false (a user's Documents, say).
         assert!(!super::is_review_worktree_temp_path(std::path::Path::new(
@@ -3234,6 +4199,32 @@ mod tests {
             let mint = std::env::temp_dir().join(format!("gd-review-{short}-1"));
             assert!(is_review_worktree_temp_path(&mint), "{sha:?} → {mint:?}");
         }
+    }
+
+    /// git takes back a checkout that fails, but not one whose time is up.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_review_that_got_no_checkout_leaves_none() {
+        let (base, repo, sha1, _sha2) = seed_review_repo("review-fails").await;
+        let _serialized = test_root_lock();
+        let listed = || run(&repo, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV);
+        let before = listed().await;
+        // No hook runs for a review, but a filter does. It says where it ran.
+        let ran = base.path().join("ran");
+        let shown = ran.display().to_string().replace('\\', "/");
+        let smudge = format!("pwd > \"{shown}\"; sleep 60");
+        run(&repo, &["config", "filter.slow.smudge", &smudge]).await;
+        let info = std::path::Path::new(&repo).join(".git/info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("attributes"), "* filter=slow\n").unwrap();
+        let limit = std::time::Duration::from_secs(8);
+        let made = ephemeral_review_worktree(&repo, &sha1, limit).await;
+        assert!(matches!(made, Err(AppError::Timeout(8))), "{made:?}");
+        let at = std::fs::read_to_string(&ran).expect("control: the checkout had begun");
+        let name = at.trim().rsplit('/').next().unwrap();
+        assert!(is_review_mint(name), "control: {at}");
+        assert!(!std::env::temp_dir().join(name).exists());
+        assert_eq!(listed().await, before);
     }
 
     /// End to end over a multi-byte ref name that resolves to a real commit: the review
@@ -4195,5 +5186,1135 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hits, "grep.txt:1:needle");
+    }
+
+    /// A repository for the range reads: `main`, no EOL conversion, one commit per
+    /// [`RangeRepo::commit`].
+    struct RangeRepo {
+        tmp: tempfile::TempDir,
+        repo: String,
+    }
+
+    impl RangeRepo {
+        async fn new(init: &[&str]) -> Self {
+            let tmp = tempfile::Builder::new()
+                .prefix("gd-range-files-")
+                .tempdir()
+                .unwrap();
+            let repo = tmp.path().to_string_lossy().into_owned();
+            let this = Self { tmp, repo };
+            this.git(&[&["init", "-q", "-b", "main"], init].concat())
+                .await;
+            for (key, value) in [
+                ("user.email", "t@t.local"),
+                ("user.name", "T"),
+                ("core.autocrlf", "false"),
+                ("commit.gpgSign", "false"),
+            ] {
+                this.git(&["config", key, value]).await;
+            }
+            this
+        }
+
+        /// Runs git, failing the test on a non-zero exit.
+        async fn git(&self, args: &[&str]) -> String {
+            let out = run_git_raw(Some(&self.repo), args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+            assert_eq!(out.code, 0, "{args:?}: {}", out.stderr);
+            out.stdout_lossy().trim_end_matches('\n').to_string()
+        }
+
+        fn write(&self, rel: &str, bytes: impl AsRef<[u8]>) {
+            let file = self.tmp.path().join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        }
+
+        /// Commits the whole index and answers the commit id.
+        async fn commit(&self) -> String {
+            self.git(&["commit", "-qm", "c", "--allow-empty"]).await;
+            self.git(&["rev-parse", "HEAD"]).await
+        }
+
+        async fn commit_all(&self) -> String {
+            self.git(&["add", "-A"]).await;
+            self.commit().await
+        }
+
+        async fn files(&self, from: &str, to: Option<&str>) -> Vec<RangeFile> {
+            git_range_files(self.repo.clone(), from.into(), to.map(String::from))
+                .await
+                .unwrap()
+        }
+
+        /// One line per row, sorted: `kind [source > ]path +added -deleted[ bin]`.
+        async fn rows(&self, from: &str, to: Option<&str>) -> Vec<String> {
+            let mut lines: Vec<String> = self.files(from, to).await.iter().map(line_of).collect();
+            lines.sort();
+            lines
+        }
+
+        async fn diff(&self, from: &str, to: Option<&str>, path: &str) -> FileDiff {
+            self.diff_ws(from, to, path, None).await
+        }
+
+        async fn diff_ws(
+            &self,
+            from: &str,
+            to: Option<&str>,
+            path: &str,
+            ws: Option<bool>,
+        ) -> FileDiff {
+            let to = to.map(String::from);
+            git_range_file_diff(self.repo.clone(), from.into(), to, path.into(), ws)
+                .await
+                .unwrap()
+        }
+    }
+
+    fn line_of(file: &RangeFile) -> String {
+        let kind = format!("{:?}", file.kind).to_lowercase();
+        let source = file
+            .orig_path
+            .as_ref()
+            .map(|source| format!("{source} > "))
+            .unwrap_or_default();
+        let bin = match file.stat.binary_kind {
+            _ if !file.stat.is_binary => String::new(),
+            None => " bin".into(),
+            Some(kind) => format!(" bin {kind:?}"),
+        };
+        let (path, added, deleted) = (&file.stat.path, file.stat.added, file.stat.deleted);
+        format!("{kind} {source}{path} +{added} -{deleted}{bin}")
+    }
+
+    fn json(value: &impl Serialize) -> serde_json::Value {
+        serde_json::to_value(value).unwrap()
+    }
+
+    /// Runs `body` and answers how many git processes it spawned with its result.
+    async fn counting_spawns<T>(body: impl std::future::Future<Output = T>) -> (usize, T) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = spawns.clone();
+        let log = std::sync::Arc::new(move |_: &[&str]| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        let result = crate::git::runner::GIT_SPAWN_LOG.scope(log, body).await;
+        (spawns.load(Ordering::SeqCst), result)
+    }
+
+    const TEN: &str = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
+    const TEN_EDITED: &str = "l1\nl2\nl3\nl4\nFIVE\nl6\nl7\nl8\nl9\nl10\n";
+
+    /// Two commits a file of every kind changes between, the working tree left at the
+    /// second: `(repo, first, second)`.
+    async fn every_kind_repo() -> (RangeRepo, String, String) {
+        let r = RangeRepo::new(&[]).await;
+        r.write("mod.txt", TEN);
+        r.write("gone.txt", "a\nb\n");
+        r.write("old.txt", TEN.replace('l', "row "));
+        r.write("mode.sh", "echo\n");
+        r.write("kind.txt", "target");
+        r.write("bin.dat", b"\0one");
+        r.write("binold.dat", [b"\0".as_slice(), &[7; 200]].concat());
+        r.write("binmode.dat", b"\0mode");
+        r.write("same.txt", "same\n");
+        let first = r.commit_all().await;
+        r.write("mod.txt", TEN_EDITED);
+        r.write("bin.dat", b"\0two");
+        r.write("added.txt", "x\ny\nz\n");
+        r.git(&["rm", "-q", "gone.txt"]).await;
+        r.git(&["mv", "old.txt", "new.txt"]).await;
+        r.git(&["mv", "binold.dat", "binnew.dat"]).await;
+        r.git(&["add", "-A"]).await;
+        r.git(&["update-index", "--chmod=+x", "mode.sh", "binmode.dat"])
+            .await;
+        r.write(".git/link", "elsewhere");
+        let link = r.git(&["hash-object", "-w", ".git/link"]).await;
+        let entry = format!("120000,{link},kind.txt");
+        r.git(&["update-index", "--cacheinfo", &entry]).await;
+        let second = r.commit().await;
+        r.git(&["reset", "-q", "--hard"]).await;
+        (r, first, second)
+    }
+
+    const EVERY_KIND: [&str; 9] = [
+        "added added.txt +3 -0",
+        "deleted gone.txt +0 -2",
+        "modified bin.dat +0 -0 bin",
+        "modified binmode.dat +0 -0 bin Mode",
+        "modified mod.txt +1 -1",
+        "modified mode.sh +0 -0",
+        "renamed binold.dat > binnew.dat +0 -0 bin Renamed",
+        "renamed old.txt > new.txt +0 -0",
+        "typechange kind.txt +1 -1",
+    ];
+
+    #[tokio::test]
+    async fn range_files_between_commits_report_every_kind() {
+        let (r, first, second) = every_kind_repo().await;
+        assert_eq!(r.rows(&first, Some(&second)).await, EVERY_KIND);
+        let stats = git_branch_diff_files(r.repo.clone(), first.clone(), second.clone())
+            .await
+            .unwrap();
+        let files = r.files(&first, Some(&second)).await;
+        let own: Vec<_> = files.iter().map(|file| &file.stat).collect();
+        assert_eq!(json(&own), json(&stats));
+
+        let wire = json(files.iter().find(|f| f.stat.path == "new.txt").unwrap());
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "path": "new.txt", "added": 0, "deleted": 0, "isBinary": false,
+                "binaryKind": null, "kind": "renamed", "origPath": "old.txt",
+            })
+        );
+        let wire = json(files.iter().find(|f| f.stat.path == "mod.txt").unwrap());
+        assert!(wire.get("origPath").is_none(), "{wire}");
+        assert!(r.rows(&second, Some(&second)).await.is_empty());
+    }
+
+    /// The two ends are compared directly: a file only `from`'s side changed is listed,
+    /// which a merge-base diff would leave out.
+    #[tokio::test]
+    async fn range_reads_compare_the_two_ends_directly() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("a.txt", "a\n");
+        r.commit_all().await;
+        r.git(&["checkout", "-qb", "side"]).await;
+        r.write("a.txt", "side\n");
+        let side = r.commit_all().await;
+        r.git(&["checkout", "-q", "main"]).await;
+        r.write("b.txt", "b\n");
+        let main = r.commit_all().await;
+        assert_eq!(
+            r.rows(&side, Some(&main)).await,
+            ["added b.txt +1 -0", "modified a.txt +1 -1"]
+        );
+        let d = r.diff(&side, Some(&main), "a.txt").await;
+        assert!(d.text.ends_with("-side\n+a\n"), "{}", d.text);
+    }
+
+    #[tokio::test]
+    async fn range_files_against_the_working_tree_add_the_untracked_ones() {
+        let (r, first, _) = every_kind_repo().await;
+        r.write(".git/info/exclude", "*.log\n");
+        r.write("noise.log", "n\n");
+        r.write("new/plain.txt", "1\n2\n3");
+        r.write("empty.txt", "");
+        r.write("raw.dat", b"\0raw");
+        let mut want: Vec<String> = EVERY_KIND.iter().map(|s| s.to_string()).collect();
+        want.extend(
+            [
+                "untracked empty.txt +0 -0",
+                "untracked new/plain.txt +3 -0",
+                "untracked raw.dat +0 -0 bin",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(r.rows(&first, None).await, want);
+        r.git(&["config", "status.showUntrackedFiles", "no"]).await;
+        assert_eq!(r.rows(&first, None).await, want);
+
+        let d = r.diff(&first, None, "new/plain.txt").await;
+        assert!(d.text.contains("new file mode 100644"), "{}", d.text);
+        let tail = "@@ -0,0 +1,3 @@\n+1\n+2\n+3\n\\ No newline at end of file\n";
+        assert!(d.text.ends_with(tail), "{}", d.text);
+        assert!(r.diff(&first, None, "raw.dat").await.is_binary);
+        assert_eq!(r.diff(&first, None, "noise.log").await.text, "");
+    }
+
+    /// A binary file whose mode alone changed on disk carries the same proof of unchanged
+    /// content the Changes list gives it. Windows folders hold no execute bit, so there
+    /// `core.fileMode` alone makes the committed one read as gone.
+    #[tokio::test]
+    async fn a_mode_only_binary_change_on_disk_is_proven() {
+        let (r, _, second) = every_kind_repo().await;
+        r.git(&["config", "core.fileMode", "true"]).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = r.tmp.path().join("binmode.dat");
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let rows = r.rows(&second, None).await;
+        let want = "modified binmode.dat +0 -0 bin Mode";
+        assert!(rows.iter().any(|row| row == want), "{rows:?}");
+    }
+
+    /// One file's read is its part of git's own diff of the whole folder.
+    #[tokio::test]
+    async fn range_file_diff_is_the_files_part_of_the_whole_diff() {
+        let (r, first, _) = every_kind_repo().await;
+        r.write("mod.txt", format!("{TEN_EDITED}more\n"));
+        let whole = ["diff", "--no-ext-diff", "--no-color", "-M", &first];
+        let whole = r.git(&whole).await + "\n";
+        for path in [
+            "mod.txt",
+            "added.txt",
+            "gone.txt",
+            "new.txt",
+            "mode.sh",
+            "kind.txt",
+            "bin.dat",
+            "same.txt",
+        ] {
+            let lead = "diff --git ";
+            // A type change is two sections under one header.
+            let own = whole.split_inclusive('\n').scan(false, |own, line| {
+                if line.starts_with(lead) {
+                    *own = line.ends_with(&format!(" b/{path}\n"));
+                }
+                Some(if *own { line } else { "" })
+            });
+            let own: String = own.collect();
+            let read = r.diff(&first, None, path).await;
+            assert_eq!(read.text, own, "{path}");
+            assert_eq!(own.is_empty(), path == "same.txt", "{path}");
+            assert_eq!(read.is_binary, path == "bin.dat", "{path}");
+            let source = (path == "new.txt").then_some("old.txt");
+            assert_eq!(read.old_path.as_deref(), source, "{path}");
+        }
+        r.write("plain.txt", "p\n");
+        let untracked = r.diff(&first, None, "plain.txt").await.text;
+        assert!(untracked.contains("\nnew file mode "), "{untracked}");
+        assert!(untracked.ends_with("\n+p\n"), "{untracked}");
+    }
+
+    #[tokio::test]
+    async fn range_file_diff_caps_a_long_text() {
+        let r = RangeRepo::new(&[]).await;
+        let first = r.commit().await;
+        r.write("big.txt", "0123456789\n".repeat(100_000));
+        let second = r.commit_all().await;
+        for to in [Some(second.as_str()), None] {
+            let d = r.diff(&first, to, "big.txt").await;
+            assert!(d.is_truncated && d.text.len() <= VIEWER_MAX_BYTES, "{to:?}");
+        }
+    }
+
+    /// `g.txt` left the index and is back on disk with an edit; `plain.txt` was never
+    /// tracked; the `same` files came back unchanged, so nothing differs; `ignored.log` left
+    /// the index and is ignored, so it stays the deletion git reports.
+    #[tokio::test]
+    async fn a_deleted_path_back_on_disk_is_one_modified_row() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("g.txt", TEN);
+        r.write("same.txt", "same\n");
+        r.write("ignored.log", "log\n");
+        r.write("bin.dat", b"\0one");
+        r.write("samebin.dat", b"\0same");
+        let first = r.commit_all().await;
+        r.git(&["rm", "-q", "--cached", "-r", "."]).await;
+        r.write("g.txt", TEN_EDITED);
+        r.write("bin.dat", b"\0two");
+        r.write("plain.txt", "p\n");
+        r.write(".git/info/exclude", "*.log\n");
+        let index = std::fs::read(r.tmp.path().join(".git/index")).unwrap();
+        let hook = r.tmp.path().join(".git/hooks/post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        crate::test_exec::write_executable(&hook, "#!/bin/sh\necho ran > .git/hook-ran\n");
+
+        let want = [
+            "deleted ignored.log +0 -1",
+            "modified bin.dat +0 -0 bin",
+            "modified g.txt +1 -1",
+            "untracked plain.txt +1 -0",
+        ];
+        assert_eq!(r.rows(&first, None).await, want);
+        r.git(&["config", "diff.autoRefreshIndex", "false"]).await;
+        r.git(&["config", "core.splitIndex", "true"]).await;
+        assert_eq!(r.rows(&first, None).await, want);
+
+        let d = r.diff(&first, None, "g.txt").await;
+        let lines: Vec<&str> = d.text.lines().collect();
+        assert_eq!(lines[0], "diff --git a/g.txt b/g.txt", "{}", d.text);
+        let body = ["--- a/g.txt", "+++ b/g.txt", "@@ -2,7 +2,7 @@ l1"];
+        assert_eq!(lines[2..5], body, "{}", d.text);
+        assert!(d.text.contains("\n-l5\n+FIVE\n"), "{}", d.text);
+        assert_eq!(r.diff(&first, None, "same.txt").await.text, "");
+        assert!(r.diff(&first, None, "bin.dat").await.is_binary);
+        let plain = r.diff(&first, None, "plain.txt").await.text;
+        assert!(plain.contains("new file mode 100644"), "{plain}");
+        assert!(plain.ends_with("@@ -0,0 +1 @@\n+p\n"), "{plain}");
+
+        let after = std::fs::read(r.tmp.path().join(".git/index")).unwrap();
+        assert!(index == after, "the repository's own index was written");
+        let ran = r.tmp.path().join(".git/hook-ran");
+        assert!(!ran.exists(), "a read ran the repository's hook");
+    }
+
+    /// A moved file whose old path holds a file again: git would pair the move, but the
+    /// source never left, so the list and both diffs say modified and added.
+    #[tokio::test]
+    async fn a_rename_source_back_on_disk_is_not_a_rename() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("src.txt", TEN);
+        let first = r.commit_all().await;
+        r.git(&["mv", "src.txt", "dst.txt"]).await;
+        assert_eq!(
+            r.rows(&first, None).await,
+            ["renamed src.txt > dst.txt +0 -0"]
+        );
+        let d = r.diff(&first, None, "dst.txt").await;
+        assert_eq!(d.old_path.as_deref(), Some("src.txt"));
+
+        r.write("src.txt", TEN_EDITED);
+        assert_eq!(
+            r.rows(&first, None).await,
+            ["added dst.txt +10 -0", "modified src.txt +1 -1"]
+        );
+        let d = r.diff(&first, None, "dst.txt").await;
+        assert_eq!(d.old_path, None);
+        assert!(d.text.contains("\n@@ -0,0 +1,10 @@\n"), "{}", d.text);
+        let d = r.diff(&first, None, "src.txt").await;
+        assert!(d.text.contains("\n-l5\n+FIVE\n"), "{}", d.text);
+    }
+
+    /// A folder now where a tracked file was: the file is deleted, and only the
+    /// folder's own files are untracked.
+    #[tokio::test]
+    async fn a_folder_at_a_deleted_path_leaves_the_deletion() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("g", "g\n");
+        let first = r.commit_all().await;
+        r.git(&["rm", "-q", "g"]).await;
+        r.write("g/x", "x\n");
+        assert_eq!(
+            r.rows(&first, None).await,
+            ["deleted g +0 -1", "untracked g/x +1 -0"]
+        );
+        let d = r.diff(&first, None, "g").await;
+        assert!(d.text.contains("deleted file mode 100644"), "{}", d.text);
+    }
+
+    async fn reads_everything_as_added(init: &[&str], width: usize) {
+        let r = RangeRepo::new(init).await;
+        r.write("staged.txt", "a\nb\n");
+        r.git(&["add", "-A"]).await;
+        r.write("loose.txt", "c\n");
+        // The unborn branch: no commit to name at all.
+        let want = ["added staged.txt +2 -0", "untracked loose.txt +1 -0"];
+        assert_eq!(r.rows("", None).await, want);
+        let head = r.commit().await;
+        assert_eq!(head.len(), width);
+        for to in [head.as_str(), "refs/heads/main"] {
+            assert_eq!(r.rows("", Some(to)).await, ["added staged.txt +2 -0"]);
+        }
+        for to in [Some(head.as_str()), None] {
+            let d = r.diff("", to, "staged.txt").await;
+            assert!(d.text.contains("new file mode 100644"), "{}", d.text);
+            assert!(d.text.ends_with("@@ -0,0 +1,2 @@\n+a\n+b\n"), "{}", d.text);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_from_reads_every_file_as_added() {
+        reads_everything_as_added(&[], 40).await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_from_reads_every_file_as_added_under_sha256() {
+        reads_everything_as_added(&["--object-format=sha256"], 64).await;
+    }
+
+    const ODD_NAMES: [&str; 6] = [
+        "a b.txt",
+        "-lead.txt",
+        "br[ack]et.txt",
+        "né你.txt",
+        "d ir/--numstat",
+        "-",
+    ];
+
+    /// Names no Windows folder can hold, compared between two trees written straight
+    /// to the object store.
+    #[tokio::test]
+    async fn range_reads_survive_any_path_between_trees() {
+        let r = RangeRepo::new(&[]).await;
+        let names: Vec<&str> = ODD_NAMES
+            .iter()
+            .filter(|name| !name.contains('/'))
+            .copied()
+            .chain(["q\"uote", "co:lon", "tab\tb\tc", "new\nline", ":(glob)*"])
+            .collect();
+        let mut ids = Vec::new();
+        for text in ["one\n", "two\n"] {
+            r.write("body", text);
+            let blob = r.git(&["hash-object", "-w", "body"]).await;
+            let rows: String = names
+                .iter()
+                .map(|name| format!("100644 blob {blob}\t{name}\0"))
+                .collect();
+            let args = ["mktree", "-z"];
+            let tree = run_git_input(Some(&r.repo), &args, Some(&rows), TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap()
+                .stdout_lossy();
+            ids.push(r.git(&["commit-tree", tree.trim(), "-m", "t"]).await);
+        }
+        let mut want: Vec<String> = names
+            .iter()
+            .map(|name| format!("modified {name} +1 -1"))
+            .collect();
+        want.sort();
+        assert_eq!(r.rows(&ids[0], Some(&ids[1])).await, want);
+        for name in &names {
+            let d = r.diff(&ids[0], Some(&ids[1]), name).await;
+            assert_eq!(d.text.matches("diff --git ").count(), 1, "{name}");
+            assert!(d.text.ends_with("-one\n+two\n"), "{name}: {}", d.text);
+        }
+    }
+
+    /// The same names in the working tree: never tracked, edited, and back on disk
+    /// after leaving the index.
+    #[tokio::test]
+    async fn range_reads_survive_any_path_in_the_working_tree() {
+        let r = RangeRepo::new(&[]).await;
+        let mut names = ODD_NAMES.to_vec();
+        if cfg!(unix) {
+            names.extend(["q\"uote", "co:lon", "tab\tb\tc", "new\nline", "back\\slash"]);
+        }
+        let start = r.commit().await;
+        for name in &names {
+            r.write(name, "one\n");
+        }
+        // A sibling the bracket name would match as a pattern.
+        r.write("braet.txt", "sibling\n");
+        let mut want: Vec<String> = names
+            .iter()
+            .chain(&["braet.txt"])
+            .map(|name| format!("untracked {name} +1 -0"))
+            .collect();
+        want.sort();
+        assert_eq!(r.rows(&start, None).await, want);
+        for name in &names {
+            let d = r.diff(&start, None, name).await;
+            let added = d.text.contains("new file mode 100644") && d.text.ends_with("+one\n");
+            assert!(added, "{name}: {}", d.text);
+        }
+
+        let first = r.commit_all().await;
+        let mut want: Vec<String> = names
+            .iter()
+            .chain(&["braet.txt"])
+            .map(|name| format!("modified {name} +1 -1"))
+            .collect();
+        want.sort();
+        for name in names.iter().chain(&["braet.txt"]) {
+            r.write(name, "two\n");
+        }
+        for back in [false, true] {
+            if back {
+                r.git(&["rm", "-q", "-r", "--cached", "."]).await;
+            }
+            assert_eq!(r.rows(&first, None).await, want, "back: {back}");
+            for name in &names {
+                let d = r.diff(&first, None, name).await;
+                assert_eq!(d.text.matches("diff --git ").count(), 1, "{name}");
+                assert!(d.text.ends_with("-one\n+two\n"), "{name}: {}", d.text);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repository_diff_config_changes_neither_read() {
+        async fn read(r: &RangeRepo, first: &str, second: &str) -> serde_json::Value {
+            let mut seen = Vec::new();
+            for to in [Some(second), None] {
+                let files = r.files(first, to).await;
+                for file in &files {
+                    seen.push(json(&r.diff(first, to, &file.stat.path).await));
+                }
+                seen.push(json(&files));
+            }
+            serde_json::Value::Array(seen)
+        }
+        let (r, first, second) = every_kind_repo().await;
+        r.write("né.txt", "p\n");
+        r.git(&["rm", "-q", "--cached", "same.txt"]).await;
+        r.write("same.txt", "changed\n");
+        let plain = read(&r, &first, &second).await;
+        assert!(plain.to_string().contains("né.txt"));
+        for (key, value) in [
+            ("core.quotePath", "true"),
+            ("diff.noprefix", "true"),
+            ("diff.mnemonicPrefix", "true"),
+            ("diff.renames", "false"),
+            ("color.ui", "always"),
+            ("color.diff", "always"),
+            ("diff.external", "false"),
+        ] {
+            r.git(&["config", key, value]).await;
+            assert_eq!(read(&r, &first, &second).await, plain, "{key}={value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_range_ends_are_refused_before_git_runs() {
+        let r = RangeRepo::new(&[]).await;
+        let id = r.commit().await;
+        let id = id.as_str();
+        let short = &id[..12];
+        let option = "--output=x";
+        let peeled = format!("{id}^");
+        let start = "invalid argument: the start of the range is not a full commit id: ";
+        let end = "invalid argument: the end of the range is neither a full commit id nor a \
+                   full ref name: ";
+        for (from, to, lead, named) in [
+            (short, None, start, short),
+            ("main", None, start, "main"),
+            ("refs/heads/main", None, start, "refs/heads/main"),
+            (option, None, start, option),
+            (&peeled, None, start, &peeled),
+            (id, Some(short), end, short),
+            (id, Some("main"), end, "main"),
+            (id, Some(""), end, ""),
+            (id, Some(option), end, option),
+            (id, Some("refs/heads/main~1"), end, "refs/heads/main~1"),
+            ("", Some("refs/heads/a..b"), end, "refs/heads/a..b"),
+        ] {
+            let to = to.map(String::from);
+            let (repo, path) = (r.repo.clone(), "a.txt".to_string());
+            let (spawns, (list, file)) = counting_spawns(async {
+                (
+                    git_range_files(repo.clone(), from.into(), to.clone()).await,
+                    git_range_file_diff(repo, from.into(), to, path, None).await,
+                )
+            })
+            .await;
+            let want = format!("{lead}{named}");
+            assert_eq!(list.unwrap_err().to_string(), want);
+            assert_eq!(file.unwrap_err().to_string(), want);
+            assert_eq!(spawns, 0, "{want}");
+        }
+    }
+
+    /// Well-formed ends that name no tree here fail with git's own line, which names
+    /// them, instead of reading as an empty range.
+    #[tokio::test]
+    async fn range_ends_that_name_no_tree_are_refused() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("a.txt", "a\n");
+        let id = r.commit_all().await;
+        let blob = r.git(&["rev-parse", "HEAD:a.txt"]).await;
+        let absent = "1".repeat(40);
+        let (id, blob, absent) = (id.as_str(), blob.as_str(), absent.as_str());
+        let missing_ref = "refs/gitdesktop/checkpoints/nope";
+        for (from, to, named) in [
+            (absent, None, absent),
+            (absent, Some(id), absent),
+            (blob, None, blob),
+            (id, Some(absent), absent),
+            (id, Some(missing_ref), missing_ref),
+        ] {
+            let to = to.map(String::from);
+            let (repo, path) = (r.repo.clone(), "a.txt".to_string());
+            let list = git_range_files(repo.clone(), from.into(), to.clone()).await;
+            let file = git_range_file_diff(repo, from.into(), to, path, None).await;
+            for err in [list.unwrap_err(), file.unwrap_err()] {
+                let AppError::Git { stderr, .. } = &err else {
+                    panic!("{err:?}");
+                };
+                assert!(stderr.contains(named), "{stderr}");
+            }
+        }
+    }
+
+    /// An id of the other object format's width names no object here, but a tag can hold
+    /// that name, so it is refused rather than read as the tag.
+    #[tokio::test]
+    async fn an_id_of_the_other_width_is_refused_even_as_a_tag_name() {
+        for (init, format, width) in [
+            (&[][..], "sha1", 64),
+            (&["--object-format=sha256"][..], "sha256", 40),
+        ] {
+            let r = RangeRepo::new(init).await;
+            r.write("a.txt", "a\n");
+            let id = r.commit_all().await;
+            let name = "1".repeat(width);
+            r.git(&["tag", &name]).await;
+            let want =
+                format!("invalid argument: not a commit id of this {format} repository: {name}");
+            for (from, to) in [(name.clone(), None), (id, Some(name.clone()))] {
+                let (repo, path) = (r.repo.clone(), "a.txt".to_string());
+                let list = git_range_files(repo.clone(), from.clone(), to.clone()).await;
+                assert_eq!(list.unwrap_err().to_string(), want);
+                let file = git_range_file_diff(repo, from, to, path, None).await;
+                assert_eq!(file.unwrap_err().to_string(), want);
+            }
+        }
+    }
+
+    /// A checkpoint ref no branch or tag reaches, by its full name and by its id.
+    #[tokio::test]
+    async fn a_hidden_checkpoint_ref_reads_by_name_and_by_id() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("a.txt", "a\n");
+        let first = r.commit_all().await;
+        r.write("a.txt", "b\n");
+        let checkpoint = r.commit_all().await;
+        r.git(&["reset", "-q", "--hard", &first]).await;
+        let name = "refs/gitdesktop/checkpoints/session-1/turn-1";
+        r.git(&["update-ref", name, &checkpoint]).await;
+        r.git(&["tag", "-a", "v1", "-m", "v1", &checkpoint]).await;
+        for to in [name, checkpoint.as_str(), "refs/tags/v1"] {
+            let rows = r.rows(&first, Some(to)).await;
+            assert_eq!(rows, ["modified a.txt +1 -1"], "{to}");
+            let d = r.diff(&first, Some(to), "a.txt").await;
+            assert!(d.text.ends_with("-a\n+b\n"), "{to}: {}", d.text);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_range_diff_hides_what_only_changed_in_whitespace() {
+        let r = RangeRepo::new(&[]).await;
+        for name in ["space.txt", "mixed.txt", "back.txt"] {
+            r.write(name, "a b\nc\n");
+        }
+        let first = r.commit_all().await;
+        r.write("space.txt", "a   b\nc\n");
+        r.write("mixed.txt", "a   b\nC\n");
+        r.write("back.txt", "a   b\nc\n");
+        r.git(&["rm", "-q", "--cached", "back.txt"]).await;
+        r.write("plain.txt", "p\n");
+        for (path, hides) in [
+            ("space.txt", true),
+            ("mixed.txt", false),
+            ("plain.txt", false),
+        ] {
+            let new = r.diff_ws(&first, None, path, Some(true)).await;
+            assert_eq!(!new.text.contains("@@"), hides, "{path}: {}", new.text);
+            let shown = r.diff_ws(&first, None, path, Some(false)).await;
+            assert!(shown.text.contains("@@"), "{path}");
+        }
+        let hidden = r.diff_ws(&first, None, "back.txt", Some(true)).await;
+        assert!(!hidden.text.contains("@@"), "{}", hidden.text);
+        let shown = r.diff_ws(&first, None, "back.txt", None).await;
+        assert!(shown.text.contains("\n-a b\n+a   b\n"), "{}", shown.text);
+    }
+
+    /// 1,500 changed files, 1,500 back on disk and 1,500 untracked cost a fixed number
+    /// of git runs.
+    #[tokio::test]
+    async fn a_large_range_lists_in_a_fixed_number_of_runs() {
+        const N: usize = 1_500;
+        let r = RangeRepo::new(&[]).await;
+        for n in 0..N {
+            r.write(&format!("edit/{n}.txt"), format!("{n}\n"));
+            r.write(&format!("back/{n}.txt"), format!("{n}\n"));
+        }
+        let first = r.commit_all().await;
+        for n in 0..N {
+            r.write(&format!("edit/{n}.txt"), format!("{n}\nmore\n"));
+            r.write(&format!("back/{n}.txt"), format!("{n}\nmore\n"));
+        }
+        let second = r.commit_all().await;
+        r.git(&["rm", "-r", "-q", "--cached", "back"]).await;
+        for n in 0..N {
+            r.write(&format!("loose/{n}.txt"), "p\n");
+        }
+        for (to, count, most) in [(Some(second.as_str()), 2 * N, 2), (None, 3 * N, 10)] {
+            let (spawns, files) = counting_spawns(r.files(&first, to)).await;
+            assert_eq!(files.len(), count, "{to:?}");
+            let one_line = files.iter().all(|f| f.stat.added == 1);
+            assert!(one_line, "{to:?}: every row counts one added line");
+            assert!(spawns <= most, "{to:?}: {spawns} git runs");
+        }
+    }
+
+    /// A path a merge left in conflict is one row, however many index stages it holds.
+    #[tokio::test]
+    async fn a_conflicted_path_is_one_row() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("f.txt", "base\n");
+        let first = r.commit_all().await;
+        r.git(&["checkout", "-qb", "side"]).await;
+        r.write("f.txt", "side\n");
+        r.commit_all().await;
+        r.git(&["checkout", "-q", "main"]).await;
+        r.write("f.txt", "main\n");
+        r.commit_all().await;
+        let merge = run_git_raw(Some(&r.repo), &["merge", "side"], TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(merge.code, 1, "{}", merge.stderr);
+        assert_eq!(r.rows(&first, None).await, ["conflicted f.txt +5 -1"]);
+        std::fs::remove_file(r.tmp.path().join("f.txt")).unwrap();
+        assert_eq!(r.rows(&first, None).await, ["conflicted f.txt +0 -1"]);
+    }
+
+    /// An untracked repository inside this one is a row of its own, as git lists it,
+    /// with no lines and no text.
+    #[tokio::test]
+    async fn a_nested_repository_is_one_empty_row() {
+        let r = RangeRepo::new(&[]).await;
+        let first = r.commit().await;
+        r.write("nested/f", "f\n");
+        let nested = r.tmp.path().join("nested").to_string_lossy().into_owned();
+        run(&nested, &["init", "-q"]).await;
+        // The name a `--no-index` read of the folder against `/dev/null` would open.
+        r.write("nested/null", "secret\n");
+        assert_eq!(r.rows(&first, None).await, ["untracked nested/ +0 -0"]);
+        assert_eq!(r.diff(&first, None, "nested/").await.text, "");
+    }
+
+    /// The index file `dir` reads, with its bytes and mtime.
+    async fn index_of(dir: &str) -> (std::path::PathBuf, Vec<u8>, std::time::SystemTime) {
+        let args = ["rev-parse", "--path-format=absolute", "--git-path", "index"];
+        let path = std::path::PathBuf::from(run(dir, &args).await.trim());
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        (path.clone(), std::fs::read(&path).unwrap(), modified)
+    }
+
+    /// Gives a file an older mtime, so its index entry no longer matches its stat.
+    fn touch(path: &std::path::Path) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(9_000);
+        file.set_modified(past).unwrap();
+    }
+
+    /// A touched file that didn't change is what makes git refresh the index it reads,
+    /// under `index.lock` and with `post-index-change`. The reads leave the main folder's index
+    /// and a linked worktree's own one untouched, and answer while another git holds
+    /// the lock. Control: a plain `git diff` writes the index and runs the hook.
+    #[tokio::test]
+    async fn working_tree_reads_leave_the_live_index_alone() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("same.txt", "same\n");
+        r.write("edit.txt", "a\n");
+        let first = r.commit_all().await;
+        let linked = tempfile::tempdir().unwrap();
+        let linked_dir = linked.path().join("linked");
+        let linked_s = linked_dir.to_string_lossy().into_owned();
+        r.git(&["worktree", "add", "-q", "--detach", &linked_s])
+            .await;
+        std::fs::write(linked_dir.join("staged.txt"), "s\n").unwrap();
+        run(&linked_s, &["add", "staged.txt"]).await;
+        let hook = r.tmp.path().join(".git/hooks/post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        crate::test_exec::write_executable(
+            &hook,
+            "#!/bin/sh\ntouch \"$(git rev-parse --git-common-dir)/hook-ran\"\n",
+        );
+        let ran = r.tmp.path().join(".git/hook-ran");
+
+        for (dir, want) in [
+            (r.repo.clone(), vec!["modified edit.txt +1 -1"]),
+            (
+                linked_s,
+                vec!["added staged.txt +1 -0", "modified edit.txt +1 -1"],
+            ),
+        ] {
+            let root = std::path::Path::new(&dir);
+            std::fs::write(root.join("edit.txt"), "b\n").unwrap();
+            touch(&root.join("same.txt"));
+            let (index, bytes, modified) = index_of(&dir).await;
+            let lock = index.with_file_name("index.lock");
+            for held in [false, true] {
+                if held {
+                    std::fs::write(&lock, "").unwrap();
+                }
+                let files = git_range_files(dir.clone(), first.clone(), None).await;
+                let mut rows: Vec<String> = files.unwrap().iter().map(line_of).collect();
+                rows.sort();
+                assert_eq!(rows, want, "{dir}");
+                let path = "edit.txt".to_string();
+                let d = git_range_file_diff(dir.clone(), first.clone(), None, path, None).await;
+                assert!(d.unwrap().text.ends_with("-a\n+b\n"));
+                assert_eq!(lock.exists(), held);
+            }
+            std::fs::remove_file(&lock).unwrap();
+            let after = index_of(&dir).await;
+            assert!(
+                (bytes, modified) == (after.1, after.2),
+                "{dir}: index written"
+            );
+            assert!(!ran.exists(), "{dir}: a read ran the repository's hook");
+
+            run(&dir, &["diff", "--raw", &first, "--"]).await;
+            assert!(ran.exists(), "{dir}: the control's hook");
+            std::fs::remove_file(&ran).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn working_tree_reads_without_an_index_see_an_empty_one() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("same.txt", "same\n");
+        r.write("edit.txt", "a\n");
+        let first = r.commit_all().await;
+        r.write("edit.txt", "b\n");
+        std::fs::remove_file(r.tmp.path().join(".git/index")).unwrap();
+        assert_eq!(r.rows(&first, None).await, ["modified edit.txt +1 -1"]);
+        let d = r.diff(&first, None, "edit.txt").await;
+        assert!(d.text.ends_with("-a\n+b\n"), "{}", d.text);
+        assert!(!r.tmp.path().join(".git/index").exists());
+    }
+
+    /// One failed copy is retried; a second is an error, never a read of the live index.
+    #[tokio::test]
+    async fn an_index_that_cannot_be_copied_is_an_error_after_one_retry() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("a.txt", "a\n");
+        let first = r.commit_all().await;
+        r.write("a.txt", "b\n");
+        INDEX_COPY_FAULTS.with(|left| left.set(1));
+        assert_eq!(r.rows(&first, None).await, ["modified a.txt +1 -1"]);
+        let want = "couldn't copy the repository's index to compare the working tree: index copy \
+                    fault";
+        INDEX_COPY_FAULTS.with(|left| left.set(2));
+        let list = git_range_files(r.repo.clone(), first.clone(), None).await;
+        assert!(
+            matches!(&list, Err(AppError::Command(m)) if m == want),
+            "{list:?}"
+        );
+        INDEX_COPY_FAULTS.with(|left| left.set(2));
+        let path = "a.txt".to_string();
+        let file = git_range_file_diff(r.repo.clone(), first, None, path, None).await;
+        assert!(
+            matches!(&file, Err(AppError::Command(m)) if m == want),
+            "{file:?}"
+        );
+    }
+
+    /// A same-size edit within the tick the index was written in: only the index's own
+    /// mtime tells git to re-read such a file, so the copy carries it.
+    #[tokio::test]
+    async fn an_edit_as_old_as_the_index_is_still_seen() {
+        let r = RangeRepo::new(&[]).await;
+        r.git(&["config", "core.trustctime", "false"]).await;
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(9_000);
+        let date = |path: &str| {
+            let path = r.tmp.path().join(path);
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(past).unwrap();
+        };
+        r.write("a.txt", "one\n");
+        date("a.txt");
+        let first = r.commit_all().await;
+        r.write("a.txt", "two\n");
+        date("a.txt");
+        date(".git/index");
+        assert_eq!(r.rows(&first, None).await, ["modified a.txt +1 -1"]);
+    }
+
+    /// Both index layouts whose file alone isn't the whole list of paths.
+    #[tokio::test]
+    async fn split_and_sparse_indexes_read_through_the_copy() {
+        for sparse in [false, true] {
+            let r = RangeRepo::new(&[]).await;
+            for name in [
+                "in/a.txt",
+                "in/back.txt",
+                "out/b.txt",
+                "out/c.txt",
+                "top.txt",
+            ] {
+                r.write(name, "one\n");
+            }
+            let first = r.commit_all().await;
+            if sparse {
+                r.git(&["sparse-checkout", "set", "--cone", "--sparse-index", "in"])
+                    .await;
+            } else {
+                r.git(&["config", "core.splitIndex", "true"]).await;
+                r.git(&["update-index", "--split-index"]).await;
+            }
+            r.git(&["rm", "-q", "--cached", "in/back.txt"]).await;
+            r.write("in/back.txt", "two\n");
+            r.write("in/a.txt", "two\n");
+            r.write("in/new.txt", "n\n");
+            touch(&r.tmp.path().join("top.txt"));
+            let shared = || {
+                let mut names: Vec<_> = std::fs::read_dir(r.tmp.path().join(".git"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .filter(|name| name.to_string_lossy().starts_with("sharedindex."))
+                    .collect();
+                names.sort();
+                names
+            };
+            let before = shared();
+            assert_eq!(before.is_empty(), sparse);
+            let index = index_of(&r.repo).await;
+            assert_eq!(
+                r.rows(&first, None).await,
+                [
+                    "modified in/a.txt +1 -1",
+                    "modified in/back.txt +1 -1",
+                    "untracked in/new.txt +1 -0",
+                ],
+                "sparse: {sparse}"
+            );
+            for path in ["in/a.txt", "in/back.txt"] {
+                let d = r.diff(&first, None, path).await;
+                assert!(d.text.ends_with("-one\n+two\n"), "{path}: {}", d.text);
+            }
+            assert_eq!(shared(), before);
+            assert!(index == index_of(&r.repo).await, "sparse: {sparse}");
+        }
+    }
+
+    /// The file read compares a path that is back on disk as its row does: under
+    /// `core.autocrlf` CRLF blobs count only the added line, and an executable blob keeps
+    /// its mode where the folder can't show one.
+    #[tokio::test]
+    async fn a_back_on_disk_file_opens_as_its_row_counts_it() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("crlf.txt", "a\r\nb\r\n");
+        r.write("run.sh", "a\n");
+        r.git(&["add", "-A"]).await;
+        r.git(&["update-index", "--chmod=+x", "run.sh"]).await;
+        let first = r.commit().await;
+        r.git(&["reset", "-q", "--hard"]).await;
+        r.git(&["config", "core.autocrlf", "true"]).await;
+        r.git(&["rm", "-q", "--cached", "crlf.txt", "run.sh"]).await;
+        r.write("crlf.txt", "a\r\nb\r\nc\r\n");
+        std::fs::write(r.tmp.path().join("run.sh"), "a\nb\n").unwrap();
+        assert_eq!(
+            r.rows(&first, None).await,
+            ["modified crlf.txt +1 -0", "modified run.sh +1 -0"]
+        );
+        for path in ["crlf.txt", "run.sh"] {
+            let text = r.diff(&first, None, path).await.text;
+            let lines = |lead: char, head: &str| {
+                let own = |l: &&str| l.starts_with(lead) && !l.starts_with(head);
+                text.lines().filter(own).count()
+            };
+            assert_eq!((lines('+', "+++"), lines('-', "---")), (1, 0), "{text}");
+            assert!(!text.contains("old mode"), "{text}");
+        }
+    }
+
+    /// A submodule on another commit whose entry left the index: one row, which opens
+    /// as the pointer's move. `diff.submodule` doesn't turn the pointer into its log.
+    #[tokio::test]
+    async fn a_submodule_out_of_the_index_is_one_row_that_opens() {
+        let source = RangeRepo::new(&[]).await;
+        source.write("i", "i\n");
+        let old = source.commit_all().await;
+        source.write("i", "j\n");
+        let new = source.commit_all().await;
+        let r = RangeRepo::new(&[]).await;
+        let url = source.repo.replace('\\', "/");
+        let allow = "protocol.file.allow=always";
+        r.git(&["-c", allow, "submodule", "add", "-q", &url, "sub"])
+            .await;
+        let first = r.commit_all().await;
+        let sub = r.tmp.path().join("sub").to_string_lossy().into_owned();
+        run(&sub, &["checkout", "-q", &old]).await;
+        let want = format!("-Subproject commit {new}\n+Subproject commit {old}\n");
+        for config in ["short", "log", "diff"] {
+            r.git(&["config", "diff.submodule", config]).await;
+            for out in [false, true] {
+                if out {
+                    r.git(&["rm", "-q", "--cached", "sub"]).await;
+                }
+                let at = format!("{config}, out of the index: {out}");
+                assert_eq!(r.rows(&first, None).await, ["modified sub +1 -1"], "{at}");
+                let text = r.diff(&first, None, "sub").await.text;
+                assert!(text.ends_with(&want), "{at}: {text}");
+            }
+            r.git(&["reset", "-q"]).await;
+        }
+    }
+
+    /// `g` became a folder and the folder `h` a file: each opens as itself alone, between
+    /// commits and against the disk.
+    #[tokio::test]
+    async fn a_file_swapped_with_a_folder_opens_alone() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("g", "g\n");
+        r.write("h/x", "hx\n");
+        let first = r.commit_all().await;
+        r.git(&["rm", "-q", "g", "h/x"]).await;
+        r.write("g/x", "new\n");
+        r.write("g/y", "new two\n");
+        r.write("h", "h is a file\n");
+        let second = r.commit_all().await;
+        for to in [Some(second.as_str()), None] {
+            assert_eq!(
+                r.rows(&first, to).await,
+                [
+                    "added g/x +1 -0",
+                    "added g/y +1 -0",
+                    "added h +1 -0",
+                    "deleted g +0 -1",
+                    "deleted h/x +0 -1",
+                ]
+            );
+            for (path, tail) in [("g", "-g\n"), ("h", "+h is a file\n"), ("g/x", "+new\n")] {
+                let text = r.diff(&first, to, path).await.text;
+                assert_eq!(text.matches("diff --git ").count(), 1, "{path}: {text}");
+                assert!(text.ends_with(tail), "{path}: {text}");
+            }
+        }
+    }
+
+    /// A picture in the folder that took the file's place says nothing about the file.
+    #[tokio::test]
+    async fn a_text_file_outside_ascii_that_became_a_folder_opens_as_text() {
+        // Windows takes no name with a quote in it.
+        let names: &[&str] = match cfg!(windows) {
+            true => &["caf\u{e9}"],
+            false => &["caf\u{e9}", "caf\u{e9}\"", "caf\""],
+        };
+        for name in names {
+            let r = RangeRepo::new(&[]).await;
+            r.write(name, "words\n");
+            let first = r.commit_all().await;
+            r.git(&["rm", "-q", name]).await;
+            r.write(&format!("{name}/image.bin"), b"\0\x01\0");
+            r.write(&format!("{name}/notes.txt"), "other\n");
+            let second = r.commit_all().await;
+            let gone = r.diff(&first, Some(&second), name).await;
+            assert!(!gone.is_binary, "{}", gone.text);
+            assert!(gone.text.ends_with("-words\n"), "{}", gone.text);
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_row_is_not_listed_as_untracked_again() {
+        let listed = ["a b", "sub/"].map(String::from).into();
+        assert_eq!(
+            without_listed("a\0a b\0sub/\0sub/x\0z\0", &listed),
+            "a\0sub/x\0z\0"
+        );
+        assert_eq!(without_listed("", &listed), "");
+    }
+
+    /// A folder reached through a link outside the repository is never read.
+    #[tokio::test]
+    async fn a_link_to_a_folder_outside_is_not_read() {
+        let r = RangeRepo::new(&[]).await;
+        let first = r.commit().await;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("null"), "outside text\n").unwrap();
+        let link = r.tmp.path().join("ln");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        // Without the right to create links there is nothing to read.
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(outside.path(), &link).is_err() {
+            return;
+        }
+        let path = r.files(&first, None).await[0].stat.path.clone();
+        assert_eq!(path, "ln");
+        assert_eq!(r.diff(&first, None, "ln").await.text, "");
+    }
+
+    /// A touched binary file that didn't change stays off the list whatever
+    /// `diff.autoRefreshIndex` says.
+    #[tokio::test]
+    async fn a_touched_binary_is_not_a_change() {
+        let r = RangeRepo::new(&[]).await;
+        r.write("same.dat", b"\0same");
+        let first = r.commit_all().await;
+        r.git(&["config", "diff.autoRefreshIndex", "false"]).await;
+        touch(&r.tmp.path().join("same.dat"));
+        assert!(r.rows(&first, None).await.is_empty());
     }
 }

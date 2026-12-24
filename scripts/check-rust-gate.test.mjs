@@ -2268,7 +2268,7 @@ function pinTimeouts(text) {
   );
   assert.equal(
     get(jobOf(text, "test"), "timeout-minutes", "job test").value,
-    "45",
+    "75",
   );
 }
 
@@ -2523,9 +2523,9 @@ test("P6 both path filters list every identity member and no exclusion", () => {
   );
 });
 
-test("P7 job timeouts: gate 10, test 45", () => {
+test("P7 job timeouts: gate 10, test 75", () => {
   pinTimeouts(WORKFLOW);
-  const broken = swap(WORKFLOW, "\n    timeout-minutes: 45\n", "\n");
+  const broken = swap(WORKFLOW, "\n    timeout-minutes: 75\n", "\n");
   assert.throws(() => pinTimeouts(broken));
 });
 
@@ -2914,8 +2914,8 @@ test("the P-pin reader throws on a missing or duplicated job, step id or key", (
       inJob(WORKFLOW, "test", (body) =>
         swap(
           body,
-          "\n    timeout-minutes: 45\n",
-          twice("\n    timeout-minutes: 45\n"),
+          "\n    timeout-minutes: 75\n",
+          twice("\n    timeout-minutes: 75\n"),
         ),
       ),
       testJob,
@@ -3136,8 +3136,8 @@ test("P11 the rustfmt step runs on the one matrix row that sets fmt", () => {
     [
       swap(
         WORKFLOW,
-        "    timeout-minutes: 45\n",
-        '    timeout-minutes: 45\n    env:\n      RUSTFMT: "true"\n',
+        "    timeout-minutes: 75\n",
+        '    timeout-minutes: 75\n    env:\n      RUSTFMT: "true"\n',
       ),
       /job test env/,
     ],
@@ -3148,8 +3148,8 @@ test("P11 the rustfmt step runs on the one matrix row that sets fmt", () => {
     [
       swap(
         WORKFLOW,
-        "    timeout-minutes: 45\n",
-        "    timeout-minutes: 45\n    defaults:\n      run:\n        shell: bash\n",
+        "    timeout-minutes: 75\n",
+        "    timeout-minutes: 75\n    defaults:\n      run:\n        shell: bash\n",
       ),
       /job test defaults/,
     ],

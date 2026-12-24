@@ -570,8 +570,7 @@ function mathLength(v, token, cap) {
       at++;
       ws();
     }
-    if (toks[at] !== ")" || types.length < lo || types.length > hi)
-      return null;
+    if (toks[at] !== ")" || types.length < lo || types.length > hi) return null;
     at++;
     depth--;
     return name === "sign" ? "N" : types[0];
@@ -626,7 +625,8 @@ function mathLength(v, token, cap) {
     return a;
   };
   const first = toks[0];
-  if (first === undefined || first === "(" || !first.endsWith("(")) return false;
+  if (first === undefined || first === "(" || !first.endsWith("("))
+    return false;
   return fn() === "L" && at === toks.length;
 }
 const SIZE =
@@ -3361,8 +3361,7 @@ const consistent = (ctx, node, set) => {
   );
 };
 /** `consistent`'s worlds that are a box (`boxesOf`). */
-const agreeing = (ctx, node, set) =>
-  boxesOf(set, consistent(ctx, node, set));
+const agreeing = (ctx, node, set) => boxesOf(set, consistent(ctx, node, set));
 
 /** The slots beside `node` in `slots`, expanded through transparent nodes;
  *  `path` holds the node and the transparent nodes climbed. The expression
@@ -3699,11 +3698,7 @@ const MOUNTS = {
   prCommit: "src/features/pulls/RemotePrView.tsx <PrCommitDetail>",
   // PrCommitDetail's placeholders sit in its scrolling column, which a rigid
   // fill can overflow without being cut off, so they never flag.
-  // SessionChanges' own sits in a `contents` wrapper beside its strip.
-  placeholder: [
-    "src/features/compare/BranchDiffView.tsx <DiffPlaceholder>",
-    "src/features/sessions/SessionView.tsx <DiffPlaceholder>",
-  ],
+  placeholder: ["src/features/compare/BranchDiffView.tsx <DiffPlaceholder>"],
 };
 
 test("NC0: with both roots unfixed the scan names exactly their mounts", {
@@ -3723,7 +3718,7 @@ test("NC1: PrCommitDetail's root back on h-full beside an in-flow sibling flags 
   ]);
 });
 
-test("NC2: DiffPlaceholder's root without min-h-0 or its scroll flags its BranchDiffView and SessionView mounts", {
+test("NC2: DiffPlaceholder's root without min-h-0 or its scroll flags its BranchDiffView mount", {
   skip: scanSkip,
 }, () => {
   assert.deepEqual(findingsOf(swapped(PLACEHOLDER_ROOT)), MOUNTS.placeholder);
@@ -6541,8 +6536,13 @@ test("F39: the stylesheet package lookup ends at every root", () => {
   };
   // A miss probes the root too: `/`, a drive's `C:/`, a share's
   // `//srv/share/`.
-  const posixMiss = ["/home/u/repo/src", "/home/u/repo", "/home/u", "/home", ""]
-    .map(pkg);
+  const posixMiss = [
+    "/home/u/repo/src",
+    "/home/u/repo",
+    "/home/u",
+    "/home",
+    "",
+  ].map(pkg);
   const driveMiss = ["C:/u/repo/src", "C:/u/repo", "C:/u", "C:"].map(pkg);
   const shareMiss = ["//srv/share/repo", "//srv/share"].map(pkg);
   const POSIX = ["/home/u/repo/src", posix.dirname, posixMiss];
@@ -6628,7 +6628,10 @@ test("F41: a merge callee reads by its import's path and its binding's scope", {
       ],
       // A binding of the name shadows the merge only inside its own scope.
       [CN + host(B), "passes"],
-      [CN + "function other(cn: string) {\n  return cn;\n}\n" + host(B), "passes"],
+      [
+        CN + "function other(cn: string) {\n  return cn;\n}\n" + host(B),
+        "passes",
+      ],
       [
         CN +
           "const pick = () => {\n  const cn = (a: string) => a;\n  return cn;\n};\n" +
@@ -6703,7 +6706,10 @@ test("F42: a merge call in a test, a template's forward and a `${...}` literal e
       [paneMount("min-h-0", 'cn("h-full", `${className}`)'), "passes"],
       [paneMount("min-h-0", "`h-full ${className}`"), "passes"],
       [
-        paneMount("overflow-x-auto", "`h-full overflow-y-visible ${className}`"),
+        paneMount(
+          "overflow-x-auto",
+          "`h-full overflow-y-visible ${className}`",
+        ),
         "passes",
       ],
       [paneMount("min-h-0", 'cn("h-full", `${(className)}`)'), "passes"],
@@ -6737,7 +6743,8 @@ test("F43: a reference a rigid group's tags read in one function is one conditio
   const HEADER = '      <header className="border-b">title</header>\n';
   const TAG = '<header className="border-b">title</header>';
   const COLUMN = 'className="flex h-full min-h-0 flex-col"';
-  const n1 = CN + host('<div className={cn("h-full", open && "min-h-0")}>b</div>');
+  const n1 =
+    CN + host('<div className={cn("h-full", open && "min-h-0")}>b</div>');
   const slot = (e) => n1.replace(HEADER, `      {${e}}\n`);
   const header = (e) =>
     n1.replace('<header className="border-b">', `<header className={${e}}>`);
@@ -6861,7 +6868,8 @@ test("F43: a reference a rigid group's tags read in one function is one conditio
   assert.throws(
     () => check(cap),
     (e) =>
-      e instanceof ScanError && /shares more than 10 conditions/.test(e.message),
+      e instanceof ScanError &&
+      /shares more than 10 conditions/.test(e.message),
   );
   // A function nested in the tree (a `.map` callback) runs once per item,
   // so a reference read there never correlates across the group.

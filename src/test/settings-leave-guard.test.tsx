@@ -3,6 +3,7 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsScreen } from "@/features/settings/SettingsScreen";
+import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import {
   type AppSettings,
   loadSettings,
@@ -195,6 +196,24 @@ describe("Settings leave guard", () => {
     await waitFor(() => expect(view()).toBe("help"));
   });
 
+  // A move the prompt resumes lands while its element is still open, so a landing
+  // tells it from any other dialog by its marker.
+  it("the prompt is the one open dialog a landing's check leaves out", async () => {
+    const user = await openSettings();
+    expect(anyOpenModal()).toBe(false);
+    await makeDirty(user);
+    await user.keyboard("{Escape}");
+    await prompt();
+    expect(anyOpenModal()).toBe(true);
+    expect(anyOpenModal({ ignoreLeavePrompt: true })).toBe(false);
+    const other = document.createElement("div");
+    other.setAttribute("data-slot", "dialog-content");
+    other.setAttribute("data-open", "");
+    document.body.append(other);
+    expect(anyOpenModal({ ignoreLeavePrompt: true })).toBe(true);
+    other.remove();
+  });
+
   // SettingsScreen's onSubmit catch and finally (a failed Save never leaves);
   // scan header L9-11. The write is held so the test sees it in flight, then
   // fails it inside act, so the post-state is read after the failure settled.
@@ -223,5 +242,46 @@ describe("Settings leave guard", () => {
     expect(view()).toBe("settings");
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByText("You have unsaved changes")).toBeInTheDocument();
+  });
+});
+
+describe("Settings → General", () => {
+  it("offers the fast-forward of other branches after auto-fetch, off, and saves it", async () => {
+    const user = await openSettings();
+    const label = "Fast-forward other branches after a fetch or pull";
+    const boxes = screen.getAllByRole("checkbox");
+    const box = screen.getByRole("checkbox", { name: label });
+    const autoFetch = screen.getByRole("checkbox", {
+      name: "Automatically fetch from your remotes",
+    });
+    expect(boxes.indexOf(box)).toBe(boxes.indexOf(autoFetch) + 1);
+    expect(box).not.toBeChecked();
+    expect(
+      screen.getByText(
+        "Branches that track a remote branch of the same name and are only behind it move up to it. Branches checked out in any worktree, branches with commits of their own, and agent session branches stay where they are.",
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(box);
+    expect(box).toBeChecked();
+    await user.click(screen.getByRole("button", { name: /Save changes/ }));
+    await waitFor(() => expect(saveSettingsMerged).toHaveBeenCalledTimes(1));
+    expect(
+      vi.mocked(saveSettingsMerged).mock.calls[0][0].fastForwardBehind,
+    ).toBe(true);
+  });
+
+  it("leaves agent sessions out of that toggle's hint while AI features are hidden", async () => {
+    const user = await openSettings();
+    const lead =
+      "Branches that track a remote branch of the same name and are only behind it move up to it.";
+    const hint = () => screen.getByText((text) => text.startsWith(lead));
+    expect(hint()).toHaveTextContent("agent session branches");
+    await user.click(
+      screen.getByRole("checkbox", { name: "Hide AI features" }),
+    );
+    expect(hint().textContent).toBe(
+      `${lead} Branches checked out in any worktree and branches with commits of their own stay where they are.`,
+    );
   });
 });

@@ -30,6 +30,7 @@ import { AutomationsSection } from "@/features/automations/AutomationsSection";
 import { repoOpenWatermark } from "@/features/repository/useOpenRepoByPath";
 import { presentError } from "@/lib/error-summary";
 import { useAppForm } from "@/lib/form";
+import { LEAVE_PROMPT_ATTR } from "@/lib/hotkeys/open-modal";
 import {
   notificationsSignature,
   useNotificationsDraft,
@@ -41,6 +42,7 @@ import {
   useSaveSettings,
   useSettings,
 } from "@/lib/settings/queries";
+import { isStandIn, overStored } from "@/lib/settings/stand-in";
 import { type ConfirmRequest, useConfirm } from "@/lib/stores/confirm";
 import { SETTINGS_ANCHOR_PANEL, useUiStore } from "@/lib/stores/ui";
 import { toastComposedError } from "@/lib/toast";
@@ -289,7 +291,8 @@ export function SettingsScreen() {
 
   const form = useAppForm({
     ...settingsFormOpts,
-    onSubmit: async ({ value }) => {
+    onSubmit: async ({ value: pressed }) => {
+      let value = pressed;
       saveLock.current = true;
       setSaveLocked(true);
       try {
@@ -314,6 +317,12 @@ export function SettingsScreen() {
           });
           return;
         }
+        // A draft made on a stand-in for unread settings holds defaults that the
+        // write left out, so from here on what was saved counts.
+        const committed = queryClient.getQueryData<AppSettings>(
+          settingsKeys.settings,
+        );
+        if (isStandIn(value) && committed) value = toDraft(committed);
         // keepDefaultValues everywhere we reset-with-values: otherwise reset
         // rewrites the form's defaultValues and the per-render options sync
         // (which still sees settingsFormOpts' static defaults) clobbers the
@@ -324,7 +333,7 @@ export function SettingsScreen() {
           resetsAfterSave({
             discarded: discards.current !== discardsAtPress,
             current: form.state.values,
-            written: value,
+            written: pressed,
           })
         )
           form.reset(value, { keepDefaultValues: true });
@@ -419,6 +428,18 @@ export function SettingsScreen() {
       setFormSeeded(true);
       mcpBaseline.current = settings.data.mcpServers;
       form.reset(toDraft(settings.data), { keepDefaultValues: true });
+      return;
+    }
+    // The file could be read at last: what the user changed so far, over it.
+    if (
+      settings.data &&
+      isStandIn(form.state.values) &&
+      !isStandIn(settings.data)
+    ) {
+      mcpBaseline.current = settings.data.mcpServers;
+      form.reset(toDraft(overStored(form.state.values, settings.data)), {
+        keepDefaultValues: true,
+      });
     }
   }, [settings.data, form]);
 
@@ -913,7 +934,7 @@ export function SettingsScreen() {
           if (!open) focusRailIfDropped();
         }}
       >
-        <DialogContent>
+        <DialogContent {...{ [LEAVE_PROMPT_ATTR]: "" }}>
           <DialogHeader>
             <DialogTitle>Unsaved changes</DialogTitle>
             <DialogDescription>

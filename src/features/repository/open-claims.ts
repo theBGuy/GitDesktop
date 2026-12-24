@@ -7,8 +7,10 @@
  * land first and retire the newer one through the epoch check; numbering the
  * requests keeps the latest the winner. Every request takes its place from one
  * counter, and `latest` is the place of the newest CLAIMED one, so a reserved
- * place that never claims retires nothing. Opens made outside it aren't
- * numbered: they retire pending ones through the epoch instead.
+ * place that never claims retires nothing. A request that can claim only later
+ * reserves at the request and claims that place: a fresh one would outrank every
+ * request made in between. Opens made outside it aren't numbered: they retire
+ * pending ones through the epoch instead.
  */
 export function createOpenClaims(getEpoch: () => number) {
   let issued = 0;
@@ -41,6 +43,26 @@ export function createOpenClaims(getEpoch: () => number) {
       const seen = latest;
       const epoch = getEpoch();
       return () => latest === seen && getEpoch() === epoch;
+    },
+    /** Takes a place at the REQUEST like `reserve`, for a request whose wait a
+     *  navigation must not retire. `stands` fails only once an open requested
+     *  later is claimed, and `unmoved` once the epoch moved since the request.
+     *  `claim` is null once it no longer stands, else it claims that place and
+     *  returns the check `claim` returns, its epoch read at the CLAIM. */
+    reserveOrder: () => {
+      const request = ++issued;
+      const requestEpoch = getEpoch();
+      const stands = () => latest <= request;
+      return {
+        stands,
+        unmoved: () => getEpoch() === requestEpoch,
+        claim: (): (() => boolean) | null => {
+          if (!stands()) return null;
+          latest = request;
+          const epoch = getEpoch();
+          return () => request === latest && getEpoch() === epoch;
+        },
+      };
     },
     /** Claims an open at its REQUEST, ignoring the epoch: the check fails only
      *  once a newer open is claimed, for a caller whose wait a re-selection of

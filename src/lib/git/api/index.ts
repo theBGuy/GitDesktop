@@ -18,6 +18,7 @@ export * from "./history";
 export * from "./insights";
 export * from "./issues";
 export * from "./labels";
+export * from "./launch";
 export * from "./mcp";
 export * from "./oplog";
 export * from "./pr-actions";

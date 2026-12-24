@@ -5,7 +5,7 @@
 // CALL_SITES reads that one clamped index for the marker, Enter and the scroll
 // effect, and that each arrow arm steps the stored value via the helper; and,
 // in SITE_PINS, the per-site variants of that wiring (a composite option count,
-// RepoList's -1 sentinel, the composer's wrap stepping).
+// RepoList's -1 sentinel, the `/` list's wrap stepping).
 //
 // Not testable here: the live render and dispatch (which row the user sees marked,
 // what Enter runs, scroll-into-view). Those need the running app; the shape pins
@@ -148,10 +148,9 @@ for (const file of CALL_SITES) {
 }
 
 // Pickers the uniform pins above can't read (a composite option count, a -1
-// "no cursor" sentinel, wrap stepping, two cursors in one file) are pinned per
-// site. Those reads mask comments and string text (maskNonCode), so a pinned
-// token there can neither satisfy nor trip a pin; the two aria-id pins read the
-// raw source, since masking also blanks a template's static text.
+// "no cursor" sentinel, wrap stepping) are pinned per site. Those reads mask
+// comments and string text (maskNonCode), so a pinned token there can neither
+// satisfy nor trip a pin.
 const readRaw = (rel) =>
   readFileSync(new URL(`../${rel}`, import.meta.url), "utf8");
 const mask = (src) => maskNonCode(src, true);
@@ -440,201 +439,92 @@ const SITE_PINS = [
     ],
   },
   {
-    file: "src/features/sessions/SessionComposer.tsx",
+    file: "src/features/agent/composer/MessageBox.tsx",
     view: (masked) => masked,
-    probeBefore: "const mentionActive =",
+    probeBefore: "const active = clampHighlight(slashIndex, commands.length);",
     pins: [
-      {
-        name: "the @ cursor is the one clamped index",
-        check: has(
-          flexRe(
-            "const mentionActive = clampHighlight(mentionIndex, matches.length);",
-          ),
-        ),
-        mutant: [
-          "clampHighlight(mentionIndex, matches.length)",
-          "Math.min(mentionIndex, matches.length - 1)",
-        ],
-        extraMutants: [
-          [
-            "const mentionActive = clampHighlight(mentionIndex, matches.length);",
-            "const mentionActive = mentionIndex; void clampHighlight(mentionIndex, matches.length);",
-          ],
-        ],
-      },
       {
         name: "the / cursor is the one clamped index",
         check: has(
-          flexRe(
-            "const slashActive = clampHighlight(slashIndex, slashMatches.length);",
-          ),
+          flexRe("const active = clampHighlight(slashIndex, commands.length);"),
         ),
         mutant: [
-          "clampHighlight(slashIndex, slashMatches.length)",
-          "Math.min(slashIndex, slashMatches.length - 1)",
+          "clampHighlight(slashIndex, commands.length)",
+          "Math.min(slashIndex, commands.length - 1)",
         ],
         extraMutants: [
           [
-            "const slashActive = clampHighlight(slashIndex, slashMatches.length);",
-            "const slashActive = slashIndex; void clampHighlight(slashIndex, slashMatches.length);",
+            "const active = clampHighlight(slashIndex, commands.length);",
+            "const active = slashIndex; void clampHighlight(slashIndex, commands.length);",
           ],
         ],
       },
       {
-        name: "@ Enter inserts the clamped row",
-        check: has(flexRe("insertMention(matches[mentionActive])")),
+        name: "Enter and Tab take the clamped row",
+        check: has(flexRe("pickCommand(commands[active])")),
         mutant: [
-          "insertMention(matches[mentionActive])",
-          "insertMention(matches[mentionIndex])",
+          "pickCommand(commands[active])",
+          "pickCommand(commands[slashIndex])",
         ],
       },
       {
-        name: "/ Enter completes the clamped row",
-        check: has(flexRe("selectSlash(slashMatches[slashActive])")),
-        mutant: [
-          "selectSlash(slashMatches[slashActive])",
-          "selectSlash(slashMatches[slashIndex])",
-        ],
-      },
-      {
-        name: "/ ArrowDown wraps from the clamped cursor",
+        name: "the arrows wrap from the clamped cursor",
         check: has(
-          flexRe("setSlashIndex((slashActive + 1) % slashMatches.length"),
-        ),
-        mutant: ["(slashActive + 1)", "(slashIndex + 1)"],
-      },
-      {
-        name: "/ ArrowUp wraps from the clamped cursor",
-        check: has(
-          flexRe(
-            "setSlashIndex((slashActive - 1 + slashMatches.length) % slashMatches.length",
-          ),
+          flexRe("setSlashIndex((active + (isUp ? length - 1 : 1)) % length)"),
         ),
         mutant: [
-          "(slashActive - 1 + slashMatches.length)",
-          "(slashIndex - 1 + slashMatches.length)",
+          "setSlashIndex((active + (isUp",
+          "setSlashIndex((slashIndex + (isUp",
         ],
       },
       {
-        name: "@ ArrowDown wraps from the clamped cursor",
-        check: has(
-          flexRe("setMentionIndex((mentionActive + 1) % matches.length"),
-        ),
-        mutant: ["(mentionActive + 1)", "(mentionIndex + 1)"],
+        name: "the marker reads the clamped index",
+        check: has(/active=\{\s*active\s*\}/),
+        mutant: ["active={active}", "active={slashIndex}"],
       },
       {
-        name: "@ ArrowUp wraps from the clamped cursor",
+        name: "the aria id names the clamped row, and none on an empty list",
         check: has(
-          flexRe(
-            "setMentionIndex((mentionActive - 1 + matches.length) % matches.length",
-          ),
+          flexRe("active < 0 ? undefined : slashOptionId(listId, active)"),
         ),
         mutant: [
-          "(mentionActive - 1 + matches.length)",
-          "(mentionIndex - 1 + matches.length)",
+          "slashOptionId(listId, active)",
+          "slashOptionId(listId, slashIndex)",
+        ],
+        extraMutants: [
+          ["active < 0 ? undefined : slashOptionId", "slashOptionId"],
         ],
       },
       {
-        name: "the @ marker reads the clamped index",
-        check: has(/index=\{\s*mentionActive\s*\}/),
-        mutant: ["index={mentionActive}", "index={mentionIndex}"],
-      },
-      {
-        name: "the / marker reads the clamped index",
-        check: has(/index=\{\s*slashActive\s*\}/),
-        mutant: ["index={slashActive}", "index={slashIndex}"],
-      },
-      {
-        name: "the @ aria id names the clamped row (raw source)",
-        raw: true,
-        check: (source) =>
-          assert.ok(source.includes("session-mention-${mentionActive}")),
+        name: "no read, marker or aria id from the stored value",
+        check: hasNot(
+          /\[\s*slashIndex\s*\]|active=\{\s*slashIndex\s*\}|slashOptionId\(\s*\w+\s*,\s*slashIndex\s*\)/,
+        ),
         mutant: [
-          "session-mention-${mentionActive}",
-          "session-mention-${mentionIndex}",
+          "pickCommand(commands[active])",
+          "pickCommand(commands[slashIndex])",
+        ],
+        extraMutants: [
+          ["active={active}", "active={slashIndex}"],
+          [
+            "slashOptionId(listId, active)",
+            "slashOptionId(listId, slashIndex)",
+          ],
         ],
       },
       {
-        name: "the / aria id names the clamped row (raw source)",
-        raw: true,
-        check: (source) =>
-          assert.ok(source.includes("session-slash-${slashActive}")),
-        mutant: ["session-slash-${slashActive}", "session-slash-${slashIndex}"],
-      },
-      // Masked companions to the two raw pins above, which a comment carrying
-      // the id text would satisfy: the interpolation itself must be code.
-      {
-        name: "the @ aria id interpolates the clamped index once",
-        check: countIs(/\$\{\s*mentionActive\s*\}/, 1, "one ${mentionActive}"),
-        mutant: [
-          "session-mention-${mentionActive}",
-          "session-mention-${mentionIndex}",
-        ],
-      },
-      {
-        name: "the / aria id interpolates the clamped index once",
-        check: countIs(/\$\{\s*slashActive\s*\}/, 1, "one ${slashActive}"),
-        mutant: ["session-slash-${slashActive}", "session-slash-${slashIndex}"],
-      },
-      {
-        name: "no @ read indexed by the stored value",
-        check: hasNot(/matches\s*\[\s*mentionIndex\s*\]/),
-        mutant: [
-          "insertMention(matches[mentionActive])",
-          "insertMention(matches[mentionIndex])",
-        ],
-      },
-      {
-        name: "no / read indexed by the stored value",
-        check: hasNot(/slashMatches\s*\[\s*slashIndex\s*\]/),
-        mutant: [
-          "selectSlash(slashMatches[slashActive])",
-          "selectSlash(slashMatches[slashIndex])",
-        ],
-      },
-      {
-        name: "no @ aria id from the stored value",
-        check: hasNot(/\$\{\s*mentionIndex\s*\}/),
-        mutant: [
-          "session-mention-${mentionActive}",
-          "session-mention-${mentionIndex}",
-        ],
-      },
-      {
-        name: "no / aria id from the stored value",
-        check: hasNot(/\$\{\s*slashIndex\s*\}/),
-        mutant: ["session-slash-${slashActive}", "session-slash-${slashIndex}"],
-      },
-      {
-        name: "no @ marker from the stored value",
-        check: hasNot(/index=\{\s*mentionIndex\s*\}/),
-        mutant: ["index={mentionActive}", "index={mentionIndex}"],
-      },
-      {
-        name: "no / marker from the stored value",
-        check: hasNot(/index=\{\s*slashIndex\s*\}/),
-        mutant: ["index={slashActive}", "index={slashIndex}"],
-      },
-      {
-        // Scoped to the two setters: a functional updater or arithmetic on the
-        // stored index there steps from the raw value, not the clamped cursor.
+        // A functional updater or arithmetic on the stored index steps from the
+        // raw value, not the clamped cursor.
         name: "no wrap from a raw stored value",
         check: hasNot(
-          /set(?:Mention|Slash)Index\(\s*(?:(?:\(\s*\w*\s*\)|\w+)\s*=>|\(?\s*(?:mentionIndex|slashIndex)\s*[+-])/,
+          /setSlashIndex\(\s*(?:(?:\(\s*\w*\s*\)|\w+)\s*=>|\(*\s*slashIndex\s*[+-])/,
         ),
         mutant: [
-          "setSlashIndex((slashActive + 1) % slashMatches.length)",
-          "setSlashIndex((i) => (i + 1) % slashMatches.length)",
+          "setSlashIndex((active + (isUp",
+          "setSlashIndex((slashIndex + (isUp",
         ],
         extraMutants: [
-          [
-            "setSlashIndex((slashActive + 1) % slashMatches.length)",
-            "setSlashIndex((slashIndex + 1) % slashMatches.length)",
-          ],
-          [
-            "setMentionIndex((mentionActive + 1) % matches.length)",
-            "setMentionIndex(mentionIndex + 1)",
-          ],
+          ["setSlashIndex((active + (isUp", "setSlashIndex((i) => (i + (isUp"],
         ],
       },
     ],
@@ -649,9 +539,8 @@ const PROBE_TOKENS = [
   "stepHighlight(activeIndex, optionCount, 1)",
   "[activeIndex] x === activeIndex activeIndex >= 0 Math.min(activeIndex, 1)",
   "`${activeIndex}` visible[highlight] ?? (q ? visible[0] : undefined)",
-  "matches[mentionIndex] slashMatches[slashIndex] ${mentionIndex} ${slashIndex}",
-  "index={mentionIndex} index={slashIndex} ${mentionActive} ${slashActive}",
-  "setSlashIndex((i) => (i + 1)) setMentionIndex((mentionIndex + 1)) pin probe",
+  "commands[slashIndex] active={slashIndex} slashOptionId(listId, slashIndex)",
+  "setSlashIndex((i) => (i + 1)) setSlashIndex((slashIndex + 1)) pin probe",
 ].join(" ");
 const PROBES = {
   comment: `// ${PROBE_TOKENS}\n`,

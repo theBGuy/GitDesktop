@@ -11,7 +11,13 @@ export type AnalyticsEvent =
   | {
       name: "repo_opened";
       properties: {
-        source: "recent" | "clone" | "create" | "picker" | "relocate";
+        source:
+          | "recent"
+          | "clone"
+          | "create"
+          | "picker"
+          | "relocate"
+          | "terminal";
       };
     }
   | {

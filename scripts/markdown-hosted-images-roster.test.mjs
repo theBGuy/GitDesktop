@@ -77,6 +77,11 @@ const EXCLUDED = [
     reason: "AI review output",
   },
   {
+    file: "src/features/agent/conversation/items/TextItem.tsx",
+    snippet: "{gated}",
+    reason: "agent output",
+  },
+  {
     file: "src/features/pulls/ThoughtsDisclosure.tsx",
     snippet: "{thoughts}",
     reason: "AI output",
@@ -173,22 +178,7 @@ const EXCLUDED = [
     reason: "AI output",
   },
   {
-    file: "src/features/research/ResearchView.tsx",
-    snippet: "{turn.text}",
-    reason: "AI output",
-  },
-  {
-    file: "src/features/research/ResearchView.tsx",
-    snippet: "{text}",
-    reason: "AI output",
-  },
-  {
-    file: "src/features/sessions/AgentTranscript.tsx",
-    snippet: "{seg.text}",
-    reason: "agent output",
-  },
-  {
-    file: "src/features/sessions/AgentNarration.tsx",
+    file: "src/features/agent/conversation/items/AgentNarration.tsx",
     snippet: "{text}",
     reason: "agent output",
   },
@@ -320,6 +310,11 @@ const EDITOR_SITES = [
   },
   { file: "src/features/pulls/RemotePrView.tsx", tag: "EditTitleBodyDialog" },
   { file: "src/features/conversations/Thread.tsx", tag: "CommentEditor" },
+  {
+    file: "src/features/agent/panel/NoteViews.tsx",
+    tag: "CommentEditor",
+    without: "a plain text box of the same name, which draws no Markdown",
+  },
   {
     file: "src/features/issues/CreateIssueDialog.tsx",
     tag: "field.MarkdownField",

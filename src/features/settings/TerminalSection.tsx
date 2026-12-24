@@ -17,6 +17,7 @@ import { withForm } from "@/lib/form";
 import { detectTerminals } from "@/lib/git/api";
 import { isWindows, type Platform, platform } from "@/lib/hotkeys/binding";
 import { settingsFormOpts } from "./settings-form";
+import { TerminalCommandRow } from "./TerminalCommandRow";
 
 const DEFAULT = "__default__";
 const CUSTOM = "__custom__";
@@ -211,16 +212,19 @@ export const TerminalSection = withForm({
             {missingPathToken && (
               <p
                 role="status"
-                className="flex items-center gap-1 text-xs text-warning"
+                className="flex items-start gap-1 text-xs text-warning"
               >
-                <WarningCircleIcon className="size-3.5 shrink-0" />
-                No <code className="font-mono">{"{path}"}</code> in the command
-                — it will start in the repository directory without receiving
-                the path as an argument.
+                <WarningCircleIcon className="mt-px size-3.5 shrink-0" />
+                <span className="min-w-0">
+                  No <code className="font-mono">{"{path}"}</code> in the
+                  command — it will start in the repository directory without
+                  receiving the path as an argument.
+                </span>
               </p>
             )}
           </div>
         )}
+        <TerminalCommandRow />
       </section>
     );
   },

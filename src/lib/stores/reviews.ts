@@ -55,6 +55,7 @@ import {
   gitBranchTips,
   gitMergeBase,
   readRepoInstructions,
+  repoOriginPath,
   tipOf,
 } from "@/lib/git/api";
 import { FULL_OID_RE } from "@/lib/git/oid";
@@ -68,6 +69,7 @@ import {
   type RemoteLens,
 } from "@/lib/git/types";
 import { emitNotification } from "@/lib/notifications/emit";
+import { repoIdAtStart } from "@/lib/notifications/event-repo";
 import {
   reviewHistoryKey,
   reviewPartialKey,
@@ -545,6 +547,8 @@ function notifyReviewDone(
   mode: ReviewMode,
   ok: boolean,
   target: ReviewTarget,
+  /** What the run read as it began, each absent until its read answered. */
+  atStart: { repoId?: string; upstreamProject?: string },
   /** Failure reason (the one-line `presentError` summary), carried into the failed
    *  row's subtitle so the durable inbox record says WHY. Ignored on success. No
    *  Re-run action here (unlike automation): a manual re-fire closure would capture
@@ -574,11 +578,15 @@ function notifyReviewDone(
         detail: fullDetail,
         repoPath: target.repoPath,
         repoName: target.repoName,
+        ...(atStart.repoId ? { repoId: atStart.repoId } : {}),
         target: {
           type: "pr",
           kind: target.kind,
           ref: target.ref,
           lens: target.lens,
+          ...(atStart.upstreamProject
+            ? { upstreamProject: atStart.upstreamProject }
+            : {}),
         },
         // Mode and lens both key it: a security audit queues behind a general run on the
         // same target, and a fork's origin and upstream PRs share a number. Without
@@ -589,6 +597,21 @@ function notifyReviewDone(
     });
   } catch {
     // best-effort — a missed notification must never affect the review
+  }
+}
+
+/** The project an upstream pull request is in, "owner/name", for the review's
+ *  notice: the `upstream` remote can point elsewhere by the time the review ends.
+ *  Undefined for any other target and when the read fails, never a rejection. */
+async function readUpstreamProject(
+  target: ReviewTarget,
+): Promise<string | undefined> {
+  if (target.kind !== "remote" || target.lens !== "upstream") return undefined;
+  try {
+    const { path } = await repoOriginPath(target.repoPath, "upstream");
+    return path || undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -776,6 +799,8 @@ export async function startReview(
   // excepted: they read the forge by number); absent for a headless run whose
   // read failed.
   let snapshotHead: string | undefined;
+  // For both notices; what has not answered by then, the emit gate reads itself.
+  const atStart: { repoId?: string; upstreamProject?: string } = {};
   try {
     if (control.cancelled) return;
     // Wired before the first forge read, so a cancel rejects whichever read is
@@ -812,6 +837,13 @@ export async function startReview(
     // Agentic run: in repo-aware mode the reviewer explores (what it can
     // actually reach is worked out with the prompt below).
     const agenticRun = Boolean(ai.cliRepoAware);
+    // Beside the commit and never waited for: only the notice needs them.
+    void readUpstreamProject(target).then((project) => {
+      atStart.upstreamProject = project;
+    });
+    void repoIdAtStart(target.repoPath).then((id) => {
+      atStart.repoId = id;
+    });
     // The commit comes first, so the diff is read at it. A run that reads the
     // repository (its CLI workspace, or an HTTP run's tools) stops without one;
     // a diff-only run reads the diff unpinned and records no head.
@@ -1120,7 +1152,7 @@ export async function startReview(
       endedAt: Date.now(),
       recordId,
     });
-    notifyReviewDone(title, mode, true, target);
+    notifyReviewDone(title, mode, true, target, atStart);
     // Persist the finished review so the NEXT run can use it as soft context.
     // Best-effort.
     // The agentic run's narration, peeled off at settle — persisted as display-only
@@ -1180,6 +1212,7 @@ export async function startReview(
         mode,
         false,
         target,
+        atStart,
         trimmed ? presentError(e).summary : undefined,
         trimmed || undefined,
       );

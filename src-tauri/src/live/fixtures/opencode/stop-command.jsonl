@@ -1,0 +1,21 @@
+{"event":{"type":"session.inbox.enqueued","data":{"inboxID":"msg_1","sessionID":"ses_main","item":{"type":"user","payload":{"text":"hello"},"delivery":"steer"},"fromTheFuture":{"a":1}}}}
+{"event":{"type":"session.execution.started","data":{"sessionID":"ses_main"}}}
+{"event":{"type":"session.inbox.delivered","data":{"sessionID":"ses_main","inboxID":"msg_1"}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_2","started":1}}}
+{"event":{"type":"session.step.first-token","data":{"sessionID":"ses_main","assistantMessageID":"msg_2"}}}
+{"event":{"type":"session.tool.input.started","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_12_0","name":"shell"}}}
+{"event":{"type":"session.tool.input.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_12_0","text":""}}}
+{"event":{"type":"session.tool.called","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_12_0","input":{"command":"node -e \"setInterval(()=>console.log(1),300)//737373\""}}}}
+{"event":{"type":"session.step.streamed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2"}}}
+{"event":{"type":"permission.asked","data":{"id":"per_1","sessionID":"ses_main","action":"shell","resources":["node -e \"setInterval(()=>console.log(1),300)//737373\""],"save":["node *"],"source":{"type":"tool","messageID":"msg_2","id":"call_12_0"}}}}
+{"reply":{"method":"POST","path":"/api/session/ses_main/permission/per_1/reply","status":204,"body":null}}
+{"event":{"type":"permission.replied","data":{"sessionID":"ses_main","requestID":"per_1","reply":"once"}}}
+{"event":{"type":"shell.created","data":{"info":{"id":"sh_1","status":"running","command":"node -e \"setInterval(()=>console.log(1),300)//737373\"","cwd":"C:\\work\\app","shell":"C:\\Program Files\\PowerShell\\7\\pwsh.exe","metadata":{"sessionID":"ses_main","callID":"call_12_0"},"time":{"started":1}}}}}
+{"event":{"type":"session.tool.progress","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_12_0","metadata":{"shellID":"sh_1"}}}}
+{"reply":{"method":"POST","path":"/api/session/ses_main/interrupt","status":200,"body":{"interrupted":true}}}
+{"event":{"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"sh_1","sessionID":"ses_main","status":"cancelled","title":"node -e \"setInterval(()=>console.log(1),300)//737373\"","time":{"started":1,"completed":1},"shellID":"sh_1","command":"node -e \"setInterval(()=>console.log(1),300)//737373\""}}}}
+{"event":{"type":"session.tool.failed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_12_0","error":{"type":"tool.execution","message":"1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n1\n\n[full output saved to C:\\data\\shell\\1.out]\n\nCommand interrupted by the user (shell ID: sh_1); it is still being stopped."},"metadata":{"shellID":"sh_1","interrupted":true,"truncated":false,"notice":"[full output saved to C:\\data\\shell\\1.out]\n\nCommand interrupted by the user (shell ID: sh_1); it is still being stopped."}}}}
+{"event":{"type":"session.step.failed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","error":{"type":"aborted","message":"Step interrupted"},"tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0104,"files":[]}}}
+{"event":{"type":"session.usage.updated","data":{"sessionID":"ses_main","cost":0.11439999999999997,"tokens":{"input":11000,"output":220,"reasoning":0,"cache":{"read":0,"write":0}}}}}
+{"event":{"type":"session.execution.interrupted","data":{"sessionID":"ses_main","reason":"user"}}}
+{"event":{"type":"shell.exited","data":{"id":"sh_1","status":"killed"}}}

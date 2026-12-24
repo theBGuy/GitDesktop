@@ -476,15 +476,17 @@ export function PullRequestsPanel({
     // completion so the user gets a whole ladder instead of one read.
     holdPolls.current = 0;
     holdExemptNext.current = true;
-    // The four families go out CONCURRENTLY: `pr-ci` and `pr-mergeability` key
-    // on a digest of the rows they describe, so a refetch that raced the list
-    // caches under the outgoing key; `pr-review-state` keys on no rows and
-    // re-walks the forge from the filters.
+    // The families go out CONCURRENTLY: `pr-ci` and `pr-mergeability` key on a
+    // digest of the rows they describe, so a refetch that raced the list caches
+    // under the outgoing key; `pr-review-state` keys on no rows and re-walks the
+    // forge from the filters. `prs` is the by-branch lookup, which the header's
+    // pull request number reads.
     for (const queryKey of [
       repoKeys.prList(repoPath),
       repoKeys.prCi(repoPath),
       repoKeys.prMergeability(repoPath),
       repoKeys.prReviewState(repoPath),
+      ["repo", repoPath, "prs"],
     ])
       void queryClient
         .cancelQueries({ queryKey })

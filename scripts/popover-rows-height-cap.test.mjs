@@ -57,10 +57,6 @@ const ALLOWLIST = {
     rationale:
       "the view options popup's layout and zoom lists (fixed sets) and group-by fields (a project's few single-select fields); its views list is capped",
   },
-  "src/features/sessions/AgentPickers.tsx": {
-    count: 1,
-    rationale: "the user's own configured MCP servers, a short list",
-  },
 };
 
 /** Whether one tag's literal class tokens carry both the cap and the scroll. */

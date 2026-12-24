@@ -41,8 +41,8 @@ export function TerminalDisplayFailure({
   const live = useSyncExternalStore(subscribeTerminalDisplay, () =>
     terminalProcessLive(sessionId),
   );
-  // Safe centering and its own scroll: a short dock would otherwise push the
-  // block over the dock's header and clip Retry.
+  // Safe centering and its own scroll: a short pane would otherwise push the
+  // block over the pane's header and clip Retry.
   return (
     <div
       ref={ref}
