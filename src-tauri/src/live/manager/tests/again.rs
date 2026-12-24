@@ -7,6 +7,7 @@ use super::*;
 use crate::git::worktree::list_worktree_records;
 use crate::git::worktree::BranchCleanup;
 use crate::live::contract::{RemovingBy, Seen};
+use crate::live::ignored::{Ignored, Told};
 use crate::live::log::SYNCED;
 use crate::test_exec::write_executable;
 
@@ -349,6 +350,12 @@ async fn a_session_that_went_on_since_the_question_is_not_discarded() {
     assert!(!rig.dir(&id).exists() && !rig.dir(&side).exists());
 }
 
+/// What the page tells the user of, and hands back with the Keep.
+async fn told(rig: &Rig, id: &str) -> Option<Told> {
+    let Ignored { names, key, .. } = rig.manager.ignored(id).await.unwrap();
+    Some(Told { names, key })
+}
+
 #[tokio::test]
 async fn an_ignored_file_that_a_squash_leaves_is_asked_about() {
     let rig = ignoring().await;
@@ -364,8 +371,7 @@ async fn an_ignored_file_that_a_squash_leaves_is_asked_about() {
         .await;
     std::fs::write(at("known.log"), "x\n").unwrap();
     let made = hook(&rig, "post-commit", "echo mine > draft.log");
-    let known = vec!["known.log".to_string()];
-    let refused = rig.manager.keep(&id, true, Some(known.clone())).await;
+    let refused = rig.manager.keep(&id, true, told(&rig, &id).await).await;
     let AppError::AgentSession { code, message } = refused.unwrap_err() else {
         panic!("another refusal");
     };
@@ -376,13 +382,88 @@ async fn an_ignored_file_that_a_squash_leaves_is_asked_about() {
     assert!(at("draft.log").exists() && at("known.log").exists());
     let record = rig.logged(&id).record;
     assert!(!record.kept && record.removing_since.is_none());
-    let both = [known, vec!["draft.log".into()]].concat();
+    let both = told(&rig, &id).await;
     std::fs::remove_file(made).unwrap();
-    rig.manager.keep(&id, true, Some(both)).await.unwrap();
+    rig.manager.keep(&id, true, both).await.unwrap();
     assert!(!Path::new(&folder.path).exists());
     let range = format!("{}..{}", folder.base, folder.branch);
     let commits = git(&rig.repo, &["log", "--format=%s", &range]).await;
     assert_eq!(commits, "Do it");
+}
+
+const OTHERS: &str = "The files that Git ignores in this session's folder aren't the ones you were told of any more. No commit has them, and keeping the session would delete them.";
+
+/// None of them came for sure since the question: the last look can have counted it only.
+#[tokio::test]
+async fn no_ignored_file_is_called_new_that_may_not_be() {
+    let rig = ignoring().await;
+    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    let at = |number: usize| Path::new(&folder.path).join(format!("{number}.log"));
+    let refused = async |known| {
+        let refused = rig.manager.keep(&id, false, known).await;
+        match refused.unwrap_err() {
+            AppError::AgentSession { message, .. } => message,
+            other => panic!("{other}"),
+        }
+    };
+    for number in [10, 11] {
+        std::fs::write(at(number), "x\n").unwrap();
+    }
+    let two = told(&rig, &id).await;
+    std::fs::remove_file(at(11)).unwrap();
+    assert_eq!(refused(two.clone()).await, OTHERS, "one is gone");
+    std::fs::write(at(12), "x\n").unwrap();
+    let came = refused(two).await;
+    assert!(came.starts_with("12.log is in this session's"), "{came}");
+    for number in 11..35 {
+        std::fs::write(at(number), "x\n").unwrap();
+    }
+    let many = told(&rig, &id).await;
+    std::fs::remove_file(at(10)).unwrap();
+    assert_eq!(refused(many).await, OTHERS, "30.log was counted");
+}
+
+#[tokio::test]
+async fn ignored_files_that_are_all_gone_since_the_question_stop_no_keep() {
+    let rig = ignoring().await;
+    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    let draft = Path::new(&folder.path).join("draft.log");
+    std::fs::write(&draft, "x\n").unwrap();
+    let one = told(&rig, &id).await;
+    assert_eq!(one.as_ref().unwrap().names, ["draft.log"]);
+    std::fs::remove_file(draft).unwrap();
+    rig.manager.keep(&id, false, one).await.unwrap();
+    assert!(!Path::new(&folder.path).exists());
+}
+
+/// It comes after the twenty that are named, so no name says that it is there.
+#[tokio::test]
+async fn an_ignored_file_behind_the_named_ones_is_asked_about() {
+    let rig = ignoring().await;
+    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    let at = |name: &str| Path::new(&folder.path).join(name);
+    for number in 10..30 {
+        std::fs::write(at(&format!("{number}.log")), "x\n").unwrap();
+    }
+    hook(&rig, "post-commit", "echo mine > z.log");
+    git(&folder.path, &["commit", "--allow-empty", "-qm", "by hand"]).await;
+    std::fs::remove_file(at("z.log")).unwrap();
+    let twenty = told(&rig, &id).await;
+    assert_eq!(twenty.as_ref().unwrap().names.len(), 20);
+    let refused = rig.manager.keep(&id, true, twenty).await;
+    let AppError::AgentSession { code, message } = refused.unwrap_err() else {
+        panic!("another refusal");
+    };
+    assert_eq!(code, AgentSessionRefusal::IgnoredLeft);
+    assert_eq!(message, OTHERS);
+    assert!(at("z.log").exists() && at("10.log").exists());
+    assert!(!rig.logged(&id).record.kept);
+    let all = told(&rig, &id).await;
+    rig.manager.keep(&id, false, all).await.unwrap();
+    assert!(!Path::new(&folder.path).exists());
 }
 
 // ------------------------------------------------------------- a squash that fails

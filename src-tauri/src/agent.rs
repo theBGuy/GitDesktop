@@ -90,7 +90,7 @@ fn timeout_message(noun: &str, timeout: Duration, hint: bool) -> String {
 /// Which agent CLI to drive. Frontend sends `"claude"` / `"codex"` / `"copilot"` /
 /// `"opencode"` / `"antigravity"`. The first four run reviews (host) and sessions (host
 /// or container); Antigravity runs on the host only.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum AgentKind {
     Claude,
@@ -3216,14 +3216,15 @@ pub async fn agent_detect(kind: AgentKind, bin_path: Option<String>) -> AppResul
             unsupported: None,
         });
     };
-    look_at(unread_versions(), &binary, Instant::now(), || {
+    look_at(unread_versions(), kind, &binary, Instant::now(), || {
         detected(kind, &binary)
     })
     .await
 }
 
-/// Programs whose version couldn't be read, with what was found and when.
-type UnreadVersions = Mutex<HashMap<BinaryIdentity, (Instant, AgentInfo)>>;
+/// Programs whose version couldn't be read, with what was found and when. By agent too: two can
+/// be set to one program, and each asks it something else.
+type UnreadVersions = Mutex<HashMap<(AgentKind, BinaryIdentity), (Instant, AgentInfo)>>;
 
 fn unread_versions() -> &'static UnreadVersions {
     static UNREAD: OnceLock<UnreadVersions> = OnceLock::new();
@@ -3234,6 +3235,7 @@ fn unread_versions() -> &'static UnreadVersions {
 /// agents each time a new session is begun. A run always asks the program itself.
 async fn look_at<F, Fut>(
     unread: &UnreadVersions,
+    kind: AgentKind,
     binary: &Path,
     now: Instant,
     look: F,
@@ -3243,7 +3245,7 @@ where
     Fut: std::future::Future<Output = AppResult<AgentInfo>>,
 {
     // Before the look: one that is replaced meanwhile is another program.
-    let identity = binary_identity(binary);
+    let identity = binary_identity(binary).map(|id| (kind, id));
     let known = identity.as_ref().and_then(|id| {
         let unread = unread.lock().ok()?;
         let (at, info) = unread.get(id)?;
@@ -13797,7 +13799,7 @@ opencode/x-preview-f-free
         let start = Instant::now();
         let look = |after: u64, version: Option<&'static str>| {
             let now = start + Duration::from_secs(after);
-            look_at(&unread, &bin, now, move || async move {
+            look_at(&unread, AgentKind::Codex, &bin, now, move || async move {
                 Ok(AgentInfo {
                     found: true,
                     path: None,
@@ -13823,6 +13825,32 @@ opencode/x-preview-f-free
         // Installed again.
         std::fs::write(&bin, b"22").unwrap();
         assert_eq!(look(63, Some("3")).await.as_deref(), Some("3"));
+    }
+
+    #[tokio::test]
+    async fn an_unread_version_is_remembered_for_the_agent_that_asked() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bin = dir.path().join("agent");
+        std::fs::write(&bin, b"1").unwrap();
+        let (unread, now) = (UnreadVersions::default(), Instant::now());
+        let look = async |kind, refusal: Option<&str>| {
+            let found = AgentInfo {
+                found: true,
+                path: None,
+                version: None,
+                authed: AuthStatus::Unknown,
+                unsupported: refusal.map(str::to_string),
+            };
+            let looked = look_at(&unread, kind, &bin, now, || async { Ok(found) });
+            looked.await.unwrap().unsupported
+        };
+        let refused = Some("no opencode".to_string());
+        assert_eq!(look(AgentKind::Claude, None).await, None);
+        let first = look(AgentKind::Opencode, refused.as_deref()).await;
+        assert_eq!(first, refused);
+        // Each its own again, whatever another look would find.
+        assert_eq!(look(AgentKind::Claude, Some("another")).await, None);
+        assert_eq!(look(AgentKind::Opencode, None).await, refused);
     }
 
     /// The text of a page that isn't there, saved as a program.

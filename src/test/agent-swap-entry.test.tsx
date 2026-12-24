@@ -14,6 +14,7 @@ import { openNewSession, useBoxRequest } from "@/features/agent/store/entry";
 import { TabPanel } from "@/features/repository/TabPanel";
 import { type AgentKind, kindProvider } from "@/lib/ai/agent";
 import type { AppSettings } from "@/lib/settings/api";
+import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { composerClient } from "./fixtures/agent/composer-client";
 import {
@@ -71,23 +72,38 @@ function Tabs({ number, reason }: { number?: number; reason?: string }) {
 
 async function draw({
   found = true,
+  atPath,
   oid = "abc123",
   settings = {},
   ...props
 }: {
   /** Null = the first agent hasn't answered, and the others aren't there. */
   found?: boolean | null;
+  /** Whether Claude is at the program path in Settings. The others aren't there then. */
+  atPath?: boolean;
   oid?: string | null;
   settings?: Partial<AppSettings>;
   number?: number;
   reason?: string;
 } = {}) {
-  const client = composerClient(settings);
+  const cliPath = "C:/tools/claude.exe";
+  const { ai } = DEFAULT_SETTINGS;
+  const client = composerClient({
+    ...(atPath !== undefined && {
+      ai: { ...ai, provider: "claude-cli" as const, cliPath },
+    }),
+    ...settings,
+  });
   const fresh = { updatedAt: Date.now() + 1e9 };
+  client.setQueryData(
+    ["agent-detect", "claude-cli", cliPath],
+    { found: atPath },
+    fresh,
+  );
   for (const kind of found === null ? KINDS.slice(1) : KINDS)
     client.setQueryData(
       ["agent-detect", kindProvider(kind), ""],
-      { found: found ?? false },
+      { found: (atPath === undefined || kind === "claude") && found === true },
       fresh,
     );
   client.setQueryData(
@@ -329,6 +345,15 @@ describe("what stands in the way of a first session", () => {
     await draw(options);
     show();
     expect(screen.queryByText(NO_AGENT)).toBeNull();
+  });
+
+  it.each([
+    ["shows for one that is only at the path in Settings", true, false],
+    ["doesn't for one that a session finds without it", false, true],
+  ])("%s", async (_, atPath, found) => {
+    await draw({ atPath, found });
+    show();
+    expect(screen.queryAllByText(NO_AGENT)).toHaveLength(found ? 0 : 1);
   });
 
   it("asks for an agent on this computer at a level that only reads", async () => {

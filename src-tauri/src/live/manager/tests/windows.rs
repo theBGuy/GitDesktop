@@ -195,6 +195,23 @@ async fn a_session_another_window_runs_can_only_be_read() {
     assert_eq!(before, after, "the other window's log was written to");
 }
 
+#[tokio::test]
+async fn a_turn_of_another_window_has_the_folder_until_it_is_over() {
+    let first = Rig::new().await.watched().await;
+    let checkout = json!({ "workspace": { "mode": "checkout" } });
+    let (id, script) = first.started(checkout.clone()).await;
+    let to_plan = serde_json::from_value(json!({ "access": "plan" })).unwrap();
+    first.manager.configure(&id, to_plan).await.unwrap();
+
+    let second = first.another().watched().await;
+    let beside = || second.manager.create(second.input(checkout.clone()));
+    assert_eq!(code(beside().await), AgentSessionRefusal::FolderBusy);
+    script.emit(done()).await;
+    let is_over = |row: &SessionSummary| row.phase == Phase::Idle && row.last.is_some();
+    first.page.row(&id, "its end", is_over).await;
+    beside().await.unwrap();
+}
+
 /// The other window has read a message as sent, and its agent has read it since.
 #[tokio::test]
 async fn a_window_that_only_reads_a_session_leaves_nothing_in_it() {

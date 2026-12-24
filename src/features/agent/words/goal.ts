@@ -88,7 +88,7 @@ const STOPPED: Record<GoalWhy, (goal: Goal) => string> = {
     `The goal stopped after ${turnsOf(maxTurns)}. It isn't met yet.`,
   time: () => "The goal stopped after 2 hours. It isn't met yet.",
   cost: () =>
-    "The goal stopped because its turns cost more than $10, as the agent counts it.",
+    "The goal stopped because its turns cost $10 or more, as the agent counts it.",
   noProgress: () =>
     "The goal stopped because two turns in a row changed no file.",
   unclear: () =>

@@ -353,13 +353,23 @@ export const nativePrCheckoutWorktree = (
     expectedHead: expectedHead ?? null,
   });
 
+export interface FetchedPrHead {
+  commit: string;
+  branch: string;
+  /** False also when the forge didn't say. */
+  sameRepo: boolean;
+  /** The files and folders of that commit that can start programs, a folder with a slash at
+   *  its end. Always empty for a branch of the same repository. */
+  runs: string[];
+}
+
 /** Fetches a PR's head without checking it out: no branch and no worktree is made. */
 export const fetchPrHead = (
   repoPath: string,
   number: number,
   lens: RemoteLens,
 ) =>
-  invoke<{ commit: string; branch: string }>("pr_head_fetch", {
+  invoke<FetchedPrHead>("pr_head_fetch", {
     repoPath,
     number,
     lens,

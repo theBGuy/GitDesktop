@@ -730,7 +730,11 @@ describe("keep", () => {
     expect(page.get().busy).toEqual({ a: "keep" });
     expect(await page.actions.discard("a")).toBe(false);
     await settle();
-    expect(callsOf("keepSession")[0].args).toEqual(["a", true, []]);
+    expect(callsOf("keepSession")[0].args).toEqual([
+      "a",
+      true,
+      { names: [], key: "" },
+    ]);
     await callsOf("keepSession")[0].resolve();
     expect(await kept).toBe(true);
     expect(order()).toEqual([
@@ -1221,6 +1225,35 @@ describe("keep", () => {
     };
     const keeps = () => callsOf("keepSession").map(({ args }) => args);
 
+    /** Twenty names and what is only counted behind them. */
+    const findsMore = (more: number, key: string) => {
+      const names = Array.from({ length: 20 }, (_, at) => `${at + 10}.local`);
+      fake.ignored = async () => ({ names, more, key });
+    };
+
+    it.each([
+      ["another file among those only counted", 5, "other", 2],
+      ["fewer of those", 4, "fewer", 2],
+      ["the same ones", 5, "same", 1],
+    ])("asked over some it only counted: %s", async (_, more, key, times) => {
+      const page = await loadList();
+      fake.answers = { keepSession: undefined };
+      findsMore(5, "same");
+      const asked = answerPrompts(page, true, () => findsMore(more, key));
+      expect(await page.actions.keep("a", { squash: false })).toBe(true);
+      expect(asked).toHaveLength(times);
+    });
+
+    it("asks nothing more when some of the files it named are gone", async () => {
+      const page = await loadList();
+      finds({ a: ["one", "two"] });
+      const asked = answerPrompts(page, true, () => finds({ a: ["two"] }));
+      void page.actions.keep("a", { squash: false });
+      await settle();
+      expect(asked).toHaveLength(1);
+      expect(keeps()).toEqual([["a", false, { names: ["two"], key: "two" }]]);
+    });
+
     it("hands over the names of its own that were asked about", async () => {
       const arm = { groupId: "g" };
       const page = await loadList([summary("a", arm), summary("b", arm)]);
@@ -1228,19 +1261,23 @@ describe("keep", () => {
       answerPrompts(page, true);
       void page.actions.keep("a", { squash: false, discardOthers: true });
       await settle();
-      expect(keeps()).toEqual([["a", false, ["mine"]]]);
+      expect(keeps()).toEqual([["a", false, { names: ["mine"], key: "mine" }]]);
     });
 
     it.each([
-      ["none", async () => ({ names: [], more: 0 }), []],
+      [
+        "none",
+        async () => ({ names: [], more: 0, key: "" }),
+        { names: [], key: "" },
+      ],
       ["no look", () => Promise.reject(new Error("too slow")), undefined],
-    ])("hands over what a look answered: %s", async (_, look, named) => {
+    ])("hands over what a look answered: %s", async (_, look, told) => {
       const page = await loadList();
       fake.ignored = look;
       answerPrompts(page, true);
       void page.actions.keep("a", { squash: false });
       await settle();
-      expect(keeps()).toEqual([["a", false, named]]);
+      expect(keeps()).toEqual([["a", false, told]]);
     });
 
     it("looks and asks again when the engine finds one more, once", async () => {
@@ -1255,7 +1292,8 @@ describe("keep", () => {
       expect(asked).toHaveLength(1);
       expect(asked[0]).toContain("Git ignores draft.local");
       // The commits are one by now.
-      expect(keeps()[1]).toEqual(["a", false, ["draft.local"]]);
+      const told = { names: ["draft.local"], key: "draft.local" };
+      expect(keeps()[1]).toEqual(["a", false, told]);
       expect(toasts.error).not.toHaveBeenCalled();
       await callsOf("keepSession")[1].reject(left);
       expect(await kept).toBe(false);
@@ -1346,6 +1384,59 @@ describe("keep", () => {
         "This also deletes files Git ignores, which are in no commit: .env and mine.",
       );
     });
+  });
+});
+
+describe("a question that comes while another prompt is open", () => {
+  const DISCARD = "Discard “Session a”?";
+  it.each<[string, string, SessionSummary, (page: Page) => Promise<boolean>]>([
+    ["Discard", DISCARD, summary("a"), ({ actions }) => actions.discard("a")],
+    [
+      "Keep",
+      "Keep “Session a” and delete this file?",
+      summary("a"),
+      ({ actions }) => actions.keep("a", { squash: false }),
+    ],
+    [
+      "Delete",
+      "Delete this session?",
+      summary("a", { kept: true }),
+      ({ actions }) => actions.remove("a"),
+    ],
+  ])("%s waits until that one has closed", async (_, title, one, go) => {
+    const page = await loadList([one]);
+    fake.answers = { sessionHasWork: true, sessionSetAside: [] };
+    fake.ignored = async () => ({ names: [".env"], more: 0 });
+    const { ask, answer, noteCloseCompleted } = page.useConfirm.getState();
+    const asked = () => page.useConfirm.getState().request?.title;
+    const other = ask({ title: "Other?", body: "", confirmLabel: "Delete" });
+    const done = go(page);
+    const turns = () => new Promise((resolve) => setTimeout(resolve, 20));
+    await turns();
+    expect(asked()).toBe("Other?");
+    answer(true);
+    expect(await other).toBe(true);
+    // Its button still works until it is gone.
+    await turns();
+    expect(asked()).toBeUndefined();
+    noteCloseCompleted();
+    await vi.waitFor(() => expect(asked()).toBe(title));
+    answer(false);
+    expect(await done).toBe(false);
+  });
+
+  it("isn't held for good where nothing reports the close", async () => {
+    const page = await loadList([summary("a")]);
+    fake.answers = { sessionHasWork: true, sessionSetAside: [] };
+    const { ask, answer } = page.useConfirm.getState();
+    void ask({ title: "Other?", body: "", confirmLabel: "Delete" });
+    answer(false);
+    void page.actions.discard("a");
+    await vi.waitFor(
+      () => expect(page.useConfirm.getState().request?.title).toBe(DISCARD),
+      { timeout: 5_000 },
+    );
+    answer(false);
   });
 });
 
@@ -1645,6 +1736,28 @@ describe("discard, resume and remove", () => {
     await callsOf("sessionSetAside")[0].resolve([]);
     expect(await removed).toBe(false);
     expect(asked).toEqual([]);
+  });
+
+  it("asks once about a deletion that is pressed twice, and again later", async () => {
+    const page = await loadList([contained({ kept: true })]);
+    const { answer, noteCloseCompleted } = page.useConfirm.getState();
+    const request = () => page.useConfirm.getState().request;
+    const first = page.actions.remove("a");
+    const second = page.actions.remove("a");
+    // It only looks yet.
+    expect(page.get().busy).toEqual({});
+    for (const look of callsOf("sessionSetAside")) await look.resolve([]);
+    await vi.waitFor(() => expect(request()).not.toBeNull());
+    answer(false);
+    noteCloseCompleted();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(request()).toBeNull();
+    expect(await Promise.all([first, second])).toEqual([false, false]);
+    fake.answers = { sessionSetAside: [] };
+    const again = page.actions.remove("a");
+    await vi.waitFor(() => expect(request()).not.toBeNull());
+    answer(false);
+    expect(await again).toBe(false);
   });
 
   it("does nothing when the user says no", async () => {

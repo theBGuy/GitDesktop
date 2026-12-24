@@ -60,7 +60,11 @@ export function resetPanel(settings: Partial<AppSettings> = {}) {
   clearStorage();
   usePanelStore.setState({ sessions: {} });
   useGoneFolders.setState({ paths: new Set() });
-  useConfirm.setState({ request: null });
+  // One left open by the last test, and its close.
+  useConfirm.setState((s) => ({
+    request: null,
+    closesCompleted: s.closesCompleted + 1,
+  }));
   useAgentStore.setState({
     summaries: {},
     open: {},

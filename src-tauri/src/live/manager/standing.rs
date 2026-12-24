@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 use crate::git::worktree::same_wt_path;
 use crate::live::contract::{
-    ApprovalAction, Artifact, Changes, Checkpoint, Item, LastTurn, Link, NoCheckpoint, Outcome,
-    Phase, PlanState, Question, Request, Seen, SessionRecord, SessionSummary, SubagentStatus,
-    ToolStatus, Turn, WaitingFor, Workspace, WorkspaceMode,
+    Access, ApprovalAction, Artifact, Changes, Checkpoint, Item, LastTurn, Link, NoCheckpoint,
+    Outcome, Phase, PlanState, Question, Request, Seen, SessionRecord, SessionSummary,
+    SubagentStatus, ToolStatus, Turn, WaitingFor, Workspace, WorkspaceMode,
 };
 use crate::live::goal;
 use crate::live::log::LoadedSession;
@@ -34,6 +34,22 @@ pub(crate) struct Standing {
     /// When its last turn began, if nothing but the end of its app cut it off and its agent
     /// can pick it up by its own memory.
     pub cut_off: Option<i64>,
+    /// How it may write to its folder now, if at all.
+    pub edits: Option<Edits>,
+}
+
+/// Most agents keep the access a turn was started with, so one at Edit counts until its work is
+/// over, whatever the session's own access says by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Edits {
+    /// The session is at Edit, and nothing of it runs.
+    AtRest,
+    /// The same, and something does.
+    Working,
+    /// It isn't any more, and a turn that was started at Edit isn't over.
+    Finishing,
+    /// It isn't, and something that an earlier turn at Edit started still runs.
+    LeftRunning,
 }
 
 impl Standing {
@@ -52,11 +68,24 @@ impl Standing {
         let is_busy = now.phase != Phase::Idle || now.background;
         let working = last.filter(|_| running.is_some() || is_busy).or(asking);
         let working = working.map(|turn| turn.agent);
+        let edits = |turn: &Turn| turn.access == Access::Edit;
+        let in_turn = running.is_some() || now.phase != Phase::Idle;
+        // A question that a turn left open counts for nothing here: that turn writes no more.
+        let edits = match record.access {
+            Access::Edit if in_turn || now.background => Some(Edits::Working),
+            Access::Edit => Some(Edits::AtRest),
+            _ if in_turn && last.is_some_and(edits) => Some(Edits::Finishing),
+            _ if is_busy && session.turns.iter().any(|t| edits(t) && works(t)) => {
+                Some(Edits::LeftRunning)
+            }
+            _ => None,
+        };
         let (unsaved_in, not_committed) = not_committed(session).unzip();
         let seen = Seen::of(&session.turns);
         Self {
             turns: session.turns.len(),
             cut_off: None,
+            edits,
             summary: SessionSummary {
                 id: record.id.clone(),
                 repo_path: record.repo_path.clone(),

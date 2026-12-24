@@ -2736,7 +2736,7 @@ test("N18: each detect row's opencode arm reads one observation", () => {
       "an arm in the command itself",
       FILE,
       insertBefore(
-        "    look_at(unread_versions(), &binary, Instant::now(), || {\n",
+        "    look_at(unread_versions(), kind, &binary, Instant::now(), || {\n",
         '    if kind == AgentKind::Opencode {\n        let _ = run_capture(&binary, &["--version"], DETECT_TIMEOUT).await;\n    }\n',
       ),
       ["N18: agent_detect must hold no opencode arm of its own, saw 1"],
@@ -2745,7 +2745,7 @@ test("N18: each detect row's opencode arm reads one observation", () => {
       "a second look at the row",
       FILE,
       insertBefore(
-        "    look_at(unread_versions(), &binary, Instant::now(), || {\n",
+        "    look_at(unread_versions(), kind, &binary, Instant::now(), || {\n",
         "    let _ = detected(kind, &binary).await;\n",
       ),
       [

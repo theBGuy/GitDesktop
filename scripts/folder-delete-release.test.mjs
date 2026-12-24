@@ -490,7 +490,7 @@ const MUTANTS = {
       once(
         once(
           body,
-          "() => api.keepSession(id, squash, agreed.named),",
+          "() => api.keepSession(id, squash, agreed.told),",
           "async () => {},",
         ),
         "    if (written) ",

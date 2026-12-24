@@ -45,15 +45,18 @@ interface Fake {
   watches: { emit: (event: SummaryEvent) => void }[];
   /** Answers at once, for calls a test isn't about. */
   answers: Record<string, unknown>;
-  /** What `sessionIgnored` finds; nothing unless a test says so. Not in `calls` or `log`. */
-  ignored: (id: string) => Promise<{ names: string[]; more: number }>;
+  /** What `sessionIgnored` finds; nothing unless a test says so. Not in `calls` or `log`.
+   *  Without a `key` the names are it. */
+  ignored: (
+    id: string,
+  ) => Promise<{ names: string[]; more: number; key?: string }>;
   /** Makes the next watch fail before it returns a promise. */
   refuseWatch?: Error;
 }
 
 // `vi.resetModules` gives the store a new copy of this module, so what a test looks at
 // can't live in it.
-const NONE_IGNORED = async () => ({ names: [], more: 0 });
+const NONE_IGNORED = async () => ({ names: [], more: 0, key: "" });
 /** What every fresh page, list and screen starts with. */
 export const freshFake = () => ({
   log: [],
@@ -135,7 +138,10 @@ export const fakeApi: Record<string, unknown> = {
   ...Object.fromEntries(
     COMMANDS.map((name) => [name, (...args: unknown[]) => call(name, args)]),
   ),
-  sessionIgnored: (id: string) => fake.ignored(id),
+  sessionIgnored: (id: string) =>
+    fake
+      .ignored(id)
+      .then((found) => ({ key: found.names.join("|"), ...found })),
   watchSessions(emit: (event: SummaryEvent) => void) {
     const { refuseWatch } = fake;
     fake.refuseWatch = undefined;

@@ -10,7 +10,7 @@ use super::contract::{
     Isolation, NewSchedule, NewSession, NewWorkspace, Prompt, QueueOp, Replied, Reply, ScheduleOp,
     Seen, Sent, Snapshot,
 };
-use super::ignored::Ignored;
+use super::ignored::{Ignored, Told};
 use super::manager::{DiscardOutcome, LiveHost, Manager, Source};
 use crate::error::{AppError, AppResult};
 
@@ -156,15 +156,15 @@ pub async fn agent_session_fork(sessions: Sessions<'_>, input: ForkInput) -> App
     Box::pin(sessions.fork(input)).await
 }
 
-/// `named` = the ignored files that the user was told of; without it nobody looks for others.
+/// `told` = the ignored files that the user was told of; without it nobody looks for others.
 #[tauri::command]
 pub async fn agent_session_keep(
     sessions: Sessions<'_>,
     id: String,
     squash: bool,
-    named: Option<Vec<String>>,
+    told: Option<Told>,
 ) -> AppResult<()> {
-    Box::pin(sessions.keep(&id, squash, named)).await
+    Box::pin(sessions.keep(&id, squash, told)).await
 }
 
 #[tauri::command]

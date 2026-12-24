@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::files::copy_out;
-use super::standing::{users_of, Need};
+use super::standing::{users_of, Edits, Need};
 use super::*;
 use crate::git::branches::{current_branch_name, exact_branch_tip};
 use crate::git::container_worktree::set_aside_for;
@@ -18,7 +18,7 @@ use crate::live::contract::{
     SessionSummary, TitleSource, Trigger, Workspace, WorkspaceMode,
 };
 use crate::live::goal;
-use crate::live::ignored::{self, Ignored};
+use crate::live::ignored::{self, Ignored, Told};
 use crate::live::import::title_from;
 use crate::live::manager::standing::Now;
 use crate::live::names;
@@ -157,21 +157,25 @@ impl<O: Outside> Manager<O> {
         // One that another window made a moment ago counts.
         self.scan().await?;
         let folder = canonical_wt_path(folder);
-        let edits = |summary: &SessionSummary| {
-            summary.access == Access::Edit
-                && !summary.kept
+        let is_here = |one: &&Standing| {
+            let summary = &one.summary;
+            !summary.kept
                 && summary.id != except
                 && !summary.workspace.path.is_empty()
                 && canonical_wt_path(&summary.workspace.path) == folder
         };
         let all = self.list().standings();
-        let Some(editor) = all.iter().find(|one| edits(&one.summary)) else {
+        let mut here = all.iter().filter(is_here);
+        let Some((editor, how)) = here.find_map(|one| Some((one, one.edits?))) else {
             return Ok(());
         };
         let title = &editor.summary.title;
-        let why = format!(
-            "\"{title}\" already edits in this folder. Switch it to Plan or discard it, then try again."
-        );
+        let why = match how {
+            Edits::AtRest => format!("\"{title}\" already edits in this folder. Switch it to Plan or discard it, then try again."),
+            Edits::Working => format!("\"{title}\" is working in this folder. Stop it or wait until it is done, then switch it to Plan or discard it."),
+            Edits::Finishing => format!("\"{title}\" is still finishing a turn that edits in this folder. Try again once that turn is over."),
+            Edits::LeftRunning => format!("Something \"{title}\" started is still running in this folder. Stop it in that session, then try again."),
+        };
         Err(refusal(AgentSessionRefusal::FolderBusy, &why))
     }
 
@@ -518,13 +522,8 @@ impl<O: Outside> Manager<O> {
     }
 
     /// Frees a session's worktree. Its branch holds the work, and `resume` brings the folder
-    /// back. An ignored file that isn't among the `named` ones refuses it.
-    pub(crate) async fn keep(
-        &self,
-        id: &str,
-        squash: bool,
-        named: Option<Vec<String>>,
-    ) -> AppResult<()> {
+    /// back. Other ignored files than the user was `told` of refuse it.
+    pub(crate) async fn keep(&self, id: &str, squash: bool, told: Option<Told>) -> AppResult<()> {
         let _moving = self.begin_move().await?;
         let away = self.put_away(id).await?;
         let summary = away.row();
@@ -545,7 +544,7 @@ impl<O: Outside> Manager<O> {
         let lent = handle.lend(true).await?;
         let result = match self.nobody_came(summary).await {
             Ok(()) => {
-                self.free_worktree(&handle, &lent, squash, named.as_deref())
+                self.free_worktree(&handle, &lent, squash, told.as_ref())
                     .await
             }
             refused => refused,
@@ -566,10 +565,10 @@ impl<O: Outside> Manager<O> {
         handle: &Handle,
         lent: &Lent,
         squash: bool,
-        named: Option<&[String]>,
+        told: Option<&Told>,
     ) -> AppResult<()> {
         let mut are_one = false;
-        let freeing = self.squash_and_free(handle, lent, squash, named, &mut are_one);
+        let freeing = self.squash_and_free(handle, lent, squash, told, &mut are_one);
         let freed = Box::pin(freeing).await;
         freed.map_err(|error| match are_one {
             true => with_one_commit(error),
@@ -583,7 +582,7 @@ impl<O: Outside> Manager<O> {
         handle: &Handle,
         lent: &Lent,
         squash: bool,
-        named: Option<&[String]>,
+        told: Option<&Told>,
         are_one: &mut bool,
     ) -> AppResult<()> {
         let record = &lent.record;
@@ -630,15 +629,14 @@ impl<O: Outside> Manager<O> {
         let last_look = Box::pin(async {
             if Path::new(path).is_dir() {
                 let thrown_away = nothing_is_lost(path, branch, false).await?;
-                if let Some(named) = named {
+                if let Some(told) = told {
                     // A hook the squash ran can have left one, and git deletes it without a word.
                     let was_begun = record.removing_since.is_some();
-                    let mut left = ignored::look(folder_of(record), was_begun, KEEP_WAITS)
-                        .await?
-                        .names;
-                    left.retain(|name| !named.contains(name));
-                    if !left.is_empty() {
-                        return Err(ignored_left(&left));
+                    let look = ignored::look(folder_of(record), was_begun, KEEP_WAITS);
+                    let left = look.await?;
+                    // The names are only the first of them. Without any the key is empty.
+                    if !left.key.is_empty() && left.key != told.key {
+                        return Err(ignored_left(left.names, told));
                     }
                 }
                 rest::delete_named(path, thrown_away).await?;
@@ -1286,8 +1284,15 @@ fn nobody_reads(modules: &[String]) -> AppError {
     ))
 }
 
-fn ignored_left(names: &[String]) -> AppError {
-    let (are, them) = match names {
+/// Only where every file was named is one with another name surely new: the others could have
+/// been among those that were only counted.
+fn ignored_left(mut names: Vec<String>, told: &Told) -> AppError {
+    names.retain(|name| !told.names.contains(name));
+    if names.is_empty() || told.names.len() >= ignored::NAMED {
+        let why = "The files that Git ignores in this session's folder aren't the ones you were told of any more. No commit has them, and keeping the session would delete them.";
+        return refusal(AgentSessionRefusal::IgnoredLeft, why);
+    }
+    let (are, them) = match names.as_slice() {
         [_] => ("is", "it"),
         _ => ("are", "them"),
     };

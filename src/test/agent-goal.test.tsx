@@ -417,7 +417,7 @@ describe("the strip", () => {
     ],
     [
       "cost",
-      "The goal stopped because its turns cost more than $10, as the agent counts it.",
+      "The goal stopped because its turns cost $10 or more, as the agent counts it.",
       "Go on, Close",
     ],
     [

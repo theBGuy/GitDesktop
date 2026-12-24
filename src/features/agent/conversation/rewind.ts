@@ -17,7 +17,10 @@ import {
 } from "@/features/agent/store";
 import { fork, pressHere, rewind } from "@/features/agent/store/actions";
 import { cutOffOf } from "@/features/agent/store/groups";
-import { promptClosed } from "@/features/agent/store/prompt-closed";
+import {
+  promptAhead,
+  promptClosed,
+} from "@/features/agent/store/prompt-closed";
 import { typedText } from "@/features/agent/words/goal";
 import { cutOffText } from "@/features/agent/words/status";
 import { END_HOLD_REASON } from "@/features/agent/words/timeline";
@@ -132,15 +135,15 @@ function placeOf(id: string, turnId: string) {
 
 const isShown = (id: string) => useAgentStore.getState().activeId === id;
 
-/** Goes back to before a turn; a message the user typed returns to the box.
- *  `opener` is the control that was pressed; it leaves with the turn. */
-export async function editFromHere(
-  id: string,
-  turnId: string,
-  opener: Element | null,
-): Promise<void> {
-  const place = placeOf(id, turnId);
-  if (!place) return;
+/** The sessions that are being asked about: a second press is part of the first. */
+const asking = new Set<string>();
+
+/** Null = no going back. `closed` resolves once the prompt has given the focus back. */
+async function askToGoBack(id: string, turnId: string) {
+  for (let ahead = promptAhead(); ahead; ahead = promptAhead()) await ahead;
+  // What was asked before can have opened another session.
+  const place = isShown(id) ? placeOf(id, turnId) : null;
+  if (!place) return null;
   const { turn, after } = place;
   const { mode } = place.session.record.workspace;
   const isTyped = IS_TYPED[turn.trigger];
@@ -159,8 +162,22 @@ export async function editFromHere(
           checkboxLabel: "Also put the files back as they were then",
         })
       : { ok: await ask(question), checked: false };
-  if (!ok) return;
-  const closed = promptClosed(closesCompleted);
+  if (!ok) return null;
+  return { turn, after, checked, closed: promptClosed(closesCompleted) };
+}
+
+/** Goes back to before a turn; a message the user typed returns to the box.
+ *  `opener` is the control that was pressed; it leaves with the turn. */
+export async function editFromHere(
+  id: string,
+  turnId: string,
+  opener: Element | null,
+): Promise<void> {
+  if (asking.has(id)) return;
+  asking.add(id);
+  const agreed = await askToGoBack(id, turnId).finally(() => asking.delete(id));
+  if (!agreed) return;
+  const { turn, after, checked, closed } = agreed;
   // The agent can start a turn while the prompt is open.
   const hold = rewindHold(useAgentStore.getState(), id);
   const now = placeOf(id, turnId);
@@ -169,7 +186,7 @@ export async function editFromHere(
     return;
   }
   if (!(await rewind(id, now.before, checked)) || !isShown(id)) return;
-  if (isTyped) giveBack(id, typedText(turn.prompt));
+  if (IS_TYPED[turn.trigger]) giveBack(id, typedText(turn.prompt));
   await closed;
   if (!isShown(id)) return;
   if (focusIsLost() || document.activeElement === opener)

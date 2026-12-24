@@ -10,6 +10,7 @@ import type {
 import { Timeline } from "@/features/agent/conversation/Timeline";
 import { useAgentStore } from "@/features/agent/store";
 import { gitStatus } from "@/lib/git/api";
+import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 import {
   Box,
@@ -26,7 +27,7 @@ import {
   turn,
 } from "./fixtures/agent/session-turns";
 import { snapshot } from "./fixtures/agent/sessions";
-import { type Call, callsOf } from "./fixtures/agent/store-harness";
+import { type Call, callsOf, settle } from "./fixtures/agent/store-harness";
 import { NO_WORKSPACE, NOW } from "./fixtures/agent/summaries";
 
 vi.mock(
@@ -44,6 +45,8 @@ beforeEach(() => {
   resetScreen();
 });
 afterEach(() => {
+  // An open question holds the next press.
+  act(() => useConfirm.getState().answer(false));
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
@@ -151,6 +154,57 @@ describe("edit from here", () => {
     expect(callsOf("rewindSession").map(({ args }) => args)).toEqual([
       ["s", null, true],
     ]);
+  });
+
+  it("asks only once another prompt has closed", async () => {
+    const { user } = draw();
+    const back = goBack("First ask");
+    act(() => {
+      void useConfirm
+        .getState()
+        .ask({ title: "Other?", body: "", confirmLabel: "Delete" });
+    });
+    await prompted();
+    act(() => back.click());
+    await act(settle);
+    expect(screen.getByRole("dialog")).toHaveAccessibleName("Other?");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await screen.findByText("Go back to before this message?");
+  });
+
+  /** Presses `times` times under another prompt, which then closes. */
+  async function pressUnder(times: number, meanwhile?: () => void) {
+    const { user } = draw();
+    const back = goBack("First ask");
+    act(() => {
+      void useConfirm
+        .getState()
+        .ask({ title: "Other?", body: "", confirmLabel: "Delete" });
+    });
+    await prompted();
+    for (let i = 0; i < times; i++) act(() => back.click());
+    act(() => meanwhile?.());
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    return user;
+  }
+  const noPrompt = async () => {
+    // Longer than a prompt that is closing counts for.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 700)));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  };
+
+  it("asks once for two presses, and again for a later one", async () => {
+    const user = await pressUnder(2);
+    await screen.findByText("Go back to before this message?");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await noPrompt();
+    await user.click(goBack("First ask"));
+    await screen.findByText("Go back to before this message?");
+  });
+
+  it("asks nothing once another session is shown", async () => {
+    await pressUnder(1, () => useAgentStore.setState({ activeId: "b" }));
+    await noPrompt();
   });
 
   it("goes back to the last turn that shows before it", async () => {

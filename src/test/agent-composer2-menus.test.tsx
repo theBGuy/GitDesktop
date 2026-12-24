@@ -1,5 +1,6 @@
 import "./fixtures/agent/composer-mocks";
 import { act, fireEvent, screen } from "@testing-library/react";
+import type { UserEvent } from "@testing-library/user-event";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { openNewSession } from "@/features/agent/store/entry";
 import {
@@ -236,6 +237,38 @@ describe("# issues", () => {
     expect(forgeIssueView).toHaveBeenCalledWith(REPO, 31, "origin");
     expect(draftOf("a").context).toHaveLength(1);
   });
+
+  it.each<[string, (user: UserEvent, row: RegExp) => Promise<void>]>([
+    ["Enter", (user) => user.keyboard("{Enter}")],
+    [
+      "the mouse",
+      (user, name) => user.click(screen.getByRole("option", { name })),
+    ],
+  ])(
+    "brings none along for a file named like one, picked with %s",
+    async (_, pick) => {
+      vi.mocked(gitListTracked).mockResolvedValueOnce([
+        { path: "docs/notes#42" },
+      ] as never);
+      vi.mocked(forgeIssueList).mockImplementation((async (
+        _: string,
+        state: string,
+      ) => (state === "open" ? [reference(42, "Round up")] : [])) as never);
+      const { user } = await draw();
+      await user.type(box(), "@notes");
+      await act(flush);
+      await pick(user, /notes#42/);
+      await act(flush);
+      expect(box()).toHaveValue("@docs/notes#42 ");
+      expect(forgeIssueList).toHaveBeenCalled();
+      expect(draftOf("a").context).toEqual([]);
+      await user.type(box(), "#42");
+      await act(flush);
+      await pick(user, /Round up/);
+      await act(flush);
+      expect(draftOf("a").context).toMatchObject([{ ref: "#42" }]);
+    },
+  );
 
   it("puts it in the draft it was picked in", async () => {
     const answerRead = slowRead();

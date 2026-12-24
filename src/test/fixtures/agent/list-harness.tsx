@@ -22,7 +22,11 @@ Element.prototype.scrollIntoView ??= () => undefined;
 export async function resetList() {
   vi.useFakeTimers({ toFake: ["Date"], now: NOW });
   clearStorage();
-  useConfirm.setState({ request: null });
+  // One left open by the last test, and its close.
+  useConfirm.setState((s) => ({
+    request: null,
+    closesCompleted: s.closesCompleted + 1,
+  }));
   useUiStore.setState({
     repoPath: REPO,
     repoName: "shop",

@@ -442,7 +442,7 @@ describe("the ways to keep", () => {
     await pick(user, name);
     await waitFor(() =>
       expect(callsOf("keepSession").map(({ args }) => args)).toEqual([
-        ["a", squash, []],
+        ["a", squash, { names: [], key: "" }],
       ]),
     );
   });

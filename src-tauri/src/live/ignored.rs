@@ -1,17 +1,20 @@
 //! Which files that git ignores somebody could miss once a session's folder is deleted: no commit
 //! has them, and no other look at the folder tells of them.
 //!
-//! What it leaves out: what programs make again, by its name, and what the repository's own
-//! folder has at the same path, byte for byte, unless a link leads from there back into the
+//! What it leaves out: what programs make again, by its name (and, where people use the same
+//! name, by what git or the file itself says), and what the repository's own folder has at the
+//! same path, byte for byte, unless a link leads from there back into the
 //! session's folder. What it doesn't see: ignored files in a submodule
 //! of a container's folder, where git is kept from looking, or of another submodule.
 
+use std::collections::{BTreeSet, HashSet};
 use std::fs::Metadata;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::checkpoint::{fields, looked_everywhere, not_linked, raw_git, NO_HOOKS, SEES_ALL};
 use super::names;
@@ -20,6 +23,7 @@ use crate::error::{AppError, AppResult};
 use crate::git::container_worktree::is_container;
 use crate::git::nested_git::has_git_folder;
 use crate::git::ops::resolve_git_admin_dir;
+use crate::git::runner::run_git_raw_input;
 
 /// The TS mirror is `IgnoredFiles` in `src/features/agent/api.ts`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -29,13 +33,25 @@ pub(crate) struct Ignored {
     pub names: Vec<String>,
     /// How many there are beside those.
     pub more: usize,
+    /// The same for the same files, those that aren't named among them; "" without any.
+    pub key: String,
 }
 
-const NAMED: usize = 20;
+/// What the user was told of an earlier look. The TS mirror is `ToldIgnored` in
+/// `src/features/agent/api.ts`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Told {
+    pub names: Vec<String>,
+    pub key: String,
+}
 
-/// Folders that a program fills and can fill again, in small letters. One that people also use
-/// for files of their own isn't among them.
-const FOLDERS: [&str; 62] = [
+/// How many of the files are named.
+pub(crate) const NAMED: usize = 20;
+
+/// Folders that a program fills and can fill again, in small letters. No person names one of
+/// their own like that, so the name alone says it of everything below.
+const FOLDERS: [&str; 48] = [
     // JavaScript
     "node_modules",
     "bower_components",
@@ -56,12 +72,10 @@ const FOLDERS: [&str; 62] = [
     ".nyc_output",
     "storybook-static",
     "playwright-report",
-    "test-results",
     // Python
     "__pycache__",
     "__pypackages__",
     ".venv",
-    "venv",
     ".tox",
     ".nox",
     ".mypy_cache",
@@ -77,17 +91,11 @@ const FOLDERS: [&str; 62] = [
     ".bsp",
     ".metals",
     ".bloop",
-    "bin",
-    "obj",
     ".vs",
-    "pods",
     "deriveddata",
     ".dart_tool",
     // Others
-    "target",
-    "vendor",
     "elm-stuff",
-    "_build",
     ".stack-work",
     "dist-newstyle",
     "zig-cache",
@@ -95,17 +103,31 @@ const FOLDERS: [&str; 62] = [
     "zig-out",
     "cmakefiles",
     ".terraform",
-    ".bundle",
     // Of any
-    "build",
-    "dist",
-    "out",
-    "coverage",
-    ".cache",
     ".sass-cache",
 ];
 
 const FOLDER_ENDINGS: [&str; 1] = [".egg-info"];
+
+/// Folders of programs too, but people give their own these names. What is in one, or in a folder
+/// of it, counts only where git ignores a file of any name beside it: one that is ignored for its
+/// own name can be anybody's in there.
+const SHARED_FOLDERS: [&str; 14] = [
+    "bin",
+    "obj",
+    "build",
+    "_build",
+    "dist",
+    "out",
+    "target",
+    "vendor",
+    "coverage",
+    "test-results",
+    "venv",
+    "pods",
+    ".bundle",
+    ".cache",
+];
 
 /// The same for files; the last ones are what systems leave.
 const FILES: [&str; 14] = [
@@ -125,15 +147,7 @@ const FILES: [&str; 14] = [
     ".directory",
 ];
 
-const FILE_ENDINGS: [&str; 7] = [
-    ".pyc",
-    ".pyo",
-    ".class",
-    ".o",
-    ".obj",
-    ".tsbuildinfo",
-    ".rs.bk",
-];
+const FILE_ENDINGS: [&str; 6] = [".pyc", ".pyo", ".class", ".o", ".tsbuildinfo", ".rs.bk"];
 
 fn is_made_again(name: &str, is_folder: bool) -> bool {
     let name = name.to_lowercase();
@@ -148,6 +162,31 @@ fn is_made_again(name: &str, is_folder: bool) -> bool {
 fn is_made_again_at(path: &str, is_folder: bool) -> bool {
     let (folders, name) = path.rsplit_once('/').unwrap_or(("", path));
     is_made_again(name, is_folder) || folders.split('/').any(|one| is_made_again(one, true))
+}
+
+/// The folder a listed name is in, or that one itself when it is a folder, if a shared name is on
+/// the way to it. It ends in `/`.
+fn shared_folder(name: &str) -> Option<&str> {
+    let folder = &name[..=name.rfind('/')?];
+    let is_shared = |part: &str| SHARED_FOLDERS.contains(&part.to_lowercase().as_str());
+    folder.split('/').any(is_shared).then_some(folder)
+}
+
+/// A compiler's object file, which holds a NUL at its start, or nothing yet. A 3D model has the
+/// same ending and is text.
+fn is_object_file(at: &Path) -> bool {
+    let has_ending = |name: &std::ffi::OsStr| {
+        let name = name.to_string_lossy().to_lowercase();
+        name.ends_with(".obj")
+    };
+    // Only a file can be read to its end.
+    if !at.file_name().is_some_and(has_ending) || !at.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        return false;
+    }
+    let mut start = Vec::new();
+    let read = std::fs::File::open(at).and_then(|file| file.take(8192).read_to_end(&mut start));
+    read.is_ok() && (start.is_empty() || start.contains(&0))
 }
 
 /// `was_begun`: see `is_the_sessions`. Of a folder that isn't the session's nothing is deleted.
@@ -184,22 +223,47 @@ async fn look_for(folder: Folder<'_>, was_begun: bool, limit: Duration) -> AppRe
             let module = Path::new(path).join(&link);
             if has_git_folder(&module) {
                 let inside = listed_in(&module.to_string_lossy(), limit).await?;
-                found.extend(inside.into_iter().map(|name| format!("{link}/{name}")));
+                let here = |name: String| format!("{link}/{name}");
+                found.names.extend(inside.names.into_iter().map(here));
+                found.whole.extend(inside.whole.into_iter().map(here));
             }
         }
     }
     let (root, repository) = (PathBuf::from(path), PathBuf::from(folder.repo_path));
     let looking = move || missed(&root, &repository, found, until);
     let missed = tokio::task::spawn_blocking(looking).await;
-    let mut names = missed.map_err(|e| AppError::Command(e.to_string()))??;
-    let more = names.len().saturating_sub(NAMED);
-    names.truncate(NAMED);
-    Ok(Ignored { names, more })
+    let missed = missed.map_err(|e| AppError::Command(e.to_string()))??;
+    let named = missed.iter().take(NAMED);
+    Ok(Ignored {
+        names: named.map(|name| names::plain(name)).collect(),
+        more: missed.len().saturating_sub(NAMED),
+        key: key_of(missed),
+    })
 }
 
-/// What git ignores in `folder`. A folder with nothing else in it stands for all of it, although
-/// git also names some of what is in there after it.
-async fn listed_in(folder: &str, limit: Duration) -> AppResult<Vec<String>> {
+/// Over the names as git gave them: two that `names::plain` spells alike are two files.
+fn key_of(mut names: Vec<String>) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    names.sort();
+    let mut hash = Sha256::new();
+    for name in names {
+        hash.update(name.as_bytes());
+        hash.update([0]);
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What git ignores in a folder. One with nothing else in it is named as a whole, and git also
+/// names some of what is in there after it.
+struct Listed {
+    names: Vec<String>,
+    /// Those of their `shared_folder`s in which git ignores a file of any name.
+    whole: HashSet<String>,
+}
+
+async fn listed_in(folder: &str, limit: Duration) -> AppResult<Listed> {
     let list = [
         "ls-files",
         "--others",
@@ -211,49 +275,97 @@ async fn listed_in(folder: &str, limit: Duration) -> AppResult<Vec<String>> {
     let args = [&NO_HOOKS[..], &SEES_ALL, &list].concat();
     let out = raw_git(folder, &args, &[], limit).await?;
     looked_everywhere(folder, &out, true, links_of(folder)).await?;
-    Ok(fields(&out.stdout))
+    let names = fields(&out.stdout);
+    // Thousands of files can be in one of them.
+    let shared: BTreeSet<&str> = names
+        .iter()
+        .filter_map(|name| shared_folder(name))
+        .collect();
+    let whole = ignored_whole(folder, shared, limit).await?;
+    Ok(Listed { names, whole })
 }
 
-fn missed(
-    root: &Path,
-    repository: &Path,
-    found: Vec<String>,
-    until: Instant,
-) -> AppResult<Vec<String>> {
+/// A file that isn't there, with a name no rule is for.
+const ANY_FILE: &str = "gitdesktop-looks-here";
+
+/// Those of `folders` in which git ignores `ANY_FILE`. A folder's own name says less: a rule can
+/// be for it while another takes a part of it back in, and `bin/*/` matches `bin/` but no file in
+/// it. With the index git would say no over a single tracked file, such as a `.gitkeep`.
+async fn ignored_whole(
+    folder: &str,
+    folders: BTreeSet<&str>,
+    limit: Duration,
+) -> AppResult<HashSet<String>> {
+    let asked = folders.iter().map(|name| format!("{name}{ANY_FILE}\0"));
+    let asked: String = asked.collect();
+    if asked.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ask = ["check-ignore", "--no-index", "-z", "--stdin"];
+    let ask = [&NO_HOOKS[..], &ask].concat();
+    let out = run_git_raw_input(Some(folder), &ask, Some(&asked), limit).await?;
+    match out.code {
+        // 1 = none of them is.
+        0 | 1 => {
+            let folder = |file: String| file.strip_suffix(ANY_FILE).map(str::to_string);
+            Ok(fields(&out.stdout).into_iter().filter_map(folder).collect())
+        }
+        code => Err(AppError::Git {
+            code,
+            stderr: out.full_failure_text(),
+        }),
+    }
+}
+
+fn missed(root: &Path, repository: &Path, found: Listed, until: Instant) -> AppResult<Vec<String>> {
     let below = |top: &Path, name: &str| {
         let parts = name.split('/');
         parts.fold(top.to_path_buf(), |at, part| at.join(part))
     };
     let (root, repository) = (verbatim(root)?, verbatim(repository)?);
+    let Listed { names, whole } = found;
+    let made = whole.iter().map(|name| name.trim_end_matches('/'));
+    let made: HashSet<PathBuf> = made.map(|name| below(&root, name)).collect();
     let mut missed = Vec::new();
-    let mut looked_in: Option<String> = None;
-    for name in found {
-        if looked_in
-            .as_ref()
-            .is_some_and(|folder| name.starts_with(folder))
-        {
+    let mut looked_in: HashSet<String> = HashSet::new();
+    for name in names {
+        // The look into a folder leaves out those in `made`, so what git names below one of them
+        // is judged by itself: a rule can take it back in.
+        let above = name.trim_end_matches('/').rmatch_indices('/');
+        let mut above = above.map(|(at, _)| &name[..=at]);
+        let nearest = above.find(|above| whole.contains(*above) || looked_in.contains(*above));
+        if nearest.is_some_and(|folder| !whole.contains(folder)) {
             continue;
         }
         let path = name.trim_end_matches('/');
         let is_folder = path.len() < name.len();
-        if is_folder {
-            looked_in = Some(name.clone());
-        }
-        if is_made_again_at(path, is_folder) {
+        let here = below(&root, path);
+        let is_made = is_made_again_at(path, is_folder)
+            || shared_folder(&name).is_some_and(|folder| whole.contains(folder));
+        if is_made || is_object_file(&here) {
             continue;
         }
+        if is_folder {
+            looked_in.insert(name.clone());
+        }
         // Such a name isn't the one on the disk, so nothing can be found there.
-        let is_whole = !name.contains('\u{fffd}');
-        if !is_whole || is_missed(&root, below(&root, path), below(&repository, path), until)? {
-            missed.push(names::plain(&name));
+        let is_known = !name.contains('\u{fffd}');
+        if !is_known || is_missed(&root, here, below(&repository, path), &made, until)? {
+            missed.push(name);
         }
     }
     Ok(missed)
 }
 
 /// Whether anything at `here`, or in it, is only there. `there` = the same place in the
-/// repository's own folder.
-fn is_missed(root: &Path, here: PathBuf, there: PathBuf, until: Instant) -> AppResult<bool> {
+/// repository's own folder. `made` = folders that are made again, whatever their name says.
+fn is_missed(
+    root: &Path,
+    here: PathBuf,
+    there: PathBuf,
+    made: &HashSet<PathBuf>,
+    until: Instant,
+) -> AppResult<bool> {
     let root = root.canonicalize()?;
     let goes_too = |there: &Path| {
         let folder = there.parent().and_then(|above| above.canonicalize().ok());
@@ -276,9 +388,10 @@ fn is_missed(root: &Path, here: PathBuf, there: PathBuf, until: Instant) -> AppR
         }
         for one in std::fs::read_dir(&here)? {
             let one = one?;
-            let name = one.file_name();
-            if !is_made_again(&name.to_string_lossy(), one.file_type()?.is_dir()) {
-                left.push((one.path(), there.join(&name)));
+            let (name, path) = (one.file_name(), one.path());
+            let is_made = is_made_again(&name.to_string_lossy(), one.file_type()?.is_dir());
+            if !is_made && !made.contains(&path) && !is_object_file(&path) {
+                left.push((path, there.join(&name)));
             }
         }
     }
@@ -427,6 +540,246 @@ mod tests {
         assert_eq!(rig.names().await, named);
     }
 
+    /// A name that people use too says nothing of a file that is ignored by itself.
+    #[tokio::test]
+    async fn a_shared_name_counts_where_the_whole_folder_is_ignored() {
+        let ignored = "*.local\nmine/\npkg/bin/\nnew/build/\ncoverage/*\nnode_modules/\n";
+        let rig = Rig::new(ignored).await;
+        for name in ["bin/tracked", "pkg/tracked", "lib/node_modules.md"] {
+            write(&rig.wt, name, "x\n");
+        }
+        git(&rig.wt, &["add", "-A"]).await;
+        git(&rig.wt, &["commit", "-qm", "folders"]).await;
+        for name in [
+            "pkg/bin/deploy.local",
+            "new/build/deep/x.local",
+            "bin/node_modules/x",
+            "dist/node_modules/x.local",
+            "mine/node_modules/x",
+            "coverage/lcov.info",
+        ] {
+            write(&rig.wt, name, "1");
+        }
+        // As Python makes one: no rule of the repository names it.
+        write(&rig.wt, "venv/.gitignore", "# Created by venv\n*\n");
+        write(&rig.wt, "venv/lib/x.py", "1");
+        assert_eq!(rig.names().await, [""; 0], "nobody misses these");
+
+        write(&rig.wt, "bin/deploy.local", "1");
+        write(&rig.wt, "mine/bin/tool", "1");
+        // Git lists it as a folder although no rule ignores it.
+        write(&rig.wt, "out/deep/draft.local", "1");
+        assert_eq!(rig.names().await, ["bin/deploy.local", "mine/", "out/"]);
+    }
+
+    /// Each beside a tracked file, so git lists no more of the shared folder than this.
+    #[tokio::test]
+    async fn what_a_rule_ignores_below_a_shared_name_is_made_again_too() {
+        let ignored = "*.local\n[Dd]ebug/\nvendor/bundle/\ndist/*\n!dist/.gitkeep\nmine/\n";
+        let rig = Rig::new(ignored).await;
+        for name in [
+            "vendor/kept",
+            "bin/kept",
+            "part/build/kept",
+            "dist/.gitkeep",
+        ] {
+            write(&rig.wt, name, "x\n");
+        }
+        git(&rig.wt, &["add", "-A"]).await;
+        git(&rig.wt, &["commit", "-qm", "folders"]).await;
+        for name in [
+            "vendor/bundle/gem/a.rb",
+            "bin/Debug/net/a.dll",
+            "part/build/Debug/a",
+            "dist/js/a.js",
+            "dist/app.js",
+            "new/bin/Debug/a.dll",
+        ] {
+            write(&rig.wt, name, "1");
+        }
+        assert_eq!(rig.names().await, [""; 0], "nobody misses these");
+        write(&rig.wt, "bin/deploy.local", "1");
+        write(&rig.wt, "out/deep/draft.local", "1");
+        // The rule is the same one, and no shared name is on the way.
+        write(&rig.wt, "part/Debug/a", "1");
+        let named = ["bin/deploy.local", "out/", "part/Debug/"];
+        assert_eq!(rig.names().await, named);
+    }
+
+    /// Rules, tracked files, ignored files, and which of those are named.
+    type Row<'a> = (&'a str, &'a [&'a str], &'a [&'a str], &'a [&'a str]);
+
+    #[tokio::test]
+    async fn output_is_where_a_file_of_any_name_is_ignored() {
+        let vendor = "/vendor/*\n!/vendor/acme/\n.env\n";
+        let icons = "build/*\n!build/icons\n*.local\n";
+        let rows: [Row; 17] = [
+            (
+                "vendor/bundle/\n",
+                &["vendor/.keep"],
+                &["vendor/bundle/gem/a.rb"],
+                &[],
+            ),
+            (
+                "[Dd]ebug/\n",
+                &["bin/kept", "tracked/build/kept"],
+                &["bin/Debug/net/a.dll", "tracked/build/Debug/a"],
+                &[],
+            ),
+            (
+                "dist/*\n!dist/.gitkeep\n",
+                &["dist/.gitkeep"],
+                &["dist/js/a.js", "dist/app.js"],
+                &[],
+            ),
+            ("bin/\n", &["pkg/kept"], &["pkg/bin/a"], &[]),
+            ("bin/\n", &["pkg/bin/kept"], &["pkg/bin/a"], &[]),
+            (
+                "coverage/*\n",
+                &["coverage/kept"],
+                &["coverage/lcov.info"],
+                &[],
+            ),
+            ("coverage/*\n", &[], &["coverage/lcov.info"], &[]),
+            ("", &[], &["venv/.gitignore", "venv/lib/x.py"], &[]),
+            (
+                "build/*\n!build/icons\n",
+                &["build/icons/kept"],
+                &["build/x/a"],
+                &[],
+            ),
+            (
+                "*.local\n",
+                &["bin/kept"],
+                &["bin/deploy.local"],
+                &["bin/deploy.local"],
+            ),
+            (
+                "/bin/*/\n*.local\n",
+                &["bin/kept"],
+                &["bin/deploy.local", "bin/sub/x"],
+                &["bin/deploy.local"],
+            ),
+            (
+                "/out/**/\n*.local\n",
+                &["out/kept"],
+                &["out/deploy.local", "out/sub/x"],
+                &["out/deploy.local"],
+            ),
+            ("*.local\n", &[], &["out/deep/draft.local"], &["out/"]),
+            (
+                vendor,
+                &["vendor/acme/kept"],
+                &["vendor/acme/.env", "vendor/other/x"],
+                &["vendor/acme/.env"],
+            ),
+            (
+                icons,
+                &["build/icons/kept"],
+                &["build/icons/key.local", "build/x/a"],
+                &["build/icons/key.local"],
+            ),
+            // Git names the whole folder first where nothing in it is tracked.
+            (
+                vendor,
+                &[],
+                &["vendor/acme/.env", "vendor/other/x"],
+                &["vendor/acme/"],
+            ),
+            (
+                icons,
+                &[],
+                &["build/icons/key.local", "build/x/a"],
+                &["build/icons/"],
+            ),
+        ];
+        for (rules, tracked, there, named) in rows {
+            let rig = Rig::new(rules).await;
+            for name in tracked {
+                write(&rig.wt, name, "x\n");
+            }
+            git(&rig.wt, &["add", "-A", "-f"]).await;
+            git(&rig.wt, &["commit", "-q", "--allow-empty", "-m", "folders"]).await;
+            for name in there {
+                let is_rules = *name == "venv/.gitignore";
+                write(&rig.wt, name, if is_rules { "*\n" } else { "1" });
+            }
+            assert_eq!(rig.names().await, named, "{rules:?} {tracked:?}");
+        }
+    }
+
+    /// The look into the folder above passes by the output, and so by what is taken back in there.
+    #[tokio::test]
+    async fn what_is_taken_back_in_below_output_is_found_in_a_new_folder_too() {
+        let rig = Rig::new("**/vendor/*\n!**/vendor/acme/\n*.local\n").await;
+        write(&rig.wt, "new/vendor/other/x", "1");
+        assert_eq!(rig.names().await, [""; 0]);
+        write(&rig.wt, "new/vendor/acme/a.local", "1");
+        assert_eq!(rig.names().await, ["new/vendor/acme/"]);
+        write(&rig.wt, "new/z.local", "1");
+        assert_eq!(rig.names().await, ["new/", "new/vendor/acme/"]);
+    }
+
+    #[tokio::test]
+    async fn a_model_is_no_object_file() {
+        let rig = Rig::new("*.obj\nmine/\n").await;
+        write(&rig.wt, "part/a.obj", "L\u{1}\0\0");
+        write(&rig.wt, "part/empty.obj", "");
+        write(&rig.wt, "mine/B.OBJ", "\0");
+        assert!(rig.names().await.is_empty());
+        write(&rig.wt, "part/cube.obj", "v 1.0 1.0 -1.0\n");
+        assert_eq!(rig.names().await, ["part/cube.obj"]);
+        write(&rig.wt, "mine/deep/cube.obj", "v 1.0 1.0 -1.0\n");
+        assert_eq!(rig.names().await, ["mine/", "part/cube.obj"]);
+    }
+
+    #[tokio::test]
+    async fn the_key_is_of_every_file_that_was_found() {
+        let rig = Rig::new("*.local\n").await;
+        let look = async || rig.look(TEST_GIT_HANG_GUARD).await.unwrap();
+        assert_eq!(look().await, Ignored::default());
+        for number in 10..30 {
+            write(&rig.wt, &format!("{number}.local"), "1");
+        }
+        let twenty = look().await;
+        assert_eq!((twenty.more, twenty.key.len()), (0, 64));
+        assert_eq!(look().await, twenty);
+        write(&rig.wt, "x.local", "1");
+        let more = look().await;
+        assert_eq!((&more.names, more.more), (&twenty.names, 1));
+        assert_ne!(more.key, twenty.key);
+        std::fs::rename(rig.wt.join("x.local"), rig.wt.join("y.local")).unwrap();
+        let other = look().await;
+        assert_eq!((&other.names, other.more), (&more.names, 1));
+        assert_ne!(other.key, more.key);
+    }
+
+    /// Whoever was asked about the one never heard of the other.
+    #[tokio::test]
+    async fn a_file_that_reads_like_another_changes_the_key() {
+        let rig = Rig::new("*.local\n").await;
+        let look = async || rig.look(TEST_GIT_HANG_GUARD).await.unwrap();
+        let (one, other) = ("a\u{202e}.local", "a\u{202d}.local");
+        write(&rig.wt, one, "1");
+        let before = look().await;
+        std::fs::rename(rig.wt.join(one), rig.wt.join(other)).unwrap();
+        let after = look().await;
+        assert_eq!(before.names, ["a?.local"]);
+        assert_eq!(after.names, before.names);
+        assert_ne!(after.key, before.key);
+    }
+
+    #[test]
+    fn names_that_read_the_same_have_keys_of_their_own() {
+        let key = |names: &[&str]| key_of(names.iter().map(|name| name.to_string()).collect());
+        let (one, other) = ("a\u{202e}.local", "a\u{202d}.local");
+        assert_eq!(names::plain(one), names::plain(other));
+        assert_ne!(key(&[one]), key(&[other]));
+        assert_eq!(key(&["a", "b"]), key(&["b", "a"]));
+        assert_ne!(key(&["a", "b"]), key(&["ab"]));
+        assert_eq!(key(&[]), "");
+    }
+
     fn link(at: &Path, to: &Path) {
         #[cfg(windows)]
         crate::test_junction::make_junction(at, to);
@@ -479,7 +832,7 @@ mod tests {
         assert!(rig.look(Duration::ZERO).await.is_err());
         let here = rig.wt.join("draft.local");
         let there = rig.repo.join("draft.local");
-        assert!(is_missed(&rig.wt, here, there, Instant::now()).is_err());
+        assert!(is_missed(&rig.wt, here, there, &HashSet::new(), Instant::now()).is_err());
         let admin = rig.repo.join(".git/worktrees/s1");
         std::fs::rename(&admin, rig.repo.join("aside")).unwrap();
         assert!(rig.look(TEST_GIT_HANG_GUARD).await.is_err());

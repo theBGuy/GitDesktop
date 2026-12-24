@@ -4696,8 +4696,10 @@ from the model you pick.
   and **Solve with agent** on an issue's own page do the same and set the level. Nothing
   runs until you press **Start**.
 - **Start from a pull request** fetches its newest commit and starts a new worktree from
-  it. Issues and pull requests on Bitbucket can't be picked here: check the pull request
-  out on its own page, then start from its branch.
+  it. If it isn't from a branch of the repository and has files that can start
+  programs, such as an agent's hooks, GitDesktop names them and asks before a session on
+  this computer starts. Issues and pull requests on Bitbucket can't be picked here: check
+  the pull request out on its own page, then start from its branch.
 - **Send the same task to several agents** gives one task to two to five agents, each in
   its own worktree. Pick an agent, a model and an effort for each. Once past sessions
   have recorded a cost, a line estimates the total from each agent's own average and
@@ -4765,8 +4767,9 @@ At Edit you choose the place:
 - **Current checkout** edits the files you have open. There is no extra branch, and
   nothing is committed to yours: the changes are on the **Changes** tab, for you to look
   through and commit. To show what each turn changed, GitDesktop keeps hidden snapshots
-  of your files in the repository, without those Git ignores, until you discard the
-  session. One session at a time can edit in a checkout.
+  of your files in the repository until you discard the session. They leave out what Git
+  ignores, but a file you start to ignore during the session stays in them. One session
+  at a time can edit in a checkout.
 
 **Where it runs** is **This computer** or **Container**. On this computer, Codex works
 inside its own sandbox; the other agents' commands can reach outside the session's
@@ -4878,7 +4881,7 @@ Type \`/goal\` and what has to be true, for example \`/goal all tests pass\`. Th
 then goes on turn after turn until that is met. You can begin a session with a goal or
 set one later (*Set a goal for the session* in the command palette).
 
-- A goal ends after 10 turns or 2 hours, or once its turns cost more than $10 where the
+- A goal ends after 10 turns or 2 hours, or once its turns cost $10 or more where the
   agent reports a cost. GitDesktop looks at these limits between turns, so the last turn
   can run past them.
 - A goal also ends when two turns in a row change no file, when a turn fails or can't be
@@ -5036,9 +5039,10 @@ jumps to it.
 You can quit or update GitDesktop while a session works. A session that was in the
 middle of a turn goes on by itself at the next start, if that turn began in the last 24
 hours. An older one shows as **Interrupted** and waits until you press **Continue**. So
-does one whose agent you changed during that turn. To decide each time, turn off
-**Continue sessions after a restart** under **Settings → AI**. Messages that were still
-in the queue wait for **Resume queue**.
+does one whose agent you changed during that turn, or whose agent hadn't saved the
+conversation yet. To decide each time, turn off **Continue sessions after a restart**
+under **Settings → AI**. Messages that were still in the queue wait for **Resume
+queue**.
 
 ## Sessions from older versions
 

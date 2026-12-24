@@ -138,8 +138,8 @@ const COMMANDS: [string, Record<string, unknown>, () => unknown][] = [
   ],
   [
     "agent_session_keep",
-    { id: "s1", squash: true },
-    () => api.keepSession("s1", true),
+    { id: "s1", squash: false, told: { names: ["draft.local"], key: "k" } },
+    () => api.keepSession("s1", false, { names: ["draft.local"], key: "k" }),
   ],
   ["agent_session_discard", { id: "s1" }, () => api.discardSession("s1")],
   ["agent_session_resume", { id: "s1" }, () => api.resumeSession("s1")],

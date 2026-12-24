@@ -26,7 +26,7 @@ mod mcp_resolve;
 pub(crate) mod names;
 mod one_shot;
 mod opencode;
-mod places;
+pub(crate) mod places;
 mod process;
 mod prompts;
 mod proposed;

@@ -70,7 +70,8 @@ beforeEach(async () => {
       new Promise((resolve, reject) => {
         fetches.push({
           args,
-          resolve: (commit) => resolve({ commit, branch: "feat" }),
+          resolve: (commit) =>
+            resolve({ commit, branch: "feat", sameRepo: true, runs: [] }),
           reject: () =>
             reject({ kind: "git", message: "", stderr: "fatal: no route" }),
         });

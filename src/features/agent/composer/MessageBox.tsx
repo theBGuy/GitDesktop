@@ -168,8 +168,9 @@ export function MessageBox({
     say(draftKey, null);
     if (picking.current === null) return;
     const upToPick = next.slice(0, next.length - picking.current.length);
-    const token = /[#!][0-9]+(?=[ ]?$)/.exec(upToPick);
-    const reference = token && mentions.referenceOf(token[0]);
+    // Only where the list opens on one: `notes#42` is a file.
+    const token = /(?:^|\s)([#!][0-9]+)[ ]?$/.exec(upToPick)?.[1];
+    const reference = token && mentions.referenceOf(token);
     if (!reference) return;
     void addReference(
       queryClient,

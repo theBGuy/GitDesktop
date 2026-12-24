@@ -164,8 +164,8 @@ const NOTHING_IGNORED: Ignored = { names: [], more: 0, isUnsure: false };
 const MOST_NAMES = 3;
 
 /** "a", "a and b", "a, b, c and 2 more". */
-function namesOf({ names, more }: Ignored): string {
-  const shown = names.slice(0, MOST_NAMES);
+export function namesOf({ names, more }: Ignored, most = MOST_NAMES): string {
+  const shown = names.slice(0, most);
   const left = names.length - shown.length + more;
   const parts = left > 0 ? [...shown, `${left} more`] : shown;
   return [parts.slice(0, -1).join(", "), ...parts.slice(-1)]

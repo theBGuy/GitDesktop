@@ -29,8 +29,14 @@ import {
   pressHere,
 } from "@/features/agent/store/actions";
 import { followDraft } from "@/features/agent/store/index";
+import {
+  promptAhead,
+  promptClosed,
+} from "@/features/agent/store/prompt-closed";
+import { letFilesRunPrompt } from "@/features/agent/words/pull";
 import { presentError } from "@/lib/error-summary";
 import { fetchPrHead } from "@/lib/git/api";
+import { useConfirm } from "@/lib/stores/confirm";
 import { toastComposedError } from "@/lib/toast";
 import { newestCommit } from "./start-from-plan";
 
@@ -39,14 +45,20 @@ const STOPPED = "Start stopped.";
 /** The places that a start used, and took out of the draft. */
 const usedUp = new WeakSet<NewWorkspace>();
 
-/** The head's commit of now. Null = it couldn't be fetched, which is said after `failed`;
- *  undefined = its chip was taken off meanwhile. `begins` stands under the box for as
- *  long as it takes. */
+interface Head {
+  commit: string;
+  /** What in it can start programs, when it isn't from a branch of the same repository. */
+  runs: string[];
+}
+
+/** The head of now. Null = it couldn't be fetched, which is said after `failed`; undefined =
+ *  its chip was taken off meanwhile. `begins` stands under the box for as long as it
+ *  takes. */
 async function fetchHead(
   repoPath: string,
   { number, ref, lens }: StartPull,
   { begins, failed }: { begins: string; failed: () => string },
-): Promise<string | null | undefined> {
+): Promise<Head | null | undefined> {
   const key = newDraftKey(repoPath);
   const fetches = () => boxAt(key).references.filter((one) => one.fetches);
   // The last one picked is the start.
@@ -58,7 +70,12 @@ async function fetchHead(
   try {
     // One that is off decides nothing any more, however it ends.
     return await Promise.race([
-      fetchPrHead(repoPath, number, lens).then(({ commit }) => commit),
+      fetchPrHead(repoPath, number, lens).then(({ commit, runs }) => {
+        // An answer that doesn't say it is no answer that there is nothing.
+        if (!Array.isArray(runs))
+          throw new Error("Its files couldn't be checked.");
+        return { commit, runs };
+      }),
       untilOff(key, "references", id).then(() => undefined),
     ]);
   } catch (error) {
@@ -117,18 +134,18 @@ export const startFromPull =
     const placeOf = () =>
       useAgentStore.getState().drafts[key]?.start?.workspace;
     const before = placeOf();
-    const from = await fetchHead(repoPath, pull, {
+    const head = await fetchHead(repoPath, pull, {
       begins: `Fetching ${pull.ref}.`,
       failed: () =>
         `${pull.ref} couldn't be fetched, so the session won't start from it.`,
     });
-    if (!from) return;
+    if (!head) return;
     // Another place picked meanwhile is the later word. One that is gone because the session
     // before this one took it is no pick.
     const place = placeOf();
     const wasUsed = place === undefined && before && usedUp.has(before);
     if (place !== before && !wasUsed) return;
-    const workspace = { mode: "worktree" as const, from, pull };
+    const workspace = { mode: "worktree" as const, from: head.commit, pull };
     setDraft(key, ({ start }) => ({ start: { ...start, workspace } }));
     sayFetched(key, pull.ref, workspace);
   };
@@ -194,9 +211,38 @@ async function runFromSession(
   return runFrom(key, choices, from, run, stillHere);
 }
 
+/** The boxes whose start asks about a pull request's files: a second press is part of the
+ *  first. */
+const asking = new Set<DraftKey>();
+
+/** Whether the user lets the files of that commit start programs. Undefined = by the time it
+ *  could ask, `isUnchanged` said no. */
+async function letsFilesRun(
+  repoPath: string,
+  ref: string,
+  runs: string[],
+  isUnchanged: () => boolean,
+): Promise<boolean | undefined> {
+  const key = newDraftKey(repoPath);
+  asking.add(key);
+  try {
+    for (let ahead = promptAhead(); ahead; ahead = promptAhead()) await ahead;
+    if (!isUnchanged()) return undefined;
+    const { ask, closesCompleted } = useConfirm.getState();
+    if (!(await ask(letFilesRunPrompt(ref, runs, inRepo(repoPath)))))
+      return false;
+    // The new session takes the focus, which the prompt gives back to the box first.
+    await promptClosed(closesCompleted);
+    return true;
+  } finally {
+    asking.delete(key);
+  }
+}
+
 /** Runs a start. One from a pull request first fetches its head again: that can have moved
- *  since the pick, and nothing keeps a fetched commit from git's cleanup. A start that
- *  worked uses the pull request up. */
+ *  since the pick, and nothing keeps a fetched commit from git's cleanup. It asks before that
+ *  commit's own files can start programs on the computer. A start that worked uses the pull
+ *  request up. */
 export async function withNewestHead(
   repoPath: string,
   choices: StartChoices,
@@ -224,6 +270,7 @@ export async function withNewestHead(
     );
   if (!pull) return run(choices, pressed);
   const key = newDraftKey(repoPath);
+  if (asking.has(key)) return false;
   const draftNow = () => useAgentStore.getState().drafts[key];
   const before = draftNow();
   const stillHere = pressed ?? pressHere();
@@ -245,7 +292,36 @@ export async function withNewestHead(
         ]
       : [];
   };
-  const from = await fetchHead(repoPath, pull, {
+  const stopped = () => {
+    say(key, STOPPED);
+    if (!isSeen())
+      toast.info(
+        [`The start from ${pull.ref} stopped.`, ...whereIsIt()].join(" "),
+      );
+    return false;
+  };
+  /** Whether what was pressed is still what is there. Says so when it isn't. */
+  const isUnchanged = (since: string) => {
+    if (draftNow() === before) return true;
+    const press = rowId === undefined ? "Start again" : "Send again";
+    say(
+      key,
+      // A text that was taken off took its button along, and a time picked meanwhile makes
+      // it another one.
+      (rowId === undefined || isThere()) && !draftNow()?.start?.when
+        ? `You changed this ${since}. Press ${press}.`
+        : `You changed this ${since}, so it didn't start.`,
+    );
+    if (!isSeen())
+      toast.info(
+        [
+          `You changed the new session ${since}, so it didn't start.`,
+          ...whereIsIt(),
+        ].join(" "),
+      );
+    return false;
+  };
+  const head = await fetchHead(repoPath, pull, {
     begins: `Fetching the newest commit of ${pull.ref}. The session starts after that.`,
     failed: () =>
       [
@@ -253,32 +329,18 @@ export async function withNewestHead(
         ...(isSeen() ? [] : whereIsIt()),
       ].join(" "),
   });
-  if (from === undefined) {
-    say(key, STOPPED);
-    if (!isSeen())
-      toast.info(
-        [`The start from ${pull.ref} stopped.`, ...whereIsIt()].join(" "),
-      );
-  }
-  if (!from) return false;
-  if (draftNow() !== before) {
-    const press = rowId === undefined ? "Start again" : "Send again";
-    say(
-      key,
-      // A text that was taken off took its button along, and a time picked meanwhile makes
-      // it another one.
-      (rowId === undefined || isThere()) && !draftNow()?.start?.when
-        ? `You changed this while ${pull.ref} was fetched. Press ${press}.`
-        : `You changed this while ${pull.ref} was fetched, so it didn't start.`,
+  if (head === undefined) return stopped();
+  if (head === null) return false;
+  if (!isUnchanged(`while ${pull.ref} was fetched`)) return false;
+  // In a container neither the agent nor git runs any of them on the computer.
+  if (head.runs.length > 0 && choices.isolation !== "container") {
+    const isAgreed = await letsFilesRun(repoPath, pull.ref, head.runs, () =>
+      isUnchanged("while another question was open"),
     );
-    if (!isSeen())
-      toast.info(
-        [
-          `You changed the new session while ${pull.ref} was fetched, so it didn't start.`,
-          ...whereIsIt(),
-        ].join(" "),
-      );
-    return false;
+    if (isAgreed === undefined) return false;
+    if (!isAgreed) return stopped();
+    // Another window, or a file that was still on its way, gets past the prompt.
+    if (!isUnchanged("while you were asked")) return false;
   }
-  return runFrom(key, choices, from, run, stillHere);
+  return runFrom(key, choices, head.commit, run, stillHere);
 }

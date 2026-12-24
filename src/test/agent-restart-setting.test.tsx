@@ -59,7 +59,7 @@ function openAiSettings() {
 
 const NAME = "Continue sessions after a restart";
 const ON =
-  "A session that was in the middle of a turn when GitDesktop closed goes on by itself at the next start, if that turn began in the last 24 hours.";
+  "A session that was in the middle of a turn when GitDesktop closed can go on by itself at the next start, if that turn began in the last 24 hours.";
 const OFF =
   "A session that was in the middle of a turn when GitDesktop closed waits until you press Continue.";
 

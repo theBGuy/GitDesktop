@@ -124,8 +124,11 @@ async fn one_folder_has_one_editor() {
     let rig = Rig::new().await.watched().await;
     let checkout = json!({ "workspace": { "mode": "checkout" } });
     let (editor, _) = rig.finished(checkout.clone(), "").await;
-    let second = rig.manager.create(rig.input(checkout.clone())).await;
-    assert_eq!(code(second), AgentSessionRefusal::FolderBusy);
+    let second = || rig.manager.create(rig.input(checkout.clone()));
+    assert_eq!(code(second().await), AgentSessionRefusal::FolderBusy);
+    let says =
+        "\"Do it\" already edits in this folder. Switch it to Plan or discard it, then try again.";
+    assert_eq!(why(second().await), says);
 
     let (reader, _) = rig.finished(plan(), "").await;
     let here = || NewWorkspace::Checkout;
@@ -143,6 +146,57 @@ async fn one_folder_has_one_editor() {
         .unwrap();
     let back = rig.manager.configure(&editor, to("edit")).await;
     assert!(why(back).contains("\"Do it\" already edits in this folder"));
+}
+
+/// Most agents keep the access a turn was started with until it is over.
+#[tokio::test]
+async fn a_turn_that_edits_has_the_folder_until_it_is_over() {
+    let rig = Rig::new().await.watched().await;
+    let checkout = |access: &str| json!({ "access": access, "workspace": { "mode": "checkout" } });
+    let (third, _) = rig.finished(checkout("plan"), "").await;
+    let (editor, script) = rig.started(checkout("edit")).await;
+    let second = || rig.manager.create(rig.input(checkout("edit")));
+    let says = "\"Do it\" is working in this folder. Stop it or wait until it is done, then switch it to Plan or discard it.";
+    assert_eq!(why(second().await), says);
+    let to = |access: &str| serde_json::from_value(json!({ "access": access })).unwrap();
+    rig.manager.configure(&editor, to("plan")).await.unwrap();
+    let row = rig.manager.standing(&editor).await.unwrap().summary;
+    assert_eq!((row.access, row.phase), (Access::Plan, Phase::Running));
+
+    assert_eq!(code(second().await), AgentSessionRefusal::FolderBusy);
+    let copy =
+        json!({ "id": third, "as": "fork", "access": "edit", "workspace": { "mode": "checkout" } });
+    let copy = rig.manager.fork(serde_json::from_value(copy).unwrap());
+    assert_eq!(code(copy.await), AgentSessionRefusal::FolderBusy);
+    let refused = why(rig.manager.configure(&third, to("edit")).await);
+    let says = "\"Do it\" is still finishing a turn that edits in this folder. Try again once that turn is over.";
+    assert_eq!(refused, says);
+
+    script.emit(done()).await;
+    let is_over = |row: &SessionSummary| row.phase == Phase::Idle && row.last.is_some();
+    rig.page.row(&editor, "its end", is_over).await;
+    second().await.unwrap();
+}
+
+/// What an earlier turn left running still writes while a later one only reads.
+#[tokio::test]
+async fn work_that_outlives_a_turn_that_edits_has_the_folder_too() {
+    let rig = Rig::new().await.watched().await;
+    let checkout = json!({ "workspace": { "mode": "checkout" } });
+    let (editor, script) = rig.started(checkout.clone()).await;
+    script.emit(tool("job", "running")).await;
+    script.emit(done()).await;
+    let is_beside = |row: &SessionSummary| row.phase == Phase::Idle && row.background;
+    rig.page.row(&editor, "the turn's end", is_beside).await;
+    let second = || rig.manager.create(rig.input(checkout.clone()));
+    assert!(why(second().await).starts_with("\"Do it\" is working in this folder."));
+    let to_plan = serde_json::from_value(json!({ "access": "plan" })).unwrap();
+    rig.manager.configure(&editor, to_plan).await.unwrap();
+    let says = "Something \"Do it\" started is still running in this folder. Stop it in that session, then try again.";
+    assert_eq!(why(second().await), says);
+    rig.send(&editor, "Now only read").await.unwrap();
+    script.called("startTurn", 2).await;
+    assert_eq!(why(second().await), says);
 }
 
 #[tokio::test]

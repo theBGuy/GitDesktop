@@ -96,7 +96,7 @@ import {
   takeUnsent,
   useAgentStore,
 } from "./index";
-import { promptClosed } from "./prompt-closed";
+import { promptAhead, promptClosed } from "./prompt-closed";
 import {
   askedBy,
   askedOf,
@@ -779,7 +779,9 @@ function isAsCounted({ summary: { id }, did }: Counted): boolean {
   );
 }
 
-type Looked = Ignored & { id: string };
+/** The `key` tells apart what the names don't, since only the first files are named. */
+type Found = Ignored & { key: string };
+type Looked = Found & { id: string };
 
 /** Only a worktree of its own goes with a session. */
 const lookForIgnored = (
@@ -791,33 +793,42 @@ const lookForIgnored = (
       .map(({ id }) =>
         api.sessionIgnored(id).then(
           (found) => ({ ...found, id, isUnsure: false }),
-          () => ({ id, names: [], more: 0, isUnsure: true }),
+          () => ({ id, names: [], more: 0, key: "", isUnsure: true }),
         ),
       ),
   );
 
 /** One answer for all of them; a name that several have counts once. */
-const allIgnored = (looked: Looked[]): Ignored => ({
+const allIgnored = (looked: Looked[]): Found => ({
   names: [...new Set(looked.flatMap(({ names }) => names))],
   more: looked.reduce((sum, { more }) => sum + more, 0),
+  key: looked
+    .filter(({ key }) => key !== "")
+    .map(({ id, key }) => `${id} ${key}`)
+    .sort()
+    .join("\n"),
   isUnsure: looked.some(({ isUnsure }) => isUnsure),
 });
 
-/** Whether a prompt that said `said` also spoke of all that is there now. */
-const isSaid = (now: Ignored, said: Ignored): boolean =>
+/** Whether a prompt that said `said` also spoke of all that is there now. Some of the files
+ *  being gone shows only while all of them are named. */
+const isSaid = (now: Found, said: Found): boolean =>
   said.isUnsure ||
   (!now.isUnsure &&
-    now.more <= said.more &&
-    now.names.every((name) => said.names.includes(name)));
+    (now.key === said.key ||
+      (now.more === 0 &&
+        said.more === 0 &&
+        now.names.length < said.names.length &&
+        now.names.every((name) => said.names.includes(name)))));
 
 /** What the user agreed to for a Keep. */
 interface Agreed {
   /** The others to discard. */
   others: Counted[];
   /** Every ignored file they know of. */
-  said: Ignored;
+  said: Found;
   /** Those of the session itself. Undefined = nobody could look. */
-  named: string[] | undefined;
+  told: api.ToldIgnored | undefined;
 }
 
 /** Asks before a Keep that deletes something no commit has, once more when a look after the
@@ -834,7 +845,7 @@ async function askToKeep(
   let others =
     before?.others ??
     (discardOthers ? restingArms(get(), summary).map(counted) : []);
-  let said: Ignored | null = before?.said ?? null;
+  let said: Found | null = before?.said ?? null;
   for (;;) {
     const arms = others.map((one) => one.summary);
     const [looked, aside] = await Promise.all([
@@ -848,12 +859,20 @@ async function askToKeep(
       looked.filter((one) => one.id === id || ids.includes(one.id)),
     );
     const own = looked.find((one) => one.id === id);
-    const named = !own || own.isUnsure ? undefined : [...own.names];
-    if (said && isSaid(ignored, said)) return { others, said, named };
+    const told =
+      !own || own.isUnsure
+        ? undefined
+        : { names: [...own.names], key: own.key };
+    if (said && isSaid(ignored, said)) return { others, said, told };
     if (still.length === 0) {
       if (discardOthers && !said) return null;
       if (ignored.names.length === 0 && !ignored.isUnsure)
-        return { others: [], said: ignored, named };
+        return { others: [], said: ignored, told };
+    }
+    const ahead = promptAhead();
+    if (ahead) {
+      await ahead;
+      continue;
     }
     if (useUiStore.getState().repoPath !== repoPath) return null;
     others = still;
@@ -965,7 +984,7 @@ export async function keep(id: string, options: KeepOptions): Promise<boolean> {
       written = await withFolderReleased(
         workspace.path,
         () => keepable(id) !== null,
-        () => api.keepSession(id, squash, agreed.named),
+        () => api.keepSession(id, squash, agreed.told),
       );
     } catch (error) {
       // A hook of the squash can leave a file behind. The commits are one by then.
@@ -1046,6 +1065,7 @@ export function besideCounts(...ids: string[]): Beside {
   };
 }
 
+/** Only while `promptAhead` is null. */
 const askFor = ({ title, body, confirmLabel }: EndPrompt) =>
   useConfirm
     .getState()
@@ -1084,6 +1104,11 @@ export const discard = (
         findSetAside(summary),
         lookForIgnored(summary),
       ]);
+      const ahead = promptAhead();
+      if (ahead) {
+        await ahead;
+        continue;
+      }
       if (!canGo()) return sayStayed();
       if (
         get().activeId !== activeId ||
@@ -1196,12 +1221,27 @@ export const resume = (id: string) =>
     return true;
   });
 
+/** Those whose deletion was pressed: a second press is part of the first, also before the
+ *  prompt. Not in `busy`, whose rows would say "Deleting" while it only asks. */
+const removing = new Set<string>();
+
 /** Deletes a kept session; its branch stays. */
 export async function remove(id: string): Promise<boolean> {
+  if (removing.has(id)) return false;
+  removing.add(id);
+  try {
+    return await askToRemove(id);
+  } finally {
+    removing.delete(id);
+  }
+}
+
+async function askToRemove(id: string): Promise<boolean> {
   const asked = sessionAt(id);
   if (!asked || get().busy[id] || !isRemovable(id)) return false;
   const { repoPath } = useUiStore.getState();
   const aside = await findSetAside(asked);
+  for (let ahead = promptAhead(); ahead; ahead = promptAhead()) await ahead;
   if (!isRemovable(id) || useUiStore.getState().repoPath !== repoPath)
     return false;
   if (!(await askFor(removePrompt(besideCounts(id), aside)))) return false;

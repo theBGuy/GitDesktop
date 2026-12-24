@@ -12,6 +12,7 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type AppSettings, DEFAULT_SETTINGS } from "@/lib/settings/api";
+import { overStored } from "@/lib/settings/stand-in";
 import { disk, putSettings } from "./fixtures/settings-disk";
 
 vi.setConfig({ testTimeout: 60_000 });
@@ -54,9 +55,9 @@ const wrapper = ({ children }: { children: ReactNode }) => (
 const cached = () => client.getQueryData<AppSettings>(["settings"]);
 
 /** The app right after its start, while something else has the file. */
-async function launchHeld() {
+async function launchHeld(own = OWN) {
   vi.resetModules();
-  putSettings(OWN);
+  putSettings(own);
   disk.isLocked = true;
   const queries = await import("@/lib/settings/queries");
   const { isStandIn } = await import("@/lib/settings/stand-in");
@@ -225,6 +226,80 @@ describe("the Settings screen", () => {
     await isClean();
   });
 
+  const { sources } = DEFAULT_SETTINGS.notifications;
+  const off = { inApp: false, os: false };
+  /** Settings whose fields hold values of their own. */
+  const NESTED = {
+    ...OWN,
+    notifications: {
+      ...DEFAULT_SETTINGS.notifications,
+      sources: { ...sources, prChecks: off },
+      automationKinds: "failures",
+    },
+    ai: {
+      ...DEFAULT_SETTINGS.ai,
+      provider: "claude-cli",
+      model: "opus",
+      cliPath: "C:/claude.exe",
+      ollamaBaseUrl: "http://box:11434",
+    },
+  } as AppSettings;
+  const RECOVERIES: ["before" | "during"][] = [["before"], ["during"]];
+  /** Changes something on the stand-in, then saves over the file that can be read again. */
+  async function changeAndSave(
+    when: "before" | "during",
+    panel: string,
+    change: (user: ReturnType<typeof userEvent.setup>) => Promise<void>,
+  ) {
+    const { isStandIn } = await launchHeld(NESTED);
+    if (when === "during") letGoAtSave();
+    const { user } = await open();
+    await user.click(screen.getByRole("button", { name: panel }));
+    await change(user);
+    if (when === "before") {
+      letGo();
+      await waitFor(() => expect(isStandIn(cached())).toBe(false), {
+        timeout: 8000,
+      });
+    }
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await isClean();
+  }
+
+  it.each(RECOVERIES)(
+    "keeps the notifications that weren't touched: read again %s the save",
+    async (when) => {
+      await changeAndSave(when, "Notifications", async (user) => {
+        for (const box of screen.getAllByRole("checkbox", {
+          name: /^Agent tasks finish/,
+        }))
+          await user.click(box);
+      });
+      expect(saved().notifications).toEqual({
+        ...NESTED.notifications,
+        sources: { ...sources, prChecks: off, agents: off },
+      });
+    },
+  );
+
+  it.each(RECOVERIES)(
+    "keeps a changed model with the provider it was picked for: read again %s the save",
+    async (when) => {
+      await changeAndSave(when, "AI", async (user) => {
+        const model = document.getElementById("ai-model") as HTMLElement;
+        await user.clear(model);
+        await user.type(model, "claude-new{Escape}");
+      });
+      const { cliPath, ...ai } = NESTED.ai;
+      expect(cliPath).toBeDefined();
+      expect(saved().ai).toEqual({
+        ...ai,
+        provider: "anthropic",
+        model: "claude-new",
+      });
+    },
+  );
+
   it("has nothing to save when nothing was changed", async () => {
     const { isStandIn } = await launchHeld();
     await open();
@@ -233,6 +308,51 @@ describe("the Settings screen", () => {
       timeout: 8000,
     });
     await isClean();
+  });
+});
+
+describe("values that belong together", () => {
+  const theirs = {
+    ...DEFAULT_SETTINGS,
+    externalEditor: "C:/zed.exe",
+    externalEditorName: "Zed",
+    terminal: "custom",
+    terminalPath: "C:/term.exe",
+    terminalCommand: "tmux {path}",
+    reviewAi: {
+      ...DEFAULT_SETTINGS.reviewAi,
+      cliRepoAware: true,
+      ollamaBaseUrl: "http://box:11434",
+      openaiCompatibleBaseUrl: "https://ai.example/v1",
+    },
+  } as AppSettings;
+  const { reviewAi } = DEFAULT_SETTINGS;
+
+  it.each<[string, Partial<AppSettings>, Partial<AppSettings>]>([
+    [
+      "a terminal without a path",
+      { terminal: "wt", terminalPath: "" },
+      { terminal: "wt", terminalPath: "", terminalCommand: "tmux {path}" },
+    ],
+    [
+      "an editor and its name",
+      { externalEditor: "C:/code.exe", externalEditorName: "" },
+      { externalEditor: "C:/code.exe", externalEditorName: "" },
+    ],
+    [
+      "a provider and the address it is on",
+      { reviewAi: { ...reviewAi, provider: "openai-compatible", model: "m" } },
+      {
+        reviewAi: {
+          ...theirs.reviewAi,
+          provider: "openai-compatible",
+          model: "m",
+          openaiCompatibleBaseUrl: reviewAi.openaiCompatibleBaseUrl,
+        },
+      },
+    ],
+  ])("are taken together: %s", (_, changed, expected) => {
+    expect(overStored(changed, theirs)).toEqual({ ...theirs, ...expected });
   });
 });
 

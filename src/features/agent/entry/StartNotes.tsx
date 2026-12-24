@@ -20,24 +20,19 @@ const KINDS: AgentKind[] = [
 const NAMES = KINDS.map((kind) => AGENT_LABEL[kind]);
 const NO_AGENT = `No agent was found on this computer. Install ${NAMES.slice(0, -1).join(", ")} or ${NAMES.at(-1)} to start a session.`;
 
-/** True only once every agent was looked for and none is there. */
+/** True only once every agent was looked for and none is there. Looks where a session does,
+ *  which never uses the program path in Settings. */
 function useNoAgent(enabled: boolean): boolean {
-  const { data: settings } = useSettings();
   return useQueries({
-    queries: KINDS.map((kind) => {
-      const provider = kindProvider(kind);
-      const path =
-        settings?.ai.provider === provider ? settings.ai.cliPath : undefined;
-      return {
-        // Shared with Settings, which looks for the one it shows.
-        queryKey: ["agent-detect", provider, path ?? ""],
-        queryFn: () => detectAgentCli(kind, path),
-        enabled: enabled && settings !== undefined,
-        staleTime: 60_000,
-        // A local look, so it runs offline too.
-        networkMode: "always" as const,
-      };
-    }),
+    queries: KINDS.map((kind) => ({
+      // Settings asks under the same key while it has no path.
+      queryKey: ["agent-detect", kindProvider(kind), ""],
+      queryFn: () => detectAgentCli(kind),
+      enabled,
+      staleTime: 60_000,
+      // A local look, so it runs offline too.
+      networkMode: "always" as const,
+    })),
     combine: (answers) => answers.every(({ data }) => data?.found === false),
   });
 }
@@ -53,7 +48,7 @@ export function StartNotes({ repoPath }: { repoPath: string }) {
   const isolation =
     settings?.agentIsolation === "container" ? "container" : "host";
   const onHost = isolationOf(start ?? {}, isolation) !== "container";
-  const noAgent = useNoAgent(onHost) && onHost;
+  const noAgent = useNoAgent(settings !== undefined && onHost) && onHost;
   const noCommit = useNoCommit(repoPath, start ?? {});
   return (
     <>

@@ -1,13 +1,16 @@
 //! Where the paths of a request really lead. A CLI names a file as the agent wrote it, so a
 //! link in the folder, or another spelling of a name, is only found out on the disk.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use super::names;
 use super::proposed::{all_on_disk_in_time, OnDisk};
-use crate::git::runner::run_git;
+use crate::error::{AppError, AppResult};
+use crate::git::runner::{run_git, run_git_raw};
 
 /// A path on a drive that doesn't answer is one nobody can tell about.
 const WITHIN: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 2 });
@@ -117,6 +120,319 @@ pub(super) async fn guarded_and_there(folder: &Path) -> Kept {
 /// A link counts as itself, wherever it leads.
 pub(super) fn is_there(folder: &Path, name: &str) -> bool {
     folder.join(name).symlink_metadata().is_ok()
+}
+
+/// What a commit has at the guarded places, where git finds hooks and where the hooks that are
+/// installed now find their commands, as the commit spells it, a folder with `/` at its end.
+/// `top` = the top of a checkout of its repository, whose files aren't looked at. An answer that
+/// git or the disk doesn't give is an error, never "nothing".
+pub(crate) async fn runs_in_commit(top: &str, commit: &str) -> AppResult<Vec<String>> {
+    let hooks = match hooks_seen_from(Path::new(top)).await {
+        Hooks::Inside(hooks) => Some(hooks),
+        Hooks::Elsewhere => None,
+        Hooks::Unknown => return Err(hooks_unknown()),
+    };
+    let names = guarded_names()
+        .chain(hooks)
+        .chain(hooks_setting(top).await?)
+        .chain(read_by_hooks(top).await?);
+    let mut trees = Trees {
+        top,
+        listed: HashMap::new(),
+    };
+    let mut found = BTreeSet::new();
+    for name in names {
+        trees.find(commit, &name, &mut found).await?;
+    }
+    let is_below = |name: &String| {
+        let folders = found.iter().filter(|other| other.ends_with('/'));
+        folders
+            .into_iter()
+            .any(|other| other != name && name.starts_with(other))
+    };
+    let shown = found.iter().filter(|name| !is_below(name));
+    let shown: BTreeSet<String> = shown.map(|name| shown_name(name)).collect();
+    Ok(shown.into_iter().collect())
+}
+
+/// How long a name in a question is at most.
+const NAME_FITS: usize = 60;
+
+/// Whoever made the commit chose the name: what `plain` cuts off for the comparison is there too.
+fn shown_name(name: &str) -> String {
+    let name: Vec<char> = names::plain(name).chars().collect();
+    if name.len() <= NAME_FITS {
+        return name.into_iter().collect();
+    }
+    let half = (NAME_FITS - 1) / 2;
+    let (start, end) = (&name[..NAME_FITS - 1 - half], &name[name.len() - half..]);
+    start.iter().chain(['…'].iter()).chain(end).collect()
+}
+
+fn hooks_unknown() -> AppError {
+    AppError::Command("Git doesn't say where this repository's hooks are.".into())
+}
+
+/// What lefthook reads: one of these names with one of these endings.
+const LEFTHOOK: [&str; 6] = [
+    "lefthook",
+    ".lefthook",
+    ".config/lefthook",
+    "lefthook-local",
+    ".lefthook-local",
+    ".config/lefthook-local",
+];
+const LEFTHOOK_ENDINGS: [&str; 5] = [".yml", ".yaml", ".json", ".jsonc", ".toml"];
+
+/// The same for husky before its version 5, which had its commands in no folder of their own.
+const OLD_HUSKY: [&str; 9] = [
+    "package.json",
+    ".huskyrc",
+    ".huskyrc.json",
+    ".huskyrc.yaml",
+    ".huskyrc.yml",
+    ".huskyrc.js",
+    ".huskyrc.cjs",
+    "husky.config.js",
+    "husky.config.cjs",
+];
+
+/// What prek, which reads pre-commit's file too, takes beside that one.
+const PREK: [&str; 4] = [
+    "prek.toml",
+    ".pre-commit-config.yml",
+    "pyproject.toml",
+    "Cargo.toml",
+];
+
+/// How much of a hook is read. The scripts that managers install are far shorter.
+const HOOK_START: u64 = 64 * 1024;
+
+/// The files, from the top of a checkout, that the hooks of this repository read their commands
+/// from. A manager installs one fixed script for every checkout, so what a commit has in such a
+/// file runs as soon as git runs the hook there. Without its hook the file does nothing.
+async fn read_by_hooks(top: &str) -> AppResult<Vec<String>> {
+    let mut hooks = hooks_in_settings(top).await?;
+    if let Some(folder) = hooks_folder(top).await.ok_or_else(hooks_unknown)? {
+        let looking = tokio::task::spawn_blocking(move || scripts_in(&folder));
+        match tokio::time::timeout(GIT_LIMIT, looking).await {
+            Ok(Ok(scripts)) => hooks.extend(scripts?),
+            _ => {
+                let why = "Looking through this repository's hooks took too long.";
+                return Err(AppError::Command(why.into()));
+            }
+        }
+    }
+    Ok(hooks.iter().flat_map(|text| read_by(text)).collect())
+}
+
+/// The commands that git from version 2.54 on runs as hooks without a file in the hooks' folder,
+/// each after the name of its setting, in small letters.
+async fn hooks_in_settings(top: &str) -> AppResult<Vec<String>> {
+    let ask = ["config", "-z", "--get-regexp", r"^hook\..*\.command$"];
+    let said = run_git_raw(Some(top), &ask, GIT_LIMIT).await?;
+    match said.code {
+        0 => {
+            let said = said.stdout_lossy().to_lowercase();
+            Ok(said.split_terminator('\0').map(str::to_string).collect())
+        }
+        1 => Ok(Vec::new()),
+        code => Err(AppError::Git {
+            code,
+            stderr: said.full_failure_text(),
+        }),
+    }
+}
+
+/// The start of every file in a folder of hooks but git's samples, in small letters.
+fn scripts_in(hooks: &Path) -> AppResult<Vec<String>> {
+    let unread = |at: &Path, e: std::io::Error| {
+        AppError::Command(format!("{} can't be read: {e}", at.display()))
+    };
+    let entries = match std::fs::read_dir(hooks) {
+        Err(e) if is_absent(&e) => return Ok(Vec::new()),
+        entries => entries.map_err(|e| unread(hooks, e))?,
+    };
+    let mut scripts = Vec::new();
+    for one in entries {
+        let one = one.map_err(|e| unread(hooks, e))?;
+        let (name, at) = (one.file_name(), one.path());
+        if name.to_string_lossy().to_lowercase().ends_with(".sample") {
+            continue;
+        }
+        match std::fs::metadata(&at) {
+            // A link to nothing, which git finds no hook in either.
+            Err(e) if is_absent(&e) => continue,
+            Err(e) => return Err(unread(&at, e)),
+            Ok(there) if !there.is_file() => continue,
+            Ok(_) => {}
+        }
+        let mut start = Vec::new();
+        let read = std::fs::File::open(&at);
+        let read = read.and_then(|file| file.take(HOOK_START).read_to_end(&mut start));
+        read.map_err(|e| unread(&at, e))?;
+        scripts.push(String::from_utf8_lossy(&start).to_lowercase());
+    }
+    Ok(scripts)
+}
+
+/// What the script `hook` reads, by what its manager's scripts have in them or what calls that
+/// manager. Not by the name `pre-commit` alone, which is a hook's name in others' scripts too.
+fn read_by(hook: &str) -> Vec<String> {
+    let has_any = |marks: &[&str]| marks.iter().any(|mark| hook.contains(mark));
+    let mut files: Vec<String> = Vec::new();
+    if has_any(&["lefthook"]) {
+        let named = |name: &str| LEFTHOOK_ENDINGS.map(|ending| format!("{name}{ending}"));
+        files.extend(LEFTHOOK.into_iter().flat_map(named));
+    }
+    let is_prek = has_any(&[
+        "j178/prek",
+        "prek run",
+        "prek hook-impl",
+        "prek\" hook-impl",
+        "hook.prek-managed-",
+    ]);
+    if is_prek || has_any(&["pre_commit", "pre-commit run", "pre-commit hook-impl"]) {
+        files.push(".pre-commit-config.yaml".into());
+        files.extend(pre_commit_config(hook));
+    }
+    if is_prek {
+        files.extend(PREK.map(String::from));
+    }
+    if has_any(&["overcommit"]) {
+        files.extend([".overcommit.yml", ".local-overcommit.yml"].map(String::from));
+    }
+    if hook.lines().any(|line| line.trim() == "# husky") {
+        files.extend(OLD_HUSKY.map(String::from));
+    }
+    files
+}
+
+/// The file that an install with `--config` wrote into its script. pre-commit puts the quotes
+/// around all of it, prek around the path alone.
+fn pre_commit_config(hook: &str) -> Option<String> {
+    let (before, after) = hook.split_once("--config=")?;
+    let (ends, after): (&[char], _) = match after.chars().next() {
+        _ if before.ends_with('\'') => (&['\''], after),
+        Some('\'') => (&['\''], &after[1..]),
+        Some('"') => (&['"'], &after[1..]),
+        _ => (&[' ', ')', '"', '\n'], after),
+    };
+    let path = after.split(ends).next()?.replace('\\', "/");
+    (!is_absolute(&path)).then_some(path)
+}
+
+/// `core.hooksPath` as it is written, when every worktree has a folder of its own for it: a link
+/// in this checkout can lead somewhere else than the same path in another commit.
+async fn hooks_setting(top: &str) -> AppResult<Option<String>> {
+    let ask = ["config", "--type=path", "--get", "core.hooksPath"];
+    let said = run_git_raw(Some(top), &ask, GIT_LIMIT).await?;
+    match said.code {
+        0 => {
+            let path = said.stdout_lossy().trim_end().replace('\\', "/");
+            let is_in_commits = !is_absolute(&path) && !is_null_device(Path::new(&path));
+            Ok(is_in_commits.then_some(path))
+        }
+        1 => Ok(None),
+        code => Err(AppError::Git {
+            code,
+            stderr: said.full_failure_text(),
+        }),
+    }
+}
+
+/// The folders of a commit, each listed once.
+struct Trees<'a> {
+    top: &'a str,
+    listed: HashMap<String, Vec<InTree>>,
+}
+
+#[derive(Clone)]
+struct InTree {
+    kind: Kind,
+    id: String,
+    name: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Folder,
+    File,
+    Link,
+    Submodule,
+}
+
+impl Trees<'_> {
+    /// Adds what `commit` has at `path`, by names as `plain` compares them.
+    async fn find(
+        &mut self,
+        commit: &str,
+        path: &str,
+        found: &mut BTreeSet<String>,
+    ) -> AppResult<()> {
+        let parts = path.split('/').filter(|part| !matches!(*part, "" | "."));
+        let parts: Vec<String> = parts.map(plain).collect();
+        let mut at = vec![(String::new(), commit.to_string())];
+        for (number, part) in parts.iter().enumerate() {
+            let is_last = number + 1 == parts.len();
+            let mut below = Vec::new();
+            for (above, tree) in at {
+                for one in self.listing(&tree).await? {
+                    if plain(&one.name) != *part {
+                        continue;
+                    }
+                    let path = format!("{above}{}", one.name);
+                    found.insert(match one.kind {
+                        Kind::Folder if !is_last => {
+                            below.push((format!("{path}/"), one.id));
+                            continue;
+                        }
+                        Kind::File if !is_last => continue,
+                        // What a link or a submodule brings is in no folder of this commit, so
+                        // it counts itself, on the way to the name too.
+                        Kind::Folder | Kind::Submodule => format!("{path}/"),
+                        Kind::File | Kind::Link => path,
+                    });
+                }
+            }
+            at = below;
+        }
+        Ok(())
+    }
+
+    async fn listing(&mut self, tree: &str) -> AppResult<Vec<InTree>> {
+        if let Some(listed) = self.listed.get(tree) {
+            return Ok(listed.clone());
+        }
+        let list = ["ls-tree", "-z", "--full-tree", tree];
+        let said = run_git(Some(self.top), &list, GIT_LIMIT).await?;
+        let said = String::from_utf8_lossy(&said.stdout).into_owned();
+        let entries = said.split_terminator('\0').map(in_tree);
+        let listed: Option<Vec<InTree>> = entries.collect();
+        let listed = listed.ok_or_else(|| {
+            AppError::Command("Git listed this commit's files in a way nobody can read.".into())
+        })?;
+        self.listed.insert(tree.to_string(), listed.clone());
+        Ok(listed)
+    }
+}
+
+/// `<mode> <type> <id>\t<name>`.
+fn in_tree(entry: &str) -> Option<InTree> {
+    let (about, name) = entry.split_once('\t')?;
+    let mut about = about.split(' ');
+    let kind = match (about.next()?, about.next()?) {
+        (_, "tree") => Kind::Folder,
+        (_, "commit") => Kind::Submodule,
+        ("120000", "blob") => Kind::Link,
+        (_, "blob") => Kind::File,
+        _ => return None,
+    };
+    Some(InTree {
+        kind,
+        id: about.next()?.to_string(),
+        name: name.to_string(),
+    })
 }
 
 pub(super) const OUTSIDE: &str = "This is outside the session's folder.";
@@ -291,8 +607,8 @@ pub(super) async fn look_and_read(folder: String, paths: Vec<String>) -> Places 
 }
 
 /// Where git finds the hooks of the repository `folder` is in, `core.hooksPath` included.
-/// `Some(None)` without a repository, `None` when git doesn't say. Asked each time: a command
-/// such as `npm install` can set it at any moment.
+/// `Some(None)` without a repository or with that folder switched off, `None` when git doesn't
+/// say. Asked each time: a command such as `npm install` can set it at any moment.
 async fn hooks_folder(folder: &str) -> Option<Option<PathBuf>> {
     let above = Path::new(folder).ancestors();
     if !above.into_iter().any(|above| above.join(".git").exists()) {
@@ -302,7 +618,18 @@ async fn hooks_folder(folder: &str) -> Option<Option<PathBuf>> {
     let said = run_git(Some(folder), &asked, GIT_LIMIT).await.ok()?;
     let said = String::from_utf8(said.stdout).ok()?;
     let said = said.trim_end_matches(['\r', '\n']);
-    (!said.is_empty()).then(|| Some(PathBuf::from(said)))
+    let hooks = Path::new(said);
+    (!said.is_empty()).then(|| (!is_null_device(hooks)).then(|| hooks.to_path_buf()))
+}
+
+/// Whether `path` is the one people set to have no hooks. Git Bash gives git for Windows `nul`
+/// for a typed `/dev/null`, and Windows takes that name for the device in every folder.
+fn is_null_device(path: &Path) -> bool {
+    let is_nul = |name: &std::ffi::OsStr| name.eq_ignore_ascii_case("nul");
+    match cfg!(windows) {
+        true => path.file_name().is_some_and(is_nul),
+        false => path == Path::new("/dev/null"),
+    }
 }
 
 fn find(folder: &str, hooks: Option<&Path>, paths: Vec<String>) -> Places {
@@ -962,6 +1289,32 @@ mod tests {
         assert_eq!(hooks_seen_from(app).await, Hooks::Unknown);
         let kept = guarded_and_there(app).await;
         assert!(kept.is_unsure && kept.names.contains(&"opencode.json".to_string()));
+    }
+
+    #[tokio::test]
+    async fn hooks_that_are_switched_off_are_nowhere() {
+        let folder = Folder::new();
+        let app = folder.app();
+        let git = async |args: &[&str]| {
+            let limit = crate::git::runner::TEST_GIT_HANG_GUARD;
+            run_git(Some(&app), args, limit).await.unwrap();
+        };
+        git(&["init", "-b", "main"]).await;
+        let path = in_folder(&app, "note.txt");
+        let off: &[&str] = match cfg!(windows) {
+            true => &["nul", "NUL", "tools/Nul"],
+            false => &["/dev/null"],
+        };
+        for off in off {
+            git(&["config", "core.hooksPath", off]).await;
+            let seen = hooks_seen_from(Path::new(&app)).await;
+            assert_eq!(seen, Hooks::Elsewhere, "{off}");
+            let places = look(app.clone(), vec![path.clone()]).await;
+            assert_eq!(*places.of(&path), found(false, false), "{off}");
+            assert!(!guarded_and_there(Path::new(&app)).await.is_unsure);
+            assert_eq!(read_by_hooks(&app).await.unwrap(), [""; 0]);
+            assert_eq!(hooks_setting(&app).await.unwrap(), None);
+        }
     }
 
     /// Windows signs in to a computer to look its path up.

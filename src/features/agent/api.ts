@@ -165,10 +165,21 @@ export const rewindSession = (
 export const forkSession = (input: ForkInput) =>
   invoke<string>("agent_session_fork", { input });
 
-/** `named` = the ignored files the question named, [] = none; left out when nobody could look.
- *  One that isn't among them refuses with `ignoredLeft`. */
-export const keepSession = (id: string, squash: boolean, named?: string[]) =>
-  invoke<void>("agent_session_keep", { id, squash, named });
+/** What Git ignores in a session's folder. `more` counts those not named; `key` is another one
+ *  as soon as any of them is another, "" without any. */
+export interface IgnoredFiles {
+  names: string[];
+  more: number;
+  key: string;
+}
+
+/** What the user was told of an earlier look. */
+export type ToldIgnored = Omit<IgnoredFiles, "more">;
+
+/** `told` = the ignored files the question was about; left out when nobody could look. Others
+ *  than those refuse with `ignoredLeft`. */
+export const keepSession = (id: string, squash: boolean, told?: ToldIgnored) =>
+  invoke<void>("agent_session_keep", { id, squash, told });
 
 /** What a discard did with the worktree's branch and folder. */
 export interface DiscardOutcome {
@@ -204,9 +215,9 @@ export const sessionSetAside = (id: string) =>
 
 /** The files and folders that git ignores in the session's own worktree and a person could
  *  miss: without `node_modules` and its like, and without copies of the repository's own.
- *  Relative to the worktree, a folder with a closing `/`; `more` counts those not named. */
+ *  Relative to the worktree, a folder with a closing `/`. */
 export const sessionIgnored = (id: string) =>
-  invoke<{ names: string[]; more: number }>("agent_session_ignored", { id });
+  invoke<IgnoredFiles>("agent_session_ignored", { id });
 
 /** Points every session of a moved repository at its new folder. Answers the ids it
  *  couldn't change, because another window holds them. */

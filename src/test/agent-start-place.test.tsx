@@ -132,6 +132,8 @@ describe("no way in starts where a default says, with settings that can't be rea
       async (user) => {
         vi.mocked(fetchPrHead).mockResolvedValue({
           commit: "a".repeat(40),
+          sameRepo: true,
+          runs: [],
         } as never);
         type();
         await act(() => startFromPull(REPO)(PULL));
