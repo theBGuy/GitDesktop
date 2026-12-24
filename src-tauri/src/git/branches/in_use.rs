@@ -313,7 +313,18 @@ pub(super) async fn read_git_dirs(repo_path: &str) -> AppResult<GitDirs> {
         DEFAULT_TIMEOUT,
     )
     .await?;
-    parse_git_dirs(&out.stdout_lossy())
+    let text = out.stdout_lossy();
+    folder_read(move || parse_git_dirs(&text)).await
+}
+
+/// Runs `read` on the blocking pool, so a folder on a share that stalls holds up neither a
+/// runtime worker nor a caller that gives the read up. A join error is the `Err`.
+pub(super) async fn folder_read<T: Send + 'static>(
+    read: impl FnOnce() -> AppResult<T> + Send + 'static,
+) -> AppResult<T> {
+    tokio::task::spawn_blocking(read)
+        .await
+        .map_err(|e| AppError::Command(format!("folder read did not run: {e}")))?
 }
 
 /// [`read_git_dirs`]'s two lines; an empty, missing or extra line is the `Err`. git prints
@@ -479,8 +490,8 @@ fn read_marker(path: std::path::PathBuf) -> AppResult<Option<String>> {
     }
 }
 
-/// What `admin`'s rebase and bisect markers record about `branch`: the one reader of
-/// those markers, shared by the first-hit and every-hit scans. A rebase outranks a stacked
+/// What `admin`'s rebase and bisect markers record about `branch`: the one reader of them for
+/// a single branch, shared by the first-hit and every-hit scans. A rebase outranks a stacked
 /// rebase, which outranks a bisect; every marker is read before the verdict, so a case-only
 /// spelling in any of them stops the scan.
 fn admin_operation(

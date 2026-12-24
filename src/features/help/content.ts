@@ -1953,9 +1953,9 @@ caret adds **Update from upstream** — also in the command palette ({{kbd:comma
 One click fetches upstream, resolves its default branch, and brings your current branch up to
 date: it **fast-forwards** silently when it can, creates a **merge commit** when the histories
 have cleanly diverged, and sends any conflicts to the **conflict editor** (below). It never
-pushes for you — once you're ahead, **Push** lights up on its own. (A plain **Fetch** reads
-only the remote of the branch you're on, which is usually your fork, so this is how a fork
-sees the source repo's new commits.)
+pushes for you — once you're ahead, **Push** lights up on its own. (Unless Git's
+\`fetch.all\` setting is on, a plain **Fetch** reads only the remote of the branch you're on,
+which is usually your fork, so this is how a fork sees the source repo's new commits.)
 
 ## Auto-fetch
 
@@ -1975,16 +1975,17 @@ the same name, and is only behind it, up to that branch, so \`main\` already has
 fetched when you switch to it. It runs after the header's **Fetch**, the background fetch, the
 fetches that follow merging a pull request or updating its branch, a **Pull** that succeeds,
 and the fetch in **Update from upstream**. Other fetches, such as the ones Compare, New pull
-request and **Add upstream remote** make, don't move anything. **Fetch** reads the remote of
-the branch you're on, so with several remotes a branch that tracks another one moves up to
-what was last fetched from there.
+request and **Add upstream remote** make, don't move anything. Unless Git's \`fetch.all\`
+setting is on, **Fetch** reads only the remote of the branch you're on, so with several remotes
+a branch that tracks another one moves up to what was last fetched from there.
 
 The branch you have checked out waits for **Pull**. Branches checked out in any worktree,
-branches with commits of their own, agent session branches, and branches that track no
-remote branch, or one with another name, stay where they are, and no file changes. So a
-bookmark made with \`git branch before-x origin/main\` keeps its place. The branch of an
+branches with commits of their own, {{ai}}agent session branches, {{/ai}}and branches that
+track no remote branch, or one with another name, stay where they are, and no file changes. So
+a bookmark made with \`git branch before-x origin/main\` keeps its place. The branch of an
 open, approved **local PR** stays, so you merge what you approved, and a local PR's branch and
-its base stay while a merge or update of it is paused on conflicts.
+its base stay while a merge or update of it is paused on conflicts. If the branch of a closed
+local PR moves, its approval is cleared, so you approve it again after reopening it.
 
 A branch you reset to an older commit counts as behind. A branch it can't move safely stays
 behind and is tried again the next time this runs. Where Git keeps a reflog for the branch,

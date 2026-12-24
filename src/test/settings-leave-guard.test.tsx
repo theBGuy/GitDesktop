@@ -270,4 +270,18 @@ describe("Settings → General", () => {
       vi.mocked(saveSettingsMerged).mock.calls[0][0].fastForwardBehind,
     ).toBe(true);
   });
+
+  it("leaves agent sessions out of that toggle's hint while AI features are hidden", async () => {
+    const user = await openSettings();
+    const lead =
+      "Branches that track a remote branch of the same name and are only behind it move up to it.";
+    const hint = () => screen.getByText((text) => text.startsWith(lead));
+    expect(hint()).toHaveTextContent("agent session branches");
+    await user.click(
+      screen.getByRole("checkbox", { name: "Hide AI features" }),
+    );
+    expect(hint().textContent).toBe(
+      `${lead} Branches checked out in any worktree and branches with commits of their own stay where they are.`,
+    );
+  });
 });

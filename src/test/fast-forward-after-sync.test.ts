@@ -15,6 +15,8 @@ import {
   type PullMode,
 } from "@/lib/git/api";
 import { useUpdateFromUpstream } from "@/lib/git/queries";
+import { reloadLocalPrs } from "@/lib/pulls/local";
+import { queryClient } from "@/lib/query-client";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { invoke } from "@/lib/tauri/invoke";
@@ -27,9 +29,14 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
 }));
+vi.mock("@/lib/pulls/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  reloadLocalPrs: vi.fn(),
+}));
 
 const REPO = "C:/repos/a";
 const MOVE = "git_fast_forward_behind";
+const MOVED = { moved: 3, approvalsCleared: false };
 const DECIDED: PullDecisionShas = {
   branch: "main",
   decision: "keep",
@@ -99,12 +106,13 @@ beforeEach(() => {
       return typeof answer === "function" ? answer() : answer;
     });
   vi.mocked(loadSettings).mockReset();
+  vi.mocked(reloadLocalPrs).mockReset().mockResolvedValue();
 });
 
 describe.each(ROUTES)("$command $mode", ({ command, run, value }) => {
   beforeEach(() => {
     answers[command] = value;
-    answers[MOVE] = 3;
+    answers[MOVE] = MOVED;
   });
 
   it("runs alone while the setting is off", async () => {
@@ -129,7 +137,8 @@ describe.each(ROUTES)("$command $mode", ({ command, run, value }) => {
 
   it("reads the setting once it has finished, not when it starts", async () => {
     setting(false);
-    answers[command] = () => {
+    answers[command] = async () => {
+      await Promise.resolve();
       setting(true);
       return value;
     };
@@ -141,8 +150,8 @@ describe.each(ROUTES)("$command $mode", ({ command, run, value }) => {
     setting(true);
     let finish: () => void = () => undefined;
     answers[MOVE] = () =>
-      new Promise<number>((resolve) => {
-        finish = () => resolve(1);
+      new Promise<typeof MOVED>((resolve) => {
+        finish = () => resolve(MOVED);
       });
     let settled = false;
     const done = run().then(() => {
@@ -215,10 +224,50 @@ describe("the move on its own", () => {
   });
 });
 
+describe("a move that cleared a local pull request's approval", () => {
+  const steps: string[] = [];
+  beforeEach(() => {
+    setting(true);
+    steps.length = 0;
+    answers[MOVE] = { moved: 1, approvalsCleared: true };
+    vi.mocked(reloadLocalPrs).mockImplementation(async () => {
+      steps.push("reload starts");
+      await Promise.resolve();
+      steps.push("reload ends");
+    });
+    vi.spyOn(queryClient, "invalidateQueries").mockImplementation(
+      async (filters) => {
+        steps.push(JSON.stringify(filters?.queryKey));
+      },
+    );
+    return () => vi.restoreAllMocks();
+  });
+
+  it("has them read from disk, then refetched", async () => {
+    await gitFetch(REPO);
+    expect(steps).toEqual(["reload starts", "reload ends", '["local-prs"]']);
+  });
+
+  it("is what asks for that: a move that cleared none does neither", async () => {
+    answers[MOVE] = MOVED;
+    await gitFetch(REPO);
+    expect(commands()).toContain(MOVE);
+    expect(steps).toEqual([]);
+  });
+
+  it("leaves the fetch resolved when the reload fails", async () => {
+    vi.mocked(reloadLocalPrs).mockRejectedValue(new Error("unreadable"));
+    await expect(gitFetch(REPO)).resolves.toBeUndefined();
+    expect(reloadLocalPrs).toHaveBeenCalledTimes(1);
+    expect(steps).toEqual([]);
+  });
+});
+
 describe("Update from upstream", () => {
   const update = async () => {
     answers.git_remote_default_branch = "main";
     answers.git_merge_preview = { status: "up-to-date" };
+    answers[MOVE] = MOVED;
     const client = new QueryClient();
     const { result } = renderHook(() => useUpdateFromUpstream(REPO), {
       wrapper: ({ children }: { children: ReactNode }) =>

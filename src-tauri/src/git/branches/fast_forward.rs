@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -26,14 +27,27 @@ const FAST_FORWARD_BUDGET: Duration = Duration::from_secs(5);
 const PROOFS_AT_ONCE: usize = 8;
 
 /// Moves the local branches that are only behind the remote branch of their own name that
-/// they track, and that nothing is using, up to it; the count is how many git reported moved.
+/// they track, and that nothing is using, up to it.
 #[tauri::command]
 pub async fn git_fast_forward_behind(
     state: State<'_, AppState>,
     repo_path: String,
-) -> AppResult<u32> {
+) -> AppResult<FastForwardAnswer> {
     let report = fast_forward_behind(&state, &repo_path).await?;
-    Ok(report.moved.len() as u32)
+    Ok(FastForwardAnswer {
+        moved: report.moved.len() as u32,
+        approvals_cleared: report.approvals_cleared,
+    })
+}
+
+/// What [`git_fast_forward_behind`] tells the interface.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FastForwardAnswer {
+    /// How many branches git reported moved.
+    moved: u32,
+    /// The local PR store changed on disk, so the interface has to read it again.
+    approvals_cleared: bool,
 }
 
 /// What [`fast_forward_behind`] did.
@@ -41,6 +55,8 @@ pub async fn git_fast_forward_behind(
 pub(crate) struct FastForwardReport {
     /// The names of the branches that moved, in ref order.
     pub(crate) moved: Vec<String>,
+    /// A local PR on one of them lost its approval, which had covered the older commit.
+    pub(crate) approvals_cleared: bool,
     /// Another operation held a lock, git's own on an index included, or the folder is another
     /// repository's now, so whatever hadn't moved by then was left.
     pub(crate) skipped: bool,
@@ -53,12 +69,18 @@ impl FastForwardReport {
             ..Default::default()
         }
     }
+
+    fn add(&mut self, moved: Moved) {
+        self.moved.extend(moved.names);
+        self.approvals_cleared |= moved.approvals_cleared;
+    }
 }
 
-/// Fast-forwards the branches that are only behind, writing refs and reflogs alone: no
-/// working tree, no index. Nobody watches it, so a branch whose state can't be read stays.
-/// A repository-wide read that fails is the `Err`, unless a branch has already moved, when
-/// the run ends with what moved. A busy lock skips the run, since the next fetch tries again.
+/// Fast-forwards the branches that are only behind, writing refs, reflogs and the approvals
+/// of local PRs on what moved: no working tree, no index. Nobody watches it, so a branch
+/// whose state can't be read stays. A repository-wide read that fails is the `Err`, unless a
+/// branch has already moved, when the run ends with what moved. A busy lock skips the run,
+/// since the next fetch tries again.
 pub(crate) async fn fast_forward_behind(
     state: &AppState,
     repo_path: &str,
@@ -147,8 +169,10 @@ impl Hold {
     }
 
     /// `None` once the budget is spent, `reads` then being dropped where it is or never
-    /// begun: that kills its git, and a store read ends by itself on the blocking pool. For
-    /// reads only, never a transaction (see [`FAST_FORWARD_BUDGET`]).
+    /// begun: that kills its git, and a store read ends by itself on the blocking pool. A folder
+    /// read has to run there too ([`folder_read`]): on the worker it blocks this timer as well.
+    /// What the runner does before it starts a git stays on the worker, as for every git call.
+    /// For reads only, never a transaction (see [`FAST_FORWARD_BUDGET`]).
     async fn within<T>(&self, reads: impl std::future::Future<Output = T>) -> Option<T> {
         if self.left().is_zero() {
             return None;
@@ -185,7 +209,7 @@ const RELISTING_ARGV: [&str; 4] = [
 ];
 
 /// A local branch git reports as only behind, with the two commits its move is pinned to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct BehindBranch {
     /// `refs/heads/…`, as listed.
     full_ref: String,
@@ -243,6 +267,10 @@ fn behind_branches(listing: &str, has_track: bool) -> AppResult<Listed> {
             remotes.insert(full_ref, oid);
         }
     }
+    let mut spellings: HashMap<String, usize> = HashMap::new();
+    for (_, name, ..) in &locals {
+        *spellings.entry(case_key(name)).or_default() += 1;
+    }
     let mut behind = Vec::new();
     for &(full_ref, name, old, upstream, remoteref, track, symref) in &locals {
         let Some(&new) = remotes.get(upstream) else {
@@ -265,9 +293,7 @@ fn behind_branches(listing: &str, has_track: bool) -> AppResult<Listed> {
             && is_full_sha(old)
             && is_full_sha(new)
             && old != new
-            && !locals
-                .iter()
-                .any(|(_, other, ..)| *other != name && eq_ignoring_case(other, name));
+            && spellings.get(&case_key(name)) == Some(&1);
         if may_move {
             behind.push(BehindBranch {
                 full_ref: full_ref.to_string(),
@@ -277,6 +303,12 @@ fn behind_branches(listing: &str, has_track: bool) -> AppResult<Listed> {
         }
     }
     Ok(Listed { behind, aliases })
+}
+
+/// Equal for two names exactly when [`eq_ignoring_case`] is, so one pass finds every twin in
+/// a listing of thousands of branches.
+fn case_key(name: &str) -> String {
+    name.chars().flat_map(char::to_lowercase).collect()
 }
 
 /// Whether `track` is exactly `[behind <digits>]`. Unlike the branch list's lenient reader
@@ -312,7 +344,7 @@ async fn proven_behind(repo_path: &str, behind: Vec<BehindBranch>) -> Vec<Behind
 struct Repo<'a> {
     path: &'a str,
     identity: String,
-    roots: MarkerRoots,
+    roots: Arc<MarkerRoots>,
 }
 
 /// `None` when the folder was reused for another repository since `locked_as` was read: the
@@ -331,7 +363,7 @@ async fn read_repo<'a>(
     Ok(Some(Repo {
         path,
         identity,
-        roots,
+        roots: Arc::new(roots),
     }))
 }
 
@@ -354,7 +386,7 @@ async fn move_free_branches(
     };
     let refused = match move_together(&repo, behind, hold).await? {
         Attempt::Moved(moved) => {
-            report.moved = moved;
+            report.add(moved);
             return Ok(report);
         }
         Attempt::Stayed(refused) => refused,
@@ -363,7 +395,7 @@ async fn move_free_branches(
     };
     for branch in refused {
         match move_together(&repo, vec![branch], hold).await {
-            Ok(Attempt::Moved(moved)) => report.moved.extend(moved),
+            Ok(Attempt::Moved(moved)) => report.add(moved),
             Ok(Attempt::Stayed(_)) => {}
             Ok(Attempt::OutOfTime) => break,
             Ok(Attempt::IndexLocked) => {
@@ -378,10 +410,16 @@ async fn move_free_branches(
     Ok(report)
 }
 
+/// One transaction's part of a [`FastForwardReport`].
+struct Moved {
+    /// The names git reported moved.
+    names: Vec<String>,
+    approvals_cleared: bool,
+}
+
 /// How one [`move_together`] ended.
 enum Attempt {
-    /// The names git reported moved.
-    Moved(Vec<String>),
+    Moved(Moved),
     /// Those in the transaction git refused; none when no branch was free to move.
     Stayed(Vec<BehindBranch>),
     OutOfTime,
@@ -389,7 +427,8 @@ enum Attempt {
 }
 
 /// One transaction over those of `behind` that may move, behind its own fresh reads: the
-/// only way to a transaction, so none can lack a read another one makes.
+/// only way to a transaction, so none can lack a read another one makes, or the clearing of
+/// the approvals after it.
 async fn move_together(
     repo: &Repo<'_>,
     behind: Vec<BehindBranch>,
@@ -398,64 +437,123 @@ async fn move_together(
     let Some(free) = hold.within(free_branches(repo, behind)).await else {
         return Ok(Attempt::OutOfTime);
     };
-    let Some(free) = free? else {
+    let Some(Free {
+        behind,
+        aliases,
+        repos,
+    }) = free?
+    else {
         return Ok(Attempt::IndexLocked);
     };
-    if free.is_empty() {
-        return Ok(Attempt::Stayed(free));
+    if behind.is_empty() {
+        return Ok(Attempt::Stayed(behind));
     }
     if hold.left().is_zero() {
         return Ok(Attempt::OutOfTime);
     }
-    Ok(if fast_forward_refs(repo.path, &free).await? {
-        Attempt::Moved(free.iter().map(|b| b.name().to_string()).collect())
-    } else {
-        Attempt::Stayed(free)
-    })
+    if !fast_forward_refs(repo.path, &behind).await? {
+        return Ok(Attempt::Stayed(behind));
+    }
+    let names: Vec<_> = behind.iter().map(|b| b.name().to_string()).collect();
+    let approvals_cleared = clear_approvals_on(names.clone(), aliases, repos).await;
+    Ok(Attempt::Moved(Moved {
+        names,
+        approvals_cleared,
+    }))
+}
+
+/// Clears the approval of each local PR on a branch that has just moved, since one written
+/// after [`free_branches`] looked, or on a closed PR, held nothing and names no commit. The
+/// same [`is_in_use`] over the same aliases and keys as the hold, so it takes exactly the
+/// heads that would have held the branch. A failure only reaches the log: the move is made.
+async fn clear_approvals_on(
+    moved: Vec<String>,
+    aliases: Vec<(String, String)>,
+    repos: Vec<String>,
+) -> bool {
+    let has_moved = move |head: &str| {
+        let head = [head.to_string()];
+        moved.iter().any(|name| is_in_use(name, &head, &aliases))
+    };
+    match crate::local_prs::clear_approvals(repos, has_moved).await {
+        Ok(cleared) => cleared,
+        Err(e) => {
+            eprintln!("gitdesktop: clearing local PR approvals after a fast-forward failed: {e}");
+            false
+        }
+    }
+}
+
+/// The branches [`free_branches`] found free, with what it judged the local PRs by.
+struct Free {
+    behind: Vec<BehindBranch>,
+    /// As in [`Listed`].
+    aliases: Vec<(String, String)>,
+    /// The keys a local PR of this repository can be filed under.
+    repos: Vec<String>,
 }
 
 /// Those of `behind` that a fresh listing still returns unchanged and nothing is using;
 /// `None` as in [`names_in_use`].
-async fn free_branches(
-    repo: &Repo<'_>,
-    mut behind: Vec<BehindBranch>,
-) -> AppResult<Option<Vec<BehindBranch>>> {
+async fn free_branches(repo: &Repo<'_>, mut behind: Vec<BehindBranch>) -> AppResult<Option<Free>> {
     // The proofs or an earlier transaction can take seconds, in which a terminal can make a
     // branch symbolic or re-point its upstream, and another fetch can replace the tracking ref.
     let now = list_behind(repo.path, &RELISTING_ARGV).await?;
-    behind.retain(|branch| now.behind.contains(branch));
+    let listed: HashSet<_> = now.behind.iter().collect();
+    behind.retain(|branch| listed.contains(branch));
+    let aliases = now.aliases;
     if behind.is_empty() {
-        return Ok(Some(behind));
+        return Ok(Some(Free {
+            behind,
+            aliases,
+            repos: Vec::new(),
+        }));
     }
-    let aliases = &now.aliases;
     let first = list_worktree_records(repo.path).await?;
     let checkouts: Vec<_> = first.iter().map(|record| record.path.clone()).collect();
     // The branches an approved or paused local PR depends on. Only its own record names
     // them: the paused worktree is detached, so neither list nor marker does.
     let mut repos = vec![repo.identity.clone(), repo.path.to_string()];
     repos.extend(checkouts.iter().cloned());
-    let held = crate::local_prs::held_branches(repos).await?;
+    let held = crate::local_prs::held_branches(repos.clone()).await?;
     // An unfinished journal entry moves its branch later, pinned to the tip it started from.
     let start_tips = crate::oplog::unfinished_start_tips(checkouts).await?;
-    // An update of a symbolic branch is marked with its own name and moves its target.
-    let is_updating = |name: &str| {
-        let marked = |name: &str| refuse_if_branch_updating_in(&repo.roots, name).is_err();
-        let resolves_here = |target: &str| eq_ignoring_case(target, name);
-        marked(name)
-            || aliases
-                .iter()
-                .any(|(alias, target)| resolves_here(target) && marked(alias))
-    };
     behind.retain(|branch| {
-        !is_in_use(branch.name(), &held, aliases)
-            && !start_tips.contains(&branch.old)
-            && !is_updating(branch.name())
+        !is_in_use(branch.name(), &held, &aliases) && !start_tips.contains(&branch.old)
     });
+    let mut behind = without_updating(repo.roots.clone(), behind, aliases.clone()).await?;
     let Some(used) = names_in_use(repo.path, first).await? else {
         return Ok(None);
     };
-    behind.retain(|branch| !is_in_use(branch.name(), &used, aliases));
-    Ok(Some(behind))
+    behind.retain(|branch| !is_in_use(branch.name(), &used, &aliases));
+    Ok(Some(Free {
+        behind,
+        aliases,
+        repos,
+    }))
+}
+
+/// Those of `behind` that no live update marker names. An update of a symbolic branch is
+/// marked with its own name and moves its target.
+async fn without_updating(
+    roots: Arc<MarkerRoots>,
+    mut behind: Vec<BehindBranch>,
+    aliases: Vec<(String, String)>,
+) -> AppResult<Vec<BehindBranch>> {
+    folder_read(move || {
+        let marked = |name: &str| refuse_if_branch_updating_in(&roots, name).is_err();
+        behind.retain(|branch| {
+            let name = branch.name();
+            let resolves_here = |target: &str| eq_ignoring_case(target, name);
+            let is_updating = marked(name)
+                || aliases
+                    .iter()
+                    .any(|(alias, target)| resolves_here(target) && marked(alias));
+            !is_updating
+        });
+        Ok(behind)
+    })
+    .await
 }
 
 /// Every branch name a checkout or an unfinished operation holds: the caller's worktree
@@ -474,22 +572,30 @@ async fn names_in_use(
 ) -> AppResult<Option<Vec<String>>> {
     #[cfg(test)]
     fast_forward_phase(FastForwardPhase::FirstListRead).await;
-    let dirs = read_git_dirs(repo_path).await?;
+    let dirs = Arc::new(read_git_dirs(repo_path).await?);
     let main_is_bare = first.first().is_some_and(|main| main.bare);
-    let mut names = operation_branch_names(&dirs, main_is_bare)?;
+    let operation_names = || {
+        let dirs = dirs.clone();
+        folder_read(move || operation_branch_names(&dirs, main_is_bare))
+    };
+    let index_locked = || {
+        let dirs = dirs.clone();
+        folder_read(move || is_an_index_locked(&dirs))
+    };
+    let mut names = operation_names().await?;
     #[cfg(test)]
     fast_forward_phase(FastForwardPhase::MarkersRead).await;
     // For a switch that is done with its files and writes `HEAD` while the list starts.
-    if is_an_index_locked(&dirs)? {
+    if index_locked().await? {
         return Ok(None);
     }
     let second = list_worktree_records(repo_path).await?;
     #[cfg(test)]
     fast_forward_phase(FastForwardPhase::SecondListRead).await;
     // For a stacked rebase that began after the first look: no list names its other branches.
-    names.extend(operation_branch_names(&dirs, main_is_bare)?);
+    names.extend(operation_names().await?);
     // For a switch that began during the list.
-    if is_an_index_locked(&dirs)? {
+    if index_locked().await? {
         return Ok(None);
     }
     for record in first.iter().chain(&second) {
@@ -521,6 +627,11 @@ fn is_in_use(name: &str, used: &[String], aliases: &[(String, String)]) -> bool 
 /// failure, a timeout included, is the `Err`. `-z`: each name is the bytes between two NULs.
 /// `--no-deref`: when a branch has just become symbolic, its target stays where it is and
 /// the branch becomes an ordinary one again (measured).
+///
+/// No `verify` line pins the tracking refs. A terminal's fetch that lands between the listing
+/// and this leaves what one landing right after the move does, while such a line tells a
+/// `reference-transaction` hook that the tracking ref is being deleted, and makes a fetch of
+/// it fail while the transaction is open (all measured, 2.51.1).
 async fn fast_forward_refs(repo_path: &str, branches: &[BehindBranch]) -> AppResult<bool> {
     let mut input = String::from("start\0");
     for BehindBranch { full_ref, old, new } in branches {
@@ -587,7 +698,7 @@ mod tests {
     use crate::git::update_marker::{TestRootOverride, UpdateMarker};
     use crate::local_prs::tests::{store_dir_lock, StoreDirOverride};
     use serde_json::json;
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::{Mutex, MutexGuard};
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -731,6 +842,17 @@ mod tests {
         }
     }
 
+    /// The interface reads these keys by name (`gitFastForwardBehind`).
+    #[test]
+    fn the_answer_keeps_its_wire_shape() {
+        let answer = FastForwardAnswer {
+            moved: 2,
+            approvals_cleared: true,
+        };
+        let expected = json!({ "moved": 2, "approvalsCleared": true });
+        assert_eq!(serde_json::to_value(answer).unwrap(), expected);
+    }
+
     /// A name counts whatever its letter case, its own or a symbolic branch's.
     #[test]
     fn a_name_in_use_counts_in_any_letter_case() {
@@ -744,6 +866,49 @@ mod tests {
             let found = is_in_use(name, &[recorded.to_string()], &aliases);
             assert_eq!(found, expected, "{name} against {recorded}");
         }
+    }
+
+    /// [`case_key`] pairs two names exactly as [`eq_ignoring_case`] does.
+    #[test]
+    fn a_case_key_folds_as_the_case_blind_compare_does() {
+        for (a, b, same) in [
+            ("É/z", "é/z", true),
+            ("Chore/z", "chore/z", true),
+            ("é/z", "e/z", false),
+            ("feat", "fear", false),
+            ("AΣ", "aσ", true),
+            ("AΣ", "aς", false),
+            ("aσ", "aς", false),
+            ("\u{212a}", "k", true),
+        ] {
+            assert_eq!(eq_ignoring_case(a, b), same, "{a} vs {b}");
+            assert_eq!(case_key(a) == case_key(b), same, "{a} vs {b}");
+        }
+    }
+
+    /// Thousands of branches behind at once are told apart in one pass: comparing each with
+    /// every other took the locks' whole budget. Two that differ only in case both stay.
+    #[test]
+    fn a_listing_of_thousands_of_branches_is_read_in_one_pass() {
+        const COUNT: usize = 5000;
+        let name = |n: usize| match n {
+            0 => "team/area/feature-Twin".to_string(),
+            n if n == COUNT - 1 => "team/area/feature-twin".to_string(),
+            n => format!("team/area/feature-{n:05}"),
+        };
+        let mut listing = String::new();
+        for n in 0..COUNT {
+            let tracking = format!("refs/remotes/origin/{}", name(n));
+            let full_ref = local_ref(&name(n));
+            listing += &row(&full_ref, A, (&tracking, &full_ref), "[behind 1]", "");
+            listing += &row(&tracking, B, ("", ""), "", "");
+        }
+        let began = Instant::now();
+        let listed = behind_branches(&listing, true).unwrap();
+        let took = began.elapsed();
+        let expected: Vec<_> = (1..COUNT - 1).map(name).collect();
+        assert_eq!(names(&listed), expected);
+        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
     /// A repository on `main` at `c[0]`, the first of four commits in a row, whose `origin`
@@ -787,6 +952,10 @@ mod tests {
         fn write_prs(&self, prs: serde_json::Value) {
             std::fs::create_dir_all(self.prs.parent().unwrap()).unwrap();
             std::fs::write(&self.prs, prs.to_string()).unwrap();
+        }
+
+        fn read_prs(&self) -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&self.prs).unwrap()).unwrap()
         }
     }
 
@@ -892,6 +1061,19 @@ mod tests {
         fast_forward_behind_within(&AppState::default(), checkout, TEST_GIT_HANG_GUARD).await
     }
 
+    /// Every lock of a run is free, so a commit behind it goes ahead at once.
+    async fn assert_locks_free(state: &AppState, repo: &str) {
+        for domain in [
+            state.worktree_admin_lock(repo).await,
+            state.working_tree_lock(repo).await,
+            state.network_lock(repo).await,
+        ] {
+            assert!(try_acquire_repo_lock(&domain, "a commit").is_some());
+        }
+        let config = config_mutex(&state.repo_identity_cached(repo).await.unwrap());
+        assert!(config.try_lock().is_ok());
+    }
+
     fn write_lock(admin: &std::path::Path) -> std::path::PathBuf {
         let lock = admin.join("index.lock");
         std::fs::write(&lock, "").unwrap();
@@ -901,7 +1083,15 @@ mod tests {
     fn moved(names: &[&str]) -> FastForwardReport {
         FastForwardReport {
             moved: names.iter().map(|name| name.to_string()).collect(),
-            skipped: false,
+            ..Default::default()
+        }
+    }
+
+    /// [`moved`], where a local PR on one of them lost its approval.
+    fn cleared(names: &[&str]) -> FastForwardReport {
+        FastForwardReport {
+            approvals_cleared: true,
+            ..moved(names)
         }
     }
 
@@ -1729,17 +1919,87 @@ mod tests {
         }
         assert!(is_reached(), "the budget ended the stuck read");
         assert_eq!(f.tip("plain").await, f.c[1]);
-        for domain in [
-            state.worktree_admin_lock(&f.repo).await,
-            state.working_tree_lock(&f.repo).await,
-            state.network_lock(&f.repo).await,
-        ] {
-            assert!(try_acquire_repo_lock(&domain, "a commit").is_some());
-        }
-        let config = config_mutex(&state.repo_identity_cached(&f.repo).await.unwrap());
-        assert!(config.try_lock().is_ok());
+        assert_locks_free(&state, &f.repo).await;
         let go = fast_forward_behind_within(&state, &f.repo, TEST_GIT_HANG_GUARD);
         assert_eq!(go.await.unwrap(), moved(&["plain"]));
+    }
+
+    /// A FIFO in a marker's place: a read of it waits, as on a share that stalls.
+    #[cfg(unix)]
+    struct StalledMarker(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl StalledMarker {
+        fn at(path: std::path::PathBuf) -> StalledMarker {
+            use std::os::unix::ffi::OsStrExt;
+            let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `fifo` is a NUL-terminated path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0, "mkfifo");
+            StalledMarker(path)
+        }
+
+        /// Ends the read that waits on it, if one does, and says whether one did. Moved
+        /// aside first, so no later read can begin to wait.
+        fn release(&self) -> bool {
+            use std::os::unix::fs::OpenOptionsExt;
+            let aside = self.0.with_extension("released");
+            if std::fs::rename(&self.0, &aside).is_err() {
+                return false;
+            }
+            // Without blocking, it opens only while a reader is there.
+            let mut writer = std::fs::OpenOptions::new();
+            writer.write(true).custom_flags(libc::O_NONBLOCK);
+            let waited = writer.open(&aside).is_ok();
+            std::fs::remove_file(&aside).unwrap();
+            waited
+        }
+    }
+
+    /// In a failed test too, or the run's thread would stay blocked.
+    #[cfg(unix)]
+    impl Drop for StalledMarker {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    /// A marker file whose read stalls in the operating system: the budget still ends the
+    /// run, with every lock free while that read goes on waiting. The run has a thread and a
+    /// runtime of its own and the test waits on a plain channel: a read that blocks a worker
+    /// can stop every timer of its runtime (measured), a tokio bound around the run included.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stalled_marker_read_ends_with_the_budget() {
+        let f = Fixture::new("ff-stalled").await;
+        f.behind("plain").await;
+        let state = Arc::new(AppState::default());
+        let mut waited = false;
+        // Longer again for a machine too slow to reach the marker in the budget before.
+        for secs in [2, 10, 30] {
+            let marker = StalledMarker::at(f.git_dir().join("BISECT_START"));
+            let (its_state, repo) = (state.clone(), f.repo.clone());
+            let (done, ended) = std::sync::mpsc::channel();
+            let runner = std::thread::spawn(move || {
+                let mut runtime = tokio::runtime::Builder::new_current_thread();
+                let runtime = runtime.enable_all().build().unwrap();
+                let budget = Duration::from_secs(secs);
+                let going = fast_forward_behind_within(&its_state, &repo, budget);
+                let _ = done.send(runtime.block_on(going));
+            });
+            let report = ended.recv_timeout(TEST_GIT_HANG_GUARD);
+            let report = report.expect("the budget ended the stalled read");
+            assert_eq!(report.unwrap(), moved(&[]));
+            assert_locks_free(&state, &f.repo).await;
+            waited = marker.release();
+            // Its runtime waits for the stalled read before the thread ends.
+            runner.join().unwrap();
+            if waited {
+                break;
+            }
+        }
+        assert!(waited, "a run reached the stalled marker");
+        assert_eq!(f.tip("plain").await, f.c[1]);
+        assert_eq!(f.go().await.unwrap(), moved(&["plain"]));
     }
 
     /// A hook that refuses every branch transaction: git is asked, nothing moves, and that
@@ -1769,10 +2029,10 @@ mod tests {
         let f = Fixture::new("ff-slow").await;
         f.behind("slow").await;
         let budget = Duration::from_secs(1);
-        let held = f.base.join("held").to_string_lossy().replace('\\', "/");
-        f.hook(&format!(
-            "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nsleep 3\n: > '{held}'\n"
-        ));
+        f.hook(
+            "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nsleep 3\n\
+             : > \"$(git rev-parse --absolute-git-dir)/held\"\n",
+        );
         let state = AppState::default();
         // Spent as the transaction starts, so the reads before it never spend the budget.
         let on_spawn: SpawnHook = Arc::new(move |args| {
@@ -1784,7 +2044,7 @@ mod tests {
         let going = GIT_SPAWN_LOG.scope(on_spawn, going);
         let report = HOLD_CLOCK.scope(Default::default(), going).await;
         assert_eq!(report.unwrap(), moved(&["slow"]));
-        let held = std::path::Path::new(&held);
+        let held = f.git_dir().join("held");
         assert!(held.exists(), "the hook held the transaction to its end");
         assert_eq!(f.tip("slow").await, f.c[2]);
         assert!(!f.git_dir().join("refs/heads/slow.lock").exists());
@@ -1954,7 +2214,8 @@ mod tests {
     /// An approved local PR holds its head and a paused one its head and base, filed under
     /// the repository's identity, an old checkout path or the path the run was given. A
     /// paused merge holds them in a closed one too; otherwise one that is closed or merged
-    /// holds nothing, as does one neither approved nor paused or another repository's.
+    /// holds nothing, as does one neither approved nor paused or another repository's. The
+    /// closed one loses its approval when its branch moves.
     #[tokio::test]
     async fn a_branch_a_local_pr_depends_on_stays() {
         let f = Fixture::new("ff-local-prs").await;
@@ -2009,7 +2270,7 @@ mod tests {
             })
         };
         f.stores.write_prs(store(true));
-        assert_eq!(go_in(&inside).await.unwrap(), moved(&free));
+        assert_eq!(go_in(&inside).await.unwrap(), cleared(&free));
         for name in held {
             assert_eq!(f.tip(name).await, f.c[1], "{name}");
         }
@@ -2018,6 +2279,148 @@ mod tests {
         f.stores.write_prs(json!({ identity.as_str(): "junk" }));
         let err = f.go().await.unwrap_err().to_string();
         assert!(err.contains("local-prs store"), "{err}");
+    }
+
+    /// An approval written after the held names were read holds nothing, so the branch moves
+    /// and the approval, given to the older commit, goes: after the shared transaction, and
+    /// after a branch's own once git has refused that one.
+    #[tokio::test]
+    async fn an_approval_written_during_the_reads_goes_with_the_move() {
+        let f = Fixture::new("ff-late-approval").await;
+        for name in ["moving", "plain"] {
+            f.behind(name).await;
+        }
+        let pr = |approved: bool| json!({ f.repo.as_str(): [{ "status": "open", "head": "plain", "base": "main", "approved": approved }] });
+        for refused in [false, true] {
+            for name in ["moving", "plain"] {
+                run(&f.repo, &["update-ref", &local_ref(name), &f.c[1]]).await;
+            }
+            f.stores.write_prs(pr(false));
+            let args: &[&str] = &["update-ref", "refs/heads/moving", &f.c[3]];
+            let steps = [(FastForwardPhase::FirstListRead, f.repo.as_str(), args, true)];
+            let (step, left) = git_at(&steps[..usize::from(refused)]);
+            let (path, approved) = (f.stores.prs.clone(), pr(true).to_string());
+            // The reads of the transaction that moves `plain`: with one refused, the second.
+            let reads_before = Mutex::new(usize::from(refused));
+            let hook: FastForwardPhaseHook = Arc::new(move |phase| {
+                if phase == FastForwardPhase::FirstListRead {
+                    let mut before = reads_before.lock().unwrap();
+                    match *before {
+                        0 => std::fs::write(&path, &approved).unwrap(),
+                        _ => *before -= 1,
+                    }
+                }
+                step(phase)
+            });
+            let report = FAST_FORWARD_PHASE_HOOK.scope(hook, f.go()).await.unwrap();
+            assert!(left.lock().unwrap().is_empty(), "every step ran");
+            let expected: &[&str] = match refused {
+                true => &["plain"],
+                false => &["moving", "plain"],
+            };
+            assert_eq!(report, cleared(expected), "refused: {refused}");
+            assert_eq!(f.stores.read_prs(), pr(false), "refused: {refused}");
+        }
+    }
+
+    /// A move clears the approval of each closed local PR on the branch and nothing else of
+    /// it, whichever of the repository's keys files it, in whatever letter case it names the
+    /// branch, and through a symbolic branch. A merged one, another repository's, and one on
+    /// a branch that is checked out or that git refused to move keep theirs, and with
+    /// nothing to clear the store isn't written.
+    #[tokio::test]
+    async fn a_move_clears_the_approvals_of_the_closed_local_prs_on_it() {
+        let f = Fixture::new("ff-clear-approvals").await;
+        f.track("main", &f.c[0], "main", &f.c[2]).await;
+        let free = ["cased", "closed", "from-path", "merged", "target"];
+        for name in free {
+            f.behind(name).await;
+        }
+        let alias = ["symbolic-ref", "refs/heads/alias", "refs/heads/target"];
+        run(&f.repo, &alias).await;
+        let identity = crate::git::repo::repo_identity(&f.repo).await.unwrap();
+        let pr = |status: &str, head: &str, approved: bool| json!({ "status": status, "head": head, "base": "b", "approved": approved, "closedAt": "2026-01-01T00:00:00.000Z", "comments": [{ "id": "c", "body": "text" }], "later": { "kept": [1] } });
+        let store = |approved: bool| {
+            json!({
+                identity.as_str(): [
+                    pr("closed", "closed", approved),
+                    pr("closed", "CASED", approved),
+                    pr("closed", "alias", approved),
+                    pr("merged", "merged", true),
+                    pr("closed", "main", true),
+                ],
+                f.repo.as_str(): [pr("closed", "from-path", approved)],
+                "C:/another/.git": [pr("closed", "closed", true)],
+            })
+        };
+        f.stores.write_prs(store(true));
+        // So that any write shows, on a disk with coarse times too.
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let stamp = || {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(&f.stores.prs)
+                .unwrap();
+            file.set_modified(long_ago).unwrap();
+        };
+        let on_disk = || {
+            let at = std::fs::metadata(&f.stores.prs).unwrap().modified();
+            (std::fs::read(&f.stores.prs).unwrap(), at.unwrap())
+        };
+        stamp();
+        let before = on_disk();
+        let hook = f.hook("#!/bin/sh\n[ \"$1\" = prepared ] && exit 1\nexit 0\n");
+        assert_eq!(f.go().await.unwrap(), moved(&[]));
+        assert!(on_disk() == before, "nothing moved, nothing written");
+        std::fs::remove_file(hook).unwrap();
+
+        assert_eq!(f.go().await.unwrap(), cleared(&free));
+        assert_eq!(f.stores.read_prs(), store(false));
+
+        stamp();
+        let before = on_disk();
+        for name in free {
+            run(&f.repo, &["update-ref", &local_ref(name), &f.c[1]]).await;
+        }
+        assert_eq!(f.go().await.unwrap(), moved(&free));
+        assert!(on_disk() == before, "nothing to clear, nothing written");
+    }
+
+    /// A local PR store that can't be read again after the move, or on Windows can't be
+    /// replaced, leaves the move counted and says that no approval was cleared.
+    #[tokio::test]
+    async fn a_store_that_cannot_be_written_leaves_the_move_counted() {
+        let f = Fixture::new("ff-store-stuck").await;
+        f.behind("plain").await;
+        let closed =
+            json!({ f.repo.as_str(): [{ "status": "closed", "head": "plain", "approved": true }] });
+        f.stores.write_prs(closed.clone());
+        let path = f.stores.prs.clone();
+        let breaks: FastForwardPhaseHook = Arc::new(move |phase| {
+            if phase == FastForwardPhase::SecondListRead {
+                std::fs::write(&path, "{").unwrap();
+            }
+            Box::pin(async {})
+        });
+        let report = FAST_FORWARD_PHASE_HOOK.scope(breaks, f.go()).await;
+        assert_eq!(report.unwrap(), moved(&["plain"]));
+        assert_eq!(f.tip("plain").await, f.c[2]);
+        assert_eq!(std::fs::read(&f.stores.prs).unwrap(), b"{");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            run(&f.repo, &["update-ref", "refs/heads/plain", &f.c[1]]).await;
+            f.stores.write_prs(closed.clone());
+            // Others may read it, and neither write nor replace it.
+            const FILE_SHARE_READ: u32 = 1;
+            let mut open = std::fs::File::options();
+            open.read(true).share_mode(FILE_SHARE_READ);
+            let _open = open.open(&f.stores.prs).unwrap();
+            assert_eq!(f.go().await.unwrap(), moved(&["plain"]));
+            assert_eq!(f.tip("plain").await, f.c[2]);
+            assert_eq!(f.stores.read_prs(), closed);
+        }
     }
 
     /// A folder the app knew as one repository and that is another's checkout now moves

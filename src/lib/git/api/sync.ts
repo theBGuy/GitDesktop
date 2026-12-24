@@ -1,18 +1,30 @@
+import { reloadLocalPrs } from "@/lib/pulls/local";
+import { queryClient } from "@/lib/query-client";
 import { loadSettings } from "@/lib/settings/api";
 import { invoke } from "@/lib/tauri/invoke";
 import type { RebasePin } from "../types";
 
 /** With `fastForwardBehind` on, moves each local branch that is only behind the
- *  remote branch of its own name that it tracks up to it. Always resolves: it
- *  follows a fetch or pull that already succeeded, and a failure here must not
- *  make that one read as failed. */
+ *  remote branch of its own name that it tracks up to it. A move clears the
+ *  approval of the local pull requests on the branch, which are then read again:
+ *  Merge starts from the cached one. Always resolves: it follows a fetch or pull
+ *  that already succeeded, and a failure here must not make that one read as
+ *  failed. */
 export const gitFastForwardBehind = async (repoPath: string): Promise<void> => {
   try {
     const { fastForwardBehind } = await loadSettings();
-    if (fastForwardBehind === true)
-      await invoke<number>("git_fast_forward_behind", { repoPath });
+    if (fastForwardBehind !== true) return;
+    const { approvalsCleared } = await invoke<{
+      moved: number;
+      approvalsCleared: boolean;
+    }>("git_fast_forward_behind", { repoPath });
+    if (!approvalsCleared) return;
+    await reloadLocalPrs();
+    // Not awaited: the fetch doesn't wait for an open page's refetch.
+    void queryClient.invalidateQueries({ queryKey: ["local-prs"] });
   } catch {
-    // The branches stay behind, and their counts still show it.
+    // Branches that didn't move stay behind, and their counts still show it. A
+    // failed reload leaves the last known local pull requests.
   }
 };
 
@@ -22,7 +34,8 @@ export const gitFetch = async (repoPath: string) => {
 };
 
 /** Fetch a single named remote (`git fetch --prune --no-prune-tags <remote>`),
- *  unlike {@link gitFetch}, which reads the remote of the branch you're on.
+ *  unlike {@link gitFetch}, which reads the remote of the branch you're on, or
+ *  every remote when Git's `fetch.all` is on.
  *  Used to sync a fork's `upstream` from any branch. It moves no local branch:
  *  some callers are reads that invalidate nothing afterwards, so one that wants
  *  the move calls {@link gitFastForwardBehind} itself. */
