@@ -1,4 +1,10 @@
-import { type ReactNode, useLayoutEffect, useState } from "react";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { ImageLightbox, type LightboxImage } from "@/components/image-lightbox";
 import { IMAGE_CAPTION_REASON } from "@/components/markdown/markdown-images";
 import { Button } from "@/components/ui/button";
@@ -6,6 +12,12 @@ import { useRetryFocusRescue } from "@/features/conversations/ConversationListPa
 import { offlinePendingMessage } from "@/features/conversations/remote-section-state";
 import { formatBytes } from "@/lib/format-bytes";
 import type { FileBytes } from "@/lib/git/api";
+import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import {
+  type ImageDiffView,
+  useImageDiffView,
+  useStepImageDiffView,
+} from "@/lib/settings/image-diff-view";
 import { isAppError } from "@/lib/tauri/invoke";
 import { cn } from "@/lib/utils";
 import {
@@ -13,7 +25,22 @@ import {
   type ForgePatch,
   useFileAtSource,
 } from "./content-source";
-import { useReportPaneSettled } from "./diff-pane-hold";
+import { useDiffPaneHold, useReportPaneSettled } from "./diff-pane-hold";
+import {
+  boxInFrame,
+  fittedWidth,
+  frameSize,
+  type ImageSize,
+} from "./image-view-geometry";
+import {
+  CHECKERBOARD,
+  hasSlider,
+  ImageStage,
+  ImageViewSwitcher,
+  type Overlay,
+  OverlayCaption,
+  overlayLayer,
+} from "./image-views";
 import { type LineKeeper, SnapshotMark } from "./snapshot-mark";
 
 const IMAGE_MIME: Record<string, string> = {
@@ -38,11 +65,6 @@ export function imageMime(filePath: string): string | null {
 export interface ImageRevs {
   old: string | null;
   new: string | null;
-}
-
-interface Size {
-  w: number;
-  h: number;
 }
 
 type PaneKey = "old" | "new";
@@ -106,11 +128,32 @@ function sideRead(
   };
 }
 
+/** How an overlaid view places one side: its full-frame layer, and the box in
+ *  it that holds the image at the frame's scale. */
+interface ImageLayer {
+  className: string;
+  style?: CSSProperties;
+  boxClassName: string;
+  box: { width: string; height: string };
+}
+
+/** An image's dimensions with its byte size, in every view's caption. */
+function sizeText(size: ImageSize, bytes: number | null | undefined): string {
+  const dimensions = `${size.w} × ${size.h}`;
+  return bytes == null
+    ? dimensions
+    : `${dimensions} · ${formatBytes(bytes).replace(" ", "\u00a0")}`;
+}
+
+/** One side's image. Every view draws it through the same elements, so its
+ *  `<img>` never remounts: a new one decodes again and paints blank first. */
 function ImageSide({
   label,
   size,
   bytes,
   src,
+  layer,
+  openRef,
   onOpen,
   onMeasure,
   onFail,
@@ -118,55 +161,86 @@ function ImageSide({
   label: string;
   /** The parent's record of this side's measurement — the caption's only
    *  source, so the two can't disagree about which file is on screen. */
-  size: Size | undefined;
+  size: ImageSize | undefined;
   /** Rides the measured caption only, so it never adds a line of its own. */
   bytes?: number | null;
   src: string;
+  /** Its layer and box in an overlaid view; null in Side by side. */
+  layer: ImageLayer | null;
+  openRef: ReturnType<typeof useRetryFocusRescue>["retryRef"];
   onOpen: () => void;
-  onMeasure: (size: Size) => void;
+  onMeasure: (size: ImageSize) => void;
   /** The image failed to decode: it will never measure. */
   onFail: () => void;
 }) {
+  // An SVG with a `viewBox` and no size of its own has no width to give a box
+  // that shrinks to its content, and draws at 0 × 0.
+  const width =
+    layer === null && size && size.h > 0 && src.startsWith("data:image/svg")
+      ? fittedWidth(size)
+      : undefined;
   return (
-    <figure className="min-w-0 max-w-[45%] space-y-1.5 text-center">
-      <figcaption className="text-xs font-medium text-muted-foreground">
-        {label}
-      </figcaption>
+    <figure
+      className={
+        layer?.className ?? "min-w-0 max-w-[45%] space-y-1.5 text-center"
+      }
+      style={layer?.style}
+    >
+      {layer === null && (
+        <figcaption className="text-xs font-medium text-muted-foreground">
+          {label}
+        </figcaption>
+      )}
       <div
-        className="inline-block border"
-        // Checkerboard so transparency reads as transparency.
-        style={{
-          backgroundImage:
-            "conic-gradient(rgba(128,128,128,0.2) 25%, transparent 0 50%, rgba(128,128,128,0.2) 0 75%, transparent 0)",
-          backgroundSize: "16px 16px",
-        }}
+        className={layer?.boxClassName ?? "relative inline-block border"}
+        style={layer?.box ?? CHECKERBOARD}
       >
-        <button
-          aria-label={`View ${label} image fullscreen`}
-          className="block cursor-zoom-in outline-none focus-visible:ring-1 focus-visible:ring-ring/50"
-          onClick={onOpen}
-          type="button"
-        >
-          <img
-            alt={label}
-            className="max-h-[60vh] max-w-full"
-            onError={onFail}
-            onLoad={(e) =>
-              onMeasure({
-                w: e.currentTarget.naturalWidth,
-                h: e.currentTarget.naturalHeight,
-              })
-            }
-            src={src}
+        {/* The pointer's opener, so a right-click and a drag-out still reach
+            the image; the button below is the keyboard's. */}
+        <img
+          alt={label}
+          className={
+            layer === null
+              ? "max-h-[60vh] max-w-full cursor-zoom-in"
+              : "size-full"
+          }
+          draggable={layer === null ? undefined : false}
+          onClick={
+            layer === null
+              ? (e) => {
+                  // The viewer returns focus to what held it on opening.
+                  e.currentTarget.parentElement
+                    ?.querySelector("button")
+                    ?.focus({ preventScroll: true });
+                  onOpen();
+                }
+              : undefined
+          }
+          onError={onFail}
+          onLoad={(e) =>
+            onMeasure({
+              w: e.currentTarget.naturalWidth,
+              h: e.currentTarget.naturalHeight,
+            })
+          }
+          src={src}
+          style={{ width }}
+        />
+        {/* Over the image, not around it: the image keeps its parents in the
+            views that have no opener. */}
+        {layer === null && (
+          <button
+            ref={openRef}
+            aria-label={`View ${label} image fullscreen`}
+            className="pointer-events-none absolute inset-0 outline-none focus-visible:ring-1 focus-visible:ring-ring/50"
+            onClick={onOpen}
+            type="button"
           />
-        </button>
+        )}
       </div>
-      {size !== undefined && (
+      {layer === null && size !== undefined && (
         <p className="text-[11px] text-muted-foreground tabular-nums">
-          {size.w} × {size.h}
-          {bytes != null
-            ? ` · ${formatBytes(bytes).replace(" ", "\u00a0")}`
-            : ""}
+          {sizeText(size, bytes)}
         </p>
       )}
     </figure>
@@ -256,10 +330,17 @@ function FailedSide({
  *  or the pair (any other host) they belong to. */
 interface PanesState {
   id: string;
-  old?: Size;
-  new?: Size;
+  old?: ImageSize;
+  new?: ImageSize;
   /** Sides whose image fired `error`, so they will never measure. */
   failed?: Partial<Record<PaneKey, true>>;
+  /** Each drawn side's last measurement, which sizes an overlaid frame. It
+   *  outlives new bytes on a mounted image, so the frame holds until they
+   *  measure, and goes once the side draws no image. */
+  kept?: Partial<Record<PaneKey, ImageSize>>;
+  /** The pair has been on screen: from then on nothing hides it, whatever
+   *  loads next. */
+  revealed?: true;
   /** The side the viewer shows: a side, never a slot of the shown ones, which
    *  shift when a new-only pair gains its old side. */
   viewing?: PaneKey;
@@ -426,10 +507,6 @@ export function ImagePanes({
   const newRescue = useRetryFocusRescue(
     !drawnHeld && "error" in drawnNew && drawnNew.error === "readFailed",
   );
-  const hostRef = (node: HTMLDivElement | null) => {
-    oldRescue.hostRef(node);
-    newRescue.hostRef(node);
-  };
   const patch = (next: Partial<PanesState>) =>
     setState((prev) =>
       prev.id === id ? { ...prev, ...next } : { id, ...next },
@@ -438,7 +515,23 @@ export function ImagePanes({
   const markFailed = (key: PaneKey) =>
     setState((prev) => {
       const base: PanesState = prev.id === id ? prev : { id };
-      return { ...base, failed: { ...base.failed, [key]: true } };
+      return {
+        ...base,
+        failed: { ...base.failed, [key]: true },
+        kept: { ...base.kept, [key]: undefined },
+      };
+    });
+  // A load clears an earlier decode failure: a local host drops it nowhere
+  // else, and a repaired image would never get its switcher back.
+  const markMeasured = (key: PaneKey, size: ImageSize) =>
+    setState((prev) => {
+      const base: PanesState = prev.id === id ? prev : { id };
+      return {
+        ...base,
+        [key]: size,
+        failed: base.failed && { ...base.failed, [key]: undefined },
+        kept: { ...base.kept, [key]: size },
+      };
     });
 
   // The sniffed type wins over the extension, which any commit spells freely;
@@ -475,19 +568,93 @@ export function ImagePanes({
   const shown = panes.filter(
     (pane): pane is Pane & { src: string } => pane.src !== null,
   );
+  // A size kept past its image would open the overlaid views before the next
+  // image measures.
+  const outlived = (["old", "new"] as const).filter(
+    (key) =>
+      current?.kept?.[key] !== undefined &&
+      !shown.some((pane) => pane.key === key),
+  );
+  if (outlived.length > 0)
+    setState((prev) => {
+      const kept = { ...prev.kept };
+      for (const key of outlived) kept[key] = undefined;
+      return { ...prev, kept };
+    });
+
+  // One image over the other needs both, drawn and measured: a size of zero
+  // (an SVG that names none) gives them no common scale.
+  const storedView = useImageDiffView();
+  const oldSize = current?.kept?.old;
+  const newSize = current?.kept?.new;
+  const frame =
+    oldSize !== undefined &&
+    newSize !== undefined &&
+    Math.min(oldSize.w, oldSize.h, newSize.w, newSize.h) > 0
+      ? frameSize(oldSize, newSize)
+      : null;
+  const overlayReady =
+    !drawnHeld &&
+    shown.length === 2 &&
+    !current?.failed?.old &&
+    !current?.failed?.new &&
+    frame !== null &&
+    storedView !== null;
+  const view: ImageDiffView = overlayReady ? storedView : "side-by-side";
+  const { interactive } = useDiffPaneHold();
+  const stepView = useStepImageDiffView();
+  useHotkeyAction("switch-image-view", stepView, interactive && overlayReady);
+
+  // One rescue per control that can leave. Each lands on the checked view while
+  // the switcher is drawn, else on the root.
+  const opens = (key: PaneKey) =>
+    !drawnHeld &&
+    view === "side-by-side" &&
+    shown.some((pane) => pane.key === key);
+  const oldOpenRescue = useRetryFocusRescue(opens("old"));
+  const newOpenRescue = useRetryFocusRescue(opens("new"));
+  const sliderRescue = useRetryFocusRescue(hasSlider(view));
+  const switcherRescue = useRetryFocusRescue(overlayReady);
+  const hosts = useRef<{
+    root: HTMLElement | null;
+    checked: HTMLElement | null;
+  }>({ root: null, checked: null });
+  // From each ref as it attaches: the rescues run in this commit's layout
+  // effects, and the root's ref attaches after the switcher's.
+  const handHosts = () => {
+    const host = hosts.current.checked ?? hosts.current.root;
+    oldOpenRescue.hostRef(host);
+    newOpenRescue.hostRef(host);
+    sliderRescue.hostRef(host);
+    switcherRescue.hostRef(host);
+  };
+  const hostRef = (node: HTMLDivElement | null) => {
+    oldRescue.hostRef(node);
+    newRescue.hostRef(node);
+    hosts.current.root = node;
+    handHosts();
+  };
+  const checkedRef = (node: HTMLButtonElement | null) => {
+    hosts.current.checked = node;
+    handHosts();
+  };
   // A data: URL decodes after the bytes land, and the box sizes (and the w × h
   // caption appears) only then, so settle waits for every shown image of THIS
   // pair to load or fail. Refused sides and the no-image line are final.
-  useReportPaneSettled(
+  const loaded =
     !drawnHeld &&
-      !panes.some((pane) => pane.pending) &&
-      shown.every(
-        (pane) =>
-          current?.[pane.key] !== undefined || current?.failed?.[pane.key],
-      ),
-  );
+    shown.every(
+      (pane) =>
+        current?.[pane.key] !== undefined || current?.failed?.[pane.key],
+    );
+  useReportPaneSettled(loaded && !panes.some((pane) => pane.pending));
+  // An image paints as it loads, a frame before its size can bring the
+  // captions and the switcher, so a new pair stays unpainted until then.
+  if (loaded && !current?.revealed) patch({ revealed: true });
+  const unpainted = !loaded && !current?.revealed;
 
-  // Every change of the panes' layout, a measured caption included.
+  // Every change of the panes' layout, a measured caption included. A kept size
+  // changes a drawn frame only together with an entry here.
   const layout = drawnHeld
     ? ""
     : JSON.stringify([
@@ -495,11 +662,27 @@ export function ImagePanes({
         current?.old,
         current?.new,
         current?.failed,
+        overlayReady ? view : null,
       ]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: it runs once per layout, which `layout` names
   useLayoutEffect(() => {
     lineKeeper?.current?.restore();
   }, [lineKeeper, layout]);
+
+  // A view picked elsewhere (the palette, another window) leaves focus on the
+  // option it was on, now unchecked and off the tab order. The palette returns
+  // focus before it runs an action, so it is back by this commit.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: it runs once per view, which `view` names
+  useLayoutEffect(() => {
+    const { checked } = hosts.current;
+    const at = document.activeElement;
+    if (
+      checked !== null &&
+      at !== checked &&
+      checked.parentElement?.contains(at)
+    )
+      checked.focus({ preventScroll: true });
+  }, [view]);
 
   // The root renders on every arm, pending included (empty and unpadded, so an
   // embedding view lays out as before): it is where a pressed Retry's focus
@@ -509,7 +692,7 @@ export function ImagePanes({
       ref={hostRef}
       tabIndex={-1}
       className={cn(
-        "flex items-start justify-center gap-8 outline-none",
+        "flex flex-col items-center outline-none",
         !drawnHeld && "p-6",
       )}
     >
@@ -539,56 +722,101 @@ export function ImagePanes({
   if (current?.viewing !== undefined && viewing === null)
     patch({ viewing: undefined });
 
+  const overlay: Overlay | null =
+    view === "side-by-side" || frame === null
+      ? null
+      : {
+          view,
+          frame,
+          captions: shown.map((pane) => {
+            const size = current?.[pane.key];
+            return (
+              <OverlayCaption
+                key={pane.key}
+                label={pane.label}
+                detail={size && sizeText(size, pane.bytes)}
+              />
+            );
+          }),
+        };
+  const layerOf = (key: PaneKey): ImageLayer | null => {
+    const size = current?.kept?.[key];
+    if (overlay === null || size === undefined) return null;
+    return {
+      ...overlayLayer(overlay.view, key),
+      box: boxInFrame(size, overlay.frame),
+    };
+  };
+
   return shell(
     <>
-      {panes.map((pane) => {
-        // Keyed by the panes' scope as well as the slot: an `<img>` kept
-        // across a file switch paints the previous file until the new src
-        // decodes, while a forge-patch host's new pair reuses it.
-        const key = `${id}|${pane.key}`;
-        if (pane.pending) {
-          return <PendingSide key={key} label={pane.label} />;
-        }
-        if (pane.error !== undefined) {
-          const read = pane.key === "old" ? oldFile : newFile;
-          const rescue = pane.key === "old" ? oldRescue : newRescue;
+      {overlayReady && (
+        <ImageViewSwitcher
+          view={view}
+          groupRef={switcherRescue.retryRef}
+          checkedRef={checkedRef}
+        />
+      )}
+      <ImageStage
+        id={id}
+        overlay={overlay}
+        sliderRef={sliderRescue.retryRef}
+        unpainted={unpainted}
+      >
+        {panes.map((pane) => {
+          // Keyed by the panes' scope as well as the slot: an `<img>` kept
+          // across a file switch paints the previous file until the new src
+          // decodes, while a forge-patch host's new pair reuses it.
+          const key = `${id}|${pane.key}`;
+          if (pane.pending) {
+            return <PendingSide key={key} label={pane.label} />;
+          }
+          if (pane.error !== undefined) {
+            const read = pane.key === "old" ? oldFile : newFile;
+            const rescue = pane.key === "old" ? oldRescue : newRescue;
+            return (
+              <FailedSide
+                key={key}
+                label={pane.label}
+                error={pane.error}
+                onRetry={() => void read.refetch()}
+                retryRef={rescue.retryRef}
+              />
+            );
+          }
+          if (pane.src === null) {
+            return (
+              <RefusedSide key={key} label={pane.label} bytes={pane.bytes} />
+            );
+          }
+          const { src } = pane;
           return (
-            <FailedSide
+            <ImageSide
               key={key}
               label={pane.label}
-              error={pane.error}
-              onRetry={() => void read.refetch()}
-              retryRef={rescue.retryRef}
+              layer={layerOf(pane.key)}
+              openRef={
+                (pane.key === "old" ? oldOpenRescue : newOpenRescue).retryRef
+              }
+              onMeasure={(size) => markMeasured(pane.key, size)}
+              onFail={() => markFailed(pane.key)}
+              onOpen={() => patch({ viewing: pane.key })}
+              size={current?.[pane.key]}
+              bytes={pane.bytes}
+              src={src}
             />
           );
-        }
-        if (pane.src === null) {
-          return (
-            <RefusedSide key={key} label={pane.label} bytes={pane.bytes} />
-          );
-        }
-        const { src } = pane;
-        return (
-          <ImageSide
-            key={key}
-            label={pane.label}
-            onMeasure={(size) => patch({ [pane.key]: size })}
-            onFail={() => markFailed(pane.key)}
-            onOpen={() => patch({ viewing: pane.key })}
-            size={current?.[pane.key]}
-            bytes={pane.bytes}
-            src={src}
-          />
-        );
-      })}
-      {panes.length === 0 && (
-        <p className="py-8 text-xs text-muted-foreground">
-          Could not load this image.
-        </p>
-      )}
+        })}
+        {panes.length === 0 && (
+          <p className="py-8 text-xs text-muted-foreground">
+            Could not load this image.
+          </p>
+        )}
+      </ImageStage>
       {/* Nested here rather than at a shared host: Base UI suppresses a parent
           dialog's Escape only for a dialog inside its React tree, and these
-          panes render inside StashesDialog on one of their routes. */}
+          panes render inside StashesDialog on one of their routes. Outside the
+          stage: a press in the viewer bubbles through React to its parents. */}
       <ImageLightbox
         images={images}
         index={viewing ?? 0}

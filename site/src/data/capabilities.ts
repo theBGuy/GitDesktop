@@ -72,6 +72,11 @@ export const capabilities: Capability[] = [
   },
   {
     group: "Diffs & staging",
+    label:
+      "Swipe, onion skin and difference views for changed images, with the last view remembered",
+  },
+  {
+    group: "Diffs & staging",
     label: "Collapsible surrounding context",
   },
   {

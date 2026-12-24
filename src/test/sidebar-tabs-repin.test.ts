@@ -70,6 +70,7 @@ const optimistic = (): AppSettings => ({
   diffFileListCollapsed: true,
   diffViewMode: "split",
   changesViewMode: "tree",
+  imageDiffView: "swipe",
 });
 
 beforeEach(() => {

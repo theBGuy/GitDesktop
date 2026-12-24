@@ -1192,6 +1192,14 @@ export const ACTIONS = [
     defaultBinding: null,
   },
   {
+    id: "switch-image-view",
+    label: "Switch image view",
+    category: "Changes",
+    // Palette-only: live only while an image diff draws both versions, whose
+    // view switcher is then on screen.
+    defaultBinding: null,
+  },
+  {
     id: "open-changed-file",
     label: "Open changed file",
     category: "Changes",

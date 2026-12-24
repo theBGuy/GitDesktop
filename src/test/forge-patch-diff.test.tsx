@@ -1,5 +1,6 @@
 import { DiffFile } from "@git-diff-view/react";
 import {
+  hashKey,
   onlineManager,
   QueryClient,
   QueryClientProvider,
@@ -1357,6 +1358,13 @@ describe("a binary-to-link typechange on an image path", () => {
 });
 
 describe("an image pair's forge reads that can't run", () => {
+  /** Every query but the settings read, which the panes also make. */
+  const paneReads = (client: QueryClient) =>
+    client
+      .getQueryCache()
+      .getAll()
+      .filter((q) => q.queryHash !== hashKey(settingsKeys.settings));
+
   function renderPanes(
     oldRev: string,
     client = new QueryClient({
@@ -1408,7 +1416,7 @@ describe("an image pair's forge reads that can't run", () => {
     await act(() => client.cancelQueries());
     // react-query notifies its observers in a later task.
     await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
-    const reads = client.getQueryCache().getAll();
+    const reads = paneReads(client);
     expect(reads).toHaveLength(2);
     for (const read of reads) {
       expect(read.state.status).toBe("pending");
@@ -1488,12 +1496,10 @@ describe("an image pair's forge reads that can't run", () => {
         void client.invalidateQueries();
       });
       await act(async () => undefined);
-      expect(
-        client
-          .getQueryCache()
-          .getAll()
-          .map((q) => q.state.fetchStatus),
-      ).toEqual(["paused", "paused"]);
+      expect(paneReads(client).map((q) => q.state.fetchStatus)).toEqual([
+        "paused",
+        "paused",
+      ]);
       const after = [...view.container.querySelectorAll("img")];
       expect(after).toHaveLength(2);
       for (const [i, img] of after.entries()) expect(img).toBe(images[i]);

@@ -160,11 +160,16 @@ export function bindingToAriaKeyshortcuts(binding: string): string {
     .join("+");
 }
 
+/** Whether plain keys pressed on the target are its own: a field that takes
+ *  typed text, a select, or any other input but a slider, which uses only the
+ *  arrows, Home, End and the page keys, and moves on them only while no
+ *  shortcut consumes the press. */
 export function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;
+  if (target instanceof HTMLInputElement) return target.type !== "range";
   const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  return tag === "TEXTAREA" || tag === "SELECT";
 }
 
 /** Surfaces that consume plain keystrokes without being editable targets, where

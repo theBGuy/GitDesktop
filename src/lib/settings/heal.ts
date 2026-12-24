@@ -132,6 +132,14 @@ export const CHANGES_VIEW_MODES = ["list", "tree"] as const;
 /** The layouts offered in the file rails' view toggle (every list beside a diff). */
 export const FILE_LIST_VIEW_MODES = ["list", "tree"] as const;
 
+/** The ways a changed image's two versions are compared, in switcher order. */
+export const IMAGE_DIFF_VIEWS = [
+  "side-by-side",
+  "swipe",
+  "onion-skin",
+  "difference",
+] as const;
+
 /** The commit orders offered by the Edit history dialog's header toggle. */
 export const EDIT_HISTORY_ORDERS = ["newest-first", "oldest-first"] as const;
 
@@ -212,6 +220,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   diffHideWhitespace: false,
   changesViewMode: "list",
   fileListViewMode: "list",
+  imageDiffView: "side-by-side",
   editHistoryOrder: "newest-first",
   collapsedConversationSections: [],
   commentComposerCollapsed: false,
@@ -462,6 +471,11 @@ function healEnumerated(settings: AppSettings): AppSettings {
       settings.fileListViewMode,
       FILE_LIST_VIEW_MODES,
       DEFAULT_SETTINGS.fileListViewMode,
+    ),
+    imageDiffView: pick(
+      settings.imageDiffView,
+      IMAGE_DIFF_VIEWS,
+      DEFAULT_SETTINGS.imageDiffView,
     ),
     editHistoryOrder: pick(
       settings.editHistoryOrder,

@@ -3,10 +3,16 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ImagePanes } from "@/features/diff/ImageDiff";
 import { type FileBytes, gitFileBase64 } from "@/lib/git/api";
+import { loadSettings } from "@/lib/settings/api";
+import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitFileBase64: vi.fn(),
+}));
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: vi.fn(),
 }));
 
 const PNG = "iVBORw0KGgo=";
@@ -16,6 +22,7 @@ let sides: Record<string, FileBytes | null> = {};
 
 beforeEach(() => {
   sides = {};
+  vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(gitFileBase64).mockImplementation(async (_repo, rev) =>
     rev === null ? null : (sides[rev] ?? null),
   );
