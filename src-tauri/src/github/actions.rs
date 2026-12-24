@@ -1121,7 +1121,7 @@ pub async fn gh_run_cancel(repo_path: String, run_id: u64) -> AppResult<()> {
 /// gh's refusal while the run (or job) hasn't completed. It arrives on stderr with
 /// a non-zero exit, yet is a pending state, not a failure: the frontend matches it
 /// to show "being archived" and poll.
-const GH_LOG_IN_PROGRESS: &str = "is still in progress; logs will be available";
+const GH_LOG_IN_PROGRESS: &str = "is still in progress; logs will be available when it is complete";
 
 /// The verdict on a `gh run view --log`/`--log-failed` read. Per gh 2.94.0's
 /// `pkg/cmd/run/view/view.go`, log text goes only to stdout and exits 0 whatever
@@ -1171,9 +1171,15 @@ enum LastHeading {
 /// nothing under it, is not printed.
 struct CleanLog {
     out: String,
+    scope: LogScope,
     /// The held heading and its marker's id (`None` for a step gh named).
     held: Option<(String, Option<String>)>,
     last: LastHeading,
+    /// The composite action steps still open, outermost first: marker id and name.
+    open: Vec<(String, String)>,
+    /// Whether any message text was printed. Headings, blank lines and a step's
+    /// result line are not message text.
+    has_text: bool,
 }
 
 impl CleanLog {
@@ -1198,11 +1204,39 @@ impl CleanLog {
         }
     }
 
-    fn drop_skipped(&mut self, id: Option<&str>) {
+    fn drop_skipped(&mut self, id: &str) {
         let held = self.held.as_ref().and_then(|(_, id)| id.as_deref());
-        if id.is_some() && held == id {
+        if held == Some(id) {
             self.held = None;
         }
+    }
+
+    fn start_step(&mut self, id: &str, name: &str) {
+        self.hold(name, Some(id));
+        self.open.push((id.to_string(), name.to_string()));
+    }
+
+    fn end_step(&mut self, id: &str, result: StepResult, newline: &str) {
+        let at = self.open.iter().rposition(|(open, _)| open == id);
+        let name = at.and_then(|at| self.open.drain(at..).next());
+        let result = match result {
+            StepResult::Succeeded => return,
+            // A skipped step's heading goes only while nothing is printed under it.
+            StepResult::Skipped => {
+                if name.is_some() {
+                    self.drop_skipped(id);
+                }
+                return;
+            }
+            StepResult::Unsuccessful(result) => result,
+        };
+        self.print_held();
+        self.out.push_str(result);
+        if let Some((_, name)) = name.filter(|(_, name)| !name.trim().is_empty()) {
+            self.out.push_str(&format!(": {name}"));
+        }
+        self.out.push_str(newline);
+        self.last = LastHeading::None;
     }
 
     fn job(&mut self, name: &str) {
@@ -1228,6 +1262,12 @@ impl CleanLog {
 
     fn line(&mut self, label: &str, text: &str, newline: &str) {
         self.print_held();
+        self.has_text |= !label.is_empty() || !text.trim().is_empty();
+        // `cap_run_log` finds a run's jobs by their headings, so output spelled like
+        // one gets a space in front.
+        if self.scope == LogScope::Run && label.is_empty() && job_heading_at(text).is_some() {
+            self.out.push(' ');
+        }
         for part in [label, text, newline] {
             self.out.push_str(part);
         }
@@ -1239,12 +1279,22 @@ impl CleanLog {
 /// before each line, the step being `UNKNOWN STEP` when it can't name one. The
 /// runner stamps a message once, on its first line, and only a stamped line can hold
 /// one of its markers: a later line loses just the prefix and its color codes. A
-/// line without the prefix loses only its color codes.
+/// line without the prefix loses only its color codes, and a marker that can't be
+/// read stays as text. In a run's log, a line spelled like a job heading gets a space
+/// in front.
 fn clean_log(raw: &str, scope: LogScope) -> String {
+    write_clean_log(raw, scope).out
+}
+
+/// [`clean_log`]'s text, with whether it holds any message.
+fn write_clean_log(raw: &str, scope: LogScope) -> CleanLog {
     let mut log = CleanLog {
         out: String::with_capacity(raw.len()),
+        scope,
         held: None,
         last: LastHeading::None,
+        open: Vec::new(),
+        has_text: false,
     };
     let mut prefix: Option<LogPrefix> = None;
     for piece in raw.split_inclusive('\n') {
@@ -1262,6 +1312,8 @@ fn clean_log(raw: &str, scope: LogScope) -> String {
             if new_job || prefix.is_none_or(|p| p.step != found.step) {
                 let named = found.step != GH_UNKNOWN_STEP;
                 log.hold(if named { found.step } else { "" }, None);
+                // Composite steps never outlive the step gh names.
+                log.open.clear();
             }
             prefix = Some(found);
         }
@@ -1271,18 +1323,14 @@ fn clean_log(raw: &str, scope: LogScope) -> String {
             continue;
         };
         let text = strip_color_codes(text);
-        if text.starts_with("##[endgroup]") {
+        if text == "##[endgroup]" {
             continue;
         }
-        if let Some(fields) = marker_fields(&text, "##[start-action ") {
-            let name = unescape_marker(marker_field(fields, "display").unwrap_or_default());
-            let first_line = name.split(['\r', '\n']).next().unwrap_or_default();
-            log.hold(first_line, marker_field(fields, "id"));
-        } else if let Some(fields) = marker_fields(&text, "##[end-action ") {
-            // A skipped step's heading goes only while nothing is printed under it.
-            if marker_field(fields, "outcome") == Some("skipped") {
-                log.drop_skipped(marker_field(fields, "id"));
-            }
+        if let Some((id, display)) = start_marker(&text) {
+            let name = unescape_marker(display);
+            log.start_step(id, name.split(['\r', '\n']).next().unwrap_or_default());
+        } else if let Some((id, result)) = end_marker(&text) {
+            log.end_step(id, result, newline);
         } else if let Some(title) = text.strip_prefix("##[group]") {
             log.group(title, newline);
         } else if let Some(rest) = text.strip_prefix("##[error]") {
@@ -1299,12 +1347,51 @@ fn clean_log(raw: &str, scope: LogScope) -> String {
         }
     }
     log.print_held();
-    log.out
+    log
 }
 
-/// The `key=value;…` inside a `##[start-action …]` or `##[end-action …]` marker.
+/// How a composite action's step ended, from its end marker.
+enum StepResult {
+    Succeeded,
+    Skipped,
+    /// The words its result line opens with.
+    Unsuccessful(&'static str),
+}
+
+/// A readable start marker's id and its display name, still escaped.
+fn start_marker(text: &str) -> Option<(&str, &str)> {
+    let fields = marker_fields(text, "##[start-action ")?;
+    Some((marker_id(fields)?, marker_field(fields, "display")?))
+}
+
+/// A readable end marker's id and result. `outcome` is the step's own result and
+/// `conclusion` the one after `continue-on-error`.
+fn end_marker(text: &str) -> Option<(&str, StepResult)> {
+    let fields = marker_fields(text, "##[end-action ")?;
+    let result = match marker_field(fields, "outcome")? {
+        "success" => StepResult::Succeeded,
+        "skipped" => StepResult::Skipped,
+        "cancelled" => StepResult::Unsuccessful("Step cancelled"),
+        "failure" if marker_field(fields, "conclusion") == Some("success") => {
+            StepResult::Unsuccessful("Step failed (continue-on-error)")
+        }
+        "failure" => StepResult::Unsuccessful("Step failed"),
+        _ => return None,
+    };
+    Some((marker_id(fields)?, result))
+}
+
+/// The `key=value;…` inside a `##[start-action …]` or `##[end-action …]` marker. The
+/// runner escapes `]` in a value, so a line with one before its end isn't a marker.
 fn marker_fields<'a>(text: &'a str, open: &str) -> Option<&'a str> {
-    text.strip_prefix(open)?.strip_suffix(']')
+    let fields = text.strip_prefix(open)?.strip_suffix(']')?;
+    let whole = !fields.contains(']') && fields.split(';').all(|field| field.contains('='));
+    whole.then_some(fields)
+}
+
+/// The runner never writes an empty id.
+fn marker_id(fields: &str) -> Option<&str> {
+    marker_field(fields, "id").filter(|id| !id.is_empty())
 }
 
 fn marker_field<'a>(fields: &'a str, key: &str) -> Option<&'a str> {
@@ -1513,10 +1600,9 @@ fn job_heading_before(text: &str, end: usize) -> Option<(usize, &str)> {
 const JOB_LOG_CAP: usize = 60_000;
 
 /// Logs for one job, for AI debugging. Prefers the failed-step logs (highest
-/// signal); falls back to the full job log when those hold nothing but headings, or
-/// nothing at all. Tighter cap than the run-level logs since this is fed to a
-/// model. Read raw so [`log_output_verdict`] can tell gh's in-progress refusal
-/// from a real failure.
+/// signal); falls back to the full job log when those hold no message text.
+/// Tighter cap than the run-level logs since this is fed to a model. Read raw so
+/// [`log_output_verdict`] can tell gh's in-progress refusal from a real failure.
 pub async fn gh_job_logs(repo_path: String, job_id: u64) -> AppResult<String> {
     let id = job_id.to_string();
     let slug = crate::github::gh_origin_slug(&repo_path).await?;
@@ -1536,25 +1622,18 @@ where
     Fut: std::future::Future<Output = AppResult<GhOutput>>,
 {
     let failed = read("--log-failed").await?;
-    let text = log_read_text(
-        failed.code,
-        failed.stdout_lossy(),
-        &failed.stderr,
-        LogScope::Job,
-    )?;
+    let text = log_output_verdict(failed.code, failed.stdout_lossy(), &failed.stderr)?;
     // Fall back to the full log only when a SUCCESSFUL read says nothing: a refusal
     // or failure would only repeat on the second read.
-    if failed.code != 0 || !has_only_headings(&text) {
+    if failed.code != 0 {
         return Ok(text);
+    }
+    let log = write_clean_log(&text, LogScope::Job);
+    if log.has_text {
+        return Ok(log.out);
     }
     let full = read("--log").await?;
     log_read_text(full.code, full.stdout_lossy(), &full.stderr, LogScope::Job)
-}
-
-/// Whether a cleaned log says nothing: no line but blank ones and headings.
-fn has_only_headings(text: &str) -> bool {
-    text.lines()
-        .all(|line| line.trim().is_empty() || (line.starts_with("--- ") && line.ends_with(" ---")))
 }
 
 /// `-L 100` because gh's own default stops at 50 (measured, gh 2.94), and this list is
@@ -4400,6 +4479,12 @@ mod tests {
             pending.trim()
         );
 
+        let reworded = "run 42 is still in progress; logs will be available soon";
+        assert!(matches!(
+            log_output_verdict(1, String::new(), reworded),
+            Err(AppError::Gh(msg)) if msg == reworded
+        ));
+
         // Exit 0 is the answer, empty included (no failed steps).
         assert_eq!(log_output_verdict(0, String::new(), "").unwrap(), "");
         assert_eq!(
@@ -4688,6 +4773,15 @@ mod tests {
             ]),
             "--- Outer ---\ntext\n"
         );
+        // Only the end that closes the step takes its heading.
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Quiet;id=x]",
+                "##[end-action id=x;outcome=success;conclusion=success;duration_ms=1]",
+                "##[end-action id=x;outcome=skipped;conclusion=skipped;duration_ms=0]",
+            ]),
+            "--- Quiet ---\n"
+        );
     }
 
     #[test]
@@ -4697,8 +4791,214 @@ mod tests {
             "##[end-action id=o.a;outcome=skipped",
             r"##[\start-action display=user;id=x]",
             "##[custom]x",
+            "##[endgroup]expected here",
+            "##[start-action invalid]",
+            "##[start-action display=x]",
+            "##[start-action id=o.a]",
+            "##[end-action invalid]",
+            "##[end-action id=o.a]",
+            "##[end-action outcome=skipped]",
+            "##[end-action outcome=failure]",
+            "##[end-action id=o.a;outcome=odd]",
+            "##[end-action id=x;outcome=success;conclusion=success;duration_ms=1] unexpected token [E42]",
+            "##[start-action display=Set up;id=x] of [E42]",
+            "##[end-action id=x;outcome=success;stray]",
+            "##[start-action display=Set up;stray;id=x]",
+            "##[start-action display=Set up;id=]",
+            "##[end-action id=;outcome=success]",
         ];
         assert_eq!(clean_unnamed(&texts), texts.join("\n") + "\n");
+        // A skipped end marker without an id takes no heading with it.
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Outer;id=o.a]",
+                "##[end-action outcome=skipped]",
+            ]),
+            "--- Outer ---\n##[end-action outcome=skipped]\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_says_when_a_step_did_not_succeed() {
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Build;id=o.a]",
+                "##[error]Process completed with exit code 1.",
+                "^[[31m##[end-action id=o.a;outcome=failure;conclusion=failure;duration_ms=1]^[[0m",
+                "##[start-action display=Lint;id=o.b]",
+                "bad style",
+                "##[end-action id=o.b;outcome=failure;conclusion=success;duration_ms=1]",
+                "##[start-action display=Test;id=o.c]",
+                "running",
+                "##[end-action id=o.c;outcome=cancelled;conclusion=cancelled;duration_ms=1]",
+                "##[start-action display=Deploy;id=o.d]",
+                "##[end-action id=o.d;outcome=failure;conclusion=failure;duration_ms=1]",
+                "##[start-action display=Deploy;id=o.e]",
+                "##[end-action id=o.e;outcome=success;conclusion=success;duration_ms=1]",
+            ]),
+            concat!(
+                "--- Build ---\n",
+                "Error: Process completed with exit code 1.\n",
+                "Step failed: Build\n",
+                "--- Lint ---\n",
+                "bad style\n",
+                "Step failed (continue-on-error): Lint\n",
+                "--- Test ---\n",
+                "running\n",
+                "Step cancelled: Test\n",
+                "--- Deploy ---\n",
+                "Step failed: Deploy\n",
+                "--- Deploy ---\n",
+            )
+        );
+    }
+
+    #[test]
+    fn clean_log_names_each_nested_step_that_failed() {
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Outer;id=o]",
+                "##[start-action display=First;id=o.a]",
+                "one",
+                "##[end-action id=o.a;outcome=success;conclusion=success;duration_ms=1]",
+                "##[start-action display=Inner;id=o.b]",
+                "two",
+                "##[end-action id=o.b;outcome=failure;conclusion=failure;duration_ms=1]",
+                "##[end-action id=o;outcome=failure;conclusion=failure;duration_ms=2]",
+                "##[end-action id=o;outcome=failure;conclusion=failure;duration_ms=2]",
+            ]),
+            concat!(
+                "--- Outer ---\n",
+                "--- First ---\n",
+                "one\n",
+                "--- Inner ---\n",
+                "two\n",
+                "Step failed: Inner\n",
+                "Step failed: Outer\n",
+                "Step failed\n",
+            )
+        );
+        // An outer step's end closes what is still open inside it, and a reused id
+        // names the innermost step.
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Outer;id=x]",
+                "##[start-action display=Inner;id=x]",
+                "##[start-action display=Deep;id=y]",
+                "##[end-action id=x;outcome=failure]",
+                "##[end-action id=y;outcome=failure]",
+                "##[end-action id=x;outcome=failure]",
+            ]),
+            concat!(
+                "--- Outer ---\n",
+                "--- Inner ---\n",
+                "--- Deep ---\n",
+                "Step failed: Inner\n",
+                "Step failed\n",
+                "Step failed: Outer\n",
+            )
+        );
+        for ended in ["success", "skipped"] {
+            assert_eq!(
+                clean_unnamed(&[
+                    "##[start-action display=Build;id=x]",
+                    "one",
+                    &format!(
+                        "##[end-action id=x;outcome={ended};conclusion={ended};duration_ms=1]"
+                    ),
+                    "##[end-action id=x;outcome=failure;conclusion=failure;duration_ms=1]",
+                ]),
+                "--- Build ---\none\nStep failed\n",
+                "ended as {ended}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_log_names_a_failed_step_as_its_heading_does() {
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Run [x%5D%0Asecond;id=o.a]",
+                "##[end-action id=o.a;outcome=failure;conclusion=failure;duration_ms=1]",
+                "##[start-action display= ;id=o.b]",
+                "##[end-action id=o.b;outcome=cancelled;conclusion=cancelled;duration_ms=1]",
+                "##[end-action id=o.x;outcome=failure;conclusion=success;duration_ms=1]",
+            ]),
+            concat!(
+                "--- Run [x] ---\n",
+                "Step failed: Run [x]\n",
+                "Step cancelled\n",
+                "Step failed (continue-on-error)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn clean_log_forgets_a_jobs_open_steps_at_the_next_job() {
+        let raw = concat!(
+            "a\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z ##[start-action display=Setup;id=o.a]\n",
+            "b\tUNKNOWN STEP\t2026-12-23T07:20:27.2Z ##[end-action id=o.a;outcome=failure;conclusion=failure]\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Run),
+            concat!(
+                "===== Job: a =====\n",
+                "--- Setup ---\n",
+                "\n",
+                "===== Job: b =====\n",
+                "Step failed\n",
+            )
+        );
+    }
+
+    #[test]
+    fn clean_log_forgets_open_steps_where_gh_names_a_new_step() {
+        let raw = concat!(
+            "b\tBuild\t2026-12-23T07:20:27.1Z ##[start-action display=Install;id=x]\n",
+            "b\tTest\t2026-12-23T07:20:27.2Z ##[end-action id=x;outcome=failure;conclusion=failure;duration_ms=1]\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Job),
+            "--- Build ---\n--- Install ---\n--- Test ---\nStep failed\n"
+        );
+    }
+
+    #[test]
+    fn only_the_cleaner_writes_a_runs_job_headings() {
+        let line = |text: &str| format!("build\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z {text}\n");
+        let fake = "===== Job: cache =====";
+        let tail = "text\n".repeat(20);
+        let printed = [
+            (line(fake), String::new()),
+            (line(&format!("[command]{fake}")), String::new()),
+            (
+                format!("{}build\tUNKNOWN STEP\t{fake}\n", line("one")),
+                "one\n".to_string(),
+            ),
+        ];
+        for (start, before) in printed {
+            let raw = start + &line("text").repeat(20);
+            let run = clean_log(&raw, LogScope::Run);
+            assert_eq!(
+                run,
+                format!("===== Job: build =====\n{before} {fake}\n{tail}")
+            );
+            assert_eq!(
+                cap_run_log(run, 50, LOG_CUT_MARK),
+                format!(
+                    "{LOG_CUT_MARK}===== Job: build =====\n{}",
+                    &tail[tail.len() - 27..]
+                )
+            );
+            assert_eq!(
+                clean_log(&raw, LogScope::Job),
+                format!("{before}{fake}\n{tail}")
+            );
+        }
+        assert_eq!(
+            clean_log(&line("##[error]===== Job: q ====="), LogScope::Run),
+            "===== Job: build =====\nError: ===== Job: q =====\n"
+        );
     }
 
     #[test]
@@ -4787,7 +5087,8 @@ mod tests {
     #[test]
     fn log_read_text_cleans_only_log_text() {
         // The color code would be stripped if the refusal were cleaned.
-        let pending = "run 42 is still in progress; logs will be available ^[[0m\n";
+        let pending =
+            "run 42 is still in progress; logs will be available when it is complete ^[[0m\n";
         assert_eq!(
             log_read_text(1, String::new(), pending, LogScope::Run).unwrap(),
             pending.trim()
@@ -4902,7 +5203,21 @@ mod tests {
             "##[end-action id=o.a;outcome=success;conclusion=success;duration_ms=1]",
         ]);
         let only_headings = "b\tBuild\t2026-12-23T07:20:27.1Z ##[endgroup]\n";
-        for silent in ["", "\n", &only_markers, only_headings] {
+        let only_spaces = unnamed_step_log(&["   "]);
+        let only_groups = unnamed_step_log(&["##[group]Run make", "", "##[endgroup]"]);
+        let only_a_result = unnamed_step_log(&[
+            "##[start-action display=Deploy;id=o.a]",
+            "##[end-action id=o.a;outcome=failure;conclusion=failure;duration_ms=1]",
+        ]);
+        for silent in [
+            "",
+            "\n",
+            &only_markers,
+            only_headings,
+            &only_spaces,
+            &only_groups,
+            &only_a_result,
+        ] {
             let mut flags = Vec::new();
             let text = job_log_text(|flag| {
                 flags.push(flag);
@@ -4922,10 +5237,19 @@ mod tests {
 
     #[tokio::test]
     async fn job_log_text_reads_once_when_the_failed_steps_answer() {
-        let pending = "job 7 is still in progress; logs will be available when it is complete";
+        // The color code would be stripped if the refusal were cleaned.
+        let pending =
+            "job 7 is still in progress; logs will be available when it is complete ^[[0m";
         let failed = unnamed_step_log(&["##[error]boom"]);
+        let bare_error = unnamed_step_log(&["##[error]"]);
+        let like_a_heading = unnamed_step_log(&["--- deployment failed ---"]);
         for (answer, want) in [
             (gh_answer(0, &failed, ""), Some("Error: boom\n")),
+            (gh_answer(0, &bare_error, ""), Some("Error: \n")),
+            (
+                gh_answer(0, &like_a_heading, ""),
+                Some("--- deployment failed ---\n"),
+            ),
             (gh_answer(1, "", pending), Some(pending)),
             (gh_answer(1, "", ""), None),
         ] {
@@ -4935,5 +5259,13 @@ mod tests {
                     .await;
             assert_eq!(text.ok().as_deref(), want);
         }
+    }
+
+    #[tokio::test]
+    async fn job_log_text_reports_a_full_read_that_fails() {
+        let mut answers = vec![gh_answer(1, "", "Bad Gateway"), gh_answer(0, "", "")];
+        let text = job_log_text(|_| std::future::ready(Ok(answers.pop().unwrap()))).await;
+        assert!(matches!(text, Err(AppError::Gh(msg)) if msg == "Bad Gateway"));
+        assert!(answers.is_empty());
     }
 }

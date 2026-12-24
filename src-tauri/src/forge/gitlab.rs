@@ -15014,7 +15014,9 @@ fn clean_trace(raw: &str) -> String {
     without_markers.push_str(rest);
 
     // 2. Strip ANSI escapes and carriage returns.
-    crate::forge::strip_ansi_escapes(&without_markers).replace('\r', "")
+    let mut text = crate::forge::strip_ansi_escapes(&without_markers);
+    text.retain(|c| c != '\r');
+    text
 }
 
 /// A GitLab pipeline as `glab api …/pipelines` returns it (list + detail core).

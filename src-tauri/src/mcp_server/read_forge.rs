@@ -1024,10 +1024,10 @@ impl GitDesktopMcp {
     #[tool(
         description = "Get the log of a single CI job by job id (from a run's `jobs[].id`, as \
                        returned by get_workflow_run). On GitHub Actions a failed job gives only its \
-                       failed steps when GitHub keeps the steps apart; otherwise you get the whole \
-                       job. GitLab CI gives the whole job. Bitbucket step logs aren't addressable by \
-                       numeric id (use the run's web URL instead). Large logs are truncated to the \
-                       tail."
+                       failed steps when GitHub keeps the steps apart and those steps printed \
+                       anything; otherwise you get the whole job. GitLab CI gives the whole job. \
+                       Bitbucket step logs aren't addressable by numeric id (use the run's web URL \
+                       instead). Large logs are truncated to the tail."
     )]
     async fn workflow_job_logs(
         &self,
