@@ -11,10 +11,12 @@ import {
 import { headBranchPin } from "@/lib/git/api";
 import { coAuthorTrailers } from "@/lib/git/co-authors";
 import {
+  commitRunningNow,
   pendingRemoteRenamesNow,
   refuseWhilePinnedBranchPushes,
   repoKeys,
   useCommit,
+  useCommitRunning,
   useRepoStatus,
 } from "@/lib/git/queries";
 import type { AmendRace, ChangeKind, FileEntry } from "@/lib/git/types";
@@ -123,6 +125,7 @@ export function useCommitSubmit(
   const queryClient = useQueryClient();
   const status = useRepoStatus(repoPath);
   const commit = useCommit(repoPath);
+  const committing = useCommitRunning(repoPath);
   const title = useUiStore((s) => s.commitTitle);
   const body = useUiStore((s) => s.commitBody);
   const amendingHash = useUiStore((s) => s.amendingHash);
@@ -133,6 +136,8 @@ export function useCommitSubmit(
   const setCoAuthors = useUiStore((s) => s.setCommitCoAuthors);
   const clearCommitDraft = useUiStore((s) => s.clearCommitDraft);
   const clearAmending = useUiStore((s) => s.clearAmending);
+  const filePendingCommit = useUiStore((s) => s.filePendingCommit);
+  const dropPendingCommit = useUiStore((s) => s.dropPendingCommit);
   const restoreCommitDraft = useUiStore((s) => s.restoreCommitDraft);
   const activeDraftKey = useUiStore((s) => s.activeDraftKey);
   const commitAiGenerated = useUiStore((s) => s.commitAiGenerated);
@@ -196,16 +201,19 @@ export function useCommitSubmit(
   const canCommit =
     title.trim().length > 0 &&
     (stagedCount > 0 || amending) &&
-    !commit.isPending &&
+    !committing &&
     !locked &&
     !amendHeld &&
     !rulesSettling;
   const canGenerate = aiEnabled && aiConfigured && stagedCount > 0;
-  // Why Commit is refused, most-blocking first: the still-unread rules, then a
-  // branch rule or a moved amend target nothing the user types can lift, then
-  // the missing title, then the empty stage.
+  // Why Commit is refused, most-blocking first: a commit still running, whose
+  // press also emptied the title, then the still-unread rules, then a branch rule
+  // or a moved amend target nothing the user types can lift, then the missing
+  // title, then the empty stage.
   const commitDisabledReason = ((): string | null => {
     switch (true) {
+      case committing:
+        return "A commit is running";
       case rulesSettling:
         return "Checking branch protection rules…";
       case locked:
@@ -258,6 +266,8 @@ export function useCommitSubmit(
   // <Activity>-hidden tab), and react-query drops per-call callbacks once the
   // observer has no listeners.
   async function doCommit() {
+    // The other surface's press can be newer than the render behind this one.
+    if (commitRunningNow(queryClient, repoPath)) return;
     // Belt for a gate that flipped under an open surface: `canCommit` disables
     // the button and hotkey, but between the render that enabled them and the
     // press the rules can settle to "locked", or a status read can move HEAD
@@ -293,6 +303,7 @@ export function useCommitSubmit(
     // Desktop feel) instead of snapping empty once the commit resolves. Also
     // flips canCommit false, which blocks an accidental double-submit.
     clearCommitDraft();
+    const pending = filePendingCommit(repoPath, draftKey);
     try {
       const result = await commit.mutateAsync({
         title: commitTitle,
@@ -306,6 +317,7 @@ export function useCommitSubmit(
       // First, so the pop-out closes the instant the commit lands rather
       // than behind the reporting work below.
       onCommitted?.();
+      dropPendingCommit(pending);
       if (!wasAmending) {
         track({
           name: "commit_created",
@@ -339,10 +351,20 @@ export function useCommitSubmit(
     } catch (e) {
       // The commit failed — put the message back so it isn't lost (restores
       // amending mode too).
-      restoreCommitDraft(
-        { ...snapshot, amendingHash, amendingBranch },
-        draftKey,
-      );
+      const restore = () =>
+        restoreCommitDraft(
+          { ...snapshot, amendingHash, amendingBranch },
+          pending,
+        );
+      // Each chunk of a running generation replaces the whole message, so the
+      // restore waits for the run to end.
+      if (useUiStore.getState().generating) {
+        const unsubscribe = useUiStore.subscribe((s) => {
+          if (s.generating) return;
+          unsubscribe();
+          restore();
+        });
+      } else restore();
       toastError(e);
       // A failed commit doesn't refresh status, so a moved HEAD would otherwise
       // stay unheld until the next poll.
@@ -376,7 +398,7 @@ export function useCommitSubmit(
     commitDisabledReason,
     /** "Commit (3) to main" / "Amend last commit" — one label for both surfaces. */
     commitLabel,
-    committing: commit.isPending,
+    committing,
     aiEnabled,
     aiConfigured,
     generate,

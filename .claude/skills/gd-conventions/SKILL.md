@@ -3309,7 +3309,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   their gates and commit and again immediately before the branch moves, and
   both of those gate the move: `LostOrUnknown` stops with the branch unmoved,
   and so does `Closed` unless the branch already holds the commit, when the
-  finish carries on as landed. The merge finish renews once more before it
+  finish carries on as landed. Both finishes also renew the claim every 40 s
+  while their commit runs (`holding_claim`), so a slow hook doesn't lapse it;
+  those answers gate nothing. The merge finish renews once more before it
   removes its worktree and does not act on the answer (the base already
   moved). The update finish settles done first and removes its worktree
   with no renewal. The merge abort renews before its removal and that
@@ -3337,6 +3339,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   provably holds the commit: the update discard's landed-under-claim done
   write, and a finish's (merge or update) done write when its settle fails.
   `reconcile` closes only `pending` entries and reads no claim.
+- **A run that can make a commit waits for the user's hooks:** every such
+  `git commit`, `cherry-pick` and `revert` run takes `WORKTREE_OP_TIMEOUT`,
+  bar the two hook-free amends (`recover_empty_folds`,
+  `amend_commit_dates_core`), pinned per run by
+  `every_commit_run_takes_the_worktree_budget` (git/ops.rs). A timed-out one
+  is reported as landed only through `or_landed` (git/commit.rs), which needs
+  proof that HEAD is that run's commit; any doubt stays the timeout.
 - **Test code runs git on `TEST_GIT_HANG_GUARD`** (`git/runner.rs`, test
   builds only): fixture helpers and direct calls to the plain spawn runners
   (`PLAIN_GIT_RUNNERS` in check L's script) in tests pass it, never

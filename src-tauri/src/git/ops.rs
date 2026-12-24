@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
-use crate::git::commit::{left_moved_hint, ExpectedRef};
+use crate::git::commit::{
+    left_moved_hint, or_landed, ref_is_absent, ref_oid, ExpectedLanding, ExpectedRef, LandedAs,
+};
 use crate::git::history::validate_hash;
 use crate::git::ignored_guard::{self, ignored_files_in_the_way};
 use crate::git::runner::{
@@ -1236,14 +1238,14 @@ fn op_abort_timeout(op: &str) -> std::time::Duration {
     }
 }
 
-/// `op_continue`'s budget. A rebase's continue replays the rest of its todo, rewriting
-/// the tree once per commit, so its per-exec budget is floored at `WORKTREE_OP_TIMEOUT`;
-/// every other op concludes in one flat run.
+/// `op_continue`'s budget. Every op's continue can make commits, which wait for the
+/// user's hooks, so each gets `WORKTREE_OP_TIMEOUT`; a rebase's, which also replays the
+/// rest of its todo, takes its per-exec budget when that is larger.
 fn op_continue_timeout(op: &str, git_dir: Option<&Path>) -> std::time::Duration {
     if op == "rebase" {
         rebase_continue_timeout(git_dir).max(WORKTREE_OP_TIMEOUT)
     } else {
-        DEFAULT_TIMEOUT
+        WORKTREE_OP_TIMEOUT
     }
 }
 
@@ -1270,7 +1272,8 @@ pub async fn git_op_continue(
 /// continuation, recovery/skip, classification, and journal close. At a rebase's merge
 /// step whose resolved index equals HEAD the merge is recorded first
 /// ([`merge_step_record_args`], which names the reads that refuse); such a read's error
-/// returns before any commit or continue runs.
+/// returns before any commit or continue runs. A timed-out merge, cherry-pick or revert
+/// whose commit provably landed counts as completed ([`or_landed`]).
 pub(crate) async fn op_continue(state: &AppState, repo_path: &str, op: &str) -> AppResult<bool> {
     validate_op(op)?;
     let args: Vec<&str> = match op {
@@ -1301,17 +1304,37 @@ pub(crate) async fn op_continue(state: &AppState, repo_path: &str, op: &str) -> 
     if let Some(record) = record {
         // A failed record runs no continue, which would drop the merge.
         let record: Vec<&str> = record.iter().map(String::as_str).collect();
-        let out = run_git_raw_index_retry(repo_path, &record, DEFAULT_TIMEOUT).await?;
+        let out = run_git_raw_index_retry(repo_path, &record, WORKTREE_OP_TIMEOUT).await?;
         if out.code != 0 {
             return Err(
                 classify_failure(repo_path, op, &[], out.code, out.full_failure_text()).await,
             );
         }
     }
+    // Read before the continue, which deletes the marker once its commit exists.
+    let of = match op {
+        "cherry-pick" => ref_oid(repo_path, "CHERRY_PICK_HEAD").await.ok().flatten(),
+        "revert" => ref_oid(repo_path, "REVERT_HEAD").await.ok().flatten(),
+        _ => None,
+    };
+    let made = match (op, of.as_deref()) {
+        ("merge", _) => Some(LandedAs::MergeConclusion),
+        ("cherry-pick", Some(of)) => Some(LandedAs::CherryPick {
+            of,
+            marker_may_remain: false,
+        }),
+        ("revert", Some(of)) => Some(LandedAs::Revert { of }),
+        _ => None,
+    };
+    let landing = match made {
+        Some(made) => ExpectedLanding::before(repo_path, made).await,
+        None => None,
+    };
     // Raw: a `--continue` refused over unresolved paths reports `<path>: needs
     // merge` on STDOUT with stderr empty (measured, git 2.51.1), which a
     // stderr-only error renders as "git exited with code 1".
-    let out = run_git_raw_index_retry(repo_path, &args, continue_timeout).await?;
+    let run = run_git_raw_index_retry(repo_path, &args, continue_timeout).await;
+    let (out, _) = or_landed(run, repo_path, landing.as_ref()).await?;
     let out = if op == "rebase" && out.code != 0 {
         // This includes terminal-started rebases continued here: git's own advice
         // for this stop is the same commit-and-continue recovery.
@@ -2158,9 +2181,22 @@ pub(crate) async fn git_revert_core(
     )
     .await?;
     let already_unmerged = unmerged_paths(&repo_path).await;
+    let of = commit_named(&repo_path, &hash).await;
+    let landing = match &of {
+        Some(of) => ExpectedLanding::before(&repo_path, LandedAs::Revert { of }).await,
+        None => None,
+    };
     // Raw: a conflicted revert splits its report — `could not revert` on stderr,
     // the `CONFLICT (…` file list on stdout — so the error needs both halves.
-    let out = run_git_raw_index_retry(&repo_path, &args, DEFAULT_TIMEOUT).await?;
+    let run = run_git_raw_index_retry(&repo_path, &args, WORKTREE_OP_TIMEOUT).await;
+    let (out, landed) = or_landed(run, &repo_path, landing.as_ref()).await?;
+    if landed.is_some() {
+        // Stopped in its `post-commit` hook, a clean revert leaves `MERGE_MSG` (measured,
+        // git 2.51.1), which would fill in the next commit's message. `--quit` also drops
+        // a prepared squash message (`SQUASH_MSG`), which an ordinary revert keeps.
+        let quit = ["revert", "--quit"];
+        let _ = run_git_raw(Some(&repo_path), &quit, DEFAULT_TIMEOUT).await;
+    }
     if out.code != 0 {
         return Err(classify_failure(
             &repo_path,
@@ -2172,6 +2208,11 @@ pub(crate) async fn git_revert_core(
         .await);
     }
     Ok(())
+}
+
+/// The full id of the commit `rev` names, `None` when it can't be read.
+async fn commit_named(repo: &str, rev: &str) -> Option<String> {
+    ref_oid(repo, &format!("{rev}^{{commit}}")).await.ok()?
 }
 
 /// Returns true when a commit was created. Cherry-picking changes that are
@@ -2208,9 +2249,32 @@ pub(crate) async fn git_cherry_pick_core(
     )
     .await?;
     let already_unmerged = unmerged_paths(&repo_path).await;
+    let of = commit_named(&repo_path, &hash).await;
+    let landing = match &of {
+        Some(of) => {
+            let made = LandedAs::CherryPick {
+                of,
+                marker_may_remain: true,
+            };
+            ExpectedLanding::before(&repo_path, made).await
+        }
+        None => None,
+    };
     // Raw: a conflicted pick splits its report — `could not apply` on stderr, the
     // `CONFLICT (…` file list on stdout — so the error needs both halves.
-    let out = run_git_raw_index_retry(&repo_path, &args, DEFAULT_TIMEOUT).await?;
+    let run = run_git_raw_index_retry(&repo_path, &args, WORKTREE_OP_TIMEOUT).await;
+    let (out, landed) = or_landed(run, &repo_path, landing.as_ref()).await?;
+    if landed.is_some() {
+        // Stopped in its `post-commit` hook, a clean pick leaves `CHERRY_PICK_HEAD` and
+        // `MERGE_MSG` (measured, git 2.51.1). While the marker is there the repository still
+        // reads as mid-pick, so the pick has not succeeded. `--quit` also drops a prepared
+        // squash message (`SQUASH_MSG`), which an ordinary pick keeps.
+        let quit = ["cherry-pick", "--quit"];
+        let _ = run_git_raw(Some(&repo_path), &quit, DEFAULT_TIMEOUT).await;
+        if !ref_is_absent(&repo_path, "CHERRY_PICK_HEAD").await {
+            return Err(AppError::Timeout(WORKTREE_OP_TIMEOUT.as_secs()));
+        }
+    }
     if out.code == 0 {
         return Ok(true);
     }
@@ -2349,8 +2413,8 @@ pub(crate) async fn cherry_pick_onto(
         hashes,
         target_branch,
         mainline,
-        DEFAULT_TIMEOUT,
-        DEFAULT_TIMEOUT,
+        WORKTREE_OP_TIMEOUT,
+        WORKTREE_OP_TIMEOUT,
     )
     .await
 }
@@ -2358,9 +2422,10 @@ pub(crate) async fn cherry_pick_onto(
 /// [`cherry_pick_onto`] with the git timeouts injectable. `pick_timeout` bounds ONLY
 /// the `cherry-pick` calls in the loop (not the empty-pick `--skip` beside them);
 /// `rollback_timeout` only the funnel's `reset --hard target_tip` and the restore
-/// `switch`. The setup reads, the initial switch, that `--skip` and the best-effort
-/// abort keep `DEFAULT_TIMEOUT`, so a zero value exercises one failure arm at a time
-/// instead of failing before the first mutation.
+/// `switch`. The setup reads, the initial switch and that `--skip` keep `DEFAULT_TIMEOUT`,
+/// so a zero value exercises one failure arm at a time instead of failing before the first
+/// mutation. The best-effort abort takes `WORKTREE_OP_TIMEOUT` whatever the caller passed:
+/// one killed mid-write leaves an `index.lock` that fails the reset after it.
 pub(crate) async fn cherry_pick_onto_with_timeouts(
     state: &AppState,
     repo_path: &str,
@@ -2610,7 +2675,7 @@ pub(crate) async fn cherry_pick_onto_with_timeouts(
             let _ = run_git(
                 Some(repo_path),
                 &["cherry-pick", "--abort"],
-                DEFAULT_TIMEOUT,
+                WORKTREE_OP_TIMEOUT,
             )
             .await;
             let reset_ok = if switched {
@@ -5976,7 +6041,7 @@ pub(crate) async fn merge_local_pr(
                 Ok(o) if o.code == 0 => run_git_raw(
                     Some(&worktree_path),
                     &["commit", "--cleanup=whitespace", "-m", &message],
-                    DEFAULT_TIMEOUT,
+                    WORKTREE_OP_TIMEOUT,
                 )
                 .await
                 .and_then(check_code),
@@ -5992,7 +6057,7 @@ pub(crate) async fn merge_local_pr(
         "rebase" => run_git_raw(
             Some(&worktree_path),
             &["cherry-pick", &range],
-            DEFAULT_TIMEOUT,
+            WORKTREE_OP_TIMEOUT,
         )
         .await
         .and_then(check_code),
@@ -6290,12 +6355,12 @@ pub(crate) async fn finish_local_pr_merge(
             "rebase" => {
                 // Continue the cherry-pick in the worktree with a non-interactive
                 // editor so git never blocks (mirrors git_op_continue / git_rebase).
-                let out = run_git_raw(
+                let run = run_git_raw(
                     Some(worktree_path),
                     &["-c", "core.editor=true", "cherry-pick", "--continue"],
-                    DEFAULT_TIMEOUT,
-                )
-                .await?;
+                    WORKTREE_OP_TIMEOUT,
+                );
+                let out = holding_claim(&key, claim, CLAIM_RENEWAL_EVERY, run).await?;
                 // A later commit in the range may re-conflict; if so, stay in the
                 // worktree and re-report conflicts (do NOT finalize or remove).
                 let conflicts = unmerged_paths(worktree_path).await;
@@ -6333,7 +6398,8 @@ pub(crate) async fn finish_local_pr_merge(
                 Some(head)
             }
             _ => {
-                commit_resolved_merge(worktree_path, message).await?;
+                let run = commit_resolved_merge(worktree_path, message);
+                holding_claim(&key, claim, CLAIM_RENEWAL_EVERY, run).await?;
                 None
             }
         };
@@ -6355,8 +6421,9 @@ pub(crate) async fn finish_local_pr_merge(
             Some(found) => found.pre_op_tip.clone(),
             None => crate::oplog::pre_op_tip(&key, &op_id).await,
         };
-        // Re-asserted here as an early refusal (the gates and the commit above can
-        // outlast its limit), and again by the fence right before base moves.
+        // Re-asserted here as an early refusal (the commit above renews the claim while it
+        // runs but acts on no answer, and the gates renew nothing), and again by the fence
+        // right before base moves.
         let fence = claim.map(|(token, id)| ClaimFence {
             key: &key,
             id,
@@ -6449,6 +6516,51 @@ pub(crate) async fn finish_local_pr_merge(
         op_id,
         journal_repo: key,
     })
+}
+
+/// How often a finish renews its claim while it commits: a third of the claim's limit
+/// (`FINISH_CLAIM_TTL`), so one missed renewal doesn't lapse it.
+const CLAIM_RENEWAL_EVERY: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// Awaits `run`, a finish's commit, renewing `claim` (token, op id) every `every` so the
+/// user's hooks can outlast its limit without another window removing the worktree under
+/// them. A renewal's answer stops nothing: the gates after the run read the claim again.
+/// One in flight as the run ends may still finish, and writes only while this token holds
+/// the claim.
+async fn holding_claim<T>(
+    key: &str,
+    claim: Option<(&str, &str)>,
+    every: std::time::Duration,
+    run: impl std::future::Future<Output = T>,
+) -> T {
+    match claim {
+        Some((token, id)) => {
+            let renew = || crate::oplog::renew_finish_claim(key, id, token);
+            renewing_every(every, renew, run).await
+        }
+        None => run.await,
+    }
+}
+
+/// Awaits `run` beside a `renew` every `every`, the first after one `every`. Both are
+/// polled together, so a slow renewal never holds `run` up, and none starts once `run`
+/// has ended or been dropped.
+async fn renewing_every<T, R: std::future::Future>(
+    every: std::time::Duration,
+    renew: impl Fn() -> R,
+    run: impl std::future::Future<Output = T>,
+) -> T {
+    let renewals = async {
+        loop {
+            tokio::time::sleep(every).await;
+            renew().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        out = run => out,
+        out = renewals => out,
+    }
 }
 
 /// Removes a merge's resolve worktree through `remove`, re-asserting `claim` (token, op
@@ -6806,7 +6918,7 @@ async fn commit_resolved_merge(worktree_path: &str, message: &str) -> AppResult<
         let commit = run_git_raw(
             Some(worktree_path),
             &["commit", "--cleanup=whitespace", "-m", message],
-            DEFAULT_TIMEOUT,
+            WORKTREE_OP_TIMEOUT,
         )
         .await?;
         if commit.code != 0 {
@@ -7682,7 +7794,10 @@ pub(crate) async fn finish_local_pr_update(
                 "The resolved commit no longer builds on {head}. {UPDATE_RESTART}"
             )));
         }
-        commit_resolved_merge(worktree_path, &update_merge_subject(base, head)).await?;
+        let subject = update_merge_subject(base, head);
+        let run = commit_resolved_merge(worktree_path, &subject);
+        let claim = Some((token.as_str(), op_id));
+        holding_claim(&journal.key, claim, CLAIM_RENEWAL_EVERY, run).await?;
         let new_sha = worktree_head(worktree_path).await?;
         if new_sha == journal.pre_op_tip {
             return Err(AppError::Command(format!(
@@ -7708,8 +7823,9 @@ pub(crate) async fn finish_local_pr_update(
         if !head_is_current {
             refuse_session_holder(repo_path, &stored_head, managed_base, session_paths).await?;
         }
-        // Re-asserted here as an early refusal (the gates and the commit above can
-        // outlast the claim's limit), and again by the fence right before head moves.
+        // Re-asserted here as an early refusal (the commit above renews the claim while it
+        // runs but acts on no answer, and the gates renew nothing), and again by the fence
+        // right before head moves.
         let fence = ClaimFence {
             key: &journal.key,
             id: op_id,
@@ -8678,7 +8794,7 @@ pub(crate) async fn finish_remote_pr_resolve(
                 "--cleanup=strip",
             ],
         };
-        let commit = run_git_raw(Some(worktree_path), &args, DEFAULT_TIMEOUT).await?;
+        let commit = run_git_raw(Some(worktree_path), &args, WORKTREE_OP_TIMEOUT).await?;
         if commit.code != 0 {
             // Both streams, for the tolerance test as well as the error: a
             // refusing `commit` reports on stdout with stderr EMPTY
@@ -11735,8 +11851,11 @@ mod tests {
         branch_state_present, stop_an_autostashed_squash, write_unguarded_branch_state,
     };
     use super::*;
-    use crate::git::runner::{TestGitEnv, TEST_GIT_HANG_GUARD};
+    use crate::git::runner::{
+        expire_before_spawn, expire_in_hook, TestGitEnv, GIT_RUN_EXPIRY, TEST_GIT_HANG_GUARD,
+    };
     use crate::git::worktree::{plain_listing_paths, TEST_PLAIN_LISTING_ARGV};
+    use crate::proc_tree::test_support::remove_when_free;
     // Test-only: the interleave control queues on the lock WITHOUT a wait bound.
     use crate::git::runner::acquire_repo_lock_unbounded;
 
@@ -21534,6 +21653,163 @@ mod tests {
         assert_eq!(record.error, None);
     }
 
+    /// `run` with the first `verb` run in `repo` stopped in its `post-commit` hook, when
+    /// `lands`, else before git is spawned.
+    async fn stopped<T>(
+        repo: &str,
+        verb: &'static [&'static str],
+        lands: bool,
+        run: impl std::future::Future<Output = T>,
+    ) -> T {
+        if !lands {
+            return GIT_RUN_EXPIRY.scope(expire_before_spawn(verb), run).await;
+        }
+        let (expiry, _hold) = expire_in_hook(repo, "post-commit", verb).await;
+        GIT_RUN_EXPIRY.scope(expiry, run).await
+    }
+
+    #[tokio::test]
+    async fn a_commit_stopped_after_it_landed_closes_the_paused_pick_record() {
+        let (dir, repo, target_tip) = setup_paused_pick("stopped-commit-record").await;
+        std::fs::write(dir.path().join("a.txt"), "merged\n").unwrap();
+        git(&repo, &["add", "a.txt"]).await;
+        let state = AppState::default();
+        let title = "resolve the pick".to_string();
+        let commit = crate::git::commit::git_commit_core(&state, repo.clone(), title, None, false);
+        let result = stopped(&repo, &["commit"], true, commit).await;
+        let landed = rev(&repo, "HEAD").await;
+        assert_ne!(landed, target_tip);
+        assert_eq!(result.expect("the commit is at HEAD").hash, landed);
+        let record = pick_record(&repo).await;
+        assert_eq!((record.status.as_str(), record.error), ("done", None));
+        remove_when_free(dir);
+    }
+
+    /// Continue, stopped after its commit and before git ran, over a resolved merge,
+    /// cherry-pick and revert. Only the landed pick closes its journal record.
+    #[tokio::test]
+    async fn a_stopped_continue_is_done_only_when_its_commit_landed() {
+        for (op, verb) in [
+            ("merge", &["commit"][..]),
+            ("cherry-pick", &["cherry-pick"]),
+            ("revert", &["revert"]),
+        ] {
+            for lands in [true, false] {
+                let (dir, repo) = if op == "cherry-pick" {
+                    let (dir, repo, _) = setup_paused_pick("stopped-continue-pick").await;
+                    (dir, repo)
+                } else {
+                    let (dir, repo) = setup_repo("stopped-continue").await;
+                    let base = head_branch(&repo).await;
+                    git(&repo, &["switch", "-c", "feature"]).await;
+                    commit_file(&repo, dir.path(), "a.txt", "theirs\n", "feature edit").await;
+                    let args = if op == "merge" {
+                        git(&repo, &["switch", &base]).await;
+                        ["merge", "--no-edit", "feature"]
+                    } else {
+                        ["revert", "--no-edit", "HEAD~1"]
+                    };
+                    commit_file(&repo, dir.path(), "a.txt", "mine\n", "edit").await;
+                    let stop = run_git_raw(Some(&repo), &args, TEST_GIT_HANG_GUARD).await;
+                    assert_ne!(stop.unwrap().code, 0, "fixture: the {op} conflicts");
+                    (dir, repo)
+                };
+                std::fs::write(dir.path().join("a.txt"), "resolved\n").unwrap();
+                git(&repo, &["add", "a.txt"]).await;
+                let start = rev(&repo, "HEAD").await;
+
+                let state = AppState::default();
+                let result = stopped(&repo, verb, lands, op_continue(&state, &repo, op)).await;
+                let moved = rev(&repo, "HEAD").await != start;
+                assert_eq!(moved, lands, "{op}");
+                if lands {
+                    assert!(matches!(result, Ok(true)), "{op}: {result:?}");
+                    assert!(!op_in_progress(&repo).await, "{op}");
+                } else {
+                    let timed_out = matches!(result, Err(AppError::Timeout(600)));
+                    assert!(timed_out, "{op}: {result:?}");
+                    assert!(op_in_progress(&repo).await, "{op}");
+                }
+                if op == "cherry-pick" {
+                    let status = if lands { "done" } else { "paused" };
+                    assert_eq!(pick_record(&repo).await.status, status);
+                }
+                remove_when_free(dir);
+            }
+        }
+    }
+
+    /// A clean pick or revert of a commit to `b.txt`, beside an unstaged edit of `a.txt`.
+    /// Stopped in its `post-commit` hook it leaves git's own state, which the route clears.
+    #[tokio::test]
+    async fn a_stopped_pick_or_revert_is_done_only_when_its_commit_landed() {
+        for op in ["cherry-pick", "revert"] {
+            for lands in [true, false] {
+                let (dir, repo) = setup_repo("stopped-pick").await;
+                let base = head_branch(&repo).await;
+                git(&repo, &["switch", "-c", "feature"]).await;
+                commit_file(&repo, dir.path(), "b.txt", "b\n", "feature work").await;
+                let hash = rev(&repo, "HEAD").await;
+                if op == "cherry-pick" {
+                    git(&repo, &["switch", &base]).await;
+                }
+                std::fs::write(dir.path().join("a.txt"), "unstaged\n").unwrap();
+                let start = rev(&repo, "HEAD").await;
+
+                let state = AppState::default();
+                let result = if op == "cherry-pick" {
+                    let pick = git_cherry_pick_core(&state, repo.clone(), hash, None);
+                    stopped(&repo, &["cherry-pick"], lands, pick).await
+                } else {
+                    let revert = git_revert_core(&state, repo.clone(), hash, None);
+                    let result = stopped(&repo, &["revert"], lands, revert).await;
+                    result.map(|()| true)
+                };
+                let moved = rev(&repo, "HEAD").await != start;
+                assert_eq!(moved, lands, "{op}");
+                let ended = if lands {
+                    matches!(result, Ok(true))
+                } else {
+                    matches!(result, Err(AppError::Timeout(600)))
+                };
+                assert!(ended, "{op}: {result:?}");
+                assert_eq!(branch_state_present(&repo).await, Vec::<&str>::new());
+                let status = git(&repo, &["status", "--porcelain"]).await;
+                assert_eq!(status, " M a.txt\n", "{op}");
+                let edit = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+                assert_eq!(edit, "unstaged\n");
+                remove_when_free(dir);
+            }
+        }
+    }
+
+    /// A landed pick whose marker git can't delete leaves the repository mid-pick, so the
+    /// route keeps the timeout. The ref's lock file, put there before `--quit`, stops it.
+    #[tokio::test]
+    async fn a_landed_pick_that_still_reads_as_mid_pick_stays_a_timeout() {
+        let (dir, repo) = setup_repo("stuck-pick-marker").await;
+        let base = head_branch(&repo).await;
+        git(&repo, &["switch", "-c", "feature"]).await;
+        commit_file(&repo, dir.path(), "b.txt", "b\n", "feature work").await;
+        let hash = rev(&repo, "HEAD").await;
+        git(&repo, &["switch", &base]).await;
+        let start = rev(&repo, "HEAD").await;
+        let lock = dir.path().join(".git").join("CHERRY_PICK_HEAD.lock");
+        let log = std::sync::Arc::new(move |args: &[&str]| {
+            if args == ["cherry-pick", "--quit"] {
+                std::fs::write(&lock, "").unwrap();
+            }
+        });
+        let state = AppState::default();
+        let pick = git_cherry_pick_core(&state, repo.clone(), hash, None);
+        let pick = crate::git::runner::GIT_SPAWN_LOG.scope(log, pick);
+        let result = stopped(&repo, &["cherry-pick"], true, pick).await;
+        assert_ne!(rev(&repo, "HEAD").await, start, "fixture: the pick landed");
+        assert!(matches!(result, Err(AppError::Timeout(600))), "{result:?}");
+        assert!(op_state(&repo).await.unwrap().cherry_picking);
+        remove_when_free(dir);
+    }
+
     /// The commit route's gate, from the other side: a pick concluded OUTSIDE the app
     /// leaves its record paused by design, and every ordinary commit afterwards must
     /// leave it alone. Without the was-picking gate the widest close route would flip
@@ -25108,10 +25384,15 @@ mod tests {
     }
 
     #[test]
-    fn op_continue_floors_only_a_rebase() {
-        assert_eq!(op_continue_timeout("merge", None), DEFAULT_TIMEOUT);
-        assert_eq!(op_continue_timeout("cherry-pick", None), DEFAULT_TIMEOUT);
-        assert_eq!(op_continue_timeout("rebase", None), WORKTREE_OP_TIMEOUT);
+    fn op_continue_gives_every_op_the_worktree_budget() {
+        assert_eq!(
+            WORKTREE_OP_TIMEOUT,
+            std::time::Duration::from_secs(600),
+            "the budget itself"
+        );
+        for op in ["merge", "cherry-pick", "revert", "rebase"] {
+            assert_eq!(op_continue_timeout(op, None), WORKTREE_OP_TIMEOUT, "{op}");
+        }
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("rebase-merge")).unwrap();
         std::fs::write(
@@ -25229,21 +25510,29 @@ mod tests {
             }
         }
         if file == "ops.rs" {
-            violations.extend(rebase_run_violations(&indexed));
+            violations.extend(run_row_violations(&indexed, &REBASE_RUNS));
         }
         (violations, replays)
     }
 
-    /// Clause (3)'s table: (fn, runner, the budget's argument or `None` for the last, the
-    /// budgets its calls of that runner pass in call order). A closure's `timeout` is the
+    /// One runner in one fn: (fn, runner, the budget's argument or `None` for the last, the
+    /// budgets its calls of that runner pass in call order).
+    type RunRow = (
+        &'static str,
+        &'static str,
+        Option<usize>,
+        &'static [&'static str],
+    );
+
+    /// Clause (3)'s table. A closure's `timeout` is the
     /// budget `recover_empty_folds` hands it, its own `continue_timeout`.
-    const REBASE_RUNS: [(&str, &str, Option<usize>, &[&str]); 9] = [
+    const REBASE_RUNS: [RunRow; 9] = [
         (
             "op_continue",
             "run_git_raw_index_retry",
             None,
             &[
-                "DEFAULT_TIMEOUT",
+                "WORKTREE_OP_TIMEOUT",
                 "continue_timeout",
                 "timeout",
                 "DEFAULT_TIMEOUT",
@@ -25299,10 +25588,10 @@ mod tests {
         ),
     ];
 
-    /// Clause (3) of the rebase pin over ops.rs's index.
-    fn rebase_run_violations(indexed: &crate::source_scan::Indexed) -> Vec<String> {
+    /// The `rows` whose budgets differ from what `indexed` holds.
+    fn run_row_violations(indexed: &crate::source_scan::Indexed, rows: &[RunRow]) -> Vec<String> {
         let mut violations = Vec::new();
-        for (name, runner, at, expected) in REBASE_RUNS {
+        for &(name, runner, at, expected) in rows {
             let items: Vec<_> = indexed.fns().iter().filter(|f| f.name == name).collect();
             let [item] = items[..] else {
                 violations.push(format!("{name}: {} fns of that name", items.len()));
@@ -25334,24 +25623,33 @@ mod tests {
         violations
     }
 
-    /// Byte ranges of the `#[cfg(test)]` modules of `text` that hold a body, nested ones
-    /// included.
-    fn cfg_test_modules(text: &str) -> Vec<std::ops::Range<usize>> {
+    /// Byte ranges of the `#[cfg(test)]` fns of `text` and of its `#[cfg(test)]` modules that
+    /// hold a body, nested ones included. A test fn in an impl is not found.
+    fn cfg_test_items(text: &str) -> Vec<std::ops::Range<usize>> {
+        fn is_test(attrs: &[syn::Attribute]) -> bool {
+            attrs.iter().any(|attr| match &attr.meta {
+                syn::Meta::List(list) => {
+                    list.path.is_ident("cfg") && list.tokens.to_string() == "test"
+                }
+                _ => false,
+            })
+        }
         fn walk(items: &[syn::Item], out: &mut Vec<std::ops::Range<usize>>) {
             for item in items {
+                if let syn::Item::Fn(item) = item {
+                    if is_test(&item.attrs) {
+                        let start = item.sig.fn_token.span.byte_range().start;
+                        out.push(start..item.block.brace_token.span.close().byte_range().end);
+                    }
+                    continue;
+                }
                 let syn::Item::Mod(module) = item else {
                     continue;
                 };
                 let Some((braces, inner)) = &module.content else {
                     continue;
                 };
-                let test = module.attrs.iter().any(|attr| match &attr.meta {
-                    syn::Meta::List(list) => {
-                        list.path.is_ident("cfg") && list.tokens.to_string() == "test"
-                    }
-                    _ => false,
-                });
-                if test {
+                if is_test(&module.attrs) {
                     let open = braces.span.open().byte_range().start;
                     out.push(open..braces.span.close().byte_range().end);
                 } else {
@@ -25513,7 +25811,7 @@ mod tests {
     /// `plain_merge_argv`, whose `run_pinned_merge` floors its run), and files outside these four.
     fn merge_budget_violations(file: &str, text: &str) -> Vec<String> {
         use crate::source_scan::{Kind, Node, Scan};
-        let tests = cfg_test_modules(text);
+        let tests = cfg_test_items(text);
         let indexed = crate::source_scan::index(file, text);
         let mut violations = Vec::new();
         let mut seen = Vec::new();
@@ -25814,10 +26112,10 @@ mod tests {
             (
                 &ops,
                 "ops.rs",
-                "&args, continue_timeout).await?",
-                "&args, DEFAULT_TIMEOUT).await?",
-                "op_continue: `run_git_raw_index_retry` budgets [DEFAULT_TIMEOUT, \
-                 DEFAULT_TIMEOUT, timeout, DEFAULT_TIMEOUT], expected [DEFAULT_TIMEOUT, \
+                "&args, continue_timeout).await;",
+                "&args, DEFAULT_TIMEOUT).await;",
+                "op_continue: `run_git_raw_index_retry` budgets [WORKTREE_OP_TIMEOUT, \
+                 DEFAULT_TIMEOUT, timeout, DEFAULT_TIMEOUT], expected [WORKTREE_OP_TIMEOUT, \
                  continue_timeout, timeout, DEFAULT_TIMEOUT]",
             ),
             (
@@ -25864,6 +26162,447 @@ mod tests {
                 ],
                 names(&["f"])
             )
+        );
+    }
+
+    /// The production fns of the four files that hold a commit-making argv, with each argv's
+    /// verb in source order: (file, fn, verbs). `merge_step_record_args` only builds its
+    /// argv; `op_continue` runs it.
+    const COMMIT_ARGV: [(&str, &str, &[&str]); 15] = [
+        ("commit.rs", "git_commit_core_expecting", &["commit"]),
+        ("ops.rs", "recover_empty_folds", &["commit"]),
+        ("ops.rs", "op_continue", &["commit", "cherry-pick"]),
+        ("ops.rs", "merge_step_record_args", &["commit", "commit"]),
+        ("ops.rs", "git_revert_core", &["revert", "revert"]),
+        (
+            "ops.rs",
+            "git_cherry_pick_core",
+            &["cherry-pick", "cherry-pick", "cherry-pick"],
+        ),
+        (
+            "ops.rs",
+            "cherry_pick_onto_with_timeouts",
+            &["cherry-pick", "cherry-pick", "cherry-pick"],
+        ),
+        ("ops.rs", "merge_local_pr", &["commit", "cherry-pick"]),
+        ("ops.rs", "finish_local_pr_merge", &["cherry-pick"]),
+        ("ops.rs", "commit_resolved_merge", &["commit"]),
+        ("ops.rs", "finish_remote_pr_resolve", &["commit", "commit"]),
+        ("ops.rs", "amend_commit_dates_core", &["commit"]),
+        ("worktree.rs", "worktree_commit_all", &["commit"]),
+        ("worktree.rs", "commit_squashed", &["commit"]),
+        ("repo.rs", "create_repo", &["commit"]),
+    ];
+    const HOOKS: &str = "runs the user's hooks, or writes a large tree";
+    const HOOK_FREE: &str = "the amend on `DEFAULT_TIMEOUT` runs no hooks";
+    const SKIP: &str = "`--skip`, on `DEFAULT_TIMEOUT`, drops an empty pick and commits nothing";
+    const QUIT: &str = "`--quit`, on `DEFAULT_TIMEOUT`, clears git's state and commits nothing";
+    const ROLLBACK: &str = "reads and the first switch, then the funnel that undoes a pick";
+    const READS: &str = "the run on `DEFAULT_TIMEOUT` is a read or an `add`, no commit";
+
+    /// The runs behind `COMMIT_ARGV`: (file, row, why). A row lists every call of its runner
+    /// in its fn, so reads and merges that share the runner hold their places too.
+    const COMMIT_RUNS: [(&str, RunRow, &str); 20] = [
+        (
+            "commit.rs",
+            (
+                "git_commit_core_expecting",
+                "run_git_raw_index_retry",
+                None,
+                &["WORKTREE_OP_TIMEOUT", "WORKTREE_OP_TIMEOUT"],
+            ),
+            HOOKS,
+        ),
+        (
+            "ops.rs",
+            (
+                "recover_empty_folds",
+                "run",
+                None,
+                &["DEFAULT_TIMEOUT", "continue_timeout"],
+            ),
+            HOOK_FREE,
+        ),
+        (
+            "ops.rs",
+            (
+                "op_continue",
+                "run_git_raw_index_retry",
+                None,
+                &[
+                    "WORKTREE_OP_TIMEOUT",
+                    "continue_timeout",
+                    "timeout",
+                    "DEFAULT_TIMEOUT",
+                ],
+            ),
+            SKIP,
+        ),
+        (
+            "ops.rs",
+            (
+                "git_revert_core",
+                "run_git_raw_index_retry",
+                None,
+                &["WORKTREE_OP_TIMEOUT"],
+            ),
+            HOOKS,
+        ),
+        (
+            "ops.rs",
+            ("git_revert_core", "run_git_raw", None, &["DEFAULT_TIMEOUT"]),
+            QUIT,
+        ),
+        (
+            "ops.rs",
+            (
+                "git_cherry_pick_core",
+                "run_git_raw_index_retry",
+                None,
+                &["WORKTREE_OP_TIMEOUT", "DEFAULT_TIMEOUT"],
+            ),
+            SKIP,
+        ),
+        (
+            "ops.rs",
+            (
+                "git_cherry_pick_core",
+                "run_git_raw",
+                None,
+                &["DEFAULT_TIMEOUT"],
+            ),
+            QUIT,
+        ),
+        (
+            "ops.rs",
+            (
+                "cherry_pick_onto",
+                "cherry_pick_onto_with_timeouts",
+                Some(5),
+                &["WORKTREE_OP_TIMEOUT"],
+            ),
+            HOOKS,
+        ),
+        (
+            "ops.rs",
+            (
+                "cherry_pick_onto",
+                "cherry_pick_onto_with_timeouts",
+                Some(6),
+                &["WORKTREE_OP_TIMEOUT"],
+            ),
+            ROLLBACK,
+        ),
+        (
+            "ops.rs",
+            (
+                "cherry_pick_onto_with_timeouts",
+                "run_git_raw",
+                None,
+                &["pick_timeout"],
+            ),
+            HOOKS,
+        ),
+        (
+            "ops.rs",
+            (
+                "cherry_pick_onto_with_timeouts",
+                "run_git_raw_index_retry",
+                None,
+                &["DEFAULT_TIMEOUT"],
+            ),
+            SKIP,
+        ),
+        (
+            "ops.rs",
+            (
+                "cherry_pick_onto_with_timeouts",
+                "run_git",
+                None,
+                &[
+                    "DEFAULT_TIMEOUT",
+                    "DEFAULT_TIMEOUT",
+                    "DEFAULT_TIMEOUT",
+                    "WORKTREE_OP_TIMEOUT",
+                    "rollback_timeout",
+                    "rollback_timeout",
+                ],
+            ),
+            ROLLBACK,
+        ),
+        (
+            "ops.rs",
+            (
+                "merge_local_pr",
+                "run_git_raw",
+                None,
+                &[
+                    "WORKTREE_OP_TIMEOUT",
+                    "WORKTREE_OP_TIMEOUT",
+                    "WORKTREE_OP_TIMEOUT",
+                    "WORKTREE_OP_TIMEOUT",
+                ],
+            ),
+            HOOKS,
+        ),
+        (
+            "ops.rs",
+            (
+                "finish_local_pr_merge",
+                "run_git_raw",
+                None,
+                &["WORKTREE_OP_TIMEOUT"],
+            ),
+            HOOKS,
+        ),
+        (
+            "ops.rs",
+            (
+                "commit_resolved_merge",
+                "run_git_raw",
+                None,
+                &["DEFAULT_TIMEOUT", "WORKTREE_OP_TIMEOUT"],
+            ),
+            READS,
+        ),
+        (
+            "ops.rs",
+            (
+                "finish_remote_pr_resolve",
+                "run_git_raw",
+                None,
+                &["DEFAULT_TIMEOUT", "WORKTREE_OP_TIMEOUT"],
+            ),
+            READS,
+        ),
+        (
+            "ops.rs",
+            (
+                "amend_commit_dates_core",
+                "run_git_raw_env",
+                None,
+                &["DEFAULT_TIMEOUT"],
+            ),
+            HOOK_FREE,
+        ),
+        (
+            "worktree.rs",
+            (
+                "worktree_commit_all",
+                "run_git_raw",
+                None,
+                &["WORKTREE_OP_TIMEOUT"],
+            ),
+            HOOKS,
+        ),
+        (
+            "worktree.rs",
+            (
+                "commit_squashed",
+                "run_git_raw",
+                None,
+                &["WORKTREE_OP_TIMEOUT"],
+            ),
+            HOOKS,
+        ),
+        (
+            "repo.rs",
+            (
+                "create_repo",
+                "run_git_mutating",
+                None,
+                &["DEFAULT_TIMEOUT", "WORKTREE_OP_TIMEOUT"],
+            ),
+            READS,
+        ),
+    ];
+
+    /// The commit pin over one file, test code left out: its fns holding a commit-making
+    /// argv against `COMMIT_ARGV`, then its `COMMIT_RUNS` rows, each exact both ways. A
+    /// commit-making argv is an array or `vec!` whose first word after the global options is
+    /// `commit`, `cherry-pick` or `revert`, plain or owned (`.to_string()`, `.to_owned()`,
+    /// `.into()`). Out of its sight: a verb taken from a variable (`op_continue`'s `other`,
+    /// which its row and the `op_continue_timeout` test cover, and `op_abort`'s `op`), argv
+    /// built word by word, a listed argv handed to one more runner its fn has no row for,
+    /// and files outside these four.
+    fn commit_budget_violations(file: &str, text: &str) -> Vec<String> {
+        use crate::source_scan::{Kind, Node, Scan};
+        const VERBS: [&str; 3] = ["commit", "cherry-pick", "revert"];
+        let tests = cfg_test_items(text);
+        let indexed = crate::source_scan::index(file, text);
+        let mut found: Vec<(String, Vec<&str>)> = Vec::new();
+        for item in indexed.fns() {
+            // Reading a fn as nodes is the slow part, so only one quoting a verb is read.
+            let source = &text[item.fn_at..item.close];
+            let quotes_verb = VERBS.iter().any(|v| source.contains(&format!("\"{v}\"")));
+            if !quotes_verb || tests.iter().any(|test| test.contains(&item.fn_at)) {
+                continue;
+            }
+            let scan = Scan::of_item(&item.name, &indexed, item);
+            let mut verbs = Vec::new();
+            for lit in scan.lits().iter() {
+                let Some(verb) = VERBS.into_iter().find(|v| lit.value() == Some(*v)) else {
+                    continue;
+                };
+                let owned = lit.parent().filter(|p| {
+                    p.kind() == Kind::MethodCall
+                        && matches!(p.name(), "to_string" | "to_owned" | "into")
+                        && p.receiver().is_some_and(|r| r.at() == lit.at())
+                });
+                let word = owned.unwrap_or(lit);
+                let words: Vec<Node> = match word.parent() {
+                    Some(argv) if argv.kind() == Kind::Array => argv.elems().iter().collect(),
+                    Some(argv) if argv.kind() == Kind::Macro && argv.is_named("vec") => {
+                        argv.args().iter().collect()
+                    }
+                    _ => continue,
+                };
+                let option = |(at, w): (usize, &Node)| {
+                    w.value().is_some_and(|v| v.starts_with('-'))
+                        || (at > 0 && matches!(words[at - 1].value(), Some("-C" | "-c")))
+                };
+                let mut ahead = words.iter().take_while(|w| w.at() != word.at()).enumerate();
+                if ahead.all(option) {
+                    verbs.push(verb);
+                }
+            }
+            if !verbs.is_empty() {
+                found.push((item.name.clone(), verbs));
+            }
+        }
+        let listed = || COMMIT_ARGV.iter().filter(|row| row.0 == file);
+        let mut violations = Vec::new();
+        for (name, verbs) in &found {
+            let row = listed().find(|row| row.1 == name).map_or(&[][..], |r| r.2);
+            if verbs[..] != *row {
+                violations.push(format!("{name}: argv {verbs:?}, listed {row:?}"));
+            }
+        }
+        for (_, name, verbs) in listed() {
+            if !found.iter().any(|(n, _)| n == name) {
+                violations.push(format!("{name}: argv [], listed {verbs:?}"));
+            }
+        }
+        let rows: Vec<RunRow> = COMMIT_RUNS
+            .iter()
+            .filter(|(of, ..)| *of == file)
+            .map(|(_, row, _)| *row)
+            .collect();
+        violations.extend(run_row_violations(&indexed, &rows));
+        violations
+    }
+
+    /// Every production `git commit`, `git cherry-pick` and `git revert` waits up to
+    /// `WORKTREE_OP_TIMEOUT` for the user's hooks, or is listed with the reason it needn't.
+    #[test]
+    fn every_commit_run_takes_the_worktree_budget() {
+        let commit = production_half(include_str!("commit.rs"));
+        let ops = production_half(include_str!("ops.rs"));
+        let worktree = production_half(include_str!("worktree.rs"));
+        // No `mod tests` to cut at: `cfg_test_items` leaves its test modules out.
+        let repo = include_str!("repo.rs").replace("\r\n", "\n");
+        let files = [
+            ("commit.rs", &commit),
+            ("ops.rs", &ops),
+            ("worktree.rs", &worktree),
+            ("repo.rs", &repo),
+        ];
+        for (file, text) in files {
+            assert_eq!(commit_budget_violations(file, text), Vec::<String>::new());
+        }
+        // The controls edit the listed fns alone, since a whole ops.rs is slow to read again.
+        let listed_fns = files.map(|(file, text)| {
+            let indexed = crate::source_scan::index(file, text);
+            let named = |name: &str| {
+                COMMIT_ARGV.iter().any(|r| r.0 == file && r.1 == name)
+                    || COMMIT_RUNS.iter().any(|r| r.0 == file && r.1 .0 == name)
+            };
+            let fns = indexed.fns().iter().filter(|f| named(&f.name));
+            let fns: Vec<&str> = fns.map(|f| &text[f.fn_at..=f.close]).collect();
+            (file, fns.join("\n"))
+        });
+        let [_, (_, ops), (_, worktree), _] = &listed_fns;
+        // Each listed budget moved to the other constant, one call at a time.
+        let mut moved = [0, 0];
+        for (file, (name, runner, at, expected), _) in COMMIT_RUNS {
+            let (_, text) = listed_fns.iter().find(|(f, _)| *f == file).expect("a file");
+            let indexed = crate::source_scan::index(file, text);
+            let mut items = indexed.fns().iter();
+            let item = items.find(|f| f.name == name).expect("the fn");
+            let scan = crate::source_scan::Scan::of_item(name, &indexed, item);
+            for (nth, call) in scan.calls(runner).iter().enumerate() {
+                let to = match expected[nth] {
+                    "WORKTREE_OP_TIMEOUT" => "DEFAULT_TIMEOUT",
+                    "DEFAULT_TIMEOUT" => "WORKTREE_OP_TIMEOUT",
+                    _ => continue,
+                };
+                moved[usize::from(to == "WORKTREE_OP_TIMEOUT")] += 1;
+                let budget = at.map_or_else(|| call.last_arg(), |at| call.arg(at));
+                let budget = budget.expect("the budget").at();
+                let range = item.fn_at + budget.start..item.fn_at + budget.end;
+                let mut budgets = expected.to_vec();
+                budgets[nth] = to;
+                assert_eq!(
+                    commit_budget_violations(file, &crate::source_scan::spliced(text, range, to)),
+                    vec![format!(
+                        "{name}: `{runner}` budgets [{}], expected [{}]",
+                        budgets.join(", "),
+                        expected.join(", ")
+                    )]
+                );
+            }
+        }
+        assert_eq!(moved, [18, 13], "floored and exempt budgets moved");
+        // A new run beside listed ones, and a listed run gone.
+        let anchor = "        let commit = run_git_raw(\n            Some(worktree_path),";
+        let added = ops.replacen(
+            anchor,
+            &format!(
+                "        run_git_raw(None, &[\"-c\", \"a=b\", \"commit\"], DEFAULT_TIMEOUT).await?;\n{anchor}"
+            ),
+            1,
+        );
+        assert_ne!(&added, ops, "the resolved merge's commit is in ops.rs");
+        assert_eq!(
+            commit_budget_violations("ops.rs", &added),
+            vec![
+                "commit_resolved_merge: argv [\"commit\", \"commit\"], listed [\"commit\"]",
+                "commit_resolved_merge: `run_git_raw` budgets [DEFAULT_TIMEOUT, DEFAULT_TIMEOUT, \
+                 WORKTREE_OP_TIMEOUT], expected [DEFAULT_TIMEOUT, WORKTREE_OP_TIMEOUT]",
+            ]
+        );
+        let gone = worktree.replacen("\"commit\", \"--allow-empty\"", "\"status\", \"-s\"", 1);
+        assert_ne!(&gone, worktree, "the squash's commit is in worktree.rs");
+        assert_eq!(
+            commit_budget_violations("worktree.rs", &gone),
+            vec!["commit_squashed: argv [], listed [\"commit\"]"]
+        );
+        // Each verb, a global option ahead of one, an owned and a bound spelling, words that
+        // are no verb, and test code. No row names the file, so each fn found is unlisted.
+        let synthetic = concat!(
+            "fn a() {\n    run_git(None, &[\"commit\", \"-m\", \"x\"], WORKTREE_OP_TIMEOUT);\n}\n",
+            "fn b() {\n    run_git(None, &[\"-c\", \"a=b\", \"cherry-pick\"], DEFAULT_TIMEOUT);\n}\n",
+            "fn c() {\n    let argv = vec![\"revert\".to_string()];\n    run_git(None, &argv, T);\n}\n",
+            "fn d() {\n    run_git(None, &[\"cat-file\", \"commit\"], T);\n    label(\"commit\");\n}\n",
+            "#[cfg(test)]\nfn e() {\n    run_git(None, &[\"commit\"], T);\n}\n",
+            "#[cfg(test)]\nmod fx {\n    fn g() {\n        run_git(None, &[\"commit\"], T);\n    }\n}\n",
+        );
+        let unlisted = [
+            "a: argv [\"commit\"], listed []",
+            "b: argv [\"cherry-pick\"], listed []",
+            "c: argv [\"revert\"], listed []",
+        ];
+        assert_eq!(
+            commit_budget_violations("synthetic.rs", synthetic),
+            unlisted
+        );
+        // Without their markers the two test fns are found, so the marker is what hides them.
+        assert_eq!(
+            commit_budget_violations("synthetic.rs", &synthetic.replace("#[cfg(test)]\n", ""))[3..],
+            [
+                "e: argv [\"commit\"], listed []",
+                "g: argv [\"commit\"], listed []",
+            ]
         );
     }
 
@@ -38533,6 +39272,165 @@ mod tests {
                 .await;
         let again = again.map_err(command_message).unwrap();
         assert_eq!(again.status, "updated", "the journal proves the landing");
+    }
+
+    /// A finish's claim, 100 of its 120 seconds spent, is renewed again and again while the
+    /// commit waits in its hook: the hook is let go only once two renewals were seen.
+    #[tokio::test]
+    async fn a_finish_claim_is_renewed_while_the_commits_hook_holds() {
+        let (_dir, repo, _holder, _root, _base, wt, op) =
+            paused_local_merge("lpr-claim-renewed").await;
+        resolve_merge(&wt).await;
+        seed_claim(&repo, &op, "mine", 100);
+        let start = rev(&wt, "HEAD").await;
+        // Only the hook and the future that sees it start are used; nothing expires.
+        let (expiry, hold) = expire_in_hook(&repo, "pre-commit", &["commit"]).await;
+        let started = expiry(&["commit"]).expect("the first commit matches");
+        let store = crate::oplog::store_path(&repo).unwrap();
+        // A read that meets the store mid-replace is no answer.
+        let claimed_at = || -> Option<String> {
+            let store = serde_json::from_slice(&std::fs::read(&store).ok()?).ok()?;
+            let store: serde_json::Value = store;
+            let lists = store.as_object()?.values().filter_map(|v| v.as_array());
+            let entry = lists.flatten().find(|e| e["id"] == op.as_str())?;
+            assert_eq!(entry["finishClaim"]["token"], "mine");
+            Some(entry["finishClaim"]["at"].as_str()?.to_string())
+        };
+        let watch = async {
+            started.await;
+            let mut seen = Vec::new();
+            while seen.len() < 3 {
+                if let Some(at) = claimed_at() {
+                    if seen.last() != Some(&at) {
+                        seen.push(at);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(rev(&wt, "HEAD").await, start, "the commit still waits");
+            drop(hold);
+        };
+        let watch = tokio::time::timeout(TEST_GIT_HANG_GUARD, watch);
+        let every = std::time::Duration::from_millis(20);
+        let claim = Some(("mine", op.as_str()));
+        let run = commit_resolved_merge(&wt, "m");
+        let (committed, watched) = tokio::join!(holding_claim(&repo, claim, every, run), watch);
+        watched.expect("two renewals while the hook holds");
+        committed.expect("the commit lands once its hook is let go");
+        assert_ne!(rev(&wt, "HEAD").await, start);
+    }
+
+    /// A run that returned and one that was dropped each leave nothing renewing.
+    #[tokio::test]
+    async fn nothing_renews_once_the_run_ended_or_was_dropped() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let every = std::time::Duration::from_millis(5);
+        for dropped in [false, true] {
+            let renewals = AtomicUsize::new(0);
+            let renewed_twice = || async {
+                let wait = async {
+                    while renewals.load(Ordering::SeqCst) < 2 {
+                        tokio::time::sleep(every).await;
+                    }
+                };
+                let seen = tokio::time::timeout(TEST_GIT_HANG_GUARD, wait).await;
+                seen.expect("two renewals");
+            };
+            let renew = || async {
+                renewals.fetch_add(1, Ordering::SeqCst);
+            };
+            if dropped {
+                let run = renewing_every(every, renew, std::future::pending::<()>());
+                tokio::select! {
+                    () = run => unreachable!("the run never ends"),
+                    () = renewed_twice() => {}
+                }
+            } else {
+                renewing_every(every, renew, renewed_twice()).await;
+            }
+            let ended = renewals.load(Ordering::SeqCst);
+            tokio::time::sleep(every * 20).await;
+            assert_eq!(renewals.load(Ordering::SeqCst), ended, "dropped: {dropped}");
+        }
+    }
+
+    /// Each finish's commit runs under the renewal of the claim it holds, on an interval
+    /// that is a third of the claim's limit: a claim still blocks two intervals on and lapses at three.
+    #[tokio::test]
+    async fn every_finish_commit_renews_its_claim_at_a_third_of_the_limit() {
+        let (_dir, repo, _holder, _root, _base, _wt, op) =
+            paused_local_merge("lpr-claim-interval").await;
+        let taken = chrono::Utc::now();
+        let every = chrono::Duration::from_std(CLAIM_RENEWAL_EVERY).unwrap();
+        let claim = |token: &str, at| crate::oplog::claim_finish_at(&repo, &op, token, at);
+        let held = |token: &str| FinishClaim::Claimed(token.to_string());
+        assert_eq!(claim("first", taken).unwrap(), held("first"));
+        let two = claim("second", taken + every * 2).unwrap();
+        assert_eq!(two, FinishClaim::Busy);
+        assert_eq!(claim("third", taken + every * 3).unwrap(), held("third"));
+
+        const RENEWED: [RunRow; 4] = [
+            (
+                "finish_local_pr_merge",
+                "holding_claim",
+                Some(1),
+                &["claim", "claim"],
+            ),
+            (
+                "finish_local_pr_merge",
+                "holding_claim",
+                Some(2),
+                &["CLAIM_RENEWAL_EVERY", "CLAIM_RENEWAL_EVERY"],
+            ),
+            (
+                "finish_local_pr_update",
+                "holding_claim",
+                Some(1),
+                &["claim"],
+            ),
+            (
+                "finish_local_pr_update",
+                "holding_claim",
+                Some(2),
+                &["CLAIM_RENEWAL_EVERY"],
+            ),
+        ];
+        let ops = production_half(include_str!("ops.rs"));
+        let indexed = crate::source_scan::index("ops.rs", &ops);
+        let named = |name: &str| RENEWED.iter().any(|row| row.0 == name);
+        let fns = indexed.fns().iter().filter(|f| named(&f.name));
+        let fns: Vec<&str> = fns.map(|f| &ops[f.fn_at..=f.close]).collect();
+        let fns = fns.join("\n");
+        let violations =
+            |text: &str| run_row_violations(&crate::source_scan::index("ops.rs", text), &RENEWED);
+        assert_eq!(violations(&fns), Vec::<String>::new());
+        let bare = "holding_claim(&journal.key, claim, CLAIM_RENEWAL_EVERY, run).await?";
+        let unrenewed = fns.replacen(bare, "run.await?", 1);
+        assert_ne!(unrenewed, fns, "the update's commit is renewed");
+        assert_eq!(
+            violations(&unrenewed),
+            vec![
+                "finish_local_pr_update: `holding_claim` budgets [], expected [claim]",
+                "finish_local_pr_update: `holding_claim` budgets [], expected \
+                 [CLAIM_RENEWAL_EVERY]"
+            ]
+        );
+        for (call, unclaimed, expected) in [
+            (
+                "holding_claim(&key, claim,",
+                "holding_claim(&key, None,",
+                "finish_local_pr_merge: `holding_claim` budgets [None, claim], expected \
+                 [claim, claim]",
+            ),
+            (
+                "holding_claim(&journal.key, claim,",
+                "holding_claim(&journal.key, None,",
+                "finish_local_pr_update: `holding_claim` budgets [None], expected [claim]",
+            ),
+        ] {
+            let bare = fns.replacen(call, unclaimed, 1);
+            assert_eq!(violations(&bare), vec![expected]);
+        }
     }
 
     fn failing_landing_store(_repo: &str, _id: &str) -> AppResult<()> {

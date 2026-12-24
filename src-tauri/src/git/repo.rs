@@ -4,7 +4,9 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
-use crate::git::runner::{run_git, run_git_raw, DEFAULT_TIMEOUT, NETWORK_TIMEOUT};
+use crate::git::runner::{
+    run_git, run_git_raw, DEFAULT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+};
 use crate::git::types::{GitInfo, RepoInfo};
 use crate::state::AppState;
 
@@ -681,7 +683,7 @@ pub async fn create_repo(
             &state,
             &root_str,
             &["commit", "-m", "Initial commit"],
-            DEFAULT_TIMEOUT,
+            WORKTREE_OP_TIMEOUT,
         )
         .await?;
     }

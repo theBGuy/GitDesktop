@@ -13,6 +13,7 @@ use crate::git::branches::{
     current_branch_name, delete_branch_ref_at, direct_tracking_target, full_object_id,
     restore_upstream, RefDeleteAt, TrackedBy, UPSTREAM_WRITE_FAILED,
 };
+use crate::git::commit::{or_landed, ExpectedLanding, LandedAs};
 use crate::git::runner::{
     acquire_repo_lock, acquire_repo_lock_unbounded, config_lock_busy, is_config_lock_contention,
     run_git, run_git_raw, run_git_raw_env, run_git_raw_input, run_git_worktree_admin,
@@ -1569,21 +1570,26 @@ pub(crate) async fn worktree_commit_all(
             return Err(refusal);
         }
     }
+    let landing = ExpectedLanding::before(worktree_path, LandedAs::Message(message)).await;
     run_git(Some(worktree_path), &["add", "-A"], DEFAULT_TIMEOUT).await?;
     // Raw: a refusing `commit` writes its whole report to stdout and leaves
     // stderr EMPTY (measured, git 2.51.1), which a stderr-only error renders as
     // the bare "git exited with code 1".
-    let commit = run_git_raw(
+    let run = run_git_raw(
         Some(worktree_path),
         &["commit", "-m", message],
-        DEFAULT_TIMEOUT,
+        WORKTREE_OP_TIMEOUT,
     )
-    .await?;
+    .await;
+    let (commit, landed) = or_landed(run, worktree_path, landing.as_ref()).await?;
     if commit.code != 0 {
         return Err(AppError::Git {
             code: commit.code,
             stderr: commit.full_failure_text(),
         });
+    }
+    if landed.is_some() {
+        return Ok(landed);
     }
     let head = run_git(Some(worktree_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
     Ok(Some(head.stdout_lossy().trim().to_string()))
@@ -1654,12 +1660,14 @@ async fn commit_squashed(worktree_path: &str, message: &str) -> AppResult<()> {
     // user reads has to say why.
     // `--allow-empty` because turns that cancel out leave the base's own tree, and git
     // would refuse that commit with the branch already rewound.
-    let commit = run_git_raw(
+    let landing = ExpectedLanding::before(worktree_path, LandedAs::Message(message)).await;
+    let run = run_git_raw(
         Some(worktree_path),
         &["commit", "--allow-empty", "-m", message],
-        DEFAULT_TIMEOUT,
+        WORKTREE_OP_TIMEOUT,
     )
-    .await?;
+    .await;
+    let (commit, _) = or_landed(run, worktree_path, landing.as_ref()).await?;
     if commit.code != 0 {
         return Err(AppError::Git {
             code: commit.code,
@@ -5019,6 +5027,89 @@ detached
             matches!(&result, Err(AppError::Git { stderr, .. }) if stderr.contains("refused by hook")),
             "{result:?}"
         );
+    }
+
+    /// A session's linked worktree, whose hooks are the main repository's, on `own` with two
+    /// turns past `base`. Returns the worktree and `base`.
+    async fn session_fixture(marker: &str) -> (tempfile::TempDir, String, String) {
+        let (dir, repo) = setup_repo(marker).await;
+        let base = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        let tree = dir.path().join("session tree");
+        let tree = tree.to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "-b", "own", &tree]).await;
+        for turn in ["1", "2"] {
+            std::fs::write(Path::new(&tree).join("turn.txt"), turn).unwrap();
+            run(&tree, &["add", "-A"]).await;
+            run(&tree, &["commit", "-qm", turn]).await;
+        }
+        (dir, tree, base)
+    }
+
+    /// `run` with its first commit stopped in the `post-commit` hook, when `lands`, else
+    /// before git is spawned.
+    async fn stopped_commit<T>(
+        tree: &str,
+        lands: bool,
+        run: impl std::future::Future<Output = T>,
+    ) -> T {
+        use crate::git::runner::{expire_before_spawn, expire_in_hook, GIT_RUN_EXPIRY};
+        if !lands {
+            return GIT_RUN_EXPIRY
+                .scope(expire_before_spawn(&["commit"]), run)
+                .await;
+        }
+        let (expiry, _hold) = expire_in_hook(tree, "post-commit", &["commit"]).await;
+        GIT_RUN_EXPIRY.scope(expiry, run).await
+    }
+
+    #[tokio::test]
+    async fn a_stopped_session_turn_is_done_only_when_its_commit_landed() {
+        let state = AppState::default();
+        for lands in [true, false] {
+            let (dir, tree, _) = session_fixture("turn-stopped").await;
+            let start = run(&tree, &["rev-parse", "HEAD"]).await;
+            std::fs::write(Path::new(&tree).join("new.txt"), "new\n").unwrap();
+            let turn = worktree_commit_all(&state, &tree, "turn 3\n\nmore", Some("own"));
+            let result = stopped_commit(&tree, lands, turn).await;
+            let head = run(&tree, &["rev-parse", "HEAD"]).await;
+            let staged = run(&tree, &["diff", "--cached", "--name-only"]).await;
+            if lands {
+                assert_ne!(head, start);
+                let hash = result.expect("the commit is at HEAD");
+                assert_eq!(hash.as_deref(), Some(head.trim()));
+                assert_eq!(staged, "");
+            } else {
+                assert!(matches!(result, Err(AppError::Timeout(600))), "{result:?}");
+                assert_eq!(head, start);
+                assert_eq!(staged, "new.txt\n");
+            }
+            crate::proc_tree::test_support::remove_when_free(dir);
+        }
+    }
+
+    /// A squash that did not land leaves what a refused commit does: the branch at `base`
+    /// with every turn's changes staged.
+    #[tokio::test]
+    async fn a_stopped_squash_is_done_only_when_its_commit_landed() {
+        let state = AppState::default();
+        for lands in [true, false] {
+            let (dir, tree, base) = session_fixture("squash-stopped").await;
+            let squash = worktree_squash(&state, &tree, &base, "session", "own");
+            let result = stopped_commit(&tree, lands, squash).await;
+            let head = run(&tree, &["rev-parse", "HEAD"]).await;
+            let staged = run(&tree, &["diff", "--cached", "--name-only"]).await;
+            if lands {
+                assert!(matches!(result, Ok(true)), "{result:?}");
+                let log = run(&tree, &["log", "--format=%s", &format!("{base}..HEAD")]).await;
+                assert_eq!(log, "session\n");
+                assert_eq!(staged, "");
+            } else {
+                assert!(matches!(result, Err(AppError::Timeout(600))), "{result:?}");
+                assert_eq!(head.trim(), base);
+                assert_eq!(staged, "turn.txt\n");
+            }
+            crate::proc_tree::test_support::remove_when_free(dir);
+        }
     }
 
     /// Sibling of `git::ops`'s rewrite interleave control, for the other compound

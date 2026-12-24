@@ -3,9 +3,9 @@ use tauri::State;
 use crate::error::{AppError, AppResult};
 use crate::git::history::{parse_commit_log, LOG_FORMAT};
 use crate::git::runner::{
-    acquire_repo_lock, holder_label, run_git, run_git_config_write_held, run_git_mutating_raw,
-    run_git_raw, run_git_raw_index_retry, with_config_write_lock, GitOutput, DEFAULT_TIMEOUT,
-    LOCK_WAIT_TIMEOUT,
+    acquire_repo_lock, holder_label, run_git, run_git_config_write_held, run_git_raw,
+    run_git_raw_index_retry, with_config_write_lock, GitOutput, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT,
+    WORKTREE_OP_TIMEOUT,
 };
 use crate::git::types::{AmendRace, CommitAuthor, CommitResult, CommitSummary};
 use crate::state::AppState;
@@ -785,6 +785,8 @@ pub(crate) async fn git_commit_core(
 /// serializes this process only, and the amend stays `git commit --amend` (the one route
 /// that runs the user's hooks), so a separate process can still move HEAD in the
 /// milliseconds before the spawn: such an amend still lands, reported in `raced`.
+/// A plain commit that timed out after it provably landed is a success ([`or_landed`]);
+/// a timed-out amend never claims that.
 pub(crate) async fn git_commit_core_expecting(
     state: &AppState,
     repo_path: String,
@@ -812,7 +814,8 @@ pub(crate) async fn git_commit_core_expecting(
     // Raw: a refusing `commit` writes its whole report to stdout and leaves
     // stderr EMPTY (measured, git 2.51.1) — this is the commit box's own error
     // path, so "git exited with code 1" would be the user's only explanation.
-    // `verified` is the pinned arm's new hash and race report, both read under its hold.
+    // `verified` is the new commit's hash, read under its arm's hold, with the pinned
+    // arm's race report.
     let (commit, verified) = match expected_head.filter(|_| amend) {
         // The guard drops at the block's end, so the pick-close below takes its
         // store locks outside the working-tree hold.
@@ -837,7 +840,7 @@ pub(crate) async fn git_commit_core_expecting(
             }
             #[cfg(test)]
             run_phase_hook(&AMEND_PHASE_HOOK).await;
-            let commit = run_git_raw_index_retry(&repo_path, &args, DEFAULT_TIMEOUT).await?;
+            let commit = run_git_raw_index_retry(&repo_path, &args, WORKTREE_OP_TIMEOUT).await?;
             let verified = if commit.code == 0 {
                 let hash = head_hash(&repo_path).await?;
                 let raced = amend_race(&repo_path, &expected, &expected_ref, &hash).await;
@@ -847,10 +850,25 @@ pub(crate) async fn git_commit_core_expecting(
             };
             (commit, verified)
         }
-        None => (
-            run_git_mutating_raw(state, &repo_path, &args, DEFAULT_TIMEOUT).await?,
-            None,
-        ),
+        None => {
+            // Held from before the run to the proof, so no queued write lands between them.
+            let domain = state.working_tree_lock(&repo_path).await;
+            let _guard =
+                acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder_label("commit")).await?;
+            let landing = if amend {
+                None
+            } else {
+                ExpectedLanding::before(&repo_path, LandedAs::Message(&title)).await
+            };
+            let run = run_git_raw_index_retry(&repo_path, &args, WORKTREE_OP_TIMEOUT).await;
+            let (commit, landed) = or_landed(run, &repo_path, landing.as_ref()).await?;
+            // Under the hold: once it drops, a queued switch can move HEAD.
+            let hash = match landed {
+                None if commit.code == 0 => head_hash(&repo_path).await.ok(),
+                landed => landed,
+            };
+            (commit, hash.map(|hash| (hash, None)))
+        }
     };
     if commit.code != 0 {
         return Err(AppError::Git {
@@ -946,6 +964,186 @@ async fn commit_parents(repo_path: &str, oid: &str) -> Option<Vec<String>> {
             .map(str::to_string)
             .collect(),
     )
+}
+
+/// The commit a run was asked to make, as its proof recognises it afterwards.
+pub(crate) enum LandedAs<'a> {
+    /// A commit under this message, matched by its first non-blank line.
+    Message(&'a str),
+    /// The conclusion of the merge in progress, matched by its parents alone.
+    MergeConclusion,
+    /// A pick of the commit `of` (a full id), matched by its author and author date.
+    /// `marker_may_remain` allows a `CHERRY_PICK_HEAD` naming `of`: `cherry-pick <hash>`
+    /// deletes it only after its `post-commit` hook, a `--continue` before (measured, git
+    /// 2.51.1).
+    CherryPick {
+        of: &'a str,
+        marker_may_remain: bool,
+    },
+    /// A revert of the commit `of` (a full id), matched by git's own sentence naming it.
+    Revert { of: &'a str },
+}
+
+/// What a commit-making run starts from, read under the caller's working-tree hold before
+/// the run, for [`or_landed`] to compare HEAD with if the run times out.
+pub(crate) struct ExpectedLanding<'a> {
+    head: String,
+    /// `None` when detached.
+    branch: Option<String>,
+    /// The commit `MERGE_HEAD` names, tags peeled, which the new commit gets as a parent.
+    merge_head: Option<String>,
+    made: LandedAs<'a>,
+}
+
+impl<'a> ExpectedLanding<'a> {
+    /// `None`, which proves nothing later, when HEAD is unborn, an octopus merge is in
+    /// progress, or a read fails.
+    pub(crate) async fn before(repo_path: &str, made: LandedAs<'a>) -> Option<Self> {
+        // Side by side, since every commit waits for them; boxed to keep that future small.
+        let (head, branch, git_dir) = tokio::join!(
+            Box::pin(ref_oid(repo_path, "HEAD^{commit}")),
+            Box::pin(crate::git::branches::current_branch_name(repo_path)),
+            Box::pin(crate::git::ops::absolute_git_dir(repo_path)),
+        );
+        let (head, branch, git_dir) = (head.ok()??, branch.ok()?, git_dir?);
+        // A file under every ref format, one line per merged head.
+        let merge_head = match std::fs::read_to_string(git_dir.join("MERGE_HEAD")) {
+            Ok(heads) if heads.lines().count() == 1 => {
+                Some(ref_oid(repo_path, "MERGE_HEAD^{commit}").await.ok()??)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => return None,
+        };
+        Some(Self {
+            head,
+            branch,
+            merge_head,
+            made,
+        })
+    }
+}
+
+/// `run`'s outcome, except that a timeout whose commit provably landed answers as the exit
+/// 0 it would have been, with the new HEAD's id beside it. A timeout under any doubt, and
+/// every other outcome, passes through unchanged. Lock-free runners only: the caller has
+/// held the working tree since `landing` was read.
+pub(crate) async fn or_landed(
+    run: AppResult<GitOutput>,
+    repo_path: &str,
+    landing: Option<&ExpectedLanding<'_>>,
+) -> AppResult<(GitOutput, Option<String>)> {
+    if let (true, Some(landing)) = (matches!(run, Err(AppError::Timeout(_))), landing) {
+        if let Some(head) = landed_commit(repo_path, landing).await {
+            let exited = GitOutput {
+                stdout: Vec::new(),
+                stderr: String::new(),
+                code: 0,
+            };
+            return Ok((exited, Some(head)));
+        }
+    }
+    run.map(|out| (out, None))
+}
+
+/// HEAD's id when it is the commit `landing` expects: on the same branch, a single step
+/// from the old HEAD with exactly the expected parents, no operation still in progress, and
+/// recognised as [`LandedAs`] says. Any read that fails or can't answer is a `None`.
+///
+/// Missed, so reported as a timeout: a hook that rewrites the message's first line, a
+/// `commit.cleanup` that drops it, `revert.reference`, a continue that makes several
+/// commits, a leftover `sequencer` folder. Wrongly accepted: another program's commit on
+/// the same HEAD under the same first line, made while this run waited in a hook.
+async fn landed_commit(repo_path: &str, landing: &ExpectedLanding<'_>) -> Option<String> {
+    let head = ref_oid(repo_path, "HEAD^{commit}").await.ok()??;
+    let branch = crate::git::branches::current_branch_name(repo_path)
+        .await
+        .ok()?;
+    if head == landing.head || branch != landing.branch {
+        return None;
+    }
+    let parents = commit_parents(repo_path, &head).await?;
+    if !parents
+        .iter()
+        .eq([&landing.head].into_iter().chain(&landing.merge_head))
+    {
+        return None;
+    }
+    let git_dir = crate::git::ops::absolute_git_dir(repo_path).await?;
+    if !matches!(git_dir.join("sequencer").try_exists(), Ok(false)) {
+        return None;
+    }
+    let own_marker = match landing.made {
+        LandedAs::CherryPick {
+            of,
+            marker_may_remain: true,
+        } => {
+            ref_oid(repo_path, "CHERRY_PICK_HEAD")
+                .await
+                .ok()?
+                .as_deref()
+                == Some(of)
+        }
+        _ => false,
+    };
+    // MERGE_AUTOSTASH too: git re-applies it after `post-commit`, so while it is there the
+    // user's own edits are in no file.
+    for marker in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "MERGE_AUTOSTASH",
+    ] {
+        let own = own_marker && marker == "CHERRY_PICK_HEAD";
+        if !own && !ref_is_absent(repo_path, marker).await {
+            return None;
+        }
+    }
+    let recognised = match landing.made {
+        LandedAs::Message(message) => {
+            let asked = message.lines().map(str::trim_end).find(|l| !l.is_empty())?;
+            let landed = commit_text(repo_path, &head, "--format=%B").await?;
+            landed.lines().next()?.trim_end() == asked
+        }
+        LandedAs::MergeConclusion => landing.merge_head.is_some(),
+        LandedAs::CherryPick { of, .. } => {
+            let author = "--format=%an%x00%ae%x00%ad";
+            commit_text(repo_path, &head, author).await?
+                == commit_text(repo_path, of, author).await?
+        }
+        LandedAs::Revert { of } => commit_text(repo_path, &head, "--format=%B")
+            .await?
+            .contains(&format!("This reverts commit {of}")),
+    };
+    recognised.then_some(head)
+}
+
+/// Whether git answers that `name` names nothing: exit 1 with nothing printed. A failed
+/// run is no answer. Asked of git because a reftable repository keeps these names out of
+/// the git dir.
+pub(crate) async fn ref_is_absent(repo_path: &str, name: &str) -> bool {
+    let out = run_git_raw(
+        Some(repo_path),
+        &["rev-parse", "--verify", "--quiet", name],
+        DEFAULT_TIMEOUT,
+    )
+    .await;
+    matches!(out, Ok(out) if out.code == 1 && out.stdout.is_empty() && out.stderr.is_empty())
+}
+
+/// `oid` through one `log` format, dates raw; `None` when it can't be read.
+async fn commit_text(repo_path: &str, oid: &str, format: &str) -> Option<String> {
+    let args = [
+        "log",
+        "-1",
+        "--no-show-signature",
+        "--date=raw",
+        format,
+        oid,
+    ];
+    let out = run_git_raw(Some(repo_path), &args, DEFAULT_TIMEOUT)
+        .await
+        .ok()?;
+    (out.code == 0).then(|| out.stdout_lossy())
 }
 
 /// The refusal an undo gets when HEAD is no longer the commit the user chose.
@@ -1496,7 +1694,10 @@ mod tests {
     use crate::git::ops::branch_state_fixtures::{
         branch_state_present, stop_an_autostashed_squash, write_unguarded_branch_state,
     };
-    use crate::git::runner::TEST_GIT_HANG_GUARD;
+    use crate::git::runner::{
+        expire_before_spawn, expire_in_hook, GIT_RUN_EXPIRY, TEST_GIT_HANG_GUARD,
+    };
+    use crate::proc_tree::test_support::remove_when_free;
 
     async fn run(repo: &str, args: &[&str]) -> String {
         run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
@@ -4080,6 +4281,332 @@ mod tests {
             .expect("the amend runs");
         assert_eq!(unpinned.raced, None);
         assert_eq!(head_subject(&repo).await, "B again");
+    }
+
+    /// What a run that timed out answers, given what was read before it: the proven id, or
+    /// `None` for its own timeout.
+    async fn verdict(repo: &str, landing: Option<ExpectedLanding<'_>>) -> Option<String> {
+        match or_landed(Err(AppError::Timeout(600)), repo, landing.as_ref()).await {
+            Ok((out, Some(id))) => {
+                assert_eq!(out.code, 0);
+                Some(id)
+            }
+            Err(AppError::Timeout(600)) => None,
+            Ok((_, None)) => panic!("a timeout became an exit without a commit"),
+            Err(e) => panic!("the timeout changed: {e:?}"),
+        }
+    }
+
+    async fn commit_empty(repo: &str, message: &str) -> String {
+        run(repo, &["commit", "-q", "--allow-empty", "-m", message]).await;
+        head(repo).await
+    }
+
+    #[tokio::test]
+    async fn only_this_calls_own_commit_reads_as_landed() {
+        let (_dir, repo) = amend_fixture("gd-landed-message-", &["-b", "main"]).await;
+        let asked = "\n   \nsubject  \n\nbody";
+        let before = || ExpectedLanding::before(&repo, LandedAs::Message(asked));
+        let unborn = before().await;
+        assert!(unborn.is_none(), "an unborn HEAD anchors nothing");
+        commit_empty(&repo, asked).await;
+        assert_eq!(verdict(&repo, unborn).await, None, "a first commit");
+
+        assert_eq!(verdict(&repo, before().await).await, None, "nothing moved");
+
+        let landing = before().await;
+        let landed = commit_empty(&repo, asked).await;
+        assert_eq!(verdict(&repo, landing).await, Some(landed));
+
+        let landing = before().await;
+        commit_empty(&repo, "other\n\nsubject").await;
+        assert_eq!(verdict(&repo, landing).await, None, "another message");
+
+        let landing = before().await;
+        commit_empty(&repo, asked).await;
+        commit_empty(&repo, asked).await;
+        assert_eq!(verdict(&repo, landing).await, None, "two commits");
+
+        let landing = before().await;
+        run(
+            &repo,
+            &["commit", "-q", "--allow-empty", "--amend", "-m", "subject"],
+        )
+        .await;
+        assert_eq!(verdict(&repo, landing).await, None, "an amend");
+
+        let landing = before().await;
+        run(&repo, &["switch", "-qc", "other"]).await;
+        commit_empty(&repo, asked).await;
+        assert_eq!(verdict(&repo, landing).await, None, "another branch");
+
+        let landing = before().await;
+        run(&repo, &["switch", "-q", "--detach"]).await;
+        commit_empty(&repo, asked).await;
+        assert_eq!(verdict(&repo, landing).await, None, "detached meanwhile");
+
+        let landing = before().await;
+        let landed = commit_empty(&repo, asked).await;
+        assert_eq!(verdict(&repo, landing).await, Some(landed), "detached");
+
+        let landing = before().await;
+        commit_empty(&repo, asked).await;
+        let elsewhere = format!("{repo}-missing");
+        assert_eq!(verdict(&elsewhere, landing).await, None, "reads that fail");
+    }
+
+    /// Each leftover holds the claim back by itself: the same commit reads as landed once
+    /// it is gone.
+    #[tokio::test]
+    async fn an_operation_still_in_progress_is_no_landing() {
+        let (dir, repo) = amend_fixture("gd-landed-markers-", &[]).await;
+        let start = commit_empty(&repo, "start").await;
+        let git_dir = dir.path().join(".git");
+        for left in [
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "MERGE_AUTOSTASH",
+            "sequencer",
+        ] {
+            let landing = ExpectedLanding::before(&repo, LandedAs::Message("subject")).await;
+            let landed = commit_empty(&repo, "subject").await;
+            let path = git_dir.join(left);
+            if left == "sequencer" {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, format!("{start}\n")).unwrap();
+            }
+            let landing = landing.as_ref();
+            let held = or_landed(Err(AppError::Timeout(600)), &repo, landing).await;
+            assert!(matches!(held, Err(AppError::Timeout(600))), "{left}");
+            if left == "sequencer" {
+                std::fs::remove_dir(&path).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let (_, id) = or_landed(Err(AppError::Timeout(600)), &repo, landing)
+                .await
+                .unwrap_or_else(|e| panic!("{left} gone: {e:?}"));
+            assert_eq!(id, Some(landed), "{left} gone");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merge_reads_as_landed_only_with_the_parents_it_had() {
+        let (dir, repo) = amend_fixture("gd-landed-merge-", &["-b", "main"]).await;
+        raw_commit(&dir, &repo, "a.txt", "A").await;
+        for side in ["one", "two"] {
+            run(&repo, &["switch", "-qc", side, "main"]).await;
+            raw_commit(&dir, &repo, &format!("{side}.txt"), side).await;
+        }
+        run(&repo, &["tag", "-a", "-m", "tag", "tagged", "one"]).await;
+        run(&repo, &["switch", "-q", "main"]).await;
+        let conclusion = || LandedAs::MergeConclusion;
+        let message = || LandedAs::Message("subject");
+        let kinds: [&dyn Fn() -> LandedAs<'static>; 2] = [&conclusion, &message];
+        for made in kinds {
+            for merged in ["one", "tagged"] {
+                let at = head(&repo).await;
+                run(&repo, &["merge", "-q", "--no-ff", "--no-commit", merged]).await;
+                let landing = ExpectedLanding::before(&repo, made()).await;
+                run(&repo, &["commit", "-qm", "subject"]).await;
+                let landed = head(&repo).await;
+                assert_eq!(verdict(&repo, landing).await, Some(landed), "{merged}");
+
+                run(&repo, &["reset", "-q", "--hard", &at]).await;
+                run(&repo, &["merge", "-q", "--no-ff", "--no-commit", merged]).await;
+                let landing = ExpectedLanding::before(&repo, made()).await;
+                run(&repo, &["merge", "--abort"]).await;
+                run(&repo, &["merge", "-q", "--no-ff", "-m", "subject", "two"]).await;
+                assert_eq!(verdict(&repo, landing).await, None, "another merge");
+
+                run(&repo, &["reset", "-q", "--hard", &at]).await;
+                run(&repo, &["merge", "-q", "--no-ff", "--no-commit", merged]).await;
+                let landing = ExpectedLanding::before(&repo, made()).await;
+                run(&repo, &["merge", "--abort"]).await;
+                commit_empty(&repo, "subject").await;
+                assert_eq!(verdict(&repo, landing).await, None, "a plain commit");
+                run(&repo, &["reset", "-q", "--hard", &at]).await;
+            }
+        }
+
+        let landing = ExpectedLanding::before(&repo, conclusion()).await;
+        commit_empty(&repo, "subject").await;
+        assert_eq!(verdict(&repo, landing).await, None, "no merge to conclude");
+
+        run(&repo, &["merge", "-q", "--no-commit", "one", "two"]).await;
+        let octopus = ExpectedLanding::before(&repo, message()).await;
+        assert!(octopus.is_none(), "an octopus merge anchors nothing");
+    }
+
+    #[tokio::test]
+    async fn a_pick_reads_as_landed_by_the_picked_commits_author() {
+        let (dir, repo) = amend_fixture("gd-landed-pick-", &["-b", "main"]).await;
+        let start = raw_commit(&dir, &repo, "a.txt", "A").await;
+        run(&repo, &["switch", "-qc", "feature"]).await;
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        run(&repo, &["add", "-A"]).await;
+        let author = |who: &str, day: &str| {
+            [
+                format!("--author={who}"),
+                format!("--date=2020-01-0{day}T00:00:00Z"),
+            ]
+        };
+        let [who, when] = author("Ada <ada@t.local>", "1");
+        run(&repo, &["commit", "-qm", "picked", &who, &when]).await;
+        let of = head(&repo).await;
+        run(&repo, &["switch", "-q", "main"]).await;
+        let pick = |marker_may_remain| LandedAs::CherryPick {
+            of: &of,
+            marker_may_remain,
+        };
+
+        let landing = ExpectedLanding::before(&repo, pick(false)).await;
+        run(&repo, &["cherry-pick", &of]).await;
+        let landed = head(&repo).await;
+        assert_eq!(verdict(&repo, landing).await, Some(landed));
+
+        // What a pick stopped in its `post-commit` hook leaves, and another pick's marker.
+        let marker = dir.path().join(".git").join("CHERRY_PICK_HEAD");
+        for (named, may_remain, lands) in [
+            (&of, true, true),
+            (&of, false, false),
+            (&start, true, false),
+        ] {
+            run(&repo, &["reset", "-q", "--hard", &start]).await;
+            let landing = ExpectedLanding::before(&repo, pick(may_remain)).await;
+            run(&repo, &["cherry-pick", &of]).await;
+            std::fs::write(&marker, format!("{named}\n")).unwrap();
+            let landed = lands.then_some(head(&repo).await);
+            assert_eq!(verdict(&repo, landing).await, landed, "{may_remain}");
+            std::fs::remove_file(&marker).unwrap();
+        }
+
+        for (who, day) in [
+            ("Bob <ada@t.local>", "1"),
+            ("Ada <bob@t.local>", "1"),
+            ("Ada <ada@t.local>", "2"),
+        ] {
+            let landing = ExpectedLanding::before(&repo, pick(true)).await;
+            let [who, when] = author(who, day);
+            let args = ["commit", "-q", "--allow-empty", "-m", "picked", &who, &when];
+            run(&repo, &args).await;
+            assert_eq!(verdict(&repo, landing).await, None, "{who} {when}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_revert_reads_as_landed_by_the_commit_it_names() {
+        let (dir, repo) = amend_fixture("gd-landed-revert-", &[]).await;
+        let other = raw_commit(&dir, &repo, "a.txt", "A").await;
+        let of = raw_commit(&dir, &repo, "b.txt", "B").await;
+        let revert = || LandedAs::Revert { of: &of };
+
+        let landing = ExpectedLanding::before(&repo, revert()).await;
+        run(&repo, &["revert", "--no-edit", &of]).await;
+        let landed = head(&repo).await;
+        assert_eq!(verdict(&repo, landing).await, Some(landed));
+
+        for message in [
+            "Revert \"B\"".to_string(),
+            format!("Revert \"B\"\n\nThis reverts commit {other}."),
+        ] {
+            let landing = ExpectedLanding::before(&repo, revert()).await;
+            commit_empty(&repo, &message).await;
+            assert_eq!(verdict(&repo, landing).await, None, "{message}");
+        }
+    }
+
+    /// A commit that would prove a landing changes no outcome but the timeout's.
+    #[tokio::test]
+    async fn every_outcome_but_a_timeout_passes_through() {
+        let (_dir, repo) = amend_fixture("gd-landed-others-", &[]).await;
+        commit_empty(&repo, "start").await;
+        let landing = ExpectedLanding::before(&repo, LandedAs::Message("subject")).await;
+        commit_empty(&repo, "subject").await;
+        for code in [0, 1] {
+            let ran = GitOutput {
+                stdout: b"out".to_vec(),
+                stderr: "err".into(),
+                code,
+            };
+            let (out, id) = or_landed(Ok(ran), &repo, landing.as_ref()).await.unwrap();
+            assert_eq!((out.code, id), (code, None));
+            assert_eq!((&out.stdout[..], &out.stderr[..]), (&b"out"[..], "err"));
+        }
+        let holder = "a commit".to_string();
+        let busy = or_landed(Err(AppError::Busy { holder }), &repo, landing.as_ref()).await;
+        assert!(matches!(busy, Err(AppError::Busy { .. })));
+        let missing = or_landed(Err(AppError::GitNotFound), &repo, landing.as_ref()).await;
+        assert!(matches!(missing, Err(AppError::GitNotFound)));
+        assert!(verdict(&repo, landing).await.is_some(), "the landing holds");
+    }
+
+    /// The commit box's commit of a staged `new.txt`, stopped in `hook` or, with none,
+    /// before git runs.
+    async fn stopped_commit(repo: &str, hook: Option<&str>) -> AppResult<CommitResult> {
+        std::fs::write(std::path::Path::new(repo).join("new.txt"), "new\n").unwrap();
+        run(repo, &["add", "new.txt"]).await;
+        let (expiry, _hold) = match hook {
+            Some(hook) => {
+                let (expiry, hold) = expire_in_hook(repo, hook, &["commit"]).await;
+                (expiry, Some(hold))
+            }
+            None => (expire_before_spawn(&["commit"]), None),
+        };
+        let state = AppState::default();
+        let (title, body) = ("subject".to_string(), Some("body".to_string()));
+        GIT_RUN_EXPIRY
+            .scope(
+                expiry,
+                git_commit_core(&state, repo.to_string(), title, body, false),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_commit_stopped_after_it_landed_is_a_success() {
+        let (dir, repo) = amend_fixture("gd-commit landed-", &[]).await;
+        let start = raw_commit(&dir, &repo, "a.txt", "A").await;
+        let result = stopped_commit(&repo, Some("post-commit")).await;
+        let landed = head(&repo).await;
+        assert_ne!(landed, start);
+        let result = result.expect("the commit is at HEAD");
+        assert_eq!((result.hash, result.raced), (landed, None));
+        remove_when_free(dir);
+    }
+
+    #[tokio::test]
+    async fn a_commit_stopped_before_it_landed_stays_a_timeout() {
+        for hook in [None, Some("pre-commit")] {
+            let (dir, repo) = amend_fixture("gd-commit stopped-", &[]).await;
+            let start = raw_commit(&dir, &repo, "a.txt", "A").await;
+            let result = stopped_commit(&repo, hook).await;
+            assert!(matches!(result, Err(AppError::Timeout(600))), "{result:?}");
+            assert_eq!(head(&repo).await, start);
+            let staged = run(&repo, &["diff", "--cached", "--name-only"]).await;
+            assert_eq!(staged, "new.txt\n", "{hook:?}");
+            remove_when_free(dir);
+        }
+    }
+
+    /// An amend keeps its commit's parents, so a landed one is not told from an outside one.
+    #[tokio::test]
+    async fn an_amend_stopped_after_it_landed_stays_a_timeout() {
+        for pinned in [true, false] {
+            let (dir, repo) = amend_fixture("gd-amend landed-", &[]).await;
+            raw_commit(&dir, &repo, "a.txt", "A").await;
+            let b = raw_commit(&dir, &repo, "b.txt", "B").await;
+            let (expiry, _hold) = expire_in_hook(&repo, "post-commit", &["commit"]).await;
+            let pin = pinned.then(|| b.clone());
+            let result = GIT_RUN_EXPIRY
+                .scope(expiry, amend_expecting(&repo, "B reworded", pin))
+                .await;
+            assert_ne!(head(&repo).await, b, "fixture: the amend landed");
+            assert!(matches!(result, Err(AppError::Timeout(600))), "{result:?}");
+            remove_when_free(dir);
+        }
     }
 
     /// The wire shape the commit box and the MCP commit tool read: exactly `hash` and

@@ -101,7 +101,18 @@ pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
 /// worktree exceeds the default budget by a wide margin on Windows, and the kill
 /// lands mid-materialize or mid-delete — leaving exactly the half-state the
 /// registered/prunable reconciliation in `git::worktree` then has to clean up.
+/// Commit, cherry-pick and revert runs take it too, since they wait for the user's hooks.
 pub const WORKTREE_OP_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long a run whose git has exited waits for its output pipes to end. A process git
+/// started and left running can still hold one: a hook's, an alias's, a helper, an ssh
+/// master. The grace gives an output filter (`tee`) time to finish, and starts after git's
+/// budget, so it never turns an exit into a timeout.
+const HELD_PIPE_GRACE: Duration = Duration::from_secs(2);
+
+/// How long each read may take once [`HELD_PIPE_GRACE`] is used up. Bytes git wrote are
+/// already in the pipe, so this only has to outlast the start of a read.
+const LATE_READ_LIMIT: Duration = Duration::from_millis(250);
 
 /// How long a caller waits for the working-tree or worktree-admin lock before
 /// reporting [`AppError::Busy`]. Short on purpose: the ops holding those domains
@@ -527,8 +538,10 @@ fn writes_global_config(args: &[&str], envs: &[(&str, &str)]) -> bool {
 }
 
 /// The one spawn path under every raw runner. An abandoned run (a timeout, a failed
-/// wait) kills git's whole process tree on both platforms (`TreeGuard`). Only [`git_call`]
-/// and the hardened calls it hands over spawn through this.
+/// wait) kills git's whole process tree on both platforms (`TreeGuard`). A run ends with
+/// git: a process left holding git's output lives on and delays the return only by what
+/// [`Drain::settle`] allows. Only [`git_call`] and the hardened calls it hands over spawn
+/// through this.
 pub(super) async fn run_git_spawn(
     repo_path: Option<&str>,
     args: &[&str],
@@ -546,6 +559,11 @@ pub(super) async fn run_git_spawn(
     refuse_global_config_write(args, envs);
     #[cfg(test)]
     let _ = GIT_SPAWN_LOG.try_with(|log| log(args));
+    #[cfg(test)]
+    let expiry = GIT_RUN_EXPIRY
+        .try_with(|expiry| expiry(args))
+        .ok()
+        .flatten();
     let git = git_bin().await?;
     let mut cmd = Command::new(&git);
     // Also covers the credential helpers git spawns in turn, and puts the login-shell
@@ -625,53 +643,174 @@ pub(super) async fn run_git_spawn(
         // Local futures rather than `tokio::spawn`, because `input` is borrowed and
         // a `'static` copy would clone a multi-MB patch on every hunk stage.
         let stdin_pipe = child.stdin.take();
-        let stdout_pipe = child.stdout.take().expect("stdout was piped");
-        let stderr_pipe = child.stderr.take().expect("stderr was piped");
-        let (written, stdout, stderr) = exchange(stdin_pipe, input, stdout_pipe, stderr_pipe).await;
+        let mut stdout = Drain::new(child.stdout.take().expect("stdout was piped"));
+        let mut stderr = Drain::new(child.stderr.take().expect("stderr was piped"));
+        // A process git leaves running keeps git's output open, so git's own exit ends
+        // the run too; an unfinished stdin write is dropped then, since nobody reads it.
+        let (written, exited) = tokio::select! {
+            biased;
+            written = exchange(stdin_pipe, input, &mut stdout, &mut stderr) => (written, None),
+            exited = child.wait() => (Ok(()), Some(exited)),
+        };
 
         // The child's own verdict outranks a failed stdin write: that write fails
         // almost exclusively as a broken pipe from git exiting early, and git's
         // stderr and exit code are what say why. The write error surfaces only when
         // there is no child result to report instead.
-        let reaped = match (stdout, stderr) {
-            (Ok(out), Ok(err)) => child.wait().await.map(|status| (out, err, status)),
-            (Err(e), _) | (_, Err(e)) => Err(e),
+        let reaped = match exited {
+            Some(exited) => exited,
+            None => match stdout.take_error().or_else(|| stderr.take_error()) {
+                Some(e) => Err(e),
+                None => child.wait().await,
+            },
         };
-        let (stdout, stderr, status) = match reaped {
-            Ok(reaped) => reaped,
+        let status = match reaped {
+            Ok(status) => status,
             // Abandoned without a reaped child, so the guard stays ARMED (see `disarm`).
             Err(e) => return Err(AppError::Io(written.err().unwrap_or(e))),
         };
+        // Before any further await: a reaped leader no longer pins its group id.
         guard.disarm();
-        Ok(GitOutput {
-            stdout,
-            stderr: strip_eol_warnings(&String::from_utf8_lossy(&stderr)),
-            code: status.code().unwrap_or(-1),
-        })
+        Ok((stdout, stderr, status))
     };
-    tokio::time::timeout(timeout, run)
+    // The expiry is polled first, so one already complete ends the run before its spawn;
+    // a later one drops the run with its guard armed, as the timeout below does.
+    #[cfg(test)]
+    let run = async {
+        let Some(expiry) = expiry else {
+            return run.await;
+        };
+        tokio::select! {
+            biased;
+            () = expiry => Err(AppError::Timeout(timeout.as_secs())),
+            out = run => out,
+        }
+    };
+    let (mut stdout, mut stderr, status) = tokio::time::timeout(timeout, run)
         .await
-        .map_err(|_| AppError::Timeout(timeout.as_secs()))?
+        .map_err(|_| AppError::Timeout(timeout.as_secs()))??;
+    tokio::join!(
+        stdout.settle(HELD_PIPE_GRACE, LATE_READ_LIMIT),
+        stderr.settle(HELD_PIPE_GRACE, LATE_READ_LIMIT)
+    );
+    let (stdout, stderr) = (stdout.finish(), stderr.finish());
+    Ok(GitOutput {
+        stdout: stdout?,
+        stderr: strip_eol_warnings(&String::from_utf8_lossy(&stderr?)),
+        code: status.code().unwrap_or(-1),
+    })
+}
+
+/// One of git's output pipes with what was read from it so far. The bytes live here and
+/// each read is cancel-safe, so dropping one halfway loses none of them.
+struct Drain<R> {
+    pipe: R,
+    read: Vec<u8>,
+    /// The end of the pipe, or the error that ended the reading.
+    ended: Option<std::io::Result<()>>,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin> Drain<R> {
+    /// The room each read gets at least; `read_buf` alone would start at 64 bytes.
+    const ROOM: usize = 8 * 1024;
+
+    /// The late reads [`settle`](Self::settle) makes at most. The buffer doubles as it
+    /// fills, so they empty a full pipe: usually 64 KiB, but a hook's program can raise its
+    /// Linux pipe to 1 MiB without privileges (`pipe-max-size`).
+    const LATE_READS: usize = 16;
+
+    fn new(pipe: R) -> Self {
+        Self {
+            pipe,
+            read: Vec::new(),
+            ended: None,
+        }
+    }
+
+    async fn read_once(&mut self) {
+        use tokio::io::AsyncReadExt;
+
+        self.read.reserve(Self::ROOM);
+        match self.pipe.read_buf(&mut self.read).await {
+            Ok(0) => self.ended = Some(Ok(())),
+            Ok(_) => {}
+            Err(e) => self.ended = Some(Err(e)),
+        }
+    }
+
+    /// Reads until the pipe ends or fails; returns at once when it already has.
+    async fn fill(&mut self) {
+        while self.ended.is_none() {
+            self.read_once().await;
+        }
+    }
+
+    /// Reads on after git's exit. One deadline over all of it would drop bytes git wrote when
+    /// this task isn't polled for `grace` (a busy runtime, a computer that slept), so past
+    /// `grace` each read gets `late` of its own: the first to bring nothing ends the reading,
+    /// and their count bounds a process that keeps writing.
+    async fn settle(&mut self, grace: Duration, late: Duration) {
+        use tokio::time::{timeout, Instant};
+
+        let until = Instant::now() + grace;
+        let mut late_reads = 0;
+        while self.ended.is_none() && late_reads < Self::LATE_READS {
+            let left = until.saturating_duration_since(Instant::now());
+            let read = self.read_once();
+            // `timeout` polls the read before its limit, so a finished read always counts.
+            if !left.is_zero() {
+                let _ = timeout(left, read).await;
+            } else if timeout(late, read).await.is_ok() {
+                late_reads += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn take_error(&mut self) -> Option<std::io::Error> {
+        self.ended.take_if(|ended| ended.is_err())?.err()
+    }
+
+    /// What was read. A pipe that is still open is read on to its end in a detached task
+    /// that throws the bytes away: closing it would break the next write of the process
+    /// holding it, which a terminal never does.
+    fn finish(self) -> std::io::Result<Vec<u8>>
+    where
+        R: Send + 'static,
+    {
+        let Self {
+            mut pipe,
+            read,
+            ended,
+        } = self;
+        match ended {
+            Some(ended) => ended.map(|()| read),
+            None => {
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+                });
+                Ok(read)
+            }
+        }
+    }
 }
 
 /// `run_git_spawn`'s stdin write and output drains, generic over the pipes so the
 /// concurrency contract is testable over in-memory streams without spawning git.
+/// Returns the write's result; each drain keeps its own.
 async fn exchange<W, O, E>(
     stdin_pipe: Option<W>,
     input: Option<&[u8]>,
-    mut stdout_pipe: O,
-    mut stderr_pipe: E,
-) -> (
-    std::io::Result<()>,
-    std::io::Result<Vec<u8>>,
-    std::io::Result<Vec<u8>>,
-)
+    stdout: &mut Drain<O>,
+    stderr: &mut Drain<E>,
+) -> std::io::Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
     O: tokio::io::AsyncRead + Unpin,
     E: tokio::io::AsyncRead + Unpin,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let write = async move {
         let (Some(mut pipe), Some(bytes)) = (stdin_pipe, input) else {
@@ -684,15 +823,8 @@ where
         drop(pipe);
         written
     };
-    let drain_stdout = async move {
-        let mut buf = Vec::new();
-        stdout_pipe.read_to_end(&mut buf).await.map(|_| buf)
-    };
-    let drain_stderr = async move {
-        let mut buf = Vec::new();
-        stderr_pipe.read_to_end(&mut buf).await.map(|_| buf)
-    };
-    tokio::join!(write, drain_stdout, drain_stderr)
+    let (written, (), ()) = tokio::join!(write, stdout.fill(), stderr.fill());
+    written
 }
 
 /// With core.autocrlf on, git emits a "LF will be replaced by CRLF the next
@@ -988,6 +1120,118 @@ tokio::task_local! {
     /// Told each git argv (without the runner's own `-c` pairs) just before it spawns,
     /// so a test can count and order the reads one operation makes.
     pub(crate) static GIT_SPAWN_LOG: Arc<dyn Fn(&[&str]) + Send + Sync>;
+
+    /// Asked, with each git argv (without the runner's own `-c` pairs), for a future that
+    /// ends that run as its own budget's timeout when it completes; `None` leaves the run
+    /// alone. So a test expires a run on an observed event instead of a short budget.
+    pub(crate) static GIT_RUN_EXPIRY: RunExpiryHook;
+}
+
+/// See [`GIT_RUN_EXPIRY`].
+#[cfg(test)]
+pub(crate) type RunExpiry = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+#[cfg(test)]
+pub(crate) type RunExpiryHook = Arc<dyn Fn(&[&str]) -> Option<RunExpiry> + Send + Sync>;
+
+/// A [`GIT_RUN_EXPIRY`] that ends the first run of one of `verbs` when `expiry`'s future
+/// completes, and no run after it. An argv holding `--quit`, `--skip` or `--abort` never
+/// matches: those share a verb with the run a test means and make no commit.
+#[cfg(test)]
+fn expire_first_run(
+    verbs: &'static [&'static str],
+    expiry: impl Fn() -> RunExpiry + Send + Sync + 'static,
+) -> RunExpiryHook {
+    let spent = std::sync::atomic::AtomicBool::new(false);
+    Arc::new(move |args| {
+        let matches = verbs.contains(&subcommand_of(args))
+            && !args
+                .iter()
+                .any(|arg| matches!(*arg, "--quit" | "--skip" | "--abort"));
+        (matches && !spent.swap(true, std::sync::atomic::Ordering::SeqCst)).then(&expiry)
+    })
+}
+
+/// A [`GIT_RUN_EXPIRY`] that ends the first run of one of `verbs` before git is spawned.
+#[cfg(test)]
+pub(crate) fn expire_before_spawn(verbs: &'static [&'static str]) -> RunExpiryHook {
+    expire_first_run(verbs, || Box::pin(std::future::ready(())))
+}
+
+/// Writes `hook` (a hook's name, such as `post-commit`) where git runs `repo`'s hooks, a
+/// linked worktree's included. It records its start and then holds until the returned
+/// guard drops; the [`GIT_RUN_EXPIRY`] ends the first run of one of `verbs` once that
+/// start is on disk. Call it outside the expiry's scope.
+#[cfg(test)]
+pub(crate) async fn expire_in_hook(
+    repo: &str,
+    hook: &str,
+    verbs: &'static [&'static str],
+) -> (RunExpiryHook, HoldFile) {
+    let args = ["rev-parse", "--path-format=absolute", "--git-path", "hooks"];
+    let hooks = run_git(Some(repo), &args, TEST_GIT_HANG_GUARD)
+        .await
+        .expect("find the hooks dir");
+    let hooks = PathBuf::from(hooks.stdout_lossy().trim());
+    std::fs::create_dir_all(&hooks).expect("create the hooks dir");
+    let started = hooks.join(format!("{hook}.started"));
+    let _ = std::fs::remove_file(&started);
+    let hold = HoldFile::create(&hooks.join(format!("{hook}.hold")));
+    crate::test_exec::write_executable(
+        &hooks.join(hook),
+        &format!(
+            "#!/bin/sh\n: > {}\n{}\n",
+            sh_path(&started),
+            hold_loop(&hold.0)
+        ),
+    );
+    let expiry = expire_first_run(verbs, move || {
+        let started = started.clone();
+        Box::pin(async move {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    });
+    (expiry, hold)
+}
+
+/// Single-quotes `path` for sh, an apostrophe as `'\''`. Git for Windows' sh reads
+/// the path in its own builtins, so it gets forward slashes there.
+#[cfg(test)]
+fn sh_path(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    #[cfg(windows)]
+    let text = text.replace('\\', "/");
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// Waits while the hold file exists, in at most 18000 delayed passes (at least 15
+/// minutes): a leak cap, never a time anything waits for.
+#[cfg(test)]
+fn hold_loop(hold: &std::path::Path) -> String {
+    format!(
+        "i=0; while [ -e {} ] && [ \"$i\" -lt 18000 ]; do sleep 0.05; i=$((i+1)); done",
+        sh_path(hold)
+    )
+}
+
+/// Creates the hold file; removing it on drop lets a failed test's hook exit.
+#[cfg(test)]
+pub(crate) struct HoldFile(PathBuf);
+
+#[cfg(test)]
+impl HoldFile {
+    fn create(path: &std::path::Path) -> Self {
+        std::fs::write(path, "").expect("create the hold file");
+        Self(path.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+impl Drop for HoldFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// A [`CONFIG_WRITE_ATTEMPT_HOOK`] that deletes `lock` just before held attempt
@@ -1483,9 +1727,10 @@ mod stdin_tests {
             answered
         });
 
-        let (written, stdout, stderr) = tokio::select! {
+        let (mut stdout, mut stderr) = (Drain::new(stdout), Drain::new(stderr));
+        let written = tokio::select! {
             biased;
-            r = exchange(Some(stdin), Some(input.as_bytes()), stdout, stderr) => r,
+            r = exchange(Some(stdin), Some(input.as_bytes()), &mut stdout, &mut stderr) => r,
             () = async {
                 for _ in 0..BUDGET {
                     tokio::task::yield_now().await;
@@ -1499,8 +1744,12 @@ mod stdin_tests {
 
         written.expect("stdin write");
         assert_eq!(answered, RECORDS, "the peer answers every record sent");
-        let stdout = stdout.expect("stdout drain");
-        let stderr = stderr.expect("stderr drain");
+        assert!(
+            stdout.ended.is_some() && stderr.ended.is_some(),
+            "the exchange reads both outputs to their end"
+        );
+        let stdout = stdout.finish().expect("stdout drain");
+        let stderr = stderr.finish().expect("stderr drain");
         assert!(
             stdout == expected_stdout,
             "stdout differs: {} bytes, expected {}",
@@ -1513,6 +1762,144 @@ mod stdin_tests {
             stderr.len(),
             expected_stderr.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use crate::proc_tree::test_support::HANG_GUARD;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::ReadBuf;
+
+    /// An in-memory output pipe. A read is never answered at its first poll, as on Windows,
+    /// where a pool thread answers it.
+    struct TestPipe {
+        waiting: usize,
+        /// The bytes a read brings at most.
+        chunk: usize,
+        /// The polls each read stays unanswered for.
+        delay: usize,
+        /// A process holds the pipe, so it stays silent once empty instead of ending.
+        held: bool,
+        polls: usize,
+        reads: usize,
+        unanswered: usize,
+    }
+
+    impl TestPipe {
+        fn new(waiting: usize, chunk: usize, held: bool) -> Self {
+            Self {
+                waiting,
+                chunk,
+                delay: 1,
+                held,
+                polls: 0,
+                reads: 0,
+                unanswered: 0,
+            }
+        }
+    }
+
+    impl tokio::io::AsyncRead for TestPipe {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.polls += 1;
+            assert!(self.polls < 10_000, "the drain never stops reading");
+            if self.waiting == 0 && self.held {
+                return Poll::Pending;
+            }
+            if self.unanswered < self.delay {
+                self.unanswered += 1;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.unanswered = 0;
+            self.reads += 1;
+            let n = self.waiting.min(self.chunk).min(buf.remaining());
+            self.waiting -= n;
+            buf.put_slice(&vec![b'x'; n]);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The task's own thread is busy until the grace is long over, so every later read
+    /// starts past it. `HANG_GUARD` as the late limit keeps the clock out of the verdict.
+    #[tokio::test]
+    async fn a_drain_not_polled_past_its_grace_returns_every_byte() {
+        const WAITING: usize = 64 * 1024;
+        for grace in [Duration::ZERO, Duration::from_millis(1)] {
+            let mut drain = Drain::new(TestPipe::new(WAITING, 8 * 1024, false));
+            tokio::join!(drain.settle(grace, HANG_GUARD), async {
+                std::thread::sleep(Duration::from_millis(20));
+            });
+            assert_eq!(drain.read.len(), WAITING, "grace {grace:?}");
+            assert!(matches!(drain.ended, Some(Ok(()))), "grace {grace:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_late_reads_empty_the_fullest_pipe() {
+        const FULLEST: usize = 1024 * 1024;
+        let mut drain = Drain::new(TestPipe::new(FULLEST, usize::MAX, false));
+        drain.settle(Duration::ZERO, HANG_GUARD).await;
+        assert_eq!(drain.read.len(), FULLEST);
+    }
+
+    /// A pipe answered after 20 polls, with this thread busy for 5 ms between them, so a
+    /// limit of a millisecond or less has always run out by then.
+    async fn settle_slowly(grace: Duration, late: Duration) -> Drain<TestPipe> {
+        let mut pipe = TestPipe::new(5, usize::MAX, false);
+        pipe.delay = 20;
+        let mut drain = Drain::new(pipe);
+        tokio::join!(drain.settle(grace, late), async {
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(5));
+                tokio::task::yield_now().await;
+            }
+        });
+        drain
+    }
+
+    #[tokio::test]
+    async fn a_read_inside_the_grace_may_take_all_of_it() {
+        let drain = settle_slowly(HANG_GUARD, Duration::ZERO).await;
+        assert_eq!(drain.read, b"xxxxx");
+        assert!(matches!(drain.ended, Some(Ok(()))));
+    }
+
+    /// The grace can pass before the pool has started the read, so its end alone proves no
+    /// silence.
+    #[tokio::test]
+    async fn a_read_the_grace_cuts_short_gets_a_late_limit() {
+        let drain = settle_slowly(Duration::from_millis(1), HANG_GUARD).await;
+        assert_eq!(drain.read, b"xxxxx");
+        assert!(matches!(drain.ended, Some(Ok(()))));
+    }
+
+    #[tokio::test]
+    async fn a_process_that_keeps_writing_never_holds_the_drain() {
+        let mut drain = Drain::new(TestPipe::new(usize::MAX, 1, true));
+        drain.settle(Duration::ZERO, HANG_GUARD).await;
+        assert_eq!(drain.pipe.reads, Drain::<TestPipe>::LATE_READS);
+        assert!(drain.ended.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_first_late_read_to_bring_nothing_ends_the_drain() {
+        const LIMIT: Duration = Duration::from_millis(1);
+        for grace in [Duration::ZERO, LIMIT] {
+            let mut drain = Drain::new(TestPipe::new(0, 1, true));
+            drain.settle(grace, LIMIT).await;
+            // Two polls a read: its start and its expiry.
+            let polls = drain.pipe.polls;
+            assert!(polls <= 6, "grace {grace:?}: {polls} polls");
+            assert!(drain.read.is_empty() && drain.ended.is_none());
+        }
     }
 }
 
@@ -2371,18 +2758,7 @@ mod tree_kill_tests {
         }
     }
 
-    /// Single-quotes `path` for sh, an apostrophe as `'\''`. Git for Windows' sh reads
-    /// the path in its own builtins, so it gets forward slashes there.
-    fn sh_path(path: &Path) -> String {
-        let text = path.display().to_string();
-        #[cfg(windows)]
-        let text = text.replace('\\', "/");
-        format!("'{}'", text.replace('\'', r"'\''"))
-    }
-
-    /// Waits while the gate file is absent. Every loop below steps with a real delay
-    /// and stops after 18000 passes (at least 15 minutes): a leak cap, never a time
-    /// anything waits for.
+    /// Waits while the gate file is absent, under [`hold_loop`]'s leak cap.
     fn gate_loop(gate: &Path) -> String {
         format!(
             "i=0; while [ ! -e {} ] && [ \"$i\" -lt 18000 ]; do sleep 0.05; i=$((i+1)); done",
@@ -2390,37 +2766,17 @@ mod tree_kill_tests {
         )
     }
 
-    /// Waits while the hold file exists.
-    fn hold_loop(hold: &Path) -> String {
-        format!(
-            "i=0; while [ -e {} ] && [ \"$i\" -lt 18000 ]; do sleep 0.05; i=$((i+1)); done",
-            sh_path(hold)
-        )
+    fn write_hook(repo: &str, lines: &[String]) {
+        write_named_hook(repo, "pre-commit", lines);
     }
 
-    fn write_hook(repo: &str, lines: &[String]) {
+    fn write_named_hook(repo: &str, name: &str, lines: &[String]) {
         let hooks = Path::new(repo).join(".git").join("hooks");
         std::fs::create_dir_all(&hooks).expect("create the hooks dir");
         crate::test_exec::write_executable(
-            &hooks.join("pre-commit"),
+            &hooks.join(name),
             &format!("#!/bin/sh\n{}\n", lines.join("\n")),
         );
-    }
-
-    /// Creates the hold file; removing it on drop lets a failed test's hook exit.
-    struct HoldFile(PathBuf);
-
-    impl HoldFile {
-        fn create(path: &Path) -> Self {
-            std::fs::write(path, "").expect("create the hold file");
-            Self(path.to_path_buf())
-        }
-    }
-
-    impl Drop for HoldFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
     }
 
     fn open_gate(gate: &Path) {
@@ -2603,6 +2959,387 @@ mod tree_kill_tests {
             wait_until(|| !holder.alive(), HANG_GUARD),
             "the released holder never exited"
         );
+        remove_when_free(dir);
+    }
+
+    /// A run of `args` whose output a process may still hold. Bounded, so a run that waits
+    /// for that process fails here and takes it down.
+    async fn run_past_its_holder(repo: &str, args: &[&str], gate: &Path) -> GitOutput {
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(
+                HANG_GUARD,
+                run_git_raw(Some(repo), args, TEST_GIT_HANG_GUARD)
+            ),
+            async { open_gate(gate) },
+        );
+        result
+            .expect("the run waited for the process its hook left")
+            .unwrap_or_else(|e| panic!("git {args:?}: {e}"))
+    }
+
+    fn end_holder(holder: &Holder) {
+        assert!(
+            wait_until(|| holder.started(), HANG_GUARD),
+            "the holder never started"
+        );
+        assert!(
+            holder.confirm_alive(HANG_GUARD),
+            "the holder died with the reaped git"
+        );
+        holder.release();
+        assert!(
+            wait_until(|| !holder.alive(), HANG_GUARD),
+            "the released holder never exited"
+        );
+    }
+
+    /// The holder keeps the commit's stderr open and never ends by itself, so a run that
+    /// returns at all returned before it did.
+    #[tokio::test]
+    async fn a_commit_returns_while_its_hooks_process_still_holds_its_output() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-runner-held-")
+            .tempdir()
+            .expect("create temp dir");
+        let fx = hook_repo(dir.path()).await;
+        let holder = Holder::new(&fx.holder_dir);
+        write_named_hook(
+            &fx.repo,
+            "post-commit",
+            &[
+                gate_loop(&fx.gate),
+                "echo 'the hook ran' >&2".to_string(),
+                holder.launch_snippet(HostShell::Sh, Keeps::Both),
+            ],
+        );
+
+        let out = run_past_its_holder(&fx.repo, COMMIT, &fx.gate).await;
+        assert_eq!((out.code, out.stderr.as_str()), (0, "the hook ran"));
+        let printed = out.stdout_lossy();
+        assert!(printed.contains("(root-commit)"), "{printed}");
+        end_holder(&holder);
+        remove_when_free(dir);
+    }
+
+    /// A refused commit keeps its exit code and its hook's message past the holder.
+    #[tokio::test]
+    async fn a_refused_commit_keeps_its_message_past_a_held_output() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-runner-refused-")
+            .tempdir()
+            .expect("create temp dir");
+        let fx = hook_repo(dir.path()).await;
+        let holder = Holder::new(&fx.holder_dir);
+        write_hook(
+            &fx.repo,
+            &[
+                gate_loop(&fx.gate),
+                holder.launch_snippet(HostShell::Sh, Keeps::Both),
+                "echo 'lint failed: a.ts' >&2".to_string(),
+                "exit 3".to_string(),
+            ],
+        );
+
+        let out = run_past_its_holder(&fx.repo, COMMIT, &fx.gate).await;
+        assert_eq!((out.code, out.stderr.as_str()), (1, "lint failed: a.ts"));
+        let head = ["rev-parse", "--verify", "--quiet", "HEAD"];
+        let head = run_git_raw(Some(&fx.repo), &head, TEST_GIT_HANG_GUARD)
+            .await
+            .expect("read HEAD");
+        assert_eq!(head.code, 1, "nothing was committed");
+        end_holder(&holder);
+        remove_when_free(dir);
+    }
+
+    /// About 3 MB of numbered lines, far more than any pipe holds.
+    fn long_text() -> String {
+        (0..200_000).map(|i| format!("line {i:09}\n")).collect()
+    }
+
+    /// Both outputs stay held from before the first byte, so only git's exit ends the run,
+    /// and every byte written by then still arrives.
+    #[tokio::test]
+    async fn a_held_output_loses_no_byte_git_wrote() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-runner-bytes-")
+            .tempdir()
+            .expect("create temp dir");
+        let fx = hook_repo(dir.path()).await;
+        let holder = Holder::new(&fx.holder_dir);
+        let text = long_text();
+        let blob = run_git_input(
+            Some(&fx.repo),
+            &["hash-object", "-w", "--stdin"],
+            Some(&text),
+            TEST_GIT_HANG_GUARD,
+        )
+        .await
+        .expect("store the blob")
+        .stdout_lossy();
+        let print = format!("git cat-file blob {}", blob.trim());
+        let script = dir.path().join("print.sh");
+        crate::test_exec::write_executable(
+            &script,
+            &format!(
+                "#!/bin/sh\n{}\n{}\n{print} >&2\n{print}\n",
+                gate_loop(&fx.gate),
+                holder.launch_snippet(HostShell::Sh, Keeps::Both),
+            ),
+        );
+        let alias = format!("alias.print=!sh {}", sh_path(&script));
+
+        let out = run_past_its_holder(&fx.repo, &["-c", &alias, "print"], &fx.gate).await;
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert!(
+            out.stdout == text.as_bytes(),
+            "stdout: {} bytes, expected {}",
+            out.stdout.len(),
+            text.len()
+        );
+        assert!(
+            out.stderr == text.trim_end(),
+            "stderr: {} bytes, expected {}",
+            out.stderr.len(),
+            text.trim_end().len()
+        );
+        end_holder(&holder);
+        remove_when_free(dir);
+    }
+
+    /// A process a hook left writes to git's stderr after the run returned, more than a
+    /// pipe holds, so a closed pipe and an unread one would each stop it.
+    #[tokio::test]
+    async fn a_process_a_hook_left_can_still_write_after_the_run() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-runner-late-")
+            .tempdir()
+            .expect("create temp dir");
+        let fx = hook_repo(dir.path()).await;
+        let text = dir.path().join("late.txt");
+        let (wrote, broke) = (dir.path().join("wrote"), dir.path().join("broke"));
+        std::fs::write(&text, long_text()).expect("write the late text");
+        let writer = format!(
+            "( trap '' PIPE; {}; if cat {} >&2 2>/dev/null; then : > {}; else : > {}; fi ) \
+             </dev/null >/dev/null &",
+            hold_loop(&fx.hold),
+            sh_path(&text),
+            sh_path(&wrote),
+            sh_path(&broke)
+        );
+        write_named_hook(&fx.repo, "post-commit", &[gate_loop(&fx.gate), writer]);
+        let hold = HoldFile::create(&fx.hold);
+
+        let out = run_past_its_holder(&fx.repo, COMMIT, &fx.gate).await;
+        assert_eq!((out.code, out.stderr.as_str()), (0, ""));
+        let ended = || wrote.exists() || broke.exists();
+        assert!(!ended(), "the writer waits for the test");
+        drop(hold);
+        // Async polls, since the reader runs on this same thread.
+        let _ = tokio::time::timeout(HANG_GUARD, async {
+            while !ended() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        assert!(!broke.exists(), "the late write broke");
+        assert!(wrote.exists(), "the late write never ended");
+        remove_when_free(dir);
+    }
+
+    /// Ordinary runs beside the same git spawned directly: the same stdout, stderr and exit
+    /// code for a success, a refusal, a silent miss, a long hook report, and stdin that git
+    /// reads, leaves unread or refuses.
+    #[tokio::test]
+    async fn an_ordinary_run_returns_what_git_printed() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-runner-plain-")
+            .tempdir()
+            .expect("create temp dir");
+        let fx = hook_repo(dir.path()).await;
+        let text = long_text();
+        let report = dir.path().join("report.txt");
+        std::fs::write(&report, &text).expect("write the report");
+        for hook in ["post-commit", "pre-push"] {
+            let lines = [format!("cat {} >&2", sh_path(&report))];
+            write_named_hook(&fx.repo, hook, &lines);
+        }
+        let committed = run_git_raw(Some(&fx.repo), COMMIT, TEST_GIT_HANG_GUARD)
+            .await
+            .expect("commit");
+        assert!(
+            committed.code == 0 && committed.stderr == text.trim_end(),
+            "exit {}, stderr {} bytes, expected {}",
+            committed.code,
+            committed.stderr.len(),
+            text.trim_end().len()
+        );
+
+        let runs: [(&[&str], &str); 10] = [
+            (&["log", "--format=%H %s"], ""),
+            (&["status", "--porcelain=v2", "--branch"], ""),
+            (&["rev-parse", "no-such-ref"], ""),
+            (&["config", "--get", "no.such"], ""),
+            (&["no-such-command"], ""),
+            (&["push", "--dry-run", ".", "HEAD:refs/heads/x"], ""),
+            (&["hash-object", "--stdin"], &text),
+            (&["stripspace"], &text),
+            (&["rev-parse", "HEAD"], &text),
+            (&["apply", "-"], &text),
+        ];
+        let stdin = dir.path().join("stdin.txt");
+        for (args, input) in runs {
+            let given = Some(input).filter(|input| !input.is_empty());
+            let ran = run_git_raw_input(Some(&fx.repo), args, given, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap_or_else(|e| panic!("git {args:?}: {e}"));
+            std::fs::write(&stdin, input).expect("write the stdin file");
+            let direct = Command::new(git_bin().await.expect("resolve git"))
+                .args(args)
+                .current_dir(&fx.repo)
+                .test_git_env()
+                .env("LC_ALL", "C")
+                .stdin(std::fs::File::open(&stdin).expect("open the stdin file"))
+                .output()
+                .await
+                .expect("spawn git");
+            assert_eq!(Some(ran.code), direct.status.code(), "git {args:?}");
+            assert!(ran.stdout == direct.stdout, "stdout of git {args:?}");
+            let stderr = String::from_utf8_lossy(&direct.stderr);
+            assert!(ran.stderr == stderr.trim_end(), "stderr of git {args:?}");
+        }
+        remove_when_free(dir);
+    }
+
+    /// A budget no other run here carries, so a `Timeout(77)` is this run's own.
+    const BUDGET: Duration = Duration::from_secs(77);
+
+    /// In a folder that does not exist a spawn attempt fails, as the second run shows, so
+    /// only a run that never reached its spawn can answer with the timeout.
+    #[tokio::test]
+    async fn an_expiry_already_complete_ends_the_run_before_git_is_spawned() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let missing = dir.path().join("missing").to_string_lossy().into_owned();
+        GIT_RUN_EXPIRY
+            .scope(expire_before_spawn(&["commit"]), async {
+                let expired = run_git_raw(Some(&missing), COMMIT, BUDGET).await;
+                assert!(
+                    matches!(expired, Err(AppError::Timeout(77))),
+                    "{}",
+                    describe(&expired)
+                );
+                let next = run_git_raw(Some(&missing), COMMIT, BUDGET).await;
+                assert!(
+                    matches!(next, Err(AppError::Io(_) | AppError::GitNotFound)),
+                    "{}",
+                    describe(&next)
+                );
+            })
+            .await;
+    }
+
+    /// The expiry seam abandons a run as its timeout does: the hook's holder dies. The gate
+    /// opens after the run's first poll, so the hook's first child starts under the guard.
+    #[tokio::test]
+    async fn an_expired_run_takes_its_started_hook_down_with_it() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-runner-expiry-")
+            .tempdir()
+            .expect("create temp dir");
+        let fx = hook_repo(dir.path()).await;
+        let holder = Arc::new(Holder::new(&fx.holder_dir));
+        write_hook(
+            &fx.repo,
+            &[
+                gate_loop(&fx.gate),
+                holder.launch_snippet(HostShell::Sh, Keeps::Both),
+                hold_loop(&fx.hold),
+            ],
+        );
+        let hold = HoldFile::create(&fx.hold);
+
+        let (watched, gate) = (Arc::clone(&holder), fx.gate.clone());
+        let expiry = expire_first_run(&["commit"], move || {
+            let (watched, gate) = (Arc::clone(&watched), gate.clone());
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                open_gate(&gate);
+                assert!(
+                    started_within(&watched, HANG_GUARD).await,
+                    "the hook's holder never started"
+                );
+            })
+        });
+        let result = GIT_RUN_EXPIRY
+            .scope(expiry, run_git_raw(Some(&fx.repo), COMMIT, BUDGET))
+            .await;
+        assert!(
+            matches!(result, Err(AppError::Timeout(77))),
+            "{}",
+            describe(&result)
+        );
+        assert!(
+            wait_until(|| !holder.alive(), HANG_GUARD),
+            "the hook's holder outlived the expired run"
+        );
+        drop(hold);
+        drop(holder);
+        remove_when_free(dir);
+    }
+
+    /// The shared hook helper from a linked worktree, whose hooks live in the main
+    /// repository: a `pre-commit` holds before the commit exists, a `post-commit` after it.
+    /// Only the first matching run expires; the rest run as they would with no expiry.
+    #[tokio::test]
+    async fn a_held_hook_expires_only_the_first_run_of_its_verb() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-runner-held hook-")
+            .tempdir()
+            .expect("create temp dir");
+        let fx = hook_repo(dir.path()).await;
+        let git = |repo: String, args: &'static [&'static str]| async move {
+            run_git(Some(&repo), args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap_or_else(|e| panic!("git {args:?}: {e}"))
+                .stdout_lossy()
+                .trim()
+                .to_string()
+        };
+        git(fx.repo.clone(), COMMIT).await;
+        git(
+            fx.repo.clone(),
+            &["worktree", "add", "-q", "--detach", "../linked tree"],
+        )
+        .await;
+        let tree = dir.path().join("linked tree");
+        let tree = tree.to_string_lossy().into_owned();
+
+        for (hook, lands) in [("pre-commit", false), ("post-commit", true)] {
+            let before = git(tree.clone(), &["rev-parse", "HEAD"]).await;
+            let (expiry, hold) = expire_in_hook(&tree, hook, &["commit", "cherry-pick"]).await;
+            GIT_RUN_EXPIRY
+                .scope(expiry, async {
+                    for stop in ["--quit", "--skip", "--abort"] {
+                        let left = GIT_RUN_EXPIRY.with(|e| e(&["cherry-pick", stop]).is_none());
+                        assert!(left, "{stop} is left alone");
+                    }
+                    let expired = run_git_raw(Some(&tree), COMMIT, BUDGET).await;
+                    assert!(
+                        matches!(expired, Err(AppError::Timeout(77))),
+                        "{hook}: {}",
+                        describe(&expired)
+                    );
+                    drop(hold);
+                    let after = git(tree.clone(), &["rev-parse", "HEAD"]).await;
+                    assert_eq!(after != before, lands, "{hook}");
+                    let next = run_git_raw(Some(&tree), COMMIT, TEST_GIT_HANG_GUARD).await;
+                    assert!(
+                        matches!(&next, Ok(out) if out.code == 0),
+                        "{hook}: {}",
+                        describe(&next)
+                    );
+                })
+                .await;
+        }
         remove_when_free(dir);
     }
 }

@@ -1119,8 +1119,9 @@ loaded list.
 
 - **Amend** the most recent commit (reword, or fold in staged changes). If the commit
   box already holds a title or description other than that commit's message, Amend
-  asks before replacing it, and Cancel does nothing. When the branch's upstream already
-  has the commit, Amend asks first, because the branch will then need a force push. On a
+  asks before replacing it, and Cancel does nothing. While a commit is still running in
+  this repository, Amend asks you to try again when it finishes. When the branch's upstream
+  already has the commit, Amend asks first, because the branch will then need a force push. On a
   branch with no upstream, it asks when a remote branch already has the commit, and says
   so when it couldn't check. **Don't show again** in that prompt turns it off for both
   cases. The amend stays tied to where you
