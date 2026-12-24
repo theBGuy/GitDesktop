@@ -1,5 +1,6 @@
 import {
   ArrowCounterClockwiseIcon,
+  ArrowSquareOutIcon,
   ArrowsClockwiseIcon,
   ArrowsLeftRightIcon,
   CaretDownIcon,
@@ -29,9 +30,12 @@ import { type KeyboardEvent, type ReactNode, useState } from "react";
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
 import { RelativeTime } from "@/components/relative-time";
 import type { CommitRow } from "@/features/conversations/CommitsList";
+import type { TimelineReferences } from "@/features/conversations/useTimelineReferences";
 import { clipTitle } from "@/lib/clip-title";
+import { githubReferenceUrl } from "@/lib/git/reference-url";
 import type { ForgeProvider, ForgeTimelineEvent } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { openExternalUrl } from "@/lib/open-external-url";
 import { PR_SIGIL } from "@/lib/pulls/pr-state";
 import { parseableDate } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -137,6 +141,8 @@ interface ReferenceChipData {
   number: number;
   title: string;
   repo: string;
+  /** The entity's web address, `""` when the forge gave none. */
+  url: string;
 }
 
 interface EventPresentation {
@@ -285,6 +291,7 @@ function eventPresentation(event: ForgeTimelineEvent): EventPresentation {
           number: event.sourceNumber,
           title: event.sourceTitle,
           repo: event.sourceRepo,
+          url: event.sourceUrl,
         },
       };
     case "connected":
@@ -302,6 +309,7 @@ function eventPresentation(event: ForgeTimelineEvent): EventPresentation {
           number: event.sourceNumber,
           title: event.sourceTitle,
           repo: event.sourceRepo,
+          url: event.sourceUrl,
         },
       };
     case "pinned":
@@ -341,26 +349,30 @@ function eventPresentation(event: ForgeTimelineEvent): EventPresentation {
           number: event.canonicalNumber,
           title: "",
           repo: event.canonicalRepo,
+          url: event.canonicalUrl,
         },
       };
   }
 }
 
+const REFERENCE_BUTTON_CLASS =
+  "flex min-w-0 cursor-pointer items-center gap-1 text-primary underline-offset-2 outline-none hover:underline focus-visible:ring-1 focus-visible:ring-ring/50";
+
 /** The compact `owner/name#N` + title reference a cross-reference / link / duplicate
- *  row points at. Interactive only when the caller can navigate there AND the ref is
- *  in the viewed repo: a cross-repo number would drill into the wrong entity, so it
- *  renders as text carrying its repo prefix instead. An empty `chip.repo` is the
- *  wire's same-repo GUARANTEE, not an unknown (ForgeTimelineEventOut::CrossReferenced
- *  pins that contract), which is why it passes the gate. */
+ *  row points at. Opens in the app only when the feed can navigate there AND the ref
+ *  is in the viewed repo, since a cross-repo number would drill into the wrong entity;
+ *  otherwise on GitHub when its url is on the viewed host, else it is plain text. An
+ *  empty `chip.repo` is the wire's same-repo GUARANTEE, not an unknown
+ *  (ForgeTimelineEventOut::CrossReferenced pins that contract), so it passes the gate. */
 function ReferenceChip({
   chip,
-  onOpenRef,
-  selfRepo,
+  references: { onOpenRef, selfRepo },
+  ghHost,
   provider,
 }: {
   chip: ReferenceChipData;
-  onOpenRef?: (kind: "pr" | "issue", number: number) => void;
-  selfRepo?: string;
+  references: TimelineReferences;
+  ghHost: string | null;
   provider?: ForgeProvider | null;
 }) {
   const sameRepo =
@@ -379,20 +391,37 @@ function ReferenceChip({
       )}
     </>
   );
-  if (!onOpenRef || !kind || !sameRepo) {
-    return <span className="flex min-w-0 items-center gap-1">{body}</span>;
+  if (onOpenRef && kind && sameRepo) {
+    return (
+      // Deliberately no `title`: the chip's visible ref + title text already say
+      // what it opens, and the span's clipTitle supplies the full text when clipped.
+      <button
+        type="button"
+        onClick={() => onOpenRef(kind, chip.number)}
+        className={REFERENCE_BUTTON_CLASS}
+      >
+        {body}
+      </button>
+    );
   }
-  return (
-    // Deliberately no `title`: the chip's visible ref + title text already say
-    // what it opens, and the span's clipTitle supplies the full text when clipped.
-    <button
-      type="button"
-      onClick={() => onOpenRef(kind, chip.number)}
-      className="flex min-w-0 cursor-pointer items-center gap-1 text-primary underline-offset-2 outline-none hover:underline focus-visible:ring-1 focus-visible:ring-ring/50"
-    >
-      {body}
-    </button>
-  );
+  const href = githubReferenceUrl(chip.url, ghHost);
+  if (href) {
+    return (
+      <button
+        type="button"
+        onClick={() => openExternalUrl(href)}
+        title="Open on GitHub"
+        className={REFERENCE_BUTTON_CLASS}
+      >
+        {body}
+        <ArrowSquareOutIcon
+          aria-hidden
+          className="size-3 shrink-0 text-muted-foreground"
+        />
+      </button>
+    );
+  }
+  return <span className="flex min-w-0 items-center gap-1">{body}</span>;
 }
 
 /** A calm, GitHub-timeline-density event row: rail + icon + actor avatar + actor +
@@ -401,21 +430,17 @@ function ReferenceChip({
 export function TimelineEventRow({
   event,
   ghHost,
-  onOpenRef,
-  selfRepo,
+  references,
   provider,
 }: {
   event: ForgeTimelineEvent;
-  /** GitHub host for the actor's login-derived avatar (`null` off GitHub). Resolved
-   *  once by the feed and passed down: it's feed-constant, and reading it per row
-   *  would be one store subscription per event. */
+  /** GitHub host for the actor's login-derived avatar, and the only host a reference
+   *  chip may open in the browser (`null` off GitHub). Resolved once by the feed and
+   *  passed down: reading it per row would be one store subscription per event. */
   ghHost: string | null;
-  /** Drill into a referenced PR/issue from a reference chip. Without it the chip
-   *  stays plain text. */
-  onOpenRef?: (kind: "pr" | "issue", number: number) => void;
-  /** The viewed repo's `owner/name`, so a cross-repo reference can be told apart
-   *  from a local one and rendered non-interactive. */
-  selfRepo?: string;
+  /** From `useTimelineReferences`. Required, so a feed can't leave its reference
+   *  chips unwired. */
+  references: TimelineReferences;
   /** The timeline's forge, for a request chip's sigil; unset reads as GitHub. */
   provider?: ForgeProvider | null;
 }) {
@@ -451,8 +476,8 @@ export function TimelineEventRow({
         {refChip && (
           <ReferenceChip
             chip={refChip}
-            onOpenRef={onOpenRef}
-            selfRepo={selfRepo}
+            references={references}
+            ghHost={ghHost}
             provider={provider}
           />
         )}

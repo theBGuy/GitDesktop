@@ -655,6 +655,7 @@ describe("the feed forwards the edit hold to both comment kinds", () => {
           isFetching: false,
           refetch: vi.fn(),
         }}
+        references={{ onOpenRef: undefined, selfRepo: undefined }}
         stale={false}
         reactions={undefined}
         claims={claims}

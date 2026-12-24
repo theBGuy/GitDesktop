@@ -20,6 +20,7 @@ const mention = (
   sourceNumber,
   sourceTitle: "",
   sourceRepo: "",
+  sourceUrl: "",
   willClose: false,
   actor: { label: "" } as ForgeUserRef,
   date: "",
@@ -33,8 +34,7 @@ function renderTimeline(provider: ForgeProvider | null | undefined) {
           key={i}
           event={event}
           ghHost={null}
-          onOpenRef={() => undefined}
-          selfRepo="acme/app"
+          references={{ onOpenRef: () => undefined, selfRepo: "acme/app" }}
           provider={provider}
         />
       ))}

@@ -1768,6 +1768,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   open repository's cached lens stays observed app-wide (`OpenRepoLensKeeper`),
   so a session-only lens lives as long as the selections minted under it; a
   repository left behind keeps the default expiry.
+- **Timeline references** — every feed that renders `TimelineEventRow` passes
+  `useTimelineReferences(repoPath)`; a chip opens in the app only through
+  its `onOpenRef`, else on GitHub through `githubReferenceUrl`.
 - **Force/retry threading** — a re-run or retry carries its force/trigger
   marker end-to-end; downstream code distinguishing "original vs re-run" reads
   the marker, never infers from timing.

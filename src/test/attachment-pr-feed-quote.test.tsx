@@ -59,6 +59,7 @@ function Feed({ onQuote }: { onQuote: (body: string) => void }) {
         isFetching: false,
         refetch: vi.fn(),
       }}
+      references={{ onOpenRef: undefined, selfRepo: undefined }}
       stale={false}
       reactions={undefined}
       claims={claims}
