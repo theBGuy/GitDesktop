@@ -117,7 +117,7 @@ import {
  *  2.103.3, `pkg/cmd/run/view/view.go`). Matched whole, since a real log can hold the
  *  same words. The GitLab and Bitbucket reads send no pending text. */
 function isLogPending(log: string): boolean {
-  return /^(?:run|job) \d+ is still in progress; logs will be available[^\n]*$/.test(
+  return /^(?:run|job) \d+ is still in progress; logs will be available when it is complete$/.test(
     log.trim(),
   );
 }

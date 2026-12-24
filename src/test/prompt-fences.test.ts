@@ -8,6 +8,7 @@ describe("the debug prompt's log block", () => {
     ["shorter backtick runs", "use `npm ci` or ``x``", "```"],
     ["a three-backtick line", "one\n```\ntwo", "````"],
     ["a four-backtick line", "one\n````\ntwo\n```\nthree", "`````"],
+    ["a longer run after a shorter", "one\n```\ntwo\n````\nthree", "`````"],
   ])("holds a log with %s whole", (_, logs, fence) => {
     const { prompt } = buildDebugPrompt({
       workflowName: "CI",

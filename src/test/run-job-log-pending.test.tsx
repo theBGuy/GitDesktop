@@ -116,13 +116,14 @@ describe("a finished job's log", () => {
   });
 
   // Controls: match the words anywhere in a short text; red: all but the Bitbucket
-  // row. Match the sentence without its end; red: the last row.
+  // row. Match the sentence without its end; red: the last two rows.
   it.each([
     "Error: job 8 is still in progress; logs will be available when it is complete",
     "deploy 12 is still in progress",
     "The report will be available in the artifacts.",
     "Logs for this step are no longer available — Bitbucket expires older pipeline logs.",
-    "job 8 is still in progress; logs will be available locally\nError: disk full",
+    "job 8 is still in progress; logs will be available locally: disk full",
+    "job 8 is still in progress; logs will be available when it is complete\nError: disk full",
   ])("shows the short log %j as it is", async (log) => {
     await showLog(`${log}\n`);
     expect(archiving()).toBeNull();

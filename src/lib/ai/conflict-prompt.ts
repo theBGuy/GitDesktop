@@ -97,13 +97,13 @@ export function buildConflictPrompt(input: ConflictPromptInput): {
  * Pulls the resolved file out of a (possibly conversational) model response.
  * Takes everything between the FIRST opening fence and the LAST closing fence,
  * so prose before/after is dropped and a file's own inner code fences (e.g. a
- * markdown document) are preserved. A closing fence is as long as the opening one:
- * shorter runs are passed over when one that long exists, and backticks in front of
- * it in the same run are the file's. Falls back to the whole text, minus a stray
- * leading or trailing fence, when there's no usable pair — e.g. a response that
- * wasn't fenced or one still mid-stream. Either way the result never ends in the
- * file's last line break: a closing fence takes exactly one break with it, and
- * otherwise the trim leaves none (`withReferenceTrailingNewline` depends on this).
+ * markdown document) are preserved. The closing fence is the last run of three or
+ * more backticks, at most as long as the opening one: backticks in front of it in
+ * the same run are the file's. Falls back to the whole text, minus a stray leading or
+ * trailing fence, when there's no usable pair — e.g. a response that wasn't fenced or
+ * one still mid-stream. Either way the result never ends in the file's last line
+ * break: a closing fence takes exactly one break with it, and otherwise the trim
+ * leaves none (`withReferenceTrailingNewline` depends on this).
  */
 export function extractResolvedContent(raw: string): string {
   const text = raw.trim();
@@ -111,7 +111,7 @@ export function extractResolvedContent(raw: string): string {
   if (open) {
     const fence = open[0].length;
     const afterOpen = text.indexOf("\n", open.index);
-    const close = rest.findLast((run) => run[0].length >= fence) ?? rest.at(-1);
+    const close = rest.at(-1);
     if (close && afterOpen !== -1 && close.index > afterOpen) {
       const end = close.index + Math.max(0, close[0].length - fence);
       // `\r?`: a CRLF response must not leave a dangling `\r` on the last line.

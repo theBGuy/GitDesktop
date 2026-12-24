@@ -53,10 +53,17 @@ test("extraction never keeps the file's last line break, on every path", () => {
     ],
     ["four backticks glued to a code span", "````md\nsee `x`````", "see `x`"],
     [
-      "four backticks, a shorter run in the prose after",
-      "````md\na\n````\nThe ``` block is kept.",
-      "a",
+      "closed with three, a longer run inside a line, prose after",
+      '````ts\nconst m = "````";\nkeep();\n```\nDone.',
+      'const m = "````";\nkeep();',
     ],
+    [
+      "closed with three around a block of four",
+      "````md\n````md\nx\n````\nlast\n```",
+      "````md\nx\n````\nlast",
+    ],
+    ["closed with three, prose around", "Here:\n````md\nab\n```\nDone.", "ab"],
+    ["closed with three, glued", "````md\nab```", "ab"],
   ]) {
     assert.equal(extractResolvedContent(raw), want, name);
   }
