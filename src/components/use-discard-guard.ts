@@ -7,7 +7,11 @@ import {
   useState,
 } from "react";
 import { focusIsLost } from "@/lib/focus-lost";
-import { type ConfirmRequest, useConfirm } from "@/lib/stores/confirm";
+import {
+  CONFIRM_POPUP_ATTR,
+  type ConfirmRequest,
+  useConfirm,
+} from "@/lib/stores/confirm";
 import { useLatestRef } from "@/lib/use-latest-ref";
 
 type ConfirmStoreState = ReturnType<typeof useConfirm.getState>;
@@ -106,6 +110,38 @@ const USER_REASONS: ReadonlySet<string> = new Set([
   "outside-press",
   "close-press",
 ]);
+
+/** What the latest guard prompt hands focus back to, until that prompt has
+ *  finished closing or another request took its place. */
+let focusReturn: { el: HTMLElement } | null = null;
+
+/** The element a guard's prompt holds focus for: from the ask until that prompt
+ *  has finished closing, the one it hands focus back to. Null when no guard
+ *  prompt is up, and once focus sits outside the prompt, which then hands
+ *  nothing back. */
+export function discardPromptReturnsTo(): HTMLElement | null {
+  if (focusReturn === null) return null;
+  const inPrompt = document.activeElement?.closest(`[${CONFIRM_POPUP_ATTR}]`);
+  return inPrompt || focusIsLost() ? focusReturn.el : null;
+}
+
+// Subscribes for itself: the guard that asked can unmount before its prompt has
+// closed. Dropping the entry then also lets the element go.
+function trackFocusReturn(request: ConfirmRequest | null, el: HTMLElement) {
+  const entry = { el };
+  focusReturn = entry;
+  let answeredAt: number | null = null;
+  const stop = useConfirm.subscribe((s) => {
+    if (s.request === request) return;
+    // A prompt answered before its popup drew never completes a close.
+    if (document.querySelector(`[${CONFIRM_POPUP_ATTR}]`) !== null) {
+      answeredAt ??= s.closesCompleted;
+      if (s.request === null && s.closesCompleted === answeredAt) return;
+    }
+    stop();
+    if (focusReturn === entry) focusReturn = null;
+  });
+}
 
 /**
  * Asks before a user close drops typed text: Escape, the corner X, a backdrop
@@ -263,10 +299,13 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
       "body" in prompt && prompt.body.trim() !== "" ? prompt.body : null;
     const asked = session.current;
     const focused = document.activeElement;
+    // Asked while an earlier prompt still closes over focus, it hands back what
+    // that one would have.
     const returnTo =
-      focused instanceof HTMLElement && focused !== document.body
+      discardPromptReturnsTo() ??
+      (focused instanceof HTMLElement && focused !== document.body
         ? focused
-        : null;
+        : null);
     const answer = useConfirm.getState().ask({
       title: copy.title,
       body: sending ?? own ?? copy.body,
@@ -279,6 +318,7 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
     });
     const request = useConfirm.getState().request;
     mine.current = request;
+    if (returnTo !== null) trackFocusReturn(request, returnTo);
     void answer.then((ok) => {
       if (mine.current === request) {
         mine.current = null;
@@ -342,6 +382,9 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
     if (timer.current !== null) clearTimeout(timer.current);
     timer.current = null;
     withdraw();
+    // The session check voids the late answer, so nothing waits for it.
+    mine.current = null;
+    deciding.current = false;
   };
 
   return { onOpenChange, requestClose, abandon };

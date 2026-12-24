@@ -51,6 +51,7 @@ import { Radio, RadioGroup } from "@/components/ui/radio-group";
 import { Separator } from "@/components/ui/separator";
 import {
   ADDING_DISCARD_BODY,
+  discardPromptReturnsTo,
   useDiscardGuard,
 } from "@/components/use-discard-guard";
 import { DegradedListNotice } from "@/features/conversations/ConversationListPanel";
@@ -2600,7 +2601,11 @@ function RenderedDiff({
       focusLeft &&
       root !== null &&
       landInteractive.current &&
-      (active === null || active === document.body || !active.isConnected)
+      (active === null ||
+        active === document.body ||
+        !active.isConnected ||
+        // Still in a discard prompt, whose return target went with the rows.
+        discardPromptReturnsTo()?.isConnected === false)
     )
       root.focus({ preventScroll: true });
   }, [keep, diffFile, drawn, shownRecord]);

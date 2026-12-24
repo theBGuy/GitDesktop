@@ -35,7 +35,7 @@ import { type ReviewDraft, useReviewDrafts } from "@/lib/pulls/review-drafts";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
-import { useConfirm } from "@/lib/stores/confirm";
+import { CONFIRM_POPUP_ATTR, useConfirm } from "@/lib/stores/confirm";
 import { toastError } from "@/lib/toast";
 import { stubCanvas } from "./canvas-stub";
 import { holdExitAnimations } from "./hold-exit-animations";
@@ -1539,6 +1539,286 @@ describe("an open comment's lines", () => {
         next.text === undefined
           ? waitFor(() => expect(drawnLayout()).toBe(next.layout))
           : expectDrawn("other 1");
+      /** The two prompts over a comment on line 5. */
+      const ASKS = [
+        { asks: 'the "+" question', ask: () => press(3) },
+        {
+          asks: "the box's own Escape prompt",
+          ask: async () => {
+            fireEvent.keyDown(box(), { key: "Escape" });
+            await flush();
+          },
+        },
+      ] as const;
+      const boxNow = () =>
+        document.querySelector<HTMLTextAreaElement>(
+          'textarea[aria-label^="Comment on "]',
+        );
+      const promptFocused = () =>
+        waitFor(() =>
+          expect(prompts()[0]?.contains(document.activeElement)).toBe(true),
+        );
+      /** Writes on line 5 with the caret at the start, then asks. */
+      async function askOver(ask: () => Promise<void>) {
+        const show = await mount({ layout });
+        await press(5);
+        type("mine");
+        const field = box();
+        field.focus();
+        field.setSelectionRange(0, 0);
+        await ask();
+        await promptFocused();
+        return { show, field };
+      }
+      /** A new box in place of `field` holds focus, its caret after the text. */
+      function expectRefocused(field: HTMLElement) {
+        const now = boxNow();
+        expect(now).not.toBeNull();
+        expect(now).not.toBe(field);
+        expect(now).toHaveFocus();
+        expect(now).toHaveValue("mine");
+        expect([now?.selectionStart, now?.selectionEnd]).toEqual([4, 4]);
+      }
+
+      it.each(
+        ASKS.flatMap((of) =>
+          REPLACED.flatMap(({ by, next }) =>
+            [false, true].map((held) => ({ ...of, by, next, held })),
+          ),
+        ),
+      )(
+        "$by under $asks puts focus in the new box, its exit held: $held",
+        async ({ ask, next, held }) => {
+          const { show, field } = await askOver(ask);
+          const exit = held ? holdExitAnimations() : null;
+          await show(next);
+          await expectReplaced(next);
+          expectRefocused(field);
+          if (exit !== null) {
+            expect(prompts()).toHaveLength(1);
+            await act(async () => exit.release());
+          }
+          await waitFor(() => expect(prompts()).toEqual([]));
+          await flush();
+          expectRefocused(field);
+        },
+      );
+
+      it.each(REPLACED)(
+        "$by while a confirmed prompt still closes puts focus in the new box",
+        async ({ next }) => {
+          const { show, field } = await askOver(() => press(3));
+          const exit = holdExitAnimations();
+          fireEvent.click(button("Discard comment"));
+          await flush();
+          await show(next);
+          await expectReplaced(next);
+          expectRefocused(field);
+          await act(async () => exit.release());
+          await waitFor(() => expect(prompts()).toEqual([]));
+          await act(() => new Promise((resolve) => setTimeout(resolve, 5)));
+          expectRefocused(field);
+        },
+      );
+
+      it("rows replaced under a prompt asked while another still closed over focus: the new box has focus", async () => {
+        const { show, field } = await askOver(() => press(3));
+        const exit = holdExitAnimations();
+        fireEvent.click(button("Keep editing"));
+        await flush();
+        expect(prompts()[0].contains(document.activeElement)).toBe(true);
+        fireEvent.click(screen.getByText("Cancel"));
+        await flush();
+        expect(useConfirm.getState().request).not.toBeNull();
+        await show({ layout, text: NEXT });
+        await expectDrawn("other 1");
+        expectRefocused(field);
+        await act(async () => exit.release());
+        await waitFor(() => expect(prompts()).toEqual([]));
+        expectRefocused(field);
+      });
+
+      it("rows replaced twice while one prompt closes: the last box has focus", async () => {
+        const { show, field } = await askOver(() => press(3));
+        const exit = holdExitAnimations();
+        await show({ layout, text: NEXT });
+        await expectDrawn("other 1");
+        const second = boxNow() as HTMLElement;
+        await show({ layout: other, text: NEXT });
+        await waitFor(() => expect(drawnLayout()).toBe(other));
+        expect(boxNow()).not.toBe(field);
+        expectRefocused(second);
+        await act(async () => exit.release());
+        await waitFor(() => expect(prompts()).toEqual([]));
+        expectRefocused(second);
+      });
+
+      it.each(ASKS)(
+        "another pull request's rows under $asks put focus on the diff's group",
+        async ({ ask }) => {
+          const { show } = await askOver(ask);
+          await show({ layout, scope: "pr-8", number: 8 });
+          const group = document.querySelector(
+            `[role="group"][aria-label="Diff of ${PATH}"]`,
+          );
+          expect(group).toHaveFocus();
+          await waitFor(() => expect(prompts()).toEqual([]));
+          await flush();
+          expect(composers()).toEqual([]);
+          expect(group).toHaveFocus();
+        },
+      );
+
+      it("rows replaced under a prompt its Cancel asked put focus on the diff's group", async () => {
+        const { show } = await askOver(async () => {
+          button("Cancel").focus();
+          fireEvent.click(button("Cancel"));
+          await flush();
+        });
+        await show({ layout, text: NEXT });
+        await expectDrawn("other 1");
+        await waitFor(() => expect(prompts()).toEqual([]));
+        await flush();
+        expect(boxNow()).toHaveValue("mine");
+        expect(
+          screen.getByRole("group", { name: `Diff of ${PATH}` }),
+        ).toHaveFocus();
+      });
+
+      const promptPopup = () =>
+        document.querySelector(`[${CONFIRM_POPUP_ATTR}]`);
+      /** An input outside the diff, in an element of `role` when given. */
+      function outsideInput(role: string | null = null) {
+        const elsewhere = document.createElement("div");
+        if (role !== null) elsewhere.setAttribute("role", role);
+        document.body.append(elsewhere);
+        onTestFinished(() => elsewhere.remove());
+        return elsewhere.appendChild(document.createElement("input"));
+      }
+      it.each([
+        { where: "the page", role: null },
+        { where: "another dialog", role: "dialog" },
+      ])(
+        "focus moved to $where while the prompt closes stays there as the rows are replaced",
+        async ({ role }) => {
+          const { show } = await askOver(() => press(3));
+          const field = outsideInput(role);
+          const exit = holdExitAnimations();
+          fireEvent.click(button("Keep editing"));
+          await flush();
+          field.focus();
+          await show({ layout, text: NEXT });
+          await expectDrawn("other 1");
+          expect(boxNow()).toHaveValue("mine");
+          expect(field).toHaveFocus();
+          await act(async () => exit.release());
+          await waitFor(() => expect(promptPopup()).toBeNull());
+          await flush();
+          expect(field).toHaveFocus();
+        },
+      );
+
+      it("focus in another dialog opened over the unanswered prompt stays there as the rows are replaced", async () => {
+        const { show } = await askOver(() => press(3));
+        const field = outsideInput("dialog");
+        field.focus();
+        expect(field).toHaveFocus();
+        await show({ layout, text: NEXT });
+        await expectDrawn("other 1");
+        expect(boxNow()).toHaveValue("mine");
+        expect(field).toHaveFocus();
+        await waitFor(() => expect(promptPopup()).toBeNull());
+        await flush();
+        expect(field).toHaveFocus();
+      });
+
+      it.each(
+        [
+          {
+            closes: 'an add landing under the "+" question',
+            openAndClose: async () => {
+              const { land } = await sendHeld();
+              await press(3);
+              await promptFocused();
+              await land();
+            },
+          },
+          {
+            closes: "an add landing with focus in its field",
+            openAndClose: async () => {
+              const { land } = await sendHeld();
+              box().focus();
+              await land();
+            },
+          },
+          {
+            closes: "Escape while empty",
+            openAndClose: async () => {
+              await press(5);
+              box().focus();
+              fireEvent.keyDown(box(), { key: "Escape" });
+              await flush();
+            },
+          },
+        ].flatMap((of) => REPLACED.map((by) => ({ ...of, ...by }))),
+      )(
+        "after a box closed by $closes, $by leaves focus outside the next box on its line",
+        async ({ openAndClose, next }) => {
+          const show = await mount({ layout });
+          await openAndClose();
+          await expectComposers();
+          await waitFor(() => expect(prompts()).toEqual([]));
+          await flush();
+          await press(5);
+          type("mine");
+          const field = box();
+          const outside = outsideInput();
+          outside.focus();
+          await show(next);
+          await expectReplaced(next);
+          expect(boxNow()).not.toBe(field);
+          expect(boxNow()).toHaveValue("mine");
+          expect(outside).toHaveFocus();
+        },
+      );
+
+      const askElsewhere = () => {
+        // The store outlives the test, and so would a prompt left up in it.
+        onTestFinished(() =>
+          act(async () => useConfirm.getState().answer(false)),
+        );
+        return act(async () => {
+          void useConfirm
+            .getState()
+            .ask({ title: "Other", body: "Body.", confirmLabel: "Go" });
+        });
+      };
+      it.each([
+        { over: "the box", ask: askElsewhere },
+        {
+          over: "the box's own prompt",
+          ask: async () => {
+            await ASKS[1].ask();
+            await promptFocused();
+            await askElsewhere();
+          },
+        },
+      ])(
+        "rows replaced under another caller's prompt over $over leave focus in it",
+        async ({ ask }) => {
+          const { show, field } = await askOver(ask);
+          expect(prompts()[0]).toHaveTextContent("Other");
+          await show({ layout, text: NEXT });
+          await expectDrawn("other 1");
+          expect(boxNow()).not.toBe(field);
+          expect(boxNow()).toHaveValue("mine");
+          expect(prompts()).toHaveLength(1);
+          expect(prompts()[0].contains(document.activeElement)).toBe(true);
+          await act(async () => useConfirm.getState().answer(false));
+          await waitFor(() => expect(prompts()).toEqual([]));
+        },
+      );
+
       /** The question went, the box did not, and the next "+" asks afresh. */
       async function expectWithdrawn() {
         await waitFor(() => expect(prompts()).toEqual([]));

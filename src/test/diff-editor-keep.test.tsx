@@ -2146,6 +2146,41 @@ describe("round zero: held builds, record moves, hidden tabs and refocus", () =>
   });
 });
 
+describe("a control of an anchor row focused as its tab hides, no editor open", () => {
+  it.each([
+    {
+      control: "a labelled one",
+      name: "Comment actions",
+      lands: () => screen.getByRole("button", { name: "Comment actions" }),
+      on: "it",
+    },
+    {
+      control: "an unlabelled one",
+      name: "Reply…",
+      lands: () => screen.getByRole("group", { name: `Diff of ${PATH}` }),
+      on: "the diff's group",
+    },
+  ])("$control: the show puts focus on $on", async ({ name, lands }) => {
+    const { rerender } = render(view({ narrow: true, scope: SCOPE }));
+    const control = await screen.findByRole("button", { name });
+    control.focus();
+    expect(control).toHaveFocus();
+    await act(async () =>
+      rerender(view({ narrow: true, scope: SCOPE, active: false })),
+    );
+    await settle();
+    // A browser drops focus from an element it hides. jsdom keeps it there and
+    // ignores a blur, so it goes with a control that leaves the page.
+    const leaving = document.body.appendChild(document.createElement("input"));
+    leaving.focus();
+    leaving.remove();
+    expect(document.body).toHaveFocus();
+    await act(async () => rerender(view({ narrow: true, scope: SCOPE })));
+    await settle();
+    expect(lands()).toHaveFocus();
+  });
+});
+
 describe("B5: rows a rebuild's whole-file reads are still building", () => {
   it("hold the commit comment with the loading reason, then catch up and post", async () => {
     writes.commit.mockClear();

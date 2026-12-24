@@ -4,6 +4,7 @@
   afterwards. This covers **Changes**, **History**, **Compare**, pull requests
   and agent sessions. A comment you're writing stays on the lines you chose,
   even if you drag across others or resize the window, and starting another one
-  asks before discarding what you've typed. If a diff in **Changes** ever
-  crashes, only its pane shows an error, with **Try again**, and the rest of
-  the app keeps working.
+  asks before discarding what you've typed. Resizing the window leaves your
+  cursor where you were typing, in a comment or elsewhere. If a diff in
+  **Changes** ever crashes, only its pane shows an error, with **Try again**,
+  and the rest of the app keeps working.

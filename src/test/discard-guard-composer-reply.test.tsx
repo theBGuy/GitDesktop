@@ -243,6 +243,41 @@ describe("a kept thread Reply across a rebuild of its rows", () => {
     expect(box()).toHaveValue("Kept through it");
   });
 
+  it("rebuilt under its prompt, the box takes focus back and keeps it", async () => {
+    const { user, remount } = mount(true);
+    const field = await openReply(user);
+    await user.type(field, "Kept through it");
+    // The prompt is asked with focus still in the field.
+    fireEvent.click(cancel());
+    await waitFor(() =>
+      expect(prompts()[0]?.contains(document.activeElement)).toBe(true),
+    );
+    remount("2");
+    const rebuilt = box();
+    expect(rebuilt).not.toBe(field);
+    expect(rebuilt).toHaveFocus();
+    expect(rebuilt?.selectionStart).toBe("Kept through it".length);
+    await waitFor(() => expect(prompts()).toHaveLength(0));
+    expect(rebuilt).toHaveFocus();
+    expect(rebuilt).toHaveValue("Kept through it");
+  });
+
+  it("rebuilt under its prompt, a labelled control that had focus takes it back", async () => {
+    const { user, remount } = mount(true);
+    await user.type(await openReply(user), "Kept through it");
+    const bold = screen.getByRole("button", { name: /^Bold/ });
+    bold.focus();
+    fireEvent.click(cancel());
+    await waitFor(() =>
+      expect(prompts()[0]?.contains(document.activeElement)).toBe(true),
+    );
+    remount("2");
+    await waitFor(() => expect(prompts()).toHaveLength(0));
+    const twin = screen.getByRole("button", { name: /^Bold/ });
+    expect(twin).not.toBe(bold);
+    expect(twin).toHaveFocus();
+  });
+
   it("Discard comment forgets its record: the rebuilt row shows no Reply box", async () => {
     const { user, remount } = mount(true);
     const field = await openReply(user);

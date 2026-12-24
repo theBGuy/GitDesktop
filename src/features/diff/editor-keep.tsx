@@ -8,6 +8,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { discardPromptReturnsTo } from "@/components/use-discard-guard";
 import { focusIsLost } from "@/lib/focus-lost";
 import { patchLines } from "@/lib/git/diff-split";
 import { useLatestRef } from "@/lib/use-latest-ref";
@@ -273,7 +274,7 @@ export function createEditorKeep() {
     for (const l of listeners) l();
   };
   // A release no rows replacement claimed by the end of its commit is an
-  // editor that went away by itself.
+  // editor that went away by itself, and a text field's mark went with it.
   const sweep = () => {
     sweepQueued = false;
     focusLeft = false;
@@ -286,6 +287,11 @@ export function createEditorKeep() {
         dropped = true;
       }
     if (dropped) notify();
+  };
+  const queueSweep = () => {
+    if (sweepQueued) return;
+    sweepQueued = true;
+    queueMicrotask(sweep);
   };
   return {
     subscribe(listener: () => void) {
@@ -350,10 +356,7 @@ export function createEditorKeep() {
       if (records.get(r.key) !== r || r.state !== "claimed") return;
       r.state = "released";
       r.focus = rowFocus.get(rowKeyOf(r.kind, r.side, r.line)) ?? null;
-      if (!sweepQueued) {
-        sweepQueued = true;
-        queueMicrotask(sweep);
-      }
+      queueSweep();
       notify();
     },
     write(r: KeptToken, text: string) {
@@ -376,16 +379,22 @@ export function createEditorKeep() {
     /** A row unmounting with focus in it: the focused text field's mark
      *  (label, keep id, place) goes to the editors it releases next, and a
      *  focused control's to the row's next mount, to refocus it on a restore.
-     *  An element without an `aria-label` is not recorded. */
+     *  An element without an `aria-label` is not recorded. Focus a discard
+     *  prompt holds counts as on the element it would hand it back to. */
     noteRowLeaving(rowKey: string, node: HTMLElement | null) {
-      const active = document.activeElement;
+      const active = discardPromptReturnsTo() ?? document.activeElement;
       if (node === null || active === null || !node.contains(active)) return;
       focusLeft = true;
       const label = active.getAttribute("aria-label");
       if (label === null || !(active instanceof HTMLElement)) return;
       const mark = markOf(node, active, label);
-      if (active instanceof HTMLTextAreaElement) rowFocus.set(rowKey, mark);
-      else rowControl.set(rowKey, mark);
+      if (active instanceof HTMLTextAreaElement) {
+        rowFocus.set(rowKey, mark);
+        // An editor that forgot its record releases nothing, which would leave
+        // the mark to the next one here. A control's mark waits for the row: a
+        // tab hide leaves it to the show.
+        queueSweep();
+      } else rowControl.set(rowKey, mark);
     },
     takePendingFocus(rowKey: string): FocusMark | null {
       const mark = pendingFocus.get(rowKey) ?? null;
@@ -565,7 +574,7 @@ export function KeptRow({
       node !== null &&
       control !== null &&
       interactive.current &&
-      focusIsLost()
+      (focusIsLost() || discardPromptReturnsTo()?.isConnected === false)
     )
       findMark(node, control, false)?.focus({ preventScroll: true });
     return () => keep.noteRowLeaving(rowKey, node);

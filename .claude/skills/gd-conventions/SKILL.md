@@ -2756,12 +2756,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   editor's keep id, so a restore refocuses that comment's field or the control
   that had focus (its Comment actions menu, a pending draft's Edit), never a
   same-labelled one of another comment in the row. A control is recorded only
-  by its `aria-label`, so each of these carries one. While an editor holds
-  rows or an arm, the pane draws one held paint, data only (the comment above
-  DiffContent's `armHeld`): a `DiffLineAnchor` is a placement (side, line,
-  `items`, editor `ids`, compared by value), and its body comes from the
-  host's `renderAnchor`, passed straight through and read live by each row,
-  never stored (an `Assert<IsData<…>>` beside each held type, from
+  by its `aria-label`, so each of these carries one. Focus a guard's discard
+  prompt holds counts as on the element the prompt hands it back to
+  (`discardPromptReturnsTo`), so a rebuild under the prompt refocuses the same
+  way. While an editor holds rows or an arm, the pane draws one held paint, data
+  only (the comment above DiffContent's `armHeld`): a `DiffLineAnchor` is a
+  placement (side, line, `items`, editor `ids`, compared by value), and its body
+  comes from the host's `renderAnchor`, passed straight through and read live by
+  each row, never stored (an `Assert<IsData<…>>` beside each held type, from
   `src/features/diff/held-data.ts`, fails `tsc -b` when anything reachable
   from it is or may be callable, an optional member, a union constituent or a
   member declared beside an index signature included; out of its reach, and
