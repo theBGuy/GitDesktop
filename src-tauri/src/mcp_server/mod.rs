@@ -611,6 +611,9 @@ fn cap_head(s: String, max: usize) -> String {
     format!("{}\n\n…[truncated]", &s[..end])
 }
 
+/// The marker in front of a log cut to its tail.
+const TAIL_CUT_MARK: &str = "…[truncated]\n\n";
+
 /// Truncates a string to at most `max` bytes, keeping the **tail** (char-boundary
 /// safe) and prepending a marker. For CI logs, where the failure is near the end.
 fn cap_tail(s: String, max: usize) -> String {
@@ -621,7 +624,7 @@ fn cap_tail(s: String, max: usize) -> String {
     while !s.is_char_boundary(start) {
         start += 1;
     }
-    format!("…[truncated]\n\n{}", &s[start..])
+    format!("{TAIL_CUT_MARK}{}", &s[start..])
 }
 
 /// Max review-thread `diffHunk` lines surfaced by `list_pull_request_comments`

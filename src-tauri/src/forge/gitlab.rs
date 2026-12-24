@@ -14975,7 +14975,7 @@ fn tail_cap(text: String, cap: usize) -> String {
 
 /// Clean a GitLab job trace into the plain text the log viewer expects: drop
 /// GitLab's `section_start/end:<ts>:<name>` fold markers, ANSI CSI escapes, and
-/// carriage returns — runner-formatting noise the GitHub `--log` path never emits.
+/// carriage returns.
 fn clean_trace(raw: &str) -> String {
     // 1. Drop the markers FIRST, while the CR GitLab puts after the section name
     //    still delimits it from the visible content. (Stripping CRs first would
@@ -15013,27 +15013,9 @@ fn clean_trace(raw: &str) -> String {
     }
     without_markers.push_str(rest);
 
-    // 2. Strip ANSI CSI escapes (ESC `[` … final byte 0x40–0x7E) and carriage returns.
-    let mut out = String::with_capacity(without_markers.len());
-    let mut it = without_markers.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\u{1b}' {
-            if it.peek() == Some(&'[') {
-                it.next();
-                for n in it.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&n) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if c == '\r' {
-            continue;
-        }
-        out.push(c);
-    }
-    out
+    // 2. Strip ANSI escapes and carriage returns. Escapes go first, so a CR inside
+    //    one can't end it early.
+    crate::forge::strip_ansi_escapes(&without_markers).replace('\r', "")
 }
 
 /// A GitLab pipeline as `glab api …/pipelines` returns it (list + detail core).

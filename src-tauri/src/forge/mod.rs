@@ -495,6 +495,28 @@ pub(crate) const FORK_POLL_DELAY: std::time::Duration = std::time::Duration::fro
 /// `/forks` endpoint can't sort by push date).
 pub(crate) const FORK_LIST_CAP: usize = 10;
 
+/// `text` without ANSI CSI escapes (ESC `[` … final byte 0x40–0x7E). An ESC that
+/// opens no sequence is dropped on its own.
+pub(crate) fn strip_ansi_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            if it.peek() == Some(&'[') {
+                it.next();
+                for n in it.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&n) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Cap a README body at [`README_CAP`] bytes, truncating on a UTF-8 `char`
 /// boundary (never mid code-point).
 pub(crate) fn cap_readme(body: &str) -> String {

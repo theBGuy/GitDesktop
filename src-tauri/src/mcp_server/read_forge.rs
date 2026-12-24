@@ -16,7 +16,7 @@ use rmcp::{schemars, tool, tool_router, ErrorData as McpError};
 use super::{
     app_err, cap_head, cap_hunk_lines, cap_tail, json_result, json_result_untrusted,
     text_result_untrusted, GitDesktopMcp, JobIdArg, NumberArg, RunIdArg, GH_TEXT_MAX_BYTES,
-    HUNK_MAX_LINES,
+    HUNK_MAX_LINES, TAIL_CUT_MARK,
 };
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -61,6 +61,12 @@ struct IssueListArgs {
     /// Max issues to return. Omit for the provider default (GitHub ~30; GitLab a full page).
     #[serde(default)]
     limit: Option<u32>,
+}
+
+/// A run's failed-step logs under this server's cap, still naming the job a cut
+/// GitHub log starts in.
+fn cap_failed_logs(logs: String) -> String {
+    crate::github::actions::cap_run_log(logs, GH_TEXT_MAX_BYTES, TAIL_CUT_MARK)
 }
 
 /// Default for `PrCommentsArgs::include_diff_hunk`: include the (capped) hunk.
@@ -1011,7 +1017,7 @@ impl GitDesktopMcp {
             crate::forge::forge_ci_run_failed_logs(self.repo.clone(), args.run_id.as_string())
                 .await
                 .map_err(app_err)?;
-        text_result_untrusted(cap_tail(logs, GH_TEXT_MAX_BYTES))
+        text_result_untrusted(cap_failed_logs(logs))
     }
 
     #[tool(
@@ -1279,6 +1285,29 @@ fn assignable_users_blocks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recut_run_log_still_names_its_job() {
+        let heading = "===== Job: build =====\n";
+        let body = "line\n".repeat(GH_TEXT_MAX_BYTES / 5);
+        // As the app's own cut hands it over: its marker, the heading, the tail.
+        let cut = cap_failed_logs(format!("…(earlier output truncated)\n{heading}{body}"));
+        let tail = cut
+            .strip_prefix(TAIL_CUT_MARK)
+            .and_then(|rest| rest.strip_prefix(heading))
+            .expect("the marker, then the job heading");
+        assert!(body.ends_with(tail));
+        assert_eq!(heading.len() + tail.len(), GH_TEXT_MAX_BYTES);
+
+        let short = format!("{heading}ok\n");
+        assert_eq!(cap_failed_logs(short.clone()), short);
+        // Another forge's log carries no such heading.
+        let other = format!("===== build =====\n{body}");
+        assert_eq!(
+            cap_failed_logs(other.clone()),
+            cap_tail(other, GH_TEXT_MAX_BYTES)
+        );
+    }
 
     #[test]
     fn forge_user_list_mcp_blocks_keep_the_array_and_add_the_note_only_when_truncated() {
