@@ -5,6 +5,8 @@ use serde_json::{json, Map, Value};
 /// How much of a tool's arguments a request shows, and of one of them at the least.
 const SHOWN_ARGUMENTS: usize = 2_000;
 const SHOWN_OF_ONE: usize = 80;
+/// Of a file's name in a title. The request shows it whole.
+const NAME_CHARACTERS: usize = 80;
 
 /// A tool's arguments for a request; `None` = it has none. Too long, each is shortened by itself
 /// and says how much is missing, so a long one never hides the one after it.
@@ -33,6 +35,15 @@ pub(super) fn shown_arguments(arguments: &Value) -> Option<String> {
     };
     let shown: Map<String, Value> = given.iter().map(one).collect();
     Some(Value::Object(shown).to_string())
+}
+
+/// What a request would do to one file, for its title. `None` = the path ends in no name.
+pub(super) fn to_one_file(verb: &str, path: &str) -> Option<String> {
+    let name = path.rsplit(['/', '\\']).find(|name| !name.is_empty())?;
+    Some(match name.char_indices().nth(NAME_CHARACTERS) {
+        Some((end, _)) => format!("{verb} {}…", &name[..end]),
+        None => format!("{verb} {name}"),
+    })
 }
 
 fn as_text(value: &Value) -> String {

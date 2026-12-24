@@ -113,7 +113,7 @@ fn cases() -> Vec<Case> {
             json!({ "kind": "edit" }),
             json!({ "kind": "edit", "locations": at(r"C:\work\app\a.txt") }),
             "edit",
-            "Copilot wants to edit files",
+            "Copilot wants to edit a.txt",
             None,
             file,
         ),
@@ -122,7 +122,7 @@ fn cases() -> Vec<Case> {
             json!({ "name": "edit_file" }),
             json!({ "locations": at("/C:/work/app/sub/a.txt") }),
             "edit",
-            "Antigravity wants to edit files",
+            "Antigravity wants to edit a.txt",
             None,
             file,
         ),
@@ -223,7 +223,7 @@ fn cases() -> Vec<Case> {
             json!({ "kind": "other", "title": "web-build" }),
             json!({ "kind": "edit", "title": "build", "locations": at("a") }),
             "edit",
-            "Copilot wants to edit files",
+            "Copilot wants to edit a",
             None,
             file,
         ),
@@ -879,6 +879,7 @@ async fn a_patch_over_a_file_that_is_there_says_so() {
 fn an_edit_shows_every_file_it_touches() {
     let diff = |path: &str| json!({ "type": "diff", "path": path, "newText": "x" });
     let at = |path: &str| json!({ "path": path });
+    let long = format!("Copilot wants to edit {}…", "n".repeat(80));
     let one = Some("Allow edits to this file for this session");
     let some = Some("Allow edits to these files for this session");
     for (tool, call, paths, title, session) in [
@@ -909,14 +910,14 @@ fn an_edit_shows_every_file_it_touches() {
             json!({ "kind": "edit", "locations": [at("/C:/work/app/a")] }),
             json!({ "kind": "edit", "content": [diff("a"), diff("C:/work/app/a")] }),
             json!(["C:/work/app/a"]),
-            "Copilot wants to edit files",
+            "Copilot wants to edit a",
             one,
         ),
         (
             json!({ "kind": "delete", "locations": [at("a")] }),
             json!({ "kind": "edit" }),
             json!(["a (deleted)"]),
-            "Copilot wants to delete files",
+            "Copilot wants to delete a",
             None,
         ),
         (
@@ -930,8 +931,30 @@ fn an_edit_shows_every_file_it_touches() {
             json!({ "kind": "move" }),
             json!({ "kind": "move", "locations": [at("a"), at("b")] }),
             json!(["a (moved to b)"]),
-            "Copilot wants to move a file",
+            "Copilot wants to move a",
             None,
+        ),
+        // What a patch does to the file counts, not the name of the tool.
+        (
+            json!({ "kind": "edit" }),
+            json!({ "kind": "edit", "rawInput": { "patch": "*** Begin Patch\n*** Delete File: src/a.rs\n*** End Patch" } }),
+            json!(["src/a.rs (deleted)"]),
+            "Copilot wants to delete a.rs",
+            None,
+        ),
+        (
+            json!({ "kind": "edit" }),
+            json!({ "kind": "edit", "rawInput": { "patch": "*** Begin Patch\n*** Update File: a\n*** Move to: b\n@@\n-x\n+y\n*** End Patch" } }),
+            json!(["a (moved to b)"]),
+            "Copilot wants to move a",
+            None,
+        ),
+        (
+            json!({ "kind": "edit" }),
+            json!({ "kind": "edit", "locations": [at(&"n".repeat(81))] }),
+            json!(["n".repeat(81)]),
+            long.as_str(),
+            one,
         ),
     ] {
         let mut talk = talk(Agent::Copilot, Access::Edit, Permission::AskAll);
@@ -1125,7 +1148,7 @@ fn a_request_that_does_more_than_its_tool() {
             Agent::Antigravity,
             json!({ "name": "a_new_tool", "title": "x" }),
             json!({ "kind": "edit", "locations": [{ "path": "a" }] }),
-            "Antigravity wants to edit files",
+            "Antigravity wants to edit a",
             None,
         ),
         (
@@ -1271,9 +1294,10 @@ fn an_edit_shows_the_files_of_its_input_and_its_patch() {
         let events = ask(&mut talk, tool, call.clone());
         let shown = request(&events);
         assert_eq!(shown["paths"], paths, "{call}");
-        let title = match inside {
-            true => "Copilot wants to edit files",
-            false => "Copilot wants to edit a file outside this folder",
+        let title = match (inside, &paths.as_array().unwrap()[..]) {
+            (true, [one]) => &format!("Copilot wants to edit {}", one.as_str().unwrap()),
+            (true, _) => "Copilot wants to edit files",
+            (false, _) => "Copilot wants to edit a file outside this folder",
         };
         assert_eq!(shown["title"], title, "{call}");
         assert_eq!(offers(shown).contains(&"session"), session, "{call}");

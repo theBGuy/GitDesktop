@@ -37,7 +37,7 @@ import { useCutOff } from "@/features/agent/store/use-cut-off";
 import { type Keeping, useKeep } from "@/features/agent/store/use-keep";
 import { rowStatus } from "@/features/agent/words/status";
 import { END_HOLD_REASON, endHoldText } from "@/features/agent/words/timeline";
-import { pickSession } from "./pick";
+import { pickFound } from "./pick";
 
 const HOUR = 3_600_000;
 const MONDAY = 1;
@@ -137,10 +137,13 @@ function KeepItems({
 /** What can be done to one session from the list. */
 export function RowMenuItems({
   summary,
+  foundId,
   now,
   waitClosed,
 }: {
   summary: SessionSummary;
+  /** The conversation beside it that the search found, as a click on the row takes it. */
+  foundId?: string;
   /** When the menu opened: an item never turns into its opposite under the pointer. */
   now: number;
   /** Resolves once the menu gave focus back, so a prompt that opens keeps its own. */
@@ -177,7 +180,7 @@ export function RowMenuItems({
     groupOf({ ...summary, settledAt: 0 }, now) !== "earlier";
   return (
     <>
-      <Item onClick={() => pickSession(id)}>Open</Item>
+      <Item onClick={() => pickFound(id, foundId)}>Open</Item>
       {canStop(summary) && (
         <Item held={taken} onClick={() => void stop(id)}>
           Stop

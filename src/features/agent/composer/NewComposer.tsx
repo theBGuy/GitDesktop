@@ -14,7 +14,7 @@ import {
   useAgentStore,
   useDraft,
 } from "@/features/agent/store";
-import { start, startAgain } from "@/features/agent/store/actions";
+import { pressHere, start, startAgain } from "@/features/agent/store/actions";
 import { hasContent } from "@/features/agent/store/drafts";
 import { editUnsent } from "@/features/agent/store/index";
 import {
@@ -31,12 +31,14 @@ import {
   SEND_AGAIN_HOLD,
 } from "@/features/agent/words/schedule";
 import { choicesHelp } from "@/features/agent/words/timeline";
+import { focusIsLost } from "@/lib/focus-lost";
 import {
   type ForgeProbe,
   forgeProbeState,
   useForgeStatus,
   useRemotes,
 } from "@/lib/git/queries";
+import { setLost } from "@/lib/settings/file-state";
 import { useUiStore } from "@/lib/stores/ui";
 import {
   ARIA_DISABLED_CLASS,
@@ -51,6 +53,7 @@ import { MessageBox, type MessageBoxHandle } from "./MessageBox";
 import { type ReferenceKind, useComposerMentions } from "./mention-source";
 import { LooserLine, PermissionPick } from "./Permission";
 import { say, sayHold, useBoxState, warns } from "./pending";
+import { endCorrected, inPlace, PLACE_LOST } from "./place";
 import { ScheduleList } from "./ScheduleList";
 import { SendButton } from "./SendButton";
 import {
@@ -58,6 +61,7 @@ import {
   notesFor,
   type StartPull,
   scheduleHold,
+  startNotes,
   whenHold,
 } from "./start-choices";
 import { composerState } from "./state";
@@ -110,6 +114,7 @@ export function NewComposer({
   useEffect(() => endScheduledLine, []);
   const boxHold = useBoxHold(key);
   const { notice, held } = useBoxState(key);
+  const retry = isolationNote?.retry;
   const goal = slash.acts(draft.text);
   const now = useRelativeNow();
   const isSaving = useWrite(key) !== undefined;
@@ -161,14 +166,63 @@ export function NewComposer({
     if (when) {
       // What the form says is what runs, whatever becomes the default until then.
       const mcpServers = shownServers(tools, choices.mcpServers);
-      void schedule(repoPath, { ...choices, mcpServers }, when, written);
+      void inPlace(
+        repoPath,
+        isolation,
+        setup.refreshSettings,
+        {
+          changed:
+            "You changed this before it was scheduled. Press Schedule again.",
+        },
+        () => schedule(repoPath, { ...choices, mcpServers }, when, written),
+      );
       return;
     }
-    void withNewestHead(repoPath, choices, (all, stillHere) =>
-      goal
-        ? start(repoPath, { ...all, goal: true }, goal.args, stillHere)
-        : start(repoPath, all, written, stillHere),
+    void inPlace(
+      repoPath,
+      isolation,
+      setup.refreshSettings,
+      {
+        press: pressHere,
+        changed: "You changed this before it started. Press Start again.",
+      },
+      (pressed) =>
+        withNewestHead(
+          repoPath,
+          choices,
+          (all, stillHere) =>
+            goal
+              ? start(repoPath, { ...all, goal: true }, goal.args, stillHere)
+              : start(repoPath, all, written, stillHere),
+          { pressed },
+        ),
     );
+  }
+
+  function sendAgain(rowId: string) {
+    void inPlace(
+      repoPath,
+      isolation,
+      setup.refreshSettings,
+      {
+        press: pressHere,
+        changed: "You changed this before it started. Press Send again.",
+      },
+      (pressed) =>
+        withNewestHead(
+          repoPath,
+          choices,
+          (all, stillHere) => startAgain(repoPath, all, rowId, stillHere),
+          { rowId, pressed },
+        ),
+    );
+  }
+
+  /** Its button goes with the reason, and the focus with it. */
+  async function lookAgain(retry: () => Promise<boolean>, from: Element) {
+    if (!(await retry())) return;
+    if (document.activeElement === from || focusIsLost())
+      inputRef.current?.focus();
   }
 
   function pickWhen(next: PickedWhen | undefined) {
@@ -227,13 +281,7 @@ export function NewComposer({
             }
             onSendAgain={(id) => {
               if (boxHold !== null) sayHold(key, boxHold);
-              else
-                void withNewestHead(
-                  repoPath,
-                  choices,
-                  (all, stillHere) => startAgain(repoPath, all, id, stillHere),
-                  id,
-                );
+              else sendAgain(id);
             }}
             onEdit={editRow}
           />
@@ -335,7 +383,14 @@ export function NewComposer({
                 ? (checkoutHold("container", workspace.mode) ?? undefined)
                 : READS_HERE
             }
-            onPick={(next) => pick({ isolation: next })}
+            onPick={(next) => {
+              pick({ isolation: next });
+              endCorrected(repoPath);
+              // The line about the lost settings was there, so this answers it for good:
+              // the default is what later sessions get. Any other place is this one's only.
+              if (next === "host" && isolationNote?.text === PLACE_LOST)
+                setLost(false);
+            }}
           />
           <PermissionPick
             agent={agent}
@@ -382,7 +437,7 @@ export function NewComposer({
           ) : null}
           {eachOnce([
             ...(edits && !setup.looser
-              ? notesFor(capabilities, permission)
+              ? startNotes(capabilities, permission)
               : []),
             ...(showsTools ? notesFor(capabilities, "mcp") : []),
           ]).map((note) => (
@@ -390,10 +445,20 @@ export function NewComposer({
           ))}
           {isolationNote ? (
             <PickLine strong={isolationNote.blocks}>
-              <span>{isolationNote.text}</span>
+              {isolationNote.once &&
+              isolationNote.text === (notice ?? held) ? null : (
+                <span>{isolationNote.text}</span>
+              )}
               {isolationNote.settings ? (
                 <LineButton onClick={() => openSettings("ai", "agent-sandbox")}>
                   Set up in Settings…
+                </LineButton>
+              ) : null}
+              {retry ? (
+                <LineButton
+                  onClick={(e) => void lookAgain(retry, e.currentTarget)}
+                >
+                  Try again
                 </LineButton>
               ) : null}
             </PickLine>

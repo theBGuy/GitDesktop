@@ -1599,14 +1599,7 @@ pub(crate) async fn container_shell_command(
 
     // Validate the ports before touching anything, so a bad spec fails before we
     // remove/start a container.
-    let mut port_args: Vec<String> = Vec::new();
-    let mut host_ports: Vec<u16> = Vec::new();
-    for spec in ports {
-        let (host, container) = parse_port_spec(spec)?;
-        port_args.push("-p".into());
-        port_args.push(format!("127.0.0.1:{host}:{container}"));
-        host_ports.push(host);
-    }
+    let (port_args, host_ports) = published_ports(ports)?;
 
     let workspace = ready_workspace(worktree_path).await?;
 
@@ -1630,6 +1623,24 @@ pub(crate) async fn container_shell_command(
         )
     };
     Ok((bin, args, tip))
+}
+
+/// The `-p` arguments for these specs, and the ports they take on this computer. An engine
+/// refuses to give one of those out twice.
+fn published_ports(specs: &[String]) -> AppResult<(Vec<String>, Vec<u16>)> {
+    let mut args = Vec::new();
+    let mut taken = Vec::new();
+    for spec in specs {
+        let (host, container) = parse_port_spec(spec)?;
+        if taken.contains(&host) {
+            return Err(AppError::InvalidArgument(format!(
+                "Port {host} is listed twice. List each port of this computer once."
+            )));
+        }
+        args.extend(["-p".to_string(), format!("127.0.0.1:{host}:{container}")]);
+        taken.push(host);
+    }
+    Ok((args, taken))
 }
 
 /// The `run …` argv of a test shell. `port_args` publish the user's chosen dev-server
@@ -2540,6 +2551,35 @@ mod tests {
         assert!(parse_port_spec("abc").is_err());
         assert!(parse_port_spec("5173:abc").is_err());
         assert!(parse_port_spec("").is_err());
+    }
+
+    /// Docker gives a port of this computer out once, whatever it leads to.
+    #[test]
+    fn a_port_of_this_computer_is_published_once() {
+        let of = |specs: &[&str]| {
+            let specs: Vec<String> = specs.iter().map(|one| one.to_string()).collect();
+            published_ports(&specs)
+        };
+        for (specs, port) in [
+            (vec!["5173", "5173"], 5173),
+            (vec!["5173:80", "3000", " 5173:81"], 5173),
+            (vec!["8080:80", "8080"], 8080),
+        ] {
+            match of(&specs) {
+                Err(AppError::InvalidArgument(why)) => assert_eq!(
+                    why,
+                    format!("Port {port} is listed twice. List each port of this computer once.")
+                ),
+                other => panic!("{specs:?}: {other:?}"),
+            }
+        }
+        let (args, taken) = of(&["5173", "5174:5173"]).unwrap();
+        assert_eq!(
+            args,
+            ["-p", "127.0.0.1:5173:5173", "-p", "127.0.0.1:5174:5173"]
+        );
+        assert_eq!(taken, [5173, 5174]);
+        assert_eq!(of(&[]).unwrap(), (Vec::new(), Vec::new()));
     }
 
     #[test]

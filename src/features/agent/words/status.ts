@@ -15,7 +15,6 @@ import {
 } from "@phosphor-icons/react";
 import type {
   Access,
-  ApprovalAction,
   Artifact,
   LastTurn,
   Outcome,
@@ -24,6 +23,7 @@ import type {
   RemovingBy,
   Request,
   SessionSummary,
+  WaitingFor,
 } from "@/features/agent/contract";
 import { type CutOff, cutOffOf, goalAsks } from "@/features/agent/store/groups";
 import type { PrAudit, PrAuditState } from "@/lib/pulls/audit";
@@ -85,11 +85,13 @@ const BUSY_NOTE: Record<BusyKind, string> = {
 export const busyText = (busy: BusyKind) => `${BUSY_NOTE[busy]}…`;
 
 const WAITING = "Waiting for you";
-const APPROVAL_NOTE: Record<ApprovalAction, string> = {
+type Wanted = Exclude<WaitingFor, "question">;
+const APPROVAL_NOTE: Record<Wanted, string> = {
   command: "Wants to run a command",
   edit: "Wants to change a file",
   network: "Wants to go online",
   mcp: "Wants to use a tool",
+  agent: "Wants to ask another agent",
   other: WAITING,
   unknown: WAITING,
 };
@@ -275,11 +277,12 @@ const OUTCOME_STATUS: Record<
   unknown: () => muted(CircleDashedIcon, "Finished"),
 };
 
-function approvalAction(
+function wantedOf(
   summary: SessionSummary,
   request: Request | undefined,
-): ApprovalAction {
-  if (request?.type === "approval") return request.action;
+): Wanted {
+  if (request?.type === "approval")
+    return request.asks ? "agent" : request.action;
   const { waitingFor } = summary;
   return waitingFor && waitingFor !== "question" ? waitingFor : "unknown";
 }
@@ -295,10 +298,7 @@ export function rowStatus(
   if (summary.heldElsewhere && phase !== "idle")
     return muted(AppWindowIcon, "Running in another window");
   if (approvals > 0)
-    return asking(
-      HandPalmIcon,
-      APPROVAL_NOTE[approvalAction(summary, request)],
-    );
+    return asking(HandPalmIcon, APPROVAL_NOTE[wantedOf(summary, request)]);
   const cutOff = cutOffOf(summary, busy);
   if (questions > 0)
     return asking(

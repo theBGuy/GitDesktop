@@ -12,11 +12,8 @@ use super::super::contract::{
 };
 use super::super::proposed::{self, OnDisk};
 use super::super::redact::{redact, Part, Secrets};
-use super::approvals::cut;
+use super::super::shown::to_one_file;
 use super::settings::Servers;
-
-/// Of a file's name in a title. The request shows it whole.
-const NAME_CHARACTERS: usize = 80;
 
 /// `Item::Tool`, as a type of its own so its fields can be filled in one at a time.
 #[derive(Clone)]
@@ -307,9 +304,7 @@ pub(super) fn edit_in_words(changes: &Value) -> Option<String> {
         (_, Value::Null) => "edit",
         _ => "move",
     };
-    let path = change["path"].as_str()?;
-    let name = path.rsplit(['/', '\\']).find(|name| !name.is_empty())?;
-    Some(format!("{verb} {}", cut(name, NAME_CHARACTERS)))
+    to_one_file(verb, change["path"].as_str()?)
 }
 
 /// Where `changes` put a file. Codex writes over what is there, and doesn't say so.

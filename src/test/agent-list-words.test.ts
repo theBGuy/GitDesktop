@@ -136,6 +136,25 @@ const CASES: Case[] = [
     asking("s", { waitingFor: "mcp" }),
   ],
   [
+    "Wants to ask another agent",
+    HandPalmIcon,
+    "warning",
+    asking("s", { waitingFor: "agent" }),
+  ],
+  [
+    "Wants to ask another agent",
+    HandPalmIcon,
+    "warning",
+    asking("s"),
+    {
+      request: {
+        type: "approval",
+        action: "mcp",
+        asks: { agent: "codex", task: "Look" },
+      } as Request,
+    },
+  ],
+  [
     "Waiting for you",
     HandPalmIcon,
     "warning",

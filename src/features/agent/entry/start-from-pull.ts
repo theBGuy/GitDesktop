@@ -172,13 +172,14 @@ async function runFromSession(
   source: StartSource,
   run: Run,
   isRow: boolean,
+  pressed?: () => boolean,
 ): Promise<boolean> {
   const { workspace } = choices;
   const key = newDraftKey(repoPath);
   if (workspace.mode !== "worktree" || reading.has(key)) return false;
   const draftNow = () => useAgentStore.getState().drafts[key];
   const before = draftNow();
-  const stillHere = pressHere();
+  const stillHere = pressed ?? pressHere();
   reading.add(key);
   const from = await newestCommit(repoPath, source)
     .catch(() => workspace.from)
@@ -200,18 +201,32 @@ export async function withNewestHead(
   repoPath: string,
   choices: StartChoices,
   run: Run,
-  /** The text above the box that is sent. Absent = what is in the box. */
-  rowId?: string,
+  {
+    rowId,
+    pressed,
+  }: {
+    /** The text above the box that is sent. Absent = what is in the box. */
+    rowId?: string;
+    /** `pressHere`'s answer, from a caller that waited since the press. */
+    pressed?: () => boolean;
+  } = {},
 ): Promise<boolean> {
   const pull = pullOf(choices.workspace);
   const source = sourceOf(choices.workspace);
   if (source)
-    return runFromSession(repoPath, choices, source, run, rowId !== undefined);
-  if (!pull) return run(choices);
+    return runFromSession(
+      repoPath,
+      choices,
+      source,
+      run,
+      rowId !== undefined,
+      pressed,
+    );
+  if (!pull) return run(choices, pressed);
   const key = newDraftKey(repoPath);
   const draftNow = () => useAgentStore.getState().drafts[key];
   const before = draftNow();
-  const stillHere = pressHere();
+  const stillHere = pressed ?? pressHere();
   // Also for a user who left and came back.
   const isSeen = () =>
     isAgentShown(repoPath) && useAgentStore.getState().activeId === null;

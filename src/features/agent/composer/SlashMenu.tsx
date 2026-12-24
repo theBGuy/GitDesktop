@@ -96,7 +96,9 @@ export function SlashMenu({
               role="option"
               tabIndex={-1}
               aria-selected={index === active}
-              onMouseDown={() => onPick(command)}
+              onMouseDown={(e) => {
+                if (e.button === 0) onPick(command);
+              }}
               onMouseMove={() => onHover(index)}
               className={cn(
                 "flex w-full min-w-0 items-baseline gap-1.5 px-2.5 py-1.5 text-left text-xs",

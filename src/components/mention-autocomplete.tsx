@@ -625,7 +625,8 @@ function MentionPopover({
               // mousedown (not click) so the textarea doesn't blur before the insert
               onMouseDown={(e) => {
                 e.preventDefault();
-                onPick(c);
+                // The side buttons go back and forward.
+                if (e.button === 0) onPick(c);
               }}
               onMouseMove={() => onHover(i)}
               className={cn(

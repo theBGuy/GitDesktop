@@ -7678,6 +7678,10 @@ pub(crate) async fn agent_session(
         else {
             return Ok(None);
         };
+        // A run of an app that was killed can still stand under this name, and the engine
+        // would refuse a second one. The hold keeps it from being a turn of this app's.
+        let name = crate::agent_sandbox::container_name(&session_id);
+        let _ = run_capture(&runtime, &["rm", "-f", &name], DETECT_TIMEOUT).await;
         let workspace = crate::agent_sandbox::ready_workspace(&worktree_path).await?;
         // A container opencode turn always leaves here: the image gate admits only an
         // image labelled for opencode 2, so the opencode arms further down this branch are
@@ -7735,7 +7739,6 @@ pub(crate) async fn agent_session(
                 write_owner_only(&config_path, &body)?;
             }
         }
-        let name = crate::agent_sandbox::container_name(&session_id);
         // Mount the user's global skills read-only so a skill nudged by name resolves
         // in-container (the worktree only carries project skills). None if absent.
         let skills = crate::agent_sandbox::global_skills_dir();
@@ -20591,6 +20594,9 @@ opencode/x-preview-f-free
     /// Under the hold: a previous turn's container could change `.git` after the check.
     const FOLDER_CHECK: &str =
         "letworkspace=crate::agent_sandbox::ready_workspace(&worktree_path).await?;";
+    /// Under the hold, or it could be a running turn's; before the check of the folder,
+    /// which that container can still write to.
+    const LEFTOVER_REMOVAL: &str = "letname=crate::agent_sandbox::container_name(&session_id);let_=run_capture(&runtime,&[\"rm\",\"-f\",&name],DETECT_TIMEOUT).await;";
     const OPENCODE_CONTAINER_DISPATCH: &str =
         "ifkind==AgentKind::Opencode{returnBox::pin(opencode2_container_session(";
 
@@ -20614,6 +20620,8 @@ opencode/x-preview-f-free
         const BEFORE_DISPATCH: &str = "the wait ahead of the opencode dispatch";
         const ONE_CHECK: &str = "one check of the session's folder";
         const CHECK_HELD: &str = "the folder's check between the wait and the dispatch";
+        const ONE_REMOVAL: &str = "one removal of a leftover container";
+        const REMOVED_HELD: &str = "the removal between the wait and the folder's check";
         let pinned = |b: &str| {
             let Some(at) = b.find(CONTAINER_WAIT) else {
                 return Err(WAIT.to_string());
@@ -20639,6 +20647,12 @@ opencode/x-preview-f-free
                         .is_some_and(|check| at < check && check < dispatch),
                     CHECK_HELD,
                 ),
+                (b.matches(LEFTOVER_REMOVAL).count() == 1, ONE_REMOVAL),
+                (
+                    b.find(LEFTOVER_REMOVAL)
+                        .is_some_and(|gone| at < gone && b.find(FOLDER_CHECK) > Some(gone)),
+                    REMOVED_HELD,
+                ),
             ])
         };
         assert_eq!(pinned(&body), Ok(()), "{body}");
@@ -20650,6 +20664,12 @@ opencode/x-preview-f-free
         fails_on(pinned(&checked_first), CHECK_HELD, &checked_first);
         let unchecked = body.replacen(FOLDER_CHECK, "", 1);
         fails_on(pinned(&unchecked), ONE_CHECK, &unchecked);
+        let left = body.replacen(LEFTOVER_REMOVAL, "", 1);
+        fails_on(pinned(&left), ONE_REMOVAL, &left);
+        for anchor in [CONTAINER_WAIT, OPENCODE_CONTAINER_DISPATCH] {
+            let moved = left.replacen(anchor, &format!("{LEFTOVER_REMOVAL}{anchor}"), 1);
+            fails_on(pinned(&moved), REMOVED_HELD, &moved);
+        }
         let seed = "lethome=crate::agent_sandbox::seed_session_home(";
         let host = "letbinary=matchopencode_v1_binary";
         assert!(body.contains(seed) && body.contains(host));

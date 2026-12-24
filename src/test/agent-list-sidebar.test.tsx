@@ -229,6 +229,19 @@ describe("rows", () => {
       expect(row("a")).toHaveFocus();
     });
 
+    it("lead there by Open in their menu, too", async () => {
+      const { user } = await drawList([summary("a"), summary("b"), chat]);
+      await user.type(searchField(), "tax");
+      fireEvent.contextMenu(row("a"));
+      await user.click(await screen.findByRole("menuitem", { name: "Open" }));
+      expect(active()).toBe("a");
+      expect(useSideChats.getState()).toMatchObject({
+        picked: { a: "chat" },
+        landing: null,
+      });
+      await vi.waitFor(() => expect(row("a")).toHaveFocus());
+    });
+
     it("lead there by the arrow keys, too, which never land elsewhere", async () => {
       fake.answers.searchSessions = ["chat", "k", "c"];
       const { user } = await drawList([

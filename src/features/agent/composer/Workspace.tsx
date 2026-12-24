@@ -203,6 +203,7 @@ export function IsolationPick({
         held: one === "container" ? containerHeld : undefined,
       }))}
       onPick={onPick}
+      picksAgain
     />
   );
 }

@@ -49,6 +49,7 @@ export function PickMenu<T extends string>({
   held,
   about,
   isWide = false,
+  picksAgain = false,
 }: {
   /** What is being picked, for a screen reader. */
   name: string;
@@ -62,6 +63,8 @@ export function PickMenu<T extends string>({
   about?: PickAbout | null;
   /** It may take all the room there is. */
   isWide?: boolean;
+  /** Picking what it shows counts too: that can be a default nobody picked. */
+  picksAgain?: boolean;
 }) {
   const aboutId = useId();
   return (
@@ -104,7 +107,7 @@ export function PickMenu<T extends string>({
           aria-label={name}
           value={value}
           onValueChange={(next) => {
-            if (next !== value) onPick(next as T);
+            if (picksAgain || next !== value) onPick(next as T);
           }}
         >
           {options.map((one) => (

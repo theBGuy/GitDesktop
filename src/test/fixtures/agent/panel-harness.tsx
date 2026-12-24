@@ -24,6 +24,7 @@ import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 import { git, paneWidth, reads } from "./panel-fakes";
 import { file, HEAD, patch, type session, status } from "./panel-sessions";
+import { clearStorage } from "./storage";
 import { REPO } from "./summaries";
 
 // jsdom lays nothing out, so it has none.
@@ -56,7 +57,7 @@ let client: QueryClient;
 
 /** An empty page: no session, one changed file, a clean folder. */
 export function resetPanel(settings: Partial<AppSettings> = {}) {
-  localStorage.clear();
+  clearStorage();
   usePanelStore.setState({ sessions: {} });
   useGoneFolders.setState({ paths: new Set() });
   useConfirm.setState({ request: null });

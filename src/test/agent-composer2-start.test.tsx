@@ -338,6 +338,31 @@ describe("what the agent can't do", () => {
     expect(screen.queryByText(WEAK)).toBeNull();
   });
 
+  it("says that a first command is slow in the form only, where a sandbox runs it", async () => {
+    const SLOW = "Codex's first command in a folder can take a minute.";
+    const capabilities = able({
+      permissions: ["askAll", "editFreely", "full"],
+      notes: [{ feature: "firstCommand", text: SLOW }],
+    });
+    fake.answers.agentCapabilities = capabilities;
+    const { user } = await drawComposer();
+    expect(screen.getByText(SLOW)).toBeVisible();
+    for (const [name, says] of [
+      [/^Never asks/, false],
+      [/^Asks before every/, true],
+    ] as const) {
+      await user.click(button(/^Permission/));
+      await user.click(await screen.findByRole("menuitemradio", { name }));
+      await vi.waitFor(() =>
+        expect(screen.queryAllByText(SLOW)).toHaveLength(says ? 1 : 0),
+      );
+    }
+    await press(user, "Plan");
+    expect(screen.queryByText(SLOW)).toBeNull();
+    await show(session("slow", { capabilities }));
+    expect(screen.queryByText(SLOW)).toBeNull();
+  });
+
   it("says it in a session at Edit, and not while it only reads", async () => {
     await drawComposer([session("a", { capabilities: weak() })]);
     expect(screen.getByText(WEAK)).toBeVisible();

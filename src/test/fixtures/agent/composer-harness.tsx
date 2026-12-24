@@ -22,9 +22,11 @@ import {
 } from "@/features/agent/store";
 import { useGoingOut } from "@/features/agent/store/actions";
 import { gitStatus } from "@/lib/git/api";
+import { useSettingsFile } from "@/lib/settings/file-state";
 import { useUiStore } from "@/lib/stores/ui";
 import { composerClient } from "./composer-client";
 import { able } from "./composer-sessions";
+import { clearStorage } from "./storage";
 import { callsOf, channelOf, emit, fake, settle } from "./store-harness";
 import { REPO, summary } from "./summaries";
 
@@ -49,7 +51,7 @@ export const NEW = newDraftKey(REPO);
 
 /** An empty page of the shop repository, showing its new-session form. */
 export async function resetComposer() {
-  localStorage.clear();
+  clearStorage();
   reloadNotesRead();
   forgetPressesForTests();
   forgetPicksForTests();
@@ -71,6 +73,7 @@ export async function resetComposer() {
   useBoxes.setState({}, true);
   useGoingOut.setState({}, true);
   forgetUsedForTests();
+  useSettingsFile.setState({ isLost: false, isUnreadable: false });
   Object.assign(fake, { log: [], calls: [], channels: [] });
   fake.answers = { watch: undefined, agentCapabilities: able() };
   vi.restoreAllMocks();
@@ -146,10 +149,9 @@ export async function drawComposer(
 ) {
   commitIs(unborn ? null : "c0ffee");
   const user = userEvent.setup();
+  const client = composerClient(settings, provider, { lens, unborn, remotes });
   const view = render(
-    <QueryClientProvider
-      client={composerClient(settings, provider, { lens, unborn, remotes })}
-    >
+    <QueryClientProvider client={client}>
       <Shown {...props} />
     </QueryClientProvider>,
   );
@@ -159,7 +161,7 @@ export async function drawComposer(
   });
   if (sessions[0]) await show(sessions[0]);
   await act(flush);
-  return { ...view, user };
+  return { ...view, user, client };
 }
 
 /** Selects a session and answers its open. */

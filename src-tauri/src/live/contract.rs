@@ -1832,7 +1832,7 @@ pub struct Changes {
     pub deletions: u32,
 }
 
-/// What the oldest open request asks for: an approval's action, or a question.
+/// What the oldest open request asks for: an approval's action, another agent, or a question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WaitingFor {
@@ -1841,6 +1841,8 @@ pub enum WaitingFor {
     Network,
     Mcp,
     Other,
+    /// `Approval::asks` is set.
+    Agent,
     Question,
     #[serde(other)]
     Unknown,
@@ -2115,7 +2117,7 @@ mod tests {
         Artifact { Plan = "plan", Report = "report" }
         WaitingFor {
             Command = "command", Edit = "edit", Network = "network", Mcp = "mcp", Other = "other",
-            Question = "question",
+            Agent = "agent", Question = "question",
         }
         Interrupt { Clean = "clean", Kill = "kill" }
         QuestionSupport { Blocking = "blocking", Polling = "polling", None = "none" }

@@ -342,17 +342,10 @@ fn what_a_live_codex_cant_do_is_said() {
     let notes = live(true, true, none).notes;
     let slow = notes.iter().filter(|note| note.text == slow);
     let slow: Vec<&str> = slow.map(|note| note.feature.as_str()).collect();
-    assert_eq!(slow, ["editFreely", "askAll"]);
+    assert_eq!(slow, ["firstCommand"]);
     assert_eq!(
         features(true, true, none),
-        [
-            "editFreely",
-            "editFreely",
-            "askAll",
-            "askAll",
-            "research",
-            "plan"
-        ]
+        ["editFreely", "askAll", "firstCommand", "research", "plan"]
     );
     assert_eq!(features(false, false, none), ["rewind", "research", "plan"]);
     assert!(!live(false, false, none).rewind);

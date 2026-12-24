@@ -17,7 +17,7 @@ fn ev(name: &str, mut data: Value) -> Value {
 }
 
 /// Every log that is played, and whether it begins with the prompt of our turn being read.
-const PLAYED: [(&str, bool); 24] = [
+const PLAYED: [(&str, bool); 25] = [
     ("edit-command", true),
     ("output", false),
     ("todos", true),
@@ -36,6 +36,7 @@ const PLAYED: [(&str, bool); 24] = [
     ("steer", true),
     ("stop-approval", true),
     ("stop-command", true),
+    ("stop-child", true),
     ("stop-wakes", false),
     ("question", true),
     ("skip", true),

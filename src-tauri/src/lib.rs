@@ -99,6 +99,14 @@ pub fn run() {
     // The frontend calls it on Windows only (src/lib/clipboard.ts).
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_clipboard_manager::init());
+    let window_state =
+        tauri_plugin_window_state::Builder::default().with_state_flags(tray::WINDOW_STATE_FLAGS);
+    // tray.rs saves through the plugin, so to the same file.
+    #[cfg(debug_assertions)]
+    let window_state = match instance_id::read() {
+        Some(id) => window_state.with_filename(instance_id::window_state_file(&id)),
+        None => window_state,
+    };
     builder
         .plugin(nav_guard::init())
         .plugin(tauri_plugin_opener::init())
@@ -116,11 +124,7 @@ pub fn run() {
         // because the plugin's own save-on-exit can't be relied on: `tauri dev` is
         // usually killed rather than cleanly exited, and close-to-tray isn't a real
         // close.
-        .plugin(
-            tauri_plugin_window_state::Builder::default()
-                .with_state_flags(tray::WINDOW_STATE_FLAGS)
-                .build(),
-        )
+        .plugin(window_state.build())
         .setup(|app| {
             // Tauri keeps the first `Env` managed and drops its own full one. If that
             // order ever changes, a relaunch would repeat this launch's request.

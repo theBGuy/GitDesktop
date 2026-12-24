@@ -11,6 +11,7 @@ import { AgentSidebar } from "@/features/agent/list/AgentSidebar";
 import { useAgentStore } from "@/features/agent/store";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
+import { clearStorage } from "./storage";
 import { emit, fake, freshFake, settle } from "./store-harness";
 import { NOW, REPO } from "./summaries";
 
@@ -20,7 +21,7 @@ Element.prototype.scrollIntoView ??= () => undefined;
 /** An empty page of the shop repository, at `NOW`. */
 export async function resetList() {
   vi.useFakeTimers({ toFake: ["Date"], now: NOW });
-  localStorage.clear();
+  clearStorage();
   useConfirm.setState({ request: null });
   useUiStore.setState({
     repoPath: REPO,

@@ -587,6 +587,28 @@ async fn a_row_says_what_a_session_waits_for_and_since_when() {
         .page
         .row(&id, "running again", |row| row.phase == Phase::Running)
         .await;
+    let asks = json!({
+        "type": "approval", "id": "r3", "turnId": "", "at": 600, "action": "mcp",
+        "title": "Let Claude ask Codex?", "why": "",
+        "asks": { "agent": "codex", "task": "x" },
+        "options": [{ "id": "once", "effect": "allowOnce" }], "takesFeedback": false,
+    });
+    script
+        .emit(driver(json!({ "kind": "request", "request": asks })))
+        .await;
+    let asking = rig
+        .page
+        .row(&id, "another agent", |row| row.approvals == 1)
+        .await;
+    assert_eq!(json!(asking.waiting_for), "agent");
+    let request = rig.logged(&id).requests[0].id().unwrap().into();
+    let yes = Reply::Approve {
+        option_id: "once".into(),
+    };
+    rig.manager.reply(&id, request, yes).await.unwrap();
+    rig.page
+        .row(&id, "running once more", |row| row.phase == Phase::Running)
+        .await;
     assert!(row.since.unwrap() > began && row.waiting_for.is_none());
 
     script.emit(tool("job", "running")).await;

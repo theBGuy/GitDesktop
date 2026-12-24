@@ -296,7 +296,8 @@ function workspaceFor(
 }
 
 /** What a note can be about that has a control of its own on this page, which shows it:
- *  beside the box, except `stopItem` (the conversation) and `subagents` (the panel). A
+ *  beside the box, except `stopItem` (the conversation), `subagents` (the panel) and
+ *  `firstCommand` (a new session's form). A
  *  control that takes another name adds it here, or its note shows twice. `mcp` isn't one:
  *  its control is there only for a repository with servers. */
 const CONTROL_FEATURES = [
@@ -309,6 +310,7 @@ const CONTROL_FEATURES = [
   "declineFeedback",
   "stopItem",
   "subagents",
+  "firstCommand",
 ] as const;
 /** An agent can say one sentence under several names. */
 export const eachOnce = (texts: string[]): string[] => [...new Set(texts)];
@@ -368,6 +370,16 @@ export const answerNotes = (
       .filter(({ feature }) => !NOT_ABOUT_ANSWERS.has(feature))
       .map(({ text }) => text),
   ]);
+
+/** What a new session's form says at Edit with this permission. Without a sandbox, the first
+ *  command is as fast as any. */
+export const startNotes = (
+  capabilities: Capabilities | undefined,
+  permission: Permission,
+): string[] =>
+  isLoosest(permission)
+    ? notesFor(capabilities, permission)
+    : notesFor(capabilities, permission, "firstCommand");
 
 /** The sentences for something this agent can't do, under any of the names given. */
 export function notesFor(

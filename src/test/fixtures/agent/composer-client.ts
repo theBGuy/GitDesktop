@@ -4,6 +4,7 @@ import { repoIdentityQueryOptions } from "@/lib/git/repo-identity-query";
 import { lensKey } from "@/lib/repo-lens/queries";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
+import { putSettings } from "../settings-disk";
 import { OTHER_REPO, REPO } from "./summaries";
 
 type Settings = typeof DEFAULT_SETTINGS;
@@ -39,7 +40,8 @@ export const SERVERS = [
   server("database", false),
 ];
 
-/** Answers that stay fresh, so nothing reaches the backend. */
+/** Answers that stay fresh, so nothing reaches the backend. The settings are on the disk too,
+ *  for a start, which reads them again. */
 export function composerClient(
   settings: Partial<Settings> = {},
   provider: "github" | "gitlab" | "bitbucket" | "unasked" | null = "github",
@@ -59,12 +61,14 @@ export function composerClient(
   });
   const answer = (key: readonly unknown[], data: unknown) =>
     client.setQueryData(key, data, { updatedAt: Date.now() + 1e9 });
-  answer(settingsKeys.settings, {
+  const saved = {
     ...DEFAULT_SETTINGS,
     defaultAgent: "claude",
     mcpServers: SERVERS,
     ...settings,
-  });
+  };
+  answer(settingsKeys.settings, saved);
+  putSettings(saved);
   for (const repo of [REPO, OTHER_REPO]) {
     answer(
       ["repo", repo, "branches"],

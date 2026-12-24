@@ -12,7 +12,7 @@ use super::super::contract::{
 };
 use super::super::places::{self, are_ordinary, in_folder, Places};
 use super::super::proposed::{self, OnDisk};
-use super::super::shown::shown_arguments;
+use super::super::shown::{shown_arguments, to_one_file};
 use super::cli::{is_read_only, Cli};
 use super::tools::{cut, plain_path, Shape, Tool};
 use crate::error::{AppError, AppResult};
@@ -312,6 +312,26 @@ impl Seen<'_> {
         } else {
             Change::Edit
         }
+    }
+
+    /// What a change does, when it is about one file.
+    fn in_words(&self) -> Option<String> {
+        let change = self.change();
+        let file = match &self.files[..] {
+            [file] => file,
+            [from, to]
+                if change == Change::Move && (&from.end, &to.end) == (&End::Stays, &End::Stays) =>
+            {
+                from
+            }
+            _ => return None,
+        };
+        let verb = match (change, &file.end) {
+            (Change::Delete, _) | (_, End::Gone) => "delete",
+            (Change::Move, _) | (_, End::MovedTo(_)) => "move",
+            (Change::Edit, End::Stays) => "edit",
+        };
+        to_one_file(verb, &file.path)
     }
 
     fn plain_kind(&self) -> ToolKind {
@@ -685,9 +705,10 @@ fn wanted(cli: &Cli, seen: &Seen<'_>) -> Option<Wanted> {
             };
             Wanted {
                 action: ApprovalAction::Edit,
-                title: match outside {
-                    true => format!("{one} outside this folder"),
-                    false => several.into(),
+                title: match (outside, seen.in_words()) {
+                    (true, _) => format!("{one} outside this folder"),
+                    (false, Some(words)) => format!("wants to {words}"),
+                    (false, None) => several.into(),
                 },
                 command: None,
                 reason: said,

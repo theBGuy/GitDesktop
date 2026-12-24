@@ -175,12 +175,12 @@ pub(super) fn live(rewind: bool, windows: bool, bypasses: Bypasses) -> Capabilit
                 feature,
                 "On Windows, Codex can't keep every command offline, so some may go online without asking.",
             ));
-            // Its sandbox writes an access entry on every file there before the command runs.
-            notes.push(note(
-                feature,
-                "On Windows, Codex's first command in a folder can take a minute when the folder holds many files.",
-            ));
         }
+        // Its sandbox writes an access entry on every file there before the command runs.
+        notes.push(note(
+            "firstCommand",
+            "On Windows, Codex's first command in a folder can take a minute when the folder holds many files.",
+        ));
     }
     // Measured under its read-only sandbox, which keeps writes in and nothing else.
     for feature in ["research", "plan"] {

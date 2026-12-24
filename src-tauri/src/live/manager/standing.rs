@@ -221,6 +221,7 @@ fn asks(request: &Request) -> Option<(WaitingFor, i64)> {
     match request {
         Request::Approval(approval) => {
             let what = match approval.action {
+                _ if approval.asks.is_some() => WaitingFor::Agent,
                 ApprovalAction::Command => WaitingFor::Command,
                 ApprovalAction::Edit => WaitingFor::Edit,
                 ApprovalAction::Network => WaitingFor::Network,

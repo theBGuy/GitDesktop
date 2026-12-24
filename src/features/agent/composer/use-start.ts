@@ -24,6 +24,13 @@ import { useArmCapabilities, useCapabilities } from "./capabilities";
 import { type IsolationNote, useStartNote } from "./isolation";
 import { NO_COMMIT, useCurrentBranch, useNoCommit } from "./no-commit";
 import {
+  checkPlace,
+  followsSettings,
+  PLACE_UNREADABLE,
+  settingsPlace,
+  usePlaceUnknown,
+} from "./place";
+import {
   applyPicks,
   DEFAULT_PERMISSION,
   fittingFor,
@@ -57,6 +64,8 @@ export interface Start {
   /** What a new worktree starts from when nothing is picked. */
   currentBranch: string;
   isolationNote: IsolationNote | null;
+  /** Reads the settings again, for this form and the rest of the page. */
+  refreshSettings: () => Promise<unknown>;
   /** Why a session can't start with these files now. */
   holdWith: (attachments: Attachment[]) => string | null;
   /** How many sessions Start makes. */
@@ -74,8 +83,8 @@ export function useStart(repoPath: string): Start {
   const branches = useBranches(repoPath);
   const currentBranch = useCurrentBranch(repoPath);
   const noCommit = useNoCommit(repoPath, picked);
-  const isolation: Isolation =
-    settings.data?.agentIsolation === "container" ? "container" : "host";
+  const isolation: Isolation = settingsPlace(settings.data);
+  const unknownPlace = usePlaceUnknown();
   const main = startChoices(picked, {
     agent: defaultAgentKind(settings.data),
     isolation,
@@ -113,10 +122,24 @@ export function useStart(repoPath: string): Start {
   const tooLoose = [looser, ...armStates.map((arm) => arm.looser)].find(
     (one) => one !== null,
   );
-  const isolationNote = useStartNote(main, picked.isolation ?? isolation, [
+  const startNote = useStartNote(main, picked.isolation ?? isolation, [
     agent,
     ...compareWith.map((arm) => arm.agent),
   ]);
+  const refreshSettings = () => settings.refetch();
+  const isolationNote: IsolationNote | null =
+    unknownPlace !== null && followsSettings(picked)
+      ? {
+          text: unknownPlace,
+          blocks: true,
+          settings: false,
+          once: true,
+          retry:
+            unknownPlace === PLACE_UNREADABLE
+              ? () => checkPlace(repoPath, isolation, refreshSettings)
+              : undefined,
+        }
+      : startNote;
 
   const asking = asked.isPending
     ? `Checking what ${AGENT_LABEL[agent]} can do here.`
@@ -183,6 +206,7 @@ export function useStart(repoPath: string): Start {
     failed,
     currentBranch,
     isolationNote,
+    refreshSettings,
     holdWith,
     count: 1 + compareWith.length,
   };

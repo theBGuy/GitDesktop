@@ -1,5 +1,5 @@
 import "./fixtures/agent/composer-mocks";
-import { act, screen } from "@testing-library/react";
+import { act, fireEvent, screen } from "@testing-library/react";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { openNewSession } from "@/features/agent/store/entry";
 import {
@@ -369,6 +369,18 @@ describe("/ commands", () => {
     await user.type(box(), "the cart{Enter}");
     expect(texts()[0]).toMatch(/^Review the changes in this worktree/);
     expect(texts()[0]).toMatch(/the cart$/);
+  });
+
+  it("picks with the main mouse button only", async () => {
+    const { user } = await draw();
+    await user.type(box(), "/rev");
+    const [option] = screen.getAllByRole("option");
+    for (const button of [1, 2, 3]) {
+      fireEvent.mouseDown(option, { button });
+      expect(box()).toHaveValue("/rev");
+    }
+    fireEvent.mouseDown(option);
+    expect(box()).toHaveValue("/review ");
   });
 
   it("names a skill to the agent", async () => {

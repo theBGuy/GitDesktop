@@ -21,7 +21,7 @@ import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { EffortPick } from "./AgentModel";
 import { AgentNote } from "./AgentNote";
 import { LooserLine } from "./Permission";
-import { AGENTS, eachOnce, notesFor, otherNotes } from "./start-choices";
+import { AGENTS, eachOnce, otherNotes, startNotes } from "./start-choices";
 import { armHold, type Start } from "./use-start";
 
 /** Another agent than the ones there, while there is one: the same one twice mostly
@@ -132,7 +132,7 @@ export function CompareArms({
           const looser = own?.looser;
           const notes = eachOnce([
             ...(own && !looser && arm.permission
-              ? notesFor(own.capabilities, arm.permission)
+              ? startNotes(own.capabilities, arm.permission)
               : []),
             ...(own
               ? otherNotes(own.capabilities)

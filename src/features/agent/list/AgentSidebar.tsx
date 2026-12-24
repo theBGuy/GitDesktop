@@ -452,6 +452,7 @@ export function AgentSidebar({ repoPath }: { repoPath: string }) {
           {menuSummary && (
             <RowMenuItems
               summary={menuSummary}
+              foundId={found.get(menuSummary.id)?.id}
               now={menuNow}
               waitClosed={waitClosed}
             />

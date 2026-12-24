@@ -32,6 +32,10 @@ export interface IsolationNote {
   blocks: boolean;
   /** Settings has what puts it right. */
   settings: boolean;
+  /** It isn't repeated while the line under the box says it. */
+  once?: boolean;
+  /** Looks again; true = it is put right. */
+  retry?: () => Promise<boolean>;
 }
 
 /** Why a session with this isolation can't edit there. */

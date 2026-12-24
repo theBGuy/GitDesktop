@@ -20,6 +20,7 @@ import { resetFindStoreForTests } from "@/features/find/find-store";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 import { snapshot } from "./sessions";
+import { clearStorage } from "./storage";
 import { fake, freshFake, settle } from "./store-harness";
 import { REPO, summary } from "./summaries";
 
@@ -49,7 +50,7 @@ globalThis.IntersectionObserver ??=
 
 /** An empty page of the shop repository. */
 export function resetScreen() {
-  localStorage.clear();
+  clearStorage();
   frame.ratio = 1;
   forgetPressesForTests();
   forgetPicksForTests();

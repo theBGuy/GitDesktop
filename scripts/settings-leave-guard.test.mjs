@@ -1560,8 +1560,8 @@ test("a Save continues only from its success arm, live, after the Automations wr
     ),
     // A move run from the failure arm.
     once(
-      "          return;\n        }\n        // keepDefaultValues",
-      "          leaveAfterSave.current?.run();\n          return;\n        }\n        // keepDefaultValues",
+      "          return;\n        }\n        // A draft made on a stand-in",
+      "          leaveAfterSave.current?.run();\n          return;\n        }\n        // A draft made on a stand-in",
     ),
     once(
       "    automationsAtSave.current =\n      saveAutomationsRef.current?.({ quiet: true }) ?? null;",

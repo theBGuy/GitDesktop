@@ -130,9 +130,13 @@ describe("several agents for one task", () => {
       "agentCapabilities",
       able({
         attachments: { images: false, files: false },
-        notes: [{ feature: "editFreely", text: "Some may go online." }],
+        notes: [
+          { feature: "editFreely", text: "Some may go online." },
+          { feature: "firstCommand", text: "The first one is slow." },
+        ],
       }),
     );
+    expect(within(arms()[1]).getByText("The first one is slow.")).toBeVisible();
     expect(button("Start 2 sessions")).toHaveAccessibleDescription(
       /^Codex can't read (images|files) here\.$/,
     );

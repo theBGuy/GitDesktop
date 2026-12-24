@@ -1909,6 +1909,18 @@ mod tests {
         after_exclude(exclude, mutate).await;
     }
 
+    /// Renames a folder that another process (a git that just ended, a virus scanner) may
+    /// hold a moment longer, which Windows refuses as a sharing violation.
+    async fn rename_when_free(from: &str, to: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while let Err(e) = std::fs::rename(from, to) {
+            let is_held = cfg!(windows) && e.raw_os_error() == Some(32);
+            let waits = is_held && tokio::time::Instant::now() < deadline;
+            assert!(waits, "{from}: {e}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     /// [`mutate_under_hold`] over the repository's worktree-admin lock, the one a
     /// removal holds.
     async fn mutate_under_admin(
@@ -2726,8 +2738,8 @@ mod tests {
         let (got, ()) = tokio::join!(
             wt_on(&state, &fx, "GitLab", &src, rel, Some(&mine)),
             mutate_under_hold(&state, &path, &exclude, async {
-                std::fs::rename(&path, beside(&fx, "wt-old")).unwrap();
-                std::fs::rename(&repl, &path).unwrap();
+                rename_when_free(&path, &beside(&fx, "wt-old")).await;
+                rename_when_free(&repl, &path).await;
             })
         );
         assert_eq!(

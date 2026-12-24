@@ -744,8 +744,8 @@ export interface Changes {
   deletions: number;
 }
 
-/** What the oldest open request asks for. */
-export type WaitingFor = ApprovalAction | "question";
+/** What the oldest open request asks for: "agent" = an approval with `asks`. */
+export type WaitingFor = ApprovalAction | "agent" | "question";
 
 /** Everything a list row, the tab badge and search need; the words are the page's. */
 export interface SessionSummary {
