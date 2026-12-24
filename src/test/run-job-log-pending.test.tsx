@@ -115,15 +115,18 @@ describe("a finished job's log", () => {
     expect(screen.queryByText(/is still in progress/)).toBeNull();
   });
 
-  // Control: match the words anywhere in a short text; red: the first three rows.
+  // Controls: match the words anywhere in a short text; red: all but the Bitbucket
+  // row. Match the sentence without its end; red: the last row.
   it.each([
     "Error: job 8 is still in progress; logs will be available when it is complete",
     "deploy 12 is still in progress",
     "The report will be available in the artifacts.",
     "Logs for this step are no longer available — Bitbucket expires older pipeline logs.",
+    "job 8 is still in progress; logs will be available locally\nError: disk full",
   ])("shows the short log %j as it is", async (log) => {
     await showLog(`${log}\n`);
     expect(archiving()).toBeNull();
-    expect(screen.getByText(log)).toBeInTheDocument();
+    // getByText reads the page's newline as a space.
+    expect(screen.getByText(log.replace("\n", " "))).toBeInTheDocument();
   });
 });

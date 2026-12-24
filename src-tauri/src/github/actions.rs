@@ -4,6 +4,7 @@
 //! working directory, like the PR commands.
 
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1133,10 +1134,10 @@ fn log_output_verdict(code: i32, stdout: String, stderr: &str) -> AppResult<Stri
     if code == 0 {
         return Ok(stdout);
     }
-    let msg = stderr.trim();
-    if msg.contains(GH_LOG_IN_PROGRESS) {
-        return Ok(msg.to_string());
+    if let Some(pending) = stderr.lines().find(|l| l.contains(GH_LOG_IN_PROGRESS)) {
+        return Ok(pending.trim().to_string());
     }
+    let msg = stderr.trim();
     Err(AppError::Gh(if msg.is_empty() {
         format!("gh exited with code {code}")
     } else {
@@ -1165,8 +1166,9 @@ enum LastHeading {
     Group(String),
 }
 
-/// A cleaned log being written. A step heading is held until its first line, so
-/// one that turns out skipped or repeated is never printed.
+/// A cleaned log being written. A step heading is held until the next line or
+/// heading, so one that repeats the last heading, or whose step is skipped with
+/// nothing under it, is not printed.
 struct CleanLog {
     out: String,
     /// The held heading and its marker's id (`None` for a step gh named).
@@ -1233,11 +1235,11 @@ impl CleanLog {
     }
 }
 
-/// gh's `--log` text as GitHub's own log page reads it. gh prefixes each line with
-/// `<job>TAB<step>TAB<timestamp> `, the step being `UNKNOWN STEP` when it can't
-/// name one. The runner stamps a message once, so its later lines carry the prefix
-/// alone and are known by the last stamped line's. A line with neither keeps
-/// everything but its color codes.
+/// gh's `--log` text as GitHub's own log page reads it. gh puts `<job>TAB<step>TAB`
+/// before each line, the step being `UNKNOWN STEP` when it can't name one. The
+/// runner stamps a message once, on its first line, and only a stamped line can hold
+/// one of its markers: a later line loses just the prefix and its color codes. A
+/// line without the prefix loses only its color codes.
 fn clean_log(raw: &str, scope: LogScope) -> String {
     let mut log = CleanLog {
         out: String::with_capacity(raw.len()),
@@ -1251,7 +1253,8 @@ fn clean_log(raw: &str, scope: LogScope) -> String {
             None => (piece, ""),
         };
         let line = line.strip_suffix('\r').unwrap_or(line);
-        let text = if let Some((found, text)) = split_log_prefix(line) {
+        let split = split_log_prefix(line);
+        if let Some((found, _)) = split {
             let new_job = prefix.is_none_or(|p| p.job != found.job);
             if new_job && scope == LogScope::Run {
                 log.job(found.job);
@@ -1261,11 +1264,10 @@ fn clean_log(raw: &str, scope: LogScope) -> String {
                 log.hold(if named { found.step } else { "" }, None);
             }
             prefix = Some(found);
-            text
-        } else if let Some(text) = prefix.and_then(|p| line.strip_prefix(p.whole)) {
-            text
-        } else {
-            log.line("", &strip_color_codes(line), newline);
+        }
+        let Some(text) = split.and_then(|(_, stamped)| stamped) else {
+            let own = prefix.and_then(|p| line.strip_prefix(p.whole));
+            log.line("", &strip_color_codes(own.unwrap_or(line)), newline);
             continue;
         };
         let text = strip_color_codes(text);
@@ -1277,7 +1279,7 @@ fn clean_log(raw: &str, scope: LogScope) -> String {
             let first_line = name.split(['\r', '\n']).next().unwrap_or_default();
             log.hold(first_line, marker_field(fields, "id"));
         } else if let Some(fields) = marker_fields(&text, "##[end-action ") {
-            // A skipped step wrote no lines for its heading to introduce.
+            // A skipped step's heading goes only while nothing is printed under it.
             if marker_field(fields, "outcome") == Some("skipped") {
                 log.drop_skipped(marker_field(fields, "id"));
             }
@@ -1333,9 +1335,10 @@ struct LogPrefix<'a> {
     step: &'a str,
 }
 
-/// gh's prefix and the text after it. Two tabs alone don't make one (tool output
-/// can hold them), so a timestamp or gh's placeholder step must confirm it.
-fn split_log_prefix(line: &str) -> Option<(LogPrefix<'_>, &str)> {
+/// gh's prefix and, on a stamped line, the text after the timestamp. Two tabs alone
+/// don't make a prefix (tool output can hold them), so a timestamp or gh's
+/// placeholder step must confirm it.
+fn split_log_prefix(line: &str) -> Option<(LogPrefix<'_>, Option<&str>)> {
     let mut parts = line.splitn(3, '\t');
     let (job, step, rest) = (parts.next()?, parts.next()?, parts.next()?);
     let prefix = LogPrefix {
@@ -1344,14 +1347,13 @@ fn split_log_prefix(line: &str) -> Option<(LogPrefix<'_>, &str)> {
         step,
     };
     let rest = rest.strip_prefix('\u{feff}').unwrap_or(rest);
-    match strip_timestamp(rest) {
-        Some(text) => Some((prefix, text.strip_prefix(' ').unwrap_or(text))),
-        None if step == GH_UNKNOWN_STEP => Some((prefix, rest)),
-        None => None,
-    }
+    let stamped = strip_timestamp(rest);
+    (stamped.is_some() || step == GH_UNKNOWN_STEP).then_some((prefix, stamped))
 }
 
-/// What follows a leading `YYYY-MM-DDTHH:MM:SS[.fraction]Z`.
+/// The text after a leading `YYYY-MM-DDTHH:MM:SS[.fraction]Z` and its space. The
+/// runner always writes the space, so a time with other text behind it is a
+/// message's own.
 fn strip_timestamp(s: &str) -> Option<&str> {
     const SHAPE: &[u8] = b"dddd-dd-ddTdd:dd:dd";
     let head = s.as_bytes().get(..SHAPE.len())?;
@@ -1366,12 +1368,16 @@ fn strip_timestamp(s: &str) -> Option<&str> {
     if let Some(fraction) = tail.strip_prefix('.') {
         tail = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
     }
-    tail.strip_prefix('Z')
+    let tail = tail.strip_prefix('Z')?;
+    if tail.is_empty() {
+        return Some(tail);
+    }
+    tail.strip_prefix(' ')
 }
 
-/// Drop color codes, both real escapes and gh's caret spelling of them
-/// (`^[[36;1m`). Of the caret text only the `m` form goes: a log may print other
-/// caret sequences itself.
+/// Drop real ANSI escapes, and color codes in gh's caret spelling (`^[[36;1m`) with
+/// the one `^[[K` that GCC and grep write right behind them. Other caret text stays:
+/// a log may print it itself.
 fn strip_color_codes(line: &str) -> String {
     let line = crate::forge::strip_ansi_escapes(line);
     let mut out = String::with_capacity(line.len());
@@ -1380,10 +1386,10 @@ fn strip_color_codes(line: &str) -> String {
         out.push_str(&rest[..at]);
         let params = &rest[at + 3..];
         match params
-            .trim_start_matches(|c: char| c.is_ascii_digit() || c == ';')
+            .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ';' | ':'))
             .strip_prefix('m')
         {
-            Some(after) => rest = after,
+            Some(after) => rest = after.strip_prefix("^[[K").unwrap_or(after),
             None => {
                 out.push('^');
                 rest = &rest[at + 1..];
@@ -1448,32 +1454,38 @@ fn tail_start(text: &str, cap: usize) -> usize {
 }
 
 /// Cap a run's cleaned log to its tail behind `cut_mark`. A tail that starts inside
-/// a job's log leads with that job's heading, which counts toward `cap`. A log
-/// without [`clean_log`]'s job headings gets a plain tail. The MCP server cuts the
-/// same text again, at a smaller cap.
+/// a job's log leads with that job's heading, which counts toward `cap`; when making
+/// room for it would reach the next job, the tail starts at that job instead. A log
+/// without [`clean_log`]'s job headings, or a `cap` with no room for the heading,
+/// gets a plain tail. The MCP server cuts the same text again, at a smaller cap.
 pub(crate) fn cap_run_log(text: String, cap: usize, cut_mark: &str) -> String {
     if text.len() <= cap {
         return text;
     }
-    let mut start = tail_start(&text, cap);
-    // Making room for a heading moves the cut forward, possibly into the next job.
-    loop {
-        let tail = &text[start..];
-        let heading = job_heading_before(&text, start)
-            .filter(|_| job_heading_at(tail.trim_start_matches('\n')).is_none());
-        let Some((at, heading)) = heading else {
-            return format!("{cut_mark}{tail}");
-        };
-        let Some(room) = cap.checked_sub(heading.len() + 1) else {
-            return format!("{cut_mark}{tail}");
-        };
+    let start = tail_start(&text, cap);
+    let led = job_heading_before(&text, start).and_then(|(at, heading)| {
+        let room = cap.checked_sub(heading.len() + 1)?;
         let heading_end = (at + heading.len() + 1).min(text.len());
-        let next = start.max(heading_end).max(tail_start(&text, room));
-        if next == start {
-            return format!("{cut_mark}{heading}\n{tail}");
-        }
-        start = next;
+        Some((heading, heading_end.max(tail_start(&text, room))))
+    });
+    let Some((heading, from)) = led else {
+        return format!("{cut_mark}{}", &text[start..]);
+    };
+    // Blank lines before the next job's heading are nothing for this one to introduce.
+    let reach = text.len() - text[from..].trim_start_matches('\n').len();
+    match first_job_heading_in(&text, start..=reach) {
+        Some(next_job) => format!("{cut_mark}{}", &text[next_job..]),
+        None => format!("{cut_mark}{heading}\n{}", &text[from..]),
     }
+}
+
+/// Where the first job heading that starts within `range` begins. Only a line start
+/// of `text` counts, so the rest of a cut line is never read as a heading.
+fn first_job_heading_in(text: &str, mut range: RangeInclusive<usize>) -> Option<usize> {
+    range.find(|&at| {
+        let line_start = at == 0 || text.as_bytes()[at - 1] == b'\n';
+        line_start && job_heading_at(&text[at..]).is_some()
+    })
 }
 
 /// `text`'s first line when it is a job heading.
@@ -1501,8 +1513,8 @@ fn job_heading_before(text: &str, end: usize) -> Option<(usize, &str)> {
 const JOB_LOG_CAP: usize = 60_000;
 
 /// Logs for one job, for AI debugging. Prefers the failed-step logs (highest
-/// signal); falls back to the full job log when gh returns nothing for
-/// `--log-failed`. Tighter cap than the run-level logs since this is fed to a
+/// signal); falls back to the full job log when those hold nothing but headings, or
+/// nothing at all. Tighter cap than the run-level logs since this is fed to a
 /// model. Read raw so [`log_output_verdict`] can tell gh's in-progress refusal
 /// from a real failure.
 pub async fn gh_job_logs(repo_path: String, job_id: u64) -> AppResult<String> {
@@ -1530,8 +1542,8 @@ where
         &failed.stderr,
         LogScope::Job,
     )?;
-    // Fall back to the full log only on a SUCCESSFUL empty answer: a refusal or
-    // failure would only repeat on the second read.
+    // Fall back to the full log only when a SUCCESSFUL read says nothing: a refusal
+    // or failure would only repeat on the second read.
     if failed.code != 0 || !has_only_headings(&text) {
         return Ok(text);
     }
@@ -4377,6 +4389,16 @@ mod tests {
             log_output_verdict(1, String::new(), pending).unwrap(),
             pending.trim()
         );
+        // Only gh's sentence, since the frontend matches the whole text.
+        assert_eq!(
+            log_output_verdict(
+                1,
+                String::new(),
+                &format!("warning: slow request\n{pending}")
+            )
+            .unwrap(),
+            pending.trim()
+        );
 
         // Exit 0 is the answer, empty included (no failed steps).
         assert_eq!(log_output_verdict(0, String::new(), "").unwrap(), "");
@@ -4468,6 +4490,8 @@ mod tests {
     fn clean_log_keeps_a_line_without_the_prefix() {
         let raw = "plain ##[error]text\n[command]x";
         assert_eq!(clean_log(raw, LogScope::Run), raw);
+        let colored = "plain ^[[31mred^[[0m\n";
+        assert_eq!(clean_log(colored, LogScope::Run), "plain red\n");
     }
 
     #[test]
@@ -4500,6 +4524,24 @@ mod tests {
         let raw =
             "b\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z \u{1b}[31;1mred\u{1b}[0m ^[[2K ^^[[0m^ ^[[\n";
         assert_eq!(clean_log(raw, LogScope::Job), "red ^[[2K ^^ ^[[\n");
+    }
+
+    #[test]
+    fn strip_color_codes_drops_the_erase_a_color_code_brings() {
+        assert_eq!(
+            strip_color_codes("^[[01m^[[Ka.c:1:24:^[[m^[[K ^[[01;31m^[[Kerror: ^[[m^[[Kbad"),
+            "a.c:1:24: error: bad"
+        );
+        for kept in ["a ^[[K b", "a ^[[2K b"] {
+            assert_eq!(strip_color_codes(kept), kept);
+        }
+        assert_eq!(strip_color_codes("^[[0m^[[K^[[K"), "^[[K");
+    }
+
+    #[test]
+    fn strip_color_codes_reads_the_colon_form() {
+        assert_eq!(strip_color_codes("^[[38:2::255:0:0mred^[[0m"), "red");
+        assert_eq!(strip_color_codes("^[[:space:]]"), "^[[:space:]]");
     }
 
     #[test]
@@ -4540,6 +4582,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn clean_log_keeps_a_messages_later_lines_as_its_own_text() {
+        let raw = concat!(
+            "b\tRun make\t2026-12-23T07:20:27.1Z ##[error]Service failed\n",
+            "b\tRun make\t2026-12-22T12:00:00Z: connection refused\n",
+            "b\tRun make\t##[endgroup]expected here\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Job),
+            concat!(
+                "--- Run make ---\n",
+                "Error: Service failed\n",
+                "2026-12-22T12:00:00Z: connection refused\n",
+                "##[endgroup]expected here\n",
+            )
+        );
+        let unnamed = concat!(
+            "b\tUNKNOWN STEP\t2026-12-23T07:20:27.1Z ##[error]one\n",
+            "b\tUNKNOWN STEP\t##[error]^[[31mtwo^[[0m\n",
+        );
+        assert_eq!(
+            clean_log(unnamed, LogScope::Job),
+            "Error: one\n##[error]two\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_reads_an_unnamed_steps_first_line_without_a_timestamp() {
+        let raw = "b\tUNKNOWN STEP\tno stamp\n";
+        assert_eq!(clean_log(raw, LogScope::Job), "no stamp\n");
+    }
+
     /// Lines as gh prints them for a job whose steps it can't name.
     fn unnamed_step_log(texts: &[&str]) -> String {
         texts
@@ -4574,6 +4648,18 @@ mod tests {
                 "##[start-action display=Last;id=o.d]",
             ]),
             "--- Set up ---\nready\n--- Quiet ---\nunnamed\n--- Last ---\n"
+        );
+    }
+
+    #[test]
+    fn clean_log_prints_a_held_heading_before_a_group() {
+        assert_eq!(
+            clean_unnamed(&[
+                "##[start-action display=Install;id=a]",
+                "##[group]Run npm ci",
+                "ok",
+            ]),
+            "--- Install ---\n--- Run npm ci ---\nok\n"
         );
     }
 
@@ -4639,6 +4725,25 @@ mod tests {
     }
 
     #[test]
+    fn clean_log_heads_a_same_named_step_in_each_job() {
+        let raw = concat!(
+            "a\tTest\t2026-12-23T07:20:27.1Z ##[endgroup]\n",
+            "b\tTest\t2026-12-23T07:20:27.2Z ok\n",
+        );
+        assert_eq!(
+            clean_log(raw, LogScope::Run),
+            concat!(
+                "===== Job: a =====\n",
+                "--- Test ---\n",
+                "\n",
+                "===== Job: b =====\n",
+                "--- Test ---\n",
+                "ok\n",
+            )
+        );
+    }
+
+    #[test]
     fn clean_log_prints_no_heading_twice_in_a_row() {
         let step = concat!(
             "b\tRun make\t2026-12-23T07:20:27.1Z ##[group]Run make\n",
@@ -4657,13 +4762,18 @@ mod tests {
             ]),
             "--- Run a ---\none\n--- Run a ---\ntwo\n"
         );
+        let inner = concat!(
+            "b\tRun x\t2026-12-23T07:20:27.1Z ##[start-action display=Run x;id=o.a]\n",
+            "b\tRun x\t2026-12-23T07:20:27.2Z ok\n",
+        );
+        assert_eq!(clean_log(inner, LogScope::Job), "--- Run x ---\nok\n");
         // The step's heading survives a same-named inner step that was skipped.
         let skipped = concat!(
             "b\tRun a\t2026-12-23T07:20:27.1Z ##[start-action display=Run a;id=o.a]\n",
             "b\tRun a\t2026-12-23T07:20:27.2Z ##[end-action id=o.a;outcome=skipped]\n",
-            "b\tRun a\t2026-12-23T07:20:27.3Z ##[group]Run a\n",
+            "b\tRun a\t2026-12-23T07:20:27.3Z ok\n",
         );
-        assert_eq!(clean_log(skipped, LogScope::Job), "--- Run a ---\n");
+        assert_eq!(clean_log(skipped, LogScope::Job), "--- Run a ---\nok\n");
     }
 
     #[test]
@@ -4726,6 +4836,45 @@ mod tests {
         // No room for a heading: the plain tail.
         assert_eq!(cut(4), marked("\nb3\n".to_string()));
         assert_eq!(cut(0), LOG_CUT_MARK);
+    }
+
+    #[test]
+    fn cap_run_log_keeps_the_next_job_whole_when_it_fits() {
+        let a = "===== Job: a much longer name =====\n";
+        let b = "===== Job: b =====\nb1\nb2\nb3\nb4\nb5\nb6\nb7\nb8\n";
+        let text = format!("{a}a1\na2\n\n{b}");
+        // Every cut before `b` whose room for `a`'s heading reaches past `b1`.
+        for before in 1..=7 {
+            assert_eq!(
+                cap_run_log(text.clone(), b.len() + before, LOG_CUT_MARK),
+                format!("{LOG_CUT_MARK}{b}"),
+                "{before} bytes before the heading"
+            );
+        }
+        // Room for `a`'s heading and only the blank line, or the line end before it.
+        for blank in 1..=2 {
+            assert_eq!(
+                cap_run_log(text.clone(), a.len() + blank + b.len(), LOG_CUT_MARK),
+                format!("{LOG_CUT_MARK}{b}"),
+                "{blank} line ends left"
+            );
+        }
+        assert_eq!(
+            cap_run_log(text, a.len() + 3 + b.len(), LOG_CUT_MARK),
+            format!("{LOG_CUT_MARK}{a}2\n\n{b}")
+        );
+    }
+
+    #[test]
+    fn cap_run_log_reads_no_heading_in_the_rest_of_a_cut_line() {
+        let a = "===== Job: a =====\n";
+        let quoted = "===== Job: c =====\n";
+        let text = format!("{a}saw {quoted}{}", "tail\n".repeat(8));
+        // The cut lands right on the quoted heading, in the middle of its line.
+        assert_eq!(
+            cap_run_log(text, quoted.len() + 40, LOG_CUT_MARK),
+            format!("{LOG_CUT_MARK}{a}{}", "tail\n".repeat(8))
+        );
     }
 
     #[test]

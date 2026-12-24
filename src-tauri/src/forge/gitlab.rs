@@ -15013,8 +15013,7 @@ fn clean_trace(raw: &str) -> String {
     }
     without_markers.push_str(rest);
 
-    // 2. Strip ANSI escapes and carriage returns. Escapes go first, so a CR inside
-    //    one can't end it early.
+    // 2. Strip ANSI escapes and carriage returns.
     crate::forge::strip_ansi_escapes(&without_markers).replace('\r', "")
 }
 

@@ -1006,8 +1006,9 @@ impl GitDesktopMcp {
     #[tool(
         description = "Get the logs of the FAILED steps of a CI run by run id from the repository's \
                        forge (GitHub Actions, GitLab CI, or Bitbucket Pipelines, per its remote) — \
-                       the most useful view for diagnosing a CI failure. Large logs are truncated \
-                       to the tail."
+                       the most useful view for diagnosing a CI failure. A failed GitHub job comes \
+                       whole when GitHub doesn't keep its steps apart. Large logs are truncated to \
+                       the tail."
     )]
     async fn workflow_failed_logs(
         &self,
@@ -1021,11 +1022,12 @@ impl GitDesktopMcp {
     }
 
     #[tool(
-        description = "Get the FULL log of a single CI job by job id (from a run's `jobs[].id`, as \
-                       returned by get_workflow_run) — the whole job's output, not just its failed \
-                       steps. Works for GitHub Actions and GitLab CI; Bitbucket step logs aren't \
-                       addressable by numeric id (use the run's web URL instead). Large logs are \
-                       truncated to the tail."
+        description = "Get the log of a single CI job by job id (from a run's `jobs[].id`, as \
+                       returned by get_workflow_run). On GitHub Actions a failed job gives only its \
+                       failed steps when GitHub keeps the steps apart; otherwise you get the whole \
+                       job. GitLab CI gives the whole job. Bitbucket step logs aren't addressable by \
+                       numeric id (use the run's web URL instead). Large logs are truncated to the \
+                       tail."
     )]
     async fn workflow_job_logs(
         &self,

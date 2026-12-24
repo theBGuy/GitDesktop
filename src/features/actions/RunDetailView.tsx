@@ -113,12 +113,11 @@ import {
   statusLabel,
 } from "./status";
 
-/** gh's own sentence for a log whose archive isn't ready yet (it briefly races a
- *  just-finished job), which shows as a clean note instead. Matched from its start,
- *  since a real log can mention the same words. The GitLab and Bitbucket reads send
- *  no pending text. */
+/** gh gives no log, a finished job's included, until the whole run has ended (gh
+ *  2.103.3, `pkg/cmd/run/view/view.go`). Matched whole, since a real log can hold the
+ *  same words. The GitLab and Bitbucket reads send no pending text. */
 function isLogPending(log: string): boolean {
-  return /^(?:run|job) \d+ is still in progress; logs will be available/.test(
+  return /^(?:run|job) \d+ is still in progress; logs will be available[^\n]*$/.test(
     log.trim(),
   );
 }
@@ -234,7 +233,8 @@ function JobRow({
     wasActive.current = jobActive;
   }, [jobActive, open]);
 
-  // The archive briefly races a just-finished job; poll until it's ready.
+  // gh gives no log until the whole run has ended, so read it again a
+  // little later.
   const pendingLog =
     !jobActive && showLogs && !!logs.data && isLogPending(logs.data);
   const refetchLogs = logs.refetch;
