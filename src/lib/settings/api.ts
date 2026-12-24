@@ -341,11 +341,18 @@ export interface AppSettings {
   /** Check GitHub Releases for a new version on launch (install stays opt-in). */
   autoCheckUpdates: boolean;
   /** Periodically run a background `git fetch` for the open repo so the
-   *  behind-count and incoming commits stay current. Fetch only — never pulls,
-   *  merges, or touches the working tree. */
+   *  behind-count and incoming commits stay current. Never merges or touches
+   *  the working tree; `fastForwardBehind` decides whether other branches move
+   *  after it. */
   autoFetch: boolean;
   /** How often the background fetch runs, in minutes. */
   autoFetchInterval: AutoFetchInterval;
+  /** After a fetch that names no remote (the default one, or all with Git's
+   *  `fetch.all`), a pull that succeeds, or Update from upstream's fetch, move
+   *  each local branch that is only behind the remote branch of its own name that
+   *  it tracks up to it. Off by default; skips a branch it finds checked out in
+   *  any worktree. */
+  fastForwardBehind: boolean;
   /** Run the automated first review when a draft PR is created. Off by default — the review
    *  then waits until the draft is marked ready for review. */
   reviewDraftPrs: boolean;

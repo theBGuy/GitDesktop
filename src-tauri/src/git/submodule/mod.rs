@@ -1119,24 +1119,6 @@ mod tests {
     use crate::git::runner::TEST_GIT_HANG_GUARD;
     use crate::source_scan::{is_ident, lex_rust, spliced, Lex, Lexed};
 
-    /// git refuses `file` transport for submodule clones by default
-    /// (`fatal: transport 'file' not allowed`), and the block lives in the CHILD
-    /// process, so a repo-local config never reaches it. These env vars are the
-    /// only fixture-side lever that propagates: git re-exports them to every git
-    /// it spawns. Production code must never inject the equivalent `-c`.
-    pub(super) fn allow_file_submodules() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            // COUNT lands LAST: git parses the pairs only once COUNT is set, so a
-            // parallel test's git spawn snapshotting the env mid-triple sees either
-            // nothing or a complete set. COUNT-first left a torn `COUNT=1, no KEY_0`
-            // window that 128'd a concurrent spawn (seen live, ubuntu matrix).
-            std::env::set_var("GIT_CONFIG_KEY_0", "protocol.file.allow");
-            std::env::set_var("GIT_CONFIG_VALUE_0", "always");
-            std::env::set_var("GIT_CONFIG_COUNT", "1");
-        });
-    }
-
     pub(super) async fn git(repo: &str, args: &[&str]) -> String {
         run_git(Some(repo), args, TEST_GIT_HANG_GUARD)
             .await
@@ -1169,7 +1151,6 @@ mod tests {
     /// `host` with `libs/dep` added and committed, tracking `main`. Returns
     /// `(tempdir, host, dep)` — the tempdir must stay alive for the whole test.
     pub(super) async fn host_with_submodule(marker: &str) -> (tempfile::TempDir, String, String) {
-        allow_file_submodules();
         let dir = temp(marker);
         let dep = seed_repo(dir.path(), "dep").await;
         let host = seed_repo(dir.path(), "host").await;
@@ -3105,7 +3086,6 @@ mod tests {
     }
 
     pub(super) async fn nested_fixture(marker: &str) -> NestedFixture {
-        allow_file_submodules();
         let dir = temp(marker);
         let root = dir.path();
         let leaf = seed_repo(root, "leaf").await;

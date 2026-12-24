@@ -1953,19 +1953,45 @@ caret adds **Update from upstream** — also in the command palette ({{kbd:comma
 One click fetches upstream, resolves its default branch, and brings your current branch up to
 date: it **fast-forwards** silently when it can, creates a **merge commit** when the histories
 have cleanly diverged, and sends any conflicts to the **conflict editor** (below). It never
-pushes for you — once you're ahead, **Push** lights up on its own. (A plain **Fetch** never
-touches \`upstream\`, so this is how a fork sees the source repo's new commits.)
+pushes for you — once you're ahead, **Push** lights up on its own. (Unless Git's
+\`fetch.all\` setting is on, a plain **Fetch** reads only the remote of the branch you're on,
+which is usually your fork, so this is how a fork sees the source repo's new commits.)
 
 ## Auto-fetch
 
 By default, GitDesktop quietly fetches in the background so the ahead/behind counts stay
 current without pressing **Fetch**. It runs on an interval while the window is focused, once
 more when you return to the app or open a repo, and again right after you **merge a pull
-request** so the merge shows up locally without a manual Fetch. It only updates your view of the remote
-— it **never pulls, merges, or changes your files**, so pulling and pushing stay deliberate.
+request** so the merge shows up locally without a manual Fetch. By itself it only updates your
+view of the remote: it **never changes your files or the branch you have checked out**, so
+pulling and pushing stay deliberate.
 There are no toasts; the **Fetch** button simply spins while it works, and hovering it shows
 when the repo was last fetched. Turn it off, or change the interval, under
-**Settings → General**.
+**Settings → General**; the fetch after you merge a pull request runs either way.
+
+Turn on **Fast-forward other branches after a fetch or pull** under **Settings → General**
+(off by default) and GitDesktop also moves each local branch that tracks a remote branch of
+the same name, and is only behind it, up to that branch, so \`main\` already has what you last
+fetched when you switch to it. It runs after the header's **Fetch**, the background fetch, the
+fetches that follow merging a pull request or updating its branch, a **Pull** that succeeds,
+and the fetch in **Update from upstream**. Other fetches, such as the ones Compare, New pull
+request and **Add upstream remote** make, don't move anything. Unless Git's \`fetch.all\`
+setting is on, **Fetch** reads only the remote of the branch you're on, so with several remotes
+a branch that tracks another one moves up to what was last fetched from there.
+
+The branch you have checked out waits for **Pull**. Branches checked out in any worktree,
+branches with commits of their own, {{ai}}agent session branches, {{/ai}}and branches that
+track no remote branch, or one with another name, stay where they are, and no file changes. So
+a bookmark made with \`git branch before-x origin/main\` keeps its place. The branch of an
+open, approved **local PR** stays, so you merge what you approved, and a local PR's branch and
+its base stay while a merge or update of it is paused on conflicts. If the branch of a closed
+local PR moves, its approval is cleared, so you approve it again after reopening it.
+
+A branch you reset to an older commit counts as behind. A branch it can't move safely stays
+behind and is tried again the next time this runs. Where Git keeps a reflog for the branch,
+it shows each move as a GitDesktop fast-forward.{{ai}} If an automation is set to review *On
+new commits to a reviewed PR*, moving a local pull request's source branch counts as new
+commits.{{/ai}}
 
 ## Safer force push
 
@@ -5545,9 +5571,11 @@ Sections:
   until you show them again — your rules are kept), keep running in the **system tray** on
   close (so background work continues; launching the app again while it's running —
   tray-hidden or not — focuses the existing window), **automatically fetch from your
-  remotes** (a background fetch on an interval you pick — it never pulls, merges, or
-  changes your files), **automatically stash and reapply on pull, merge, rebase, and branch
-  updates** (an operation uncommitted changes would otherwise block recovers on its own,
+  remotes** (a background fetch on an interval you pick — it never changes your files or the
+  branch you have checked out), **fast-forward other branches after a fetch or pull** (off by
+  default: branches that track a remote branch of the same name and are only behind it move up
+  to it), **automatically stash and reapply on pull, merge, rebase, and branch updates**
+  (an operation uncommitted changes would otherwise block recovers on its own,
   no prompt), **reapply stashed changes after switching branches** (*Stash and switch*
   puts your changes back once the switch lands), **create pull requests as drafts** by
   default (off by default — pre-checks the Create-PR dialog's draft box, still
