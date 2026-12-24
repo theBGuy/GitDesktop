@@ -24,6 +24,12 @@ fn main() {
         gitdesktop_lib::run_mcp_server();
         return;
     }
+    // The same holds for the small server through which a session's agent asks another one.
+    // Its CLI starts it with a key; without one the word is a folder's name.
+    if gitdesktop_lib::is_helper_start(&args) {
+        gitdesktop_lib::run_agents_server();
+        return;
+    }
     if let Some(code) = gitdesktop_lib::answer_terminal(&parsed) {
         std::process::exit(code);
     }

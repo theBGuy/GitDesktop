@@ -108,7 +108,7 @@ describe("Settings > AI, the agent image row", () => {
 });
 
 const NO_RUNTIME =
-  "No Docker or Podman found, so sessions can't start in a container. Install Docker or Podman, or turn this off to run sessions on the host, each in its own worktree on its own branch, where only Codex's OS sandbox confines an agent's commands.";
+  "No Docker or Podman found, so sessions can't start in a container. Install Docker or Podman, or turn this off to run sessions on this computer, where only Codex's OS sandbox confines an agent's commands.";
 const UNCHECKED = "Couldn't check for Docker or Podman.";
 
 describe("Settings > AI, the container runtime row", () => {

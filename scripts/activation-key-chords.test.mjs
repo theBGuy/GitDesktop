@@ -355,7 +355,7 @@ const GUARDED_PRESENCE = [
   // The filter's combobox input, whose Enter opens the marked repository row.
   "src/features/repository/RepoList.tsx",
   // Delegating containers: narration links and rendered-markdown images.
-  "src/features/sessions/AgentNarration.tsx",
+  "src/features/agent/conversation/items/AgentNarration.tsx",
   "src/components/markdown/markdown.tsx",
 ];
 

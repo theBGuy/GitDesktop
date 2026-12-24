@@ -1,0 +1,11 @@
+{"id":"uuid_2","kind":"nativeId","replaces":false}
+{"context":null,"costUsd":null,"kind":"meter","limits":[{"label":"Weekly limit","resetsAt":1798254000000,"usedPercent":53.0}]}
+{"item":{"entries":[{"status":"todo","text":"first"}],"id":"tasks:1","type":"tasks"},"kind":"item"}
+{"item":{"entries":[{"status":"todo","text":"first"},{"status":"todo","text":"second"}],"id":"tasks:1","type":"tasks"},"kind":"item"}
+{"item":{"entries":[{"status":"done","text":"first"},{"status":"todo","text":"second"}],"id":"tasks:1","type":"tasks"},"kind":"item"}
+{"item":{"final":false,"id":"msg_5:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_5:0","kind":"delta","text":"OK"}
+{"item":{"final":true,"id":"msg_5:0","text":"OK","type":"text"},"kind":"item"}
+{"kind":"nativeTurn","nativeId":"uuid_14"}
+{"context":{"used":25272,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"costUsd":0.00361416,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":110546,"cacheWrite":11441,"input":10,"output":439}}

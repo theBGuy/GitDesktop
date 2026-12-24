@@ -1,0 +1,14 @@
+{"id":"uuid_2","kind":"nativeId","replaces":false}
+{"item":{"id":"tool_1","startedAt":1000,"status":"running","stoppable":false,"title":"Bash","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_1","startedAt":1000,"status":"running","stoppable":false,"target":"node -e \"setTimeout(()=>{},45000)\"","title":"Run node script that waits 45 seconds","tool":"run","type":"tool"},"kind":"item"}
+{"context":null,"costUsd":null,"kind":"meter","limits":[{"label":"Weekly limit","resetsAt":1798254000000,"usedPercent":53.0}]}
+{"item":{"id":"tool_1","startedAt":1000,"status":"running","stoppable":true,"target":"node -e \"setTimeout(()=>{},45000)\"","title":"Run node script that waits 45 seconds","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"endedAt":1000,"id":"tool_1","startedAt":1000,"status":"stopped","stoppable":false,"target":"node -e \"setTimeout(()=>{},45000)\"","title":"Run node script that waits 45 seconds","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"endedAt":1000,"exitCode":137,"id":"tool_1","output":{"droppedBytes":0,"text":"Exit code 137"},"startedAt":1000,"status":"stopped","stoppable":false,"target":"node -e \"setTimeout(()=>{},45000)\"","title":"Run node script that waits 45 seconds","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"final":false,"id":"msg_2:1","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_2:1","kind":"delta","text":"The command did"}
+{"field":"text","itemId":"msg_2:1","kind":"delta","text":"n't complete. `node -e \"setTimeout(()=>{},45000)\"` exited with code 137, and a task-stopped notice says it was killed. I haven't retried it, so I'm not replying \"AFTER.\" Do you want me to run it again?"}
+{"item":{"final":true,"id":"msg_2:1","text":"The command didn't complete. `node -e \"setTimeout(()=>{},45000)\"` exited with code 137, and a task-stopped notice says it was killed. I haven't retried it, so I'm not replying \"AFTER.\" Do you want me to run it again?","type":"text"},"kind":"item"}
+{"kind":"nativeTurn","nativeId":"uuid_7"}
+{"context":{"used":22714,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"costUsd":0.00231086,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":35566,"cacheWrite":8459,"input":4,"output":526}}

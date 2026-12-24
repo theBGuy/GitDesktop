@@ -1,0 +1,20 @@
+{"event":{"type":"session.inbox.enqueued","data":{"inboxID":"msg_1","sessionID":"ses_main","item":{"type":"user","payload":{"text":"hello"},"delivery":"steer"},"fromTheFuture":{"a":1}}}}
+{"event":{"type":"session.execution.started","data":{"sessionID":"ses_main"}}}
+{"event":{"type":"session.inbox.delivered","data":{"sessionID":"ses_main","inboxID":"msg_1"}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_2","started":1}}}
+{"event":{"type":"session.step.first-token","data":{"sessionID":"ses_main","assistantMessageID":"msg_2"}}}
+{"event":{"type":"session.tool.input.started","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_10_0","name":"write"}}}
+{"event":{"type":"session.tool.input.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_10_0","text":""}}}
+{"event":{"type":"session.tool.called","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_10_0","input":{"path":"C:/work/app/new.txt","content":"one\ntwo\n"}}}}
+{"event":{"type":"session.step.streamed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2"}}}
+{"event":{"type":"session.tool.success","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_10_0","content":[{"type":"text","text":"Created file successfully: new.txt"}],"metadata":{"truncated":false}}}}
+{"event":{"type":"session.step.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","finish":"tool-calls","tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0104,"files":["new.txt"]}}}
+{"event":{"type":"session.usage.updated","data":{"sessionID":"ses_main","cost":0.10399999999999998,"tokens":{"input":10000,"output":200,"reasoning":0,"cache":{"read":0,"write":0}}}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_3","started":1}}}
+{"event":{"type":"session.step.first-token","data":{"sessionID":"ses_main","assistantMessageID":"msg_3"}}}
+{"event":{"type":"session.tool.input.started","data":{"sessionID":"ses_main","assistantMessageID":"msg_3","id":"call_11_0","name":"edit"}}}
+{"event":{"type":"session.tool.input.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_3","id":"call_11_0","text":""}}}
+{"event":{"type":"session.tool.called","data":{"sessionID":"ses_main","assistantMessageID":"msg_3","id":"call_11_0","input":{"path":"C:/work/app/note.txt","oldString":"nope","newString":"x"}}}}
+{"event":{"type":"session.step.streamed","data":{"sessionID":"ses_main","assistantMessageID":"msg_3"}}}
+{"event":{"type":"session.tool.failed","data":{"sessionID":"ses_main","assistantMessageID":"msg_3","id":"call_11_0","error":{"type":"tool.execution","message":"Could not find oldString in C:/work/app/note.txt. It must match exactly, including whitespace and indentation."}}}}
+{"event":{"type":"session.step.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_3","finish":"tool-calls","tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0104,"files":[]}}}

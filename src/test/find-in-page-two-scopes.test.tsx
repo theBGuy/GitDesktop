@@ -67,6 +67,7 @@ interface PaneProps {
   words: string;
   available?: boolean;
   diffPane?: boolean;
+  besideAnother?: boolean;
   filterChord?: boolean;
   withLanding?: boolean;
   withOpener?: boolean;
@@ -81,6 +82,7 @@ function Pane({
   words,
   available = true,
   diffPane,
+  besideAnother,
   filterChord,
   withLanding,
   withOpener = true,
@@ -93,6 +95,7 @@ function Pane({
     available,
     rowPad: "px-3",
     diffPane,
+    besideAnother,
     filterChord,
     revealInScrollHost,
     landing: withLanding ? () => landingRef.current : undefined,
@@ -595,6 +598,25 @@ describe("the development log", () => {
       ),
     });
     expect(bothAvailable().length).toBeGreaterThan(0);
+  });
+
+  it("stays silent for a pane beside another, which answers only from inside", async () => {
+    await renderScreen({
+      filter: false,
+      body: (
+        <>
+          <Pane name="one" words="foo one" />
+          <Pane name="two" words="foo two" besideAnother />
+        </>
+      ),
+    });
+    focusOn(outside());
+    findInPage();
+    expect(barIn("one")).not.toBeNull();
+    focusOn(inPane("two"));
+    findInPage();
+    expect(barIn("two")).not.toBeNull();
+    expect(bothAvailable()).toHaveLength(0);
   });
 
   it("stays silent for two diff panes at different modal levels", async () => {

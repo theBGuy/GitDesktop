@@ -1,0 +1,34 @@
+{"id":"uuid_2","kind":"nativeId","replaces":false}
+{"item":{"id":"tool_1","name":"general-purpose","status":"running","type":"subagent"},"kind":"item"}
+{"context":null,"costUsd":null,"kind":"meter","limits":[{"label":"Weekly limit","resetsAt":1798254000000,"usedPercent":53.0}]}
+{"item":{"final":false,"id":"msg_2:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_2:0","kind":"delta","text":"LAUNCHED"}
+{"item":{"final":true,"id":"msg_2:0","text":"LAUNCHED","type":"text"},"kind":"item"}
+{"kind":"nativeTurn","nativeId":"uuid_5"}
+{"context":{"used":22343,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"costUsd":0.00216078,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":35598,"cacheWrite":8507,"input":4,"output":206}}
+{"item":{"id":"tool_2","parentId":"tool_1","startedAt":1000,"status":"running","stoppable":false,"target":"node -e \"console.log(6*7)\"","title":"Run node one-liner printing 6*7","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_1","name":"general-purpose","status":"running","summary":"1 tool call","type":"subagent"},"kind":"item"}
+{"kind":"request","request":{"action":"command","at":1000,"command":"node -e \"console.log(6*7)\"","cwd":"C:\\work","id":"uuid_8","itemId":"tool_2","options":[{"effect":"allowOnce","id":"allowOnce"},{"effect":"allowSession","id":"allowSession","label":"Allow `node -e \"console.log(6*7)\"` for this session"},{"effect":"decline","id":"decline"}],"reason":"Run node one-liner printing 6*7","takesFeedback":true,"title":"Run this command?","turnId":"","type":"approval","why":""}}
+{"item":{"endedAt":1000,"id":"tool_2","output":{"droppedBytes":0,"text":"42"},"parentId":"tool_1","startedAt":1000,"status":"done","stoppable":false,"target":"node -e \"console.log(6*7)\"","title":"Run node one-liner printing 6*7","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_1","name":"general-purpose","status":"done","summary":"The command `node -e \"console.log(6*7)\"` printed `42` on stdout, with no errors.","type":"subagent"},"kind":"item"}
+{"kind":"turnStarted","prompt":"The command `node -e \"console.log(6*7)\"` printed `42` on stdout, with no errors.","steerIds":[]}
+{"item":{"final":false,"id":"msg_5:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_5:0","kind":"delta","text":"The background ag"}
+{"field":"text","itemId":"msg_5:0","kind":"delta","text":"ent finished. It ran `node -e \"console.log(6*7)\"` and got `42` with no errors."}
+{"item":{"final":true,"id":"msg_5:0","text":"The background agent finished. It ran `node -e \"console.log(6*7)\"` and got `42` with no errors.","type":"text"},"kind":"item"}
+{"context":{"used":22943,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"kind":"nativeTurn","nativeId":"uuid_11"}
+{"costUsd":0.001394065,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":54139,"cacheWrite":5613,"input":8,"output":215}}
+{"item":{"id":"tool_3","startedAt":1000,"status":"running","stoppable":false,"title":"Bash","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_3","startedAt":1000,"status":"running","stoppable":false,"target":"node -e \"setTimeout(()=>{},40000)\"","title":"Run node script that waits 40 seconds","tool":"run","type":"tool"},"kind":"item"}
+{"kind":"request","request":{"action":"command","at":1000,"command":"node -e \"setTimeout(()=>{},40000)\"","cwd":"C:\\work","id":"uuid_14","itemId":"tool_3","options":[{"effect":"allowOnce","id":"allowOnce"},{"effect":"allowSession","id":"allowSession","label":"Allow `node -e \"setTimeout(()=>{},40000)\"` for this session"},{"effect":"decline","id":"decline"}],"reason":"Run node script that waits 40 seconds","takesFeedback":true,"title":"Run this command?","turnId":"","type":"approval","why":""}}
+{"context":{"used":23121,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"item":{"id":"tool_3","startedAt":1000,"status":"running","stoppable":true,"target":"node -e \"setTimeout(()=>{},40000)\"","title":"Run node script that waits 40 seconds","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"final":false,"id":"msg_7:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_7:0","kind":"delta","text":"STARTED"}
+{"item":{"final":true,"id":"msg_7:0","text":"STARTED","type":"text"},"kind":"item"}
+{"context":{"used":23280,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"kind":"nativeTurn","nativeId":"uuid_16"}
+{"costUsd":0.0005980600000000001,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":45896,"cacheWrite":370,"input":6,"output":129}}
+{"item":{"endedAt":1000,"id":"tool_3","startedAt":1000,"status":"stopped","stoppable":false,"target":"node -e \"setTimeout(()=>{},40000)\"","title":"Run node script that waits 40 seconds","tool":"run","type":"tool"},"kind":"item"}

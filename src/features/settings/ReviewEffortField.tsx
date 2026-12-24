@@ -7,7 +7,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { EffortNote } from "@/features/sessions/AgentPickers";
+import { EffortNote } from "@/features/agent/pickers/AgentPickers";
 import {
   combineEffortStates,
   effortSelectItems,

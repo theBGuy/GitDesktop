@@ -825,22 +825,20 @@ const PANE_HOSTS = [
   "src/features/issues/LocalIssueView.tsx",
   "src/features/issues/JiraIssueView.tsx",
   "src/features/explore/ExploreDetail.tsx",
-  "src/features/sessions/SessionConversation.tsx",
   "src/features/security-findings/FindingDetailView.tsx",
-  "src/features/research/ResearchView.tsx",
-  "src/features/plan/PlanView.tsx",
   "src/features/pulls/PrReviewPanel.tsx",
   "src/features/pulls/CommitComments.tsx",
   "src/features/projects/ProjectStatusStrip.tsx",
   "src/features/diff/DiffSurface.tsx",
   "src/features/diff/DiffViewer.tsx",
+  "src/features/agent/conversation/Timeline.tsx",
 ];
 const FILTER_INPUTS = [
   "src/features/conversations/ConversationListPanel.tsx",
   "src/features/tags/TagsPanel.tsx",
   "src/features/discussions/DiscussionsPanel.tsx",
   "src/features/security-findings/FindingsPanel.tsx",
-  "src/features/sessions/SessionList.tsx",
+  "src/features/agent/list/AgentSidebar.tsx",
   "src/features/history/HistoryPanel.tsx",
   "src/components/detail-rail.tsx",
   "src/features/repository/ChangesPanel.tsx",
@@ -915,10 +913,10 @@ const UNDER_HOST = {
   "src/features/pulls/ReviewThreads.tsx": "src/features/pulls/RemotePrView.tsx",
   "src/features/pulls/ThoughtsDisclosure.tsx":
     "src/features/pulls/PrReviewPanel.tsx",
-  "src/features/sessions/AgentNarration.tsx":
-    "src/features/sessions/SessionConversation.tsx",
-  "src/features/sessions/AgentTranscript.tsx":
-    "src/features/sessions/SessionConversation.tsx",
+  "src/features/agent/conversation/items/AgentNarration.tsx":
+    "src/features/agent/conversation/Timeline.tsx",
+  "src/features/agent/conversation/items/TextItem.tsx":
+    "src/features/agent/conversation/Timeline.tsx",
 };
 const NON_ADOPTERS = {
   "src/features/actions/DebugJobDialog.tsx": "a dialog over a CI log",

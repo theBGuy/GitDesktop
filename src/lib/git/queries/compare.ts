@@ -118,6 +118,65 @@ export function useBranchFileDiff(
   });
 }
 
+/** When a range read runs, and how often it re-reads while it does. */
+interface RangeReadOptions {
+  enabled: boolean;
+  poll: number | false;
+}
+
+/** The files that differ between two trees in `dir`, the ends as `gitRangeFiles`
+ *  takes them. `from` null holds the read; "" is the empty tree. */
+export function useRangeFiles(
+  dir: string,
+  from: string | null,
+  to: string | null,
+  { enabled, poll }: RangeReadOptions,
+) {
+  return useQuery({
+    queryKey: ["repo", dir, "range", from, to, "files"] as const,
+    queryFn: () => api.gitRangeFiles(dir, from ?? "", to),
+    enabled: enabled && from !== null,
+    placeholderData: keepPreviousDataForRepo(dir),
+    refetchInterval: poll,
+    refetchIntervalInBackground: false,
+    networkMode: "always",
+  });
+}
+
+/** One file's diff between the same ends as {@link useRangeFiles}. */
+export function useRangeFileDiff(
+  dir: string,
+  from: string | null,
+  to: string | null,
+  file: string,
+  { enabled, poll }: RangeReadOptions,
+) {
+  const hide = useHideWhitespace();
+  return useQuery({
+    queryKey: [
+      "repo",
+      dir,
+      "range",
+      from,
+      to,
+      "range-diff",
+      file,
+      hide,
+    ] as const,
+    queryFn: () =>
+      readViewDiff(hide, (iw) =>
+        api.gitRangeFileDiff(dir, from ?? "", to, file, iw),
+      ),
+    enabled: enabled && from !== null && file !== "",
+    placeholderData: keepPreviousDataForRepo(dir),
+    // An errored read stops polling, so its failure notice and Retry stay put; a
+    // success re-arms it.
+    refetchInterval: (query) => (query.state.status === "error" ? false : poll),
+    refetchIntervalInBackground: false,
+    networkMode: "always",
+  });
+}
+
 /** The fork point the three-dot compare diffs against (the old side whole-file
  *  reads must use) and the rev `compare` resolved to (the new side). Same enabled
  *  gate and placeholder policy as

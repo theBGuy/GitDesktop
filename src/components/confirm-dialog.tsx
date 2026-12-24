@@ -72,7 +72,10 @@ export function ConfirmDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle className="pr-8">{title}</DialogTitle>
-          <DialogDescription>{body}</DialogDescription>
+          {/* A body can name a path with nowhere to break. */}
+          <DialogDescription className="wrap-anywhere">
+            {body}
+          </DialogDescription>
         </DialogHeader>
         <DialogFooter>
           <Button

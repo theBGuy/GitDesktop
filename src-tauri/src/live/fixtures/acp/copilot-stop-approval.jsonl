@@ -1,0 +1,7 @@
+{"dir":"out","m":{"id":12,"method":"session/prompt","params":{"sessionId":"00000000-0000-4000-8000-000000000001","prompt":[{"type":"text","text":"Go"}]}}}
+{"dir":"in","m":{"method":"session/update","params":{"sessionId":"00000000-0000-4000-8000-000000000001","update":{"sessionUpdate":"usage_update","used":12791,"size":64000,"newField":{"from":"a later version"}}}}}
+{"dir":"in","m":{"method":"session/update","params":{"sessionId":"00000000-0000-4000-8000-000000000001","update":{"sessionUpdate":"tool_call","toolCallId":"call_18_0","title":"probe","kind":"execute","status":"pending","rawInput":{"command":"npm -v","description":"probe","mode":"sync","initial_wait":30}}}}}
+{"dir":"in","m":{"id":10,"method":"session/request_permission","params":{"sessionId":"00000000-0000-4000-8000-000000000001","toolCall":{"toolCallId":"call_18_0","title":"probe","kind":"execute","status":"pending","rawInput":{"command":"npm -v","commands":["npm -v"]}},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"},{"optionId":"allow_always","kind":"allow_always","name":"Always allow"},{"optionId":"reject_once","kind":"reject_once","name":"Deny"}]}}}
+{"dir":"out","m":{"method":"session/cancel","params":{"sessionId":"00000000-0000-4000-8000-000000000001"}}}
+{"dir":"in","m":{"id":12,"result":{"stopReason":"cancelled","usage":{"inputTokens":17000,"outputTokens":340,"totalTokens":17340,"cachedReadTokens":0,"cachedWriteTokens":0}}}}
+{"dir":"out","m":{"id":10,"result":{"outcome":{"outcome":"cancelled"}}}}

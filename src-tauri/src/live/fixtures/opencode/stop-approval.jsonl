@@ -1,0 +1,15 @@
+{"event":{"type":"session.inbox.enqueued","data":{"inboxID":"msg_1","sessionID":"ses_main","item":{"type":"user","payload":{"text":"hello"},"delivery":"steer"},"fromTheFuture":{"a":1}}}}
+{"event":{"type":"session.execution.started","data":{"sessionID":"ses_main"}}}
+{"event":{"type":"session.inbox.delivered","data":{"sessionID":"ses_main","inboxID":"msg_1"}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_2","started":1}}}
+{"event":{"type":"session.step.first-token","data":{"sessionID":"ses_main","assistantMessageID":"msg_2"}}}
+{"event":{"type":"session.tool.input.started","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_11_0","name":"shell"}}}
+{"event":{"type":"session.tool.input.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_11_0","text":""}}}
+{"event":{"type":"session.tool.called","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_11_0","input":{"command":"hostname"}}}}
+{"event":{"type":"session.step.streamed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2"}}}
+{"event":{"type":"permission.asked","data":{"id":"per_1","sessionID":"ses_main","action":"shell","resources":["hostname"],"save":["hostname *"],"source":{"type":"tool","messageID":"msg_2","id":"call_11_0"}}}}
+{"reply":{"method":"POST","path":"/api/session/ses_main/interrupt","status":200,"body":{"interrupted":true}}}
+{"event":{"type":"session.tool.failed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_11_0","error":{"type":"tool.execution","message":"Command interrupted by the user before it started."}}}}
+{"event":{"type":"session.step.failed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","error":{"type":"aborted","message":"Step interrupted"},"tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0104,"files":[]}}}
+{"event":{"type":"session.usage.updated","data":{"sessionID":"ses_main","cost":0.10399999999999998,"tokens":{"input":10000,"output":200,"reasoning":0,"cache":{"read":0,"write":0}}}}}
+{"event":{"type":"session.execution.interrupted","data":{"sessionID":"ses_main","reason":"user"}}}

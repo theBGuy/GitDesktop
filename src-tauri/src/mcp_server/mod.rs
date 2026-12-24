@@ -24,6 +24,7 @@
 //! repo differently than this server does; [`GitDesktopMcp::raw_repo`] keeps that
 //! spelling as the bridge every per-repo store lookup probes second.
 
+pub(crate) mod agents;
 mod generate;
 mod read_forge;
 mod read_git;
@@ -683,10 +684,12 @@ async fn serve(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The server `args` ask for. The app may not have started since an update, so its
-/// container sessions go on record here, before the server can run git on their folders.
+/// container sessions count here, before the server can run git on their folders.
 fn server_for(args: McpArgs) -> GitDesktopMcp {
     if let Some(base) = crate::git::container_worktree::base_dir() {
-        crate::sessions::mark_container_sessions(&base.join("sessions"));
+        let rest = crate::sessions::count_container_sessions(&base);
+        // It can wait for a share that doesn't answer.
+        std::thread::spawn(rest);
     }
     GitDesktopMcp::with_options(
         args.repo,
@@ -807,11 +810,51 @@ mod tests {
         std::fs::create_dir_all(base.join("sessions")).unwrap();
         let log = base.join("sessions/3c95.jsonl");
         std::fs::write(&log, format!("{header}\n")).unwrap();
-        assert!(!is_container(&folder), "control: before the start");
+        let live = base.join("worktrees/0000000000003c95/3c96");
+        let created = serde_json::json!({
+            "seq": 1, "kind": "sessionCreated",
+            "record": {
+                "id": "3c96", "repoPath": "C:/repo", "isolation": "container",
+                "workspace": { "mode": "worktree", "path": live, "branch": "b", "base": "c" },
+            },
+        });
+        let store = base.join("agent-sessions/3c96");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("log.jsonl"), format!("{created}\n")).unwrap();
+        for folder in [&folder, &live] {
+            assert!(!is_container(folder), "control: before the start");
+        }
         let _server = server_for(parse(&["--repo", "."]));
-        assert!(is_container(&folder));
+        for folder in [&folder, &live] {
+            assert!(is_container(folder), "{}", folder.display());
+            unmark(&folder.to_string_lossy());
+        }
         std::fs::remove_file(log).unwrap();
-        unmark(&folder.to_string_lossy());
+        std::fs::remove_dir_all(store).unwrap();
+    }
+
+    /// The half of the count that asks repositories can wait for a share.
+    #[test]
+    fn a_server_waits_for_no_repository() {
+        use crate::source_scan::{first_failing, flips, open_text, Scan};
+        let check = |scan: &Scan| {
+            let beside = scan.reach("spawn");
+            let rest = beside.last().and_then(|call| call.last_arg());
+            first_failing(&[
+                (
+                    scan.reach("count_container_sessions").len() == 1,
+                    "one count",
+                ),
+                (
+                    rest.is_some_and(|rest| rest.is("rest")),
+                    "the rest beside it",
+                ),
+            ])
+        };
+        let scan = Scan::of_fn("mod.rs", include_str!("mod.rs"), "server_for");
+        assert_eq!(check(&scan), Ok(()));
+        let inline = open_text(&scan).replace("std::thread::spawn(rest)", "rest()");
+        flips(&check, &scan, &inline, "inline", "the rest beside it");
     }
 
     #[test]

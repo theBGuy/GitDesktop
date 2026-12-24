@@ -1,0 +1,64 @@
+{"id":"uuid_1","kind":"nativeId","replaces":false}
+{"context":null,"costUsd":null,"kind":"meter","limits":[{"label":"Weekly limit","resetsAt":1798254000000,"usedPercent":50.0}]}
+{"item":{"id":"tool_1","startedAt":1000,"status":"running","stoppable":false,"title":"Read","tool":"read","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_1","startedAt":1000,"status":"running","stoppable":false,"target":"C:\\work\\note.txt","title":"Read","tool":"read","type":"tool"},"kind":"item"}
+{"item":{"endedAt":1000,"id":"tool_1","output":{"droppedBytes":0,"text":"1\talpha\n2\t"},"startedAt":1000,"status":"done","stoppable":false,"target":"C:\\work\\note.txt","title":"Read","tool":"read","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_2","startedAt":1000,"status":"running","stoppable":false,"title":"Edit","tool":"edit","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_2","startedAt":1000,"status":"running","stoppable":false,"target":"C:\\work\\note.txt","title":"Edit","tool":"edit","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_3","startedAt":1000,"status":"running","stoppable":false,"title":"Bash","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"endedAt":1000,"files":[{"additions":1,"change":"edit","deletions":1,"path":"C:\\work\\note.txt"}],"id":"tool_2","output":{"droppedBytes":0,"text":"The file C:\\work\\note.txt has been updated successfully. (file state is current in your context — no need to Read it back)"},"startedAt":1000,"status":"done","stoppable":false,"target":"C:\\work\\note.txt","title":"Edit","tool":"edit","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_3","startedAt":1000,"status":"running","stoppable":false,"target":"node -e \"console.log(6*7)\"","title":"Run node one-liner printing 6*7","tool":"run","type":"tool"},"kind":"item"}
+{"kind":"request","request":{"action":"command","at":1000,"command":"node -e \"console.log(6*7)\"","cwd":"C:\\work","id":"uuid_9","itemId":"tool_3","options":[{"effect":"allowOnce","id":"allowOnce"},{"effect":"allowSession","id":"allowSession","label":"Allow `node -e \"console.log(6*7)\"` for this session"},{"effect":"decline","id":"decline"}],"reason":"Run node one-liner printing 6*7","takesFeedback":true,"title":"Run this command?","turnId":"","type":"approval","why":""}}
+{"item":{"endedAt":1000,"exitCode":0,"id":"tool_3","output":{"droppedBytes":0,"text":"42"},"startedAt":1000,"status":"done","stoppable":false,"target":"node -e \"console.log(6*7)\"","title":"Run node one-liner printing 6*7","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"final":false,"id":"msg_3:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_3:0","kind":"delta","text":"Both steps are done."}
+{"field":"text","itemId":"msg_3:0","kind":"delta","text":"\n\n- **Edit:** In `C:\\work\\note.txt`, `alpha` is now `beta`.\n- **Shell:** `node -e \"console.log(6*7)\"` printed `42`."}
+{"item":{"final":true,"id":"msg_3:0","text":"Both steps are done.\n\n- **Edit:** In `C:\\work\\note.txt`, `alpha` is now `beta`.\n- **Shell:** `node -e \"console.log(6*7)\"` printed `42`.","type":"text"},"kind":"item"}
+{"kind":"nativeTurn","nativeId":"uuid_11"}
+{"context":{"used":42353,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"costUsd":0.00965825,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":83635,"cacheWrite":42264,"input":1256,"output":487}}
+{"item":{"id":"tool_4","startedAt":1000,"status":"running","stoppable":false,"title":"Bash","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_4","startedAt":1000,"status":"running","stoppable":false,"target":"node -e \"console.log('second')\"","title":"Run node one-liner printing 'second'","tool":"run","type":"tool"},"kind":"item"}
+{"kind":"request","request":{"action":"command","at":1000,"command":"node -e \"console.log('second')\"","cwd":"C:\\work","id":"uuid_14","itemId":"tool_4","options":[{"effect":"allowOnce","id":"allowOnce"},{"effect":"allowSession","id":"allowSession","label":"Allow `node -e \"console.log('second')\"` for this session"},{"effect":"decline","id":"decline"}],"reason":"Run node one-liner printing 'second'","takesFeedback":true,"title":"Run this command?","turnId":"","type":"approval","why":""}}
+{"context":{"used":42488,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"item":{"endedAt":1000,"id":"tool_4","startedAt":1000,"status":"declined","stoppable":false,"target":"node -e \"console.log('second')\"","title":"Run node one-liner printing 'second'","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"final":false,"id":"msg_5:1","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_5:1","kind":"delta","text":"The command `"}
+{"field":"text","itemId":"msg_5:1","kind":"delta","text":"node -e \"console.log('second')\"` was denied, so I didn't run it and nothing printed. I won't retry it or try another way to run it. Tell me if you want me to run it, or if there's something else you'd like instead."}
+{"item":{"final":true,"id":"msg_5:1","text":"The command `node -e \"console.log('second')\"` was denied, so I didn't run it and nothing printed. I won't retry it or try another way to run it. Tell me if you want me to run it, or if there's something else you'd like instead.","type":"text"},"kind":"item"}
+{"context":{"used":42624,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"kind":"nativeTurn","nativeId":"uuid_17"}
+{"costUsd":0.0009903,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":84660,"cacheWrite":269,"input":4,"output":179}}
+{"kind":"request","request":{"at":1000,"blocking":true,"id":"uuid_20","itemId":"tool_5","questions":[{"allowText":true,"id":"0","multi":false,"options":[{"detail":"Indent with space characters; the most common choice in JavaScript and Python projects.","label":"Spaces","recommended":true},{"detail":"Indent with tab characters; lets each viewer set their own display width.","label":"Tabs","recommended":false}],"text":"Do you prefer tabs or spaces for indentation?"}],"turnId":"","type":"question"}}
+{"context":{"used":42876,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"item":{"final":false,"id":"msg_7:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_7:0","kind":"delta","text":"You picked **t"}
+{"field":"text","itemId":"msg_7:0","kind":"delta","text":"abs** for indentation."}
+{"item":{"final":true,"id":"msg_7:0","text":"You picked **tabs** for indentation.","type":"text"},"kind":"item"}
+{"context":{"used":42968,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"kind":"nativeTurn","nativeId":"uuid_22"}
+{"costUsd":0.00103622,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":85222,"cacheWrite":418,"input":4,"output":200}}
+{"item":{"id":"tool_6","startedAt":1000,"status":"running","stoppable":false,"title":"Bash","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_6","startedAt":1000,"status":"running","stoppable":false,"target":"node -e \"setTimeout(()=>{},1500)\"","title":"Run 1.5s node delay before counting 1","tool":"run","type":"tool"},"kind":"item"}
+{"kind":"request","request":{"action":"command","at":1000,"command":"node -e \"setTimeout(()=>{},1500)\"","cwd":"C:\\work","id":"uuid_26","itemId":"tool_6","options":[{"effect":"allowOnce","id":"allowOnce"},{"effect":"allowSession","id":"allowSession","label":"Allow `node -e \"setTimeout(()=>{},1500)\"` for this session"},{"effect":"decline","id":"decline"}],"reason":"Run 1.5s node delay before counting 1","takesFeedback":true,"title":"Run this command?","turnId":"","type":"approval","why":""}}
+{"context":{"used":43216,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"item":{"endedAt":1000,"exitCode":0,"id":"tool_6","startedAt":1000,"status":"done","stoppable":false,"target":"node -e \"setTimeout(()=>{},1500)\"","title":"Run 1.5s node delay before counting 1","tool":"run","type":"tool"},"kind":"item"}
+{"itemId":"steer-1","kind":"steerRead"}
+{"item":{"final":false,"id":"msg_9:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_9:0","kind":"delta","text":"PINEAPPLE"}
+{"item":{"final":true,"id":"msg_9:0","text":"PINEAPPLE","type":"text"},"kind":"item"}
+{"context":{"used":43375,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"kind":"nativeTurn","nativeId":"uuid_29"}
+{"costUsd":0.0010342200000000002,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":85992,"cacheWrite":412,"input":4,"output":183}}
+{"item":{"final":false,"id":"msg_10:1","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_10:1","kind":"delta","text":"**"}
+{"item":{"final":true,"id":"msg_10:1","text":"**","type":"text"},"kind":"item"}
+{"context":{"used":43422,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"kind":"nativeTurn","nativeId":"uuid_32"}
+{"costUsd":0.00054093,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"stopped","usage":{"cacheRead":43363,"cacheWrite":53,"input":2,"output":193}}
+{"item":{"final":false,"id":"msg_11:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_11:0","kind":"delta","text":"Tabs."}
+{"item":{"final":true,"id":"msg_11:0","text":"Tabs.","type":"text"},"kind":"item"}
+{"context":{"used":43533,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"kind":"nativeTurn","nativeId":"uuid_35"}
+{"costUsd":0.00045946,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":43416,"cacheWrite":108,"input":2,"output":7}}

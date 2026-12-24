@@ -39,6 +39,11 @@ import { RunDetailView } from "@/features/actions/RunDetailView";
 import { RunSlots } from "@/features/actions/run-slots";
 import { ciRunNoun, RUN_PANE_EMPTY } from "@/features/actions/status";
 import { useRunNotifications } from "@/features/actions/useRunNotifications";
+import {
+  NeedsYouBadge,
+  useNeedsYou,
+} from "@/features/agent/list/NeedsYouBadge";
+import { needsYouLabel } from "@/features/agent/words/copy";
 import { CodeTodoDetailView } from "@/features/code-todos/CodeTodoDetailView";
 import { CodeTodosPanel } from "@/features/code-todos/CodeTodosPanel";
 import { CommitBox } from "@/features/commit/CommitBox";
@@ -158,14 +163,14 @@ const InsightsBoard = lazy(() =>
 // The Agent surface (write-capable sessions) is a heavy, AI-only graph; lazy it
 // the same way so its chunk stays off the boot path until the Agent tab is first
 // opened. Gated by `aiEnabled` too — with Hide AI on, it never loads.
-const SessionList = lazy(() =>
-  import("@/features/sessions/SessionList").then((m) => ({
-    default: m.SessionList,
+const AgentSidebar = lazy(() =>
+  import("@/features/agent/list/AgentSidebar").then((m) => ({
+    default: m.AgentSidebar,
   })),
 );
-const SessionView = lazy(() =>
-  import("@/features/sessions/SessionView").then((m) => ({
-    default: m.SessionView,
+const AgentScreen = lazy(() =>
+  import("@/features/agent/AgentScreen").then((m) => ({
+    default: m.AgentScreen,
   })),
 );
 
@@ -414,6 +419,8 @@ export function RepositoryView() {
   const taskRunning = useTaskRunStore(
     (s) => runForFolder(s, repoPath)?.status === "running",
   );
+  // The control that leads to the Agent tab counts the sessions that wait for the user.
+  const needsYou = useNeedsYou(repoPath ?? "");
   // Sidebar collapse: persisted, and only ever flipped by the user (the toggle,
   // its shortcut, the palette, or a press on a tab outside the chosen three in
   // the collapsed bar, which expands it); window width never changes it.
@@ -697,6 +704,8 @@ export function RepositoryView() {
   // lands on the row's first shown tab; the bar and the focus ref read that.
   const barTab = hiddenTabs.includes(repoTab) ? shownTabs[0] : repoTab;
   const barTasksDot = taskRunning && barTab !== "tasks";
+  const moreNeedsYou = shownTabs.includes("agent") ? 0 : needsYou;
+  const moreName = moreTabsName(activeMore?.label ?? null);
   // Tooltip = the action with its effective shortcut appended, e.g. "Collapse
   // sidebar (Ctrl+Shift+B)"; unbound leaves the bare label. `aria-keyshortcuts`
   // carries the chord on the ARIA channel so it stays out of the button's name.
@@ -784,6 +793,7 @@ export function RepositoryView() {
               names={layout === "side" && tabNames}
               beside={layout === "side"}
               taskRunning={barTasksDot}
+              needsYou={needsYou}
               bindings={bindings}
               onSelectTab={selectFromBar}
               onCustomize={customizeTabs}
@@ -810,6 +820,9 @@ export function RepositoryView() {
                       place, so focus on it stays put. */}
                   {shownTabs.map((tab, slot) => {
                     const running = tasksDot && tab === "tasks";
+                    const asking = tab === "agent" ? needsYou : 0;
+                    const askingName =
+                      asking > 0 ? needsYouLabel(asking) : undefined;
                     return (
                       <TabsTrigger
                         key={slot}
@@ -819,10 +832,12 @@ export function RepositoryView() {
                             : undefined
                         }
                         value={tab}
-                        title={running ? TASK_RUNNING_TITLE : undefined}
+                        title={running ? TASK_RUNNING_TITLE : askingName}
+                        aria-label={askingName}
                         className="min-w-0 flex-1 px-0.5"
                       >
                         {running && ROW_TASK_DOT}
+                        <NeedsYouBadge count={asking} />
                         <span
                           className="min-w-0 truncate"
                           onMouseEnter={clipTitleFromText}
@@ -835,9 +850,14 @@ export function RepositoryView() {
                   <DropdownMenu>
                     <DropdownMenuTrigger
                       title={
-                        tasksDot && !shownTabs.includes("tasks")
-                          ? TASK_RUNNING_TITLE
-                          : undefined
+                        [
+                          tasksDot && !shownTabs.includes("tasks")
+                            ? TASK_RUNNING_TITLE
+                            : null,
+                          moreNeedsYou > 0 ? needsYouLabel(moreNeedsYou) : null,
+                        ]
+                          .filter((note) => note !== null)
+                          .join(". ") || undefined
                       }
                       // A flip to Top lands focus here, so an Enter or Space
                       // still held from that press must not open the menu:
@@ -850,7 +870,11 @@ export function RepositoryView() {
                             !barDrawn && activeMore ? stripFocusRef : undefined
                           }
                           type="button"
-                          aria-label={moreTabsName(activeMore?.label ?? null)}
+                          aria-label={
+                            moreNeedsYou > 0
+                              ? `${moreName}. ${needsYouLabel(moreNeedsYou)}`
+                              : moreName
+                          }
                           className={cn(
                             "relative inline-flex h-[calc(100%-1px)] shrink-0 items-center justify-center gap-1 rounded-none border border-transparent px-2 text-xs font-medium whitespace-nowrap text-foreground/60 transition-all hover:text-foreground data-popup-open:text-foreground dark:text-muted-foreground dark:hover:text-foreground [&_svg]:size-4 [&_svg]:shrink-0",
                             activeMore &&
@@ -860,6 +884,7 @@ export function RepositoryView() {
                       }
                     >
                       {tasksDot && !shownTabs.includes("tasks") && ROW_TASK_DOT}
+                      <NeedsYouBadge count={moreNeedsYou} />
                       <span className="max-w-24 truncate">
                         {activeMore?.label ?? "More"}
                       </span>
@@ -974,7 +999,7 @@ export function RepositoryView() {
                       />
                     }
                   >
-                    <SessionList repoPath={repoPath} />
+                    <AgentSidebar repoPath={repoPath} />
                   </Suspense>
                 )}
               </TabPanel>
@@ -1177,7 +1202,7 @@ export function RepositoryView() {
                     />
                   }
                 >
-                  <SessionView repoPath={repoPath} />
+                  <AgentScreen repoPath={repoPath} />
                 </Suspense>
               )}
             </TabPanel>

@@ -6,7 +6,7 @@ description: "The limited, anonymous data GitDesktop collects, what the gitdeskt
 
 # Privacy Policy
 
-_Last updated: 2026-12-16_
+_Last updated: 2026-12-23_
 
 GitDesktop is a desktop Git client. This policy explains the limited, anonymous
 data it collects to improve the app, the third-party services your activity can
@@ -73,22 +73,28 @@ their own privacy policies, not ours:
   OpenAI, or OpenRouter). With a local **Ollama** model, this stays on your
   machine. An agent CLI (Claude Code, Codex, GitHub Copilot, opencode or Google
   Antigravity) runs on your machine and sends that context to the model service
-  it uses. We never receive or store this content; it is governed by your
-  chosen provider's terms.
+  it uses. An agent in a session can also ask another agent you have installed
+  for a second opinion; what that one reads then goes to the model service it
+  uses. You can turn this off in **Settings → AI**. We never receive or store
+  this content; it is governed by your chosen provider's terms.
 - **Google Antigravity CLI (only if you choose it).** Antigravity signs in with
   your Google account inside `agy`; GitDesktop never reads its credentials.
-  Generation, reviews, Plan and Research run from an empty folder outside your
-  repository and can't edit files, run commands or open URLs. Generation, and a
-  review that doesn't read your repository, can't read any file either; a
-  review, Plan or Research run that reads your repository reads its files
-  by path, and can read any other file your user account can read the same
-  way. Web search stays available to Antigravity in every mode and can't be
-  turned off. Agent sessions that make changes run in the session's worktree,
-  edit files and run commands without asking, and load the repository's own agy
+  Generation, reviews, and agent sessions at Research or Plan run from an empty
+  folder outside your repository and can't edit files, run commands or open
+  URLs. Generation, and a review that doesn't read your repository, can't read
+  any file either; a review or session that reads your repository reads its
+  files by path, and can read any other file your user account can read the
+  same way. Web search stays available to Antigravity at every level and can't
+  be turned off. At Edit, a session runs in its worktree or in your checkout,
+  wherever you chose. By default it edits files in that folder freely and asks
+  before it runs commands or goes further; with "Never asks" it does all of
+  that without asking. An agy older than 1.6.1 can't ask, so "Never asks" is
+  the only choice there. At Edit it also loads the repository's own agy
   configuration (its `.agents/` folder), which can start programs that
-  configuration names, such as hooks and MCP servers. Once a session has run
-  such a turn, it isn't a read-only sandbox afterwards, so use another agent
-  for a repository you don't trust. Those sessions run with a home folder of
+  configuration names, such as hooks and MCP servers, without asking. Once a
+  session has run such a turn, it isn't a read-only sandbox afterwards, so use
+  another agent for a repository you don't trust. MCP servers you turn on for
+  a session run at every level. Sessions at Edit run with a home folder of
   their own: GitDesktop passes your global Git config through, but settings in
   it that start from your home folder don't apply to Git commands the agent
   runs itself (`~/` include paths, `includeIf` rules written with `~`, and the

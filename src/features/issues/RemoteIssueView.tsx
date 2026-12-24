@@ -30,6 +30,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  PlanIssueButton,
+  SolveIssueButton,
+} from "@/features/agent/entry/IssueButtons";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
 import {
   DegradedListNotice,
@@ -167,9 +171,7 @@ import { useKeyedEntityState } from "@/lib/use-keyed-entity-state";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
-import { PlanIssueButton } from "../plan/PlanIssueButton";
 import { readAnswered } from "../pulls/pr-section-answered";
-import { SolveIssueButton } from "../sessions/SolveIssueButton";
 import { IssueSubIssues } from "./IssueRelations";
 import {
   DeleteIssueDialog,
@@ -778,13 +780,14 @@ export function RemoteIssueView({
             <PlanIssueButton
               title=""
               body=""
+              comments={[]}
               disabledReason={ISSUE_SWITCH_LOADING_REASON}
             />
             {rowOpen && (
               <SolveIssueButton
-                repoPath={repoPath}
                 title=""
                 body=""
+                comments={[]}
                 disabledReason={ISSUE_SWITCH_LOADING_REASON}
               />
             )}
@@ -1528,13 +1531,18 @@ export function RemoteIssueView({
             <PlanIssueButton
               title={issue.title}
               body={issue.body}
+              comments={issue.comments}
+              number={number}
+              lens={lens}
               disabledReason={staleReason}
             />
             {isOpen && (
               <SolveIssueButton
-                repoPath={repoPath}
                 title={issue.title}
                 body={issue.body}
+                comments={issue.comments}
+                number={number}
+                lens={lens}
                 disabledReason={staleReason}
               />
             )}

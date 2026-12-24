@@ -919,17 +919,15 @@ test("held retained, negative control: an ungated or under-stamped copy fails", 
 // closed by the lazy diff wrapper's consumers: a new consumer is a deliberate
 // decision here, a slot host or a recorded exemption.
 const SLOT_HOSTS = [
+  "src/features/agent/panel/ChangesPane.tsx",
   "src/features/compare/BranchDiffView.tsx",
   "src/features/history/CommitDetailView.tsx",
   "src/features/history/FileHistoryDialog.tsx",
   "src/features/pulls/PrCommitDetail.tsx",
   "src/features/pulls/RemotePrViewParts.tsx",
   "src/features/repository/StashesDialog.tsx",
-  "src/features/sessions/WorktreeChangesView.tsx",
 ];
 const NOT_SLOT_HOSTS = [
-  // A transcript step's inline diff: one file per step, no rail to swap.
-  "src/features/sessions/AgentTranscript.tsx",
   // One file's proposed-resolution diff, inside its own resolve flow.
   "src/features/repository/ConflictResolveView.tsx",
 ];

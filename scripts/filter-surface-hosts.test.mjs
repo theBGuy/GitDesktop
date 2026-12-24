@@ -42,7 +42,6 @@ const HOSTS = {
     ["CommitDetailView", "local-pr-commits"],
     ["BranchDiffView", "local-pr-files"],
   ],
-  "src/features/sessions/SessionView.tsx": [["BranchDiffView", "session"]],
 };
 
 const squash = (s) => s.replace(/\s+/g, "");

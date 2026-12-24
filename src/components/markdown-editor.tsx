@@ -1074,7 +1074,7 @@ export function MarkdownEditor({
   // at all while a genuinely below-the-fold one still comes into view. Mount-only:
   // this replaces a one-shot attribute, and a StrictMode double-invoke is a no-op
   // (re-focusing an already-focused element + nearest on an in-view element does
-  // nothing). Matches the app's focus/scroll idiom (PlanQuestions, list-keyboard-nav).
+  // nothing). Matches the app's focus/scroll idiom (list-keyboard-nav).
   // biome-ignore lint/correctness/useExhaustiveDependencies: mount-only autofocus — `autoFocus`/`mode` are read once at mount, deliberately not re-run on change.
   useEffect(() => {
     if (autoFocus && mode === "write") focusIntoView();

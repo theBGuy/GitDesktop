@@ -1,0 +1,21 @@
+{"id":"uuid_2","kind":"nativeId","replaces":false}
+{"item":{"id":"tool_1","startedAt":1000,"status":"running","stoppable":false,"title":"Bash","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_1","startedAt":1000,"status":"running","stoppable":false,"target":"node -e \"console.log(1)\"","title":"Run node one-liner printing 1","tool":"run","type":"tool"},"kind":"item"}
+{"kind":"request","request":{"action":"command","at":1000,"command":"node -e \"console.log(1)\"","cwd":"C:\\work","id":"uuid_4","itemId":"tool_1","options":[{"effect":"allowOnce","id":"allowOnce"},{"effect":"allowSession","id":"allowSession","label":"Allow `node -e \"console.log(1)\"` for this session"},{"effect":"decline","id":"decline"}],"reason":"Run node one-liner printing 1","takesFeedback":true,"title":"Run this command?","turnId":"","type":"approval","why":""}}
+{"context":null,"costUsd":null,"kind":"meter","limits":[{"label":"Weekly limit","resetsAt":1798254000000,"usedPercent":53.0}]}
+{"kind":"requestGone","requestId":"uuid_4"}
+{"item":{"endedAt":1000,"id":"tool_1","startedAt":1000,"status":"stopped","stoppable":false,"target":"node -e \"console.log(1)\"","title":"Run node one-liner printing 1","tool":"run","type":"tool"},"kind":"item"}
+{"kind":"nativeTurn","nativeId":"uuid_3"}
+{"context":{"used":21803,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"costUsd":0.00176005,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"stopped","usage":{"cacheRead":13825,"cacheWrite":7888,"input":2,"output":88}}
+{"kind":"request","request":{"at":1000,"blocking":true,"id":"uuid_9","itemId":"tool_2","questions":[{"allowText":true,"id":"0","multi":false,"options":[{"detail":"Indent with space characters (commonly 2 or 4 per level).","label":"Spaces","recommended":false},{"detail":"Indent with tab characters.","label":"Tabs","recommended":false}],"text":"Do you prefer tabs or spaces for indentation?"}],"turnId":"","type":"question"}}
+{"context":{"used":22101,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"kind":"requestGone","requestId":"uuid_9"}
+{"kind":"nativeTurn","nativeId":"uuid_8"}
+{"costUsd":0.00034323,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"stopped","usage":{"cacheRead":21713,"cacheWrite":221,"input":4,"output":163}}
+{"item":{"final":false,"id":"msg_3:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_3:0","kind":"delta","text":"ALIVE"}
+{"item":{"final":true,"id":"msg_3:0","text":"ALIVE","type":"text"},"kind":"item"}
+{"context":{"used":22225,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"kind":"nativeTurn","nativeId":"uuid_13"}
+{"costUsd":0.00027924,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":21934,"cacheWrite":280,"input":4,"output":7}}

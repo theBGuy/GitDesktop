@@ -1,0 +1,63 @@
+{"do":"turn","uuid":"uuid_1"}
+{"type":"command_lifecycle","command_uuid":"uuid_1","state":"queued"}
+{"type":"command_lifecycle","command_uuid":"uuid_1","state":"started"}
+{"type":"system","subtype":"init","session_id":"uuid_2","model":"claude-haiku-5-5","permissionMode":"default","tools":["Task","AskUserQuestion","Bash","Edit","Glob","Grep","Monitor","NotebookEdit","PowerShell","Read","Skill","TaskCreate","TaskGet","TaskList","TaskStop","TaskUpdate","ToolSearch","WebSearch","Write"],"user_message_uuids":["uuid_1"],"mcp_servers":[],"capabilities":["interrupt_receipt_v1","interrupt_cancel_queued_v1","msg_lifecycle_v1","ask_user_question_unanswered_v1"]}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_1"]}
+{"type":"user","uuid":"uuid_1","message":{"content":[{"type":"text","text":"Use the Write tool to create a.txt holding hi. After that succeeds use the Write tool to create b.txt holding ho. Then read note.txt and use the Edit tool to change alpha to beta in it."}]},"parent_tool_use_id":null,"isReplay":true}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}},"parent_tool_use_id":null}
+{"type":"system","subtype":"thinking_tokens","estimated_tokens":50,"estimated_tokens_delta":50,"user_message_uuid":"uuid_1"}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_3","message":{"id":"msg_1","model":"claude-haiku-5-5","content":[{"type":"thinking","thinking":"","signature":""}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool_1","name":"Write","input":{}}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_4","message":{"id":"msg_1","model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"tool_1","name":"Write","input":{"file_path":"C:\\work\\a.txt","content":"hi"}}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":1},"parent_tool_use_id":null}
+{"type":"control_request","request_id":"uuid_5","request":{"subtype":"can_use_tool","tool_name":"Write","display_name":"Write","input":{"file_path":"C:\\work\\a.txt","content":"hi"},"description":"a.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"tool_1"}}
+{"do":"reply","id":"uuid_5","reply":{"type":"approve","optionId":"allowSession"}}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":2,"cache_creation_input_tokens":7934,"cache_read_input_tokens":13825,"output_tokens":245},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798254000,"rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"utilization":0.53,"resetsAt":1798254000,"status":"allowed"}}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"uuid_5","response":{"behavior":"allow","updatedPermissions":[{"type":"addRules","rules":[{"toolName":"Edit"},{"toolName":"Write"},{"toolName":"NotebookEdit"}],"behavior":"allow","destination":"session"}],"updatedInput":{"file_path":"C:\\work\\a.txt","content":"hi"}}}}
+{"type":"user","uuid":"uuid_6","message":{"content":[{"type":"tool_result","tool_use_id":"tool_1","content":"File created successfully at: C:\\work\\a.txt (file state is current in your context — no need to Read it back)"}]},"parent_tool_use_id":null,"tool_use_result":{"type":"create","filePath":"C:\\work\\a.txt","content":"hi","structuredPatch":[]},"tool_result_meta":[{"id":"tool_1"}]}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_1"]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_2","name":"Write","input":{}}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_7","message":{"id":"msg_2","model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"tool_2","name":"Write","input":{"file_path":"C:\\work\\b.txt","content":"ho"}}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":2,"cache_creation_input_tokens":331,"cache_read_input_tokens":21759,"output_tokens":102},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"user","uuid":"uuid_8","message":{"content":[{"type":"tool_result","tool_use_id":"tool_2","content":"File created successfully at: C:\\work\\b.txt (file state is current in your context — no need to Read it back)"}]},"parent_tool_use_id":null,"tool_use_result":{"type":"create","filePath":"C:\\work\\b.txt","content":"ho","structuredPatch":[]},"tool_result_meta":[{"id":"tool_2"}]}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_1"]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_3","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_3","name":"Read","input":{}}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_9","message":{"id":"msg_3","model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"tool_3","name":"Read","input":{"file_path":"C:\\work\\note.txt"}}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":2,"cache_creation_input_tokens":188,"cache_read_input_tokens":22090,"output_tokens":80},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"user","uuid":"uuid_10","message":{"content":[{"type":"tool_result","tool_use_id":"tool_3","content":"1\talpha\n2\t"}]},"parent_tool_use_id":null,"tool_use_result":{"type":"text","file":{"filePath":"C:\\work\\note.txt","content":"alpha\n","numLines":2,"startLine":1,"totalLines":2}},"tool_result_meta":[{"id":"tool_3"}]}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_1"]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_4","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_4","name":"Edit","input":{}}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_11","message":{"id":"msg_4","model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"tool_4","name":"Edit","input":{"replace_all":false,"file_path":"C:\\work\\note.txt","old_string":"alpha","new_string":"beta"}}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":2,"cache_creation_input_tokens":117,"cache_read_input_tokens":22278,"output_tokens":130},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"user","uuid":"uuid_12","message":{"content":[{"type":"tool_result","tool_use_id":"tool_4","content":"The file C:\\work\\note.txt has been updated successfully. (file state is current in your context — no need to Read it back)"}]},"parent_tool_use_id":null,"tool_use_result":{"filePath":"C:\\work\\note.txt","oldString":"alpha","newString":"beta","structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-alpha","+beta"]}],"replaceAll":false},"tool_result_meta":[{"id":"tool_4"}]}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_1"]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_5","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All three steps are done in"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" `C:\\work`:\n\n1. Created `a.txt` containing `hi`.\n2. Created `b.txt` containing `ho`, after `a.txt` succeeded.\n3. Read `note.txt` (it contained `alpha`) and edited it to `beta`."}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_13","message":{"id":"msg_5","model":"claude-haiku-5-5","content":[{"type":"text","text":"All three steps are done in `C:\\work`:\n\n1. Created `a.txt` containing `hi`.\n2. Created `b.txt` containing `ho`, after `a.txt` succeeded.\n3. Read `note.txt` (it contained `alpha`) and edited it to `beta`."}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":2,"cache_creation_input_tokens":219,"cache_read_input_tokens":22395,"output_tokens":119},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"num_turns":5,"terminal_reason":"completed","api_error_status":null,"result":"All three steps are done in `C:\\work`:\n\n1. Created `a.txt` containing `hi`.\n2. Created `b.txt` containing `ho`, after `a.txt` succeeded.\n3. Read `note.txt` (it contained `alpha`) and edited it to `beta`.","total_cost_usd":0.00312027,"user_message_uuids":["uuid_1"],"usage":{"input_tokens":10,"cache_creation_input_tokens":8789,"cache_read_input_tokens":102347,"output_tokens":676},"modelUsage":{"claude-haiku-5-5":{"inputTokens":10,"outputTokens":676,"cacheReadInputTokens":102347,"cacheCreationInputTokens":8789,"costUSD":0.00312027,"contextWindow":1000000,"canonicalModel":"claude-haiku-5-5"}},"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":10,"outputTokens":676,"cacheReadInputTokens":102347,"cacheCreationInputTokens":8789,"costUSD":0.00312027,"contextWindow":1000000,"canonicalModel":"claude-haiku-5-5"}}}
+{"type":"command_lifecycle","command_uuid":"uuid_1","state":"completed"}

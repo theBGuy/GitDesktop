@@ -1,0 +1,14 @@
+{"event":{"type":"session.inbox.delivered","data":{"sessionID":"ses_main","inboxID":"msg_1","fromTheFuture":{"a":1}}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_2","started":1}}}
+{"event":{"type":"session.step.first-token","data":{"sessionID":"ses_main","assistantMessageID":"msg_2"}}}
+{"event":{"type":"session.tool.input.started","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_48_0","name":"shell"}}}
+{"event":{"type":"session.tool.input.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_48_0","text":""}}}
+{"event":{"type":"session.tool.called","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_48_0","input":{"command":"npm -v"}}}}
+{"event":{"type":"session.step.streamed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2"}}}
+{"event":{"type":"permission.asked","data":{"id":"per_1","sessionID":"ses_main","action":"shell","resources":["npm -v"],"save":["npm -v *"],"source":{"type":"tool","messageID":"msg_2","id":"call_48_0"}}}}
+{"reply":{"method":"POST","path":"/api/session/ses_main/permission/per_1/reply","status":204,"body":null}}
+{"event":{"type":"permission.replied","data":{"sessionID":"ses_main","requestID":"per_1","reply":"reject"}}}
+{"event":{"type":"session.tool.failed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","id":"call_48_0","error":{"type":"aborted","message":"The user declined this tool call"}}}}
+{"event":{"type":"session.step.failed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","error":{"type":"aborted","message":"Step interrupted"},"tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0104,"files":[]}}}
+{"event":{"type":"session.usage.updated","data":{"sessionID":"ses_main","cost":0.49920000000000037,"tokens":{"input":48000,"output":960,"reasoning":0,"cache":{"read":0,"write":0}}}}}
+{"event":{"type":"session.execution.interrupted","data":{"sessionID":"ses_main","reason":"user"}}}

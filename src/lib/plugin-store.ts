@@ -13,8 +13,6 @@ import { storeName } from "@/lib/test-mode";
 const AUTOSAVE_STORES: ReadonlySet<string> = new Set([
   "analytics.json",
   "notifications.json",
-  "plans.json",
-  "research.json",
 ]);
 
 /**
@@ -41,16 +39,31 @@ export function storeLoadOptions(file: string): {
  * the memo is safe against its own assignment because rejection handlers run in a
  * later microtask: `??=` has already stored the promise by the time `.catch` runs,
  * so the reset can never erase a NEWER memo, and the next call retries the load.
+ *
+ * `onOpen` runs before anybody gets the store. When it rejects, so does the open, and
+ * the store is closed: the plugin saves every open one as the app exits, which would put
+ * an empty store over a file that couldn't be read.
  */
-export function memoizedStoreLoader(file: string): () => Promise<Store> {
+export function memoizedStoreLoader(
+  file: string,
+  onOpen?: (store: Store) => Promise<void>,
+): () => Promise<Store> {
   let opened: Promise<Store> | null = null;
+  const open = async () => {
+    const store = await load(storeName(file), storeLoadOptions(file));
+    try {
+      await onOpen?.(store);
+    } catch (e) {
+      await store.close().catch(() => undefined);
+      throw e;
+    }
+    return store;
+  };
   return () => {
-    opened ??= load(storeName(file), storeLoadOptions(file)).catch(
-      (e: unknown) => {
-        opened = null;
-        throw e;
-      },
-    );
+    opened ??= open().catch((e: unknown) => {
+      opened = null;
+      throw e;
+    });
     return opened;
   };
 }
@@ -95,6 +108,16 @@ const MISSING_FILE_IO_CODES = ["(os error 2)", "(os error 3)"];
  */
 const EMPTY_FILE_PARSE_ERROR = "EOF while parsing a value at line 1 column 0";
 
+/** Whether a re-read failed on what the file holds, by the plugin's own words, and not on
+ *  the way to it. */
+export const isDamagedStore = (e: unknown): boolean =>
+  (e instanceof Error ? e.message : String(e)).startsWith(
+    "Failed to deserialize store.",
+  );
+
+/** What a re-read found: a file with values, none, or one of zero bytes. */
+export type StoreFile = "read" | "missing" | "empty";
+
 /** The two signatures above are the whole tolerated set — every reload failure with
  *  provably nothing on disk left to preserve. Anything unmatched fails SAFE: it
  *  rethrows, which is the strict behavior.
@@ -104,12 +127,11 @@ const EMPTY_FILE_PARSE_ERROR = "EOF while parsing a value at line 1 column 0";
  *  test. The parse signature is the message's TAIL, so anchoring it at the end is what
  *  keeps an error that merely QUOTES the string — a wrapper appending context, a future
  *  plugin message naming the case — from being read as the case itself. */
-function isNothingToPreserve(e: unknown): boolean {
+function nothingToPreserve(e: unknown): "missing" | "empty" | null {
   const text = e instanceof Error ? e.message : String(e);
-  return (
-    MISSING_FILE_IO_CODES.some((code) => text.includes(code)) ||
-    text.endsWith(EMPTY_FILE_PARSE_ERROR)
-  );
+  if (MISSING_FILE_IO_CODES.some((code) => text.includes(code)))
+    return "missing";
+  return text.endsWith(EMPTY_FILE_PARSE_ERROR) ? "empty" : null;
 }
 
 /**
@@ -132,12 +154,17 @@ function isNothingToPreserve(e: unknown): boolean {
  * the point: a transient io error or a file that parses to nothing usable means we do
  * not know what is on disk, and saving the in-memory cache over it would destroy
  * whatever we failed to read. The rejection propagates unchanged, and the caller
- * decides what it means.
+ * decides what it means. The answer says which of the tolerated cases it was.
  */
-export async function reloadToleratingEmptyStore(store: Store): Promise<void> {
+export async function reloadToleratingEmptyStore(
+  store: Store,
+): Promise<StoreFile> {
   try {
     await store.reload({ ignoreDefaults: true });
+    return "read";
   } catch (e) {
-    if (!isNothingToPreserve(e)) throw e;
+    const nothing = nothingToPreserve(e);
+    if (nothing === null) throw e;
+    return nothing;
   }
 }

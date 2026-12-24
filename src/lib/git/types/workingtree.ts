@@ -71,6 +71,14 @@ export interface DiffStatEntry {
   binaryKind?: BinaryKind | null;
 }
 
+/** One file of a direct diff between two trees (`gitRangeFiles`). An untracked file
+ *  whose lines weren't counted reads zero. */
+export interface RangeFile extends DiffStatEntry {
+  kind: ChangeKind;
+  /** The source of a rename or copy; the backend omits it on every other row. */
+  origPath?: string;
+}
+
 /** Per-file line counts for the working tree, one list per diff side. Untracked
  *  paths report on the unstaged side with every line counted as an addition —
  *  numstat reports tracked changes alone, so those counts are read from the

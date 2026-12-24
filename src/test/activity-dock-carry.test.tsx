@@ -3,6 +3,7 @@ import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
 } from "@testing-library/react";
@@ -17,6 +18,9 @@ import {
   vi,
 } from "vitest";
 import { ActivityDock } from "@/features/activity/ActivityDock";
+import { ensureWatching, useAgentStore } from "@/features/agent/store";
+import { keepThenAddTab } from "@/features/repo-tabs/use-tab-open";
+import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import { openAutomationResult } from "@/lib/automations/results";
 import { pathIsDir, validateRepo } from "@/lib/git/api";
 import { remotesOptions } from "@/lib/git/queries";
@@ -35,10 +39,20 @@ import {
   clearAllNotifications,
   type NotificationKind,
   type NotificationTarget,
+  useNotifications,
 } from "@/lib/stores/notifications";
-import { useUiStore } from "@/lib/stores/ui";
+import { registerRepoShellWarmup, useUiStore } from "@/lib/stores/ui";
+import { emit, fake, settle } from "./fixtures/agent/store-harness";
+import { summary } from "./fixtures/agent/summaries";
 import { unmockedCommands } from "./setup";
 
+vi.mock(
+  "@/features/agent/api",
+  async () => (await import("./fixtures/agent/store-harness")).fakeApi,
+);
+vi.mock("@/features/agent/agentNumber", () => ({
+  useAgentNumbers: { getState: () => ({ ensure: () => undefined }) },
+}));
 // The dock's resolve ladder validates the captured checkout first; a row with no
 // identity stamp lands there, so validateRepo is its only git read. pathIsDir
 // answering false keeps emit from stamping an identity on the row; the stamped
@@ -92,6 +106,12 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
   const claims = createOpenClaims(() => store.getState().interactionEpoch);
   return { claimRepoOpen: claims.claim, repoOpenWatermark: claims.watermark };
 });
+vi.mock("@/features/repo-tabs/use-tab-open", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/repo-tabs/use-tab-open")
+  >()),
+  keepThenAddTab: vi.fn(),
+}));
 // Every departure captured, with the folder it was captured from; the real
 // navigator's own capture lands here too.
 const minted = vi.hoisted(() => [] as { cell: unknown; at: string | null }[]);
@@ -157,6 +177,9 @@ const ROUTE: Partial<
   "pr-opened": { source: "prActivity" },
   "ci-run": { source: "actionRuns", outcome: "success" },
   "agent-done": { source: "agents" },
+  "agent-needs-you": { source: "agents" },
+  "plan-done": { source: "agents" },
+  "research-done": { source: "agents" },
   "checks-passed": { source: "prChecks", outcome: "success" },
   "checks-failed": { source: "prChecks", outcome: "failure" },
   "review-posted": { source: "reviews" },
@@ -215,6 +238,8 @@ describe("a notification click into another repository keeps the history", () =>
       { selectedRunId: 42 },
     ],
     ["agent (openAgentTab)", "agent-done", { type: "agent" }, "agent", NONE],
+    ["an old plan's", "plan-done", { type: "agent" }, "agent", NONE],
+    ["old research's", "research-done", { type: "agent" }, "agent", NONE],
     [
       "repo (openRepoView)",
       "checks-passed",
@@ -278,6 +303,327 @@ describe("a notification jump lands with the departure captured at the click", (
       atClick[0].cell,
     );
     await waitFor(() => expect(st().repoPath).toBe(OTHER));
+  });
+});
+
+describe("a row about one agent session", () => {
+  const THIRD = "C:/repos/gamma";
+  const SESSIONS = [
+    summary("here", { repoPath: REPO }),
+    summary("there", { repoPath: OTHER }),
+    summary("older", { repoPath: OTHER }),
+    summary("moved", { repoPath: THIRD }),
+  ];
+  const isUnread = () =>
+    renderHook(() => useNotifications()).result.current.some(
+      ({ title, read }) => title === "the beta event" && !read,
+    );
+  const press = (row: HTMLElement) => fireEvent.click(row);
+  /** A middle-click, which opens it in a new tab. */
+  const pressMiddle = (row: HTMLElement) =>
+    fireEvent(row, new MouseEvent("auxclick", { button: 1, bubbles: true }));
+  const click = async (sessionId: unknown, how = press) => {
+    fake.answers.watch = undefined;
+    how(
+      await mountWithRow("agent-done", {
+        type: "agent",
+        sessionId,
+      } as NotificationTarget),
+    );
+    if (typeof sessionId !== "string") return;
+    await waitFor(() => expect(fake.watches.length).toBeGreaterThan(0));
+    await act(async () => {
+      emit({ kind: "all", summaries: SESSIONS });
+      emit({
+        kind: "import",
+        running: false,
+        stopped: false,
+        failed: 0,
+        unreadable: [],
+      });
+      await settle();
+    });
+  };
+
+  it("opens it in its repository, with the way back behind it", async () => {
+    await click("there");
+    await waitFor(() => expect(st().repoPath).toBe(OTHER));
+    expect(st().repoTab).toBe("agent");
+    expect(useAgentStore.getState().activeId).toBe("there");
+    expect(isUnread()).toBe(false);
+    act(() => st().goBack());
+    await waitFor(() => expect(st().repoPath).toBe(REPO));
+  });
+
+  it("stays unread and moves nothing when the session is gone", async () => {
+    const said = vi.spyOn(toast, "error");
+    await click("ghost");
+    await waitFor(() =>
+      expect(said).toHaveBeenCalledWith("That session isn't here any more."),
+    );
+    expect(st().repoPath).toBe(REPO);
+    expect(st().repoTab).toBe("history");
+    expect(isUnread()).toBe(true);
+    said.mockRestore();
+  });
+
+  const GONE = { kind: "notARepo", message: "not a git repository: beta" };
+  const STUCK = {
+    kind: "git",
+    code: 128,
+    message: "detected dubious ownership in repository",
+    stderr: "",
+  };
+  /** What git says of the folders that aren't simply there. */
+  const folders = (answers: Record<string, unknown>) =>
+    vi.mocked(validateRepo).mockImplementation(async (path: string) => {
+      const answer = answers[path];
+      if (answer instanceof Promise) await answer;
+      else if (typeof answer === "string")
+        return { root: answer, name: "above" } as RepoInfo;
+      else if (answer) throw answer;
+      return { root: path, name: path.split("/").pop() } as RepoInfo;
+    });
+  /** The row's folder is gone, and the repository on screen is a copy of the same one. */
+  const isGone = () => {
+    vi.mocked(pathIsDir).mockImplementation(async () => true);
+    vi.mocked(repoIdentity).mockImplementation(async () => "C:/repos/.git");
+    folders({ [OTHER]: GONE });
+  };
+
+  it("opens the live copy with no session when its folder is gone", async () => {
+    isGone();
+    fake.answers.watch = undefined;
+    await act(async () => {
+      st().openRepo({ root: REPO, name: "alpha" });
+      void ensureWatching();
+      await settle();
+      emit({ kind: "all", summaries: SESSIONS });
+      useAgentStore.getState().setActive("here");
+    });
+    expect(useAgentStore.getState().activeId).toBe("here");
+    const said = vi.spyOn(toast, "error");
+    await click("there");
+    await waitFor(() =>
+      expect(said).toHaveBeenCalledWith(
+        "This session's folder isn't there, or isn't a repository any more.",
+        { description: OTHER },
+      ),
+    );
+    expect(st().repoPath).toBe(REPO);
+    expect(st().repoTab).toBe("agent");
+    expect(useAgentStore.getState().activeId).toBeNull();
+    expect(isUnread()).toBe(true);
+    said.mockRestore();
+  });
+
+  it("opens it where it is now when only the row's folder is gone", async () => {
+    isGone();
+    await click("moved");
+    await waitFor(() => expect(st().repoPath).toBe(THIRD));
+    expect(useAgentStore.getState().activeId).toBe("moved");
+    expect(isUnread()).toBe(false);
+  });
+
+  it("shows any other failure and stays with the session on screen", async () => {
+    isGone();
+    fake.answers.watch = undefined;
+    await act(async () => {
+      st().openRepo({ root: REPO, name: "alpha" });
+      void ensureWatching();
+      await settle();
+      emit({ kind: "all", summaries: SESSIONS });
+      useAgentStore.getState().setActive("here");
+    });
+    folders({ [OTHER]: STUCK });
+    const said = vi.spyOn(toast, "error");
+    await click("there");
+    await waitFor(() => expect(said).toHaveBeenCalledTimes(1));
+    expect(JSON.stringify(said.mock.calls[0])).toContain("dubious ownership");
+    expect(st().repoPath).toBe(REPO);
+    expect(st().repoTab).toBe("history");
+    expect(useAgentStore.getState().activeId).toBe("here");
+    expect(isUnread()).toBe(true);
+    said.mockRestore();
+  });
+
+  describe("whose repository moved to another folder", () => {
+    // The old place and the new one have different identities, and the row names the old.
+    let info: ReturnType<typeof vi.spyOn>;
+    let said: ReturnType<typeof vi.spyOn>;
+    const hasMoved = (answers: Record<string, unknown> = {}) => {
+      vi.mocked(pathIsDir).mockImplementation(async () => true);
+      vi.mocked(repoIdentity).mockImplementation(
+        async (path: string) => `${path}/.git`,
+      );
+      folders({ [OTHER]: GONE, ...answers });
+    };
+    beforeEach(() => {
+      info = vi.spyOn(toast, "info");
+      said = vi.spyOn(toast, "error");
+    });
+    afterEach(() => {
+      expect(info).not.toHaveBeenCalled();
+      info.mockRestore();
+      said.mockRestore();
+    });
+
+    it("opens it there", async () => {
+      hasMoved();
+      await click("moved");
+      await waitFor(() => expect(st().repoPath).toBe(THIRD));
+      expect(st().repoTab).toBe("agent");
+      expect(useAgentStore.getState().activeId).toBe("moved");
+      expect(isUnread()).toBe(false);
+      expect(said).not.toHaveBeenCalled();
+      act(() => st().goBack());
+      await waitFor(() => expect(st().repoPath).toBe(REPO));
+    });
+
+    it.each<[string, unknown, string]>([
+      ["is gone too", GONE, "isn't a repository any more"],
+      ["is only part of another repository", "C:/", "folder isn't there"],
+      ["can't be read", STUCK, "dubious ownership"],
+    ])("opens nothing when that one %s", async (_, answer, words) => {
+      hasMoved({ [THIRD]: answer });
+      await click("moved");
+      await waitFor(() => expect(said).toHaveBeenCalledTimes(1));
+      expect(JSON.stringify(said.mock.calls[0])).toContain(words);
+      expect(st().repoPath).toBe(REPO);
+      expect(st().repoTab).toBe("history");
+      expect(isUnread()).toBe(true);
+    });
+
+    it("says that the session is gone when it is", async () => {
+      hasMoved();
+      await click("ghost");
+      await waitFor(() =>
+        expect(said).toHaveBeenCalledWith("That session isn't here any more."),
+      );
+      expect(st().repoPath).toBe(REPO);
+    });
+
+    // In the repository on screen, so no landing checks it again.
+    it.each<[string, () => void, unknown?]>([
+      ["a move of the user's", () => st().noteUserInteraction()],
+      ["a newer open", () => void claimRepoOpen()],
+      ["a move, also over an error,", () => st().noteUserInteraction(), STUCK],
+    ])("gives way to %s while it is checked", async (_, meanwhile, failure) => {
+      let answer: () => void = () => undefined;
+      const checked = new Promise<void>((resolve, reject) => {
+        answer = () => (failure ? reject(failure) : resolve());
+      });
+      hasMoved();
+      fake.answers.watch = undefined;
+      await act(async () => {
+        void ensureWatching();
+        await settle();
+        emit({ kind: "all", summaries: SESSIONS });
+      });
+      const row = await mountWithRow("agent-done", {
+        type: "agent",
+        sessionId: "here",
+      });
+      let asked = 0;
+      vi.mocked(validateRepo).mockImplementation(async (path: string) => {
+        if (path === OTHER) throw GONE;
+        // The dock looks at the repository on screen first.
+        if (path === REPO && ++asked === 2) await checked;
+        return { root: path, name: "alpha" } as RepoInfo;
+      });
+      press(row);
+      await waitFor(() => expect(asked).toBe(2));
+      await act(async () => {
+        meanwhile();
+        answer();
+        await settle();
+      });
+      expect(said).not.toHaveBeenCalled();
+      expect(st().repoTab).toBe("history");
+      expect(isUnread()).toBe(true);
+    });
+
+    it("gives way to a move while its tab is added", async () => {
+      hasMoved();
+      let added: (tab: never) => void = () => undefined;
+      vi.mocked(keepThenAddTab).mockClear();
+      vi.mocked(keepThenAddTab).mockReturnValueOnce(
+        new Promise<never>((resolve) => {
+          added = resolve;
+        }),
+      );
+      await click("moved", pressMiddle);
+      await waitFor(() => expect(keepThenAddTab).toHaveBeenCalled());
+      await act(async () => {
+        st().noteUserInteraction();
+        added({} as never);
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(st().repoPath).toBe(REPO);
+      expect(isUnread()).toBe(true);
+    });
+
+    it("adds the tab of the new folder first", async () => {
+      hasMoved();
+      vi.mocked(keepThenAddTab).mockResolvedValueOnce("late");
+      await click("moved", pressMiddle);
+      await waitFor(() =>
+        expect(keepThenAddTab).toHaveBeenCalledWith({
+          path: THIRD,
+          name: "gamma",
+        }),
+      );
+      await act(settle);
+      expect(st().repoPath).toBe(REPO);
+      vi.mocked(keepThenAddTab).mockResolvedValueOnce({} as never);
+      act(() => st().setActivityOpen(true));
+      pressMiddle(
+        await screen.findByRole("button", { name: /^the beta event/ }),
+      );
+      await waitFor(() => expect(st().repoPath).toBe(THIRD));
+      expect(isUnread()).toBe(false);
+    });
+  });
+
+  /** Clicks the row and does `meanwhile` while its repository still loads. */
+  async function hold(meanwhile: () => void) {
+    let resolve: () => void = () => undefined;
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    const warm = vi.fn(() => ({ settled: promise, stillCurrent: () => true }));
+    const unregister = registerRepoShellWarmup(warm);
+    await click("there");
+    await waitFor(() => expect(warm).toHaveBeenCalled());
+    await act(async () => {
+      meanwhile();
+      resolve();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    unregister();
+  }
+
+  it("stays unread when the session was deleted while its landing was held", async () => {
+    const said = vi.spyOn(toast, "error");
+    await hold(() => emit({ kind: "removed", id: "there" }));
+    expect(st().repoPath).toBe(OTHER);
+    expect(said).toHaveBeenCalledWith("That session isn't here any more.");
+    expect(isUnread()).toBe(true);
+    said.mockRestore();
+    emit({ kind: "upserted", summary: summary("there", { repoPath: OTHER }) });
+  });
+
+  it("gives way to a move made while its landing was held", async () => {
+    await hold(() => st().noteUserInteraction());
+    expect(st().repoPath).toBe(REPO);
+    expect(isUnread()).toBe(true);
+  });
+
+  it("only opens the tab when the stored id is no id", async () => {
+    await click(5);
+    await waitFor(() => expect(st().repoPath).toBe(OTHER));
+    expect(st().repoTab).toBe("agent");
+    expect(isUnread()).toBe(false);
   });
 });
 

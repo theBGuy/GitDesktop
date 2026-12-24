@@ -4,6 +4,7 @@ import {
   DEFAULT_SETTINGS,
   PATCH_OWNED_SETTINGS,
 } from "@/lib/settings/api";
+import { carryStandIn } from "@/lib/settings/stand-in";
 
 /** Fields the Save bar never drafts: app state owned by other surfaces, and
  *  every patch-owned field (apply-on-change, owned by its own control).
@@ -24,9 +25,10 @@ export type SettingsDraft = Omit<AppSettings, (typeof NOT_DRAFTED)[number]>;
 const notDrafted = new Set<string>(NOT_DRAFTED);
 
 export function toDraft(settings: AppSettings): SettingsDraft {
-  return Object.fromEntries(
+  const draft = Object.fromEntries(
     Object.entries(settings).filter(([key]) => !notDrafted.has(key)),
   ) as SettingsDraft;
+  return carryStandIn(settings, draft);
 }
 
 /**

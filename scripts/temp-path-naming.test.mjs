@@ -21,9 +21,17 @@ import {
   enclosingFnLookup,
   lexRust,
   testModuleSpans,
+  withTestFilesInline,
 } from "./check-rust-invariants.mjs";
 
 const EXCLUDED = [
+  {
+    file: "agent/outside.rs",
+    fn: "of",
+    count: 1,
+    reason:
+      "This fn only hands temp_dir() on as Copilot's second place to start in, off Windows. The folder in it is made by make_private: an exclusive create, owner-only on unix, and start_in refuses one there that was made by anybody else. A run's folder has a random name; a conversation's has to be found again to be removed, so it carries the conversation's id.",
+  },
   {
     file: "git/compare.rs",
     fn: "ephemeral_review_worktree",
@@ -46,6 +54,13 @@ const EXCLUDED = [
       "This fn only passes temp_dir() to sweep_review_husks_in, which deletes empty review-worktree husks; it creates nothing.",
   },
   {
+    file: "git/hidden_checkout.rs",
+    fn: "is_temp",
+    count: 1,
+    reason:
+      "This fn only compares a folder with temp_dir(), to recognize a review worktree by its place before git runs in it; it creates nothing.",
+  },
+  {
     file: "oplog.rs",
     fn: "resolve_test_store",
     count: 1,
@@ -58,6 +73,42 @@ const EXCLUDED = [
     count: 1,
     reason:
       "This fn joins a store's cfg!(test) fallback dir, suffixed with the process id so each test process gets its own; the oplog, review-notes, local-PR and local-issue stores each resolve theirs through it. Its only caller is test_fallback_dir. In cfg(test) builds, that fn's first call per store name also removes a leftover dir with this process's pid and, outside nextest's process-per-test mode, sweeps other processes' day-old dirs; both take the returned dir's parent as their base, so they add no temp_dir() call. test_fallback_dir is reached only from resolve_test_store and the is_test arms of local_prs::resolve_store_dir, local_issues::resolve_store_dir and review_notes::resolve_store_base, which callers take only under cfg!(test), so release builds never build this path.",
+  },
+];
+
+// Literals that name no path GitDesktop creates, counted per function like the
+// calls above.
+const EXCLUDED_LITERALS = [
+  {
+    file: "agent.rs",
+    fn: "temp_names",
+    literal: '"TEMP"',
+    count: 1,
+    reason:
+      "Names the variable a child's temporary folder is set with. The value is a folder of that conversation in the app's own data folder (codex_temp), never one in the shared temp dir.",
+  },
+  {
+    file: "agent.rs",
+    fn: "temp_names",
+    literal: '"TMP"',
+    count: 1,
+    reason: "The second name of the same variable; see the row above.",
+  },
+  {
+    file: "live/codex/approvals.rs",
+    fn: "place",
+    literal: '"tmpdir"',
+    count: 1,
+    reason:
+      "A word of Codex's own protocol, matched to describe a request to the user; nothing is opened or created.",
+  },
+  {
+    file: "live/codex/approvals.rs",
+    fn: "place",
+    literal: '"/tmp"',
+    count: 1,
+    reason:
+      "The words the user reads for Codex's `slash_tmp`; nothing is opened or created.",
   },
 ];
 
@@ -87,7 +138,9 @@ function checkTempPaths(
   tmpKeyArms = TMP_KEY_ARMS,
 ) {
   const problems = [];
-  const counts = new Map(EXCLUDED.map((entry) => [entry, 0]));
+  const counts = new Map(
+    [...EXCLUDED, ...EXCLUDED_LITERALS].map((entry) => [entry, 0]),
+  );
   if (Object.keys(sources).length === 0) problems.push("empty corpus");
   for (const [file, text] of Object.entries(sources)) {
     if (typeof text !== "string") {
@@ -141,18 +194,30 @@ function checkTempPaths(
           )
             continue;
         }
+        const line = lineAt(match.index);
+        const fn = fnAt(line - 1);
+        const excluded = EXCLUDED_LITERALS.find(
+          (entry) =>
+            entry.file === file &&
+            entry.fn === fn &&
+            entry.literal === match[0],
+        );
+        if (excluded) {
+          counts.set(excluded, counts.get(excluded) + 1);
+          continue;
+        }
         problems.push(
-          `${file}:${lineAt(match.index)} uses shared-temp literal ${match[0]}; ${REMEDY}`,
+          `${file}:${line} uses shared-temp literal ${match[0]}; ${REMEDY}`,
         );
       }
     }
   }
-  for (const entry of EXCLUDED) {
+  for (const entry of [...EXCLUDED, ...EXCLUDED_LITERALS]) {
     const missing = !Object.hasOwn(sources, entry.file);
     const count = counts.get(entry);
     if (missing || count !== entry.count)
       problems.push(
-        `stale exclusion ${entry.file}/${entry.fn}: expected ${entry.count}, saw ${count}${missing ? " (missing file)" : ""}`,
+        `stale exclusion ${entry.file}/${entry.fn}${entry.literal ? ` ${entry.literal}` : ""}: expected ${entry.count}, saw ${count}${missing ? " (missing file)" : ""}`,
       );
   }
   return problems;
@@ -212,7 +277,9 @@ function mutateReviewBody(sources, edit) {
   });
 }
 
-const sources = realSources();
+const sources = Object.fromEntries(
+  withTestFilesInline(new Map(Object.entries(realSources()))),
+);
 const planted =
   'fn planted() { let _ = std::env::temp_dir().join(format!("gd-x-{}", std::process::id())); }';
 
@@ -402,4 +469,21 @@ test("T15: a lowercase tmp as a tuple's first element is refused", () => {
   refusesBothTuples(TMP_KEY_ARMS);
   // The env-call arm alone lets both tuples through.
   assert.throws(() => refusesBothTuples(TMP_KEY_ARMS.slice(0, 1)));
+});
+
+test("T16: an excluded literal is counted, and only in its own function", () => {
+  const within = (text) => text.replace('["TEMP", "TMP"]', '["TEMP", "TEMP"]');
+  assert.deepEqual(checkTempPaths(mutate(sources, "agent.rs", within)), [
+    'stale exclusion agent.rs/temp_names "TEMP": expected 1, saw 2',
+    'stale exclusion agent.rs/temp_names "TMP": expected 1, saw 0',
+  ]);
+  const beside = checkTempPaths(
+    mutate(
+      sources,
+      "agent.rs",
+      (text) => `${text}\nfn planted() { let _ = "TEMP"; }\n`,
+    ),
+  );
+  assert.equal(beside.length, 1);
+  assert.match(beside[0], /agent\.rs:\d+ uses shared-temp literal "TEMP"/);
 });

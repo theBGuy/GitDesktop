@@ -110,6 +110,21 @@ describe("Settings > AI, the CLI path across provider switches", () => {
   });
 });
 
+describe("Settings > AI, Escape in the model box", () => {
+  it("closes its list and keeps the model", async () => {
+    const user = renderSection();
+    const model = byId("ai-model") as HTMLInputElement;
+    await user.type(model, "haiku");
+    expect(model).toHaveAttribute("aria-expanded", "true");
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(model).toHaveAttribute("aria-expanded", "false"),
+    );
+    await user.keyboard("{Escape}{Escape}");
+    expect(model.value).toBe("haiku");
+  });
+});
+
 function SettingsHost() {
   const view = useUiStore((s) => s.view);
   return view === "settings" ? <SettingsScreen /> : null;
