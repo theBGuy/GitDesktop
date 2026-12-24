@@ -1124,7 +1124,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Steer an agent while it works (Claude, Codex, opencode, Antigravity; in a container a message waits for the next turn), or queue messages for its next turns",
+      "Steer an agent while it works (Claude, Codex, opencode, Antigravity; in a container, or with an older CLI, a message waits for the next turn), or queue messages for its next turns",
   },
   {
     group: "AI · agents & sessions",
@@ -1187,7 +1187,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Sessions go on by themselves after a restart or an update (can be turned off)",
+      "Sessions can go on by themselves after a restart or an update (can be turned off)",
   },
   {
     group: "AI · agents & sessions",

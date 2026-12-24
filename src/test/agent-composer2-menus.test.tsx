@@ -1,7 +1,15 @@
 import "./fixtures/agent/composer-mocks";
 import { act, fireEvent, screen } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { openNewSession } from "@/features/agent/store/entry";
 import {
   forgeIssueList,
@@ -238,37 +246,75 @@ describe("# issues", () => {
     expect(draftOf("a").context).toHaveLength(1);
   });
 
-  it.each<[string, (user: UserEvent, row: RegExp) => Promise<void>]>([
-    ["Enter", (user) => user.keyboard("{Enter}")],
-    [
-      "the mouse",
-      (user, name) => user.click(screen.getByRole("option", { name })),
-    ],
-  ])(
-    "brings none along for a file named like one, picked with %s",
-    async (_, pick) => {
-      vi.mocked(gitListTracked).mockResolvedValueOnce([
-        { path: "docs/notes#42" },
-      ] as never);
+  type Pick = (user: UserEvent, row: RegExp) => Promise<void>;
+  const byKey: Pick = (user) => user.keyboard("{Enter}");
+  const byMouse: Pick = (user, name) =>
+    user.click(screen.getByRole("option", { name }));
+  /** Writes as a browser does, which jsdom can't. The `user` can't type after it. */
+  const writeNatively = () => {
+    const native = vi
+      .spyOn(document, "execCommand")
+      .mockImplementation((_, __, text = "") => {
+        const field = document.activeElement as HTMLTextAreaElement;
+        const { value, selectionStart, selectionEnd } = field;
+        const next =
+          value.slice(0, selectionStart) + text + value.slice(selectionEnd);
+        fireEvent.change(field, { target: { value: next } });
+        return true;
+      });
+    onTestFinished(() => native.mockRestore());
+  };
+
+  describe.each<[string, Pick, () => void]>([
+    ["by key", byKey, () => undefined],
+    ["by mouse", byMouse, () => undefined],
+    ["by key, written natively", byKey, writeNatively],
+    ["by mouse, written natively", byMouse, writeNatively],
+  ])("picked %s", (_, pick, writeAs) => {
+    async function drawWith(path: string) {
+      writeAs();
+      vi.mocked(gitListTracked).mockResolvedValueOnce([{ path }] as never);
       vi.mocked(forgeIssueList).mockImplementation((async (
         _: string,
         state: string,
       ) => (state === "open" ? [reference(42, "Round up")] : [])) as never);
-      const { user } = await draw();
-      await user.type(box(), "@notes");
-      await act(flush);
-      await pick(user, /notes#42/);
-      await act(flush);
-      expect(box()).toHaveValue("@docs/notes#42 ");
-      expect(forgeIssueList).toHaveBeenCalled();
-      expect(draftOf("a").context).toEqual([]);
-      await user.type(box(), "#42");
+      return draw();
+    }
+
+    it.each(["docs/notes#42", "docs/notes #42"])(
+      "brings none along for a file named %s",
+      async (path) => {
+        const { user } = await drawWith(path);
+        await user.type(box(), "@notes");
+        await act(flush);
+        await pick(user, /notes ?#42/);
+        await act(flush);
+        expect(box()).toHaveValue(`@${path} `);
+        expect(forgeIssueList).toHaveBeenCalled();
+        expect(forgeIssueView).not.toHaveBeenCalled();
+        expect(draftOf("a").context).toEqual([]);
+      },
+    );
+
+    it("brings an issue along", async () => {
+      const { user } = await drawWith("docs/notes #42");
+      await user.type(box(), "Fix #round");
       await act(flush);
       await pick(user, /Round up/);
       await act(flush);
+      expect(box()).toHaveValue("Fix #42 ");
+      expect(forgeIssueView).toHaveBeenCalledTimes(1);
       expect(draftOf("a").context).toMatchObject([{ ref: "#42" }]);
-    },
-  );
+    });
+  });
+
+  it("brings none along for a number that is only typed", async () => {
+    const { user } = await draw();
+    await user.type(box(), "Fix #12 now");
+    await act(flush);
+    expect(forgeIssueView).not.toHaveBeenCalled();
+    expect(draftOf("a").context).toEqual([]);
+  });
 
   it("puts it in the draft it was picked in", async () => {
     const answerRead = slowRead();

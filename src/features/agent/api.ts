@@ -195,10 +195,19 @@ export interface Seen {
   lastTurnId: string | null;
 }
 
-/** Null when the session had no worktree of its own. Another turn since `seen` refuses with
+/** What the user was told of a session's own worktree. */
+export interface ToldGone {
+  /** That there are no changes to lose. */
+  nothing: boolean;
+  /** Left out when nobody could look. */
+  ignored?: ToldIgnored;
+}
+
+/** Null when the session had no worktree of its own; `told` is left out then. Another turn since
+ *  `seen`, changes to lose after `nothing`, or other files than `ignored` refuse with
  *  `changedSince`. */
-export const discardSession = (id: string, seen?: Seen) =>
-  invoke<DiscardOutcome | null>("agent_session_discard", { id, seen });
+export const discardSession = (id: string, seen?: Seen, told?: ToldGone) =>
+  invoke<DiscardOutcome | null>("agent_session_discard", { id, seen, told });
 
 export const resumeSession = (id: string) =>
   invoke<void>("agent_session_resume", { id });

@@ -88,7 +88,7 @@ async fn a_kept_session_comes_back_with_its_work() {
     );
     let sent = rig.send(&id, "Hello?").await;
     assert_eq!(code(sent), AgentSessionRefusal::Kept);
-    let discarded = rig.manager.discard(&id, None).await;
+    let discarded = rig.manager.discard(&id, None, None).await;
     assert_eq!(code(discarded), AgentSessionRefusal::Kept);
 
     rig.manager.resume(&id).await.unwrap();
@@ -366,7 +366,7 @@ async fn keep_takes_a_resolved_merge_and_refuses_an_open_one() {
     let refused = why(rig.manager.keep(&id, true, None).await);
     assert!(refused.contains("in the middle of a rebase"), "{refused}");
     assert!(rig.manager.has_work(&id).await.unwrap());
-    let cleanup = rig.manager.discard(&id, None).await.unwrap();
+    let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
     assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()));
 }
 
@@ -392,22 +392,22 @@ async fn discard_deletes_all_of_a_session_once_nobody_reads_in_it() {
     let hidden = format!("refs/gitdesktop/checkpoints/{id}/0-replaced");
     git(&rig.repo, &["update-ref", &hidden, "HEAD"]).await;
     let copy = fork_beside(&rig, &id).await;
-    let refused = rig.manager.discard(&id, None).await;
+    let refused = rig.manager.discard(&id, None, None).await;
     assert!(why(refused).contains("\"Do it (fork)\" uses this session's folder"));
     assert!(Path::new(&folder.path).exists() && rig.dir(&id).exists());
-    assert_eq!(rig.manager.discard(&copy, None).await.unwrap(), None);
+    assert_eq!(rig.manager.discard(&copy, None, None).await.unwrap(), None);
     rig.page.gone(&copy).await;
 
     rig.send(&id, "Work").await.unwrap();
     script.called("startTurn", 2).await;
-    let refused = rig.manager.discard(&id, None).await;
+    let refused = rig.manager.discard(&id, None, None).await;
     assert_eq!(code(refused), AgentSessionRefusal::Running);
     script.emit(done()).await;
     rig.page
         .row(&id, "its end", |row| row.phase == Phase::Idle)
         .await;
     std::fs::write(Path::new(&folder.path).join("dirty"), "").unwrap();
-    let cleanup = rig.manager.discard(&id, None).await.unwrap();
+    let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
     assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()));
     rig.page.gone(&id).await;
     assert!(!Path::new(&folder.path).exists() && !rig.dir(&id).exists());
@@ -428,7 +428,7 @@ async fn discard_takes_a_resting_side_chat_along() {
         let there = [Path::new(&folder.path), &rig.dir(&id), &rig.dir(&side)];
         there.iter().all(|one| one.exists())
     };
-    let refused = why(rig.manager.discard(&id, None).await);
+    let refused = why(rig.manager.discard(&id, None, None).await);
     assert!(
         refused.contains("a side chat of this session, is still working"),
         "{refused}"
@@ -441,7 +441,7 @@ async fn discard_takes_a_resting_side_chat_along() {
     // The session itself works, so its side chat is given back.
     rig.send(&id, "Work").await.unwrap();
     script.called("startTurn", 2).await;
-    let refused = rig.manager.discard(&id, None).await;
+    let refused = rig.manager.discard(&id, None, None).await;
     assert_eq!(code(refused), AgentSessionRefusal::Running);
     assert!(is_whole());
     let chat = asked(&rig, &side, "And now?").await;
@@ -450,7 +450,7 @@ async fn discard_takes_a_resting_side_chat_along() {
     rig.page.row(&side, "its second end", idle).await;
     rig.page.row(&id, "its end", idle).await;
 
-    let cleanup = rig.manager.discard(&id, None).await.unwrap();
+    let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
     assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()));
     for gone in [&side, &id] {
         rig.page.gone(gone).await;
@@ -479,7 +479,7 @@ async fn a_side_chat_that_works_holds_a_plan_session() {
     // Whichever comes up first when the others are put away.
     for busy in &chats {
         let working = asked(rig, busy, "What is it?").await;
-        let refused = rig.manager.discard(&id, None).await;
+        let refused = rig.manager.discard(&id, None, None).await;
         assert_eq!(code(refused), AgentSessionRefusal::Running);
         for rests in chats.iter().chain([&id]).filter(|one| *one != busy) {
             let script = asked(rig, rests, "Hello?").await;
@@ -487,7 +487,7 @@ async fn a_side_chat_that_works_holds_a_plan_session() {
         }
         finish(busy.clone(), working).await;
     }
-    assert_eq!(rig.manager.discard(&id, None).await.unwrap(), None);
+    assert_eq!(rig.manager.discard(&id, None, None).await.unwrap(), None);
     assert!(rig.manager.list().standings().is_empty());
 }
 
@@ -497,7 +497,7 @@ async fn a_session_of_a_deleted_repository_can_still_be_discarded() {
     let (id, _) = rig.finished(json!({}), "").await;
     let folder = folder_of(&rig, &id).await;
     std::fs::rename(&rig.repo, rig.root.path().join("moved")).unwrap();
-    let cleanup = rig.manager.discard(&id, None).await.unwrap();
+    let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
     assert_eq!(cleanup, Some(BranchCleanup::NotRequested.into()));
     assert!(!Path::new(&folder.path).exists() && !rig.dir(&id).exists());
 }
@@ -513,7 +513,7 @@ async fn discarding_a_checkout_session_touches_no_file() {
         .await;
     assert_eq!(row.changes.unwrap().files, 1);
     assert!(!rig.manager.has_work(&id).await.unwrap());
-    assert_eq!(rig.manager.discard(&id, None).await.unwrap(), None);
+    assert_eq!(rig.manager.discard(&id, None, None).await.unwrap(), None);
     assert!(Path::new(&rig.repo).join("b.txt").exists());
     let refs = ["for-each-ref", "--format=%(refname)"];
     assert_eq!(git(&rig.repo, &refs).await, "refs/heads/main");
@@ -619,7 +619,7 @@ async fn a_row_says_what_a_session_waits_for_and_since_when() {
         .await;
     assert_eq!((row.phase, row.since), (Phase::Idle, None));
     assert_eq!(row.last.unwrap().outcome, Outcome::Done);
-    let refused = rig.manager.discard(&id, None).await;
+    let refused = rig.manager.discard(&id, None, None).await;
     assert_eq!(code(refused), AgentSessionRefusal::Running);
     script.emit(tool("job", "done")).await;
     rig.page.row(&id, "its end", |row| !row.background).await;
@@ -723,7 +723,7 @@ async fn a_discarded_session_takes_its_key_along() {
     rig.page.row(&id, "its end", |row| row.last.is_some()).await;
     let server = rig.host.0.door.server_for(&id).unwrap();
     assert!(!guarded("an answer", answer_to(&server)).await.is_empty());
-    rig.manager.discard(&id, None).await.unwrap();
+    rig.manager.discard(&id, None, None).await.unwrap();
     assert_eq!(guarded("the end", answer_to(&server)).await, "");
 }
 

@@ -199,7 +199,7 @@ async fn a_turn_beside_the_agents_repositories_is_saved_and_taken_back() {
         assert!(!record.kept && record.removing_since.is_none());
     }
     assert!(inside.aside(&folder).is_some(), "the agent's own commits");
-    let cleanup = rig.manager.discard(&id, None).await.unwrap();
+    let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
     assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()));
     inside.ran_nothing("Discard");
     assert!(!Path::new(&folder.path).exists());
@@ -306,7 +306,7 @@ async fn a_contained_removal_that_was_cut_off_is_finished() {
         assert!(Path::new(&folder.path).join("a.txt").exists(), "{left:?}");
         inside.ran_nothing("finishing Keep");
         assert_eq!(
-            rig.manager.discard(&id, None).await.unwrap(),
+            rig.manager.discard(&id, None, None).await.unwrap(),
             Some(BranchCleanup::Deleted.into())
         );
 
@@ -320,7 +320,7 @@ async fn a_contained_removal_that_was_cut_off_is_finished() {
         );
         assert!(Path::new(&folder.path).join("mine.txt").exists());
         inside.ran_nothing("a refused Keep");
-        rig.manager.discard(&id, None).await.unwrap();
+        rig.manager.discard(&id, None, None).await.unwrap();
         assert!(!Path::new(&folder.path).exists(), "{left:?}");
         inside.ran_nothing("Discard");
     }
@@ -374,10 +374,10 @@ async fn a_folder_nobody_may_open_in_the_agents_git_is_named() {
     if crate::live::rest::tests::reads_all(&shut) {
         return;
     }
-    let refused = why(rig.manager.discard(&id, None).await);
+    let refused = why(rig.manager.discard(&id, None, None).await);
     assert_eq!(refused, "GitDesktop isn't allowed to delete what is in .git/shut. Give yourself access to it, then try again.");
     may(0o755);
-    rig.manager.discard(&id, None).await.unwrap();
+    rig.manager.discard(&id, None, None).await.unwrap();
     assert!(!Path::new(&folder.path).exists());
 }
 
@@ -396,7 +396,7 @@ async fn a_half_removed_folder_with_a_link_is_made_whole() {
             "{left:?}"
         );
         inside.ran_nothing("putting files back");
-        rig.manager.discard(&id, None).await.unwrap();
+        rig.manager.discard(&id, None, None).await.unwrap();
     }
 }
 
@@ -602,7 +602,7 @@ async fn a_nested_git_file_to_the_network_stops_git_and_not_discard() {
     let says = |what: &str| assert!(refused.contains(what), "{refused}");
     says("another computer on the network");
     says("x in this container session's folder leads");
-    let cleanup = rig.manager.discard(&id, None).await.unwrap();
+    let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
     assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()));
     assert!(!Path::new(&folder.path).exists());
 }

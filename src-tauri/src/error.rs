@@ -211,9 +211,10 @@ pub enum AgentSessionRefusal {
     NoFileRestore,
     /// The commit a new worktree should start from is gone.
     CommitGone,
-    /// The session had another turn since the question that the user answered.
+    /// Since the question that the user answered the session had another turn, or its folder
+    /// holds something that the question didn't say would go.
     ChangedSince,
-    /// Files that git ignores are there which that question didn't name.
+    /// The files git ignores there aren't the ones that question told of.
     IgnoredLeft,
 }
 

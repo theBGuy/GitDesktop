@@ -137,11 +137,10 @@ impl Standing {
             let now = Now {
                 phase: phase_elsewhere(&session),
                 since: since.and_then(|turn| turn.started_at),
-                background: false,
+                background: background_elsewhere(&session),
                 elsewhere,
             };
-            let background = now.phase == Phase::Idle && session.turns.iter().any(works);
-            return Self::of(&session, Now { background, ..now });
+            return Self::of(&session, now);
         }
         let cut_off = cut_off(&session);
         settle_unowned(&mut session);
@@ -194,6 +193,12 @@ pub(crate) fn phase_elsewhere(session: &LoadedSession) -> Phase {
         true => Phase::Waiting,
         false => Phase::Running,
     }
+}
+
+/// Whether something outlived its turn in the window that has the lock. The connection is there,
+/// so here only the log can say it.
+pub(crate) fn background_elsewhere(session: &LoadedSession) -> bool {
+    phase_elsewhere(session) == Phase::Idle && session.turns.iter().any(works)
 }
 
 /// Whether the log of a session nobody drives still says that something runs or waits.

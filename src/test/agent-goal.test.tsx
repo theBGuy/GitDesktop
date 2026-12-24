@@ -82,7 +82,7 @@ const { told } = vi.hoisted(() => ({ told: vi.fn() }));
 vi.mock("@/lib/notifications/emit", () => ({ emitNotification: told }));
 
 const GOES_ON =
-  "The agent goes on by itself until this is met. At most 10 turns, 2 hours or $10.";
+  "The agent goes on by itself until this is met. No new turn starts after 10 turns, 2 hours or $10.";
 const ONLY_WORDS =
   "A goal takes only words. What you attached stays here for your next message.";
 const NEW = newDraftKey(REPO);
@@ -160,10 +160,10 @@ describe("/goal in a session's box", () => {
     ]);
     await user.type(box(), "/goal all tests pass{Enter}");
     await answer("configureSession", { now: ["goal"], nextTurn: [] });
-    expect(notice()).toContain("At most 10 turns or 2 hours.");
+    expect(notice()).toContain("No new turn starts after 10 turns or 2 hours.");
     await becomes("a", goal());
     await becomes("a", goal({ state: "met", turns: 1 }));
-    expect(notice()).not.toContain("At most");
+    expect(notice()).not.toContain("No new turn starts");
   });
 
   it("waits for the running turn where Edit is only picked", async () => {

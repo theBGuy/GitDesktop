@@ -60,9 +60,20 @@ export interface ComposerMentions {
   source: MentionSource;
   /** The trigger that lists this kind here; null while the forge can't be asked. */
   triggerFor: (kind: ReferenceKind) => MentionTrigger | null;
-  /** The reference `text` (its trigger and number) names. */
-  referenceOf: (text: string) => Reference | undefined;
   lens: RemoteLens;
+}
+
+/** What a pick from the list stands for; none for a file. */
+export function referenceOf(
+  trigger: MentionTrigger,
+  { insert, refGlyph }: MentionCandidate,
+): Reference | undefined {
+  if (!isForgeTrigger(trigger) || !refGlyph) return;
+  return {
+    kind: refGlyph.isPr ? "pull" : "issue",
+    number: Number(insert),
+    ref: `${trigger}${insert}`,
+  };
 }
 
 /** `only` narrows the references to one kind, for "Start from an issue". */
@@ -106,19 +117,6 @@ export function useComposerMentions({
     triggerFor: (kind) => {
       const trigger = kind === "pull" && provider === "gitlab" ? "!" : "#";
       return forgeTriggers.includes(trigger) ? trigger : null;
-    },
-    referenceOf: (text) => {
-      const trigger = text[0] as MentionTrigger;
-      const number = text.slice(1);
-      if (!isForgeTrigger(trigger) || !/^[0-9]+$/.test(number)) return;
-      const row = forge.refAt(trigger, Number(number));
-      return (
-        row && {
-          kind: row.isPr ? "pull" : "issue",
-          number: Number(number),
-          ref: text,
-        }
-      );
     },
   };
 }

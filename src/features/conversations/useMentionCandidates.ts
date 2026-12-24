@@ -69,13 +69,6 @@ export interface MentionSource {
   ) => { items: MentionCandidate[]; loading: boolean; isError: boolean };
 }
 
-/** A source over the forge's lists. */
-export interface ForgeMentionSource extends MentionSource {
-  /** The listed issue or pull request a trigger and number name, one that the ranking
-   *  leaves out for that number included. */
-  refAt: (trigger: MentionTrigger, number: number) => RefRow | undefined;
-}
-
 /** No provider resolved yet: the source is inert (no triggers, no queries). */
 const NO_TRIGGERS: readonly MentionTrigger[] = [];
 
@@ -174,7 +167,7 @@ export function useMentionCandidates({
   provider: ForgeProvider | null | undefined;
   /** Lists one kind of reference where a trigger offers both. */
   only?: "issue" | "pull" | null;
-}): ForgeMentionSource {
+}): MentionSource {
   const [active, setActive] = useState(false);
   // Signed out, the status still names a github.com repo: its references keep
   // linkifying, but the candidate lists need the forge, so no trigger opens.
@@ -261,17 +254,6 @@ export function useMentionCandidates({
     };
   };
 
-  // GitHub numbers both kinds as one; GitLab's `!` names merge requests alone.
-  const refAt = (trigger: MentionTrigger, number: number) =>
-    [
-      ...(trigger === "#" && only !== "pull"
-        ? [...issueRows(issueData), ...issueRows(closedIssueData)]
-        : []),
-      ...(trigger === "!" || (provider === "github" && only !== "issue")
-        ? [...prRows(prData), ...prRows(closedPrData)]
-        : []),
-    ].find((row) => row.number === number);
-
   return {
     triggers,
     ghHost,
@@ -279,6 +261,5 @@ export function useMentionCandidates({
     refs: provider ? { provider, repoPath, lens } : undefined,
     onActive,
     query,
-    refAt,
   };
 }

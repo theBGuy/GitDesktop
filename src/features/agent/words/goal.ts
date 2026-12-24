@@ -16,8 +16,10 @@ import { isAgentKind } from "@/lib/ai/agent";
 import { REPORTS_COST } from "@/lib/ai/agent-capabilities";
 
 const MAX_CHARS = 4000;
-const GOES_ON = "The agent goes on by itself until this is met. At most ";
-/** How long it goes on by itself, said once it is set. An agent that names no price never
+const GOES_ON =
+  "The agent goes on by itself until this is met. No new turn starts after ";
+/** How long it goes on by itself, said once it is set. The engine looks at the bounds between
+ *  turns only, so the last turn can pass them. An agent that names no price never
  *  reaches the bound in dollars. */
 export const goalGoesOn = (agent: Agent): string =>
   GOES_ON +

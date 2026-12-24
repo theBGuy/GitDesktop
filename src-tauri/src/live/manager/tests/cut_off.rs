@@ -144,7 +144,7 @@ async fn a_resume_that_was_killed_can_end_in_keep_or_discard() {
         rig.manager.resume(&id).await.unwrap();
 
         let (id, folder) = half_built(&rig, &there, killed).await;
-        let cleanup = rig.manager.discard(&id, None).await.unwrap();
+        let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
         assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()), "{killed:?}");
         assert!(!Path::new(&folder.path).exists() && !rig.dir(&id).exists());
     }
@@ -233,7 +233,7 @@ async fn nothing_is_kept_without_its_branch() {
     assert_eq!(why(rig.manager.keep(&id, true, None).await), WITH_FILES);
     assert_eq!(why(rig.manager.resume(&id).await), WITH_FILES);
     assert!(left.exists() && !rig.logged(&id).record.kept);
-    let cleanup = rig.manager.discard(&id, None).await.unwrap();
+    let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
     assert_eq!(cleanup, Some(BranchCleanup::NotRequested.into()));
     assert!(!left.exists() && !rig.dir(&id).exists());
 
@@ -411,7 +411,7 @@ async fn in_doubt_a_mark_stays() {
     let aside = head.with_extension("aside");
     marked(&rig, &id, RemovingBy::Discard).await;
     std::fs::rename(&head, &aside).unwrap();
-    assert!(rig.manager.discard(&id, None).await.is_err());
+    assert!(rig.manager.discard(&id, None, None).await.is_err());
     let record = rig.logged(&id).record;
     assert_eq!(record.removing_by, Some(RemovingBy::Discard));
     assert!(rig.manager.keep(&id, false, None).await.is_err());
@@ -552,7 +552,7 @@ async fn a_turn_says_which_files_that_start_programs_it_changed() {
         script.called("startTurn", 3).await;
         a_command_writes(&rig, &id, &script, &["src/b.rs"]).await;
         assert_eq!(notices(&rig, &id).len(), 2);
-        rig.manager.discard(&id, None).await.unwrap();
+        rig.manager.discard(&id, None, None).await.unwrap();
     }
 }
 
@@ -644,7 +644,7 @@ async fn a_turn_also_names_what_git_doesnt_see() {
         let last = notices(&rig, &id).pop().unwrap();
         assert_eq!(last, started_programs("\".husky/_/pre-commit\""));
         remove_link(&folder.join(".gemini"));
-        rig.manager.discard(&id, None).await.unwrap();
+        rig.manager.discard(&id, None, None).await.unwrap();
     }
 }
 
@@ -894,7 +894,7 @@ async fn a_turn_the_agent_began_is_measured_from_the_last_ones_end() {
         a_command_writes(&rig, &id, &script, &["c.txt"]).await;
         let named = started_programs("\".husky/_/pre-commit\"");
         assert_eq!(notices(&rig, &id), [named]);
-        rig.manager.discard(&id, None).await.unwrap();
+        rig.manager.discard(&id, None, None).await.unwrap();
         std::fs::remove_dir_all(Path::new(&rig.repo).join(".husky")).unwrap_or_default();
     }
 }

@@ -172,7 +172,7 @@ async fn a_session_another_window_runs_can_only_be_read() {
                 manager.fork(input).await.map(|_| ())
             }
             "keep" => manager.keep(&id, false, None).await,
-            "discard" => manager.discard(&id, None).await.map(|_| ()),
+            "discard" => manager.discard(&id, None, None).await.map(|_| ()),
             // Neither is for a session that isn't kept.
             "resume" => {
                 manager.resume(&id).await.unwrap();
@@ -209,6 +209,33 @@ async fn a_turn_of_another_window_has_the_folder_until_it_is_over() {
     script.emit(done()).await;
     let is_over = |row: &SessionSummary| row.phase == Phase::Idle && row.last.is_some();
     first.page.row(&id, "its end", is_over).await;
+    beside().await.unwrap();
+}
+
+/// To open a session there is an actor of its own, which has no connection to see it by.
+#[tokio::test]
+async fn work_that_another_window_left_running_has_the_folder_when_it_is_opened_too() {
+    let first = Rig::new().await.watched().await;
+    let checkout = json!({ "workspace": { "mode": "checkout" } });
+    let (id, script) = first.started(checkout.clone()).await;
+    script.emit(tool("job", "running")).await;
+    script.emit(done()).await;
+    let is_beside = |row: &SessionSummary| row.phase == Phase::Idle && row.background;
+    first.page.row(&id, "the turn's end", is_beside).await;
+    let to_plan = serde_json::from_value(json!({ "access": "plan" })).unwrap();
+    first.manager.configure(&id, to_plan).await.unwrap();
+
+    let second = first.another().watched().await;
+    assert!(second.page.rows(&id).pop().unwrap().background);
+    let page = Box::new(TestPage::new());
+    let shown = second.manager.open(&id, 1, page).await.unwrap();
+    assert!(shown.held_elsewhere);
+    let beside = || second.manager.create(second.input(checkout.clone()));
+    let says = "Something \"Do it\" started is still running in this folder. Stop it in that session, then try again.";
+    assert_eq!(why(beside().await), says);
+    script.emit(tool("job", "ok")).await;
+    let is_over = |row: &SessionSummary| !row.background;
+    first.page.row(&id, "the job's end", is_over).await;
     beside().await.unwrap();
 }
 
@@ -307,7 +334,7 @@ async fn sessions_of_another_window_come_change_and_go() {
         .page
         .row(&id, "the new title", |row| row.title == "Better")
         .await;
-    first.manager.discard(&id, None).await.unwrap();
+    first.manager.discard(&id, None, None).await.unwrap();
     assert_eq!(script.names().last(), Some(&"close"));
     look(&second).await;
     second.page.gone(&id).await;

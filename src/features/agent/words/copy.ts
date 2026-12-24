@@ -292,13 +292,29 @@ export const namedDiscard = (
 
 /** Said when it changed after the question and isn't asked about again. */
 export const DISCARD_CHANGED =
-  "This session changed after you were asked, so it wasn't discarded.";
+  "This session or its folder changed after you were asked, so it wasn't discarded.";
+
+/** For a Discard that is asked about again after a yes. `hasFolder` = it has
+ *  a worktree of its own. */
+export const changedDiscard = (
+  prompt: EndPrompt,
+  hasFolder: boolean,
+): EndPrompt => ({
+  ...prompt,
+  body: `${hasFolder ? "This session or its folder" : "This"} changed after you were asked, so nothing was deleted yet. ${prompt.body}`,
+});
+
+/** The same for a Keep, where other ignored files are there. */
+export const changedKeep = (prompt: EndPrompt): EndPrompt => ({
+  ...prompt,
+  body: `Files that Git ignores changed after you were asked, so nothing was deleted yet. ${prompt.body}`,
+});
 
 /** Said after such a Keep, about those that weren't any more what the prompt counted. */
 export const othersStayed = (count: number) =>
   count === 1
-    ? "1 other session stayed, because it changed after you were asked."
-    : `${count} other sessions stayed, because they changed after you were asked.`;
+    ? "1 other session stayed, because it or its folder changed after you were asked."
+    : `${count} other sessions stayed, because they or their folders changed after you were asked.`;
 
 const LOSES_WORK =
   "Deletes the worktree and its branch, throwing away the agent's work.";

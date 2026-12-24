@@ -6,7 +6,7 @@ use super::*;
 #[cfg(windows)]
 use crate::git::worktree::list_worktree_records;
 use crate::git::worktree::BranchCleanup;
-use crate::live::contract::{RemovingBy, Seen};
+use crate::live::contract::{RemovingBy, Seen, ToldGone};
 use crate::live::ignored::{Ignored, Told};
 use crate::live::log::SYNCED;
 use crate::test_exec::write_executable;
@@ -156,7 +156,7 @@ async fn a_removal_that_was_cut_off_can_end_in_a_discard() {
     let rig = ignoring().await;
     for left in LEFT {
         let (id, folder) = half_removed(&rig, left).await;
-        let cleanup = rig.manager.discard(&id, None).await.unwrap();
+        let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
         assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()), "{left:?}");
         assert!(!Path::new(&folder.path).exists() && !rig.dir(&id).exists());
     }
@@ -241,7 +241,7 @@ async fn a_program_that_holds_a_file_stops_a_keep_only_until_it_lets_go() {
         // As long as it is held nothing else helps either, and nothing is lost by trying.
         assert!(rig.manager.keep(&id, true, None).await.is_err());
         assert!(rig.manager.resume(&id).await.is_err());
-        assert!(rig.manager.discard(&id, None).await.is_err());
+        assert!(rig.manager.discard(&id, None, None).await.is_err());
         let branch = git(&rig.repo, &["branch", "--list", &folder.branch]).await;
         assert_eq!(branch, folder.branch);
 
@@ -258,7 +258,7 @@ async fn a_program_that_holds_a_file_stops_a_keep_only_until_it_lets_go() {
                 rig.send(&id, "Go on").await.unwrap();
             }
             _ => {
-                let cleanup = rig.manager.discard(&id, None).await.unwrap();
+                let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
                 assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()));
                 assert!(!Path::new(&folder.path).exists());
             }
@@ -274,13 +274,13 @@ async fn a_discard_whose_log_is_held_can_be_done_again() {
     let (id, _) = rig.finished(json!({}), "b.txt").await;
     let folder = folder_of(&rig, &id).await;
     let program = held_open(&rig.dir(&id).join("log.jsonl"));
-    assert!(rig.manager.discard(&id, None).await.is_err());
+    assert!(rig.manager.discard(&id, None, None).await.is_err());
     assert!(!Path::new(&folder.path).exists());
     let sent = rig.send(&id, "Hello?").await;
     assert_eq!(code(sent), AgentSessionRefusal::FolderGone, "it answers");
-    assert!(rig.manager.discard(&id, None).await.is_err());
+    assert!(rig.manager.discard(&id, None, None).await.is_err());
     drop(program);
-    let cleanup = rig.manager.discard(&id, None).await.unwrap();
+    let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
     assert_eq!(cleanup, Some(BranchCleanup::NotRequested.into()));
     rig.page.gone(&id).await;
     assert!(!rig.dir(&id).exists());
@@ -333,7 +333,7 @@ async fn a_session_that_went_on_since_the_question_is_not_discarded() {
     other.page.row(&id, "its end", is_over).await;
     other.shut_down().await;
 
-    let refused = rig.manager.discard(&id, Some(before)).await;
+    let refused = rig.manager.discard(&id, Some(before), None).await;
     assert_eq!(code(refused), AgentSessionRefusal::ChangedSince);
     assert!(Path::new(&folder.path).join("c.txt").exists());
     assert!(rig.dir(&id).exists() && rig.dir(&side).exists());
@@ -343,9 +343,9 @@ async fn a_session_that_went_on_since_the_question_is_not_discarded() {
         last_turn_id: Some("another".into()),
         ..now.clone()
     };
-    let refused = rig.manager.discard(&id, Some(same_number)).await;
+    let refused = rig.manager.discard(&id, Some(same_number), None).await;
     assert_eq!(code(refused), AgentSessionRefusal::ChangedSince);
-    let cleanup = rig.manager.discard(&id, Some(now)).await.unwrap();
+    let cleanup = rig.manager.discard(&id, Some(now), None).await.unwrap();
     assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()));
     assert!(!rig.dir(&id).exists() && !rig.dir(&side).exists());
 }
@@ -354,6 +354,204 @@ async fn a_session_that_went_on_since_the_question_is_not_discarded() {
 async fn told(rig: &Rig, id: &str) -> Option<Told> {
     let Ignored { names, key, .. } = rig.manager.ignored(id).await.unwrap();
     Some(Told { names, key })
+}
+
+/// The same for a Discard.
+async fn told_gone(rig: &Rig, id: &str) -> Option<ToldGone> {
+    let ignored = rig.manager.ignored(id).await.ok();
+    Some(ToldGone {
+        nothing: !rig.manager.has_work(id).await.unwrap(),
+        ignored: ignored.map(|Ignored { names, key, .. }| Told { names, key }),
+    })
+}
+
+const FOLDER_CHANGED: &str = "This session's folder changed since you were asked, so it wasn't discarded. Look at it, then discard it again.";
+
+/// Refused as changed, with nothing taken and no trace of the try.
+async fn is_stopped(rig: &Rig, id: &str, told: Option<ToldGone>) {
+    let refused = rig.manager.discard(id, None, told).await;
+    let AppError::AgentSession { code, message } = refused.unwrap_err() else {
+        panic!("another refusal");
+    };
+    assert_eq!(code, AgentSessionRefusal::ChangedSince);
+    assert_eq!(message, FOLDER_CHANGED);
+    let record = rig.logged(id).record;
+    assert_eq!((record.removing_since, record.removing_by), (None, None));
+}
+
+#[tokio::test]
+async fn what_came_after_no_changes_to_lose_is_not_discarded() {
+    let rig = Rig::new().await.watched().await;
+    // Without a file of its own the folder reads as half removed, and the mark goes all the same.
+    for came in ["a file", "a commit", "a delete"] {
+        let (id, _) = rig.finished(json!({}), "").await;
+        let folder = folder_of(&rig, &id).await;
+        let side = side_chat(&rig, &id).await;
+        let told = told_gone(&rig, &id).await;
+        assert!(told.as_ref().unwrap().nothing);
+        let at = |name: &str| Path::new(&folder.path).join(name);
+        match came {
+            "a file" => std::fs::write(at("mine.txt"), "mine\n").unwrap(),
+            "a commit" => commit_by_hand(&folder, "mine.txt").await,
+            _ => std::fs::remove_file(at("a.txt")).unwrap(),
+        }
+        is_stopped(&rig, &id, told).await;
+        assert_eq!(at("mine.txt").exists(), came != "a delete");
+        let commit = tip(&rig, &folder).await;
+        assert_eq!(commit != folder.base, came == "a commit");
+        let script = super::end::asked(&rig, &side, "What is it?").await;
+        script.emit(done()).await;
+        let is_over = |row: &SessionSummary| row.phase == Phase::Idle;
+        rig.page.row(&side, "its end", is_over).await;
+        if came == "a commit" {
+            let told = told_gone(&rig, &id).await;
+            assert!(!told.as_ref().unwrap().nothing);
+            let cleanup = rig.manager.discard(&id, None, told).await.unwrap();
+            assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()));
+            assert!(!at("mine.txt").exists() && !rig.dir(&id).exists());
+        } else {
+            assert_eq!(rig.send(&id, "Go on").await.unwrap(), Sent::Started);
+        }
+    }
+}
+
+/// The files that are there when the user is asked, those that are there after, and whether that
+/// stops a Discard.
+#[tokio::test]
+async fn a_discard_takes_no_ignored_file_that_nobody_was_told_of() {
+    let rig = ignoring().await;
+    let cases: [(&[&str], &[&str], bool); 4] = [
+        (&["a.log"], &["a.log", "b.log"], true),
+        (&["a.log", "b.log"], &["a.log"], true),
+        (&["a.log"], &[], false),
+        (&["a.log"], &["a.log"], false),
+    ];
+    for (before, after, stops) in cases {
+        let (id, _) = rig.finished(json!({}), "").await;
+        let folder = folder_of(&rig, &id).await;
+        let at = |name: &str| Path::new(&folder.path).join(name);
+        let write = |name: &&str| std::fs::write(at(name), "x\n").unwrap();
+        before.iter().for_each(write);
+        let told = told_gone(&rig, &id).await;
+        let known = told.as_ref().unwrap();
+        assert!(known.nothing, "git's own look tells of none");
+        assert_eq!(known.ignored.as_ref().unwrap().names, before);
+        for name in before {
+            std::fs::remove_file(at(name)).unwrap();
+        }
+        after.iter().for_each(write);
+        if stops {
+            is_stopped(&rig, &id, told).await;
+            assert!(after.iter().all(|name| at(name).exists()), "{after:?}");
+            // Nobody could look, and the user agreed to that.
+            let unseen = ToldGone {
+                nothing: true,
+                ignored: None,
+            };
+            rig.manager.discard(&id, None, Some(unseen)).await.unwrap();
+        } else {
+            rig.manager.discard(&id, None, told).await.unwrap();
+        }
+        assert!(!Path::new(&folder.path).exists(), "{after:?}");
+    }
+}
+
+/// A look that fails is no answer, so nothing goes on it.
+#[tokio::test]
+async fn a_failed_look_for_ignored_files_stops_a_discard() {
+    let rig = ignoring().await;
+    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    let at = |name: &str| Path::new(&folder.path).join(name);
+    let told = told_gone(&rig, &id).await;
+    let (repo, away) = (Path::new(&rig.repo), rig.root.path().join("away"));
+    std::fs::rename(repo, &away).unwrap();
+    let refused = rig.manager.discard(&id, None, told).await.unwrap_err();
+    assert!(
+        !matches!(refused, AppError::AgentSession { .. }),
+        "{refused}"
+    );
+    assert!(at("b.txt").exists() && at("a.txt").exists());
+    let record = rig.logged(&id).record;
+    assert_eq!((record.removing_since, record.removing_by), (None, None));
+    // Asked again, the user hears that nobody can look.
+    let told = told_gone(&rig, &id).await;
+    let known = told.as_ref().unwrap();
+    assert!(!known.nothing && known.ignored.is_none());
+    rig.manager.discard(&id, None, told).await.unwrap();
+    assert!(!Path::new(&folder.path).exists());
+}
+
+#[tokio::test]
+async fn a_folder_that_is_only_partly_there_can_be_discarded_as_told() {
+    let rig = ignoring().await;
+    for left in LEFT {
+        let (id, folder) = half_removed(&rig, left).await;
+        let before = rig.logged(&id).record;
+        let told = told_gone(&rig, &id).await;
+        assert!(!told.as_ref().unwrap().nothing, "{left:?}");
+        // One that is stopped is still what the earlier try made of it.
+        let nothing = ToldGone {
+            nothing: true,
+            ignored: None,
+        };
+        let refused = rig.manager.discard(&id, None, Some(nothing)).await;
+        assert_eq!(code(refused), AgentSessionRefusal::ChangedSince, "{left:?}");
+        assert!(Path::new(&folder.path).join("ignored.log").exists());
+        let after = rig.logged(&id).record;
+        assert_eq!(after.removing_since, before.removing_since, "{left:?}");
+        assert_eq!(after.removing_by, before.removing_by, "{left:?}");
+        rig.manager.discard(&id, None, told).await.unwrap();
+        assert!(!Path::new(&folder.path).exists() && !rig.dir(&id).exists());
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_discard_that_stopped_half_way_is_finished_by_the_next() {
+    let rig = ignoring().await;
+    let (id, _) = rig.finished(json!({}), "").await;
+    let folder = folder_of(&rig, &id).await;
+    let at = |name: &str| Path::new(&folder.path).join(name);
+    std::fs::write(at("held.log"), "x\n").unwrap();
+    let program = held_open(&at("held.log"));
+    let told = told_gone(&rig, &id).await;
+    let failed = why(rig.manager.discard(&id, None, told).await);
+    assert!(failed.contains("Close any program"), "{failed}");
+    assert!(!at("a.txt").exists() && at("held.log").exists());
+    drop(program);
+    let told = told_gone(&rig, &id).await;
+    rig.manager.discard(&id, None, told).await.unwrap();
+    assert!(!Path::new(&folder.path).exists() && !rig.dir(&id).exists());
+}
+
+/// The first try takes all but the folder that may only be read, so the second finds another
+/// folder than the user was told of.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_discards_own_second_try_is_not_compared() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = ignoring().await;
+    let (id, _) = rig.finished(json!({}), "").await;
+    let folder = folder_of(&rig, &id).await;
+    let shut = Path::new(&folder.path).join("x.log");
+    std::fs::create_dir(&shut).unwrap();
+    std::fs::write(shut.join("f"), "x\n").unwrap();
+    std::fs::set_permissions(&shut, PermissionsExt::from_mode(0o555)).unwrap();
+    if std::fs::write(shut.join("probe"), "").is_ok() {
+        println!("skipped: this user may write everywhere");
+        return;
+    }
+    let told = told_gone(&rig, &id).await;
+    assert!(told.as_ref().unwrap().nothing);
+    let mine = Path::new(&folder.path).join("mine.txt");
+    std::fs::write(&mine, "mine\n").unwrap();
+    is_stopped(&rig, &id, told.clone()).await;
+    let mode = std::fs::metadata(&shut).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o555, "a refusal opens no folder");
+    std::fs::remove_file(mine).unwrap();
+    rig.manager.discard(&id, None, told).await.unwrap();
+    assert!(!Path::new(&folder.path).exists());
 }
 
 #[tokio::test]
@@ -389,6 +587,35 @@ async fn an_ignored_file_that_a_squash_leaves_is_asked_about() {
     let range = format!("{}..{}", folder.base, folder.branch);
     let commits = git(&rig.repo, &["log", "--format=%s", &range]).await;
     assert_eq!(commits, "Do it");
+}
+
+/// The rest of a folder goes with them too.
+#[tokio::test]
+async fn a_keep_of_what_a_removal_left_takes_no_other_ignored_file() {
+    let rig = ignoring().await;
+    let (id, _) = rig.finished(json!({}), "b.txt").await;
+    let folder = folder_of(&rig, &id).await;
+    let at = |name: &str| Path::new(&folder.path).join(name);
+    std::fs::write(at("known.log"), "x\n").unwrap();
+    super::cut_off::marked(&rig, &id, RemovingBy::Keep).await;
+    std::fs::remove_file(at("a.txt")).unwrap();
+    let mark = rig.logged(&id).record.removing_since;
+    let one = told(&rig, &id).await;
+    assert_eq!(one.as_ref().unwrap().names, ["known.log"]);
+    std::fs::write(at("draft.log"), "x\n").unwrap();
+    let refused = rig.manager.keep(&id, true, one).await;
+    let AppError::AgentSession { code, message } = refused.unwrap_err() else {
+        panic!("another refusal");
+    };
+    assert_eq!(code, AgentSessionRefusal::IgnoredLeft);
+    assert!(message.starts_with("draft.log is in"), "{message}");
+    assert!(at("draft.log").exists() && at("b.txt").exists());
+    let record = rig.logged(&id).record;
+    assert!(!record.kept && !at("a.txt").exists());
+    assert_eq!((record.removing_since, mark.is_some()), (mark, true));
+    let both = told(&rig, &id).await;
+    rig.manager.keep(&id, true, both).await.unwrap();
+    assert!(!Path::new(&folder.path).exists() && rig.logged(&id).record.kept);
 }
 
 const OTHERS: &str = "The files that Git ignores in this session's folder aren't the ones you were told of any more. No commit has them, and keeping the session would delete them.";
@@ -614,7 +841,7 @@ async fn a_worktree_session_works_on_after_its_repository_moved() {
     rig.manager.resume(&kept).await.unwrap();
     let kept = folder_of(&rig, &kept).await;
     assert!(Path::new(&kept.path).join("k.txt").exists());
-    let cleanup = rig.manager.discard(&gone, None).await.unwrap();
+    let cleanup = rig.manager.discard(&gone, None, None).await.unwrap();
     assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()));
 }
 
@@ -677,7 +904,7 @@ async fn a_worktree_that_could_not_be_linked_says_so() {
         // To git it is only a folder. Its branch holds all that is in it.
         match keeps {
             true => rig.manager.keep(&id, false, None).await.unwrap(),
-            false => _ = rig.manager.discard(&id, None).await.unwrap(),
+            false => _ = rig.manager.discard(&id, None, None).await.unwrap(),
         }
         assert!(!Path::new(&folder.path).exists());
     }
@@ -838,7 +1065,7 @@ async fn a_side_chat_another_window_just_made_counts() {
         }
     })
     .await;
-    let refused = why(rig.manager.discard(&id, None).await);
+    let refused = why(rig.manager.discard(&id, None, None).await);
     assert!(
         refused.contains("a side chat of this session, is in use in another"),
         "{refused}"
@@ -857,7 +1084,7 @@ async fn a_discard_that_a_held_file_stops_keeps_the_side_chats() {
     let folder = folder_of(&rig, &id).await;
     let (first, second) = (side_chat(&rig, &id).await, side_chat(&rig, &id).await);
     let program = held_open(&Path::new(&folder.path).join("b.txt"));
-    assert!(rig.manager.discard(&id, None).await.is_err());
+    assert!(rig.manager.discard(&id, None, None).await.is_err());
     for side in [&first, &second] {
         // Its session's folder is on its way, so it reads in the repository's.
         let script = super::end::asked(&rig, side, "What is it?").await;
@@ -870,12 +1097,12 @@ async fn a_discard_that_a_held_file_stops_keeps_the_side_chats() {
 
     // The folder can go now, but not what is kept of one side chat.
     let program = held_open(&rig.dir(&first).join("log.jsonl"));
-    assert!(rig.manager.discard(&id, None).await.is_err());
+    assert!(rig.manager.discard(&id, None, None).await.is_err());
     assert!(!Path::new(&folder.path).exists());
     let sent = rig.send(&id, "Hello?").await;
     assert_eq!(code(sent), AgentSessionRefusal::FolderGone, "it answers");
     drop(program);
-    rig.manager.discard(&id, None).await.unwrap();
+    rig.manager.discard(&id, None, None).await.unwrap();
     assert!(rig.manager.list().standings().is_empty());
     for gone in [&first, &second, &id] {
         assert!(!rig.dir(gone).exists());
@@ -908,7 +1135,7 @@ async fn a_copy_of_a_copy_uses_the_folder_too() {
 
     let refused = rig.manager.keep(&id, false, None).await;
     assert_eq!(code(refused), AgentSessionRefusal::Running);
-    let refused = why(rig.manager.discard(&side, None).await);
+    let refused = why(rig.manager.discard(&side, None, None).await);
     assert!(
         refused.contains("works in the folder it shares with this session"),
         "{refused}"
@@ -918,12 +1145,12 @@ async fn a_copy_of_a_copy_uses_the_folder_too() {
         .row(&copy, "its end", |row| row.phase == Phase::Idle)
         .await;
     for (gone, needed) in [(&id, true), (&side, true), (&copy, false)] {
-        let discarded = rig.manager.discard(gone, None).await;
+        let discarded = rig.manager.discard(gone, None, None).await;
         assert_eq!(discarded.is_err(), needed, "{discarded:?}");
     }
     assert!(Path::new(&folder.path).exists());
-    rig.manager.discard(&side, None).await.unwrap();
-    rig.manager.discard(&id, None).await.unwrap();
+    rig.manager.discard(&side, None, None).await.unwrap();
+    rig.manager.discard(&id, None, None).await.unwrap();
     assert!(!Path::new(&folder.path).exists());
 }
 

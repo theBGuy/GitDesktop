@@ -18,6 +18,8 @@ import type {
 import {
   type Beside,
   COMMIT_REFUSED,
+  changedDiscard,
+  changedKeep,
   DISCARD_CHANGED,
   DISCARD_SIDE_CHAT,
   discardAskedPrompt,
@@ -755,6 +757,8 @@ const seenOf = ({ turns, lastTurnId }: SessionSummary) =>
 interface Counted {
   summary: SessionSummary;
   did: string;
+  /** What the user was told of its worktree. */
+  told?: api.ToldGone;
 }
 
 /** What a session and all that goes along with it have done, to compare with later. Without
@@ -779,9 +783,9 @@ function isAsCounted({ summary: { id }, did }: Counted): boolean {
   );
 }
 
-/** The `key` tells apart what the names don't, since only the first files are named. */
-type Found = Ignored & { key: string };
-type Looked = Found & { id: string };
+/** The `key` tells apart what the names don't: only the first files are named, and two can be
+ *  shown alike. */
+type Looked = Ignored & { id: string; key: string };
 
 /** Only a worktree of its own goes with a session. */
 const lookForIgnored = (
@@ -799,41 +803,61 @@ const lookForIgnored = (
   );
 
 /** One answer for all of them; a name that several have counts once. */
-const allIgnored = (looked: Looked[]): Found => ({
+const allIgnored = (looked: Looked[]): Ignored => ({
   names: [...new Set(looked.flatMap(({ names }) => names))],
   more: looked.reduce((sum, { more }) => sum + more, 0),
-  key: looked
-    .filter(({ key }) => key !== "")
-    .map(({ id, key }) => `${id} ${key}`)
-    .sort()
-    .join("\n"),
   isUnsure: looked.some(({ isUnsure }) => isUnsure),
 });
 
-/** Whether a prompt that said `said` also spoke of all that is there now. Some of the files
- *  being gone shows only while all of them are named. */
-const isSaid = (now: Found, said: Found): boolean =>
-  said.isUnsure ||
-  (!now.isUnsure &&
-    (now.key === said.key ||
-      (now.more === 0 &&
-        said.more === 0 &&
-        now.names.length < said.names.length &&
-        now.names.every((name) => said.names.includes(name)))));
+/** Whether a session is known to have other files than a prompt made from `said` spoke of. Of
+ *  one it wasn't sure about it said that any file goes. */
+function hasOthers({ id, key, isUnsure }: Looked, said: Looked[]): boolean {
+  const was = said.find((one) => one.id === id);
+  return !isUnsure && !was?.isUnsure && key !== "" && key !== was?.key;
+}
+
+/** Whether a prompt made from `said` holds for all that is there now. */
+const isSaid = (now: Looked[], said: Looked[]): boolean =>
+  now.every(
+    (one) =>
+      !hasOthers(one, said) &&
+      (!one.isUnsure || said.some((was) => was.id === one.id && was.isUnsure)),
+  );
+
+/** What a look found in one session, for the engine to compare with. Undefined = nobody could
+ *  look. */
+function toldOf(looked: Looked[], id: string): api.ToldIgnored | undefined {
+  const own = looked.find((one) => one.id === id);
+  return own && !own.isUnsure
+    ? { names: [...own.names], key: own.key }
+    : undefined;
+}
+
+/** The same for a discard, where only a worktree of its own goes with the session. */
+const goneWith = (
+  { id, workspace }: SessionSummary,
+  nothing: boolean,
+  looked: Looked[],
+): api.ToldGone | undefined =>
+  workspace.mode === "worktree"
+    ? { nothing, ignored: toldOf(looked, id) }
+    : undefined;
 
 /** What the user agreed to for a Keep. */
 interface Agreed {
   /** The others to discard. */
   others: Counted[];
-  /** Every ignored file they know of. */
-  said: Found;
+  /** The ignored files they know of. */
+  said: Looked[];
+  /** False = there was nothing to ask about. */
+  wasAsked: boolean;
   /** Those of the session itself. Undefined = nobody could look. */
   told: api.ToldIgnored | undefined;
 }
 
-/** Asks before a Keep that deletes something no commit has, once more when a look after the
- *  answer finds what the prompt didn't name. `before` = what they agreed to already. Null =
- *  no Keep. */
+/** Asks before a Keep that deletes something no commit has, again when a look after the
+ *  answer finds other files than the prompt was about. `before` = what they agreed to
+ *  already. Null = no Keep. */
 async function askToKeep(
   id: string,
   { discardOthers = false, commits }: KeepOptions,
@@ -845,7 +869,8 @@ async function askToKeep(
   let others =
     before?.others ??
     (discardOthers ? restingArms(get(), summary).map(counted) : []);
-  let said: Found | null = before?.said ?? null;
+  let said: Looked[] | null = before?.said ?? null;
+  let wasAsked = before?.wasAsked ?? false;
   for (;;) {
     const arms = others.map((one) => one.summary);
     const [looked, aside] = await Promise.all([
@@ -855,19 +880,29 @@ async function askToKeep(
     if (!keepable(id)) return null;
     const still = others.filter(isAsCounted);
     const ids = still.map((one) => one.summary.id);
-    const ignored = allIgnored(
-      looked.filter((one) => one.id === id || ids.includes(one.id)),
-    );
-    const own = looked.find((one) => one.id === id);
-    const told =
-      !own || own.isUnsure
-        ? undefined
-        : { names: [...own.names], key: own.key };
-    if (said && isSaid(ignored, said)) return { others, said, told };
+    const found = looked.filter((one) => one.id === id || ids.includes(one.id));
+    const ignored = allIgnored(found);
+    const told = toldOf(found, id);
+    if (said && isSaid(found, said)) {
+      // One that changed since isn't in `found`, so nobody agreed to what it has now.
+      const known = [
+        ...found,
+        ...said.filter((one) => !found.some((now) => now.id === one.id)),
+      ];
+      return {
+        others: others.map((one) => ({
+          ...one,
+          told: goneWith(one.summary, false, known),
+        })),
+        said,
+        wasAsked,
+        told,
+      };
+    }
     if (still.length === 0) {
       if (discardOthers && !said) return null;
       if (ignored.names.length === 0 && !ignored.isUnsure)
-        return { others: [], said: ignored, told };
+        return { others: [], said: found, wasAsked, told };
     }
     const ahead = promptAhead();
     if (ahead) {
@@ -888,8 +923,11 @@ async function askToKeep(
             name,
           )
         : keepPrompt(ignored, name);
-    if (!(await askFor(prompt))) return null;
-    said = ignored;
+    const known = said ?? [];
+    const isNews = wasAsked && found.some((one) => hasOthers(one, known));
+    if (!(await askFor(isNews ? changedKeep(prompt) : prompt))) return null;
+    wasAsked = true;
+    said = found;
   }
 }
 
@@ -1125,12 +1163,15 @@ export const discard = (
         from,
       );
       const { closesCompleted } = useConfirm.getState();
-      if (!(await askFor(prompt))) return false;
+      const hasFolder = summary.workspace.mode === "worktree";
+      const question = hasAgreed ? changedDiscard(prompt, hasFolder) : prompt;
+      if (!(await askFor(question))) return false;
       hasAgreed = true;
       if (waits) await promptClosed(closesCompleted);
       setBusy(id, "discard");
       let isRefused = false;
-      const isGone = await discardNow(asked, () => {
+      const told = goneWith(summary, !hasWork, looked);
+      const isGone = await discardNow({ ...asked, told }, () => {
         isRefused = true;
       });
       if (isGone) return true;
@@ -1167,8 +1208,8 @@ function promptToDiscard(
 }
 
 /** Discards a session that still is what the user was asked about, read again after every
- *  wait. `onChanged` = the engine found that it isn't, from a turn that this page hasn't heard
- *  of. */
+ *  wait. `onChanged` = the engine found that it isn't, from a turn or a file that this page
+ *  hasn't heard of. */
 async function discardNow(
   asked: Counted,
   onChanged: () => void,
@@ -1177,7 +1218,11 @@ async function discardNow(
   const { mode, path, branch } = workspace;
   if (!isAsCounted(asked)) return false;
   const write = async () => {
-    const outcome = await api.discardSession(id, seenOf(asked.summary));
+    const outcome = await api.discardSession(
+      id,
+      seenOf(asked.summary),
+      asked.told,
+    );
     const note = outcome && discardNote(outcome, branch);
     if (note) toast.info(note);
   };

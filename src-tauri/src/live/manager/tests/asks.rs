@@ -740,12 +740,15 @@ async fn whoever_was_asked_goes_with_the_session_that_asked() {
 
     // The user goes on with it.
     let script = super::end::asked(&rig, &child, "And there?").await;
-    let refused = why(rig.manager.discard(&parent.id, None).await);
+    let refused = why(rig.manager.discard(&parent.id, None, None).await);
     let words = "\"Look\", which this session's agent asked, is still working. Stop it first.";
     assert!(refused.contains(words), "{refused}");
     script.emit(done()).await;
     rig.page.row(&child, "its end", idle).await;
-    assert_eq!(rig.manager.discard(&parent.id, None).await.unwrap(), None);
+    assert_eq!(
+        rig.manager.discard(&parent.id, None, None).await.unwrap(),
+        None
+    );
     assert_eq!(sessions(&rig), (0, 0));
     assert!(rig.manager.0.asks.is_empty());
     assert!(read(&answer).1.starts_with("state: done"));

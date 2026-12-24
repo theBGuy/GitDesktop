@@ -46,7 +46,9 @@ use super::driver::{
 };
 use super::lock::DriverLock;
 use super::log::{cap_output, load, reread, LoadedSession, LogEnd, SessionLog};
-use super::manager::standing::{is_unsettled, phase_elsewhere, settle_unowned, Now, Standing};
+use super::manager::standing::{
+    background_elsewhere, is_unsettled, phase_elsewhere, settle_unowned, Now, Standing,
+};
 use super::prompts::Role;
 use super::rest::{is_the_sessions, not_the_sessions, Folder};
 use super::stamps::Stamps;
@@ -1635,7 +1637,10 @@ impl<H: Host> Actor<H> {
         let now = Now {
             phase: self.shown.0,
             since: self.since,
-            background: self.shown.0 == Phase::Idle && self.has_background(),
+            background: match self.elsewhere {
+                true => background_elsewhere(&self.session),
+                false => self.shown.0 == Phase::Idle && self.has_background(),
+            },
             elsewhere: self.elsewhere,
         };
         let standing = match self.at_rest() {

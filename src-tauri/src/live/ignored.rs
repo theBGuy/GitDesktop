@@ -46,6 +46,14 @@ pub(crate) struct Told {
     pub key: String,
 }
 
+impl Told {
+    /// Whether nothing would go with what is `left` that the user wasn't told of.
+    pub(crate) fn covers(&self, left: &Ignored) -> bool {
+        // The names are only the first of them. Without any the key is empty.
+        left.key.is_empty() || left.key == self.key
+    }
+}
+
 /// How many of the files are named.
 pub(crate) const NAMED: usize = 20;
 
@@ -285,10 +293,11 @@ async fn listed_in(folder: &str, limit: Duration) -> AppResult<Listed> {
     Ok(Listed { names, whole })
 }
 
-/// A file that isn't there, with a name no rule is for.
-const ANY_FILE: &str = "gitdesktop-looks-here";
+/// Files that aren't there. A rule for some names only can match one of them (`bin/git*`), so
+/// they are unlike each other, and only what ignores them all ignores a file of any name.
+const ANY_FILES: [&str; 3] = ["gitdesktop-looks-here", "Q7.zz", "_0"];
 
-/// Those of `folders` in which git ignores `ANY_FILE`. A folder's own name says less: a rule can
+/// Those of `folders` in which git ignores `ANY_FILES`. A folder's own name says less: a rule can
 /// be for it while another takes a part of it back in, and `bin/*/` matches `bin/` but no file in
 /// it. With the index git would say no over a single tracked file, such as a `.gitkeep`.
 async fn ignored_whole(
@@ -296,8 +305,9 @@ async fn ignored_whole(
     folders: BTreeSet<&str>,
     limit: Duration,
 ) -> AppResult<HashSet<String>> {
-    let asked = folders.iter().map(|name| format!("{name}{ANY_FILE}\0"));
-    let asked: String = asked.collect();
+    let in_it = |folder: &str| ANY_FILES.map(|name| format!("{folder}{name}"));
+    let asked = folders.iter().flat_map(|folder| in_it(folder));
+    let asked: String = asked.map(|file| file + "\0").collect();
     if asked.is_empty() {
         return Ok(HashSet::new());
     }
@@ -307,8 +317,10 @@ async fn ignored_whole(
     match out.code {
         // 1 = none of them is.
         0 | 1 => {
-            let folder = |file: String| file.strip_suffix(ANY_FILE).map(str::to_string);
-            Ok(fields(&out.stdout).into_iter().filter_map(folder).collect())
+            let ignored: HashSet<String> = fields(&out.stdout).into_iter().collect();
+            let is_whole = |folder: &&str| in_it(folder).iter().all(|file| ignored.contains(file));
+            let whole = folders.into_iter().filter(is_whole);
+            Ok(whole.map(str::to_string).collect())
         }
         code => Err(AppError::Git {
             code,
@@ -613,7 +625,7 @@ mod tests {
     async fn output_is_where_a_file_of_any_name_is_ignored() {
         let vendor = "/vendor/*\n!/vendor/acme/\n.env\n";
         let icons = "build/*\n!build/icons\n*.local\n";
-        let rows: [Row; 17] = [
+        let rows: [Row; 20] = [
             (
                 "vendor/bundle/\n",
                 &["vendor/.keep"],
@@ -650,6 +662,26 @@ mod tests {
             ),
             (
                 "*.local\n",
+                &["bin/kept"],
+                &["bin/deploy.local"],
+                &["bin/deploy.local"],
+            ),
+            // These three match only the first of the names asked about, all but the second,
+            // and all but the third.
+            (
+                "bin/git*\n*.local\n",
+                &["bin/kept"],
+                &["bin/deploy.local"],
+                &["bin/deploy.local"],
+            ),
+            (
+                "bin/*[!z]\n",
+                &["bin/kept"],
+                &["bin/deploy.local"],
+                &["bin/deploy.local"],
+            ),
+            (
+                "bin/*[!0-9]\n",
                 &["bin/kept"],
                 &["bin/deploy.local"],
                 &["bin/deploy.local"],

@@ -126,6 +126,24 @@ const rowId = (page: Page, key: string) =>
 /** Answers the prompt with `ok` and lists what was asked. */
 const DISCARDED = { branchCleanup: "deleted", folderStayed: null };
 
+/** What a look answers without an ignored file, and what is handed over of it. */
+const NOTHING_THERE = { names: [], more: 0, key: "" };
+const NONE = { names: [], key: "" };
+
+const STAYS =
+  "This session or its folder changed after you were asked, so it wasn't discarded.";
+const ONE_STAYED =
+  "1 other session stayed, because it or its folder changed after you were asked.";
+
+/** What a question that comes back begins with. */
+const AGAIN = {
+  session:
+    "This session or its folder changed after you were asked, so nothing was deleted yet. ",
+  talk: "This changed after you were asked, so nothing was deleted yet. ",
+  files:
+    "Files that Git ignores changed after you were asked, so nothing was deleted yet. ",
+};
+
 const CHANGED = {
   kind: "agentSession",
   code: "changedSince",
@@ -1103,9 +1121,7 @@ describe("keep", () => {
       expect(await kept).toBe(true);
       expect(asked[0]).toContain("discard 2 others?");
       expect(discarded()).toEqual(["b"]);
-      expect(toasts.info.mock.calls).toEqual([
-        ["1 other session stayed, because it changed after you were asked."],
-      ]);
+      expect(toasts.info.mock.calls).toEqual([[ONE_STAYED]]);
     });
 
     it("leaves one that had a turn while its folder was let go of", async () => {
@@ -1138,12 +1154,11 @@ describe("keep", () => {
       expect(callsOf("discardSession")[0].args).toEqual([
         "b",
         { turns: 2, lastTurnId: "t2" },
+        { nothing: false, ignored: NONE },
       ]);
       await callsOf("discardSession")[0].reject(CHANGED);
       expect(await kept).toBe(true);
-      expect(toasts.info.mock.calls).toEqual([
-        ["1 other session stayed, because it changed after you were asked."],
-      ]);
+      expect(toasts.info.mock.calls).toEqual([[ONE_STAYED]]);
       expect(toasts.error).not.toHaveBeenCalled();
     });
 
@@ -1206,16 +1221,19 @@ describe("keep", () => {
       expect(toasts.error).not.toHaveBeenCalled();
     });
 
-    it("asks again only for what the question didn't name", async () => {
+    it("asks again for a file that the question didn't name", async () => {
       const page = await loadList();
       fake.answers = { keepSession: undefined };
       finds({ a: ["one", "two"] });
       const asked = answerPrompts(page, true, () =>
-        finds({ a: asked.length === 1 ? ["two", "three"] : ["three"] }),
+        finds({ a: ["two", "three"] }),
       );
       expect(await page.actions.keep("a", { squash: false })).toBe(true);
       expect(asked).toHaveLength(2);
-      expect(asked[1]).toContain("Git ignores two and three, so");
+      expect(asked[0]).not.toContain(AGAIN.files);
+      expect(asked[1]).toContain(
+        `? ${AGAIN.files}Git ignores two and three, so`,
+      );
     });
 
     const left = {
@@ -1244,14 +1262,169 @@ describe("keep", () => {
       expect(asked).toHaveLength(times);
     });
 
-    it("asks nothing more when some of the files it named are gone", async () => {
+    it.each<[string, string[], number]>([
+      ["again when one of them is gone", ["two"], 2],
+      ["nothing more when all of them are", [], 1],
+    ])("asks %s", async (_, names, times) => {
       const page = await loadList();
       finds({ a: ["one", "two"] });
-      const asked = answerPrompts(page, true, () => finds({ a: ["two"] }));
+      const asked = answerPrompts(page, true, () => finds({ a: names }));
       void page.actions.keep("a", { squash: false });
-      await settle();
-      expect(asked).toHaveLength(1);
-      expect(keeps()).toEqual([["a", false, { names: ["two"], key: "two" }]]);
+      await vi.waitFor(() => expect(keeps()).toHaveLength(1));
+      expect(asked).toHaveLength(times);
+      expect(keeps()).toEqual([["a", false, { names, key: names.join("|") }]]);
+    });
+
+    describe("of which two are shown alike", () => {
+      const shown = (key: string, ...names: string[]) => {
+        fake.ignored = async () => ({ names, more: 0, key });
+      };
+
+      it("asks again when the other one is there while it asks", async () => {
+        const page = await loadList();
+        shown("1", "a?.local", "b.local");
+        const asked = answerPrompts(page, true, () => shown("2", "a?.local"));
+        void page.actions.keep("a", { squash: false });
+        await vi.waitFor(() => expect(keeps()).toHaveLength(1));
+        expect(asked).toHaveLength(2);
+        expect(keeps()).toEqual([
+          ["a", false, { names: ["a?.local"], key: "2" }],
+        ]);
+      });
+
+      it("asks again when the engine finds the other one", async () => {
+        const page = await loadList();
+        shown("1", "a?.local", "b.local");
+        const asked = answerPrompts(page, true);
+        void page.actions.keep("a", { squash: false });
+        await vi.waitFor(() => expect(keeps()).toHaveLength(1));
+        expect(asked).toHaveLength(1);
+        shown("2", "a?.local");
+        await callsOf("keepSession")[0].reject(left);
+        await vi.waitFor(() => expect(keeps()).toHaveLength(2));
+        expect(asked).toHaveLength(2);
+        expect(asked[0]).not.toContain(AGAIN.files);
+        expect(asked[1]).toContain(`? ${AGAIN.files}Git ignores`);
+        expect(keeps()[1]).toEqual([
+          "a",
+          false,
+          { names: ["a?.local"], key: "2" },
+        ]);
+      });
+    });
+
+    describe("in the others of a group", () => {
+      const arm = { groupId: "g" };
+      const load = () =>
+        loadList(["a", "b", "c"].map((id) => summary(id, arm)));
+      const keepOver = (page: Page) =>
+        page.actions.keep("a", { squash: false, discardOthers: true });
+      const told = (id: string) =>
+        callsOf("discardSession").find(({ args }) => args[0] === id)?.args[2];
+
+      it("hands each one's own over, as the last look found them", async () => {
+        const page = await load();
+        fake.answers = { keepSession: undefined };
+        finds({ a: ["mine"], b: ["b.local"], c: ["c.local"] });
+        const asked = answerPrompts(page, true, () =>
+          finds({ a: ["mine"], c: ["c.local"] }),
+        );
+        const kept = keepOver(page);
+        await vi.waitFor(() => expect(told("b")).toBeDefined());
+        expect(told("b")).toEqual({ nothing: false, ignored: NONE });
+        await callsOf("discardSession")[0].resolve(DISCARDED);
+        await vi.waitFor(() => expect(told("c")).toBeDefined());
+        expect(told("c")).toEqual({
+          nothing: false,
+          ignored: { names: ["c.local"], key: "c.local" },
+        });
+        await callsOf("discardSession")[1].resolve(DISCARDED);
+        expect(await kept).toBe(true);
+        expect(asked).toHaveLength(1);
+      });
+
+      /** `b` can't be looked at. */
+      const findsBut = (names: string[]) => {
+        fake.ignored = async (id) => {
+          if (id === "b") throw new Error("too slow");
+          return { names: id === "c" ? names : [], more: 0 };
+        };
+      };
+
+      it("hands only the one over without files that couldn't be looked at", async () => {
+        const page = await load();
+        fake.answers = { keepSession: undefined };
+        findsBut(["c.local"]);
+        const asked = answerPrompts(page, true);
+        void keepOver(page);
+        await vi.waitFor(() => expect(told("b")).toBeDefined());
+        expect(told("b")).toEqual({ nothing: false });
+        await callsOf("discardSession")[0].resolve(DISCARDED);
+        await vi.waitFor(() => expect(told("c")).toBeDefined());
+        expect(told("c")).toEqual({
+          nothing: false,
+          ignored: { names: ["c.local"], key: "c.local" },
+        });
+        expect(asked).toHaveLength(1);
+      });
+
+      it("asks again for a new file beside one that couldn't be looked at", async () => {
+        const page = await load();
+        findsBut([]);
+        const asked = answerPrompts(page, true, () => findsBut(["new.local"]));
+        void keepOver(page);
+        await vi.waitFor(() => expect(keeps()).toHaveLength(1));
+        expect(asked).toHaveLength(2);
+        expect(asked[0]).not.toContain("new.local");
+        expect(asked[1]).toContain("new.local");
+      });
+
+      it("asks again, once, when one can't be looked at any more", async () => {
+        const page = await load();
+        finds({ b: ["b.local"] });
+        const asked = answerPrompts(page, true, () => findsBut([]));
+        void keepOver(page);
+        await vi.waitFor(() => expect(keeps()).toHaveLength(1));
+        expect(asked).toHaveLength(2);
+        expect(asked[1]).toContain("couldn't check all of the folders");
+        // Nobody knows whether they changed.
+        expect(asked[1]).not.toContain(AGAIN.files);
+      });
+
+      it("asks no second time over one that began to work", async () => {
+        const page = await load();
+        fake.answers = { keepSession: undefined, discardSession: DISCARDED };
+        finds({ b: ["b.local"] });
+        const asked = answerPrompts(page, true, () => {
+          finds({ b: ["b.local", "new.local"] });
+          emit({ kind: "upserted", summary: working("b", arm) });
+        });
+        expect(await keepOver(page)).toBe(true);
+        expect(asked).toHaveLength(1);
+        expect(toasts.info.mock.calls).toEqual([[ONE_STAYED]]);
+      });
+
+      it("hands over what was asked about for one that was away for a while", async () => {
+        const page = await load();
+        finds({ b: ["b.local"] });
+        const asked = answerPrompts(page, true, () => {
+          finds({ b: ["b.local", "new.local"] });
+          emit({
+            kind: "upserted",
+            summary: summary("b", { ...arm, heldElsewhere: true }),
+          });
+        });
+        void keepOver(page);
+        await vi.waitFor(() => expect(keeps()).toHaveLength(1));
+        emit({ kind: "upserted", summary: summary("b", arm) });
+        await callsOf("keepSession")[0].resolve();
+        await vi.waitFor(() => expect(told("b")).toBeDefined());
+        expect(told("b")).toEqual({
+          nothing: false,
+          ignored: { names: ["b.local"], key: "b.local" },
+        });
+        expect(asked).toHaveLength(1);
+      });
     });
 
     it("hands over the names of its own that were asked about", async () => {
@@ -1290,7 +1463,8 @@ describe("keep", () => {
       await callsOf("keepSession")[0].reject(left);
       await settle();
       expect(asked).toHaveLength(1);
-      expect(asked[0]).toContain("Git ignores draft.local");
+      // The first question there is.
+      expect(asked[0]).toContain("? Git ignores draft.local");
       // The commits are one by now.
       const told = { names: ["draft.local"], key: "draft.local" };
       expect(keeps()[1]).toEqual(["a", false, told]);
@@ -1479,7 +1653,8 @@ describe("discard, resume and remove", () => {
     await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
     const [{ args, reject }] = callsOf("discardSession");
     // As it was when the user was asked, not as it is by now.
-    expect(args).toEqual(["a", { turns: 1, lastTurnId: "t1" }]);
+    const told = { nothing: false, ignored: NONE };
+    expect(args).toEqual(["a", { turns: 1, lastTurnId: "t1" }, told]);
     await reject(CHANGED);
     await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(2));
     expect(asked).toHaveLength(2);
@@ -1487,15 +1662,92 @@ describe("discard, resume and remove", () => {
     expect(callsOf("discardSession")[1].args).toEqual([
       "a",
       { turns: 2, lastTurnId: "t2" },
+      told,
     ]);
     await callsOf("discardSession")[1].reject(CHANGED);
     expect(await gone).toBe(false);
     expect(asked).toHaveLength(2);
-    expect(toasts.info.mock.calls).toEqual([
-      ["This session changed after you were asked, so it wasn't discarded."],
-    ]);
+    expect(toasts.info.mock.calls).toEqual([[STAYS]]);
     expect(toasts.error).not.toHaveBeenCalled();
     expect(page.get().busy).toEqual({});
+  });
+
+  const toldOf = (at: number) => callsOf("discardSession")[at].args[2];
+
+  it.each<[string, boolean, () => ReturnType<typeof fake.ignored>, unknown]>([
+    [
+      "nothing to lose",
+      false,
+      async () => NOTHING_THERE,
+      { nothing: true, ignored: NONE },
+    ],
+    [
+      "work and a file",
+      true,
+      async () => ({ names: ["draft.local"], more: 3, key: "k" }),
+      { nothing: false, ignored: { names: ["draft.local"], key: "k" } },
+    ],
+    [
+      "no look",
+      false,
+      () => Promise.reject(new Error("too slow")),
+      { nothing: true },
+    ],
+  ])(
+    "hands over what its question said: %s",
+    async (_, hasWork, look, told) => {
+      const page = await loadList();
+      fake.answers = { sessionHasWork: hasWork };
+      fake.ignored = look;
+      answerPrompts(page, true);
+      void page.actions.discard("a");
+      await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+      expect(toldOf(0)).toEqual(told);
+    },
+  );
+
+  it("looks again after the engine found more, and asks and tells that", async () => {
+    const page = await loadList();
+    fake.answers = { sessionHasWork: false };
+    const asked = answerPrompts(page, true);
+    const gone = page.actions.discard("a");
+    await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+    expect(asked[0]).toContain("It has no changes to lose.");
+    expect(asked[0]).not.toContain(AGAIN.session);
+    fake.answers = { sessionHasWork: true };
+    fake.ignored = async () => ({ names: ["draft.local"], more: 0 });
+    await callsOf("discardSession")[0].reject(CHANGED);
+    await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(2));
+    expect(asked).toHaveLength(2);
+    expect(asked[1]).toContain(`? ${AGAIN.session}Deletes the worktree`);
+    expect(asked[1]).toMatch(/the agent's work.*draft\.local/);
+    expect(toldOf(1)).toEqual({
+      nothing: false,
+      ignored: { names: ["draft.local"], key: "draft.local" },
+    });
+    await callsOf("discardSession")[1].resolve(DISCARDED);
+    expect(await gone).toBe(true);
+  });
+
+  it.each<[string, Partial<SessionSummary>]>([
+    ["a session without a folder", { workspace: NO_WORKSPACE }],
+    [
+      "a side chat",
+      {
+        workspace: NO_WORKSPACE,
+        links: [{ type: "sideOf", sessionId: "b" }],
+      },
+    ],
+  ])("says why it asks again about %s", async (_, change) => {
+    const page = await loadList([summary("a", change), summary("b")]);
+    fake.answers = { sessionHasWork: false };
+    const asked = answerPrompts(page, true);
+    void page.actions.discard("a");
+    await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+    await callsOf("discardSession")[0].reject(CHANGED);
+    await vi.waitFor(() => expect(asked).toHaveLength(2));
+    expect(asked[0]).not.toContain(AGAIN.talk);
+    expect(asked[1]).toBe(asked[0].replace("? ", `? ${AGAIN.talk}`));
   });
 
   const ended = (endedAt: number) =>
@@ -1520,7 +1772,9 @@ describe("discard, resume and remove", () => {
     expect(await page.actions.discard("a")).toBe(true);
     expect(asked).toHaveLength(2);
     expect(asked[0]).not.toMatch(says);
+    expect(asked[0]).not.toContain(AGAIN.session);
     expect(asked[1]).toMatch(says);
+    expect(asked[1]).toContain(`? ${AGAIN.session}Deletes the`);
     expect(order().filter((one) => one === "discardSession")).toHaveLength(1);
   });
 
@@ -1534,6 +1788,7 @@ describe("discard, resume and remove", () => {
     await callsOf("sessionHasWork")[1].resolve(true);
     expect(await discarded).toBe(false);
     expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain("? Deletes the worktree and its branch");
     expect(asked[0]).toContain("throwing away the agent's work");
   });
 
@@ -1575,9 +1830,7 @@ describe("discard, resume and remove", () => {
     page.get().setActive("b");
     await callsOf("sessionHasWork")[1].resolve(true);
     expect(await discarded).toBe(false);
-    expect(toasts.info.mock.calls).toEqual([
-      ["This session changed after you were asked, so it wasn't discarded."],
-    ]);
+    expect(toasts.info.mock.calls).toEqual([[STAYS]]);
   });
 
   it.each<[string, SessionSummary]>([
@@ -1587,15 +1840,13 @@ describe("discard, resume and remove", () => {
   ])("says once that it stayed when after a yes %s", async (_, change) => {
     const page = await loadList();
     fake.answers = { sessionHasWork: true };
-    const stays =
-      "This session changed after you were asked, so it wasn't discarded.";
     // Before the press on Discard, and once the engine has refused it.
     answerPrompts(page, true, () =>
       emit({ kind: "upserted", summary: change }),
     );
     expect(await page.actions.discard("a")).toBe(false);
     expect(callsOf("discardSession")).toEqual([]);
-    expect(toasts.info.mock.calls).toEqual([[stays]]);
+    expect(toasts.info.mock.calls).toEqual([[STAYS]]);
     emit({ kind: "upserted", summary: summary("a") });
     answerPrompts(page, true);
     const discarded = page.actions.discard("a");
@@ -1603,7 +1854,7 @@ describe("discard, resume and remove", () => {
     emit({ kind: "upserted", summary: change });
     await callsOf("discardSession")[0].reject(CHANGED);
     expect(await discarded).toBe(false);
-    expect(toasts.info.mock.calls).toEqual([[stays], [stays]]);
+    expect(toasts.info.mock.calls).toEqual([[STAYS], [STAYS]]);
   });
 
   it("says nothing after a yes when another window deleted it", async () => {
@@ -1785,9 +2036,14 @@ describe("discard, resume and remove", () => {
       const page = await loadList([
         summary("a", { workspace: { ...NO_WORKSPACE, mode, path: REPO } }),
       ]);
-      fake.answers = { sessionHasWork: false, discardSession: null };
+      fake.answers = { sessionHasWork: false };
       answerPrompts(page, true);
-      expect(await page.actions.discard("a")).toBe(true);
+      const gone = page.actions.discard("a");
+      await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+      // There is nothing to compare.
+      expect(toldOf(0)).toBeUndefined();
+      await callsOf("discardSession")[0].resolve(null);
+      expect(await gone).toBe(true);
       expect(order()).toEqual([
         "sessionHasWork",
         "discardSession",

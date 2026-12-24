@@ -1335,7 +1335,7 @@ export const AiProviderSection = withForm({
             </label>
             <p id={continueHelpId} className="text-xs text-muted-foreground">
               {agentContinueAfterRestart
-                ? "A session that was in the middle of a turn when GitDesktop closed can go on by itself at the next start, if that turn began in the last 24 hours."
+                ? "A session that was in the middle of a turn when GitDesktop closed can go on by itself at the next start, if that turn began in the last 24 hours and the agent had saved the conversation."
                 : "A session that was in the middle of a turn when GitDesktop closed waits until you press Continue."}
             </p>
           </div>

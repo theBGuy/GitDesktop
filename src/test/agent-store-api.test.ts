@@ -141,7 +141,20 @@ const COMMANDS: [string, Record<string, unknown>, () => unknown][] = [
     { id: "s1", squash: false, told: { names: ["draft.local"], key: "k" } },
     () => api.keepSession("s1", false, { names: ["draft.local"], key: "k" }),
   ],
-  ["agent_session_discard", { id: "s1" }, () => api.discardSession("s1")],
+  [
+    "agent_session_discard",
+    {
+      id: "s1",
+      seen: { turns: 1, lastTurnId: "t1" },
+      told: { nothing: true, ignored: { names: ["draft.local"], key: "k" } },
+    },
+    () =>
+      api.discardSession(
+        "s1",
+        { turns: 1, lastTurnId: "t1" },
+        { nothing: true, ignored: { names: ["draft.local"], key: "k" } },
+      ),
+  ],
   ["agent_session_resume", { id: "s1" }, () => api.resumeSession("s1")],
   ["agent_session_remove", { id: "s1" }, () => api.removeSession("s1")],
   ["agent_session_has_work", { id: "s1" }, () => api.sessionHasWork("s1")],

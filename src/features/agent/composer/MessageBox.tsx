@@ -9,7 +9,6 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
-  useRef,
   useState,
 } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -23,6 +22,10 @@ import {
 } from "@/features/agent/store";
 import { hasContent } from "@/features/agent/store/drafts";
 import { useFileDrop } from "@/features/agent/store/drop";
+import type {
+  MentionCandidate,
+  MentionTrigger,
+} from "@/features/conversations/useMentionCandidates";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
 import { closeBeside } from "@/features/find/find-store";
 import { clampHighlight } from "@/features/shortcuts/palette-highlight";
@@ -38,6 +41,7 @@ import {
   type ComposerMentions,
   type Reference,
   type ReferenceKind,
+  referenceOf,
 } from "./mention-source";
 import { say, useBoxState } from "./pending";
 import { newerEntry, olderEntry, type Recall } from "./recall";
@@ -158,19 +162,15 @@ export function MessageBox({
 
   // ------------------------------------------------------------ the text
 
-  /** While the mention list writes its pick: what stands behind the caret. */
-  const picking = useRef<string | null>(null);
-
   function change(next: string) {
     const along = onType?.(next);
     onRecall(null);
     setDraft(draftKey, { ...along, text: next });
     say(draftKey, null);
-    if (picking.current === null) return;
-    const upToPick = next.slice(0, next.length - picking.current.length);
-    // Only where the list opens on one: `notes#42` is a file.
-    const token = /(?:^|\s)([#!][0-9]+)[ ]?$/.exec(upToPick)?.[1];
-    const reference = token && mentions.referenceOf(token);
+  }
+
+  function attachPick(trigger: MentionTrigger, candidate: MentionCandidate) {
+    const reference = referenceOf(trigger, candidate);
     if (!reference) return;
     void addReference(
       queryClient,
@@ -209,6 +209,7 @@ export function MessageBox({
     textareaRef: inputRef,
     value: text,
     onChange: change,
+    onPick: attachPick,
     suspended: isLocked,
   });
   const menuOpen = mention.textareaProps?.["aria-controls"] !== undefined;
@@ -314,10 +315,7 @@ export function MessageBox({
       e.stopPropagation();
       return;
     }
-    picking.current = text.slice(e.currentTarget.selectionStart);
-    const taken = mention.onKeyDown(e);
-    picking.current = null;
-    if (taken) return;
+    if (mention.onKeyDown(e)) return;
     const isSecond = eventToBinding(e) === "mod+enter";
     if (isSecond || eventToBinding(e) === "enter") {
       e.preventDefault();
@@ -402,18 +400,7 @@ export function MessageBox({
           straight to what is above the box. */}
       <Chips draftKey={draftKey} inputRef={inputRef} readOnly={isLocked} />
       {meaning}
-      {/* A press on a row of the list writes before it bubbles here. */}
-      <span
-        className="contents"
-        onMouseDownCapture={() => {
-          picking.current = text.slice(inputRef.current?.selectionStart ?? 0);
-        }}
-        onMouseDown={() => {
-          picking.current = null;
-        }}
-      >
-        {mention.popover}
-      </span>
+      {mention.popover}
       {query === null ? null : (
         <SlashMenu
           listId={listId}

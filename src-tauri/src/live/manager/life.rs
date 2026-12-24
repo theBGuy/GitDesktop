@@ -15,7 +15,7 @@ use crate::live::actor::{new_id, not_offered, refusal, use_start_editing, Lent};
 use crate::live::checkpoint;
 use crate::live::contract::{
     ForkInput, ForkKind, ForkWorkspace, Link, NewSession, Phase, RemovingBy, ResearchStyle, Seen,
-    SessionSummary, TitleSource, Trigger, Workspace, WorkspaceMode,
+    SessionSummary, TitleSource, ToldGone, Trigger, Workspace, WorkspaceMode,
 };
 use crate::live::goal;
 use crate::live::ignored::{self, Ignored, Told};
@@ -595,7 +595,7 @@ impl<O: Outside> Manager<O> {
             if record.removing_since.is_none() {
                 self.begins(handle, record, RemovingBy::Keep).await?;
             }
-            return self.clear(record, Act::Keep).await;
+            return self.clear(record, Act::Keep, told).await;
         }
         if Path::new(path).is_dir() {
             if record.isolation == Isolation::Container {
@@ -632,10 +632,9 @@ impl<O: Outside> Manager<O> {
                 if let Some(told) = told {
                     // A hook the squash ran can have left one, and git deletes it without a word.
                     let was_begun = record.removing_since.is_some();
-                    let look = ignored::look(folder_of(record), was_begun, KEEP_WAITS);
+                    let look = ignored::look(folder_of(record), was_begun, REMOVAL_WAITS);
                     let left = look.await?;
-                    // The names are only the first of them. Without any the key is empty.
-                    if !left.key.is_empty() && left.key != told.key {
+                    if !told.covers(&left) {
                         return Err(ignored_left(left.names, told));
                     }
                 }
@@ -665,7 +664,8 @@ impl<O: Outside> Manager<O> {
             ..record.clone()
         };
         if self.is_a_rest(&marked, Act::Keep).await? {
-            return self.clear(&marked, Act::Keep).await;
+            // Compared above, before anything of it went.
+            return self.clear(&marked, Act::Keep, None).await;
         }
         nothing_is_lost(path, branch, false).await?;
         Err(error)
@@ -758,8 +758,13 @@ impl<O: Outside> Manager<O> {
     }
 
     /// Deletes the rest of a session's folder, and makes git forget the worktree. What came into
-    /// it since the last look stays.
-    pub(super) async fn clear(&self, record: &SessionRecord, act: Act) -> AppResult<()> {
+    /// it since the last look stays. `told`: see `keep`.
+    pub(super) async fn clear(
+        &self,
+        record: &SessionRecord,
+        act: Act,
+        told: Option<&Told>,
+    ) -> AppResult<()> {
         let folder = folder_of(record);
         let last_look = Box::pin(async move {
             // Listed before the look, so that nothing is deleted that it didn't see.
@@ -773,6 +778,13 @@ impl<O: Outside> Manager<O> {
                 }
                 Rest::Whole => false,
             };
+            if let (true, Some(told)) = (is_free, told) {
+                let was_begun = record.removing_since.is_some();
+                let left = ignored::look(folder, was_begun, REMOVAL_WAITS).await?;
+                if !told.covers(&left) {
+                    return Err(ignored_left(left.names, told));
+                }
+            }
             match is_free {
                 true => contents.delete().await,
                 false => Err(rest::changed_meanwhile()),
@@ -909,7 +921,7 @@ impl<O: Outside> Manager<O> {
             if !is_marked {
                 self.begins(handle, record, RemovingBy::Keep).await?;
             }
-            self.clear(record, Act::Resume).await?;
+            self.clear(record, Act::Resume, None).await?;
         } else if holds_something(path)? {
             return match is_marked || is_a_worktree(repo_path, path).await? {
                 true => Ok(None),
@@ -932,11 +944,12 @@ impl<O: Outside> Manager<O> {
     }
 
     /// Deletes a session with its worktree and branch; `None` = it had none. Refuses one that
-    /// isn't as far as the user had `seen` it.
+    /// isn't as far as the user had `seen` it, or whose folder holds what they weren't `told` of.
     pub(crate) async fn discard(
         &self,
         id: &str,
         seen: Option<Seen>,
+        told: Option<ToldGone>,
     ) -> AppResult<Option<DiscardOutcome>> {
         let _moving = self.begin_move().await?;
         let away = self.put_away(id).await?;
@@ -968,7 +981,7 @@ impl<O: Outside> Manager<O> {
                     .stop_test_container(&record.workspace.path)
                     .await;
             }
-            let removed = self.delete_worktree(&handle, record).await;
+            let removed = self.delete_worktree(&handle, record, told.as_ref()).await;
             if removed.is_err() {
                 self.give_back_sides(sides).await;
                 let patch = self.settled(record, &removed).await;
@@ -985,6 +998,7 @@ impl<O: Outside> Manager<O> {
         &self,
         handle: &Handle,
         record: &SessionRecord,
+        told: Option<&ToldGone>,
     ) -> AppResult<DiscardOutcome> {
         let (repo_path, workspace) = (&record.repo_path, &record.workspace);
         let (folder, path) = (folder_of(record), &workspace.path);
@@ -997,14 +1011,19 @@ impl<O: Outside> Manager<O> {
         let _ = self.begins(handle, record, RemovingBy::Discard).await;
         if !Path::new(repo_path).is_dir() {
             // With its repository gone the folder is only a folder, and no git can remove it.
+            self.is_as_told(handle, record, told).await?;
             delete_folder(path).await?;
             return Ok(BranchCleanup::NotRequested.into());
         }
+        // Not again once files are gone: the folder is no longer what the user was told of.
+        let is_compared = AtomicBool::new(false);
         if was_begun {
             let is_worktree = is_a_worktree(repo_path, path).await;
             if is_worktree.is_ok_and(|is_worktree| !is_worktree) {
                 // Git refuses one without a `.git` or a HEAD, even by force. Once the folder is
                 // gone it takes any off its list, a locked one too.
+                self.is_as_told(handle, record, told).await?;
+                is_compared.store(true, Ordering::Relaxed);
                 delete_folder(path).await?;
             }
         }
@@ -1015,11 +1034,18 @@ impl<O: Outside> Manager<O> {
         // gone, and then the folder is still the session's.
         let has_begun = AtomicBool::new(was_begun);
         let is_anothers = AtomicBool::new(false);
+        let is_refused = AtomicBool::new(false);
         let remove = || {
             let last_look = Box::pin(async {
                 if !is_the_sessions(folder, has_begun.load(Ordering::Relaxed)).await? {
                     is_anothers.store(true, Ordering::Relaxed);
                     return Err(not_the_sessions(folder.path));
+                }
+                if !is_compared.load(Ordering::Relaxed) {
+                    let compared = self.is_as_told(handle, record, told).await;
+                    is_refused.store(compared.is_err(), Ordering::Relaxed);
+                    compared?;
+                    is_compared.store(true, Ordering::Relaxed);
                 }
                 has_begun.store(true, Ordering::Relaxed);
                 Ok(())
@@ -1032,6 +1058,10 @@ impl<O: Outside> Manager<O> {
             remove_worktree_after(state, repo_path, path, branch, true, None, Some(answered))
         };
         let mut removed = remove().await;
+        if is_refused.load(Ordering::Relaxed) {
+            // No second try: that one would open folders and delete.
+            return removed.map(|removed| removed.branch_cleanup.into());
+        }
         let is_anothers = || is_anothers.load(Ordering::Relaxed);
         if removed.is_err() && !is_anothers() && lets_change(path).await {
             removed = remove().await;
@@ -1045,6 +1075,29 @@ impl<O: Outside> Manager<O> {
             (Err(_), Err(unlinked)) => Err(unlinked),
             (Err(e), Ok(())) => Err(e),
         }
+    }
+
+    /// Refuses when more would go than the user was `told` of. Nothing was deleted then, so the
+    /// mark of this discard goes, and one that was there before it is as it was.
+    async fn is_as_told(
+        &self,
+        handle: &Handle,
+        record: &SessionRecord,
+        told: Option<&ToldGone>,
+    ) -> AppResult<()> {
+        let Some(told) = told else {
+            return Ok(());
+        };
+        let compared = goes_as_told(record, told).await;
+        if compared.is_err() {
+            let before = SessionPatch {
+                removing_since: Some(record.removing_since),
+                removing_by: Some(record.removing_by),
+                ..SessionPatch::default()
+            };
+            let _ = self.note(handle, &record.id, before, None).await;
+        }
+        compared
     }
 
     /// What is left to do for a session whose worktree isn't at its path any more.
@@ -1202,24 +1255,7 @@ impl<O: Outside> Manager<O> {
         if known(&before) {
             return Ok(true);
         }
-        let path = &workspace.path;
-        let modules = async {
-            match before.summary.isolation {
-                Isolation::Host => rest::modules_nobody_reads(path).await,
-                // Git is kept from looking into any there.
-                _ => rest::modules_with_files(path).await,
-            }
-        };
-        let (head, branch, left, modules) = tokio::join!(
-            checkpoint::worktree_head(path),
-            current_branch_name(path),
-            checkpoint::uncommitted(path),
-            modules,
-        );
-        let is_clean = head.is_ok_and(|head| head == workspace.base)
-            && branch.is_ok_and(|branch| branch.as_ref() == Some(&workspace.branch))
-            && left.is_ok_and(|left| left.paths == 0)
-            && modules.is_ok_and(|modules| modules.is_empty());
+        let is_clean = is_clean(&workspace, before.summary.isolation).await;
         let Some(now) = self.list().standing(id) else {
             return Ok(false);
         };
@@ -1231,8 +1267,52 @@ impl<O: Outside> Manager<O> {
 /// How long a question waits for what git ignores. It is asked without the answer then.
 const QUESTION_WAITS: Duration = Duration::from_secs(10);
 
-/// The same inside a Keep, which nobody waits for and which fails without the answer.
-const KEEP_WAITS: Duration = Duration::from_secs(60);
+/// The same inside a Keep or a Discard, which nobody waits for and which fails without the
+/// answer.
+const REMOVAL_WAITS: Duration = Duration::from_secs(60);
+
+/// Whether a worktree holds nothing but the commit it began with, for all that git sees. Any
+/// doubt is a no.
+async fn is_clean(workspace: &Workspace, isolation: Isolation) -> bool {
+    let path = &workspace.path;
+    let modules = async {
+        match isolation {
+            Isolation::Host => rest::modules_nobody_reads(path).await,
+            // Git is kept from looking into any there.
+            _ => rest::modules_with_files(path).await,
+        }
+    };
+    let (head, branch, left, modules) = tokio::join!(
+        checkpoint::worktree_head(path),
+        current_branch_name(path),
+        checkpoint::uncommitted(path),
+        modules,
+    );
+    head.is_ok_and(|head| head == workspace.base)
+        && branch.is_ok_and(|branch| branch.as_ref() == Some(&workspace.branch))
+        && left.is_ok_and(|left| left.paths == 0)
+        && modules.is_ok_and(|modules| modules.is_empty())
+}
+
+async fn goes_as_told(record: &SessionRecord, told: &ToldGone) -> AppResult<()> {
+    let mut is_so = true;
+    if let Some(ignored) = &told.ignored {
+        let was_begun = record.removing_since.is_some();
+        let left = ignored::look(folder_of(record), was_begun, REMOVAL_WAITS).await?;
+        is_so = ignored.covers(&left);
+    }
+    if is_so && told.nothing {
+        // Last: the look above can take long, and what was saved meanwhile would go unseen.
+        is_so = is_clean(&record.workspace, record.isolation).await;
+    }
+    match is_so {
+        true => Ok(()),
+        false => Err(refusal(
+            AgentSessionRefusal::ChangedSince,
+            "This session's folder changed since you were asked, so it wasn't discarded. Look at it, then discard it again.",
+        )),
+    }
+}
 
 /// Git removes a folder in the middle of a merge without a word when no file of it differs.
 async fn not_half_way(path: &str, branch: &str) -> AppResult<()> {

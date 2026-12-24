@@ -226,8 +226,11 @@ describe("a start from a stranger's pull request", () => {
   const isGone = () => vi.waitFor(() => expect(dialog()).toBeNull());
   const TITLE = "Start from #12 and let its files run programs?";
 
-  // An open question holds the next start.
-  afterEach(() => act(() => useConfirm.getState().answer(false)));
+  // A question holds the next one until it has closed, which only its host reports.
+  afterEach(async () => {
+    act(() => useConfirm.getState().answer(false));
+    await isGone();
+  });
 
   /** Picked, with a message in the box. */
   async function draw(picked: string[] = FILES) {

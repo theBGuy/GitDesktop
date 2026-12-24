@@ -86,7 +86,7 @@ async fn a_side_chat_whose_session_went_meanwhile_isnt_made() {
         let asking = making(&rig, beside(&id, question)).await;
         let expected = match how {
             "discard" => {
-                rig.manager.discard(&id, None).await.unwrap();
+                rig.manager.discard(&id, None, None).await.unwrap();
                 AgentSessionRefusal::UnknownSession
             }
             "remove" => {
@@ -118,7 +118,7 @@ async fn a_side_chat_whose_session_is_being_put_away_isnt_made() {
     let asking = asking(&rig, &id).await;
     script.hold("close");
     let (manager, of) = (rig.manager.clone(), id.clone());
-    let discarding = tokio::spawn(async move { manager.discard(&of, None).await });
+    let discarding = tokio::spawn(async move { manager.discard(&of, None, None).await });
     script.called("close", 1).await;
     drop(held);
     let refused = guarded("the refusal", asking).await;
@@ -140,7 +140,7 @@ async fn a_discard_sees_the_side_chat_that_came_up_meanwhile() {
         let held = rig.manager.0.folders.lock().await;
         let asking = asking(&rig, &id).await;
         let (manager, of) = (rig.manager.clone(), id.clone());
-        let discarding = tokio::spawn(async move { manager.discard(&of, None).await });
+        let discarding = tokio::spawn(async move { manager.discard(&of, None, None).await });
         closing.called("close", 1).await;
         drop(held);
         let late = guarded("the side chat", asking).await.unwrap();
@@ -255,7 +255,7 @@ async fn a_side_chat_another_window_makes_never_outlives_its_session() {
     let waits = tokio::task::spawn_blocking(move || is_there.recv_timeout(HANG_GUARD));
     waits.await.unwrap().unwrap();
     let_go().await;
-    assert_eq!(rig.manager.discard(&id, None).await.unwrap(), None);
+    assert_eq!(rig.manager.discard(&id, None, None).await.unwrap(), None);
     go.send(()).unwrap();
     let made = guarded("the side chat", making).await.unwrap();
     assert_eq!(code(made), AgentSessionRefusal::UnknownSession);
@@ -274,13 +274,13 @@ async fn a_side_chat_that_is_gone_holds_nothing_up() {
         if one > first {
             break one;
         }
-        rig.manager.discard(&one, None).await.unwrap();
+        rig.manager.discard(&one, None, None).await.unwrap();
     };
     let other = rig.another().watched().await;
     let (manager, of) = (rig.manager.clone(), id.clone());
-    let discarding = tokio::spawn(async move { manager.discard(&of, None).await });
+    let discarding = tokio::spawn(async move { manager.discard(&of, None, None).await });
     closing.called("close", 1).await;
-    other.manager.discard(&last, None).await.unwrap();
+    other.manager.discard(&last, None, None).await.unwrap();
     closing.release("close");
     let discarded = guarded("the discard", discarding).await.unwrap();
     assert_eq!(discarded.unwrap(), None);
@@ -299,12 +299,12 @@ async fn a_discard_that_git_refuses_gives_the_side_chats_back() {
         rig.root.path().join("git"),
     );
     std::fs::rename(&here, &away).unwrap();
-    assert!(rig.manager.discard(&id, None).await.is_err());
+    assert!(rig.manager.discard(&id, None, None).await.is_err());
     std::fs::rename(&away, &here).unwrap();
     assert!(Path::new(&folder.path).join("b.txt").exists());
     let script = asked(&rig, &side, "What is it?").await;
     finish(&rig, &side, &script).await;
-    let cleanup = rig.manager.discard(&id, None).await.unwrap();
+    let cleanup = rig.manager.discard(&id, None, None).await.unwrap();
     assert_eq!(cleanup, Some(BranchCleanup::Deleted.into()));
     is_alone(&rig, &[]);
 }
@@ -319,7 +319,7 @@ async fn a_side_chat_that_cant_be_erased_gives_the_rest_back() {
     }
     sides.sort();
     rig.host.world(|world| world.stuck = Some(sides[1].clone()));
-    assert!(rig.manager.discard(&id, None).await.is_err());
+    assert!(rig.manager.discard(&id, None, None).await.is_err());
     rig.host.world(|world| world.stuck = None);
     let log = rig.dir(&sides[1]).join("log.jsonl");
     std::fs::remove_dir_all(&log).unwrap();
@@ -329,7 +329,7 @@ async fn a_side_chat_that_cant_be_erased_gives_the_rest_back() {
         let script = asked(&rig, of_use, "Still there?").await;
         finish(&rig, of_use, &script).await;
     }
-    assert_eq!(rig.manager.discard(&id, None).await.unwrap(), None);
+    assert_eq!(rig.manager.discard(&id, None, None).await.unwrap(), None);
     is_alone(&rig, &[]);
 }
 
@@ -342,10 +342,10 @@ async fn a_side_chat_of_a_side_chat_doesnt_go_along() {
     let script = asked(&rig, &side, "What is it?").await;
     finish(&rig, &side, &script).await;
     let below = side_chat(&rig, &side).await;
-    let refused = why(rig.manager.discard(&id, None).await);
+    let refused = why(rig.manager.discard(&id, None, None).await);
     assert!(refused.contains("uses this session's folder"), "{refused}");
     is_alone(&rig, &[&id, &side, &below]);
-    rig.manager.discard(&side, None).await.unwrap();
+    rig.manager.discard(&side, None, None).await.unwrap();
     is_alone(&rig, &[&id]);
 }
 

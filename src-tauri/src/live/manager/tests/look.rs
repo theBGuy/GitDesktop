@@ -146,7 +146,12 @@ async fn an_edit_in_a_folder_git_let_go_of_is_seen() {
     let case = Case::new().await;
     case.let_go().await;
     case.write("a.txt", "one\nmine\n");
-    let discarded = case.rig.manager.discard(&case.id, None).await.unwrap();
+    let discarded = case
+        .rig
+        .manager
+        .discard(&case.id, None, None)
+        .await
+        .unwrap();
     assert_eq!(discarded, Some(BranchCleanup::Deleted.into()));
     assert!(!Path::new(&case.folder.path).exists());
 }
@@ -213,7 +218,11 @@ async fn a_submodule_with_files_in_it_is_somebodys() {
             case.resume().await.unwrap();
         }
         assert!(case.at("sub/mine.txt").exists());
-        case.rig.manager.discard(&case.id, None).await.unwrap();
+        case.rig
+            .manager
+            .discard(&case.id, None, None)
+            .await
+            .unwrap();
     }
 }
 
@@ -451,7 +460,11 @@ async fn a_folder_that_ends_in_a_dot_stops_keep() {
     std::fs::rename(case.at("d/dir"), &shut).unwrap();
     // The user was asked, since that has work in it.
     assert!(case.rig.manager.has_work(&case.id).await.unwrap());
-    case.rig.manager.discard(&case.id, None).await.unwrap();
+    case.rig
+        .manager
+        .discard(&case.id, None, None)
+        .await
+        .unwrap();
     assert!(!Path::new(&case.folder.path).exists());
 }
 
@@ -519,12 +532,17 @@ async fn a_discard_says_which_folder_it_may_not_delete() {
     assert!(case.rig.manager.has_work(&case.id).await.unwrap());
     // The second one finds what the first left.
     for _ in 0..2 {
-        let refused = why(case.rig.manager.discard(&case.id, None).await);
+        let refused = why(case.rig.manager.discard(&case.id, None, None).await);
         assert_eq!(refused, "GitDesktop isn't allowed to delete what is in d/shut. Give yourself access to it, then try again.");
         assert!(shut.exists());
     }
     may(0o755);
-    let discarded = case.rig.manager.discard(&case.id, None).await.unwrap();
+    let discarded = case
+        .rig
+        .manager
+        .discard(&case.id, None, None)
+        .await
+        .unwrap();
     assert_eq!(discarded, Some(BranchCleanup::Deleted.into()));
     assert!(!Path::new(&case.folder.path).exists());
     assert!(!case.rig.dir(&case.id).exists());
@@ -560,7 +578,14 @@ async fn folders_that_may_only_be_read_go_in_one_press() {
         }
         match keeps {
             true => case.keep().await.unwrap(),
-            false => _ = case.rig.manager.discard(&case.id, None).await.unwrap(),
+            false => {
+                _ = case
+                    .rig
+                    .manager
+                    .discard(&case.id, None, None)
+                    .await
+                    .unwrap()
+            }
         }
         assert!(!Path::new(&case.folder.path).exists());
         let there = std::fs::metadata(&elsewhere).unwrap().permissions();
@@ -583,7 +608,11 @@ async fn the_same_without_a_repository() {
         std::fs::set_permissions(case.at(folder), may).unwrap();
     }
     std::fs::rename(&case.rig.repo, case.rig.root.path().join("moved")).unwrap();
-    case.rig.manager.discard(&case.id, None).await.unwrap();
+    case.rig
+        .manager
+        .discard(&case.id, None, None)
+        .await
+        .unwrap();
     assert!(!Path::new(&case.folder.path).exists());
 }
 
@@ -1287,7 +1316,10 @@ async fn a_file_in_the_folders_place_is_named() {
         );
         assert_eq!(why(case.keep().await), words);
         assert_eq!(why(case.resume().await), words);
-        assert_eq!(why(case.rig.manager.discard(&case.id, None).await), words);
+        assert_eq!(
+            why(case.rig.manager.discard(&case.id, None, None).await),
+            words
+        );
         assert_eq!(std::fs::read_to_string(path).unwrap(), "a file\n");
         assert_eq!(case.is_marked(), mark);
         std::fs::remove_file(path).unwrap();
@@ -1335,7 +1367,11 @@ async fn a_whole_folder_without_its_branch() {
         "This session's branch is gone from this repository. Its folder still has files: copy what you need, then Discard."
     );
     assert!(case.at("b.txt").exists());
-    case.rig.manager.discard(&case.id, None).await.unwrap();
+    case.rig
+        .manager
+        .discard(&case.id, None, None)
+        .await
+        .unwrap();
 }
 
 // ------------------------------------------------------------- while it waits for its turn
@@ -1414,6 +1450,32 @@ fn a_rest_is_listed_before_it_is_looked_at() {
     flips(&check, &scan, &later, "listed after the look", FIRST);
 }
 
+/// The look at ignored files can take a minute. What is saved meanwhile only a later look sees.
+#[test]
+fn a_discard_looks_for_changes_last() {
+    use crate::source_scan::{first_failing, flips, open_text, Scan};
+    const LAST: &str = "the look for changes after the one at ignored files";
+    let check = |scan: &Scan| {
+        let (ignored, changes) = (scan.calls("look"), scan.calls("is_clean"));
+        let is_one = ignored.len() == 1 && changes.len() == 1;
+        first_failing(&[(is_one && scan.ordered(&[&ignored, &changes]), LAST)])
+    };
+    let scan = Scan::of_fn("life.rs", include_str!("../life.rs"), "goes_as_told");
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    let (first, look) = (
+        "let mut is_so = true;",
+        "is_clean(&record.workspace, record.isolation).await",
+    );
+    assert_eq!(
+        (open.matches(first).count(), open.matches(look).count()),
+        (1, 1)
+    );
+    let earlier = open.replace(look, "is_kept");
+    let earlier = earlier.replace(first, &format!("let is_kept = {look}; {first}"));
+    flips(&check, &scan, &earlier, "looked for changes first", LAST);
+}
+
 #[tokio::test]
 async fn a_rest_is_looked_at_again_before_it_goes() {
     for lets_go in [true, false] {
@@ -1427,9 +1489,10 @@ async fn a_rest_is_looked_at_again_before_it_goes() {
         }
         let record = case.rig.logged(&case.id).record;
         let manager = &case.rig.manager;
+        let clear = || manager.clear(&record, Act::Keep, None);
         assert!(manager.is_a_rest(&record, Act::Keep).await.unwrap());
         case.write("mine.txt", "mine\n");
-        let refused = why(manager.clear(&record, Act::Keep).await);
+        let refused = why(clear().await);
         assert_eq!(
             refused,
             "Something in this session's folder changed just now, so it wasn't deleted. Try again."
@@ -1439,13 +1502,13 @@ async fn a_rest_is_looked_at_again_before_it_goes() {
         case.delete("mine.txt");
         if !lets_go {
             git(&case.folder.path, &["checkout", "-b", "other"]).await;
-            let refused = why(manager.clear(&record, Act::Keep).await);
+            let refused = why(clear().await);
             assert!(refused.contains("is on the branch other"), "{refused}");
             git(&case.folder.path, &["checkout", &case.folder.branch]).await;
             // The checkout can bring the missing file back, and then it is no rest any more.
             let _ = std::fs::remove_file(case.at("b.txt"));
         }
-        manager.clear(&record, Act::Keep).await.unwrap();
+        clear().await.unwrap();
         assert!(!Path::new(&case.folder.path).exists());
     }
 }

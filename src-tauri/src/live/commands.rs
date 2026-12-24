@@ -8,7 +8,7 @@ use super::actor::Page;
 use super::contract::{
     Access, Agent, Attachment, Capabilities, ConfigurePatch, ConfigureResult, Delivery, ForkInput,
     Isolation, NewSchedule, NewSession, NewWorkspace, Prompt, QueueOp, Replied, Reply, ScheduleOp,
-    Seen, Sent, Snapshot,
+    Seen, Sent, Snapshot, ToldGone,
 };
 use super::ignored::{Ignored, Told};
 use super::manager::{DiscardOutcome, LiveHost, Manager, Source};
@@ -167,13 +167,16 @@ pub async fn agent_session_keep(
     Box::pin(sessions.keep(&id, squash, told)).await
 }
 
+/// `seen` = how far the session was, and `told` = what the user was told that goes with its
+/// folder. When either isn't so any more nothing is deleted; without one it isn't compared.
 #[tauri::command]
 pub async fn agent_session_discard(
     sessions: Sessions<'_>,
     id: String,
     seen: Option<Seen>,
+    told: Option<ToldGone>,
 ) -> AppResult<Option<DiscardOutcome>> {
-    Box::pin(sessions.discard(&id, seen)).await
+    Box::pin(sessions.discard(&id, seen, told)).await
 }
 
 /// What Keep and Discard would delete although no commit has it and nobody was told.

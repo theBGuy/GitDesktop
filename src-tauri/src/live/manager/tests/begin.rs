@@ -899,7 +899,7 @@ async fn only_a_worktree_of_the_sessions_own_has_kept_places() {
         assert_eq!(kept.names, expected, "{agent} {workspace}");
         assert!(!kept.is_unsure);
         if !keeps {
-            rig.manager.discard(&id, None).await.unwrap();
+            rig.manager.discard(&id, None, None).await.unwrap();
         }
         last = Some((id, script));
     }

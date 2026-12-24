@@ -83,7 +83,7 @@ async fn a_discard_leaves_a_folder_that_took_the_worktrees_place() {
         let ignored = rig.manager.ignored(&id).await.unwrap();
         assert!(ignored.names.is_empty(), "{there:?}");
 
-        let outcome = rig.manager.discard(&id, None).await.unwrap();
+        let outcome = rig.manager.discard(&id, None, None).await.unwrap();
         // The branch is out in the worktree that moved.
         let expected = stayed(&folder, BranchCleanup::SparedUnreadable);
         assert_eq!(outcome, expected, "{there:?}");
@@ -106,7 +106,7 @@ async fn the_branch_goes_when_no_worktree_has_it() {
     let to = moved(&rig, &folder).await;
     let mine = makes(&rig, There::Folder, &folder, &to).await;
     git(&rig.repo, &["worktree", "remove", "--force", &to]).await;
-    let outcome = rig.manager.discard(&id, None).await.unwrap();
+    let outcome = rig.manager.discard(&id, None, None).await.unwrap();
     assert_eq!(outcome, stayed(&folder, BranchCleanup::Deleted));
     assert!(mine.exists());
 }
@@ -121,7 +121,7 @@ async fn a_folder_that_came_while_the_discard_waited_stays() {
     let lock = domain.lock();
     let held = lock.lock().await;
     let (manager, of) = (rig.manager.clone(), id.clone());
-    let discarding = tokio::spawn(async move { manager.discard(&of, None).await });
+    let discarding = tokio::spawn(async move { manager.discard(&of, None, None).await });
     guarded("the mark", async {
         while rig.logged(&id).record.removing_since.is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -152,7 +152,7 @@ async fn without_the_repository_only_the_sessions_own_folder_goes() {
     }
     std::fs::rename(&rig.repo, rig.root.path().join("elsewhere")).unwrap();
     for (id, folder, mine) in sessions {
-        let outcome = rig.manager.discard(&id, None).await.unwrap();
+        let outcome = rig.manager.discard(&id, None, None).await.unwrap();
         match mine {
             Some(mine) => {
                 assert_eq!(outcome, stayed(&folder, BranchCleanup::NotRequested));
@@ -180,7 +180,7 @@ async fn a_folder_that_lost_its_link_goes_with_its_session() {
             let entry = Path::new(&rig.repo).join(".git/worktrees").join(&id);
             std::fs::remove_dir_all(entry).unwrap();
         }
-        let outcome = rig.manager.discard(&id, None).await.unwrap();
+        let outcome = rig.manager.discard(&id, None, None).await.unwrap();
         assert_eq!(outcome, Some(BranchCleanup::Deleted.into()));
         assert!(!Path::new(&folder.path).exists(), "{keeps_entry}");
     }

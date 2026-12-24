@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::ignored::Told;
+
 // ----------------------------------------------------------------- tolerant reads
 
 /// A tagged value the log stores, which a newer build may have extended.
@@ -1866,6 +1868,17 @@ impl Seen {
     }
 }
 
+/// What the user was told that a discard deletes with the session's folder. The TS mirror is
+/// `ToldGone` in `src/features/agent/api.ts`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ToldGone {
+    /// That there are no changes to lose.
+    pub nothing: bool,
+    /// The files git ignores; `None` = nobody could look, and the user agreed to that.
+    pub ignored: Option<Told>,
+}
+
 /// Everything a list row, the tab badge and search need; the words are the page's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2872,6 +2885,21 @@ mod tests {
                 assert!(joined == message, "{unit:?} after {lead} bytes changed");
             }
         }
+    }
+
+    #[test]
+    fn what_the_user_was_told_reads_as_the_page_sends_it() {
+        let read = |value: Value| serde_json::from_value::<ToldGone>(value).unwrap();
+        let both = json!({ "nothing": true, "ignored": { "names": ["a.log"], "key": "k" } });
+        let both = read(both);
+        let ignored = both.ignored.unwrap();
+        assert!(both.nothing);
+        assert_eq!(
+            (ignored.names, ignored.key),
+            (vec!["a.log".into()], "k".into())
+        );
+        let unseen = read(json!({ "nothing": false }));
+        assert!(!unseen.nothing && unseen.ignored.is_none());
     }
 
     #[test]
