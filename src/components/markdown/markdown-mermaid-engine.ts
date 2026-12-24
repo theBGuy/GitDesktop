@@ -268,30 +268,47 @@ export function onMermaidRecovered(listener: () => void): () => void {
  *  last announced. */
 export const mermaidRecoveries = (): number => recoveries;
 
-const refuseDecode = () =>
-  Promise.reject(new Error("Diagram images are not loaded"));
+const NO_IMAGES = "Diagram images are not loaded";
 
 /**
- * Stands in for `Image` while mermaid lays out. Its image shape awaits
- * `decode()` on the author's URL, which a picture drawn as an image never shows
- * and which may never answer, so `decode()` rejects at once and the render
- * fails. Every caller still gets a real, working image (Base UI's avatar builds
+ * Stands in for `Image` while mermaid lays out. Its image shape sets the author's
+ * URL and awaits `decode()` in the same task, and the request alone can carry data
+ * out. So `decode()` rejects at once, which fails the render, and an address set
+ * through `src` waits a microtask and is never requested once `decode()` was
+ * called. Every caller still gets a real, working image (Base UI's avatar builds
  * one with `new window.Image()` and waits on its load events), except that its
  * `decode()` rejects for any image built through the page's `Image` while a
  * render runs. It stays until the render itself settles, past its bound too:
  * a late image node must still fail fast, or one unanswered URL keeps the
- * engine stuck. The override sits on the instance, since the legacy factory
+ * engine stuck. The overrides sit on the instance, since the legacy factory
  * ignores a subclass prototype.
- * An absolute URL's request still leaves, as an ordinary Markdown image's
- * does; a relative path (no scheme, no host) resolves against the app's own
- * origin, and nothing reads its response.
  */
 function decodeRefusingImage(original: typeof Image): typeof Image {
   const DecodeRefusingImage = function DecodeRefusingImage(
     ...args: ConstructorParameters<typeof Image>
   ) {
     const image = new original(...args);
-    image.decode = refuseDecode;
+    let refused = false;
+    // Set, and not handed to the browser yet.
+    let waiting: string | null = null;
+    image.decode = () => {
+      refused = true;
+      return Promise.reject(new Error(NO_IMAGES));
+    };
+    Object.defineProperty(image, "src", {
+      configurable: true,
+      get: () =>
+        waiting ?? Reflect.get(HTMLImageElement.prototype, "src", image),
+      set: (url: string) => {
+        waiting = url;
+        queueMicrotask(() => {
+          if (waiting === null) return;
+          if (!refused)
+            Reflect.set(HTMLImageElement.prototype, "src", waiting, image);
+          waiting = null;
+        });
+      },
+    });
     return image;
   };
   DecodeRefusingImage.prototype = original.prototype;
@@ -306,6 +323,71 @@ function standInForImage(): () => void {
   globalThis.Image = standIn;
   return () => {
     if (globalThis.Image === standIn) globalThis.Image = original;
+  };
+}
+
+/** CSS that fetches; `url(#…)` points into the diagram itself. */
+const CSS_FETCHES = /@import|\burl\((?!["'\s]*#)|\b(?:image-set|image|src)\(/i;
+
+const unescapeCss = (css: string) =>
+  css.replace(
+    /\\(?:([\da-f]{1,6})\s?|(.))/gi,
+    (_, hex: string | undefined, char: string) =>
+      hex ? String.fromCodePoint(Number.parseInt(hex, 16)) : char,
+  );
+
+/**
+ * The same for what mermaid builds in its live mount. A sequence actor's icon is an
+ * SVG `<image>` holding the author's address: it stays without one, as a picture drawn
+ * as an image never shows it. A class definition's declarations land as written in the
+ * diagram's own `<style>`: one that fetches fails the render. `id` and `mount` tell
+ * these from any element the page builds meanwhile, which works as ever.
+ */
+function standInForElements(id: string, mount: Element): () => void {
+  const createElement: typeof document.createElement = (
+    ...args: Parameters<typeof document.createElement>
+  ) => {
+    const node = Document.prototype.createElement.apply(document, args);
+    if (node.localName === "style")
+      Object.defineProperty(node, "innerHTML", {
+        configurable: true,
+        get: () => Reflect.get(Element.prototype, "innerHTML", node),
+        set: (css: string) => {
+          if (css.includes(id) && CSS_FETCHES.test(unescapeCss(css)))
+            throw new Error(NO_IMAGES);
+          Reflect.set(Element.prototype, "innerHTML", css, node);
+        },
+      });
+    return node;
+  };
+  const createElementNS = (space: string | null, name: string) => {
+    const node = Document.prototype.createElementNS.call(document, space, name);
+    if (node.localName !== "image") return node;
+    const fetches = (attribute: string, value: string) =>
+      /\bhref$/i.test(attribute) &&
+      !/^data:/i.test(value) &&
+      mount.contains(node);
+    node.setAttribute = (attribute, value) => {
+      if (!fetches(attribute, value))
+        Element.prototype.setAttribute.call(node, attribute, value);
+    };
+    node.setAttributeNS = (
+      of: string | null,
+      attribute: string,
+      value: string,
+    ) => {
+      if (!fetches(attribute, value))
+        Element.prototype.setAttributeNS.call(node, of, attribute, value);
+    };
+    return node;
+  };
+  // Own properties, in front of the document's methods for as long as they stay.
+  const standIns = { createElement, createElementNS };
+  Object.assign(document, standIns);
+  return () => {
+    for (const [name, standIn] of Object.entries(standIns))
+      if (Reflect.get(document, name) === standIn)
+        Reflect.deleteProperty(document, name);
   };
 }
 
@@ -360,8 +442,8 @@ async function renderNow(
 }
 
 /** One render in a hidden mount. When the render itself settles, which may be
- *  after its bound, the mount is removed, strays are swept, and the `cy` ids
- *  and the page's `Image` are put back. */
+ *  after its bound, the mount is removed, strays are swept, and the `cy` ids,
+ *  the page's `Image` and its element factories are put back. */
 async function draw(
   mermaid: Mermaid,
   source: string,
@@ -376,6 +458,7 @@ async function draw(
   const before = new Set<Element>(document.body.children);
   let id: string | null = null;
   let mount: HTMLDivElement | null = null;
+  let restoreElements: (() => void) | null = null;
   const restoreImage = standInForImage();
   try {
     id = newMermaidRenderId();
@@ -401,6 +484,7 @@ async function draw(
       ].join("; "),
     );
     document.body.append(mount);
+    restoreElements = standInForElements(id, mount);
     if (sentKey !== palette.key) {
       mermaid.initialize(mermaidSiteConfig(palette));
       sentKey = palette.key;
@@ -409,6 +493,7 @@ async function draw(
     return result.svg;
   } finally {
     restoreImage();
+    restoreElements?.();
     mount?.remove();
     if (id !== null) sweepMermaidLeftovers(id, before);
     for (const el of hidden)

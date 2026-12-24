@@ -404,9 +404,11 @@ pub(crate) async fn run_git_raw_input_env(
 
 /// Every public runner's one way to [`run_git_spawn`]. A call on a container session's
 /// folder, which is untrusted input to git, takes [`container_worktree`]'s hardened form;
-/// any other runs with the caller's own arguments and nothing added.
+/// one in a checkout the app made out of sight takes [`hidden_checkout`]'s; any other runs with
+/// the caller's own arguments and nothing added.
 ///
 /// [`container_worktree`]: crate::git::container_worktree
+/// [`hidden_checkout`]: crate::git::hidden_checkout
 async fn git_call(
     repo_path: Option<&str>,
     args: &[&str],
@@ -414,10 +416,13 @@ async fn git_call(
     envs: &[(&str, &str)],
     timeout: Duration,
 ) -> AppResult<GitOutput> {
-    match crate::git::container_worktree::container_call(repo_path, args, envs)? {
+    // Boxed so an ordinary call's future doesn't carry the hardened one's size.
+    if let Some(call) = crate::git::container_worktree::container_call(repo_path, args, envs)? {
+        return Box::pin(call.run(input, timeout)).await;
+    }
+    match crate::git::hidden_checkout::hidden_call(repo_path, args) {
         None => run_git_spawn(repo_path, args, input, envs, timeout).await,
-        // Boxed so an ordinary call's future doesn't carry the hardened one's size.
-        Some(call) => Box::pin(call.run(input, timeout)).await,
+        Some(call) => Box::pin(call.run(input, envs, timeout)).await,
     }
 }
 

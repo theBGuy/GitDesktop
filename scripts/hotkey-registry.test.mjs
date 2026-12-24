@@ -759,8 +759,8 @@ const NESTED_MODAL_LEAVES = new Map([
   ["src/features/pulls/CommitComments.tsx", [1, MARKDOWN_LEAF]],
   ["src/features/pulls/ReviewComposer.tsx", [1, MARKDOWN_LEAF]],
   ["src/features/pulls/ReviewThreads.tsx", [1, MARKDOWN_LEAF]],
-  ["src/features/plan/PlanView.tsx", [1, "on a raw <textarea>"]],
-  ["src/features/research/ResearchView.tsx", [1, "on a raw <textarea>"]],
+  ["src/features/agent/composer/MessageBox.tsx", [1, "on a raw <textarea>"]],
+  ["src/features/agent/panel/CommentEditor.tsx", [1, "on a raw <textarea>"]],
   [
     "src/features/pulls/MergePrDialog.tsx",
     [

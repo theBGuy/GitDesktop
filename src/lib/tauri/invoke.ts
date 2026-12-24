@@ -19,6 +19,23 @@ type PlainErrorKind =
   | "io"
   | "timeout";
 
+/** Why a live agent session refused a request (Rust's `AgentSessionRefusal`). */
+export type AgentSessionRefusal =
+  | "heldElsewhere"
+  | "running"
+  | "folderBusy"
+  | "folderGone"
+  | "permissionNotOffered"
+  | "useStartEditing"
+  | "notStoppable"
+  | "kept"
+  | "unknownSession"
+  | "commitGone"
+  | "attachmentTooLarge"
+  | "noFileRestore"
+  | "changedSince"
+  | "ignoredLeft";
+
 /** Mirrors Rust's `AppError` — a union on `kind`, so a payload is only in reach
  *  once the kind that carries it has been narrowed. */
 export type AppError =
@@ -134,6 +151,8 @@ export type AppError =
       remote: string;
       cause: "matching" | "refspecs";
     }
+  /** A live agent session refused a request; `message` is the whole sentence. */
+  | { kind: "agentSession"; message: string; code: AgentSessionRefusal }
   | { kind: PlainErrorKind; message: string };
 
 export function isAppError(e: unknown): e is AppError {

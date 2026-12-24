@@ -193,7 +193,16 @@ pub async fn git_set_global_default_branch(branch: String) -> AppResult<()> {
 pub async fn git_commit_authors(repo_path: String) -> AppResult<Vec<CommitAuthor>> {
     let out = run_git_raw(
         Some(&repo_path),
-        &["log", "--all", "-n", "500", "--format=%an%x00%ae"],
+        &[
+            "log",
+            // An agent session's snapshots, which GitDesktop itself wrote. git applies the
+            // exclusion only to an `--all` that comes after it.
+            "--exclude=refs/gitdesktop/checkpoints/*",
+            "--all",
+            "-n",
+            "500",
+            "--format=%an%x00%ae",
+        ],
         DEFAULT_TIMEOUT,
     )
     .await?;
@@ -1503,6 +1512,39 @@ mod tests {
             .await
             .unwrap()
             .stdout_lossy()
+    }
+
+    /// The author of an agent session's snapshot is GitDesktop, nobody's co-author.
+    #[tokio::test]
+    async fn commit_authors_leave_out_session_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        run(&repo, &["init", "-q"]).await;
+        run(&repo, &["config", "user.name", "Ann"]).await;
+        run(&repo, &["config", "user.email", "ann@example.com"]).await;
+        let snapshot = [
+            "-c",
+            "user.name=GitDesktop",
+            "-c",
+            "user.email=checkpoints@gitdesktop.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "snapshot",
+        ];
+        run(&repo, &snapshot).await;
+        let hidden = "refs/gitdesktop/checkpoints/s1/0-before";
+        run(&repo, &["update-ref", hidden, "HEAD"]).await;
+        run(&repo, &["update-ref", "-d", "HEAD"]).await;
+        let names = async || {
+            let authors = git_commit_authors(repo.clone()).await.unwrap();
+            authors.into_iter().map(|a| a.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names().await, [""; 0], "the only ref is a hidden one");
+
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "seed"]).await;
+        assert_eq!(names().await, ["Ann"]);
     }
 
     async fn supports_symref_transactions() -> bool {

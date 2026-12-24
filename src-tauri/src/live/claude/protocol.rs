@@ -1,0 +1,400 @@
+//! What GitDesktop tells Claude Code: launch flags, messages and settings changes. Pure.
+
+use std::path::Path;
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+
+use super::super::contract::{Access, Permission};
+use super::super::driver::{Launch, TurnSettings};
+use super::super::places::{self, Hooks};
+use crate::error::{AppError, AppResult};
+
+/// The first version whose `initialize` reply names itself. Everything newer is read from
+/// the capabilities the CLI lists, never from its version.
+const MIN_LIVE_VERSION: (u32, u32, u32) = (2, 1, 296);
+
+/// Longer instructions travel in the first message: Windows takes 32,767 characters for a
+/// whole command line.
+const APPENDED_MAX_CHARS: usize = 16_000;
+
+/// The API takes 5 MB for an image once it is base64.
+const IMAGE_MAX_BYTES: usize = 3_932_160;
+pub const PDF_MAX_BYTES: usize = 7 * 1024 * 1024;
+const TEXT_MAX_BYTES: usize = 256 * 1024;
+
+const RESEARCH_TOOLS: &str = "Read,Grep,Glob,WebSearch,WebFetch,AskUserQuestion";
+const PLAN_TOOLS: &str = "Read,Grep,Glob,AskUserQuestion";
+/// An allowlist, never `default` minus a deny list: a new CLI version can add tools that
+/// reach outside the session.
+const EDIT_TOOLS: &str = "Read,Grep,Glob,LSP,Edit,Write,NotebookEdit,Bash,PowerShell,Monitor,\
+TaskStop,WebSearch,WebFetch,Agent,Skill,AskUserQuestion,ToolSearch,ListMcpResourcesTool,\
+ReadMcpResourceTool,TaskCreate,TaskUpdate,TaskGet,TaskList";
+
+/// Unreadable reads as too old.
+pub fn supports_live(version: &str) -> bool {
+    version_of(version).is_some_and(|version| version >= MIN_LIVE_VERSION)
+}
+
+/// The leading `major.minor.patch` of `2.1.354 (Claude Code)` or `3.0.0-beta.1`.
+fn version_of(text: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = text.trim().splitn(3, '.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?;
+    let digits = patch
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(patch.len());
+    Some((major, minor, patch[..digits].parse().ok()?))
+}
+
+fn unknown_setting(what: &str) -> AppError {
+    AppError::InvalidArgument(format!(
+        "this version of GitDesktop doesn't know that {what}"
+    ))
+}
+
+pub fn permission_name(permission: Permission) -> &'static str {
+    match permission {
+        Permission::AskAll => "Ask for everything",
+        Permission::EditFreely => "Edit freely",
+        Permission::Auto => "Auto",
+        Permission::Full => "Full access",
+        Permission::Unknown => "Unknown",
+    }
+}
+
+/// Research and plan are held by their tool list, and in this mode the servers' tools ask.
+pub fn permission_mode(access: Access, permission: Permission) -> AppResult<&'static str> {
+    let mode = match permission {
+        Permission::AskAll => "default",
+        Permission::EditFreely => "acceptEdits",
+        Permission::Auto => "auto",
+        Permission::Full => "bypassPermissions",
+        Permission::Unknown => return Err(unknown_setting("permission")),
+    };
+    match access {
+        Access::Research | Access::Plan => Ok("default"),
+        Access::Edit => Ok(mode),
+        Access::Unknown => Err(unknown_setting("access level")),
+    }
+}
+
+/// The files Claude asks about although a session edits freely: those that make programs run.
+/// It has such a list of its own, which knows Claude's files and git's and no other agent's.
+/// A rule holds for the tools that edit; what a command writes is up to Claude's own check.
+pub fn ask_rules(hooks: &Hooks) -> Vec<String> {
+    let of = |path: &str| [format!("Edit(**/{path})"), format!("Edit(**/{path}/**)")];
+    let mut rules: Vec<String> = places::guarded_names().flat_map(|name| of(&name)).collect();
+    match hooks {
+        Hooks::Elsewhere => {}
+        Hooks::Inside(path) if !path.is_empty() => {
+            // A rule is a pattern, and a parenthesis would end it.
+            let special = |c: char| "[]{}()*?!\\#".contains(c);
+            rules.extend(of(&path.replace(special, "?")));
+        }
+        // Any file could be a hook.
+        Hooks::Inside(_) | Hooks::Unknown => rules.push("Edit(**)".into()),
+    }
+    rules
+}
+
+/// Whether `ask_rules` are in force: they would ask at full access too.
+pub fn is_guarded(settings: &TurnSettings) -> bool {
+    settings.access == Access::Edit && settings.permission != Permission::Full
+}
+
+fn asking(rules: &[String]) -> Value {
+    json!({ "permissions": { "ask": rules } })
+}
+
+/// `manual` is the CLI's own name for the mode it reports as `default`.
+pub fn same_mode(reported: Option<&str>, mode: &str) -> bool {
+    reported == Some(mode) || (reported == Some("manual") && mode == "default")
+}
+
+/// How a process picks up its conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start<'a> {
+    New,
+    Resume(&'a str),
+    /// A new conversation holding `from` up to and including the message `through`, or all
+    /// of it.
+    Copy {
+        from: &'a str,
+        through: Option<&'a str>,
+    },
+}
+
+/// Claude's own flags, after the ones `Launch` carries (the MCP file is one of those: its
+/// path differs in a container).
+pub fn launch_args(
+    settings: &TurnSettings,
+    start: Start<'_>,
+    appended: Option<&str>,
+    ask: &[String],
+) -> AppResult<Vec<String>> {
+    let mode = permission_mode(settings.access, settings.permission)?;
+    let (tools, allowed) = match settings.access {
+        Access::Research => (RESEARCH_TOOLS, "WebSearch,WebFetch"),
+        Access::Plan => (PLAN_TOOLS, ""),
+        Access::Edit => (EDIT_TOOLS, ""),
+        Access::Unknown => return Err(unknown_setting("access level")),
+    };
+    let read_only = settings.access != Access::Edit;
+    let mut tools = vec![tools.to_string()];
+    if read_only {
+        // `--tools` only makes the servers' tools exist. None of them belongs in
+        // `--allowedTools`, which would run it without asking.
+        let servers: Vec<_> = settings.mcp.iter().map(|server| server.0.clone()).collect();
+        tools.extend(crate::mcp::tool_allow_patterns(&servers));
+    }
+
+    let mut args: Vec<String> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--replay-user-messages",
+        // Permission requests and questions arrive on stdout and are answered on stdin.
+        "--permission-prompt-tool",
+        "stdio",
+        // The session's own servers are the whole list, at every access level.
+        "--strict-mcp-config",
+    ]
+    .map(String::from)
+    .into();
+    let mut flag = |name: &str, value: &str| args.extend([name.to_string(), value.to_string()]);
+    flag("--tools", &tools.join(","));
+    if read_only {
+        // A repository's settings and hooks aren't the user's, and `-p` runs hooks without a
+        // trust prompt.
+        flag("--setting-sources", "user");
+    }
+    flag("--permission-mode", mode);
+    if is_guarded(settings) && !ask.is_empty() {
+        flag("--settings", &asking(ask).to_string());
+    }
+    if !allowed.is_empty() {
+        flag("--allowedTools", allowed);
+    }
+    if !settings.model.trim().is_empty() {
+        flag("--model", settings.model.trim());
+    }
+    if !settings.effort.trim().is_empty() {
+        flag("--effort", settings.effort.trim());
+    }
+    // Without it the thinking blocks of current models arrive empty.
+    flag("--thinking-display", "summarized");
+    match start {
+        Start::New => {
+            if let Some(instructions) = appended {
+                flag("--append-system-prompt", instructions);
+            }
+        }
+        // The CLI keeps the system prompt it recorded and ignores a new one.
+        Start::Resume(id) => flag("--resume", id),
+        Start::Copy { from, through } => {
+            flag("--resume", from);
+            if let Some(message) = through {
+                flag("--resume-session-at", message);
+            }
+            args.push("--fork-session".into());
+        }
+    }
+    Ok(args)
+}
+
+/// Whether the instructions fit on the command line. A batch shim refuses an argument that
+/// holds a newline.
+pub fn can_append(launch: &Launch, instructions: &str) -> bool {
+    let batch = launch
+        .program
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    !batch && instructions.chars().count() <= APPENDED_MAX_CHARS
+}
+
+// ----------------------------------------------------------------- messages
+
+pub fn text_block(text: &str) -> Value {
+    json!({ "type": "text", "text": text })
+}
+
+/// `client_composed` because the text can hold an issue body or another agent's words:
+/// without it a leading `/` runs a command and `@path` is expanded.
+pub fn user_message(uuid: &str, content: Vec<Value>) -> Value {
+    json!({
+        "type": "user",
+        "message": { "role": "user", "content": content },
+        "parent_tool_use_id": null,
+        "uuid": uuid,
+        "client_composed": true,
+    })
+}
+
+/// Makes the CLI write a copied conversation without a model call. The text stays in the
+/// copy, so the agent can read it.
+pub fn copy_message(uuid: &str) -> Value {
+    let mut message = user_message(uuid, vec![text_block("(The conversation continues here.)")]);
+    message["shouldQuery"] = json!(false);
+    message
+}
+
+pub fn control_request(id: &str, request: Value) -> Value {
+    json!({ "type": "control_request", "request_id": id, "request": request })
+}
+
+pub fn control_answer(id: &str, response: Value) -> Value {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": id, "response": response },
+    })
+}
+
+pub fn control_error(id: &str, message: &str) -> Value {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "error", "request_id": id, "error": message },
+    })
+}
+
+pub fn deny(message: &str) -> Value {
+    json!({ "behavior": "deny", "message": message })
+}
+
+// ----------------------------------------------------------------- attachments
+
+/// The block that carries a file itself; `None` = the CLI gets its path instead.
+pub fn attachment_block(name: &str, bytes: &[u8]) -> Option<Value> {
+    let encoded = || base64::engine::general_purpose::STANDARD.encode(bytes);
+    let block = |kind: &str, mime: &str| json!({ "type": kind, "source": { "type": "base64", "media_type": mime, "data": encoded() } });
+    if let Some(mime) = image_type(bytes) {
+        return (bytes.len() <= IMAGE_MAX_BYTES).then(|| block("image", mime));
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return (bytes.len() <= PDF_MAX_BYTES).then(|| block("document", "application/pdf"));
+    }
+    if bytes.len() > TEXT_MAX_BYTES || bytes.contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(text_block(&format!("Attached file {name}:\n{text}")))
+}
+
+fn image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub fn attachment_line(path: &Path) -> Value {
+    text_block(&format!("Attached file: {}", path.display()))
+}
+
+// ----------------------------------------------------------------- settings changes
+
+/// One setting the running process takes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    Model(String),
+    Effort(String),
+    Permission(Permission, &'static str),
+    /// The rules of `ask_rules`, or none.
+    AskAbout(Vec<String>),
+}
+
+impl Step {
+    pub fn request(&self) -> Value {
+        match self {
+            Self::Model(model) => {
+                let model = Some(model.trim()).filter(|m| !m.is_empty());
+                json!({ "subtype": "set_model", "model": model.unwrap_or("default") })
+            }
+            Self::Effort(effort) => {
+                let level = Some(effort.trim()).filter(|e| !e.is_empty());
+                json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": level } })
+            }
+            Self::Permission(_, mode) => {
+                json!({ "subtype": "set_permission_mode", "mode": mode })
+            }
+            Self::AskAbout(rules) => {
+                json!({ "subtype": "apply_flag_settings", "settings": asking(rules) })
+            }
+        }
+    }
+}
+
+/// How to get a running process from `applied` to `next`; `None` = only a new connection
+/// can. Nothing is sent then, so a half-applied set can't exist.
+pub fn changes(
+    applied: &TurnSettings,
+    next: &TurnSettings,
+    started_full: bool,
+    ask: &[String],
+) -> AppResult<Option<Vec<Step>>> {
+    let mode = permission_mode(next.access, next.permission)?;
+    // Tools, setting sources, servers and the folder are launch flags.
+    if applied.access != next.access || applied.cwd != next.cwd || applied.mcp != next.mcp {
+        return Ok(None);
+    }
+    let held = permission_mode(applied.access, applied.permission)?;
+    // The CLI refuses this mode on a process that wasn't started in it.
+    if mode != held && next.permission == Permission::Full && !started_full {
+        return Ok(None);
+    }
+    let mut steps = Vec::new();
+    let model_changes = applied.model.trim() != next.model.trim();
+    if model_changes {
+        steps.push(Step::Model(next.model.clone()));
+    }
+    if applied.effort.trim() != next.effort.trim() {
+        steps.push(Step::Effort(next.effort.clone()));
+    }
+    // A process that wasn't started in full access has its rules since then, and never gets
+    // there. The rules are in force before the mode that needs them, and until after it.
+    let guards = (is_guarded(applied), is_guarded(next));
+    if started_full && guards == (false, true) {
+        steps.push(Step::AskAbout(ask.to_vec()));
+    }
+    // A model switch can move a session out of auto mode by itself.
+    if mode != held || (model_changes && mode == "auto") {
+        steps.push(Step::Permission(next.permission, mode));
+    }
+    if started_full && guards == (true, false) {
+        steps.push(Step::AskAbout(Vec::new()));
+    }
+    Ok(Some(steps))
+}
+
+// ----------------------------------------------------------------- models
+
+/// Whether the chosen model runs in auto mode, from the `models` list of the `initialize`
+/// reply. A model the list doesn't name can't be promised it.
+pub fn model_takes_auto(models: &Value, model: &str) -> bool {
+    let wanted = match model.trim() {
+        "" => "default",
+        model => model,
+    };
+    let entries = models.as_array().map(Vec::as_slice).unwrap_or_default();
+    entries
+        .iter()
+        .find(|entry| {
+            ["value", "resolvedModel"]
+                .iter()
+                .any(|key| entry.get(key).and_then(Value::as_str) == Some(wanted))
+        })
+        .and_then(|entry| entry.get("supportsAutoMode")?.as_bool())
+        .unwrap_or(false)
+}

@@ -22,7 +22,6 @@ import { diffLang } from "@/features/diff/diff-lang";
 import { HighlightedLine } from "@/features/diff/HighlightedLine";
 import { isNoBlameHistoryError } from "@/features/history/blame-errors";
 import { CreateLocalIssueDialog } from "@/features/issues/CreateLocalIssueDialog";
-import { useOpenFile } from "@/features/sessions/useOpenFile";
 import { copyText } from "@/lib/clipboard";
 import { presentError } from "@/lib/error-summary";
 import {
@@ -32,6 +31,7 @@ import {
 } from "@/lib/git/queries";
 import type { BlameLine } from "@/lib/git/types";
 import { validEpochMs } from "@/lib/time";
+import { useOpenFile } from "@/lib/use-open-file";
 import { cn } from "@/lib/utils";
 import { MarkerChip } from "./MarkerChip";
 import { basename } from "./markers";

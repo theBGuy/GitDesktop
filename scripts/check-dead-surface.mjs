@@ -96,10 +96,9 @@ export function parseInvoked(contents, into = new Set()) {
 }
 
 /** Invoked set: every command name passed to `invoke` anywhere under src/.
- *  The walk covers ALL of src/, not just src/lib — 13 call sites live outside it
- *  (App.tsx, features/app-menu/useMacAppMenu.ts, features/research/store.ts,
- *  features/sessions/persistence.ts), reaching 10 commands nothing in src/lib
- *  calls. Matching is done on whole file contents so trap 1 above can't bite. */
+ *  The walk covers ALL of src/, not just src/lib: App.tsx,
+ *  features/app-menu/useMacAppMenu.ts, features/agent/api.ts and
+ *  features/terminal/sessions.ts invoke commands nothing in src/lib calls. Matching is done on whole file contents so trap 1 above can't bite. */
 function readInvoked() {
   const invoked = new Set();
   const walk = (dir) => {

@@ -37,7 +37,7 @@ const HOVER_BINDING =
   /(?:^|\s)onMouseEnter=\{\s*(?:clipTitleFromText\s*\}|clipTitle\s*\()/;
 
 const ALLOWLIST = {
-  "src/features/sessions/AgentPickers.tsx": {
+  "src/features/agent/pickers/AgentPickers.tsx": {
     count: 1,
     rationale: "model ids are short identifiers that rarely clip",
   },
@@ -222,7 +222,7 @@ test("fails closed: an unclosed ComboboxItem throws", () => {
 });
 
 test("fails closed: stale or drifted allowlist counts fail", () => {
-  const rel = "src/features/sessions/AgentPickers.tsx";
+  const rel = "src/features/agent/pickers/AgentPickers.tsx";
   const drifted = { ...ALLOWLIST, [rel]: { ...ALLOWLIST[rel], count: 2 } };
   const got = problems(CORPUS, drifted);
   assert.equal(got.length, 1);

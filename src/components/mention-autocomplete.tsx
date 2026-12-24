@@ -156,12 +156,15 @@ export function useMentionAutocomplete({
   textareaRef,
   value,
   onChange,
+  onPick,
   suspended,
 }: {
   mentions: MentionSource | undefined;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   value: string;
   onChange: (value: string) => void;
+  /** A candidate was completed; runs after `onChange` got the text that holds it. */
+  onPick?: (trigger: MentionTrigger, candidate: MentionCandidate) => void;
   /** Preview mode or a disabled editor: no token opens and an open one closes. */
   suspended: boolean;
 }) {
@@ -361,6 +364,7 @@ export function useMentionAutocomplete({
         ta.setSelectionRange(pos, pos);
       });
     }
+    onPick?.(token.trigger, candidate);
   }
 
   function handleKey(e: KeyboardEvent<HTMLTextAreaElement>): boolean {
@@ -625,7 +629,8 @@ function MentionPopover({
               // mousedown (not click) so the textarea doesn't blur before the insert
               onMouseDown={(e) => {
                 e.preventDefault();
-                onPick(c);
+                // The side buttons go back and forward.
+                if (e.button === 0) onPick(c);
               }}
               onMouseMove={() => onHover(i)}
               className={cn(

@@ -1,15 +1,16 @@
 import { act, cleanup } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Markdown } from "@/components/markdown/markdown";
 import { MERMAID_SETTLE_MS } from "@/components/markdown/markdown-mermaid";
 import { renderMermaidSvg } from "@/components/markdown/markdown-mermaid-engine";
-import { AgentTranscript } from "@/features/sessions/AgentTranscript";
-import { SessionConversation } from "@/features/sessions/SessionConversation";
-import type {
-  AgentSession,
-  SessionTurn,
-  TurnStatus,
-} from "@/features/sessions/store";
+import type { Item } from "@/features/agent/contract";
+import {
+  type StepScope,
+  StepScopeContext,
+} from "@/features/agent/conversation/context";
+import { PlanCard } from "@/features/agent/conversation/items/Artifacts";
+import { TextItem } from "@/features/agent/conversation/items/TextItem";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
@@ -30,29 +31,10 @@ vi.mock("@/components/markdown/markdown-mermaid-engine", async (orig) => ({
   >()),
   renderMermaidSvg: vi.fn(),
 }));
-// The session view's own reads, as find-in-page-session.test.tsx stubs them.
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
 }));
-vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/features/sessions/persistence")>()),
-  loadPersistedSessions: vi.fn(async () => []),
-}));
-vi.mock("@/lib/ai/sandbox-queries", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/ai/sandbox-queries")>()),
-  useContainerStatus: () => ({ data: undefined, isError: false }),
-}));
-vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
-  repoIdentity: async (path: string) => path,
-  repoIdentityStrict: async (path: string) => path,
-}));
-vi.mock("@/lib/git/api/repo-files", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/lib/git/api/repo-files")>()),
-  readAgentCommands: async () => [],
-}));
-
 Element.prototype.scrollIntoView ??= () => undefined;
 
 const engine = vi.mocked(renderMermaidSvg);
@@ -191,83 +173,80 @@ describe("a streaming body", () => {
   });
 });
 
-describe("the agent views", () => {
-  it.each([true, false])(
-    "draw a transcript without the flag after the quiet period (fileLinks %s)",
-    async (fileLinks) => {
+describe("an agent session's text", () => {
+  const SCOPE: StepScope = {
+    sessionId: "s",
+    folder: "C:/repo",
+    folders: ["C:/repo"],
+    canStopItem: false,
+    rewindHold: null,
+    forkHold: null,
+    isCommitting: false,
+  };
+  type ItemOf<T extends Item["type"]> = Extract<Item, { type: T }>;
+  const text = (final: boolean, source: string): ItemOf<"text"> => ({
+    id: "i1",
+    type: "text",
+    text: fence(source),
+    final,
+  });
+  const plan = (state: "draft" | "ready", source: string): ItemOf<"plan"> => ({
+    id: "i2",
+    type: "plan",
+    title: "The plan",
+    markdown: fence(source),
+    state,
+    missingPaths: [],
+  });
+  const inScope = (row: ReactNode) => (
+    <StepScopeContext value={SCOPE}>{row}</StepScopeContext>
+  );
+
+  it.each(["edit", "research"] as const)(
+    "holds its fences while it grows, then draws (%s)",
+    async (access) => {
+      const source = fresh();
       const view = renderWithClient(
-        <AgentTranscript
-          fileLinks={fileLinks}
-          segments={[{ type: "text", text: fence(fresh()) }]}
-        />,
+        inScope(<TextItem item={text(false, source)} access={access} live />),
       );
-      await act(() => vi.advanceTimersByTimeAsync(MERMAID_SETTLE_MS - 1));
+      await quietPeriods();
       expect(engine).not.toHaveBeenCalled();
+      view.rerender(
+        inScope(<TextItem item={text(true, source)} access={access} live />),
+      );
       await settle();
       expect(engine).toHaveBeenCalledTimes(1);
       expect(diagramsIn(view.container)).toHaveLength(1);
     },
   );
 
-  const turn = (
-    prompt: string,
-    text: string,
-    status: TurnStatus,
-    segmented: boolean,
-  ): SessionTurn => ({
-    prompt,
-    narration: text,
-    status,
-    statusText: "",
-    segments: segmented ? [{ type: "text", text }] : undefined,
-    commitHash: null,
-    costUsd: null,
-    error: null,
+  it("draws once its turn broke off, though it never got final", async () => {
+    const source = fresh();
+    const view = renderWithClient(
+      inScope(<TextItem item={text(false, source)} access="edit" live />),
+    );
+    await quietPeriods();
+    expect(engine).not.toHaveBeenCalled();
+    view.rerender(
+      inScope(
+        <TextItem item={text(false, source)} access="edit" live={false} />,
+      ),
+    );
+    await settle();
+    expect(diagramsIn(view.container)).toHaveLength(1);
   });
 
-  const session = (turns: SessionTurn[]): AgentSession =>
-    ({
-      id: "s1",
-      repoPath: "C:/repo",
-      worktreePath: "C:/repo-wt",
-      branch: "gd/session/s1",
-      base: "abc",
-      headHash: "abc",
-      claudeSessionId: "c1",
-      model: "",
-      effort: "",
-      isolation: "worktree",
-      agent: "claude",
-      running: turns.at(-1)?.status === "running",
-      kept: false,
-      turns,
-    }) as AgentSession;
-
-  const statuses: TurnStatus[] = ["running", "committing", "done", "error"];
-  for (const segmented of [true, false])
-    it.each(statuses)(
-      `hold a reply's fences while its turn is %s (${segmented ? "segments" : "narration"})`,
-      async (status) => {
-        const earlier = fresh();
-        const last = fresh();
-        const view = renderWithClient(
-          <SessionConversation
-            session={session([
-              turn("First", fence(earlier), "done", segmented),
-              turn("Second", fence(last), status, segmented),
-            ])}
-            repoPath="C:/repo"
-          />,
-        );
-        await quietPeriods();
-        await flush();
-        const asked = engine.mock.calls.map(([source]) => source);
-        expect(asked).toContain(earlier);
-        if (status === "running") expect(asked).not.toContain(last);
-        else expect(asked).toContain(last);
-        expect(diagramsIn(view.container)).toHaveLength(
-          status === "running" ? 1 : 2,
-        );
-      },
+  it("holds a plan's fences while it is a draft, then draws", async () => {
+    const source = fresh();
+    const view = renderWithClient(
+      inScope(<PlanCard item={plan("draft", source)} access="plan" live />),
     );
+    await quietPeriods();
+    expect(engine).not.toHaveBeenCalled();
+    view.rerender(
+      inScope(<PlanCard item={plan("ready", source)} access="plan" live />),
+    );
+    await settle();
+    expect(diagramsIn(view.container)).toHaveLength(1);
+  });
 });

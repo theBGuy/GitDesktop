@@ -1,0 +1,26 @@
+{"reply":{"method":"POST","path":"/api/experimental/job/ses_child/cancel?quiet=true","status":204,"body":null,"fromTheFuture":1}}
+{"event":{"type":"experimental.job.updated","data":{"info":{"kind":"subagent","id":"ses_child","sessionID":"ses_main","status":"cancelled","title":"kid","time":{"started":1,"completed":1},"childSessionID":"ses_child","agent":"General","description":"kid"}}}}
+{"reply":{"method":"POST","path":"/api/session/ses_main/interrupt","status":200,"body":{"interrupted":true}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_1","ordinal":0,"delta":"word11 "}}}
+{"event":{"type":"session.text.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_1","ordinal":0,"text":"word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 "}}}
+{"event":{"type":"session.step.streamed","data":{"sessionID":"ses_main","assistantMessageID":"msg_1"}}}
+{"event":{"type":"shell.exited","data":{"id":"sh_1","status":"killed"}}}
+{"event":{"type":"experimental.job.updated","data":{"info":{"kind":"shell","id":"sh_1","sessionID":"ses_child","status":"completed","title":"Start-Sleep 5","time":{"started":1,"completed":1},"shellID":"sh_1","command":"Start-Sleep 5"}}}}
+{"event":{"type":"session.tool.failed","data":{"sessionID":"ses_child","assistantMessageID":"msg_2","id":"call_28_0","error":{"type":"tool.execution","message":"[no output; output file: C:\\data\\shell\\1.out]\n\nCommand interrupted by the user (shell ID: sh_1)."},"metadata":{"shellID":"sh_1","interrupted":true,"truncated":false,"notice":"[no output; output file: C:\\data\\shell\\1.out]\n\nCommand interrupted by the user (shell ID: sh_1)."}}}}
+{"event":{"type":"session.step.failed","data":{"sessionID":"ses_main","assistantMessageID":"msg_1","error":{"type":"aborted","message":"Step interrupted"},"files":[]}}}
+{"event":{"type":"session.execution.interrupted","data":{"sessionID":"ses_main","reason":"user"}}}
+{"event":{"type":"session.step.failed","data":{"sessionID":"ses_child","assistantMessageID":"msg_2","error":{"type":"aborted","message":"Step interrupted"},"tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0104,"files":[]}}}
+{"event":{"type":"session.usage.updated","data":{"sessionID":"ses_child","cost":0.0104,"tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}}}}
+{"event":{"type":"session.execution.interrupted","data":{"sessionID":"ses_child","reason":"user"}}}
+{"event":{"type":"session.inbox.enqueued","data":{"inboxID":"msg_3","sessionID":"ses_main","item":{"type":"synthetic","payload":{"text":"<background-result kind=\"subagent\" sessionID=\"ses_child\" state=\"cancelled\" description=\"kid\">\nSubagent cancelled\n</background-result>","description":"kid","metadata":{"source":"subagent","childID":"ses_child","agent":"general","state":"cancelled"}},"delivery":"steer"}}}}
+{"event":{"type":"session.execution.started","data":{"sessionID":"ses_main"}}}
+{"event":{"type":"session.inbox.delivered","data":{"sessionID":"ses_main","inboxID":"msg_3"}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_4","started":1}}}
+{"event":{"type":"session.step.first-token","data":{"sessionID":"ses_main","assistantMessageID":"msg_4"}}}
+{"event":{"type":"session.text.started","data":{"sessionID":"ses_main","assistantMessageID":"msg_4","ordinal":0}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_4","ordinal":0,"delta":"ok"}}}
+{"event":{"type":"session.text.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_4","ordinal":0,"text":"ok"}}}
+{"event":{"type":"session.step.streamed","data":{"sessionID":"ses_main","assistantMessageID":"msg_4"}}}
+{"event":{"type":"session.step.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_4","finish":"stop","tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0104,"files":[]}}}
+{"event":{"type":"session.usage.updated","data":{"sessionID":"ses_main","cost":0.09359999999999999,"tokens":{"input":9000,"output":180,"reasoning":0,"cache":{"read":0,"write":0}}}}}
+{"event":{"type":"session.execution.succeeded","data":{"sessionID":"ses_main"}}}

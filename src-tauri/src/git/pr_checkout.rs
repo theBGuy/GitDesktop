@@ -867,6 +867,75 @@ pub async fn native_pr_checkout_worktree(
     .await
 }
 
+/// A PR's fetched head.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrHead {
+    pub commit: String,
+    /// The head branch's name on the forge.
+    pub branch: String,
+    /// The forge says that the head is a branch of the repository itself.
+    pub same_repo: bool,
+    /// What in this commit can start programs on the user's computer once an agent or git works
+    /// in a folder of it. Only of somebody else's head: the own repository's is trusted.
+    pub runs: Vec<String>,
+}
+
+/// The fetch half of a checkout: writes no branch and no worktree. No local branch takes
+/// the head's name, so a reserved one is fetched too.
+async fn head_fetch_core(
+    state: &AppState,
+    repo_path: &str,
+    number: u64,
+    forge: &str,
+    src: PrCheckoutSource,
+    cred: &[String],
+) -> AppResult<PrHead> {
+    validate_branch(&src.head)?;
+    let top = checkout_top(repo_path).await?;
+    let (commit, _) = fetch_pr_tip(state, repo_path, &top, number, forge, &src, cred).await?;
+    let runs = match src.same_repo {
+        true => Vec::new(),
+        false => {
+            let runs = crate::live::places::runs_in_commit(&top, &commit).await;
+            let noun = request_noun(forge);
+            runs.map_err(|e| {
+                AppError::Command(format!(
+                    "GitDesktop couldn't check which files of this {noun} can start programs: {e}"
+                ))
+            })?
+        }
+    };
+    Ok(PrHead {
+        commit,
+        branch: src.head,
+        same_repo: src.same_repo,
+        runs,
+    })
+}
+
+/// Fetches a PR's head and answers its commit, for work that starts from it. Nothing but
+/// a same-repository head's remote-tracking ref keeps the commit from git's cleanup.
+#[tauri::command]
+pub async fn pr_head_fetch(
+    state: tauri::State<'_, AppState>,
+    repo_path: String,
+    number: u64,
+    lens: Option<String>,
+) -> AppResult<PrHead> {
+    let forge = worktree_forge(
+        crate::forge::detect_non_github(&repo_path)
+            .await
+            .map(|(p, _)| p),
+    );
+    let src = checkout_source(&repo_path, number, forge, lens.as_deref()).await?;
+    let cred = fetch_credentials(&repo_path, &src.from).await?;
+    Box::pin(head_fetch_core(
+        &state, &repo_path, number, forge, src, &cred,
+    ))
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,6 +1176,377 @@ mod tests {
     }
 
     const ALL: [Arm; 3] = [Arm::Gl, Arm::Bb, Arm::Bbf];
+
+    /// Every ref, worktree and HEAD of the clone but `refs/remotes/origin/feat`, which a
+    /// same-repository checkout writes too, and whether there is a FETCH_HEAD.
+    async fn all_but_tracking(fx: &Fx) -> (Vec<String>, String, String, bool) {
+        let list = ["for-each-ref", "--format=%(refname) %(objectname)"];
+        let refs = run(&fx.clone, &list).await;
+        let refs = refs
+            .lines()
+            .filter(|r| !r.starts_with("refs/remotes/origin/feat "))
+            .map(str::to_string)
+            .collect();
+        let fetch_head = std::path::Path::new(&fx.clone).join(".git/FETCH_HEAD");
+        (
+            refs,
+            worktrees(&fx.clone).await,
+            head_ref(&fx.clone).await,
+            fetch_head.exists(),
+        )
+    }
+
+    /// Each forge's own ref, a fork's included: the head's commit arrives, and nothing is
+    /// written but what a checkout's fetch writes.
+    #[tokio::test]
+    async fn a_head_fetch_writes_no_branch_and_no_worktree() {
+        for at in 0..7 {
+            let fx = forge_fixture("head").await;
+            let (forge, src, tracked) = match at {
+                0 => ("GitHub", gh("feat", true, false, Some("alice")), false),
+                1 => ("GitHub", gh("feat", true, false, None), false),
+                2 => ("GitHub", gh("feat", false, true, None), true),
+                3 => ("GitLab", gl("feat", true, Some("alice")), false),
+                4 => ("GitLab", gl("feat", false, None), true),
+                5 => ("Bitbucket", arm(&fx, Arm::Bb).0, true),
+                _ => ("Bitbucket", arm(&fx, Arm::Bbf).0, false),
+            };
+            let before = all_but_tracking(&fx).await;
+            let state = AppState::default();
+            let same_repo = src.same_repo;
+            let head = head_fetch_core(&state, &fx.clone, 7, forge, src, &[])
+                .await
+                .unwrap();
+            let expected = PrHead {
+                commit: fx.tip.clone(),
+                branch: "feat".to_string(),
+                same_repo,
+                runs: Vec::new(),
+            };
+            assert_eq!(head, expected, "row {at}");
+            run(&fx.clone, &["cat-file", "-e", &head.commit]).await;
+            assert_eq!(all_but_tracking(&fx).await, before, "row {at}");
+            let tracking = ["rev-parse", "-q", "--verify", "refs/remotes/origin/feat"];
+            assert_eq!(exit(&fx.clone, &tracking).await == 0, tracked, "row {at}");
+        }
+    }
+
+    /// Puts `entries` (mode, path) into the head's next commit without a file on the disk, so
+    /// that names which differ only in letter case, and links, go in on every system.
+    async fn head_with(fx: &Fx, entries: &[(&str, &str)]) {
+        let blob = rev(&fx.seed, "HEAD:a.txt").await;
+        run(&fx.seed, &["reset", "-q", "--hard", &fx.tip]).await;
+        for (mode, path) in entries {
+            let id = if *mode == "160000" { &fx.tip } else { &blob };
+            let info = format!("{mode},{id},{path}");
+            // What git for Windows would refuse to add, somebody else's git lets in.
+            let any = [
+                "-c",
+                "core.ignoreCase=false",
+                "-c",
+                "core.protectNTFS=false",
+            ];
+            let add = ["update-index", "--add", "--cacheinfo", &info];
+            let add = [&any[..], &add].concat();
+            run(&fx.seed, &add).await;
+        }
+        run(&fx.seed, &["commit", "-q", "--allow-empty", "-m", "brings"]).await;
+        publish(fx).await;
+    }
+
+    async fn head_of(fx: &Fx, same_repo: bool) -> AppResult<PrHead> {
+        let src = match same_repo {
+            true => gh("feat", false, true, None),
+            false => gh("feat", true, false, Some("alice")),
+        };
+        head_fetch_core(&AppState::default(), &fx.clone, 7, "GitHub", src, &[]).await
+    }
+
+    async fn runs_of(fx: &Fx) -> Vec<String> {
+        head_of(fx, false).await.unwrap().runs
+    }
+
+    #[tokio::test]
+    async fn a_strangers_head_says_what_in_it_can_start_programs() {
+        let fx = forge_fixture("head-runs").await;
+        assert!(runs_of(&fx).await.is_empty(), "nothing of the kind");
+        // What is in the user's own folder says nothing of the commit.
+        std::fs::create_dir_all(std::path::Path::new(&fx.clone).join(".codex")).unwrap();
+        std::fs::write(std::path::Path::new(&fx.clone).join(".mcp.json"), "{}").unwrap();
+        let file = "100644";
+        head_with(
+            &fx,
+            &[
+                (file, ".claude/settings.json"),
+                (file, ".github/hooks/x.json"),
+                (file, ".github/workflows/ci.yml"),
+                (file, "docs/a.md"),
+                (file, "docs/.mcp.json"),
+            ],
+        )
+        .await;
+        assert_eq!(runs_of(&fx).await, [".claude/", ".github/hooks/"]);
+        let own = head_of(&fx, true).await.unwrap();
+        assert!(own.same_repo && own.runs.is_empty());
+
+        head_with(&fx, &[(file, ".CLAUDE/settings.json"), (file, ".Mcp.json")]).await;
+        assert_eq!(runs_of(&fx).await, [".CLAUDE/", ".Mcp.json"]);
+
+        // A link or a submodule can hold any of it, and no listing shows that.
+        head_with(&fx, &[("120000", ".github"), ("160000", ".agents")]).await;
+        assert_eq!(runs_of(&fx).await, [".agents/", ".github"]);
+    }
+
+    #[tokio::test]
+    async fn a_strangers_head_can_bring_the_hooks_that_git_runs() {
+        let fx = forge_fixture("head-hooks").await;
+        let hook = ("100755", ".githooks/post-checkout");
+        head_with(&fx, &[hook, ("100755", "web/.husky/_/pre-commit")]).await;
+        assert!(runs_of(&fx).await.is_empty(), "no setting names them");
+        run(&fx.clone, &["config", "core.hooksPath", ".githooks"]).await;
+        assert_eq!(runs_of(&fx).await, [".githooks/"]);
+        run(&fx.clone, &["config", "core.hooksPath", "web/.husky/_"]).await;
+        assert_eq!(runs_of(&fx).await, ["web/.husky/_/"]);
+
+        std::fs::write(
+            std::path::Path::new(&fx.clone).join(".git/config"),
+            "[core\n",
+        )
+        .unwrap();
+        assert!(crate::live::places::runs_in_commit(&fx.clone, &fx.tip)
+            .await
+            .is_err());
+    }
+
+    fn install(folder: &std::path::Path, name: &str, script: &str) {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join(name), script).unwrap();
+    }
+
+    /// The scripts are cut down to what their managers' own have in them.
+    const LEFTHOOK: &str = "#!/bin/sh\ncall_lefthook()\n{\n  lefthook \"$@\"\n}\ncall_lefthook run \"pre-commit\" \"$@\"\n";
+    const PRE_COMMIT: &str = "#!/usr/bin/env bash\n# File generated by pre-commit: https://pre-commit.com\nARGS=(hook-impl --config=.pre-commit-config.yaml --hook-type=pre-commit)\nexec \"$INSTALL_PYTHON\" -mpre_commit \"${ARGS[@]}\"\n";
+    const PREK: &str = "#!/bin/sh\n# File generated by prek: https://github.com/j178/prek\nexec \"$PREK\" hook-impl --hook-dir=\"$HERE\" -- \"$@\"\n";
+    const OVERCOMMIT: &str = "#!/usr/bin/env ruby\nrequire 'overcommit'\n";
+    const HUSKY_4: &str =
+        "#!/bin/sh\n# husky\n\n# Created by Husky v4.3.8\n\n. \"$(dirname \"$0\")/husky.sh\"\n";
+    const HUSKY_9: &str = "#!/usr/bin/env sh\n. \"$(dirname \"$0\")/h\"";
+    const GIT_LFS: &str = "#!/bin/sh\ncommand -v git-lfs >/dev/null 2>&1 || { printf >&2 \"\\n%s\\n\\n\" \"This repository is configured for Git LFS but 'git-lfs' was not found on your path.\"; exit 2; }\ngit lfs post-commit \"$@\"\n";
+
+    #[tokio::test]
+    async fn a_strangers_head_can_bring_what_an_installed_hook_reads() {
+        let fx = forge_fixture("head-managers").await;
+        let every = [
+            ".Lefthook.yaml",
+            ".config/lefthook-local.toml",
+            ".overcommit.yml",
+            ".pre-commit-config.yaml",
+            "ci/hooks.yaml",
+            "lefthook.md",
+            "package.json",
+            "prek.toml",
+        ];
+        head_with(&fx, &every.map(|name| ("100644", name))).await;
+        let hooks = std::path::Path::new(&fx.clone).join(".git/hooks");
+        install(&hooks, "pre-commit.sample", LEFTHOOK);
+        std::fs::create_dir_all(hooks.join("lefthook.d")).unwrap();
+        assert!(runs_of(&fx).await.is_empty(), "no hook reads them");
+
+        let own_config = PRE_COMMIT.replace(".pre-commit-config.yaml", "ci/hooks.yaml");
+        let of_lefthook = [".Lefthook.yaml", ".config/lefthook-local.toml"];
+        for (script, expected) in [
+            (LEFTHOOK, &of_lefthook[..]),
+            (PRE_COMMIT, &[".pre-commit-config.yaml"][..]),
+            (
+                own_config.as_str(),
+                &[".pre-commit-config.yaml", "ci/hooks.yaml"][..],
+            ),
+            (PREK, &[".pre-commit-config.yaml", "prek.toml"][..]),
+            (OVERCOMMIT, &[".overcommit.yml"][..]),
+            (HUSKY_4, &["package.json"][..]),
+            (HUSKY_9, &[][..]),
+            (GIT_LFS, &[][..]),
+        ] {
+            install(&hooks, "post-checkout", script);
+            assert_eq!(runs_of(&fx).await, expected, "{script}");
+        }
+
+        // Every checkout of the repository has the hooks of a folder outside it.
+        let shared = std::path::Path::new(&fx.seed).with_file_name("shared");
+        install(&shared, "pre-commit", LEFTHOOK);
+        let shared = shared.to_string_lossy();
+        run(&fx.clone, &["config", "core.hooksPath", &shared]).await;
+        assert_eq!(runs_of(&fx).await, of_lefthook);
+        let nowhere = format!("{shared}/gone");
+        run(&fx.clone, &["config", "core.hooksPath", &nowhere]).await;
+        assert!(runs_of(&fx).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_strangers_head_can_bring_what_a_hook_in_the_settings_reads() {
+        let fx = forge_fixture("head-set-hooks").await;
+        let every = [".pre-commit-config.yaml", "my hooks.yaml", "prek.toml"];
+        head_with(&fx, &every.map(|name| ("100644", name))).await;
+        let set = async |name: &str, command: &str| {
+            run(&fx.clone, &["config", name, command]).await;
+        };
+        set("hook.mine.event", "post-checkout").await;
+        set("hook.mine.command", "./tools/check --config=prek.toml").await;
+        assert!(runs_of(&fx).await.is_empty(), "the user's own");
+
+        // Both ways prek spells itself, and a command of the user's under the name prek gives it.
+        let bare = "PREK=/usr/bin/prek; [ -x $PREK ] || PREK=prek; exec $PREK hook-impl --hook-type=post-checkout --";
+        let quoted = "PREK='/a b/prek'; [ -x \"$PREK\" ] || PREK=prek; exec \"$PREK\" hook-impl --hook-type=post-checkout --config='my hooks.yaml' --";
+        let discovered = [".pre-commit-config.yaml", "prek.toml"];
+        for (name, command, expected) in [
+            (
+                "prek-managed-post-checkout",
+                "exec tool hook-impl --",
+                &discovered[..],
+            ),
+            ("other", bare, &discovered[..]),
+            ("other", quoted, &every[..]),
+        ] {
+            let setting = format!("hook.{name}.command");
+            set(&setting, command).await;
+            assert_eq!(runs_of(&fx).await, expected, "{command}");
+            run(&fx.clone, &["config", "--unset", &setting]).await;
+        }
+
+        // Without a folder of hooks git still runs those of its settings.
+        set("hook.other.command", bare).await;
+        let off = if cfg!(windows) { "nul" } else { "/dev/null" };
+        set("core.hooksPath", off).await;
+        assert_eq!(runs_of(&fx).await, discovered);
+    }
+
+    #[tokio::test]
+    async fn a_hook_that_cant_be_read_is_an_error() {
+        let fx = forge_fixture("head-unread-hook").await;
+        let hooks = std::path::Path::new(&fx.clone).join(".git/hooks");
+        install(&hooks, "post-checkout", GIT_LFS);
+        let hook = hooks.join("post-checkout");
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut alone = std::fs::OpenOptions::new();
+            alone.read(true).share_mode(0).open(&hook).unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let nobody = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(&hook, nobody).unwrap();
+            // Root may read anything.
+            if std::fs::read(&hook).is_ok() {
+                return;
+            }
+        }
+        let refused = head_of(&fx, false).await.unwrap_err().to_string();
+        assert!(refused.contains("post-checkout can't be read"), "{refused}");
+    }
+
+    /// Windows takes what is behind a colon for a part of the same file.
+    #[tokio::test]
+    async fn a_name_of_a_strangers_commit_says_nothing_of_its_own() {
+        let fx = forge_fixture("head-names-shown").await;
+        let text = format!(".claude:\u{202e}{} trust me", "x".repeat(80));
+        let long = format!("tools/{}/hooks", "y".repeat(80));
+        head_with(
+            &fx,
+            &[("100644", &text), ("100644", &format!("{long}/pre-commit"))],
+        )
+        .await;
+        run(&fx.clone, &["config", "core.hooksPath", &long]).await;
+        let runs = runs_of(&fx).await;
+        let (start, end) = (
+            format!("tools/{}", "y".repeat(24)),
+            format!("{}/hooks/", "y".repeat(22)),
+        );
+        let mut expected = vec![format!("{start}…{end}")];
+        if cfg!(windows) {
+            expected.insert(
+                0,
+                format!(".claude:?{}…{} trust me", "x".repeat(21), "x".repeat(20)),
+            );
+        }
+        assert_eq!(runs, expected);
+        assert!(runs.iter().all(|name| name.chars().count() == 60));
+    }
+
+    /// The same path in this checkout is a link to another folder.
+    #[tokio::test]
+    async fn the_hooks_of_a_head_are_where_the_setting_says() {
+        let fx = forge_fixture("head-linked").await;
+        head_with(&fx, &[("100755", ".githooks/post-checkout")]).await;
+        run(&fx.clone, &["config", "core.hooksPath", ".githooks"]).await;
+        let clone = std::path::Path::new(&fx.clone);
+        std::fs::create_dir(clone.join("tools")).unwrap();
+        #[cfg(windows)]
+        crate::test_junction::make_junction(&clone.join(".githooks"), &clone.join("tools"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(clone.join("tools"), clone.join(".githooks")).unwrap();
+        assert_eq!(runs_of(&fx).await, [".githooks/"]);
+    }
+
+    #[tokio::test]
+    async fn a_commit_that_cant_be_read_is_an_error() {
+        let fx = forge_fixture("head-unread").await;
+        let gone = "0123456789012345678901234567890123456789";
+        let runs = crate::live::places::runs_in_commit(&fx.clone, gone).await;
+        assert!(runs.is_err());
+    }
+
+    #[test]
+    fn a_head_reads_as_the_page_expects_it() {
+        let head = PrHead {
+            commit: "c".into(),
+            branch: "b".into(),
+            same_repo: false,
+            runs: vec![".claude/".into()],
+        };
+        let expected = serde_json::json!({
+            "commit": "c", "branch": "b", "sameRepo": false, "runs": [".claude/"],
+        });
+        assert_eq!(serde_json::to_value(head).unwrap(), expected);
+    }
+
+    /// A head that moved on, or was rewritten, answers its commit of now.
+    #[tokio::test]
+    async fn a_head_fetch_follows_a_head_that_moved() {
+        let fx = forge_fixture("head-moved").await;
+        let state = AppState::default();
+        let fetch = || async {
+            let src = arm(&fx, Arm::Gl).0;
+            head_fetch_core(&state, &fx.clone, 7, "GitLab", src, &[])
+                .await
+                .unwrap()
+                .commit
+        };
+        assert_eq!(fetch().await, fx.tip);
+        let further = advance(&fx, "b.txt").await;
+        assert_eq!(fetch().await, further);
+        run(&fx.seed, &["reset", "-q", "--hard", "main"]).await;
+        let rewritten = advance(&fx, "c.txt").await;
+        assert_eq!(fetch().await, rewritten);
+    }
+
+    /// A kept agent session's branch is a head like any other here, while a checkout
+    /// refuses to make a local branch of that name.
+    #[tokio::test]
+    async fn a_head_fetch_takes_a_session_branch_and_refuses_a_broken_name() {
+        let fx = forge_fixture("head-names").await;
+        let state = AppState::default();
+        let fetch = |head: &'static str| {
+            let src = gh(head, true, false, Some("alice"));
+            head_fetch_core(&state, &fx.clone, 7, "GitHub", src, &[])
+        };
+        assert_eq!(fetch("gd/session/abc").await.unwrap().commit, fx.tip);
+        for broken in ["-x", "a:b"] {
+            let err = fetch(broken).await.unwrap_err();
+            assert!(matches!(err, AppError::InvalidArgument(_)), "{err}");
+        }
+    }
 
     #[test]
     fn pr_local_branch_name_prefixes_only_a_fork_with_an_owner() {
@@ -1477,6 +1917,24 @@ mod tests {
         worktree_tracking_rows().await;
     }
 
+    /// The user asked for it, so what is there of it is theirs, as after any `worktree add`.
+    #[tokio::test]
+    async fn a_worktree_checkout_stays_when_a_hook_fails() {
+        let fx = forge_fixture("wt-hook-fails").await;
+        let (src, forge, local) = arm(&fx, Arm::Gl);
+        let hook = std::path::Path::new(&fx.clone).join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        crate::test_exec::write_executable(&hook, "#!/bin/sh\necho no install >&2\nexit 3\n");
+        let path = beside(&fx, "wt");
+        let error = wt(&fx, forge, &src, &path, None).await.unwrap_err();
+        assert!(
+            matches!(&error, AppError::Git { stderr, .. } if stderr.contains("no install")),
+            "{error:?}"
+        );
+        assert_eq!(on_branch(&path).await, local);
+        assert_eq!(rev(&path, "HEAD").await, fx.tip);
+    }
+
     /// The same tracking checks over the worktree flavor, per forge arm.
     async fn worktree_tracking_rows() {
         for a in [Arm::Gl, Arm::Bb, Arm::Gh] {
@@ -1754,6 +2212,18 @@ mod tests {
             .await
             .unwrap();
         after_exclude(exclude, mutate).await;
+    }
+
+    /// Renames a folder that another process (a git that just ended, a virus scanner) may
+    /// hold a moment longer, which Windows refuses as a sharing violation.
+    async fn rename_when_free(from: &str, to: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while let Err(e) = std::fs::rename(from, to) {
+            let is_held = cfg!(windows) && e.raw_os_error() == Some(32);
+            let waits = is_held && tokio::time::Instant::now() < deadline;
+            assert!(waits, "{from}: {e}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 
     /// [`mutate_under_hold`] over the repository's worktree-admin lock, the one a
@@ -2573,8 +3043,8 @@ mod tests {
         let (got, ()) = tokio::join!(
             wt_on(&state, &fx, "GitLab", &src, rel, Some(&mine)),
             mutate_under_hold(&state, &path, &exclude, async {
-                std::fs::rename(&path, beside(&fx, "wt-old")).unwrap();
-                std::fs::rename(&repl, &path).unwrap();
+                rename_when_free(&path, &beside(&fx, "wt-old")).await;
+                rename_when_free(&repl, &path).await;
             })
         );
         assert_eq!(

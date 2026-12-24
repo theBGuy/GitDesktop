@@ -1,5 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { openSession } from "@/features/agent/store/entry";
 import {
   keepThenAddTab,
   NEW_TAB_DEPARTURE,
@@ -42,6 +43,7 @@ import {
   type NotificationClick,
   type NotificationKind,
   type NotificationTarget,
+  repoNameFromPath,
 } from "@/lib/stores/notifications";
 import { type ActiveRun, taskFolderKey } from "@/lib/stores/taskRun";
 import { isRepoTab, useUiStore } from "@/lib/stores/ui";
@@ -603,6 +605,13 @@ function refusedByLens(queryClient: QueryClient, target: LiveTarget): boolean {
   return true;
 }
 
+/** Adds the tab of a new-tab jump; false = late or failed, so nothing opens. */
+async function addJumpTab(repoPath: string): Promise<boolean> {
+  const name = repoNameFromPath(repoPath);
+  const tab = await keepThenAddTab({ path: repoPath, name });
+  return tab !== "late" && tab !== "failed";
+}
+
 /** Shows a stored automation result. Without a `repoId` its store key has to be read
  *  from git in the click's folder, so a `knownOnly` click needs that folder known. */
 async function showResult(
@@ -710,6 +719,22 @@ export function openNotification(
     gen !== clickGen ||
     useUiStore.getState().interactionEpoch !== startEpoch ||
     !claimed();
+  // A session that is gone, or whose folder is, says so and leaves the row unread.
+  // Not awaited, so the last check before each arm below stays the last word.
+  const openItsSession = (id: string, folder: string | null) =>
+    void openSession(id, {
+      folder,
+      addTab: newTab && folder === null ? addJumpTab : undefined,
+      superseded,
+      carryHistory: true,
+      stillValid: (epochAtRequest) =>
+        gen === clickGen &&
+        useUiStore.getState().interactionEpoch === epochAtRequest &&
+        !refusedByHiddenAi(queryClient, n) &&
+        !refusedByDialog(n, true),
+      departure,
+      onApplied: () => markClickRead(n),
+    }).catch(() => undefined);
   void (async () => {
     let known: KnownFolders | undefined;
     if (knownOnly) {
@@ -744,6 +769,12 @@ export function openNotification(
     if (superseded()) return;
     if (refusedByHiddenAi(queryClient, n) || refusedByDialog(n)) return;
     if (!target) {
+      // A repository that moved has another identity than the row's stamp, but
+      // its sessions know where it is.
+      if (t.type === "agent" && typeof t.sessionId === "string") {
+        openItsSession(t.sessionId, null);
+        return;
+      }
       // Unread by design: the row is the retry affordance once the user has a
       // checkout of that repo open again.
       toast.info(NOT_FOUND[known?.unfound ?? "gone"](n.repoName));
@@ -803,6 +834,10 @@ export function openNotification(
         departure,
         onApplied: () => markClickRead(n),
       });
+      return;
+    }
+    if (t.type === "agent" && typeof t.sessionId === "string") {
+      openItsSession(t.sessionId, target.repoPath);
       return;
     }
     if (t.type === "agent") {

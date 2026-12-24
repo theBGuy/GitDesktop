@@ -39,9 +39,44 @@ pub fn read() -> Option<String> {
     valid_instance_id(id).then(|| id.to_string())
 }
 
+/// Where this instance keeps its window's position, apart from the file every other one uses.
+pub fn window_state_file(id: &str) -> String {
+    format!(".window-state-{id}.json")
+}
+
 #[cfg(test)]
 mod tests {
     use super::valid_instance_id;
+    use crate::source_scan::{first_failing, flips, open_text, Scan};
+
+    /// Starting the plugin needs a live app.
+    #[test]
+    fn an_instance_keeps_its_own_window_position() {
+        let run = Scan::of_fn("lib.rs", include_str!("lib.rs"), "run");
+        let check = |scan: &Scan| {
+            let named = scan.methods("with_filename");
+            let file = scan.calls("instance_id::window_state_file");
+            first_failing(&[
+                (named.len() == 1, "names the file once"),
+                (
+                    named
+                        .first()
+                        .is_some_and(|named| file.within(&named).len() == 1),
+                    "by the instance's id",
+                ),
+            ])
+        };
+        assert_eq!(check(&run), Ok(()));
+        let text = open_text(&run);
+        let without = text.replace("instance_id::window_state_file(&id)", "id");
+        flips(
+            &check,
+            &run,
+            &without,
+            "another name",
+            "by the instance's id",
+        );
+    }
 
     // Only the pure validator is covered. Testing `read` itself would mean
     // mutating `GD_INSTANCE_ID` in-process, which races every other test's env

@@ -1,0 +1,64 @@
+{"do":"turn","uuid":"uuid_1"}
+{"type":"command_lifecycle","command_uuid":"uuid_1","state":"queued"}
+{"type":"command_lifecycle","command_uuid":"uuid_1","state":"started"}
+{"type":"system","subtype":"init","session_id":"uuid_2","model":"claude-haiku-5-5","permissionMode":"bypassPermissions","tools":["Task","AskUserQuestion","Bash","Edit","Glob","Grep","Monitor","NotebookEdit","PowerShell","Read","Skill","TaskCreate","TaskGet","TaskList","TaskStop","TaskUpdate","ToolSearch","WebSearch","Write"],"user_message_uuids":["uuid_1"],"mcp_servers":[],"capabilities":["interrupt_receipt_v1","interrupt_cancel_queued_v1","msg_lifecycle_v1","ask_user_question_unanswered_v1"]}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_1"]}
+{"type":"user","uuid":"uuid_1","message":{"content":[{"type":"text","text":"Make a task list with your task tools holding two tasks, first and second, then mark first as done, then call TaskList. Reply with exactly: OK"}]},"parent_tool_use_id":null,"isReplay":true}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_1","name":"ToolSearch","input":{}}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_3","message":{"id":"msg_1","model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"tool_1","name":"ToolSearch","input":{"query":"select:TaskCreate,TaskUpdate,TaskList"}}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"user","uuid":"uuid_4","message":{"content":[{"type":"tool_result","tool_use_id":"tool_1","content":[{"type":"tool_reference","tool_name":"TaskCreate"},{"type":"tool_reference","tool_name":"TaskUpdate"},{"type":"tool_reference","tool_name":"TaskList"}]}]},"parent_tool_use_id":null,"tool_use_result":{"matches":["TaskCreate","TaskUpdate","TaskList"],"query":"select:TaskCreate,TaskUpdate,TaskList","total_deferred_tools":8},"tool_result_meta":[{"id":"tool_1"}]}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":2,"cache_creation_input_tokens":7912,"cache_read_input_tokens":13825,"output_tokens":70},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1798254000,"rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"utilization":0.53,"resetsAt":1798254000,"status":"allowed"}}}}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_1"]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_2","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}},"parent_tool_use_id":null}
+{"type":"system","subtype":"thinking_tokens","estimated_tokens":50,"estimated_tokens_delta":50,"user_message_uuid":"uuid_1"}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":""}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_5","message":{"id":"msg_2","model":"claude-haiku-5-5","content":[{"type":"thinking","thinking":"","signature":""}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool_2","name":"TaskCreate","input":{}}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_6","message":{"id":"msg_2","model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"tool_2","name":"TaskCreate","input":{"subject":"first","description":"First task"}}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":1},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tool_3","name":"TaskCreate","input":{}}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":""}},"parent_tool_use_id":null}
+{"type":"user","uuid":"uuid_7","message":{"content":[{"type":"tool_result","tool_use_id":"tool_2","content":"Task #1 created successfully: first"}]},"parent_tool_use_id":null,"tool_use_result":{"task":{"id":"1","subject":"first","description":"First task"}},"tool_result_meta":[{"id":"tool_2"}]}
+{"type":"assistant","uuid":"uuid_8","message":{"id":"msg_2","model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"tool_3","name":"TaskCreate","input":{"subject":"second","description":"Second task"}}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":2},"parent_tool_use_id":null}
+{"type":"user","uuid":"uuid_9","message":{"content":[{"type":"tool_result","tool_use_id":"tool_3","content":"Task #2 created successfully: second"}]},"parent_tool_use_id":null,"tool_use_result":{"task":{"id":"2","subject":"second","description":"Second task"}},"tool_result_meta":[{"id":"tool_3"}]}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":2,"cache_creation_input_tokens":2973,"cache_read_input_tokens":21737,"output_tokens":263},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_1"]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_3","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_4","name":"TaskUpdate","input":{}}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_10","message":{"id":"msg_3","model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"tool_4","name":"TaskUpdate","input":{"taskId":"1","status":"completed"}}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":2,"cache_creation_input_tokens":371,"cache_read_input_tokens":24710,"output_tokens":75},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"user","uuid":"uuid_11","message":{"content":[{"type":"tool_result","tool_use_id":"tool_4","content":"Updated task #1 status"}]},"parent_tool_use_id":null,"tool_use_result":{"success":true,"taskId":"1","updatedFields":["status"],"statusChange":{"from":"pending","to":"completed"}},"tool_result_meta":[{"id":"tool_4"}]}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_1"]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_4","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_5","name":"TaskList","input":{}}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_12","message":{"id":"msg_4","model":"claude-haiku-5-5","content":[{"type":"tool_use","id":"tool_5","name":"TaskList","input":{}}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"user","uuid":"uuid_13","message":{"content":[{"type":"tool_result","tool_use_id":"tool_5","content":"#1 [completed] first\n#2 [pending] second"}]},"parent_tool_use_id":null,"tool_use_result":{"tasks":[{"id":"1","subject":"first","status":"completed","blockedBy":[]},{"id":"2","subject":"second","status":"pending","blockedBy":[]}]},"tool_result_meta":[{"id":"tool_5"}]}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":2,"cache_creation_input_tokens":112,"cache_read_input_tokens":25081,"output_tokens":27},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"system","subtype":"status","status":"requesting","user_message_uuids":["uuid_1"]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_5","model":"claude-haiku-5-5"}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK"}},"parent_tool_use_id":null}
+{"type":"assistant","uuid":"uuid_14","message":{"id":"msg_5","model":"claude-haiku-5-5","content":[{"type":"text","text":"OK"}]},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":2,"cache_creation_input_tokens":73,"cache_read_input_tokens":25193,"output_tokens":4},"context_management":{"applied_edits":[]}},"parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"message_stop"},"parent_tool_use_id":null}
+{"type":"result","subtype":"success","is_error":false,"num_turns":6,"terminal_reason":"completed","api_error_status":null,"result":"OK","total_cost_usd":0.0036141600000000004,"user_message_uuids":["uuid_1"],"usage":{"input_tokens":10,"cache_creation_input_tokens":11441,"cache_read_input_tokens":110546,"output_tokens":439},"modelUsage":{"claude-haiku-5-5":{"inputTokens":10,"outputTokens":439,"cacheReadInputTokens":110546,"cacheCreationInputTokens":11441,"costUSD":0.0036141600000000004,"contextWindow":1000000,"canonicalModel":"claude-haiku-5-5"}},"model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":10,"outputTokens":439,"cacheReadInputTokens":110546,"cacheCreationInputTokens":11441,"costUSD":0.0036141600000000004,"contextWindow":1000000,"canonicalModel":"claude-haiku-5-5"}}}
+{"type":"command_lifecycle","command_uuid":"uuid_1","state":"completed"}

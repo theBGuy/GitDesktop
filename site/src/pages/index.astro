@@ -97,8 +97,8 @@ const forges = [
           The daily loop you know from <a href={`${base}compare/github-desktop/`} class="whitespace-nowrap text-ink underline decoration-line-2 underline-offset-4 transition-colors hover:decoration-mint">GitHub Desktop</a> (staging, branches, diffs, history,
           sync), now across <span class="text-ink">GitHub, GitLab &amp; Bitbucket</span>,
           with the full pull-request loop, CI, and issues in one window. Then AI that
-          drafts commits and PR descriptions from your diff, reviews code, and takes
-          on whole delegated tasks — on your own models, or hidden entirely.
+          drafts commits and PR descriptions from your diff, reviews code, and works
+          through whole tasks with you — on your own models, or hidden entirely.
         </p>
         <div
           data-reveal
@@ -293,21 +293,21 @@ const forges = [
       <div data-reveal class="min-w-0">
         <div class="rule-mint mb-6 w-16"></div>
         <h2 class="text-balance text-3xl tracking-[-0.02em] sm:text-4xl">
-          Hand off a task. Watch every step.
+          Research, plan and edit in one session.
         </h2>
         <p class="mt-6 max-w-[56ch] leading-relaxed text-body">
-          Delegate a coding task to a <span class="text-ink">Claude, Codex, Copilot,
-          opencode, or Antigravity</span> agent (Antigravity on Windows). It starts in a
-          separate worktree on its own branch. Follow every file it reads and edits,
-          expand any
-          edit to its diff inline, then keep it as a branch, open a local PR from it,
-          or discard it.
+          Work with <span class="text-ink">Claude, Codex, Copilot, opencode, or
+          Antigravity</span> (Antigravity on Windows). Ask a question, agree on a plan,
+          then let the agent edit in a separate worktree on its own branch, and keep
+          that branch, open a local PR from it, or discard it. Or let it edit your own
+          checkout and commit the changes yourself. You choose what it may do without
+          asking, and answer its requests right there.
         </p>
         <p class="mt-4 max-w-[56ch] leading-relaxed text-muted">
-          Run several at once, or fan one task across models with
-          <span class="text-ink">best-of-N</span> and keep the winner. Each session has
-          an integrated terminal, and sessions on every agent but Antigravity can be
-          sandboxed in a Docker or Podman container.
+          Send a message while it works, comment on its changes, or go back and try
+          another way. Give <span class="text-ink">several agents</span> the same task
+          and keep the best result. Each session has an integrated terminal, and every
+          agent but Antigravity can run in a Docker or Podman container.
         </p>
         <p class="mt-6 text-sm">
           <a href={`${base}ai/`} class="text-mint underline-offset-4 hover:underline">See agents, review &amp; MCP →</a>
@@ -316,7 +316,7 @@ const forges = [
 
       <DemoVideo
         name="agent"
-        label="Handing a task to an agent: it searches the code and runs commands that read and edit files in a separate worktree, sped up here, then its Changes view shows the diff"
+        label="An agent session in an earlier version of GitDesktop: the agent searches the code and runs commands that read and edit files in a separate worktree, sped up here, then the Changes view shows the diff"
         width={1296}
         height={810}
         posterAt={6}

@@ -158,12 +158,15 @@ export function useMentionCandidates({
   repoPath,
   lens,
   provider,
+  only,
 }: {
   repoPath: string;
   lens: RemoteLens;
   /** Absent until forge status resolves, and null on a repo with no hosted remote —
    *  the source stays inert (no triggers, no queries) in both cases. */
   provider: ForgeProvider | null | undefined;
+  /** Lists one kind of reference where a trigger offers both. */
+  only?: "issue" | "pull" | null;
 }): MentionSource {
   const [active, setActive] = useState(false);
   // Signed out, the status still names a github.com repo: its references keep
@@ -237,12 +240,17 @@ export function useMentionCandidates({
     );
     // `#`: GitHub merges issue and PR rows into its shared number space;
     // GitLab's `#` addresses issues alone.
-    const rows =
-      provider === "github" ? [...allIssueRows, ...allPrRows()] : allIssueRows;
+    // One kind is picked here, before the ranking cuts the list.
+    const showsPrs = provider === "github" && only !== "issue";
+    const showsIssues = !(provider === "github" && only === "pull");
+    const rows = [
+      ...(showsIssues ? allIssueRows : []),
+      ...(showsPrs ? allPrRows() : []),
+    ];
     return {
       items: refCandidates(rows, text, (r) => `#${r.number}`),
-      loading: issuesLoading || (provider === "github" && prsLoading),
-      isError: issuesError || (provider === "github" && prsError),
+      loading: (showsIssues && issuesLoading) || (showsPrs && prsLoading),
+      isError: (showsIssues && issuesError) || (showsPrs && prsError),
     };
   };
 

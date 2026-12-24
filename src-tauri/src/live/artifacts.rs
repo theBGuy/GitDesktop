@@ -1,0 +1,1438 @@
+//! Reads a plan or a report out of a turn's final text.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use super::contract::{Access, Item, PlanState};
+
+// ----------------------------------------------------------------- text helpers
+
+/// What JavaScript's `trim` and `\s` take as space, so both sides cut the same text.
+fn is_space(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}'
+}
+
+fn trim(text: &str) -> &str {
+    text.trim_matches(is_space)
+}
+
+/// The longest start of `text` within `max` UTF-16 units, never cut through a character.
+pub(super) fn cut_utf16(text: &str, max: usize) -> &str {
+    let mut units = 0;
+    for (at, c) in text.char_indices() {
+        units += c.len_utf16();
+        if units > max {
+            return &text[..at];
+        }
+    }
+    text
+}
+
+// ----------------------------------------------------------------- the final text
+
+/// The plan or report in a finished turn's last text; `None` at any other access and for a
+/// blank one. Any answer reads as a plan here: whether it is one, `has_plan_shape` says. `repo` =
+/// the session's repository, which a session with a worktree of its own doesn't work in.
+pub(crate) async fn from_final_text(
+    access: Access,
+    final_text: &str,
+    cwd: &Path,
+    repo: &Path,
+    item_id: &str,
+) -> Option<Item> {
+    let id = item_id.to_owned();
+    match access {
+        Access::Plan => {
+            let (title, markdown) = parse_plan(final_text)?;
+            let plan = Item::Plan {
+                id,
+                title,
+                markdown,
+                state: PlanState::Ready,
+                missing_paths: Vec::new(),
+            };
+            Some(check_plan_paths(plan, cwd, repo).await)
+        }
+        Access::Research => {
+            let (title, markdown) = parse_report(final_text)?;
+            Some(Item::Report {
+                id,
+                title,
+                markdown,
+            })
+        }
+        Access::Edit | Access::Unknown => None,
+    }
+}
+
+/// Whether an answer is a whole plan rather than a reply: a title, and under it a `##` section
+/// or two numbered steps, outside any code block.
+pub(crate) fn has_plan_shape(final_text: &str) -> bool {
+    plan_in(unfenced(final_text)).is_some()
+}
+
+struct PlanPart {
+    /// Where its title's line begins.
+    start: usize,
+    title: String,
+    body: String,
+}
+
+/// The first title in `text` that a plan stands under. A `Title:` line goes ahead of a heading, and
+/// of a bold line of its own.
+fn plan_in(text: &str) -> Option<PlanPart> {
+    let at = |part: &str| part.as_ptr() as usize - text.as_ptr() as usize;
+    // In a code block it is a plan's only when the plan stands in that block as a whole.
+    let mut labelled = titles(text).filter(|(title, next)| {
+        let end = block_end(text, at(title));
+        end.is_none_or(|end| has_steps(&text[(text.len() - next.len()).min(end)..end], true))
+    });
+    let labelled = labelled.next().map(|(title, next)| {
+        let line = text[..at(title)].rfind('\n').map_or(0, |end| end + 1);
+        (line, title.to_owned(), next, true)
+    });
+    let prose = outside_fences(text).into_iter();
+    let lines = prose.flat_map(|part| part.split_inclusive('\n'));
+    let own = lines.filter_map(|line| {
+        let (title, has_sections) = own_title(line)?;
+        let next = &text[at(line) + line.len()..];
+        Some((at(line), title, next, has_sections))
+    });
+    let mut titles = labelled.into_iter().chain(own);
+    titles.find_map(|(start, title, next, has_sections)| {
+        let body = without_words_before(text, next);
+        has_steps(&body, has_sections).then_some(PlanPart { start, title, body })
+    })
+}
+
+/// A heading, or a line that is bold as a whole, and whether a `##` heading would be a section
+/// under it rather than the next one beside it.
+fn own_title(line: &str) -> Option<(String, bool)> {
+    let line = trim(line);
+    let (words, has_sections) = if is_heading(line) {
+        let words = line.trim_start_matches('#');
+        (without_bold(words), line.len() - words.len() == 1)
+    } else {
+        let bold = line.strip_prefix("**")?;
+        let words = match title_line(&bold.replacen("**", "", 1)) {
+            // `**Title:** words`
+            Some(_) => bold,
+            None => bold.trim_end_matches(':').strip_suffix("**")?,
+        };
+        if words.matches("**").count() > usize::from(words.len() == bold.len()) {
+            return None;
+        }
+        (words.to_owned(), true)
+    };
+    let words = words.trim_matches(is_mark);
+    let title = title_line(words).map_or(words, |title| title.trim_matches(is_mark));
+    let title = title.trim_end_matches(':');
+    (!title.is_empty()).then(|| (title.to_owned(), has_sections))
+}
+
+/// Without the marks around its bold parts.
+fn without_bold(text: &str) -> String {
+    without_mark(text, "**")
+}
+
+/// Without each pair of `mark` around some words. Those of a path such as `a/**/b` stay, and
+/// those of a name such as `a_b_c`.
+fn without_mark(text: &str, mark: &str) -> String {
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(mark) {
+        let (before, from) = (&rest[..at], &rest[at + mark.len()..]);
+        let last = before.chars().next_back().or(plain.chars().next_back());
+        let is_apart = |c: char| !c.is_alphanumeric() && c != '/' && !mark.starts_with(c);
+        let opens = last.is_none_or(is_apart);
+        let end = from.find(mark).filter(|end| {
+            let next = from[end + mark.len()..].chars().next();
+            let closes = next.is_none_or(is_apart);
+            let inner = &from[..*end];
+            closes && !inner.is_empty() && trim(inner) == inner
+        });
+        plain.push_str(before);
+        match end.filter(|_| opens) {
+            Some(end) => {
+                plain.push_str(&from[..end]);
+                rest = &from[end + mark.len()..];
+            }
+            None => {
+                plain.push_str(mark);
+                rest = from;
+            }
+        }
+    }
+    plain + rest
+}
+
+fn is_mark(c: char) -> bool {
+    c == '*' || is_space(c)
+}
+
+fn has_steps(body: &str, has_sections: bool) -> bool {
+    let is_section = |line: &str| {
+        let section = line.strip_prefix("##").unwrap_or_default();
+        section.starts_with(is_space) && !trim(section).is_empty()
+    };
+    // A step may be a heading or bold itself.
+    let is_step = |line: &str| {
+        let line = line.trim_start_matches(|c| c == '#' || is_mark(c));
+        let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        let rest = rest
+            .strip_prefix(['.', ')'])
+            .filter(|_| rest.len() < line.len());
+        rest.is_some_and(|rest| rest.starts_with(is_mark) && !trim(rest).is_empty())
+    };
+    let prose = outside_fences(body);
+    let lines = || prose.iter().flat_map(|part| part.lines());
+    (has_sections && lines().any(is_section)) || lines().filter(|line| is_step(line)).count() > 1
+}
+
+/// What an answer says ahead of the plan or report that was made of it. `None` when the item
+/// doesn't stand in the answer.
+pub(crate) fn words_before(item: &Item, final_text: &str) -> Option<String> {
+    let text = unfenced(final_text);
+    let whole = |markdown: &str| text.strip_suffix(trim(markdown)).map(str::len);
+    let start = match item {
+        Item::Plan { markdown, .. } => {
+            let made = plan_in(text).filter(|plan| plan.body == *markdown);
+            // One the agent handed over may stand in its answer too.
+            let start = made.map(|plan| plan.start);
+            start.or_else(|| whole(markdown))?
+        }
+        Item::Report { markdown, .. } => {
+            let start = report_start(text);
+            let is_it = without_words_before(text, &text[start..]) == *markdown;
+            // One that an older version made can begin before the first heading.
+            is_it.then_some(start).or_else(|| whole(markdown))?
+        }
+        _ => return None,
+    };
+    Some(trim(without_open_fence(&text[..start])).to_owned())
+}
+
+/// Without the last code block, when nothing closes it: what it held is elsewhere.
+fn without_open_fence(text: &str) -> &str {
+    let mut at = 0;
+    while let Some(line) = text[at..].split_inclusive('\n').next() {
+        let start = at;
+        at += line.len();
+        let Some(fence) = fence_line(line) else {
+            continue;
+        };
+        match closing_fence(&text[at..], fence) {
+            Some(close) => at += close.end,
+            None => return &text[..start],
+        }
+    }
+    text
+}
+
+/// A line that is a code fence: its character, its length and the words after it.
+fn fence_line(line: &str) -> Option<(char, usize, &str)> {
+    let line = trim(line);
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let info = line.trim_start_matches(mark);
+    let length = line.len() - info.len();
+    (length >= 3 && !info.contains('`')).then_some((mark, length, info))
+}
+
+/// Where the line stands that closes a fence opened right before `text`. A fence with words
+/// after it opens a block inside, which takes the next bare one: deeper than Markdown reads
+/// it, but models wrap an answer in a fence no longer than those of its own blocks.
+fn closing_fence(text: &str, (mark, length, info): (char, usize, &str)) -> Option<Range<usize>> {
+    let wraps_markdown = info.split_whitespace().next().is_some_and(|word| {
+        word.eq_ignore_ascii_case("md") || word.eq_ignore_ascii_case("markdown")
+    });
+    if wraps_markdown {
+        if let Some(close) = balanced_last_line(text, mark, length) {
+            return Some(close);
+        }
+    }
+    let mut open = vec![length];
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        match fence_line(line) {
+            // A shorter one can't close this block, so it is text in it.
+            Some((kind, size, info)) if kind == mark && size >= length => {
+                if !info.is_empty() {
+                    open.push(size);
+                } else if open.last().is_some_and(|least| size >= *least) {
+                    open.pop();
+                }
+            }
+            _ => {}
+        }
+        if open.is_empty() {
+            return Some(start..at);
+        }
+    }
+    None
+}
+
+/// The last line of `text` when it can close a Markdown wrapper opened right before it: a bare
+/// fence long enough, with every block above it closed. Only here may a bare fence open a
+/// block, since by depth alone the first one in the wrapper would end it.
+fn balanced_last_line(text: &str, mark: char, length: usize) -> Option<Range<usize>> {
+    let kept = text.trim_end_matches(is_space);
+    let start = kept.rfind('\n').map_or(0, |at| at + 1);
+    let (kind, size, info) = fence_line(&kept[start..])?;
+    if kind != mark || size < length || !info.is_empty() {
+        return None;
+    }
+    let mut open: Vec<(char, usize)> = Vec::new();
+    for (kind, size, info) in kept[..start].split('\n').filter_map(fence_line) {
+        match open.last() {
+            Some((opened, least)) if info.is_empty() => {
+                if kind == *opened && size >= *least {
+                    open.pop();
+                }
+            }
+            _ => open.push((kind, size)),
+        }
+    }
+    open.is_empty().then_some(start..text.len())
+}
+
+/// Without the code fence some models put around the whole answer: the one on the first line
+/// goes only when the fence that closes it is the last line.
+fn unfenced(text: &str) -> &str {
+    let text = trim(text);
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let Some(fence) = fence_line(first) else {
+        return text;
+    };
+    match closing_fence(rest, fence) {
+        Some(close) if close.end == rest.len() => trim(&rest[..close.start]),
+        None if rest.is_empty() => "",
+        _ => text,
+    }
+}
+
+/// `kept`, the end of `text`, once the words before it are dropped. A fence they opened goes
+/// with them, so the one that closes it goes too, wherever it stands.
+fn without_words_before(text: &str, kept: &str) -> String {
+    let from = text.len() - kept.len();
+    let mut at = 0;
+    while at < from {
+        let line = text[at..].split_inclusive('\n').next().unwrap_or_default();
+        at += line.len();
+        let Some(fence) = fence_line(line) else {
+            continue;
+        };
+        let Some(close) = closing_fence(&text[at..], fence) else {
+            break;
+        };
+        let (start, end) = (at + close.start, at + close.end);
+        if start >= from {
+            return trim(&format!("{}{}", &text[from..start], &text[end..])).to_owned();
+        }
+        at = end;
+    }
+    trim(kept).to_owned()
+}
+
+/// The stretches of `text` outside fenced code blocks, as Markdown reads them: a block ends at
+/// a bare fence of its own kind, at least as long, and one that never closes hides the rest.
+fn outside_fences(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut open: Option<(char, usize)> = None;
+    let (mut start, mut at) = (0, 0);
+    for line in text.split_inclusive('\n') {
+        let next = at + line.len();
+        if let Some((mark, length, info)) = fence_line(line) {
+            match open {
+                Some((opened, least)) => {
+                    if mark == opened && length >= least && info.is_empty() {
+                        open = None;
+                        start = next;
+                    }
+                }
+                None => {
+                    parts.push(&text[start..at]);
+                    open = Some((mark, length));
+                }
+            }
+        }
+        at = next;
+    }
+    if open.is_none() {
+        parts.push(&text[start..]);
+    }
+    parts
+}
+
+/// The words of a title as a reader sees them, without Markdown's marks and the quotes around
+/// all of it, at most 250 UTF-16 units.
+pub(super) fn title_of(text: &str) -> String {
+    let title = without_marks(unquoted(trim(text)));
+    cut_utf16(trim(unquoted(trim(&title))), 250).to_owned()
+}
+
+/// Without a pair of quotes around the whole. One that stands at one end only, or belongs to a
+/// part of the text, stays.
+fn unquoted(text: &str) -> &str {
+    let mut text = text;
+    for quote in ['"', '\'', '`'].into_iter().cycle().take(6) {
+        let inner = text.strip_prefix(quote).and_then(|t| t.strip_suffix(quote));
+        text = inner.filter(|inner| !inner.contains(quote)).unwrap_or(text);
+    }
+    text
+}
+
+/// Stands for a piece of code while the marks around it are read. No text has a use for it.
+const CODE: char = '\u{F8F0}';
+
+/// Without the marks of code, bold, italics, struck-out text and links. What stands in a piece
+/// of code is left as it is.
+fn without_marks(text: &str) -> String {
+    if text.contains(CODE) {
+        return text.to_owned();
+    }
+    let (plain, code) = without_code(text);
+    let mut plain = without_links(&plain);
+    for mark in ["**", "__", "~~", "*", "_"] {
+        plain = without_mark(&plain, mark);
+    }
+    let mut code = code.into_iter();
+    let mut whole = String::new();
+    for c in plain.chars() {
+        match c {
+            CODE => whole.push_str(code.next().unwrap_or_default()),
+            c => whole.push(c),
+        }
+    }
+    whole
+}
+
+/// `text` with `CODE` in place of each piece of code, and those pieces.
+fn without_code(text: &str) -> (String, Vec<&str>) {
+    let (mut plain, mut code) = (String::new(), Vec::new());
+    let mut rest = text;
+    while let Some(at) = rest.find('`') {
+        let from = rest[at..].trim_start_matches('`');
+        let marks = &rest[at..rest.len() - from.len()];
+        plain.push_str(&rest[..at]);
+        // It ends at a run just as long.
+        let end = from.match_indices(marks).map(|(end, _)| end).find(|end| {
+            !from[..*end].ends_with('`') && !from[end + marks.len()..].starts_with('`')
+        });
+        rest = match end {
+            Some(end) => {
+                plain.push(CODE);
+                code.push(trim(&from[..end]));
+                &from[end + marks.len()..]
+            }
+            None => {
+                plain.push_str(marks);
+                from
+            }
+        };
+    }
+    (plain + rest, code)
+}
+
+/// The words of each `[words](address)` in its place, and of each picture.
+fn without_links(text: &str) -> String {
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('[') {
+        let (before, from) = (&rest[..at], &rest[at + 1..]);
+        // `list[0](x)` is no link.
+        let is_apart = !before.ends_with(char::is_alphanumeric);
+        let link = from.split_once("](").and_then(|(words, after)| {
+            let (address, after) = after.split_once(')')?;
+            let is_link = is_apart && !words.contains(['[', ']']) && !address.contains('(');
+            is_link.then_some((words, after))
+        });
+        rest = match link {
+            Some((words, after)) => {
+                plain.push_str(before.strip_suffix('!').unwrap_or(before));
+                plain.push_str(words);
+                after
+            }
+            None => {
+                plain.push_str(&rest[..=at]);
+                from
+            }
+        };
+    }
+    plain + rest
+}
+
+fn parse_plan(text: &str) -> Option<(String, String)> {
+    let text = unfenced(text);
+    if let Some(PlanPart { title, body, .. }) = plan_in(text) {
+        return Some((title_of(&title), body));
+    }
+    let (title, body) = split_title(text).map_or_else(
+        || ("", text.to_owned()),
+        |(title, body)| (title, without_words_before(text, body)),
+    );
+    (!body.is_empty()).then(|| (title_of(title), body))
+}
+
+/// What follows the first `Title:` or `Title -`, and the lines after it.
+fn split_title(text: &str) -> Option<(&str, &str)> {
+    titles(text).next()
+}
+
+fn titles(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        while !rest.is_empty() {
+            let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
+            rest = next;
+            if let Some(title) = title_line(line) {
+                return Some((title, next));
+            }
+        }
+        None
+    })
+}
+
+/// Where the code block ends that holds `place`, the innermost one. `None` outside any.
+fn block_end(text: &str, place: usize) -> Option<usize> {
+    let mut found = None;
+    let (mut at, mut end) = (0, text.len());
+    while at <= place {
+        let Some(line) = text[at..end].split_inclusive('\n').next() else {
+            break;
+        };
+        at += line.len();
+        let Some(fence) = fence_line(line) else {
+            continue;
+        };
+        match closing_fence(&text[at..end], fence) {
+            Some(close) if place >= at + close.start => at += close.end,
+            // One that nothing closes goes on to the end.
+            close => {
+                end = close.map_or(end, |close| at + close.start);
+                found = Some(end);
+            }
+        }
+    }
+    found
+}
+
+fn title_line(line: &str) -> Option<&str> {
+    let line = line.trim_start_matches(is_space);
+    let word = line.get(..5)?;
+    if !word.eq_ignore_ascii_case("title") {
+        return None;
+    }
+    let title = line[5..].trim_start_matches(is_space);
+    let title = title.strip_prefix([':', '-'])?;
+    Some(title.trim_start_matches(is_space))
+}
+
+fn report_start(text: &str) -> usize {
+    let starts = std::iter::once(0).chain(
+        text.char_indices()
+            .filter(|(_, c)| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+            .map(|(at, c)| at + c.len_utf8()),
+    );
+    let mut starts = starts.filter(|at| is_heading(&text[*at..]));
+    starts.next().unwrap_or(0)
+}
+
+/// The report starts at its first heading: what comes before is the agent thinking aloud.
+fn parse_report(text: &str) -> Option<(String, String)> {
+    let text = unfenced(text);
+    let report = without_words_before(text, &text[report_start(text)..]);
+    if report.is_empty() {
+        return None;
+    }
+    let line = report
+        .split('\n')
+        .find(|line| is_heading(line))
+        .or_else(|| report.split('\n').find(|line| !trim(line).is_empty()))
+        .unwrap_or_default();
+    let title = title_of(line.trim_start_matches('#').trim_start_matches(is_space));
+    let title = if title.is_empty() {
+        "Research".to_owned()
+    } else {
+        title
+    };
+    Some((title, report))
+}
+
+/// Opens with 1 to 6 `#`, then space, then something. The space may hold line breaks.
+fn is_heading(text: &str) -> bool {
+    let rest = text.trim_start_matches('#');
+    let marks = text.len() - rest.len();
+    (1..=6).contains(&marks)
+        && rest.starts_with(is_space)
+        && !rest.trim_start_matches(is_space).is_empty()
+}
+
+// ----------------------------------------------------------------- the paths of a plan
+
+/// Fills `missing_paths` of a plan with the paths it names that `cwd` doesn't track. Any
+/// other item comes back as it is, and a list that can't be read claims nothing.
+pub(crate) async fn check_plan_paths(item: Item, cwd: &Path, repo: &Path) -> Item {
+    let Item::Plan { markdown, .. } = &item else {
+        return item;
+    };
+    let markdown = markdown.clone();
+    let places = [cwd.to_path_buf(), repo.to_path_buf()];
+    let tracked = crate::git::ops::git_list_tracked(cwd.to_string_lossy().into_owned()).await;
+    with_missing_paths(item, move || {
+        tracked.map_or_else(
+            |_| Vec::new(),
+            |rows| {
+                let paths = rows.iter().filter(|row| !row.undecodable);
+                let tracked: Vec<&str> = paths.map(|row| &*row.path).collect();
+                missing_paths(&markdown, &tracked, &roots_of(&places))
+            },
+        )
+    })
+    .await
+}
+
+/// Off the async threads: a long answer takes seconds to compare. A comparison that panics
+/// leaves the item as it was.
+async fn with_missing_paths(
+    mut item: Item,
+    compare: impl FnOnce() -> Vec<String> + Send + 'static,
+) -> Item {
+    let found = tokio::task::spawn_blocking(compare).await;
+    if let (Item::Plan { missing_paths, .. }, Ok(found)) = (&mut item, found) {
+        *missing_paths = found;
+    }
+    item
+}
+
+/// Extensions that mark a bare `name.ext` as a likely file.
+const PLAN_FILE_EXT: &[&str] = &[
+    "ts", "tsx", "js", "jsx", "mjs", "cjs", "json", "jsonc", "rs", "go", "py", "rb", "java", "kt",
+    "swift", "c", "h", "cc", "cpp", "cs", "css", "scss", "sass", "less", "html", "htm", "xml",
+    "vue", "svelte", "astro", "md", "mdx", "txt", "toml", "yaml", "yml", "ini", "cfg", "conf",
+    "env", "lock", "sh", "bash", "zsh", "sql", "graphql", "proto", "gradle", "bat", "ps1", "lua",
+    "dart", "ex", "exs",
+];
+
+/// The folders as the session names them and as the disk does: an agent asks its shell.
+fn roots_of(places: &[PathBuf]) -> Vec<String> {
+    let spellings = places
+        .iter()
+        .flat_map(|place| [Some(place.clone()), dunce::canonicalize(place).ok()]);
+    let roots = spellings.flatten();
+    roots
+        .map(|root| root.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// A warning for the reader, so it is lenient: a path that could be real isn't named. `roots` =
+/// the folders whose files `tracked` names, for a path that is spelled whole.
+fn missing_paths(body: &str, tracked: &[&str], roots: &[String]) -> Vec<String> {
+    let files: HashSet<&str> = tracked.iter().copied().collect();
+    let folders: HashSet<&str> = tracked
+        .iter()
+        .flat_map(|file| file.match_indices('/').map(|(at, _)| &file[..at]))
+        .collect();
+    let prose = outside_fences(body);
+    let proposed: HashSet<Cow<str>> = prose
+        .iter()
+        .flat_map(|part| part.split('\n'))
+        .filter(|line| proposes_a_file(line))
+        .flat_map(code_spans)
+        .map(|span| plan_path(span, roots))
+        .collect();
+    let is_real = |path: &str| {
+        files.contains(path)
+            || folders.contains(path)
+            || proposed.contains(path)
+            || tracked.iter().any(|file| {
+                file.strip_suffix(path)
+                    .is_some_and(|above| above.ends_with('/'))
+            })
+    };
+    let mut seen = HashSet::new();
+    prose
+        .into_iter()
+        .flat_map(code_spans)
+        .filter(|span| !span.contains("://") && !trim(span).contains('\n'))
+        .map(|span| plan_path(span, roots))
+        .filter(|path| names_a_file(path, &folders) && seen.insert(path.clone()) && !is_real(path))
+        .map(Cow::into_owned)
+        .collect()
+}
+
+/// The texts between single backticks, in order. Of several backticks in a row only the last
+/// opens one.
+fn code_spans(text: &str) -> Vec<&str> {
+    let mut spans = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('`') {
+        rest = &rest[open + 1..];
+        match rest.find('`') {
+            Some(0) => {}
+            Some(close) => {
+                spans.push(&rest[..close]);
+                rest = &rest[close + 1..];
+            }
+            None => break,
+        }
+    }
+    spans
+}
+
+/// A line that speaks of creating something: the paths on it can't exist yet.
+fn proposes_a_file(line: &str) -> bool {
+    line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map(str::to_ascii_lowercase)
+        .any(|word| {
+            word == "new"
+                || ["creat", "introduc", "scaffold", "generat"]
+                    .iter()
+                    .any(|start| word.starts_with(start))
+        })
+}
+
+/// A span as a path: without quotes and brackets around it, a `:line` or `#L1` after it, and
+/// a leading `./`. A whole path is what is left of it below one of `roots`, and "" anywhere
+/// else, where nothing says which files there are.
+fn plan_path<'a>(span: &'a str, roots: &[String]) -> Cow<'a, str> {
+    let path = trim(span)
+        .trim_start_matches(['`', '\'', '"', '('])
+        .trim_end_matches(['`', '\'', '"', ')']);
+    let without_line = |path: &'a str| {
+        let path = path.split([':', '#']).next().unwrap_or_default();
+        path.trim_end_matches('/')
+    };
+    if has_drive(path) || path.starts_with(['/', '\\']) {
+        let below = roots.iter().find_map(|root| below(root, path));
+        return match below {
+            Some((below, true)) => without_line(below).replace('\\', "/").into(),
+            Some((below, false)) => without_line(below).into(),
+            None => "".into(),
+        };
+    }
+    let path = without_line(path);
+    let slashed = path.strip_prefix('.').filter(|rest| rest.starts_with('/'));
+    slashed
+        .map_or(path, |rest| rest.trim_start_matches('/'))
+        .into()
+}
+
+/// `C:/` or `C:\`.
+fn has_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+/// What is left of `path` below `root`, and whether they are Windows' paths, by the root's own
+/// spelling. There and on macOS two names that differ only in letter case are the same.
+fn below<'a>(root: &str, path: &'a str) -> Option<(&'a str, bool)> {
+    let is_windows = has_drive(root) || root.starts_with("\\\\");
+    let ignores_case = is_windows || cfg!(target_os = "macos");
+    let is_separator = |c: char| c == '/' || is_windows && c == '\\';
+    let mut rest = path.chars();
+    for of_root in root.trim_end_matches(is_separator).chars() {
+        let c = rest.next()?;
+        let is_same = of_root == c
+            || is_separator(of_root) && is_separator(c)
+            || ignores_case && of_root.to_lowercase().eq(c.to_lowercase());
+        if !is_same {
+            return None;
+        }
+    }
+    let rest = rest.as_str();
+    let below = rest.trim_start_matches(is_separator);
+    (below.len() < rest.len()).then_some((below, is_windows))
+}
+
+/// Whether a path tries to name a file here at all. Without a known extension its first
+/// folder must be real, which keeps branch names and `and/or` out.
+fn names_a_file(path: &str, folders: &HashSet<&str>) -> bool {
+    let is_path_char = |b: u8| b.is_ascii_alphanumeric() || b"_.-/@".contains(&b);
+    if path.is_empty() || path.len() > 200 || !path.bytes().all(is_path_char) || path.contains("..")
+    {
+        return false;
+    }
+    let has_extension = path.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && PLAN_FILE_EXT
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+    });
+    has_extension
+        || path
+            .split_once('/')
+            .is_some_and(|(first, _)| folders.contains(first))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+
+    fn plan(text: &str) -> Option<(String, String)> {
+        parse_plan(text)
+    }
+
+    fn pair(title: &str, body: &str) -> Option<(String, String)> {
+        Some((title.into(), body.into()))
+    }
+
+    #[test]
+    fn a_plan_is_its_title_line_and_what_follows() {
+        for (text, title, body) in [
+            (
+                "Title: fix(diff): keep the caret\n\n## Problem\nx",
+                "fix(diff): keep the caret",
+                "## Problem\nx",
+            ),
+            (
+                "I looked around.\n\nTitle: Add a thing.\n## Problem\ny\n",
+                "Add a thing.",
+                "## Problem\ny",
+            ),
+            (
+                "```markdown\nTitle: `Quoted title`\n\nbody\n```\n",
+                "Quoted title",
+                "body",
+            ),
+            ("  TITLE - 'dash form'\n\nbody", "dash form", "body"),
+            ("Title:\n\nbody", "", "body"),
+            (
+                "**Title:** bold form\n\nbody",
+                "",
+                "**Title:** bold form\n\nbody",
+            ),
+            (
+                "Title: windows\r\n\r\n## Problem\r\nz",
+                "windows",
+                "## Problem\r\nz",
+            ),
+            (
+                "Title: first\nTitle: second\nbody",
+                "first",
+                "Title: second\nbody",
+            ),
+            (
+                "Titl\u{e9}: x\n\u{e9}\u{e9}\u{e9}",
+                "",
+                "Titl\u{e9}: x\n\u{e9}\u{e9}\u{e9}",
+            ),
+        ] {
+            assert_eq!(plan(text), pair(title, body), "{text:?}");
+        }
+        for blank in [
+            "Title: alone",
+            "Title: alone\n \n",
+            "   \n ",
+            "",
+            "Here:\n```\nTitle: alone\n```",
+        ] {
+            assert_eq!(plan(blank), None, "{blank:?}");
+        }
+        for fence in ["```\n```", "```", "```md\n", "~~~~\n\n~~~~"] {
+            assert_eq!(plan(fence), None, "{fence:?}");
+            assert_eq!(parse_report(fence), None, "{fence:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_title_is_never_cut_through_a_character() {
+        let start = "a".repeat(249);
+        let text = format!("Title: {start}\u{1F600}tail\nbody");
+        assert_eq!(plan(&text), pair(&start, "body"));
+        let text = format!("Title: {start}btail\nbody");
+        assert_eq!(plan(&text), pair(&format!("{start}b"), "body"));
+    }
+
+    /// Unlike the TypeScript parser, which takes the last fence off every plan.
+    #[test]
+    fn a_plan_that_ends_in_code_keeps_its_closing_fence() {
+        let code = "```rust\nfn a() {}\n```";
+        assert_eq!(plan(&format!("Title: t\n\n{code}")), pair("t", code));
+        let wrapped = format!("```md\nTitle: t\n\n{code}\n```");
+        assert_eq!(plan(&wrapped), pair("t", code));
+        let report = format!("# r\n{code}");
+        assert_eq!(parse_report(&report), pair("r", &report));
+    }
+
+    #[test]
+    fn a_wrapping_fence_goes_only_with_its_partner() {
+        let code = "```rust\nfn a() {}\n```";
+        for (text, body) in [
+            ("Here it is:\n\n```md\nTitle: t\n\nx\n```\n".to_owned(), "x"),
+            (format!("Here:\n```md\nTitle: t\n{code}\n```"), code),
+            (
+                format!("```md\nTitle: t\n{code}\nEnd.\n```"),
+                &*format!("{code}\nEnd."),
+            ),
+            (format!("I ran:\n```\nls\n```\nTitle: t\n{code}"), code),
+            ("```sh\nls\n```\nTitle: t\n\nx".to_owned(), "x"),
+        ] {
+            assert_eq!(plan(&text), pair("t", body), "{text:?}");
+        }
+        for text in [
+            "Look:\n```rust\nfn a() {}\n```",
+            "```sh\nls\n```\nThat is all.",
+        ] {
+            assert_eq!(plan(text), pair("", text));
+        }
+        let report = parse_report("Here:\n```md\n# r\nx\n```");
+        assert_eq!(report, pair("r", "# r\nx"));
+        let report = parse_report(&format!("Here:\n```md\n# r\n{code}\n```\nBye."));
+        assert_eq!(report, pair("r", &format!("# r\n{code}\nBye.")));
+    }
+
+    #[test]
+    fn a_fence_that_wraps_only_a_part_stays() {
+        let text = "```sh\nls\n```\nTitle: t\n\n```rust\nfn a() {}\n```";
+        assert_eq!(plan(text), pair("t", "```rust\nfn a() {}\n```"));
+        let text = "```rust\nfn a() {}\n```\nText.\n```sh\npnpm test\n```";
+        assert_eq!(plan(text), pair("", text));
+        assert_eq!(parse_report(text).unwrap().1, text);
+    }
+
+    #[test]
+    fn a_wrapper_goes_by_its_own_length() {
+        for (open, close) in [("````md", "````"), ("````", "`````"), ("~~~", "~~~")] {
+            for block in ["```\nls\n```", "```sh\nls\n```", "`````sh\n````\n`````"] {
+                for before in ["", "Here:\n"] {
+                    let text = format!("{before}{open}\nTitle: t\n\nx\n{block}\n{close}");
+                    assert_eq!(plan(&text), pair("t", &format!("x\n{block}")), "{text:?}");
+                }
+            }
+        }
+    }
+
+    /// Every input whose plan isn't the expected one, so that no failure hides another.
+    fn wrong_plans<'a>(cases: &[(&'a str, &str, &str)]) -> Vec<&'a str> {
+        let wrong = cases
+            .iter()
+            .filter(|(text, title, body)| plan(text) != pair(title, body));
+        wrong.map(|(text, ..)| *text).collect()
+    }
+
+    #[test]
+    fn a_markdown_wrapper_may_hold_blocks_without_a_language() {
+        let block = "x\n```\nls\n```";
+        let wrong = wrong_plans(&[
+            ("```md\nTitle: t\nx\n```\nls\n```\n```", "t", block),
+            ("Here:\n```md\nTitle: t\nx\n```\nls\n```\n```", "t", block),
+            ("```Markdown\nTitle: t\nx\n```\nls\n```\n``` \n", "t", block),
+            (
+                "```md\nTitle: t\n```sh\na\n```\n```\nb\n```\n~~~\n```\n~~~\n````",
+                "t",
+                "```sh\na\n```\n```\nb\n```\n~~~\n```\n~~~",
+            ),
+        ]);
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    #[test]
+    fn a_last_fence_that_closes_another_block_is_not_the_wrappers() {
+        let text = "```md\nTitle: t\n\n## A\n```\nThen run:\n```sh\npnpm test\n```";
+        let body = "## A\nThen run:\n```sh\npnpm test\n```";
+        assert_eq!(plan(text), pair("t", body));
+    }
+
+    #[test]
+    fn only_a_markdown_fence_reaches_for_the_last_line() {
+        let two = "```rust\nfn a() {}\n```\nText.\n```\npnpm test\n```";
+        let wrong = wrong_plans(&[
+            (
+                "```\nTitle: t\nx\n```\nls\n```\n```",
+                "t",
+                "x\nls\n```\n```",
+            ),
+            (two, "", two),
+        ]);
+        assert_eq!(wrong, [""; 0]);
+        assert_eq!(parse_report(two).unwrap().1, two);
+    }
+
+    #[test]
+    fn a_code_block_hides_no_path_after_it() {
+        for block in [
+            "```ts\nconst a = `in.ts`;\n```",
+            "  ```\n  one `in.ts\n  ```",
+            "````md\n```\n`in.ts`\n```\n````",
+            "~~~\n`in.ts`\n```\n~~~~",
+        ] {
+            let body = format!("`before.ts`\n{block}\nthen `after.ts` and `last.ts`");
+            let missing = missing_paths(&body, &TRACKED, &[]);
+            assert_eq!(missing, ["before.ts", "after.ts", "last.ts"], "{body:?}");
+        }
+        let body = "`a.ts` ```not a `fence```\n`b.ts`\n```\n`never.closed.ts`";
+        assert_eq!(missing_paths(body, &TRACKED, &[])[0], "a.ts");
+        assert!(!missing_paths(body, &TRACKED, &[]).contains(&"never.closed.ts".to_owned()));
+    }
+
+    #[test]
+    fn a_report_starts_at_its_first_heading() {
+        for (text, title, report) in [
+            (
+                "Let me look.\n\nMore.\n## Second level first\nbody\n# Later",
+                "Second level first",
+                "## Second level first\nbody\n# Later",
+            ),
+            (
+                "just prose\nsecond line",
+                "just prose",
+                "just prose\nsecond line",
+            ),
+            (
+                "#hashtag is no heading\n\nbody",
+                "hashtag is no heading",
+                "#hashtag is no heading\n\nbody",
+            ),
+            (
+                "# \"Quoted\" `name`\nx",
+                "\"Quoted\" name",
+                "# \"Quoted\" `name`\nx",
+            ),
+            ("#\n\nbody", "Research", "#\n\nbody"),
+            ("####### seven\n###### six", "six", "###### six"),
+        ] {
+            assert_eq!(parse_report(text), pair(title, report), "{text:?}");
+        }
+        assert_eq!(parse_report(""), None);
+        assert_eq!(parse_report(" \n"), None);
+    }
+
+    #[test]
+    fn a_title_keeps_its_own_quotes_and_loses_markdowns_marks() {
+        for (text, title) in [
+            ("\"Add a thing\"", "Add a thing"),
+            ("'`Add a thing`'", "Add a thing"),
+            (
+                "chore: add fourth.txt containing \"four\"",
+                "chore: add fourth.txt containing \"four\"",
+            ),
+            ("\"four\" and \"five\"", "\"four\" and \"five\""),
+            ("\"four\" goes first", "\"four\" goes first"),
+            ("Users' settings", "Users' settings"),
+            ("\"", "\""),
+            ("`greet` in `src/text.ts`", "greet in src/text.ts"),
+            ("How ``a`b`` reads", "How a`b reads"),
+            ("An open ` stays", "An open ` stays"),
+            ("**Use `a_b_c` now**", "Use a_b_c now"),
+            ("`**/*.rs` and `__init__`", "**/*.rs and __init__"),
+            (
+                "What *this* and _that_ ~~did~~ do",
+                "What this and that did do",
+            ),
+            (
+                "snake_case_name, a/**/b, 2 * 3 * 4",
+                "snake_case_name, a/**/b, 2 * 3 * 4",
+            ),
+            (
+                "See [the guide](https://a.example/b_c_d) ![x](y.png)",
+                "See the guide x",
+            ),
+            ("list[0](x) and [x] (y)", "list[0](x) and [x] (y)"),
+            ("", ""),
+        ] {
+            assert_eq!(title_of(text), title, "{text:?}");
+        }
+    }
+
+    /// Answers of real agents at plan access.
+    #[test]
+    fn a_question_gets_an_answer_and_a_request_a_plan() {
+        let short = "**Plan**\n\n1. **Edit `src/math.ts`:** add `multiply` below `add`.\n2. **Verify:** run `npm test`.\n\n**Note on `src/missing.ts`:** this file does not exist.";
+        let whole = "Title: feat(math): add subtract function\n\n## Problem\n`src/math.ts` has no subtraction.\n\n## Context\n- `npm test`";
+        for (text, title) in [
+            ("`src/text.ts` exports two functions: `greet` and `shout`.", None),
+            ("DAILY", None),
+            ("Submission is blocked when **Name** and **Email** are empty. One comment came along.", None),
+            (short, Some("Plan")),
+            (whole, Some("feat(math): add subtract function")),
+        ] {
+            assert_eq!(has_plan_shape(text), title.is_some(), "{text:?}");
+            if let Some(title) = title {
+                assert_eq!(parse_plan(text).unwrap().0, title);
+            }
+        }
+        let (_, body) = parse_plan(short).unwrap();
+        assert!(body.starts_with("1. **Edit") && body.ends_with("does not exist."));
+    }
+
+    #[test]
+    fn a_title_may_be_a_heading_or_a_bold_line() {
+        let steps = "1. a\n2. b";
+        for (title, found) in [
+            ("# Add a thing", "Add a thing"),
+            ("## Plan: add a thing", "Plan: add a thing"),
+            ("# **Bold** heading", "Bold heading"),
+            ("# **Plan:** add **x** and y", "Plan: add x and y"),
+            ("Title: **Add** a thing", "Add a thing"),
+            ("# Move src/**/a to lib/**/a", "Move src/**/a to lib/**/a"),
+            ("# 2 ** 3 is 8", "2 ** 3 is 8"),
+            ("# **Half bold", "Half bold"),
+            ("# Title: labelled", "labelled"),
+            ("**Add a thing**", "Add a thing"),
+            ("**Add a thing:**", "Add a thing"),
+            ("**Add a thing**:", "Add a thing"),
+            ("**Title:** add a thing", "add a thing"),
+            ("**Title: add a thing**", "add a thing"),
+        ] {
+            let text = format!("I looked.\n\n{title}\n\n{steps}\n");
+            assert_eq!(plan(&text), pair(found, steps), "{title:?}");
+            assert!(has_plan_shape(&text), "{title:?}");
+        }
+        for text in [
+            "It does two things:\n1. a\n2. b",
+            "**Two** things and **more**\n1. a\n2. b",
+            "# One step\n1. a",
+            "# Numbers\n1.5 a\n2.5 b\n3rd",
+            "# In code\n```\n1. a\n2. b\n## c\n```",
+            // A title that belongs to the code around it.
+            "A post has this shape:\n```ts\ntitle: string;\n```\nIt is read in two steps:\n1. a\n2. b",
+            "```yaml\ntitle: x\n```\n## How it is read\nx",
+            "```md\nWords\n~~~\ntitle: x\n~~~\n1. a\n2. b\n```\nMore",
+            "```\ntitle: never closed",
+            // Two headings side by side are how an answer is laid out.
+            "## What it does\nx\n\n## Where it is\ny",
+            "1. a\n2. b\n\n# Title last",
+        ] {
+            assert!(!has_plan_shape(text), "{text:?}");
+        }
+        for text in [
+            "# t\n## a section",
+            "**t**\n\n## a section",
+            "# t\n### 1. a\nx\n### 2. b",
+            "# t\n1) a\n2) b",
+            "# t\n- x\n  1. a\n  2. b",
+            "Here:\n```md\nTitle: t\n1. a\n2. b\n```\nTell me.",
+            "Here:\n```md\nTitle: t\n```ts\nx\n```\n1. a\n2. b\n```",
+            "```ts\ntitle: string;\n```\nTitle: t\n1. a\n2. b",
+            "```\nTitle: t\n1. a\n2. b",
+        ] {
+            assert!(has_plan_shape(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn what_was_said_before_a_plan_or_report_stays() {
+        let fence = "```";
+        let part = "Title: t\n\n## P\nx";
+        for (text, before) in [
+            (part.to_owned(), ""),
+            (
+                format!("I looked.\n\nTwice.\n\n{part}\n"),
+                "I looked.\n\nTwice.",
+            ),
+            (format!("Here:\n{fence}md\n{part}\n{fence}\n"), "Here:"),
+            (format!("{fence}md\n{part}\n{fence}"), ""),
+            (
+                format!("I ran:\n{fence}\nls\n{fence}\n{part}"),
+                "I ran:\n```\nls\n```",
+            ),
+        ] {
+            let (title, markdown) = parse_plan(&text).unwrap();
+            let item = made_plan(&title, &markdown);
+            assert_eq!(
+                words_before(&item, &text).as_deref(),
+                Some(before),
+                "{text:?}"
+            );
+            let text = text.replace("Title: t", "# t");
+            let (title, markdown) = parse_report(&text).unwrap();
+            let id = "r".into();
+            let item = Item::Report {
+                id,
+                title,
+                markdown,
+            };
+            assert_eq!(
+                words_before(&item, &text).as_deref(),
+                Some(before),
+                "{text:?}"
+            );
+        }
+        // One the agent handed over: said again in its answer, and not.
+        let item = made_plan("t", "# t\n1. a\n");
+        for (text, before) in [
+            ("Done.\n\n# t\n1. a", Some("Done.")),
+            ("I wrote a plan.", None),
+        ] {
+            assert_eq!(words_before(&item, text).as_deref(), before, "{text:?}");
+        }
+    }
+
+    fn made_plan(title: &str, markdown: &str) -> Item {
+        Item::Plan {
+            id: "p".into(),
+            title: title.into(),
+            markdown: markdown.into(),
+            state: PlanState::Ready,
+            missing_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_plan_has_a_title_line_and_a_section() {
+        for (text, is_plan) in [
+            ("Title: t\n\n## Problem\nx", true),
+            ("Done.\n\nTitle: t\r\n## Problem\r\nx", true),
+            ("```md\nTitle: t\n## Problem\nx\n```", true),
+            ("Yes, that path is right.", false),
+            ("Title: t\n\nNo section here.", false),
+            ("Title: t\n### Deeper\n##\n##tag", false),
+            ("## Problem\nx", false),
+            ("## Before\nTitle: t\nx", false),
+            ("Title: t\n```sh\n## a comment\n```", false),
+            ("Title: t\n```sh\n## a comment\n```\n## Problem", true),
+            ("Here:\n```md\nTitle: t\n```\n## Problem", false),
+            ("", false),
+        ] {
+            assert_eq!(has_plan_shape(text), is_plan, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn space_is_what_javascript_trims() {
+        assert_eq!(trim("\u{FEFF} \u{A0}\u{2028}a\u{3000}\t"), "a");
+        assert_eq!(trim("\u{85}a"), "\u{85}a");
+    }
+
+    // ---------------------------------------------------------------- paths
+
+    const TRACKED: [&str; 5] = [
+        "src/main.ts",
+        "src/features/plan/store.ts",
+        "docs/guide.md",
+        "Cargo.toml",
+        ".github/workflows/ci.yml",
+    ];
+
+    #[test]
+    fn only_paths_that_name_no_file_are_missing() {
+        for (body, missing) in [
+            (
+                "`src/main.ts` `main.ts` `plan/store.ts` `src/nope.ts` `docs` `docs/missing` \
+                 `feat/contact-form` `and/or` `.env` `.ts` `foo.ts`",
+                &["src/nope.ts", "docs/missing", "foo.ts"][..],
+            ),
+            (
+                "`src/main.ts:12` `src/main.ts#L5` `./src/main.ts` `/src/main.ts` \
+                 `src/gone.rs:3:4` `src/features/`",
+                &["src/gone.rs"],
+            ),
+            (
+                "- `src/new.ts` (create)\n- `src/also-missing.ts` (edit)\nUse `src/new.ts` later",
+                &["src/also-missing.ts"],
+            ),
+            (
+                "A renewed look at `src/renewed.ts`\nThis is NEW: `src/upper.ts`",
+                &["src/renewed.ts"],
+            ),
+            (
+                "`https://example.com/a.ts` `git show HEAD:src/x.ts` `../up/x.ts` `src/**/*.ts` \
+                 `(src/paren.ts)` `src/a b.ts`",
+                &["src/paren.ts"],
+            ),
+            (
+                "`x/y.ts` `x/y.ts` `z.py` `Z.PY`",
+                &["x/y.ts", "z.py", "Z.PY"],
+            ),
+            (
+                "`node.js` `v1.2.3` `package.json` `Cargo.lock` `a.b`",
+                &["node.js", "package.json", "Cargo.lock"],
+            ),
+            (
+                "`src/\nbroken.ts` then `src/ok-missing.ts`",
+                &["src/ok-missing.ts"],
+            ),
+            ("`n.ts` `src/MAIN.ts`", &["n.ts", "src/MAIN.ts"]),
+        ] {
+            assert_eq!(missing_paths(body, &TRACKED, &[]), missing, "{body:?}");
+        }
+        let long = |stem: usize| format!("`{}.ts`", "a".repeat(stem));
+        assert_eq!(missing_paths(&long(197), &TRACKED, &[]).len(), 1);
+        assert_eq!(missing_paths(&long(198), &TRACKED, &[]).len(), 0);
+
+        // A worktree, then its repository.
+        let unix = ["/home/me/trees/w#1", "/home/me/shop"];
+        let windows = ["C:\\trees\\w 1", "C:/Users/Me/shop"];
+        let unc = ["\\\\nas\\me\\shop"];
+        let on_mac = cfg!(target_os = "macos");
+        for (roots, body, missing) in [
+            (
+                &unix[..],
+                "`/home/me/shop/src/main.ts` `/home/me/trees/w#1/src/main.ts:12` `/home/me/shop` \
+                 `/home/me/shop/src/gone.ts:3` `/home/me/trees/w#1/docs/no.md#L5` \
+                 `/home/me/shop/src/features/`",
+                &["src/gone.ts", "docs/no.md"][..],
+            ),
+            // Nobody can say what is there.
+            (
+                &unix,
+                "`/etc/hosts.conf` `/home/me/shopping/src/gone.ts` `/src/gone.ts` `/gone.ts` \
+                 `/home/me/shop/../a.ts` `C:/Users/Me/shop/src/gone.ts` `C:\\gone.ts`",
+                &[],
+            ),
+            (
+                &unix,
+                "`/home/me/shop/src/later.ts` (new)\nThen `src/later.ts`",
+                &[],
+            ),
+            (
+                &windows,
+                "`C:/Users/Me/shop/src/main.ts` `c:\\users\\me\\SHOP\\src\\main.ts` \
+                 `C:\\trees\\w 1\\src\\main.ts:12` `C:\\Users\\Me\\shop\\src\\gone.ts:3` \
+                 `c:/trees/w 1/docs/no.md`",
+                &["src/gone.ts", "docs/no.md"],
+            ),
+            (
+                &windows,
+                "`D:/Users/Me/shop/src/gone.ts` `C:\\Users\\Me\\gone.ts` `/c/Users/Me/shop/gone.ts`",
+                &[],
+            ),
+            (
+                &unc,
+                "`\\\\NAS\\me\\shop\\src\\gone.ts` `\\\\nas\\me\\gone.ts`",
+                &["src/gone.ts"],
+            ),
+        ] {
+            let roots: Vec<String> = roots.iter().map(|root| root.to_string()).collect();
+            assert_eq!(missing_paths(body, &TRACKED, &roots), missing, "{body:?}");
+        }
+        let roots = unix.map(String::from);
+        let other_case = missing_paths("`/Home/me/Shop/src/gone.ts`", &TRACKED, &roots);
+        assert_eq!(!other_case.is_empty(), on_mac);
+    }
+
+    fn missing_of(item: Option<Item>) -> Vec<String> {
+        match item {
+            Some(Item::Plan { missing_paths, .. }) => missing_paths,
+            other => panic!("no plan: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plans_paths_are_checked_against_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &'static [&'static str]| async move {
+            run_git(repo.to_str(), args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+        };
+        git(&["init", "-q", "-b", "main"]).await;
+        std::fs::create_dir(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/main.ts"), "").unwrap();
+        std::fs::write(repo.join("untracked.ts"), "").unwrap();
+        git(&["add", "src/main.ts"]).await;
+
+        let text = "Title: t\n\nSee `src/main.ts`, `untracked.ts` and `src/gone.ts`.";
+        let item = from_final_text(Access::Plan, text, repo, repo, "turn/plan").await;
+        assert_eq!(
+            item,
+            Some(Item::Plan {
+                id: "turn/plan".into(),
+                title: "t".into(),
+                markdown: "See `src/main.ts`, `untracked.ts` and `src/gone.ts`.".into(),
+                state: PlanState::Ready,
+                missing_paths: vec!["untracked.ts".into(), "src/gone.ts".into()],
+            })
+        );
+
+        let sent = Item::Plan {
+            id: "p".into(),
+            title: "Plan".into(),
+            markdown: "`src/gone.ts`".into(),
+            state: PlanState::Draft,
+            missing_paths: vec!["stale".into()],
+        };
+        let Item::Plan {
+            id,
+            title,
+            state,
+            missing_paths,
+            ..
+        } = check_plan_paths(sent, repo, repo).await
+        else {
+            panic!("still a plan")
+        };
+        assert_eq!((&*id, &*title, state), ("p", "Plan", PlanState::Draft));
+        assert_eq!(missing_paths, ["src/gone.ts"]);
+
+        // By their whole paths, below its folder as it is or as the disk names it, and below the
+        // repository its folder is a worktree of.
+        let main = tempfile::tempdir().unwrap();
+        let real = dunce::canonicalize(repo).unwrap();
+        let mut text = "Title: t\n\nSee".to_string();
+        for root in [repo, &real, main.path()] {
+            for name in ["src/main.ts", "src/gone.ts"] {
+                text += &format!(" `{}`", root.join(name).display());
+            }
+        }
+        let item = from_final_text(Access::Plan, &text, repo, main.path(), "i").await;
+        assert_eq!(missing_of(item), ["src/gone.ts"]);
+
+        let text = "```yaml\ntitle: x\n```\nTitle: Real\n\n## P\nSee `src/gone.ts`";
+        let item = from_final_text(Access::Plan, text, repo, repo, "i").await;
+        let Some(Item::Plan {
+            title, markdown, ..
+        }) = &item
+        else {
+            panic!("no plan: {item:?}")
+        };
+        assert_eq!(title, "Real");
+        assert_eq!(markdown, "## P\nSee `src/gone.ts`");
+        assert_eq!(missing_of(item), ["src/gone.ts"]);
+    }
+
+    #[tokio::test]
+    async fn paths_are_compared_off_the_async_threads_and_a_panic_changes_nothing() {
+        let sent = Item::Plan {
+            id: "p".into(),
+            title: "Plan".into(),
+            markdown: "x".into(),
+            state: PlanState::Draft,
+            missing_paths: vec!["earlier".into()],
+        };
+        let here = std::thread::current().id();
+        let checked = with_missing_paths(sent.clone(), move || {
+            assert_ne!(std::thread::current().id(), here);
+            vec!["found".into()]
+        });
+        assert_eq!(missing_of(Some(checked.await)), ["found"]);
+        let checked = with_missing_paths(sent.clone(), || panic!("a comparison that fails"));
+        assert_eq!(checked.await, sent);
+    }
+
+    #[tokio::test]
+    async fn a_folder_without_a_repository_claims_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "Title: t\n\nSee `src/gone.ts`.";
+        let item = from_final_text(Access::Plan, text, dir.path(), dir.path(), "i").await;
+        assert_eq!(missing_of(item), [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn only_plan_and_research_turns_have_an_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "# Title\n\nbody";
+        for access in [Access::Edit, Access::Unknown] {
+            assert_eq!(
+                from_final_text(access, text, dir.path(), dir.path(), "i").await,
+                None
+            );
+        }
+        let report = Item::Report {
+            id: "i".into(),
+            title: "Title".into(),
+            markdown: text.into(),
+        };
+        let found = from_final_text(Access::Research, text, dir.path(), dir.path(), "i").await;
+        assert_eq!(found, Some(report.clone()));
+        assert_eq!(
+            check_plan_paths(report.clone(), dir.path(), dir.path()).await,
+            report
+        );
+    }
+}

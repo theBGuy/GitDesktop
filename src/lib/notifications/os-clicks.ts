@@ -82,7 +82,8 @@ const TARGET_READERS: {
       : null,
   "automation-result": ({ id }) =>
     isId(id) ? { type: "automation-result", id } : null,
-  agent: () => ({ type: "agent" }),
+  agent: ({ sessionId }) =>
+    absentOr(sessionId, isId) ? { type: "agent", sessionId } : null,
   repo: ({ tab }) => (absentOr(tab, isRepoTab) ? { type: "repo", tab } : null),
 };
 

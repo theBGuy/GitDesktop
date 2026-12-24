@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { createContext, use, useState } from "react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { type ForgeProvider, providerLabel } from "@/lib/git/types";
 import { linkPreviewOptions } from "@/lib/link-preview";
@@ -172,6 +172,10 @@ export function MarkdownRepoFileCard({
   );
 }
 
+/** False around text whose links must not be asked for by a hover: an address in it can
+ *  carry data out. */
+export const LinkPreviewContext = createContext(true);
+
 /**
  * What an external link opens, shown on hover or keyboard focus: the browser
  * status bar's answer (site and full URL) with no network at all, plus the
@@ -183,7 +187,8 @@ export function MarkdownRepoFileCard({
  */
 export function MarkdownLinkCard({ href }: { href: string }) {
   const isHttp = HTTP_SCHEME.test(href);
-  const previewsOn = useFetchLinkPreviews();
+  const isAllowed = use(LinkPreviewContext);
+  const previewsOn = useFetchLinkPreviews() && isAllowed;
   const { data, isFetching } = useQuery({
     ...linkPreviewOptions(href),
     // A `mailto:` addresses no page, and the setting is the user's standing

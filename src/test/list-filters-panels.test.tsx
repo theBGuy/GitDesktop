@@ -13,6 +13,7 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ActionsPanel } from "@/features/actions/ActionsPanel";
+import { AgentSidebar } from "@/features/agent/list/AgentSidebar";
 import { CodeTodosPanel } from "@/features/code-todos/CodeTodosPanel";
 import { useLocalRemoteFilter } from "@/features/conversations/useLocalRemoteFilter";
 import { useRemoteListFilter } from "@/features/conversations/useRemoteListFilter";
@@ -26,8 +27,6 @@ import { DependenciesCard } from "@/features/repository/insights/DependenciesCar
 import { InsightsBoard } from "@/features/repository/insights/InsightsBoard";
 import { TabPanel } from "@/features/repository/TabPanel";
 import { FindingsPanel } from "@/features/security-findings/FindingsPanel";
-import { SessionList } from "@/features/sessions/SessionList";
-import { type AgentSession, useSessionsStore } from "@/features/sessions/store";
 import { TagsPanel } from "@/features/tags/TagsPanel";
 import {
   forgeGlMrMergeState,
@@ -110,6 +109,10 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitListTags: vi.fn(),
   forgeReleaseList: vi.fn(),
 }));
+vi.mock(
+  "@/features/agent/api",
+  async () => (await import("./fixtures/agent/store-harness")).fakeApi,
+);
 vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
   listLocalPrs: vi.fn(),
@@ -2211,66 +2214,16 @@ describe("the Projects board keeps its archived toggle per tab", () => {
   });
 });
 
-describe("the agent session list keeps its tab and search per tab", () => {
-  const session = (id: string, repoPath: string, kept: boolean) =>
-    ({
-      id,
-      repoPath,
-      worktreePath: `${repoPath}/.wt/${id}`,
-      branch: `gd/session/${id}`,
-      base: "base0",
-      headHash: "head0",
-      claudeSessionId: id,
-      model: "",
-      effort: "",
-      isolation: "worktree",
-      agent: "claude",
-      kept,
-      turns: [],
-    }) as unknown as AgentSession;
-  beforeEach(() =>
-    useSessionsStore.setState({
-      sessions: [
-        session("a1", A, false),
-        session("a2", A, true),
-        session("b1", B, false),
-        session("b2", B, true),
-      ],
-    }),
-  );
-  afterEach(() => useSessionsStore.setState({ sessions: [] }));
-  const selected = (name: RegExp) =>
-    screen.getByRole("tab", { name }).getAttribute("aria-selected");
-
+describe("the agent session list keeps its search per tab", () => {
   covers("sessionsSearch");
   it("its search follows the tab", async () => {
-    renderLive((repo) => <SessionList repoPath={repo} />);
-    const label = "Search agent research, plans, and sessions";
-    await screen.findByRole("textbox", { name: label });
-    await textPerTab(
-      () => screen.findByRole<HTMLInputElement>("textbox", { name: label }),
-      "sessionsSearch",
-    );
-  });
-
-  covers("sessionsTab");
-  it("its Active/Kept tab follows the tab", async () => {
-    const user = userEvent.setup();
-    renderLive((repo) => <SessionList repoPath={repo} />);
-    await user.click(await screen.findByRole("tab", { name: /^Kept/ }));
-    expect(st().listFilters.sessionsTab).toBe("kept");
-
-    landOn(B);
-    expect(selected(/^Active/)).toBe("true");
-    await user.click(screen.getByRole("tab", { name: /^Kept/ }));
-
-    landOn(A);
-    expect(selected(/^Kept/)).toBe("true");
-    await user.click(screen.getByRole("tab", { name: /^Active/ }));
-
-    landOn(B);
-    expect(selected(/^Kept/)).toBe("true");
-    expect(saved.get(A)?.sessionsTab).toBe("active");
+    renderLive((repo) => <AgentSidebar repoPath={repo} />);
+    const box = () =>
+      screen.findByRole<HTMLInputElement>("textbox", {
+        name: "Search sessions",
+      });
+    await box();
+    await textPerTab(box, "sessionsSearch");
   });
 });
 

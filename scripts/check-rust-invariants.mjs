@@ -74,15 +74,16 @@
 //      tracked: let mut a = vec!["diff", "--numstat"]; a.push("-p"); passes K.
 //   L. test git spawns on the product timeout — in test code (a module gated
 //      `#[cfg(test)]` or `#[cfg(all(test, …))]`, or a fn gated
-//      `#[cfg(test)]`), a non-test fn that passes `DEFAULT_TIMEOUT`, or a test
-//      fn (closures in it included) that passes it as a direct argument of a
-//      plain spawn runner (`run_git`, `run_git_raw`, their input/env variants
-//      and the private `run_git_spawn`), inherits the product's 30 s spawn
-//      budget, which fails fixture steps on a loaded machine;
-//      `TEST_GIT_HANG_GUARD` (git/runner.rs, test builds only) is the hang
-//      guard. A test fn passing it to product code under test, the
-//      lock-taking, retrying or credential runner wrappers (git/runner.rs,
-//      git/remote/creds.rs) included, is not a site, and a runner-arm site
+//      `#[cfg(test)]`, or a file outOfLineTestFiles names), a non-test fn that
+//      passes `DEFAULT_TIMEOUT`, or a test fn (closures in it included) that
+//      passes it as a direct argument of a plain spawn runner (`run_git`,
+//      `run_git_raw`, their input/env variants and the private
+//      `run_git_spawn`), inherits the product's 30 s spawn budget, which
+//      fails fixture steps on a loaded machine; `TEST_GIT_HANG_GUARD`
+//      (git/runner.rs, test builds only) is the hang guard. A test fn
+//      passing it to product code under test, the lock-taking, retrying or
+//      credential runner wrappers (git/runner.rs, git/remote/creds.rs)
+//      included, is not a site, and a runner-arm site
 //      takes no allowlist row. A test attribute outside the code check L reads
 //      as test code fails the census test (testAttrsOutsideTestCode); the
 //      other blind spots print as its NOTE.
@@ -432,14 +433,14 @@ const STDERR_ONLY_ALLOWLIST = [
     rationale: "`grep` read — stdout is the match list, never a report",
   },
   {
-    file: "git/diff.rs",
-    fn: "git_diff_file",
-    rationale: "`diff` read — stdout is the patch being parsed",
+    file: "git/compare.rs",
+    fn: "git_range_file_diff",
+    rationale: "`diff --no-index` read — stdout is the patch being parsed",
   },
   {
     file: "git/diff.rs",
-    fn: "git_session_file_diff",
-    rationale: "`diff --no-index` read — stdout is the patch being parsed",
+    fn: "git_diff_file",
+    rationale: "`diff` read — stdout is the patch being parsed",
   },
   {
     file: "git/ops.rs",
@@ -457,6 +458,12 @@ const STDERR_ONLY_ALLOWLIST = [
     file: "git/todos.rs",
     fn: "git_todo_scan",
     rationale: "`grep` read — stdout is the match list, never a report",
+  },
+  {
+    file: "live/checkpoint.rs",
+    fn: "looked_everywhere",
+    rationale:
+      "`status` read — reached only with git's warning on stderr; stdout is the list of changes",
   },
 ];
 
@@ -510,12 +517,6 @@ const BARE_REV_ALLOWLIST = [
     fn: "git_branch_ahead",
     rationale:
       "takes revs as given on purpose: release notes hand it TAGS, which branch_first_rev would lose to a same-named branch",
-  },
-  {
-    file: "git/diff.rs",
-    fn: "git_session_file_diff",
-    rationale:
-      "`base` is the agent session's base commit sha (the worktree's `rev-parse HEAD` at creation)",
   },
   {
     file: "git/diff.rs",
@@ -1155,6 +1156,91 @@ export function testModuleSpans(text) {
     attr.lastIndex = close;
   }
   return spans;
+}
+
+const OUT_OF_LINE_MOD_RE = /\bmod\s+(?:r#)?\w+\s*;/;
+const MOD_DECL_RE = /\bmod\s+(?:r#(?=\w)|(?!r#))(\w+)\s*([;{])/g;
+const CRATE_ROOTS = new Set(["lib.rs", "main.rs"]);
+
+/** Every `mod x;` in `text`, as `{ name, under, gated, path }`: `under` lists the inline
+ *  modules around it, `gated` says an exact `#[cfg(test)]` covers it, and `path` that
+ *  a `path` attribute there, or on a module around it, moves its file. */
+function outOfLineModules(text) {
+  if (!OUT_OF_LINE_MOD_RE.test(text)) return [];
+  const { masked } = lexRust(text);
+  const inline = [];
+  const found = [];
+  for (const m of masked.matchAll(MOD_DECL_RE)) {
+    const [head, name, end] = m;
+    const attributes = fnAttributes(masked, m.index) ?? [];
+    const around = inline.filter((outer) => m.index < outer.close);
+    const mod = {
+      name,
+      under: around.map((outer) => outer.name),
+      gated:
+        around.some((outer) => outer.gated) ||
+        attributes.some((a) => CFG_TEST_RE.test(a)),
+      path:
+        around.some((outer) => outer.path) ||
+        attributes.some((a) => /\bpath=/.test(a)),
+    };
+    if (end === ";") {
+      found.push(mod);
+      continue;
+    }
+    const open = m.index + head.length - 1;
+    inline.push({ ...mod, close: open + 1 + braceBody(masked, open).length });
+  }
+  return found;
+}
+
+/** The files of `sources` (path under src-tauri/src to text) that only a test build
+ *  compiles: `mod x;` under an exact `#[cfg(test)]`, or any `mod x;` in such a file,
+ *  resolved as rustc does. One product declaration of a file keeps it product code. */
+export function outOfLineTestFiles(sources) {
+  const declarations = new Map();
+  for (const [file, text] of sources) {
+    const cut = file.lastIndexOf("/") + 1;
+    const base = file.slice(cut);
+    const ownDir =
+      base === "mod.rs" || CRATE_ROOTS.has(file)
+        ? file.slice(0, cut)
+        : `${file.slice(0, -".rs".length)}/`;
+    for (const { name, under, gated, path } of outOfLineModules(text)) {
+      if (path) continue;
+      const stem = ownDir + [...under, name].join("/");
+      const found = [`${stem}.rs`, `${stem}/mod.rs`].filter((f) =>
+        sources.has(f),
+      );
+      // Two files for one module is a compile error, so neither is trusted.
+      if (found.length !== 1) continue;
+      const by = declarations.get(found[0]) ?? [];
+      declarations.set(found[0], [...by, { file, gated }]);
+    }
+  }
+  const verdicts = new Map();
+  const testOnly = (file) => {
+    if (!verdicts.has(file)) {
+      verdicts.set(file, false);
+      const by = declarations.get(file) ?? [];
+      verdicts.set(
+        file,
+        by.length > 0 && by.every((d) => d.gated || testOnly(d.file)),
+      );
+    }
+    return verdicts.get(file);
+  };
+  return new Set([...declarations.keys()].filter(testOnly));
+}
+
+/** `sources` with each of those files put in the inline form, so every check answers for
+ *  it as for `#[cfg(test)] mod tests { … }`. Line numbers hold; an item on the file's
+ *  first line is attributed to `<top level>` by the checks that read a fn per line. */
+export function withTestFilesInline(sources) {
+  const out = new Map(sources);
+  for (const file of outOfLineTestFiles(sources))
+    out.set(file, `#[cfg(test)] mod tests {${sources.get(file)}\n}\n`);
+  return out;
 }
 
 /** Index of a char literal's closing quote at `i`, or -1 when the `'` opens a
@@ -2986,7 +3072,8 @@ export function checkMergeIgnoredGuard(
 // imports remain review concerns. Other types named TestRootOverride can match;
 // a reviewed allowlist rationale must establish why such a holder is private.
 
-// testModuleSpans misses #[cfg(all(unix, test))] and out-of-line `mod tests;` files.
+// testModuleSpans misses #[cfg(all(unix, test))]; an out-of-line `mod x;` file counts
+// only as outOfLineTestFiles reads it.
 // Exact quoted literals miss victims using "refs/heads/<name>" or larger literals
 // containing the marker branch name.
 
@@ -3007,16 +3094,19 @@ export const TEST_MARKER_ALLOWLIST = [];
 
 let testMarkerCorpus;
 
+/** Every source as `{ src }` or `{ error }`, read once. */
+function rustCorpus() {
+  testMarkerCorpus ??= new Map(
+    rustFiles(SRC).map((path) => [
+      relative(SRC, path).replace(/\\/g, "/"),
+      readRustSource(path),
+    ]),
+  );
+  return testMarkerCorpus;
+}
+
 function markerCorpus(file, src) {
-  if (!testMarkerCorpus) {
-    testMarkerCorpus = new Map(
-      rustFiles(SRC).map((path) => {
-        const rel = relative(SRC, path).replace(/\\/g, "/");
-        return [rel, rel === file ? { src } : readRustSource(path)];
-      }),
-    );
-  }
-  return Array.from(testMarkerCorpus, ([key, value]) =>
+  return Array.from(rustCorpus(), ([key, value]) =>
     key === file
       ? { file: key, src }
       : value.error === undefined
@@ -3615,7 +3705,7 @@ export const TEST_HANG_GUARD_ALLOWLIST = [
 ];
 
 export const TEST_HANG_GUARD_NOTE =
-  "Not seen: an alias (`use … DEFAULT_TIMEOUT as X`); a value bound to DEFAULT_TIMEOUT and passed to a helper by name; a helper delegating to product code that applies the budget; a nested fn inside a `#[cfg(test)]` fn outside any test module, methods of a `#[cfg(test)] impl` outside one, and `#[cfg(test)]` consts or statics outside one (all read as production); a helper outside any test module gated by a compound cfg that contains test (`#[cfg(all(test, unix))]`), read as production: a fn is test code only under an exact `#[cfg(test)]`, a module only under `#[cfg(test)]` or `#[cfg(all(test, …))]`; a fn outside any test module gated by an exact `#[cfg(test)]` whose signature holds a brace (`-> Foo<{ N }>`), whose body neither check L nor the census reads; a test module check L cannot read (gated `#[cfg(all(<x>, test))]` or `#[cfg(any(test, unix))]`, a gate spaced as `#[cfg (test)]` or `# [cfg(test)]`, a nested-bracket attribute between the gate and `mod`, `mod r#tests`, an inner `#![cfg(test)]` inside `mod tests {` (credited to the module's first fn only when that fn directly follows it), an out-of-line `mod tests;` file) fails the census test (testAttrsOutsideTestCode) as soon as it holds a test attribute check L does not read as test code, as does a bare `#[test]` fn outside any module, so what stays unseen there is a helper-only module under an unread gate (or one whose test fns each carry their own `#[cfg(test)]`, or an inner-gated module whose single test fn comes first); the census counts only an attribute whose last path segment is `test`, so a test spelled through `cfg_attr` (`#[cfg_attr(not(miri), test)]`) or by a test macro of another name (`#[rstest]`, `#[test_case(..)]`) is not counted; closure-form helpers inside test-fn bodies, except their direct runner calls; anywhere, a budget spelled other than the DEFAULT_TIMEOUT token (`Duration::from_secs(30)`, another constant), such as a `tokio::time::timeout` bound around a spawn; in a test fn, a DEFAULT_TIMEOUT that is not a direct argument of a plain spawn runner (product code under test keeps the product's budget on purpose), a lock-taking or retrying runner wrapper (`run_git_mutating*`, `run_git_config_write*`, `run_git_raw_index_retry`, `run_git_worktree_admin`, and git/remote/creds.rs's credential wrappers `run_git_with_creds_*` and `run_git_mutating_with_creds*`), read as product code under test, a budget bound to a local first (`let t = DEFAULT_TIMEOUT;`) and passed by name, a token nested inside another call among a runner's arguments (`run_git(.., f(DEFAULT_TIMEOUT))`), a token inside a block, if/match, struct-literal, array or tuple argument of a runner, a turbofish or parenthesized runner call (`run_git::<T>(…)`, `(run_git)(…)`), and a runner reached through a wrapper or an alias; and out of reach by design: a fn named by a non-ASCII name, which check L reads under the name's leading ASCII run (`h` for `fn hélper`), so no allowlist row can target it and a row for that run covers every helper read under it in the file; a name with no leading ASCII word character after any `r#` (`fn é`, `fn r#é`), which is `<unreadable>` directly in a test module and silent when nested in a test fn (except a direct runner argument, read as the test fn's) or gated `#[cfg(test)]` outside any module; a `macro_rules!` body defined outside test code and used by tests, and one allowlist row covers every same-named helper in its file. A raw identifier is read under its name without `r#` (`helper` for `fn r#helper`).";
+  "Not seen: an alias (`use … DEFAULT_TIMEOUT as X`); a value bound to DEFAULT_TIMEOUT and passed to a helper by name; a helper delegating to product code that applies the budget; a nested fn inside a `#[cfg(test)]` fn outside any test module, methods of a `#[cfg(test)] impl` outside one, and `#[cfg(test)]` consts or statics outside one (all read as production); a helper outside any test module gated by a compound cfg that contains test (`#[cfg(all(test, unix))]`), read as production: a fn is test code only under an exact `#[cfg(test)]`, a module only under `#[cfg(test)]` or `#[cfg(all(test, …))]`; a fn outside any test module gated by an exact `#[cfg(test)]` whose signature holds a brace (`-> Foo<{ N }>`), whose body neither check L nor the census reads; a test module check L cannot read (gated `#[cfg(all(<x>, test))]` or `#[cfg(any(test, unix))]`, a gate spaced as `#[cfg (test)]` or `# [cfg(test)]`, a nested-bracket attribute between the gate and `mod`, `mod r#tests`, an inner `#![cfg(test)]` inside `mod tests {` (credited to the module's first fn only when that fn directly follows it), an out-of-line `mod x;` file under any gate but an exact `#[cfg(test)]`, named by a `path` attribute or declared by no file) fails the census test (testAttrsOutsideTestCode) as soon as it holds a test attribute check L does not read as test code, as does a bare `#[test]` fn outside any module, so what stays unseen there is a helper-only module under an unread gate (or one whose test fns each carry their own `#[cfg(test)]`, or an inner-gated module whose single test fn comes first); the census counts only an attribute whose last path segment is `test`, so a test spelled through `cfg_attr` (`#[cfg_attr(not(miri), test)]`) or by a test macro of another name (`#[rstest]`, `#[test_case(..)]`) is not counted; closure-form helpers inside test-fn bodies, except their direct runner calls; anywhere, a budget spelled other than the DEFAULT_TIMEOUT token (`Duration::from_secs(30)`, another constant), such as a `tokio::time::timeout` bound around a spawn; in a test fn, a DEFAULT_TIMEOUT that is not a direct argument of a plain spawn runner (product code under test keeps the product's budget on purpose), a lock-taking or retrying runner wrapper (`run_git_mutating*`, `run_git_config_write*`, `run_git_raw_index_retry`, `run_git_worktree_admin`, and git/remote/creds.rs's credential wrappers `run_git_with_creds_*` and `run_git_mutating_with_creds*`), read as product code under test, a budget bound to a local first (`let t = DEFAULT_TIMEOUT;`) and passed by name, a token nested inside another call among a runner's arguments (`run_git(.., f(DEFAULT_TIMEOUT))`), a token inside a block, if/match, struct-literal, array or tuple argument of a runner, a turbofish or parenthesized runner call (`run_git::<T>(…)`, `(run_git)(…)`), and a runner reached through a wrapper or an alias; and out of reach by design: a fn named by a non-ASCII name, which check L reads under the name's leading ASCII run (`h` for `fn hélper`), so no allowlist row can target it and a row for that run covers every helper read under it in the file; a name with no leading ASCII word character after any `r#` (`fn é`, `fn r#é`), which is `<unreadable>` directly in a test module and silent when nested in a test fn (except a direct runner argument, read as the test fn's) or gated `#[cfg(test)]` outside any module; a `macro_rules!` body defined outside test code and used by tests, and one allowlist row covers every same-named helper in its file. A raw identifier is read under its name without `r#` (`helper` for `fn r#helper`).";
 
 const TEST_HANG_GUARD_FIX =
   "check L: a test helper's git spawn budget is a hang guard — pass " +
@@ -4350,17 +4440,20 @@ function main() {
     branchDelete,
   ];
 
-  const files = rustFiles(SRC);
-  reportEmptyGhScope(
-    CHECKS,
-    files.map((path) => relative(SRC, path).replace(/\\/g, "/")),
+  // The read normalises CRLF: on Windows a git checkout materialises these files
+  // with CRLF, and a trailing `\r` would leak into every reported line.
+  const corpus = rustCorpus();
+  const files = [...corpus.keys()];
+  reportEmptyGhScope(CHECKS, files);
+  const sources = withTestFilesInline(
+    new Map(
+      [...corpus]
+        .filter(([, read]) => read.error === undefined)
+        .map(([rel, read]) => [rel, read.src]),
+    ),
   );
   const refused = [];
-  for (const path of files) {
-    // The read normalises CRLF: on Windows a git checkout materialises these files
-    // with CRLF, and a trailing `\r` would leak into every reported line.
-    const rel = relative(SRC, path).replace(/\\/g, "/");
-    const read = testMarkerCorpus?.get(rel) ?? readRustSource(path);
+  for (const [rel, read] of corpus) {
     if (read.error !== undefined) {
       refused.push({
         file: rel,
@@ -4371,7 +4464,7 @@ function main() {
       });
       continue;
     }
-    const src = read.src;
+    const src = sources.get(rel);
     const lines = src.split("\n");
     for (const check of CHECKS) check.run(rel, src, lines, check.hits);
   }

@@ -402,8 +402,10 @@ async fn discard_session_base(
 /// Removes an ended Antigravity session's base folder and refuses the session's turns from
 /// now on. Only an invalid id is an error; an unknown app data folder or a removal that
 /// still fails after its retry is not.
-#[tauri::command]
-pub async fn agent_host_home_cleanup(app: tauri::AppHandle, session_id: String) -> AppResult<()> {
+pub(crate) async fn agent_host_home_cleanup(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> AppResult<()> {
     crate::sessions::validate_id(&session_id)?;
     match app.path().app_local_data_dir() {
         Ok(root) => discard_session_base(discarded_sessions(), &root, &session_id).await?,

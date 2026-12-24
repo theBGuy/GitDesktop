@@ -175,13 +175,14 @@ describe("Settings in-panel anchor", () => {
     const seenAtScroll: boolean[] = [];
     scrollIntoView.mockImplementation(() => {
       seenAtScroll.push(
-        document.body.textContent?.includes("runs start on Codex") ?? false,
+        document.body.textContent?.includes("New sessions start on Codex") ??
+          false,
       );
     });
     mount(structuredClone(stored));
     act(() => st().openSettings("ai", "agent-sandbox"));
     const el = await region();
-    await screen.findByText(/runs start on Codex/);
+    await screen.findByText(/New sessions start on Codex/);
     expect(scrollsOf(el)).toBe(1);
     expect(seenAtScroll).toEqual([true]);
     expect(document.activeElement).toBe(el);

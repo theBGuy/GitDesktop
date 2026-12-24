@@ -48,6 +48,10 @@ const h = vi.hoisted(() => ({ reviews: [] as ReviewTask[] }));
 
 // The carry suite's mock set: git reads, settings and plugin stores, and the
 // dock's open claim without the app's repo-shell warm-up.
+// Its store reads the disk as soon as it loads.
+vi.mock("@/features/agent/agentNumber", () => ({
+  useAgentNumbers: { getState: () => ({ ensure: () => undefined }) },
+}));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   pathIsDir: vi.fn(async () => false),
