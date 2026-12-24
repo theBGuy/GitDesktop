@@ -464,10 +464,15 @@ export function createEditorKeep() {
           ids.push(r.id);
       return ids;
     },
-    /** The line composer's record, claimed or handed over. */
-    widgetRecord(): { side: Side; line: number } | null {
+    /** The line composer's record, claimed or handed over: the live one, whose
+     *  text is the composer's as typed. */
+    widgetRecord(): KeptToken | null {
       const r = records.get(WIDGET_KEY);
       return r === undefined || r.state === "released" ? null : r;
+    },
+    /** Whether `widgetRecord` answers one, read in render. */
+    widgetOpen(_version: number): boolean {
+      return this.widgetRecord() !== null;
     },
     /** Whether new rows of the same record may go through now: every claimed
      *  or handed-over record is placed in them, none is mid-submit, and every

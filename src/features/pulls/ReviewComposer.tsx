@@ -8,7 +8,10 @@ import {
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { MarkdownEditor } from "@/components/markdown-editor";
-import { useDiscardGuard } from "@/components/use-discard-guard";
+import {
+  ADDING_DISCARD_BODY,
+  useDiscardGuard,
+} from "@/components/use-discard-guard";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import {
   LINE_COMPOSER_KEEP_ID,
@@ -40,9 +43,6 @@ export const OFF_PATCH_REVIEW_REASON: Record<"line" | "range", string> = {
 
 /** Why the composer's controls hold while its own add runs. */
 export const ADD_PENDING_REASON = "Adding your comment…";
-/** The discard prompt's body while the comment's add to the review runs. */
-const ADDING_DISCARD_BODY =
-  "It's already being added to your review and will still be added. If that fails, this comment won't come back.";
 
 export interface ReviewComposerProps {
   repoPath: string;

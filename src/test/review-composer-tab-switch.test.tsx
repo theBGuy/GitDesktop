@@ -23,6 +23,7 @@ import {
   vi,
 } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
+import { ADDING_DISCARD_BODY } from "@/components/use-discard-guard";
 import { DIFF_MEGA_LINE_CHARS } from "@/features/diff/cap-diff";
 import { GitDiffView, type LineWidget } from "@/features/diff/DiffSurface";
 import { useDiffRowsHeld } from "@/features/diff/editor-keep";
@@ -34,8 +35,11 @@ import { type ReviewDraft, useReviewDrafts } from "@/lib/pulls/review-drafts";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
+import { useConfirm } from "@/lib/stores/confirm";
 import { toastError } from "@/lib/toast";
 import { stubCanvas } from "./canvas-stub";
+import { holdExitAnimations } from "./hold-exit-animations";
+import { watchedNodes } from "./watched-nodes";
 
 type Side = "old" | "new";
 type Layout = "unified" | "split";
@@ -287,24 +291,6 @@ function diff({
   );
 }
 
-/** Follows the mutation observers from here on; answers the nodes they watch.
- *  A diff watches its root for as long as its state holds it. */
-function watchedNodes() {
-  const live = new Map<MutationObserver, Node>();
-  const { observe, disconnect } = MutationObserver.prototype;
-  const { prototype } = MutationObserver;
-  prototype.observe = function (node, options) {
-    live.set(this, node);
-    observe.call(this, node, options);
-  };
-  prototype.disconnect = function () {
-    live.delete(this);
-    disconnect.call(this);
-  };
-  onTestFinished(() => void Object.assign(prototype, { observe, disconnect }));
-  return () => [...live.values()];
-}
-
 /** Runs what React and settled promises have queued; waits for no timer. */
 const flush = () => act(async () => undefined);
 
@@ -397,6 +383,19 @@ const expectComposers = (...lines: string[]) =>
 const box = () => screen.getByRole<HTMLTextAreaElement>("textbox");
 const button = (name: string) => screen.getByRole("button", { name });
 const add = () => button("Add to review");
+/** The open composer's text, also while a prompt covers the page. */
+const written = () =>
+  document.querySelector<HTMLTextAreaElement>(
+    'textarea[aria-label^="Comment on "]',
+  )?.value ?? null;
+const prompts = () => screen.queryAllByRole("dialog");
+/** Answers the discard prompt, and waits until it has gone. */
+async function answer(name: "Keep editing" | "Discard comment") {
+  fireEvent.click(button(name));
+  await waitFor(() => expect(prompts()).toEqual([]));
+  // A confirmed discard acts a task after the prompt has gone.
+  await act(() => new Promise((resolve) => setTimeout(resolve, 5)));
+}
 const listed = () =>
   [...document.querySelectorAll('[aria-label="Drafts"] li')].map(
     (el) => el.textContent,
@@ -524,6 +523,7 @@ describe("an add to the review across a tab switch", () => {
       const show = await mount();
       const { user, land } = await sendHeld();
       await press(3);
+      await answer("Discard comment");
       expect(composers()).toEqual([named("Line 3")]);
       await user.type(box(), "another");
       if (hides) await show({ active: false });
@@ -1311,6 +1311,372 @@ describe("an open comment's lines", () => {
     expect(composers()).toEqual([named("Line 3")]);
   });
 
+  // --- A "+" while a comment is being written ------------------------------
+
+  const type = (text: string) =>
+    fireEvent.change(box(), { target: { value: text } });
+
+  interface InRange {
+    layout: Layout;
+    side: Side;
+    on: [number, Side];
+    others: [number, Side][];
+  }
+  const IN_RANGE: InRange[] = [
+    {
+      layout: "unified",
+      side: "new",
+      on: [3, "new"],
+      others: [
+        [4, "new"],
+        [2, "new"],
+      ],
+    },
+    {
+      layout: "split",
+      side: "new",
+      on: [3, "new"],
+      others: [
+        [4, "new"],
+        [2, "new"],
+      ],
+    },
+    {
+      layout: "split",
+      side: "old",
+      on: [3, "old"],
+      others: [
+        [4, "old"],
+        [2, "old"],
+      ],
+    },
+    // A unified "+" names old lines 3 and 4 by their new numbers, 4 and 5; old
+    // line 2 is a deleted one, with no other name.
+    {
+      layout: "unified",
+      side: "old",
+      on: [4, "new"],
+      others: [
+        [5, "new"],
+        [2, "old"],
+      ],
+    },
+    {
+      layout: "unified",
+      side: "old",
+      on: [2, "old"],
+      others: [
+        [5, "new"],
+        [4, "new"],
+      ],
+    },
+  ];
+  it.each(IN_RANGE)(
+    "$layout, $side side, opened on $on: a + on another line of its range keeps the text and asks nothing",
+    async ({ layout, side, on, others }) => {
+      await mount({ layout, text: side === "old" ? SHIFTED : TEXT });
+      await drag(2, 4, side);
+      await press(...on);
+      type("mine");
+      const field = box();
+      const drawn = lit();
+      expect(drawn).not.toEqual([]);
+      const pressOthers = async () => {
+        for (const other of others) {
+          await press(...other);
+          expect(written()).toBe("mine");
+          expect(prompts()).toEqual([]);
+          expect(composers()).toEqual([named("Lines 2–4")]);
+          expect(box()).toBe(field);
+          expectUnder(...on);
+          expect(lit()).toEqual(drawn);
+        }
+      };
+      await pressOthers();
+      // So does one once the same lines are dragged again.
+      await drag(2, 4, side);
+      await pressOthers();
+    },
+  );
+
+  describe.each<Layout>(["unified", "split"])(
+    "%s: a + on a line of another comment",
+    (layout) => {
+      /** Presses "+" as a mouse does: the browser then focuses the button. */
+      async function click(line: number) {
+        fireEvent.mouseOver(gutter(line));
+        await userEvent.setup({ pointerEventsCheck: 0 }).pointer({
+          keys: "[MouseLeft]",
+          target: gutter(line).querySelector(".diff-add-widget") as HTMLElement,
+        });
+        await flush();
+      }
+
+      it("asks, and the box, its text and a newer drag stay until the answer", async () => {
+        await mount({ layout });
+        await press(3);
+        type("mine");
+        const field = box();
+        await drag(5, 6);
+        const expectKept = () => {
+          expect(written()).toBe("mine");
+          expect(composers()).toEqual([named("Line 3")]);
+          expect(field).toBeInTheDocument();
+          expectUnder(3);
+          expect(marked()).toEqual([5, 6]);
+        };
+        // The prompt takes focus a frame after it opens, and hands back only
+        // what it took.
+        const promptFocused = () =>
+          waitFor(() =>
+            expect(prompts()[0]?.contains(document.activeElement)).toBe(true),
+          );
+        // Focus the press finds elsewhere still ends in the text field.
+        button("Cancel").focus();
+        await click(1);
+        expectKept();
+        expect(prompts()).toHaveLength(1);
+        expect(prompts()[0]).toHaveTextContent("Discard this comment?");
+        expect(prompts()[0]).toHaveTextContent(
+          "What you've written will be lost.",
+        );
+        await promptFocused();
+        await answer("Keep editing");
+        await waitFor(() => expect(field).toHaveFocus());
+        expectKept();
+        await click(1);
+        await promptFocused();
+        await answer("Discard comment");
+        expect(composers()).toEqual([named("Line 1")]);
+        expect(box()).toHaveValue("");
+        expect(box()).toHaveFocus();
+        expectUnder(1);
+        expect(marked()).toEqual([]);
+        // The next press finds an empty box.
+        await click(6);
+        expect(prompts()).toEqual([]);
+        expect(composers()).toEqual([named("Line 6")]);
+      });
+
+      it("pressed again as the prompt closes: asks again after Keep editing, and takes the later line after Discard comment", async () => {
+        await mount({ layout });
+        await press(3);
+        type("mine");
+        await press(1);
+        fireEvent.click(button("Keep editing"));
+        await flush();
+        await press(5);
+        await waitFor(() => expect(prompts()).toHaveLength(1));
+        expect(composers()).toEqual([named("Line 3")]);
+        expect(written()).toBe("mine");
+        const exit = holdExitAnimations();
+        fireEvent.click(button("Discard comment"));
+        await flush();
+        await press(6);
+        expect(composers()).toEqual([named("Line 3")]);
+        await act(async () => exit.release());
+        await expectComposers("Line 6");
+        await waitFor(() => expect(prompts()).toEqual([]));
+        expect(box()).toHaveValue("");
+        expectUnder(6);
+      });
+
+      it("inside a newer drag, a confirmed discard opens on that range", async () => {
+        await mount({ layout });
+        await press(1);
+        type("mine");
+        await drag(3, 5);
+        await press(4);
+        expect(marked()).toEqual([3, 4, 5]);
+        expect(composers()).toEqual([named("Line 1")]);
+        await answer("Discard comment");
+        expect(composers()).toEqual([named("Lines 3–5")]);
+        expect(box()).toHaveValue("");
+        expectUnder(4);
+        expect(marked()).toEqual([3, 4, 5]);
+        type("theirs");
+        fireEvent.click(add());
+        await expectListed("theirs");
+        expect(stored()).toEqual([
+          expect.objectContaining({ startLine: 3, line: 5, side: "new" }),
+        ]);
+      });
+
+      it.each(["", " \n  "])(
+        "moves a box holding %j at once, asking nothing",
+        async (text) => {
+          await mount({ layout });
+          await press(3);
+          type(text);
+          await press(5);
+          expect(prompts()).toEqual([]);
+          expect(composers()).toEqual([named("Line 5")]);
+          expect(box()).toHaveValue("");
+        },
+      );
+
+      it("says an add still running goes on, and closes with the box once it lands", async () => {
+        await mount({ layout });
+        const { land } = await sendHeld();
+        await press(3);
+        expect(prompts()).toHaveLength(1);
+        expect(prompts()[0]).toHaveTextContent(ADDING_DISCARD_BODY);
+        expect(composers()).toEqual([named("Line 5")]);
+        await land();
+        await waitFor(() => expect(prompts()).toEqual([]));
+        await flush();
+        expect(composers()).toEqual([]);
+        expect(marked()).toEqual([]);
+        expect(stored()).toHaveLength(1);
+      });
+
+      const other = layout === "split" ? "unified" : "split";
+      const REPLACED = [
+        { by: "a new build of the rows", next: { layout, text: NEXT } },
+        { by: "a layout switch", next: { layout: other } },
+      ] as const;
+      const expectReplaced = (next: Shown) =>
+        next.text === undefined
+          ? waitFor(() => expect(drawnLayout()).toBe(next.layout))
+          : expectDrawn("other 1");
+      /** The question went, the box did not, and the next "+" asks afresh. */
+      async function expectWithdrawn() {
+        await waitFor(() => expect(prompts()).toEqual([]));
+        await flush();
+        expect(composers()).toEqual([named("Line 5")]);
+        expect(box()).toHaveValue("mine");
+        expectUnder(5);
+        await press(6);
+        expect(prompts()).toHaveLength(1);
+        expect(written()).toBe("mine");
+        await answer("Discard comment");
+        expect(composers()).toEqual([named("Line 6")]);
+        expect(box()).toHaveValue("");
+        expectUnder(6);
+      }
+
+      it.each(REPLACED)(
+        "$by withdraws the prompt, and keeps the box",
+        async ({ next }) => {
+          const show = await mount({ layout });
+          await press(5);
+          type("mine");
+          await press(3);
+          expect(prompts()).toHaveLength(1);
+          await show(next);
+          await expectReplaced(next);
+          await expectWithdrawn();
+        },
+      );
+
+      it.each(REPLACED)(
+        "$by while a confirmed prompt still closes voids the answer, also for a + pressed since",
+        async ({ next }) => {
+          const show = await mount({ layout });
+          await press(5);
+          type("mine");
+          await press(3);
+          const exit = holdExitAnimations();
+          fireEvent.click(button("Discard comment"));
+          await flush();
+          await show(next);
+          await expectReplaced(next);
+          await press(1);
+          expect(composers()).toEqual([named("Line 5")]);
+          expect(written()).toBe("mine");
+          await act(async () => exit.release());
+          await answer("Keep editing");
+          await expectWithdrawn();
+        },
+      );
+
+      it("another pull request's rows of the same text withdraw the prompt", async () => {
+        const show = await mount({ layout });
+        await press(5);
+        type("mine");
+        await press(3);
+        expect(prompts()).toHaveLength(1);
+        await show({ layout, scope: "pr-8", number: 8 });
+        await waitFor(() => expect(prompts()).toEqual([]));
+        await flush();
+        expect(composers()).toEqual([]);
+      });
+
+      it("a tab hidden under the prompt withdraws it, and keeps the box", async () => {
+        const show = await mount({ layout });
+        await press(5);
+        type("mine");
+        await press(3);
+        await show({ layout, active: false });
+        await waitFor(() => expect(prompts()).toEqual([]));
+        await show({ layout });
+        expect(composers()).toEqual([named("Line 5")]);
+        expect(box()).toHaveValue("mine");
+      });
+
+      it("shows one prompt when the composer's own is up", async () => {
+        await mount({ layout });
+        await press(5);
+        type("mine");
+        fireEvent.keyDown(box(), { key: "Escape" });
+        await flush();
+        expect(prompts()).toHaveLength(1);
+        const own = useConfirm.getState().request;
+        expect(own).not.toBeNull();
+        await press(3);
+        expect(prompts()).toHaveLength(1);
+        // The answer below is to the "+", not to the composer's own question.
+        expect(useConfirm.getState().request).not.toBeNull();
+        expect(useConfirm.getState().request).not.toBe(own);
+        expect(composers()).toEqual([named("Line 5")]);
+        expect(written()).toBe("mine");
+        await answer("Discard comment");
+        expect(composers()).toEqual([named("Line 3")]);
+        expect(box()).toHaveValue("");
+      });
+    },
+  );
+
+  it("a + on a shared row's other side, then unified under the prompt: the old side's comment stays whole", async () => {
+    const show = await mount({ layout: "split" });
+    await drag(2, 4, "old");
+    await press(3, "old");
+    type("mine");
+    await press(3, "new");
+    expect(prompts()).toHaveLength(1);
+    await show({ layout: "unified" });
+    await waitFor(() => expect(drawnLayout()).toBe("unified"));
+    await waitFor(() => expect(prompts()).toEqual([]));
+    await flush();
+    expect(composers()).toEqual([named("Lines 2–4")]);
+    expect(box()).toHaveValue("mine");
+    expectUnder(3);
+    expect(lit()).toEqual(["2/-", "3/3", "4/4"]);
+    fireEvent.click(add());
+    await expectListed("mine");
+    expect(stored()).toEqual([
+      expect.objectContaining({ startLine: 2, line: 4, side: "old" }),
+    ]);
+  });
+
+  it.each<Layout>(["unified", "split"])(
+    "%s: a drag still held as another pull request's rows of the same text come selects nothing there",
+    async (layout) => {
+      const show = await mount({ layout });
+      const line = gutter(3);
+      fireEvent.mouseDown(gutter(2));
+      fireEvent.mouseOver(gutter(4));
+      await show({ layout, scope: "pr-8", number: 8 });
+      // The same view: only the record moved.
+      expect(gutter(3)).toBe(line);
+      fireEvent.mouseUp(document);
+      await flush();
+      expect(marked()).toEqual([]);
+      await press(3);
+      expect(composers()).toEqual([named("Line 3")]);
+    },
+  );
+
   // --- Scripted sequences against a model ---------------------------------
 
   interface Range {
@@ -1419,19 +1785,32 @@ describe("an open comment's lines", () => {
     }
     async function plus(target: { side: Side; line: number }) {
       done.push(`+ on ${target.side} ${target.line}`);
-      await press(target.line, target.side);
       const { open } = model;
-      if (open !== null && across(target, open.side) === open.line) return;
-      const range = highlighted(model);
-      const text = `note ${++notes}`;
-      model.open = {
-        ...target,
-        range:
-          range !== null && holds(range, across(target, range.side))
-            ? range
-            : { side: target.side, from: target.line, to: target.line },
-        text,
-      };
+      const lines = highlighted(model);
+      const range =
+        lines !== null && holds(lines, across(target, lines.side))
+          ? lines
+          : { side: target.side, from: target.line, to: target.line };
+      await press(target.line, target.side);
+      const same =
+        open !== null &&
+        (across(target, open.side) === open.line ||
+          labelOf(range) + range.side ===
+            labelOf(open.range) + open.range.side);
+      const asks = open !== null && !same && open.text.trim() !== "";
+      const at = `seed ${seed}, ${start}: ${done.join(", ")}`;
+      expect(prompts(), at).toHaveLength(asks ? 1 : 0);
+      if (same) return;
+      if (asks) {
+        expect(written(), at).toBe(open.text);
+        const keeps = random() < 0.5;
+        done.push(keeps ? "keep" : "discard");
+        await answer(keeps ? "Keep editing" : "Discard comment");
+        if (keeps) return;
+      }
+      expect(written(), at).toBe("");
+      const text = pick([`note ${++notes}`, `note ${notes}`, "", "  "]);
+      model.open = { ...target, range, text };
       model.selected = null;
       fireEvent.change(box(), { target: { value: text } });
       field = box();
@@ -1549,9 +1928,10 @@ describe("an open comment's lines", () => {
     }
 
     if (model.open === null) await plus(at(4, pick(["old", "new"])));
-    const { range, text } = model.open as unknown as NonNullable<Model["open"]>;
+    const { range } = model.open as unknown as NonNullable<Model["open"]>;
+    fireEvent.change(box(), { target: { value: "sent" } });
     fireEvent.click(add());
-    await expectListed(text);
+    await expectListed("sent");
     const [draft] = stored();
     expect(
       [draft.side, draft.startLine, draft.line],

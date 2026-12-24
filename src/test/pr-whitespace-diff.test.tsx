@@ -62,6 +62,7 @@ import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useHideWhitespace } from "@/lib/settings/hide-whitespace";
 import { settingsKeys } from "@/lib/settings/queries";
 import { stubCanvas } from "./canvas-stub";
+import { watchedNodes } from "./watched-nodes";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -310,24 +311,6 @@ describe("a slot without a repo under the mode (C10)", () => {
     hook.unmount();
   });
 });
-
-/** Follows the mutation observers from here on; answers the nodes they watch.
- *  A diff watches its root for as long as its state holds it. */
-function watchedNodes() {
-  const live = new Map<MutationObserver, Node>();
-  const { observe, disconnect } = MutationObserver.prototype;
-  const { prototype } = MutationObserver;
-  prototype.observe = function (node, options) {
-    live.set(this, node);
-    observe.call(this, node, options);
-  };
-  prototype.disconnect = function () {
-    live.delete(this);
-    disconnect.call(this);
-  };
-  onTestFinished(() => void Object.assign(prototype, { observe, disconnect }));
-  return () => [...live.values()];
-}
 
 describe("a slot with an editor open, across a tab switch", () => {
   const plain: FileDiff = {
@@ -974,6 +957,8 @@ describe("the PR commit view under the mode (a commit this clone lacks)", () => 
     expect(held).toHaveAccessibleDescription(OFF_PATCH);
     await user.click(held);
     expect(forgeCommitCommentCreate).not.toHaveBeenCalled();
+    // Emptied, the box closes without asking.
+    await user.clear(offEditor);
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     // Line 23 is in the forge hunk: it posts where the forge section has it.
     openComposerAt(23);

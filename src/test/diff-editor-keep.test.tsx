@@ -480,7 +480,8 @@ describe("in-diff editors across a layout swap", () => {
   it("A1-17 (i): a widget moved to another line replaces the record", async () => {
     const user = userEvent.setup();
     const { rerender } = render(view({ narrow: true }));
-    await user.type(await openComposer(2), "two");
+    // Blank, so the widget moves without asking.
+    await user.type(await openComposer(2), "  ");
     const five = await openComposer(5);
     await user.type(five, "five");
     expect(composer(2)).toBeNull();
@@ -1413,6 +1414,45 @@ describe("open coverage: held rows, History, the line anchor, ranges", () => {
     expect(writes.commit).toHaveBeenCalledWith(
       expect.objectContaining({ body: "sent", line: 2, path: PATH }),
     );
+  });
+
+  it("CommitLineComposer: a + on another line asks before its text goes", async () => {
+    const user = userEvent.setup();
+    render(
+      <>
+        {view({
+          narrow: true,
+          scope: SCOPE,
+          anchors: [],
+          lineWidget: commitWidgetFor(TEXT),
+        })}
+        <ConfirmDialogHost />
+      </>,
+    );
+    const box = await openComposer(2, COMMIT_BOX);
+    await user.type(box, "half a thought");
+    const pressFive = async () => {
+      const num = await gutter(5);
+      fireEvent.mouseOver(num);
+      fireEvent.mouseDown(num.querySelector(".diff-add-widget") as HTMLElement);
+    };
+    await pressFive();
+    await user.click(
+      await screen.findByRole("button", { name: "Keep editing" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(commitBox()).toBe(box);
+    expect(box).toHaveValue("half a thought");
+    await pressFive();
+    await user.click(
+      await screen.findByRole("button", { name: "Discard comment" }),
+    );
+    expect(
+      await screen.findByRole("textbox", {
+        name: `Comment on Line 5 · ${PATH}`,
+      }),
+    ).toHaveValue("");
+    expect(commitBox()).toBeNull();
   });
 
   it("A1-13: History's shape (revisions, no repo): a rebuild keeping the line restores its CommitLineComposer", async () => {

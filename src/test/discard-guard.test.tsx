@@ -33,6 +33,7 @@ import {
   useTextBaseline,
 } from "@/components/use-discard-guard";
 import { useConfirm } from "@/lib/stores/confirm";
+import { holdExitAnimations } from "./hold-exit-animations";
 
 type DialogDetails = Parameters<DiscardGuard["onOpenChange"]>[1];
 
@@ -1194,5 +1195,108 @@ describe("ConfirmDialog", () => {
     act(() => keep.focus());
     await userEvent.setup().keyboard("{Enter}");
     await waitFor(() => expect(answered).toBe(false));
+  });
+});
+
+describe("abandon", () => {
+  const press = (name: string) =>
+    fireEvent.click(
+      within(promptDialog() as HTMLElement).getByRole("button", { name }),
+    );
+  async function asking() {
+    const view = renderHost();
+    await openHost(view.user);
+    await view.user.type(body(), "Half a thought");
+    act(() => view.controls.guard?.requestClose());
+    await waitFor(() => expect(promptDialog()).not.toBeNull());
+    return view;
+  }
+  /** Outlasts the task a confirmed discard closes in. */
+  const later = () =>
+    act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  async function expectAsksAgain({
+    controls,
+    onOpenChange,
+  }: Awaited<ReturnType<typeof asking>>) {
+    await later();
+    expect(closedWith(onOpenChange)).toHaveLength(0);
+    expect(body().value).toBe("Half a thought");
+    act(() => controls.guard?.requestClose());
+    await waitFor(() => expect(promptDialog()).not.toBeNull());
+    press("Discard draft");
+    await waitFor(() => expect(hostDialog()).toBeNull());
+    expect(closedWith(onOpenChange)).toEqual([[false, undefined]]);
+  }
+
+  it("withdraws the live prompt, closes nothing, and asks again", async () => {
+    const view = await asking();
+    act(() => view.controls.guard?.abandon());
+    expect(useConfirm.getState().request).toBeNull();
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    await expectAsksAgain(view);
+  });
+
+  // Control: drop the session bump; the answer still closes.
+  it("voids an answer given in the same task", async () => {
+    const view = await asking();
+    act(() => {
+      useConfirm.getState().answer(true);
+      view.controls.guard?.abandon();
+    });
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    await expectAsksAgain(view);
+  });
+
+  // Control: keep `pending`; requestClose stays blocked by the dropped answer.
+  it("drops a confirmed discard whose prompt is still closing", async () => {
+    const view = await asking();
+    const exit = holdExitAnimations();
+    press("Discard draft");
+    await act(async () => undefined);
+    act(() => view.controls.guard?.abandon());
+    act(() => view.controls.guard?.requestClose());
+    expect(useConfirm.getState().request).not.toBeNull();
+    await act(async () => exit.release());
+    await waitFor(() => expect(promptDialog()).not.toBeNull());
+    press("Keep editing");
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    await expectAsksAgain(view);
+  });
+
+  it("drops a confirmed discard whose prompt has closed, before its task runs", async () => {
+    const view = await asking();
+    const exit = holdExitAnimations();
+    press("Discard draft");
+    await act(async () => undefined);
+    // The close is a task away once the store hears the prompt has gone.
+    act(() => {
+      useConfirm.getState().noteCloseCompleted();
+      view.controls.guard?.abandon();
+    });
+    await act(async () => exit.release());
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    await expectAsksAgain(view);
+  });
+
+  it("leaves another caller's prompt alone", async () => {
+    const { user, controls, onOpenChange } = renderHost();
+    await openHost(user);
+    await user.type(body(), "Half a thought");
+    let answered: boolean | null = null;
+    act(() => {
+      void useConfirm
+        .getState()
+        .ask({ title: "Other", body: "Body.", confirmLabel: "Go" })
+        .then((ok) => {
+          answered = ok;
+        });
+    });
+    const other = useConfirm.getState().request;
+    act(() => controls.guard?.abandon());
+    await later();
+    expect(useConfirm.getState().request).toBe(other);
+    expect(answered).toBeNull();
+    expect(closedWith(onOpenChange)).toHaveLength(0);
+    act(() => useConfirm.getState().answer(false));
   });
 });

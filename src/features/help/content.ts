@@ -2371,32 +2371,33 @@ A line comment on a commit's diff (in **History** or a pull request's **Commits*
 review comment on a pull request's **Files** tab, a Bitbucket pull request task and a Jira
 worklog edit ask on {{key:escape}} or **Cancel**; editing a comment you've posted or a
 pending review comment, a reply in a review thread or a discussion{{ai}}, and a trim of a
-previous AI review{{/ai}} ask on **Cancel**. Choosing another task's **Edit…** or another
-comment's **Reply**{{ai}}, opening another previous review over a trim, or pressing **Set
-up AI to generate** in the task dialog{{/ai}} while one holds unsaved text asks too, and
-after **Discard** it goes on to what you chose. Text a dialog fills in for you when it
-opens (a plan, a duplicate, the item's current title and description, a suggested commit
-message) doesn't count, and neither do picks on their own (labels, branches, a category, a
-status or dates, a review verdict, a task's interpreter). Closing doesn't ask while the
-dialog's own create is still sending, in the dialogs that create a pull request, merge
-request, local pull request, issue or Jira issue (the Jira issue dialog does ask if the
-repository's Jira link changed while it was sending), or while an issue's, pull request's
-or merge request's **Edit** dialog (not a local one's) is still saving; its text is
-read-only meanwhile. The merge dialog doesn't ask while its merge runs either: a merge
-that fails keeps your message for the same merge method. A pull request task, a worklog
-edit{{ai}}, a review trim{{/ai}} and a discussion reply hold **Cancel** while their
-own save or post is running. Where closing asks during the dialog's own send,
-the prompt says the send carries on. If a create or save fails after the dialog closed
-without asking, your draft comes back to retry when you next open the dialog you started
-it in within the same repository. That holds in those create dialogs (for a Jira issue,
-while the repository is still linked to the same Jira site and project), when creating a
-local issue, when creating a release for the same tag, and in the same item's **Edit**
-dialog (not a local one's). An open that hands the dialog new content (a duplicate, or the
-draft of a plan, a to-do or a session) shows that content instead. Opening **Compare**'s
-pull request or merge request dialog over a kept draft keeps its title and description and
-gives it the comparison's target and base branch, except while its create is still
-sending, when it keeps the branches it sent; a local pull request opened for named
-branches starts over on them{{ai}}, unless a generated draft waits there{{/ai}}.
+previous AI review{{/ai}} ask on **Cancel**. Choosing another task's **Edit…**, another
+comment's **Reply** or a **+** that starts another line comment{{ai}}, opening another
+previous review over a trim, or pressing **Set up AI to generate** in the task
+dialog{{/ai}} while one holds unsaved text asks too, and after **Discard** it goes on to
+what you chose. Text a dialog fills in for you when it opens (a plan, a duplicate, the
+item's current title and description, a suggested commit message) doesn't count, and
+neither do picks on their own (labels, branches, a category, a status or dates, a review
+verdict, a task's interpreter). Closing doesn't ask while the dialog's own create is
+still sending, in the dialogs that create a pull request, merge request, local pull
+request, issue or Jira issue (the Jira issue dialog does ask if the repository's Jira
+link changed while it was sending), or while an issue's, pull request's or merge
+request's **Edit** dialog (not a local one's) is still saving; its text is read-only
+meanwhile. The merge dialog doesn't ask while its merge runs either: a merge that fails
+keeps your message for the same merge method. A pull request task, a worklog edit{{ai}},
+a review trim{{/ai}} and a discussion reply hold **Cancel** while their own save or post
+is running. Where closing asks during the dialog's own send, the prompt says the send
+carries on. If a create or save fails after the dialog closed without asking, your draft
+comes back to retry when you next open the dialog you started it in within the same
+repository. That holds in those create dialogs (for a Jira issue, while the repository
+is still linked to the same Jira site and project), when creating a local issue, when
+creating a release for the same tag, and in the same item's **Edit** dialog (not a local
+one's). An open that hands the dialog new content (a duplicate, or the draft of a plan,
+a to-do or a session) shows that content instead. Opening **Compare**'s pull request or
+merge request dialog over a kept draft keeps its title and description and gives it the
+comparison's target and base branch, except while its create is still sending, when it
+keeps the branches it sent; a local pull request opened for named branches starts over
+on them{{ai}}, unless a generated draft waits there{{/ai}}.
 
 On **GitHub** and **GitLab**, images go in the comment box of a pull request, merge
 request or issue, in the description of a new pull request or issue (a sub-issue created
@@ -2734,10 +2735,11 @@ diff excerpt, and every reply — as Markdown.
 
 In the **Files** tab, point at a line and click its **+** to open an inline composer under
 that line. To comment on a **range**, **drag across the line numbers** first, then click
-the **+** on **any line** you dragged over. A range lands as a **real multi-line anchor**
+the **+** on **any line** of the range. A range lands as a **real multi-line anchor**
 on **GitHub and GitLab**; **Bitbucket** anchors at the last line, and the composer says
 so. The **+** on the line of a comment you're already writing leaves that comment as it
-is. From the composer you can:
+is, and a **+** that would start another one asks before discarding what you've typed.
+From the composer you can:
 
 - **Add single comment** — post one line comment immediately (it appears in the thread
   right away).

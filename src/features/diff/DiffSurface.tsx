@@ -24,6 +24,7 @@ import {
   useContext,
   useDeferredValue,
   useEffect,
+  useEffectEvent,
   useId,
   useLayoutEffect,
   useMemo,
@@ -48,6 +49,10 @@ import {
 } from "@/components/ui/popover";
 import { Radio, RadioGroup } from "@/components/ui/radio-group";
 import { Separator } from "@/components/ui/separator";
+import {
+  ADDING_DISCARD_BODY,
+  useDiscardGuard,
+} from "@/components/use-discard-guard";
 import { DegradedListNotice } from "@/features/conversations/ConversationListPanel";
 import {
   detailNoticeMessage,
@@ -149,6 +154,7 @@ import {
   DiffRowsHeldContext,
   type EditorKeep,
   KeptRow,
+  type KeptToken,
   useEditorKeepVersion,
 } from "./editor-keep";
 import {
@@ -420,9 +426,12 @@ function LineWidgetBody({
 /** A line on one side, and a normalized range of them (`from <= to`). */
 type SideLine = { side: "old" | "new"; line: number };
 type SideRange = { side: "old" | "new"; from: number; to: number };
+/** A line comment: the line its composer sits under, and the lines it is on. */
+type LineComment = SideLine & { range: SideRange };
 
 /** The library's widget store: the line its one widget sits under, which only
- *  a "+", a close, a new view, a tab show and our own restore set. */
+ *  a "+", a confirmed discard, a close, a new view, a tab show and our own
+ *  restore set. */
 interface WidgetStore {
   getReadonlyState: () => {
     widgetSide?: SplitSide;
@@ -441,6 +450,14 @@ const splitSide = (side: "new" | "old"): SplitSide =>
 /** An open composer's lines when they are more than its own. */
 const rangeOf = (open: { range: SideRange } | null): SideRange | null =>
   open !== null && open.range.from !== open.range.to ? open.range : null;
+
+const sameRange = (a: SideRange, b: SideRange) =>
+  a.side === b.side && a.from === b.from && a.to === b.to;
+
+/** Whether closing the line composer would lose something: typed text, by the
+ *  composers' own test, or an add still running. */
+const holdsComment = (kept: KeptToken | null) =>
+  kept !== null && (kept.busy || kept.text.trim() !== "");
 
 function widgetLine(store: WidgetStore | null): SideLine | null {
   const { widgetSide, widgetLineNumber } = store?.getReadonlyState() ?? {};
@@ -579,8 +596,8 @@ export function useDiffViewMode(splitDisabled: boolean): {
  * One rendered diff (a whole file or a single hunk) using the user's view
  * mode, theme, and syntax highlighting. Wrapped in a boundary because the
  * underlying renderer can throw while laying out certain diffs. The fallback
- * clears when the path or the text's length changes, so another commit's diff
- * of the same path and length keeps it until Try again.
+ * clears when the path or the text changes; the same diff keeps it until Try
+ * again.
  */
 export function GitDiffView({
   filePath,
@@ -667,7 +684,7 @@ export function GitDiffView({
         <span ref={sinkRef} tabIndex={-1} className="sr-only" />
       )}
       <DiffErrorBoundary
-        resetKey={`${filePath} ${text.length}`}
+        resetKey={`${filePath} ${text}`}
         landing={revealLanding ?? sinkRef}
       >
         <RenderedDiff
@@ -2103,12 +2120,19 @@ function RenderedDiff({
   const multiSelectRef = useRef<DiffViewWithMultiSelectRef>(null);
   const widgetStoreRef = useRef<WidgetStore | null>(null);
   // The open composer: the line it sits under, and its comment's lines.
-  const openRef = useRef<(SideLine & { range: SideRange }) | null>(null);
+  const openRef = useRef<LineComment | null>(null);
   // The last completed drag or clicked number, until a "+" takes or drops it.
   const selectionRef = useRef<SideRange | null>(null);
   // What the last step of a gesture found selected and emptied, as the library
   // does. A press on "+" is one step, so its handler reads the selection here.
   const setAsideRef = useRef<SideRange | null>(null);
+  // What a "+" asked for while the open composer held the comment `kept`. Its
+  // lines were read off the rows on screen, so a replacement of them, or a
+  // layout switch, drops it with its question.
+  const askedRef = useRef<{
+    comment: LineComment;
+    kept: KeptToken | null;
+  } | null>(null);
 
   const onMultiSelectChange = useCallback(
     (_range: LineRange | null, { isSelecting }: MultiSelectState) => {
@@ -2125,8 +2149,8 @@ function RenderedDiff({
       to: Math.max(range.startLineNumber, range.endLineNumber),
     };
   }, []);
-  /** Draws the lines a "+" inside them would take; on an open composer's own
-   *  line it takes none. */
+  /** Draws the lines a "+" inside them would take. One that names the comment
+   *  already open takes none. */
   const drawHighlight = useCallback(() => {
     const api = multiSelectRef.current;
     if (!api) return;
@@ -2142,6 +2166,33 @@ function RenderedDiff({
       lines as Parameters<typeof api.setPreselectedLines>[0],
     );
   }, []);
+
+  const moveWidget = ({ side, line }: SideLine) =>
+    widgetStoreRef.current
+      ?.getReadonlyState()
+      .setWidget({ side: splitSide(side), lineNumber: line });
+  // Here rather than in each composer: a "+" moves the library's one widget
+  // without asking the composer in it.
+  const moveGuard = useDiscardGuard({
+    open: keep.widgetOpen(keepVersion),
+    isDirty: () => holdsComment(keep.widgetRecord()),
+    prompt: { kind: "comment" },
+    sendingBody: () => (keep.widgetRecord()?.busy ? ADDING_DISCARD_BODY : null),
+    onOpenChange: (next) => {
+      const asked = askedRef.current;
+      askedRef.current = null;
+      if (next || asked === null || keep.widgetRecord() !== asked.kept) return;
+      openRef.current = asked.comment;
+      selectionRef.current = null;
+      moveWidget(asked.comment);
+      drawHighlight();
+    },
+  });
+
+  const dropQuestion = useEffectEvent(() => {
+    askedRef.current = null;
+    moveGuard.abandon();
+  });
 
   // The layout the rows on screen draw: a Split/Unified swap waits with the
   // rest of `mounted` for the editors open in them.
@@ -2163,24 +2214,35 @@ function RenderedDiff({
     };
     const open = openRef.current;
     const over = setAsideRef.current;
-    if (open !== null && lineOn(open.side) === open.line) {
-      // Its composer is already open: it stays, and so does a newer drag.
-      selectionRef.current = over;
-      widgetStoreRef.current?.getReadonlyState().setWidget({
-        side: splitSide(open.side),
-        lineNumber: open.line,
-      });
-    } else {
-      const lit = over ?? rangeOf(open);
-      const line = lit === null ? null : lineOn(lit.side);
-      const inside =
-        lit !== null && line !== null && line >= lit.from && line <= lit.to;
-      openRef.current = {
-        ...at,
-        range: inside ? lit : { side: at.side, from: at.line, to: at.line },
-      };
+    const lit = over ?? rangeOf(open);
+    const line = lit === null ? null : lineOn(lit.side);
+    const inside =
+      lit !== null && line !== null && line >= lit.from && line <= lit.to;
+    const comment: LineComment = {
+      ...at,
+      range: inside ? lit : { side: at.side, from: at.line, to: at.line },
+    };
+    const isOpen =
+      open !== null &&
+      (lineOn(open.side) === open.line || sameRange(comment.range, open.range));
+    const kept = keep.widgetRecord();
+    if (open === null || (!isOpen && !holdsComment(kept))) {
+      openRef.current = comment;
+      drawHighlight();
+      return;
     }
+    // The open composer stays where it is, and so does a newer drag.
+    selectionRef.current = over;
+    moveWidget(open);
     drawHighlight();
+    if (isOpen) return;
+    askedRef.current = { comment, kept };
+    // The prompt hands focus back to what has it as it opens, which is before
+    // the browser moves focus to the pressed "+".
+    diffLandingRef.current
+      ?.querySelector<HTMLElement>("[data-diff-line-widget] textarea")
+      ?.focus({ preventScroll: true });
+    moveGuard.requestClose();
   };
   // A card renders inside the diff table; give it a neutral, non-mono container
   // so it doesn't inherit the code cell's font/background.
@@ -2518,15 +2580,20 @@ function RenderedDiff({
   // A commit that replaced the rows: the keep judges its releases, and focus
   // that was in a row it took away lands on the diff's own group.
   const landInteractive = useLatestRef(interactive);
-  const selectionRowsRef = useRef({ diffFile, shownRecord });
+  const selectionRowsRef = useRef({ diffFile, shownRecord, drawn });
   useLayoutEffect(() => {
     const focusLeft = keep.rowsReplaced(diffFile, drawn, shownRecord);
-    // A selection read off other rows was never checked against these. A tab
+    // Lines read off other rows were never checked against these. A tab
     // show runs this again over the same ones, which still draw it.
     const was = selectionRowsRef.current;
-    selectionRowsRef.current = { diffFile, shownRecord };
-    if (was.diffFile !== diffFile || was.shownRecord !== shownRecord)
-      selectionRef.current = null;
+    selectionRowsRef.current = { diffFile, shownRecord, drawn };
+    const otherRecord = was.shownRecord !== shownRecord;
+    const otherRows = was.diffFile !== diffFile || otherRecord;
+    if (otherRows) selectionRef.current = null;
+    if (otherRows || was.drawn !== drawn) dropQuestion();
+    // Two records can share a build and its view, and a gesture still held
+    // over the first would complete into the second's selection.
+    if (otherRecord) multiSelectRef.current?.clearSelection();
     const root = diffLandingRef.current;
     const active = document.activeElement;
     if (

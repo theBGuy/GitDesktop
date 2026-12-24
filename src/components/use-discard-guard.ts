@@ -30,6 +30,9 @@ export const CREATING_DISCARD_BODY =
  *  text and a keyed Edit draft can come back. */
 export const SAVING_DISCARD_BODY =
   "Your changes are already being saved and will be saved anyway.";
+/** A line comment's `sendingBody` while its add to the review runs. */
+export const ADDING_DISCARD_BODY =
+  "It's already being added to your review and will still be added. If that fails, this comment won't come back.";
 /** The summary prompt's body, shared with callers that extend that prompt. */
 export const SUMMARY_DISCARD_BODY = "What you've written will be lost.";
 
@@ -63,6 +66,10 @@ export interface DiscardGuard {
   ) => void;
   /** For a Cancel button, and for non-dialog surfaces (composers: pass `open: true`). */
   requestClose: () => void;
+  /** Voids a question already asked, for a host whose surface moved on without
+   *  closing: withdraws this guard's live prompt, and drops a confirmed discard
+   *  that has not closed yet. The next `requestClose` asks afresh. */
+  abandon: () => void;
 }
 
 const COPY = {
@@ -111,8 +118,8 @@ const USER_REASONS: ReadonlySet<string> = new Set([
  * opener (a composer unmounts on close).
  *
  * Every read after the prompt's answer comes from refs or the confirm store:
- * the open session (bumped on each edge of `open`) decides whether the answer
- * still applies.
+ * the open session (bumped on each edge of `open` and by `abandon`) decides
+ * whether the answer still applies.
  */
 export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
   const latest = useLatestRef(opts);
@@ -329,7 +336,15 @@ export function useDiscardGuard(opts: DiscardGuardOptions): DiscardGuard {
     ask();
   };
 
-  return { onOpenChange, requestClose };
+  const abandon = () => {
+    session.current += 1;
+    pending.current = null;
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = null;
+    withdraw();
+  };
+
+  return { onOpenChange, requestClose, abandon };
 }
 
 /** Trimmed text-field comparison against the values the open seeded. Ref-backed: stable identity

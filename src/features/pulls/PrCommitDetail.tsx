@@ -798,10 +798,10 @@ function PrCommitFileDiffSlot({
     { provider, repoPath, lens },
     pinned,
   );
-  // Line-anchored comment creation: when the viewer can comment, clicking a diff
-  // line opens the inline composer below it. Anchored to this file's section
+  // Line-anchored comment creation: when the viewer can comment, a diff line's
+  // "+" opens the inline composer below it. Anchored to this file's section
   // (GitHub recovers the diff `position` from it). Absent otherwise, so the diff
-  // stays read-only exactly as before.
+  // stays read-only.
   const widget = useMemo<LineWidget | undefined>(() => {
     if (!canComment) return undefined;
     return {

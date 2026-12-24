@@ -55,6 +55,7 @@ import {
 import { useWalkSelfHeal } from "@/features/repository/use-walk-self-heal";
 import { useOpenSubmoduleAsRepo } from "@/features/repository/useOpenSubmoduleAsRepo";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { focusIsLost } from "@/lib/focus-lost";
 import type { DiscardLine, SelectedLine } from "@/lib/git/api";
 import {
   buildHunkPatch,
@@ -625,6 +626,11 @@ function WorkingTreeDiff({
         : "commit";
   // Declared with the hooks above the fallback's early return below.
   const shownDiscard = useRetained(discard);
+  // The last confirm asked before a renderer crash, open or already closing,
+  // since its opener went with the rows. By identity, so it never marks a later
+  // one.
+  const [crashedDiscard, setCrashedDiscard] = useState<typeof discard>(null);
+  const confirmPopupRef = useRef<HTMLDivElement>(null);
   // The drag-selected lines to stage/unstage/discard — file-wide, since the
   // single whole-file view lets a selection span multiple hunks.
   const [selectionState, setSelectionState] = useState<{
@@ -1643,12 +1649,13 @@ function WorkingTreeDiff({
           // and hide the crash. The hint sits inside, since the fallback has no
           // line numbers and fills the pane's height.
           <DiffErrorBoundary
-            resetKey={`${file.staged} ${file.path} ${shownView.text.length}`}
+            resetKey={`${file.staged} ${file.path} ${shownView.text}`}
             landing={focusSink}
             // The toolbar, its hotkeys and the confirm outlive the rows, so
             // nothing may be left for them to write that the pane can't show.
             onError={() => {
               clearSelection();
+              setCrashedDiscard(shownDiscard);
               setDiscard(null);
             }}
           >
@@ -1714,7 +1721,21 @@ function WorkingTreeDiff({
           if (!open) setConfirmClosing(false);
         }}
       >
-        <DialogContent>
+        <DialogContent
+          ref={confirmPopupRef}
+          // Set only for a crash: any function or element, even one answering
+          // the default, takes focus that has moved elsewhere since.
+          finalFocus={
+            crashedDiscard !== null && crashedDiscard === shownDiscard
+              ? () =>
+                  (focusIsLost() ||
+                    confirmPopupRef.current?.contains(
+                      document.activeElement,
+                    )) &&
+                  focusSink.current
+              : undefined
+          }
+        >
           <DialogHeader>
             <DialogTitle>Discard changes?</DialogTitle>
             <DialogDescription>

@@ -20,6 +20,7 @@ import { trackCaughtError } from "@/lib/analytics";
 import {
   type FileBytes,
   gitApplyPartial,
+  gitApplyPatch,
   gitBlobSizes,
   gitDiffFile,
   gitFileBase64,
@@ -33,6 +34,7 @@ import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { bodies, renderBody } from "./anchor-bodies";
 import { stubCanvas } from "./canvas-stub";
+import { holdExitAnimations } from "./hold-exit-animations";
 
 /** The error the armed rows throw, or null while disarmed, and the hunk whose
  *  header throws it. */
@@ -59,6 +61,7 @@ vi.mock("@/lib/analytics", async (importOriginal) => ({
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitApplyPartial: vi.fn(async () => undefined),
+  gitApplyPatch: vi.fn(async () => undefined),
   gitBlobSizes: vi.fn(),
   gitDiffFile: vi.fn(),
   gitFileBase64: vi.fn(),
@@ -319,18 +322,119 @@ describe("a renderer throw in the Changes viewer", () => {
     await expectRowsBackUnselected();
   });
 
-  it("closes an open Discard confirm without discarding", async () => {
+  /** Opens the Discard confirm, and answers the button that did: the
+   *  selection bar's while lines are selected, else the first hunk's. */
+  async function askDiscard(user: ReturnType<typeof userEvent.setup>) {
+    const opener = screen.getAllByRole("button", {
+      name: "Discard…",
+    })[0] as HTMLElement;
+    await user.click(opener);
+    const dialog = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(dialog.contains(document.activeElement)).toBe(true),
+    );
+    return opener;
+  }
+  const confirmGone = async () => {
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await settle();
+  };
+  const CONFIRMS = [
+    { of: "the selected lines", selects: true },
+    { of: "a hunk", selects: false },
+  ];
+
+  it.each(CONFIRMS)(
+    "closes the open Discard confirm of $of without discarding, and lands focus on the pane's sink",
+    async ({ selects }) => {
+      const user = userEvent.setup();
+      await mountViewer();
+      if (selects) await selectLines();
+      await askDiscard(user);
+      await crashRows();
+      await confirmGone();
+      // Lines go through the one, a whole hunk through the other.
+      expect(gitApplyPartial).not.toHaveBeenCalled();
+      expect(gitApplyPatch).not.toHaveBeenCalled();
+      expectOnSink();
+    },
+  );
+
+  it.each(CONFIRMS)(
+    "lands focus on the pane's sink when the file's new text closes the confirm of $of and crashes the rows",
+    async ({ selects }) => {
+      const user = userEvent.setup();
+      await mountViewer();
+      if (selects) await selectLines();
+      await askDiscard(user);
+      crash.error = new Error("renderer failure");
+      await readAgain(patch(PATH, "b", "fnB"));
+      await waitFor(() => expect(pane()).toBeInTheDocument());
+      await confirmGone();
+      expectOnSink();
+    },
+  );
+
+  it.each(CONFIRMS)(
+    "lands focus on the pane's sink when the rows crash as a cancelled confirm of $of still closes",
+    async ({ selects }) => {
+      const user = userEvent.setup();
+      await mountViewer();
+      if (selects) await selectLines();
+      await askDiscard(user);
+      const exit = holdExitAnimations();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await crashRows();
+      await act(async () => exit.release());
+      await confirmGone();
+      expectOnSink();
+    },
+  );
+
+  it.each(CONFIRMS)(
+    "Cancel on the confirm of $of returns focus to its button, also after a crash closed one before",
+    async ({ selects }) => {
+      const user = userEvent.setup();
+      await mountViewer();
+      for (const crashes of [false, true]) {
+        if (crashes) {
+          if (selects) await selectLines();
+          await askDiscard(user);
+          await crashRows();
+          await confirmGone();
+          crash.error = null;
+          // The drag presses unified rows.
+          stored = { ...stored, diffViewMode: "unified" };
+          await act(async () => {
+            client.setQueryData(settingsKeys.settings, stored);
+          });
+          fireEvent.click(tryAgain());
+          await waitFor(() => expect(rowsShow("A5")).toBe(true));
+          await settle();
+        }
+        if (selects) await selectLines();
+        const opener = await askDiscard(user);
+        await user.click(screen.getByRole("button", { name: "Cancel" }));
+        await confirmGone();
+        expect(opener).toHaveFocus();
+        if (selects)
+          await user.click(screen.getByRole("button", { name: /^Clear/ }));
+      }
+    },
+  );
+
+  it("leaves focus that moved elsewhere while a crashed confirm closes", async () => {
     const user = userEvent.setup();
     await mountViewer();
-    await selectLines();
-    // The selection bar's Discard, ahead of the hunks' own.
-    await user.click(
-      screen.getAllByRole("button", { name: "Discard…" })[0] as HTMLElement,
-    );
-    await screen.findByRole("dialog");
+    await askDiscard(user);
+    const exit = holdExitAnimations();
     await crashRows();
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(gitApplyPartial).not.toHaveBeenCalled();
+    const outside = screen.getByText("Outside");
+    outside.focus();
+    expect(outside).toHaveFocus();
+    await act(async () => exit.release());
+    await confirmGone();
+    expect(outside).toHaveFocus();
   });
 
   it("another file draws", async () => {
@@ -359,6 +463,56 @@ describe("a renderer throw in the Changes viewer", () => {
     await waitFor(() => expect(pane()).toBeNull());
     expect(rowsShow("A5")).toBe(true);
   });
+
+  /** Reads the diff again, the same length: with other text, or the same. */
+  async function readAgain(text: string) {
+    expect(text).toHaveLength(patch(PATH, "a", "fnB").length);
+    vi.mocked(gitDiffFile).mockResolvedValue({
+      filePath: PATH,
+      text,
+      isBinary: false,
+      isTruncated: false,
+    });
+    await act(async () => {
+      await client.invalidateQueries({
+        predicate: (q) => q.queryKey[0] !== settingsKeys.settings[0],
+        refetchType: "all",
+      });
+    });
+    await settle();
+  }
+
+  it.each([
+    ["shown", false],
+    ["hidden", true],
+  ])(
+    "while %s: another text of the same length clears it, the same text keeps it",
+    async (_name, hides) => {
+      const at = (active: boolean) => (
+        <QueryClientProvider client={client}>
+          <TabPanel active={active}>
+            <DiffViewer repoPath={REPO} />
+          </TabPanel>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(at(true));
+      await waitFor(() => expect(rowsShow("A5")).toBe(true));
+      await settle();
+      await crashRows();
+      crash.error = null;
+      const read = async (text: string) => {
+        if (hides) await act(async () => rerender(at(false)));
+        await readAgain(text);
+        if (hides) await act(async () => rerender(at(true)));
+        await settle();
+      };
+      await read(patch(PATH, "a", "fnB"));
+      expect(pane()).toBeVisible();
+      await read(patch(PATH, "b", "fnB"));
+      expect(pane()).toBeNull();
+      expect(rowsShow("B5")).toBe(true);
+    },
+  );
 
   it("counts as settled: shown for a new file, then held by the next click", async () => {
     await mountViewer();
@@ -403,6 +557,8 @@ describe("a renderer throw in the Changes viewer", () => {
     crash.error = null;
     fireEvent.click(tryAgain());
     await waitFor(() => expect(rowsShow("A5")).toBe(true));
+    // The retry's landing frame would find the focus dropped below.
+    await settle();
     outside.blur();
     crash.error = new Error("renderer failure");
     stored = { ...stored, diffViewMode: "unified" };
@@ -443,10 +599,13 @@ function Body(): ReactNode {
 }
 
 describe("a renderer throw in the rendered diff", () => {
-  const diff = (revealLanding?: { current: HTMLElement | null }) => (
+  const diff = (
+    revealLanding?: { current: HTMLElement | null },
+    text = patch(PATH, "a", "fnB"),
+  ) => (
     <GitDiffView
       filePath={PATH}
-      text={patch(PATH, "a", "fnB")}
+      text={text}
       lineAnchors={bodies([{ side: "new", line: 2, render: () => <Body /> }])}
       renderAnchor={renderBody}
       revealLanding={revealLanding}
@@ -461,6 +620,37 @@ describe("a renderer throw in the rendered diff", () => {
     expect(vi.mocked(trackCaughtError).mock.calls).toEqual([[error, false]]);
     expect(screen.queryByText("The app went down")).toBeNull();
   });
+
+  it.each([
+    ["shown", false],
+    ["hidden", true],
+  ])(
+    "while %s: another text of the same length clears it, the same text keeps it",
+    async (_name, hides) => {
+      const at = (tag: string, active = true) => (
+        <QueryClientProvider client={client}>
+          <TabPanel active={active}>
+            {diff(undefined, patch(PATH, tag, "fnB"))}
+          </TabPanel>
+        </QueryClientProvider>
+      );
+      const { rerender } = render(at("a"));
+      await noteButton();
+      await crashRows();
+      crash.error = null;
+      const next = async (tag: string) => {
+        if (hides) await act(async () => rerender(at("a", false)));
+        await act(async () => rerender(at(tag, !hides)));
+        if (hides) await act(async () => rerender(at(tag)));
+        await settle();
+      };
+      await next("a");
+      expect(pane()).toBeVisible();
+      await next("b");
+      expect(pane()).toBeNull();
+      await waitFor(() => expect(rowsShow("B5")).toBe(true));
+    },
+  );
 
   it("moves focus to its own sink, at the crash and at Try again", async () => {
     const user = userEvent.setup();

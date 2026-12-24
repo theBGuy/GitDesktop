@@ -803,7 +803,12 @@ chords).
   pins it. Every library view also renders under a `DiffErrorBoundary`
   (`src/features/diff/DiffErrorBoundary.tsx`): `landing` takes the focus dropped
   when the error pane appears or goes, and `onError` clears host state that acts
-  on the rows; the same suite pins its presence.
+  on the rows; the same suite pins its presence. `resetKey` names the path and
+  holds the diff's text itself, never its length: another diff of the same
+  length must clear a held error, and the key is compared only while one is held.
+  A dialog a crash closes, or finds closing, takes a `finalFocus` onto that same
+  landing, for that crash alone (`crashedDiscard` in `DiffViewer.tsx`), since its
+  opener went with the rows.
   One gap remains: the staging viewer's Show full diff doesn't keep the line
   (only a focused press moves focus to the first revealed hunk). The agent
   session column keeps its place across a switch through `useColumnLayoutAnchor`
@@ -2733,22 +2738,30 @@ one grep away on the named symbol. Grows via Conventions-sync.
   those rows show an older text the line composers (`ReviewComposer`,
   `CommitLineComposer`) hold their submits with `DIFF_ROWS_HELD_REASON`
   (rows that catch up by themselves, a build waiting on its read, hold with
-  the loading reason instead). An
-  editor that marks itself for `DIFF_EDITOR_SELECTOR` without adopting the
-  hook is held across rebuilds within one record, never dropped; a record
-  move, or a new build on a host that names no record, drops it. A diff with
-  no `forgePatch` whose rows belong to a host record (a typechange's text
-  half) passes that record as `keepScope`. Each comment's editor and its
-  controls sit inside an element carrying `data-keep-id` (`KEEP_ID_ATTR`)
-  set to the editor's keep id, so a restore refocuses that comment's field
-  or the control that had focus (its Comment actions menu, a pending draft's
-  Edit), never a same-labelled one of another comment in the row. A control
-  is recorded only by its `aria-label`, so each of these carries one. While an
-  editor holds rows or an arm, the pane draws one held paint, data only (the
-  comment above DiffContent's `armHeld`): a `DiffLineAnchor` is a placement
-  (side, line, `items`, editor `ids`, compared by value), and its body comes
-  from the host's `renderAnchor`, passed straight through and read live by
-  each row, never stored (an `Assert<IsData<…>>` beside each held type, from
+  the loading reason instead). A "+" on a line of another comment moves the
+  library's one widget, so `RenderedDiff` asks there, through one
+  `useDiscardGuard` over the kept record (`onAddWidgetClick`), while the open
+  line composer holds typed text or a running add; a new line composer keeps its
+  text under `LINE_COMPOSER_KEEP_ID` and marks an add with `setBusy`, and adds
+  no prompt of its own for that move. A "+" that would open the comment
+  already open leaves the composer as it is. A replacement of the rows, a layout
+  switch included, withdraws the question (`abandon()` on the guard). Within one
+  record the box and its text stay, and the next "+" asks afresh. An editor
+  that marks itself for `DIFF_EDITOR_SELECTOR` without adopting the hook is
+  held across rebuilds within one record, never dropped; a record move, or a
+  new build on a host that names no record, drops it. A diff with no
+  `forgePatch` whose rows belong to a host record (a typechange's text half)
+  passes that record as `keepScope`. Each comment's editor and its controls
+  sit inside an element carrying `data-keep-id` (`KEEP_ID_ATTR`) set to the
+  editor's keep id, so a restore refocuses that comment's field or the control
+  that had focus (its Comment actions menu, a pending draft's Edit), never a
+  same-labelled one of another comment in the row. A control is recorded only
+  by its `aria-label`, so each of these carries one. While an editor holds
+  rows or an arm, the pane draws one held paint, data only (the comment above
+  DiffContent's `armHeld`): a `DiffLineAnchor` is a placement (side, line,
+  `items`, editor `ids`, compared by value), and its body comes from the
+  host's `renderAnchor`, passed straight through and read live by each row,
+  never stored (an `Assert<IsData<…>>` beside each held type, from
   `src/features/diff/held-data.ts`, fails `tsc -b` when anything reachable
   from it is or may be callable, an optional member, a union constituent or a
   member declared beside an index signature included; out of its reach, and
