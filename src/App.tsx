@@ -42,6 +42,7 @@ import { useRepoDrop } from "@/features/welcome/useRepoDrop";
 import { WelcomeScreen } from "@/features/welcome/WelcomeScreen";
 import { syncAnalytics, track } from "@/lib/analytics";
 import { useBackgroundPrSync } from "@/lib/automations/useBackgroundPrSync";
+import { refreshCommitOptionsOnFocus } from "@/lib/commit-options/queries";
 import { useFocusRescue } from "@/lib/focus-rescue";
 import {
   refreshRepoOnFocus,
@@ -359,6 +360,7 @@ function App() {
       ({ payload: focused }) => {
         if (focused) {
           refreshRepoOnFocus(queryClient);
+          refreshCommitOptionsOnFocus(queryClient);
           // The MCP server (with --allow-write) can mutate these store files on
           // disk while we're unfocused; reload each from disk BEFORE invalidating
           // so the refetch sees the external writes. Each store is independent.

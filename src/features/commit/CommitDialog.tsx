@@ -1,6 +1,6 @@
 import { ScrollArea as ScrollAreaPrimitive } from "@base-ui/react/scroll-area";
 import { InfoIcon, SparkleIcon } from "@phosphor-icons/react";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 import {
   DIALOG_SCROLL,
   DIALOG_SCROLL_AREA_FILL,
@@ -34,6 +34,12 @@ import { useUiStore } from "@/lib/stores/ui";
 import { cn } from "@/lib/utils";
 import { AmendHoldSentence } from "./AmendHoldSentence";
 import { CoAuthorPicker } from "./CoAuthorPicker";
+import {
+  CommitOptionHotkeys,
+  CommitOptionsLine,
+  CommitOptionsMenu,
+  hasOptionsLine,
+} from "./CommitOptions";
 import { SummaryCounter, useSummaryBudget } from "./summary-counter";
 import { useOverflowsY } from "./use-overflows-y";
 import { useCommitSubmit } from "./useCommitSubmit";
@@ -81,6 +87,7 @@ export function CommitDialog({ repoPath }: { repoPath: string }) {
     commitDisabledReason,
     commitLabel,
     committing,
+    options,
     aiEnabled,
     aiConfigured,
     generate,
@@ -100,6 +107,7 @@ export function CommitDialog({ repoPath }: { repoPath: string }) {
   const commitBinding = useEffectiveBindings().get("commit") ?? null;
   const generateHint = useGenerateChordHint();
   const budget = useSummaryBudget(title.length);
+  const optionsLineId = useId();
   const [measureRegion, regionOverflows] = useOverflowsY<HTMLDivElement>();
   // The region itself holding focus keeps it a stop, so a window that grows
   // past the overflow can't strip the tabIndex under focus. Its own focus
@@ -139,6 +147,7 @@ export function CommitDialog({ repoPath }: { repoPath: string }) {
         if (!next) closeCommitDialog();
       }}
     >
+      <CommitOptionHotkeys options={options} />
       {/* autoFocus lands the title when the dialog mounts; initialFocus covers
           a reopen during the exit animation once focus has left the popup
           (focus still inside stays put), where the overflowing region, the
@@ -165,6 +174,7 @@ export function CommitDialog({ repoPath }: { repoPath: string }) {
           run={generate}
           enabled={open && canGenerate && !generating}
         />
+        <CommitOptionHotkeys options={options} enabled={open} />
         <DialogHeader>
           <DialogTitle>Commit</DialogTitle>
           <DialogDescription>
@@ -345,6 +355,12 @@ export function CommitDialog({ repoPath }: { repoPath: string }) {
           </div>
         </div>
 
+        <CommitOptionsLine
+          id={optionsLineId}
+          options={options}
+          className="justify-end text-end"
+        />
+
         {/* One row at every width (the vendored footer stacks below sm); the
             Commit button shrinks so a long branch name truncates inside it. */}
         <DialogFooter className="flex-row justify-end sm:flex-nowrap">
@@ -359,25 +375,31 @@ export function CommitDialog({ repoPath }: { repoPath: string }) {
               onSetUpAi={() => openSettings("ai")}
             />
           )}
-          <DisabledReasonButton
-            wrapperClassName="min-w-0 shrink"
-            className="min-w-0 shrink"
-            disabled={!canCommit || generating}
-            reason={commitDisabledReason}
-            title={commitBinding ? formatBinding(commitBinding) : undefined}
-            onClick={doCommit}
-          >
-            {committing && <Spinner data-icon="inline-start" />}
-            {/* Keyed on the label: the hover title is set imperatively, so a
-                reused span would keep the previous label's tooltip. */}
-            <span
-              key={commitLabel}
-              className="truncate"
-              onMouseEnter={clipTitleFromText}
+          <div className="flex min-w-0 shrink">
+            <DisabledReasonButton
+              wrapperClassName="min-w-0 shrink"
+              className="min-w-0 shrink"
+              disabled={!canCommit || generating}
+              reason={commitDisabledReason}
+              aria-describedby={
+                hasOptionsLine(options) ? optionsLineId : undefined
+              }
+              title={commitBinding ? formatBinding(commitBinding) : undefined}
+              onClick={doCommit}
             >
-              {commitLabel}
-            </span>
-          </DisabledReasonButton>
+              {committing && <Spinner data-icon="inline-start" />}
+              {/* Keyed on the label: the hover title is set imperatively, so a
+                  reused span would keep the previous label's tooltip. */}
+              <span
+                key={commitLabel}
+                className="truncate"
+                onMouseEnter={clipTitleFromText}
+              >
+                {commitLabel}
+              </span>
+            </DisabledReasonButton>
+            <CommitOptionsMenu options={options} size="default" />
+          </div>
         </DialogFooter>
       </DialogContent>
     </Dialog>

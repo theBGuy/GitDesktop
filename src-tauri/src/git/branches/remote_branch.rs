@@ -543,11 +543,16 @@ pub(crate) async fn remote_rename_check(
 }
 
 /// `merge-base --is-ancestor` over the commits as stored, for the remote rename's two
-/// destructive decisions: replace refs off and `GIT_GRAFT_FILE` at a path under a regular
-/// file, which cannot exist, so a local graft or replacement never proves a containment the
-/// remote lacks. A shallow boundary can only answer false, toward keeping. Exit 0 is true,
-/// 1 false, anything else the `Err`.
-async fn is_strict_ancestor(repo_path: &str, ancestor: &str, descendant: &str) -> AppResult<bool> {
+/// destructive decisions and the update-only push: replace refs off and `GIT_GRAFT_FILE`
+/// at a path under a regular file, which cannot exist, so a local graft or replacement
+/// never proves a containment the remote lacks. A shallow boundary can only answer false,
+/// toward keeping. Exit 0 is true (a commit contains itself), 1 false, anything else the
+/// `Err`.
+pub(crate) async fn is_strict_ancestor(
+    repo_path: &str,
+    ancestor: &str,
+    descendant: &str,
+) -> AppResult<bool> {
     let exe = std::env::current_exe()
         .map_err(|e| AppError::Command(format!("couldn't resolve the app's path: {e}")))?;
     let no_grafts = exe.join("no-grafts");

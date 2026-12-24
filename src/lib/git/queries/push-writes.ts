@@ -56,6 +56,11 @@ export interface PushVars {
    *  remote, so this push creates it there (the row reads "Publishing") and the
    *  backend refuses it if the destination appeared at another commit. */
   creates?: boolean;
+  /** Forwarded: the push may only update a destination that still sits at its
+   *  tracking ref; one deleted or moved on the remote is refused, never created
+   *  or overwritten. Needs `branch`, `remote` and `remoteBranch`; excludes
+   *  `force`, `setUpstream` and `creates`. */
+  updateOnly?: boolean;
 }
 
 /** A remote rename's variables (useRenameBranchOnRemote's args type). Filed

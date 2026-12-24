@@ -292,7 +292,7 @@ const REFSPEC_ALLOWLIST = [
     file: "git/remote/push.rs",
     fn: "pinned_lease_arg",
     rationale:
-      "the pinned lease's chokepoint; its dest is git's own %(push) destination for the pinned branch, re-validated with validate_ref_name in tracking_degrade_preread, and its sha is git's rev-parse output",
+      "the pinned lease's chokepoint, for two callers: the degrade retry's dest is git's own %(push) destination for the pinned branch, re-validated with validate_ref_name in tracking_degrade_preread; the update-only push's is the caller's remote branch, validated with validate_ref_name in git_push_with_policy. Either sha comes from ref_commit, git's rev-parse output",
   },
   {
     file: "git/remote/publish.rs",

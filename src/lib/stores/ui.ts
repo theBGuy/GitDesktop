@@ -444,6 +444,9 @@ export interface CommitDraft {
    *  Null when not amending, or when status was unread then and the oid pin
    *  stands alone. */
   amendingBranch: string | null;
+  /** Skip the pre-commit and commit-msg hooks for this draft's commit only: it
+   *  leaves with the message when the commit lands. */
+  skipHooks: boolean;
 }
 
 const EMPTY_COMMIT_DRAFT: CommitDraft = {
@@ -453,6 +456,7 @@ const EMPTY_COMMIT_DRAFT: CommitDraft = {
   aiGenerated: false,
   amendingHash: null,
   amendingBranch: null,
+  skipHooks: false,
 };
 
 /** The part of a repository change a tabbed repository keeps as its place
@@ -508,6 +512,7 @@ const TRANSIENT_RESET: Partial<UiState> = {
   commitAiGenerated: false,
   amendingHash: null,
   amendingBranch: null,
+  commitSkipHooks: false,
   activeDraftKey: null,
   draftKeyRemaps: {},
   boardReturn: null,
@@ -559,7 +564,8 @@ function isEmptyDraft(d: CommitDraft): boolean {
     !d.body &&
     d.coAuthors.length === 0 &&
     d.amendingHash === null &&
-    !d.aiGenerated
+    !d.aiGenerated &&
+    !d.skipHooks
   );
 }
 
@@ -719,6 +725,8 @@ export interface UiState {
   amendingHash: string | null;
   /** The live mirror of {@link CommitDraft.amendingBranch}. */
   amendingBranch: string | null;
+  /** The live mirror of {@link CommitDraft.skipHooks}. */
+  commitSkipHooks: boolean;
   /** Saved commit drafts keyed by repo+branch; survives repo/branch switches.
    *  The live commit fields above mirror the entry for `activeDraftKey`. */
   commitDrafts: Record<string, CommitDraft>;
@@ -1089,6 +1097,7 @@ export interface UiState {
   setCommitTitle: (title: string) => void;
   setCommitBody: (body: string) => void;
   setCommitCoAuthors: (coAuthors: CommitAuthor[]) => void;
+  setCommitSkipHooks: (on: boolean) => void;
   clearCommitDraft: () => void;
   /** Restore a snapshot for the draft `key` it belonged to (into `commitDrafts[key]`, and
    *  into the live fields only if that key is still active). Undoes an optimistic clear when
@@ -1270,6 +1279,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     commitAiGenerated: boolean;
     amendingHash: string | null;
     amendingBranch: string | null;
+    commitSkipHooks: boolean;
   }>;
   // Mirror the live commit-draft fields into commitDrafts[activeDraftKey] on
   // every edit so a draft survives repo/branch switches; empty drafts are
@@ -1285,6 +1295,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       commitAiGenerated: s.commitAiGenerated,
       amendingHash: s.amendingHash,
       amendingBranch: s.amendingBranch,
+      commitSkipHooks: s.commitSkipHooks,
       ...patch,
     };
     const result: Partial<UiState> = { ...patch };
@@ -1296,6 +1307,7 @@ export const useUiStore = create<UiState>()((set, get) => {
         aiGenerated: next.commitAiGenerated,
         amendingHash: next.amendingHash,
         amendingBranch: next.amendingBranch,
+        skipHooks: next.commitSkipHooks,
       };
       const drafts = { ...s.commitDrafts };
       if (isEmptyDraft(draft)) delete drafts[s.activeDraftKey];
@@ -1827,6 +1839,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     commitAiGenerated: false,
     amendingHash: null,
     amendingBranch: null,
+    commitSkipHooks: false,
     commitDrafts: {},
     activeDraftKey: null,
     draftKeyRemaps: {},
@@ -2608,6 +2621,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     setCommitBody: (body) => setDraftFields({ commitBody: body }),
     setCommitCoAuthors: (coAuthors) =>
       setDraftFields({ commitCoAuthors: coAuthors }),
+    setCommitSkipHooks: (on) => setDraftFields({ commitSkipHooks: on }),
     clearCommitDraft: () =>
       set((s) => {
         const drafts = { ...s.commitDrafts };
@@ -2619,6 +2633,7 @@ export const useUiStore = create<UiState>()((set, get) => {
           commitAiGenerated: false,
           amendingHash: null,
           amendingBranch: null,
+          commitSkipHooks: false,
           commitDrafts: drafts,
         };
       }),
@@ -2660,6 +2675,7 @@ export const useUiStore = create<UiState>()((set, get) => {
           result.commitAiGenerated = restored.aiGenerated;
           result.amendingHash = restored.amendingHash;
           result.amendingBranch = restored.amendingBranch;
+          result.commitSkipHooks = restored.skipHooks;
         }
         return result;
       }),
@@ -2695,6 +2711,7 @@ export const useUiStore = create<UiState>()((set, get) => {
           commitAiGenerated: d.aiGenerated,
           amendingHash: d.amendingHash,
           amendingBranch: d.amendingBranch,
+          commitSkipHooks: d.skipHooks,
         };
       }),
     migrateCommitDraft: (repoPath, fromBranch, toBranch) =>
@@ -2748,6 +2765,7 @@ export const useUiStore = create<UiState>()((set, get) => {
           result.commitAiGenerated = moved.aiGenerated;
           result.amendingHash = moved.amendingHash;
           result.amendingBranch = moved.amendingBranch;
+          result.commitSkipHooks = moved.skipHooks;
         }
         return result;
       }),

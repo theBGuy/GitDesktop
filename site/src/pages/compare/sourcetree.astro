@@ -147,7 +147,10 @@ const groups: Group[] = [
           state: "yes",
           note: 'a "Push changes immediately" checkbox on the commit form',
         },
-        gd: { state: "no", note: "commit first, then press Push" },
+        gd: {
+          state: "yes",
+          note: "an option per repository, for branches you've already published",
+        },
       },
       {
         label: "See which repositories have changes or commits to sync",
@@ -402,11 +405,10 @@ const faqs = [
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
           <span class="mt-px select-none text-add" aria-hidden="true">+</span>
           <span>
-            <span class="text-ink">Small daily conveniences.</span> Sourcetree can push
-            as you commit, and show in its repository list which ones have
-            changes or commits to sync. GitDesktop doesn't push as you commit
-            today, and shows changed-file counts only on up to eight background
-            tabs.
+            <span class="text-ink">Repository status at a glance.</span>
+            Sourcetree's repository list shows which ones have changes or
+            commits to sync. GitDesktop shows changed-file counts only on up to
+            eight background tabs.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">

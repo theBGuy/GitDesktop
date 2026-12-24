@@ -1,0 +1,165 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  loadCommitOptions,
+  normalizeCommitOptions,
+  saveCommitOption,
+} from "@/lib/commit-options/store";
+
+// One in-memory map stands in for the store file AND its cache: a reload runs
+// `onReload` once, which is how a test plays another window writing between this
+// one's loads. Rollback restores the map as it was before the write.
+const h = vi.hoisted(() => ({
+  data: new Map<string, unknown>(),
+  onReload: null as (() => void) | null,
+  failSave: false,
+  failReload: false,
+  identity: vi.fn<(repo: string) => Promise<string>>(),
+}));
+
+vi.mock("@/lib/plugin-store", () => {
+  const store = {
+    get: async (key: string) => structuredClone(h.data.get(key)),
+    set: async (key: string, value: unknown) => {
+      h.data.set(key, structuredClone(value));
+    },
+    save: async () => {
+      if (h.failSave) throw new Error("disk full");
+    },
+  };
+  return {
+    memoizedStoreLoader: () => async () => store,
+    reloadToleratingEmptyStore: async () => {
+      if (h.failReload) throw new Error("unreadable");
+      const external = h.onReload;
+      h.onReload = null;
+      external?.();
+    },
+  };
+});
+vi.mock("@/lib/app-store-lock", () => ({
+  withAppStoreLock: async (_file: string, fn: () => Promise<unknown>) => fn(),
+}));
+vi.mock("@/lib/plugin-store-rollback", () => ({
+  writeWithRollback: async (_store: unknown, fn: () => Promise<unknown>) => {
+    const before = new Map(h.data);
+    try {
+      return await fn();
+    } catch (e) {
+      h.data.clear();
+      for (const [k, v] of before) h.data.set(k, v);
+      throw e;
+    }
+  },
+}));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: (repo: string) => h.identity(repo),
+}));
+
+const MAIN = "C:/repos/demo";
+const LINKED = "C:/repos/demo-wt";
+const OTHER = "C:/repos/other";
+const ID = `${MAIN}/.git`;
+
+beforeEach(() => {
+  h.data.clear();
+  h.onReload = null;
+  h.failSave = false;
+  h.failReload = false;
+  h.identity.mockReset();
+  h.identity.mockImplementation(async (repo) =>
+    repo === OTHER ? `${OTHER}/.git` : ID,
+  );
+});
+
+describe("the remembered commit options", () => {
+  it("reads both off for a repository with no record", async () => {
+    await expect(loadCommitOptions(MAIN)).resolves.toEqual({
+      signoff: false,
+      pushAfterCommit: false,
+    });
+  });
+
+  it("shares one record between a main checkout and its linked worktree, and none with another repository", async () => {
+    await saveCommitOption(LINKED, "signoff", true);
+    expect([...h.data.keys()]).toEqual([ID]);
+    await expect(loadCommitOptions(MAIN)).resolves.toEqual({
+      signoff: true,
+      pushAfterCommit: false,
+    });
+    await expect(loadCommitOptions(OTHER)).resolves.toEqual({
+      signoff: false,
+      pushAfterCommit: false,
+    });
+  });
+
+  it("keeps both of two overlapping writes", async () => {
+    await Promise.all([
+      saveCommitOption(MAIN, "signoff", true),
+      saveCommitOption(LINKED, "pushAfterCommit", true),
+    ]);
+    expect(h.data.get(ID)).toEqual({ signoff: true, pushAfterCommit: true });
+  });
+
+  it("keeps the option another window saved since this one's last read", async () => {
+    await loadCommitOptions(MAIN);
+    h.onReload = () => h.data.set(ID, { signoff: true });
+    await saveCommitOption(MAIN, "pushAfterCommit", true);
+    expect(h.data.get(ID)).toEqual({ signoff: true, pushAfterCommit: true });
+  });
+
+  it("reads another window's write from disk", async () => {
+    await loadCommitOptions(MAIN);
+    h.onReload = () => h.data.set(ID, { signoff: true });
+    await expect(loadCommitOptions(MAIN)).resolves.toMatchObject({
+      signoff: true,
+    });
+  });
+
+  it("rejects a failed save, leaves the record alone and saves again after it", async () => {
+    await saveCommitOption(MAIN, "signoff", true);
+    h.failSave = true;
+    await expect(
+      saveCommitOption(MAIN, "pushAfterCommit", true),
+    ).rejects.toThrow("disk full");
+    expect(h.data.get(ID)).toEqual({ signoff: true, pushAfterCommit: false });
+    h.failSave = false;
+    await saveCommitOption(MAIN, "pushAfterCommit", true);
+    expect(h.data.get(ID)).toEqual({ signoff: true, pushAfterCommit: true });
+  });
+
+  it.each([
+    [
+      "the store can't be read",
+      () => {
+        h.failReload = true;
+      },
+    ],
+    [
+      "the identity can't be resolved",
+      () => {
+        h.identity.mockRejectedValue(new Error("ipc down"));
+      },
+    ],
+    [
+      "the resolver answers the path itself",
+      () => {
+        h.identity.mockImplementation(async (repo) => repo);
+      },
+    ],
+  ])("rejects the read and the write when %s", async (_label, fail) => {
+    fail();
+    await expect(loadCommitOptions(MAIN)).rejects.toThrow();
+    await expect(saveCommitOption(MAIN, "signoff", true)).rejects.toThrow();
+    expect(h.data.size).toBe(0);
+  });
+
+  it("reads each field by itself, on only for a stored true", () => {
+    const off = { signoff: false, pushAfterCommit: false };
+    expect(
+      normalizeCommitOptions({ signoff: "yes", pushAfterCommit: true }),
+    ).toEqual({ signoff: false, pushAfterCommit: true });
+    for (const bad of [undefined, null, 7, "on", []])
+      expect(normalizeCommitOptions(bad)).toEqual(off);
+  });
+});

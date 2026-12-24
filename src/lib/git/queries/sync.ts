@@ -756,7 +756,7 @@ export function useSetSubmoduleBranch(repo: string) {
  *  repository identity once resolved, so a sibling worktree's
  *  {@link refuseWhileBranchPushes} sees the push. `source` and `startedOn` stay on
  *  the client; the push's own arguments, its HEAD pins (`expectedBranch`,
- *  `expectedHead`) and `creates` are forwarded. */
+ *  `expectedHead`), `creates` and `updateOnly` are forwarded. */
 export function usePush(repo: string) {
   const queryClient = useQueryClient();
   const identity = useRepoIdentity(repo).data;
@@ -774,6 +774,7 @@ export function usePush(repo: string) {
           expectedBranch: args.expectedBranch,
           expectedHead: args.expectedHead,
           creates: args.creates,
+          updateOnly: args.updateOnly,
         },
       ),
     {
@@ -833,6 +834,22 @@ export function usePendingBranchPushes(
   return useMutationCacheSnapshot(select, NO_PENDING_BRANCH_PUSHES);
 }
 
+/** The push in flight that would hold a push of `branch`: any of this checkout's,
+ *  or another worktree's of that branch. The render twin of
+ *  {@link refuseWhilePushRuns} and {@link refuseWhileBranchPushes}; null when none
+ *  runs. */
+export function usePushHolding(
+  repo: string,
+  branch: string | null,
+): { paused: boolean } | null {
+  const holding = usePendingBranchPushes(repo, { foreign: true }).filter(
+    (p) => !p.foreign || (branch !== null && pushesBranch([p], branch, branch)),
+  );
+  return holding.length === 0
+    ? null
+    : { paused: holding.some((p) => p.paused) };
+}
+
 /** The sync bar's publish check in flight for `repo` (the module store in
  *  push-writes.ts), read so a remount and the branch switcher both see it. */
 export function useHeaderDetection(repo: string): HeaderDetection | null {
@@ -866,13 +883,15 @@ function isBranchPushActive(queryClient: QueryClient, repo: string): boolean {
 }
 
 /** The fire-time refusal every network-lock route shares: true (and says why)
- *  while `repo` has a push in flight, which the route would queue behind. */
+ *  while `repo` has a push in flight, which the route would queue behind.
+ *  `message` overrides the toast. */
 export function refuseWhilePushRuns(
   queryClient: QueryClient,
   repo: string,
+  message = BRANCH_PUSH_ACTIVE_MESSAGE,
 ): boolean {
   if (!isBranchPushActive(queryClient, repo)) return false;
-  toast.info(BRANCH_PUSH_ACTIVE_MESSAGE);
+  toast.info(message);
   return true;
 }
 

@@ -1028,6 +1028,28 @@ Write a **summary** (there's a 72-character budget indicator) and an optional
 
 - **Co-authors** — add collaborators; the picker suggests people from the repo's history
   and writes proper \`Co-authored-by:\` trailers.
+- **Commit options** — the arrow at the right end of **Commit**, in the box and in the
+  dialog, opens a menu of three options, each described below. A line above the button
+  sums up what they add to the next commit, such as *Skipping hooks · Signed off · Then
+  push to origin/main*. The command palette ({{kbd:command-palette}}) has the same three,
+  as *Skip hooks for the next commit*, *Add Signed-off-by to commits* and *Push after
+  commit*.
+- **Skip pre-commit and commit-msg hooks** covers one commit: the one you're writing. Git
+  skips those two hooks and still runs any others. The option turns itself off when the
+  commit lands; if the commit fails, it stays on with your message.
+- **Add Signed-off-by** adds a \`Signed-off-by:\` line, with the name and email Git commits
+  as, to every commit you make here, amends included. A message that already has your line
+  doesn't get a second one. It's off until you turn it on, and remembered per repository.
+- **Push after commit** pushes the branch to the remote branch it tracks as soon as the
+  commit lands. It's also off at first and remembered per repository. It only updates a
+  branch that's already on the remote: it never publishes one and never force pushes. It
+  doesn't push after an amend, on a detached HEAD, or while the branch isn't published, is
+  marked **Keep local**{{ai}}, belongs to an agent session{{/ai}} or has commits to pull
+  first. It also holds back when a plain **Push** wouldn't go to the branch yours tracks.
+  Whatever the reason, the option's label gives it in parentheses. Switching to another
+  repository while the commit's hooks still run doesn't stop the push. If a push it starts
+  is stopped or fails, your commit stays, a message says why, and **Push** in the
+  commit's repository is there to try again.
 - **Pop the box out** into a dialog with room to write and your staged files listed
   beside it: use the commit box's **Open commit dialog** button, or the same command
   in the palette (palette-only by default — bind a key in Settings). That list is
@@ -5248,7 +5270,9 @@ the small programs Git runs at points like *before commit* or *before push*. Whe
 
 - See every hook with its state (active / disabled / inactive) — the list is
   arrow-navigable — and **edit** it in a built-in editor.
-- **Enable or disable** a hook without deleting it, or delete it outright.
+- **Enable or disable** a hook without deleting it, or delete it outright. To skip the
+  pre-commit and commit-msg hooks for one commit and leave them enabled, use the arrow
+  beside **Commit** (see *Committing*, under *Changes, diffs & commits*).
 - **Templates** give you a one-click starting script for any of the standard hooks
   (pre-commit, commit-msg, pre-push, …). The pre-push **Block pushing WIP commits**
   template stops a push carrying WIP, \`fixup!\` or \`squash!\` commits, checking only the

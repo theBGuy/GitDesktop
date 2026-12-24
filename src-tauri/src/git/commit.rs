@@ -734,7 +734,18 @@ pub(crate) async fn record_orig_head(repo_path: &str, old: &str) {
     .await;
 }
 
+/// What one commit adds to a plain `git commit`; the default adds nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct CommitFlags {
+    /// Skips the `pre-commit` and `commit-msg` hooks; git still runs the others.
+    pub no_verify: bool,
+    /// Adds the committer's `Signed-off-by` line unless the message already holds it.
+    pub signoff: bool,
+}
+
+/// `no_verify` and `signoff` absent read false, a plain commit.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // the commit inputs, the amend pins and the two flags
 pub async fn git_commit(
     state: State<'_, AppState>,
     repo_path: String,
@@ -743,8 +754,14 @@ pub async fn git_commit(
     amend: bool,
     expected_head: Option<String>,
     expected_branch: Option<String>,
+    no_verify: Option<bool>,
+    signoff: Option<bool>,
 ) -> AppResult<CommitResult> {
     let expected_ref = ExpectedRef::from_wire(expected_branch)?;
+    let flags = CommitFlags {
+        no_verify: no_verify.unwrap_or(false),
+        signoff: signoff.unwrap_or(false),
+    };
     git_commit_core_expecting(
         &state,
         repo_path,
@@ -753,8 +770,33 @@ pub async fn git_commit(
         amend,
         expected_head,
         expected_ref,
+        flags,
     )
     .await
+}
+
+/// Whether `git commit --signoff` has a line to add. git skips it only when the message's
+/// LAST line is the same sign-off, so a message holding it above a later trailer would get
+/// it twice. A committer identity that can't be read answers true: git then decides.
+async fn signoff_needed(repo_path: &str, title: &str, body: Option<&str>) -> bool {
+    let ident = run_git_raw(
+        Some(repo_path),
+        &["var", "GIT_COMMITTER_IDENT"],
+        DEFAULT_TIMEOUT,
+    )
+    .await
+    .ok()
+    .filter(|out| out.code == 0)
+    .map(|out| out.stdout_lossy());
+    // `Name <email> <timestamp> <zone>`
+    let Some((who, _)) = ident.as_deref().and_then(|text| text.rsplit_once('>')) else {
+        return true;
+    };
+    let line = format!("Signed-off-by: {who}>");
+    !title
+        .lines()
+        .chain(body.unwrap_or_default().lines())
+        .any(|l| l.trim_end() == line)
 }
 
 /// The refusal an amend gets when HEAD is no longer the commit the user chose.
@@ -776,7 +818,18 @@ pub(crate) async fn git_commit_core(
     body: Option<String>,
     amend: bool,
 ) -> AppResult<CommitResult> {
-    git_commit_core_expecting(state, repo_path, title, body, amend, None, ExpectedRef::Any).await
+    let flags = CommitFlags::default();
+    git_commit_core_expecting(
+        state,
+        repo_path,
+        title,
+        body,
+        amend,
+        None,
+        ExpectedRef::Any,
+        flags,
+    )
+    .await
 }
 
 /// `expected_head` is consulted only when `amend` is set: the amend then runs only
@@ -785,6 +838,7 @@ pub(crate) async fn git_commit_core(
 /// serializes this process only, and the amend stays `git commit --amend` (the one route
 /// that runs the user's hooks), so a separate process can still move HEAD in the
 /// milliseconds before the spawn: such an amend still lands, reported in `raced`.
+#[allow(clippy::too_many_arguments)] // the commit inputs, the amend pins and the flags
 pub(crate) async fn git_commit_core_expecting(
     state: &AppState,
     repo_path: String,
@@ -793,6 +847,7 @@ pub(crate) async fn git_commit_core_expecting(
     amend: bool,
     expected_head: Option<String>,
     expected_ref: ExpectedRef,
+    flags: CommitFlags,
 ) -> AppResult<CommitResult> {
     // git's own conflict advice offers `git commit` as the way to conclude a
     // cherry-pick, and the commit box has no mid-op gate, so this route ends picks
@@ -803,6 +858,12 @@ pub(crate) async fn git_commit_core_expecting(
     let mut args = vec!["commit"];
     if amend {
         args.push("--amend");
+    }
+    if flags.no_verify {
+        args.push("--no-verify");
+    }
+    if flags.signoff && signoff_needed(&repo_path, &title, body.as_deref()).await {
+        args.push("--signoff");
     }
     args.extend(["-m", title.as_str()]);
     let body = body.filter(|b| !b.trim().is_empty());
@@ -1758,6 +1819,7 @@ mod tests {
             true,
             expected,
             expected_ref,
+            CommitFlags::default(),
         )
         .await
     }
@@ -4109,5 +4171,226 @@ mod tests {
                 "raced": { "rewrote": "def", "branch": null, "detached": false }
             })
         );
+    }
+
+    const NO_VERIFY: CommitFlags = CommitFlags {
+        no_verify: true,
+        signoff: false,
+    };
+    const SIGNOFF: CommitFlags = CommitFlags {
+        no_verify: false,
+        signoff: true,
+    };
+    /// The sign-off [`amend_fixture`]'s identity gets.
+    const OWN_LINE: &str = "Signed-off-by: T <t@t.local>";
+
+    /// Commits the index with `flags` and returns the landed message.
+    async fn commit_flagged(
+        repo: &str,
+        title: &str,
+        body: Option<&str>,
+        amend: bool,
+        flags: CommitFlags,
+    ) -> AppResult<String> {
+        let result = git_commit_core_expecting(
+            &AppState::default(),
+            repo.to_string(),
+            title.to_string(),
+            body.map(str::to_string),
+            amend,
+            None,
+            ExpectedRef::Any,
+            flags,
+        )
+        .await?;
+        assert_eq!(result.hash, head(repo).await);
+        Ok(head_message(repo).await)
+    }
+
+    async fn head_message(repo: &str) -> String {
+        run(repo, &["log", "-1", "--format=%B"])
+            .await
+            .trim_end()
+            .to_string()
+    }
+
+    fn write_hook(dir: &tempfile::TempDir, name: &str, script: &str) {
+        let hooks = dir.path().join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        crate::test_exec::write_executable(&hooks.join(name), &format!("#!/bin/sh\n{script}\n"));
+    }
+
+    async fn stage(dir: &tempfile::TempDir, repo: &str, file: &str) {
+        std::fs::write(dir.path().join(file), "x\n").unwrap();
+        run(repo, &["add", "-A"]).await;
+    }
+
+    /// Refusing `pre-commit` and `commit-msg` hooks, each alone, stop a commit, an amend and a
+    /// merge's concluding commit; `no_verify` lands all three while `prepare-commit-msg` and
+    /// `post-commit` still run.
+    #[tokio::test]
+    async fn no_verify_skips_only_the_two_refusing_hooks() {
+        let (dir, repo) = amend_fixture("gd-no-verify-", &["-b", "main"]).await;
+        raw_commit(&dir, &repo, "a.txt", "A").await;
+        run(&repo, &["checkout", "-q", "-b", "side"]).await;
+        raw_commit(&dir, &repo, "side.txt", "side").await;
+        run(&repo, &["checkout", "-q", "main"]).await;
+        raw_commit(&dir, &repo, "b.txt", "B").await;
+        write_hook(&dir, "prepare-commit-msg", "echo prepare >> .git/marks");
+        write_hook(&dir, "post-commit", "echo post >> .git/marks");
+
+        for step in ["commit", "amend", "merge"] {
+            match step {
+                "merge" => {
+                    run(&repo, &["merge", "-q", "--no-commit", "--no-ff", "side"]).await;
+                }
+                _ => stage(&dir, &repo, &format!("{step}.txt")).await,
+            }
+            let amend = step == "amend";
+            let before = head(&repo).await;
+            for hook in ["pre-commit", "commit-msg"] {
+                write_hook(&dir, "pre-commit", "exit 0");
+                write_hook(&dir, "commit-msg", "exit 0");
+                write_hook(&dir, hook, "exit 1");
+                let refused =
+                    commit_flagged(&repo, step, None, amend, CommitFlags::default()).await;
+                assert!(
+                    matches!(&refused, Err(AppError::Git { .. })),
+                    "{step}, {hook}: {refused:?}"
+                );
+                assert_eq!(head(&repo).await, before, "{step}, {hook}");
+            }
+            write_hook(&dir, "pre-commit", "exit 1");
+            let _ = std::fs::remove_file(dir.path().join(".git/marks"));
+            let message = commit_flagged(&repo, step, None, amend, NO_VERIFY)
+                .await
+                .unwrap_or_else(|e| panic!("{step} lands: {e:?}"));
+            assert_eq!(message, step, "no sign-off either");
+            let marks = std::fs::read_to_string(dir.path().join(".git/marks")).unwrap();
+            assert_eq!(marks, "prepare\npost\n", "{step}");
+        }
+        let parents = run(&repo, &["log", "-1", "--format=%P"]).await;
+        assert_eq!(parents.split_whitespace().count(), 2, "a merge commit");
+    }
+
+    /// Where the sign-off lands, and that the default flags add none.
+    #[tokio::test]
+    async fn signoff_adds_the_committers_line_after_the_message() {
+        let ada = "Co-authored-by: Ada <ada@example.invalid>";
+        let pat = "Signed-off-by: Pat <pat@example.invalid>";
+        let (dir, repo) = amend_fixture("gd-signoff-", &[]).await;
+        let rows = [
+            (None, format!("t\n\n{OWN_LINE}")),
+            (Some("why".to_string()), format!("t\n\nwhy\n\n{OWN_LINE}")),
+            (
+                Some(format!("why\n\n{ada}")),
+                format!("t\n\nwhy\n\n{ada}\n{OWN_LINE}"),
+            ),
+            (Some(pat.to_string()), format!("t\n\n{pat}\n{OWN_LINE}")),
+        ];
+        for (i, (body, want)) in rows.into_iter().enumerate() {
+            stage(&dir, &repo, &format!("{i}.txt")).await;
+            let got = commit_flagged(&repo, "t", body.as_deref(), false, SIGNOFF)
+                .await
+                .unwrap();
+            assert_eq!(got, want);
+        }
+        stage(&dir, &repo, "plain.txt").await;
+        let got = commit_flagged(&repo, "t", None, false, CommitFlags::default())
+            .await
+            .unwrap();
+        assert_eq!(got, "t");
+    }
+
+    /// A message already holding the committer's line never gets it twice, on a commit or an
+    /// amend, last or above a later trailer; git alone repeats the second shape.
+    #[tokio::test]
+    async fn signoff_never_repeats_the_committers_line() {
+        let (dir, repo) = amend_fixture("gd-signoff-once-", &[]).await;
+        let ada = "Co-authored-by: Ada <ada@example.invalid>";
+        let bodies = [
+            format!("why\n\n{OWN_LINE}"),
+            format!("{OWN_LINE}\n\n{ada}"),
+            format!("{OWN_LINE}\n{ada}"),
+            format!("why\n\n{OWN_LINE}  \n\n{ada}"),
+        ];
+        for (i, body) in bodies.into_iter().enumerate() {
+            raw_commit(&dir, &repo, &format!("{i}.txt"), "seed").await;
+            let got = commit_flagged(&repo, "t", Some(&body), true, SIGNOFF)
+                .await
+                .unwrap();
+            assert_eq!(got.matches(OWN_LINE).count(), 1, "{body:?}: {got:?}");
+        }
+        let body = format!("{OWN_LINE}\n\n{ada}");
+        run(
+            &repo,
+            &[
+                "commit",
+                "-q",
+                "--amend",
+                "--signoff",
+                "-m",
+                "t",
+                "-m",
+                &body,
+            ],
+        )
+        .await;
+        let git_alone = head_message(&repo).await;
+        assert_eq!(git_alone.matches(OWN_LINE).count(), 2, "{git_alone:?}");
+    }
+
+    /// Only the committer's exact line counts, and an identity git can't build answers
+    /// "needed": the commit then fails with the text it fails with unflagged.
+    #[tokio::test]
+    async fn signoff_needed_matches_the_exact_line_and_defers_to_git() {
+        let (dir, repo) = amend_fixture("gd-signoff-ident-", &[]).await;
+        for (body, needed) in [
+            (None, true),
+            (Some(OWN_LINE.to_string()), false),
+            (Some(format!("x\r\n{OWN_LINE}\r\ny")), false),
+            (Some(format!("see {OWN_LINE}")), true),
+            (Some("Signed-off-by: T <other@t.local>".to_string()), true),
+            (Some("signed-off-by: T <t@t.local>".to_string()), true),
+        ] {
+            assert_eq!(
+                signoff_needed(&repo, "t", body.as_deref()).await,
+                needed,
+                "{body:?}"
+            );
+        }
+        stage(&dir, &repo, "a.txt").await;
+        for key in ["user.name", "user.email"] {
+            run(&repo, &["config", "--unset", key]).await;
+        }
+        run(&repo, &["config", "user.useConfigOnly", "true"]).await;
+        assert!(signoff_needed(&repo, "t", Some(OWN_LINE)).await);
+        let mut texts = Vec::new();
+        for flags in [CommitFlags::default(), SIGNOFF] {
+            match commit_flagged(&repo, "t", None, false, flags).await {
+                Err(AppError::Git { stderr, .. }) => texts.push(stderr),
+                other => panic!("expected git's identity failure, got {other:?}"),
+            }
+        }
+        assert!(texts[0].contains("user.email"), "{texts:?}");
+        assert_eq!(texts[0], texts[1]);
+    }
+
+    /// The reported hash is HEAD after the hooks ran, so a `post-commit` hook's own commit is
+    /// what a caller pins next.
+    #[tokio::test]
+    async fn the_hash_is_head_after_a_post_commit_hook_commits() {
+        let (dir, repo) = amend_fixture("gd-post-commit-", &[]).await;
+        raw_commit(&dir, &repo, "a.txt", "A").await;
+        write_hook(
+            &dir,
+            "post-commit",
+            "[ -e .git/ran ] && exit 0\n: > .git/ran\ngit commit -q --allow-empty -m hook",
+        );
+        stage(&dir, &repo, "b.txt").await;
+        let message = commit_flagged(&repo, "B", None, false, CommitFlags::default())
+            .await
+            .unwrap();
+        assert_eq!(message, "hook");
     }
 }

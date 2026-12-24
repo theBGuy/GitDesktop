@@ -46,6 +46,20 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
   useWorkingLineStats: () => ({ data: undefined }),
   refuseWhilePinnedBranchPushes: () => false,
 }));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: async (repo: string) => `${repo}/.git`,
+}));
+vi.mock("@/lib/commit-options/queries", () => ({
+  useCommitOptions: () => ({
+    read: {
+      status: "ready",
+      options: { signoff: false, pushAfterCommit: false },
+    },
+    retry: () => undefined,
+  }),
+  useSaveCommitOption: () => ({ mutateAsync: vi.fn() }),
+}));
 vi.mock("@/lib/branch-rules/queries", () => ({
   useEffectiveBranchRules: () => ({}),
   useEffectiveBranchRulesSettling: () => false,

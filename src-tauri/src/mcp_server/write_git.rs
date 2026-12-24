@@ -813,6 +813,7 @@ impl GitDesktopMcp {
             args.amend,
             expected_head,
             crate::git::commit::ExpectedRef::Any,
+            crate::git::commit::CommitFlags::default(),
         )
         .await
         .map_err(app_err)?;

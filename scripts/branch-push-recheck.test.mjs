@@ -913,6 +913,12 @@ const NO_CREATES = [
     setUpstream: "false",
     reason: "onto the pull request's head branch, which exists",
   },
+  {
+    file: "src/features/commit/useCommitSubmit.ts",
+    fn: "pushLanded",
+    setUpstream: "false",
+    reason: "onto the live upstream, update-only: the backend never creates it",
+  },
 ];
 const READ_MEMBERS = ["isPending", "isPaused"];
 const USE_PUSH_MODULES = new Set([

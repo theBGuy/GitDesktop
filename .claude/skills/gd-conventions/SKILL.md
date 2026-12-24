@@ -2386,8 +2386,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   record the repo when it starts (a dialog: when it opens) and refuse through
   `refuseIfSwitched` (`@/lib/stores/notifications`, beside `landedIn`) at the
   point the write would start, passing its outcome and, once the prompt is gone,
-  a `when` lead (the reference is `doResetToUpstream` in SyncControls.tsx). Copy
-  that can't take that shape (a partial-state error, or a "Didn't <verb> …" line
+  a `when` lead (the reference is `doResetToUpstream` in SyncControls.tsx). The
+  exception: a host keyed on `useRepoVisitKey` has one repository for its whole
+  life, so its late write may go out for that repository, naming it through
+  `landedIn` (`pushLanded` in useCommitSubmit.ts). Copy that can't take
+  that shape (a partial-state error, or a "Didn't <verb> …" line
   kept in step with a twin) reads `landedIn` once and builds its message from
   that one result's `live` and `away` (`closed` picks "you closed the
   repository" over "you switched repositories"; the publish twins don't yet).

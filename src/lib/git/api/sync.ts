@@ -229,11 +229,15 @@ export type PushGuard =
  *  must still be on (`"HEAD"` = detached), checked before every spawn;
  *  `expectedHead` (needs `expectedBranch`) is the full commit id HEAD must still
  *  be at; `creates` = the starter found the destination absent, so the backend
- *  leases the push to create-only. */
+ *  leases the push to create-only; `updateOnly` = the push may only fast-forward
+ *  a destination that is still where the tracking ref has it, never create one
+ *  (needs `branch`, `remote` and `remoteBranch`; refused beside force,
+ *  setUpstream or `creates`). */
 export interface PushPins {
   expectedBranch?: string;
   expectedHead?: string;
   creates?: boolean;
+  updateOnly?: boolean;
 }
 
 /** `remoteBranch` names the DESTINATION branch when it differs from the local
@@ -259,4 +263,5 @@ export const gitPush = (
     expectedBranch: pins?.expectedBranch ?? null,
     expectedHead: pins?.expectedHead ?? null,
     creates: pins?.creates ?? false,
+    updateOnly: pins?.updateOnly ?? false,
   });

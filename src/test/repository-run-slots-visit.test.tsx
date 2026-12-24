@@ -8,7 +8,7 @@ import { useUiStore } from "@/lib/stores/ui";
  *  holds the setting the view reads. */
 const { stub, sidebar, mounts } = vi.hoisted(() => ({
   sidebar: { collapsed: true },
-  mounts: { count: 0 },
+  mounts: { count: 0, box: 0, dialog: 0 },
   stub: () =>
     new Proxy(
       {},
@@ -49,8 +49,32 @@ vi.mock("@/features/actions/run-slots", async () => {
 vi.mock("@/features/actions/useRunNotifications", stub);
 vi.mock("@/features/code-todos/CodeTodoDetailView", stub);
 vi.mock("@/features/code-todos/CodeTodosPanel", stub);
-vi.mock("@/features/commit/CommitBox", stub);
-vi.mock("@/features/commit/CommitDialog", stub);
+vi.mock("@/features/commit/CommitBox", async () => {
+  const { createElement, useState } = await import("react");
+  return {
+    CommitBox: () => {
+      const [mount] = useState(() => ++mounts.box);
+      return createElement(
+        "div",
+        { "data-testid": "commit-box" },
+        String(mount),
+      );
+    },
+  };
+});
+vi.mock("@/features/commit/CommitDialog", async () => {
+  const { createElement, useState } = await import("react");
+  return {
+    CommitDialog: () => {
+      const [mount] = useState(() => ++mounts.dialog);
+      return createElement(
+        "div",
+        { "data-testid": "commit-dialog" },
+        String(mount),
+      );
+    },
+  };
+});
 vi.mock("@/features/compare/BranchDiffView", stub);
 vi.mock("@/features/compare/ComparePanel", stub);
 vi.mock("@/features/discussions/DiscussionsPanel", stub);
@@ -122,6 +146,39 @@ describe("RepositoryView: the Actions run detail per repository visit", () => {
       useUiStore.setState({ repoPath: A, repoVisit: visit + 2 });
     });
     const after = screen.getByTestId("run-slots");
+    expect(after).not.toBe(before);
+    expect(Number(after.textContent)).toBe(Number(before.textContent) + 1);
+  });
+});
+
+describe("RepositoryView: the commit surfaces per repository visit", () => {
+  it.each([
+    ["the shown box", "changes", "commit-box"],
+    ["the hidden box", "history", "commit-box"],
+    ["the dialog", "history", "commit-dialog"],
+  ] as const)("remounts %s per visit", (_name, repoTab, surface) => {
+    sidebar.collapsed = false;
+    act(() => {
+      useUiStore.setState({
+        view: "repo",
+        repoPath: A,
+        repoName: A,
+        repoTab,
+        selectedRunId: null,
+      });
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RepositoryView />
+      </QueryClientProvider>,
+    );
+    const before = screen.getByTestId(surface);
+    act(() => {
+      const visit = useUiStore.getState().repoVisit;
+      useUiStore.setState({ repoPath: B, repoVisit: visit + 1 });
+      useUiStore.setState({ repoPath: A, repoVisit: visit + 2 });
+    });
+    const after = screen.getByTestId(surface);
     expect(after).not.toBe(before);
     expect(Number(after.textContent)).toBe(Number(before.textContent) + 1);
   });

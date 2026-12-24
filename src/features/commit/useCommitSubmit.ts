@@ -1,6 +1,11 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { toast } from "sonner";
+import {
+  PUBLISH_HOLD_ITEM_REASON,
+  refuseWhilePublishing,
+} from "@/features/repository/PublishPendingBanner";
+import { statusReadFailed } from "@/features/repository/StatusReadError";
 import { track } from "@/lib/analytics";
 import { triggerAutomations } from "@/lib/automations/runner";
 import { requiresPullRequest } from "@/lib/branch-rules/match";
@@ -8,20 +13,40 @@ import {
   useEffectiveBranchRules,
   useEffectiveBranchRulesSettling,
 } from "@/lib/branch-rules/queries";
+import { loadCommitOptions } from "@/lib/commit-options/store";
+import { presentError } from "@/lib/error-summary";
 import { headBranchPin } from "@/lib/git/api";
 import { coAuthorTrailers } from "@/lib/git/co-authors";
 import {
   pendingRemoteRenamesNow,
+  refuseWhileBranchPushes,
   refuseWhilePinnedBranchPushes,
+  refuseWhilePushRuns,
   repoKeys,
+  repoStatusOptions,
   useCommit,
+  useCommitRunning,
+  usePush,
   useRepoStatus,
 } from "@/lib/git/queries";
 import type { AmendRace, ChangeKind, FileEntry } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { OFFLINE_ITEM_REASON, refuseWhileOffline } from "@/lib/offline-writes";
 import { useAiConfigured, useAiEnabled } from "@/lib/settings/queries";
+import { landedIn } from "@/lib/stores/notifications";
 import { commitDraftKey, useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
+import { isAppError } from "@/lib/tauri/invoke";
+import { toastComposedError, toastError } from "@/lib/toast";
+import { useCommitOptionsControl } from "./commit-options";
+import {
+  attemptsPush,
+  BRANCH_UNREAD,
+  headMovedClause,
+  pushAfterCommitPlan,
+  pushMayHaveLanded,
+  pushSkipClause,
+} from "./push-after-commit";
+import { readPushFacts } from "./push-facts";
 import { useGenerateCommitMessage } from "./useGenerateCommitMessage";
 
 /** Points the live commit fields at `branchName`'s saved draft. While a remote
@@ -123,6 +148,8 @@ export function useCommitSubmit(
   const queryClient = useQueryClient();
   const status = useRepoStatus(repoPath);
   const commit = useCommit(repoPath);
+  const committing = useCommitRunning(repoPath);
+  const push = usePush(repoPath);
   const title = useUiStore((s) => s.commitTitle);
   const body = useUiStore((s) => s.commitBody);
   const amendingHash = useUiStore((s) => s.amendingHash);
@@ -145,6 +172,18 @@ export function useCommitSubmit(
   const rulesSettling = useEffectiveBranchRulesSettling(repoPath);
 
   const amending = amendingHash !== null;
+  const options = useCommitOptionsControl(
+    {
+      repo: repoPath,
+      head: status.data?.branch,
+      statusFailed: statusReadFailed(status),
+      amending,
+    },
+    committing,
+  );
+  // Unread, a remembered sign-off would silently be left off the commit. A FAILED
+  // read doesn't hold: the options act as off, and the surface says so.
+  const optionsUnread = options.read === "pending";
   const branchName = status.data?.branch?.name ?? null;
   // The amend target is no longer HEAD; a null oid (unborn) holds too. Off while
   // status is unread, where the backend's expected-HEAD check is the backstop.
@@ -196,18 +235,21 @@ export function useCommitSubmit(
   const canCommit =
     title.trim().length > 0 &&
     (stagedCount > 0 || amending) &&
-    !commit.isPending &&
+    !committing &&
     !locked &&
     !amendHeld &&
-    !rulesSettling;
+    !rulesSettling &&
+    !optionsUnread;
   const canGenerate = aiEnabled && aiConfigured && stagedCount > 0;
-  // Why Commit is refused, most-blocking first: the still-unread rules, then a
-  // branch rule or a moved amend target nothing the user types can lift, then
-  // the missing title, then the empty stage.
+  // Why Commit is refused, most-blocking first: the still-unread rules, then the
+  // still-unread commit options, then a branch rule or a moved amend target
+  // nothing the user types can lift, then the missing title, then the empty stage.
   const commitDisabledReason = ((): string | null => {
     switch (true) {
       case rulesSettling:
         return "Checking branch protection rules…";
+      case optionsUnread:
+        return "Reading this repository's commit options…";
       case locked:
         return "This branch requires changes via a pull request";
       case headMoved:
@@ -263,6 +305,7 @@ export function useCommitSubmit(
     // press the rules can settle to "locked", or a status read can move HEAD
     // off the amend target.
     if (rulesSettling || locked || amendHeld) return;
+    if (optionsUnread) return;
     const commitTitle = title.trim();
     // Trailers must be the final paragraph of the message.
     const fullBody = [body.trim(), coAuthorTrailers(coAuthors)]
@@ -272,12 +315,20 @@ export function useCommitSubmit(
     // we clear the draft *before* the async commit resolves. `draftKey` is
     // captured too so an error restores to this branch's draft even if the user
     // switched branches while the commit was in flight.
-    const snapshot = { title, body, coAuthors, aiGenerated: commitAiGenerated };
+    const snapshot = {
+      title,
+      body,
+      coAuthors,
+      aiGenerated: commitAiGenerated,
+      skipHooks: options.skipHooks,
+    };
     const draftKey = activeDraftKey;
     const wasAmending = amendingHash !== null;
     const expectedHead = amendingHash;
     const expectedBranch = amendingBranch;
     const fileCount = stagedCount;
+    const thenPush =
+      options.pushPlan !== null && attemptsPush(options.pushPlan);
     // An amend rewrites the branch's tip, so it waits for a push of that branch;
     // refused, the draft and amend mode stay. A plain commit only adds one.
     if (
@@ -302,6 +353,8 @@ export function useCommitSubmit(
         // branch HEAD was on when the amend started.
         expectedHead: wasAmending ? expectedHead : undefined,
         expectedBranch: wasAmending ? expectedBranch : undefined,
+        noVerify: snapshot.skipHooks,
+        signoff: options.signoff,
       });
       // First, so the pop-out closes the instant the commit lands rather
       // than behind the reporting work below.
@@ -322,7 +375,7 @@ export function useCommitSubmit(
         toast.warning(racedAmendMessage(result.raced, expectedHead));
       } else {
         toast.success(
-          `${wasAmending ? "Amended" : "Committed"} ${result.hash.slice(0, 7)}`,
+          `${wasAmending ? "Amended" : "Committed"} ${result.hash.slice(0, 7)}${landedIn(repoPath).away}`,
         );
       }
       // Amending rewrites an existing commit; only new commits fire
@@ -336,6 +389,9 @@ export function useCommitSubmit(
           branch: branchName ?? "",
         });
       }
+      // Last and unawaited: the commit is already reported, and nothing about its
+      // push may reach the failure arm below.
+      if (thenPush) void pushLanded(branchName, result.hash);
     } catch (e) {
       // The commit failed — put the message back so it isn't lost (restores
       // amending mode too).
@@ -349,6 +405,116 @@ export function useCommitSubmit(
       void queryClient.invalidateQueries({
         queryKey: repoKeys.status(repoPath),
       });
+    }
+  }
+
+  // The push after a commit: only the branch it landed on, at the commit it left
+  // there, onto the live upstream. The option and the status are read again first,
+  // since the commit's hooks can run for minutes; the remotes and the branch list
+  // may come from the cache, and the backend refuses a Keep local mark or a removed
+  // remote they missed. It goes out for `repoPath` even when another repository is
+  // on screen, so each report reads where the user is as it is shown. Each stop is
+  // said, except the option having been turned off meanwhile. Never rejects.
+  async function pushLanded(branch: string | null, hash: string) {
+    const committed = () =>
+      `Committed ${hash.slice(0, 7)}${landedIn(repoPath).away}`;
+    const notPushed = (clause: string) =>
+      `${committed()}, but it wasn't pushed: ${clause}`;
+    const [stillOn, facts] = await Promise.all([
+      loadCommitOptions(repoPath).then(
+        (o) => o.pushAfterCommit,
+        () => null,
+      ),
+      readPushFacts(queryClient, repoPath),
+    ]);
+    if (stillOn === false) return;
+    // Status alone here: what is in flight is the refusals' to say, below.
+    const plan = pushAfterCommitPlan({
+      ...facts,
+      amending: false,
+      offline: false,
+      pushing: null,
+      publishing: false,
+    });
+    const stopped = ((): string | null => {
+      switch (true) {
+        case stillOn === null:
+          return "couldn't read the commit options";
+        case branch === null || facts.head === undefined:
+          return BRANCH_UNREAD;
+        default:
+          return (
+            headMovedClause(facts.head, branch, hash) ?? pushSkipClause(plan)
+          );
+      }
+    })();
+    if (stopped !== null || branch === null || plan.kind !== "push") {
+      toast.warning(notPushed(stopped ?? BRANCH_UNREAD));
+      return;
+    }
+    const pushRunning = notPushed("another push is running");
+    if (
+      refuseWhileOffline(notPushed(OFFLINE_ITEM_REASON)) ||
+      refuseWhilePushRuns(queryClient, repoPath, pushRunning) ||
+      refuseWhilePublishing(
+        queryClient,
+        repoPath,
+        notPushed(PUBLISH_HOLD_ITEM_REASON),
+      ) ||
+      refuseWhileBranchPushes(queryClient, repoPath, branch, branch, {
+        message: pushRunning,
+      })
+    )
+      return;
+    const pin = { branch, hash };
+    const sent = push.mutateAsync({
+      setUpstream: false,
+      branch: pin.branch,
+      remote: plan.remote,
+      remoteBranch: plan.branch,
+      startedOn: pin.branch,
+      expectedBranch: pin.branch,
+      expectedHead: pin.hash,
+      updateOnly: true,
+    });
+    try {
+      await sent;
+    } catch (e) {
+      const moved = await pushMovedClause(e, branch, hash);
+      if (moved !== null) {
+        toast.warning(notPushed(moved));
+        return;
+      }
+      toastComposedError({
+        title: pushMayHaveLanded(e)
+          ? `${committed()}. The push may not have gone through`
+          : `${committed()}, but it wasn't pushed`,
+        errors: [e],
+        description: presentError(e).summary,
+      });
+      return;
+    }
+    toast.success(
+      `Pushed ${branch} to ${plan.target}${landedIn(repoPath).away}`,
+    );
+  }
+
+  // The backend's pin refusals speak of a confirm nobody saw here, and a moved
+  // HEAD's doesn't say where it went. Null for any other failure.
+  async function pushMovedClause(
+    e: unknown,
+    branch: string,
+    hash: string,
+  ): Promise<string | null> {
+    if (!isAppError(e)) return null;
+    const movedOn = `${branch} has moved on since`;
+    if (e.kind === "pushTipMoved") return movedOn;
+    if (e.kind !== "pushHeadMoved") return null;
+    try {
+      const { branch: head } = await repoStatusOptions(repoPath).queryFn();
+      return headMovedClause(head, branch, hash) ?? movedOn;
+    } catch {
+      return BRANCH_UNREAD;
     }
   }
 
@@ -376,7 +542,8 @@ export function useCommitSubmit(
     commitDisabledReason,
     /** "Commit (3) to main" / "Amend last commit" — one label for both surfaces. */
     commitLabel,
-    committing: commit.isPending,
+    committing,
+    options,
     aiEnabled,
     aiConfigured,
     generate,

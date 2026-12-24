@@ -1,6 +1,7 @@
 // App's settings palette actions: `cycle-theme` toasts only a theme it
 // actually wrote, and `toggle-sidebar-tab-position` flips the saved position. Also
-// when App lets an OS notification click open something.
+// when App lets an OS notification click open something, and the commit options'
+// re-read when the window regains focus.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
@@ -20,6 +21,9 @@ import { useUiStore } from "@/lib/stores/ui";
 import { commitTheme } from "@/lib/theme";
 
 const startup = vi.hoisted(() => ({ gitFound: true, tabsLoaded: true }));
+const nativeWindow = vi.hoisted(() => ({
+  focusChanged: (_event: { payload: boolean }): void => undefined,
+}));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
@@ -43,7 +47,10 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
-    onFocusChanged: async () => () => undefined,
+    onFocusChanged: async (listener: typeof nativeWindow.focusChanged) => {
+      nativeWindow.focusChanged = listener;
+      return () => undefined;
+    },
   }),
 }));
 vi.mock("@/lib/git/queries", async (importOriginal) => ({
@@ -219,6 +226,16 @@ describe("OS notification clicks", () => {
       { ready: true },
     ]);
   });
+});
+
+it("marks the commit options for a re-read when the window regains focus, not when it loses it", async () => {
+  await mountLoaded();
+  const key = ["commit-options", "C:/repos/demo/.git"];
+  client.setQueryData(key, { signoff: false, pushAfterCommit: false });
+  act(() => nativeWindow.focusChanged({ payload: false }));
+  expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+  act(() => nativeWindow.focusChanged({ payload: true }));
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true);
 });
 
 describe("cycle-theme", () => {

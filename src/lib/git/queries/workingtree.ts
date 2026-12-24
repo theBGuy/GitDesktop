@@ -1,11 +1,12 @@
 import {
+  type MutationCache,
   type QueryClient,
   queryOptions,
   type UseQueryResult,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { usePanelActive } from "@/components/panel-portal";
 import { ignoreLines } from "@/lib/ai/ignore";
 import { appErrorDetail } from "@/lib/error-summary";
@@ -35,7 +36,11 @@ import type {
 } from "../types";
 import { readViewDiff } from "../whitespace-diff";
 import { repoKeys } from "./core";
-import { useRepoMutation, workingTreeKeys } from "./internal";
+import {
+  useMutationCacheSnapshot,
+  useRepoMutation,
+  workingTreeKeys,
+} from "./internal";
 
 /** Prefix of every {@link useAiExcludedView} key for a repo (the global-pattern
  *  axis follows), so a rule edit invalidates the view whatever settings held. */
@@ -732,6 +737,22 @@ export function useUnstage(repo: string) {
   );
 }
 
+const commitKey = (repo: string) => ["commit", repo] as const;
+
+/** Whether a commit runs in `repo`. Read from the mutation cache, never an
+ *  observer: the commit box, the commit dialog and the palette each hold their
+ *  own. */
+export function useCommitRunning(repo: string): boolean {
+  const select = useCallback(
+    (cache: MutationCache) =>
+      cache.findAll({ mutationKey: commitKey(repo), status: "pending" })
+        .length > 0,
+    [repo],
+  );
+  return useMutationCacheSnapshot(select, false);
+}
+
+/** Filed per repository, for {@link useCommitRunning}. */
 export function useCommit(repo: string) {
   // Awaited: only the working tree, so the emptied changes list, cleared draft,
   // and toast land together without waiting on forge queries; history and branch
@@ -744,6 +765,8 @@ export function useCommit(repo: string) {
       amend?: boolean;
       expectedHead?: string | null;
       expectedBranch?: string | null;
+      noVerify?: boolean;
+      signoff?: boolean;
     }) =>
       api.gitCommit(
         repo,
@@ -752,8 +775,10 @@ export function useCommit(repo: string) {
         args.amend ?? false,
         args.expectedHead,
         args.expectedBranch,
+        { noVerify: args.noVerify, signoff: args.signoff },
       ),
     {
+      identity: commitKey(repo),
       invalidate: workingTreeKeys(repo),
       invalidateAfter: commitAftermathKeys(repo),
       refetchBeforeSuccess: true,
