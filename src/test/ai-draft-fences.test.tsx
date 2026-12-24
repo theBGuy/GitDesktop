@@ -232,3 +232,17 @@ describe.each(WRAPPED)(
     });
   },
 );
+
+it("starts one commit message at a time, however often Generate is pressed", async () => {
+  answerWith("Fix the cart\n\nBody.");
+  const { result } = renderHook(() => useGenerateCommitMessage(REPO));
+  await act(async () => {
+    const first = result.current.generate();
+    await Promise.all([first, result.current.generate()]);
+  });
+  expect(createAiClient).toHaveBeenCalledOnce();
+  expect(useUiStore.getState()).toMatchObject({
+    commitTitle: "Fix the cart",
+    generating: false,
+  });
+});

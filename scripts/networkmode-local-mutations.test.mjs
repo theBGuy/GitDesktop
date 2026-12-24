@@ -273,6 +273,8 @@ const NEUTRAL_CALLEES = [
   "remoteEpochOf",
   "remoteUnchangedSince",
   "runRemoteWrite",
+  // A failed remote rename drops its commit-draft record in the UI store; no I/O.
+  "forgetDraft",
 ];
 
 /** JS globals whose names fit a local family (`setTimeout` is not a `setX` write):

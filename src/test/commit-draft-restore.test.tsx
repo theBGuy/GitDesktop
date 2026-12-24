@@ -12,12 +12,13 @@ import {
   vi,
 } from "vitest";
 import { CommitBox } from "@/features/commit/CommitBox";
+import { CommitDialog } from "@/features/commit/CommitDialog";
 import { useCommitSubmit } from "@/features/commit/useCommitSubmit";
 import { gitCommit } from "@/lib/git/api";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { type CommitDraft, commitDraftKey, useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
+import { toastError, toastErrorWithNote } from "@/lib/toast";
 import { unmockedCommands } from "./setup";
 
 // What a failed commit puts back: the store's rule, then the commit box with its
@@ -29,15 +30,17 @@ const OTHER = commitDraftKey(REPO, "other");
 const RENAMED = commitDraftKey(REPO, "renamed");
 const B_MAIN = commitDraftKey(REPO_B, "main");
 const rules = vi.hoisted(() => ({ settling: false }));
+const head = vi.hoisted(() => ({ name: "main" as string | null }));
 
 vi.mock("@/lib/git/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/queries")>()),
   useRepoStatus: () => ({
     data: {
-      branch: { name: "main", oid: "1111111" },
+      branch: { name: head.name, oid: "1111111" },
       entries: [{ path: "a.txt", staged: "modified", unstaged: null }],
     },
   }),
+  useWorkingLineStats: () => ({ data: undefined }),
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -63,6 +66,7 @@ vi.mock("@/lib/analytics", async (importOriginal) => ({
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
   toastError: vi.fn(),
+  toastErrorWithNote: vi.fn(),
 }));
 vi.mock("@/lib/settings/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/queries")>()),
@@ -78,7 +82,9 @@ const store = () => useUiStore.getState();
 
 beforeEach(() => {
   rules.settling = false;
+  head.name = "main";
   vi.mocked(toastError).mockClear();
+  vi.mocked(toastErrorWithNote).mockClear();
   vi.mocked(loadSettings).mockImplementation(async () =>
     structuredClone(DEFAULT_SETTINGS),
   );
@@ -300,6 +306,321 @@ describe("restoreCommitDraft", () => {
     expect(Object.keys(store().commitDrafts)).toEqual([RENAMED]);
   });
 
+  it.each([
+    [
+      "drops a gone branch's draft under the new name",
+      () => store().loadCommitDraft(OTHER),
+      {},
+    ],
+    [
+      "keeps text typed under a new name already on screen",
+      () => {
+        store().loadCommitDraft(RENAMED);
+        write({ title: "Typed since" });
+      },
+      { body: "Handles tabs.\n\nTyped since" },
+    ],
+  ])("%s when the renamed branch has a commit pending", (_name, move, want) => {
+    store().loadCommitDraft(RENAMED);
+    write({ title: "Old draft" });
+    store().loadCommitDraft(MAIN);
+    const fail = pressed(MAIN);
+    move();
+    store().migrateCommitDraft(REPO, "main", "renamed");
+    fail(FAILED);
+    expect(store().commitDrafts[RENAMED]).toEqual({ ...FAILED, ...want });
+  });
+
+  describe("text under the new name when a rename settles", () => {
+    const OLD_DRAFT = { ...FAILED, title: "Old name's" };
+    const merged = (over: Partial<CommitDraft>) => ({
+      ...OLD_DRAFT,
+      body: "Handles tabs.\n\nTyped since",
+      ...over,
+    });
+    const typedAlone = {
+      ...FAILED,
+      title: "Typed since",
+      body: "",
+      coAuthors: [],
+    };
+    const away = () => store().loadCommitDraft(OTHER);
+    const awayAndBack = () => {
+      away();
+      store().noteDraftMetByRename(RENAMED);
+      store().loadCommitDraft(RENAMED);
+    };
+    const awayInB = () => {
+      openRepo(REPO_B);
+      store().loadCommitDraft(B_MAIN);
+    };
+    const stay = () => undefined;
+
+    /** `old`: what the old name holds: a draft, a commit still pending at the settle
+     *  (it fails after), one that failed before it, or nothing. */
+    it.each<{
+      name: string;
+      old: "draft" | "amend" | "pending" | "failed" | "nothing";
+      typed: boolean;
+      then: () => void;
+      want: CommitDraft | undefined;
+      saved?: boolean;
+    }>([
+      {
+        name: "typed text goes under the old name's draft",
+        old: "draft",
+        typed: true,
+        then: stay,
+        want: merged({}),
+      },
+      {
+        name: "typed text goes under the old name's draft, the user elsewhere",
+        old: "draft",
+        typed: true,
+        then: away,
+        want: merged({}),
+      },
+      {
+        name: "typed text survives a round trip before the settle",
+        old: "draft",
+        typed: true,
+        then: awayAndBack,
+        want: merged({}),
+      },
+      {
+        name: "typed text goes under an amend, whose pin follows the rename",
+        old: "amend",
+        typed: true,
+        then: stay,
+        want: merged({ amendingHash: "1111111", amendingBranch: "renamed" }),
+      },
+      {
+        name: "typed text goes under a message that failed before the settle",
+        old: "failed",
+        typed: true,
+        then: stay,
+        want: merged({}),
+      },
+      {
+        name: "typed text goes under a message that failed before the settle, the user in another repository",
+        old: "failed",
+        typed: true,
+        then: awayInB,
+        want: merged({}),
+      },
+      {
+        name: "typed text where nothing was saved goes under a failed message",
+        old: "failed",
+        typed: true,
+        then: stay,
+        saved: false,
+        want: merged({}),
+      },
+      {
+        name: "typed text goes under a message that fails after the settle, the user elsewhere",
+        old: "pending",
+        typed: true,
+        then: away,
+        want: merged({}),
+      },
+      {
+        name: "typed text stays alone when the old name has nothing",
+        old: "nothing",
+        typed: true,
+        then: stay,
+        want: typedAlone,
+      },
+      {
+        name: "an unchanged draft loses on screen",
+        old: "draft",
+        typed: false,
+        then: stay,
+        want: OLD_DRAFT,
+      },
+      {
+        name: "an unchanged draft loses off screen",
+        old: "draft",
+        typed: false,
+        then: away,
+        want: OLD_DRAFT,
+      },
+      {
+        name: "an unchanged draft loses to a pending commit on screen",
+        old: "pending",
+        typed: false,
+        then: stay,
+        want: OLD_DRAFT,
+      },
+    ])("$name", ({ old, typed, then, want, saved = true }) => {
+      if (saved) {
+        store().loadCommitDraft(RENAMED);
+        write({ title: "Gone branch's" });
+      }
+      store().loadCommitDraft(MAIN);
+      if (old === "draft" || old === "amend") write(OLD_DRAFT);
+      if (old === "amend")
+        store().landAmend("1111111", "main", OLD_DRAFT.title, OLD_DRAFT.body);
+      const fail =
+        old === "pending" || old === "failed" ? pressed(MAIN) : () => undefined;
+      store().noteDraftMetByRename(RENAMED);
+      store().loadCommitDraft(RENAMED);
+      if (typed) write({ title: "Typed since" });
+      if (old === "failed") fail(OLD_DRAFT);
+      then();
+      store().migrateCommitDraft(REPO, "main", "renamed");
+      expect(store().draftsMetByRename).toEqual({});
+      if (old === "pending") {
+        // Nothing of the gone branch's is left on screen while the commit runs.
+        if (then === stay) expect(live().title).toBe("");
+        fail(OLD_DRAFT);
+      }
+      expect(store().commitDrafts[MAIN]).toBeUndefined();
+      expect(store().commitDrafts[RENAMED]).toEqual(want);
+      if (then === stay || then === awayAndBack) expect(live()).toEqual(want);
+      else expect(live().title).toBe("");
+    });
+  });
+
+  describe("only what changed under the new name is carried", () => {
+    const eve = { name: "Eve", email: "eve@x.dev" };
+    const GONE: CommitDraft = {
+      title: "Gone title",
+      body: "Gone body",
+      coAuthors: [eve],
+      aiGenerated: true,
+      amendingHash: null,
+      amendingBranch: null,
+    };
+    const BLANK: CommitDraft = {
+      title: "",
+      body: "",
+      coAuthors: [],
+      aiGenerated: false,
+      amendingHash: null,
+      amendingBranch: null,
+    };
+    /** Shows the gone branch's draft under the new name, `old` waiting under the old
+     *  one; returns the settle. */
+    const meetGone = (old?: CommitDraft) => {
+      store().loadCommitDraft(RENAMED);
+      write(GONE);
+      store().loadCommitDraft(MAIN);
+      if (old) write(old);
+      store().noteDraftMetByRename(RENAMED);
+      store().loadCommitDraft(RENAMED);
+      return () => store().migrateCommitDraft(REPO, "main", "renamed");
+    };
+
+    it.each<{
+      name: string;
+      edit: () => void;
+      under: Partial<CommitDraft>;
+      alone: Partial<CommitDraft> | null;
+    }>([
+      {
+        name: "a replaced title",
+        edit: () => write({ title: "Mine" }),
+        under: { body: "Handles tabs.\n\nMine", aiGenerated: true },
+        alone: { title: "Mine", aiGenerated: true },
+      },
+      {
+        name: "a replaced body",
+        edit: () => write({ body: "Mine" }),
+        under: { body: "Handles tabs.\n\nMine", aiGenerated: true },
+        alone: { body: "Mine", aiGenerated: true },
+      },
+      {
+        name: "an added co-author",
+        edit: () => write({ coAuthors: [eve, bob] }),
+        under: { coAuthors: [ada, bob] },
+        alone: { coAuthors: [bob] },
+      },
+      {
+        name: "a cleared title, nothing else",
+        edit: () => write({ title: "" }),
+        under: {},
+        alone: null,
+      },
+      {
+        name: "a cleared body beside a replaced title",
+        edit: () => write({ title: "Mine", body: "" }),
+        under: { body: "Handles tabs.\n\nMine", aiGenerated: true },
+        alone: { title: "Mine", aiGenerated: true },
+      },
+      {
+        name: "no edit at all",
+        edit: () => undefined,
+        under: {},
+        alone: null,
+      },
+    ])("$name", ({ edit, under, alone }) => {
+      const settle = meetGone(FAILED);
+      edit();
+      settle();
+      expect(live()).toEqual({ ...FAILED, ...under });
+      expect(store().commitDrafts[RENAMED]).toEqual(live());
+
+      useUiStore.setState({ commitDrafts: {}, activeDraftKey: null });
+      const settleAlone = meetGone();
+      edit();
+      settleAlone();
+      expect(live()).toEqual({ ...BLANK, ...alone });
+      expect(store().commitDrafts[RENAMED]).toEqual(alone ? live() : undefined);
+    });
+
+    it("under a message that failed before the settle", () => {
+      const settle = meetGone();
+      const fail = pressed(MAIN);
+      write({ title: "Mine" });
+      fail(FAILED);
+      settle();
+      expect(live()).toEqual({
+        ...FAILED,
+        body: "Handles tabs.\n\nMine",
+        aiGenerated: true,
+      });
+    });
+
+    it("an amend begun there keeps its text and its target", () => {
+      const settle = meetGone();
+      store().landAmend("2222222", "renamed", GONE.title, "Its body");
+      settle();
+      expect(live()).toMatchObject({
+        title: GONE.title,
+        body: "Its body",
+        coAuthors: [],
+        amendingHash: "2222222",
+        amendingBranch: "renamed",
+      });
+    });
+
+    it("the gone draft itself, once committed there and failed", () => {
+      const settle = meetGone(FAILED);
+      store().clearCommitDraft();
+      const fail = pressed(RENAMED);
+      fail(GONE);
+      settle();
+      expect(live()).toMatchObject({
+        title: "Fix parser",
+        body: "Handles tabs.\n\nGone title\n\nGone body",
+        coAuthors: [ada, eve],
+      });
+    });
+
+    it("nothing moves when the old name is on screen again as a new branch", () => {
+      const settle = meetGone(FAILED);
+      write({ title: "Mine" });
+      store().loadCommitDraft(MAIN);
+      write({ title: "On the new main" });
+      settle();
+      expect(store().activeDraftKey).toBe(MAIN);
+      expect(live().title).toBe("On the new main");
+      expect(store().commitDrafts[MAIN]).toEqual(live());
+      expect(store().commitDrafts[RENAMED]).toEqual({ ...GONE, title: "Mine" });
+      expect(store().draftsMetByRename).toEqual({});
+    });
+  });
+
   it("keeps a new branch under the old name apart from the renamed one", () => {
     store().loadCommitDraft(MAIN);
     const fail = pressed(MAIN);
@@ -370,7 +691,12 @@ describe("a commit that fails after the user typed on", () => {
         await act(async () =>
           fail({ kind: "git", message: "hook failed", stderr: "hook failed" }),
         );
-        await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+        await waitFor(() =>
+          expect(
+            vi.mocked(toastError).mock.calls.length +
+              vi.mocked(toastErrorWithNote).mock.calls.length,
+          ).toBe(1),
+        );
       },
     };
   }
@@ -402,6 +728,81 @@ describe("a commit that fails after the user typed on", () => {
     act(() => store().setGenerating(true));
     act(() => store().setGenerating(false));
     expect(body).toHaveValue("Handles tabs.\n\nDrafted title\n\nDrafted body");
+  });
+
+  /** Opens another repository on its own main branch. */
+  const goToB = () => {
+    openRepo(REPO_B);
+    act(() => store().loadCommitDraft(B_MAIN));
+  };
+
+  it("doesn't wait for a generation in another repository", async () => {
+    const { fail } = await startCommit();
+    goToB();
+    act(() => store().setGenerating(true));
+    await fail();
+    expect(store().generating).toBe(true);
+    expect(store().commitDrafts[MAIN]).toEqual({ ...FAILED, coAuthors: [] });
+    expect(store().pendingCommits).toEqual({});
+  });
+
+  it("still waits for a generation on its draft the user left and came back to", async () => {
+    const { fail } = await startCommit();
+    act(() => store().setGenerating(true));
+    goToB();
+    await fail();
+    expect(store().commitDrafts[MAIN]).toBeUndefined();
+    openRepo(REPO);
+    act(() => {
+      store().loadCommitDraft(MAIN);
+      store().setCommitDraft("Drafted title", "");
+      store().setGenerating(false);
+    });
+    expect(live()).toMatchObject({
+      title: "Fix parser",
+      body: "Handles tabs.\n\nDrafted title",
+    });
+  });
+
+  it("still waits when the draft's branch is renamed under the generation", async () => {
+    const { fail } = await startCommit();
+    act(() => {
+      store().setGenerating(true);
+      store().migrateCommitDraft(REPO, "main", "renamed");
+    });
+    await fail();
+    expect(Object.values(store().pendingCommits)).toHaveLength(1);
+    act(() => store().setGenerating(false));
+    expect(store().commitDrafts[RENAMED]?.title).toBe("Fix parser");
+  });
+
+  it("doesn't wait for another repository's generation when neither has a branch", async () => {
+    head.name = null;
+    const { fail } = await startCommit();
+    openRepo(REPO_B);
+    act(() => store().setGenerating(true));
+    await fail();
+    expect(store().pendingCommits).toEqual({});
+  });
+
+  it("names the repository once the user left it", async () => {
+    const { fail } = await startCommit();
+    goToB();
+    await fail();
+    expect(toastErrorWithNote).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "hook failed" }),
+      "In repo",
+    );
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it("names no repository when the user is back in it", async () => {
+    const { fail } = await startCommit();
+    goToB();
+    openRepo(REPO);
+    await fail();
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastErrorWithNote).not.toHaveBeenCalled();
   });
 
   it("says a commit is running, ahead of every other reason", async () => {
@@ -556,5 +957,99 @@ describe("the hold while a commit runs", () => {
     expect(dialog().committing).toBe(true);
     await land();
     await waitFor(() => expect(dialog().committing).toBe(false));
+  });
+});
+
+describe("the dialog a commit was pressed in", () => {
+  /** The open dialog with a commit pressed in it and still running. */
+  async function pressInDialog() {
+    let land!: () => void;
+    let fail!: (e: unknown) => void;
+    vi.mocked(gitCommit).mockReset();
+    vi.mocked(gitCommit).mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          land = () => resolve({ hash: "2222222", raced: null });
+          fail = reject;
+        }),
+    );
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const tree = (repo: string) => (
+      <QueryClientProvider client={client}>
+        <CommitDialog repoPath={repo} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(tree(REPO));
+    act(() => store().openCommitDialog());
+    act(() => store().setCommitTitle("Fix parser"));
+    await userEvent.click(
+      await screen.findByRole("button", { name: /Commit \(1\)/ }),
+    );
+    await waitFor(() => expect(gitCommit).toHaveBeenCalledTimes(1));
+    expect(store().commitDialogOpen).toBe(true);
+    /** Settles the commit and waits until its press has handled that. */
+    const settle = async (how: () => void) => {
+      await act(async () => how());
+      await waitFor(() => expect(store().pendingCommits).toEqual({}));
+    };
+    return {
+      land: () => settle(land),
+      fail: () => settle(() => fail({ kind: "git", message: "hook failed" })),
+      switchTo: (repo: string) => {
+        openRepo(repo);
+        rerender(tree(repo));
+      },
+    };
+  }
+
+  it("closes when the commit lands", async () => {
+    const { land } = await pressInDialog();
+    await land();
+    expect(store().commitDialogOpen).toBe(false);
+  });
+
+  it("closes when it was only asked to open again meanwhile", async () => {
+    const { land } = await pressInDialog();
+    act(() => store().openCommitDialog());
+    await land();
+    expect(store().commitDialogOpen).toBe(false);
+  });
+
+  it.each<[string, () => void]>([
+    ["a title", () => store().setCommitTitle("Next")],
+    ["a description", () => store().setCommitBody("More notes")],
+    ["co-authors", () => store().setCommitCoAuthors([bob])],
+    ["a running generation", () => store().setGenerating(true)],
+  ])("stays open over %s started since the press", async (_name, start) => {
+    const { land } = await pressInDialog();
+    act(start);
+    await land();
+    expect(store().commitDialogOpen).toBe(true);
+  });
+
+  it("stays open when it was closed and reopened, still empty", async () => {
+    const { land } = await pressInDialog();
+    act(() => store().closeCommitDialog());
+    act(() => store().openCommitDialog());
+    await land();
+    expect(store().commitDialogOpen).toBe(true);
+  });
+
+  it("stays open in the repository opened meanwhile", async () => {
+    const { land, switchTo } = await pressInDialog();
+    switchTo(REPO_B);
+    expect(store().commitDialogOpen).toBe(false);
+    act(() => store().openCommitDialog());
+    await land();
+    expect(store().commitDialogOpen).toBe(true);
+  });
+
+  it("stays open when the commit fails", async () => {
+    const { fail } = await pressInDialog();
+    await fail();
+    expect(store().commitDialogOpen).toBe(true);
+    expect(live().title).toBe("Fix parser");
   });
 });

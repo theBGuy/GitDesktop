@@ -204,7 +204,7 @@ import {
 } from "./history-search";
 import { type PickOntoHold, pickOntoHold } from "./pick-onto-hold";
 import { SquashDialog } from "./RewriteDialogs";
-import { useAmendWithConfirm } from "./useAmendCommit";
+import { refuseWhileCommitRuns, useAmendWithConfirm } from "./useAmendCommit";
 
 const FILTER_PLACEHOLDER = "Filter loaded commits, or search all history";
 
@@ -1243,8 +1243,9 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       toast.info(UNDO_DETACHED_ROOT);
       return;
     }
-    // Before the first prompt, so a running push refuses before any question;
-    // checked again after the last await below.
+    // Before the first prompt, so a running commit or push refuses before any
+    // question; checked again after the last await below.
+    if (refuseWhileCommitRuns(queryClient, repoPath)) return;
     if (
       refuseWhilePinnedBranchPushes(queryClient, repoPath, headBranchPin(head))
     )
@@ -1300,8 +1301,9 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           return;
         }
       }
-      // After the last await on both paths: a push of this branch began while
-      // a prompt or the message read was pending.
+      // After the last await on both paths: a commit, or a push of this branch,
+      // began while a prompt or the message read was pending.
+      if (refuseWhileCommitRuns(queryClient, repoPath)) return;
       if (
         refuseWhilePinnedBranchPushes(
           queryClient,

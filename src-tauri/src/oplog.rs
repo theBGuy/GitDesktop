@@ -572,11 +572,12 @@ fn is_interrupted(
 /// Continue/Abort no handle to close), so the closure re-probes the marker files
 /// under the lock and is authoritative for that direction.
 ///
-/// Residual, accepted: git can finish an in-app continue between that probe and
-/// [`close_paused_op`]'s own locked RMW, so a check landing in those few
-/// milliseconds concludes the record first and the close then no-ops. Both run
-/// in-process and the window is order-of-ms; the cost is one history row reading
-/// "Ended outside the app" for an op that ended inside it.
+/// Residual, accepted: git clears its marker before the in-app route that ended the op
+/// reaches [`close_paused_op`]'s own locked RMW, so a check landing in between concludes
+/// the record first and the close then no-ops. For a pick ended by a commit that lasts as
+/// long as the user's `post-commit` hook, since git drops `CHERRY_PICK_HEAD` before it
+/// runs (measured, git 2.51.1); otherwise it is short. The cost is one history row
+/// reading "Ended outside the app" for an op that ended inside it.
 ///
 /// ALL stale records are concluded, not just the pre-newest ones — leaving any behind
 /// keeps the close-handle misattribution alive.

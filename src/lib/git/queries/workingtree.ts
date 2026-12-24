@@ -740,8 +740,8 @@ export function useUnstage(repo: string) {
 const commitKey = (repo: string) => ["commit", repo] as const;
 
 /** Whether a commit runs in `repo`. Read from the mutation cache, never an
- *  observer: the commit box, the commit dialog and the palette each hold their
- *  own. */
+ *  observer: the commit box and the commit dialog each hold their own, and a
+ *  press in one must hold the other. */
 export function useCommitRunning(repo: string): boolean {
   const select = useCallback(
     (cache: MutationCache) =>

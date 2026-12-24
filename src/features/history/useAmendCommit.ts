@@ -33,15 +33,26 @@ import { useHeadPublishedElsewhere } from "./use-head-published";
  *  force-pushes), a remote branch other than an upstream, or an unread check. */
 export type AmendConfirmVariant = "upstream" | "elsewhere" | "unchecked";
 
-/** Whether a running commit refuses the amend, said in a toast: HEAD is about to
- *  change, and a failed commit's message would be restored over the amend's. */
-function refuseWhileCommitRuns(
+/** Whether a commit in `repoPath` refuses an amend or undo, said in a toast: a running
+ *  one is about to move HEAD, and a failed one's message, back or still waiting for a
+ *  generation to end, would meet the message they put in the box. */
+export function refuseWhileCommitRuns(
   queryClient: QueryClient,
   repoPath: string,
 ): boolean {
-  if (!commitRunningNow(queryClient, repoPath)) return false;
-  toast.error("A commit is still running — try again when it finishes.");
-  return true;
+  if (commitRunningNow(queryClient, repoPath)) {
+    toast.error("A commit is still running — try again when it finishes.");
+    return true;
+  }
+  const waiting = Object.values(useUiStore.getState().pendingCommits).some(
+    (p) => p.repoPath === repoPath,
+  );
+  if (waiting) {
+    toast.error(
+      "A failed commit's message is waiting for Generate to finish. Try again after that.",
+    );
+  }
+  return waiting;
 }
 
 /**
@@ -49,8 +60,9 @@ function refuseWhileCommitRuns(
  * tab in amend mode. Shared by the history context menu and the commit
  * detail actions menu. Throws on lookup failure; callers surface the error.
  * Resolves whether the amend landed: false when the user moved on (another
- * navigation or repo) while the commit loaded, which is silent, declined to
- * replace a typed message in the commit box, or started a commit meanwhile.
+ * navigation or repo) while the commit loaded, which is silent, or declined to
+ * replace a typed message in the commit box, or when a commit refuses it
+ * ({@link refuseWhileCommitRuns}).
  */
 export function useAmendCommit(repoPath: string) {
   const queryClient = useQueryClient();

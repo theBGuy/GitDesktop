@@ -37,6 +37,8 @@ const REPO = "/repo-a";
 const REPO_B = "/repo-b";
 const HASH = "abcdef0123".repeat(4);
 const RUNNING = "A commit is still running — try again when it finishes.";
+const WAITING =
+  "A failed commit's message is waiting for Generate to finish. Try again after that.";
 const DETAILS = {
   hash: HASH,
   subject: "Add the thing",
@@ -142,8 +144,8 @@ afterEach(() => {
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
-function expectRefused() {
-  expect(toastError.mock.calls).toEqual([[RUNNING]]);
+function expectRefused(why = RUNNING) {
+  expect(toastError.mock.calls).toEqual([[why]]);
   expect(useUiStore.getState()).toMatchObject({
     amendingHash: null,
     commitTitle: "",
@@ -195,5 +197,35 @@ it("amends while a commit runs in another repository", async () => {
       commitTitle: "Add the thing",
     }),
   );
+  expect(toastError).not.toHaveBeenCalled();
+});
+
+it("refuses while a commit is filed with none running, and not after", async () => {
+  await renderHarness(1);
+  let id = 0;
+  act(() => {
+    id = useUiStore.getState().filePendingCommit(REPO, null);
+  });
+  await press("Amend");
+  expectRefused(WAITING);
+  expect(gitCommitDetails).not.toHaveBeenCalled();
+  act(() => useUiStore.getState().dropPendingCommit(id));
+  await press("Amend");
+  await waitFor(() => expect(useUiStore.getState().amendingHash).toBe(HASH));
+});
+
+it("names the running commit while its own message is filed", async () => {
+  await renderHarness(1);
+  act(() => void useUiStore.getState().filePendingCommit(REPO, null));
+  await press("Commit here");
+  await press("Amend");
+  expectRefused();
+});
+
+it("amends while another repository's failed message waits", async () => {
+  await renderHarness(1);
+  act(() => void useUiStore.getState().filePendingCommit(REPO_B, null));
+  await press("Amend");
+  await waitFor(() => expect(useUiStore.getState().amendingHash).toBe(HASH));
   expect(toastError).not.toHaveBeenCalled();
 });

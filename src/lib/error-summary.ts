@@ -339,7 +339,8 @@ const CONFLICT_MARKERS = [
  *  markers above would match. Read from the FIRST line only, since an unanchored
  *  literal is the same user-content hazard those markers are anchored against.
  *  `git/ops.rs` leads every such message with exactly one of these and its tests
- *  pin that placement (first line, ≤90 bytes) — keep the two in step. */
+ *  pin that placement (first line, ≤90 bytes before a note on where saved edits
+ *  went) — keep the two in step. */
 const ROLLBACK_VERDICTS = [
   "was rolled back",
   "rollback also failed",
@@ -1371,8 +1372,11 @@ export function presentError(e: unknown): ErrorPresentation {
     // tree, so no conflict flow is actually waiting to be resolved. Push
     // protection outranks both: the remote refused the push whole, which is
     // neither a conflict nor the non-fast-forward story below.
+    // Where a rollback put the user's edits outranks them all.
     const network = networkSummary(e.kind, message);
+    const verdict = firstMeaningfulLine(displayRegister(e.kind, message));
     const summary =
+      (rolledBack && verdict.includes("are in Stashes") ? verdict : null) ??
       pushProtectionSummary(combined) ??
       createdDisclosure(e.kind, message) ??
       savedDisclosure(e.kind, message) ??
@@ -1385,7 +1389,7 @@ export function presentError(e: unknown): ErrorPresentation {
         : (pushRejectionSummary(combined) ??
           remoteAccessSummary(combined) ??
           network ??
-          (firstMeaningfulLine(displayRegister(e.kind, message)) || label)));
+          (verdict || label)));
 
     const distinctStderr = stderr !== "" && !message.includes(stderr);
     // A network rewrite replaces even a one-line message (whole, or after a

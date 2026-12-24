@@ -26,6 +26,7 @@ import {
 import { HistoryPanel } from "@/features/history/HistoryPanel";
 import {
   gitAmendCommitDates,
+  gitCommit,
   gitCommitDetails,
   gitCommitFiles,
   gitLog,
@@ -39,6 +40,7 @@ import {
 import {
   BRANCH_PUSH_ACTIVE_MESSAGE,
   repoKeys,
+  useCommit,
   usePush,
 } from "@/lib/git/queries";
 import type { BranchHead, CommitSummary, RepoOpState } from "@/lib/git/types";
@@ -55,6 +57,7 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitAmendCommitDates: vi.fn(),
+  gitCommit: vi.fn(),
   gitLog: vi.fn(),
   gitStatus: vi.fn(),
   gitOpState: vi.fn(),
@@ -326,6 +329,94 @@ describe("Undo while a push runs", () => {
     dispatchAction("undo-commit");
     await waitFor(() => expect(gitUndoCommit).toHaveBeenCalled());
     expect(toast.info).not.toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE);
+  });
+});
+
+describe("Undo while a commit runs", () => {
+  const RUNNING = "A commit is still running — try again when it finishes.";
+
+  function CommitHarness({ repo }: { repo: string }) {
+    const commit = useCommit(repo);
+    return (
+      <button
+        type="button"
+        onClick={() => void commit.mutateAsync({ title: "Next" })}
+      >
+        start commit
+      </button>
+    );
+  }
+
+  /** The panel beside a commit in `repo`; `land` lets the started one land. */
+  async function renderWithCommit(repo: string) {
+    let resolve!: () => void;
+    vi.mocked(gitCommit).mockImplementation(
+      () =>
+        new Promise((done) => {
+          resolve = () => done({ hash: HASH_HEAD, raced: null });
+        }),
+    );
+    await renderPanel({});
+    render(
+      <QueryClientProvider client={client}>
+        <CommitHarness repo={repo} />
+      </QueryClientProvider>,
+    );
+    const running = () =>
+      client.getMutationCache().findAll({ status: "pending" }).length;
+    return {
+      start: async () => {
+        await userEvent.click(
+          screen.getByRole("button", { name: "start commit" }),
+        );
+        await waitFor(() => expect(running()).toBe(1));
+      },
+      land: async () => {
+        await act(async () => resolve());
+        await waitFor(() => expect(running()).toBe(0));
+      },
+    };
+  }
+
+  it("refuses before the message read, and is free once the commit settles", async () => {
+    const { start, land } = await renderWithCommit(REPO);
+    await start();
+    dispatchAction("undo-commit");
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(RUNNING));
+    expect(gitCommitDetails).not.toHaveBeenCalled();
+    expect(gitUndoCommit).not.toHaveBeenCalled();
+    await land();
+    dispatchAction("undo-commit");
+    await waitFor(() => expect(gitUndoCommit).toHaveBeenCalledTimes(1));
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses when the commit started during the message read", async () => {
+    const { start } = await renderWithCommit(REPO);
+    const details = await gitCommitDetails(REPO, HASH_HEAD);
+    vi.mocked(gitCommitDetails).mockClear();
+    let answer!: () => void;
+    vi.mocked(gitCommitDetails).mockImplementation(
+      () =>
+        new Promise((done) => {
+          answer = () => done(details);
+        }),
+    );
+    dispatchAction("undo-commit");
+    await waitFor(() => expect(gitCommitDetails).toHaveBeenCalled());
+    await start();
+    expect(toast.error).not.toHaveBeenCalled();
+    await act(async () => answer());
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(RUNNING));
+    expect(gitUndoCommit).not.toHaveBeenCalled();
+  });
+
+  it("isn't held by another repository's commit", async () => {
+    const { start } = await renderWithCommit("/other");
+    await start();
+    dispatchAction("undo-commit");
+    await waitFor(() => expect(gitUndoCommit).toHaveBeenCalledTimes(1));
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });
 

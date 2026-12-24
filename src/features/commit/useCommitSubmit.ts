@@ -22,44 +22,57 @@ import {
 import type { AmendRace, ChangeKind, FileEntry } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useAiConfigured, useAiEnabled } from "@/lib/settings/queries";
-import { commitDraftKey, useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
+import { originNoteFor } from "@/lib/stores/notifications";
+import { commitDraftKey, isEmptyDraft, useUiStore } from "@/lib/stores/ui";
+import { toastError, toastErrorWithNote } from "@/lib/toast";
 import { useGenerateCommitMessage } from "./useGenerateCommitMessage";
 
 /** Points the live commit fields at `branchName`'s saved draft. While a remote
  *  rename of the shown branch runs, the status poll reports HEAD under the new
- *  name before the rename settles: the old name's draft moves with it then (the
- *  settle's own move finds nothing left to carry), unless a draft is saved under
- *  the new name, which stays until the settle (the act can still fail). Exported
- *  for the rename tests. */
+ *  name before the rename settles: the old name's draft moves with it then, once
+ *  (the settle's own move does nothing after that), unless a draft is saved under
+ *  the new name, which stays until the settle (the act can still fail). What the
+ *  new name held is recorded then, so the settle can tell text typed since from it.
+ *  Exported for the rename tests. */
 export function useBranchCommitDraft(
   repoPath: string,
   branchName: string | null,
 ) {
   const queryClient = useQueryClient();
   const loadCommitDraft = useUiStore((s) => s.loadCommitDraft);
-  const migrateCommitDraft = useUiStore((s) => s.migrateCommitDraft);
+  const migrateCommitDraftEarly = useUiStore((s) => s.migrateCommitDraftEarly);
+  const noteDraftMetByRename = useUiStore((s) => s.noteDraftMetByRename);
   useEffect(() => {
     if (!branchName) return;
     // Read at run time: the other commit surface may have moved it already.
     const { activeDraftKey: active, commitDrafts } = useUiStore.getState();
     const newKey = commitDraftKey(repoPath, branchName);
-    const renaming = pendingRemoteRenamesNow(queryClient, repoPath).find(
-      (p) => {
-        const oldKey = commitDraftKey(repoPath, p.oldName);
-        return (
-          p.newName === branchName &&
-          commitDrafts[newKey] === undefined &&
-          // The fields show the old name's draft, or another key's (a
-          // repository round trip) while the old name's draft is saved.
-          (active === oldKey ||
-            (active !== newKey && commitDrafts[oldKey] !== undefined))
-        );
-      },
+    const renames = pendingRemoteRenamesNow(queryClient, repoPath).filter(
+      (p) => p.newName === branchName,
     );
-    if (renaming) migrateCommitDraft(repoPath, renaming.oldName, branchName);
+    const renaming = renames.find((p) => {
+      const oldKey = commitDraftKey(repoPath, p.oldName);
+      return (
+        commitDrafts[newKey] === undefined &&
+        // The fields show the old name's draft, or another key's (a
+        // repository round trip) while the old name's draft is saved.
+        (active === oldKey ||
+          (active !== newKey && commitDrafts[oldKey] !== undefined))
+      );
+    });
+    if (renaming)
+      migrateCommitDraftEarly(repoPath, renaming.oldName, branchName);
+    else if (renames.length > 0 && active !== newKey)
+      noteDraftMetByRename(newKey);
     loadCommitDraft(newKey);
-  }, [repoPath, branchName, queryClient, loadCommitDraft, migrateCommitDraft]);
+  }, [
+    repoPath,
+    branchName,
+    queryClient,
+    loadCommitDraft,
+    migrateCommitDraftEarly,
+    noteDraftMetByRename,
+  ]);
 }
 
 /** Why an amend holds, for the surfaces' banner: the commit moved, then the branch;
@@ -84,6 +97,38 @@ function racedAmendMessage(
     return `Another Git process committed first, so the amend rewrote ${raced.rewrote.slice(0, 7)} instead of ${expectedHead.slice(0, 7)}. The original ${raced.rewrote.slice(0, 7)} is in the reflog.`;
   }
   return "Another Git process committed first, so the amend rewrote a different commit than the one shown. The original is in the reflog.";
+}
+
+/** Whether the commit dialog is still the opening a commit was pressed in, with
+ *  nothing in it now: a commit that lands may close only that one. */
+function dialogStillEmpty(session: number): boolean {
+  const s = useUiStore.getState();
+  return (
+    s.commitDialogSession === session &&
+    !s.generating &&
+    isEmptyDraft({
+      title: s.commitTitle,
+      body: s.commitBody,
+      coAuthors: s.commitCoAuthors,
+      aiGenerated: s.commitAiGenerated,
+      amendingHash: s.amendingHash,
+      amendingBranch: s.amendingBranch,
+    })
+  );
+}
+
+/** Whether the running generation writes the draft pending commit `id` was pressed
+ *  under. Repositories with no named branch loaded share the null key, so there the
+ *  one on screen decides. */
+function generationWritesDraftOf(id: number): boolean {
+  const s = useUiStore.getState();
+  const pending = s.pendingCommits[id];
+  return (
+    s.generating &&
+    pending !== undefined &&
+    pending.key === s.generatingDraftKey &&
+    (pending.key !== null || pending.repoPath === s.repoPath)
+  );
 }
 
 /**
@@ -118,7 +163,8 @@ export function useCommitSubmit(
     /** The dialog's instance: its open-state registrations live in its content
      *  (a page-level entry is inert under the dialog's own modal). */
     inDialog?: boolean;
-    /** Runs when a commit lands — the dialog closes itself on it. */
+    /** Runs when a commit lands, unless the dialog was reopened since the press or
+     *  holds a new message: the dialog closes itself on it. */
     onCommitted?: () => void;
   } = {},
 ) {
@@ -304,6 +350,7 @@ export function useCommitSubmit(
     // flips canCommit false, which blocks an accidental double-submit.
     clearCommitDraft();
     const pending = filePendingCommit(repoPath, draftKey);
+    const dialogSession = useUiStore.getState().commitDialogSession;
     try {
       const result = await commit.mutateAsync({
         title: commitTitle,
@@ -316,7 +363,7 @@ export function useCommitSubmit(
       });
       // First, so the pop-out closes the instant the commit lands rather
       // than behind the reporting work below.
-      onCommitted?.();
+      if (dialogStillEmpty(dialogSession)) onCommitted?.();
       dropPendingCommit(pending);
       if (!wasAmending) {
         track({
@@ -356,16 +403,18 @@ export function useCommitSubmit(
           { ...snapshot, amendingHash, amendingBranch },
           pending,
         );
-      // Each chunk of a running generation replaces the whole message, so the
-      // restore waits for the run to end.
-      if (useUiStore.getState().generating) {
+      // Each chunk of a generation replaces its draft's whole message, so the
+      // restore waits for a run on this draft to end.
+      if (generationWritesDraftOf(pending)) {
         const unsubscribe = useUiStore.subscribe((s) => {
           if (s.generating) return;
           unsubscribe();
           restore();
         });
       } else restore();
-      toastError(e);
+      const originNote = originNoteFor(repoPath);
+      if (originNote) toastErrorWithNote(e, originNote);
+      else toastError(e);
       // A failed commit doesn't refresh status, so a moved HEAD would otherwise
       // stay unheld until the next poll.
       void queryClient.invalidateQueries({

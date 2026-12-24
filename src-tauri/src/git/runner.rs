@@ -115,9 +115,9 @@ const HELD_PIPE_GRACE: Duration = Duration::from_secs(2);
 const LATE_READ_LIMIT: Duration = Duration::from_millis(250);
 
 /// How long a caller waits for the working-tree or worktree-admin lock before
-/// reporting [`AppError::Busy`]. Short on purpose: the ops holding those domains
-/// are local index/ref work, so a wait this long already means the user should be
-/// told what they are queued behind rather than watching a spinner.
+/// reporting [`AppError::Busy`]. Short on purpose, though a commit waiting for a hook,
+/// or a merge, can hold one for its whole `WORKTREE_OP_TIMEOUT`: the user is told what
+/// they are queued behind rather than watching a spinner.
 pub(crate) const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The same bound for the network domain, where a legitimate holder is a transfer
@@ -1135,7 +1135,7 @@ pub(crate) type RunExpiryHook = Arc<dyn Fn(&[&str]) -> Option<RunExpiry> + Send 
 
 /// A [`GIT_RUN_EXPIRY`] that ends the first run of one of `verbs` when `expiry`'s future
 /// completes, and no run after it. An argv holding `--quit`, `--skip` or `--abort` never
-/// matches: those share a verb with the run a test means and make no commit.
+/// matches: those share a verb with the run a test means.
 #[cfg(test)]
 fn expire_first_run(
     verbs: &'static [&'static str],

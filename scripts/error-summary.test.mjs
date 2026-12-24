@@ -195,6 +195,24 @@ test("a rollback verdict on line one stays the summary", () => {
   assert.equal(presentError(gitError(message)).summary, verdict);
 });
 
+test("a rollback that saved edits says where they are in the summary", () => {
+  const verdict =
+    "The cherry-pick was rolled back — main is unchanged. Changes that weren't committed are in Stashes.";
+  const text = [
+    verdict,
+    "Pick 1a2b3c4 failed, usually a conflict; nothing from this batch was kept.",
+    // A subject another summary would answer for.
+    "error: could not apply 1a2b3c4... fix: Filename too long",
+    "hint: Resolve all conflicts manually, mark them as resolved with",
+    "CONFLICT (content): Merge conflict in a.txt",
+  ].join("\n");
+  for (const error of [{ kind: "command", message: text }, gitError(text)]) {
+    const p = presentError(error);
+    assert.equal(p.summary, verdict, error.kind);
+    assert.ok(p.fullText.includes("CONFLICT (content)"), error.kind);
+  }
+});
+
 // Transfer-report shapes measured on git 2.51.1.windows.1 with piped stderr, the
 // Rust runner's own context. Remote paths shortened; the column padding is git's.
 const LOCAL_ORIGIN = "C:/temp/w/origin";
