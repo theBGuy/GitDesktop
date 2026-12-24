@@ -2304,11 +2304,10 @@ ready for review, converted to draft, closed, reopened, merged, renamed, assigne
 milestone added/removed, cross-referenced, issue linked/unlinked, and locked/unlocked. A
 row that names a pull request or issue in this repository jumps to it; one in another
 GitHub repository, and every one under the **Upstream** lens, opens on GitHub in your
-browser. An
-**approval or changes-request that predates a later push is flagged stale** (**stale · N
-commits since**), so an out-of-date verdict never reads as current. The feed works for
-**GitLab MRs**, **Bitbucket PRs**, and **local PRs** too — see their sections below for the
-events each one reports.
+browser. An **approval or changes-request that predates a later push is flagged stale**
+(**stale · N commits since**), so an out-of-date verdict never reads as current. The feed
+works for **GitLab MRs**, **Bitbucket PRs**, and **local PRs** too — see their sections
+below for the events each one reports.
 A locked conversation shows a **locked** badge in the header, with GitHub's lock reason
 when it gives one. When GitHub or GitLab won't take a comment from you, the comment box
 and reactions turn read-only and the disabled button says why. With the box open, the

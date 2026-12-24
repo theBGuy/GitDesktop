@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type TimelineReferences,
@@ -19,6 +19,7 @@ import type {
   RemoteLens,
 } from "@/lib/git/types";
 import { lensKey } from "@/lib/repo-lens/queries";
+import { loadRepoLens } from "@/lib/repo-lens/store";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
@@ -261,7 +262,7 @@ describe("a reference with no url to trust stays plain text", () => {
     ["no known host", "https://github.com/octo/lib/pull/850", null],
   ])("%s", (_, sourceUrl, ghHost) => {
     renderRow(mention({ sourceRepo: "octo/lib", sourceUrl }), { ghHost });
-    expect(screen.getByText("octo/lib#850")).toBeInTheDocument();
+    expect(document.body.textContent).toContain("octo/lib#850");
     expect(screen.queryByRole("button")).toBeNull();
   });
 
@@ -325,16 +326,24 @@ function Feed({ events }: { events: ForgeTimelineEvent[] }) {
   );
 }
 
+const SIGNED_IN = {
+  provider: "github",
+  host: "github.com",
+  repo: "acme/app",
+  authenticated: true,
+};
+
 /** A signed-in GitHub fork with an upstream remote, so the stored lens decides;
- *  null leaves that read unanswered. */
-function renderFeed(stored: RemoteLens | null, events: ForgeTimelineEvent[]) {
-  const client = new QueryClient();
-  client.setQueryData(["repo", REPO, "forge-status"], {
-    provider: "github",
-    host: "github.com",
-    repo: "acme/app",
-    authenticated: true,
+ *  null leaves that read to `loadRepoLens`, unanswered by default. */
+function renderFeed(
+  stored: RemoteLens | null,
+  events: ForgeTimelineEvent[],
+  forge: object = SIGNED_IN,
+) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
   });
+  client.setQueryData(["repo", REPO, "forge-status"], forge);
   client.setQueryData(["repo", REPO, "remotes"], ["origin", "upstream"]);
   if (stored) client.setQueryData(lensKey(REPO), stored);
   render(
@@ -396,6 +405,28 @@ describe("a pull request's feed opens its references by lens", () => {
     ]);
     expect(openPr).not.toHaveBeenCalled();
     expect(openIssue).not.toHaveBeenCalled();
+  });
+
+  it("stored lens failed to read: a same-repo reference opens in the app", async () => {
+    vi.mocked(loadRepoLens).mockRejectedValueOnce(new Error("no identity"));
+    renderFeed(null, [mention()]);
+    await waitFor(() =>
+      expect(screen.getByRole("button").textContent).toBe("#850Clickable rows"),
+    );
+    fireEvent.click(screen.getByRole("button"));
+    expect(openPr).toHaveBeenCalledTimes(1);
+    expect(openUrl).not.toHaveBeenCalled();
+  });
+
+  it("a forge status that names no host leaves plain text", () => {
+    renderFeed("origin", [mention()], {
+      provider: null,
+      host: null,
+      repo: null,
+      authenticated: true,
+    });
+    expect(document.body.textContent).toContain("acme/app#850Clickable rows");
+    expect(screen.queryByRole("button")).toBeNull();
   });
 
   it("origin: another repository's reference opens on GitHub", () => {

@@ -356,7 +356,7 @@ function eventPresentation(event: ForgeTimelineEvent): EventPresentation {
 }
 
 const REFERENCE_BUTTON_CLASS =
-  "flex min-w-0 cursor-pointer items-center gap-1 text-primary underline-offset-2 outline-none hover:underline focus-visible:ring-1 focus-visible:ring-ring/50";
+  "flex min-w-0 cursor-pointer items-center gap-1 text-primary underline-offset-2 hover:underline focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring/50";
 
 /** The compact `owner/name#N` + title reference a cross-reference / link / duplicate
  *  row points at. Opens in the app only when the feed can navigate there AND the ref
@@ -380,12 +380,29 @@ function ReferenceChip({
   const kind = chip.kind === "pr" || chip.kind === "issue" ? chip.kind : null;
   // Only a request takes its forge's sigil: an issue is `#` on every forge.
   const sigil = kind === "pr" ? PR_SIGIL[provider ?? "github"] : "#";
-  const ref = `${sameRepo ? "" : chip.repo}${sigil}${chip.number}`;
+  // As the row narrows, the title (zero basis) gives way before the repository name
+  // (content basis); the number and the icon never do.
   const body = (
     <>
-      <span className="shrink-0 font-mono">{ref}</span>
+      <span className="flex min-w-0 font-mono">
+        {!sameRepo && (
+          <span
+            className="min-w-0 truncate"
+            onMouseEnter={clipTitle(chip.repo)}
+          >
+            {chip.repo}
+          </span>
+        )}
+        <span className="shrink-0">
+          {sigil}
+          {chip.number}
+        </span>
+      </span>
       {chip.title && (
-        <span className="min-w-0 truncate" onMouseEnter={clipTitle(chip.title)}>
+        <span
+          className="min-w-0 flex-1 truncate"
+          onMouseEnter={clipTitle(chip.title)}
+        >
           {chip.title}
         </span>
       )}
@@ -394,7 +411,7 @@ function ReferenceChip({
   if (onOpenRef && kind && sameRepo) {
     return (
       // Deliberately no `title`: the chip's visible ref + title text already say
-      // what it opens, and the span's clipTitle supplies the full text when clipped.
+      // what it opens, and each span's clipTitle supplies its full text when clipped.
       <button
         type="button"
         onClick={() => onOpenRef(kind, chip.number)}
