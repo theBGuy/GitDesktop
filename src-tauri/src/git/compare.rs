@@ -910,25 +910,66 @@ static REVIEW_WORKTREE_CLAIMS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, std::fs::File>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// How long a claim keeps asking for a sidecar lock that reads as taken, and how often.
+/// On Unix the lock rides `fork()` into any program being started until its `exec`, so
+/// it can read as taken for a moment after its holder let go.
+const REVIEW_CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+const REVIEW_CLAIM_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Tries [`claim_review_worktree`] found the OS lock taken, so a test can let go of
+/// the lock only once a claim has met it. Test-only.
+#[cfg(test)]
+static TEST_CONTENDED_CLAIMS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// What one [`try_claim_review_worktree`] found.
+enum ReviewClaim {
+    Taken,
+    /// Outside this process's claims, yet the OS lock reads as taken: worth asking again.
+    Contended,
+    /// This process holds it, or the sidecar is unusable: asking again can't help.
+    Refused,
+}
+
 /// Claims the persistent worktree at `dir` for one review. `false` when another
-/// review holds it — in this process or another — or when the sidecar is unusable,
-/// in which case the caller mints an ephemeral worktree instead.
-fn try_claim_review_worktree(dir: &std::path::Path) -> bool {
+/// review holds it — in this process or, past [`REVIEW_CLAIM_WAIT`], another — or when
+/// the sidecar is unusable, in which case the caller mints an ephemeral worktree instead.
+async fn claim_review_worktree(dir: &std::path::Path) -> bool {
+    let deadline = std::time::Instant::now() + REVIEW_CLAIM_WAIT;
+    loop {
+        match try_claim_review_worktree(dir) {
+            ReviewClaim::Taken => return true,
+            ReviewClaim::Refused => return false,
+            ReviewClaim::Contended => {
+                #[cfg(test)]
+                TEST_CONTENDED_CLAIMS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(REVIEW_CLAIM_POLL).await;
+            }
+        }
+    }
+}
+
+/// One try at the claim. The map check, the OS lock and the insert are one step under
+/// the map's mutex, so two reviews in this process can't both win.
+fn try_claim_review_worktree(dir: &std::path::Path) -> ReviewClaim {
     let Some(lock_path) = persistent_review_lock_path(dir) else {
-        return false;
+        return ReviewClaim::Refused;
     };
     let Some(parent) = lock_path.parent() else {
-        return false;
+        return ReviewClaim::Refused;
     };
     let key = crate::git::worktree::normalize_wt_path(&dir.to_string_lossy());
     let mut claims = REVIEW_WORKTREE_CLAIMS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if claims.contains_key(&key) {
-        return false;
+        return ReviewClaim::Refused;
     }
     if std::fs::create_dir_all(parent).is_err() {
-        return false;
+        return ReviewClaim::Refused;
     }
     // `create`, never `create_new`: the sidecar outlives every claim, so a leftover
     // from an earlier review has to be re-lockable rather than fatal. No truncate —
@@ -939,13 +980,16 @@ fn try_claim_review_worktree(dir: &std::path::Path) -> bool {
         .truncate(false)
         .open(&lock_path)
     else {
-        return false;
+        return ReviewClaim::Refused;
     };
-    if file.try_lock().is_err() {
-        return false;
+    match file.try_lock() {
+        Ok(()) => {
+            claims.insert(key, file);
+            ReviewClaim::Taken
+        }
+        Err(std::fs::TryLockError::WouldBlock) => ReviewClaim::Contended,
+        Err(std::fs::TryLockError::Error(_)) => ReviewClaim::Refused,
     }
-    claims.insert(key, file);
-    true
 }
 
 /// Drops this process's claim on `path`, releasing the OS lock. `true` when a claim
@@ -1160,7 +1204,7 @@ async fn git_review_worktree_core(
     }
     if let Some(persistent) = persistent_review_path(&repo_path).await {
         let path_str = persistent.to_string_lossy().into_owned();
-        if try_claim_review_worktree(&persistent) {
+        if claim_review_worktree(&persistent).await {
             if prepare_persistent_review_worktree(state, &repo_path, &persistent, &sha).await {
                 return Ok(Some(path_str));
             }
@@ -2910,6 +2954,127 @@ mod tests {
             .expect("the released worktree is available again");
         assert_eq!(again, held, "the freed persistent worktree is reused");
         git_remove_worktree_core(&state, repo, again).await.unwrap();
+    }
+
+    /// The sidecar lock of the persistent worktree under `root`, held through its own
+    /// handle as another process would hold it.
+    fn foreign_review_hold(root: &std::path::Path) -> std::fs::File {
+        let sidecar = persistent_review_lock_path(&root.join(PERSISTENT_REVIEW_DIR)).unwrap();
+        let foreign = std::fs::File::create(sidecar).unwrap();
+        foreign.try_lock().expect("the foreign hold takes the lock");
+        foreign
+    }
+
+    fn contended_claims() -> usize {
+        TEST_CONTENDED_CLAIMS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A lock let go just after a claim met it still yields the persistent worktree.
+    /// The release waits on the claim's own refused try, polled right after it, so no
+    /// timer race decides the outcome.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_worktree_waits_out_a_lock_let_go_in_time() {
+        let (base, repo, sha1, _sha2) = seed_review_repo("review-freed").await;
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+
+        let mut foreign = Some(foreign_review_hold(&root));
+        let before = contended_claims();
+        let release = std::future::poll_fn(|_| {
+            if contended_claims() == before {
+                return std::task::Poll::Pending;
+            }
+            drop(foreign.take());
+            std::task::Poll::Ready(())
+        });
+        let (path, ()) = tokio::time::timeout(TEST_GIT_HANG_GUARD, async {
+            tokio::join!(
+                biased;
+                git_review_worktree_core(&state, repo.clone(), sha1),
+                release
+            )
+        })
+        .await
+        .expect("the claim met the foreign hold");
+        let path = path.unwrap().expect("the review gets a workspace");
+        assert_eq!(
+            std::path::Path::new(&path),
+            root.join(PERSISTENT_REVIEW_DIR),
+            "the freed persistent worktree is handed out"
+        );
+        git_remove_worktree_core(&state, repo, path).await.unwrap();
+    }
+
+    /// Another process's review keeps its lock for minutes, so the claim gives up at the
+    /// bound and the review gets a temp mint.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn review_worktree_gives_up_on_a_lock_that_stays_taken() {
+        let (base, repo, sha1, _sha2) = seed_review_repo("review-kept").await;
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let foreign = foreign_review_hold(&root);
+
+        // Timed on the claim alone: the review's git calls would blur both ends.
+        let started = std::time::Instant::now();
+        let claimed = tokio::time::timeout(
+            REVIEW_CLAIM_WAIT + std::time::Duration::from_secs(5),
+            claim_review_worktree(&root.join(PERSISTENT_REVIEW_DIR)),
+        )
+        .await
+        .expect("the claim gives up at its bound");
+        assert!(!claimed, "a lock held elsewhere is never claimed");
+        assert!(
+            started.elapsed() >= REVIEW_CLAIM_WAIT,
+            "{:?}",
+            started.elapsed()
+        );
+
+        let before = contended_claims();
+        let path = tokio::time::timeout(
+            TEST_GIT_HANG_GUARD,
+            git_review_worktree_core(&state, repo.clone(), sha1),
+        )
+        .await
+        .expect("the review doesn't wait for the holder")
+        .unwrap()
+        .expect("the review gets a workspace");
+        assert!(
+            is_review_worktree_temp_path(std::path::Path::new(&path)),
+            "{path}"
+        );
+        assert!(
+            contended_claims() - before >= 2,
+            "the review asked again before it fell back"
+        );
+        git_remove_worktree_core(&state, repo, path).await.unwrap();
+        drop(foreign);
+    }
+
+    /// A path this process holds is refused on the claim's first poll: it never sleeps.
+    #[tokio::test]
+    async fn a_review_worktree_held_here_is_refused_without_waiting() {
+        let base = tempfile::Builder::new()
+            .prefix("gd-claim-held-test-")
+            .tempdir()
+            .unwrap();
+        let dir = base.path().join(PERSISTENT_REVIEW_DIR);
+        assert!(claim_review_worktree(&dir).await);
+
+        let mut second = std::pin::pin!(claim_review_worktree(&dir));
+        let first_poll = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(second.as_mut(), cx))
+        })
+        .await;
+        assert_eq!(first_poll, std::task::Poll::Ready(false));
+        assert!(release_review_worktree(&dir.to_string_lossy()));
     }
 
     /// The claim is keyed on the exact path, so the release arms can't reach past

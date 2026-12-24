@@ -244,3 +244,30 @@ describe("Settings leave guard", () => {
     expect(screen.getByText("You have unsaved changes")).toBeInTheDocument();
   });
 });
+
+describe("Settings → General", () => {
+  it("offers the fast-forward of other branches after auto-fetch, off, and saves it", async () => {
+    const user = await openSettings();
+    const label = "Fast-forward other branches after a fetch or pull";
+    const boxes = screen.getAllByRole("checkbox");
+    const box = screen.getByRole("checkbox", { name: label });
+    const autoFetch = screen.getByRole("checkbox", {
+      name: "Automatically fetch from your remotes",
+    });
+    expect(boxes.indexOf(box)).toBe(boxes.indexOf(autoFetch) + 1);
+    expect(box).not.toBeChecked();
+    expect(
+      screen.getByText(
+        "Branches that are only behind the remote branch of the same name move up to it. Branches checked out in any worktree, branches with commits of their own, and agent session branches stay where they are.",
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(box);
+    expect(box).toBeChecked();
+    await user.click(screen.getByRole("button", { name: /Save changes/ }));
+    await waitFor(() => expect(saveSettingsMerged).toHaveBeenCalledTimes(1));
+    expect(
+      vi.mocked(saveSettingsMerged).mock.calls[0][0].fastForwardBehind,
+    ).toBe(true);
+  });
+});

@@ -1961,11 +1961,28 @@ touches \`upstream\`, so this is how a fork sees the source repo's new commits.)
 By default, GitDesktop quietly fetches in the background so the ahead/behind counts stay
 current without pressing **Fetch**. It runs on an interval while the window is focused, once
 more when you return to the app or open a repo, and again right after you **merge a pull
-request** so the merge shows up locally without a manual Fetch. It only updates your view of the remote
-— it **never pulls, merges, or changes your files**, so pulling and pushing stay deliberate.
+request** so the merge shows up locally without a manual Fetch. By itself it only updates your
+view of the remote: it **never changes your files or the branch you have checked out**, so
+pulling and pushing stay deliberate.
 There are no toasts; the **Fetch** button simply spins while it works, and hovering it shows
 when the repo was last fetched. Turn it off, or change the interval, under
 **Settings → General**.
+
+Turn on **Fast-forward other branches after a fetch or pull** under **Settings → General**
+(off by default) and GitDesktop also moves every local branch that is only behind the remote
+branch of the same name up to it, so \`main\` is current when you switch to it. It runs after
+**Fetch**, the background fetch, the fetches that follow merging a pull request or updating
+its branch, a **Pull** that succeeds, and **Update from upstream**. Fetches that other
+screens run on their own, such as Compare and New pull request, don't move anything.
+
+The branch you have checked out waits for **Pull**. Branches checked out in any worktree,
+branches with commits of their own, agent session branches, and branches that follow a
+remote branch with another name stay where they are, and no file changes. So a bookmark made
+with \`git branch before-x origin/main\` keeps its place. A branch you reset to an older commit
+counts as behind. A branch it can't move safely stays behind and is tried again after the
+next fetch. Git's reflog for a branch shows each move as a GitDesktop fast-forward.{{ai}} If an
+automation is set to review *On new commits to a reviewed PR*, moving a local pull request's
+source branch counts as new commits.{{/ai}}
 
 ## Safer force push
 
@@ -5545,9 +5562,11 @@ Sections:
   until you show them again — your rules are kept), keep running in the **system tray** on
   close (so background work continues; launching the app again while it's running —
   tray-hidden or not — focuses the existing window), **automatically fetch from your
-  remotes** (a background fetch on an interval you pick — it never pulls, merges, or
-  changes your files), **automatically stash and reapply on pull, merge, rebase, and branch
-  updates** (an operation uncommitted changes would otherwise block recovers on its own,
+  remotes** (a background fetch on an interval you pick — it never changes your files or the
+  branch you have checked out), **fast-forward other branches after a fetch or pull** (off by
+  default: branches only behind the remote branch of the same name move up to it),
+  **automatically stash and reapply on pull, merge, rebase, and branch updates**
+  (an operation uncommitted changes would otherwise block recovers on its own,
   no prompt), **reapply stashed changes after switching branches** (*Stash and switch*
   puts your changes back once the switch lands), **create pull requests as drafts** by
   default (off by default — pre-checks the Create-PR dialog's draft box, still

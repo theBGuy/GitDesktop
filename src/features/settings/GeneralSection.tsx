@@ -101,8 +101,8 @@ export const GeneralSection = withForm({
             Periodically runs a background{" "}
             <span className="font-mono">git fetch</span> while the window is
             focused, so the behind-count and incoming commits stay current. It
-            never pulls, merges, or changes files — pulling and pushing stay
-            manual.
+            never changes files or the branch you have checked out — pulling and
+            pushing stay manual.
           </p>
           {autoFetchOn && (
             <div className="max-w-xs pt-1">
@@ -113,6 +113,22 @@ export const GeneralSection = withForm({
               </form.AppField>
             </div>
           )}
+        </div>
+        <div className="space-y-1.5">
+          <form.AppField name="fastForwardBehind">
+            {(field) => (
+              <field.CheckboxField
+                label="Fast-forward other branches after a fetch or pull"
+                className="flex cursor-pointer items-center gap-2 text-xs"
+              />
+            )}
+          </form.AppField>
+          <p className="text-xs text-muted-foreground">
+            Branches that are only behind the remote branch of the same name
+            move up to it. Branches checked out in any worktree, branches with
+            commits of their own, and agent session branches stay where they
+            are.
+          </p>
         </div>
         <div className="space-y-1.5">
           <form.AppField name="autoStashOnPull">

@@ -1708,8 +1708,8 @@ mod tests {
     use crate::git::repo::clone_repo_core;
     use crate::git::runner::{hold_config_lock, lock_events, TEST_GIT_HANG_GUARD};
     use crate::git::submodule::tests::{
-        abs_git_path, allow_file_submodules, commit_in, exists, git, git_writes_relative_worktrees,
-        head_of, host_with_submodule, link_dir, paired_layout, point_gitfile, seed_repo, sub_dir,
+        abs_git_path, commit_in, exists, git, git_writes_relative_worktrees, head_of,
+        host_with_submodule, link_dir, paired_layout, point_gitfile, seed_repo, sub_dir,
         submodule_config, temp,
     };
     use std::sync::{Arc, Mutex};
@@ -1767,7 +1767,6 @@ mod tests {
 
     #[tokio::test]
     async fn add_stages_gitmodules_and_the_gitlink() {
-        allow_file_submodules();
         let dir = temp("add");
         seed_repo(dir.path(), "dep").await;
         let host = seed_repo(dir.path(), "host").await;
@@ -1964,7 +1963,6 @@ mod tests {
     /// new section — the arm a diff-based probe cannot see.
     #[tokio::test]
     async fn add_refuses_untracked_gitmodules() {
-        allow_file_submodules();
         let dir = temp("add-untracked");
         seed_repo(dir.path(), "dep").await;
         let host = seed_repo(dir.path(), "host").await;
@@ -2522,7 +2520,6 @@ mod tests {
     /// NC: delete the module dir without `is_git_dir` → "a/b survives".
     #[tokio::test]
     async fn remove_never_deletes_a_module_dir_that_isnt_a_repository() {
-        allow_file_submodules();
         let dir = temp("rm-name-component");
         let dep = seed_repo(dir.path(), "dep").await;
         let host = seed_repo(dir.path(), "host").await;
@@ -2573,7 +2570,6 @@ mod tests {
         name: &str,
         at: &str,
     ) -> (tempfile::TempDir, String, PathBuf, String) {
-        allow_file_submodules();
         let dep = seed_repo(dir.path(), "dep").await;
         let host = seed_repo(dir.path(), "host").await;
         git(
@@ -3471,7 +3467,6 @@ mod tests {
     async fn remove_deletes_nothing_where_a_git_dir_path_that_isnt_utf8_reads_lossily() {
         use crate::git::runner::TestGitEnv;
         use std::os::unix::ffi::OsStrExt;
-        allow_file_submodules();
         let dir = temp("rm-non-utf8-git-dir");
         let dep = seed_repo(dir.path(), "dep").await;
         let sep = dir.path().join(std::ffi::OsStr::from_bytes(b"sep\xff"));

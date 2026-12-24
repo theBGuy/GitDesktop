@@ -1,12 +1,31 @@
+import { loadSettings } from "@/lib/settings/api";
 import { invoke } from "@/lib/tauri/invoke";
 import type { RebasePin } from "../types";
 
-export const gitFetch = (repoPath: string) =>
-  invoke<void>("git_fetch", { repoPath });
+/** With `fastForwardBehind` on, moves each local branch that is only behind the
+ *  remote branch of its own name up to it. Always resolves: it follows a fetch or
+ *  pull that already succeeded, and a failure here must not make that one read as
+ *  failed. */
+export const gitFastForwardBehind = async (repoPath: string): Promise<void> => {
+  try {
+    const { fastForwardBehind } = await loadSettings();
+    if (fastForwardBehind === true)
+      await invoke<number>("git_fast_forward_behind", { repoPath });
+  } catch {
+    // The branches stay behind, and their counts still show it.
+  }
+};
+
+export const gitFetch = async (repoPath: string) => {
+  await invoke<void>("git_fetch", { repoPath });
+  await gitFastForwardBehind(repoPath);
+};
 
 /** Fetch a single named remote (`git fetch --prune --no-prune-tags <remote>`),
  *  unlike {@link gitFetch}, which only touches the default remote. Used to
- *  sync a fork's `upstream`, which a bare fetch never reaches. */
+ *  sync a fork's `upstream`, which a bare fetch never reaches. It moves no
+ *  local branch: some callers are reads that invalidate nothing afterwards, so
+ *  one that wants the move calls {@link gitFastForwardBehind} itself. */
 export const gitFetchRemote = (repoPath: string, remote: string) =>
   invoke<void>("git_fetch_remote", { repoPath, remote });
 
@@ -19,8 +38,10 @@ export const gitRemoteDefaultBranch = (repoPath: string, remote: string) =>
 /** Pull mode: fast-forward only (default), or reconcile a diverged branch. */
 export type PullMode = "ffOnly" | "rebase" | "merge";
 
-export const gitPull = (repoPath: string, mode: PullMode = "ffOnly") =>
-  invoke<void>("git_pull", { repoPath, mode });
+export const gitPull = async (repoPath: string, mode: PullMode = "ffOnly") => {
+  await invoke<void>("git_pull", { repoPath, mode });
+  await gitFastForwardBehind(repoPath);
+};
 
 /**
  * What a stash → run → reapply compound did. Each command below stashes
@@ -56,8 +77,22 @@ export type AutostashOutcome =
    *  restore-pop failed instead, and there is no banner. */
   | { kind: "opFailedStashKept"; stderr: string; inProgress: boolean };
 
-export const gitPullAutostash = (repoPath: string, mode: PullMode = "ffOnly") =>
-  invoke<AutostashOutcome>("git_pull_autostash", { repoPath, mode });
+/** Whether the operation inside a compound succeeded: a failed one resolves with
+ *  its outcome rather than rejecting. */
+const operationLanded = ({ kind }: AutostashOutcome) =>
+  kind !== "opFailedRestored" && kind !== "opFailedStashKept";
+
+export const gitPullAutostash = async (
+  repoPath: string,
+  mode: PullMode = "ffOnly",
+) => {
+  const outcome = await invoke<AutostashOutcome>("git_pull_autostash", {
+    repoPath,
+    mode,
+  });
+  if (operationLanded(outcome)) await gitFastForwardBehind(repoPath);
+  return outcome;
+};
 
 export const gitMergeAutostash = (repoPath: string, branch: string) =>
   invoke<AutostashOutcome>("git_merge_autostash", { repoPath, branch });
@@ -185,11 +220,11 @@ export interface PullDecisionShas {
 
 /** Phase B of a guarded rebase pull. Rejects with a `PULL_DECISION_STALE`
  *  message when the branch moved since the guard ran. */
-export const gitPullRebaseDecided = (
+export const gitPullRebaseDecided = async (
   repoPath: string,
   decided: PullDecisionShas,
-) =>
-  invoke<void>("git_pull_rebase_decided", {
+) => {
+  await invoke<void>("git_pull_rebase_decided", {
     repoPath,
     branch: decided.branch,
     decision: decided.decision,
@@ -198,20 +233,28 @@ export const gitPullRebaseDecided = (
     dropBase: decided.dropBase,
     expectedTip: decided.expectedTip,
   });
+  await gitFastForwardBehind(repoPath);
+};
 
-export const gitPullRebaseDecidedAutostash = (
+export const gitPullRebaseDecidedAutostash = async (
   repoPath: string,
   decided: PullDecisionShas,
-) =>
-  invoke<AutostashOutcome>("git_pull_rebase_decided_autostash", {
-    repoPath,
-    branch: decided.branch,
-    decision: decided.decision,
-    newTip: decided.newTip,
-    keepBase: decided.keepBase,
-    dropBase: decided.dropBase,
-    expectedTip: decided.expectedTip,
-  });
+) => {
+  const outcome = await invoke<AutostashOutcome>(
+    "git_pull_rebase_decided_autostash",
+    {
+      repoPath,
+      branch: decided.branch,
+      decision: decided.decision,
+      newTip: decided.newTip,
+      keepBase: decided.keepBase,
+      dropBase: decided.dropBase,
+      expectedTip: decided.expectedTip,
+    },
+  );
+  if (operationLanded(outcome)) await gitFastForwardBehind(repoPath);
+  return outcome;
+};
 
 /** Which guarantee a completed push actually ran under (mirrors the Rust
  *  `PushGuard` in git/remote/push.rs). Only meaningful when `force` is set: a

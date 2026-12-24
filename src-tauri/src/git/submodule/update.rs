@@ -352,14 +352,13 @@ mod tests {
     use crate::git::repo::clone_repo_core;
     use crate::git::runner::{hold_config_lock, lock_events, TEST_GIT_HANG_GUARD};
     use crate::git::submodule::tests::{
-        abs_git_path, allow_file_submodules, commit_in, exists, git, head_of, host_with_submodule,
-        link_dir, nested_fixture, point_gitfile, seed_repo, sub_dir, submodule_config, temp,
+        abs_git_path, commit_in, exists, git, head_of, host_with_submodule, link_dir,
+        nested_fixture, point_gitfile, seed_repo, sub_dir, submodule_config, temp,
     };
 
     /// host → mid → leaf: the leaf only materializes when the update recurses.
     #[tokio::test]
     async fn update_initializes_nested_submodules() {
-        allow_file_submodules();
         let dir = temp("nested");
         let root = dir.path();
         seed_repo(root, "leaf").await;
@@ -432,7 +431,6 @@ mod tests {
     /// branch; its children settle on what it now records.
     #[tokio::test]
     async fn remote_update_does_not_drag_nested_submodules_to_their_tips() {
-        allow_file_submodules();
         let dir = temp("remote-nested");
         let root = dir.path();
         let leaf = seed_repo(root, "leaf").await;
@@ -574,7 +572,6 @@ mod tests {
     #[tokio::test]
     async fn an_update_that_loses_a_childs_config_lock_keeps_gits_error() {
         use crate::git::runner::{release_config_lock_before_attempt, CONFIG_WRITE_ATTEMPT_HOOK};
-        allow_file_submodules();
         let dir = temp("child-lock");
         let root = dir.path();
         seed_repo(root, "leaf").await;

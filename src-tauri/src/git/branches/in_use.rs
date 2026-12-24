@@ -301,7 +301,7 @@ pub(super) struct GitDirs {
 }
 
 /// Both git dirs from one `rev-parse`, which prints them one per line in argument order.
-async fn read_git_dirs(repo_path: &str) -> AppResult<GitDirs> {
+pub(super) async fn read_git_dirs(repo_path: &str) -> AppResult<GitDirs> {
     let out = run_git(
         Some(repo_path),
         &[
@@ -394,35 +394,68 @@ fn operation_admins(
     // first, and a linked one is matched to its entry by canonical path.
     let listed: Vec<String> = records.iter().map(|r| r.path.clone()).collect();
     let mut admins = vec![(common.to_path_buf(), listed.first().cloned())];
-    match std::fs::read_dir(common.join("worktrees")) {
-        Ok(entries) => {
-            for entry in entries {
-                let admin = entry?.path();
-                // git's own listing skips anything that isn't a directory.
-                match std::fs::metadata(&admin) {
-                    Ok(meta) if meta.is_dir() => {}
-                    Ok(_) => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
-                }
-                let checkout = read_marker(admin.join("gitdir"))?
-                    .and_then(|dot_git| admin.join(dot_git).parent().map(|p| p.to_path_buf()))
-                    .map(|path| {
-                        let path = path.to_string_lossy().into_owned();
-                        let key = canonical_wt_path(&path);
-                        listed
-                            .iter()
-                            .find(|listed| canonical_wt_path(listed) == key)
-                            .cloned()
-                            .unwrap_or(path)
-                    });
-                admins.push((admin, checkout));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+    for admin in linked_admin_dirs(common)? {
+        let checkout = read_marker(admin.join("gitdir"))?
+            .and_then(|dot_git| admin.join(dot_git).parent().map(|p| p.to_path_buf()))
+            .map(|path| {
+                let path = path.to_string_lossy().into_owned();
+                let key = canonical_wt_path(&path);
+                listed
+                    .iter()
+                    .find(|listed| canonical_wt_path(listed) == key)
+                    .cloned()
+                    .unwrap_or(path)
+            });
+        admins.push((admin, checkout));
     }
     Ok(admins)
+}
+
+/// Every linked worktree's admin dir under `common`, read from the folder alone, so no
+/// checkout path (which may sit on a drive that is gone) is touched.
+fn linked_admin_dirs(common: &std::path::Path) -> AppResult<Vec<std::path::PathBuf>> {
+    let entries = match std::fs::read_dir(common.join("worktrees")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut admins = Vec::new();
+    for entry in entries {
+        let admin = entry?.path();
+        // git's own listing skips anything that isn't a directory.
+        match std::fs::metadata(&admin) {
+            Ok(meta) if meta.is_dir() => admins.push(admin),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(admins)
+}
+
+/// Every linked worktree's admin dir, then the main one, which is `common` itself.
+fn admin_dirs(common: &std::path::Path) -> AppResult<Vec<std::path::PathBuf>> {
+    let mut admins = linked_admin_dirs(common)?;
+    admins.push(common.to_path_buf());
+    Ok(admins)
+}
+
+/// The age from which an `index.lock` counts as left behind by a git that was killed:
+/// longer than a checkout takes, and short of the days an unused worktree stays around.
+pub(super) const STALE_INDEX_LOCK: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Whether git is writing any checkout's index right now, as a switch does while it
+/// rewrites the files. A lock whose age can't be read, or lies in the future, counts.
+pub(super) fn is_an_index_locked(dirs: &GitDirs) -> AppResult<bool> {
+    let is_locked =
+        |admin: &std::path::PathBuf| match std::fs::symlink_metadata(admin.join("index.lock")) {
+            Ok(meta) => {
+                let age = meta.modified().ok().and_then(|at| at.elapsed().ok());
+                age.is_none_or(|age| age < STALE_INDEX_LOCK)
+            }
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        };
+    Ok(admin_dirs(&dirs.common)?.iter().any(is_locked))
 }
 
 /// A marker file's text, `None` when it doesn't exist. git reads the head-name,
@@ -501,6 +534,52 @@ fn admin_operation(
         (None, None) if bisecting => Some(AdminOperation::Bisecting),
         (None, None) => None,
     }))
+}
+
+/// Every branch name the main checkout's and each linked worktree's admin dir records: the
+/// rebase, stacked-rebase and bisect markers [`admin_operation`] reads per branch, plus the
+/// branch `HEAD` names, since `worktree list` leaves out a worktree whose `gitdir` file is
+/// missing while its checkout still works. A bare main's own (`main_is_bare`) counts only
+/// with an `index` there, which a use with a working tree leaves. Names come back as
+/// recorded, a symbolic ref's own name included. A file that exists and can't be read is the
+/// `Err`, and so is an unlisted checkout whose `HEAD` file names no real branch.
+pub(super) fn operation_branch_names(dirs: &GitDirs, main_is_bare: bool) -> AppResult<Vec<String>> {
+    let (mut full_refs, mut names) = (Vec::new(), Vec::new());
+    for admin in admin_dirs(&dirs.common)? {
+        let rebase_merge = admin.join("rebase-merge");
+        full_refs.extend(read_marker(rebase_merge.join("head-name"))?);
+        full_refs.extend(read_marker(admin.join("rebase-apply").join("head-name"))?);
+        // Triplets of lines: the ref, then its before and after oids.
+        let update_refs = read_marker(rebase_merge.join("update-refs"))?.unwrap_or_default();
+        full_refs.extend(update_refs.lines().step_by(3).map(str::to_string));
+        let bare = main_is_bare && admin == dirs.common;
+        let unlisted = if admin == dirs.common {
+            bare && !matches!(admin.join("index").try_exists(), Ok(false))
+        } else {
+            !matches!(read_marker(admin.join("gitdir")), Ok(Some(path)) if !path.is_empty())
+        };
+        let head = read_marker(admin.join("HEAD"))?.unwrap_or_default();
+        match head.strip_prefix("ref:").map(str::trim_ascii) {
+            // What the file says under reftable, which keeps the real one in its tables.
+            Some("refs/heads/.invalid") if unlisted => {
+                return Err(unknown_branch(&admin.to_string_lossy()))
+            }
+            Some(_) if bare && !unlisted => {}
+            named => full_refs.extend(named.map(str::to_string)),
+        }
+        // `BISECT_START` holds the short name, or the commit a detached bisect started on.
+        names.extend(read_marker(admin.join("BISECT_START"))?);
+    }
+    let on_branch = |full_ref: &String| full_ref.strip_prefix("refs/heads/").map(str::to_string);
+    names.extend(full_refs.iter().filter_map(on_branch));
+    Ok(names)
+}
+
+/// The error for a checkout at `path` that something is on, without saying which branch.
+pub(super) fn unknown_branch(path: &str) -> AppError {
+    AppError::Command(format!(
+        "Couldn't tell which branch the worktree at {path} is on."
+    ))
 }
 
 /// An operation's `here`, or `in the worktree at {path}` naming its checkout (its admin
@@ -1331,19 +1410,19 @@ mod tests {
         );
     }
 
-    /// A marker keeps the name's own whitespace, so `tr\u{a0}` (or a bisect's leading
-    /// `\u{a0}lead`) matches only itself. The markers are hand-written, so no ref with
-    /// such a name is needed.
-    #[tokio::test]
-    async fn operation_refusal_keeps_non_ascii_whitespace_in_marker_names() {
-        let (_base, base) = temp_base("op-refusal-nbsp");
-        let repo = base.join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        let repo_s = repo.to_string_lossy().into_owned();
-        init_repo(&repo_s, "a.txt").await;
-        let oid = full_ref_tip(&repo_s, "HEAD").await.unwrap();
+    /// Each marker file: its body, the branch it names, that name trimmed, and the refusal's
+    /// words for it.
+    fn marker_cases(
+        oid: &str,
+    ) -> [(
+        &'static str,
+        String,
+        &'static str,
+        &'static str,
+        &'static str,
+    ); 4] {
         let head_name = "refs/heads/tr\u{a0}\n".to_string();
-        let cases = [
+        [
             (
                 "rebase-merge/head-name",
                 head_name.clone(),
@@ -1372,8 +1451,55 @@ mod tests {
                 "lead",
                 "is being bisected",
             ),
-        ];
-        for (marker, body, named, trimmed, what) in cases {
+        ]
+    }
+
+    /// Every marker that makes the per-branch check refuse also puts its branch in the
+    /// all-branches read, from the main admin dir and a linked one; with the marker gone
+    /// neither names it.
+    #[tokio::test]
+    async fn the_all_branches_read_names_every_branch_the_refusal_does() {
+        let (_g, base) = temp_base("op-names");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "a.txt").await;
+        let wt = base.join("wt").to_string_lossy().into_owned();
+        run(&repo_s, &["worktree", "add", "-q", "--detach", &wt]).await;
+        let oid = full_ref_tip(&repo_s, "HEAD").await.unwrap();
+        let git_dir = repo.join(".git");
+        for admin in [git_dir.clone(), git_dir.join("worktrees").join("wt")] {
+            for (marker, body, named, ..) in marker_cases(&oid) {
+                let path = admin.join(marker);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, body).unwrap();
+                for written in [true, false] {
+                    let refused = super::branch_operation_refusal(&repo_s, named, "deleting")
+                        .await
+                        .unwrap()
+                        .is_some();
+                    let dirs = super::read_git_dirs(&repo_s).await.unwrap();
+                    let names = super::operation_branch_names(&dirs, false).unwrap();
+                    let listed = names.iter().any(|name| name == named);
+                    assert_eq!((refused, listed), (written, written), "{marker}: {names:?}");
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    /// A marker keeps the name's own whitespace, so `tr\u{a0}` (or a bisect's leading
+    /// `\u{a0}lead`) matches only itself. The markers are hand-written, so no ref with
+    /// such a name is needed.
+    #[tokio::test]
+    async fn operation_refusal_keeps_non_ascii_whitespace_in_marker_names() {
+        let (_base, base) = temp_base("op-refusal-nbsp");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        init_repo(&repo_s, "a.txt").await;
+        let oid = full_ref_tip(&repo_s, "HEAD").await.unwrap();
+        for (marker, body, named, trimmed, what) in marker_cases(&oid) {
             let path = repo.join(".git").join(marker);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, body).unwrap();

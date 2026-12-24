@@ -2102,6 +2102,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   and hot working-tree ops keep their narrow `invalidate`. The window-focus
   pass refetches only active queries that are stale by their own staleTime
   or errored, never a blanket invalidation.
+- **Fetch and pull wrappers move the other branches** — a new wrapper of a
+  `git_fetch…` or `git_pull…` command in `src/lib/git/api/` awaits
+  `gitFastForwardBehind(repoPath)` after it, or its command is listed with a
+  reason in `RAW` in `scripts/fast-forward-routes.test.mjs`, which fails
+  otherwise.
 - **Whole-repo settles skip star history** — every whole-repo write settle
   (the `useRepoMutation` default via `filtersOf`, `invalidateRepoAfterWrite`,
   the update-from holder release in `queries/branches.ts`) carries
@@ -3278,8 +3283,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `GIT_CONFIG_COUNT`, plus `GIT_TEMPLATE_DIR` and a few other repository-shape
   names, and a test pins that coverage. Two names stay on purpose:
   `GIT_CEILING_DIRECTORIES` (a caller sets that pair before the trait) and
-  `GIT_CONFIG_COUNT` (the submodule tests set it process-wide). The consts behind
-  it are private, so a hand-copied `.envs(…)` fails to compile.
+  `GIT_CONFIG_COUNT` (the trait sets it, to allow the file transport submodule
+  fixtures clone over; a test that needs git's refusal passes a count of `0`).
+  No test sets a `GIT_CONFIG_*` variable on the process, and a test pins that.
+  The consts behind it are private, so a hand-copied `.envs(…)` fails to compile.
 - **Rust tests never read the real settings store** — use the
   `TEST_STORE_DIR` seam in `app_store.rs` (arm 0 of `store_path`). The other
   app-data modules carry their own seams in the same arm order (`oplog.rs`
