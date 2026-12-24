@@ -119,10 +119,6 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
 vi.mock("@/lib/attachments/use-attachment-support", () => ({
   useAttachmentSupport: () => null,
 }));
-vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/features/sessions/persistence")>()),
-  loadPersistedSessions: vi.fn(async () => []),
-}));
 // Every api call but the reads below fails, so no other section of either view
 // reaches the wire, and the feed, which waits for its sibling reads, still lands.
 vi.mock("@/lib/git/api", async (importOriginal) => {
