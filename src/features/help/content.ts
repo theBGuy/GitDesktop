@@ -4838,8 +4838,10 @@ after you review and confirm it in **Settings → AI**, GitDesktop builds it int
 per-repo image this repo's container sessions then run in.
 
 A CLI that is too old for a live session, or doesn't start one, can also run one turn at
-a time on this computer, with much the same limits. The page says so, and updating it
-gives you the rest.
+a time on this computer, with much the same limits. Codex stays in its sandbox there:
+the one permission on offer is **Asks to go further**, but it can't ask, so its commands
+are told to stay offline. On Windows some may go online anyway. The page says so, and
+updating the CLI gives you the rest.
 
 ## What it may do without asking
 

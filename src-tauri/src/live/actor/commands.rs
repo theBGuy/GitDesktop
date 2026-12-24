@@ -134,7 +134,11 @@ impl<H: Host> Actor<H> {
                 Ok(())
             }
             Command::Look { answer } => {
-                let _ = answer.send(self.look(false).await);
+                let looked = self.look(false).await;
+                // Whoever asked reads the manager's row as soon as this is answered.
+                self.show_phase();
+                self.tell_standing();
+                let _ = answer.send(looked);
                 Ok(())
             }
             Command::Abilities {

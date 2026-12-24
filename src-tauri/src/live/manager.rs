@@ -286,7 +286,7 @@ impl<O: Outside> Manager<O> {
                 continue;
             };
             if let Some(handle) = row.handle {
-                // Its actor tells of what it finds.
+                // Its actor has told what it found by the time it answers.
                 let _ = handle.look().await;
                 continue;
             }

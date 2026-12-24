@@ -33,7 +33,7 @@ pub(crate) struct Ignored {
     pub names: Vec<String>,
     /// How many there are beside those.
     pub more: usize,
-    /// The same for the same files, those that aren't named among them; "" without any.
+    /// Over every name, those past `names` too, a folder by its name alone; "" without any.
     pub key: String,
 }
 

@@ -1801,6 +1801,43 @@ async fn a_session_another_window_runs_is_only_read() {
     }
 }
 
+/// Whoever asked for the look reads the manager's row right after the answer.
+#[tokio::test]
+async fn a_look_tells_what_it_found_before_it_answers() {
+    let rig = Rig::new(EDIT).await;
+    let answered = Arc::new(Mutex::new(None::<oneshot::Receiver<AppResult<()>>>));
+    let (tells, mut told) = mpsc::unbounded_channel();
+    let asked = Arc::clone(&answered);
+    let tell = Box::new(move |news| {
+        if let (News::Standing(standing), Some(answer)) = (news, asked.lock().unwrap().as_mut()) {
+            let is_first = matches!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            let _ = tells.send((standing.summary.title, is_first));
+        }
+    });
+    let dir = rig.root.path().join("s1");
+    let can = Some(fake::capabilities());
+    let (_lends, lent) = watch::channel(LentFolders::default());
+    let handle = spawn(Arc::clone(&rig.host), dir, None, can, lent, tell).unwrap();
+    rig.write_as_another(SessionEvent::SessionPatched {
+        patch: SessionPatch {
+            title: Some("renamed there".into()),
+            ..SessionPatch::default()
+        },
+    })
+    .await;
+
+    let (answer, receiver) = oneshot::channel();
+    *answered.lock().unwrap() = Some(receiver);
+    let sent = handle.commands.send(Command::Look { answer }).await;
+    assert!(sent.is_ok());
+    let found = tokio::time::timeout(HANG_GUARD, told.recv());
+    let found = found.await.expect("what the look found is told");
+    assert_eq!(found, Some(("renamed there".into(), true)));
+    let receiver = answered.lock().unwrap().take().unwrap();
+    let looked = tokio::time::timeout(HANG_GUARD, receiver).await;
+    looked.expect("the look is answered").unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn a_folder_that_is_gone_takes_no_message() {
     let rig = Rig::new(EDIT).await;

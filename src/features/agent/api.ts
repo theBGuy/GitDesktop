@@ -165,8 +165,8 @@ export const rewindSession = (
 export const forkSession = (input: ForkInput) =>
   invoke<string>("agent_session_fork", { input });
 
-/** What Git ignores in a session's folder. `more` counts those not named; `key` is another one
- *  as soon as any of them is another, "" without any. */
+/** What Git ignores in a session's folder. `more` counts those not named; `key` changes
+ *  with any name, those too; a folder counts by its name alone. "" without any. */
 export interface IgnoredFiles {
   names: string[];
   more: number;

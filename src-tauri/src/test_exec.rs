@@ -221,6 +221,11 @@ mod tests {
             "the production hook writers, and two restores of a file a test made unreadable",
         ),
         (
+            "live/manager/tests/again.rs",
+            1,
+            "a folder made read-only, which a refused discard must leave so",
+        ),
+        (
             "live/manager/tests/look.rs",
             4,
             "folders made read-only, and two that are opened again",
