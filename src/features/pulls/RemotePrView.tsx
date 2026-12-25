@@ -101,6 +101,7 @@ import { AuthorAvatar, LabelChip } from "@/features/conversations/Thread";
 import { useCancelOnIdentityChange } from "@/features/conversations/useAiStream";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
+import { useTimelineReferences } from "@/features/conversations/useTimelineReferences";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import type { LineWidget } from "@/features/diff/DiffSurface";
 import { useFindScope } from "@/features/find/use-find-scope";
@@ -1016,6 +1017,7 @@ export function RemotePrView({
   // targets the fork (origin) or its parent (upstream) — "origin" everywhere but a
   // GitHub fork whose lens is set upstream.
   const lens = useRepoLens(repoPath);
+  const timelineReferences = useTimelineReferences(repoPath);
   // Which PR is on screen. `repoPath` because a number is only unique within one
   // repo, and the lens because it can flip while this view stays MOUNTED —
   // removing the upstream remote collapses the gate, so the same number becomes a
@@ -5463,6 +5465,7 @@ export function RemotePrView({
                   <PrActivityFeed
                     pr={pr}
                     timeline={timeline}
+                    references={timelineReferences}
                     stale={detailsPlaceholder}
                     reactions={reactions.data}
                     claims={threadClaims}

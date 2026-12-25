@@ -873,12 +873,14 @@ pub enum ForgeTimelineEventOut {
     /// not an unknown — GitHub always names the repo (schema-non-null), and GitLab's
     /// note matcher only accepts same-project reference forms. `will_close` is carried
     /// so a future closing-reference treatment needs no wire change; no renderer
-    /// reads it yet.
+    /// reads it yet. `source_url` is the entity's web address, `""` when the forge
+    /// gave none.
     CrossReferenced {
         source_kind: String,
         source_number: u64,
         source_title: String,
         source_repo: String,
+        source_url: String,
         will_close: bool,
         actor: ForgeUserRef,
         date: String,
@@ -891,6 +893,7 @@ pub enum ForgeTimelineEventOut {
         source_number: u64,
         source_title: String,
         source_repo: String,
+        source_url: String,
         added: bool,
         actor: ForgeUserRef,
         date: String,
@@ -918,11 +921,13 @@ pub enum ForgeTimelineEventOut {
     /// `MarkedAsDuplicateEvent` — closed as a duplicate of the canonical entity.
     /// `canonical_repo` carries its `owner/name` for the same cross-repo reason — and
     /// the same empty-means-same-repo contract — as
-    /// [`ForgeTimelineEventOut::CrossReferenced`].
+    /// [`ForgeTimelineEventOut::CrossReferenced`]. `canonical_url` follows its
+    /// `source_url`.
     MarkedAsDuplicate {
         canonical_kind: String,
         canonical_number: u64,
         canonical_repo: String,
+        canonical_url: String,
         actor: ForgeUserRef,
         date: String,
     },
@@ -1398,6 +1403,7 @@ mod tests {
             source_number: 42,
             source_title: "Fix the thing".to_string(),
             source_repo: "octocat/hello".to_string(),
+            source_url: "https://github.com/octocat/hello/pull/42".to_string(),
             will_close: true,
             actor: actor("alice"),
             date: "2026-05-12T12:01:23Z".to_string(),
@@ -1416,10 +1422,79 @@ mod tests {
                 "sourceNumber",
                 "sourceRepo",
                 "sourceTitle",
+                "sourceUrl",
                 "willClose",
             ]
         );
         assert_eq!(obj["kind"], "crossReferenced");
+        assert_eq!(obj["sourceUrl"], "https://github.com/octocat/hello/pull/42");
+    }
+
+    /// The url ships even when the forge gave none: the TypeScript mirror types it as
+    /// a string, so a skipped key would reach the chip as `undefined`.
+    #[test]
+    fn connected_and_duplicate_wire_shapes_are_camel_case() {
+        let keys = |value: &serde_json::Value| {
+            let mut keys: Vec<String> = value
+                .as_object()
+                .expect("a timeline event is a JSON object")
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        let connected = serde_json::to_value(ForgeTimelineEventOut::Connected {
+            source_kind: "issue".to_string(),
+            source_number: 7,
+            source_title: "The issue".to_string(),
+            source_repo: "octocat/hello".to_string(),
+            source_url: String::new(),
+            added: true,
+            actor: actor("alice"),
+            date: "2026-05-12T12:01:23Z".to_string(),
+        })
+        .expect("Connected serializes");
+        assert_eq!(
+            keys(&connected),
+            [
+                "actor",
+                "added",
+                "date",
+                "kind",
+                "sourceKind",
+                "sourceNumber",
+                "sourceRepo",
+                "sourceTitle",
+                "sourceUrl",
+            ]
+        );
+        assert_eq!(connected["kind"], "connected");
+        assert_eq!(connected["sourceUrl"], "");
+
+        let duplicate = serde_json::to_value(ForgeTimelineEventOut::MarkedAsDuplicate {
+            canonical_kind: "issue".to_string(),
+            canonical_number: 3,
+            canonical_repo: "octocat/hello".to_string(),
+            canonical_url: String::new(),
+            actor: actor("alice"),
+            date: "2026-05-12T12:01:23Z".to_string(),
+        })
+        .expect("MarkedAsDuplicate serializes");
+        assert_eq!(
+            keys(&duplicate),
+            [
+                "actor",
+                "canonicalKind",
+                "canonicalNumber",
+                "canonicalRepo",
+                "canonicalUrl",
+                "date",
+                "kind",
+            ]
+        );
+        assert_eq!(duplicate["kind"], "markedAsDuplicate");
+        assert_eq!(duplicate["canonicalUrl"], "");
     }
 
     /// `state_reason` always ships (no skip), so the issue view can distinguish a

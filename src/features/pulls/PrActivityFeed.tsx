@@ -9,6 +9,7 @@ import {
   Thread,
 } from "@/features/conversations/Thread";
 import type { MentionSource } from "@/features/conversations/useMentionCandidates";
+import type { TimelineReferences } from "@/features/conversations/useTimelineReferences";
 import type { MinimizeReason } from "@/lib/git/api";
 import { displayLogin } from "@/lib/git/bot-login";
 import { useActiveForgeGhHost } from "@/lib/git/host";
@@ -206,6 +207,7 @@ function ReviewAnchor({
 export function PrActivityFeed({
   pr,
   timeline,
+  references,
   stale,
   reactions,
   claims,
@@ -250,6 +252,8 @@ export function PrActivityFeed({
     UseQueryResult<ForgeTimelineEvent[]>,
     "data" | "isError" | "isPaused" | "isFetching" | "refetch"
   >;
+  /** How the timeline's reference chips open, from `useTimelineReferences`. */
+  references: TimelineReferences;
   /** `pr` is another pull request's placeholder while the timeline is this one's:
    *  its events wait, or the feed would interleave two pull requests. */
   stale: boolean;
@@ -570,6 +574,7 @@ export function PrActivityFeed({
           key={`event-${i}`}
           event={ev}
           ghHost={ghHost}
+          references={references}
           provider={providerKey}
         />
       ),

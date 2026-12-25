@@ -2301,11 +2301,13 @@ into one **pushed N commits** row that expands to the commits (arrow-navigable),
 commit's short SHA is clickable — it jumps to that commit's detail. On GitHub, events show
 up as calm one-line entries: force-pushes, label added/removed, review requested, marked
 ready for review, converted to draft, closed, reopened, merged, renamed, assigned/unassigned,
-milestone added/removed, cross-referenced, issue linked/unlinked, and locked/unlocked. An
-**approval or changes-request that predates a later push is flagged stale** (**stale · N
-commits since**), so an out-of-date verdict never reads as current. The feed works for
-**GitLab MRs**, **Bitbucket PRs**, and **local PRs** too — see their sections below for the
-events each one reports.
+milestone added/removed, cross-referenced, issue linked/unlinked, and locked/unlocked. A
+row that names a pull request or issue in this repository jumps to it; one in another
+GitHub repository, and every one under the **Upstream** lens, opens on GitHub in your
+browser. An **approval or changes-request that predates a later push is flagged stale**
+(**stale · N commits since**), so an out-of-date verdict never reads as current. The feed
+works for **GitLab MRs**, **Bitbucket PRs**, and **local PRs** too — see their sections
+below for the events each one reports.
 A locked conversation shows a **locked** badge in the header, with GitHub's lock reason
 when it gives one. When GitHub or GitLab won't take a comment from you, the comment box
 and reactions turn read-only and the disabled button says why. With the box open, the
@@ -3400,10 +3402,10 @@ avatar and a relative timestamp. Labels added and removed, assignment, milestone
 title renames, **mentioned this in** cross-references, linked pull requests,
 marked-as-duplicate, pin, lock, transfer, and close (with GitHub's close reason) or
 reopen all land there. A cross-reference, link, or duplicate row pointing inside this
-repository is clickable and jumps to the pull request or issue it names; browsing a
-fork's parent under the **Upstream** lens keeps those rows plain text. **GitLab**
-issues get the same feed for labels, state changes, milestones, assignment, locks,
-duplicates, and same-project mentions.
+repository jumps to the pull request or issue it names. One pointing at another GitHub
+repository, and every one under the **Upstream** lens, opens on GitHub in your browser.
+**GitLab** issues get the same feed for labels, state changes, milestones, assignment,
+locks, duplicates, and same-project mentions.
 
 - **Sub-issues** — break an issue into a parent/child checklist with completion tracking.
 - **Dependencies** — link issues as blocked-by / blocking.

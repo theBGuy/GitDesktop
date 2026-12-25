@@ -3888,6 +3888,7 @@ fn map_issue_system_note(
             // The note carries neither the referrer's title nor its project.
             source_title: String::new(),
             source_repo: String::new(),
+            source_url: String::new(),
             will_close: false,
             actor,
             date,
@@ -3901,6 +3902,7 @@ fn map_issue_system_note(
             canonical_kind: "issue".to_string(),
             canonical_number: n,
             canonical_repo: String::new(),
+            canonical_url: String::new(),
             actor,
             date,
         });
