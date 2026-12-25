@@ -6,7 +6,8 @@
 // option as its control, and the folds have in-memory mutation controls (the
 // module re-loaded with a fold changed or removed).
 // Group 3: the names shared across files: the two highlight names in
-// highlight-registry.ts and their `::highlight()` rules in App.css.
+// highlight-registry.ts and their `::highlight()` rules in App.css, the ones
+// for a textarea's mirror included, keyed on find-dom.ts's attribute.
 // Group 4: the Windows find-key guard in hotkeys.tsx.
 // Group 2: the adopters: outside src/features/find/ and src/test/, only the
 // PANE_HOSTS and FILTER_INPUTS roster files import or call the find hooks, and every
@@ -38,6 +39,7 @@ import {
   matchBrace,
   readable,
   srcEntries,
+  tagEnd,
 } from "./lib/ts-mask.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -601,6 +603,7 @@ for (const [name, args, delta] of REVEAL_EDGES) {
 
 const REGISTRY_FILE = "src/features/find/highlight-registry.ts";
 const CSS_FILE = "src/App.css";
+const FIND_DOM_FILE = "src/features/find/find-dom.ts";
 const MARKDOWN_FILE = "src/components/markdown/markdown.tsx";
 
 /** The string value of `export const <name> = "...";`, exactly once. */
@@ -611,40 +614,76 @@ function exportedString(source, file, name) {
   return hits[0][1];
 }
 
-/** Each highlight name is ruled once in the CSS, comments ignored. */
-function pinHighlightRules(registry, css) {
+/** Each highlight name has exactly two rules in the CSS, comments ignored: the
+ *  base one, and one for the text of a textarea's mirror, which draws no words
+ *  of its own (the textarea on top does) and tints the current match lightly
+ *  enough for them to stay legible. */
+function pinHighlightRules(registry, css, findDom) {
   const plainCss = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const attr = exportedString(findDom, FIND_DOM_FILE, "FIND_MIRROR_ATTR");
+  const mirrored = `[${attr}] pre`;
   for (const name of ["FIND_HIGHLIGHT", "FIND_HIGHLIGHT_CURRENT"]) {
     const value = exportedString(registry, REGISTRY_FILE, name);
-    const parts = plainCss.split(`::highlight(${value})`);
+    const pseudo = `::highlight(${value})`;
+    const parts = plainCss.split(pseudo);
+    const rules = parts.slice(1).map((after, i) => ({
+      // What the pseudo-element is attached to, back to the previous rule.
+      on: /[^{};]*$/.exec(parts[i])[0].trim(),
+      body: /^\s*\{([^}]*)\}/.exec(after)?.[1],
+    }));
+    const base = rules.filter((r) => r.on === "");
+    const scoped = rules.filter((r) => r.on === mirrored);
+    assert.equal(base.length, 1, `${CSS_FILE}: expected one ${pseudo}`);
     assert.equal(
-      parts.length - 1,
+      scoped.length,
       1,
-      `${CSS_FILE}: expected one ::highlight(${value})`,
+      `${CSS_FILE}: expected one ${mirrored}${pseudo}`,
     );
+    assert.equal(
+      rules.length,
+      2,
+      `${CSS_FILE}: ${pseudo} is ruled on something else too`,
+    );
+    for (const { on, body } of rules)
+      assert.ok(body, `${CSS_FILE}: ${on}${pseudo} needs a rule body`);
     // Every match carries a cue beyond colour: its rule draws an underline.
-    const body = /^\s*\{([^}]*)\}/.exec(parts[1]);
-    assert.ok(body, `${CSS_FILE}: ::highlight(${value}) needs a rule body`);
     assert.match(
-      body[1],
+      base[0].body,
       /(?:^|[;\s])text-decoration\s*:\s*underline\b/,
-      `${CSS_FILE}: ::highlight(${value}) must underline`,
+      `${CSS_FILE}: ${pseudo} must underline`,
     );
+    assert.match(
+      scoped[0].body,
+      /(?:^|[;\s])color\s*:\s*transparent\s*;/,
+      `${CSS_FILE}: ${mirrored}${pseudo} must draw no text`,
+    );
+    if (name === "FIND_HIGHLIGHT_CURRENT")
+      assert.match(
+        scoped[0].body,
+        /(?:^|[;\s])background-color\s*:\s*color-mix\(\s*in oklab,\s*var\(--primary\) 35%,\s*var\(--popover\)\s*\)\s*;/,
+        `${CSS_FILE}: ${mirrored}${pseudo} must tint, 35% over --popover`,
+      );
   }
 }
 
 test("the highlight names match their App.css rules", () => {
-  pinHighlightRules(readSource(REGISTRY_FILE), readSource(CSS_FILE));
+  pinHighlightRules(
+    readSource(REGISTRY_FILE),
+    readSource(CSS_FILE),
+    readSource(FIND_DOM_FILE),
+  );
 });
 
 test("control: a highlight rule without its underline fails the pin", () => {
   const registry = readSource(REGISTRY_FILE);
-  const css = readSource(CSS_FILE);
+  const findDom = readSource(FIND_DOM_FILE);
+  const css = lf(readSource(CSS_FILE));
   for (const [name, message] of [
     ["gd-find", /::highlight\(gd-find\) must underline/],
     ["gd-find-current", /::highlight\(gd-find-current\) must underline/],
   ]) {
-    const header = `::highlight(${name}) {`;
+    // At the start of a line: the base rule, not the mirror's.
+    const header = `\n::highlight(${name}) {`;
     const at = css.indexOf(header);
     assert.ok(at >= 0, `${CSS_FILE}: no ${header}`);
     const close = css.indexOf("}", at);
@@ -656,6 +695,7 @@ test("control: a highlight rule without its underline fails the pin", () => {
         pinHighlightRules(
           registry,
           css.slice(0, at) + stripped + css.slice(close),
+          findDom,
         ),
       message,
       name,
@@ -665,31 +705,78 @@ test("control: a highlight rule without its underline fails the pin", () => {
 
 test("control: a renamed or commented-out rule fails the pin", () => {
   const registry = readSource(REGISTRY_FILE);
+  const findDom = readSource(FIND_DOM_FILE);
   const css = readSource(CSS_FILE);
   // Each mutation is made (and asserted) outside the throws, so a missing
   // anchor fails the control instead of passing it.
   const renamed = replaceOnce(
     css,
-    "::highlight(gd-find-current)",
-    "::highlight(gd-other)",
+    "\n::highlight(gd-find-current) {",
+    "\n::highlight(gd-other) {",
   );
   const commented = replaceOnce(
     css,
-    "::highlight(gd-find) {",
-    "/* ::highlight(gd-find) */ .x {",
+    "\n::highlight(gd-find) {",
+    "\n/* ::highlight(gd-find) */ .x {",
   );
   const otherName = replaceOnce(registry, '"gd-find"', '"gd-found"');
   assert.throws(
-    () => pinHighlightRules(registry, renamed),
+    () => pinHighlightRules(registry, renamed, findDom),
     /expected one ::highlight\(gd-find-current\)/,
   );
   assert.throws(
-    () => pinHighlightRules(registry, commented),
+    () => pinHighlightRules(registry, commented, findDom),
     /expected one ::highlight\(gd-find\)/,
   );
   assert.throws(
-    () => pinHighlightRules(otherName, css),
+    () => pinHighlightRules(otherName, css, findDom),
     /expected one ::highlight\(gd-found\)/,
+  );
+});
+
+test("control: a mirror rule that is missing, elsewhere or draws text fails the pin", () => {
+  const registry = readSource(REGISTRY_FILE);
+  const findDom = readSource(FIND_DOM_FILE);
+  const css = lf(readSource(CSS_FILE));
+  const fails = (mutated, message, dom = findDom) =>
+    assert.throws(
+      () => pinHighlightRules(registry, mutated, dom),
+      (e) => {
+        assert.ok(e.message.includes(message), `${e.message} / ${message}`);
+        return true;
+      },
+    );
+  for (const name of ["gd-find", "gd-find-current"]) {
+    const selector = `[data-find-mirror] pre::highlight(${name})`;
+    const at = css.indexOf(`${selector} {`);
+    assert.ok(at >= 0, `${CSS_FILE}: no ${selector}`);
+    const end = css.indexOf("}", at) + 1;
+    const rule = css.slice(at, end);
+    const withRule = (next) => css.slice(0, at) + next + css.slice(end);
+    const none = `expected one ${selector}`;
+    fails(withRule(""), none);
+    fails(withRule(replaceOnce(rule, "data-find-mirror", "data-other")), none);
+    // On the marked element the rule would only inherit, and lose.
+    fails(withRule(replaceOnce(rule, "] pre::", "]::")), none);
+    fails(withRule(rule + rule), none);
+    fails(
+      withRule(replaceOnce(rule, "\n  color: transparent;", "")),
+      `${selector} must draw no text`,
+    );
+    fails(
+      `${css}\n.other::highlight(${name}) {\n  color: red;\n}\n`,
+      `::highlight(${name}) is ruled on something else too`,
+    );
+  }
+  fails(
+    replaceOnce(css, "var(--primary) 35%, var(--popover)", "var(--primary)"),
+    "must tint, 35% over --popover",
+  );
+  // The attribute comes from find-dom.ts, so renaming it there alone fails.
+  fails(
+    css,
+    "expected one [data-renamed] pre::highlight(gd-find)",
+    replaceOnce(findDom, '"data-find-mirror"', '"data-renamed"'),
   );
 });
 
@@ -822,6 +909,8 @@ const PANE_HOSTS = [
   "src/features/discussions/DiscussionView.tsx",
   "src/features/help/HelpScreen.tsx",
   "src/features/pulls/LocalPrView.tsx",
+  "src/features/pulls/MergePrDialog.tsx",
+  "src/features/tags/ReleaseNotesPane.tsx",
   "src/features/issues/LocalIssueView.tsx",
   "src/features/issues/JiraIssueView.tsx",
   "src/features/explore/ExploreDetail.tsx",
@@ -1185,6 +1274,124 @@ test("control: an unlisted Markdown renderer or a host-less entry fails", () => 
     new Set(), // the host no longer imports anything
   );
   assert.throws(() => pinMarkdownCensus(census), /never reaches it/);
+});
+
+// The searchable text boxes: the files whose `<MarkdownEditor>` opts in, and
+// every importer of SearchableTextarea.tsx with the names it takes. The other
+// editors render a bare textarea, and a box find can search needs a find scope
+// around it. Out of reach: `searchable` handed over in a spread, or on an
+// aliased or wrapped MarkdownEditor.
+const SEARCHABLE_FILE = "src/features/find/SearchableTextarea.tsx";
+const SEARCHABLE_EDITORS = [
+  "src/features/tags/CreateReleaseDialog.tsx",
+  "src/features/tags/TagDetailView.tsx",
+];
+const SEARCHABLE_IMPORTS = {
+  "src/components/markdown-editor.tsx": ["SearchableTextarea"],
+  "src/features/pulls/MergePrDialog.tsx": [
+    "SearchableTextarea",
+    "landOnTextareaMatch",
+  ],
+  "src/features/tags/ReleaseNotesPane.tsx": ["landOnTextareaMatch"],
+};
+
+/** Fails unless the two lists above are exactly what `src/` holds outside the
+ *  tests; `overrides` swaps or adds a file's text. */
+function pinSearchable(overrides = {}) {
+  const files = new Map(srcCorpus());
+  for (const [rel, text] of Object.entries(overrides)) files.set(rel, text);
+  assert.ok(files.size > 100, `read only ${files.size} files under src/`);
+  const editors = [];
+  const importers = {};
+  let tags = 0;
+  for (const [rel, text] of files) {
+    if (rel.startsWith("src/test/")) continue;
+    const scan = scanOf(rel, text);
+    for (const m of scan.masked.matchAll(/<MarkdownEditor(?![\w$.])/g)) {
+      tags++;
+      const end = tagEnd(scan.masked, m.index);
+      assert.ok(end > 0, `${rel}: a <MarkdownEditor tag never ends`);
+      if (/\ssearchable(?![\w$-])/.test(scan.masked.slice(m.index, end)))
+        editors.push(rel);
+    }
+    const names = refsOf(rel, scan)
+      .refs.filter(
+        (ref) =>
+          !ref.typeOnly &&
+          resolveSpec(files, rel, ref.spec) === SEARCHABLE_FILE,
+      )
+      .flatMap((ref) =>
+        ref.names.length > 0 ? ref.names.map((b) => b.imported) : ["*"],
+      );
+    if (names.length > 0) importers[rel] = names.sort();
+  }
+  assert.ok(tags > SEARCHABLE_EDITORS.length, `saw only ${tags} editors`);
+  assert.deepEqual(editors.sort(), SEARCHABLE_EDITORS, "searchable editors");
+  assert.deepEqual(
+    importers,
+    SEARCHABLE_IMPORTS,
+    "SearchableTextarea importers",
+  );
+}
+
+test("only the release dialogs' editors are searchable, and only listed files draw a searchable box", () => {
+  pinSearchable();
+});
+
+test("control: a stray or a dropped searchable caller fails", () => {
+  const stray = "src/features/zz-stray/Stray.tsx";
+  const editor = (attr) =>
+    `import { MarkdownEditor } from "@/components/markdown-editor";\nexport const S = () => <MarkdownEditor value="" onChange={noop} ${attr} />;\n`;
+  assert.doesNotThrow(() => pinSearchable({ [stray]: editor("fill") }));
+  for (const attr of ["searchable", "searchable={on}"])
+    assert.throws(
+      () => pinSearchable({ [stray]: editor(attr) }),
+      /searchable editors/,
+      attr,
+    );
+  const composer = "src/features/conversations/CommentComposer.tsx";
+  const opted = replaceOnce(
+    readSource(composer),
+    "<MarkdownEditor\n",
+    "<MarkdownEditor\n searchable\n",
+  );
+  assert.throws(
+    () => pinSearchable({ [composer]: opted }),
+    /searchable editors/,
+  );
+  for (const file of SEARCHABLE_EDITORS) {
+    const text = lf(readSource(file));
+    const [line] = text.match(/\n +searchable\n/) ?? [];
+    assert.ok(line, `${file}: no searchable line to drop`);
+    const dropped = replaceOnce(text, line, "\n");
+    assert.throws(
+      () => pinSearchable({ [file]: dropped }),
+      /searchable editors/,
+      file,
+    );
+  }
+  for (const text of [
+    'import { SearchableTextarea as Box } from "@/features/find/SearchableTextarea";\n',
+    'import * as Find from "../find/SearchableTextarea";\n',
+    'const load = () => import("@/features/find/SearchableTextarea");\n',
+  ])
+    assert.throws(
+      () => pinSearchable({ [stray]: text }),
+      /SearchableTextarea importers/,
+      text,
+    );
+  for (const file of Object.keys(SEARCHABLE_IMPORTS)) {
+    const dropped = replaceOnce(
+      readSource(file),
+      '"@/features/find/SearchableTextarea"',
+      '"@/features/find/find-dom"',
+    );
+    assert.throws(
+      () => pinSearchable({ [file]: dropped }),
+      /SearchableTextarea importers/,
+      file,
+    );
+  }
 });
 
 const STRAY_DIR = "src/features/zz-stray";

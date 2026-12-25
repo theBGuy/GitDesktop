@@ -928,7 +928,8 @@ chords).
   project draft or status update body) passes `longForm` to `MarkdownField` /
   `MarkdownEditor`, whose cap is `LONG_FORM_MAX_H`
   (`src/components/long-form-size.ts`); another long-form box imports that
-  value, never a hand-written `max-h`. A dialog hosting one wires
+  value, never a hand-written `max-h` (the merge dialog's plain-text box has
+  its own constant there, below). A dialog hosting one wires
   `useExpandableEditor(open)` (`src/components/use-expandable-editor.ts`):
   `contentClass` on its DialogContent (both states: it carries
   `transition-none`), `bodyClass` on its scroll body, `composeKeyDown` around
@@ -993,6 +994,25 @@ chords).
   its cancel (a view act: the browser took the gesture over), or at a later
   key other than a bare modifier, an edit, a wheel or a press. It measures the
   line once per shrink.
+
+  A dialog whose box is plain text joins the script's second roster,
+  `PLAIN_TEXT_ADOPTERS` (the merge dialog, `src/features/pulls/MergePrDialog.tsx`):
+  every rule the script checks but the field's placement holds for it, and in
+  place of that it renders `SearchableTextarea` (see *Find in page*) capped by
+  `MERGE_MESSAGE_MAX_H`, and no Markdown field. Only that roster may pass the
+  hook's second argument, `available` (default true): false while the dialog
+  shows no editor, when both classes and the button read as collapsed and the
+  chord is left alone, while the user's choice is kept for the editor's return.
+  `MERGE_MESSAGE_MAX_H` (`long-form-size.ts`) is not `LONG_FORM_MAX_H` because
+  60vh would push the delete option out of view in a destructive confirm, and
+  `fit` can't prevent that here: the box is not a direct child of the scroll
+  body. Its three caps (one message listed, one open of two, both open) are
+  instead what the measured rest of the dialog leaves of its 85vh, never under
+  8rem; a change to the dialog's fixed rows re-measures the sums in its comment.
+  While the find bar is open, its height (`MERGE_FIND_ROW`, same file) comes
+  off after that floor, so opening it adds no outer scrollbar until a box
+  reaches its own `min-h-24`: a change to the bar's height or to
+  `FIND_BAR_GAP` re-measures it, and no jsdom test can.
 - A popup that renders a `<Markdown>` body directly (a vendored
   `DialogContent`, `SheetContent` or `PopoverContent`, or a raw Base UI
   Dialog, AlertDialog or Popover `.Popup`, in the same file) names its
@@ -3094,7 +3114,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   it then keeps the bar's row beside the match wherever both can show whole
   (`revealRangeBeside`, `find-dom.ts`), else the match keeps its place. Escape
   and the close button give focus, unscrolled, to the first in view (`inView`,
-  same file) that takes it: the opener, the landing (the pane by default), then
+  same file) that takes it, unless `landOnMatch` (below) took it first: the
+  opener, the landing (the pane by default), then
   under `revealInScrollHost` each scrolling host above the pane, nearest first
   (`scrollHostsOf`; `tabIndex={-1}` on the one meant to take focus), else the
   landing; a forced close skips the opener, and moves focus at all only when
@@ -3122,6 +3143,55 @@ one grep away on the named symbol. Grows via Conventions-sync.
   conversation's own composer sits outside its root; a thread Reply's
   Preview and a pending review comment draw inside anchor rows and stay
   searched (find never reads a textarea).
+
+  Text being written is searched only through `SearchableTextarea`
+  (`src/features/find/SearchableTextarea.tsx`): a mirror marked
+  `FIND_MIRROR_ATTR`, which `FIND_PROSE_SELECTOR` lists, draws the same text
+  behind a transparent textarea. `className` goes on both layers, so nothing
+  a caller passes can drift; the vendored Textarea's own padding, text size and
+  border are repeated on the mirror, and
+  `src/test/searchable-textarea.test.tsx` compares them. Of the other props, all
+  but `value`, `wrapperClassName` and `concealed` reach the textarea alone. Both
+  layers also reserve a scrollbar's width (`[scrollbar-gutter:stable]`): Chromium
+  keeps a scrollbar whose own narrower wrap still overflows, so after a deletion
+  one layer could keep one the other lost, and marks would sit on the wrong
+  words. A new property that changes a textarea's wrap width joins
+  `MIRRORED_PROPERTIES` (`src/lib/textarea-caret.ts`), or the mention list
+  misplaces. The
+  mirror is `aria-hidden`, takes no press or Tab stop and stays out of session
+  capture; its text is one text node in a `<pre>` under the marked element, so
+  its offsets are the textarea's, and follows typing through
+  `useDeferredValue`. The `[data-find-mirror] pre::highlight(…)` rules in
+  `src/App.css` must name the `pre`, since the base rules match every element.
+  The host passes `landOnMatch: landOnTextareaMatch`, read at close time: Escape
+  in the bar, and the close button, select the current match in its textarea
+  ahead of the opener, then scroll it into view before the marks clear, since
+  the next key replaces it. Escape anywhere else in the pane keeps focus
+  and caret, a forced close never asks, and a false answer (Preview, or
+  a mirror behind its textarea) lands as above. Every landing of a close
+  goes through `focusGuarded` (`src/components/confirm-swap-focus.tsx`),
+  which ignores an Enter still held from the press on the close button:
+  unguarded, its repeat presses whatever took focus, a merge button included.
+  A dialog host puts its own `open` in `available`, since a popup outlives its
+  close by the exit animation, and passes `watchProse`, so an empty text opens
+  no bar. For an Escape outside the pane (footer, header, the popup itself) its
+  DialogContent's `onKeyDown` calls `closeDialogFindOnEscape`
+  (`src/features/find/dialog-find-escape.ts`) first and stops on true: it closes
+  the bar and leaves focus where it is. It finds the bar only where the scope
+  passes `half` returning that DialogContent, and it must sit on the
+  DialogContent itself, where Base UI merges its own Escape handler. It also
+  swallows every auto-repeated Escape, bar or not: one is left over from the
+  press that closed something above the dialog. A combobox field in such a
+  dialog calls `refusesEscape` (`src/lib/combobox-escape.ts`) first in
+  `onInputValueChange` and `onValueChange`: Base UI otherwise empties the field
+  on Escape while its list is closed and keeps the key from the bar. A host
+  whose own layout change moves the match calls the hook's `revealCurrent`
+  once the change has laid out; it shows the match again without stepping.
+  `MarkdownEditor`'s `searchable` swaps in `SearchableTextarea` and is passed by
+  exactly the two release dialogs (`CreateReleaseDialog.tsx` and
+  `TagDetailView.tsx` in `src/features/tags/`), whose fields sit in
+  `ReleaseNotesPane`; `scripts/find-in-page.test.mjs` closes that list and the
+  importers of `SearchableTextarea`.
 - **Detail column reset** — a detail view resets its `DETAIL_SCROLL_CLASS`
   column per shown entity through `resetDetailColumn`
   (`src/lib/detail-column.ts`), never a bare `scrollTop = 0`: a child's

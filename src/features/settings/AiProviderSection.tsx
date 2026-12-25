@@ -48,11 +48,7 @@ import {
 import { LOGIN_COMMAND } from "@/lib/ai/cli-client";
 import { createAiClient } from "@/lib/ai/client";
 import { reviewEffortTargets } from "@/lib/ai/effort-levels";
-import {
-  modelPickerEmptyText,
-  refusesEscape,
-  useAvailableModels,
-} from "@/lib/ai/models";
+import { modelPickerEmptyText, useAvailableModels } from "@/lib/ai/models";
 import {
   ALL_PROVIDER_IDS,
   defaultModelForProvider,
@@ -70,6 +66,7 @@ import {
 import { reviewEffortCapable } from "@/lib/ai/review-effort";
 import { REVIEW_TIMEOUTS, type ReviewTimeout } from "@/lib/ai/review-timeout";
 import type { AiProviderId, AiSettings } from "@/lib/ai/types";
+import { refusesEscape } from "@/lib/combobox-escape";
 import { presentError } from "@/lib/error-summary";
 import { required, useAppForm, withForm } from "@/lib/form";
 import { deleteSecret, setSecret } from "@/lib/git/api";

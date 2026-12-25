@@ -289,7 +289,7 @@ const OWNS_CHORD = [
     file: "src/features/tags/CreateReleaseDialog.tsx",
     site: "button:pick",
     count: 1,
-    reason: `${MODAL_NO_OWNER} (the release dialog owns only its generate chord)`,
+    reason: `${MODAL_NO_OWNER} (the release dialog owns only its generate chord and find's keys, and find takes Enter only in its own field)`,
   },
   {
     file: "src/features/repository/RenameBranchDialog.tsx",

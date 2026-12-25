@@ -22,6 +22,11 @@
 // FORWARDERS file passes its own `expand` on and must spell `expand={expand}`
 // on its `<MarkdownEditor` tag; the placement rules skip it, since it is the
 // field itself and its inner layout belongs to its own component tests.
+// PLAIN_TEXT_ADOPTERS is the second roster: dialogs whose field is a plain text
+// box. Every rule but the field placement holds for them too, except that their
+// hook call may pass one more identifier (whether an editor shows right now);
+// in place of the placement they render `<SearchableTextarea`, capped by
+// `MERGE_MESSAGE_MAX_H`, and no Markdown field.
 // The guard targets accidental omissions, read on masked source (comments,
 // strings and JSX text blanked), and fails closed: a call whose result isn't a
 // plain `const` or whose argument isn't `open`, two results sharing a name in
@@ -80,6 +85,11 @@ const ADOPTERS = {
   "src/features/pulls/CreatePrDialog.tsx": 1,
 };
 
+/** Hook calls per file whose field is a plain text box, not a Markdown field. */
+const PLAIN_TEXT_ADOPTERS = {
+  "src/features/pulls/MergePrDialog.tsx": 1,
+};
+
 /** Files that pass an `expand` prop of their own on, with the reason; each
  *  must spell `expand={expand}` on a `<MarkdownEditor` tag. */
 const FORWARDERS = new Map([
@@ -107,6 +117,10 @@ const IDENT = "[A-Za-z_$][\\w$]*";
 // The module's specifier, read on raw text: masking blanks strings.
 const MODULE_RE =
   /(["'])(?:@\/components\/|\.{1,2}\/)[^"']*use-expandable-editor(?:\.[cm]?[jt]sx?)?\1/g;
+// `open`, alone or with one more identifier.
+const PLAIN_ARGUMENTS = new RegExp(
+  `^\\s*\\(\\s*open\\s*(?:,\\s*${IDENT}\\s*)?\\)`,
+);
 // An `expand=` attribute, never the tail of another name (`data-expand=`).
 const EXPAND_ATTR = "(?<![\\w$.-])expand=";
 
@@ -157,7 +171,10 @@ function scan(files) {
         );
         continue;
       }
-      if (!/^\s*\(\s*open\s*\)/.test(masked.slice(m.index + HOOK.length)))
+      const args = Object.hasOwn(PLAIN_TEXT_ADOPTERS, rel)
+        ? PLAIN_ARGUMENTS
+        : /^\s*\(\s*open\s*\)/;
+      if (!args.test(masked.slice(m.index + HOOK.length)))
         problems.push(`${at(m.index)}: ${HOOK}'s argument isn't \`open\``);
       // The declared name's own offset, so the reference scan skips it.
       const declared =
@@ -495,6 +512,24 @@ function fieldPlacementProblems(files) {
   return problems;
 }
 
+/** The problems with each plain-text adopter in `files`: it renders no Markdown
+ *  field, renders `<SearchableTextarea` and reads its height cap from
+ *  `MERGE_MESSAGE_MAX_H` (an import alone is no read). */
+function plainFieldProblems(files) {
+  const problems = [];
+  for (const [rel, text] of files) {
+    const masked = maskNonCode(text, rel.endsWith(".tsx"));
+    if (/<(?:[\w$]+\.)*Markdown(?:Field|Editor)(?![\w$-])/.test(masked))
+      problems.push(`${rel}: a plain-text adopter renders a Markdown field`);
+    if (tagsNamed(masked, "SearchableTextarea").length === 0)
+      problems.push(`${rel}: no <SearchableTextarea`);
+    if (!/(?<![\w$.])MERGE_MESSAGE_MAX_H\s*\[/.test(masked))
+      problems.push(`${rel}: no MERGE_MESSAGE_MAX_H cap`);
+  }
+  if (files.length === 0) problems.push("no files scanned");
+  return problems;
+}
+
 const corpus = () =>
   loadCorpus(
     srcEntries(
@@ -533,11 +568,15 @@ test("the dialog's binding name was read", () => {
 test("every call passing the expand editor wires the whole hook", () => {
   const { problems, calls } = scan(corpus());
   assert.deepEqual(problems, []);
-  assert.deepEqual(calls, ADOPTERS);
+  assert.deepEqual(calls, { ...ADOPTERS, ...PLAIN_TEXT_ADOPTERS });
+  const both = Object.keys(ADOPTERS).filter((rel) =>
+    Object.hasOwn(PLAIN_TEXT_ADOPTERS, rel),
+  );
+  assert.deepEqual(both, []);
 });
 
 test("every adopter's scroll body spaces its fields with space-y-4", () => {
-  const files = Object.keys(ADOPTERS).map(real);
+  const files = Object.keys({ ...ADOPTERS, ...PLAIN_TEXT_ADOPTERS }).map(real);
   assert.deepEqual(bodyClassProblems(files), []);
 });
 
@@ -577,6 +616,12 @@ test("every adopter's description field is longForm and a direct body item", () 
   const files = Object.keys(ADOPTERS).map(real);
   assert.deepEqual(fieldPlacementProblems(files), []);
   assert.deepEqual(fieldPlacementProblems([]), ["no files scanned"]);
+});
+
+test("every plain-text adopter draws the capped searchable box", () => {
+  const files = Object.keys(PLAIN_TEXT_ADOPTERS).map(real);
+  assert.deepEqual(plainFieldProblems(files), []);
+  assert.deepEqual(plainFieldProblems([]), ["no files scanned"]);
 });
 
 const PR = "src/features/pulls/CreatePrDialog.tsx";
@@ -904,4 +949,56 @@ test("mutation: a hook argument other than open fails", () => {
   ]);
   assert.equal(problems.length, 1, problems.join("\n"));
   assert.match(problems[0], /argument isn't `open`$/);
+});
+
+test("mutation: a Markdown adopter with a second hook argument fails", () => {
+  const { problems } = scan([
+    mutant("useExpandableEditor(open)", "useExpandableEditor(open, shown)"),
+  ]);
+  assert.equal(problems.length, 1, problems.join("\n"));
+  assert.match(problems[0], /argument isn't `open`$/);
+});
+
+test("mutation: a Markdown adopter listed as plain fails", () => {
+  assert.deepEqual(plainFieldProblems([real(PR)]), [
+    `${PR}: a plain-text adopter renders a Markdown field`,
+    `${PR}: no <SearchableTextarea`,
+    `${PR}: no MERGE_MESSAGE_MAX_H cap`,
+  ]);
+});
+
+const MERGE = "src/features/pulls/MergePrDialog.tsx";
+
+test("mutation: the merge dialog without its searchable box or its cap fails", () => {
+  assert.deepEqual(
+    plainFieldProblems([edited(MERGE, "<SearchableTextarea", "<Textarea")]),
+    [`${MERGE}: no <SearchableTextarea`],
+  );
+  assert.deepEqual(
+    plainFieldProblems([
+      edited(MERGE, "MERGE_MESSAGE_MAX_H[cap]", '"max-h-32"'),
+    ]),
+    [`${MERGE}: no MERGE_MESSAGE_MAX_H cap`],
+  );
+});
+
+test("mutation: the merge dialog without composeKeyDown, or with other hook arguments, fails", () => {
+  const { problems } = scan([
+    edited(MERGE, "onKeyDown={grow.composeKeyDown(", "onKeyDown={("),
+  ]);
+  assert.deepEqual(bare(problems), ["grow.composeKeyDown isn't wired"]);
+  for (const args of ["open, editing && x", "open, editing, x", "editing"])
+    assert.deepEqual(
+      bare(
+        scan([
+          edited(
+            MERGE,
+            "useExpandableEditor(open, editing)",
+            `useExpandableEditor(${args})`,
+          ),
+        ]).problems,
+      ),
+      ["useExpandableEditor's argument isn't `open`"],
+      args,
+    );
 });

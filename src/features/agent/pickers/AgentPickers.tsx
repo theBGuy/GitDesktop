@@ -20,11 +20,8 @@ import {
   type EffortControlState,
   effortSelectItems,
 } from "@/lib/ai/effort-levels";
-import {
-  modelPickerEmptyText,
-  refusesEscape,
-  useAgentModels,
-} from "@/lib/ai/models";
+import { modelPickerEmptyText, useAgentModels } from "@/lib/ai/models";
+import { refusesEscape } from "@/lib/combobox-escape";
 import { useUiStore } from "@/lib/stores/ui";
 import { ARIA_DISABLED_CLASS } from "@/lib/use-disabled-reason";
 import { cn } from "@/lib/utils";
