@@ -35,6 +35,7 @@ import {
   highlightsSupported,
 } from "@/features/find/highlight-registry";
 import {
+  type FindScope,
   useFindFromFilter,
   useFindScope,
 } from "@/features/find/use-find-scope";
@@ -1860,6 +1861,109 @@ describe("Escape in the pane with the bar open", () => {
   });
 });
 
+describe("a host's own reveal of the current match", () => {
+  const finds: Partial<Record<"left" | "right", FindScope>> = {};
+
+  function Half({
+    name,
+    revealInScrollHost,
+  }: {
+    name: "left" | "right";
+    revealInScrollHost?: boolean;
+  }) {
+    const find = useFindScope({
+      scopeKey: name,
+      available: true,
+      rowPad: "px-4",
+      besideAnother: name === "right",
+      revealInScrollHost,
+    });
+    finds[name] = find;
+    return (
+      <div
+        ref={find.paneRef}
+        onKeyDown={find.onPaneKeyDown}
+        data-testid={name}
+        tabIndex={-1}
+      >
+        {find.bar}
+        <div ref={find.rootRef}>
+          <div
+            className="markdown-body"
+            dangerouslySetInnerHTML={BODIES.three}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  async function openLeft(query: string) {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Half name="left" />
+        <Half name="right" />
+      </QueryClientProvider>,
+    );
+    const before = finds.left?.revealCurrent;
+    act(() => screen.getByTestId("left").focus());
+    const user = await openWith(query);
+    expect(finds.left?.open).toBe(true);
+    expect(finds.left?.revealCurrent).toBe(before);
+    return user;
+  }
+
+  /** The matches revealed by the scope's own call, and the state it leaves. */
+  function revealed(name: "left" | "right") {
+    vi.mocked(revealRange).mockClear();
+    const before = getSnapshot();
+    const focused = document.activeElement;
+    act(() => finds[name]?.revealCurrent());
+    expect(getSnapshot()).toBe(before);
+    expect(document.activeElement).toBe(focused);
+    return vi
+      .mocked(revealRange)
+      .mock.calls.map(([r]) => r.startContainer.textContent);
+  }
+
+  it("shows the match the bar is on, without a step, a re-count or a focus move", async () => {
+    const user = await openLeft("foo");
+    await user.keyboard("{Enter}");
+    expect(status()).toHaveTextContent("2 of 3");
+    expect(revealed("left")).toEqual(["foo two"]);
+    expectReveals(screen.getByTestId("left"));
+    expect(status()).toHaveTextContent("2 of 3");
+  });
+
+  it("does nothing for another scope, with no match, and with the bar closed", async () => {
+    const user = await openLeft("foo");
+    expect(revealed("right")).toEqual([]);
+    // Control: the same moment on the scope that has the bar.
+    expect(revealed("left")).toEqual(["foo one"]);
+    await user.type(field(), " absent");
+    expect(status()).toHaveTextContent("No matches");
+    expect(revealed("left")).toEqual([]);
+    await user.keyboard("{Escape}");
+    expect(revealed("left")).toEqual([]);
+  });
+
+  it("with no match leaves the bar's row where it is, unlike Next", async () => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <Half name="left" revealInScrollHost />
+      </QueryClientProvider>,
+    );
+    const user = await openWith("absent");
+    const host = screen.getByTestId("left").parentElement as HTMLElement;
+    makeScrollable(host);
+    stubBarRow();
+    act(() => finds.left?.revealCurrent());
+    expect(host.scrollTop).toBe(0);
+    // Control: Next with nothing to step to still shows a row in use.
+    await user.keyboard("{Enter}");
+    expect(host.scrollTop).not.toBe(0);
+  });
+});
+
 describe("the close's focus return", () => {
   it("an opener that stopped being focusable hands focus to the pane", async () => {
     renderPane();
@@ -1883,6 +1987,32 @@ describe("the close's focus return", () => {
     const user = await openWith("foo");
     await user.keyboard("{Escape}");
     expect(document.activeElement).toBe(prose);
+  });
+
+  // The next two hold for every pane that names no landing on the match: only
+  // such a landing re-counts at the close, or keeps focus in a pressed field.
+  it("Escape in a field of the pane hands focus to the opener", async () => {
+    renderPane();
+    const opener = screen.getByRole("button", { name: "outside" });
+    act(() => opener.focus());
+    const user = await openWith("foo");
+    expect(status()).toHaveTextContent("1 of 3");
+    act(() => screen.getByLabelText("reply").focus());
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it("a close with a re-count queued drops it: nothing is painted again", async () => {
+    const { rerenderPane } = renderPane();
+    await openWith("foo");
+    const frames = holdFrames();
+    rerenderPane({ body: "two" });
+    await deliverMutations();
+    expect(frames.pending()).toBe(1);
+    paints.length = 0;
+    press(field(), "Escape");
+    frames.flush();
+    expect(paints).toEqual(["clear"]);
   });
 
   /** Makes the pane's parent a 100px vertical scroller with `opener` drawn at

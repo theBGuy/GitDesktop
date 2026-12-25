@@ -1,4 +1,5 @@
 import { toast } from "sonner";
+import { focusGuarded } from "@/components/confirm-swap-focus";
 import { focusIsLost, isRendered } from "@/lib/focus-lost";
 import { type Platform, platform } from "@/lib/hotkeys/binding";
 import { type ModalScope, topModalScope } from "@/lib/hotkeys/modal-scope";
@@ -27,6 +28,9 @@ export const FIND_BAR_ATTR = "data-find-bar";
 
 export type CloseReason = "escape" | "button" | "forced";
 
+/** Takes focus onto the match a close leaves current; false lands as usual. */
+export type LandOnMatch = (match: Range) => boolean;
+
 /** A pane that can host the bar. Its nodes are written by the hook's ref
  *  callbacks; deferred work reads them here, never through a React ref. */
 interface Scope {
@@ -49,6 +53,8 @@ interface Scope {
   /** The part of the screen the pane belongs to, whose focus is its own; null
    *  means the pane alone. */
   half: () => HTMLElement | null;
+  /** The host's own landing on the current match; null means it has none. */
+  landOnMatch: () => LandOnMatch | null;
 }
 
 export interface FindSnapshot {
@@ -149,6 +155,7 @@ function ensureScope(id: string): Scope {
       modal: null,
       landing: nowhere,
       half: nowhere,
+      landOnMatch: nowhere,
     };
     scopes.set(id, scope);
   }
@@ -157,19 +164,21 @@ function ensureScope(id: string): Scope {
 
 const nowhere = () => null;
 
-/** `modal` is fixed for the hook's life (React position); `landing` and
- *  `half` are read when they are needed, so the hook hands stable readers of
- *  its latest options. */
+/** `modal` is fixed for the hook's life (React position); the rest are read
+ *  when they are needed, so the hook hands stable readers of its latest
+ *  options. */
 export function registerScope(
   id: string,
   modal: ModalScope | null,
   landing: () => HTMLElement | null,
   half: () => HTMLElement | null = nowhere,
+  landOnMatch: () => LandOnMatch | null = nowhere,
 ) {
   const scope = ensureScope(id);
   scope.modal = modal;
   scope.landing = landing;
   scope.half = half;
+  scope.landOnMatch = landOnMatch;
 }
 
 /** Whether `at` is in the scope's half. */
@@ -560,6 +569,26 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
   // A host arm that renders no row has already removed the bar, and the
   // focus it held with it: lost focus then counts as the bar's.
   const heldFocus = bar ? bar.contains(document.activeElement) : focusIsLost();
+  const landOnMatch =
+    land && reason !== "forced" ? (scope?.landOnMatch() ?? null) : null;
+  // A change whose re-count is still queued may have moved every range.
+  if (landOnMatch && recountQueuedFor === snapshot.session) recount();
+  const shown = land && pane?.isConnected && isRendered(pane) ? pane : null;
+  // Escape pressed in the pane but not in the bar leaves focus and caret where
+  // they are, as one from the dialog around it does: only the bar's own Escape
+  // and its close button land on the match.
+  const at = document.activeElement;
+  const stays =
+    landOnMatch !== null &&
+    reason === "escape" &&
+    shown?.contains(at) &&
+    !bar?.contains(at);
+  const match = shown && !stays ? ranges[snapshot.current] : undefined;
+  // Lands before the ranges go, since the reveal reads them: a match scrolled
+  // away would otherwise be selected unseen. A landing that refused moves
+  // nothing.
+  const landed = match !== undefined && (landOnMatch?.(match) ?? false);
+  if (landed) reveal(id, snapshot.current);
   disconnect();
   painter()?.clear();
   ranges = [];
@@ -567,13 +596,13 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
   const back = opener;
   opener = null;
   set({ openOn: null, count: 0, current: -1, session: {} });
-  if (!land || !pane || !pane.isConnected || !isRendered(pane)) return;
+  if (!shown || stays || landed) return;
   // A pane whose root must not take focus names where focus lands instead.
-  const landing = scope?.landing() ?? pane;
+  const landing = scope?.landing() ?? shown;
   if (reason === "forced") {
     // The row unmounts in the commit this close schedules, so focus held in
     // the bar is about to be lost; focus anywhere else stays where it is.
-    if (heldFocus) landInView(landing, scope?.revealInScrollHost, pane);
+    if (heldFocus) landInView(landing, scope?.revealInScrollHost, shown);
     return;
   }
   // An opener the reveal scrolled out of view would hold focus off screen, and
@@ -588,21 +617,20 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
     focusTaken(back)
   )
     return;
-  landInView(landing, scope?.revealInScrollHost, pane);
+  landInView(landing, scope?.revealInScrollHost, shown);
 }
 
-/** Focuses `el` without scrolling; whether it now holds focus. An element in
- *  an inert subtree is refused here, as a browser refuses it. */
+/** Focuses `el` without scrolling and ignores an Enter still held from the
+ *  close button's press; whether it now holds focus. An element in an inert
+ *  subtree is refused here, as a browser refuses it. */
 function focusTaken(el: HTMLElement): boolean {
-  if (el.closest("[inert]")) return false;
-  el.focus({ preventScroll: true });
-  return document.activeElement === el;
+  return !el.closest("[inert]") && focusGuarded(el);
 }
 
 /** The landing while in view, else the first in view that takes focus among
  *  the scrolling hosts the reveal may have moved, nearest first (so a nested
  *  pane's own host wins over the column around it), else the landing anyway:
- *  closing never scrolls, so focus goes to what is on screen. */
+ *  this landing never scrolls, so focus goes to what is on screen. */
 function landInView(
   landing: HTMLElement,
   revealInScrollHost: boolean | undefined,
@@ -615,9 +643,11 @@ function landInView(
   focusTaken(landing);
 }
 
-/** Closes the bar wherever it is open. Escape and the close button return
- *  focus to the opener while it is in view, else to what `landInView` picks;
- *  a forced close only takes focus the bar lost. */
+/** Closes the bar wherever it is open. Where the host has a `landOnMatch`,
+ *  Escape in the bar and the close button land on the current match, scrolling
+ *  it into view, and Escape elsewhere in the pane moves nothing; otherwise both
+ *  return focus to the opener while it is in view, else to what `landInView`
+ *  picks; a forced close only takes focus the bar lost. */
 export function close(reason: CloseReason) {
   closeBar(true, reason);
 }
@@ -662,6 +692,14 @@ export function step(dir: 1 | -1, from?: "bar") {
   paint(current);
   set({ current });
   reveal(id, current, from);
+}
+
+/** Shows the current match again as the bar's Next would, without a step: for a
+ *  host whose own layout change moved it. Does nothing unless the bar is open
+ *  on this scope with a match. */
+export function revealCurrent(id: string) {
+  if (snapshot.openOn === id && snapshot.current >= 0)
+    reveal(id, snapshot.current, "bar");
 }
 
 /** Re-runs the search over changed content: keeps the ordinal, never scrolls.

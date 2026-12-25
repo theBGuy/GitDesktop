@@ -1,19 +1,29 @@
 import {
   ArrowCounterClockwiseIcon,
+  ArrowsInSimpleIcon,
+  ArrowsOutSimpleIcon,
   PencilSimpleIcon,
   WarningIcon,
 } from "@phosphor-icons/react";
 import {
   type ReactNode,
+  type Ref,
+  type RefObject,
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { LabeledGroup } from "@/components/form/labeled-group";
+import {
+  FIND_BAR_GAP,
+  MERGE_FIND_ROW,
+  MERGE_MESSAGE_MAX_H,
+} from "@/components/long-form-size";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -27,11 +37,21 @@ import {
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
-import { Textarea } from "@/components/ui/textarea";
 import { useDiscardGuard } from "@/components/use-discard-guard";
+import {
+  type EditorExpand,
+  useExpandableEditor,
+} from "@/components/use-expandable-editor";
 import { SUMMARY_BUDGET } from "@/features/commit/summary-counter";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
+import { closeDialogFindOnEscape } from "@/features/find/dialog-find-escape";
+import {
+  landOnTextareaMatch,
+  SearchableTextarea,
+} from "@/features/find/SearchableTextarea";
+import { useFindScope } from "@/features/find/use-find-scope";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { focusIsLost } from "@/lib/focus-lost";
 import {
   type MergeCommitKind,
   type MergeMessageCommit,
@@ -283,6 +303,15 @@ function statusText(s: {
   return "";
 }
 
+/** The first commit a ready plan lists whose message is open for editing. */
+function firstOpenKind({
+  plan,
+  rows,
+}: MergeMessageDraft): MergeCommitKind | undefined {
+  if (plan.state !== "ready") return undefined;
+  return plan.defaults.commits.find((c) => rows[c.kind] !== undefined)?.kind;
+}
+
 /** Merge-confirm dialog with the commit message the merge writes. Presentational:
  *  the host keeps the merge mutation, the defaults read and the draft. */
 export function MergePrDialog(props: MergePrDialogProps) {
@@ -291,6 +320,8 @@ export function MergePrDialog(props: MergePrDialogProps) {
   const messageHold = mergeMessageHold(draft.rows, draft.plan);
   const held = pending || heldReason !== undefined || messageHold !== null;
   const popupRef = useRef<HTMLDivElement | null>(null);
+  const editing = firstOpenKind(draft) !== undefined;
+  const grow = useExpandableEditor(open, editing);
   const { finalFocus } = props;
   // Two keep-arms never ask: while the merge runs, and while a kept failure
   // shows; both hosts keep the rows for the same method's reopen either way.
@@ -312,7 +343,10 @@ export function MergePrDialog(props: MergePrDialogProps) {
       <DialogContent
         // A column capped below the viewport: only the body (message, delete
         // option, failure) scrolls, so the title and the buttons stay in view.
-        className="flex max-h-[85vh] flex-col sm:max-w-lg"
+        className={cn(
+          "flex max-h-[85vh] flex-col sm:max-w-lg",
+          grow.contentClass,
+        )}
         ref={popupRef}
         finalFocus={finalFocus && (() => finalFocus(popupRef.current))}
         // The chord merges only from a message field and is swallowed everywhere
@@ -321,20 +355,29 @@ export function MergePrDialog(props: MergePrDialogProps) {
         // committing Enter is the composition's, not the chord's: the converter
         // answers null for it, so it keeps its native default here and in the
         // app listener.
-        onKeyDown={(e) => {
+        onKeyDown={grow.composeKeyDown((e) => {
+          if (closeDialogFindOnEscape(e)) return;
           if (eventToBinding(e) !== "mod+enter") return;
           e.preventDefault();
           if (e.repeat || held) return;
           if (!(e.target instanceof HTMLElement)) return;
           if (!e.target.hasAttribute(FIELD_ATTR)) return;
           onConfirm();
-        }}
+        })}
       >
         <MergeDialogBody
           {...props}
           messageHold={messageHold}
           held={held}
           onCancel={guard.requestClose}
+          expand={grow.editor}
+          // The top inset keeps a focus ring flush with the top edge unclipped;
+          // the bottom pair comes from DIALOG_SCROLL.
+          bodyClass={cn(
+            DIALOG_SCROLL,
+            "-mt-1 min-h-0 min-w-0 flex-1 space-y-4 pt-1",
+            grow.bodyClass,
+          )}
         />
       </DialogContent>
     </Dialog>
@@ -342,7 +385,10 @@ export function MergePrDialog(props: MergePrDialogProps) {
 }
 
 function MergeDialogBody({
+  open,
   onCancel,
+  expand: size,
+  bodyClass,
   target,
   headRefName,
   baseRefName,
@@ -363,6 +409,9 @@ function MergeDialogBody({
   held: boolean;
   /** Cancel's press: the discard guard's close request. */
   onCancel: () => void;
+  expand: EditorExpand;
+  /** The scroller's classes for the dialog's current size. */
+  bodyClass: string;
 }) {
   const { plan } = draft;
   const local = target.kind === "local";
@@ -374,11 +423,7 @@ function MergeDialogBody({
   // with the popup's mount, so each open after the close animation starts
   // afresh; a reopen during it keeps the state.
   const [autoFocusKind, setAutoFocusKind] = useState<MergeCommitKind | null>(
-    () =>
-      plan.state === "ready"
-        ? (plan.defaults.commits.find((c) => draft.rows[c.kind] !== undefined)
-            ?.kind ?? null)
-        : null,
+    () => firstOpenKind(draft) ?? null,
   );
   const [resetDone, setResetDone] = useState(false);
   // Keys the status line's text node (RESET_DONE after a Reset), so a second
@@ -390,13 +435,33 @@ function MergeDialogBody({
   // Retry leaves, pressed or swept away by a refetch.
   const region = useRef<HTMLDivElement | null>(null);
   const { hostRef, retryRef } = useRetryFocusRescue(plan.state === "failed");
+  const firstOpen = firstOpenKind(draft);
+  // One scope over every open description, so matches run through both in order
+  // under one count. This body outlives a close by the exit animation, so the
+  // dialog's own open state keeps a reopen inside it from showing the old bar.
+  const find = useFindScope({
+    scopeKey: target.kind === "remote" ? `remote:${target.number}` : "local",
+    available: open && firstOpen !== undefined,
+    rowPad: "px-4",
+    landing: () => region.current,
+    half: () =>
+      region.current?.closest<HTMLElement>('[data-slot="dialog-content"]') ??
+      null,
+    watchProse: true,
+    landOnMatch: landOnTextareaMatch,
+  });
+  const findRootRef = find.rootRef;
+  const revealCurrent = find.revealCurrent;
   const regionRef = useCallback(
     (node: HTMLDivElement | null) => {
       region.current = node;
       hostRef(node);
+      findRootRef(node);
     },
-    [hostRef],
+    [hostRef, findRootRef],
   );
+  const sizeToggleRef = useSizeToggleFocus(firstOpen, region);
+  useKeepPlaceOnResize(size.expanded, region, revealCurrent);
   // A failure lands at the scroller's end, below the message rows: bring it
   // into view when its text changes after the body mounted, never for one it
   // mounted with (a reopen or a re-shown tab keeps Title in view). jsdom has no
@@ -415,7 +480,13 @@ function MergeDialogBody({
 
   const commits = plan.state === "ready" ? plan.defaults.commits : [];
   const two = commits.length > 1;
-  const firstOpen = commits.find((c) => draft.rows[c.kind] !== undefined)?.kind;
+  const openCount = commits.filter(
+    (c) => draft.rows[c.kind] !== undefined,
+  ).length;
+  const cap: keyof typeof MERGE_MESSAGE_MAX_H = (() => {
+    if (!two) return "single";
+    return openCount > 1 ? "both" : "besideClosed";
+  })();
   // A blocked head's native disable outranks the pending hold.
   const deleteHold = useDisabledReason({
     disabled: pending && !deleteBranch?.blocked,
@@ -549,6 +620,10 @@ function MergeDialogBody({
             row={draft.rows[commit.kind]}
             names={two ? TWO_ROWS[commit.kind] : ONE_ROW}
             twoRows={two}
+            cap={cap}
+            expanded={size.expanded}
+            sizeToggle={commit.kind === firstOpen ? size : undefined}
+            sizeToggleRef={sizeToggleRef}
             host={host}
             local={local}
             auto={auto}
@@ -589,100 +664,111 @@ function MergeDialogBody({
       {/* A stacked merge lands more than the PR on screen: say so above the
           options, never only on the confirm button. */}
       {stackNotice && <p className="text-xs text-warning">{stackNotice}</p>}
-      {/* The one scroller: message, delete option and failure scroll together,
-          with no nested scroller. The top inset keeps a focus ring flush with
-          the top edge unclipped; the bottom pair comes from DIALOG_SCROLL. */}
       <div
+        ref={find.paneRef}
+        onKeyDown={find.onPaneKeyDown}
         className={cn(
-          DIALOG_SCROLL,
-          "-mt-1 min-h-0 min-w-0 flex-1 space-y-4 pt-1",
+          "flex min-h-0 min-w-0 flex-1 flex-col",
+          find.open && MERGE_FIND_ROW,
         )}
       >
-        <div
-          ref={regionRef}
-          tabIndex={-1}
-          aria-busy={plan.state === "loading" ? true : undefined}
-          className="ph-no-capture space-y-4 outline-none"
-        >
-          {messageContent}
-        </div>
-        {/* Deleting the head after merge is offered only when it's actually
+        {/* Full-bleed, so its border meets the dialog's edges. */}
+        <div className="-mx-4">{find.bar}</div>
+        {/* The one body scroller: message, delete option and failure scroll
+            together. Under the open bar its top overhang goes, or scrolled text
+            would paint over the bar's border. */}
+        <div className={cn(bodyClass, find.open && ["mt-0", FIND_BAR_GAP])}>
+          <div
+            ref={regionRef}
+            tabIndex={-1}
+            aria-busy={plan.state === "loading" ? true : undefined}
+            className={cn(
+              "ph-no-capture space-y-4 outline-none",
+              size.expanded && "flex flex-[1_0_auto] flex-col",
+            )}
+          >
+            {messageContent}
+          </div>
+          {/* Deleting the head after merge is offered only when it's actually
           possible: never for the default branch (hidden: the forge refuses),
           and disabled with a reason when a branch rule blocks its deletion
           or it is an agent-session branch.
           While the merge runs it is held readOnly, so focus and its reason
           stay. */}
-        {deleteBranch !== undefined && !deleteBranch.headIsDefault && (
-          <label
-            className={cn(
-              "flex items-start gap-2 text-xs text-muted-foreground",
-              deleteBranch.blocked !== null && "opacity-70",
-              deleteBranch.blocked !== null || deleteHold.blockedReason !== null
-                ? "cursor-not-allowed"
-                : "cursor-pointer",
-            )}
-            title={deleteHold.wrapperTitle}
-          >
-            {deleteHold.blockedReason !== null && (
-              <span id={deleteHold.reasonId} hidden>
-                {deleteHold.blockedReason}
-              </span>
-            )}
-            <Checkbox
-              checked={deleteBranch.checked && deleteBranch.blocked === null}
-              disabled={deleteBranch.blocked !== null}
-              readOnly={deleteHold.blockedReason !== null}
-              // Set for both holds: an explicit prop replaces Base UI's own.
-              aria-disabled={
+          {deleteBranch !== undefined && !deleteBranch.headIsDefault && (
+            <label
+              className={cn(
+                "flex items-start gap-2 text-xs text-muted-foreground",
+                deleteBranch.blocked !== null && "opacity-70",
                 deleteBranch.blocked !== null ||
-                deleteHold.blockedReason !== null ||
-                undefined
-              }
-              aria-describedby={deleteHold.describedBy}
-              className={ARIA_DISABLED_CLASS}
-              onCheckedChange={(checked) =>
-                deleteBranch.onChange(checked === true)
-              }
-              onKeyDown={(e) => {
-                // A held Space's auto-repeat lands here too once focus moves.
-                if (e.key === " " && !e.repeat) deleteSpaceDown.current = true;
-              }}
-              onKeyUp={(e) => {
-                if (e.key !== " ") return;
-                if (!deleteSpaceDown.current) {
-                  e.preventDefault();
-                  e.preventBaseUIHandler();
-                }
-                deleteSpaceDown.current = false;
-              }}
-              onBlur={() => {
-                deleteSpaceDown.current = false;
-              }}
-            />
-            <span className="min-w-0">
-              Delete {head} on the remote after merging
-              {deleteBranch.blocked !== null && (
-                <span className="text-warning">
-                  {" "}
-                  — {DELETE_BLOCKED_SUFFIX[deleteBranch.blocked]}
+                  deleteHold.blockedReason !== null
+                  ? "cursor-not-allowed"
+                  : "cursor-pointer",
+              )}
+              title={deleteHold.wrapperTitle}
+            >
+              {deleteHold.blockedReason !== null && (
+                <span id={deleteHold.reasonId} hidden>
+                  {deleteHold.blockedReason}
                 </span>
               )}
-            </span>
-          </label>
-        )}
-        {failure !== undefined && (
-          <div
-            ref={failureRef}
-            role="alert"
-            className="flex items-start gap-1.5 text-xs text-destructive"
-          >
-            <WarningIcon aria-hidden className="mt-px size-3.5 shrink-0" />
-            <div className="min-w-0 space-y-0.5">
-              <p className="break-words">{failure}</p>
-              {anyEdited && <p>Your edited message is still here.</p>}
+              <Checkbox
+                checked={deleteBranch.checked && deleteBranch.blocked === null}
+                disabled={deleteBranch.blocked !== null}
+                readOnly={deleteHold.blockedReason !== null}
+                // Set for both holds: an explicit prop replaces Base UI's own.
+                aria-disabled={
+                  deleteBranch.blocked !== null ||
+                  deleteHold.blockedReason !== null ||
+                  undefined
+                }
+                aria-describedby={deleteHold.describedBy}
+                className={ARIA_DISABLED_CLASS}
+                onCheckedChange={(checked) =>
+                  deleteBranch.onChange(checked === true)
+                }
+                onKeyDown={(e) => {
+                  // A held Space's auto-repeat lands here too once focus moves.
+                  if (e.key === " " && !e.repeat)
+                    deleteSpaceDown.current = true;
+                }}
+                onKeyUp={(e) => {
+                  if (e.key !== " ") return;
+                  if (!deleteSpaceDown.current) {
+                    e.preventDefault();
+                    e.preventBaseUIHandler();
+                  }
+                  deleteSpaceDown.current = false;
+                }}
+                onBlur={() => {
+                  deleteSpaceDown.current = false;
+                }}
+              />
+              <span className="min-w-0">
+                Delete {head} on the remote after merging
+                {deleteBranch.blocked !== null && (
+                  <span className="text-warning">
+                    {" "}
+                    — {DELETE_BLOCKED_SUFFIX[deleteBranch.blocked]}
+                  </span>
+                )}
+              </span>
+            </label>
+          )}
+          {failure !== undefined && (
+            <div
+              ref={failureRef}
+              role="alert"
+              className="flex items-start gap-1.5 text-xs text-destructive"
+            >
+              <WarningIcon aria-hidden className="mt-px size-3.5 shrink-0" />
+              <div className="min-w-0 space-y-0.5">
+                <p className="break-words">{failure}</p>
+                {anyEdited && <p>Your edited message is still here.</p>}
+              </div>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
       <span role="status" className="sr-only" data-merge-message-status="">
         {statusLine === RESET_DONE ? (
@@ -713,11 +799,71 @@ function MergeDialogBody({
   );
 }
 
+/** Keeps focus on the size toggle when the first open row, which carries it,
+ *  changes under it (a newer plan drops or returns a row): the toggle in its new
+ *  row, else the region. The ref cleanup reads focus just before React removes
+ *  the old toggle. */
+function useSizeToggleFocus(
+  firstOpen: MergeCommitKind | undefined,
+  region: RefObject<HTMLElement | null>,
+) {
+  const toggle = useRef<HTMLElement | null>(null);
+  const heldFocus = useRef(false);
+  const shownIn = useRef(firstOpen);
+  const ref = useCallback((node: HTMLElement | null) => {
+    toggle.current = node;
+    return () => {
+      heldFocus.current = node?.contains(document.activeElement) ?? false;
+      if (toggle.current === node) toggle.current = null;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (shownIn.current === firstOpen) return;
+    shownIn.current = firstOpen;
+    const held = heldFocus.current;
+    heldFocus.current = false;
+    if (held && focusIsLost())
+      (toggle.current ?? region.current)?.focus({ preventScroll: true });
+  }, [firstOpen, region]);
+  return ref;
+}
+
+/** Once a size change has laid out, brings the focused description's caret and
+ *  find's current match back into view. Only focus() scrolls a textarea to its
+ *  caret, and never to a range (measured in Chromium 161), so a focused one is
+ *  re-focused with its selection collapsed for that moment. */
+function useKeepPlaceOnResize(
+  expanded: boolean,
+  region: RefObject<HTMLElement | null>,
+  revealCurrent: () => void,
+) {
+  const lastExpanded = useRef(expanded);
+  useLayoutEffect(() => {
+    if (lastExpanded.current === expanded) return;
+    lastExpanded.current = expanded;
+    const frame = requestAnimationFrame(() => {
+      const el = document.activeElement;
+      if (el instanceof HTMLTextAreaElement && region.current?.contains(el)) {
+        const { selectionStart, selectionEnd, selectionDirection } = el;
+        const caret =
+          selectionDirection === "backward" ? selectionStart : selectionEnd;
+        el.blur();
+        el.setSelectionRange(caret, caret);
+        el.focus();
+        el.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+        el.scrollIntoView({ block: "nearest" });
+      }
+      revealCurrent();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [expanded, region, revealCurrent]);
+}
+
 /** A row's caption line is 24px in every state, so nothing below it moves when
  *  Reset comes or goes. Always passed: LabeledGroup drops the row when the
  *  actions are falsy. */
 function CaptionActions({ children }: { children?: ReactNode }) {
-  return <span className="flex h-6 items-center">{children}</span>;
+  return <span className="flex h-6 items-center gap-1">{children}</span>;
 }
 
 function MessageRow({
@@ -725,6 +871,10 @@ function MessageRow({
   row,
   names,
   twoRows,
+  cap,
+  expanded,
+  sizeToggle,
+  sizeToggleRef,
   host,
   local,
   auto,
@@ -740,6 +890,12 @@ function MessageRow({
   row: RowDraft | undefined;
   names: RowNames;
   twoRows: boolean;
+  /** Which height cap the description takes at normal size. */
+  cap: keyof typeof MERGE_MESSAGE_MAX_H;
+  expanded: boolean;
+  /** The dialog's Expand editor toggle, given to the first open row only. */
+  sizeToggle: EditorExpand | undefined;
+  sizeToggleRef: Ref<HTMLButtonElement>;
   host: string;
   local: boolean;
   auto: boolean;
@@ -803,9 +959,14 @@ function MessageRow({
   }
   const emptyTitle = changed && normalizeTitle(row.title) === "";
   const footer = rowFooter(row, commit, { host, local, auto });
+  // Expanded, every open row and its description take an equal share of the
+  // spare height; the 0px basis keeps the text's own length out of the split.
+  const shareClass = expanded && "flex flex-[1_1_0px] flex-col";
+  const sizeLabel = expanded ? "Collapse editor" : "Expand editor";
   return (
     <LabeledGroup
       label={names.caption}
+      className={cn(shareClass)}
       actions={
         <CaptionActions>
           {changed ? (
@@ -822,10 +983,25 @@ function MessageRow({
               Reset to default
             </DisabledReasonButton>
           ) : null}
+          {sizeToggle !== undefined ? (
+            <Button
+              ref={sizeToggleRef}
+              type="button"
+              variant={expanded ? "secondary" : "ghost"}
+              size="icon-xs"
+              aria-label={sizeLabel}
+              title={`${sizeLabel}${sizeToggle.hint}`}
+              // Keeps focus and the selection in the description.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={sizeToggle.toggle}
+            >
+              {expanded ? <ArrowsInSimpleIcon /> : <ArrowsOutSimpleIcon />}
+            </Button>
+          ) : null}
         </CaptionActions>
       }
     >
-      <div className="space-y-1.5">
+      <div className={cn("space-y-1.5", shareClass)}>
         <Input
           ref={(node) => {
             titleRef(node);
@@ -846,12 +1022,20 @@ function MessageRow({
           data-merge-message-field=""
           onChange={(e) => onChange({ title: e.target.value })}
         />
-        <Textarea
+        <SearchableTextarea
           value={row.body}
           readOnly={pending}
           placeholder="Description (optional)"
           aria-label={names.description}
-          className="max-h-32 min-h-16 resize-none overflow-y-auto"
+          className={
+            expanded
+              ? "min-h-24 flex-[1_1_0px] resize-none overflow-y-auto"
+              : cn(
+                  MERGE_MESSAGE_MAX_H[cap],
+                  "min-h-24 resize-y overflow-y-auto",
+                )
+          }
+          wrapperClassName={expanded ? "min-h-24 flex-[1_1_0px]" : undefined}
           data-merge-message-field=""
           onChange={(e) => onChange({ body: e.target.value })}
         />

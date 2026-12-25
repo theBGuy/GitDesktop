@@ -136,7 +136,9 @@ export function landFocus(el: Element | null | undefined): boolean {
 
 /** landFocus without the reveal: focuses `el` with `preventScroll` and guards
  *  it against a held Enter. Returns whether focus is on `el`. */
-function focusGuarded(el: Element | null | undefined): el is HTMLElement {
+export function focusGuarded(
+  el: Element | null | undefined,
+): el is HTMLElement {
   if (!(el instanceof HTMLElement) || !el.isConnected) return false;
   el.focus({ preventScroll: true });
   if (document.activeElement !== el) return false;

@@ -1,7 +1,15 @@
 // Merge dialog: a user close over an edited commit message asks before
 // discarding it; while the merge runs, or while a kept failure shows, a close
 // never asks (both hosts keep the rows for the same method's reopen).
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import {
@@ -14,13 +22,32 @@ import {
   vi,
 } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
+import {
+  resetFindStoreForTests,
+  setPainterForTests,
+} from "@/features/find/find-store";
 import { MergePrDialog } from "@/features/pulls/MergePrDialog";
 import {
   type MergeMessagePlan,
   useMergeMessageDraft,
 } from "@/features/pulls/merge-message";
+import { loadSettings } from "@/lib/settings/api";
+import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
 import { unmockedCommands } from "./setup";
+
+// The size toggle and find read their shortcuts through the settings query.
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: vi.fn(),
+}));
+
+vi.mock("@/features/find/highlight-registry", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/find/highlight-registry")
+  >()),
+  highlightsSupported: () => true,
+}));
 
 const TITLE = "Add retry backoff to the sync queue (#128)";
 const BODY = "Cover the jitter window in tests";
@@ -102,11 +129,14 @@ function setup(props: { plan?: MergeMessagePlan } = {}) {
   const onClose = vi.fn();
   const onConfirm = vi.fn();
   const plan = props.plan ?? oneRow;
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
   const ui = (over: Partial<HarnessProps> = {}) => (
-    <>
+    <QueryClientProvider client={client}>
       <Harness plan={plan} onClose={onClose} onConfirm={onConfirm} {...over} />
       <ConfirmDialogHost />
-    </>
+    </QueryClientProvider>
   );
   const utils = render(ui());
   return {
@@ -119,9 +149,18 @@ function setup(props: { plan?: MergeMessagePlan } = {}) {
 
 beforeEach(() => {
   useConfirm.setState({ request: null, requestHold: null });
+  vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
+  setPainterForTests(() => ({
+    paint: () => undefined,
+    clear: () => undefined,
+  }));
 });
 
-afterEach(() => useConfirm.getState().answer(false));
+afterEach(() => {
+  useConfirm.getState().answer(false);
+  resetFindStoreForTests();
+  setPainterForTests(null);
+});
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
@@ -406,5 +445,154 @@ describe("the answer (AC-M4, AC-M6, AC-M7)", () => {
     act(() => titleBox().focus());
     await user.keyboard("{Control>}{Enter}{/Control}");
     expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+});
+
+// The real vendored Dialog, so Base UI's own Escape handlers run: one merged on
+// the popup element, one on the document.
+describe("Escape with the find bar open", () => {
+  const bar = () => inDialog().queryByRole("search", { hidden: true });
+  const findField = () =>
+    inDialog().getByRole("textbox", { name: "Find", hidden: true });
+
+  /** A dirty draft with find open on a word of its description. */
+  async function dirtyWithBar(user: User) {
+    await editTitle(user);
+    await user.keyboard("{Control>}f{/Control}");
+    expect(findField()).toHaveFocus();
+    await user.type(findField(), "jitter");
+  }
+
+  it.each<[string, () => HTMLElement]>([
+    ["Cancel", cancelButton],
+    [
+      "the confirm",
+      () => inDialog().getByRole("button", { name: "Squash and merge" }),
+    ],
+    ["the corner X", () => inDialog().getByRole("button", { name: "Close" })],
+    ["the popup itself", () => mergeDialog() as HTMLElement],
+    ["the title", () => titleBox()],
+  ])(
+    "from %s closes only the bar and leaves focus there; the next press asks",
+    async (_, target) => {
+      const { user, onClose } = setup();
+      await dirtyWithBar(user);
+      const from = target();
+      act(() => from.focus());
+      expect(from).toHaveFocus();
+      const ask = vi.spyOn(useConfirm.getState(), "ask");
+      await user.keyboard("{Escape}");
+      expect(bar()).toBeNull();
+      expect(mergeDialog()).not.toBeNull();
+      expect(ask).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(from).toHaveFocus();
+      ask.mockRestore();
+      await user.keyboard("{Escape}");
+      await promptTakesFocus();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
+
+  const HELD_IN: [string, () => HTMLElement][] = [
+    ["the find field", findField],
+    [
+      "the description",
+      () => inDialog().getByRole("textbox", { name: "Commit description" }),
+    ],
+    ["Cancel", cancelButton],
+  ];
+
+  // The guard vetoes a repeat only over an edit, so this is where one closes.
+  it.each(HELD_IN)(
+    "held in %s over an unedited message closes the bar alone; a fresh press closes the dialog",
+    async (_, target) => {
+      const { user, onClose } = setup();
+      await pressEdit(user);
+      await user.keyboard("{Control>}f{/Control}");
+      await user.type(findField(), "jitter");
+      act(() => target().focus());
+      await user.keyboard("{Escape>5/}");
+      expect(bar()).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(mergeDialog()).not.toBeNull();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    },
+  );
+
+  it.each(HELD_IN)(
+    "held in %s over an edit closes the bar alone; a fresh press asks",
+    async (_, target) => {
+      const { user, onClose } = setup();
+      await dirtyWithBar(user);
+      act(() => target().focus());
+      const ask = vi.spyOn(useConfirm.getState(), "ask");
+      await user.keyboard("{Escape>5/}");
+      expect(bar()).toBeNull();
+      expect(mergeDialog()).not.toBeNull();
+      expect(ask).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      ask.mockRestore();
+      await user.keyboard("{Escape}");
+      await promptTakesFocus();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
+
+  it("already repeating when it reaches Cancel closes neither the bar nor the dialog", async () => {
+    const { user, onClose } = setup();
+    await pressEdit(user);
+    await user.keyboard("{Control>}f{/Control}");
+    act(() => cancelButton().focus());
+    fireEvent.keyDown(cancelButton(), { key: "Escape", repeat: true });
+    expect(bar()).not.toBeNull();
+    expect(mergeDialog()).not.toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    // A fresh press from the same place does close it.
+    fireEvent.keyDown(cancelButton(), { key: "Escape" });
+    expect(bar()).toBeNull();
+  });
+
+  it("held with no bar open closes an unedited dialog on its first press", async () => {
+    const { user, onClose } = setup();
+    await pressEdit(user);
+    await user.keyboard("{Escape>5/}");
+    await waitFor(() => expect(mergeDialog()).toBeNull());
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("from the find field closes the bar first, then asks", async () => {
+    const { user, onClose } = setup();
+    await dirtyWithBar(user);
+    await user.keyboard("{Escape}");
+    expect(bar()).toBeNull();
+    expect(promptDialog()).toBeNull();
+    await user.keyboard("{Escape}");
+    await promptTakesFocus();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("closes a clean dialog on the second press", async () => {
+    const { user, onClose } = setup();
+    await pressEdit(user);
+    await user.keyboard("{Control>}f{/Control}");
+    act(() => cancelButton().focus());
+    await user.keyboard("{Escape}");
+    expect(bar()).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
+  it("in a prompt above the dialog answers the prompt and leaves the bar", async () => {
+    const { user, onClose } = setup();
+    await dirtyWithBar(user);
+    await user.click(cancelButton());
+    await promptTakesFocus();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    expect(bar()).not.toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

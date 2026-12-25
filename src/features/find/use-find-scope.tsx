@@ -41,9 +41,11 @@ import {
   getSnapshot,
   highlightsSupported,
   isInHalf,
+  type LandOnMatch,
   open,
   proseMayMove,
   registerScope,
+  revealCurrent,
   revealPending,
   scopeAnswers,
   setScopeOptions,
@@ -85,6 +87,10 @@ export interface FindScopeOptions {
   /** Where a close lands focus in place of the pane, read at close time; null
    *  or absent means the pane. */
   landing?: () => HTMLElement | null;
+  /** Lands Escape in the bar and the close button on the current match, ahead
+   *  of the opener, read at close time; answering false lands as without it.
+   *  Escape elsewhere in the pane then keeps focus where it is. */
+  landOnMatch?: LandOnMatch;
   /** Also require searchable prose under the root while `available`, re-read
    *  on each DOM change that can move it: for hosts whose drawn arms may hold
    *  none (a folded thread, an image-only document). An open bar keeps it. */
@@ -104,6 +110,9 @@ export interface FindScope {
   bar: ReactNode;
   /** Whether the bar is open on this scope. */
   open: boolean;
+  /** Brings the open bar's current match back into view after the host changed
+   *  its own layout; does nothing with no match or no bar open here. */
+  revealCurrent: () => void;
 }
 
 type ChordEvent = KeyboardEvent | ReactKeyboardEvent<HTMLElement>;
@@ -202,16 +211,19 @@ export function useFindScope({
   half,
   filterChord = true,
   landing,
+  landOnMatch,
   watchProse = false,
 }: FindScopeOptions): FindScope {
   const id = useId();
   const modal = useModalScope();
   const landingRef = useRef(landing);
   const halfRef = useRef(half);
+  const landOnMatchRef = useRef(landOnMatch);
   useLayoutEffect(() => {
     landingRef.current = landing;
     halfRef.current = half;
-  }, [landing, half]);
+    landOnMatchRef.current = landOnMatch;
+  }, [landing, half, landOnMatch]);
   // Only whether the bar is open here: keystrokes, steps and re-counts in the
   // bar never re-render the host.
   const isOpen = useSyncExternalStore(
@@ -257,6 +269,7 @@ export function useFindScope({
       modal,
       () => landingRef.current?.() ?? null,
       () => halfRef.current?.() ?? null,
+      () => landOnMatchRef.current ?? null,
     );
     return () => unregisterScope(id);
   }, [id, modal]);
@@ -385,6 +398,7 @@ export function useFindScope({
     rootRef,
     onPaneKeyDown,
     open: isOpen,
+    revealCurrent: useCallback(() => revealCurrent(id), [id]),
     bar: isOpen ? (
       <div className={cn("flex shrink-0 justify-end border-b py-1", rowPad)}>
         <FindBar scopeId={id} />

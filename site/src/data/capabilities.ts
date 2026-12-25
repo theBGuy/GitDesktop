@@ -311,7 +311,7 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label:
-      "Edit the merge commit message before you merge, with Reset to default (GitHub, GitLab, Bitbucket & local PRs)",
+      "Edit the merge commit message before you merge, in a box you can expand and search, with Reset to default (GitHub, GitLab, Bitbucket & local PRs)",
   },
   {
     group: "Pull requests & review",
@@ -879,7 +879,7 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
-      "Find in page — release notes, conversations, commit comment lists, project status updates, READMEs, Dependabot alerts, security advisories, GitLab findings, Markdown previews and the comments drawn in diffs, and the guide, with Match case and Match whole word",
+      "Find in page — release notes, conversations, commit comment lists, project status updates, READMEs, Dependabot alerts, security advisories, GitLab findings, Markdown previews and the comments drawn in diffs, the guide, and the merge message or release notes you're writing, with Match case and Match whole word",
   },
   { group: "Keyboard & Markdown", label: "Generated shortcut cheat sheet" },
   { group: "Keyboard & Markdown", label: "GitHub-Desktop-compatible defaults" },

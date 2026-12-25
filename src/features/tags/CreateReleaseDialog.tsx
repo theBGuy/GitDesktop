@@ -18,7 +18,6 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
-import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { LabeledGroup } from "@/components/form/labeled-group";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
@@ -70,6 +69,7 @@ import {
   useFinishAndSurface,
 } from "@/features/conversations/useAiStream";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
+import { closeDialogFindOnEscape } from "@/features/find/dialog-find-escape";
 import { awaitQueryInput } from "@/lib/ai/generate-inputs";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { useAppForm } from "@/lib/form";
@@ -107,6 +107,7 @@ import {
 import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
+import { ReleaseNotesPane } from "./ReleaseNotesPane";
 import { useGenerateReleaseNotes } from "./useGenerateReleaseNotes";
 import { findPreviousTag, isNewTagName, validateTagName } from "./version";
 
@@ -733,7 +734,10 @@ export function CreateReleaseDialog({
           lines, so the notes editor claims the dialog's whole spare height. */}
       <DialogContent
         className="flex h-[85vh] flex-col sm:max-w-2xl"
-        onKeyDown={generateChord.onKeyDown}
+        onKeyDown={(e) => {
+          if (closeDialogFindOnEscape(e)) return;
+          generateChord.onKeyDown(e);
+        }}
       >
         <form
           className="flex min-h-0 flex-1 flex-col gap-4"
@@ -755,9 +759,7 @@ export function CreateReleaseDialog({
           </DialogHeader>
 
           {/* Fields scroll; header and submit footer stay pinned. */}
-          <div
-            className={cn(DIALOG_SCROLL, "flex min-h-0 flex-1 flex-col gap-4")}
-          >
+          <ReleaseNotesPane open={open} scopeKey={repoPath}>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label htmlFor="rel-tag">Tag</Label>
@@ -949,6 +951,7 @@ export function CreateReleaseDialog({
                 // No `rows`/`resize-y` in fill mode: the explicit floor plus
                 // `flex-1` set the height, and a manual drag fights the flex sizing.
                 textareaClassName="min-h-32 font-mono"
+                searchable
                 mentions={mentions}
                 hostedImages={hostedImagesFor(
                   mentions.refs?.repoPath,
@@ -1046,7 +1049,7 @@ export function CreateReleaseDialog({
                 </form.AppField>
               </div>
             )}
-          </div>
+          </ReleaseNotesPane>
 
           <DialogFooter>
             <Button

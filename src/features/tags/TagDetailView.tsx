@@ -8,7 +8,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
-import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Markdown } from "@/components/markdown/markdown";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
@@ -38,6 +37,7 @@ import {
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
+import { closeDialogFindOnEscape } from "@/features/find/dialog-find-escape";
 import { useFindScope } from "@/features/find/use-find-scope";
 import {
   checkoutDetachedConfirm,
@@ -95,6 +95,7 @@ import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn, PLACEHOLDER_FADE } from "@/lib/utils";
 import { CreateReleaseDialog } from "./CreateReleaseDialog";
+import { ReleaseNotesPane } from "./ReleaseNotesPane";
 import { tagReleasePhase } from "./tag-detail-phase";
 
 /** Every asset row's Delete holds while one row's delete runs (one shared
@@ -951,7 +952,10 @@ export function TagDetailView({
         <Dialog open={editOpen} onOpenChange={editGuard.onOpenChange}>
           {/* A fixed height (not a cap): release bodies routinely run thousands of
               lines, so the notes editor claims the dialog's whole spare height. */}
-          <DialogContent className="flex h-[85vh] flex-col sm:max-w-2xl">
+          <DialogContent
+            className="flex h-[85vh] flex-col sm:max-w-2xl"
+            onKeyDown={closeDialogFindOnEscape}
+          >
             <form
               className="flex min-h-0 flex-1 flex-col gap-4"
               onSubmit={(e) => {
@@ -966,12 +970,7 @@ export function TagDetailView({
                 </DialogDescription>
               </DialogHeader>
               {/* Fields scroll; header and submit footer stay pinned. */}
-              <div
-                className={cn(
-                  DIALOG_SCROLL,
-                  "flex min-h-0 flex-1 flex-col gap-4",
-                )}
-              >
+              <ReleaseNotesPane open={editOpen} scopeKey={tagKey}>
                 <Input
                   value={editTitle}
                   onChange={(e) => setEditTitle(e.target.value)}
@@ -990,6 +989,7 @@ export function TagDetailView({
                     // `flex-1` set the height, and a manual drag fights the flex
                     // sizing.
                     textareaClassName="min-h-24 font-mono"
+                    searchable
                     mentions={mentions}
                     hostedImages={hostedImagesFor(
                       mentions.refs?.repoPath,
@@ -1058,7 +1058,7 @@ export function TagDetailView({
                     </p>
                   </div>
                 )}
-              </div>
+              </ReleaseNotesPane>
               <DialogFooter>
                 <Button
                   type="button"

@@ -6,10 +6,16 @@ import {
   type TextPiece,
 } from "./find-text";
 
-/** The class `<Markdown>` puts on its body root: find searches only prose
- *  under it. `src/test/find-in-page-markdown-root.test.tsx` renders the real
- *  component against it. */
-export const FIND_PROSE_SELECTOR = ".markdown-body";
+/** Marks the drawn copy of a textarea's text (`SearchableTextarea`), since find
+ *  never reads a textarea. The text sits in a `<pre>` below the marked element:
+ *  the collector takes whitespace as exact only under one strictly inside a
+ *  body. `src/App.css` styles its highlights by this name. */
+export const FIND_MIRROR_ATTR = "data-find-mirror";
+
+/** What find searches: the class `<Markdown>` puts on its body root, or a
+ *  textarea's mirror. `src/test/find-in-page-markdown-root.test.tsx` renders
+ *  the real component against it. */
+export const FIND_PROSE_SELECTOR = `.markdown-body, [${FIND_MIRROR_ATTR}]`;
 
 /** Tags that start a block of their own: a match never crosses one. The
  *  fallback where the webview can't say (no `checkVisibility`: jsdom). */

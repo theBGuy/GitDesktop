@@ -1,10 +1,36 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
+import {
+  FIND_BAR_GAP,
+  MERGE_FIND_ROW,
+  MERGE_MESSAGE_MAX_H,
+} from "@/components/long-form-size";
+import { FIND_MIRROR_ATTR, revealRange } from "@/features/find/find-dom";
+import {
+  resetFindStoreForTests,
+  setPainterForTests,
+} from "@/features/find/find-store";
 import {
   type DeleteBranchBlock,
   MergePrDialog,
+  mergeDialogFinalFocus,
 } from "@/features/pulls/MergePrDialog";
 import {
   type MergeMessagePlan,
@@ -27,12 +53,26 @@ import { useHotkeyAction, useHotkeysListener } from "@/lib/hotkeys/hotkeys";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { holdExitAnimations } from "./hold-exit-animations";
 
 // The app hotkey listener reads its bindings through the settings query; with
 // no overrides every action keeps its registry default.
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
+}));
+
+vi.mock("@/features/find/highlight-registry", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/features/find/highlight-registry")
+  >()),
+  highlightsSupported: () => true,
+}));
+
+// jsdom has no layout, so a reveal is read from its call.
+vi.mock("@/features/find/find-dom", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/find/find-dom")>()),
+  revealRange: vi.fn(),
 }));
 
 const TITLE = "Add retry backoff to the sync queue (#128)";
@@ -65,6 +105,8 @@ type HarnessProps = {
   deleteChecked?: boolean;
   onDeleteChange?: (checked: boolean) => void;
   stackNotice?: string;
+  open?: boolean;
+  finalFocus?: (popup: HTMLElement | null) => boolean;
 };
 
 /** Reads the plan back from the draft, as both host views do. */
@@ -77,7 +119,8 @@ function Harness(p: HarnessProps) {
       </output>
       <output data-testid="rows">{JSON.stringify(draft.rows)}</output>
       <MergePrDialog
-        open
+        open={p.open ?? true}
+        finalFocus={p.finalFocus}
         onClose={ignore}
         target={
           p.local
@@ -126,9 +169,17 @@ function AppListener({ onCommit }: { onCommit: () => void }) {
 function setup(props: Omit<HarnessProps, "onConfirm">) {
   const onConfirm = vi.fn();
   const user = userEvent.setup();
-  const utils = render(<Harness onConfirm={onConfirm} {...props} />);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const ui = (next: Omit<HarnessProps, "onConfirm">) => (
+    <QueryClientProvider client={client}>
+      <Harness onConfirm={onConfirm} {...next} />
+    </QueryClientProvider>
+  );
+  const utils = render(ui(props));
   const rerender = (next: Omit<HarnessProps, "onConfirm">) =>
-    utils.rerender(<Harness onConfirm={onConfirm} {...next} />);
+    utils.rerender(ui(next));
   return { onConfirm, user, rerender, unmount: utils.unmount };
 }
 
@@ -174,7 +225,18 @@ function expectEnabled(button: HTMLElement) {
   expect(button).not.toHaveAttribute("aria-disabled", "true");
 }
 
-afterEach(() => vi.restoreAllMocks());
+beforeEach(() => {
+  vi.mocked(loadSettings).mockImplementation(async () =>
+    structuredClone(DEFAULT_SETTINGS),
+  );
+  setPainterForTests(() => ({ paint: ignore, clear: ignore }));
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  resetFindStoreForTests();
+  setPainterForTests(null);
+});
 
 describe("merge dialog: resting row", () => {
   it("shows the default title, its line count and Edit; an untouched confirm sends nothing", async () => {
@@ -1355,5 +1417,548 @@ describe("merge message text", () => {
     expect(plan({ failed: true, paused: true })).toBe("failed");
     expect(plan({ paused: true })).toBe("offline");
     expect(plan({})).toBe("loading");
+  });
+});
+
+const twoOf = (squashBody: string, mergeBody: string) =>
+  ready([
+    { kind: "squash", message: { title: "S", body: squashBody }, exact: true },
+    { kind: "merge", message: { title: "M", body: mergeBody }, exact: true },
+  ]);
+const EDIT_SQUASH = "Edit squash commit message";
+const EDIT_MERGE = "Edit merge commit message";
+const dialog = () => screen.getByRole("dialog");
+const sizeToggle = () => screen.getByRole("button", { name: /editor$/ });
+const hasSizeToggle = () =>
+  screen.queryAllByRole("button", { name: /editor$/ }).length;
+const nextFrame = () =>
+  act(() => new Promise((r) => requestAnimationFrame(() => r(null))));
+const EXPAND_CHORD = "{Control>}{Shift>}e{/Shift}{/Control}";
+const mirrorOf = (area: HTMLElement) =>
+  area.previousElementSibling as HTMLElement;
+
+function expectSize(expanded: boolean) {
+  const toggle = sizeToggle();
+  expect(toggle).toHaveAccessibleName(
+    expanded ? "Collapse editor" : "Expand editor",
+  );
+  expect(toggle.title).toMatch(
+    expanded ? /^Collapse editor \(.+\)$/ : /^Expand editor \(.+\)$/,
+  );
+  expectDialogSize(expanded);
+}
+
+function expectDialogSize(expanded: boolean) {
+  expect(dialog()).toHaveClass("transition-none");
+  if (expanded) {
+    expect(dialog()).toHaveClass("h-[90vh]", "max-h-[90vh]");
+    expect(dialog()).not.toHaveClass("sm:max-w-lg");
+  } else {
+    expect(dialog()).toHaveClass("max-h-[85vh]", "sm:max-w-lg");
+    expect(dialog()).not.toHaveClass("h-[90vh]");
+  }
+}
+
+/** jsdom has no scrollIntoView; every size flip from a description calls it. */
+function stubScrollIntoView() {
+  const shown: Element[] = [];
+  beforeEach(() => {
+    shown.length = 0;
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      value(this: Element) {
+        shown.push(this);
+      },
+      configurable: true,
+      writable: true,
+    });
+  });
+  afterEach(() => {
+    Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  });
+  return shown;
+}
+
+describe("merge dialog: the description's size", () => {
+  const shown = stubScrollIntoView();
+
+  // jsdom has no layout: the caps' figures are measured in Chromium.
+  it("at normal size grows and drags, under the cap of its state", async () => {
+    const one = setup({ plan: squash({ title: TITLE, body: BODY }) });
+    await pressEdit(one.user);
+    const expectCap = (box: HTMLElement, cap: string) => {
+      for (const layer of [box, mirrorOf(box)]) {
+        expect(layer).toHaveClass(cap, "min-h-24", "overflow-y-auto");
+        for (const other of Object.values(MERGE_MESSAGE_MAX_H))
+          if (other !== cap) expect(layer).not.toHaveClass(other);
+      }
+      expect(box).toHaveClass("resize-y");
+      expect(box).not.toHaveClass("max-h-32");
+    };
+    expectCap(bodyBox(), MERGE_MESSAGE_MAX_H.single);
+    one.unmount();
+    const { user } = setup({ host: "GitLab", plan: twoOf("a", "b") });
+    await pressEdit(user, EDIT_MERGE);
+    expectCap(
+      bodyBox("Merge commit description"),
+      MERGE_MESSAGE_MAX_H.besideClosed,
+    );
+    await pressEdit(user, EDIT_SQUASH);
+    for (const name of ["Squash", "Merge"])
+      expectCap(
+        bodyBox(`${name} commit description`),
+        MERGE_MESSAGE_MAX_H.both,
+      );
+  });
+
+  it("offers one toggle, on the first open row in plan order, and none with no row open", async () => {
+    const { user } = setup({ host: "GitLab", plan: twoOf("a", "b") });
+    expect(hasSizeToggle()).toBe(0);
+    const group = (name: string) => screen.getByRole("group", { name });
+    await pressEdit(user, EDIT_MERGE);
+    expect(group("Merge commit")).toContainElement(sizeToggle());
+    await pressEdit(user, EDIT_SQUASH);
+    expect(group("Squash commit")).toContainElement(sizeToggle());
+    // Reset sits before it, so its coming and going never moves the toggle.
+    await user.type(titleBox("Squash commit title"), "!");
+    const reset = resetBtn("Reset to default, squash commit message");
+    expect(sizeToggle().parentElement?.lastElementChild).toBe(sizeToggle());
+    expect(sizeToggle().parentElement).toContainElement(reset);
+  });
+
+  it("the toggle grows the dialog and shares its height between the open rows, and back", async () => {
+    const { user } = setup({ host: "GitLab", plan: twoOf("a", "b") });
+    await pressEdit(user, EDIT_SQUASH);
+    await pressEdit(user, EDIT_MERGE);
+    expectSize(false);
+    await user.click(sizeToggle());
+    expectSize(true);
+    const share = ["flex", "flex-[1_1_0px]", "flex-col"];
+    for (const name of ["Squash", "Merge"]) {
+      expect(screen.getByRole("group", { name: `${name} commit` })).toHaveClass(
+        ...share,
+      );
+      const box = bodyBox(`${name} commit description`);
+      expect(box).toHaveClass("min-h-24", "flex-[1_1_0px]", "resize-none");
+      expect(box.className).not.toMatch(/max-h-/);
+      expect(box.parentElement).toHaveClass("min-h-24", "flex-[1_1_0px]");
+      expect(box.parentElement?.parentElement).toHaveClass(...share);
+    }
+    const message = region("Squash commit");
+    expect(message).toHaveClass("flex", "flex-[1_0_auto]", "flex-col");
+    expect(message.parentElement).toHaveClass("flex", "flex-col");
+    await user.click(sizeToggle());
+    expectSize(false);
+    expect(message).not.toHaveClass("flex-[1_0_auto]");
+  });
+
+  it("a closed row keeps its own height while the open one is expanded", async () => {
+    const { user } = setup({ host: "GitLab", plan: twoOf("a", "b") });
+    await pressEdit(user, EDIT_MERGE);
+    await user.click(sizeToggle());
+    expect(
+      screen.getByRole("group", { name: "Squash commit" }),
+    ).not.toHaveClass("flex-[1_1_0px]");
+  });
+
+  it("the chord flips it from the title, the description and a button, while the merge runs too", async () => {
+    const plan = squash({ title: TITLE, body: BODY });
+    const { user, rerender } = setup({ plan });
+    await pressEdit(user);
+    let expanded = false;
+    for (const from of [titleBox(), bodyBox(), confirm(), dialog()]) {
+      act(() => from.focus());
+      await user.keyboard(EXPAND_CHORD);
+      expanded = !expanded;
+      expectSize(expanded);
+      expect(from).toHaveFocus();
+    }
+    rerender({ plan, pending: true });
+    await user.click(sizeToggle());
+    expectSize(true);
+    await user.keyboard(EXPAND_CHORD);
+    expectSize(false);
+  });
+
+  it("the chord does nothing, and is left alone, with no row open", async () => {
+    const { user } = setup({ plan: squash({ title: TITLE, body: BODY }) });
+    const seen: boolean[] = [];
+    const listen = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() === "e") seen.push(e.defaultPrevented);
+    };
+    window.addEventListener("keydown", listen);
+    try {
+      act(() => confirm().focus());
+      await user.keyboard(EXPAND_CHORD);
+      expect(seen).toEqual([false]);
+      expectDialogSize(false);
+      await pressEdit(user);
+      expectSize(false);
+      await user.keyboard(EXPAND_CHORD);
+      expect(seen).toEqual([false, true]);
+    } finally {
+      window.removeEventListener("keydown", listen);
+    }
+  });
+
+  it("collapses while no row is listed, keeps the toggle's focus on the region, and restores the choice", async () => {
+    const plan = squash({ title: TITLE, body: BODY });
+    const { user, rerender } = setup({ plan });
+    await pressEdit(user);
+    await user.click(sizeToggle());
+    act(() => sizeToggle().focus());
+    const host = region();
+    rerender({ plan: ready([], "gitlabFastForward") });
+    expect(hasSizeToggle()).toBe(0);
+    expectDialogSize(false);
+    expect(host).not.toHaveClass("flex-[1_0_auto]");
+    expect(host).toHaveFocus();
+    rerender({ plan });
+    expectSize(true);
+  });
+
+  it("the toggle keeps focus as the first open row changes under it, both ways", async () => {
+    const both = twoOf("a", "b");
+    const mergeOnly = ready([
+      { kind: "merge", message: { title: "M", body: "b" }, exact: true },
+    ]);
+    const { user, rerender } = setup({ host: "GitLab", plan: both });
+    await pressEdit(user, EDIT_SQUASH);
+    await pressEdit(user, EDIT_MERGE);
+    const first = sizeToggle();
+    act(() => first.focus());
+    rerender({ host: "GitLab", plan: mergeOnly });
+    const second = sizeToggle();
+    expect(second).not.toBe(first);
+    expect(second).toHaveFocus();
+    rerender({ host: "GitLab", plan: both });
+    expect(sizeToggle()).not.toBe(second);
+    expect(sizeToggle()).toHaveFocus();
+    // Focus held elsewhere stays there.
+    act(() => confirm().focus());
+    rerender({ host: "GitLab", plan: mergeOnly });
+    expect(confirm()).toHaveFocus();
+  });
+
+  it("every open starts at normal size", async () => {
+    const plan = squash({ title: TITLE, body: BODY });
+    const { user, rerender } = setup({ plan });
+    await pressEdit(user);
+    await user.click(sizeToggle());
+    rerender({ plan, open: false });
+    rerender({ plan, open: true });
+    expectSize(false);
+  });
+
+  it("Ctrl/Cmd+Enter still merges from a field only while expanded", async () => {
+    const { user, onConfirm } = setup({
+      plan: squash({ title: TITLE, body: BODY }),
+    });
+    await pressEdit(user);
+    await user.click(sizeToggle());
+    act(() => sizeToggle().focus());
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(onConfirm).not.toHaveBeenCalled();
+    act(() => bodyBox().focus());
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("a flip brings the focused description's caret back into view, a frame later", async () => {
+    const { user } = setup({ plan: squash({ title: TITLE, body: BODY }) });
+    await pressEdit(user);
+    const box = bodyBox() as HTMLTextAreaElement;
+    act(() => box.focus());
+    box.setSelectionRange(4, 9);
+    const atFocus: number[][] = [];
+    box.addEventListener("focus", () =>
+      atFocus.push([box.selectionStart, box.selectionEnd]),
+    );
+    await user.keyboard(EXPAND_CHORD);
+    await nextFrame();
+    expect(box).toHaveFocus();
+    expect([box.selectionStart, box.selectionEnd]).toEqual([4, 9]);
+    // The re-focus had the caret alone selected, or the browser scrolls nowhere.
+    expect(atFocus).toEqual([[9, 9]]);
+    expect(shown).toEqual([box]);
+    act(() => titleBox().focus());
+    await user.keyboard(EXPAND_CHORD);
+    await nextFrame();
+    expect(shown).toEqual([box]);
+  });
+});
+
+describe("merge dialog: find in the descriptions", () => {
+  stubScrollIntoView();
+
+  const FIND_CHORD = "{Control>}f{/Control}";
+  const findField = () => screen.getByRole("textbox", { name: "Find" });
+  const hasBar = () => screen.queryByRole("search") !== null;
+  const count = () => within(screen.getByRole("search")).getByRole("status");
+  const selected = (el: HTMLElement) => {
+    const area = el as HTMLTextAreaElement;
+    return area.value.slice(area.selectionStart, area.selectionEnd);
+  };
+  async function find(user: User, query: string) {
+    await user.keyboard(FIND_CHORD);
+    expect(findField()).toHaveFocus();
+    await user.clear(findField());
+    await user.type(findField(), query);
+    await nextFrame();
+  }
+
+  it("opens from a field and from a button, and counts the description but not the title", async () => {
+    const { user } = setup({
+      plan: squash({ title: "retry the title", body: "Retry one\nretry two" }),
+    });
+    await pressEdit(user);
+    expect(titleBox()).toHaveFocus();
+    await find(user, "retry");
+    expect(count()).toHaveTextContent("1 of 2");
+    await user.click(screen.getByRole("button", { name: "Close find" }));
+    expect(hasBar()).toBe(false);
+    act(() => confirm().focus());
+    await user.keyboard(FIND_CHORD);
+    expect(findField()).toHaveFocus();
+    // The bar's row sits above the one body scroller, whose top overhang goes.
+    const scroller = region().parentElement as HTMLElement;
+    expect(scroller).not.toContainElement(findField());
+    expect(scroller).toHaveClass("mt-0", FIND_BAR_GAP);
+    expect(scroller).not.toHaveClass("-mt-1");
+    expect(scroller).not.toHaveClass("pt-1");
+    // The bar's height comes off the boxes' caps, only while it is open.
+    const pane = scroller.parentElement as HTMLElement;
+    expect(pane).toHaveClass(MERGE_FIND_ROW);
+    for (const cap of Object.values(MERGE_MESSAGE_MAX_H))
+      expect(cap).toContain("var(--find-row,0px)");
+    await user.keyboard("{Escape}");
+    expect(pane).not.toHaveClass(MERGE_FIND_ROW);
+    expect(scroller).toHaveClass("-mt-1", "pt-1");
+    expect(scroller).not.toHaveClass(FIND_BAR_GAP);
+  });
+
+  const holdEnterOnClose = async (user: User) => {
+    act(() => screen.getByRole("button", { name: "Close find" }).focus());
+    await user.keyboard("{Enter>5/}");
+    expect(hasBar()).toBe(false);
+  };
+
+  it("an Enter held on Close find never merges from the confirm it lands on; a fresh one does", async () => {
+    const { user, onConfirm } = setup({
+      plan: squash({ title: TITLE, body: BODY }),
+    });
+    await pressEdit(user);
+    act(() => confirm().focus());
+    await find(user, "absent");
+    expect(count()).toHaveTextContent("No matches");
+    await holdEnterOnClose(user);
+    expect(confirm()).toHaveFocus();
+    expect(onConfirm).not.toHaveBeenCalled();
+    await user.keyboard("{Enter}");
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("an Enter held on Close find leaves the selected match alone; a fresh one types over it", async () => {
+    const { user, onConfirm } = setup({
+      plan: squash({ title: TITLE, body: BODY }),
+    });
+    await pressEdit(user);
+    await find(user, "jitter");
+    await holdEnterOnClose(user);
+    expect(bodyBox()).toHaveFocus();
+    expect(bodyBox()).toHaveValue(BODY);
+    expect(selected(bodyBox())).toBe("jitter");
+    await user.keyboard("{Enter}");
+    expect(bodyBox()).toHaveValue(BODY.replace("jitter", "\n"));
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it("keeps the text's copy out of session capture and the a11y tree", async () => {
+    const { user } = setup({ plan: squash({ title: TITLE, body: BODY }) });
+    await pressEdit(user);
+    expect(region()).toHaveClass("ph-no-capture");
+    const mirror = mirrorOf(bodyBox());
+    expect(mirror).toHaveAttribute(FIND_MIRROR_ATTR);
+    expect(mirror).toHaveClass("ph-no-capture");
+    expect(mirror).toHaveAttribute("aria-hidden", "true");
+  });
+
+  it("runs through both open descriptions under one count; a close selects the match where it is", async () => {
+    const { user } = setup({
+      host: "GitLab",
+      plan: twoOf("foo a", "b foo foo"),
+    });
+    await pressEdit(user, EDIT_SQUASH);
+    await pressEdit(user, EDIT_MERGE);
+    await find(user, "foo");
+    expect(count()).toHaveTextContent("1 of 3");
+    await user.keyboard("{Enter}{Enter}");
+    expect(count()).toHaveTextContent("3 of 3");
+    await user.keyboard("{Escape}");
+    expect(hasBar()).toBe(false);
+    const merge = bodyBox("Merge commit description") as HTMLTextAreaElement;
+    expect(merge).toHaveFocus();
+    expect(selected(merge)).toBe("foo");
+    expect(merge.selectionStart).toBe(6);
+    // The next open steps from the first match, in the squash message.
+    await user.keyboard(FIND_CHORD);
+    await user.click(screen.getByRole("button", { name: "Close find" }));
+    const squashBox = bodyBox("Squash commit description");
+    expect(squashBox).toHaveFocus();
+    expect(selected(squashBox)).toBe("foo");
+  });
+
+  it("selects the right words in a text with CRLF, a long word and a trailing newline", async () => {
+    const cr = String.fromCharCode(13);
+    const { user } = setup({
+      plan: squash({
+        title: TITLE,
+        body: `one${cr}\n${"x".repeat(260)}${cr}\ntwo needle${cr}\n`,
+      }),
+    });
+    await pressEdit(user);
+    await find(user, "needle");
+    // Read at the call: jsdom drops a selection when React re-sets a CRLF value.
+    const box = bodyBox() as HTMLTextAreaElement;
+    const select = vi.spyOn(box, "setSelectionRange");
+    await user.keyboard("{Escape}");
+    expect(select).toHaveBeenCalledTimes(1);
+    const [start, end] = select.mock.calls[0];
+    expect(box.value.slice(Number(start), Number(end))).toBe("needle");
+    expect(box).toHaveFocus();
+  });
+
+  it("works while the merge runs, and never merges from the find field", async () => {
+    const plan = squash({ title: TITLE, body: BODY });
+    const { user, onConfirm, rerender } = setup({ plan });
+    await pressEdit(user);
+    await find(user, "jitter");
+    const prevented: boolean[] = [];
+    const listen = (e: KeyboardEvent) => prevented.push(e.defaultPrevented);
+    window.addEventListener("keydown", listen);
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    window.removeEventListener("keydown", listen);
+    // The Control press, then the chord, swallowed.
+    expect(prevented).toEqual([false, true]);
+    expect(onConfirm).not.toHaveBeenCalled();
+    rerender({ plan, pending: true });
+    expect(count()).toHaveTextContent("1 of 1");
+    await user.keyboard("{Escape}");
+    expect(bodyBox()).toHaveAttribute("readonly");
+    expect(bodyBox()).toHaveFocus();
+    expect(selected(bodyBox())).toBe("jitter");
+  });
+
+  it("Escape on a button beside the text closes the bar, keeps focus there and selects nothing", async () => {
+    const { user } = setup({ plan: squash({ title: TITLE, body: BODY }) });
+    await pressEdit(user);
+    await user.type(titleBox(), "!");
+    for (const name of ["Expand editor", "Reset to default"]) {
+      await find(user, "jitter");
+      const button = screen.getByRole("button", { name });
+      act(() => button.focus());
+      await user.keyboard("{Escape}");
+      expect(hasBar()).toBe(false);
+      expect(button).toHaveFocus();
+      expect(selected(bodyBox())).toBe("");
+    }
+  });
+
+  it("leaves an input method's Enter and Escape in the find field to it", async () => {
+    const { user, onConfirm } = setup({
+      plan: squash({ title: TITLE, body: "foo foo" }),
+    });
+    await pressEdit(user);
+    await find(user, "foo");
+    for (const key of ["Enter", "Escape"])
+      fireEvent.keyDown(findField(), { key, code: key, keyCode: 229 });
+    expect(count()).toHaveTextContent("1 of 2");
+    expect(findField()).toHaveFocus();
+    expect(onConfirm).not.toHaveBeenCalled();
+  });
+
+  it("does nothing over an empty or blank description, or with no row open", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(ignore);
+    const { user } = setup({ plan: squash({ title: "t", body: "" }) });
+    act(() => confirm().focus());
+    await user.keyboard(FIND_CHORD);
+    expect(hasBar()).toBe(false);
+    await pressEdit(user);
+    await user.keyboard(FIND_CHORD);
+    expect(hasBar()).toBe(false);
+    fireEvent.change(bodyBox(), { target: { value: " \n\t " } });
+    await nextFrame();
+    await user.keyboard(FIND_CHORD);
+    expect(hasBar()).toBe(false);
+    expect(error).not.toHaveBeenCalled();
+    // Control: the first word makes it searchable.
+    fireEvent.change(bodyBox(), { target: { value: "word" } });
+    await nextFrame();
+    await user.keyboard(FIND_CHORD);
+    expect(hasBar()).toBe(true);
+  });
+
+  it("a size flip from the find field shows the current match again and keeps focus there", async () => {
+    const { user } = setup({
+      plan: squash({ title: TITLE, body: "foo one\nfoo two" }),
+    });
+    await pressEdit(user);
+    await find(user, "foo");
+    await user.keyboard("{Enter}");
+    vi.mocked(revealRange).mockClear();
+    await user.keyboard(EXPAND_CHORD);
+    expectSize(true);
+    await nextFrame();
+    expect(
+      vi.mocked(revealRange).mock.calls.map(([r]) => r.startOffset),
+    ).toEqual([8]);
+    expect(findField()).toHaveFocus();
+    expect(count()).toHaveTextContent("2 of 2");
+  });
+
+  it("the bar closes with the rows, handing its focus to the region", async () => {
+    const plan = squash({ title: TITLE, body: BODY });
+    const { user, rerender } = setup({ plan });
+    await pressEdit(user);
+    await find(user, "jitter");
+    rerender({ plan: ready([], "gitlabFastForward") });
+    expect(hasBar()).toBe(false);
+    expect(region()).toHaveFocus();
+  });
+
+  it("a close from outside with focus in the bar takes the default focus return", async () => {
+    const plan = squash({ title: TITLE, body: BODY });
+    const footer = document.body.appendChild(document.createElement("div"));
+    onTestFinished(() => footer.remove());
+    const answers: boolean[] = [];
+    const finalFocus = (popup: HTMLElement | null) => {
+      const answer = mergeDialogFinalFocus(footer, null, popup);
+      answers.push(answer);
+      return answer;
+    };
+    const { user, rerender } = setup({ plan, finalFocus });
+    await pressEdit(user);
+    await find(user, "jitter");
+    rerender({ plan, finalFocus, open: false });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(answers).toEqual([true]);
+  });
+
+  it("a reopen during the exit animation starts with the bar closed", async () => {
+    const plan = squash({ title: TITLE, body: BODY });
+    const { user, rerender } = setup({ plan });
+    await pressEdit(user);
+    await find(user, "jitter");
+    const popup = dialog();
+    const { release } = holdExitAnimations();
+    try {
+      rerender({ plan, open: false });
+      expect(popup).toBeInTheDocument();
+      expect(hasBar()).toBe(false);
+      rerender({ plan, open: true });
+      expect(dialog()).toBe(popup);
+      expect(hasBar()).toBe(false);
+    } finally {
+      await act(async () => release());
+    }
   });
 });

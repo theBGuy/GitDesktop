@@ -62,8 +62,15 @@ const CONTENT_BASE_CLASS = "transition-none";
  * picker's `fromLabelPicker`): a key it accepts reaches neither the dialog's
  * handler nor the chord, and the event is left untouched, neither prevented
  * nor stopped.
+ *
+ * `available` false (the dialog shows no editor right now) reads as collapsed
+ * everywhere and leaves the chord alone; the user's choice is kept for the
+ * editor's return.
  */
-export function useExpandableEditor(open: boolean): {
+export function useExpandableEditor(
+  open: boolean,
+  available = true,
+): {
   expanded: boolean;
   editor: EditorExpand;
   contentClass: string;
@@ -73,20 +80,21 @@ export function useExpandableEditor(open: boolean): {
     skip?: (e: KeyboardEvent<HTMLDivElement>) => boolean,
   ) => (e: KeyboardEvent<HTMLDivElement>) => void;
 } {
-  const [expanded, setExpanded] = useState(false);
+  const [chosen, setChosen] = useState(false);
+  const expanded = chosen && available;
   // Reset while rendering the open edge, so a reopen's first commit is already
   // collapsed (an effect would paint one expanded frame first). An <Activity>
   // hide and show leaves `open` alone, so it never resets a live draft's size.
   const [wasOpen, setWasOpen] = useState(open);
   if (open !== wasOpen) {
     setWasOpen(open);
-    if (open) setExpanded(false);
+    if (open) setChosen(false);
   }
   const binding = useEffectiveBindings().get("toggle-editor-expand") ?? null;
   const ownsChord = useOwnsChord();
-  const toggle = () => setExpanded((was) => !was);
+  const toggle = () => setChosen((was) => !was);
   const onChord = (e: KeyboardEvent<HTMLDivElement>): boolean => {
-    if (fromOtherModal(e.target, e.currentTarget)) return false;
+    if (!available || fromOtherModal(e.target, e.currentTarget)) return false;
     if (binding === null || eventToBinding(e) !== binding) return false;
     if (!ownsChord("toggle-editor-expand", binding)) return false;
     if (preventedByControl(e, binding)) return false;

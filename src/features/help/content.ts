@@ -2408,7 +2408,9 @@ view (a dialog too full for even a small box scrolls instead), and a longer draf
 scrolls inside the box. In those dialogs, **Expand editor** (the arrows button at the
 right end of the Write / Preview row) or {{kbd:toggle-editor-expand}} grows the dialog
 to nearly the window's full height and gives the description all its spare height; the
-same button or shortcut shrinks it back, and every dialog opens at its usual size.
+same button or shortcut shrinks it back, and every dialog opens at its usual size. The
+merge dialog has the same button and shortcut for its message (see *Merge commit
+message*).
 
 Many dialogs and comment boxes ask before discarding text you've typed{{ai}} or
 generated{{/ai}} when you close them: **Discard this draft?** for something new (an item
@@ -2656,12 +2658,21 @@ publishes no mergeability of its own, so no blocked line arms there.
 Choosing a merge method opens the merge dialog, and for a merge commit or a squash it
 shows the message the merge will write. A **Commit message** row carries the default
 title, a count of the lines under it (such as **+3 lines**) and an **Edit** button.
-**Edit** opens **Title** and **Description** fields in place, filled with that default;
-the description scrolls once it passes about six lines. Once you change either field,
+**Edit** opens **Title** and **Description** fields in place, filled with that default.
+Once you change either field,
 **Reset to default** appears and puts the default back. On a hosted pull request, a
 message you leave alone, or change back to the default, isn't sent: the forge writes its
 own default or commit template at merge time, and only a message you changed replaces it
 (on a GitHub branch that requires a merge queue, the queue writes its own message).
+
+The description grows with its text as far as the dialog has room for, its corner drags
+it taller within that room, and longer text scrolls inside it. **Expand editor** (the
+arrows button at the right end of the message's caption line) or
+{{kbd:toggle-editor-expand}} grows the dialog to nearly the window's full height and
+gives the description its spare height; the same button or shortcut shrinks it back.
+When a GitLab merge has two messages open, one button expands both and they share the
+space. {{kbd:focus-filter}} searches the description, or both descriptions when two are
+open (see *Find in page* in **Keyboard & navigation**).
 
 **GitHub** and **GitLab** show their own default. **Bitbucket** doesn't report one, so
 its row reads **Bitbucket's default message** and **Edit** starts from a draft in
@@ -4231,12 +4242,14 @@ below covers the provider differences).
   leave the field; a **previous tag** that doesn't exist is flagged as ignored
   (generated notes use their default range). Closing the dialog asks before discarding
   a title or notes you've typed or generated, whether you press {{key:escape}}, click
-  outside, or use the close button or **Cancel**.
+  outside, or use the close button or **Cancel**. {{kbd:focus-filter}} finds text in the
+  notes, in **Write** or **Preview**.
 - **Edit a release** — revise its title and notes any time, in an editor that fills the
   dialog. When a **GitHub** release carries a \`latest.json\` updater manifest, the dialog
   offers to update the manifest's notes in the same save, so the "what's new" that
   installed apps show on update matches the release page. Emptying the notes clears
-  them on the release; the manifest's notes stay as they were.
+  them on the release; the manifest's notes stay as they were. {{kbd:focus-filter}}
+  finds text in the notes here too, in **Write** or **Preview**.
 {{ai}}- **Generate release notes with AI** — draft the notes from the commits and
   changelog between this tag and the previous one, then edit before publishing.{{/ai}}
 
@@ -5617,7 +5630,10 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   comments listed under a commit, a project's status update history, a README in
   **Explore**, the description of a Dependabot alert, a security advisory or a GitLab
   finding{{ai}}, the AI review you run on a pull request, the conversation of an agent
-  session{{/ai}} or the guide section you're reading. In a diff, find searches a Markdown
+  session{{/ai}} or the guide section you're reading. It also searches text you're
+  writing: the description in the merge dialog, and the notes in the dialogs that create
+  and edit a release, in **Write** or **Preview** (titles are not searched).
+  In a diff, find searches a Markdown
   file's **Preview**, the review threads drawn on a pull request's lines and the commit
   comments drawn on a commit's lines: on **Changes**, a commit in **History**,
   **Compare**, local pull requests, a pull request's **Files** and **Commits** tabs, and
@@ -5637,7 +5653,12 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   {{key:escape}} in the bar or the pane you're reading (outside the text box of a new
   line comment you're writing, which takes it first) closes the bar unless a menu, popup
   or preview card is open anywhere on the page, which closes first; in a dialog it
-  closes the bar first, then the menu, then the dialog. Wherever {{kbd:focus-filter}}
+  closes the bar first, then the menu, then the dialog (an open suggestion list, or a
+  menu you're in, closes before the bar). In the merge dialog and the dialogs that
+  create and edit a release, {{key:escape}} in the bar, or the bar's close button,
+  selects the current match in the text box, ready to type over (a **Preview** has
+  nothing to select), and {{key:escape}} pressed anywhere else in the dialog closes the
+  bar and leaves you where you are. Wherever {{kbd:focus-filter}}
   opens find, the shortcut works in a text box only if it uses {{key:mod}} or
   {{key:alt}} and isn't reserved for editing text. To open find, press the shortcut in
   the pane you're reading, including its comment box (a diff counts only while it shows
@@ -5646,8 +5667,10 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   does so only while the status history is expanded and has text to search. When the
   history is folded, the shortcut does nothing. With the sidebar collapsed on any tab
   but **Compare**, {{kbd:focus-filter}} opens find outside file lists and **Raw** diffs
-  if there's text to search. A dialog with no filter of its own (**File history**) does
-  the same from anywhere in it but a **Raw** diff. When a file filter is on screen,
+  if there's text to search. A dialog with no filter of its own (**File history**, the
+  merge dialog, and the dialogs that create and edit a release) does the same from
+  anywhere in it but a **Raw** diff; with no text to search, the shortcut does nothing
+  there. When a file filter is on screen,
   pressing {{kbd:focus-filter}} in the file list or a **Raw** diff focuses that filter.
   On **Compare**, this applies across the tab while it lists files, except in a Markdown
   **Preview** or a commit's comments with text to search, where it opens find. To search
@@ -5657,7 +5680,9 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   have text to search, find opens on the pane you're in; from anywhere else, on the pane
   whose bar is already open, and otherwise on the diff. While a bar is open, {{key:f3}}
   outside a text box steps through its matches from any pane. Moving to another file, or
-  between **Raw** and **Preview**, closes the diff's bar. On a pane with no text to
+  between **Raw** and **Preview**, closes the diff's bar. Switching between **Write**
+  and **Preview** on a release's notes keeps the bar open and counts the matches in the
+  one showing. On a pane with no text to
   search (a code scanning alert, a diff that shows only code and folded threads{{ai}},
   or a run the agent hasn't answered yet{{/ai}}), find stays out of the way and
   {{kbd:focus-filter}} does its usual job, focusing the list or file filter where the
