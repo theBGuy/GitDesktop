@@ -36,8 +36,10 @@ export type WorkspaceMode = Stored<"none" | "worktree" | "checkout">;
 export type TitleSource = Stored<"prompt" | "generated" | "user">;
 export type GoalState = Stored<"active" | "met" | "stopped">;
 export type ImportStore = Stored<"delegate" | "plan" | "research">;
-/** What the user chose that empties a worktree's folder, or fills it. */
-export type RemovingBy = Stored<"keep" | "discard" | "resume">;
+/** Why only a part of a worktree's folder may be there: what the user chose that empties it or
+ *  fills it, or that it is half gone. "halfGone" = a Resume completes it, whoever pressed what;
+ *  never a build that was cut off. */
+export type RemovingBy = Stored<"keep" | "discard" | "resume" | "halfGone">;
 
 export interface Workspace {
   mode: WorkspaceMode;
@@ -136,10 +138,10 @@ export interface SessionRecord {
   /** Best-of-N: the sessions started from one prompt. */
   groupId?: string;
   kept: boolean;
-  /** When its worktree's folder began to be removed or built again. Until that is done only
-   *  a part of it may be there, and no turn starts. */
+  /** When its worktree's folder began to be removed or built again, or was found half gone.
+   *  Until that is over only a part of it may be there, and no turn starts. */
   removingSince?: number;
-  /** What began it; there exactly while `removingSince` is. */
+  /** Why; there exactly while `removingSince` is. */
   removingBy?: RemovingBy;
   pinned: boolean;
   settledAt?: number;

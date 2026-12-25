@@ -29,6 +29,7 @@ import {
   stop,
 } from "@/features/agent/store/actions";
 import { useIsFolderGone } from "@/features/agent/store/folders";
+import { needsResume } from "@/features/agent/store/groups";
 import { useCutOff } from "@/features/agent/store/use-cut-off";
 import { type KeepWay, useKeep } from "@/features/agent/store/use-keep";
 import { rowStatus } from "@/features/agent/words/status";
@@ -196,7 +197,7 @@ export function useEndActions(
   const KEEP: EndAction = {
     label: "Keep",
     icon: ArchiveIcon,
-    variant: cutOff?.by === "resume" ? "outline" : "default",
+    variant: needsResume(cutOff) ? "outline" : "default",
     hold: keepHold,
     run: keeping.choices[0].run,
     choices: keeping.choices.length > 1 ? keeping.choices : undefined,
@@ -204,7 +205,7 @@ export function useEndActions(
   const RESUME: EndAction = {
     label: "Resume",
     icon: ArrowClockwiseIcon,
-    variant: cutOff?.by === "resume" ? "default" : "outline",
+    variant: needsResume(cutOff) ? "default" : "outline",
     // Whoever only reads in the folder is in nobody's way.
     hold: held(isReaderHold(ending) ? null : ending),
     run: () => void resume(id),

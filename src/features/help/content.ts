@@ -5145,6 +5145,9 @@ can't change to Antigravity.
   the state of a pull request on its branch.
 - If a session's worktree was deleted outside GitDesktop, **Changes** says so and offers
   **Resume** too.
+- If a session's folder is only partly there, **Resume** makes it complete again. When
+  that would delete edits, or ignored files you could miss, it names them and stops. Move
+  them somewhere else, then resume again.
 
 Discard and Delete ask first. A session shows its **cost** where the agent reports one:
 Codex, Copilot and Antigravity don't.

@@ -157,6 +157,13 @@ const CUT_OFF: Record<
     running: BUSY_NOTE.resume,
     runs: "This session's folder is being built again.",
   },
+  // The mark doesn't say what runs.
+  halfGone: {
+    note: "Folder only partly there",
+    stopped: `${PARTLY_THERE} Choose Resume to restore it.`,
+    running: "Working on its folder",
+    runs: "This session's folder is being worked on.",
+  },
   unknown: {
     note: "Folder only partly there",
     stopped: `${PARTLY_THERE} Choose Keep, Resume or Discard.`,
