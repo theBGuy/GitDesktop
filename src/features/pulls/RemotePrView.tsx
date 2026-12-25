@@ -310,7 +310,7 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
-import { toastErrorFrom } from "@/lib/origin-toast";
+import { noteWithOrigin, toastErrorFrom } from "@/lib/origin-toast";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import { PR_NOUN, prStateWord } from "@/lib/pulls/pr-state";
 import {
@@ -324,7 +324,11 @@ import { useRemoteSlug, useRepoLens } from "@/lib/repo-lens/queries";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
-import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
+import {
+  landedIn,
+  originNoteFor,
+  refuseIfSwitched,
+} from "@/lib/stores/notifications";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { queuedMergeKey, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
@@ -3219,10 +3223,10 @@ export function RemotePrView({
           });
           closeDialogIfStillHere();
           toast.success(
-            `Auto-merge enabled for #${number} — merges when the pipeline passes`,
+            `Auto-merge enabled for #${number}${landedIn(repoPath).away} — merges when the pipeline passes`,
           );
         } catch (e) {
-          onError(e);
+          toastErrorFrom(repoPath, e);
           afterFailedMerge(e);
         }
         return;
@@ -3244,9 +3248,15 @@ export function RemotePrView({
         // once — mirroring the auto-merge arm — instead of a "Merged" success
         // that the queue detail would immediately contradict.
         if (outcome.queued) {
-          toast.success(
-            outcome.cleanupWarning ?? `Merge queued for #${number}`,
-          );
+          // The backend's sentence stands as it came, so its repository rides below.
+          if (outcome.cleanupWarning)
+            toast.success(outcome.cleanupWarning, {
+              description: originNoteFor(repoPath),
+            });
+          else
+            toast.success(
+              `Merge queued for #${number}${landedIn(repoPath).away}`,
+            );
           // The toast is gone in seconds and nothing fetchable carries queue
           // state, so record it: the chip below is the only lasting sign the
           // merge is waiting rather than done. After an in-app remote change the
@@ -3266,12 +3276,15 @@ export function RemotePrView({
               );
           }
         } else {
-          toast.success(`Merged #${number}`);
+          toast.success(`Merged #${number}${landedIn(repoPath).away}`);
           // Merged for real; a cleanupWarning here means only the post-merge
           // remote head-branch deletion failed. Surface it as a (non-error)
           // warning so the successful merge isn't dressed up as a failure.
           if (outcome.cleanupWarning) {
-            toast.warning(outcome.cleanupWarning, { duration: 10000 });
+            toast.warning(outcome.cleanupWarning, {
+              description: originNoteFor(repoPath),
+              duration: 10000,
+            });
           }
         }
         closeDialogIfStillHere();
@@ -3283,10 +3296,13 @@ export function RemotePrView({
         if (bannerArm === "blocked")
           toastErrorWithNote(
             e,
-            gitlabBlockedNote ??
-              blockedMergeLine(blockedRequirements, blockedApprovals),
+            noteWithOrigin(
+              repoPath,
+              gitlabBlockedNote ??
+                blockedMergeLine(blockedRequirements, blockedApprovals),
+            ),
           );
-        else onError(e);
+        else toastErrorFrom(repoPath, e);
         afterFailedMerge(e);
       }
     } finally {
@@ -4540,9 +4556,9 @@ export function RemotePrView({
     if (refuseWhileOffline()) return;
     try {
       await checkout.mutateAsync({ number, lens, provider });
-      toast.success(`Checked out ${target}`);
+      toast.success(`Checked out ${target}${landedIn(repoPath).away}`);
     } catch (e) {
-      onError(e);
+      toastErrorFrom(repoPath, e);
     }
   }
 

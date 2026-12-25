@@ -26,6 +26,7 @@ import {
   gitOpState,
   gitStashCount,
 } from "@/lib/git/api";
+import { opStateOptions } from "@/lib/git/queries";
 import type { OpContinueOutcome, RepoOp } from "@/lib/git/types";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
@@ -159,8 +160,9 @@ async function renderIdle(op: RepoOp | null = "cherry-pick") {
       rerender(tree(repo));
     },
     /** Another tab over this one, and back. */
-    hideAndShow: () => {
+    hideAndShow: async (meanwhile?: () => Promise<void>) => {
       rerender(tree(REPO, false));
+      await meanwhile?.();
       rerender(tree(REPO));
     },
   };
@@ -738,7 +740,7 @@ describe("focus work that outlives a repository switch", () => {
     expect(document.body).toHaveFocus();
   });
 
-  // Control: drop the layout effect that scopes the claim; red.
+  // Control: answer the hook from any repository's claim; red.
   it("a Continue left running claims nothing when the next repository's strip goes", async () => {
     // B visited first: its operation is cached, so the switch swaps no strip and
     // the claim is still standing when B's own strip goes.
@@ -760,14 +762,16 @@ describe("focus work that outlives a repository switch", () => {
     expect(document.body).toHaveFocus();
   });
 
-  // Controls: keep the claim when it is dropped, when the swap has used it, or when the
-  // run ends away; red: that claim's rows. Clear it on every leave; red: running.
+  // Controls: keep the claim when it is dropped, when the hook has used it, or when the
+  // run ends away; red: that claim's rows. Use it up on either edge of the strip; red:
+  // the keyboard case below.
   it.each([
     ["dropped", "a switch there and back"],
     ["dropped", "a hide and show"],
     ["used", "a switch there and back"],
     ["used", "a hide and show"],
     ["settled away", "a switch there and back"],
+    ["settled away", "a hide and show"],
     ["still running", "a switch there and back"],
     ["still running", "a hide and show"],
   ])("a claim %s, after %s", async (claim, trip) => {
@@ -788,7 +792,10 @@ describe("focus work that outlives a repository switch", () => {
       await act(() => bannerClient.invalidateQueries());
       await screen.findByRole("button", { name: "Continue cherry-pick" });
     }
-    if (trip === "a hide and show") hideAndShow();
+    if (trip === "a hide and show")
+      await hideAndShow(async () => {
+        if (claim === "settled away") await answer({ kind: "completed" });
+      });
     else {
       show(REPO_B);
       await heldButtons(false);
@@ -801,6 +808,136 @@ describe("focus work that outlives a repository switch", () => {
     if (claim === "still running") expect(landing()).toHaveFocus();
     else expect(document.body).toHaveFocus();
   });
+
+  // Controls: answer the hook from any repository's claim; red: both rows in B. Use the
+  // claim up as the strip comes back; red: both rows at the end.
+  it.each(["not read yet", "cached"])(
+    "a keyboard Continue left for a repository with no operation, its state %s",
+    async (state) => {
+      let running = true;
+      const { user, button, show } = await renderIdle();
+      const paused = await gitOpState(REPO);
+      vi.mocked(gitOpState).mockImplementation(async (repo) => ({
+        ...paused,
+        cherryPicking: repo === REPO && running,
+      }));
+      const stripGone = () =>
+        waitFor(() =>
+          expect(screen.queryByText("Continue cherry-pick")).toBeNull(),
+        );
+      if (state === "cached") {
+        show(REPO_B);
+        await stripGone();
+        show(REPO);
+        await screen.findByRole("button", { name: "Continue cherry-pick" });
+      }
+      const { answer } = heldContinue();
+      act(() => button()?.focus());
+      await user.keyboard("{Enter}");
+      await heldButtons(true);
+      expect(button()).toHaveFocus();
+      show(REPO_B);
+      await stripGone();
+      expect(document.body).toHaveFocus();
+      show(REPO);
+      await heldButtons(true);
+      expect(document.body).toHaveFocus();
+      running = false;
+      await answer({ kind: "completed" });
+      await stripGone();
+      await waitFor(() => expect(landing()).toHaveFocus());
+    },
+  );
+
+  // Control: keep one claim for every repository; red.
+  it("a Continue in each repository keeps its own claim", async () => {
+    const { user, button, show, answer } = await renderWaiting();
+    show(REPO_B);
+    await heldButtons(false);
+    heldContinue();
+    await user.click(button() as HTMLElement);
+    await heldButtons(true);
+    show(REPO);
+    await heldButtons(true);
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    opIs(null);
+    await answer({ kind: "completed" });
+    await waitFor(() => expect(landing()).toHaveFocus());
+  });
+
+  // Control: drop the settle's check for a strip; red.
+  it("a Continue whose strip went out of sight claims nothing of the next operation", async () => {
+    const { show, answer } = await renderWaiting();
+    const gone = () =>
+      waitFor(() =>
+        expect(screen.queryByText("Continue cherry-pick")).toBeNull(),
+      );
+    opIs(null);
+    show(REPO_B);
+    await gone();
+    // The strip ended while the user was away, the command still running.
+    bannerClient.setQueryData(
+      opStateOptions(REPO).queryKey,
+      await gitOpState(REPO),
+    );
+    show(REPO);
+    expect(screen.queryByText("Continue cherry-pick")).toBeNull();
+    await answer({ kind: "completed" });
+    opIs("cherry-pick");
+    await act(() => bannerClient.invalidateQueries());
+    await screen.findByRole("button", { name: "Continue cherry-pick" });
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    opIs(null);
+    await act(() => bannerClient.invalidateQueries());
+    await gone();
+    expect(document.body).toHaveFocus();
+  });
+
+  // A strip that goes while the user is away gives the hook no edge. Controls: drop the
+  // effect after the hook; red: settled. Drop its `running` term; red: still running.
+  it.each(["settled", "still running"])(
+    "a claim %s when its strip goes unseen",
+    async (claim) => {
+      const { show, answer } = await renderWaiting();
+      const paused = await gitOpState(REPO);
+      const strip = () => screen.queryByText("Continue cherry-pick");
+      const opInA = async (cherryPicking: boolean) => {
+        vi.mocked(gitOpState).mockImplementation(async (repo) => ({
+          ...paused,
+          cherryPicking: repo === REPO && cherryPicking,
+        }));
+        await act(() =>
+          bannerClient.invalidateQueries({
+            queryKey: opStateOptions(REPO).queryKey,
+            refetchType: "all",
+          }),
+        );
+      };
+      if (claim === "settled") {
+        // The re-read stays out, so the strip is still up when the answer lands.
+        vi.mocked(gitOpState).mockReturnValue(new Promise(() => undefined));
+        await answer({ kind: "completed" });
+        await heldButtons(false);
+      }
+      vi.mocked(gitOpState).mockResolvedValue({
+        ...paused,
+        cherryPicking: false,
+      });
+      show(REPO_B);
+      await waitFor(() => expect(strip()).toBeNull());
+      await opInA(false);
+      show(REPO);
+      await act(async () => undefined);
+      expect(strip()).toBeNull();
+      await opInA(true);
+      await screen.findByRole("button", { name: /Continue cherry-pick/ });
+      act(() => (document.activeElement as HTMLElement | null)?.blur());
+      await opInA(false);
+      await waitFor(() => expect(strip()).toBeNull());
+      if (claim === "settled") expect(document.body).toHaveFocus();
+      else expect(landing()).toHaveFocus();
+    },
+  );
 
   const mark = (repoPath: string) =>
     useStashReapplyMarker.getState().record({

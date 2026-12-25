@@ -7,7 +7,16 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
+import {
+  afterAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { TagDetailView } from "@/features/tags/TagDetailView";
 import {
   forgeReleaseEdit,
@@ -15,10 +24,13 @@ import {
   forgeReleaseSyncUpdaterNotes,
   forgeReleaseView,
   forgeStatus,
+  gitCheckoutCommit,
+  gitListTags,
 } from "@/lib/git/api";
 import type { ForgeStatus, ReleaseDetails } from "@/lib/git/types";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
@@ -37,6 +49,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeReleaseView: vi.fn(),
   forgeReleaseList: vi.fn(),
   forgeReleaseEdit: vi.fn(),
+  gitCheckoutCommit: vi.fn(),
   forgeReleaseSyncUpdaterNotes: vi.fn(),
 }));
 vi.mock("sonner", async (importOriginal) => ({
@@ -222,5 +235,56 @@ describe("Edit release notes", () => {
     await waitFor(() => expect(forgeReleaseEdit).toHaveBeenCalledTimes(1));
     await tick();
     expect(sent()).toEqual({ notes: "", clearNotes: false });
+  });
+});
+
+// Controls: pass an empty away; red: the landed away row. Report through the view's
+// plain onError; red: the failed away row.
+describe.each([
+  ["home", "", undefined],
+  ["away", " in repo", "In repo"],
+])("a tag checkout that settles with the user %s", (where, away, note) => {
+  it.each(["lands", "fails"])("%s", async (how) => {
+    vi.mocked(gitListTags).mockResolvedValue([
+      {
+        name: TAG,
+        target: "abcdef0123",
+        date: "2026-11-01T00:00:00Z",
+        annotated: false,
+        subject: "First",
+      },
+    ]);
+    const realAsk = useConfirm.getState().ask;
+    useConfirm.setState({ ask: vi.fn(async () => true) });
+    onTestFinished(() => {
+      vi.mocked(gitListTags).mockReturnValue(new Promise(() => undefined));
+      useConfirm.setState({ ask: realAsk });
+    });
+    vi.mocked(toast.success).mockClear();
+    vi.mocked(toast.error).mockClear();
+    let settle!: () => void;
+    vi.mocked(gitCheckoutCommit).mockReturnValueOnce(
+      new Promise((resolve, reject) => {
+        settle = () =>
+          how === "lands"
+            ? resolve()
+            : reject({ kind: "git", message: "boom" });
+      }),
+    );
+    mount(release());
+    const checkout = await screen.findByRole("button", { name: "Checkout" });
+    await waitFor(() => expect(checkout).toBeEnabled());
+    fireEvent.click(checkout);
+    await waitFor(() => expect(gitCheckoutCommit).toHaveBeenCalled());
+    if (where === "away")
+      act(() => useUiStore.setState({ repoPath: "C:/other" }));
+    await act(async () => settle());
+    await tick();
+    expect(vi.mocked(toast.success).mock.calls).toEqual(
+      how === "lands" ? [[`Checked out ${TAG}${away} — HEAD is detached`]] : [],
+    );
+    expect(
+      vi.mocked(toast.error).mock.calls.map(([, o]) => o?.description),
+    ).toEqual(how === "lands" ? [] : [note]);
   });
 });

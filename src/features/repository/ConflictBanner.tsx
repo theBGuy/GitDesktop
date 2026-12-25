@@ -163,6 +163,24 @@ function ReapplyTail({ text, detail }: { text: string; detail?: string }) {
   );
 }
 
+/** `repoPath`'s own claim, as the ref the swap hook reads. The hook clears its ref on
+ *  either edge, but only a strip that goes uses the claim up: one that comes back is
+ *  the user returning to a Continue still running. */
+function useOwnClaim(
+  claims: RefObject<Set<string>>,
+  repoPath: string,
+  stripUp: boolean,
+): RefObject<boolean> {
+  return {
+    get current() {
+      return claims.current.has(repoPath);
+    },
+    set current(held) {
+      if (!held && !stripUp) claims.current.delete(repoPath);
+    },
+  };
+}
+
 /**
  * Guides an in-progress merge/rebase/cherry-pick/revert to its end: shows what's
  * mid-flight and how many conflicts remain, with Continue gated on every
@@ -204,12 +222,10 @@ export function ConflictBanner({
   const tailId = useId();
   const dropBtnRef = useRef<HTMLButtonElement>(null);
   const continueBtnRef = useRef<HTMLButtonElement>(null);
-  // Set while a Continue runs, and after one that went on or skipped, until the strip
-  // next unmounts: that is under the focused button, on a re-read that can come late.
-  const continueEndsOp = useRef(false);
-  // The repository whose Continue set that claim, null once it is dropped or used: one
-  // settling late in a repository the user left must not clear the one on screen.
-  const claimedIn = useRef<string | null>(null);
+  // The repositories whose Continue wants focus landed when their strip goes, which is
+  // under the focused button: from the press until that, a failure or a question. A
+  // re-read can take the strip away long after the command answered.
+  const continueClaims = useRef(new Set<string>());
   // The repository whose cancelled drop confirm wants focus back on Drop. Read when
   // the dialog has finished closing, never when ask() resolves: that happens inside
   // the host's answer, while focus still sits on the dialog's own Cancel.
@@ -231,17 +247,16 @@ export function ConflictBanner({
   // When Drop, Keep or a refusal unmounts the reapply rows and focus fell to
   // <body>, land it on the panel's landing target. Change-only: never on mount.
   useFocusOnControlsSwap(markerRows, landingRef);
-  useFocusOnControlsSwap(op !== null, landingRef, continueEndsOp);
-  // After the swap hook, which reads the claim in the commit that switches: from
-  // then on it stands only in its own repository, there and back. One the hook has
-  // used by the time the user leaves never comes back.
+  useFocusOnControlsSwap(
+    op !== null,
+    landingRef,
+    useOwnClaim(continueClaims, repoPath, op !== null),
+  );
+  // A strip that went while another repository was on screen gives the hook no edge.
+  const opOver = opState.data !== undefined && op === null && running === null;
   useLayoutEffect(() => {
-    continueEndsOp.current = claimedIn.current === repoPath;
-    return () => {
-      if (claimedIn.current === repoPath && !continueEndsOp.current)
-        claimedIn.current = null;
-    };
-  }, [repoPath]);
+    if (opOver) continueClaims.current.delete(repoPath);
+  }, [opOver, repoPath]);
 
   const clearSha = clearMarker ? marker?.stashSha : undefined;
   useEffect(() => {
@@ -306,12 +321,11 @@ export function ConflictBanner({
     let skipPick: string | undefined;
     try {
       for (;;) {
-        continueEndsOp.current = true;
-        claimedIn.current = repoPath;
+        continueClaims.current.add(repoPath);
         const outcome = await continueOp.mutateAsync({ op: target, skipPick });
         const { away, live } = landedIn(repoPath);
-        // Ended out of sight: no strip of this repository is left under the focus.
-        if (!live) dropFocusClaim();
+        // Ended with no strip of this repository on screen: nothing is left to land for.
+        if (!live || continueBtnRef.current === null) dropFocusClaim();
         if (outcome.kind === "completed") {
           toast.success(
             `${target === "merge" ? "Merge completed" : `${opVerb} continued`}${away}`,
@@ -368,9 +382,7 @@ export function ConflictBanner({
   }
 
   function dropFocusClaim() {
-    if (claimedIn.current !== repoPath) return;
-    continueEndsOp.current = false;
-    claimedIn.current = null;
+    continueClaims.current.delete(repoPath);
   }
 
   async function doAbort(target: RepoOp) {

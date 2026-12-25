@@ -17,6 +17,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
@@ -26,6 +27,7 @@ import { EMPTY_BRANCH_RULES } from "@/lib/branch-rules/types";
 import {
   forgeGlMrMergeState,
   forgePrApprovals,
+  forgePrMergeability,
   forgePrMergeMessageDefaults,
   forgePrReviewThreads,
   forgePrView,
@@ -1298,5 +1300,121 @@ describe("RemotePrView: an edited merge's failure line matches its toast", () =>
     expect(title).not.toBe(message);
     expect(alert.querySelector("p")?.textContent).toBe(title);
     expect(alert).not.toHaveTextContent(message);
+  });
+});
+
+// Controls: drop the repository from any one line or note; red: that route's away row.
+describe.each([
+  ["home", "", undefined],
+  ["away", " in repo", "In repo"],
+])("a remote write settled with the user %s", (where, away, note) => {
+  const WARNING = "Merged !7, but the branch stays.";
+  const BLOCKED = "Merge is blocked — needs approval before it can merge.";
+  const boom = { kind: "glab", message: "boom" };
+  const merged = { queued: false, cleanupWarning: null, stacked: false };
+  const auto = "Auto-merge: Squash and merge";
+
+  /** The header's Checkout once it is free: the loading frame draws another. */
+  const enabledCheckout = () =>
+    waitFor(
+      () => {
+        const button = screen.getByRole("button", { name: "Checkout" });
+        expect(button).not.toHaveAttribute("aria-disabled", "true");
+        return button;
+      },
+      { timeout: 3000 },
+    );
+
+  async function run(
+    route: "merge" | "auto-merge" | "checkout",
+    answer: { resolve: unknown } | { reject: unknown },
+  ) {
+    const user = userEvent.setup();
+    mount();
+    const held = deferred<unknown>();
+    let press: HTMLElement;
+    if (route === "checkout") press = await enabledCheckout();
+    else {
+      const dialog = await openMerge(
+        user,
+        route === "merge" ? "Squash and merge" : auto,
+      );
+      await within(dialog).findByText("Squash 7");
+      press = confirmIn(
+        dialog,
+        route === "merge" ? undefined : "Enable auto-merge",
+      );
+    }
+    vi.mocked(invoke).mockImplementationOnce(() => held.promise);
+    await user.click(press);
+    await waitFor(() => expect(wireCommands()).toHaveLength(1));
+    if (where === "away")
+      act(() => useUiStore.setState({ repoPath: "C:/other" }));
+    await act(async () =>
+      "reject" in answer
+        ? held.reject(answer.reject)
+        : held.resolve(answer.resolve),
+    );
+    await settle();
+  }
+  const withCheckout = () =>
+    vi.mocked(forgeStatus).mockResolvedValue({
+      ...GITLAB,
+      implemented: { ...GITLAB.implemented, pullRequests: true },
+    });
+  const failedWith = (description: string | undefined) =>
+    expect(
+      vi.mocked(toast.error).mock.calls.map(([, o]) => o?.description),
+    ).toEqual([description]);
+
+  it.each([
+    ["merge", merged, [`Merged #7${away}`]],
+    ["merge", { ...merged, queued: true }, [`Merge queued for #7${away}`]],
+    [
+      "merge",
+      { ...merged, queued: true, cleanupWarning: WARNING },
+      [WARNING, { description: note }],
+    ],
+    [
+      "auto-merge",
+      undefined,
+      [`Auto-merge enabled for #7${away} — merges when the pipeline passes`],
+    ],
+    ["checkout", undefined, [`Checked out feat${away}`]],
+  ] as const)("a landed %s answered %j", async (route, answer, line) => {
+    if (route === "checkout") withCheckout();
+    await run(route, { resolve: answer });
+    expect(vi.mocked(toast.success).mock.calls).toEqual([line]);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("a merge whose branch stays", async () => {
+    await run("merge", { resolve: { ...merged, cleanupWarning: WARNING } });
+    expect(vi.mocked(toast.success).mock.calls).toEqual([[`Merged #7${away}`]]);
+    expect(vi.mocked(toast.warning).mock.calls).toEqual([
+      [WARNING, { description: note, duration: 10000 }],
+    ]);
+  });
+
+  it.each(["merge", "auto-merge", "checkout"] as const)(
+    "a failed %s",
+    async (route) => {
+      if (route === "checkout") withCheckout();
+      await run(route, { reject: boom });
+      failedWith(note);
+      expect(toast.success).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a failed merge under a named rule keeps the rule's line", async () => {
+    vi.mocked(forgePrMergeability).mockResolvedValue({
+      state: "mergeable",
+      detail: "not_approved",
+    });
+    onTestFinished(() => {
+      vi.mocked(forgePrMergeability).mockRejectedValue(new Error("not read"));
+    });
+    await run("merge", { reject: boom });
+    failedWith(where === "home" ? BLOCKED : `In repo · ${BLOCKED}`);
   });
 });

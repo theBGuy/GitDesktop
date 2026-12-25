@@ -84,6 +84,7 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useConfirm } from "@/lib/stores/confirm";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
@@ -499,10 +500,10 @@ export function TagDetailView({
     try {
       await checkout.mutateAsync(target);
     } catch (e) {
-      onError(e);
+      toastErrorFrom(checkoutIn, e);
       return;
     }
-    toast.success(checkoutTagSuccessToast(tag));
+    toast.success(checkoutTagSuccessToast(tag, landedIn(checkoutIn).away));
   }
 
   async function onPushTag() {

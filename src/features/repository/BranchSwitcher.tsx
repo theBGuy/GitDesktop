@@ -169,6 +169,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { noteWithOrigin, toastErrorFrom } from "@/lib/origin-toast";
 import {
   LOCAL_AUDIT_STATE,
   PR_AUDIT_TONE,
@@ -1885,7 +1886,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       setSwitchTarget({ name, remote, repo: repoPath });
       return;
     }
-    void runCheckout({ name, remote }, { onError });
+    void runCheckout(
+      { name, remote },
+      { onError: (e) => toastErrorFrom(repoPath, e) },
+    );
   }
 
   function bringAndSwitch() {
@@ -1930,7 +1934,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           setSwitchTarget(target);
           return;
         }
-        onError(e);
+        toastErrorFrom(target.repo, e);
       },
     });
   }
@@ -2212,8 +2216,12 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           }
         }
       } catch (e) {
-        if (switchedTo === undefined) onError(e);
-        else toastErrorWithNote(e, switchedAndKept(switchedTo, deleteTarget));
+        if (switchedTo === undefined) toastErrorFrom(deleteIn, e);
+        else
+          toastErrorWithNote(
+            e,
+            noteWithOrigin(deleteIn, switchedAndKept(switchedTo, deleteTarget)),
+          );
       }
     })().finally(() => {
       clearTarget();

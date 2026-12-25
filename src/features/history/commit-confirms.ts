@@ -26,7 +26,7 @@ export const checkoutCommitConfirm = (hash: string) =>
 /** A silent checkout reads as a dead end (Compare flips to its detached-HEAD
  *  empty state with no acknowledgment), so every checkout route — commit or
  *  tag — reports success through this one template. */
-const checkedOutDetached = (name: string, away = "") =>
+const checkedOutDetached = (name: string, away: string) =>
   `Checked out ${name}${away} — HEAD is detached`;
 
 /** `away` is `landedIn(repo).away`, read after the checkout. */
@@ -34,8 +34,8 @@ export function checkoutCommitSuccessToast(hash: string, away: string) {
   return checkedOutDetached(short(hash), away);
 }
 
-export function checkoutTagSuccessToast(tag: string) {
-  return checkedOutDetached(tag);
+export function checkoutTagSuccessToast(tag: string, away: string) {
+  return checkedOutDetached(tag, away);
 }
 
 /** What each op does, for its plain confirm. `branch` names the destination; a

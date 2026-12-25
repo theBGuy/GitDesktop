@@ -3490,7 +3490,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (git/commit.rs), which needs proof that HEAD is that run's commit, or, for a
   local pull request's Rebase and merge, through `settle_timed_out_replay`
   (git/ops.rs), which matches each new commit to its pick, in order, by author
-  and author date; any doubt stays the timeout.
+  and author date, and past the first pick needs `CHERRY_PICK_HEAD` to name the
+  last one, since a hook's own commit can pass for a pick; any doubt stays the
+  timeout.
 - **Test code runs git on `TEST_GIT_HANG_GUARD`** (`git/runner.rs`, test
   builds only): fixture helpers and direct calls to the plain spawn runners
   (`PLAIN_GIT_RUNNERS` in check L's script) in tests pass it, never

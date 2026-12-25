@@ -39,11 +39,12 @@ import {
 import type { ForgeStatus, ReleaseInfo } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useListFilter } from "@/lib/stores/list-filters";
 import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
+import { landedIn } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
-import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { CreateReleaseDialog } from "./CreateReleaseDialog";
 
@@ -179,10 +180,10 @@ export function TagsPanel({ repoPath }: { repoPath: string }) {
     try {
       await createTag.mutateAsync({ name, hash: headOid });
     } catch (e) {
-      toastError(e);
+      toastErrorFrom(repoPath, e);
       return;
     }
-    toast.success(`Created tag ${name}`);
+    toast.success(`Created tag ${name}${landedIn(repoPath).away}`);
     const live = newTagSessionRef.current;
     if (live === session) onNewTagOpenChange(false);
     // A closed dialog has no typed name to protect; a reopened one does.
