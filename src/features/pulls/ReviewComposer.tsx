@@ -1,8 +1,17 @@
-import { type KeyboardEvent, useState } from "react";
+import {
+  type KeyboardEvent,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useState,
+} from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { MarkdownEditor } from "@/components/markdown-editor";
-import { useDiscardGuard } from "@/components/use-discard-guard";
+import {
+  ADDING_DISCARD_BODY,
+  useDiscardGuard,
+} from "@/components/use-discard-guard";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import {
   LINE_COMPOSER_KEEP_ID,
@@ -34,9 +43,6 @@ export const OFF_PATCH_REVIEW_REASON: Record<"line" | "range", string> = {
 
 /** Why the composer's controls hold while its own add runs. */
 export const ADD_PENDING_REASON = "Adding your comment…";
-/** The discard prompt's body while the comment's add to the review runs. */
-const ADDING_DISCARD_BODY =
-  "It's already being added to your review and will still be added. If that fails, this comment won't come back.";
 
 export interface ReviewComposerProps {
   repoPath: string;
@@ -108,7 +114,24 @@ export function ReviewComposer({
     forget,
     setBusy,
   } = useKeptDraft(LINE_COMPOSER_KEEP_ID);
-  const [pending, setPending] = useState(false);
+  // The adds running or landed, each by the comment and the text it was sent
+  // for: a host's switch can hand this instance to another comment and back
+  // with other text, which an add neither holds nor closes.
+  const target = JSON.stringify([
+    repoPath,
+    lens,
+    number,
+    path,
+    side,
+    line,
+    fromLine,
+  ]);
+  const [adds, setAdds] = useState<
+    readonly { target: string; body: string; landed: boolean }[]
+  >([]);
+  const add = adds.find((a) => a.target === target && a.body === body);
+  const pending = add !== undefined;
+  const landed = add?.landed === true;
   // Cancel and Escape ask before dropping typed text; Escape asks mid-add too,
   // saying the add carries on, and Cancel waits for it. Every close forgets the
   // kept draft first, so a row rebuild in the same commit can't hand it back,
@@ -127,6 +150,29 @@ export function ReviewComposer({
       onClose();
     },
   });
+  // In flight, the kept composer holds its rows: a rebuild under it would
+  // remount it mid-submit. A tab hide drops the kept draft, so each show marks
+  // it again.
+  const holdRows = useEffectEvent((busy: boolean) => setBusy(busy));
+  useLayoutEffect(() => {
+    if (!pending) return;
+    holdRows(true);
+    return () => holdRows(false);
+  }, [pending]);
+  // Closes from an effect, so an add that lands while the tab is hidden closes
+  // its composer once shown, and one whose composer is gone closes nothing. A
+  // commit later than the show's: the diff library's rows miss, for good, a
+  // widget change made before that commit's own effects re-subscribed them.
+  const [closing, setClosing] = useState(false);
+  useEffect(() => setClosing(landed), [landed]);
+  const closeLanded = useEffectEvent(() => {
+    // False once another composer took the widget: that one stays open.
+    if (forget()) onClose();
+  });
+  const closeDue = closing && landed;
+  useEffect(() => {
+    if (closeDue) closeLanded();
+  }, [closeDue]);
   const createThread = useCreateReviewThread(repoPath, lens);
   const addDraft = useAddReviewDraft(repoPath, lens, number);
   const mentions = useMentionCandidates({ repoPath, lens, provider });
@@ -236,7 +282,7 @@ export function ReviewComposer({
       offPatchReason !== null
     )
       return;
-    setPending(true);
+    setAdds((all) => [...all, { target, body, landed: false }]);
     // Posting is optimistic (the thread lands in the cache immediately), so close
     // right away — the synthetic thread renders under the line without waiting.
     // The failure rides the promise (detached, so the close still happens on this
@@ -257,10 +303,8 @@ export function ReviewComposer({
       offPatchReason !== null
     )
       return;
-    setPending(true);
-    // In flight, the kept composer holds its rows: a rebuild under it would
-    // remount it mid-submit.
-    setBusy(true);
+    const sent = { target, body, landed: false };
+    setAdds((all) => [...all, sent]);
     try {
       await addDraft.mutateAsync({
         id: crypto.randomUUID(),
@@ -271,13 +315,12 @@ export function ReviewComposer({
         body: body.trim(),
         createdAt: new Date().toISOString(),
       });
-      // A settle after the widget moved on (another line, or the same path
-      // in another pull request) leaves that composer and its range alone.
-      if (forget()) onClose();
+      setAdds((all) =>
+        all.map((a) => (a === sent ? { ...sent, landed: true } : a)),
+      );
     } catch (e) {
       toastError(e);
-      setPending(false);
-      setBusy(false);
+      setAdds((all) => all.filter((a) => a !== sent));
     }
   }
 

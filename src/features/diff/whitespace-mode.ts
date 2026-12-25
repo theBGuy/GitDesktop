@@ -39,10 +39,6 @@ export const WHITESPACE_ANNOUNCEMENT: { hidden: string; shown: string } = {
   shown: "Whitespace changes are shown.",
 };
 
-/** An agent transcript's step diff read with whitespace hidden: it has no hunk
- *  or line actions to switch off, so it says only what the diff leaves out. */
-export const WHITESPACE_HIDDEN_NOTE = "Whitespace changes are hidden.";
-
 export const WHITESPACE_COMPOSER_HELD =
   "Finish or close the comment you're writing (here or in another tab), then change the whitespace view.";
 
@@ -73,7 +69,8 @@ export const DIFF_ROWS_HELD_REASON =
 // (scripts/hide-whitespace.test.mjs pins the roster).
 
 /** Every editor that can be open inside a rendered diff: the line composer, and inside an anchor row a
- *  comment edit, a thread Reply box or a pending draft's edit. A rebuild of the diff drops their text. */
+ *  comment edit, a thread Reply box or a pending draft's edit. A rebuild of the diff drops their text
+ *  unless the editor keep (editor-keep.tsx) puts it back. */
 export const DIFF_EDITOR_SELECTOR =
   "[data-diff-line-widget], [data-diff-anchor] [data-thread-editing], [data-diff-anchor] [data-diff-editor]";
 

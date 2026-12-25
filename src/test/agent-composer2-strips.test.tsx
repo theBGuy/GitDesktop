@@ -1,0 +1,620 @@
+import "./fixtures/agent/composer-mocks";
+import { act, screen, within } from "@testing-library/react";
+import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import type { RemovingBy, Snapshot } from "@/features/agent/contract";
+import { useAgentStore } from "@/features/agent/store";
+import {
+  answer,
+  box,
+  button,
+  drawComposer,
+  happens,
+  noButton,
+  notice,
+  pickIn,
+  press,
+  refuse,
+  resetComposer,
+  sent,
+  show,
+  showNew,
+  unsent,
+} from "./fixtures/agent/composer-harness";
+import {
+  able,
+  approval,
+  plan,
+  planSession,
+  queued,
+  running,
+  session,
+  turn,
+} from "./fixtures/agent/composer-sessions";
+import { attachment } from "./fixtures/agent/sessions";
+import { fake } from "./fixtures/agent/store-harness";
+import { REPO, worktree } from "./fixtures/agent/summaries";
+import { unmockedCommands } from "./setup";
+
+beforeEach(resetComposer);
+afterAll(() => expect(unmockedCommands).toEqual([]));
+
+const QUEUE = ["one", "two", "three"].map((id) => queued(id));
+const busy = (change: Parameters<typeof session>[1] = {}) =>
+  session("a", {
+    phase: "running",
+    turns: [running("t1")],
+    queue: QUEUE,
+    ...change,
+  });
+const rows = () =>
+  within(screen.getByRole("list", { name: "Waiting to be sent" })).getAllByRole(
+    "listitem",
+  );
+const ops = () => sent("changeQueue").map(([, op]) => op);
+const queueIs = (...ids: string[]) =>
+  happens("a", {
+    kind: "queueChanged",
+    queue: ids.map((id) => queued(id)),
+  });
+
+describe("the queue", () => {
+  it("shows the messages in order", async () => {
+    await drawComposer([busy()]);
+    expect(rows().map((one) => one.getAttribute("aria-label"))).toEqual([
+      "1: Message one",
+      "2: Message two",
+      "3: Message three",
+    ]);
+    expect(rows()[0]).toHaveTextContent("Next:");
+    expect(rows()[1]).not.toHaveTextContent("Next:");
+  });
+
+  it("sends one now, or takes it off", async () => {
+    const { user } = await drawComposer([busy()]);
+    await press(user, "Send now: Message two");
+    await press(user, "Remove: Message three");
+    expect(ops()).toEqual([
+      { op: "sendNow", id: "two" },
+      { op: "remove", id: "three" },
+    ]);
+  });
+
+  it("moves one with Alt and the arrows", async () => {
+    const { user } = await drawComposer([busy()]);
+    act(() => rows()[0].focus());
+    await user.keyboard("{Alt>}{ArrowDown}{/Alt}");
+    expect(ops()).toEqual([{ op: "move", id: "one", beforeId: "three" }]);
+    await queueIs("two", "one", "three");
+    expect(rows()[1]).toHaveFocus();
+    await user.keyboard("{Alt>}{ArrowDown}{/Alt}");
+    expect(ops().at(-1)).toEqual({
+      op: "move",
+      id: "one",
+      beforeId: undefined,
+    });
+    await user.keyboard("{Alt>}{ArrowUp}{/Alt}");
+    expect(ops().at(-1)).toEqual({ op: "move", id: "one", beforeId: "two" });
+    await queueIs("one", "two", "three");
+    const { length } = ops();
+    await user.keyboard("{Alt>}{ArrowUp}{/Alt}");
+    expect(ops()).toHaveLength(length);
+  });
+
+  it("walks the rows with the arrows alone", async () => {
+    const { user } = await drawComposer([busy()]);
+    act(() => rows()[0].focus());
+    await user.keyboard("{ArrowDown}{ArrowDown}{ArrowUp}");
+    expect(rows()[1]).toHaveFocus();
+    expect(ops()).toEqual([]);
+  });
+
+  it("keeps focus on the same button of the next row", async () => {
+    const { user } = await drawComposer([busy()]);
+    await press(user, "Remove: Message two");
+    await queueIs("one", "three");
+    expect(button("Remove: Message three")).toHaveFocus();
+    await press(user, "Remove: Message three");
+    await queueIs("one");
+    expect(box()).toHaveFocus();
+  });
+
+  it("goes to the box when the only message goes", async () => {
+    const { user } = await drawComposer([busy({ queue: [QUEUE[0]] })]);
+    await press(user, "Remove: Message one");
+    await queueIs();
+    expect(box()).toHaveFocus();
+  });
+
+  it("leaves focus alone when another row goes", async () => {
+    const { user } = await drawComposer([busy()]);
+    await user.click(button("Remove: Message one"));
+    // By way of the page: the list hears of a focus that left, not of where it went.
+    await user.click(document.body);
+    await user.click(button("Attach files"));
+    await queueIs("two", "three");
+    expect(button("Attach files")).toHaveFocus();
+  });
+
+  it("names a message without text by what goes along", async () => {
+    const bare = queued("one", "");
+    bare.prompt.attachments = [attachment("shot")];
+    await drawComposer([busy({ queue: [bare] })]);
+    expect(rows()[0]).toHaveTextContent("shot.png");
+  });
+
+  it("says why it waits, and goes on", async () => {
+    const { user } = await drawComposer([
+      busy({ phase: "idle", turns: [turn("t1")], paused: "limit" }),
+    ]);
+    expect(
+      screen.getByText("The queue waits because the agent hit a usage limit."),
+    ).toBeVisible();
+    await press(user, "Resume queue");
+    expect(ops()).toEqual([{ op: "resume" }]);
+  });
+
+  it("says when it goes on while a stopped turn ends", async () => {
+    await drawComposer([busy({ phase: "stopping" })]);
+    expect(
+      screen.getByText("Sends when the stopped turn has ended."),
+    ).toBeVisible();
+  });
+});
+
+describe("editing a queued message", () => {
+  async function edit(change = {}) {
+    const drawn = await drawComposer([busy(change)]);
+    await drawn.user.type(box(), "Mine");
+    await press(drawn.user, "Edit: Message two");
+    return drawn;
+  }
+
+  it("puts it in the box and saves it", async () => {
+    const { user } = await edit();
+    expect(box()).toHaveValue("Message two");
+    expect(box()).toHaveFocus();
+    expect(unsent()).toEqual(["Mine"]);
+    expect(screen.getByText("Editing the queued message")).toBeVisible();
+    expect(rows()[1]).toHaveTextContent("In the box");
+    await user.type(box(), "!{Enter}");
+    expect(ops()).toEqual([
+      {
+        op: "edit",
+        id: "two",
+        prompt: {
+          text: "Message two!",
+          attachments: [],
+          comments: [],
+          context: [],
+        },
+        draftId: expect.any(String),
+      },
+    ]);
+    await answer("changeQueue");
+    expect(box()).toHaveValue("");
+    expect(unsent()).toEqual(["Mine"]);
+  });
+
+  it.each(["Escape", "Cancel"])("%s drops the change", async (way) => {
+    const { user } = await edit();
+    await user.type(box(), "!");
+    if (way === "Escape") await user.keyboard("{Escape}");
+    else await press(user, "Cancel");
+    expect(box()).toHaveValue("");
+    expect(unsent()).toEqual(["Mine"]);
+    expect(rows()[1]).not.toHaveTextContent("Edit not saved");
+    expect(ops()).toEqual([]);
+  });
+
+  it("stays in the box when it can't be saved", async () => {
+    const { user } = await edit();
+    await user.type(box(), "!{Enter}");
+    await refuse("changeQueue");
+    expect(box()).toHaveValue("Message two!");
+  });
+
+  it.each(["{Enter}", "{Escape}", "Close"])(
+    "goes above the box with %s when the message was sent meanwhile",
+    async (way) => {
+      const { user } = await edit();
+      await user.type(box(), "!");
+      await queueIs("three");
+      expect(box()).toHaveValue("Message two!");
+      expect(screen.getByText(/^This message left the queue/)).toBeVisible();
+      if (way.startsWith("{")) await user.keyboard(way);
+      else await press(user, way);
+      expect(box()).toHaveValue("");
+      expect(unsent()).toEqual(["Mine", "Message two!"]);
+      expect(notice()).toMatch(/sent before you saved this change/);
+      expect(sent("sendToSession")).toEqual([]);
+      expect(ops()).toEqual([]);
+    },
+  );
+
+  it("keeps the change when another one is edited", async () => {
+    const { user } = await edit();
+    await user.type(box(), "!");
+    await press(user, "Edit: Message three");
+    expect(box()).toHaveValue("Message three");
+    expect(rows()[1]).toHaveTextContent("Edit not saved");
+    expect(rows()[0]).not.toHaveTextContent("Edit not saved");
+    await press(user, "Edit: Message two");
+    expect(box()).toHaveValue("Message two!");
+    // It was only looked at.
+    expect(rows()[2]).not.toHaveTextContent("Edit not saved");
+  });
+
+  it("is still in the box after a visit to another session", async () => {
+    const drawn = await drawComposer([busy(), session("b")]);
+    await press(drawn.user, "Edit: Message two");
+    await drawn.user.type(box(), "!");
+    await show(session("b"));
+    expect(box()).toHaveValue("");
+    await show(busy());
+    expect(box()).toHaveValue("Message two!");
+    await drawn.user.type(box(), "{Enter}");
+    expect(ops()).toMatchObject([
+      { op: "edit", id: "two", prompt: { text: "Message two!" } },
+    ]);
+  });
+
+  it("gives back a change left behind when its message is sent", async () => {
+    const { user } = await edit();
+    await user.type(box(), "!");
+    await press(user, "Edit: Message three");
+    await queueIs("one", "three");
+    expect(box()).toHaveValue("Message three");
+    expect(unsent()).toEqual(["Mine", "Message two!"]);
+  });
+
+  it("drops the change with a message that is removed", async () => {
+    const { user } = await edit();
+    await user.type(box(), "!");
+    await press(user, "Edit: Message three");
+    await press(user, "Remove: Message two");
+    await answer("changeQueue");
+    await queueIs("one", "three");
+    expect(unsent()).toEqual(["Mine"]);
+  });
+
+  it("takes no change while it is saved", async () => {
+    const { user } = await edit();
+    await user.type(box(), "!{Enter}");
+    await user.type(box(), "?{Escape}");
+    await press(user, "Edit: Message three");
+    expect(box()).toHaveValue("Message two!");
+    expect(notice()).toMatch(/The message is being saved.$/);
+    await answer("changeQueue");
+    expect(box()).toHaveValue("");
+    expect(ops()).toHaveLength(1);
+  });
+
+  it("saves though a request closed meanwhile", async () => {
+    const { user } = await edit({ phase: "waiting", requests: [approval()] });
+    await happens("a", {
+      kind: "requestClosed",
+      requestId: "ask-1",
+      by: "agent",
+    });
+    await user.type(box(), "!{Enter}");
+    expect(ops()).toHaveLength(1);
+  });
+
+  it("gives nothing back of an unchanged one that was sent", async () => {
+    const { user } = await edit();
+    await queueIs("three");
+    await user.keyboard("{Enter}");
+    expect(box()).toHaveValue("");
+    expect(unsent()).toEqual(["Mine"]);
+  });
+
+  it("comes before a request: Enter saves", async () => {
+    const { user } = await edit({ phase: "waiting", requests: [approval()] });
+    await user.type(box(), "{Enter}");
+    expect(sent("replyToRequest")).toEqual([]);
+    expect(ops()).toHaveLength(1);
+  });
+});
+
+describe("a plan that is ready", () => {
+  it("goes on in a new worktree from the current branch", async () => {
+    const { user } = await drawComposer([planSession("a")]);
+    expect(screen.getByText("Happy with it?")).toBeVisible();
+    expect(
+      screen.getByText("Claude keeps this conversation and starts editing."),
+    ).toBeVisible();
+    expect(screen.getByText("On a new branch from main.")).toBeVisible();
+    await press(user, "Start editing");
+    expect(sent("startEditingSession")).toEqual([
+      ["a", { mode: "worktree", from: "main" }, undefined],
+    ]);
+    await answer("startEditingSession");
+    expect(box()).toHaveFocus();
+  });
+
+  const messages = () =>
+    sent("sendToSession").map(
+      ([, prompt]) => (prompt as { text: string }).text,
+    );
+
+  it("says to go ahead once it can, and not when it can't", async () => {
+    const { user } = await drawComposer([planSession("a")]);
+    await press(user, "Start editing");
+    expect(messages()).toEqual([]);
+    await refuse("startEditingSession");
+    expect(messages()).toEqual([]);
+    expect(box()).toHaveValue("");
+    await press(user, "Start editing");
+    await answer("startEditingSession");
+    expect(messages()).toEqual(["Go ahead with the plan."]);
+  });
+
+  it("sends what is in the box instead", async () => {
+    const { user } = await drawComposer([planSession("a")]);
+    await user.type(box(), "Only the first step");
+    await press(user, "Start editing and send");
+    await refuse("startEditingSession");
+    expect(box()).toHaveValue("Only the first step");
+    await press(user, "Start editing and send");
+    await answer("startEditingSession");
+    expect(messages()).toEqual(["Only the first step"]);
+  });
+
+  it("leaves focus in another field of the page", async () => {
+    const { user } = await drawComposer([planSession("a")]);
+    const field = document.body.appendChild(document.createElement("input"));
+    await press(user, "Start editing");
+    await user.click(field);
+    await answer("startEditingSession");
+    expect(field).toHaveFocus();
+    field.remove();
+  });
+
+  it("says of the agent's notes only those on what it does unasked", async () => {
+    fake.answers.agentCapabilities = able({
+      notes: [
+        "editFreely",
+        "approvals",
+        "somethingNew",
+        "askAll",
+        "auto",
+        "rewind",
+        "fork",
+        "cost",
+        "limits",
+        "toolOutput",
+        "firstCommand",
+      ].map((feature) => ({ feature, text: `About ${feature}.` })),
+    });
+    await drawComposer([planSession("a")]);
+    const bar = screen.getByRole("group", { name: "The plan is ready" });
+    const said = within(bar)
+      .getAllByText(/^About /)
+      .map((one) => one.textContent);
+    expect(said).toEqual([
+      "About editFreely.",
+      "About approvals.",
+      "About somethingNew.",
+    ]);
+  });
+
+  it("says why it waits, on each of its buttons", async () => {
+    const { user } = await drawComposer([planSession("a")]);
+    await press(user, "Start editing");
+    for (const name of ["Start editing", "Where to edit", "Use another agent"])
+      expect(button(name)).toHaveAccessibleDescription(/moving to Edit/);
+    expect(button("Start editing")).toHaveFocus();
+  });
+
+  it("goes on with another agent, or in the checkout", async () => {
+    const { user } = await drawComposer([planSession("a")]);
+    await pickIn(user, "Use another agent", "Codex");
+    await refuse("startEditingSession");
+    await pickIn(user, "Where to edit", "In my current checkout");
+    expect(sent("startEditingSession").map(([, ...rest]) => rest)).toEqual([
+      [{ mode: "worktree", from: "main" }, "codex"],
+      [{ mode: "checkout" }, undefined],
+    ]);
+  });
+
+  it("leaves focus alone in another session", async () => {
+    const other = session("b");
+    const { user } = await drawComposer([planSession("a"), other]);
+    await press(user, "Start editing");
+    await show(other);
+    act(() => button("Attach files").focus());
+    await answer("startEditingSession");
+    expect(button("Attach files")).toHaveFocus();
+  });
+
+  it.each<[string, Snapshot]>([
+    ["a session that edits", planSession("a", { record: { access: "edit" } })],
+    ["a running one", planSession("a", { phase: "running" })],
+    [
+      "one with a request",
+      planSession("a", { requests: [approval({ takesFeedback: false })] }),
+    ],
+    [
+      "a draft",
+      planSession("a", {
+        turns: [turn("t1", { access: "plan", items: [plan("draft")] })],
+      }),
+    ],
+    [
+      "a plan that isn't in the newest turn",
+      planSession("a", {
+        turns: [
+          turn("t1", { access: "plan", items: [plan("ready")] }),
+          turn("t2", { access: "plan" }),
+        ],
+      }),
+    ],
+  ])("isn't offered for %s", async (_, open) => {
+    await drawComposer([open]);
+    expect(noButton("Start editing")).toBe(true);
+  });
+
+  describe("in a session that has its own folder", () => {
+    const placed = (mode: "worktree" | "checkout") =>
+      planSession("a", {
+        record: {
+          workspace:
+            mode === "worktree"
+              ? worktree("a")
+              : { mode, path: REPO, branch: "", base: "b" },
+        },
+      });
+
+    it.each([
+      ["worktree", "In this session's worktree, on gd/session/a."],
+      ["checkout", "In your current checkout."],
+    ] as const)("goes on there: %s", async (mode, words) => {
+      const { user } = await drawComposer([placed(mode)]);
+      expect(screen.getByText(words)).toBeVisible();
+      expect(noButton("Where to edit")).toBe(true);
+      await press(user, "Start editing");
+      expect(sent("startEditingSession")).toEqual([
+        ["a", { mode: "none" }, undefined],
+      ]);
+      await answer("startEditingSession");
+      expect(messages()).toEqual(["Go ahead with the plan."]);
+    });
+
+    it("goes on there with another agent too", async () => {
+      const { user } = await drawComposer([placed("worktree")]);
+      await pickIn(user, "Use another agent", "Codex");
+      expect(sent("startEditingSession")).toEqual([
+        ["a", { mode: "none" }, "codex"],
+      ]);
+    });
+  });
+
+  it("is offered again once a later turn was gone back past", async () => {
+    await drawComposer([
+      planSession("a", {
+        turns: [
+          turn("t1", { access: "plan", items: [plan("ready")] }),
+          turn("t2", { access: "plan", hidden: true }),
+        ],
+      }),
+    ]);
+    expect(button("Start editing")).toBeVisible();
+  });
+});
+
+it("shows how much of the conversation the agent has room for", async () => {
+  await drawComposer([
+    session("a", { meter: { context: { used: 76_000, window: 200_000 } } }),
+    session("b"),
+  ]);
+  expect(
+    screen.getByText(
+      "38% of the agent's memory for this conversation is used.",
+    ),
+  ).toBeInTheDocument();
+  await show(session("b"));
+  expect(screen.queryByText(/of the agent's memory/)).toBeNull();
+});
+
+describe("a folder that is only partly there", () => {
+  const cut = (removingBy?: RemovingBy) =>
+    session("a", { record: { removingSince: 1, removingBy } });
+
+  it.each<[RemovingBy | undefined, string]>([
+    ["keep", "Keep stopped half way. Choose Keep again to finish."],
+    [
+      "discard",
+      "Discard stopped half way. Keep saves the committed work on the branch and deletes the rest.",
+    ],
+    ["resume", "Resume stopped half way. Choose Resume again to finish."],
+    [
+      "halfGone",
+      "This session's folder is only partly there. Choose Resume to restore it.",
+    ],
+    [
+      "unknown",
+      "This session's folder is only partly there. Choose Keep, Resume or Discard.",
+    ],
+    [
+      undefined,
+      "This session's folder is only partly there. Choose Keep, Resume or Discard.",
+    ],
+  ])("locks the box and says why (%s)", async (by, why) => {
+    const { user } = await drawComposer([cut(by)]);
+    expect(screen.getByText(why)).toBeVisible();
+    expect(box()).toHaveAttribute("readonly");
+    expect(box()).toHaveAccessibleDescription(why);
+    expect(noButton("Send")).toBe(true);
+    await user.type(box(), "Go on{Enter}");
+    expect(sent("sendToSession")).toEqual([]);
+  });
+
+  it("says that it runs, not that it stopped, while the engine is at it", async () => {
+    await drawComposer([session("a")]);
+    const WHY = /^Keep stopped half way/;
+    const RUNS = "This session is being kept.";
+    const mark = (removingSince: number | undefined, busy: boolean) =>
+      act(() =>
+        useAgentStore.setState((s) => ({
+          busy: (busy ? { a: "keep" } : {}) as typeof s.busy,
+          summaries: {
+            a: { ...s.summaries.a, removingSince, removingBy: "keep" },
+          },
+        })),
+      );
+    const says = (text: string | RegExp | null) => {
+      for (const one of [WHY, RUNS])
+        if (one === text) expect(screen.getByText(one)).toBeVisible();
+        else expect(screen.queryByText(one)).toBeNull();
+      if (text !== null) expect(box()).toHaveAttribute("readonly");
+    };
+    mark(1, true);
+    says(RUNS);
+    mark(1, false);
+    says(WHY);
+    mark(2, true);
+    says(RUNS);
+    // Left and shown again meanwhile.
+    await showNew();
+    await show(session("a"));
+    says(RUNS);
+    // The page that asked for it is gone, as after a reload.
+    mark(2, false);
+    act(() =>
+      useAgentStore.setState((s) => ({
+        summaries: { a: { ...s.summaries.a, phase: "committing" } },
+      })),
+    );
+    says(RUNS);
+    mark(undefined, false);
+    says(null);
+  });
+});
+
+describe("after a restart", () => {
+  const open = () =>
+    busy({
+      phase: "idle",
+      turns: [turn("t1", { outcome: "interrupted" })],
+      paused: "restart",
+    });
+
+  it("offers to continue beside the paused queue", async () => {
+    const { user } = await drawComposer([open()]);
+    expect(
+      screen.getByText("The queue waits because GitDesktop restarted."),
+    ).toBeVisible();
+    await press(user, "Continue");
+    expect(sent("continueSession")).toEqual([["a"]]);
+  });
+
+  it("moves focus to the box when the strip it was on goes", async () => {
+    const { user } = await drawComposer([
+      busy({ paused: "failed", capabilities: able() }),
+    ]);
+    await press(user, "Resume queue");
+    await happens("a", { kind: "queueChanged", queue: QUEUE });
+    expect(noButton("Resume queue")).toBe(true);
+    expect(box()).toHaveFocus();
+  });
+});

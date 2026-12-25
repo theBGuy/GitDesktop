@@ -559,6 +559,27 @@ describe("HiddenTabWatchers: list and focus events", () => {
     expect(statusCalls(A.path)).toBe(1);
   });
 
+  it("a tab moved off its Git folder is watched on the checkout, its boundary unchanged", async () => {
+    const GIT = "C:/R/proj/.bare";
+    const CHECKOUT = "C:/R/proj/main";
+    seed([A, { identity: GIT, path: GIT, name: ".bare" }]);
+    h.identity.set(CHECKOUT, GIT);
+    const { store, marks } = await setup();
+    await advance(2_000);
+    expect(statusCalls(GIT)).toBe(1);
+    const boundary = marks.getTabBoundary(GIT);
+    expect(boundary?.at).toBe(T0);
+    await act(async () => {
+      await store.healRepoTab({ path: CHECKOUT, name: "main" });
+    });
+    await advance(2_000);
+    expect(statusCalls(CHECKOUT)).toBe(1);
+    expect(marks.getTabBoundary(GIT)).toEqual(boundary);
+    await advance(31_000);
+    expect(statusCalls(GIT)).toBe(1);
+    expect(statusCalls(CHECKOUT)).toBe(2);
+  });
+
   it("a reorder across the cap swaps which tab is watched", async () => {
     const list = tabs(9);
     seed(list);

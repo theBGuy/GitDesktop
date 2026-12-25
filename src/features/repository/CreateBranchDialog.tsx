@@ -34,8 +34,8 @@ import { useCreateBranch } from "@/lib/git/queries";
 import { refNameWarning, sanitizeRefName } from "@/lib/git/ref-name";
 import type { FileEntry } from "@/lib/git/types";
 import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
-import { toastError } from "@/lib/toast";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import {
   BaseBranchCombobox,
@@ -190,7 +190,7 @@ export function CreateBranchDialog({
           onOpenChange(false);
         }
       } catch (e) {
-        toastError(e);
+        toastErrorFrom(repoPath, e);
       }
     },
   });

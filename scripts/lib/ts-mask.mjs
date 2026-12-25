@@ -200,16 +200,23 @@ export function maskNonCode(src, jsx) {
     const name = /^[\w$.:-]*/.exec(src.slice(i))[0];
     i += name.length;
     if (name && /^\s*(,|extends\b)/.test(src.slice(i))) return start + 1;
-    // Type arguments on the tag (`<Select<Item, true>`); an arrow's `=>` inside
-    // them is not a closing angle.
+    // Type arguments on the tag (`<Select<Item, true>`), their strings and
+    // comments blanked; an arrow's `=>` inside them is not a closing angle.
     if (name && src[i] === "<") {
       let depth = 0;
-      for (; i < src.length; i++) {
-        if (src[i] === "<") depth++;
-        else if (src[i] === ">" && src[i - 1] !== "=" && --depth === 0) break;
+      while (i < src.length) {
+        i = skipGap(i);
+        const c = src[i];
+        if (c === '"' || c === "'") i = quoted(i, false);
+        else if (c === "`") i = template(i);
+        else {
+          if (c === "<") depth++;
+          else if (c === ">" && src[i - 1] !== "=") depth--;
+          i++;
+          if (depth === 0) break;
+        }
       }
       if (depth !== 0) return fail("unreadable JSX type arguments", start);
-      i++;
     }
     // Attributes, then `/>` or `>`; a fragment has no name and no attributes.
     for (;;) {

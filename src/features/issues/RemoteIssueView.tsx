@@ -30,6 +30,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  PlanIssueButton,
+  SolveIssueButton,
+} from "@/features/agent/entry/IssueButtons";
 import { CommentComposer } from "@/features/conversations/CommentComposer";
 import {
   DegradedListNotice,
@@ -57,6 +61,7 @@ import {
 } from "@/features/conversations/Thread";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
+import { useTimelineReferences } from "@/features/conversations/useTimelineReferences";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import { useFindScope } from "@/features/find/use-find-scope";
 import {
@@ -156,7 +161,7 @@ import { openExternalUrl } from "@/lib/open-external-url";
 import { lensKey, useRepoLens } from "@/lib/repo-lens/queries";
 import { useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
-import { refuseIfSwitched, repoNameFromPath } from "@/lib/stores/notifications";
+import { refuseIfSwitched } from "@/lib/stores/notifications";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
@@ -166,9 +171,7 @@ import { useKeyedEntityState } from "@/lib/use-keyed-entity-state";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
-import { PlanIssueButton } from "../plan/PlanIssueButton";
 import { readAnswered } from "../pulls/pr-section-answered";
-import { SolveIssueButton } from "../sessions/SolveIssueButton";
 import { IssueSubIssues } from "./IssueRelations";
 import {
   DeleteIssueDialog,
@@ -388,10 +391,7 @@ export function RemoteIssueView({
   // Either direction would be a guess while the lock state is unknown.
   const lockUnknownSuffix = lockSuffix || " — couldn't check lock state";
   const selectIssue = useUiStore((s) => s.selectIssue);
-  const selectIssueWithAlign = useUiStore((s) => s.selectIssueWithAlign);
-  const markLinkHop = useUiStore((s) => s.markLinkHop);
-  const openPr = useUiStore((s) => s.openPr);
-  const repoName = useUiStore((s) => s.repoName);
+  const timelineReferences = useTimelineReferences(repoPath);
   const liveRepoPath = useUiStore((s) => s.repoPath);
   const selectedIssue = useUiStore((s) => s.selectedIssue);
   const setPendingIssueDraft = useUiStore((s) => s.setPendingIssueDraft);
@@ -780,13 +780,14 @@ export function RemoteIssueView({
             <PlanIssueButton
               title=""
               body=""
+              comments={[]}
               disabledReason={ISSUE_SWITCH_LOADING_REASON}
             />
             {rowOpen && (
               <SolveIssueButton
-                repoPath={repoPath}
                 title=""
                 body=""
+                comments={[]}
                 disabledReason={ISSUE_SWITCH_LOADING_REASON}
               />
             )}
@@ -1215,29 +1216,6 @@ export function RemoteIssueView({
     });
   }
 
-  /** Drill into a PR/issue a timeline reference row points at. The bare number it
-   *  hands over resolves under the CURRENT lens, so the call site wires this only
-   *  under the origin lens (see the lens note on `onOpenRef` there). Each arm is the
-   *  navigation its own surface uses (Development panel / related issues). */
-  function openRef(kind: "pr" | "issue", refNumber: number) {
-    if (kind === "pr") {
-      // The store's navigator, so the Pulls list aligns its state tab with
-      // the referenced PR's real state — a timeline reference points at merged
-      // and closed ones as often as open ones. No lens write: this handler is
-      // wired only under the origin lens, which is the lens the number came from.
-      openPr({
-        kind: "remote",
-        repoPath,
-        repoName: repoName ?? repoNameFromPath(repoPath),
-        ref: String(refNumber),
-        section: null,
-      });
-      return;
-    }
-    markLinkHop();
-    selectIssueWithAlign({ kind: "remote", id: String(refNumber) });
-  }
-
   /** Clear the selection only while it still points at this issue under the
    *  lens the write fired on (`firedUnder`, a pre-await read of the lens
    *  cache) — the write can settle after the user selected another issue or
@@ -1443,16 +1421,7 @@ export function RemoteIssueView({
           key={`event-${i}`}
           event={ev}
           ghHost={ghHost}
-          // `ForgeStatus.repo` is the ORIGIN slug, so a chip's same-repo verdict is
-          // only trustworthy under the origin lens: off it, a ref living in the fork
-          // matches the slug while the drill-in resolves against the upstream repo
-          // and lands on a different entity. BOTH props gate on the lens — the
-          // handler so off-lens refs are inert, and selfRepo so they keep their
-          // explicit owner/name prefix instead of reading as this repo's number.
-          onOpenRef={lens === "origin" ? openRef : undefined}
-          selfRepo={
-            lens === "origin" ? (forge.data?.repo ?? undefined) : undefined
-          }
+          references={timelineReferences}
           provider={forge.data?.provider}
         />
       ),
@@ -1562,13 +1531,18 @@ export function RemoteIssueView({
             <PlanIssueButton
               title={issue.title}
               body={issue.body}
+              comments={issue.comments}
+              number={number}
+              lens={lens}
               disabledReason={staleReason}
             />
             {isOpen && (
               <SolveIssueButton
-                repoPath={repoPath}
                 title={issue.title}
                 body={issue.body}
+                comments={issue.comments}
+                number={number}
+                lens={lens}
                 disabledReason={staleReason}
               />
             )}

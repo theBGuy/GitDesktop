@@ -2,8 +2,8 @@ import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useCallback } from "react";
 import { toast } from "sonner";
-import { usePlanStore } from "@/features/plan/store";
-import { useResearchStore } from "@/features/research/store";
+import { relocateRepo } from "@/features/agent/store";
+import { knownAiShown } from "@/features/agent/store/ai-shown";
 import { track } from "@/lib/analytics";
 import { presentError } from "@/lib/error-summary";
 import { validateRepo } from "@/lib/git/api";
@@ -49,6 +49,26 @@ import { toastComposedError, toastError } from "@/lib/toast";
 import { createOpenClaims } from "./open-claims";
 import { settleWithin } from "./repo-shell-budget";
 import { warmRepoShell } from "./repo-shell-prefetch";
+
+/** Counts the sessions of a moved repository that didn't follow. The backend gives no
+ *  reason: another window can hold them, or their files couldn't be written. */
+function sayLeftBehind({ length }: string[]) {
+  if (length === 0 || !knownAiShown()) return;
+  toast.info(
+    length === 1
+      ? "1 agent session still points at the old folder. It may be open in another window."
+      : `${length} agent sessions still point at the old folder. They may be open in another window.`,
+  );
+}
+
+function sayNotRelocated(error: unknown) {
+  if (!knownAiShown()) return;
+  toastComposedError({
+    title: "Agent sessions couldn't be pointed at the new folder.",
+    errors: [error],
+    description: presentError(error).summary,
+  });
+}
 
 /** How long a recents redirect waits for the record re-read, so a landing write
  *  queued behind a slow git read holds the click for no longer; the re-read
@@ -128,10 +148,14 @@ export const reserveRepoOpenOrder = () => {
 export type RepoOpenPlace = ReturnType<typeof reserveRepoOpenOrder>;
 
 // The store's cross-repo landings hold on this (src/lib can't import it). Below
-// `openClaims`, which it closes over; the module-level client is the app's. It
-// claims without capturing: a navigator captures its departure in its own plan.
-registerRepoShellWarmup((root) => {
-  const stillCurrent = openClaims.claim();
+// `openClaims`, which it closes over; the module-level client is the app's. The
+// departure a `place` captures goes unread: a navigator captures its own in its plan.
+// A place that no longer stands answers a check that fails, never null, which means
+// "no provider" and lands at once.
+registerRepoShellWarmup((root, place) => {
+  const stillCurrent = place ? place.claim() : openClaims.claim();
+  if (stillCurrent === null)
+    return { settled: Promise.resolve(), stillCurrent: () => false };
   return { settled: warmRepoShell(appQueryClient, root), stillCurrent };
 });
 
@@ -359,11 +383,12 @@ export function useOpenRepoByPath() {
         void queryClient
           .resetQueries({ queryKey: scriptsKeys.config })
           .catch(() => undefined);
-        // The plan/research stores hydrate once at startup, so their live runs
-        // still carry the old path — repoint them, or the sidebar loses them and
-        // their debounced autosave writes the pre-migration paths back to disk.
-        usePlanStore.getState().relocateRepoPath(oldPath, info.root);
-        useResearchStore.getState().relocateRepoPath(oldPath, info.root);
+        // Agent sessions, and the unsent message with them. Not awaited: the
+        // backend can be busy with other sessions, and the open doesn't need it.
+        void relocateRepo(oldPath, info.root).then(
+          sayLeftBehind,
+          sayNotRelocated,
+        );
         await recordOpenAndTrack(info, "relocate", stillCurrent);
       } catch (e) {
         if (isAppError(e) && e.kind === "notARepo") {

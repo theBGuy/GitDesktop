@@ -1,0 +1,3090 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { SessionSummary, SummaryEvent } from "@/features/agent/contract";
+import type { Draft, StartChoices } from "@/features/agent/store";
+import { worktreeRemoveRefusalError } from "@/lib/git/worktree";
+import { running } from "./fixtures/agent/session-turns";
+import { attachment, comment, issueBlock } from "./fixtures/agent/sessions";
+import {
+  callsOf,
+  channelOf,
+  emit,
+  fake,
+  loadList,
+  loadPage,
+  openOn,
+  type Page,
+  settle,
+  unloadPage,
+} from "./fixtures/agent/store-harness";
+import {
+  asking,
+  NO_WORKSPACE,
+  OTHER_REPO,
+  REPO,
+  summary,
+  working,
+} from "./fixtures/agent/summaries";
+
+const { shells, refusal, toasts, gitStatus, gitOpState } = vi.hoisted(() => ({
+  gitStatus: vi.fn(),
+  gitOpState: vi.fn(),
+  shells: { releaseFolder: vi.fn(), endSessionShell: vi.fn() },
+  refusal: vi.fn(),
+  toasts: {
+    error: vi.fn(),
+    composed: vi.fn(),
+    plain: vi.fn(),
+    success: vi.fn(),
+    info: vi.fn(),
+  },
+}));
+vi.mock(
+  "@/features/agent/api",
+  async () => (await import("./fixtures/agent/store-harness")).fakeApi,
+);
+vi.mock("@/features/agent/agentNumber", () => ({
+  useAgentNumbers: { getState: () => ({ ensure: () => undefined }) },
+}));
+vi.mock("@/features/terminal/session-shells", () => shells);
+vi.mock("@/lib/stores/worktree-removal", () => ({
+  certainRemoveRefusal: refusal,
+}));
+vi.mock("@/lib/git/api", async (original) => ({
+  ...(await original<typeof import("@/lib/git/api")>()),
+  gitStatus,
+  gitOpState,
+}));
+vi.mock("@/lib/hotkeys/binding", async (original) => ({
+  ...(await original<typeof import("@/lib/hotkeys/binding")>()),
+  isWindows: true,
+}));
+vi.mock("@/lib/toast", () => ({
+  toastError: toasts.error,
+  toastComposedError: toasts.composed,
+}));
+vi.mock("sonner", () => ({
+  toast: {
+    error: toasts.plain,
+    success: toasts.success,
+    info: toasts.info,
+  },
+}));
+
+const NO_OPERATION = {
+  merging: false,
+  rebasing: false,
+  cherryPicking: false,
+  reverting: false,
+};
+
+/** What stopped, ran and was let go of, in order. */
+const order = (): string[] =>
+  fake.log.filter((line) => !/^open|watch/.test(line));
+
+beforeEach(async () => {
+  await unloadPage();
+  localStorage.clear();
+  vi.clearAllMocks();
+  refusal.mockResolvedValue(null);
+  gitStatus.mockImplementation(async (folder: string) => ({
+    branch: { name: `gd/session/${folder.split("/").at(-1)}` },
+    entries: [],
+  }));
+  gitOpState.mockResolvedValue(NO_OPERATION);
+  shells.endSessionShell.mockImplementation(async () => {
+    fake.log.push("end shell");
+  });
+  shells.releaseFolder.mockImplementation(async (folder: string) => {
+    fake.log.push(`release ${folder}`);
+    return {
+      forget: async () => void fake.log.push("forget"),
+      done: () => void fake.log.push("done"),
+    };
+  });
+});
+afterEach(() => vi.useRealTimers());
+
+const CHOICES: StartChoices = {
+  access: "edit",
+  permission: "editFreely",
+  agent: "claude",
+  model: "",
+  effort: "",
+  isolation: "host",
+  workspace: { mode: "worktree", from: "main" },
+  mcpServers: null,
+};
+const NEW = `new:${REPO}`;
+const DONE = { now: [], nextTurn: [] };
+
+/** The texts above a box. */
+const waiting = (page: Page, key: string) =>
+  page.get().drafts[key]?.unsent?.map(({ text }) => text);
+const rowId = (page: Page, key: string) =>
+  page.get().drafts[key]?.unsent?.at(-1)?.id ?? "";
+
+/** Answers the prompt with `ok` and lists what was asked. */
+const DISCARDED = { branchCleanup: "deleted", folderStayed: null };
+
+/** What a look answers without an ignored file, and what is handed over of it. */
+const NOTHING_THERE = { names: [], more: 0, key: "" };
+const NONE = { names: [], key: "" };
+
+const STAYS =
+  "This session or its folder changed after you were asked, so it wasn't discarded.";
+const ONE_STAYED =
+  "1 other session stayed, because it or its folder changed after you were asked.";
+
+/** What a question that comes back begins with. */
+const AGAIN = {
+  session:
+    "This session or its folder changed after you were asked, so nothing was deleted yet. ",
+  talk: "This changed after you were asked, so nothing was deleted yet. ",
+  files:
+    "Files that Git ignores changed after you were asked, so nothing was deleted yet. ",
+};
+
+const CHANGED = {
+  kind: "agentSession",
+  code: "changedSince",
+  message: "Another turn came.",
+};
+
+function answerPrompts(page: Page, ok: boolean, meanwhile?: () => unknown) {
+  const asked: string[] = [];
+  page.useConfirm.setState({
+    ask: async ({ title, body }) => {
+      asked.push(`${title} ${body}`);
+      await meanwhile?.();
+      return ok;
+    },
+  });
+  return asked;
+}
+
+describe("start", () => {
+  it("empties the box, creates one session and selects it", async () => {
+    const page = await loadList([]);
+    page.get().setDraft(NEW, {
+      text: "Fix it",
+      attachments: [attachment("a1")],
+      comments: [comment(1)],
+      context: [issueBlock("42")],
+      start: { model: "opus" },
+    });
+    const draftId = page.draftIdOf(NEW);
+    const started = page.actions.start(REPO, CHOICES);
+    expect(page.get().drafts[NEW]).toMatchObject({
+      id: draftId,
+      text: "",
+      attachments: [],
+      start: { model: "opus" },
+    });
+    expect(page.get().starting).toEqual({ [REPO]: true });
+    page.get().setDraft(NEW, { text: "Next thing" });
+    // One at a time for a repository.
+    expect(await page.actions.start(REPO, CHOICES)).toBe(false);
+    expect(page.get().drafts[NEW].text).toBe("Next thing");
+    const [create, ...more] = callsOf("createSession");
+    expect(more).toEqual([]);
+    expect(create.args[0]).toEqual({
+      ...CHOICES,
+      repoPath: REPO,
+      prompt: {
+        text: "Fix it",
+        attachments: [attachment("a1")],
+        comments: [comment(1)],
+        context: [issueBlock("42")],
+      },
+      links: [{ type: "issue", ref: "42", title: "Issue 42" }],
+      groupId: undefined,
+      draftId,
+    });
+    await create.resolve("new-1");
+    expect(await started).toBe(true);
+    expect(page.get()).toMatchObject({ activeId: "new-1", starting: {} });
+  });
+
+  it("sends the text it is given, and gives back what was typed", async () => {
+    const page = await loadList();
+    page.get().setDraft(NEW, { text: "/fix cart" });
+    page.get().setDraft("a", { text: "/fix tax" });
+    void page.actions.start(REPO, CHOICES, "Fix the cart.");
+    void page.actions.send("a", "Fix the tax.");
+    const [create] = callsOf("createSession");
+    const [sent] = callsOf("sendToSession");
+    expect(create.args[0]).toMatchObject({ prompt: { text: "Fix the cart." } });
+    expect(sent.args[1]).toMatchObject({ text: "Fix the tax." });
+    await create.reject();
+    await sent.reject();
+    expect(waiting(page, NEW)).toEqual(["/fix cart"]);
+    expect(waiting(page, "a")).toEqual(["/fix tax"]);
+    const again = [
+      page.actions.startAgain(REPO, CHOICES, rowId(page, NEW)),
+      page.actions.sendAgain("a", "steer", rowId(page, "a")),
+    ];
+    expect(callsOf("createSession")[1].args).toEqual(create.args);
+    expect(callsOf("sendToSession")[1].args).toEqual([
+      ...sent.args.slice(0, 2),
+      "steer",
+      sent.args[3],
+    ]);
+    await callsOf("createSession")[1].resolve("s");
+    await callsOf("sendToSession")[1].resolve("steered");
+    expect(await Promise.all(again)).toEqual([true, true]);
+    expect(page.get().drafts).toEqual({});
+  });
+
+  it("does nothing with an empty box", async () => {
+    const page = await loadList([]);
+    page.get().setDraft(NEW, { start: { model: "opus" } });
+    expect(await page.actions.start(REPO, CHOICES)).toBe(false);
+    expect(callsOf("createSession")).toEqual([]);
+  });
+
+  it("gives the text back when it fails, above what was typed since", async () => {
+    const page = await loadList([]);
+    page.get().setDraft(NEW, { text: "Fix it" });
+    const started = page.actions.start(REPO, CHOICES);
+    page.get().setDraft(NEW, { text: "and this" });
+    // Also when the user looks at something else by then.
+    await page.goTo(OTHER_REPO);
+    await callsOf("createSession")[0].reject("busy");
+    expect(await started).toBe(false);
+    expect(page.get().drafts[NEW].text).toBe("and this");
+    expect(waiting(page, NEW)).toEqual(["Fix it"]);
+    expect(toasts.error).not.toHaveBeenCalled();
+    expect(toasts.composed.mock.calls[0][0].title).toMatch(
+      /^“Fix it” couldn't be started\. Its message waits above the box for a new session in shop\. /,
+    );
+  });
+
+  it.each<[string, (page: Page) => unknown]>([
+    ["session", (page) => page.get().setActive("a")],
+    ["tab", (page) => page.useUiStore.setState({ repoTab: "history" })],
+  ])("names one that failed to a user in another %s", async (_, move) => {
+    const page = await loadList();
+    page.get().setDraft(NEW, { text: "Fix it\nplease" });
+    void page.actions.start(REPO, CHOICES);
+    await move(page);
+    await callsOf("createSession")[0].reject("busy");
+    expect(toasts.composed.mock.calls[0][0].title).toMatch(
+      /^“Fix it” couldn't be started\. Its message waits above the box for a new session\. /,
+    );
+    // Who still looks at the box sees it there.
+    toasts.composed.mockClear();
+    page.get().setActive(null);
+    page.useUiStore.setState({ repoTab: "agent" });
+    page.get().setDraft(NEW, { text: "Again" });
+    void page.actions.start(REPO, CHOICES);
+    await callsOf("createSession")[1].reject("busy");
+    expect(toasts.composed).not.toHaveBeenCalled();
+    expect(toasts.error.mock.calls).toEqual([["busy"]]);
+  });
+
+  it.each([
+    ["selected something", (page: Page) => page.get().setActive("a")],
+    [
+      "went away and back",
+      (page: Page) => {
+        page.get().setActive("a");
+        page.get().setActive(null);
+      },
+    ],
+    ["switched the repository", (page: Page) => page.goTo(OTHER_REPO)],
+  ])("leaves the user alone who %s meanwhile", async (_, move) => {
+    const page = await loadList();
+    page.get().setDraft(NEW, { text: "Fix it" });
+    const started = page.actions.start(REPO, CHOICES);
+    await move(page);
+    const { activeId } = page.get();
+    await callsOf("createSession")[0].resolve("new-1");
+    expect(await started).toBe(true);
+    expect(page.get().activeId).toBe(activeId);
+    expect(toasts.info.mock.calls).toEqual([
+      ["Started “Fix it” in the background."],
+    ]);
+  });
+
+  it("raises the user's epoch at the press, so no landing from before replaces it", async () => {
+    const page = await loadList();
+    const epoch = () => page.useUiStore.getState().interactionEpoch;
+    const before = epoch();
+    page.get().setDraft(NEW, { text: "Fix it" });
+    void page.actions.start(REPO, CHOICES);
+    expect(epoch()).toBe(before + 1);
+    // Refused, so nothing was pressed for.
+    await page.actions.start(REPO, CHOICES);
+    void page.actions.fork({
+      id: "a",
+      as: "fork",
+      workspace: { mode: "share" },
+    });
+    expect(epoch()).toBe(before + 2);
+    await callsOf("createSession")[0].resolve("new-1");
+    await callsOf("forkSession")[0].resolve("copy");
+    expect(epoch()).toBe(before + 2);
+  });
+
+  it("takes the caller's word on where the user was at the press", async () => {
+    const page = await loadList();
+    const { interactionEpoch } = page.useUiStore.getState();
+    page.get().setDraft(NEW, { text: "Fix it" });
+    const started = page.actions.start(REPO, CHOICES, undefined, () => false);
+    await callsOf("createSession")[0].resolve("new-1");
+    expect(await started).toBe(true);
+    expect(page.get().activeId).toBeNull();
+    expect(page.useUiStore.getState().interactionEpoch).toBe(interactionEpoch);
+  });
+
+  it("starts every agent in one group, the main choice first", async () => {
+    const page = await loadList([]);
+    page.get().setDraft(NEW, { text: "Fix it" });
+    const started = page.actions.start(REPO, {
+      ...CHOICES,
+      compareWith: [
+        { agent: "codex", model: "x", effort: "high", permission: "full" },
+        { agent: "copilot", model: "", effort: "" },
+      ],
+    });
+    await callsOf("createSession")[0].resolve("s1");
+    expect(page.get().activeId).toBe("s1");
+    await callsOf("createSession")[1].reject(new Error("No quota left"));
+    await callsOf("createSession")[2].resolve("s3");
+    expect(await started).toBe(true);
+    const inputs = callsOf("createSession").map(
+      ({ args }) => args[0] as Record<string, unknown>,
+    );
+    expect(inputs.map(({ agent, permission }) => [agent, permission])).toEqual([
+      ["claude", "editFreely"],
+      ["codex", "full"],
+      ["copilot", "editFreely"],
+    ]);
+    expect(inputs[0].groupId).toEqual(expect.any(String));
+    expect(new Set(inputs.map(({ groupId }) => groupId)).size).toBe(1);
+    expect(inputs[0]).not.toHaveProperty("compareWith");
+    expect(toasts.composed.mock.calls[0][0].title).toBe(
+      "Started 2 of 3 sessions for “Fix it”. No quota left",
+    );
+    expect(page.get().drafts[NEW]).toBeUndefined();
+    expect(page.get().activeId).toBe("s1");
+  });
+});
+
+describe("messages to a session", () => {
+  it.each([
+    ["send", "auto"],
+    ["steer", "steer"],
+    ["queue", "queue"],
+  ] as const)("%s delivers the draft as %s", async (action, delivery) => {
+    const page = await loadList();
+    page.get().setDraft("a", { text: "Go on" });
+    const draftId = page.draftIdOf("a");
+    const sent = page.actions[action]("a");
+    expect(page.get().drafts.a).toBeUndefined();
+    expect(await page.actions[action]("a")).toBe(false);
+    expect(callsOf("sendToSession").map(({ args }) => args)).toEqual([
+      [
+        "a",
+        { text: "Go on", attachments: [], comments: [], context: [] },
+        delivery,
+        draftId,
+      ],
+    ]);
+    await callsOf("sendToSession")[0].resolve("started");
+    expect(await sent).toBe(true);
+  });
+
+  it("gives a refused message back to its own session, attachments included", async () => {
+    const page = await loadList();
+    await openOn(page, "a");
+    page
+      .get()
+      .setDraft("a", { text: "Go on", attachments: [attachment("a1")] });
+    const draftId = page.draftIdOf("a");
+    const sent = page.actions.send("a");
+    page.get().setActive("b");
+    page.get().setDraft("a", { text: "wait", attachments: [attachment("a2")] });
+    page.get().setDraft("b", { text: "B's own" });
+    await callsOf("sendToSession")[0].reject("no");
+    expect(await sent).toBe(false);
+    expect(page.get().drafts.a).toMatchObject({
+      id: draftId,
+      text: "wait",
+      attachments: [attachment("a2")],
+      unsent: [
+        {
+          text: "Go on",
+          why: "failed",
+          draftId,
+          attachments: [attachment("a1")],
+        },
+      ],
+    });
+    expect(page.get().drafts.b.text).toBe("B's own");
+  });
+
+  it("doesn't bring a removed session's draft back", async () => {
+    const page = await loadList();
+    page.get().setDraft("a", { text: "Go on" });
+    const sent = page.actions.send("a");
+    emit({ kind: "removed", id: "a" });
+    await callsOf("sendToSession")[0].reject("gone");
+    await sent;
+    expect(page.get().drafts).toEqual({});
+  });
+
+  it("ends the snooze of a session that is answered", async () => {
+    const page = await loadList([asking("a", { snoozedUntil: 0 })]);
+    const replied = page.actions.reply("a", "r1", { type: "skip" });
+    await callsOf("replyToRequest")[0].resolve("alreadyClosed");
+    expect(await replied).toBe(true);
+    expect(page.get().summaries.a.snoozedUntil).toBeUndefined();
+    const [wake] = callsOf("configureSession");
+    expect(wake.args).toEqual(["a", { snoozedUntil: null }]);
+    await wake.reject();
+    expect(toasts.error).not.toHaveBeenCalled();
+    expect(page.get().summaries.a.snoozedUntil).toBe(0);
+  });
+
+  describe("an answer typed in the box", () => {
+    const decline = (feedback: string) =>
+      ({ type: "decline", feedback }) as const;
+    const box = { text: "Not that one", attachments: [attachment("a1")] };
+
+    it("takes the text and leaves what an answer can't carry", async () => {
+      const page = await loadList([asking("a", { snoozedUntil: 0 })]);
+      page.get().setDraft("a", box);
+      const replied = page.actions.replyWithDraft("a", "r1", decline);
+      expect(page.get().drafts.a).toMatchObject({
+        text: "",
+        attachments: [attachment("a1")],
+      });
+      expect(callsOf("replyToRequest")[0].args).toEqual([
+        "a",
+        "r1",
+        { type: "decline", feedback: "Not that one" },
+      ]);
+      await callsOf("replyToRequest")[0].resolve("sent");
+      expect(await replied).toBe(true);
+      expect(callsOf("configureSession")).toHaveLength(1);
+      expect(await page.actions.replyWithDraft("a", "r2", decline)).toBe(false);
+      expect(callsOf("replyToRequest")).toHaveLength(1);
+    });
+
+    it("comes back when it failed, or when the request was gone", async () => {
+      const page = await loadList();
+      page.get().setDraft("a", box);
+      const refused = page.actions.replyWithDraft("a", "r1", decline);
+      page.get().setDraft("a", { text: "and more" });
+      await callsOf("replyToRequest")[0].reject("no");
+      expect(await refused).toBe(false);
+      expect(page.get().drafts.a).toMatchObject({
+        text: "and more",
+        attachments: [attachment("a1")],
+        unsent: [{ text: "Not that one", why: "answerFailed" }],
+      });
+      expect(page.get().answered).toEqual({ a: [] });
+      const late = page.actions.replyWithDraft("a", "r1", decline);
+      await callsOf("replyToRequest")[1].resolve("alreadyClosed");
+      expect(await late).toBe(false);
+      expect(page.get().drafts.a.text).toBe("");
+      expect(page.get().drafts.a.unsent?.[1]).toMatchObject({
+        text: "and more",
+        why: "requestClosed",
+      });
+      expect(page.get().answered).toEqual({ a: ["r1"] });
+      expect(toasts.info.mock.calls).toEqual([
+        ["That request was already answered. Your text is still here."],
+      ]);
+    });
+  });
+
+  it("toasts what a plain command refused", async () => {
+    const page = await loadList();
+    const stopped = page.actions.stop("a");
+    await callsOf("stopSession")[0].reject("no");
+    expect(await stopped).toBe(false);
+    expect(toasts.error.mock.calls).toEqual([["no"]]);
+  });
+});
+
+describe("a message that its agent never read", () => {
+  const PROMPT = {
+    text: "Only the totals",
+    attachments: [attachment("shot")],
+    comments: [],
+    context: [],
+  };
+  const steer = (state: "sent" | "read" | "returned", text = PROMPT.text) => ({
+    kind: "itemUpserted" as const,
+    turnId: "t1",
+    item: {
+      type: "steer" as const,
+      id: "t1/m1",
+      prompt: { ...PROMPT, text },
+      state,
+    },
+  });
+  const RUNNING = {
+    phase: "running" as const,
+    turns: [{ ...running("t1"), agent: "claude" as const }],
+  };
+  const tell = (...states: Parameters<typeof steer>[0][]) => {
+    for (const state of states) channelOf("a").emit(steer(state));
+  };
+  const rows = (page: Page) =>
+    page
+      .get()
+      .drafts.a?.unsent?.map(({ why, text, steer: of }) => [why, text, of]);
+  const ROW = [
+    "unread",
+    PROMPT.text,
+    { id: "t1/m1", agent: "claude" as const },
+  ];
+  const opened = async (state: Parameters<typeof openOn>[2] = RUNNING) => {
+    const page = await loadList();
+    await openOn(page, "a", state);
+    return page;
+  };
+
+  it("comes back above the box with its files, long after it was sent", async () => {
+    const page = await opened();
+    page.get().setDraft("a", { ...PROMPT });
+    const going = page.actions.steer("a");
+    tell("sent");
+    await callsOf("sendToSession")[0].resolve("steered");
+    expect(await going).toBe(true);
+    expect(rows(page)).toBeUndefined();
+    tell("returned", "returned");
+    expect(rows(page)).toEqual([ROW]);
+    expect(page.get().drafts.a.unsent?.[0].attachments).toEqual([
+      attachment("shot"),
+    ]);
+  });
+
+  it("isn't there twice when its own send gives it back", async () => {
+    const page = await opened();
+    // Told before the answer, and after it.
+    for (const isFirst of [true, false]) {
+      page.get().setDraft("a", { ...PROMPT, unsent: undefined } as never);
+      const going = page.actions.steer("a");
+      tell("sent");
+      if (isFirst) tell("returned");
+      expect(rows(page)).toBeUndefined();
+      await callsOf("sendToSession").at(-1)?.reject("Claude has finished");
+      if (!isFirst) tell("returned");
+      expect(await going).toBe(false);
+      expect(rows(page)).toEqual([["failed", PROMPT.text, undefined]]);
+      page.takeUnsent("a", rowId(page, "a"));
+    }
+  });
+
+  it("comes back when it was told of before a send that worked was over", async () => {
+    const page = await opened();
+    page.get().setDraft("a", { ...PROMPT });
+    const going = page.actions.steer("a");
+    tell("sent", "returned");
+    expect(rows(page)).toBeUndefined();
+    await callsOf("sendToSession")[0].resolve("steered");
+    await going;
+    expect(rows(page)).toEqual([ROW]);
+  });
+
+  it("comes back though the same words failed once before", async () => {
+    const page = await opened();
+    page.get().setDraft("a", { ...PROMPT });
+    const first = page.actions.steer("a");
+    await callsOf("sendToSession")[0].reject("no");
+    await first;
+    const again = page.actions.sendAgain("a", "steer", rowId(page, "a"));
+    await callsOf("sendToSession")[1].resolve("steered");
+    await again;
+    tell("sent", "returned");
+    expect(rows(page)).toEqual([ROW]);
+  });
+
+  it("is one row when it is told again after a reload", async () => {
+    await opened();
+    tell("returned");
+    const page = await opened();
+    expect(rows(page)).toEqual([ROW]);
+    tell("returned");
+    expect(rows(page)).toEqual([ROW]);
+  });
+
+  it("stays away once the user removed it", async () => {
+    const page = await opened();
+    tell("returned");
+    page.takeUnsent("a", rowId(page, "a"));
+    tell("returned");
+    expect(rows(page)).toBeUndefined();
+  });
+
+  it("leaves again once it was read after all, but not from the box", async () => {
+    const page = await opened();
+    tell("returned");
+    tell("read");
+    expect(page.get().drafts.a).toBeUndefined();
+    tell("returned");
+    page.editUnsent("a", rowId(page, "a"));
+    tell("read");
+    expect(page.get().drafts.a.text).toBe(PROMPT.text);
+  });
+
+  it("isn't given back when it was read before its send was over", async () => {
+    const page = await opened();
+    page.get().setDraft("a", { ...PROMPT });
+    const going = page.actions.steer("a");
+    tell("sent", "returned", "read");
+    await callsOf("sendToSession")[0].resolve("steered");
+    await going;
+    expect(rows(page)).toBeUndefined();
+  });
+
+  it("stays in the queue when it went there", async () => {
+    const page = await opened({
+      ...RUNNING,
+      queue: [{ id: "m1", prompt: PROMPT, at: 1 }],
+    });
+    tell("returned");
+    expect(rows(page)).toBeUndefined();
+  });
+
+  it("says that the agent was stopped", async () => {
+    const page = await opened({ ...RUNNING, phase: "stopping" });
+    tell("returned");
+    expect(rows(page)?.[0][0]).toBe("stopped");
+  });
+});
+
+describe("changes that show at once", () => {
+  const pinned = (page: Page) => page.get().summaries.a.pinned;
+
+  it("shows a pin before the answer, and takes it back when refused", async () => {
+    const page = await loadList();
+    const done = page.actions.configure("a", { pinned: true });
+    expect(pinned(page)).toBe(true);
+    await callsOf("configureSession")[0].reject("held");
+    expect(await done).toBeNull();
+    expect(pinned(page)).toBe(false);
+    expect(toasts.error.mock.calls).toEqual([["held"]]);
+  });
+
+  it("ends as the newest of two pins, whichever answers last", async () => {
+    const page = await loadList();
+    void page.actions.configure("a", { pinned: true });
+    void page.actions.configure("a", { pinned: false });
+    const [on, off] = callsOf("configureSession");
+    expect(pinned(page)).toBe(false);
+    await off.resolve(DONE);
+    expect(pinned(page)).toBe(false);
+    await on.reject();
+    expect(pinned(page)).toBe(false);
+  });
+
+  it("falls back to the older change when the newer one fails", async () => {
+    const page = await loadList();
+    void page.actions.configure("a", { pinned: true, title: "Older" });
+    void page.actions.configure("a", { title: "Newer" });
+    const [older, newer] = callsOf("configureSession");
+    await newer.reject();
+    expect(page.get().summaries.a).toMatchObject({
+      title: "Older",
+      pinned: true,
+    });
+    await older.resolve(DONE);
+    expect(page.get().summaries.a.title).toBe("Older");
+  });
+
+  it("doesn't flicker on an older report", async () => {
+    const page = await loadList();
+    void page.actions.configure("a", { pinned: true, settledAt: 5 });
+    emit({ kind: "upserted", summary: working("a", { snoozedUntil: 9 }) });
+    expect(page.get().summaries.a).toMatchObject({
+      pinned: true,
+      settledAt: 5,
+      snoozedUntil: 9,
+      phase: "running",
+    });
+    await callsOf("configureSession")[0].resolve(DONE);
+    expect(pinned(page)).toBe(true);
+    void page.actions.configure("a", { settledAt: null });
+    expect(page.get().summaries.a.settledAt).toBeUndefined();
+  });
+
+  it("leaves the other settings to the backend", async () => {
+    const page = await loadList();
+    const before = page.get().summaries.a;
+    const done = page.actions.configure("a", { agent: "codex", model: "x" });
+    expect(page.get().summaries.a).toEqual(before);
+    await callsOf("configureSession")[0].resolve({
+      now: [],
+      nextTurn: ["agent"],
+    });
+    expect(await done).toEqual({ now: [], nextTurn: ["agent"] });
+  });
+
+  it("marks a session as read up to everything so far, without opening it", async () => {
+    const page = await loadList([summary("a", { unread: true })]);
+    const read = page.actions.markRead("a");
+    expect(page.get().summaries.a.unread).toBe(false);
+    expect(callsOf("configureSession")[0].args).toEqual([
+      "a",
+      { seenSeq: Number.MAX_SAFE_INTEGER },
+    ]);
+    expect(fake.channels).toEqual([]);
+    await callsOf("configureSession")[0].resolve(DONE);
+    expect(await read).toBe(true);
+  });
+});
+
+describe("keep", () => {
+  const FOLDER = "C:/worktrees/a";
+
+  it("stops what runs, keeps, forgets and lets go, in that order", async () => {
+    const page = await loadList();
+    const kept = page.actions.keep("a", { squash: true });
+    expect(page.get().busy).toEqual({ a: "keep" });
+    expect(await page.actions.discard("a")).toBe(false);
+    await settle();
+    expect(callsOf("keepSession")[0].args).toEqual([
+      "a",
+      true,
+      { names: [], key: "" },
+    ]);
+    await callsOf("keepSession")[0].resolve();
+    expect(await kept).toBe(true);
+    expect(order()).toEqual([
+      `release ${FOLDER}`,
+      "keepSession",
+      "forget",
+      "done",
+    ]);
+    expect(toasts.success.mock.calls).toEqual([
+      ["Kept on branch gd/session/a"],
+    ]);
+    expect(page.get().busy).toEqual({});
+  });
+
+  it("lets go without forgetting when it fails", async () => {
+    const page = await loadList();
+    const kept = page.actions.keep("a", { squash: false });
+    await settle();
+    await callsOf("keepSession")[0].reject("dirty");
+    expect(await kept).toBe(false);
+    expect(order()).toEqual([`release ${FOLDER}`, "keepSession", "done"]);
+    expect(toasts.error.mock.calls).toEqual([["dirty"]]);
+  });
+
+  it.each([
+    ["a hook that refused the one commit", true, 1, true],
+    ["a removal that failed after it", true, 128, false],
+    ["a removal without one", false, 1, false],
+  ])("says what %s means for the work", async (_, squash, code, isRefused) => {
+    const page = await loadList();
+    const kept = page.actions.keep("a", { squash });
+    await settle();
+    const error = {
+      kind: "git",
+      code,
+      message: "drive hook: commit refused",
+      stderr: "drive hook: commit refused",
+    };
+    await callsOf("keepSession")[0].reject(error);
+    expect(await kept).toBe(false);
+    expect(page.get().busy).toEqual({});
+    if (isRefused) {
+      expect(toasts.error).not.toHaveBeenCalled();
+      expect(toasts.composed.mock.calls).toEqual([
+        [
+          {
+            title: "Nothing was kept: Git refused the commit.",
+            description: "drive hook: commit refused",
+            errors: [error],
+          },
+        ],
+      ]);
+    } else expect(toasts.error.mock.calls).toEqual([[error]]);
+  });
+
+  it("stops nothing when git is certain to refuse", async () => {
+    const locked = { kind: "git", message: "fatal: cannot remove a locked" };
+    refusal.mockResolvedValue(locked);
+    const page = await loadList();
+    expect(await page.actions.keep("a", { squash: false })).toBe(false);
+    expect(refusal).toHaveBeenCalledWith(REPO, FOLDER);
+    expect(order()).toEqual([]);
+    expect(toasts.error.mock.calls).toEqual([[locked]]);
+  });
+
+  it.each([
+    [
+      "is on another branch",
+      { name: "main" },
+      {},
+      [],
+      "is on the branch main, not on gd/session/a. Switch it back, then keep it.",
+    ],
+    [
+      "is on no branch",
+      { name: null },
+      {},
+      [],
+      "is on no branch, not on gd/session/a. Switch it back, then keep it.",
+    ],
+    [
+      "is rebasing",
+      { name: null },
+      { rebasing: true },
+      [],
+      "is in the middle of a rebase, so it can't be kept yet. Ask the agent to finish or cancel the rebase, or do it yourself, then keep it.",
+    ],
+    [
+      "is merging",
+      { name: "gd/session/a" },
+      { merging: true },
+      [],
+      "is in the middle of a merge, so it can't be kept yet. Ask the agent to finish or cancel the merge, or do it yourself, then keep it.",
+    ],
+    [
+      "has conflicts",
+      { name: "gd/session/a" },
+      { merging: true },
+      [{ path: "a", staged: null, unstaged: "conflicted" }],
+      "has conflicts in 1 file, so it can't be kept yet. Ask the agent to finish, or resolve them yourself, then keep it.",
+    ],
+  ])(
+    "stops nothing when the folder %s",
+    async (_, branch, operation, entries, why) => {
+      gitStatus.mockResolvedValue({ branch, entries });
+      gitOpState.mockResolvedValue({ ...NO_OPERATION, ...operation });
+      const page = await loadList();
+      for (const squash of [true, false])
+        expect(await page.actions.keep("a", { squash })).toBe(false);
+      const refused = [
+        { kind: "command", message: `This session's folder ${why}` },
+      ];
+      expect(toasts.error.mock.calls).toEqual([refused, refused]);
+      expect(order()).toEqual([]);
+    },
+  );
+
+  it("leaves a cherry-pick on the session's own branch to the engine", async () => {
+    gitOpState.mockResolvedValue({ ...NO_OPERATION, cherryPicking: true });
+    const page = await loadList();
+    fake.answers = { keepSession: undefined };
+    expect(await page.actions.keep("a", { squash: true })).toBe(true);
+  });
+
+  describe("over files that no commit has", () => {
+    const isNew = (path: string) => ({
+      path,
+      staged: null,
+      unstaged: "untracked",
+    });
+    const attempt = async (entries: object[] | null, squash = false) => {
+      refusal.mockResolvedValue(
+        worktreeRemoveRefusalError(FOLDER, {
+          locked: false,
+          lockReason: null,
+          submodules: false,
+          dirty: true,
+        }),
+      );
+      if (entries)
+        gitStatus.mockResolvedValue({
+          branch: { name: "gd/session/a" },
+          entries,
+        });
+      else gitStatus.mockRejectedValue(new Error("no"));
+      const page = await loadList();
+      fake.answers = { keepSession: undefined };
+      return page.actions.keep("a", { squash });
+    };
+
+    const STAGED = { path: "c", staged: "modified", unstaged: null };
+    it("stops nothing for one commit that would leave some behind", async () => {
+      expect(await attempt([isNew("notes.txt"), STAGED], true)).toBe(false);
+      expect(toasts.error.mock.calls).toEqual([
+        [
+          {
+            kind: "command",
+            message:
+              "1 file isn't committed in this session's folder, and keeping it would delete that file. Commit or discard it first.",
+          },
+        ],
+      ]);
+      expect(order()).toEqual([]);
+    });
+
+    it("takes what is staged into the one commit", async () => {
+      expect(await attempt([STAGED], true)).toBe(true);
+      expect(callsOf("keepSession")).toEqual([]);
+      expect(fake.log).toContain("keepSession");
+    });
+
+    it.each([
+      [
+        "one",
+        [isNew("notes.txt"), isNew("tmp/NUL")],
+        "1 file isn't committed in this session's folder, and keeping it would delete that file. Commit or discard it first.",
+      ],
+      [
+        "several, a rename as two",
+        [
+          isNew("notes.txt"),
+          { path: "b", origPath: "a", staged: "renamed", unstaged: null },
+        ],
+        "3 files aren't committed in this session's folder, and keeping it would delete them. Commit or discard them first.",
+      ],
+    ])(
+      "counts them in the engine's words, stopping nothing: %s",
+      async (_, entries, message) => {
+        expect(await attempt(entries)).toBe(false);
+        expect(gitStatus).toHaveBeenCalledWith(FOLDER);
+        expect(toasts.error.mock.calls).toEqual([
+          [{ kind: "command", message }],
+        ]);
+        expect(order()).toEqual([]);
+      },
+    );
+
+    it.each([
+      ["only what the engine throws away", [isNew("nul")]],
+      ["what can't be counted", null],
+    ])("leaves %s to the engine", async (_, entries) => {
+      expect(await attempt(entries)).toBe(true);
+      expect(toasts.error).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([
+    ["background work", { background: true }, []],
+    [
+      "a side chat that works",
+      {},
+      [
+        working("chat", {
+          workspace: NO_WORKSPACE,
+          links: [{ type: "sideOf", sessionId: "a" }],
+        }),
+      ],
+    ],
+  ])("stops nothing for %s, and says so", async (_, change, others) => {
+    const page = await loadList([summary("a", change), ...others]);
+    const asked = answerPrompts(page, true);
+    expect(await page.actions.keep("a", { squash: true })).toBe(false);
+    expect(await page.actions.discard("a")).toBe(false);
+    expect(asked).toEqual([]);
+    expect(order()).toEqual([]);
+    expect(toasts.info).toHaveBeenCalledTimes(2);
+  });
+
+  it("writes nothing when the session went back to work meanwhile", async () => {
+    const page = await loadList();
+    shells.releaseFolder.mockImplementationOnce(async () => {
+      emit({ kind: "upserted", summary: working("a") });
+      return { forget: vi.fn(), done: () => void fake.log.push("done") };
+    });
+    expect(await page.actions.keep("a", { squash: true })).toBe(false);
+    expect(order()).toEqual(["done"]);
+  });
+
+  it("is only for a resting worktree session", async () => {
+    const page = await loadList([
+      summary("a", { workspace: NO_WORKSPACE }),
+      summary("b", { heldElsewhere: true }),
+      working("c"),
+      summary("d", { kept: true }),
+    ]);
+    for (const id of ["a", "b", "c", "d", "missing"])
+      expect(await page.actions.keep(id, { squash: false })).toBe(false);
+    expect(order()).toEqual([]);
+  });
+
+  it("then discards the resting ones of its group, once asked", async () => {
+    const arm = { groupId: "g" };
+    const page = await loadList([
+      summary("a", arm),
+      summary("b", arm),
+      working("c", arm),
+      summary("d", { ...arm, kept: true }),
+      summary("e", { ...arm, heldElsewhere: true }),
+      summary("f", { ...arm, workspace: NO_WORKSPACE }),
+      summary("g"),
+    ]);
+    fake.answers = { keepSession: undefined, discardSession: DISCARDED };
+    const asked = answerPrompts(page, true);
+    expect(
+      await page.actions.keep("a", { squash: false, discardOthers: true }),
+    ).toBe(true);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain("Keep “Session a” and discard 2 others?");
+    expect(toasts.info).not.toHaveBeenCalled();
+    expect(order().slice(4)).toEqual([
+      "release C:/worktrees/b",
+      "discardSession",
+      "forget",
+      "done",
+      "discardSession",
+      "end shell",
+    ]);
+  });
+
+  it("discards none when the keep failed", async () => {
+    const page = await loadList([
+      summary("a", { groupId: "g" }),
+      summary("b", { groupId: "g" }),
+    ]);
+    answerPrompts(page, true);
+    const kept = page.actions.keep("a", { squash: true, discardOthers: true });
+    await settle();
+    await callsOf("keepSession")[0].reject();
+    expect(await kept).toBe(false);
+    expect(order()).not.toContain("discardSession");
+  });
+
+  describe("and discard others", () => {
+    const arm = { groupId: "g" };
+    const last = (endedAt: number) =>
+      ({ outcome: "done", access: "edit", endedAt }) as const;
+    const discarded = () =>
+      order()
+        .filter((line) => line.startsWith("release "))
+        .map((line) => line.slice("release C:/worktrees/".length))
+        .slice(1);
+    const keepOver = (page: Page) =>
+      page.actions.keep("a", { squash: false, discardOthers: true });
+
+    it("leaves one that finished after the question", async () => {
+      const page = await loadList([
+        summary("a", arm),
+        summary("b", arm),
+        working("c", arm),
+      ]);
+      fake.answers = { discardSession: DISCARDED };
+      const asked = answerPrompts(page, true);
+      const kept = keepOver(page);
+      await settle();
+      emit({ kind: "upserted", summary: summary("c", arm) });
+      await callsOf("keepSession")[0].resolve();
+      expect(await kept).toBe(true);
+      expect(asked[0]).toContain("discard 1 other?");
+      expect(discarded()).toEqual(["b"]);
+      // The question never spoke of it.
+      expect(toasts.info).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, () => void]>([
+      [
+        "had a turn more",
+        () =>
+          emit({
+            kind: "upserted",
+            summary: summary("c", { ...arm, last: last(9) }),
+          }),
+      ],
+      [
+        "works again",
+        () => emit({ kind: "upserted", summary: working("c", arm) }),
+      ],
+      [
+        "was kept",
+        () =>
+          emit({
+            kind: "upserted",
+            summary: summary("c", { ...arm, kept: true }),
+          }),
+      ],
+      [
+        "has a side chat more",
+        () =>
+          emit({
+            kind: "upserted",
+            summary: summary("chat", {
+              workspace: NO_WORKSPACE,
+              links: [{ type: "sideOf", sessionId: "c" }],
+            }),
+          }),
+      ],
+    ])("leaves one that %s since, and says so", async (_, change) => {
+      const page = await loadList(
+        ["a", "b", "c"].map((id) => summary(id, arm)),
+      );
+      fake.answers = { discardSession: DISCARDED };
+      const asked = answerPrompts(page, true);
+      const kept = keepOver(page);
+      await settle();
+      change();
+      await callsOf("keepSession")[0].resolve();
+      expect(await kept).toBe(true);
+      expect(asked[0]).toContain("discard 2 others?");
+      expect(discarded()).toEqual(["b"]);
+      expect(toasts.info.mock.calls).toEqual([[ONE_STAYED]]);
+    });
+
+    it("leaves one that had a turn while its folder was let go of", async () => {
+      const page = await loadList([summary("a", arm), summary("b", arm)]);
+      fake.answers = { keepSession: undefined, discardSession: DISCARDED };
+      answerPrompts(page, true);
+      const release = shells.releaseFolder.getMockImplementation();
+      shells.releaseFolder.mockImplementation(async (folder: string) => {
+        if (folder.endsWith("b"))
+          emit({
+            kind: "upserted",
+            summary: summary("b", { ...arm, last: last(9) }),
+          });
+        return release?.(folder);
+      });
+      expect(await keepOver(page)).toBe(true);
+      expect(order()).not.toContain("discardSession");
+      expect(toasts.info).toHaveBeenCalledTimes(1);
+    });
+
+    it("counts one that the engine found changed among those that stayed", async () => {
+      const page = await loadList([
+        summary("a", arm),
+        summary("b", { ...arm, turns: 2, lastTurnId: "t2" }),
+      ]);
+      fake.answers = { keepSession: undefined };
+      answerPrompts(page, true);
+      const kept = keepOver(page);
+      await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+      expect(callsOf("discardSession")[0].args).toEqual([
+        "b",
+        { turns: 2, lastTurnId: "t2" },
+        { nothing: false, ignored: NONE },
+      ]);
+      await callsOf("discardSession")[0].reject(CHANGED);
+      expect(await kept).toBe(true);
+      expect(toasts.info.mock.calls).toEqual([[ONE_STAYED]]);
+      expect(toasts.error).not.toHaveBeenCalled();
+    });
+
+    it("still counts one whose changes git only just counted", async () => {
+      const page = await loadList([summary("a", arm), summary("b", arm)]);
+      fake.answers = { keepSession: undefined, discardSession: DISCARDED };
+      answerPrompts(page, true, () =>
+        emit({
+          kind: "upserted",
+          summary: summary("b", {
+            ...arm,
+            unread: true,
+            changes: { files: 9, additions: 1, deletions: 1 },
+          }),
+        }),
+      );
+      expect(await keepOver(page)).toBe(true);
+      expect(discarded()).toEqual(["b"]);
+      expect(toasts.info).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("with files git ignores", () => {
+    const finds = (byId: Record<string, string[]>) => {
+      fake.ignored = async (id) => ({ names: byId[id] ?? [], more: 0 });
+    };
+
+    it.each([
+      ["no", false],
+      ["yes", true],
+    ])("asks once, and goes by a %s", async (_, answer) => {
+      const page = await loadList();
+      fake.answers = { keepSession: undefined };
+      finds({ a: ["draft.local"] });
+      const asked = answerPrompts(page, answer);
+      expect(await page.actions.keep("a", { squash: true })).toBe(answer);
+      expect(asked).toEqual([
+        "Keep “Session a” and delete this file? Git ignores draft.local, so no commit has it, and it goes with this session's folder. This can't be undone.",
+      ]);
+      expect(order().includes("keepSession")).toBe(answer);
+      expect(page.get().busy).toEqual({});
+    });
+
+    it("asks nothing when there are none", async () => {
+      const page = await loadList();
+      fake.answers = { keepSession: undefined };
+      const asked = answerPrompts(page, false);
+      expect(await page.actions.keep("a", { squash: false })).toBe(true);
+      expect(asked).toEqual([]);
+    });
+
+    it("asks when it couldn't look", async () => {
+      const page = await loadList();
+      fake.answers = { keepSession: undefined };
+      fake.ignored = () => Promise.reject(new Error("too slow"));
+      const asked = answerPrompts(page, true);
+      expect(await page.actions.keep("a", { squash: false })).toBe(true);
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toContain("GitDesktop couldn't check this session's");
+      expect(toasts.error).not.toHaveBeenCalled();
+    });
+
+    it("asks again for a file that the question didn't name", async () => {
+      const page = await loadList();
+      fake.answers = { keepSession: undefined };
+      finds({ a: ["one", "two"] });
+      const asked = answerPrompts(page, true, () =>
+        finds({ a: ["two", "three"] }),
+      );
+      expect(await page.actions.keep("a", { squash: false })).toBe(true);
+      expect(asked).toHaveLength(2);
+      expect(asked[0]).not.toContain(AGAIN.files);
+      expect(asked[1]).toContain(
+        `? ${AGAIN.files}Git ignores two and three, so`,
+      );
+    });
+
+    const left = {
+      kind: "agentSession",
+      code: "ignoredLeft",
+      message: "draft.local isn't in any commit.",
+    };
+    const keeps = () => callsOf("keepSession").map(({ args }) => args);
+
+    /** Twenty names and what is only counted behind them. */
+    const findsMore = (more: number, key: string) => {
+      const names = Array.from({ length: 20 }, (_, at) => `${at + 10}.local`);
+      fake.ignored = async () => ({ names, more, key });
+    };
+
+    it.each([
+      ["another file among those only counted", 5, "other", 2],
+      ["fewer of those", 4, "fewer", 2],
+      ["the same ones", 5, "same", 1],
+    ])("asked over some it only counted: %s", async (_, more, key, times) => {
+      const page = await loadList();
+      fake.answers = { keepSession: undefined };
+      findsMore(5, "same");
+      const asked = answerPrompts(page, true, () => findsMore(more, key));
+      expect(await page.actions.keep("a", { squash: false })).toBe(true);
+      expect(asked).toHaveLength(times);
+    });
+
+    it.each<[string, string[], number]>([
+      ["again when one of them is gone", ["two"], 2],
+      ["nothing more when all of them are", [], 1],
+    ])("asks %s", async (_, names, times) => {
+      const page = await loadList();
+      finds({ a: ["one", "two"] });
+      const asked = answerPrompts(page, true, () => finds({ a: names }));
+      void page.actions.keep("a", { squash: false });
+      await vi.waitFor(() => expect(keeps()).toHaveLength(1));
+      expect(asked).toHaveLength(times);
+      expect(keeps()).toEqual([["a", false, { names, key: names.join("|") }]]);
+    });
+
+    describe("of which two are shown alike", () => {
+      const shown = (key: string, ...names: string[]) => {
+        fake.ignored = async () => ({ names, more: 0, key });
+      };
+
+      it("asks again when the other one is there while it asks", async () => {
+        const page = await loadList();
+        shown("1", "a?.local", "b.local");
+        const asked = answerPrompts(page, true, () => shown("2", "a?.local"));
+        void page.actions.keep("a", { squash: false });
+        await vi.waitFor(() => expect(keeps()).toHaveLength(1));
+        expect(asked).toHaveLength(2);
+        expect(keeps()).toEqual([
+          ["a", false, { names: ["a?.local"], key: "2" }],
+        ]);
+      });
+
+      it("asks again when the engine finds the other one", async () => {
+        const page = await loadList();
+        shown("1", "a?.local", "b.local");
+        const asked = answerPrompts(page, true);
+        void page.actions.keep("a", { squash: false });
+        await vi.waitFor(() => expect(keeps()).toHaveLength(1));
+        expect(asked).toHaveLength(1);
+        shown("2", "a?.local");
+        await callsOf("keepSession")[0].reject(left);
+        await vi.waitFor(() => expect(keeps()).toHaveLength(2));
+        expect(asked).toHaveLength(2);
+        expect(asked[0]).not.toContain(AGAIN.files);
+        expect(asked[1]).toContain(`? ${AGAIN.files}Git ignores`);
+        expect(keeps()[1]).toEqual([
+          "a",
+          false,
+          { names: ["a?.local"], key: "2" },
+        ]);
+      });
+    });
+
+    describe("in the others of a group", () => {
+      const arm = { groupId: "g" };
+      const load = () =>
+        loadList(["a", "b", "c"].map((id) => summary(id, arm)));
+      const keepOver = (page: Page) =>
+        page.actions.keep("a", { squash: false, discardOthers: true });
+      const told = (id: string) =>
+        callsOf("discardSession").find(({ args }) => args[0] === id)?.args[2];
+
+      it("hands each one's own over, as the last look found them", async () => {
+        const page = await load();
+        fake.answers = { keepSession: undefined };
+        finds({ a: ["mine"], b: ["b.local"], c: ["c.local"] });
+        const asked = answerPrompts(page, true, () =>
+          finds({ a: ["mine"], c: ["c.local"] }),
+        );
+        const kept = keepOver(page);
+        await vi.waitFor(() => expect(told("b")).toBeDefined());
+        expect(told("b")).toEqual({ nothing: false, ignored: NONE });
+        await callsOf("discardSession")[0].resolve(DISCARDED);
+        await vi.waitFor(() => expect(told("c")).toBeDefined());
+        expect(told("c")).toEqual({
+          nothing: false,
+          ignored: { names: ["c.local"], key: "c.local" },
+        });
+        await callsOf("discardSession")[1].resolve(DISCARDED);
+        expect(await kept).toBe(true);
+        expect(asked).toHaveLength(1);
+      });
+
+      /** `b` can't be looked at. */
+      const findsBut = (names: string[]) => {
+        fake.ignored = async (id) => {
+          if (id === "b") throw new Error("too slow");
+          return { names: id === "c" ? names : [], more: 0 };
+        };
+      };
+
+      it("hands only the one over without files that couldn't be looked at", async () => {
+        const page = await load();
+        fake.answers = { keepSession: undefined };
+        findsBut(["c.local"]);
+        const asked = answerPrompts(page, true);
+        void keepOver(page);
+        await vi.waitFor(() => expect(told("b")).toBeDefined());
+        expect(told("b")).toEqual({ nothing: false });
+        await callsOf("discardSession")[0].resolve(DISCARDED);
+        await vi.waitFor(() => expect(told("c")).toBeDefined());
+        expect(told("c")).toEqual({
+          nothing: false,
+          ignored: { names: ["c.local"], key: "c.local" },
+        });
+        expect(asked).toHaveLength(1);
+      });
+
+      it("asks again for a new file beside one that couldn't be looked at", async () => {
+        const page = await load();
+        findsBut([]);
+        const asked = answerPrompts(page, true, () => findsBut(["new.local"]));
+        void keepOver(page);
+        await vi.waitFor(() => expect(keeps()).toHaveLength(1));
+        expect(asked).toHaveLength(2);
+        expect(asked[0]).not.toContain("new.local");
+        expect(asked[1]).toContain("new.local");
+      });
+
+      it("asks again, once, when one can't be looked at any more", async () => {
+        const page = await load();
+        finds({ b: ["b.local"] });
+        const asked = answerPrompts(page, true, () => findsBut([]));
+        void keepOver(page);
+        await vi.waitFor(() => expect(keeps()).toHaveLength(1));
+        expect(asked).toHaveLength(2);
+        expect(asked[1]).toContain("couldn't check all of the folders");
+        // Nobody knows whether they changed.
+        expect(asked[1]).not.toContain(AGAIN.files);
+      });
+
+      it("asks no second time over one that began to work", async () => {
+        const page = await load();
+        fake.answers = { keepSession: undefined, discardSession: DISCARDED };
+        finds({ b: ["b.local"] });
+        const asked = answerPrompts(page, true, () => {
+          finds({ b: ["b.local", "new.local"] });
+          emit({ kind: "upserted", summary: working("b", arm) });
+        });
+        expect(await keepOver(page)).toBe(true);
+        expect(asked).toHaveLength(1);
+        expect(toasts.info.mock.calls).toEqual([[ONE_STAYED]]);
+      });
+
+      it("hands over what was asked about for one that was away for a while", async () => {
+        const page = await load();
+        finds({ b: ["b.local"] });
+        const asked = answerPrompts(page, true, () => {
+          finds({ b: ["b.local", "new.local"] });
+          emit({
+            kind: "upserted",
+            summary: summary("b", { ...arm, heldElsewhere: true }),
+          });
+        });
+        void keepOver(page);
+        await vi.waitFor(() => expect(keeps()).toHaveLength(1));
+        emit({ kind: "upserted", summary: summary("b", arm) });
+        await callsOf("keepSession")[0].resolve();
+        await vi.waitFor(() => expect(told("b")).toBeDefined());
+        expect(told("b")).toEqual({
+          nothing: false,
+          ignored: { names: ["b.local"], key: "b.local" },
+        });
+        expect(asked).toHaveLength(1);
+      });
+    });
+
+    it("hands over the names of its own that were asked about", async () => {
+      const arm = { groupId: "g" };
+      const page = await loadList([summary("a", arm), summary("b", arm)]);
+      finds({ a: ["mine"], b: ["other"] });
+      answerPrompts(page, true);
+      void page.actions.keep("a", { squash: false, discardOthers: true });
+      await settle();
+      expect(keeps()).toEqual([["a", false, { names: ["mine"], key: "mine" }]]);
+    });
+
+    it.each([
+      [
+        "none",
+        async () => ({ names: [], more: 0, key: "" }),
+        { names: [], key: "" },
+      ],
+      ["no look", () => Promise.reject(new Error("too slow")), undefined],
+    ])("hands over what a look answered: %s", async (_, look, told) => {
+      const page = await loadList();
+      fake.ignored = look;
+      answerPrompts(page, true);
+      void page.actions.keep("a", { squash: false });
+      await settle();
+      expect(keeps()).toEqual([["a", false, told]]);
+    });
+
+    it("looks and asks again when the engine finds one more, once", async () => {
+      const page = await loadList();
+      const asked = answerPrompts(page, true);
+      const kept = page.actions.keep("a", { squash: true });
+      await settle();
+      expect(asked).toEqual([]);
+      finds({ a: ["draft.local"] });
+      await callsOf("keepSession")[0].reject(left);
+      await settle();
+      expect(asked).toHaveLength(1);
+      // The first question there is.
+      expect(asked[0]).toContain("? Git ignores draft.local");
+      // The commits are one by now.
+      const told = { names: ["draft.local"], key: "draft.local" };
+      expect(keeps()[1]).toEqual(["a", false, told]);
+      expect(toasts.error).not.toHaveBeenCalled();
+      await callsOf("keepSession")[1].reject(left);
+      expect(await kept).toBe(false);
+      expect(asked).toHaveLength(1);
+      expect(toasts.error.mock.calls).toEqual([[left]]);
+    });
+
+    it("says that the commits are one when the second question gets a no", async () => {
+      const page = await loadList();
+      const asked = answerPrompts(page, false);
+      const kept = page.actions.keep("a", { squash: true });
+      await settle();
+      finds({ a: ["draft.local"] });
+      await callsOf("keepSession")[0].reject(left);
+      expect(await kept).toBe(false);
+      expect(asked).toHaveLength(1);
+      expect(toasts.info.mock.calls).toEqual([
+        ["The session wasn't kept, but its commits are one now."],
+      ]);
+      // Without a squash there is nothing of the kind to say.
+      toasts.info.mockClear();
+      finds({});
+      const plain = page.actions.keep("a", { squash: false });
+      await settle();
+      finds({ a: ["draft.local"] });
+      await callsOf("keepSession")[1].reject(left);
+      expect(await plain).toBe(false);
+      expect(toasts.info).not.toHaveBeenCalled();
+    });
+
+    it("names the session in the question only when it isn't the one shown", async () => {
+      const page = await loadList();
+      finds({ a: ["draft.local"] });
+      const asked = answerPrompts(page, false);
+      page.get().setActive("a");
+      await page.actions.keep("a", { squash: false });
+      page.get().setActive("b");
+      await page.actions.keep("a", { squash: false });
+      expect(asked.map((one) => one.split("?")[0])).toEqual([
+        "Keep the session and delete this file",
+        "Keep “Session a” and delete this file",
+      ]);
+    });
+
+    it("keeps nothing that went back to work during the question", async () => {
+      const page = await loadList();
+      finds({ a: ["draft.local"] });
+      answerPrompts(page, true, () =>
+        emit({ kind: "upserted", summary: working("a") }),
+      );
+      expect(await page.actions.keep("a", { squash: false })).toBe(false);
+      expect(order()).toEqual([]);
+    });
+
+    it("asks nothing in another repository", async () => {
+      const page = await loadList();
+      const asked = answerPrompts(page, true);
+      fake.ignored = async () => {
+        await page.goTo(OTHER_REPO);
+        return { names: ["draft.local"], more: 0 };
+      };
+      expect(await page.actions.keep("a", { squash: false })).toBe(false);
+      expect(asked).toEqual([]);
+    });
+
+    it("names those of every session that goes, in the one question", async () => {
+      const arm = { groupId: "g" };
+      const page = await loadList([
+        summary("a", arm),
+        summary("b", arm),
+        summary("c", arm),
+        working("d", arm),
+      ]);
+      fake.answers = { keepSession: undefined, discardSession: DISCARDED };
+      fake.ignored = async (id) => {
+        // Goes back to work before the question, so it isn't in it.
+        if (id === "c") emit({ kind: "upserted", summary: working("c", arm) });
+        return {
+          names: { a: [".env", "mine"], b: [".env"], c: ["c.txt"] }[id] ?? [id],
+          more: 0,
+        };
+      };
+      const asked = answerPrompts(page, true);
+      await page.actions.keep("a", { squash: false, discardOthers: true });
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toContain("discard 1 other?");
+      expect(asked[0]).toContain(
+        "This also deletes files Git ignores, which are in no commit: .env and mine.",
+      );
+    });
+  });
+});
+
+describe("a question that comes while another prompt is open", () => {
+  const DISCARD = "Discard “Session a”?";
+  it.each<[string, string, SessionSummary, (page: Page) => Promise<boolean>]>([
+    ["Discard", DISCARD, summary("a"), ({ actions }) => actions.discard("a")],
+    [
+      "Keep",
+      "Keep “Session a” and delete this file?",
+      summary("a"),
+      ({ actions }) => actions.keep("a", { squash: false }),
+    ],
+    [
+      "Delete",
+      "Delete this session?",
+      summary("a", { kept: true }),
+      ({ actions }) => actions.remove("a"),
+    ],
+  ])("%s waits until that one has closed", async (_, title, one, go) => {
+    const page = await loadList([one]);
+    fake.answers = { sessionHasWork: true, sessionSetAside: [] };
+    fake.ignored = async () => ({ names: [".env"], more: 0 });
+    const { ask, answer, noteCloseCompleted } = page.useConfirm.getState();
+    const asked = () => page.useConfirm.getState().request?.title;
+    const other = ask({ title: "Other?", body: "", confirmLabel: "Delete" });
+    const done = go(page);
+    const turns = () => new Promise((resolve) => setTimeout(resolve, 20));
+    await turns();
+    expect(asked()).toBe("Other?");
+    answer(true);
+    expect(await other).toBe(true);
+    // Its button still works until it is gone.
+    await turns();
+    expect(asked()).toBeUndefined();
+    noteCloseCompleted();
+    await vi.waitFor(() => expect(asked()).toBe(title));
+    answer(false);
+    expect(await done).toBe(false);
+  });
+
+  it("isn't held for good where nothing reports the close", async () => {
+    const page = await loadList([summary("a")]);
+    fake.answers = { sessionHasWork: true, sessionSetAside: [] };
+    const { ask, answer } = page.useConfirm.getState();
+    void ask({ title: "Other?", body: "", confirmLabel: "Delete" });
+    answer(false);
+    void page.actions.discard("a");
+    await vi.waitFor(
+      () => expect(page.useConfirm.getState().request?.title).toBe(DISCARD),
+      { timeout: 5_000 },
+    );
+    answer(false);
+  });
+});
+
+describe("discard, resume and remove", () => {
+  it("asks, then deletes the folder with everything in it stopped", async () => {
+    const page = await loadList();
+    fake.answers = {
+      sessionHasWork: true,
+      discardSession: { branchCleanup: "sparedMoved", folderStayed: null },
+    };
+    const asked = answerPrompts(page, true);
+    expect(await page.actions.discard("a")).toBe(true);
+    expect(asked).toEqual([
+      "Discard “Session a”? Deletes the worktree and its branch, throwing away the agent's work. This can't be undone.",
+    ]);
+    expect(order()).toEqual([
+      "sessionHasWork",
+      "release C:/worktrees/a",
+      "discardSession",
+      "forget",
+      "done",
+    ]);
+    expect(toasts.info.mock.calls).toEqual([
+      [
+        "Session discarded. Its branch gd/session/a gained new commits, so it was kept.",
+      ],
+    ]);
+  });
+
+  it("asks again when only the engine knows of a turn more, once, then says so", async () => {
+    const page = await loadList([summary("a", { turns: 1, lastTurnId: "t1" })]);
+    fake.answers = { sessionHasWork: true };
+    const asked = answerPrompts(page, true, () =>
+      emit({
+        kind: "upserted",
+        summary: summary("a", { turns: 2, lastTurnId: "t2" }),
+      }),
+    );
+    const gone = page.actions.discard("a");
+    await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+    const [{ args, reject }] = callsOf("discardSession");
+    // As it was when the user was asked, not as it is by now.
+    const told = { nothing: false, ignored: NONE };
+    expect(args).toEqual(["a", { turns: 1, lastTurnId: "t1" }, told]);
+    await reject(CHANGED);
+    await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(2));
+    expect(asked).toHaveLength(2);
+    expect(toasts.info).not.toHaveBeenCalled();
+    expect(callsOf("discardSession")[1].args).toEqual([
+      "a",
+      { turns: 2, lastTurnId: "t2" },
+      told,
+    ]);
+    await callsOf("discardSession")[1].reject(CHANGED);
+    expect(await gone).toBe(false);
+    expect(asked).toHaveLength(2);
+    expect(toasts.info.mock.calls).toEqual([[STAYS]]);
+    expect(toasts.error).not.toHaveBeenCalled();
+    expect(page.get().busy).toEqual({});
+  });
+
+  const toldOf = (at: number) => callsOf("discardSession")[at].args[2];
+
+  it.each<[string, boolean, () => ReturnType<typeof fake.ignored>, unknown]>([
+    [
+      "nothing to lose",
+      false,
+      async () => NOTHING_THERE,
+      { nothing: true, ignored: NONE },
+    ],
+    [
+      "work and a file",
+      true,
+      async () => ({ names: ["draft.local"], more: 3, key: "k" }),
+      { nothing: false, ignored: { names: ["draft.local"], key: "k" } },
+    ],
+    [
+      "no look",
+      false,
+      () => Promise.reject(new Error("too slow")),
+      { nothing: true },
+    ],
+  ])(
+    "hands over what its question said: %s",
+    async (_, hasWork, look, told) => {
+      const page = await loadList();
+      fake.answers = { sessionHasWork: hasWork };
+      fake.ignored = look;
+      answerPrompts(page, true);
+      void page.actions.discard("a");
+      await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+      expect(toldOf(0)).toEqual(told);
+    },
+  );
+
+  it("looks again after the engine found more, and asks and tells that", async () => {
+    const page = await loadList();
+    fake.answers = { sessionHasWork: false };
+    const asked = answerPrompts(page, true);
+    const gone = page.actions.discard("a");
+    await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+    expect(asked[0]).toContain("It has no changes to lose.");
+    expect(asked[0]).not.toContain(AGAIN.session);
+    fake.answers = { sessionHasWork: true };
+    fake.ignored = async () => ({ names: ["draft.local"], more: 0 });
+    await callsOf("discardSession")[0].reject(CHANGED);
+    await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(2));
+    expect(asked).toHaveLength(2);
+    expect(asked[1]).toContain(`? ${AGAIN.session}Deletes the worktree`);
+    expect(asked[1]).toMatch(/the agent's work.*draft\.local/);
+    expect(toldOf(1)).toEqual({
+      nothing: false,
+      ignored: { names: ["draft.local"], key: "draft.local" },
+    });
+    await callsOf("discardSession")[1].resolve(DISCARDED);
+    expect(await gone).toBe(true);
+  });
+
+  it.each<[string, Partial<SessionSummary>]>([
+    ["a session without a folder", { workspace: NO_WORKSPACE }],
+    [
+      "a side chat",
+      {
+        workspace: NO_WORKSPACE,
+        links: [{ type: "sideOf", sessionId: "b" }],
+      },
+    ],
+  ])("says why it asks again about %s", async (_, change) => {
+    const page = await loadList([summary("a", change), summary("b")]);
+    fake.answers = { sessionHasWork: false };
+    const asked = answerPrompts(page, true);
+    void page.actions.discard("a");
+    await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+    await callsOf("discardSession")[0].reject(CHANGED);
+    await vi.waitFor(() => expect(asked).toHaveLength(2));
+    expect(asked[0]).not.toContain(AGAIN.talk);
+    expect(asked[1]).toBe(asked[0].replace("? ", `? ${AGAIN.talk}`));
+  });
+
+  const ended = (endedAt: number) =>
+    summary("a", { last: { outcome: "done", access: "edit", endedAt } });
+  const chatOfA = () =>
+    summary("chat", {
+      workspace: NO_WORKSPACE,
+      links: [{ type: "sideOf", sessionId: "a" }],
+    });
+
+  it.each<[string, SessionSummary, RegExp]>([
+    ["a turn ran", ended(9), /throwing away the agent's work/],
+    ["a side chat was added", chatOfA(), /Its side chat goes too/],
+  ])("asks anew when %s during the question", async (_, change, says) => {
+    const page = await loadList();
+    fake.answers = { sessionHasWork: false, discardSession: DISCARDED };
+    const asked = answerPrompts(page, true, () => {
+      if (asked.length > 1) return;
+      fake.answers.sessionHasWork = change.id === "a";
+      emit({ kind: "upserted", summary: change });
+    });
+    expect(await page.actions.discard("a")).toBe(true);
+    expect(asked).toHaveLength(2);
+    expect(asked[0]).not.toMatch(says);
+    expect(asked[0]).not.toContain(AGAIN.session);
+    expect(asked[1]).toMatch(says);
+    expect(asked[1]).toContain(`? ${AGAIN.session}Deletes the`);
+    expect(order().filter((one) => one === "discardSession")).toHaveLength(1);
+  });
+
+  it("looks again before it asks when a turn ran during the look", async () => {
+    const page = await loadList();
+    const asked = answerPrompts(page, false);
+    const discarded = page.actions.discard("a");
+    emit({ kind: "upserted", summary: ended(9) });
+    await callsOf("sessionHasWork")[0].resolve(false);
+    expect(asked).toEqual([]);
+    await callsOf("sessionHasWork")[1].resolve(true);
+    expect(await discarded).toBe(false);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain("? Deletes the worktree and its branch");
+    expect(asked[0]).toContain("throwing away the agent's work");
+  });
+
+  it("shows that it looks, and takes no second press", async () => {
+    const page = await loadList();
+    const asked = answerPrompts(page, false);
+    const discarded = page.actions.discard("a");
+    expect(page.get().busy).toEqual({ a: "discardLook" });
+    expect(await page.actions.discard("a")).toBe(false);
+    expect(callsOf("sessionHasWork")).toHaveLength(1);
+    await callsOf("sessionHasWork")[0].resolve(true);
+    await discarded;
+    expect(asked).toHaveLength(1);
+    expect(page.get().busy).toEqual({});
+  });
+
+  it("doesn't ask once another session was picked", async () => {
+    const page = await loadList();
+    page.get().setActive("a");
+    const asked = answerPrompts(page, true);
+    const discarded = page.actions.discard("a");
+    page.get().setActive("b");
+    await callsOf("sessionHasWork")[0].resolve(true);
+    expect(await discarded).toBe(false);
+    expect(asked).toEqual([]);
+    expect(toasts.info).not.toHaveBeenCalled();
+    expect(page.get().busy).toEqual({});
+  });
+
+  it("says that it wasn't discarded when that was after a yes", async () => {
+    const page = await loadList();
+    page.get().setActive("a");
+    answerPrompts(page, true, () =>
+      emit({ kind: "upserted", summary: ended(9) }),
+    );
+    const discarded = page.actions.discard("a");
+    await callsOf("sessionHasWork")[0].resolve(true);
+    await vi.waitFor(() => expect(callsOf("sessionHasWork")).toHaveLength(2));
+    page.get().setActive("b");
+    await callsOf("sessionHasWork")[1].resolve(true);
+    expect(await discarded).toBe(false);
+    expect(toasts.info.mock.calls).toEqual([[STAYS]]);
+  });
+
+  it.each<[string, SessionSummary]>([
+    ["another window has it", summary("a", { heldElsewhere: true })],
+    ["it works again", working("a")],
+    ["it was kept", summary("a", { kept: true })],
+  ])("says once that it stayed when after a yes %s", async (_, change) => {
+    const page = await loadList();
+    fake.answers = { sessionHasWork: true };
+    // Before the press on Discard, and once the engine has refused it.
+    answerPrompts(page, true, () =>
+      emit({ kind: "upserted", summary: change }),
+    );
+    expect(await page.actions.discard("a")).toBe(false);
+    expect(callsOf("discardSession")).toEqual([]);
+    expect(toasts.info.mock.calls).toEqual([[STAYS]]);
+    emit({ kind: "upserted", summary: summary("a") });
+    answerPrompts(page, true);
+    const discarded = page.actions.discard("a");
+    await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+    emit({ kind: "upserted", summary: change });
+    await callsOf("discardSession")[0].reject(CHANGED);
+    expect(await discarded).toBe(false);
+    expect(toasts.info.mock.calls).toEqual([[STAYS], [STAYS]]);
+  });
+
+  it("says nothing after a yes when another window deleted it", async () => {
+    const page = await loadList();
+    fake.answers = { sessionHasWork: true };
+    answerPrompts(page, true, () => emit({ kind: "removed", id: "a" }));
+    expect(await page.actions.discard("a")).toBe(false);
+    expect(toasts.info).not.toHaveBeenCalled();
+    expect(toasts.error).not.toHaveBeenCalled();
+  });
+
+  it("names the session in the question unless it is the one shown", async () => {
+    const page = await loadList();
+    fake.answers = { sessionHasWork: true };
+    const asked = answerPrompts(page, false);
+    page.get().setActive("a");
+    await page.actions.discard("a");
+    await page.actions.discard("b");
+    page.useUiStore.setState({ repoTab: "history" });
+    await page.actions.discard("a");
+    expect(asked.map((one) => one.split("?")[0])).toEqual([
+      "Discard this session",
+      "Discard “Session b”",
+      "Discard “Session a”",
+    ]);
+  });
+
+  it("says that a folder which isn't its worktree any more stays", async () => {
+    const page = await loadList();
+    fake.answers = {
+      sessionHasWork: true,
+      discardSession: {
+        branchCleanup: "sparedUnreadable",
+        folderStayed: "C:/worktrees/a",
+      },
+    };
+    answerPrompts(page, true);
+    expect(await page.actions.discard("a")).toBe(true);
+    expect(toasts.info.mock.calls).toEqual([
+      [
+        "Session discarded. Its branch gd/session/a was kept. The folder at C:/worktrees/a isn't this session's worktree any more, so it stays.",
+      ],
+    ]);
+  });
+
+  it("names what git ignores in its worktree, and looks nowhere else", async () => {
+    const page = await loadList([
+      summary("a"),
+      summary("b", {
+        workspace: { ...NO_WORKSPACE, mode: "checkout", path: REPO },
+      }),
+    ]);
+    fake.answers = { sessionHasWork: false };
+    fake.ignored = async () => ({ names: ["draft.local"], more: 0 });
+    const asked = answerPrompts(page, false);
+    await page.actions.discard("a");
+    await page.actions.discard("b");
+    expect(asked[0]).toBe(
+      "Discard “Session a”? Deletes the session, its worktree and its conversation. Git ignores draft.local, which goes too. This can't be undone.",
+    );
+    expect(asked[1]).not.toContain("draft.local");
+  });
+
+  const contained = (change: Partial<SessionSummary> = {}) =>
+    summary("a", { isolation: "container", ...change });
+  const ASIDE = "C:/aside/a";
+
+  it("names the repository a container's agent left, wherever it goes along", async () => {
+    const page = await loadList([contained()]);
+    fake.answers = {
+      sessionHasWork: false,
+      sessionSetAside: [ASIDE],
+      keepSession: undefined,
+      removeSession: undefined,
+    };
+    const asked = answerPrompts(page, false);
+    await page.actions.discard("a");
+    expect(asked[0]).toContain(`set aside at ${ASIDE}, goes too.`);
+    expect(await page.actions.keep("a", { squash: false })).toBe(true);
+    await settle();
+    expect(toasts.info.mock.calls).toEqual([
+      [
+        `The agent had made a repository of its own in this session's folder. It is set aside until you delete the session: ${ASIDE}`,
+      ],
+    ]);
+    emit({ kind: "upserted", summary: contained({ kept: true }) });
+    await page.actions.remove("a");
+    expect(asked[1]).toContain(`set aside at ${ASIDE}, goes too.`);
+  });
+
+  it("says before it deletes that it couldn't look, and only then", async () => {
+    const page = await loadList([contained()]);
+    fake.answers = { sessionHasWork: false, keepSession: undefined };
+    const asked = answerPrompts(page, false);
+    const refuse = async () => {
+      await settle();
+      await callsOf("sessionSetAside").at(-1)?.reject();
+    };
+    const discarded = page.actions.discard("a");
+    await refuse();
+    await discarded;
+    await page.actions.keep("a", { squash: false });
+    await refuse();
+    expect(toasts.info).not.toHaveBeenCalled();
+    emit({ kind: "upserted", summary: contained({ kept: true }) });
+    const removed = page.actions.remove("a");
+    await refuse();
+    await removed;
+    expect(asked).toHaveLength(2);
+    for (const one of asked)
+      expect(one).toContain(
+        "GitDesktop couldn't check whether the agent left a repository of its own in this session's folder.",
+      );
+  });
+
+  it("asks nothing of the kind for a session on this computer", async () => {
+    const page = await loadList([summary("a", { kept: true }), summary("b")]);
+    fake.answers = { sessionHasWork: false };
+    answerPrompts(page, false);
+    await page.actions.remove("a");
+    await page.actions.discard("b");
+    expect(order()).toEqual(["sessionHasWork"]);
+  });
+
+  it("doesn't ask about a deletion once the repository changed", async () => {
+    const page = await loadList([contained({ kept: true })]);
+    const asked = answerPrompts(page, true);
+    const removed = page.actions.remove("a");
+    await page.goTo(OTHER_REPO);
+    await callsOf("sessionSetAside")[0].resolve([]);
+    expect(await removed).toBe(false);
+    expect(asked).toEqual([]);
+  });
+
+  it("asks once about a deletion that is pressed twice, and again later", async () => {
+    const page = await loadList([contained({ kept: true })]);
+    const { answer, noteCloseCompleted } = page.useConfirm.getState();
+    const request = () => page.useConfirm.getState().request;
+    const first = page.actions.remove("a");
+    const second = page.actions.remove("a");
+    // It only looks yet.
+    expect(page.get().busy).toEqual({});
+    for (const look of callsOf("sessionSetAside")) await look.resolve([]);
+    await vi.waitFor(() => expect(request()).not.toBeNull());
+    answer(false);
+    noteCloseCompleted();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(request()).toBeNull();
+    expect(await Promise.all([first, second])).toEqual([false, false]);
+    fake.answers = { sessionSetAside: [] };
+    const again = page.actions.remove("a");
+    await vi.waitFor(() => expect(request()).not.toBeNull());
+    answer(false);
+    expect(await again).toBe(false);
+  });
+
+  it("does nothing when the user says no", async () => {
+    const page = await loadList();
+    fake.answers = { sessionHasWork: false };
+    const asked = answerPrompts(page, false);
+    expect(await page.actions.discard("a")).toBe(false);
+    expect(asked[0]).toContain("no changes to lose");
+    expect(order()).toEqual(["sessionHasWork"]);
+  });
+
+  it("takes an unread answer for work", async () => {
+    const page = await loadList();
+    const asked = answerPrompts(page, false);
+    const discarded = page.actions.discard("a");
+    await callsOf("sessionHasWork")[0].reject();
+    await discarded;
+    expect(asked[0]).toContain("throwing away the agent's work");
+    expect(toasts.error).not.toHaveBeenCalled();
+  });
+
+  it.each(["none", "checkout"] as const)(
+    "never releases a folder that isn't the session's: %s",
+    async (mode) => {
+      const page = await loadList([
+        summary("a", { workspace: { ...NO_WORKSPACE, mode, path: REPO } }),
+      ]);
+      fake.answers = { sessionHasWork: false };
+      answerPrompts(page, true);
+      const gone = page.actions.discard("a");
+      await vi.waitFor(() => expect(callsOf("discardSession")).toHaveLength(1));
+      // There is nothing to compare.
+      expect(toldOf(0)).toBeUndefined();
+      await callsOf("discardSession")[0].resolve(null);
+      expect(await gone).toBe(true);
+      expect(order()).toEqual([
+        "sessionHasWork",
+        "discardSession",
+        "end shell",
+      ]);
+    },
+  );
+
+  it.each([
+    ["the session went away", () => emit({ kind: "removed", id: "a" })],
+    [
+      "it went back to work",
+      () => emit({ kind: "upserted", summary: working("a") }),
+    ],
+    ["the repository changed", (page: Page) => page.goTo(OTHER_REPO)],
+  ])("doesn't ask once %s", async (_, move) => {
+    const page = await loadList();
+    const asked = answerPrompts(page, true);
+    const discarded = page.actions.discard("a");
+    await move(page);
+    await callsOf("sessionHasWork")[0].resolve(true);
+    expect(await discarded).toBe(false);
+    expect(asked).toEqual([]);
+  });
+
+  it("deletes nothing when the session works again by the time of the answer", async () => {
+    const page = await loadList();
+    fake.answers = { sessionHasWork: true };
+    answerPrompts(page, true, () =>
+      emit({ kind: "upserted", summary: working("a") }),
+    );
+    expect(await page.actions.discard("a")).toBe(false);
+    expect(order()).toEqual(["sessionHasWork"]);
+  });
+
+  it("clears its mark and leaves the selection to the removal", async () => {
+    const page = await loadList();
+    await openOn(page, "a");
+    fake.answers = { sessionHasWork: true };
+    answerPrompts(page, true);
+    const discarded = page.actions.discard("a");
+    await settle();
+    page.get().setActive("b");
+    await callsOf("discardSession")[0].resolve(DISCARDED);
+    expect(await discarded).toBe(true);
+    expect(page.get()).toMatchObject({ busy: {}, activeId: "b" });
+    expect(page.get().summaries.a).toBeDefined();
+    emit({ kind: "removed", id: "a" });
+    expect(page.get().activeId).toBe("b");
+  });
+
+  it("finishes what stopped half way in a folder", async () => {
+    const cut = { removingSince: 1, removingBy: "discard" } as const;
+    refusal.mockResolvedValue("dirty");
+    const page = await loadList([summary("a", { ...cut, changes: undefined })]);
+    fake.answers = { resumeSession: undefined, keepSession: undefined };
+    // What is left is deleted before it is built again.
+    expect(await page.actions.resume("a")).toBe(true);
+    expect(order()).toEqual([
+      "release C:/worktrees/a",
+      "resumeSession",
+      "forget",
+      "done",
+    ]);
+    // Git would call what is missing an edit.
+    expect(await page.actions.keep("a", { squash: false })).toBe(true);
+    expect(refusal).not.toHaveBeenCalled();
+    emit({
+      kind: "upserted",
+      summary: summary("a", { ...cut, heldElsewhere: true }),
+    });
+    expect(await page.actions.resume("a")).toBe(false);
+  });
+
+  it("builds a folder again that was found missing, and then calls it there", async () => {
+    const page = await loadList();
+    const { folderIsBack, isFolderGone, useGoneFolders } = await import(
+      "@/features/agent/store/folders"
+    );
+    fake.answers = { resumeSession: undefined };
+    expect(await page.actions.resume("a")).toBe(false);
+    useGoneFolders.setState({ paths: new Set(["C:/worktrees/a"]) });
+    const isGone = () => isFolderGone(page.get().summaries.a);
+    expect(isGone()).toBe(true);
+    expect(await page.actions.resume("a")).toBe(true);
+    expect(order()).toContain("resumeSession");
+    expect(isGone()).toBe(false);
+    folderIsBack("C:/worktrees/a");
+  });
+
+  it("resumes and deletes only a kept session", async () => {
+    const page = await loadList([summary("a", { kept: true }), summary("b")]);
+    fake.answers = { resumeSession: undefined, removeSession: undefined };
+    const asked = answerPrompts(page, true);
+    expect(await page.actions.resume("b")).toBe(false);
+    expect(await page.actions.remove("b")).toBe(false);
+    expect(await page.actions.resume("a")).toBe(true);
+    expect(await page.actions.remove("a")).toBe(true);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toContain("Delete this session?");
+    expect(order()).toEqual(["resumeSession", "removeSession", "end shell"]);
+  });
+});
+
+describe("side chats", () => {
+  const chat = (id: string, change: Partial<SessionSummary> = {}) =>
+    summary(id, {
+      access: "plan",
+      workspace: NO_WORKSPACE,
+      links: [{ type: "sideOf", sessionId: "a" }],
+      ...change,
+    });
+  const ASIDE = "new:side/a";
+  const sideStore = async () => await import("@/features/agent/store/side");
+  const write = (page: Page) =>
+    page.get().setDraft(ASIDE, {
+      text: "Why two loops?",
+      attachments: [attachment("a1")],
+      comments: [comment(1)],
+      context: [issueBlock("42")],
+    });
+  const forks = () => callsOf("forkSession");
+
+  it("go with a session that is discarded or deleted, which says so", async () => {
+    const page = await loadList([summary("a"), chat("c1"), chat("c2")]);
+    fake.answers = { sessionHasWork: false };
+    const asked = answerPrompts(page, false);
+    await page.actions.discard("a");
+    emit({ kind: "removed", id: "c2" });
+    await page.actions.discard("a");
+    emit({ kind: "upserted", summary: summary("a", { kept: true }) });
+    await page.actions.remove("a");
+    expect(
+      asked.map(
+        (words) => /Its (2 )?side chats? go(es)? too[.]/.exec(words)?.[0],
+      ),
+    ).toEqual([
+      "Its 2 side chats go too.",
+      "Its side chat goes too.",
+      "Its side chat goes too.",
+    ]);
+  });
+
+  it("leave a session that another one needs as it is, before it asks", async () => {
+    const page = await loadList([
+      summary("a"),
+      summary("copy", {
+        access: "plan",
+        workspace: NO_WORKSPACE,
+        links: [{ type: "forkOf", sessionId: "a" }],
+      }),
+    ]);
+    const asked = answerPrompts(page, true);
+    expect(await page.actions.discard("a")).toBe(false);
+    expect(asked).toEqual([]);
+    expect(order()).toEqual([]);
+    const why = expect.stringMatching(
+      /^“.+” still needs this session[.] Discard that one first[.]$/,
+    );
+    expect(toasts.info.mock.calls).toEqual([[why]]);
+    emit({ kind: "upserted", summary: summary("a", { kept: true }) });
+    emit({
+      kind: "upserted",
+      summary: chat("copy", { workspace: summary("copy").workspace }),
+    });
+    expect(await page.actions.remove("a")).toBe(false);
+    expect(asked).toEqual([]);
+    expect(toasts.info.mock.calls).toEqual([[why], [why]]);
+  });
+
+  it("that work hold back what deletes their session, before it asks", async () => {
+    const page = await loadList([
+      summary("a", { workspace: NO_WORKSPACE }),
+      chat("c1", { phase: "running" }),
+    ]);
+    const asked = answerPrompts(page, true);
+    expect(await page.actions.discard("a")).toBe(false);
+    emit({ kind: "upserted", summary: summary("a", { kept: true }) });
+    expect(await page.actions.remove("a")).toBe(false);
+    expect(asked).toEqual([]);
+    expect(order()).toEqual([]);
+    const why = "A side chat of this session is still working. Stop it first.";
+    expect(toasts.info.mock.calls).toEqual([[why], [why]]);
+    emit({ kind: "upserted", summary: chat("c1", { heldElsewhere: true }) });
+    expect(await page.actions.remove("a")).toBe(false);
+    expect(toasts.info).toHaveBeenLastCalledWith(
+      "A side chat of this session is in use in another GitDesktop window.",
+    );
+  });
+
+  it("that began to work during the prompt keep their session", async () => {
+    const page = await loadList([summary("a", { kept: true }), chat("c1")]);
+    answerPrompts(page, true, () =>
+      emit({ kind: "upserted", summary: chat("c1", { phase: "running" }) }),
+    );
+    expect(await page.actions.remove("a")).toBe(false);
+    expect(order()).toEqual([]);
+  });
+
+  it("that rest let the others of a group be discarded", async () => {
+    const page = await loadList([
+      summary("b", { groupId: "g" }),
+      summary("a", { groupId: "g" }),
+      chat("c1"),
+    ]);
+    fake.answers = { keepSession: undefined, discardSession: DISCARDED };
+    answerPrompts(page, true);
+    await page.actions.keep("b", { squash: true, discardOthers: true });
+    expect(order().slice(4)).toContain("discardSession");
+  });
+
+  it("start with what is written for them, which then leaves the box", async () => {
+    const page = await loadList();
+    const { openSide, NEW_SIDE_CHAT, useSideChats } = await sideStore();
+    page.get().setActive("a");
+    openSide("a", NEW_SIDE_CHAT);
+    write(page);
+    const draft = page.get().drafts[ASIDE];
+    const asked = page.actions.askAside("a");
+    expect(useSideChats.getState().asking).toEqual({ a: true });
+    // A second press while it is on its way.
+    expect(await page.actions.askAside("a")).toBe(false);
+    expect(forks().map(({ args }) => args)).toEqual([
+      [
+        {
+          id: "a",
+          as: "side",
+          workspace: { mode: "share" },
+          prompt: {
+            text: "Why two loops?",
+            attachments: draft.attachments,
+            comments: draft.comments,
+            context: draft.context,
+          },
+          draftId: draft.id,
+        },
+      ],
+    ]);
+    // It is on its way, not gone.
+    expect(page.get().drafts[ASIDE]).toBe(draft);
+    // Marked text joins the next question.
+    const marked = { type: "quote", title: "From", body: "x" } as const;
+    page.get().setDraft(ASIDE, ({ context }) => ({
+      context: [...context, marked],
+    }));
+    // Whatever is on screen by then.
+    page.get().setActive("b");
+    await forks()[0].resolve("c1");
+    expect(await asked).toBe(true);
+    expect(page.get().activeId).toBe("b");
+    expect(page.get().drafts[ASIDE]).toMatchObject({
+      text: "",
+      attachments: [],
+      comments: [],
+      context: [marked],
+    });
+    expect(page.get().drafts.b).toBeUndefined();
+    expect(useSideChats.getState()).toMatchObject({
+      picked: { a: "c1" },
+      asking: {},
+    });
+  });
+
+  it("don't replace the one that was picked meanwhile", async () => {
+    const page = await loadList([summary("a"), chat("c1")]);
+    const { openSide, NEW_SIDE_CHAT, useSideChats } = await sideStore();
+    openSide("a", NEW_SIDE_CHAT);
+    write(page);
+    const asked = page.actions.askAside("a");
+    openSide("a", "c1");
+    await forks()[0].resolve("c2");
+    await asked;
+    expect(useSideChats.getState().picked).toEqual({ a: "c1" });
+    expect(page.get().drafts[ASIDE]).toBeUndefined();
+  });
+
+  it("keep the question in the box when they can't be made", async () => {
+    const page = await loadList();
+    write(page);
+    const draft = page.get().drafts[ASIDE];
+    const asked = page.actions.askAside("a");
+    await forks()[0].reject("no");
+    expect(await asked).toBe(false);
+    expect(page.get().drafts).toEqual({ [ASIDE]: draft });
+    expect(toasts.error.mock.calls).toEqual([["no"]]);
+    expect(await page.actions.askAside("b")).toBe(false);
+    void page.actions.askAside("a");
+    expect(forks()).toHaveLength(2);
+  });
+
+  it("give the question back when their session went meanwhile", async () => {
+    const page = await loadList();
+    write(page);
+    const { id } = page.get().drafts[ASIDE];
+    page.get().setDraft(NEW, { text: "Another thing" });
+    page.get().setActive("b");
+    const asked = page.actions.askAside("a");
+    emit({ kind: "removed", id: "a" });
+    expect(page.get().drafts[ASIDE]).toBeUndefined();
+    await forks()[0].reject("gone");
+    expect(await asked).toBe(false);
+    expect(Object.keys(page.get().drafts)).toEqual([NEW]);
+    expect(page.get().drafts[NEW]).toMatchObject({
+      text: "Another thing",
+      unsent: [
+        {
+          text: "Why two loops?",
+          draftId: id,
+          why: "failed",
+          attachments: [attachment("a1")],
+        },
+      ],
+    });
+    expect(toasts.composed.mock.calls[0][0].title).toBe(
+      "That session isn't here any more. Your question waits above the box for a new session.",
+    );
+  });
+
+  it("give it back where their repository is by then", async () => {
+    const page = await loadList();
+    write(page);
+    const asked = page.actions.askAside("a");
+    void page.relocateRepo(REPO, OTHER_REPO);
+    emit({ kind: "removed", id: "a" });
+    await forks()[0].reject("gone");
+    expect(await asked).toBe(false);
+    expect(Object.keys(page.get().drafts)).toEqual([`new:${OTHER_REPO}`]);
+    expect(waiting(page, `new:${OTHER_REPO}`)).toEqual(["Why two loops?"]);
+  });
+
+  it("leave nothing behind when they were made and their session went", async () => {
+    const page = await loadList();
+    write(page);
+    const asked = page.actions.askAside("a");
+    emit({ kind: "removed", id: "a" });
+    await forks()[0].resolve("c1");
+    expect(await asked).toBe(true);
+    expect(page.get().drafts).toEqual({});
+  });
+});
+
+describe("going back, copying, going on", () => {
+  it("rewinds to before the first turn", async () => {
+    const page = await loadList();
+    const done = page.actions.rewind("a", null, true);
+    expect(page.get().busy).toEqual({ a: "rewind" });
+    expect(await page.actions.rewind("a", null, true)).toBe(false);
+    expect(callsOf("rewindSession")[0].args).toEqual(["a", null, true]);
+    await callsOf("rewindSession")[0].resolve();
+    expect(await done).toBe(true);
+  });
+
+  it("selects a copy only for a user who waited", async () => {
+    const page = await loadList();
+    page.get().setActive("a");
+    const input = {
+      id: "a",
+      as: "fork",
+      workspace: { mode: "share" },
+    } as const;
+    const first = page.actions.fork(input);
+    await callsOf("forkSession")[0].resolve("copy-1");
+    expect(await first).toBe(true);
+    expect(page.get().activeId).toBe("copy-1");
+    expect(toasts.info).not.toHaveBeenCalled();
+    const second = page.actions.fork(input);
+    page.get().setActive("b");
+    await callsOf("forkSession")[1].resolve("copy-2");
+    expect(await second).toBe(true);
+    expect(page.get().activeId).toBe("b");
+    expect(toasts.info.mock.calls).toEqual([
+      ["Forked “Session a” in the background."],
+    ]);
+  });
+
+  it("shows the conversation of what was started or copied, from behind a panel", async () => {
+    const page = await loadList();
+    const { setMaximized, useMaximized } = await import(
+      "@/features/agent/store/front"
+    );
+    const isCovered = () => useMaximized.getState().isMaximized;
+    setMaximized(true);
+    page.get().setDraft(NEW, { text: "Fix it" });
+    const started = page.actions.start(REPO, CHOICES);
+    expect(isCovered()).toBe(true);
+    // Its row comes later.
+    await callsOf("createSession")[0].resolve("new-1");
+    await started;
+    expect(page.get().summaries["new-1"]).toBeUndefined();
+    expect(isCovered()).toBe(false);
+
+    setMaximized(true);
+    const fork = () =>
+      page.actions.fork({ id: "a", as: "fork", workspace: { mode: "share" } });
+    const copied = fork();
+    await callsOf("forkSession")[0].resolve("copy-1");
+    await copied;
+    expect(page.get().activeId).toBe("copy-1");
+    expect(isCovered()).toBe(false);
+
+    // Nothing comes up over a user who went on, and a side chat stays in its panel.
+    setMaximized(true);
+    const late = fork();
+    page.get().setActive("b");
+    await callsOf("forkSession")[1].resolve("copy-2");
+    await late;
+    page.get().setDraft(`new:side/b`, { text: "Why?" });
+    const asked = page.actions.askAside("b");
+    await callsOf("forkSession")[2].resolve("chat");
+    expect(await asked).toBe(true);
+    expect(isCovered()).toBe(true);
+  });
+
+  it("continues once per press", async () => {
+    const page = await loadList();
+    void page.actions.continueTurn("a");
+    expect(await page.actions.continueTurn("a")).toBe(false);
+    expect(callsOf("continueSession")).toHaveLength(1);
+  });
+});
+
+describe("drafts in the store", () => {
+  it("stay under their own key through a selection, a tab and a repository", async () => {
+    const page = await loadList();
+    page.get().setDraft(NEW, { text: "New one" });
+    page.get().setDraft("a", ({ comments }) => ({
+      comments: [...comments, comment(1)],
+    }));
+    const { drafts } = page.get();
+    page.get().setActive("b");
+    page.useUiStore.setState({ view: "settings", repoTab: "history" });
+    await page.goTo(OTHER_REPO);
+    await page.goTo(REPO);
+    expect(page.get().drafts).toEqual(drafts);
+  });
+
+  it("survive a reload, the staging id included", async () => {
+    const page = await loadPage();
+    const id = page.draftIdOf(NEW);
+    page.get().setDraft(NEW, { text: "Later", start: { model: "" } });
+    page.get().setDraft("a", { text: "gone again" });
+    page.get().setDraft("a", { text: "" });
+    window.dispatchEvent(new Event("pagehide"));
+    const again = await loadPage();
+    expect(again.get().drafts).toEqual({
+      [NEW]: {
+        id,
+        text: "Later",
+        attachments: [],
+        comments: [],
+        context: [],
+        start: { model: "" },
+      },
+    });
+    expect(again.draftIdOf(NEW)).toBe(id);
+  });
+
+  it("go with their session, the stored copy too", async () => {
+    const page = await loadList();
+    page.get().setDraft("a", { text: "Unsent" });
+    window.dispatchEvent(new Event("pagehide"));
+    expect(localStorage.length).toBe(1);
+    emit({ kind: "removed", id: "a" });
+    window.dispatchEvent(new Event("pagehide"));
+    expect(localStorage.length).toBe(0);
+  });
+
+  it("go with the session a question was for, and are never written back", async () => {
+    const page = await loadList();
+    page.get().setDraft("new:side/a", { text: "Why?" });
+    window.dispatchEvent(new Event("pagehide"));
+    // Another window asked it.
+    localStorage.clear();
+    window.dispatchEvent(new Event("pagehide"));
+    expect(localStorage.length).toBe(0);
+    localStorage.setItem("gd-agent-draft:new:side/a", "written elsewhere");
+    emit({ kind: "removed", id: "a" });
+    window.dispatchEvent(new Event("pagehide"));
+    expect(localStorage.length).toBe(0);
+    expect(page.get().drafts).toEqual({});
+  });
+
+  it("delete the stored copy another window wrote, with their session", async () => {
+    await loadList();
+    localStorage.setItem("gd-agent-draft:a", "written elsewhere");
+    emit({ kind: "removed", id: "a" });
+    window.dispatchEvent(new Event("pagehide"));
+    expect(localStorage.length).toBe(0);
+  });
+
+  it("take a changed queued message along with its session", async () => {
+    const page = await loadList();
+    const [mine, theirs, other] = ["a/q1", "a/q2", "b/q1"].map(
+      (at) => `new:queued/${at}`,
+    );
+    page.get().setDraft(mine, { text: "Changed" });
+    page.get().setDraft(other, { text: "Another session's" });
+    localStorage.setItem(`gd-agent-draft:${theirs}`, "written elsewhere");
+    window.dispatchEvent(new Event("pagehide"));
+    emit({ kind: "removed", id: "a" });
+    expect(Object.keys(page.get().drafts)).toEqual([other]);
+    window.dispatchEvent(new Event("pagehide"));
+    expect(Object.keys(localStorage)).toEqual([`gd-agent-draft:${other}`]);
+  });
+
+  describe("with a second window", () => {
+    const box = { attachments: [], comments: [], context: [] };
+    const NOTE = { path: "a.ts", side: "new", line: 1, excerpt: "x" } as const;
+    /** What the other window makes of an entry; null = it sent or emptied it. */
+    const elsewhere = (key: string, draft: Partial<Draft> | null) => {
+      const name = `gd-agent-draft:${key}`;
+      if (draft === null) localStorage.removeItem(name);
+      else
+        localStorage.setItem(
+          name,
+          JSON.stringify({
+            at: Date.now(),
+            draft: { id: "d", ...box, ...draft },
+          }),
+        );
+    };
+    const held = () => summary("a", { heldElsewhere: true });
+    const letGo = () => emit({ kind: "upserted", summary: summary("a") });
+    const focus = () => window.dispatchEvent(new Event("focus"));
+    const loadPanel = () => import("@/features/agent/panel/store");
+
+    it("show what it wrote in a session once it lets go", async () => {
+      const page = await loadList([held()]);
+      const { panelSession, openEditor } = await loadPanel();
+      elsewhere("a", {
+        text: "Long message",
+        unfinished: [{ ...NOTE, text: "half" }],
+      });
+      emit({ kind: "upserted", summary: held() });
+      expect(page.get().drafts.a).toBeUndefined();
+      letGo();
+      expect(page.get().drafts.a).toMatchObject({
+        id: "d",
+        text: "Long message",
+      });
+      expect(page.draftIdOf("a")).toBe("d");
+      expect(panelSession("a").editors).toMatchObject([
+        { text: "half", open: false, lines: NOTE },
+      ]);
+      // The next thing that is done here keeps all of it.
+      openEditor("a", { ...NOTE, line: 9 }, "mouse");
+      page.get().setDraft("a", { text: "Long message, and more" });
+      window.dispatchEvent(new Event("pagehide"));
+      const again = await loadPage();
+      expect(again.get().drafts.a).toMatchObject({
+        text: "Long message, and more",
+        unfinished: [{ ...NOTE, text: "half" }],
+      });
+    });
+
+    it("show what it changed of the session's queued messages, too", async () => {
+      const [was, sent, other] = ["a/q1", "a/q2", "b/q1"].map(
+        (at) => `new:queued/${at}`,
+      );
+      elsewhere(sent, { text: "Sent there" });
+      const page = await loadList([held()]);
+      elsewhere(was, { text: "Changed there" });
+      elsewhere(sent, null);
+      elsewhere(other, { text: "Another session's" });
+      letGo();
+      const { drafts } = page.get();
+      expect(drafts[was]).toMatchObject({ text: "Changed there" });
+      expect(Object.keys(drafts)).toEqual([was]);
+    });
+
+    it("no longer show what it sent", async () => {
+      elsewhere("a", { text: "Sent", unfinished: [{ ...NOTE, text: "half" }] });
+      const page = await loadList([held()]);
+      const { panelSession } = await loadPanel();
+      expect(page.get().drafts.a.text).toBe("Sent");
+      expect(panelSession("a").editors).toHaveLength(1);
+      elsewhere("a", null);
+      emit({ kind: "all", summaries: [summary("a")] });
+      expect(page.get().drafts).toEqual({});
+      expect(panelSession("a").editors).toEqual([]);
+      window.dispatchEvent(new Event("pagehide"));
+      expect(localStorage.length).toBe(0);
+    });
+
+    it("stay when they were typed here, with its texts beside them", async () => {
+      const page = await loadList([held()]);
+      const { panelSession, openEditor, patchEditor } = await loadPanel();
+      page.get().setDraft("a", { text: "Typed here" });
+      const mine = openEditor("a", NOTE, "mouse");
+      patchEditor("a", mine, { text: "mine" });
+      window.dispatchEvent(new Event("pagehide"));
+      elsewhere("a", {
+        text: "Typed there",
+        unfinished: [
+          { ...NOTE, text: "mine" },
+          { ...NOTE, line: 2, text: "theirs" },
+        ],
+      });
+      letGo();
+      expect(page.get().drafts.a).toMatchObject({
+        text: "Typed here",
+        unfinished: [{ text: "mine" }, { text: "theirs" }],
+      });
+      expect(waiting(page, "a")).toEqual(["Typed there"]);
+      expect(panelSession("a").editors).toMatchObject([
+        { id: mine, text: "mine", open: true },
+        { text: "theirs", open: false },
+      ]);
+      // It lets go again, with nothing new.
+      window.dispatchEvent(new Event("pagehide"));
+      const { a } = page.get().drafts;
+      emit({ kind: "upserted", summary: held() });
+      letGo();
+      expect(page.get().drafts.a).toBe(a);
+      // It read what this window stored, and sent it.
+      elsewhere("a", null);
+      emit({ kind: "upserted", summary: held() });
+      letGo();
+      expect(page.get().drafts.a).toBeUndefined();
+    });
+
+    it("show the new-session text it left, on coming back to this one", async () => {
+      const page = await loadList();
+      const wrote = (text: string) => elsewhere(NEW, { text });
+      wrote("Hel");
+      expect(page.get().drafts[NEW]).toBeUndefined();
+      focus();
+      expect(page.get().drafts[NEW].text).toBe("Hel");
+      // Nobody touched it here, so it goes on.
+      wrote("Hello");
+      focus();
+      expect(page.get().drafts[NEW].text).toBe("Hello");
+      page.get().setDraft(NEW, { text: "Hello from here" });
+      window.dispatchEvent(new Event("pagehide"));
+      wrote("Hello there");
+      focus();
+      expect(page.get().drafts[NEW]).toMatchObject({ text: "Hello from here" });
+      expect(waiting(page, NEW)).toBeUndefined();
+    });
+
+    it("keep a pick that was made in an empty new-session box", async () => {
+      const page = await loadList();
+      page.get().setDraft(NEW, { start: { access: "plan" } });
+      elsewhere(NEW, { text: "Theirs" });
+      focus();
+      expect(page.get().drafts[NEW]).toMatchObject({
+        text: "",
+        start: { access: "plan" },
+      });
+    });
+  });
+
+  describe("for a side chat, in two windows", () => {
+    const ASIDE = "new:side/a";
+    /** Two pages over one storage. The first one's listeners are gone, so it stores by its
+     *  timer. */
+    async function openWindows() {
+      const pages = [await loadList([summary("a")])];
+      const watches = [fake.watches[0]];
+      pages.push(await loadList([summary("a")]));
+      watches.push(fake.watches[0]);
+      vi.useFakeTimers();
+      const tell = (at: number, heldElsewhere: boolean, isAll = false) => {
+        const a = summary("a", { heldElsewhere });
+        watches[at].emit(
+          isAll
+            ? { kind: "all", summaries: [a] }
+            : { kind: "upserted", summary: a },
+        );
+      };
+      return {
+        write: (at: number, text: string) => {
+          pages[at].get().setDraft(ASIDE, { text });
+          vi.advanceTimersByTime(500);
+        },
+        /** The window works in the session and lets go of it, which the other one hears. */
+        useIn: async (
+          at: number,
+          work: (page: Page) => unknown = () => undefined,
+          isAll = false,
+        ) => {
+          tell(1 - at, true);
+          await work(pages[at]);
+          vi.advanceTimersByTime(500);
+          tell(1 - at, false, isAll);
+        },
+        boxes: () =>
+          pages.map((page) => page.get().drafts[ASIDE]?.text ?? null),
+        above: (at: number) => waiting(pages[at], ASIDE),
+      };
+    }
+    const ask = async (page: Page) => {
+      const asked = page.actions.askAside("a");
+      await callsOf("forkSession").at(-1)?.resolve("c1");
+      expect(await asked).toBe(true);
+    };
+
+    it.each([
+      ["a summary", false],
+      ["a whole list", true],
+    ])("show what was typed there, told by %s", async (_, isAll) => {
+      const { write, useIn, boxes } = await openWindows();
+      await useIn(0, () => write(0, "Why two loops?"), isAll);
+      expect(boxes()).toEqual(["Why two loops?", "Why two loops?"]);
+    });
+
+    it("no longer show what was asked there, wherever it was typed", async () => {
+      const { write, useIn, boxes } = await openWindows();
+      await useIn(0, () => write(0, "Why two loops?"));
+      await useIn(0, ask);
+      expect(boxes()).toEqual([null, null]);
+      await useIn(0, () => write(0, "And here?"));
+      await useIn(1, ask);
+      expect(boxes()).toEqual([null, null]);
+      expect(localStorage.length).toBe(0);
+    });
+
+    it("keep both when each window typed one", async () => {
+      const { write, useIn, boxes, above } = await openWindows();
+      write(1, "Typed here");
+      await useIn(0, () => write(0, "Typed there"));
+      expect(boxes()).toEqual(["Typed there", "Typed here"]);
+      expect(above(1)).toEqual(["Typed there"]);
+    });
+  });
+
+  it("go when the window that has their session now sent them", async () => {
+    const page = await loadList([summary("a"), summary("b")]);
+    page.get().setDraft("a", { text: "Typed and stored" });
+    page.get().setDraft("b", { text: "Typed and stored" });
+    window.dispatchEvent(new Event("pagehide"));
+    for (const id of ["a", "b"])
+      emit({ kind: "upserted", summary: summary(id, { heldElsewhere: true }) });
+    page.get().setDraft("b", { text: "Changed since" });
+    window.dispatchEvent(new Event("pagehide"));
+    page.get().setDraft("b", { text: "Changed again" });
+    localStorage.clear();
+    for (const id of ["a", "b"])
+      emit({ kind: "upserted", summary: summary(id) });
+    expect(page.get().drafts.a).toBeUndefined();
+    expect(page.get().drafts.b.text).toBe("Changed again");
+  });
+
+  it("outlive a start in another window", async () => {
+    const page = await loadList();
+    page.get().setDraft(NEW, { text: "Typed here" });
+    window.dispatchEvent(new Event("pagehide"));
+    localStorage.clear();
+    const again = await loadPage();
+    expect(again.get().drafts[NEW].text).toBe("Typed here");
+  });
+
+  it("wait above the one already at a moved repository's new folder", async () => {
+    const page = await loadList();
+    const THERE = `new:${OTHER_REPO}`;
+    page.get().setDraft(NEW, { text: "Old", attachments: [attachment("a1")] });
+    page
+      .get()
+      .setDraft(THERE, { text: "New", attachments: [attachment("b1")] });
+    void page.relocateRepo(REPO, OTHER_REPO);
+    expect(Object.keys(page.get().drafts)).toEqual([THERE]);
+    expect(page.get().drafts[THERE]).toMatchObject({
+      text: "New",
+      attachments: [attachment("b1")],
+      unsent: [{ text: "Old", attachments: [attachment("a1")] }],
+    });
+  });
+
+  it("follow a repository that moves while they are being sent", async () => {
+    const page = await loadList();
+    const THERE = `new:${OTHER_REPO}`;
+    page.get().setDraft(NEW, { text: "Sent" });
+    const started = page.actions.start(REPO, CHOICES);
+    void page.relocateRepo(REPO, OTHER_REPO);
+    // Someone writes in the moved repository, and another one takes the old folder.
+    page.get().setDraft(THERE, { text: "Since" });
+    page.get().setDraft(NEW, { text: "Unrelated" });
+    await callsOf("createSession")[0].reject();
+    expect(await started).toBe(false);
+    expect(page.get().drafts[THERE].text).toBe("Since");
+    expect(waiting(page, THERE)).toEqual(["Sent"]);
+    expect(page.get().drafts[NEW].text).toBe("Unrelated");
+  });
+
+  it("take a file under the id they have once it is there", async () => {
+    const page = await loadList();
+    const THERE = `new:${OTHER_REPO}`;
+    page.get().setDraft(NEW, { text: "Old" });
+    page.get().setDraft(THERE, { text: "New" });
+    const before = page.draftIdOf(NEW);
+    const after = page.draftIdOf(THERE);
+    const attached = page.actions.attach(NEW, "a.png", { path: "C:/a.png" });
+    void page.relocateRepo(REPO, OTHER_REPO);
+    await callsOf("addAttachment")[0].resolve(attachment("a1"));
+    await callsOf("addAttachment")[1]?.resolve(attachment("a2"));
+    expect(await attached).toBe(true);
+    expect(callsOf("addAttachment").map(({ args }) => args[0])).toEqual([
+      before,
+      after,
+    ]);
+    expect(page.get().drafts[THERE]).toMatchObject({
+      id: after,
+      attachments: [attachment("a2")],
+    });
+  });
+
+  it("take no file that failed, nor one for a session that is gone", async () => {
+    const page = await loadList();
+    const gone = page.actions.attach("a", "a.png", { path: "C:/a.png" });
+    emit({ kind: "removed", id: "a" });
+    await callsOf("addAttachment")[0].resolve(attachment("a1"));
+    await gone;
+    const failed = page.actions.attach("b", "b.png", { path: "C:/b.png" });
+    await callsOf("addAttachment")[1].reject();
+    expect(await failed).toBe(false);
+    expect(page.get().drafts).toEqual({});
+  });
+
+  it("take no file that was on its way into a box when its session went", async () => {
+    const page = await loadList();
+    const { addFiles } = await import("@/features/agent/composer/attachments");
+    const free = {
+      images: null,
+      files: null,
+      both: null,
+      agent: "claude" as const,
+    };
+    const keys = ["a", "new:side/a"];
+    const added = keys.map((key) => addFiles(key, ["C:/a.png"], free));
+    await settle();
+    emit({ kind: "removed", id: "a" });
+    expect(callsOf("addAttachment")).toHaveLength(2);
+    await callsOf("addAttachment")[0].resolve(attachment("a1"));
+    await callsOf("addAttachment")[1].resolve(attachment("a2"));
+    await Promise.all(added);
+    expect(page.get().drafts).toEqual({});
+  });
+
+  it("follow a repository that moves, with its selection", async () => {
+    const page = await loadList();
+    page.get().setActive("a");
+    page.get().setDraft(NEW, { text: "Later" });
+    const id = page.draftIdOf(NEW);
+    void page.relocateRepo(REPO, OTHER_REPO);
+    expect(callsOf("relocateSessions")[0].args).toEqual([REPO, OTHER_REPO]);
+    expect(Object.keys(page.get().drafts)).toEqual([`new:${OTHER_REPO}`]);
+    expect(page.draftIdOf(`new:${OTHER_REPO}`)).toBe(id);
+    emit({ kind: "upserted", summary: summary("a", { repoPath: OTHER_REPO }) });
+    await page.goTo(OTHER_REPO);
+    expect(page.get().activeId).toBe("a");
+  });
+});
+
+const NOTHING_IMPORTED: SummaryEvent = {
+  kind: "import",
+  running: false,
+  stopped: false,
+  failed: 0,
+  unreadable: [],
+};
+const IMPORTING: SummaryEvent = { ...NOTHING_IMPORTED, running: true };
+
+describe("a session that may still come over from an older version", () => {
+  it("is waited for, however long the import takes", async () => {
+    const page = await loadList([]);
+    emit(IMPORTING);
+    const opened = page.entry.openSession("old");
+    await settle();
+    emit({ kind: "upserted", summary: summary("other") });
+    await settle();
+    expect(toasts.plain).not.toHaveBeenCalled();
+    emit({ kind: "upserted", summary: summary("old", { imported: true }) });
+    expect(await opened).toBe(true);
+    expect(page.get().activeId).toBe("old");
+  });
+
+  it("is gone only once the import ended without it", async () => {
+    const page = await loadList([]);
+    const opened = page.entry.openSession("ghost");
+    emit(IMPORTING);
+    await settle();
+    expect(toasts.plain).not.toHaveBeenCalled();
+    emit(NOTHING_IMPORTED);
+    expect(await opened).toBe(false);
+    expect(toasts.plain).toHaveBeenCalledOnce();
+  });
+
+  it("is given up for what the user did meanwhile", async () => {
+    const page = await loadList([]);
+    emit(IMPORTING);
+    const opened = page.entry.openSession("old");
+    await settle();
+    page.useUiStore.getState().setRepoTab("history");
+    emit({ kind: "upserted", summary: summary("old") });
+    expect(await opened).toBe(false);
+    expect(page.useUiStore.getState().repoTab).toBe("history");
+    expect(toasts.plain).not.toHaveBeenCalled();
+  });
+
+  it("isn't waited for when no word on an import comes at all", async () => {
+    const page = await loadList([]);
+    vi.useFakeTimers();
+    const opened = page.entry.openSession("ghost");
+    await vi.advanceTimersByTimeAsync(999);
+    expect(toasts.plain).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    vi.useRealTimers();
+    expect(await opened).toBe(false);
+    expect(toasts.plain).toHaveBeenCalledOnce();
+  });
+});
+
+describe("after the engine was shut down for an update that wasn't installed", () => {
+  it("watches again and opens the session on screen anew", async () => {
+    const page = await loadList();
+    await openOn(page, "a");
+    fake.log = [];
+    void page.reopenAgentSessions();
+    await callsOf("reopenSessions")[0].resolve();
+    expect(fake.log).toEqual(["reopenSessions", "watch"]);
+    expect(page.get().summaries.a).toBeDefined();
+    await callsOf("watch").at(-1)?.resolve();
+    expect(fake.log.filter((line) => line.startsWith("open"))).toEqual([
+      "open a",
+    ]);
+  });
+
+  it("starts nothing on a page that never watched", async () => {
+    const page = await loadPage();
+    const reopened = page.reopenAgentSessions();
+    await callsOf("reopenSessions")[0].resolve();
+    await reopened;
+    expect(fake.log).toEqual(["reopenSessions"]);
+  });
+});
+
+describe("the ways in", () => {
+  it("shows the composer with the seed in it", async () => {
+    const page = await loadList();
+    page.get().setActive("a");
+    page.useUiStore.setState({ repoTab: "issues" });
+    page.entry.openNewSession(REPO, {
+      context: [issueBlock("42")],
+      start: { access: "plan" },
+    });
+    expect(page.get().activeId).toBeNull();
+    expect(page.useUiStore.getState().repoTab).toBe("agent");
+    expect(page.get().drafts[NEW]).toMatchObject({
+      context: [issueBlock("42")],
+      start: { access: "plan" },
+    });
+  });
+
+  it("shows another repository's composer, whatever was selected there", async () => {
+    const page = await loadList([
+      summary("a"),
+      summary("x", { repoPath: OTHER_REPO }),
+    ]);
+    page.get().setActive("a");
+    page.get().setActive("x");
+    page.entry.openNewSession(OTHER_REPO);
+    await settle();
+    expect(page.useUiStore.getState()).toMatchObject({
+      repoPath: OTHER_REPO,
+      repoName: "docs",
+      repoTab: "agent",
+    });
+    expect(page.get().activeId).toBeNull();
+    await page.goTo(REPO);
+    expect(page.get().activeId).toBe("a");
+  });
+
+  it("opens a session of this repository, from under Settings too", async () => {
+    const page = await loadList();
+    page.useUiStore.setState({ view: "settings", repoTab: "history" });
+    expect(await page.entry.openSession("a")).toBe(true);
+    expect(page.useUiStore.getState()).toMatchObject({
+      view: "repo",
+      repoTab: "agent",
+    });
+    expect(page.get().activeId).toBe("a");
+  });
+
+  it("opens a session of another repository, and only that one", async () => {
+    const page = await loadList([
+      summary("a"),
+      summary("x", { repoPath: OTHER_REPO }),
+      summary("y", { repoPath: OTHER_REPO }),
+    ]);
+    page.get().setActive("y");
+    const onApplied = vi.fn();
+    expect(await page.entry.openSession("x", { onApplied })).toBe(true);
+    await settle();
+    expect(page.get().activeId).toBe("x");
+    expect(onApplied).toHaveBeenCalledOnce();
+    expect(fake.log).toEqual(["watch", "open x"]);
+  });
+
+  it("selects nothing when the landing was refused", async () => {
+    const page = await loadList([summary("x", { repoPath: OTHER_REPO })]);
+    await page.entry.openSession("x", { stillValid: () => false });
+    await settle();
+    expect(page.get().activeId).toBeNull();
+    expect(page.useUiStore.getState().repoPath).toBe(REPO);
+  });
+
+  it("lets a landing be refused in the open repository too", async () => {
+    const page = await loadList();
+    page.useUiStore.setState({ repoTab: "history" });
+    const landing = { stillValid: vi.fn(() => false), onApplied: vi.fn() };
+    expect(await page.entry.openSession("a", landing)).toBe(false);
+    expect(page.get().activeId).toBeNull();
+    expect(page.useUiStore.getState().repoTab).toBe("history");
+    expect(landing.onApplied).not.toHaveBeenCalled();
+    const { interactionEpoch } = page.useUiStore.getState();
+    expect(landing.stillValid).toHaveBeenCalledWith(interactionEpoch);
+  });
+
+  it("says when a session is gone, or the list couldn't be read", async () => {
+    const page = await loadPage();
+    const opened = page.entry.openSession("ghost");
+    await callsOf("watch")[0].reject("no list");
+    expect(await opened).toBe(false);
+    expect(toasts.error.mock.calls).toEqual([["no list"]]);
+    const again = page.entry.openSession("ghost");
+    emit({ kind: "all", summaries: [] });
+    emit(NOTHING_IMPORTED);
+    await callsOf("watch")[1].resolve();
+    expect(await again).toBe(false);
+    expect(toasts.plain.mock.calls).toEqual([
+      ["That session isn't here any more."],
+    ]);
+  });
+
+  it("yields to a move made while the list was loading", async () => {
+    const page = await loadPage();
+    const opened = page.entry.openSession("a");
+    page.useUiStore.getState().setRepoTab("history");
+    emit({ kind: "all", summaries: [summary("a")] });
+    await callsOf("watch")[0].resolve();
+    expect(await opened).toBe(false);
+    expect(page.useUiStore.getState().repoTab).toBe("history");
+  });
+});

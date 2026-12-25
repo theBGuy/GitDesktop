@@ -3,7 +3,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useOfflineHold } from "@/lib/offline-writes";
 import type { ConfirmRequest } from "@/lib/stores/confirm";
-import { useConfirm } from "@/lib/stores/confirm";
+import { CONFIRM_POPUP_ATTR, useConfirm } from "@/lib/stores/confirm";
 
 /**
  * The single app-root host for {@link useConfirm}. Renders the pending
@@ -84,6 +84,7 @@ export function ConfirmDialogHost() {
       confirmLabel={view?.confirmLabel ?? ""}
       confirmVariant={view?.confirmVariant ?? "default"}
       cancelLabel={view?.cancelLabel}
+      popupAttr={CONFIRM_POPUP_ATTR}
       onOpenChangeComplete={(open) => {
         if (!open) noteCloseCompleted();
       }}

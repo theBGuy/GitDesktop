@@ -56,9 +56,12 @@ const LOCAL_CALLEE_FAMILIES = ["git", "list", "load", "get", "read", "detect"];
 const LOCAL_CALLEES = [
   "checkGitInstalled",
   "pathIsDir",
+  "committedPathKind",
   "dependabotGet",
   "fundingGet",
   "commitOnRemote",
+  "commitRemotes",
+  "forgeWebRemotes",
   "conflictSides",
   "repoIdentity",
   "repoIdentityStrict",

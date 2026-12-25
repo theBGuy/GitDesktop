@@ -9,8 +9,8 @@ import { detectContainerSandbox } from "./sandbox";
  * `["agentContainerStatus"]` refreshes both.
  *
  * `enabled` is the caller's gate: Settings probes only while the container option
- * is on, the composer only while a NEW session is actually set to run in one (and
- * its tab is showing — a backstop: an `<Activity>`-hidden subtree fetches nothing).
+ * is on, the composer only while a NEW session is actually set to run in one or a
+ * plan's menu of places to edit is open (and its tab is showing — a backstop: an `<Activity>`-hidden subtree fetches nothing).
  *
  * While the answer is "not usable" it re-probes on an interval, so starting the
  * Docker/Podman daemon clears the warning (and the composer's Start block) on its

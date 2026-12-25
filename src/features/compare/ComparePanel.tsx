@@ -50,6 +50,7 @@ import {
   collidesWithRemoteRefs,
   displayCompareValue,
   GONE_PICK_COPY,
+  NO_PICK_COPY,
   parseRemoteCompareValue,
   recordPickRemote,
   remoteCompareRows,
@@ -58,6 +59,10 @@ import {
   UPDATING_COMPARISON_COPY,
   usePickRemote,
 } from "@/features/compare/compare-remote-ref";
+import {
+  type CompareSide,
+  compareLinkState,
+} from "@/features/compare/compare-web-link";
 import {
   type CompareFetchPhase,
   useCompareRemoteFetch,
@@ -93,7 +98,14 @@ import {
   duplicateOf,
 } from "@/features/pulls/CreatePrDialog";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
+import {
+  compareOnLabel,
+  linkRead,
+  openWebLink,
+  useViewOnHost,
+} from "@/features/repository/view-on-host";
 import { branchNamePlaceholder } from "@/lib/ai/branch-prefixes";
+import { clipTitleFromText } from "@/lib/clip-title";
 import { suppressContextMenu } from "@/lib/context-menu";
 import { presentError } from "@/lib/error-summary";
 import { useAppForm } from "@/lib/form";
@@ -116,6 +128,7 @@ import {
   useRemotes,
   useRepoStatus,
   useRevertCommit,
+  useWebRemotes,
 } from "@/lib/git/queries";
 import { isSessionBranchName, sanitizeRefName } from "@/lib/git/ref-name";
 import type { CommitSummary } from "@/lib/git/types";
@@ -123,16 +136,20 @@ import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { OFFLINE_WRITE_REASON } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { prRefForNoun } from "@/lib/pulls/pr-state";
 import { useLensGate } from "@/lib/repo-lens/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
-import { refuseIfSwitched } from "@/lib/stores/notifications";
+import {
+  landedIn,
+  originNoteFor,
+  refuseIfSwitched,
+} from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { compareInstantsNewestFirst } from "@/lib/time";
-import { toastError } from "@/lib/toast";
 import { useOnline } from "@/lib/use-online";
 import { useRetained } from "@/lib/use-retained";
 import { cn, PLACEHOLDER_FADE } from "@/lib/utils";
@@ -211,8 +228,6 @@ const CREATE_BLOCK_REASON: Record<
     `${current} has no commits to propose onto ${display}`,
 };
 
-const NO_PICK_COPY = "Pick a branch to compare against";
-
 const OFFER_FAILED_COPY =
   "Couldn't check whether an upstream remote can be added.";
 
@@ -231,6 +246,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
   const branches = useBranches(repoPath);
   const defaultBranch = useDefaultBranch(repoPath);
   const gh = useForgeStatus(repoPath);
+  const viewOnHost = useViewOnHost(repoPath);
   const compareBranch = useUiStore((s) => s.compareBranch);
   const setCompareBranch = useUiStore((s) => s.setCompareBranch);
   const defaultCompareBranch = useUiStore((s) => s.defaultCompareBranch);
@@ -604,6 +620,44 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
     showLocalPr && createBlock === null && mainArmShown,
   );
 
+  // The comparison's page, over the live pick and branches rather than the
+  // lists, which hold the last pair while a new one loads.
+  const webRemotes = useWebRemotes(
+    repoPath,
+    mainArmShown && viewOnHost.present,
+  );
+  const picked = ((): CompareSide | null => {
+    if (compareBranch === null) return null;
+    if (pick === null) return { kind: "local", name: compareBranch };
+    return {
+      kind: "remote",
+      remote: pick.remote,
+      name: pick.name,
+      gone: goneOrPruned ? prunedState : null,
+      remoteNames: linkRead(remotes),
+      remoteBranches: linkRead(remoteRead),
+    };
+  })();
+  const compareLink = compareLinkState({
+    present: viewOnHost.present,
+    provider: viewOnHost.provider,
+    forge: viewOnHost.forge,
+    remotes: linkRead(webRemotes),
+    branches: linkRead(branches),
+    current: currentName ?? "",
+    unborn: status.data?.branch?.oid === null,
+    picked,
+  });
+  function openComparePage() {
+    if (compareLink.kind === "live")
+      void openWebLink(repoPath, compareLink.remote, compareLink.target);
+  }
+  useHotkeyAction(
+    "compare-on-forge",
+    openComparePage,
+    compareLink.kind === "live" && mainArmShown,
+  );
+
   // The status line paints a stamp only in its own repo and while its pick is
   // still the current one.
   const stampState = stampShown
@@ -821,7 +875,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
   const createBranch = useCreateBranch(repoPath);
   const createTag = useCreateTag(repoPath);
 
-  const onError = (e: unknown) => toastError(e);
+  const onError = (e: unknown) => toastErrorFrom(repoPath, e);
 
   const branchForm = useAppForm({
     ...createRefFromCommitFormOpts,
@@ -840,7 +894,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
           checkout: true,
           startPoint: branchHash,
         });
-        toast.success(`Created branch ${name}`);
+        toast.success(`Created branch ${name}${landedIn(repoPath).away}`);
         if (branchSessionRef.current === session) {
           branchSessionRef.current = null;
           setBranchHash(null);
@@ -859,7 +913,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
       const session = tagSessionRef.current;
       try {
         await createTag.mutateAsync({ name, hash: tagHash });
-        toast.success(`Created tag ${name}`);
+        toast.success(`Created tag ${name}${landedIn(repoPath).away}`);
         if (tagSessionRef.current === session) {
           tagSessionRef.current = null;
           setTagHash(null);
@@ -887,7 +941,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
       onError(e);
       return;
     }
-    toast.success(checkoutCommitSuccessToast(hash));
+    toast.success(checkoutCommitSuccessToast(hash, landedIn(checkoutIn).away));
   }
 
   // A merge commit routes to the mainline-parent dialog instead of the confirm.
@@ -907,7 +961,9 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
       await revertCommit.mutateAsync({ hash });
     } catch (e) {
       onError(e);
+      return;
     }
+    toast.success(`Reverted ${hash.slice(0, 7)}${landedIn(revertIn).away}`);
   }
 
   async function doCherryPick(hash: string, isMerge: boolean) {
@@ -932,9 +988,13 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
       return;
     }
     if (applied) {
-      toast.success(`Cherry-picked ${hash.slice(0, 7)}`);
+      toast.success(
+        `Cherry-picked ${hash.slice(0, 7)}${landedIn(pickIn).away}`,
+      );
     } else {
-      toast.info(CHERRY_PICK_ALREADY_APPLIED);
+      toast.info(CHERRY_PICK_ALREADY_APPLIED, {
+        description: originNoteFor(pickIn),
+      });
     }
   }
 
@@ -1083,9 +1143,33 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
   return shell(
     <div key="main-arm" ref={armRef} className="contents">
       <div className="space-y-1.5 border-b p-2">
-        <p className="px-1 text-xs text-muted-foreground">
-          Compare <span className="font-mono">{currentName}</span> with
-        </p>
+        {/* As tall as the link button from the first paint: the button can wait
+            for the forge probe, and the picker below must not move. */}
+        <div className="flex h-6 items-center gap-1">
+          <p className="flex min-w-0 flex-1 gap-1 px-1 text-xs text-muted-foreground">
+            <span className="shrink-0">Compare</span>{" "}
+            <span
+              className="truncate font-mono"
+              onMouseEnter={clipTitleFromText}
+            >
+              {currentName}
+            </span>{" "}
+            <span className="shrink-0">with</span>
+          </p>
+          {compareLink.kind !== "absent" && (
+            <DisabledReasonButton
+              variant="ghost"
+              size="icon-xs"
+              aria-label={compareOnLabel(compareLink.provider)}
+              title={compareOnLabel(compareLink.provider)}
+              disabled={compareLink.kind === "held"}
+              reason={compareLink.kind === "held" ? compareLink.reason : null}
+              onClick={openComparePage}
+            >
+              <ArrowSquareOutIcon />
+            </DisabledReasonButton>
+          )}
+        </div>
         {/* The status line sits outside the space-y flow: idle, it is sr-only
             and must add no gap under the picker. */}
         <div>
@@ -1290,9 +1374,11 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
             </ScrollArea>
           )}
         </ContextMenuTrigger>
-        <ContextMenuContent className="min-w-60">
+        <ContextMenuContent className="max-w-(--available-width) min-w-60">
           {menuTarget && (
             <CommitContextMenuItems
+              repoPath={repoPath}
+              viewOnHost={viewOnHost}
               hash={menuTarget.hash}
               actions={{
                 checkout: doCheckoutCommit,

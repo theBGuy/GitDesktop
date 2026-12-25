@@ -83,6 +83,32 @@ pub(crate) struct SessionContainerHold<'a> {
     _gate: SessionGateRef<'a>,
 }
 
+/// What is under way on a pull request's resolve worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolveUse {
+    Finish,
+    Discard,
+}
+
+/// Resolve worktree, as [`canonical_wt_path`] spells it → its use. A blocking mutex: every
+/// critical section is one lookup, never held across an await.
+type ResolveHolds = SyncMutex<HashMap<String, ResolveUse>>;
+
+/// A resolve worktree held for one use, from every checkout of its repository. Released on
+/// drop, so by an error, a panic and a dropped future too.
+#[derive(Debug)]
+pub(crate) struct ResolveHold<'a> {
+    holds: &'a ResolveHolds,
+    key: String,
+}
+
+impl Drop for ResolveHold<'_> {
+    fn drop(&mut self) {
+        let mut map = self.holds.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(&self.key);
+    }
+}
+
 /// The label of whatever currently holds a domain's lock, readable WITHOUT holding
 /// it — a waiter that times out reads this to name the operation it lost to. A
 /// blocking mutex because every critical section is one `Option` read or write.
@@ -161,6 +187,8 @@ pub struct AppState {
     /// One gate per agent session, held by a container turn for its whole container
     /// lifetime, since every turn of a session runs under one container name.
     session_containers: SessionContainers,
+    /// The pull request resolve worktrees a finish or a discard is using.
+    resolve_holds: ResolveHolds,
     /// Whether closing the window hides the app to the tray (keeping it running)
     /// instead of quitting. Mirrors the user's setting, pushed from the frontend;
     /// defaults to true so the first close behaves correctly before that sync.
@@ -188,6 +216,7 @@ impl Default for AppState {
             git_info: OnceCell::new(),
             agent_cancels: Arc::new(SyncMutex::new(HashMap::new())),
             session_containers: SyncMutex::new(HashMap::new()),
+            resolve_holds: SyncMutex::new(HashMap::new()),
             close_to_tray: AtomicBool::new(true),
             parked_writes: AtomicBool::new(false),
             running_tasks: AtomicBool::new(false),
@@ -298,12 +327,13 @@ impl AppState {
     /// Lock ordering across domains, which keeps the wait graph acyclic: a task may
     /// take NETWORK while holding WORKING-TREE (a pull is a transfer plus a merge),
     /// and WORKING-TREE while holding ADMIN (`pr_checkout::hold_linked` excludes a
-    /// concurrent removal from a linked worktree's mutations, and
-    /// `git_delete_branch_core` a worktree add of the branch it deletes) — never
-    /// either reverse as a blocking wait (try-acquires are exempt), and no task takes
-    /// two locks of one domain except the submodule accept, which takes the parent
-    /// checkout's WORKING-TREE lock and then the submodule's own (never child first).
-    /// The config-write mutex is the leaf under all of them.
+    /// concurrent removal from a linked worktree's mutations,
+    /// `git_delete_branch_core` a worktree add of the branch it deletes, and
+    /// `fast_forward_behind`, by try-acquire and with NETWORK last, one of a branch it
+    /// moves) — never either reverse as a blocking wait (try-acquires are exempt), and
+    /// no task takes two locks of one domain except the submodule accept, which takes
+    /// the parent checkout's WORKING-TREE lock and then the submodule's own (never child
+    /// first). The config-write mutex is the leaf under all of them.
     pub(crate) async fn working_tree_lock(&self, repo_path: &str) -> LockDomain {
         let key = self.resolve_lock_keys(repo_path).await.checkout;
         self.checkout_domains
@@ -318,8 +348,8 @@ impl AppState {
     /// add/remove/prune/move/lock/unlock/repair` on the repo. Separate from the
     /// working tree because a removal holds it for minutes while staging and
     /// committing must keep working. Nests only as the OUTER lock of the
-    /// admin→working-tree pair (`pr_checkout::hold_linked`, `git_delete_branch_core`),
-    /// with the config-write mutex as the leaf under both (see
+    /// admin→working-tree pair (`pr_checkout::hold_linked`, `git_delete_branch_core`,
+    /// `fast_forward_behind`), with the config-write mutex as the leaf under both (see
     /// [`working_tree_lock`](Self::working_tree_lock) for the ordering rule).
     ///
     /// Keyed by the SHARED identity (the common git dir): the `.git/worktrees`
@@ -333,7 +363,8 @@ impl AppState {
     /// so a user pull's fetch can't race the background auto-fetch at the ref level.
     /// Merges that resolve a ref into a checkout (Merge, its stash-and-reapply form,
     /// the in-place branch update) hold it too, with no transfer, so a remote fetch
-    /// can't move that ref between the ignored-file check and the merge that reads it.
+    /// can't move that ref between the ignored-file check and the merge that reads it;
+    /// `fast_forward_behind` holds it so its own moves can't either.
     /// May be taken while holding the working-tree lock, never the reverse (see
     /// [`working_tree_lock`](Self::working_tree_lock)).
     ///
@@ -440,6 +471,27 @@ impl AppState {
         SessionContainerHold {
             _guard: lock.lock_owned().await,
             _gate: gate,
+        }
+    }
+
+    /// Holds the resolve worktree at `path`, in any spelling, for `by`; the use already
+    /// holding it otherwise. Never waits.
+    pub(crate) fn hold_resolve(
+        &self,
+        path: &str,
+        by: ResolveUse,
+    ) -> Result<ResolveHold<'_>, ResolveUse> {
+        let key = canonical_wt_path(path);
+        let mut map = self.resolve_holds.lock().unwrap_or_else(|p| p.into_inner());
+        match map.entry(key.clone()) {
+            Entry::Occupied(held) => Err(*held.get()),
+            Entry::Vacant(free) => {
+                free.insert(by);
+                Ok(ResolveHold {
+                    holds: &self.resolve_holds,
+                    key,
+                })
+            }
         }
     }
 
@@ -1295,6 +1347,24 @@ mod session_container_tests {
             .expect("b's sender");
         let _ = release.send(());
         b.await.expect("b's task");
+    }
+
+    /// One use per resolve worktree, free again once its holder drops, a panic included.
+    #[test]
+    fn a_resolve_hold_is_one_per_worktree_and_ends_with_its_holder() {
+        let state = AppState::default();
+        let held = state.hold_resolve("/r/one", ResolveUse::Finish).unwrap();
+        let taken = |by| state.hold_resolve("/r/one", by).unwrap_err();
+        assert_eq!(taken(ResolveUse::Discard), ResolveUse::Finish);
+        assert_eq!(taken(ResolveUse::Finish), ResolveUse::Finish);
+        assert!(state.hold_resolve("/r/two", ResolveUse::Discard).is_ok());
+        drop(held);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = state.hold_resolve("/r/one", ResolveUse::Discard).unwrap();
+            panic!("while held");
+        }));
+        assert!(panicked.is_err());
+        assert!(state.hold_resolve("/r/one", ResolveUse::Finish).is_ok());
     }
 
     /// Holds of different sessions never wait on each other.

@@ -1,7 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { EffortPicker } from "@/features/sessions/AgentPickers";
+import { EffortPicker } from "@/features/agent/pickers/AgentPickers";
 import type { EffortControlState } from "@/lib/ai/effort-levels";
 
 const REASON = "Not offered by m1 in opencode.";

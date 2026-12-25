@@ -24,6 +24,8 @@ use tokio::sync::Notify;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
+pub(crate) mod outside;
+
 pub(crate) const DETECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// A warm `opencode models` returns in ~1.5s (measured); the catalog resolves
 /// from opencode's disk cache or its binary-bundled snapshot, so the sync HTTP
@@ -88,7 +90,7 @@ fn timeout_message(noun: &str, timeout: Duration, hint: bool) -> String {
 /// Which agent CLI to drive. Frontend sends `"claude"` / `"codex"` / `"copilot"` /
 /// `"opencode"` / `"antigravity"`. The first four run reviews (host) and sessions (host
 /// or container); Antigravity runs on the host only.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum AgentKind {
     Claude,
@@ -131,7 +133,7 @@ impl AgentKind {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             AgentKind::Claude => "Claude Code",
             AgentKind::Codex => "Codex",
@@ -257,6 +259,15 @@ impl ReviewEvent {
 /// channel today; a LAN broadcast fan-out later).
 pub trait EventSink: Send + Sync {
     fn send(&self, ev: ReviewEvent);
+}
+
+/// Owned, so a run can outlive the caller that started it.
+pub(crate) type SharedSink = Arc<dyn EventSink>;
+
+impl EventSink for SharedSink {
+    fn send(&self, ev: ReviewEvent) {
+        (**self).send(ev)
+    }
 }
 
 impl EventSink for Channel<ReviewEvent> {
@@ -735,6 +746,27 @@ fn probe_dir(dir: &Path, names: &[&str], exts: &[String]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The program `name` in the folders of `path`, the first one winning as it would for a child
+/// that has this `PATH`.
+pub(crate) fn find_on_path(name: &str, path: &str) -> Option<PathBuf> {
+    let exts = exe_exts();
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| probe_dir(&dir, &[name], &exts))
+}
+
+/// The `PATH` a child gets from `sanitize_child_env`, or `None` when it can't be read as text.
+pub(crate) fn child_path() -> Option<String> {
+    let planned = || {
+        let plan = child_env_overrides().iter();
+        plan.filter(|(name, _)| *name == "PATH")
+            .find_map(|(_, value)| value.clone())
+    };
+    merged_shell_path()
+        .or_else(planned)
+        .or_else(|| std::env::var("PATH").ok())
 }
 
 pub(crate) fn find_executable(names: &[&str]) -> Option<PathBuf> {
@@ -1334,7 +1366,7 @@ async fn wait_out_capture(
 /// Holds an agent spawn briefly for a capture already executing, so the CLI and the
 /// hooks it runs start on the merged PATH; true when the run was cancelled meanwhile.
 #[cfg(not(windows))]
-async fn wait_for_executing_capture(cancel: &Notify) -> bool {
+pub(crate) async fn wait_for_executing_capture(cancel: &Notify) -> bool {
     if merged_shell_path().is_some() {
         return false;
     }
@@ -1344,7 +1376,7 @@ async fn wait_for_executing_capture(cancel: &Notify) -> bool {
 
 /// Windows children keep the inherited PATH, so there is nothing to wait for.
 #[cfg(windows)]
-async fn wait_for_executing_capture(_cancel: &Notify) -> bool {
+pub(crate) async fn wait_for_executing_capture(_cancel: &Notify) -> bool {
     false
 }
 
@@ -1688,7 +1720,7 @@ fn cached_resolve(i: usize) -> Option<Option<PathBuf>> {
 /// Resolves the agent CLI's binary (override → PATH → login shell). The override arm
 /// bypasses the cache in both directions — it is a bare `is_file()`, and a Settings path
 /// edit must take effect on the next call rather than after a TTL.
-async fn resolve(kind: AgentKind, bin_path: Option<&str>) -> Option<PathBuf> {
+pub(crate) async fn resolve(kind: AgentKind, bin_path: Option<&str>) -> Option<PathBuf> {
     let override_path = bin_path.map(str::trim).filter(|s| !s.is_empty());
     if override_path.is_some() {
         return resolve_named(kind.binary_names(), override_path).await;
@@ -1725,6 +1757,9 @@ pub(crate) fn forget_cli_lookups() {
     if let Ok(mut facts) = opencode_facts().lock() {
         facts.clear();
     }
+    if let Ok(mut unread) = unread_versions().lock() {
+        unread.clear();
+    }
     crate::agent_sandbox::forget_runtime_candidates();
 }
 
@@ -1734,14 +1769,14 @@ pub(crate) fn forget_cli_lookups() {
 /// is the identity, not the executable behind it; a fact changes only when this file
 /// does.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct BinaryIdentity {
+pub(crate) struct BinaryIdentity {
     path: PathBuf,
     len: u64,
     modified: Option<std::time::SystemTime>,
 }
 
 /// `None` when the metadata can't be read: such a binary is probed on every call.
-fn binary_identity(path: &Path) -> Option<BinaryIdentity> {
+pub(crate) fn binary_identity(path: &Path) -> Option<BinaryIdentity> {
     let meta = std::fs::metadata(path).ok()?;
     Some(BinaryIdentity {
         path: path.to_path_buf(),
@@ -2012,14 +2047,14 @@ fn opencode1_must_restart(resume: bool, raw: Option<&str>) -> bool {
 }
 
 /// Code of the notice that the turn's conversation was restarted.
-const NOTICE_SESSION_RESET: &str = "nativeSessionReset";
+pub(crate) const NOTICE_SESSION_RESET: &str = "nativeSessionReset";
 
 const NOTICE_RESET_V1: &str = "This conversation has turns from opencode 2, and the opencode installed now is 1.x, which cannot continue it. This turn started a new opencode conversation, so the agent does not remember the earlier turns.";
 
 const NOTICE_RESET_GENERIC: &str = "GitDesktop could not continue the earlier opencode conversation, so this turn started a new one. The agent does not remember the earlier turns.";
 
 /// The reset note for a host turn that starts fresh; one template with
-/// `NOTICE_RESET_GENERIC` and the frontend's `resumeMissNote`.
+/// `NOTICE_RESET_GENERIC`.
 fn fresh_start_note(kind: AgentKind) -> String {
     format!(
         "GitDesktop could not continue the earlier {} conversation, so this turn started a new one. The agent does not remember the earlier turns.",
@@ -2063,13 +2098,16 @@ fn turn_one_prompt(system: &str, user: &str) -> String {
 
 /// Code of the notice sent right before a re-keyed turn's first `NativeSession`; its
 /// text is empty.
-const NOTICE_SESSION_REKEY: &str = "nativeSessionRekey";
+pub(crate) const NOTICE_SESSION_REKEY: &str = "nativeSessionRekey";
 
 /// Codes of the notices on whether the host's opencode sign-ins reached a container
 /// session's home.
-const NOTICE_SIGN_INS_COPIED: &str = "signInsCopied";
+pub(crate) const NOTICE_SIGN_INS_COPIED: &str = "signInsCopied";
 const NOTICE_SIGN_INS_NOT_COPIED: &str = "signInsNotCopied";
 const NOTICE_NO_SIGN_INS: &str = "noSignIns";
+
+/// Code of the notice that Copilot runs without the repository's own instructions.
+const NOTICE_NO_INSTRUCTIONS: &str = "instructionsMissing";
 
 /// Code of the notice that a permission rule blocked an Antigravity step.
 pub(crate) const NOTICE_AGY_TOOL_BLOCKED: &str = "agyToolBlocked";
@@ -2150,19 +2188,19 @@ fn opencode2_leftover_notice(removed: &std::io::Result<()>) -> Option<(&'static 
 // --- opencode 2 runs ---------------------------------------------------------
 
 /// One captured command whose whole tree dies on a timeout or a cancel.
-struct CaptureRequest<'a> {
-    program: &'a Path,
-    args: Vec<String>,
-    cwd: Option<&'a str>,
-    env: Vec<(&'static str, String)>,
-    stdin: Option<Vec<u8>>,
-    timeout: Duration,
-    cancel: Option<&'a Notify>,
+pub(crate) struct CaptureRequest<'a> {
+    pub(crate) program: &'a Path,
+    pub(crate) args: Vec<String>,
+    pub(crate) cwd: Option<&'a str>,
+    pub(crate) env: Vec<(&'static str, String)>,
+    pub(crate) stdin: Option<Vec<u8>>,
+    pub(crate) timeout: Duration,
+    pub(crate) cancel: Option<&'a Notify>,
 }
 
 /// How a captured command ended. stdout stays raw bytes: the sign-in export is handed
 /// on undecoded.
-enum Captured {
+pub(crate) enum Captured {
     Exited {
         code: i32,
         stdout: Vec<u8>,
@@ -2219,7 +2257,7 @@ fn capture_command(req: &CaptureRequest<'_>) -> Command {
 /// Runs `req` to its exit, timeout or cancel. An exit disarms the guard; anything else
 /// kills the whole tree, and on unix a leader reaped after the kill disarms too, since an
 /// armed guard could signal a recycled group. Neither stream reaches an error.
-async fn capture_tree(req: CaptureRequest<'_>) -> AppResult<Captured> {
+pub(crate) async fn capture_tree(req: CaptureRequest<'_>) -> AppResult<Captured> {
     // The run that follows sanitizes against the same landed shell PATH; a request without
     // a cancel waits watching one that never fires.
     let never = Notify::new();
@@ -2285,6 +2323,49 @@ async fn capture_tree(req: CaptureRequest<'_>) -> AppResult<Captured> {
         tree.disarm();
     }
     failed
+}
+
+// --- what `--version` printed ----------------------------------------------
+
+pub(crate) fn version_in(line: &str) -> Option<crate::opencode2::Version> {
+    // `copilot --version` ends its number with a full stop.
+    let mut words = line.split_whitespace();
+    words.find_map(|word| crate::opencode2::version_token(word.trim_end_matches('.')))
+}
+
+/// The line that names the version, as the module that reads it expects it: a wrapper can print
+/// others around it. Text without a version isn't an old version, so it is no answer at all.
+pub(crate) fn version_line(kind: AgentKind, text: &str) -> Option<String> {
+    let mark = match kind {
+        AgentKind::Claude => "(Claude Code)",
+        AgentKind::Codex => "codex",
+        _ => "Copilot",
+    };
+    let mut lines = text.lines().filter(|line| version_in(line).is_some());
+    let marked = lines.clone().find(|line| line.contains(mark));
+    let line = match (marked, lines.next(), lines.next()) {
+        (Some(line), ..) | (None, Some(line), None) => line,
+        // Several, and none of them is the CLI's for certain.
+        _ => return None,
+    };
+    let mut words = line.split_whitespace();
+    if kind == AgentKind::Claude {
+        // Its module reads the number at the very start.
+        let number = words.find(|word| version_in(word).is_some())?;
+        return Some(number.trim_start_matches(['v', 'V']).to_string());
+    }
+    Some(line.trim().to_string())
+}
+
+pub(crate) fn printed_version(captured: AppResult<Captured>) -> Option<String> {
+    let Ok(Captured::Exited {
+        code: 0, stdout, ..
+    }) = captured
+    else {
+        return None;
+    };
+    let text = String::from_utf8_lossy(&stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Whether the turn's cancel already fired, checked right before a 2.x turn spawns its
@@ -2728,7 +2809,7 @@ fn split_container_env(pairs: EnvPairs) -> (EnvPairs, EnvPairs) {
 /// so a write turn resumed into a pinned one would stay locked, and fail once the lock's
 /// id is gone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TurnKind {
+pub(crate) enum TurnKind {
     Write,
     Pinned,
 }
@@ -2737,7 +2818,7 @@ enum TurnKind {
 /// `oc2:p:<id>`) was handed out by an opencode 2 turn of that kind, a raw id was created
 /// by opencode 1.x.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum NativeRef {
+pub(crate) enum NativeRef {
     Absent,
     V1 { id: String },
     V2 { id: String, kind: TurnKind },
@@ -2755,7 +2836,7 @@ fn native_id_ok(id: &str) -> bool {
 }
 
 /// The token's one parser, beside `opencode1_must_restart`.
-fn parse_native_ref(raw: Option<&str>) -> NativeRef {
+pub(crate) fn parse_native_ref(raw: Option<&str>) -> NativeRef {
     let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return NativeRef::Absent;
     };
@@ -2785,7 +2866,7 @@ fn parse_native_ref(raw: Option<&str>) -> NativeRef {
     }
 }
 
-fn native_token(kind: TurnKind, id: &str) -> String {
+pub(crate) fn native_token(kind: TurnKind, id: &str) -> String {
     let tag = match kind {
         TurnKind::Write => "w",
         TurnKind::Pinned => "p",
@@ -3089,6 +3170,18 @@ pub(crate) async fn run_capture(
     Ok((code, text))
 }
 
+/// A program Windows can't start opens an error window in front of everything, also when a
+/// hidden `cmd` starts it. Every child inherits this mode, and gets the error as an exit code
+/// and a line of text instead.
+#[cfg(windows)]
+pub(crate) fn no_error_windows() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        GetErrorMode, SetErrorMode, SEM_FAILCRITICALERRORS,
+    };
+    // SAFETY: both only read or set one number of this process.
+    unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS) };
+}
+
 /// The verdict of a LOCAL auth-status command, whose exit code is the whole answer;
 /// shared by `agent_detect` and the About screen's agent-CLI rows.
 pub(crate) fn exit_code_auth(result: AppResult<(i32, String)>) -> AuthStatus {
@@ -3123,17 +3216,67 @@ pub async fn agent_detect(kind: AgentKind, bin_path: Option<String>) -> AppResul
             unsupported: None,
         });
     };
+    look_at(unread_versions(), kind, &binary, Instant::now(), || {
+        detected(kind, &binary)
+    })
+    .await
+}
 
+/// Programs whose version couldn't be read, with what was found and when. By agent too: two can
+/// be set to one program, and each asks it something else.
+type UnreadVersions = Mutex<HashMap<(AgentKind, BinaryIdentity), (Instant, AgentInfo)>>;
+
+fn unread_versions() -> &'static UnreadVersions {
+    static UNREAD: OnceLock<UnreadVersions> = OnceLock::new();
+    UNREAD.get_or_init(Mutex::default)
+}
+
+/// Looks at a program again only after a while when it gave no version: the page asks for all
+/// agents each time a new session is begun. A run always asks the program itself.
+async fn look_at<F, Fut>(
+    unread: &UnreadVersions,
+    kind: AgentKind,
+    binary: &Path,
+    now: Instant,
+    look: F,
+) -> AppResult<AgentInfo>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = AppResult<AgentInfo>>,
+{
+    // Before the look: one that is replaced meanwhile is another program.
+    let identity = binary_identity(binary).map(|id| (kind, id));
+    let known = identity.as_ref().and_then(|id| {
+        let unread = unread.lock().ok()?;
+        let (at, info) = unread.get(id)?;
+        let is_fresh = now.saturating_duration_since(*at) < OPENCODE_VERDICT_TTL;
+        is_fresh.then(|| info.clone())
+    });
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    let info = look().await?;
+    if let (Some(id), Ok(mut unread)) = (identity, unread.lock()) {
+        unread.retain(|_, (at, _)| now.saturating_duration_since(*at) < OPENCODE_VERDICT_TTL);
+        match info.version {
+            None => drop(unread.insert(id, (now, info.clone()))),
+            Some(_) => drop(unread.remove(&id)),
+        }
+    }
+    Ok(info)
+}
+
+async fn detected(kind: AgentKind, binary: &Path) -> AppResult<AgentInfo> {
     // For opencode the row's version and the refusal a run would meet are one `--version`
     // observation, shown before the first run.
     let (printed, unsupported) = if kind == AgentKind::Opencode {
-        let detection = Box::pin(opencode_detection(&binary)).await;
+        let detection = Box::pin(opencode_detection(binary)).await;
         (detection.printed, detection.unsupported)
     } else if kind == AgentKind::Antigravity {
-        let detection = Box::pin(crate::agy::agy_detection(&binary)).await;
+        let detection = Box::pin(crate::agy::agy_detection(binary)).await;
         (detection.printed, detection.unsupported)
     } else {
-        let printed = run_capture(&binary, &["--version"], DETECT_TIMEOUT)
+        let printed = run_capture(binary, &["--version"], DETECT_TIMEOUT)
             .await
             .ok()
             .filter(|(code, _)| *code == 0)
@@ -3146,7 +3289,7 @@ pub async fn agent_detect(kind: AgentKind, bin_path: Option<String>) -> AppResul
 
     let authed = match kind.auth_status_args() {
         None => AuthStatus::Unknown,
-        Some(args) => exit_code_auth(run_capture(&binary, args, DETECT_TIMEOUT).await),
+        Some(args) => exit_code_auth(run_capture(binary, args, DETECT_TIMEOUT).await),
     };
 
     Ok(AgentInfo {
@@ -3899,16 +4042,13 @@ fn claude_review_args(
 ///
 /// Multi-turn: turn 1 starts a persisted session under `session_id`, follow-ups
 /// `--resume` it. Persistence stays ON so `--resume` finds the transcript; the
-/// system prompt is set on turn 1 only. `fork` (resume-only) branches to a new
-/// throwaway id via `--fork-session`, so the distill turn never appends to the
-/// original transcript.
+/// system prompt is set on turn 1 only.
 #[allow(clippy::too_many_arguments)]
 fn claude_session_args(
     model: &str,
     system_prompt: &str,
     session_id: &str,
     resume: bool,
-    fork: bool,
     read_only: bool,
     // Research profile: adds WebSearch/WebFetch to the read tools — still no
     // Edit/Write/Bash. Only meaningful when `read_only`.
@@ -3972,10 +4112,6 @@ fn claude_session_args(
     if resume {
         args.push("--resume".into());
         args.push(session_id.into());
-        // Fork: branch to a throwaway id so this turn never appends to the original.
-        if fork {
-            args.push("--fork-session".into());
-        }
     } else {
         args.push("--session-id".into());
         args.push(session_id.into());
@@ -4039,6 +4175,8 @@ fn codex_session_args(
     if read_only {
         // A Plan / Research conversation: the read-only sandbox denies every write
         // (the hard guarantee). Never the container full-bypass, which would allow writes.
+        args.push("-c".into());
+        args.push(CODEX_HOOKS_OFF.into());
         if cfg!(target_os = "windows") && !container {
             // Windows read-only WITHOUT a sandbox profile blocks process creation, so
             // Codex can't even run its read commands and degrades to "web-grounded
@@ -4052,12 +4190,10 @@ fn codex_session_args(
     } else {
         // Host: confine writes to the worktree via Codex's own OS sandbox. `exec`
         // is non-interactive, so approval is already "never" (no `-a` flag exists).
-        // Allow network for shell commands (npm/pip/git fetch); filesystem confinement
-        // is the property we enforce. Default-on also keeps platforms consistent —
-        // Windows's `unelevated` sandbox is filesystem-only, so network is open there
-        // regardless.
+        // It can't ask, so its commands are told to stay offline; Windows's `unelevated`
+        // sandbox confines files alone, so some may go online there anyway.
         args.push("-c".into());
-        args.push("sandbox_workspace_write.network_access=true".into());
+        args.push(CODEX_OFFLINE.into());
         if cfg!(target_os = "windows") {
             // Select the unelevated restricted-token sandbox, else `workspace-write`
             // silently degrades to read-only on Windows.
@@ -4212,8 +4348,8 @@ fn claude_thinking_keyword(level: &str) -> Option<&'static str> {
 /// allow-all, so writes stay impossible even in the live repo. Diff-only passes
 /// `--allow-all-tools` only with self-MCP (the server needs tools enabled).
 /// Repo-aware (Tier 2): `--allow-all-tools` avoids a permission hang, so reads
-/// are auto-approved (path-allowed — the review runs with the repo as cwd).
-/// `--disable-builtin-mcps` keeps it to local repo reads.
+/// are auto-approved. Where it starts and how it reaches the repository is
+/// `outside::arguments`'s.
 fn copilot_review_args(
     model: &str,
     prompt: &str,
@@ -4249,11 +4385,10 @@ fn copilot_review_args(
         args.push("--allow-all-tools".into());
         args.push("--deny-tool=write".into());
         args.push("--deny-tool=shell".into());
-        // Drops Copilot's BUILTIN GitHub MCP so a repo-aware review stays repo-local.
-        // Our `--additional-mcp-config` is a DIFFERENT mechanism and survives this flag
-        // (verified on Copilot CLI 1.0.70) — do not make it conditional on `mcp_config`.
-        args.push("--disable-builtin-mcps".into());
     }
+    // Drops Copilot's own GitHub server, so a review stays with what it was given. The server in
+    // `--additional-mcp-config` survives this flag (verified on Copilot CLI 1.0.70).
+    args.push("--disable-builtin-mcps".into());
     if !model.trim().is_empty() {
         args.push("--model".into());
         args.push(model.into());
@@ -5528,6 +5663,8 @@ fn codex_review_args(model: &str, repo_path: &str, effort: &str) -> Vec<String> 
     }
     args.push("exec".into());
     args.push("--json".into());
+    args.push("-c".into());
+    args.push(CODEX_HOOKS_OFF.into());
     if let Some(e) = codex_effort(effort) {
         args.push("-c".into());
         args.push(format!("model_reasoning_effort=\"{e}\""));
@@ -6003,7 +6140,7 @@ fn claude_turn_cost(v: &serde_json::Value, resumed: bool) -> Option<f64> {
 }
 
 /// Whether `args`, a Claude run's own or the container command that ends with them,
-/// continue an earlier conversation; a fork does too.
+/// continue an earlier conversation.
 fn claude_args_resume(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--resume")
 }
@@ -6028,14 +6165,15 @@ fn claude_result_text(v: &serde_json::Value, text: String, is_error: bool) -> St
 
 /// Longest body the error-shape net will judge. Three copies must agree: this one,
 /// `ERROR_SHAPE_MAX_CHARS` (automations runner) and `MAX_ERROR_TEXT` (terminal-error).
-const ERROR_TEXT_MAX_CHARS: usize = 300;
+pub(crate) const ERROR_TEXT_MAX_CHARS: usize = 300;
 
 /// Whether a Claude terminal `result` line reports a FAILED run.
 ///
 /// The CLI exits 0 and reports `subtype: "success"` even on an API error, and
 /// some versions ship usage-limit / API-error text as the `result` with
 /// `is_error: false` — the flag alone cannot be trusted. Structural signals
-/// first, then a narrow text net.
+/// first, then a narrow text net for a line that names no `terminal_reason`.
+/// The live reader's `result_is_error` (live/claude/mapper.rs) must agree.
 fn claude_result_is_error(
     v: &serde_json::Value,
     text: &str,
@@ -6058,6 +6196,12 @@ fn claude_result_is_error(
     if synthetic_error.is_some_and(|s| s == trimmed) {
         return true;
     }
+    // The flag alone also stands on a limit's own text in older versions, which name no reason:
+    // only the two together say that the turn went well.
+    let is_flagged_fine = v.get("is_error").and_then(|b| b.as_bool()) == Some(false);
+    if is_flagged_fine && v.get("terminal_reason").and_then(|r| r.as_str()) == Some("completed") {
+        return false;
+    }
     // Best-effort net behind the structural signals above, for limit / API-error
     // bodies that arrive with none of them. Deliberately narrow — a real review
     // that merely mentions limits is multi-paragraph and far longer.
@@ -6074,7 +6218,7 @@ fn claude_result_is_error(
 /// (`looksLikeProviderError` in `src/lib/automations/runner.ts`,
 /// `terminalErrorMessage` in `src/lib/ai/terminal-error.ts`); all three
 /// predicates must stay semantically aligned.
-fn has_blank_line(text: &str) -> bool {
+pub(crate) fn has_blank_line(text: &str) -> bool {
     text.match_indices('\n').any(|(i, _)| {
         text[i + 1..]
             .trim_start_matches([' ', '\t', '\r'])
@@ -6186,7 +6330,7 @@ fn exited_unreaped(pid: u32) -> bool {
 
 /// Waits up to `grace` for our child `pid` to exit, leaving it unreaped.
 #[cfg(unix)]
-async fn wait_exit_unreaped(pid: u32, grace: Duration) {
+pub(crate) async fn wait_exit_unreaped(pid: u32, grace: Duration) {
     let deadline = tokio::time::Instant::now() + grace;
     let mut poll = CHILD_EXIT_POLL_START;
     while !exited_unreaped(pid) && tokio::time::Instant::now() < deadline {
@@ -6232,10 +6376,10 @@ fn send_noting_terminal(
     on_event.send(ev);
 }
 
-/// Whether `id` is an acceptable cancel-registry key. Every id is minted by
+/// Whether `id` is an acceptable cancel-registry key. A review's is minted by
 /// `crypto.randomUUID()` on the frontend — an RFC 4122 v4 uuid, 36 lowercase
-/// hex-and-dash chars (`src/lib/ai/stream.ts`, `cli-client.ts`, and the plan /
-/// research / sessions stores). The gate is deliberately a superset of that: it only
+/// hex-and-dash chars (`src/lib/ai/stream.ts`, `cli-client.ts`) — and a session turn's by
+/// `live/one_shot.rs`. The gate is deliberately a superset of that: it only
 /// has to bound the key space, since an unvalidated id would let a cancel seed an
 /// unbounded number of tombstones. Same bound as the forge reconnect registry's.
 fn valid_cancel_id(id: &str) -> bool {
@@ -6348,6 +6492,9 @@ async fn stream_agent(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if kind == AgentKind::Copilot {
+        cmd.envs(COPILOT_ASKS);
+    }
     // A container's opencode is a Linux program, which never looks in its working folder.
     let host_opencode = kind == AgentKind::Opencode && container_kill.is_none();
     // Both after `extra_env`, so no caller's pair can undo them.
@@ -6793,6 +6940,23 @@ pub async fn agent_review(
         .map(|terminal| recorder.outcome(terminal));
     }
 
+    // Copilot starts in a folder of its own. Made before anything is written, so a refusal
+    // leaves no file behind.
+    let away = match kind {
+        AgentKind::Copilot => {
+            let places = outside::Places::of(&app)?;
+            let repo = Path::new(&repo_path);
+            Some(outside::Away::open(&places, repo, repo_aware)?)
+        }
+        _ => None,
+    };
+    let repo = Path::new(&repo_path);
+    let missing = away.as_ref().and_then(|away| away.add_instructions(repo));
+    if let Some(text) = missing {
+        let code = NOTICE_NO_INSTRUCTIONS;
+        on_event.send(ReviewEvent::Notice { code, text });
+    }
+
     // Per-review MCP config exposing EXACTLY one server — GitDesktop itself,
     // read-only against `repo_path`. Written under `<app_data>/mcp` keyed by
     // `review_id`, same lifecycle as sessions; removed after the run on every path.
@@ -6804,6 +6968,18 @@ pub async fn agent_review(
         vec![crate::mcp::self_server_spec(&repo_path)?]
     } else {
         Vec::new()
+    };
+    // The user's own servers would start here too, and with the tools allowed they act unasked.
+    let copilots_off = match kind {
+        AgentKind::Copilot => {
+            let own: Vec<&str> = self_specs.iter().map(|spec| spec.name.as_str()).collect();
+            let listed = Box::pin(crate::live::launch::copilots_servers_off(
+                &app, &binary, repo, false, &own,
+            ))
+            .await;
+            servers_to_switch_off(listed, repo_aware || !self_specs.is_empty())?
+        }
+        _ => Vec::new(),
     };
     // `mcp__gitdesktop` for Claude's strict `--tools` allowlist (empty otherwise).
     let mcp_tools = crate::mcp::tool_allow_patterns(&self_specs);
@@ -6852,16 +7028,26 @@ pub async fn agent_review(
             format!("{system_prompt}\n\n{user_prompt}"),
         ),
         // Copilot takes the prompt as an argument, not stdin (see copilot_review_args).
-        AgentKind::Copilot => (
-            copilot_review_args(
+        AgentKind::Copilot => {
+            let mut prompt = format!("{system_prompt}\n\n{user_prompt}");
+            // Any other run has all it needs in its prompt, and the files on disk may be another
+            // branch's.
+            if repo_aware {
+                let (repo, reader) = (Path::new(&repo_path), outside::Reader::Run);
+                let repository = outside::repository_text(repo, reader, false);
+                prompt = format!("{repository}\n\n{prompt}");
+            }
+            let mut args = copilot_review_args(
                 &model,
-                &format!("{system_prompt}\n\n{user_prompt}"),
+                &prompt,
                 repo_aware,
                 &effort,
                 mcp_config_path.as_deref(),
-            ),
-            String::new(),
-        ),
+            );
+            args.extend(servers_off(copilots_off.iter()));
+            outside::arguments(&mut args, away.as_ref(), &repo_path, false)?;
+            (args, String::new())
+        }
         // opencode review: prompt on stdin (no positional message), so a large or
         // newline-bearing diff prompt doesn't hit the argv / batch-file-arg limits.
         // A review always runs on the host, so `--dir` names the repo we spawn it in.
@@ -6897,13 +7083,14 @@ pub async fn agent_review(
         repo_aware || self_mcp_wanted || matches!(kind, AgentKind::Codex),
         timeout_secs,
     );
+    let started_in = away.as_ref().and_then(|away| away.path().to_str());
     let result = stream_agent(
         cancel.notify.clone(),
         kind,
         &binary,
         args,
         stdin_text,
-        &repo_path,
+        started_in.unwrap_or(&repo_path),
         timeout,
         "review",
         timeout_configurable.unwrap_or(false),
@@ -6918,6 +7105,9 @@ pub async fn agent_review(
     // Remove the generated config on EVERY path, mirroring the session lifecycle.
     if mcp_config_path.is_some() {
         crate::mcp::cleanup_host_config(&app, &review_id);
+    }
+    if let Some(away) = away {
+        away.remove().await;
     }
     result.map(|terminal| recorder.outcome(terminal))
 }
@@ -6936,13 +7126,82 @@ pub async fn agent_review_cancel(
     Ok(())
 }
 
+/// Copilot's own switches for "don't ask", off for every run: one the user has set would
+/// loosen a run past its flags, and the first also trusts the folder, which loads its hooks
+/// and MCP servers.
+pub(crate) const COPILOT_ASKS: [(&str, &str); 2] = [
+    ("COPILOT_ALLOW_ALL", "false"),
+    ("COPILOT_ASSISTED_APPROVAL", "false"),
+];
+
+/// What a run gets beyond its `*_session_args`. The default changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RunLimits {
+    /// Host Copilot: the MCP servers that aren't this session's, by name. `None` = the runner
+    /// asks Copilot for them itself.
+    pub(crate) copilot_servers_off: Option<Vec<String>>,
+    /// Host Codex: its temporary folder. On Windows its sandbox first writes an access entry
+    /// on every item below that folder, which takes minutes in a large one.
+    pub(crate) codex_temp: Option<PathBuf>,
+}
+
+impl RunLimits {
+    fn apply(&self, kind: AgentKind, container: bool, mut args: Vec<String>) -> Vec<String> {
+        if kind == AgentKind::Copilot && !container {
+            args.extend(servers_off(self.copilot_servers_off.iter().flatten()));
+        }
+        args
+    }
+
+    /// The host run's environment, for a CLI that has none of its own.
+    fn env(&self, kind: AgentKind) -> Vec<(&'static str, String)> {
+        match &self.codex_temp {
+            Some(folder) if kind == AgentKind::Codex => temp_env(folder).into(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// What Copilot said its own servers are, for a review or a text run. Without the list one whose
+/// tools are on can't start, while one whose tools are off can: a server that starts then is
+/// refused its every call (measured on 1.0.105).
+fn servers_to_switch_off(
+    listed: AppResult<Vec<String>>,
+    uses_tools: bool,
+) -> AppResult<Vec<String>> {
+    match listed {
+        Err(_) if !uses_tools => Ok(Vec::new()),
+        listed => listed,
+    }
+}
+
+/// One argument for each, since a repository can name a server like a flag.
+fn servers_off<'a>(
+    names: impl Iterator<Item = &'a String> + 'a,
+) -> impl Iterator<Item = String> + 'a {
+    names.map(|name| format!("--disable-mcp-server={name}"))
+}
+
+/// Both names a Windows program reads its temporary folder from.
+pub(crate) fn temp_names() -> [&'static str; 2] {
+    ["TEMP", "TMP"]
+}
+
+pub(crate) fn temp_env(folder: &Path) -> [(&'static str, String); 2] {
+    temp_names().map(|name| (name, folder.to_string_lossy().into_owned()))
+}
+
+const CODEX_OFFLINE: &str = "sandbox_workspace_write.network_access=false";
+/// Codex runs a repository's own hooks outside its sandbox once the user has reviewed them. They
+/// have no part in reading. The user's own hooks go off with them.
+const CODEX_HOOKS_OFF: &str = "features.hooks=false";
+
 /// Runs one turn of a write-capable agent session: the CLI implements
 /// `user_prompt` full-auto inside `worktree_path` (a throwaway worktree — the
 /// sandbox boundary). `resume = false` starts, `true` continues. Streams the
-/// same `ReviewEvent`s as a review; cancel via `agent_review_cancel` with this
-/// turn's `run_id`, fresh per turn because the registry assumes single-use keys
-/// (the frontend's resume retry reuses it for a second call only after the first
-/// call's entry is gone). `session_id` still names the conversation (Claude's
+/// same `ReviewEvent`s as a review; cancel via `AppState::cancel_agent` with this
+/// turn's `run_id`, fresh per turn because the registry assumes single-use keys.
+/// `session_id` still names the conversation (Claude's
 /// `--session-id` / `--resume`), the container and the MCP config file.
 ///
 /// `agent` picks the CLI; each runs on the **host**, starting in the worktree
@@ -6950,12 +7209,10 @@ pub async fn agent_review_cancel(
 /// doc), or, every agent but Antigravity, in a **container** (kernel
 /// boundary — and for Codex the only mode where MCP works). Copilot's container
 /// authenticates from a `gh auth token` passed by env.
-#[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub async fn agent_session(
+pub(crate) async fn agent_session(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
-    bin_path: Option<String>,
     // "claude" (default), "codex", "copilot", "opencode", or "antigravity".
     agent: String,
     model: String,
@@ -6968,13 +7225,12 @@ pub async fn agent_session(
     user_prompt: String,
     worktree_path: String,
     session_id: String,
-    // This turn's cancel-registry key, minted per call by the frontend.
+    // Claude's and Copilot's own id when it differs from `session_id`, which then names only
+    // the container, its home and the MCP file.
+    cli_conversation: Option<String>,
+    // This turn's cancel-registry key, minted per call.
     run_id: String,
     resume: bool,
-    // Claude-only: forks a resumed conversation to a throwaway session id
-    // (`--fork-session`) so this turn never pollutes the original transcript. Used by
-    // the research→plan distill handoff; ignored by the other agents (no equivalent).
-    fork: bool,
     // Read-only mode: a Plan conversation. Swaps every CLI's write toolset/sandbox
     // for its read-only one (Claude read tools + no bypass, Codex `-s read-only`,
     // Copilot deny-write/shell, opencode its `OPENCODE_PERMISSION` pin), so the turn
@@ -6994,11 +7250,12 @@ pub async fn agent_session(
     // conversation; None on turn 1 / Claude / Copilot / container. For opencode an
     // opaque token, read only by `parse_native_ref` and `opencode1_must_restart`.
     native_session_id: Option<String>,
-    // The session's opted-in MCP servers (resolved from the settings registry by
-    // the frontend). None/empty = MCP stays off. Honored for host Claude/Copilot/
-    // opencode and container Claude/Copilot/opencode/Codex (the composer gates it).
+    // The session's opted-in MCP servers. None/empty = MCP stays off. Honored for host
+    // Claude/Copilot/opencode and container Claude/Copilot/opencode/Codex
+    // (`one_shot::takes_mcp` gates it).
     mcp_servers: Option<Vec<crate::mcp::McpServerSpec>>,
-    on_event: Channel<ReviewEvent>,
+    limits: RunLimits,
+    on_event: SharedSink,
 ) -> AppResult<Option<ReviewEvent>> {
     if !valid_cancel_id(&session_id) {
         return Err(AppError::InvalidArgument("invalid session id".into()));
@@ -7010,6 +7267,14 @@ pub async fn agent_session(
     // probes): a racing cancel then lands its permit on this entry — or leaves a
     // tombstone this register adopts. The guard clears the entry on every exit path.
     let cancel = AgentCancelGuard::register(&state, &run_id);
+
+    // It becomes a CLI argument, and a stored one is no more trusted than `session_id`.
+    if cli_conversation
+        .as_deref()
+        .is_some_and(|id| !valid_cancel_id(id))
+    {
+        return Err(AppError::InvalidArgument("invalid conversation id".into()));
+    }
 
     // Strict: reject an unknown agent rather than silently coercing it.
     let kind = match agent.as_str() {
@@ -7038,9 +7303,8 @@ pub async fn agent_session(
     let opencode_research = kind == AgentKind::Opencode && web;
 
     // Resolve the session's opted-in MCP servers into a generated config file, passed
-    // to whichever CLI this is in its own form. The composer gates selection to the
-    // supported (agent, isolation) combos, so an unsupported one arriving here with
-    // servers is an error, not a silent drop.
+    // to whichever CLI this is in its own form. An (agent, isolation) that can't have
+    // any is an error here, not a silent drop.
     let mcp_specs = mcp_servers.unwrap_or_default();
     // `mcp__<server>` allowlist entries — loading a server via `--mcp-config` does
     // NOT admit its tools past `--tools`. Claude only (host and container).
@@ -7054,7 +7318,6 @@ pub async fn agent_session(
         return Box::pin(agy_host_session(
             app,
             cancel.notify.clone(),
-            bin_path,
             model,
             system_prompt,
             user_prompt,
@@ -7070,7 +7333,7 @@ pub async fn agent_session(
     // A host opencode 2 turn leaves here for its own path. A 1.x binary asked to resume
     // a conversation opencode 2 created or re-keyed starts a new one, with a note.
     let (opencode_v1_restart, opencode_v1_binary) = if kind == AgentKind::Opencode && !container {
-        let binary = resolve(kind, bin_path.as_deref()).await.ok_or_else(|| {
+        let binary = resolve(kind, None).await.ok_or_else(|| {
             AppError::Command(format!(
                 "{} CLI not found. Install it or set its path in Settings.",
                 kind.label()
@@ -7125,6 +7388,27 @@ pub async fn agent_session(
     };
     let fresh_start = resume_starts_fresh(kind, container, resume, native_session_id.as_deref());
     let resume = resume && !fresh_start;
+    let host_copilot = kind == AgentKind::Copilot && !container;
+    let told_its_folder =
+        host_copilot && resume && outside::is_told_its_folder(None, read_only).await?;
+    let away = if host_copilot && read_only {
+        let places = outside::Places::of(&app)?;
+        let repo = Path::new(&worktree_path);
+        Some(outside::Away::open(&places, repo, true)?)
+    } else {
+        None
+    };
+    let mut limits = limits;
+    if host_copilot && limits.copilot_servers_off.is_none() {
+        // The run itself says that there is no Copilot.
+        if let Some(program) = resolve(kind, None).await {
+            let repo = Path::new(&worktree_path);
+            let off = Box::pin(crate::live::launch::copilots_servers_off(
+                &app, &program, repo, !read_only, &mcp_names,
+            ));
+            limits.copilot_servers_off = Some(off.await?);
+        }
+    }
     // Per-CLI MCP config plumbing (`mcp_config_path` holds whatever this CLI needs):
     //  - Claude: JSON via `--mcp-config` (strict) + a `mcp__<server>` allowlist;
     //    host = a host path, container = the mounted `/home/node/.claude/mcp.json`.
@@ -7180,9 +7464,8 @@ pub async fn agent_session(
             }
             (AgentKind::Codex, false) => {
                 return Err(AppError::Command(
-                    "Codex runs MCP servers in container sessions only — host Codex can't \
-                     approve MCP tool calls. Turn on container isolation in Settings → AI, \
-                     or start a new session with Isolation set to Container (composer → Options)."
+                    "Codex runs MCP servers in container sessions only: on this computer it can't \
+                     approve their calls."
                         .into(),
                 ));
             }
@@ -7195,6 +7478,7 @@ pub async fn agent_session(
             .map(|p| p.to_string_lossy().into_owned());
     }
 
+    let cli_id = cli_conversation.as_deref().unwrap_or(&session_id);
     // The inner CLI invocation + the stdin for this turn. Claude carries the
     // system prompt as a flag; Codex has none, so it's prepended on stdin (turn
     // 1 only — a resumed Codex session already has it in context).
@@ -7211,9 +7495,8 @@ pub async fn agent_session(
                 claude_session_args(
                     &model,
                     &system_prompt,
-                    &session_id,
+                    cli_id,
                     resume,
-                    fork,
                     read_only,
                     web,
                     mcp_config_path.as_deref(),
@@ -7240,28 +7523,34 @@ pub async fn agent_session(
         ),
         // Copilot takes the prompt as an arg (`-p`), not stdin, so stdin is empty.
         AgentKind::Copilot => {
-            let prompt = if resume {
+            let mut prompt = if resume {
                 user_prompt
             } else {
                 turn_one_prompt(&system_prompt, &user_prompt)
             };
+            if away.is_some() {
+                let repo = Path::new(&worktree_path);
+                let repository = outside::repository_text(repo, outside::Reader::Run, resume);
+                prompt = format!("{repository}\n\n{prompt}");
+            }
             let add_dir = run_dir(container, &worktree_path);
-            (
-                copilot_session_args(
-                    &model,
-                    &session_id,
-                    resume,
-                    add_dir,
-                    &prompt,
-                    &effort,
-                    read_only,
-                    web,
-                    // Host Copilot only — a container session errored out above, so a
-                    // path here always names the host `--additional-mcp-config` file.
-                    mcp_config_path.as_deref(),
-                ),
-                String::new(),
-            )
+            let mut args = copilot_session_args(
+                &model,
+                cli_id,
+                resume,
+                add_dir,
+                &prompt,
+                &effort,
+                read_only,
+                web,
+                // Host Copilot only — a container session errored out above, so a
+                // path here always names the host `--additional-mcp-config` file.
+                mcp_config_path.as_deref(),
+            );
+            if !container {
+                outside::arguments(&mut args, away.as_ref(), &worktree_path, told_its_folder)?;
+            }
+            (args, String::new())
         }
         // opencode reads the prompt on stdin (no positional message), avoiding the
         // argv / batch-file-arg limits. It generates its own session id, so on
@@ -7288,6 +7577,7 @@ pub async fn agent_session(
         }
         AgentKind::Antigravity => return Err(AppError::Command(crate::agy::AGY_OWN_PATH.into())),
     };
+    let inner = limits.apply(kind, container, inner);
 
     // Container isolation: wrap the same invocation in an ephemeral,
     // worktree-confined container. The agent CLI lives in the image, so we don't
@@ -7328,7 +7618,7 @@ pub async fn agent_session(
                     )));
                 }
                 crate::agent_sandbox::RuntimePick::Missing => {
-                    return Err(AppError::Command("Container isolation is on for this session, but Docker/Podman isn't available. Install and start it — or start a new session with Isolation set to Worktree (composer → Options), or turn container isolation off in Settings → AI.".to_string()));
+                    return Err(AppError::Command("Container isolation is on for this session, but Docker/Podman isn't available. Install and start it, or start a new session outside a container.".to_string()));
                 }
             },
         };
@@ -7366,7 +7656,7 @@ pub async fn agent_session(
             .filter(|t| !t.is_empty())
             .ok_or_else(|| {
                 AppError::Command(
-                    "Copilot in a container authenticates with your GitHub CLI token, but `gh auth token` returned nothing. Run `gh auth login` (or turn isolation off in Settings → AI to use the host Copilot login).".to_string(),
+                    "Copilot in a container authenticates with your GitHub CLI token, but `gh auth token` returned nothing. Run `gh auth login`.".to_string(),
                 )
             })?;
             vec![("COPILOT_GITHUB_TOKEN", token)]
@@ -7390,6 +7680,10 @@ pub async fn agent_session(
         else {
             return Ok(None);
         };
+        // A run of an app that was killed can still stand under this name, and the engine
+        // would refuse a second one. The hold keeps it from being a turn of this app's.
+        let name = crate::agent_sandbox::container_name(&session_id);
+        let _ = run_capture(&runtime, &["rm", "-f", &name], DETECT_TIMEOUT).await;
         let workspace = crate::agent_sandbox::ready_workspace(&worktree_path).await?;
         // A container opencode turn always leaves here: the image gate admits only an
         // image labelled for opencode 2, so the opencode arms further down this branch are
@@ -7400,7 +7694,6 @@ pub async fn agent_session(
                 cancel.notify.clone(),
                 runtime,
                 runtime_name,
-                bin_path,
                 model,
                 effort,
                 &system_prompt,
@@ -7445,10 +7738,9 @@ pub async fn agent_session(
                         return Err(AppError::Command(crate::agy::AGY_CONTAINER_REFUSAL.into()))
                     }
                 };
-                std::fs::write(&config_path, body)?;
+                write_owner_only(&config_path, &body)?;
             }
         }
-        let name = crate::agent_sandbox::container_name(&session_id);
         // Mount the user's global skills read-only so a skill nudged by name resolves
         // in-container (the worktree only carries project skills). None if absent.
         let skills = crate::agent_sandbox::global_skills_dir();
@@ -7509,7 +7801,7 @@ pub async fn agent_session(
     // A 1.x opencode runs the binary its version check classified.
     let binary = match opencode_v1_binary {
         Some(binary) => binary,
-        None => resolve(kind, bin_path.as_deref()).await.ok_or_else(|| {
+        None => resolve(kind, None).await.ok_or_else(|| {
             AppError::Command(format!(
                 "{} CLI not found. Install it or set its path in Settings.",
                 kind.label()
@@ -7532,7 +7824,7 @@ pub async fn agent_session(
             &read_mirror,
         )
     } else {
-        Vec::new()
+        limits.env(kind)
     };
     // A stopped turn tells of nothing, so the cancel check comes first.
     if fresh_start {
@@ -7547,13 +7839,14 @@ pub async fn agent_session(
             },
         );
     }
-    stream_agent(
+    let started_in = away.as_ref().and_then(|away| away.path().to_str());
+    let ended = stream_agent(
         cancel.notify.clone(),
         kind,
         &binary,
         inner,
         stdin_text,
-        &worktree_path,
+        started_in.unwrap_or(&worktree_path),
         SESSION_TIMEOUT,
         "session",
         false,
@@ -7564,7 +7857,27 @@ pub async fn agent_session(
         None,
         None,
     )
-    .await
+    .await;
+    if let Some(away) = away {
+        away.remove().await;
+    }
+    ended
+}
+
+/// Writes a file only its owner can read (Windows: whoever the folder lets in), as a new
+/// file: a descriptor or a mode left from an older one never reaches this body. Its folder
+/// keeps its mode, since a container mounts it.
+fn write_owner_only(path: &Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(body.as_bytes())
 }
 
 /// An opencode 2 review or generation run, entered from `agent_review`'s dispatch. It
@@ -7706,7 +8019,7 @@ async fn opencode2_host_session(
     web: bool,
     native_session_id: Option<String>,
     mcp_specs: &[crate::mcp::McpServerSpec],
-    on_event: Channel<ReviewEvent>,
+    on_event: SharedSink,
 ) -> AppResult<Option<ReviewEvent>> {
     let pin = opencode2_session_pin(read_only, web);
     let turn = if pin.is_some() {
@@ -7822,7 +8135,6 @@ async fn opencode2_container_session(
     cancel: Arc<Notify>,
     runtime: PathBuf,
     runtime_name: String,
-    bin_path: Option<String>,
     model: String,
     effort: String,
     system_prompt: &str,
@@ -7835,7 +8147,7 @@ async fn opencode2_container_session(
     web: bool,
     native_session_id: Option<String>,
     mcp_specs: &[crate::mcp::McpServerSpec],
-    on_event: Channel<ReviewEvent>,
+    on_event: SharedSink,
 ) -> AppResult<Option<ReviewEvent>> {
     match crate::agent_sandbox::image_opencode_state(&runtime).await {
         crate::agent_sandbox::OpencodeImage::Current => {}
@@ -7875,7 +8187,7 @@ async fn opencode2_container_session(
     // Only an opencode 2 host can export its sign-ins, and only its model catalog gives
     // the turn's effort a variant. Any other host gets the copied auth.json, which the
     // image's opencode imports when it creates its database.
-    let host = resolve(AgentKind::Opencode, bin_path.as_deref()).await;
+    let host = resolve(AgentKind::Opencode, None).await;
     let verdict = match host.as_deref() {
         Some(host) => Some(opencode_verdict(host).await),
         None => None,
@@ -7907,7 +8219,10 @@ async fn opencode2_container_session(
         if mcp_specs.is_empty() {
             let _ = std::fs::remove_file(&config_file);
         } else {
-            std::fs::write(&config_file, crate::mcp::build_opencode2_config(mcp_specs)?)?;
+            write_owner_only(
+                &config_file,
+                &crate::mcp::build_opencode2_config(mcp_specs)?,
+            )?;
         }
     }
     let image = crate::agent_sandbox::resolve_session_image(&runtime, &worktree_path).await;
@@ -8305,7 +8620,6 @@ fn agy_sweep_stale_runs(run_root: &Path, now: std::time::SystemTime, max_age: Du
 async fn agy_host_session(
     app: tauri::AppHandle,
     cancel: Arc<Notify>,
-    bin_path: Option<String>,
     model: String,
     system_prompt: String,
     user_prompt: String,
@@ -8314,21 +8628,19 @@ async fn agy_host_session(
     resume: bool,
     read_only: bool,
     native_session_id: Option<String>,
-    on_event: Channel<ReviewEvent>,
+    on_event: SharedSink,
 ) -> AppResult<Option<ReviewEvent>> {
     use tauri::Manager;
     // Off Windows the answer is the platform's whatever the binary, so no lookup runs.
     if let Some(refusal) = crate::agy::platform_refusal(cfg!(windows)) {
         return Err(AppError::Command(refusal.into()));
     }
-    let binary = resolve(AgentKind::Antigravity, bin_path.as_deref())
-        .await
-        .ok_or_else(|| {
-            AppError::Command(format!(
-                "{} CLI not found. Install it or set its path in Settings.",
-                AgentKind::Antigravity.label()
-            ))
-        })?;
+    let binary = resolve(AgentKind::Antigravity, None).await.ok_or_else(|| {
+        AppError::Command(format!(
+            "{} CLI not found. Install it or set its path in Settings.",
+            AgentKind::Antigravity.label()
+        ))
+    })?;
     crate::agy::agy_require_supported(&binary).await?;
     let fresh_start = resume_starts_fresh(
         AgentKind::Antigravity,
@@ -9548,12 +9860,12 @@ mod child_env_tests {
         let cell = tokio::sync::OnceCell::<u32>::new();
         let (fail, fail_rx) = tokio::sync::oneshot::channel::<()>();
         let (finish, finish_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut owner = Box::pin(init_holding_flag(&cell, &flag, || async {
+        let mut owner = std::pin::pin!(init_holding_flag(&cell, &flag, || async {
             let _ = fail_rx.await;
             None
         }));
         assert!(futures_poll_once(owner.as_mut()).await.is_none());
-        let mut waiter = Box::pin(init_holding_flag(&cell, &flag, || async {
+        let mut waiter = std::pin::pin!(init_holding_flag(&cell, &flag, || async {
             let _ = finish_rx.await;
             Some(2)
         }));
@@ -10375,7 +10687,7 @@ pub(crate) mod tests {
     #[test]
     fn antigravity_detect_reads_one_agy_detection() {
         use crate::source_scan::{flips, open_text, respell_first_callee, spliced, Kind, Scan};
-        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_detect");
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "detected");
         let check = |s: &Scan| agy_detect_arm(s, AGY_KIND_COND);
         assert_eq!(check(&scan), Ok(()));
         let clause = "the Antigravity arm reads its row through one `agy_detection` call";
@@ -11693,7 +12005,7 @@ pub(crate) mod tests {
         );
     }
 
-    const AGY_SESSION_DISPATCH: &str = "if kind == AgentKind::Antigravity { return Box::pin(agy_host_session(app, cancel.notify.clone(), bin_path, model, system_prompt, user_prompt, worktree_path, session_id, resume, read_only, native_session_id, on_event,)).await; }";
+    const AGY_SESSION_DISPATCH: &str = "if kind == AgentKind::Antigravity { return Box::pin(agy_host_session(app, cancel.notify.clone(), model, system_prompt, user_prompt, worktree_path, session_id, resume, read_only, native_session_id, on_event,)).await; }";
 
     fn agy_session_dispatch(scan: &crate::source_scan::Scan) -> Result<(), String> {
         use crate::source_scan::first_failing;
@@ -12929,9 +13241,9 @@ opencode/x-preview-f-free
     }
 
     #[test]
-    fn claude_args_resume_reads_host_fork_and_container_runs() {
-        for (resume, fork) in [(true, false), (true, true), (false, false)] {
-            let inner = claude_session_args("", "sys", "sid", resume, fork, true, true, None, &[]);
+    fn claude_args_resume_reads_host_and_container_runs() {
+        for resume in [true, false] {
+            let inner = claude_session_args("", "sys", "sid", resume, true, true, None, &[]);
             let wrapped = crate::agent_sandbox::build_run_args(
                 "docker",
                 "claude",
@@ -12944,12 +13256,8 @@ opencode/x-preview-f-free
                 &[],
                 &inner,
             );
-            assert_eq!(claude_args_resume(&inner), resume, "host, fork {fork}");
-            assert_eq!(
-                claude_args_resume(&wrapped),
-                resume,
-                "container, fork {fork}"
-            );
+            assert_eq!(claude_args_resume(&inner), resume, "host");
+            assert_eq!(claude_args_resume(&wrapped), resume, "container");
         }
     }
 
@@ -13050,14 +13358,14 @@ opencode/x-preview-f-free
         assert_eq!(turn_one_prompt("  ", "u"), "u");
         assert_eq!(turn_one_prompt("sys", "u"), "sys\n\nu");
         for blank in ["", "  "] {
-            let args = claude_session_args("", blank, "sid", false, false, false, false, None, &[]);
+            let args = claude_session_args("", blank, "sid", false, false, false, None, &[]);
             assert!(!args.iter().any(|a| a == "--system-prompt"), "{args:?}");
             assert!(
                 args.windows(2).any(|w| w == ["--session-id", "sid"]),
                 "{args:?}"
             );
         }
-        let args = claude_session_args("", "sys", "sid", false, false, false, false, None, &[]);
+        let args = claude_session_args("", "sys", "sid", false, false, false, None, &[]);
         assert!(
             args.windows(4)
                 .any(|w| w == ["--session-id", "sid", "--system-prompt", "sys"]),
@@ -13065,7 +13373,7 @@ opencode/x-preview-f-free
         );
         // A resume never carries the system prompt, blank or not.
         for prompt in ["", "sys"] {
-            let args = claude_session_args("", prompt, "sid", true, false, false, false, None, &[]);
+            let args = claude_session_args("", prompt, "sid", true, false, false, None, &[]);
             assert!(!args.iter().any(|a| a == "--system-prompt"), "{args:?}");
             assert!(
                 args.windows(2).any(|w| w == ["--resume", "sid"]),
@@ -13480,6 +13788,94 @@ opencode/x-preview-f-free
 
         facts.lock().unwrap().clear();
         assert!(facts.lock().unwrap().cli.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_version_that_cant_be_read_is_asked_for_once_a_minute() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bin = dir.path().join("agent");
+        std::fs::write(&bin, b"1").unwrap();
+        let unread = UnreadVersions::default();
+        let start = Instant::now();
+        let look = |after: u64, version: Option<&'static str>| {
+            let now = start + Duration::from_secs(after);
+            look_at(&unread, AgentKind::Codex, &bin, now, move || async move {
+                Ok(AgentInfo {
+                    found: true,
+                    path: None,
+                    version: version.map(str::to_string),
+                    authed: AuthStatus::Unknown,
+                    unsupported: None,
+                })
+            })
+        };
+        let look = |after, version| {
+            let looked = look(after, version);
+            async { looked.await.unwrap().version }
+        };
+        assert_eq!(look(0, None).await, None);
+        assert_eq!(look(59, Some("1")).await, None, "remembered");
+        assert_eq!(look(60, Some("1")).await.as_deref(), Some("1"));
+        assert_eq!(
+            look(61, Some("2")).await.as_deref(),
+            Some("2"),
+            "never a good one"
+        );
+        assert_eq!(look(62, None).await, None);
+        // Installed again.
+        std::fs::write(&bin, b"22").unwrap();
+        assert_eq!(look(63, Some("3")).await.as_deref(), Some("3"));
+    }
+
+    #[tokio::test]
+    async fn an_unread_version_is_remembered_for_the_agent_that_asked() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bin = dir.path().join("agent");
+        std::fs::write(&bin, b"1").unwrap();
+        let (unread, now) = (UnreadVersions::default(), Instant::now());
+        let look = async |kind, refusal: Option<&str>| {
+            let found = AgentInfo {
+                found: true,
+                path: None,
+                version: None,
+                authed: AuthStatus::Unknown,
+                unsupported: refusal.map(str::to_string),
+            };
+            let looked = look_at(&unread, kind, &bin, now, || async { Ok(found) });
+            looked.await.unwrap().unsupported
+        };
+        let refused = Some("no opencode".to_string());
+        assert_eq!(look(AgentKind::Claude, None).await, None);
+        let first = look(AgentKind::Opencode, refused.as_deref()).await;
+        assert_eq!(first, refused);
+        // Each its own again, whatever another look would find.
+        assert_eq!(look(AgentKind::Claude, Some("another")).await, None);
+        assert_eq!(look(AgentKind::Opencode, None).await, refused);
+    }
+
+    /// The text of a page that isn't there, saved as a program.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_program_that_cant_run_opens_no_window() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            GetErrorMode, SetErrorMode, SEM_FAILCRITICALERRORS,
+        };
+        let is_set = || unsafe { GetErrorMode() } & SEM_FAILCRITICALERRORS != 0;
+        // Some shells hand the mode on, so the test may start with it.
+        // SAFETY: both only read or set one number of this process.
+        unsafe { SetErrorMode(GetErrorMode() & !SEM_FAILCRITICALERRORS) };
+        assert!(!is_set());
+        no_error_windows();
+        assert!(is_set());
+        let dir = tempfile::tempdir().expect("temp dir");
+        let broken = dir.path().join("broken.exe");
+        std::fs::write(&broken, "echo no binary for this platform\n".repeat(15)).unwrap();
+        let shim = dir.path().join("broken.cmd");
+        std::fs::write(&shim, "@echo off\r\n\"%~dp0broken.exe\" %*\r\n").unwrap();
+        // A window would hold it until somebody closes that.
+        let run = run_capture(&shim, &["--version"], Duration::from_secs(20));
+        let (code, said) = run.await.expect("it ends by itself");
+        assert!(code != 0 && !said.trim().is_empty(), "{code} {said}");
     }
 
     /// A DiffOnly proof lives only as long as the answer it was made on: a re-probe
@@ -15762,6 +16158,31 @@ opencode/x-preview-f-free
     }
 
     #[test]
+    fn claude_a_line_that_says_it_completed_is_believed_over_its_words() {
+        for words in [
+            "Rate limit reached. The counter resets at midnight.",
+            "Claude AI usage limit reached|1753980000",
+            "API Error: 500",
+        ] {
+            let line = |mut fields: serde_json::Value| {
+                fields["type"] = "result".into();
+                fields["result"] = words.into();
+                fields.to_string()
+            };
+            let completed =
+                serde_json::json!({ "is_error": false, "terminal_reason": "completed" });
+            assert!(!claude_done(&[&line(completed)]).1, "{words}");
+            // Either field alone leaves it to the words.
+            for older in [
+                serde_json::json!({ "is_error": false }),
+                serde_json::json!({ "terminal_reason": "completed" }),
+            ] {
+                assert!(claude_done(&[&line(older.clone())]).1, "{older} {words}");
+            }
+        }
+    }
+
+    #[test]
     fn claude_a_real_review_mentioning_limits_stays_successful() {
         // The net must never fire on a genuine review body: it is multi-paragraph and
         // far past the length bound even though it says "limit reached" mid-prose.
@@ -16057,7 +16478,7 @@ opencode/x-preview-f-free
     fn claude_read_only_web_adds_web_tools_but_no_write_tools() {
         // The web-enabled read-only profile (Research / deep research): web search +
         // fetch are added, but Edit/Write/Bash stay out — live-repo safety holds.
-        let args = claude_session_args("", "sys", "sid", false, false, true, true, None, &[]);
+        let args = claude_session_args("", "sys", "sid", false, true, true, None, &[]);
         assert_eq!(tools_of(&args), "Read,Grep,Glob,WebSearch,WebFetch");
         // Bypass IS set so the (non-auto-approved) web tools are authorized in
         // non-interactive mode; the strict allowlist above keeps the run read-only.
@@ -16068,7 +16489,7 @@ opencode/x-preview-f-free
     fn claude_read_only_without_web_is_plan_toolset() {
         // Plan with web off: the original read-only toolset, no web, and NO bypass
         // (read tools are auto-approved; the prompt gate stays for plan).
-        let args = claude_session_args("", "sys", "sid", false, false, true, false, None, &[]);
+        let args = claude_session_args("", "sys", "sid", false, true, false, None, &[]);
         assert_eq!(tools_of(&args), "Read,Grep,Glob");
         assert!(!args.iter().any(|a| a == "bypassPermissions"));
     }
@@ -16077,34 +16498,8 @@ opencode/x-preview-f-free
     fn claude_write_session_ignores_web_flag() {
         // A write session is never web-gated here: even with web=true it gets the
         // full write toolset and no web tools (web is a read-only-profile concept).
-        let args = claude_session_args("", "sys", "sid", false, false, false, true, None, &[]);
+        let args = claude_session_args("", "sys", "sid", false, false, true, None, &[]);
         assert_eq!(tools_of(&args), "Read,Grep,Glob,Edit,Write,Bash");
-    }
-
-    #[test]
-    fn claude_forked_resume_adds_fork_session() {
-        // A forked resume (the distill handoff): `--fork-session` branches to a new
-        // throwaway session so the turn never appends to the original transcript.
-        let args = claude_session_args("", "sys", "sid", true, true, true, true, None, &[]);
-        assert!(args.iter().any(|a| a == "--fork-session"));
-        assert!(args.iter().any(|a| a == "--resume"));
-    }
-
-    #[test]
-    fn claude_unforked_resume_has_no_fork_session() {
-        // A normal follow-up resume must NOT fork — it continues the real conversation.
-        let args = claude_session_args("", "sys", "sid", true, false, true, true, None, &[]);
-        assert!(!args.iter().any(|a| a == "--fork-session"));
-        assert!(args.iter().any(|a| a == "--resume"));
-    }
-
-    #[test]
-    fn claude_turn_one_never_forks() {
-        // `--fork-session` only has meaning with `--resume`; a turn-1 start (resume
-        // false) must never emit it, even if fork were somehow set.
-        let args = claude_session_args("", "sys", "sid", false, true, true, true, None, &[]);
-        assert!(!args.iter().any(|a| a == "--fork-session"));
-        assert!(args.iter().any(|a| a == "--session-id"));
     }
 
     // --- review args: self-MCP wiring (mcp_self) -----------------------------
@@ -16120,16 +16515,13 @@ opencode/x-preview-f-free
         let patterns = vec!["mcp__gitdesktop".to_string()];
         // Read-only (Plan) profile with self-MCP: no bypass, so the permission grant
         // is what actually makes the loaded server callable in headless `-p` mode.
-        let plan =
-            claude_session_args("", "sys", "sid", false, false, true, false, None, &patterns);
+        let plan = claude_session_args("", "sys", "sid", false, true, false, None, &patterns);
         assert!(!plan.iter().any(|a| a == "bypassPermissions"));
         assert_eq!(flag_value(&plan, "--allowedTools"), Some("mcp__gitdesktop"));
 
         // Write session with self-MCP: the grant is emitted ALONGSIDE bypass — it is
         // never gated on the bypass being absent.
-        let write = claude_session_args(
-            "", "sys", "sid", false, false, false, false, None, &patterns,
-        );
+        let write = claude_session_args("", "sys", "sid", false, false, false, None, &patterns);
         assert!(write.iter().any(|a| a == "bypassPermissions"));
         assert_eq!(
             flag_value(&write, "--allowedTools"),
@@ -16137,7 +16529,7 @@ opencode/x-preview-f-free
         );
 
         // An empty mcp_tools slice grants nothing — the flag is absent.
-        let plan_none = claude_session_args("", "sys", "sid", false, false, true, false, None, &[]);
+        let plan_none = claude_session_args("", "sys", "sid", false, true, false, None, &[]);
         assert!(!plan_none.iter().any(|a| a == "--allowedTools"));
     }
 
@@ -16223,11 +16615,11 @@ opencode/x-preview-f-free
             assert_eq!(pair(&with_mcp), user, "{with_mcp:?}");
         }
         for (resume, web) in [(false, false), (false, true), (true, false), (true, true)] {
-            let args = claude_session_args("", "sys", "sid", resume, false, true, web, None, &[]);
+            let args = claude_session_args("", "sys", "sid", resume, true, web, None, &[]);
             assert_eq!(pair(&args), user, "{args:?}");
             let count = args.iter().filter(|a| *a == "--setting-sources").count();
             assert_eq!(count, 1, "{args:?}");
-            let write = claude_session_args("", "sys", "sid", resume, false, false, web, None, &[]);
+            let write = claude_session_args("", "sys", "sid", resume, false, web, None, &[]);
             assert!(!write.iter().any(|a| a == "--setting-sources"), "{write:?}");
         }
     }
@@ -16261,7 +16653,7 @@ opencode/x-preview-f-free
         assert!(!diff_only.iter().any(|a| a == "--allow-all-tools"));
         assert!(diff_only.iter().any(|a| a == "--deny-tool=write"));
         assert!(diff_only.iter().any(|a| a == "--deny-tool=shell"));
-        assert!(!diff_only.iter().any(|a| a == "--disable-builtin-mcps"));
+        assert!(diff_only.iter().any(|a| a == "--disable-builtin-mcps"));
     }
 
     #[test]
@@ -16276,7 +16668,7 @@ opencode/x-preview-f-free
         assert!(aware.iter().any(|a| a == "--disable-builtin-mcps"));
 
         // Diff-only + self-MCP: the flag is present AND the tools are enabled (so the
-        // server is reachable) even though it's not repo-aware; no builtin-MCP disable.
+        // server is reachable) even though it's not repo-aware.
         let diff_only =
             copilot_review_args("m", "prompt", false, "", Some("C:/cfg/r.copilot.json"));
         assert_eq!(
@@ -16285,7 +16677,7 @@ opencode/x-preview-f-free
         );
         assert!(diff_only.iter().any(|a| a == "--allow-all-tools"));
         assert!(diff_only.iter().any(|a| a == "--deny-tool=write"));
-        assert!(!diff_only.iter().any(|a| a == "--disable-builtin-mcps"));
+        assert!(diff_only.iter().any(|a| a == "--disable-builtin-mcps"));
     }
 
     // --- opencode run directory ----------------------------------------------
@@ -20128,8 +20520,11 @@ opencode/x-preview-f-free
     /// share the stopped turn's entry, whose guard then clears it and loses the next Stop.
     #[test]
     fn agent_session_registers_its_run_id() {
-        let body = stripped_fn_body(include_str!("agent.rs"), "pub async fn agent_session(")
-            .expect("agent_session's body");
+        let body = stripped_fn_body(
+            include_str!("agent.rs"),
+            "pub(crate) async fn agent_session(",
+        )
+        .expect("agent_session's body");
         let opening = format!("{SESSION_ID_CHECK}{RUN_ID_CHECK}{RUN_ID_REGISTER}");
         const OPENING: &str = "both id checks, then the run id's registration, opening the body";
         const ONE: &str = "one `AgentCancelGuard::register` call";
@@ -20227,6 +20622,9 @@ opencode/x-preview-f-free
     /// Under the hold: a previous turn's container could change `.git` after the check.
     const FOLDER_CHECK: &str =
         "letworkspace=crate::agent_sandbox::ready_workspace(&worktree_path).await?;";
+    /// Under the hold, or it could be a running turn's; before the check of the folder,
+    /// which that container can still write to.
+    const LEFTOVER_REMOVAL: &str = "letname=crate::agent_sandbox::container_name(&session_id);let_=run_capture(&runtime,&[\"rm\",\"-f\",&name],DETECT_TIMEOUT).await;";
     const OPENCODE_CONTAINER_DISPATCH: &str =
         "ifkind==AgentKind::Opencode{returnBox::pin(opencode2_container_session(";
 
@@ -20235,8 +20633,11 @@ opencode/x-preview-f-free
     /// agent_session returns; the host part never takes it.
     #[test]
     fn container_turns_wait_for_the_session_container() {
-        let body = stripped_fn_body(include_str!("agent.rs"), "pub async fn agent_session(")
-            .expect("agent_session's body");
+        let body = stripped_fn_body(
+            include_str!("agent.rs"),
+            "pub(crate) async fn agent_session(",
+        )
+        .expect("agent_session's body");
         const WAIT: &str = "the named container wait";
         const PARENT: &str = "the `..` refusal";
         const DISPATCH: &str = "the opencode container dispatch";
@@ -20247,6 +20648,8 @@ opencode/x-preview-f-free
         const BEFORE_DISPATCH: &str = "the wait ahead of the opencode dispatch";
         const ONE_CHECK: &str = "one check of the session's folder";
         const CHECK_HELD: &str = "the folder's check between the wait and the dispatch";
+        const ONE_REMOVAL: &str = "one removal of a leftover container";
+        const REMOVED_HELD: &str = "the removal between the wait and the folder's check";
         let pinned = |b: &str| {
             let Some(at) = b.find(CONTAINER_WAIT) else {
                 return Err(WAIT.to_string());
@@ -20272,6 +20675,12 @@ opencode/x-preview-f-free
                         .is_some_and(|check| at < check && check < dispatch),
                     CHECK_HELD,
                 ),
+                (b.matches(LEFTOVER_REMOVAL).count() == 1, ONE_REMOVAL),
+                (
+                    b.find(LEFTOVER_REMOVAL)
+                        .is_some_and(|gone| at < gone && b.find(FOLDER_CHECK) > Some(gone)),
+                    REMOVED_HELD,
+                ),
             ])
         };
         assert_eq!(pinned(&body), Ok(()), "{body}");
@@ -20283,6 +20692,12 @@ opencode/x-preview-f-free
         fails_on(pinned(&checked_first), CHECK_HELD, &checked_first);
         let unchecked = body.replacen(FOLDER_CHECK, "", 1);
         fails_on(pinned(&unchecked), ONE_CHECK, &unchecked);
+        let left = body.replacen(LEFTOVER_REMOVAL, "", 1);
+        fails_on(pinned(&left), ONE_REMOVAL, &left);
+        for anchor in [CONTAINER_WAIT, OPENCODE_CONTAINER_DISPATCH] {
+            let moved = left.replacen(anchor, &format!("{LEFTOVER_REMOVAL}{anchor}"), 1);
+            fails_on(pinned(&moved), REMOVED_HELD, &moved);
+        }
         let seed = "lethome=crate::agent_sandbox::seed_session_home(";
         let host = "letbinary=matchopencode_v1_binary";
         assert!(body.contains(seed) && body.contains(host));
@@ -20346,7 +20761,7 @@ opencode/x-preview-f-free
         let join = "format!(\"{system_prompt}\\n\\n";
         for (head, calls, want) in [
             (
-                "pub async fn agent_session(",
+                "pub(crate) async fn agent_session(",
                 3,
                 "3 `turn_one_prompt` call(s)",
             ),
@@ -20416,8 +20831,11 @@ opencode/x-preview-f-free
     /// host spawn, unless its cancel already fired.
     #[test]
     fn host_fresh_start_is_noted_before_its_spawn() {
-        let body = stripped_fn_body(include_str!("agent.rs"), "pub async fn agent_session(")
-            .expect("agent_session's body");
+        let body = stripped_fn_body(
+            include_str!("agent.rs"),
+            "pub(crate) async fn agent_session(",
+        )
+        .expect("agent_session's body");
         let block = format!("iffresh_start{{{FRESH_CANCEL}{FRESH_NOTE}}}");
         const INNER: &str = "let(inner,stdin_text)";
         const ENV: &str = "lethost_extra_env";
@@ -21693,6 +22111,386 @@ mod login_shell_tests {
             .get(name)
             .copied();
         assert_eq!(kept, None, "the forget kept the miss");
+    }
+}
+
+#[cfg(test)]
+mod session_core_tests {
+    use super::*;
+    use crate::source_scan::{first_failing, flips, open_text, spliced, Scan};
+
+    fn args(of: &[&str]) -> Vec<String> {
+        of.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    /// Every run of Copilot on this computer switches the user's own servers off.
+    #[test]
+    fn a_copilot_run_asks_for_the_users_servers_and_switches_them_off() {
+        const ASKED: &str = "the list asked for, for this program and repository";
+        const PASSED: &str = "the list in the arguments";
+        const NEEDED: &str = "a run whose tools are on needs the list";
+        let review = |scan: &Scan| {
+            let asked = scan.calls("copilots_servers_off");
+            let needed = scan.calls("servers_to_switch_off");
+            let uses_tools = "repo_aware || !self_specs.is_empty()";
+            let passed = scan.calls("servers_off");
+            first_failing(&[
+                (
+                    asked.len() == 1
+                        && asked
+                            .expect_one()
+                            .args_are(&["&app", "&binary", "repo", "false", "&own"]),
+                    ASKED,
+                ),
+                (
+                    needed.len() == 1 && needed.expect_one().args_are(&["listed", uses_tools]),
+                    NEEDED,
+                ),
+                (
+                    passed.len() == 1 && passed.expect_one().args_are(&["copilots_off.iter()"]),
+                    PASSED,
+                ),
+            ])
+        };
+        let session = |scan: &Scan| {
+            let asked = scan.calls("copilots_servers_off");
+            let given = ["&app", "&program", "repo", "!read_only", "&mcp_names"];
+            let one = |call: &crate::source_scan::Node| call.args_are(&["off.await?"]);
+            let applied = scan.methods("apply");
+            first_failing(&[
+                (
+                    asked.len() == 1 && asked.expect_one().args_are(&given),
+                    ASKED,
+                ),
+                (
+                    scan.calls("Some").iter().any(|call| one(&call))
+                        && applied.len() == 1
+                        && applied
+                            .expect_one()
+                            .args_are(&["kind", "container", "inner"]),
+                    PASSED,
+                ),
+            ])
+        };
+        let source = include_str!("agent.rs");
+        let (of_review, of_session) = (
+            Scan::of_fn("agent.rs", source, "agent_review"),
+            Scan::of_fn("agent.rs", source, "agent_session"),
+        );
+        assert_eq!(review(&of_review), Ok(()));
+        assert_eq!(session(&of_session), Ok(()));
+        let open = open_text(&of_review);
+        let unused = open.replacen("copilots_off.iter()", "[].iter()", 1);
+        flips(
+            &review,
+            &of_review,
+            &unused,
+            "a list that isn't used",
+            PASSED,
+        );
+        let own_server_forgotten =
+            open.replacen("repo_aware || !self_specs.is_empty()", "repo_aware", 1);
+        flips(
+            &review,
+            &of_review,
+            &own_server_forgotten,
+            "our own server turns the tools on too",
+            NEEDED,
+        );
+        let open = open_text(&of_session);
+        let dropped = open.replacen("Some(off.await?)", "Some(Vec::new())", 1);
+        flips(
+            &session,
+            &of_session,
+            &dropped,
+            "a list that is dropped",
+            PASSED,
+        );
+    }
+
+    #[test]
+    fn only_a_copilot_run_without_tools_starts_when_its_servers_arent_known() {
+        let unread = || Err(AppError::Command("unread".into()));
+        assert_eq!(servers_to_switch_off(unread(), false).unwrap(), [""; 0]);
+        let refused = servers_to_switch_off(unread(), true).unwrap_err();
+        assert!(matches!(refused, AppError::Command(why) if why == "unread"));
+        for uses_tools in [true, false] {
+            let known = servers_to_switch_off(Ok(vec!["one".into()]), uses_tools);
+            assert_eq!(known.unwrap(), ["one"], "{uses_tools}");
+        }
+    }
+
+    #[test]
+    fn a_conversation_of_the_clis_own_reaches_its_arguments_and_nothing_else() {
+        const CHECKED: &str = "the id checked after the registration";
+        const READ: &str = "the CLI's id, else the session's";
+        const PASSED: &str = "the CLI's id in Claude's and Copilot's arguments";
+        const NAMED: &str = "the container named by the session";
+        let check = |scan: &Scan| {
+            let id_checks = scan.calls("valid_cancel_id");
+            let third = id_checks.iter().nth(2);
+            let registered = scan.calls("register").first();
+            let argument = |call: &str, at: usize, code: &str| {
+                let calls = scan.calls(call);
+                !calls.is_empty()
+                    && calls
+                        .iter()
+                        .all(|call| call.arg(at).is_some_and(|arg| arg.is(code)))
+            };
+            first_failing(&[
+                (
+                    matches!((&third, &registered), (Some(id), Some(run)) if id.args_are(&["id"]) && run.at().start < id.at().start),
+                    CHECKED,
+                ),
+                (
+                    scan.stmts().iter().any(|s| {
+                        s.is("let cli_id = cli_conversation.as_deref().unwrap_or(&session_id);")
+                    }),
+                    READ,
+                ),
+                (
+                    argument("claude_session_args", 2, "cli_id")
+                        && argument("copilot_session_args", 1, "cli_id"),
+                    PASSED,
+                ),
+                (argument("container_name", 0, "&session_id"), NAMED),
+            ])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_session");
+        assert_eq!(check(&scan), Ok(()));
+        let open = open_text(&scan);
+        let edited = |call: &str, at: usize, with: &str| {
+            let arg = scan
+                .calls(call)
+                .expect_first()
+                .arg(at)
+                .expect("argument")
+                .at();
+            spliced(&open, arg, with)
+        };
+        let claude = edited("claude_session_args", 2, "&session_id");
+        let copilot = edited("copilot_session_args", 1, "&session_id");
+        let container = edited("container_name", 0, "cli_id");
+        let unchecked = open.replacen("!valid_cancel_id(id)", "false", 1);
+        for (mutant, what, clause) in [
+            (claude, "Claude takes the session's id", PASSED),
+            (copilot, "Copilot takes the session's id", PASSED),
+            (container, "the container takes the CLI's id", NAMED),
+            (unchecked, "an unchecked id", CHECKED),
+        ] {
+            flips(&check, &scan, &mutant, what, clause);
+        }
+    }
+
+    #[test]
+    fn a_runs_limits_tighten_only_their_own_cli_on_the_host() {
+        let limits = RunLimits {
+            copilot_servers_off: Some(vec!["one".into(), "--allow-all".into()]),
+            codex_temp: Some(PathBuf::from("temp-of-one")),
+        };
+        assert_eq!(
+            limits.apply(AgentKind::Copilot, false, args(&["-p", "hi"])),
+            args(&[
+                "-p",
+                "hi",
+                "--disable-mcp-server=one",
+                "--disable-mcp-server=--allow-all"
+            ])
+        );
+        let same = args(&["x", "-y"]);
+        for (kind, container) in [
+            (AgentKind::Claude, false),
+            (AgentKind::Opencode, false),
+            (AgentKind::Codex, false),
+            (AgentKind::Copilot, true),
+        ] {
+            assert_eq!(
+                limits.apply(kind, container, same.clone()),
+                same,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            limits.env(AgentKind::Codex),
+            [
+                ("TEMP", "temp-of-one".to_string()),
+                ("TMP", "temp-of-one".to_string())
+            ]
+        );
+        assert_eq!(limits.env(AgentKind::Copilot), []);
+
+        let none = RunLimits::default();
+        assert_eq!(none.apply(AgentKind::Copilot, false, same.clone()), same);
+        assert_eq!(none.env(AgentKind::Codex), []);
+    }
+
+    /// It can't ask on this computer, and nothing turns its network on.
+    #[test]
+    fn a_codex_turn_that_edits_is_told_to_stay_offline() {
+        let offline = args(&["-c", CODEX_OFFLINE]);
+        for resume in [false, true] {
+            let run = codex_session_args("", resume, false, Some("t"), "", false, false);
+            assert!(run.windows(2).any(|pair| pair == offline), "{run:?}");
+            assert!(!run.iter().any(|arg| arg.ends_with("network_access=true")));
+        }
+    }
+
+    /// Codex runs a repository's reviewed hooks outside its sandbox.
+    #[test]
+    fn no_codex_run_that_only_reads_runs_a_hook() {
+        let off = args(&["-c", CODEX_HOOKS_OFF]);
+        let has_it = |run: &[String]| run.windows(2).any(|pair| pair == off);
+        for resume in [false, true] {
+            for container in [false, true] {
+                for web in [false, true] {
+                    let session = |read_only| {
+                        codex_session_args("m", resume, container, Some("t"), "low", read_only, web)
+                    };
+                    let read = session(true);
+                    assert!(has_it(&read), "{read:?}");
+                    assert_eq!(read.last().map(String::as_str), Some("-"));
+                    assert!(!has_it(&session(false)), "an edit keeps them");
+                }
+            }
+        }
+        let review = codex_review_args("m", "REPO", "high");
+        let wanted = args(&[
+            "--cd",
+            "REPO",
+            "--ask-for-approval",
+            "never",
+            "--sandbox",
+            "read-only",
+            "-m",
+            "m",
+            "exec",
+            "--json",
+            "-c",
+            "features.hooks=false",
+            "-c",
+            "model_reasoning_effort=\"high\"",
+            "-",
+        ]);
+        assert_eq!(review, wanted);
+    }
+
+    /// The arguments are the CLI's own in both, so only the core tells the two apart.
+    #[test]
+    fn a_containers_run_is_told_apart_from_the_hosts() {
+        const APPLIED: &str = "the limits, with where the run is";
+        let check = |scan: &Scan| {
+            let applied = scan.methods("apply");
+            first_failing(&[(
+                applied.len() == 1
+                    && applied
+                        .expect_one()
+                        .args_are(&["kind", "container", "inner"])
+                    && scan
+                        .stmts()
+                        .iter()
+                        .any(|stmt| stmt.is("let inner = limits.apply(kind, container, inner);")),
+                APPLIED,
+            )])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_session");
+        assert_eq!(check(&scan), Ok(()));
+        let open = open_text(&scan);
+        for with in ["true", "false"] {
+            let mutant = open.replacen(
+                "(kind, container, inner)",
+                &format!("(kind, {with}, inner)"),
+                1,
+            );
+            assert_ne!(mutant, open);
+            flips(&check, &scan, &mutant, with, APPLIED);
+        }
+    }
+
+    struct Ignore;
+    impl EventSink for Ignore {
+        fn send(&self, _: ReviewEvent) {}
+    }
+
+    /// The variables come in through the run's own environment, as an inherited one would,
+    /// so the pair GitDesktop sets has to win over them.
+    #[tokio::test]
+    async fn no_copilot_run_keeps_a_switch_that_stops_it_asking() {
+        let dir = std::env::temp_dir().join(format!("gd-copilot-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let set: Vec<(&str, String)> = COPILOT_ASKS
+            .iter()
+            .map(|(name, _)| (*name, "true".to_string()))
+            .collect();
+        for (kind, wanted) in [(AgentKind::Copilot, "false"), (AgentKind::Claude, "true")] {
+            let (bin, run) = if cfg!(windows) {
+                ("cmd", args(&["/C", "set", "COPILOT_>env.txt"]))
+            } else {
+                ("sh", args(&["-c", "env | grep COPILOT_ > env.txt"]))
+            };
+            let ended = stream_agent(
+                Arc::new(Notify::new()),
+                kind,
+                Path::new(bin),
+                run,
+                String::new(),
+                dir.to_str().expect("utf-8 temp dir"),
+                Duration::from_secs(60),
+                "session",
+                false,
+                None,
+                false,
+                &set,
+                &Ignore,
+                None,
+                None,
+            )
+            .await;
+            assert!(ended.is_ok(), "{ended:?}");
+            let seen = std::fs::read_to_string(dir.join("env.txt")).expect("what the run saw");
+            for (name, _) in COPILOT_ASKS {
+                assert!(
+                    seen.contains(&format!("{name}={wanted}")),
+                    "{kind:?}: {seen}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Both container branches put resolved MCP secrets into the mounted home.
+    #[test]
+    fn a_containers_mcp_file_is_written_for_its_owner_only() {
+        const OWNER: &str = "one owner-only write, and no ordinary one";
+        let check = |scan: &Scan| {
+            let (private, plain) = (scan.calls("write_owner_only"), scan.calls("write"));
+            first_failing(&[(private.len() == 1 && plain.is_empty(), OWNER)])
+        };
+        for name in ["agent_session", "opencode2_container_session"] {
+            let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), name);
+            assert_eq!(check(&scan), Ok(()), "{name}");
+            let plain = open_text(&scan).replacen("write_owner_only(", "std::fs::write(", 1);
+            flips(&check, &scan, &plain, "ordinary rights", OWNER);
+        }
+    }
+
+    #[test]
+    fn an_owner_only_file_replaces_an_older_wider_one() {
+        let dir = std::env::temp_dir().join(format!("gd-owner-only-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let file = dir.join("mcp.json");
+        std::fs::write(&file, "an older and longer body").expect("older file");
+        write_owner_only(&file, "new").expect("written");
+        assert_eq!(std::fs::read_to_string(&file).expect("read back"), "new");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

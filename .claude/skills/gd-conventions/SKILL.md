@@ -227,7 +227,10 @@ Component-layer mechanics (set by the spike; extend, don't re-derive):
   clipboard spellings it lists, in `src` outside that file and `src/test/`.
 - The React Compiler is ACTIVE under Vitest (vitest.config.ts merges
   vite.config.ts) — tests exercise the shipped artifact, so no render-count or
-  referential-identity assertions.
+  referential-identity assertions. The same config makes the diff library draw
+  from its store's release code (Node would load a development build whose
+  effect cleanups, as published, differ);
+  `src/test/diff-library-release-build.test.tsx` pins it.
 - jsdom shims live in setup.ts (`matchMedia`, `ResizeObserver`,
   `Element.prototype.getAnimations` — Base UI's ScrollArea and Dialog need the
   last one; without it every test still passes, but Vitest reports the thrown
@@ -294,7 +297,8 @@ undo) share their wording through `src/features/history/commit-confirms.ts`: a
 new route to one of those ops imports the existing prompt, never re-spells it.
 Staging-over-conflict-markers prompts likewise live in
 `src/features/repository/conflict-confirms.ts`: the generic stage gate and
-Mark resolved both build theirs there.
+Mark resolved both build theirs there, and so does Continue's question before
+it skips a cherry-pick.
 A prompt asked from a closing Menu/Popover/ContextMenu item awaits
 `useCloseSettled`'s `waitClosed()`
 (`src/features/repository/publish-confirm.tsx`, its `onOpenChangeComplete`
@@ -401,7 +405,8 @@ chords).
   its accessible name from a visually hidden full-path copy behind
   `aria-hidden` visual spans, so a text query on such a path finds that copy
   and an exact `textContent` holds the path twice; a test reads the shown text
-  with the copy removed.
+  with the copy removed. Use `PathText` only in a monospaced font with no
+  letter-spacing, because its limit is counted in `ch`.
 - A `SelectControl`/`SelectField` `items` Record silently reorders integer-like
   keys to the front (JS object semantics) — any picker whose option values are
   user-supplied identifiers that can be all-digits (logins, slugs) must pass
@@ -593,6 +598,9 @@ chords).
 - Caught errors surface via `toastError` (`src/lib/toast.ts`), or `errorMessage`
   (`src/lib/tauri/invoke.ts`) where a toast is wrong (a terminal buffer) — never
   `String(e)`: `invoke` rejects a PLAIN AppError, stringified "[object Object]".
+  A run the user may have left behind in another repository fails through
+  `toastErrorFrom` (`src/lib/origin-toast.ts`), which names that repository; its
+  success line appends `landedIn(repo).away`.
 - External links open through `openExternalUrl`
   (`src/lib/open-external-url.ts`), never the opener plugin directly. A link
   that can't be opened raises the shared failure toast (`toastOpenLinkFailed`
@@ -797,17 +805,17 @@ chords).
   narrow-pane gutter rule queries (sized to the file's digits through
   `--gd-diff-digits`), and the host of the hover title for an `@@` row clipped
   by its one-line rule. A new host wraps its view the same way; the same suite
-  pins it.
+  pins it. Every library view also renders under a `DiffErrorBoundary`
+  (`src/features/diff/DiffErrorBoundary.tsx`): `landing` takes the focus dropped
+  when the error pane appears or goes, and `onError` clears host state that acts
+  on the rows; the same suite pins its presence. `resetKey` names the path and
+  holds the diff's text itself, never its length: another diff of the same
+  length must clear a held error, and the key is compared only while one is held.
+  A dialog a crash closes, or finds closing, takes a `finalFocus` onto that same
+  landing, for that crash alone (`crashedDiscard` in `DiffViewer.tsx`), since its
+  opener went with the rows.
   One gap remains: the staging viewer's Show full diff doesn't keep the line
-  (only a focused press moves focus to the first revealed hunk). The agent
-  session column keeps its place across a switch through `useColumnLayoutAnchor`
-  (`src/features/sessions/use-column-layout-anchor.ts`), which anchors on the
-  open step diffs (`data-transcript-diff`) around the column's top edge. It keeps
-  no anchor between switches: each step box renders a `ColumnLayoutMark` (context
-  from the hook) whose `getSnapshotBeforeUpdate` reads the column in the commit
-  that changes the box's drawn layout (`drawnLayout`,
-  `src/features/diff/drawn-layout.ts`, shared with DiffSurface), and the
-  column's layout cleanup reads it at hide time; a restore places only that read.
+  (only a focused press moves focus to the first revealed hunk).
 - A file rail's filter rides `DetailRail`'s `filter` prop
   (`src/components/detail-rail.tsx`), built by `useFileListFilter`
   (`src/components/use-file-list-filter.ts`), or by `useFileListTree` over that
@@ -835,7 +843,8 @@ chords).
   by a microtask; only while focus fell to `<body>`); a host that swaps views of
   different types lands the rest with `useRetryFocusRescue`, one instance per
   view on a keyed `contents` wrapper, so focus moves only when it was inside the
-  view that left (`SessionChanges` in `src/features/sessions/SessionView.tsx`).
+  view that left (`armRef` on the keyed arms of
+  `src/features/compare/ComparePanel.tsx`).
   In a row under 512px an open rail stacks above the diff: the row turns into a
   column and gives every child that is not the rail's `<aside>` `min-h-0`, so a
   new host keeps the rail first and its diff in one sibling. Its scroll reveal
@@ -875,6 +884,11 @@ chords).
 - Avatars: vendored `Avatar`/`AvatarImage`/`AvatarFallback` (canonical:
   `AuthorAvatar` in `src/features/conversations/Thread.tsx`) — never
   hand-rolled `<img>`/background divs. Biome-ignore comments use `/*`, not `/**`.
+- A surface that draws a user's picture on a fixed dark or light background
+  puts its own backing behind the see-through parts, or a picture in that color
+  vanishes there. The full-size viewer's gray squares (`SQUARES` in
+  `src/components/image-lightbox.tsx`) and the Difference view's
+  `DIFFERENCE_BACKING` (`src/features/diff/image-views.tsx`) are the references.
 - Shared-ContextMenu suppression for non-target right-clicks goes through
   `suppressContextMenu` (`src/lib/context-menu.ts`) — `preventDefault` alone
   still opens Base UI's menu as an empty popup. A surface that opens such a
@@ -919,7 +933,8 @@ chords).
   project draft or status update body) passes `longForm` to `MarkdownField` /
   `MarkdownEditor`, whose cap is `LONG_FORM_MAX_H`
   (`src/components/long-form-size.ts`); another long-form box imports that
-  value, never a hand-written `max-h`. A dialog hosting one wires
+  value, never a hand-written `max-h` (the merge dialog's plain-text box has
+  its own constant there, below). A dialog hosting one wires
   `useExpandableEditor(open)` (`src/components/use-expandable-editor.ts`):
   `contentClass` on its DialogContent (both states: it carries
   `transition-none`), `bodyClass` on its scroll body, `composeKeyDown` around
@@ -984,6 +999,25 @@ chords).
   its cancel (a view act: the browser took the gesture over), or at a later
   key other than a bare modifier, an edit, a wheel or a press. It measures the
   line once per shrink.
+
+  A dialog whose box is plain text joins the script's second roster,
+  `PLAIN_TEXT_ADOPTERS` (the merge dialog, `src/features/pulls/MergePrDialog.tsx`):
+  every rule the script checks but the field's placement holds for it, and in
+  place of that it renders `SearchableTextarea` (see *Find in page*) capped by
+  `MERGE_MESSAGE_MAX_H`, and no Markdown field. Only that roster may pass the
+  hook's second argument, `available` (default true): false while the dialog
+  shows no editor, when both classes and the button read as collapsed and the
+  chord is left alone, while the user's choice is kept for the editor's return.
+  `MERGE_MESSAGE_MAX_H` (`long-form-size.ts`) is not `LONG_FORM_MAX_H` because
+  60vh would push the delete option out of view in a destructive confirm, and
+  `fit` can't prevent that here: the box is not a direct child of the scroll
+  body. Its three caps (one message listed, one open of two, both open) are
+  instead what the measured rest of the dialog leaves of its 85vh, never under
+  8rem; a change to the dialog's fixed rows re-measures the sums in its comment.
+  While the find bar is open, its height (`MERGE_FIND_ROW`, same file) comes
+  off after that floor, so opening it adds no outer scrollbar until a box
+  reaches its own `min-h-24`: a change to the bar's height or to
+  `FIND_BAR_GAP` re-measures it, and no jsdom test can.
 - A popup that renders a `<Markdown>` body directly (a vendored
   `DialogContent`, `SheetContent` or `PopoverContent`, or a raw Base UI
   Dialog, AlertDialog or Popover `.Popup`, in the same file) names its
@@ -1066,6 +1100,12 @@ a breakpoint that gives room back too early overflows above a minimum that fits.
   they fetch nothing while hidden; the re-show refetches anything past its
   staleTime. Keep a heavy query's `enabled` gated on the active tab as a
   backstop; gate agent-surface notifications on the tab being watched.
+- Never keep content hidden until an image's `onLoad` without a time limit: an
+  `<img>` that mounts or changes `src` in a hidden `<Activity>` tab can lose
+  that event for good when its bytes are cached, and the content stays blank.
+  The image panes (`src/features/diff/ImageDiff.tsx`) send the `src` again when
+  a complete image hasn't reported, and show the pair after `REVEAL_LIMIT_MS`
+  either way.
 - Open-TRANSITION resets ride `useSeedOnOpen` (`src/lib/use-seed-on-open.ts`) —
   a bare `useEffect(() => { if (open) seed(); }, [open])` re-fires when a hidden
   `<Activity>` tab re-mounts its effects on show, wiping the user's draft. The
@@ -1532,15 +1572,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   is stamped in a handler or compared across renders (HistoryPanel's search
   debounce and CTA stamp, ActionsPanel's focus landing, `useLoadMoreGuard`'s
   Retry). A panel never detects a repository switch by comparing a `repoPath`
-  it rendered and holds no `key={repoPath}`, outside two recorded exceptions
+  it rendered and holds no `key={repoPath}`, outside one recorded exception
   where a return to the same repository must not count as a new visit
-  (`useAiStream`'s cancel and `SessionActivation`'s submit guard): one hidden
-  under `<Activity>` may never render a switch away and back. The
-  `rendered-repo-switch` guard in `pnpm run checks` fails a `useState` holding
-  `repoPath` and a bare `key={repoPath}` under `src/features` and `src/lib`;
-  chrome outside every tab panel, or a recorded exception (InsightsBoard's
-  error memory, SessionActivation's submit guard), takes an allowlist entry
-  with its reason.
+  (`useAiStream`'s cancel): one hidden under `<Activity>` may never render a
+  switch away and back. The `rendered-repo-switch` guard in `pnpm run checks`
+  fails a `useState` holding `repoPath` and a bare `key={repoPath}` under
+  `src/features` and `src/lib`; chrome outside every tab panel, or a recorded
+  exception (InsightsBoard's error memory), takes an allowlist entry with its
+  reason.
 - **Repo-identity keying** — per-repo state keys on the repo IDENTITY
   (`useRepoIdentity` / the shared `--git-common-dir` resolver), never a raw
   checkout path; a raw-path key diverges across worktrees of one repo.
@@ -1570,9 +1609,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   caller whose own awaits precede the navigator call claims (`claimRepoOpen`)
   before them and checks that claim before calling, so a newer click retires
   an older held landing and a newer open retires the click (My work's
-  `openItem`, `cloneForReview` and `openClonedPr`, the board's `openInClone`,
-  `openNotification` and `openTaskRun` in
-  `src/features/activity/open-notification.ts`). A bell row and an OS
+  `openItem`, `cloneForReview` and `openClonedPr`, the board's `openInClone`).
+  `openNotification` and `openTaskRun`
+  (`src/features/activity/open-notification.ts`) reserve ONE place instead
+  (`reserveRepoOpenOrder`; an OS click's is reserved when the click is
+  reported), claim it at their start and hand it to the navigator as `place`,
+  whose landing claims that same place (`claimWarmRepoShell(root, place)`), so
+  an open requested after the click retires it; a stored automation result
+  opens no repository and claims nothing. A navigator called without a `place`
+  claims a fresh one. A bell row and an OS
   notification click both go through `openNotification`, so a new notification
   target is routed there once. A click that left the process (our Windows
   sender, `src/lib/notifications/os-clicks.ts`) is read through `readOsClick`
@@ -1580,6 +1625,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   repository list or in a tab, or a worktree of one, spelled as the app or Git
   lists it; a new `NotificationTarget` type or field joins `TARGET_READERS`
   there, and a new producer the rows in `src/test/os-click-reader.test.ts`.
+  Requests from outside (an OS click, a terminal command) are ordered by the
+  moment the user made them, not by which take answers first:
+  `src/lib/outside-order.ts` keeps the newest one noted, only a request that
+  can open a repository or the Clone dialog is noted, each hook waits for the
+  other's takes before it lands, and an overtaken request lands nothing and
+  says nothing, except a terminal command whose click then opened nothing: it
+  lands on that click's moment and place, up to 15 s after it was typed. So an
+  exit of `openNotification` that says why it opens nothing goes through its
+  `ended`; a dialog's refusal doesn't. `take_launch_request` hands over `askedAt` and
+  `os_notification_take_clicks` `clickedAt`, both in milliseconds; a click the
+  notification plugin reports has only its callback's `Date.now()`. A new kind
+  of request from outside notes itself there with its backend's moment.
   Beside the claim, the caller
   captures the departing tab (`captureDeparture`, `src/lib/repo-tabs/store.ts`)
   and passes it as the navigator's `departure`, so the landing re-points only
@@ -1601,15 +1658,28 @@ one grep away on the named symbol. Grows via Conventions-sync.
   popup element (null once the run no longer owns it), so a newer open, or any
   other dialog open when it requests the switch, one stacked over its own
   included, keeps the screen and the result is recorded with a toast that
-  offers Open. Both of these claim the place they reserved at the request,
-  never a fresh one, which would outrank every open requested meanwhile.
+  offers Open. A terminal's request, a finished dialog, a notification click
+  (bell row or OS) and a task row all claim the place they reserved at the
+  request, never a fresh one, which would outrank every open requested
+  meanwhile.
 - **Repository tabs** — the kept list lives in `src/lib/repo-tabs/store.ts`
   (`repo-tabs.json`): one ordered list keyed by repository identity, each
-  entry naming the main checkout. Every mutation is a pure change, applied to
+  entry naming the main checkout or, where none is known (a bare repository, or
+  a separate Git folder asked from a linked worktree: the list's main row is
+  then bare or equals the identity), the checkout it was made from.
+  `git_worktree_list_user`'s `isMain` row names the main CHECKOUT where one is
+  known, a submodule's included, while `list_worktree_records` keeps git's own
+  rows. `healRepoTab`, called on every landing by `repo-tabs/subscribe.ts`,
+  corrects a saved entry that names its Git folder, a main row that is no
+  checkout, a linked worktree while the main checkout is known, or a folder
+  that is gone (asked of the folder itself, since the list can leave out a
+  main checkout), in place and through its own change
+  (`healTab`, list.ts), never through `retargetRepoTab`, which is announced as
+  a re-point. Every mutation is a pure change, applied to
   the in-memory view at once and again to the disk list re-read under
   `withAppStoreLock` + `writeWithRollback`; nothing saves the view. The one
   insert is `addRepoTab`, which returns a tab of the same identity unchanged
-  and heals a tab at the same main folder to the new identity in place
+  and heals a tab at the same folder to the new identity in place
   (`insertOrHeal`, list.ts). The one re-point is `retargetRepoTab`, reached
   only through a plan's `land`, and a relocate re-homes a tab through
   `rehomeRepoTabs` (repo-data-migration.ts), not `IDENTITY_STORES`, since an
@@ -1632,7 +1702,7 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `<Activity>`): the first `HIDDEN_TAB_WATCH_CAP` non-current tabs in strip
   order, through `useLatchedWatchedTabs` given the store's own array (it
   compares tab objects by reference). A tab's watch folder is its reopen
-  hint held to the tab's identity, else its main folder; both are re-checked
+  hint held to the tab's identity, else the entry's own folder; both are re-checked
   every `WATCH_IDENTITY_RECHECK_MS` whether the page is hidden or not; while
   re-checks fail, the last confirmed answer holds until the first re-check
   after the identity read's grace (two memo windows) runs out. Marks
@@ -1660,20 +1730,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   stops nothing, releases and holds nothing, and shows git's own refusal
   (for a submodule, the backend's own) as the route shows a real one, its
   Force offer included, so a wrong prediction costs a needless prompt,
-  never a deletion while something runs inside. A session's Keep has refusals
-  of its own ahead of git's: a stopped run that hasn't settled, an unstaged or
-  untracked edit in the worktree, and a worktree off the session's own branch,
-  squash or not (the squash itself also refuses there, under its lock). The last
-  two are read again after the release, and once more between a squash and the
-  removal. A folder git already unregistered (`leftover` in the refusal read)
-  counts as gone only when it holds no file at any depth (a link counts as one);
-  otherwise Keep stops and names the folder. A Discard nobody confirmed asks
-  `sessionHasWork` again after its release, isn't forced and is pinned to the
-  session's base. Both pass `spareFiles`, which holds the backend to the same
-  line once it has the lock. Promote and Clean up branches don't, since their one
-  retry has to finish the folder their own first attempt unregistered, and neither
-  does the Worktrees dialog, where the user confirmed that folder. Every unforced
-  removal in `git/worktree.rs`, and the refusal read, runs git with
+  never a deletion while something runs inside. An agent session's Keep, Discard
+  and Resume release through `withFolderReleased`
+  (`src/features/agent/store/actions.ts`), and the rest is the engine's
+  (`src-tauri/src/live/manager/life.rs`): Keep refuses whatever would lose work
+  (`nothing_is_lost`), and looks again under the lock right before git deletes
+  (`remove_worktree_after`). Before the folder goes the log says so
+  (`removingBy`), so a removal that was cut off is known as one, and what is left
+  of the folder is deleted only when nothing in it is anybody's. The user's
+  Discard always asks first, and then removes by force. Every unforced removal in
+  `git/worktree.rs`, and the refusal read, runs git with
   `status.showUntrackedFiles=normal`, since git would otherwise delete a new file
   the user's config hides.
   `certainRemoveRefusal` in
@@ -1701,9 +1767,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   leave the tree clean. Git decides for a registered worktree (an unreadable
   list counts as one); for a path git doesn't list, or lists only as
   prunable, `remove_worktree`'s fallback deletes the folder itself
-  once git refuses. A forced removal always releases first, but the
-  dialog offers one only for the refusals its classifier reads (dirty,
-  locked), and git's submodule refusal is not among them. Every release
+  once git refuses. A forced removal always releases first, except a
+  submodule with a worktree listed inside its folder, which
+  `worktreeInsideRefusal` answers forced or not. The worktree dialog offers
+  Force only for the refusals its classifier reads (dirty, locked), and
+  git's submodule refusal is not among them. Every release
   first awaits the close of the terminals a previous page load left
   running (`closeLeftoverTerminals`, a success-only latch): while it fails, no
   start and no folder write runs. A task run's stop has one owner, `stopRun`
@@ -1757,6 +1825,44 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `sameRepoSlug` (`src/features/projects/card-destination.ts`), the folder's
   one case-insensitive slug compare; a new projects surface imports it rather
   than comparing slugs inline.
+- **View on links** — whether a View on item for the open repository shows,
+  and which provider a HELD one names, is `useViewOnHost`
+  (`src/features/repository/view-on-host.tsx`; it never fetches the forge
+  status); a live one names the provider of the remote it opens. A panel calls
+  it once and passes the object down. The item is `ViewOnHostItem`, rendered
+  inside the menu's content (its mount decides whether it shows, so an open menu
+  gains it only when another row is right-clicked), over a `LinkState` from the
+  pure functions in `web-link-state.ts` (`commitLinkState`, `branchLinkState`;
+  Compare's `compareLinkState` builds on them). Every negative there ("not on
+  your remotes", "no web page", "on different remotes") needs a finished run of
+  every read it rests on, the forge status included where a remote needed it
+  (`ForgeFacts.waits`): one still running, a re-read included, says checking, and
+  one that failed says it couldn't check, a running one first (`firstWait`). A
+  live item stays live, unless a holder that ranks first turns up and isn't
+  checked yet. A re-read of a list a negative doesn't rest on never delays it
+  (one that never loaded can), and a holder known to have no page never holds a
+  link a later one opens.
+  The Rust side holds the same line (`url_if_set` in forge/web_links.rs: a remote
+  has no URL only when git exits 2, no such remote, or prints the remote's own
+  name; any other failure is an Err).
+- **Diff file menus** — a commit's, a comparison's or a pull request's file list
+  wraps its rows in `FileRowActions`
+  (`src/features/history/FileRowActions.tsx`). Its **In your working tree**
+  group shows only with both props: `workingTree`, true only while the diff
+  belongs to the branch checked out here (for a pull request `prIsCheckedOut` in
+  `src/lib/git/checkout-route.ts`, never a bare name compare: the user's own
+  branch can share a fork head's name), and `rowsOf`, the name of the diff
+  the rows list, undefined while they are still another's (a placeholder). A
+  commit and a comparison leave `blameRev` undefined then too; a pull request
+  always passes it, since its rows and head come from one read. The path comes
+  from someone's commit, so every click checks it on disk again with
+  `committed_path_kind` (fsops.rs; it follows no link, and errs for a place
+  reached through a linked folder), and a failed check opens nothing: both
+  routes, `runOpenWorkingFile` with `"refuse"` and `revealWorkingPath`, go
+  through it. For a folder, such as a submodule, or a link, the group has only
+  **Show in Explorer**; a link's opens the folder it is in (`openNearestFolder`),
+  since `revealInExplorer` follows links.
+  The Changes list keeps `path_kind`, whose failure still opens.
 - **App-level announcements** — a status a screen reader must hear after the
   view that raised it unmounts (a landing that switches repository) goes
   through `announceApp` (`src/lib/app-announce.ts`), read by the one
@@ -1768,6 +1874,22 @@ one grep away on the named symbol. Grows via Conventions-sync.
   open repository's cached lens stays observed app-wide (`OpenRepoLensKeeper`),
   so a session-only lens lives as long as the selections minted under it; a
   repository left behind keeps the default expiry.
+- **Timeline references** — every feed that renders `TimelineEventRow` passes
+  `useTimelineReferences(repoPath)`; a chip opens in the app only through its
+  `onOpenRef`, else on GitHub through `githubReferenceUrl`, and one with no url
+  on the viewed host stays plain text.
+- **Issue rows from another repository** — on a parent, sub-issue, dependency,
+  linked pull request or GitLab related issue, `repo` is `""` when the backend
+  guarantees the item is in the repository the read was made for, else the
+  item's own full path (a GitLab epic's is its group's), to be treated as
+  another repository's. `OtherRepoLink`
+  (`src/features/issues/OtherRepoLink.tsx`) is the one arm for the second kind:
+  it opens the item in the browser through `forgeReferenceUrl`, and stays plain
+  text when that refuses the item's url. A number from such a row
+  is never passed alone to a navigator, an exclude set (`viewedRepoNumbers`
+  builds those) or a write (a dependency write carries `targetUrl`). A linked
+  branch carries `repo` as well; its row only names the repository, since it
+  opens nothing.
 - **Force/retry threading** — a re-run or retry carries its force/trigger
   marker end-to-end; downstream code distinguishing "original vs re-run" reads
   the marker, never infers from timing.
@@ -2102,6 +2224,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   and hot working-tree ops keep their narrow `invalidate`. The window-focus
   pass refetches only active queries that are stale by their own staleTime
   or errored, never a blanket invalidation.
+- **Fetch and pull wrappers move the other branches** — a new wrapper of a
+  `git_fetch…` or `git_pull…` command in `src/lib/git/api/` awaits
+  `gitFastForwardBehind(repoPath)` after it, or its command is listed with a
+  reason in `RAW` in `scripts/fast-forward-routes.test.mjs`, which fails
+  otherwise.
 - **Whole-repo settles skip star history** — every whole-repo write settle
   (the `useRepoMutation` default via `filtersOf`, `invalidateRepoAfterWrite`,
   the update-from holder release in `queries/branches.ts`) carries
@@ -2144,10 +2271,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   builds). Deletion pushes and cancel are reasoned exclusions. Some arms also
   hand it `prChecksRecheck` (`queries/pr-actions.ts`), so the PR's checks
   rollup and the list's CI badges are re-read with the run lists. Create, the
-  merge-resolve push (`useMergeRemotePr`), update-branch (on accept and on the
-  head move), reopen and merge name their PR; the finish-resolve push
-  (`useFinishRemotePrResolve`) covers every PR in its lens. A plain push,
-  re-run, re-run job, play job and approve name no PR and cover both lenses.
+  two resolve pushes (`useMergeRemotePr`, `useFinishRemotePrResolve`),
+  update-branch (on accept and on the head move), reopen and merge name their
+  PR. A plain push, re-run, re-run job, play job and approve name no PR and
+  cover both lenses.
   A remote rename hands none: the name it pushes has no PR yet.
   Merge hands them because a Bitbucket fast-forward puts the PR's head sha on
   the base, and Bitbucket's checks read that sha's statuses; for any other
@@ -2612,14 +2739,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `useListedBranchTips` (`queries/branches.ts`) does: the first successful read
   wins, names that appear later are read when they appear, and the action holds
   while a read is pending or failed, so it never acts on a value re-read since.
-- **Agent stream notices** — a store that consumes `runAgentSession` passes
-  each `notice` event to `noticeEffect` (`src/lib/ai/agent.ts`) and applies
-  its result: a `note` transcript segment in the turn it arrived in, and on
-  `replaceNativeSession` a run-local flag that lets the next `nativeSession`
-  of that run replace the stored id under the store's ownership gate, while
-  the notice alone never drops the id. The conversation-id token is opaque and
-  never parsed. A review run takes notices through `onNotice`, the panel's
-  through `streamAi` and an automated review's through `runCliStream`
+- **Agent stream notices** — a `notice` event of a review run goes through
+  `noticeEffect` (`src/lib/ai/agent.ts`), whose `note` is the text to show, or
+  null (an agent session gets its notes from the engine, as `note` items). A
+  review run takes notices through `onNotice`, the panel's through
+  `streamAi` and an automated review's through `runCliStream`
   (`src/lib/automations/runner.ts`); either forwards only a notice whose
   `noticeEffect` note is non-null. The `agent_review` command also returns the
   run's notices beside its terminal, and `runAgentReview` passes them to the
@@ -2648,9 +2772,40 @@ one grep away on the named symbol. Grows via Conventions-sync.
   its own. Text that is unwrapped or parsed afterwards is cleaned again after
   the parse, since a parser can drop a fence the cleaner read as code. Output
   that is file content or data (a merged file, a script, JSON) passes
-  `verbatim`. A stored transcript keeps its raw `segments`, so a view that shows
-  them passes `AgentTranscript` its `hideFolders` (Plan and Research do);
-  agent-session transcripts are raw on purpose.
+  `verbatim`. An agent session keeps its raw text: its plans and reports are
+  cleaned where they are shown (`useCardText`,
+  `src/features/agent/conversation/own-text.ts`) and where they leave the app
+  (`conversation/artifact.ts`), and the rest of the conversation is raw on
+  purpose.
+- **Agent sessions** — Rust owns a session (`src-tauri/src/live/`): its process,
+  queue, log, commits and list. The page (`src/features/agent/`) shows what the
+  engine reports and sends commands, and keeps only drafts and what is selected.
+  `live/contract.rs` and `src/features/agent/contract.ts` change together, and
+  so do the log's fold in `live/log.rs` and `reducer.ts`;
+  `live/fixtures/` holds the events both are tested with. What one CLI does
+  differently belongs in its driver (`live/{claude,codex,acp,opencode}`), which
+  answers through its `Capabilities`; the page reads those, never the agent's
+  name. A CLI that can't be live goes through `live/one_shot.rs`. The words of a
+  contract value live in `src/features/agent/words/`. The old stores and screens
+  of Delegate, Plan and Research are gone: `live/import.rs` reads their files,
+  and never writes them.
+- **Ways into the Agent tab** — everything outside `src/features/agent` enters
+  through `src/features/agent/store/entry.ts`: `openNewSession(repoPath, seed)`
+  shows the new-session box (a seed joins what the user typed there and starts
+  nothing; `openOnIssue` is the issue buttons' seed), and `openSession(id, …)`
+  shows one session in its own repository, waits for the list and the import,
+  yields to a newer move of the user's, and says itself why it can't. Never
+  `setRepoTab("agent")` plus a selection of your own. Files dropped on the window
+  are claimed the same way: a new drop consumer asks `claimFileDrop(at)`
+  (`store/drop.ts`) first, as `useRepoDrop` does, since a non-null answer means
+  that the Agent screen takes them.
+- **Two conversations on one screen** — a session and its side chat can both
+  show, each half with its own timeline, cards and message box. Code that looks
+  one of them up goes through `src/features/agent/conversation/boxes.ts`
+  (`sessionBox`, `boxBeside`, `timelineBeside`, `halfOf`), never a bare
+  `querySelector`, and the second pane passes `besideAnother` to `useFindScope`,
+  so find stays with the session unless focus is in that pane (`answeringScope`,
+  `find-store.ts`).
 - **Review reads the repository** — review preparation and the head
   requirement read the effective repository access, `cliReadsRepo`
   (`src/lib/ai/stream.ts`: the user's `cliRepoAware` or the agent's
@@ -2770,21 +2925,46 @@ one grep away on the named symbol. Grows via Conventions-sync.
   those rows show an older text the line composers (`ReviewComposer`,
   `CommitLineComposer`) hold their submits with `DIFF_ROWS_HELD_REASON`
   (rows that catch up by themselves, a build waiting on its read, hold with
-  the loading reason instead). An
-  editor that marks itself for `DIFF_EDITOR_SELECTOR` without adopting the
-  hook is held across rebuilds within one record, never dropped; a record
-  move, or a new build on a host that names no record, drops it. A diff with
-  no `forgePatch` whose rows belong to a host record (a typechange's text
-  half) passes that record as `keepScope`. Each comment's editor and its
-  controls sit inside an element carrying `data-keep-id` (`KEEP_ID_ATTR`)
-  set to the editor's keep id, so a restore refocuses that comment's field
-  or the control that had focus (its Comment actions menu, a pending draft's
-  Edit), never a same-labelled one of another comment in the row. A control
-  is recorded only by its `aria-label`, so each of these carries one. While an
-  editor holds rows or an arm, the pane draws one held paint, data only (the
-  comment above DiffContent's `armHeld`): a `DiffLineAnchor` is a placement
-  (side, line, `items`, editor `ids`, compared by value), and its body comes
-  from the host's `renderAnchor`, passed straight through and read live by
+  the loading reason instead). A "+" on a line of another comment moves the
+  library's one widget, so `RenderedDiff` asks there, through one
+  `useDiscardGuard` over the kept record (`onAddWidgetClick`), while the open
+  line composer holds typed text or a running add; a new line composer keeps its
+  text under `LINE_COMPOSER_KEEP_ID` and marks an add with `setBusy`, and adds
+  no prompt of its own for that move. A "+" that would open the comment
+  already open leaves the composer as it is. A replacement of the rows, a layout
+  switch included, withdraws the question (`abandon()` on the guard). Within one
+  record the box and its text stay, and the next "+" asks afresh. An editor
+  that marks itself for `DIFF_EDITOR_SELECTOR` without adopting the hook is
+  held across rebuilds within one record, never dropped; a record move, or a
+  new build on a host that names no record, drops it. A diff with no
+  `forgePatch` whose rows belong to a host record (a typechange's text half)
+  passes that record as `keepScope`. Each comment's editor and its controls
+  sit inside an element carrying `data-keep-id` (`KEEP_ID_ATTR`) set to the
+  editor's keep id, so a restore refocuses that comment's field or the control
+  that had focus (its Comment actions menu, a pending draft's Edit), never a
+  same-labelled one of another comment in the row. A control is recorded only
+  by its `aria-label`, so each of these carries one. Focus a guard's discard
+  prompt holds counts as on the element the prompt hands it back to
+  (`discardPromptReturnsTo`), so a rebuild under the prompt refocuses the same
+  way. A tab hide follows the same rule whether or not an editor is open: on the
+  show, if focus is lost (`focusIsLost`), the labelled field or control that had
+  it gets it back. Anything else in a row, and another record's rows that
+  arrived meanwhile, leave it to the diff's own group. A line box, a comment
+  edit or a draft edit not redrawn since it opened takes focus itself on every
+  show, whatever had it: the line box through `MarkdownEditor`'s autofocus
+  effect, which a show runs again (in Write mode only), the edits through the
+  one in `src/features/conversations/CommentEditor.tsx`, a frame later. The
+  agent's Changes panel (`src/features/agent/panel/`) differs: its line widget
+  only reports the picked lines and closes at once, so a "+" there opens one
+  more editor and asks nothing. Its editors sit in anchor rows, several at a
+  time, with text and caret in the panel's `store.ts`, and call `useKeptDraft`
+  so the diff counts them. On a show the field that had focus takes it back only
+  if it is lost; their Cancel and save buttons carry no `aria-label`, so focus
+  that was on one goes to the diff's own group.
+  While an editor holds rows or an arm, the pane draws one held paint, data
+  only (the comment above DiffContent's `armHeld`): a `DiffLineAnchor` is a
+  placement (side, line, `items`, editor `ids`, compared by value), and its body
+  comes from the host's `renderAnchor`, passed straight through and read live by
   each row, never stored (an `Assert<IsData<…>>` beside each held type, from
   `src/features/diff/held-data.ts`, fails `tsc -b` when anything reachable
   from it is or may be callable, an optional member, a union constituent or a
@@ -2808,16 +2988,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `useKeptOpen`). A host pairs a placeholder's anchors itself, by text
   (the Files slot keeps its last own paint's placements, History gates on its
   settled read), and DiffContent draws exactly the anchors it is handed. Not covered: a push swapping an
-  outgoing body that is no capture node (arm landing, image arm); an
-  `<Activity>` hide during a hold; an arm change over a same-arm hold can draw
-  the panes above the rows from the refused candidate. Accepted: thread
-  positions are the forge's newest, so threads read before the details name
-  the new head place its lines on the older text; an editor whose item the
-  host drops goes with its card; items created since the held or older-head
-  paint stay off the rows until release (the Conversation tab and the
-  pending-review bar list them); a held card shows the live thread at the held
-  row; Apply reads the live branch, thread and section, its only content guard
-  the backend's expected-lines check.
+  outgoing body that is no capture node (arm landing, image arm); an arm
+  change over a same-arm hold can draw the panes above the rows from the
+  refused candidate. Accepted: thread positions are the forge's newest, so
+  threads read before the details name the new head place its lines on the
+  older text; an editor whose item the host drops goes with its card; items
+  created since the held or older-head paint stay off the rows until release
+  (the Conversation tab and the pending-review bar list them); a held card
+  shows the live thread at the held row; Apply reads the live branch, thread
+  and section, its only content guard the backend's expected-lines check.
 - **Forge-patch diff hosts** — a host whose diff text comes from a forge (a
   pull request's Files pane and commit drill-in) passes `forgePatch` beside
   its `contentRevs` / `imageRevs`: the hunk-match guard
@@ -2988,7 +3167,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   it then keeps the bar's row beside the match wherever both can show whole
   (`revealRangeBeside`, `find-dom.ts`), else the match keeps its place. Escape
   and the close button give focus, unscrolled, to the first in view (`inView`,
-  same file) that takes it: the opener, the landing (the pane by default), then
+  same file) that takes it, unless `landOnMatch` (below) took it first: the
+  opener, the landing (the pane by default), then
   under `revealInScrollHost` each scrolling host above the pane, nearest first
   (`scrollHostsOf`; `tabIndex={-1}` on the one meant to take focus), else the
   landing; a forced close skips the opener, and moves focus at all only when
@@ -3016,6 +3196,55 @@ one grep away on the named symbol. Grows via Conventions-sync.
   conversation's own composer sits outside its root; a thread Reply's
   Preview and a pending review comment draw inside anchor rows and stay
   searched (find never reads a textarea).
+
+  Text being written is searched only through `SearchableTextarea`
+  (`src/features/find/SearchableTextarea.tsx`): a mirror marked
+  `FIND_MIRROR_ATTR`, which `FIND_PROSE_SELECTOR` lists, draws the same text
+  behind a transparent textarea. `className` goes on both layers, so nothing
+  a caller passes can drift; the vendored Textarea's own padding, text size and
+  border are repeated on the mirror, and
+  `src/test/searchable-textarea.test.tsx` compares them. Of the other props, all
+  but `value`, `wrapperClassName` and `concealed` reach the textarea alone. Both
+  layers also reserve a scrollbar's width (`[scrollbar-gutter:stable]`): Chromium
+  keeps a scrollbar whose own narrower wrap still overflows, so after a deletion
+  one layer could keep one the other lost, and marks would sit on the wrong
+  words. A new property that changes a textarea's wrap width joins
+  `MIRRORED_PROPERTIES` (`src/lib/textarea-caret.ts`), or the mention list
+  misplaces. The
+  mirror is `aria-hidden`, takes no press or Tab stop and stays out of session
+  capture; its text is one text node in a `<pre>` under the marked element, so
+  its offsets are the textarea's, and follows typing through
+  `useDeferredValue`. The `[data-find-mirror] pre::highlight(…)` rules in
+  `src/App.css` must name the `pre`, since the base rules match every element.
+  The host passes `landOnMatch: landOnTextareaMatch`, read at close time: Escape
+  in the bar, and the close button, select the current match in its textarea
+  ahead of the opener, then scroll it into view before the marks clear, since
+  the next key replaces it. Escape anywhere else in the pane keeps focus
+  and caret, a forced close never asks, and a false answer (Preview, or
+  a mirror behind its textarea) lands as above. Every landing of a close
+  goes through `focusGuarded` (`src/components/confirm-swap-focus.tsx`),
+  which ignores an Enter still held from the press on the close button:
+  unguarded, its repeat presses whatever took focus, a merge button included.
+  A dialog host puts its own `open` in `available`, since a popup outlives its
+  close by the exit animation, and passes `watchProse`, so an empty text opens
+  no bar. For an Escape outside the pane (footer, header, the popup itself) its
+  DialogContent's `onKeyDown` calls `closeDialogFindOnEscape`
+  (`src/features/find/dialog-find-escape.ts`) first and stops on true: it closes
+  the bar and leaves focus where it is. It finds the bar only where the scope
+  passes `half` returning that DialogContent, and it must sit on the
+  DialogContent itself, where Base UI merges its own Escape handler. It also
+  swallows every auto-repeated Escape, bar or not: one is left over from the
+  press that closed something above the dialog. A combobox field in such a
+  dialog calls `refusesEscape` (`src/lib/combobox-escape.ts`) first in
+  `onInputValueChange` and `onValueChange`: Base UI otherwise empties the field
+  on Escape while its list is closed and keeps the key from the bar. A host
+  whose own layout change moves the match calls the hook's `revealCurrent`
+  once the change has laid out; it shows the match again without stepping.
+  `MarkdownEditor`'s `searchable` swaps in `SearchableTextarea` and is passed by
+  exactly the two release dialogs (`CreateReleaseDialog.tsx` and
+  `TagDetailView.tsx` in `src/features/tags/`), whose fields sit in
+  `ReleaseNotesPane`; `scripts/find-in-page.test.mjs` closes that list and the
+  importers of `SearchableTextarea`.
 - **Detail column reset** — a detail view resets its `DETAIL_SCROLL_CLASS`
   column per shown entity through `resetDetailColumn`
   (`src/lib/detail-column.ts`), never a bare `scrollTop = 0`: a child's
@@ -3152,8 +3381,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   runs, the opencode 2.x captured commands (agent.rs `capture_tree`: the lock
   read-back, the model listing and catalog, the sign-in export, and the
   container probe and import clients), the Antigravity model listing (also
-  `capture_tree`), and the login-shell probes, which arm their `setsid` child
-  and never call `prepare`. Unarmed on purpose:
+  `capture_tree`), the login-shell probes, which arm their `setsid` child
+  and never call `prepare`, and the live agent processes (live/process.rs
+  `LineProcess`), which never disarm, so their tree ends on a clean exit too.
+  Unarmed on purpose:
   the gh/glab sign-in child in forge/session.rs, the two console launchers, and
   the PTY children (pty.rs `start_kill`): a teardown kills only the live tree,
   reached before the root's kill (Windows: a waited `taskkill /T`; macOS and
@@ -3267,6 +3498,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   repository, with submodule recursion on in the settings, before it joins
   that module's table (`rule_of`). The same module puts a session's `.git` back
   before every `worktree prune`, which would otherwise drop the session's entry.
+  On Windows `git/nested_git.rs` looks through the folder first and refuses the
+  call while a repository nested there names a network path. The app's own
+  checkouts out of sight are `git/hidden_checkout.rs`'s: a review's
+  (`gd-review-*`) runs no hook at all, and a merge's or an update's
+  (`gd-resolve-*`, `gd-pr-resolve-*`, `gd-update-*`) none once a container has
+  worked for that repository. A new hidden checkout takes its name from that
+  module's list.
 - Test-side update-marker holders under the process-wide root override use
   branch names no other test uses (guard: check-rust-invariants check I for
   `UpdateMarker::create_for` calls in test modules, following one level of
@@ -3281,8 +3519,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `GIT_CONFIG_COUNT`, plus `GIT_TEMPLATE_DIR` and a few other repository-shape
   names, and a test pins that coverage. Two names stay on purpose:
   `GIT_CEILING_DIRECTORIES` (a caller sets that pair before the trait) and
-  `GIT_CONFIG_COUNT` (the submodule tests set it process-wide). The consts behind
-  it are private, so a hand-copied `.envs(…)` fails to compile.
+  `GIT_CONFIG_COUNT` (the trait sets it, to allow the file transport submodule
+  fixtures clone over; a test that needs git's refusal passes a count of `0`).
+  No test sets a `GIT_CONFIG_*` variable on the process, and a test pins that.
+  The consts behind it are private, so a hand-copied `.envs(…)` fails to compile.
 - **Rust tests never read the real settings store** — use the
   `TEST_STORE_DIR` seam in `app_store.rs` (arm 0 of `store_path`). The other
   app-data modules carry their own seams in the same arm order (`oplog.rs`
@@ -3318,18 +3558,21 @@ one grep away on the named symbol. Grows via Conventions-sync.
   their gates and commit and again immediately before the branch moves, and
   both of those gate the move: `LostOrUnknown` stops with the branch unmoved,
   and so does `Closed` unless the branch already holds the commit, when the
-  finish carries on as landed. The merge finish renews once more before it
-  removes its worktree and does not act on the answer (the base already
-  moved). The update finish settles done first and removes its worktree
-  with no renewal. The merge abort renews before its removal and that
-  renewal gates it: `LostOrUnknown` releases the claim and refuses with
-  nothing removed, and `Closed` goes on unclaimed. The update discard, the
-  abandoned-entry sweep and a merge finish or abort that holds no claim
-  close through the conditional close (`oplog::close_unfinished` /
-  `finish_if_unfinished`), which refuses over a live claim. The claim is a
-  lease (`FINISH_CLAIM_TTL`, 120 s): a liveness bound, not mutual exclusion.
-  While holders keep running, two windows or processes never both move a
-  branch for one entry, and a crashed holder blocks for at most the limit.
+  finish carries on as landed. Both finishes also renew the claim (at once,
+  then every 40 s, `holding_claim`) while their commit runs and while they look
+  for unsaved work, so neither a slow hook nor a slow filter lapses it; those
+  answers gate nothing. The merge finish renews once more before it removes its
+  worktree and does not act on the answer (the base already moved). The update
+  finish settles done first and removes its worktree with no renewal. The merge
+  abort renews before its removal and that renewal gates it: `LostOrUnknown`
+  releases the claim and refuses with nothing removed, and `Closed` goes on
+  unclaimed. The update discard, the abandoned-entry sweep and a merge finish
+  or abort that holds no claim close through the conditional close
+  (`oplog::close_unfinished` / `finish_if_unfinished`), which refuses over a
+  live claim. The claim is a lease (`FINISH_CLAIM_TTL`, 120 s): a liveness
+  bound, not mutual exclusion. While holders keep running, two windows or
+  processes never both move a branch for one entry, and a crashed holder
+  blocks for at most the limit.
   It does not cover a holder stopped for longer than the limit that then
   resumes (process suspension), a wall-clock jump, or a journal lock that
   could not be acquired (`store_lock` fails open). A merge finish that holds
@@ -3346,6 +3589,29 @@ one grep away on the named symbol. Grows via Conventions-sync.
   provably holds the commit: the update discard's landed-under-claim done
   write, and a finish's (merge or update) done write when its settle fails.
   `reconcile` closes only `pending` entries and reads no claim.
+- **A hosted pull request's resolve worktree is held in process:** its finish
+  and its discard have no journal entry to claim, and every checkout of the
+  repository finds the same worktree. Both take `AppState::hold_resolve` (keyed
+  by the worktree in any spelling, released on drop) before they touch it; a new
+  command that commits a resolution in one or discards one takes it too. The
+  merge that makes the worktree and the sweep of leftover ones take none: neither
+  can lose resolved work, only an automatic merge the user retries. The view's
+  own hold (`finish-resolve`) is keyed by checkout path, so it can't see another
+  checkout's finish.
+- **A run that can make a commit waits for the user's hooks:** every such
+  `git commit`, `cherry-pick` and `revert` run takes `WORKTREE_OP_TIMEOUT`.
+  `cherry-pick --skip` is one, since it replays the rest of its sequence, and
+  so is an amend under `--no-verify` or `core.hooksPath`, which can still run a
+  hook. The commit after an agent session's turn (`live/checkpoint.rs`) isn't:
+  it runs with every hook off, on `DEFAULT_TIMEOUT`.
+  `every_commit_run_takes_the_worktree_budget` (git/ops.rs) pins each run. A
+  timed-out one is reported as landed only through `or_landed`
+  (git/commit.rs), which needs proof that HEAD is that run's commit, or, for a
+  local pull request's Rebase and merge, through `settle_timed_out_replay`
+  (git/ops.rs), which matches each new commit to its pick, in order, by author
+  and author date, and past the first pick needs `CHERRY_PICK_HEAD` to name the
+  last one, since a hook's own commit can pass for a pick; any doubt stays the
+  timeout.
 - **Test code runs git on `TEST_GIT_HANG_GUARD`** (`git/runner.rs`, test
   builds only): fixture helpers and direct calls to the plain spawn runners
   (`PLAIN_GIT_RUNNERS` in check L's script) in tests pass it, never

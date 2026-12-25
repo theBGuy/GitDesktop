@@ -3,8 +3,9 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { readOsClick } from "@/lib/notifications/os-clicks";
+import { readOsClick, takeOsClicks } from "@/lib/notifications/os-clicks";
 import type { NotificationClick } from "@/lib/stores/notifications";
+import { installTransport } from "@/lib/transport";
 
 const CLICK = {
   id: "3b241101-e2bb-4255-8caf-4136c566a962",
@@ -21,10 +22,8 @@ describe("every producer's click passes", () => {
   // new producer fails here until its target joins the rows below.
   const PRODUCERS: Record<string, number> = {
     "features/actions/useRunNotifications.ts": 1,
-    "features/plan/store.ts": 1,
+    "features/agent/store/news.ts": 1,
     "features/repository/usePrNotifications.ts": 2,
-    "features/research/store.ts": 1,
-    "features/sessions/store.ts": 1,
     "lib/automations/runner.ts": 4,
     "lib/notifications/pr-create-failed.ts": 1,
     "lib/stores/reviews.ts": 1,
@@ -52,9 +51,14 @@ describe("every producer's click passes", () => {
       "useRunNotifications",
       { kind: "ci-run", target: { type: "run", runId: 48_170_978_875 } },
     ],
-    ["plan", { kind: "plan-done", target: { type: "agent" } }],
-    ["research", { kind: "research-done", target: { type: "agent" } }],
-    ["sessions", { kind: "agent-done", target: { type: "agent" } }],
+    [
+      "news, a turn that ended",
+      { kind: "agent-done", target: { type: "agent", sessionId: UUID } },
+    ],
+    [
+      "news, a session that asks",
+      { kind: "agent-needs-you", target: { type: "agent", sessionId: UUID } },
+    ],
     [
       "usePrNotifications",
       {
@@ -217,4 +221,48 @@ it("extra keys don't travel on", () => {
     url: "https://example.com",
   };
   expect(readOsClick(raw)).toEqual({ ...CLICK, target: PR });
+});
+
+describe("the clicks a take brings", () => {
+  const taking = (answer: unknown) => {
+    installTransport({ invoke: async () => answer as never });
+    return takeOsClicks();
+  };
+
+  it("come with their moments, oldest first, and are read later", async () => {
+    await expect(
+      taking([
+        { clickedAt: 0, click: CLICK },
+        { clickedAt: 1_700_000_000_123, click: "unread here" },
+      ]),
+    ).resolves.toEqual([
+      { at: 0, click: CLICK },
+      { at: 1_700_000_000_123, click: "unread here" },
+    ]);
+  });
+
+  it.each<[string, unknown]>([
+    ["no moment", { click: CLICK }],
+    ["a moment as text", { clickedAt: "5", click: CLICK }],
+    ["a moment that is no number", { clickedAt: Number.NaN, click: CLICK }],
+    ["a negative moment", { clickedAt: -1, click: CLICK }],
+    ["the Rust field's spelling", { clicked_at: 5, click: CLICK }],
+    ["the click alone", CLICK],
+    ["null", null],
+    ["text", "click"],
+  ])("skip an item with %s and keep its neighbours", async (_name, item) => {
+    await expect(
+      taking([{ clickedAt: 1, click: 1 }, item, { clickedAt: 2, click: 2 }]),
+    ).resolves.toEqual([
+      { at: 1, click: 1 },
+      { at: 2, click: 2 },
+    ]);
+  });
+
+  it.each([null, undefined, "clicks", { clickedAt: 1, click: CLICK }])(
+    "are none in an answer that is no list: %j",
+    async (answer) => {
+      await expect(taking(answer)).resolves.toEqual([]);
+    },
+  );
 });

@@ -1,0 +1,2 @@
+{"dir":"out","m":{"id":4,"method":"session/set_config_option","params":{"sessionId":"00000000-0000-4000-8000-000000000006","configId":"reasoning_effort","value":"low"}}}
+{"dir":"in","m":{"id":4,"error":{"code":-32602,"message":"This model does not support reasoning_effort configuration."}}}

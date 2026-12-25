@@ -1,12 +1,14 @@
 // App's settings palette actions: `cycle-theme` toasts only a theme it
 // actually wrote, and `toggle-sidebar-tab-position` flips the saved position. Also
-// when App lets an OS notification click open something, and the commit options'
-// re-read when the window regains focus.
+// that the app itself starts the agent sessions' watch, when it lets an OS
+// notification click open something, and the commit options' re-read when the
+// window regains focus.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
+import { watchSessions } from "@/features/agent/api";
 import { useNotificationClicks } from "@/features/notifications/useNotificationClicks";
 import { dispatchAction } from "@/lib/hotkeys/handler-registry";
 import { ACTIONS, resolveDefaultBinding } from "@/lib/hotkeys/registry";
@@ -20,6 +22,10 @@ import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { commitTheme } from "@/lib/theme";
 
+vi.mock("@/features/agent/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/agent/api")>()),
+  watchSessions: vi.fn(async () => undefined),
+}));
 const startup = vi.hoisted(() => ({ gitFound: true, tabsLoaded: true }));
 const nativeWindow = vi.hoisted(() => ({
   focusChanged: (_event: { payload: boolean }): void => undefined,
@@ -201,6 +207,11 @@ async function mountLoaded() {
     expect(client.getQueryState(settingsKeys.settings)?.status).toBe("success"),
   );
 }
+
+it("starts the watch of the agent sessions, with no tab open", async () => {
+  await mountLoaded();
+  await waitFor(() => expect(watchSessions).toHaveBeenCalledOnce());
+});
 
 describe("OS notification clicks", () => {
   afterEach(() => {

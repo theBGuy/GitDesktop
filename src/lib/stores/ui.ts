@@ -234,9 +234,6 @@ const DEFAULT_FINDINGS_LIMITS: FindingsLimits = {
 export type ChangesFilterKind =
   "included" | "excluded" | "new" | "modified" | "deleted";
 
-/** Which bucket the agent session list shows. */
-export type SessionListTab = "active" | "kept" | "archived";
-
 /** The Actions run filters' branch: "This branch" follows HEAD; a branch picked by name
  *  stays put. */
 export type RunBranchFacet = { current: true } | { name: string };
@@ -282,7 +279,6 @@ export interface ListFilters {
   /** The markers turned off, so the default (every marker on) is empty. */
   todoMarkersOff: readonly string[];
   projectsArchived: boolean;
-  sessionsTab: SessionListTab;
   sessionsSearch: string;
   depsSearch: string;
   depsDirectOnly: boolean;
@@ -340,7 +336,6 @@ export const DEFAULT_LIST_FILTERS: ListFilters = {
   todosSearch: "",
   todoMarkersOff: [],
   projectsArchived: false,
-  sessionsTab: "active",
   sessionsSearch: "",
   depsSearch: "",
   depsDirectOnly: false,
@@ -558,7 +553,7 @@ export function resolveDraftKey(
   return key === null ? null : (remaps[key] ?? key);
 }
 
-function isEmptyDraft(d: CommitDraft): boolean {
+export function isEmptyDraft(d: CommitDraft): boolean {
   return (
     !d.title &&
     !d.body &&
@@ -567,6 +562,76 @@ function isEmptyDraft(d: CommitDraft): boolean {
     !d.aiGenerated &&
     !d.skipHooks
   );
+}
+
+/** A commit whose outcome is pending: the draft key it was pressed under, and the
+ *  key that draft has now. Both are null only when no named branch was loaded first:
+ *  a HEAD detached later keeps the last branch's key. */
+interface PendingCommit {
+  repoPath: string;
+  pressedKey: string | null;
+  key: string | null;
+}
+let lastPendingCommit = 0;
+
+/** An older draft (a failed commit's, or a renamed branch's) together with what was
+ *  written in its place since: the older message leads and the newer text goes under
+ *  it, so neither is lost. The amend target stays the older draft's. */
+function mergeFailedDraft(
+  failed: CommitDraft,
+  newer: CommitDraft,
+): CommitDraft {
+  if (isEmptyDraft(newer)) return failed;
+  const hasText = (text: string) => text.trim().length > 0;
+  // Editing AI text by hand never clears the flag, so one AI part marks the whole.
+  const hasAiText = (d: CommitDraft) =>
+    d.aiGenerated && (hasText(d.title) || hasText(d.body));
+  const title = hasText(failed.title) ? failed.title : newer.title;
+  // Text the failed message already holds isn't repeated under it.
+  const under = [
+    newer.title.trim() === title.trim() ? "" : newer.title,
+    newer.body.trim() === failed.body.trim() ? "" : newer.body,
+  ].filter(hasText);
+  const credited = new Set(failed.coAuthors.map((a) => a.email.toLowerCase()));
+  return {
+    ...failed,
+    title,
+    body:
+      under.length === 0
+        ? failed.body
+        : [failed.body.trimEnd(), ...under].filter(hasText).join("\n\n"),
+    coAuthors: [
+      ...failed.coAuthors,
+      ...newer.coAuthors.filter((a) => !credited.has(a.email.toLowerCase())),
+    ],
+    aiGenerated: hasAiText(failed) || hasAiText(newer),
+    skipHooks: failed.skipHooks || newer.skipHooks,
+  };
+}
+
+/** What the user wrote into `now` since `met` (null = nothing) was there. An edit stores
+ *  every field, so only the ones that differ are theirs; an amend begun since brings
+ *  its whole text. */
+function writtenSince(
+  now: CommitDraft,
+  met: CommitDraft | null,
+): CommitDraft | undefined {
+  if (met === null) return now;
+  const amends =
+    now.amendingHash !== null && now.amendingHash !== met.amendingHash;
+  const title = amends || now.title !== met.title ? now.title : "";
+  const body = amends || now.body !== met.body ? now.body : "";
+  const there = new Set(met.coAuthors.map((a) => a.email.toLowerCase()));
+  const written: CommitDraft = {
+    title,
+    body,
+    coAuthors: now.coAuthors.filter((a) => !there.has(a.email.toLowerCase())),
+    aiGenerated: now.aiGenerated && `${title}${body}`.trim().length > 0,
+    amendingHash: amends ? now.amendingHash : null,
+    amendingBranch: amends ? now.amendingBranch : null,
+    skipHooks: now.skipHooks && !met.skipHooks,
+  };
+  return isEmptyDraft(written) ? undefined : written;
 }
 
 export interface UiState {
@@ -669,6 +734,10 @@ export interface UiState {
    *  palette as well as the commit box — including while the sidebar is
    *  collapsed, where the inline box is Activity-hidden. Not persisted. */
   commitDialogOpen: boolean;
+  /** Which opening of the commit dialog this is, so a commit that lands closes only
+   *  the one it was pressed in. It only counts up: a repository change that reset it
+   *  would hand an earlier opening's number out again. */
+  commitDialogSession: number;
   /** Selected workflow run (databaseId) on the Actions tab. */
   selectedRunId: number | null;
   /** Selected finding on the Findings tab. */
@@ -719,6 +788,10 @@ export interface UiState {
   /** Co-authors credited on the next commit (Co-authored-by trailers). */
   commitCoAuthors: CommitAuthor[];
   generating: boolean;
+  /** The draft key the running generation writes to, following renames; null when none
+   *  runs or no branch was loaded. Kept apart from `activeDraftKey`, since the user can
+   *  leave that draft and come back before the next chunk. */
+  generatingDraftKey: string | null;
   /** Whether the current commit draft was produced by AI generation. */
   commitAiGenerated: boolean;
   /** Hash of the commit being amended, or null for a normal commit. */
@@ -735,6 +808,15 @@ export interface UiState {
    *  Lets a generation started before the rename recognise its own draft after it;
    *  a genuine branch switch or a repo switch clears the whole record. */
   draftKeyRemaps: Record<string, string>;
+  /** By a running rename's new key: what was saved there when the fields were first
+   *  pointed at it (null = nothing), or "moved" once the old name's draft went over
+   *  early. No switch clears it, since the rename can settle after one. */
+  draftsMetByRename: Record<string, CommitDraft | null | "moved">;
+  /** The commits still running, or failed with the message not back yet, by the id
+   *  {@link UiState.filePendingCommit} gave. A branch rename moves their keys; no
+   *  branch or repository switch clears them, so a failed commit's message reaches its
+   *  own branch wherever the user is by then. */
+  pendingCommits: Record<number, PendingCommit>;
   /** Back/Forward trail as segments, one per stretch of one repository under one lens.
    *  Written by the recorder at the bottom of this file, by the history-aware actions
    *  (goBack, goForward, syncNavLens, setNavHiddenTabs) and by CROSS_REPO_RESET, which
@@ -854,6 +936,8 @@ export interface UiState {
     /** The caller's capture at its own request, for a caller that awaits before this
      *  call: the landing re-points only that tab. Without it the request is this call. */
     departure?: DepartureCell;
+    /** The caller's place among the opens: a held landing claims it, not a fresh one. */
+    place?: OpenPlace;
     /** Side effect that counts only if this landing applies (a read-mark), run
      *  inside the transition callback after `stillValid` passed, `beforeSelect`
      *  ran and the set applied: a refused landing, a cross-repo one superseded
@@ -880,6 +964,8 @@ export interface UiState {
     stillValid?: (epochAtRequest: number) => boolean;
     /** The caller's earlier capture; openPr's field of the same name carries the contract. */
     departure?: DepartureCell;
+    /** The caller's place; openPr's field of the same name carries the contract. */
+    place?: OpenPlace;
   }) => void;
   /** Open a repo (if not already) and land on a workflow run in the Actions tab —
    *  used by a notification's click-through. Atomic, like openPr. */
@@ -893,6 +979,8 @@ export interface UiState {
     stillValid?: (epochAtRequest: number) => boolean;
     /** The caller's earlier capture; openPr's field of the same name carries the contract. */
     departure?: DepartureCell;
+    /** The caller's place; openPr's field of the same name carries the contract. */
+    place?: OpenPlace;
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
@@ -908,6 +996,8 @@ export interface UiState {
     stillValid?: (epochAtRequest: number) => boolean;
     /** The caller's earlier capture; openPr's field of the same name carries the contract. */
     departure?: DepartureCell;
+    /** The caller's place; openPr's field of the same name carries the contract. */
+    place?: OpenPlace;
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
@@ -928,6 +1018,8 @@ export interface UiState {
     stillValid?: (epochAtRequest: number) => boolean;
     /** The caller's earlier capture; openPr's field of the same name carries the contract. */
     departure?: DepartureCell;
+    /** The caller's place; openPr's field of the same name carries the contract. */
+    place?: OpenPlace;
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
@@ -1099,11 +1191,18 @@ export interface UiState {
   setCommitCoAuthors: (coAuthors: CommitAuthor[]) => void;
   setCommitSkipHooks: (on: boolean) => void;
   clearCommitDraft: () => void;
-  /** Restore a snapshot for the draft `key` it belonged to (into `commitDrafts[key]`, and
-   *  into the live fields only if that key is still active). Undoes an optimistic clear when
-   *  a commit fails — `key` is captured at submit, so a mid-commit branch switch can't
-   *  restore to the wrong branch. */
-  restoreCommitDraft: (draft: CommitDraft, key: string | null) => void;
+  /** Files a commit at its press, with the draft key it leaves empty; returns the id
+   *  that {@link UiState.dropPendingCommit} (it landed) or
+   *  {@link UiState.restoreCommitDraft} (it failed) takes it out by. */
+  filePendingCommit: (repoPath: string, key: string | null) => number;
+  dropPendingCommit: (id: number) => void;
+  /** Restore a snapshot for the draft pending commit `id` was pressed under (into its
+   *  `commitDrafts` entry, and into the live fields only if they still show that draft).
+   *  Undoes an optimistic clear when a commit fails, keeping what was written there since
+   *  below the restored message. A draft pressed before any named branch was loaded has
+   *  no entry, so its message is lost unless that repository, still with none loaded, is
+   *  the one open. */
+  restoreCommitDraft: (draft: CommitDraft, id: number) => void;
   setGenerating: (generating: boolean) => void;
   setCommitAiGenerated: (generated: boolean) => void;
   /** Ends amend mode, oid and branch pins together; amend mode starts only through
@@ -1121,12 +1220,27 @@ export interface UiState {
   /** Point the live commit fields at `key`'s saved draft (load on repo/branch
    *  switch). The previous draft is already mirrored in `commitDrafts`. */
   loadCommitDraft: (key: string) => void;
+  /** Records in {@link UiState.draftsMetByRename} what `key` holds. The first record
+   *  stands until the rename settles, so coming back to the branch can't pass typed text
+   *  off as the draft that was there. */
+  noteDraftMetByRename: (key: string) => void;
+  /** Moves the draft while the rename still runs, and marks it so the settle's own
+   *  {@link UiState.migrateCommitDraft} moves nothing: the old name can be a new branch
+   *  with its own draft by then. */
+  migrateCommitDraftEarly: (
+    repoPath: string,
+    fromBranch: string,
+    toBranch: string,
+  ) => void;
+  /** Drops the record of a rename that didn't happen, which would otherwise answer for
+   *  the next rename to that name. */
+  forgetDraftMetByRename: (repoPath: string, toBranch: string) => void;
   /** Carry a commit draft across a branch rename: moves its `commitDrafts` entry
    *  and, when the renamed branch owns the live fields, retargets `activeDraftKey`.
-   *  Always records the old -> new remap so consumers holding the old key (the
-   *  generation guard, a `restoreCommitDraft` deferred behind a commit) resolve
-   *  to the renamed draft — key identity, not stream survival: a poll that flips
-   *  the key first has already cancelled an in-flight generation's next chunk. */
+   *  Moves the pending commits' keys too, and always records the old -> new remap
+   *  so the generation guard, which holds the old key, resolves to the renamed
+   *  draft — key identity, not stream survival: a poll that flips the key first
+   *  has already cancelled an in-flight generation's next chunk. */
   migrateCommitDraft: (
     repoPath: string,
     fromBranch: string,
@@ -1162,9 +1276,19 @@ export interface UiState {
   clearBoardReturn: () => void;
 }
 
-/** Starts the repo-shell warm-up for `root` and claims the open;
- *  `stillCurrent` fails once a newer open or any navigation arrived. */
-export type RepoShellWarmup = (root: string) => {
+/** An open's place, taken at its request. `claim` answers null once a newer open was
+ *  claimed, else the check that place holds from then on. */
+export interface OpenPlace {
+  claim: () => (() => boolean) | null;
+}
+
+/** Starts the repo-shell warm-up for `root` and claims the open, at `place` when
+ *  given; `stillCurrent` fails once a newer open or any navigation arrived, from the
+ *  start when `place` no longer stands. */
+export type RepoShellWarmup = (
+  root: string,
+  place?: OpenPlace,
+) => {
   settled: Promise<void>;
   stillCurrent: () => boolean;
 };
@@ -1209,11 +1333,14 @@ function skipRetargetPlan(): void {
  *  both. */
 export function claimWarmRepoShell(
   root: string,
+  place?: OpenPlace,
 ): ReturnType<RepoShellWarmup> | null {
   const skipPlan = skipNextRetargetPlan;
   skipNextRetargetPlan = false;
   if (!repoShellWarmup) return null;
-  const warm = repoShellWarmup.warm(root);
+  const warm = place
+    ? repoShellWarmup.warm(root, place)
+    : repoShellWarmup.warm(root);
   const plan = skipPlan
     ? null
     : planRetarget(useUiStore.getState().repoPath, { path: root }, "open");
@@ -1819,6 +1946,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     pendingCreate: null,
     localPrCreate: null,
     commitDialogOpen: false,
+    commitDialogSession: 0,
     selectedRunId: null,
     selectedFinding: null,
     findingsLimits: DEFAULT_FINDINGS_LIMITS,
@@ -1836,6 +1964,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     commitBody: "",
     commitCoAuthors: [],
     generating: false,
+    generatingDraftKey: null,
     commitAiGenerated: false,
     amendingHash: null,
     amendingBranch: null,
@@ -1843,6 +1972,8 @@ export const useUiStore = create<UiState>()((set, get) => {
     commitDrafts: {},
     activeDraftKey: null,
     draftKeyRemaps: {},
+    draftsMetByRename: {},
+    pendingCommits: {},
     navHistory: EMPTY_NAV_HISTORY,
     navHiddenTabs: [],
     sidebarTabs: DEFAULT_SIDEBAR_TABS,
@@ -2007,7 +2138,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       // (or one made before a warm-up is registered) lands now, unchanged.
       const warm =
         get().repoPath !== target.repoPath
-          ? claimWarmRepoShell(target.repoPath)
+          ? claimWarmRepoShell(target.repoPath, target.place)
           : null;
       if (!warm) {
         land();
@@ -2082,7 +2213,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       // Held across repos like openPr, which carries the rationale.
       const warm =
         get().repoPath !== target.repoPath
-          ? claimWarmRepoShell(target.repoPath)
+          ? claimWarmRepoShell(target.repoPath, target.place)
           : null;
       if (!warm) {
         land();
@@ -2140,7 +2271,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       // Held across repos like openPr, which carries the rationale.
       const warm =
         get().repoPath !== target.repoPath
-          ? claimWarmRepoShell(target.repoPath)
+          ? claimWarmRepoShell(target.repoPath, target.place)
           : null;
       if (!warm) {
         land();
@@ -2196,7 +2327,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       // Held across repos like openPr, which carries the rationale.
       const warm =
         get().repoPath !== target.repoPath
-          ? claimWarmRepoShell(target.repoPath)
+          ? claimWarmRepoShell(target.repoPath, target.place)
           : null;
       if (!warm) {
         land();
@@ -2265,7 +2396,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       // Held across repos like openPr, which carries the rationale.
       const warm =
         get().repoPath !== target.repoPath
-          ? claimWarmRepoShell(target.repoPath)
+          ? claimWarmRepoShell(target.repoPath, target.place)
           : null;
       if (!warm) {
         land();
@@ -2356,7 +2487,15 @@ export const useUiStore = create<UiState>()((set, get) => {
     clearPendingCreate: () => set({ pendingCreate: null }),
     openLocalPrCreate: (seeds) => set({ localPrCreate: seeds ?? {} }),
     closeLocalPrCreate: () => set({ localPrCreate: null }),
-    openCommitDialog: () => set({ commitDialogOpen: true }),
+    openCommitDialog: () =>
+      set((s) =>
+        s.commitDialogOpen
+          ? {}
+          : {
+              commitDialogOpen: true,
+              commitDialogSession: s.commitDialogSession + 1,
+            },
+      ),
     closeCommitDialog: () => set({ commitDialogOpen: false }),
     selectRun: (id) =>
       set((s) => ({
@@ -2637,27 +2776,64 @@ export const useUiStore = create<UiState>()((set, get) => {
           commitDrafts: drafts,
         };
       }),
-    restoreCommitDraft: (draft, key) =>
+    filePendingCommit: (repoPath, key) => {
+      const id = ++lastPendingCommit;
+      set((s) => ({
+        pendingCommits: {
+          ...s.pendingCommits,
+          [id]: { repoPath, pressedKey: key, key },
+        },
+        // Committing the draft a rename met there makes its text the user's, so a
+        // failure that puts the same text back isn't taken for the gone branch's.
+        ...(key !== null && typeof s.draftsMetByRename[key] === "object"
+          ? { draftsMetByRename: { ...s.draftsMetByRename, [key]: null } }
+          : {}),
+      }));
+      return id;
+    },
+    dropPendingCommit: (id) =>
       set((s) => {
-        // `key` is captured before the commit is awaited, so a rename landing in
-        // between must restore where that draft lives now — the same identity
-        // seam the generation guard resolves through.
-        const target = resolveDraftKey(s.draftKeyRemaps, key);
-        const result: Partial<UiState> = {};
+        const pendingCommits = { ...s.pendingCommits };
+        delete pendingCommits[id];
+        return { pendingCommits };
+      }),
+    restoreCommitDraft: (draft, id) =>
+      set((s) => {
+        const pending = s.pendingCommits[id];
+        if (!pending) return {};
+        const { repoPath, pressedKey: key, key: target } = pending;
+        const pendingCommits = { ...s.pendingCommits };
+        delete pendingCommits[id];
+        const result: Partial<UiState> = { pendingCommits };
         // The amend's branch pin follows that rename too, as migrateCommitDraft's
         // does: the emptied draft gave the rename nothing to carry.
-        const restored =
+        const failed =
           key !== null && target !== null
             ? {
                 ...draft,
                 amendingBranch: retargetAmendPin(
                   draft.amendingBranch,
-                  s.repoPath,
+                  repoPath,
                   key,
                   target,
                 ),
               }
             : draft;
+        // Read from the draft's own slot, since another branch may own the live
+        // fields; a draft with no key has no slot and lives only in them.
+        const newer: CommitDraft | undefined =
+          target !== null
+            ? s.commitDrafts[target]
+            : {
+                title: s.commitTitle,
+                body: s.commitBody,
+                coAuthors: s.commitCoAuthors,
+                aiGenerated: s.commitAiGenerated,
+                amendingHash: s.amendingHash,
+                amendingBranch: s.amendingBranch,
+                skipHooks: s.commitSkipHooks,
+              };
+        const restored = newer ? mergeFailedDraft(failed, newer) : failed;
         // Put the message back into the draft it belonged to.
         if (target) {
           const drafts = { ...s.commitDrafts };
@@ -2667,8 +2843,13 @@ export const useUiStore = create<UiState>()((set, get) => {
         }
         // Only touch the live fields if that draft is still the active one —
         // if the user switched branches mid-commit, leave their current draft
-        // alone (the restored message reappears when they switch back).
-        if (s.activeDraftKey === target) {
+        // alone (the restored message reappears when they switch back). Two
+        // repositories with no named branch loaded share the null key, so there
+        // the repository decides.
+        if (
+          s.activeDraftKey === target &&
+          (target !== null || s.repoPath === repoPath)
+        ) {
           result.commitTitle = restored.title;
           result.commitBody = restored.body;
           result.commitCoAuthors = restored.coAuthors;
@@ -2679,7 +2860,11 @@ export const useUiStore = create<UiState>()((set, get) => {
         }
         return result;
       }),
-    setGenerating: (generating) => set({ generating }),
+    setGenerating: (generating) =>
+      set((s) => ({
+        generating,
+        generatingDraftKey: generating ? s.activeDraftKey : null,
+      })),
     setCommitAiGenerated: (generated) =>
       setDraftFields({ commitAiGenerated: generated }),
     clearAmending: () =>
@@ -2702,8 +2887,9 @@ export const useUiStore = create<UiState>()((set, get) => {
         const d = s.commitDrafts[key] ?? EMPTY_COMMIT_DRAFT;
         return {
           activeDraftKey: key,
-          // A real switch retires the rename record: anything it was keeping
-          // alive is bound to the key we're leaving, so it can't apply here.
+          // A real switch retires the rename record: the generation it was kept
+          // for is bound to the key we're leaving. A pending commit outlives the
+          // switch, so its key is kept apart, in `pendingCommits`.
           draftKeyRemaps: {},
           commitTitle: d.title,
           commitBody: d.body,
@@ -2714,11 +2900,45 @@ export const useUiStore = create<UiState>()((set, get) => {
           commitSkipHooks: d.skipHooks,
         };
       }),
+    noteDraftMetByRename: (key) =>
+      set((s) =>
+        key in s.draftsMetByRename
+          ? {}
+          : {
+              draftsMetByRename: {
+                ...s.draftsMetByRename,
+                [key]: s.commitDrafts[key] ?? null,
+              },
+            },
+      ),
+    migrateCommitDraftEarly: (repoPath, fromBranch, toBranch) => {
+      get().migrateCommitDraft(repoPath, fromBranch, toBranch);
+      set((s) => ({
+        draftsMetByRename: {
+          ...s.draftsMetByRename,
+          [commitDraftKey(repoPath, toBranch)]: "moved",
+        },
+      }));
+    },
+    forgetDraftMetByRename: (repoPath, toBranch) =>
+      set((s) => {
+        const {
+          [commitDraftKey(repoPath, toBranch)]: _,
+          ...draftsMetByRename
+        } = s.draftsMetByRename;
+        return { draftsMetByRename };
+      }),
     migrateCommitDraft: (repoPath, fromBranch, toBranch) =>
       set((s) => {
         const oldKey = commitDraftKey(repoPath, fromBranch);
         const newKey = commitDraftKey(repoPath, toBranch);
         if (oldKey === newKey) return {};
+        const { [newKey]: met, ...stillMet } = s.draftsMetByRename;
+        const retargeting = s.activeDraftKey === oldKey;
+        // The fields were on the new name already, so an old name on screen now is a new
+        // branch: its draft and the live key are its own.
+        if (met === "moved" || (met !== undefined && retargeting))
+          return { draftsMetByRename: stillMet };
         const result: Partial<UiState> = {};
         const carried = s.commitDrafts[oldKey];
         // An amend's branch pin names the branch, so it follows the rename too.
@@ -2726,22 +2946,33 @@ export const useUiStore = create<UiState>()((set, get) => {
           carried?.amendingBranch === fromBranch
             ? { ...carried, amendingBranch: toBranch }
             : carried;
-        const retargeting = s.activeDraftKey === oldKey;
-        // A draft already sitting under the new name belongs to a branch that no
-        // longer answers to it, so the state carried across the rename wins —
-        // including an empty one, which must leave no entry for the live fields
-        // (about to point here) to contradict.
-        if (moved || (retargeting && s.commitDrafts[newKey])) {
+        if (met !== undefined) result.draftsMetByRename = stillMet;
+        const there = s.commitDrafts[newKey];
+        const typed =
+          there && met !== undefined ? writtenSince(there, met) : undefined;
+        // A pending commit emptied its draft. With no record of what the live new key
+        // held, its text may be the user's, so it stays.
+        const emptied =
+          s.activeDraftKey !== newKey &&
+          Object.values(s.pendingCommits).some((p) => p.key === oldKey);
+        // A draft already under the new name belongs to a branch that no longer answers
+        // to it, so the state carried across the rename wins, an empty one included.
+        // Only text typed there during the rename is kept, under the carried message.
+        const next =
+          moved && typed ? mergeFailedDraft(moved, typed) : (moved ?? typed);
+        const replaces =
+          moved || ((retargeting || emptied || met !== undefined) && there);
+        if (replaces) {
           const drafts = { ...s.commitDrafts };
           delete drafts[oldKey];
-          if (moved) drafts[newKey] = moved;
+          if (next) drafts[newKey] = next;
           else delete drafts[newKey];
           result.commitDrafts = drafts;
         }
         // Recorded for every rename, not just the retargeting one: the status
-        // poll can flip the key first, and a generation or a deferred restore
-        // still holds the old key. Collapse existing entries onto the new key so
-        // a chain of renames stays one lookup deep, dropping any identities.
+        // poll can flip the key first, and a generation still holds the old key.
+        // Collapse existing entries onto the new key so a chain of renames stays
+        // one lookup deep, dropping any identities.
         const remaps: Record<string, string> = {};
         for (const [from, to] of Object.entries(s.draftKeyRemaps)) {
           const next = to === oldKey ? newKey : to;
@@ -2752,20 +2983,28 @@ export const useUiStore = create<UiState>()((set, get) => {
         // mapping AWAY from it is dead — left in place it would hijack the key.
         delete remaps[newKey];
         result.draftKeyRemaps = remaps;
+        result.pendingCommits = Object.fromEntries(
+          Object.entries(s.pendingCommits).map(([id, p]) => [
+            id,
+            p.key === oldKey ? { ...p, key: newKey } : p,
+          ]),
+        );
+        if (s.generatingDraftKey === oldKey) result.generatingDraftKey = newKey;
         if (retargeting) {
           result.activeDraftKey = newKey;
           if (s.amendingBranch === fromBranch) result.amendingBranch = toBranch;
-        } else if (s.activeDraftKey === newKey && moved) {
-          // The status poll can flip the key to the new name before this runs,
-          // which blanks the live fields; put the carried-over draft back into
-          // them so the rename never costs the user their message.
-          result.commitTitle = moved.title;
-          result.commitBody = moved.body;
-          result.commitCoAuthors = moved.coAuthors;
-          result.commitAiGenerated = moved.aiGenerated;
-          result.amendingHash = moved.amendingHash;
-          result.amendingBranch = moved.amendingBranch;
-          result.commitSkipHooks = moved.skipHooks;
+        }
+        // The status poll can point the fields at the new name before this runs, so
+        // they take the draft that name ends up with.
+        if (replaces && (retargeting || s.activeDraftKey === newKey)) {
+          const shown = next ?? EMPTY_COMMIT_DRAFT;
+          result.commitTitle = shown.title;
+          result.commitBody = shown.body;
+          result.commitCoAuthors = shown.coAuthors;
+          result.commitAiGenerated = shown.aiGenerated;
+          result.amendingHash = shown.amendingHash;
+          result.amendingBranch = shown.amendingBranch;
+          result.commitSkipHooks = shown.skipHooks;
         }
         return result;
       }),

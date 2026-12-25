@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { reconcileNumbers } from "../src/features/sessions/agent-number-reconcile.ts";
+import { reconcileNumbers } from "../src/features/agent/agent-number-reconcile.ts";
 
 test("an id numbered on both sides adopts the disk number", () => {
   const r = reconcileNumbers({ a: 3 }, 4, { a: 7 }, 8);

@@ -413,17 +413,17 @@ function HunkExcerpt({ hunk, label }: { hunk: string; label: string }) {
 /** Gating inputs + the write for a suggestion's Apply affordance. Absent (no
  *  `apply` prop) = no Apply shown at all. */
 export interface SuggestionApply {
-  /** The PR head branch — Apply only makes sense while it's checked out. */
-  headRefName: string;
-  /** The repo's current branch (null when detached/unknown). */
-  currentBranch: string | null;
-  /** Writes the suggestion to the working tree; resolves with the stage result. */
+  /** Why the branch checked out now can't take a suggestion; null when it can. */
+  branchHold: string | null;
+  /** Checks the branch again, then writes the suggestion to the working tree and
+   *  resolves with the stage result. Rejects with the reason when the branch can't
+   *  take it, and resolves null once it has said itself why nothing was written. */
   onApply: (args: {
     filePath: string;
     startLine: number;
     expectedLines: string[];
     replacementLines: string[];
-  }) => Promise<ApplyLinesResult>;
+  }) => Promise<ApplyLinesResult | null>;
 }
 
 /**
@@ -470,6 +470,7 @@ function SuggestionBlock({
         expectedLines: originals.lines,
         replacementLines: segment.replacement,
       });
+      if (result === null) return;
       if (result.staged) {
         toast.success("Suggestion applied and staged");
       } else if (result.hadLocalChanges) {
@@ -487,15 +488,11 @@ function SuggestionBlock({
     }
   }
 
-  const onWrongBranch =
-    apply != null && apply.currentBranch !== apply.headRefName;
   const disabledReason = applied
     ? "This suggestion is already applied."
     : thread.isOutdated
       ? "This suggestion is outdated — the code has changed."
-      : onWrongBranch
-        ? `Check out ${apply?.headRefName} to apply.`
-        : null;
+      : (apply?.branchHold ?? null);
 
   return (
     <div className="ph-no-capture overflow-hidden rounded border text-xs">

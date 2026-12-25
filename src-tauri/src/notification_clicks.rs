@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
@@ -27,6 +28,8 @@ const ENVELOPE_VERSION: u64 = 1;
 const MAX_LAUNCH_BYTES: usize = 16 * 1024;
 const MAX_SEEN: usize = 32;
 const MAX_WAITING: usize = 16;
+/// How long after a start by a click, in nanoseconds, a click can still be that one.
+const START_CLICK_WINDOW: u64 = 60 * 1_000_000_000;
 
 /// The clicks not yet taken by the frontend, and what tells a repeated report of one
 /// click from a new one.
@@ -41,7 +44,18 @@ pub struct NotificationClicks {
 #[derive(Default)]
 struct Clicks {
     seen: VecDeque<Uuid>,
-    waiting: VecDeque<Value>,
+    waiting: VecDeque<TakenClick>,
+    /// When a click started this process, until the first new click has claimed it.
+    started_at: Option<u64>,
+}
+
+/// A click as the frontend takes it.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TakenClick {
+    /// Milliseconds since the Unix epoch.
+    clicked_at: u64,
+    click: Value,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -57,25 +71,44 @@ fn push_capped<T>(queue: &mut VecDeque<T>, item: T, cap: usize) {
 }
 
 impl NotificationClicks {
+    /// Notes that a click started this process, at `started_at` in nanoseconds. Windows hands
+    /// that click over only once the app has registered for it, so its own moment would make
+    /// it look newer than a command typed in between.
+    fn started_by_a_click(&self, started_at: u64) {
+        lock(&self.clicks).started_at = Some(started_at);
+    }
+
     /// Stores the click `launch` carries; false when it carries none or was already
-    /// counted. Windows reports one click on both routes while the app runs.
-    fn record(&self, launch: &str) -> bool {
+    /// counted. Windows reports one click on both routes while the app runs. `clicked_at`
+    /// is in nanoseconds.
+    fn record(&self, launch: &str, clicked_at: u64) -> bool {
         let Some((id, click)) = read_launch(launch) else {
             return false;
         };
-        if !click.is_object() {
-            return false;
-        }
         let mut clicks = lock(&self.clicks);
         if clicks.seen.contains(&id) {
             return false;
         }
+        // Claimed even by a click that carries nothing to open, since that one can have
+        // started the app too. The bound is for a starting click that never arrived.
+        let clicked_at = clicks
+            .started_at
+            .take()
+            .filter(|started_at| clicked_at <= started_at.saturating_add(START_CLICK_WINDOW))
+            .unwrap_or(clicked_at);
+        if !click.is_object() {
+            return false;
+        }
         push_capped(&mut clicks.seen, id, MAX_SEEN);
-        push_capped(&mut clicks.waiting, click, MAX_WAITING);
+        let taken = TakenClick {
+            clicked_at: crate::launch::in_milliseconds(clicked_at),
+            click,
+        };
+        push_capped(&mut clicks.waiting, taken, MAX_WAITING);
         true
     }
 
-    fn take(&self) -> Vec<Value> {
+    fn take(&self) -> Vec<TakenClick> {
         lock(&self.clicks).waiting.drain(..).collect()
     }
 }
@@ -102,8 +135,12 @@ fn read_launch(text: &str) -> Option<(Uuid, Value)> {
 
 /// One click, from either route. The window comes forward even when the text says nothing.
 fn clicked(app: &AppHandle, launch: &str) {
+    // Both ahead of the window calls: they pump messages, so a second click can run in them,
+    // and it must not queue ahead of this one.
+    let clicked_at = crate::launch_args::now();
+    let recorded = app.state::<NotificationClicks>().record(launch, clicked_at);
     crate::tray::show_main_window(app);
-    if app.state::<NotificationClicks>().record(launch) {
+    if recorded {
         let _ = app.emit(CLICK_EVENT, ());
     }
 }
@@ -145,13 +182,15 @@ pub async fn os_notification_show(
 #[tauri::command]
 pub async fn os_notification_take_clicks(
     clicks: State<'_, NotificationClicks>,
-) -> AppResult<Vec<Value>> {
+) -> AppResult<Vec<TakenClick>> {
     Ok(clicks.take())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::source_scan::{first_failing, flips, fn_text, open_text, spliced, Scan};
 
     const ID: &str = "0b0e7a52-6a0f-4d0c-9f3b-3f1f5f0f7a11";
 
@@ -168,6 +207,174 @@ mod tests {
 
     fn text(click: Value) -> String {
         launch_text(Uuid::new_v4(), Some(click))
+    }
+
+    /// A moment of real size, in nanoseconds.
+    const AT: u64 = 1_700_000_000_123_456_789;
+    const MS: u64 = 1_000_000;
+    const SECOND: u64 = 1_000 * MS;
+
+    fn taken_from(clicks: &NotificationClicks) -> Vec<Value> {
+        clicks.take().into_iter().map(|taken| taken.click).collect()
+    }
+
+    /// The moments of the waiting clicks, in milliseconds.
+    fn moments(clicks: &NotificationClicks) -> Vec<u64> {
+        let taken = clicks.take();
+        taken.into_iter().map(|taken| taken.clicked_at).collect()
+    }
+
+    fn started_at(moment: u64) -> NotificationClicks {
+        let clicks = NotificationClicks::default();
+        clicks.started_by_a_click(moment);
+        clicks
+    }
+
+    #[test]
+    fn taken_clicks_have_exactly_the_wire_keys() {
+        let clicks = NotificationClicks::default();
+        assert!(clicks.record(&text(pr_click(7)), AT));
+        let taken = serde_json::to_value(clicks.take()).unwrap();
+        assert_eq!(
+            taken,
+            json!([{ "clickedAt": 1_700_000_000_123_u64, "click": pr_click(7) }])
+        );
+        let text = taken.to_string();
+        assert!(!text.contains("clicked_at"), "{text}");
+        assert_eq!(serde_json::to_value(clicks.take()).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn the_click_that_started_the_app_counts_from_the_start() {
+        let clicks = started_at(AT);
+        let first = text(pr_click(1));
+        assert!(clicks.record(&first, AT + 700 * MS));
+        assert!(!clicks.record(&first, AT + 800 * MS), "before a take");
+        assert!(clicks.record(&text(pr_click(2)), AT + 900 * MS));
+        let own = AT / MS;
+        let [started, second] = moments(&clicks)[..] else {
+            panic!("two clicks wait");
+        };
+        assert_eq!(started, own, "the first one's");
+        assert_eq!(second, own + 900, "the second one's");
+
+        assert!(!clicks.record(&first, AT + 1_000 * MS), "after a take");
+        assert!(clicks.record(&text(pr_click(3)), AT + 1_100 * MS));
+        assert_eq!(moments(&clicks), [own + 1_100]);
+    }
+
+    #[test]
+    fn only_a_text_of_ours_uses_the_starts_moment_up() {
+        let clicks = started_at(AT);
+        assert!(!clicks.record("tap", AT + MS));
+        assert!(clicks.record(&text(pr_click(1)), AT + 2 * MS));
+        assert_eq!(moments(&clicks), [AT / MS], "after a text that isn't ours");
+
+        let clicks = started_at(AT);
+        assert!(!clicks.record(&launch_text(Uuid::new_v4(), None), AT + MS));
+        assert!(clicks.record(&text(pr_click(1)), AT + 2 * MS));
+        assert_eq!(moments(&clicks), [AT / MS + 2], "after one with no click");
+    }
+
+    #[test]
+    fn a_click_long_after_the_start_is_not_the_one_that_started_the_app() {
+        // On a whole millisecond, so one nanosecond past the bound reads as the bound itself.
+        let start = AT / MS * MS;
+        let bound = start + 60 * SECOND;
+        let clicks = started_at(start);
+        assert!(clicks.record(&text(pr_click(1)), bound + 1));
+        assert!(clicks.record(&text(pr_click(2)), bound + 5 * MS));
+        assert_eq!(moments(&clicks), [bound / MS, bound / MS + 5], "past it");
+
+        let clicks = started_at(start);
+        assert!(clicks.record(&text(pr_click(1)), bound));
+        assert_eq!(moments(&clicks), [start / MS], "at the bound");
+    }
+
+    #[test]
+    fn without_a_start_by_a_click_every_click_has_its_own_moment() {
+        let clicks = NotificationClicks::default();
+        assert!(clicks.record(&text(pr_click(1)), AT));
+        assert!(clicks.record(&text(pr_click(2)), AT + 5 * MS));
+        assert_eq!(moments(&clicks), [AT / MS, AT / MS + 5]);
+    }
+
+    /// It needs a live app, so no test can run it.
+    #[test]
+    fn a_click_is_recorded_with_its_moment_before_the_window_shows() {
+        let source = include_str!("notification_clicks.rs");
+        let scan = Scan::body(
+            "clicked",
+            &fn_text("notification_clicks.rs", source, "clicked"),
+        );
+        let show = "crate::tray::show_main_window(app);";
+        let check = |scan: &Scan| {
+            let stmts = scan.stmts();
+            let stmt = |n| stmts.iter().nth(n);
+            let record = scan.methods("record");
+            let moment = record.first().and_then(|record| record.arg(1));
+            first_failing(&[
+                (
+                    stmt(0).is_some_and(|s| s.is("let clicked_at = crate::launch_args::now();")),
+                    "reads the clock first",
+                ),
+                (
+                    record.len() == 1 && moment.is_some_and(|arg| arg.is("clicked_at")),
+                    "records with that moment",
+                ),
+                (
+                    scan.ordered(&[&record, &scan.calls("crate::tray::show_main_window")])
+                        && stmt(2).is_some_and(|s| s.is(show)),
+                    "then shows the window, whatever was recorded",
+                ),
+                (
+                    scan.ordered(&[
+                        &scan.calls("crate::tray::show_main_window"),
+                        &scan.methods("emit"),
+                    ]),
+                    "then emits",
+                ),
+            ])
+        };
+        assert_eq!(check(&scan), Ok(()));
+        let body = open_text(&scan);
+        let stmts: Vec<_> = scan.stmts().iter().collect();
+        let swapped = |a: usize, b: usize| {
+            let both = stmts[a].at().start..stmts[b].at().end;
+            spliced(
+                &body,
+                both,
+                &format!("{}\n{}", stmts[b].src(), stmts[a].src()),
+            )
+        };
+        let late_clock = {
+            let moment = scan.methods("record").expect_one().arg(1).unwrap().at();
+            spliced(&body, moment, "crate::launch_args::now()")
+        };
+        for (mutant, what, clause) in [
+            (
+                swapped(0, 1),
+                "recorded ahead of the clock",
+                "reads the clock first",
+            ),
+            (
+                late_clock,
+                "with the clock read as it records",
+                "records with that moment",
+            ),
+            (
+                swapped(1, 2),
+                "recorded once the window shows",
+                "then shows the window, whatever was recorded",
+            ),
+            (
+                swapped(2, 3),
+                "announced ahead of the window",
+                "then shows the window, whatever was recorded",
+            ),
+        ] {
+            flips(&check, &scan, &mutant, what, clause);
+        }
     }
 
     #[test]
@@ -226,49 +433,49 @@ mod tests {
             ("no click", format!(r#"{{"v":1,"id":"{ID}"}}"#)),
         ] {
             assert_eq!(read_launch(&text), None, "{what}");
-            assert!(!NotificationClicks::default().record(&text), "{what}");
+            assert!(!NotificationClicks::default().record(&text, AT), "{what}");
         }
     }
 
     #[test]
     fn a_click_that_is_no_object_hands_nothing_over() {
         let clicks = NotificationClicks::default();
-        assert!(!clicks.record(&launch_text(Uuid::new_v4(), None)));
+        assert!(!clicks.record(&launch_text(Uuid::new_v4(), None), AT));
         for click in [json!("text"), json!(1), json!([]), json!(true)] {
-            assert!(!clicks.record(&text(click)));
+            assert!(!clicks.record(&text(click), AT));
         }
-        assert_eq!(clicks.take(), Vec::<Value>::new());
+        assert_eq!(taken_from(&clicks), Vec::<Value>::new());
     }
 
     #[test]
     fn one_click_reported_on_both_routes_is_stored_once() {
         let clicks = NotificationClicks::default();
         let launch = text(pr_click(7));
-        assert!(clicks.record(&launch));
-        assert!(!clicks.record(&launch));
-        assert_eq!(clicks.take(), [pr_click(7)]);
+        assert!(clicks.record(&launch, AT));
+        assert!(!clicks.record(&launch, AT));
+        assert_eq!(taken_from(&clicks), [pr_click(7)]);
         // The second report can also come after the frontend took the first.
-        assert!(!clicks.record(&launch));
-        assert_eq!(clicks.take(), Vec::<Value>::new());
+        assert!(!clicks.record(&launch, AT));
+        assert_eq!(taken_from(&clicks), Vec::<Value>::new());
     }
 
     #[test]
     fn clicks_are_taken_oldest_first_and_only_once() {
         let clicks = NotificationClicks::default();
-        assert!(clicks.record(&text(pr_click(1))));
-        assert!(clicks.record(&text(pr_click(2))));
-        assert_eq!(clicks.take(), [pr_click(1), pr_click(2)]);
-        assert_eq!(clicks.take(), Vec::<Value>::new());
+        assert!(clicks.record(&text(pr_click(1)), AT));
+        assert!(clicks.record(&text(pr_click(2)), AT));
+        assert_eq!(taken_from(&clicks), [pr_click(1), pr_click(2)]);
+        assert_eq!(taken_from(&clicks), Vec::<Value>::new());
     }
 
     #[test]
     fn the_oldest_waiting_click_drops_beyond_the_cap() {
         let clicks = NotificationClicks::default();
         for n in 0..=MAX_WAITING as u32 {
-            assert!(clicks.record(&text(pr_click(n))));
+            assert!(clicks.record(&text(pr_click(n)), AT));
         }
         let kept: Vec<Value> = (1..=MAX_WAITING as u32).map(pr_click).collect();
-        assert_eq!(clicks.take(), kept);
+        assert_eq!(taken_from(&clicks), kept);
     }
 
     #[test]
@@ -276,11 +483,11 @@ mod tests {
         let clicks = NotificationClicks::default();
         let launches: Vec<String> = (0..=MAX_SEEN as u32).map(|n| text(pr_click(n))).collect();
         for launch in &launches {
-            assert!(clicks.record(launch));
+            assert!(clicks.record(launch, AT));
         }
-        assert!(!clicks.record(&launches[1]));
-        assert!(!clicks.record(&launches[MAX_SEEN]));
-        assert!(clicks.record(&launches[0]));
+        assert!(!clicks.record(&launches[1], AT));
+        assert!(!clicks.record(&launches[MAX_SEEN], AT));
+        assert!(clicks.record(&launches[0], AT));
     }
 
     #[test]
@@ -291,7 +498,7 @@ mod tests {
             panic!("poison the lock");
         }));
         assert!(poisoned.is_err() && clicks.clicks.is_poisoned());
-        assert!(clicks.record(&text(pr_click(7))));
-        assert_eq!(clicks.take(), [pr_click(7)]);
+        assert!(clicks.record(&text(pr_click(7)), AT));
+        assert_eq!(taken_from(&clicks), [pr_click(7)]);
     }
 }

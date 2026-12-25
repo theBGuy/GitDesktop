@@ -66,11 +66,12 @@ import {
 import { reviewEffortCapable } from "@/lib/ai/review-effort";
 import { REVIEW_TIMEOUTS, type ReviewTimeout } from "@/lib/ai/review-timeout";
 import type { AiProviderId, AiSettings } from "@/lib/ai/types";
+import { refusesEscape } from "@/lib/combobox-escape";
 import { presentError } from "@/lib/error-summary";
 import { required, useAppForm, withForm } from "@/lib/form";
 import { deleteSecret, setSecret } from "@/lib/git/api";
 import { openExternalUrl } from "@/lib/open-external-url";
-import type { DEFAULT_AGENT_IDS } from "@/lib/settings/api";
+import { AGENT_TIDY_DAYS, type DEFAULT_AGENT_IDS } from "@/lib/settings/api";
 import { settingsKeys, useSecretPreview } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -215,13 +216,15 @@ function ModelPicker({
         <Combobox
           items={models}
           inputValue={value.model}
-          onInputValueChange={(model) => onChange({ ...value, model })}
+          onInputValueChange={(model, details) => {
+            if (!refusesEscape(details)) onChange({ ...value, model });
+          }}
           // UNCLAMPED on purpose: Base UI syncs the input to the selected item's
           // label as the popup finishes closing, and a null selection syncs it
           // to "" — clamping to the catalog would wipe a typed id on close.
           value={value.model || null}
-          onValueChange={(model) => {
-            if (model) onChange({ ...value, model });
+          onValueChange={(model, details) => {
+            if (!refusesEscape(details) && model) onChange({ ...value, model });
           }}
           openOnInputClick
           onOpenChange={(open) => {
@@ -383,6 +386,22 @@ const REVIEW_CONTEXT_ITEMS: Record<ReviewContextSize, string> = {
   small: "Compact (0.5×)",
   medium: "Standard (1×)",
   large: "Expanded (4×)",
+};
+
+/** Said where a reviewer is picked: its read-only sandbox keeps writes in, not reads. */
+const READS_OUTSIDE: Partial<Record<AiProviderId, string>> = {
+  "codex-cli": " Codex can read files outside this repository.",
+  "antigravity-cli": " Antigravity can read files outside this repository.",
+};
+
+/** The option words for `agentTidyAfterDays`; same `items` contract as above. */
+const TIDY_ITEMS: Record<(typeof AGENT_TIDY_DAYS)[number], string> = {
+  1: "After 1 day",
+  3: "After 3 days",
+  7: "After 7 days",
+  14: "After 14 days",
+  30: "After 30 days",
+  0: "Never",
 };
 
 /** Review-timeout labels — same `items` contract as REVIEW_CONTEXT_ITEMS above
@@ -741,6 +760,21 @@ export const AiProviderSection = withForm({
       form.store,
       (s) => s.values.agentIsolation,
     );
+    const agentContinueAfterRestart = useSelector(
+      form.store,
+      (s) => s.values.agentContinueAfterRestart,
+    );
+    const continueHelpId = useId();
+    const letAgentsAskAgents = useSelector(
+      form.store,
+      (s) => s.values.letAgentsAskAgents,
+    );
+    const askHelpId = useId();
+    const agentTidyAfterDays = useSelector(
+      form.store,
+      (s) => s.values.agentTidyAfterDays,
+    );
+    const tidyHelpId = useId();
     const agentImageNodeVersion = useSelector(
       form.store,
       (s) => s.values.agentImageNodeVersion,
@@ -1087,7 +1121,7 @@ export const AiProviderSection = withForm({
               description={
                 <>
                   Uses the CLI's own subscription login — no API key needed.
-                  Reviews run read-only.
+                  Reviews run read-only.{READS_OUTSIDE[reviewAi.provider]}
                 </>
               }
             />
@@ -1143,6 +1177,7 @@ export const AiProviderSection = withForm({
                     <>
                       Uses the CLI's own subscription login — no API key needed.
                       Security audits run read-only.
+                      {READS_OUTSIDE[securityReviewAi.provider]}
                     </>
                   }
                 />
@@ -1245,8 +1280,9 @@ export const AiProviderSection = withForm({
           <div>
             <h3 className="text-sm font-medium">Agent sessions</h3>
             <p className="text-xs text-muted-foreground">
-              How new agent runs start — the agent that runs them, and how
-              sessions are isolated.
+              The agent and isolation new sessions start with, whether sessions
+              continue after a restart, whether agents may ask each other, and
+              when finished sessions move to Earlier.
             </p>
           </div>
           <div className="space-y-2">
@@ -1279,8 +1315,77 @@ export const AiProviderSection = withForm({
             </Select>
             <p className="text-xs text-muted-foreground">
               {defaultAgent
-                ? `New Session, Plan, and Research runs start on ${DEFAULT_AGENT_ITEMS[defaultAgent]}.`
-                : `New Session, Plan, and Research runs follow the AI provider above when it's an agent CLI — right now they start on ${DEFAULT_AGENT_ITEMS[providerKind(ai.provider) ?? "claude"]}.`}
+                ? `New sessions start on ${DEFAULT_AGENT_ITEMS[defaultAgent]}.`
+                : `New sessions follow the AI provider above when it's an agent CLI — right now they start on ${DEFAULT_AGENT_ITEMS[providerKind(ai.provider) ?? "claude"]}.`}
+            </p>
+          </div>
+          <div className="space-y-1.5">
+            <label className="flex cursor-pointer items-center gap-2 text-xs">
+              <Switch
+                checked={agentContinueAfterRestart}
+                aria-describedby={continueHelpId}
+                onCheckedChange={(checked) =>
+                  form.setFieldValue("agentContinueAfterRestart", checked)
+                }
+              />
+              Continue sessions after a restart
+            </label>
+            <p id={continueHelpId} className="text-xs text-muted-foreground">
+              {agentContinueAfterRestart
+                ? "A session that was in the middle of a turn when GitDesktop closed can go on by itself at the next start, if that turn began in the last 24 hours and the agent had saved the conversation."
+                : "A session that was in the middle of a turn when GitDesktop closed waits until you press Continue."}
+            </p>
+          </div>
+          <div className="space-y-1.5">
+            <label className="flex cursor-pointer items-center gap-2 text-xs">
+              <Switch
+                checked={letAgentsAskAgents}
+                aria-describedby={askHelpId}
+                onCheckedChange={(checked) =>
+                  form.setFieldValue("letAgentsAskAgents", checked)
+                }
+              />
+              Let agents ask other agents
+            </label>
+            <p id={askHelpId} className="text-xs text-muted-foreground">
+              An agent can ask another one you have installed for a second
+              opinion. The other one reads files, and its provider sees what it
+              reads. You allow each start, except in a session that decides when
+              to ask or never asks.
+            </p>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="agent-tidy">
+              Move finished sessions to Earlier
+            </Label>
+            <Select
+              items={TIDY_ITEMS}
+              value={agentTidyAfterDays}
+              onValueChange={(days) => {
+                if (days !== null)
+                  form.setFieldValue("agentTidyAfterDays", days);
+              }}
+            >
+              <SelectTrigger
+                id="agent-tidy"
+                aria-describedby={tidyHelpId}
+                className="w-full"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {AGENT_TIDY_DAYS.map((days) => (
+                  <SelectItem key={days} value={days}>
+                    {TIDY_ITEMS[days]}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p id={tidyHelpId} className="text-xs text-muted-foreground">
+              A session you have read moves to Earlier when nothing has happened
+              in it for this long. Pinned and unread sessions stay. Nothing is
+              kept, discarded or deleted, and it comes back when something
+              happens in it.
             </p>
           </div>
           <div

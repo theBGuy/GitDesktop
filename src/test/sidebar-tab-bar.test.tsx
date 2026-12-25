@@ -28,6 +28,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { useAgentStore } from "@/features/agent/store";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import {
   bindingToAriaKeyshortcuts,
@@ -56,6 +57,7 @@ import {
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
 import { type RepoTab, useUiStore } from "@/lib/stores/ui";
+import { asking, summary } from "./fixtures/agent/summaries";
 import { holdFrames } from "./hold-frames";
 import { unmockedCommands } from "./setup";
 
@@ -103,10 +105,6 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   repoIdentity: vi.fn(refuse),
   repoIdentityStrict: vi.fn(refuse),
 }));
-vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/features/sessions/persistence")>()),
-  loadPersistedSessions: vi.fn(refuse),
-}));
 // The view's app-data store reads open the plugin store past the test transport;
 // they answer neutral here: no Jira link, no tasks.
 vi.mock("@/lib/jira/store", async (importOriginal) => ({
@@ -120,6 +118,16 @@ vi.mock("@/lib/scripts/store", async (importOriginal) => {
     loadScripts: vi.fn(async () => EMPTY_SCRIPTS),
   };
 });
+vi.mock("@/features/agent/AgentScreen", () => ({
+  AgentScreen: ({ repoPath }: { repoPath: string }) => (
+    <p>{`Agent screen of ${repoPath}`}</p>
+  ),
+}));
+vi.mock("@/features/agent/list/AgentSidebar", () => ({
+  AgentSidebar: ({ repoPath }: { repoPath: string }) => (
+    <p>{`Sessions of ${repoPath}`}</p>
+  ),
+}));
 vi.mock("@/features/actions/ActionsPanel", stub);
 vi.mock("@/features/actions/RunDetailView", stub);
 vi.mock("@/features/actions/run-slots", stub);
@@ -352,6 +360,73 @@ afterEach(() => {
   delete (Element.prototype as any).scrollIntoView;
 });
 afterAll(() => expect(unmockedCommands).toEqual([]));
+
+describe("the Agent tab", () => {
+  afterEach(() => act(() => useAgentStore.setState({ summaries: {} })));
+  const wait = (count: number) =>
+    act(() =>
+      useAgentStore.setState({
+        summaries: Object.fromEntries(
+          ["elsewhere", "resting", "a", "b", "c"].map((id, at) => [
+            id,
+            at < 2 + count && at !== 1
+              ? asking(id, { repoPath: at === 0 ? "C:/Repos/B" : A })
+              : summary(id, { repoPath: A }),
+          ]),
+        ),
+      }),
+    );
+  const NAME = "Agent, 2 sessions need you";
+  const WITH_AGENT: SidebarTabs = ["changes", "agent", "pulls"];
+
+  it("draws the one list and the one screen", async () => {
+    mount({ repoTab: "agent" });
+    expect(await screen.findByText(`Sessions of ${A}`)).toBeInTheDocument();
+    expect(await screen.findByText(`Agent screen of ${A}`)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["the collapsed bar", { position: "top", collapsed: true }],
+    ["the bar beside the list", { position: "side" }],
+  ] as const)("says in %s who waits", (_name, options) => {
+    mount(options);
+    expect(barButton("agent")).toHaveAccessibleName("Agent");
+    expect(barButton("agent")).not.toHaveTextContent(/[0-9]/);
+    wait(2);
+    expect(barButton("agent")).toHaveAccessibleName(NAME);
+    expect(barButton("agent")).toHaveTextContent("2");
+    expect(barButton("agent").title).toContain(NAME);
+    for (const tab of drawn().filter((one) => one !== "agent"))
+      expect(barButton(tab ?? "")).not.toHaveTextContent("2");
+    wait(0);
+    expect(barButton("agent")).toHaveAccessibleName("Agent");
+  });
+
+  it("says it in the Top row", () => {
+    mount({ tabs: WITH_AGENT });
+    expect(rowTab("Agent")).toHaveTextContent(/^Agent$/);
+    wait(2);
+    expect(rowTab(NAME)).toHaveTextContent(/^2Agent$/);
+    expect(
+      screen.getByRole("button", { name: "More tabs" }),
+    ).not.toHaveTextContent("2");
+  });
+
+  it("says it on More while Agent is behind that", () => {
+    mount({});
+    wait(2);
+    const more = screen.getByRole("button", { name: `More tabs. ${NAME}` });
+    expect(more).toHaveTextContent(/^2More$/);
+    expect(more.title).toBe(NAME);
+  });
+
+  it("says nothing with the AI features hidden", () => {
+    mount({ collapsed: true, ai: false });
+    wait(2);
+    expect(bar()).not.toHaveTextContent("2");
+    expect(screen.queryByText(`Sessions of ${A}`)).toBeNull();
+  });
+});
 
 describe.each([
   ["top", "top" as const],

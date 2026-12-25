@@ -1,0 +1,32 @@
+{"event":{"type":"session.inbox.enqueued","data":{"inboxID":"msg_1","sessionID":"ses_main","item":{"type":"user","payload":{"text":"hello"},"delivery":"steer"},"fromTheFuture":{"a":1}}}}
+{"event":{"type":"session.execution.started","data":{"sessionID":"ses_main"}}}
+{"event":{"type":"session.inbox.delivered","data":{"sessionID":"ses_main","inboxID":"msg_1"}}}
+{"event":{"type":"session.step.started","data":{"sessionID":"ses_main","agent":"build","model":{"id":"fake","providerID":"fake"},"assistantMessageID":"msg_2","started":1}}}
+{"event":{"type":"session.step.first-token","data":{"sessionID":"ses_main","assistantMessageID":"msg_2"}}}
+{"event":{"type":"session.text.started","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word0 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word1 word2 word3 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word4 word5 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word6 word7 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word8 word9 "}}}
+{"reply":{"method":"GET","path":"/api/session/ses_main/message?order=desc&limit=1","status":200,"body":{"data":[{"id":"msg_2","time":{"created":1,"firstToken":1},"type":"assistant","agent":"build","model":{"id":"fake","providerID":"fake"},"content":[{"type":"text","text":"word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 "}]}],"cursor":{"previous":"eyJpZCI6Im1zZ18yOWJlYTVhYjcwMDFUTE1icmRlMjhxazRFbiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6InByZXZpb3VzIn0","next":"eyJpZCI6Im1zZ18yOWJlYTVhYjcwMDFUTE1icmRlMjhxazRFbiIsIm9yZGVyIjoiZGVzYyIsImRpcmVjdGlvbiI6Im5leHQifQ"}}}}
+{"event":{"type":"server.connected","data":{"stream":"00d10011-aa86-4df8-b357-eab3fc2d0d7a"}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word28 word29 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word30 word31 word32 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word33 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word34 word35 word36 word37 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word38 word39 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word40 word41 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word42 word43 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word44 word45 word46 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word47 word48 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word49 word50 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word51 word52 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word53 word54 word55 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word56 word57 "}}}
+{"event":{"type":"session.text.delta","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"delta":"word58 word59 "}}}
+{"event":{"type":"session.text.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","ordinal":0,"text":"word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 word40 word41 word42 word43 word44 word45 word46 word47 word48 word49 word50 word51 word52 word53 word54 word55 word56 word57 word58 word59 "}}}
+{"event":{"type":"session.step.streamed","data":{"sessionID":"ses_main","assistantMessageID":"msg_2"}}}
+{"event":{"type":"session.step.ended","data":{"sessionID":"ses_main","assistantMessageID":"msg_2","finish":"stop","tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0104,"files":[]}}}
+{"event":{"type":"session.usage.updated","data":{"sessionID":"ses_main","cost":0.0728,"tokens":{"input":7000,"output":140,"reasoning":0,"cache":{"read":0,"write":0}}}}}
+{"event":{"type":"session.execution.succeeded","data":{"sessionID":"ses_main"}}}

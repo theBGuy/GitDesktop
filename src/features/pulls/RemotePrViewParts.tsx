@@ -1,5 +1,11 @@
 import { ClockIcon } from "@phosphor-icons/react";
-import { type ComponentProps, type Ref, useMemo, useState } from "react";
+import {
+  type ComponentProps,
+  type ReactNode,
+  type Ref,
+  useMemo,
+  useState,
+} from "react";
 import { DetailRail, DetailRailRow } from "@/components/detail-rail";
 import { DiffStat } from "@/components/diff-stat";
 import { FileRowPath, FileTreeRows } from "@/components/file-tree-rows";
@@ -12,6 +18,7 @@ import {
 import { ScrollArea } from "@/components/ui/scroll-area";
 import type { FileListFilter } from "@/components/use-file-list-filter";
 import { useFileListTree } from "@/components/use-file-list-tree";
+import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { refreshFailed } from "@/features/conversations/remote-section-state";
 import type { MentionSource } from "@/features/conversations/useMentionCandidates";
 import {
@@ -43,6 +50,10 @@ import {
   useForgeWhitespaceDiff,
 } from "@/features/diff/use-forge-whitespace-diff";
 import { FileRowActions } from "@/features/history/FileRowActions";
+import {
+  SectionReadLine,
+  sectionReadFailed,
+} from "@/features/issues/IssueRelations";
 import { TimeTrackingControls } from "@/features/issues/RemoteIssueViewParts";
 import type { PrContentRevs } from "@/lib/git/api";
 import { sectionIsBinary, sectionOldPath } from "@/lib/git/diff-split";
@@ -55,6 +66,7 @@ import {
 } from "@/lib/git/queries";
 import type {
   ForgeProvider,
+  GitLabTimeStats,
   RemoteLens,
   ReviewThreadOut,
 } from "@/lib/git/types";
@@ -268,6 +280,7 @@ export function PrFilesPane({
   fileDiffLookup,
   mentions,
   blameRev,
+  workingTree,
 }: {
   filter: FileListFilter<PrFile>;
   /** Rows to show as binary (`binaryRowPaths`: 0/0 forge counts over a marker
@@ -311,6 +324,8 @@ export function PrFilesPane({
   lineWidget?: LineWidget;
   /** PR head sha — pins the file-row Blame at the PR's tip. Omit to hide Blame. */
   blameRev?: string;
+  /** The diff's branch is the one checked out here (see `FileRowActions`). */
+  workingTree?: boolean;
 } & DiffThreadWiring) {
   // Markdown preview reads the file at the PR head, so it's offered only once
   // that commit is a local object (after a Check out PR or a fetch).
@@ -417,6 +432,8 @@ export function PrFilesPane({
             <FileRowActions
               repoPath={repoPath}
               blameRev={blameRev}
+              workingTree={workingTree}
+              rowsOf={filter.rail.settled ? diffEntity : undefined}
               onKeyDown={onFilesKeyDown}
             >
               {fileRows}
@@ -849,6 +866,37 @@ function PrAnchorBody({
   );
 }
 
+/** The time-tracking popover's content. A component of its own because the rescue's
+ *  `retryShown` must be true exactly while its Retry is mounted, and the popover
+ *  unmounts its content on close. */
+function MrTimePopoverBody({
+  stats,
+  controls,
+}: {
+  stats: ReturnType<typeof useGlMrTimeStats>;
+  controls: (loaded: GitLabTimeStats) => ReactNode;
+}) {
+  const { hostRef, retryRef } = useRetryFocusRescue(sectionReadFailed(stats));
+  return (
+    <div
+      ref={hostRef}
+      tabIndex={-1}
+      className="flex flex-col gap-2.5 outline-none"
+    >
+      <p className="text-xs font-medium text-muted-foreground">Time tracking</p>
+      {stats.data === undefined ? (
+        <SectionReadLine
+          query={stats}
+          noun="time tracking"
+          retryRef={retryRef}
+        />
+      ) : (
+        controls(stats.data)
+      )}
+    </div>
+  );
+}
+
 /**
  * The GitLab-only MR time-tracking summary for the header meta area: a compact
  * "Xh est · Ym spent" (zero parts omitted). For an OPEN MR it's a popover
@@ -934,26 +982,24 @@ export function MrTimeTracking({
         {summary}
       </PopoverTrigger>
       <PopoverContent align="start" className="w-64">
-        <p className="text-xs font-medium text-muted-foreground">
-          Time tracking
-        </p>
-        {stats.isPending ? (
-          <p className="text-[11px] text-muted-foreground">Loading…</p>
-        ) : (
-          <TimeTrackingControls
-            stats={data}
-            editable
-            pending={setEstimate.isPending || addSpent.isPending}
-            disabledReason={disabledReason}
-            idPrefix="mr"
-            onSetEstimate={(duration) => {
-              if (!writesHeld) setEstimate.mutate({ number, duration });
-            }}
-            onAddSpent={(duration) => {
-              if (!writesHeld) addSpent.mutate({ number, duration });
-            }}
-          />
-        )}
+        <MrTimePopoverBody
+          stats={stats}
+          controls={(loaded) => (
+            <TimeTrackingControls
+              stats={loaded}
+              editable
+              pending={setEstimate.isPending || addSpent.isPending}
+              disabledReason={disabledReason}
+              idPrefix="mr"
+              onSetEstimate={(duration) => {
+                if (!writesHeld) setEstimate.mutate({ number, duration });
+              }}
+              onAddSpent={(duration) => {
+                if (!writesHeld) addSpent.mutate({ number, duration });
+              }}
+            />
+          )}
+        />
       </PopoverContent>
     </Popover>
   );

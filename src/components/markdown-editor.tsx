@@ -19,6 +19,7 @@ import {
 } from "@phosphor-icons/react";
 import {
   type ClipboardEvent,
+  type ComponentProps,
   type KeyboardEvent,
   type ReactNode,
   type Ref,
@@ -46,6 +47,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import type { EditorExpand } from "@/components/use-expandable-editor";
 import type { MentionSource } from "@/features/conversations/useMentionCandidates";
+import { SearchableTextarea } from "@/features/find/SearchableTextarea";
 import type { StagedRecord } from "@/lib/attachments/draft-attachments";
 import {
   nextFocusSeq,
@@ -429,6 +431,32 @@ const EDITOR_ROOT_CLASS: Record<EditorLayout, string> = {
   flow: "space-y-1.5",
 };
 
+// The searchable input's wrapper is the column's item in the textarea's place,
+// so it takes the sizing the textarea would have there.
+const SEARCH_WRAPPER_CLASS: Record<EditorLayout, string> = {
+  fill: "min-h-24 flex-1",
+  fit: "min-h-24 shrink",
+  flow: "",
+};
+
+/** The editor's input: the plain textarea, or with `searchable` one that find
+ *  in page can search. */
+function EditorInput({
+  searchable,
+  wrapperClassName,
+  concealed,
+  ...props
+}: ComponentProps<typeof SearchableTextarea> & { searchable: boolean }) {
+  if (!searchable) return <Textarea {...props} />;
+  return (
+    <SearchableTextarea
+      {...props}
+      wrapperClassName={wrapperClassName}
+      concealed={concealed}
+    />
+  );
+}
+
 /** Keys that alone neither move the caret nor edit. */
 const BARE_MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta"]);
 
@@ -459,6 +487,7 @@ export function MarkdownEditor({
   attachments,
   hostedImages,
   streaming = false,
+  searchable = false,
   "aria-label": ariaLabel,
 }: {
   ref?: Ref<MarkdownEditorHandle>;
@@ -516,6 +545,10 @@ export function MarkdownEditor({
   /** A generator is still writing the value, so Preview holds what only a
    *  finished text may draw (see `Markdown`'s `streaming`). */
   streaming?: boolean;
+  /** Let find in page search the draft in Write too. Only for a host that pairs
+   *  the editor with a find scope; fixed for the editor's life, since a change
+   *  would remount the input and drop its undo history. */
+  searchable?: boolean;
   "aria-label"?: string;
 }) {
   const [mode, setMode] = useState<"write" | "preview">("write");
@@ -1074,7 +1107,7 @@ export function MarkdownEditor({
   // at all while a genuinely below-the-fold one still comes into view. Mount-only:
   // this replaces a one-shot attribute, and a StrictMode double-invoke is a no-op
   // (re-focusing an already-focused element + nearest on an in-view element does
-  // nothing). Matches the app's focus/scroll idiom (PlanQuestions, list-keyboard-nav).
+  // nothing). Matches the app's focus/scroll idiom (list-keyboard-nav).
   // biome-ignore lint/correctness/useExhaustiveDependencies: mount-only autofocus — `autoFocus`/`mode` are read once at mount, deliberately not re-run on change.
   useEffect(() => {
     if (autoFocus && mode === "write") focusIntoView();
@@ -1245,7 +1278,13 @@ export function MarkdownEditor({
       {/* The textarea stays mounted across the Preview toggle (hidden, not
           unmounted) so its native undo/redo history isn't wiped on each
           round-trip. */}
-      <Textarea
+      <EditorInput
+        searchable={searchable}
+        concealed={mode === "preview"}
+        wrapperClassName={cn(
+          SEARCH_WRAPPER_CLASS[layout],
+          expandedFill && "flex-[1_1_0px]",
+        )}
         ref={textareaRef}
         id={id}
         placeholder={placeholder}

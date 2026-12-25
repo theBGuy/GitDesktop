@@ -10,9 +10,7 @@
 // the file declaring `export function useFileListFilter`. It counts calls in
 // `maskNonCode`'s output. The masker can mistake division for a regex and hide
 // a direct call in `i++ / useFileListFilter(opts).visible.length / 2`.
-// Comments and string text normally disappear, but JSX type arguments keep
-// both. The scan counts a spurious call in each of
-// `<X</* useFileListFilter() */ number> />` and `<X<"useFileListFilter()"> />`.
+// Comments and string text disappear, in JSX type arguments too.
 // Not covered: a call through an alias or a re-export
 // under another name, a member call through a namespace import
 // (`filters.useFileListFilter(...)`), a call through the hook's own `call` or
@@ -50,6 +48,8 @@ import {
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 /** Filter caller -> the file holding its tree hook and rows. */
 const HOSTS = {
+  "src/features/agent/panel/ChangesPane.tsx":
+    "src/features/agent/panel/ChangesPane.tsx",
   "src/features/compare/BranchDiffView.tsx":
     "src/features/compare/BranchDiffView.tsx",
   "src/features/history/CommitDetailView.tsx":
@@ -60,8 +60,6 @@ const HOSTS = {
     "src/features/pulls/RemotePrViewParts.tsx",
   "src/features/repository/StashesDialog.tsx":
     "src/features/repository/StashesDialog.tsx",
-  "src/features/sessions/WorktreeChangesView.tsx":
-    "src/features/sessions/WorktreeChangesView.tsx",
 };
 
 /** Where the `(` of a call to `name` sits when `name` starts at `at` in `code`:
@@ -209,11 +207,11 @@ test("control: a commented-out or quoted call is not counted", () => {
     '// useFileListFilter({ scope });\nconst s = "useFileListFilter(";\n',
   );
   assert.deepEqual(violations(corpus), []);
-  const hidden = edited("src/features/sessions/WorktreeChangesView.tsx", (t) =>
+  const hidden = edited("src/features/agent/panel/ChangesPane.tsx", (t) =>
     t.replace(/useFoldHidden\(/g, "/* useFoldHidden( */ noFolds("),
   );
   assert.deepEqual(violations(hidden), [
-    "src/features/sessions/WorktreeChangesView.tsx: no useFoldHidden call",
+    "src/features/agent/panel/ChangesPane.tsx: no useFoldHidden call",
   ]);
 });
 
@@ -231,7 +229,7 @@ test("control: a second filter call in a host file fails", () => {
 
 test("control: a rail handed the filter's rail in place of the tree's fails", () => {
   for (const rel of [
-    "src/features/sessions/WorktreeChangesView.tsx",
+    "src/features/agent/panel/ChangesPane.tsx",
     "src/features/repository/StashesDialog.tsx",
     "src/features/pulls/RemotePrViewParts.tsx",
   ]) {

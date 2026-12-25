@@ -282,8 +282,8 @@ const groups: Group[] = [
         label: "Open a commit or branch on GitHub",
         them: { state: "yes" },
         gd: {
-          state: "no",
-          note: "links go to the repository, PRs, issues, runs & releases, but not to a commit or branch",
+          state: "yes",
+          note: "commits, branches & comparisons, on GitHub, GitLab & Bitbucket",
         },
       },
       {
@@ -293,8 +293,8 @@ const groups: Group[] = [
           note: "fast-forwards local branches that are only behind",
         },
         gd: {
-          state: "partial",
-          note: "by hand: each branch's menu updates that branch without switching to it",
+          state: "yes",
+          note: "opt-in: fast-forwards local branches that are only behind",
         },
       },
       {

@@ -1,3 +1,4 @@
+import type { Store } from "@tauri-apps/plugin-store";
 import type { ReviewContextSize } from "@/lib/ai/review-context-size";
 import type { ReviewEffort } from "@/lib/ai/review-effort";
 import type { ReviewTimeout } from "@/lib/ai/review-timeout";
@@ -5,23 +6,29 @@ import type { AiSettings, ReviewMode } from "@/lib/ai/types";
 import { withAppStoreLock } from "@/lib/app-store-lock";
 import { repoIdentity } from "@/lib/git/repo-identity";
 import {
+  isDamagedStore,
   memoizedStoreLoader,
   reloadToleratingEmptyStore,
+  type StoreFile,
 } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { rehomeServerRepoKeys } from "@/lib/settings/mcp";
 import type { SidebarTabPosition, SidebarTabs } from "@/lib/sidebar-tabs";
 import type { ThemeSetting } from "@/lib/theme";
+import { setLost, useSettingsFile } from "./file-state";
 import {
   type AGENT_ISOLATIONS,
+  type AGENT_TIDY_DAYS,
   type AUTO_FETCH_INTERVALS,
   type AUTOMATION_KIND_FILTERS,
   type CHANGES_VIEW_MODES,
   type DEFAULT_AGENT_IDS,
+  DEFAULT_SETTINGS,
   type DIFF_VIEW_MODES,
   type EDIT_HISTORY_ORDERS,
   type FILE_LIST_VIEW_MODES,
   healLoadedSettings,
+  type IMAGE_DIFF_VIEWS,
   type MCP_REPO_STATES,
   type MCP_TRANSPORTS,
   type NODE_VERSIONS,
@@ -30,11 +37,13 @@ import {
   type OUTCOME_FILTERS,
   type PR_CHECK_SCOPE_FILTERS,
 } from "./heal";
+import { isStandIn, overStored, standIn } from "./stand-in";
 
 // The heal's manifests and defaults live in ./heal, which stays runtime-import-free
 // for its installless test; every importer keeps reading them from here.
 export {
   AGENT_ISOLATIONS,
+  AGENT_TIDY_DAYS,
   AUTO_FETCH_INTERVALS,
   AUTOMATION_KIND_FILTERS,
   CHANGES_VIEW_MODES,
@@ -44,6 +53,7 @@ export {
   EDIT_HISTORY_ORDERS,
   FILE_LIST_VIEW_MODES,
   healNotifications,
+  IMAGE_DIFF_VIEWS,
   isOutcomeSource,
   MCP_REPO_STATES,
   MCP_TRANSPORTS,
@@ -275,17 +285,24 @@ export interface AppSettings {
   /** Hide the app to the system tray on window close (so background work keeps
    *  running) instead of quitting. */
   closeToTray: boolean;
-  /** Which agent CLI a new Session, Plan, or Research run starts on. Not in
-   *  DEFAULT_SETTINGS — its absence is the meaningful "Auto" state: follow the
-   *  main AI provider when that's an agent CLI, else Claude. Keyed to the local
-   *  DEFAULT_AGENT_IDS rather than lib/ai's `AgentKind` (the sessions store does the
-   *  same) because `lib/ai/agent.ts` imports this module — see that list. */
+  /** Which agent CLI a new session starts on. Not in DEFAULT_SETTINGS — its absence
+   *  is the meaningful "Auto" state: follow the main AI provider when that's an agent
+   *  CLI, else Claude. Keyed to the local DEFAULT_AGENT_IDS rather than lib/ai's
+   *  `AgentKind` because `lib/ai/agent.ts` imports this module — see that list. */
   defaultAgent?: (typeof DEFAULT_AGENT_IDS)[number];
-  /** How write-capable agent sessions are isolated. "worktree" = the throwaway
-   *  git worktree only (host, full-auto); "container" = also run inside an
-   *  ephemeral Docker/Podman container for kernel-enforced filesystem
-   *  confinement (opt-in; needs Docker/Podman installed). */
+  /** Where a new session that edits runs unless the user picks: "worktree" = on
+   *  this computer; "container" = in a Docker/Podman container of its own, which
+   *  confines its writes (opt-in; needs Docker/Podman installed). */
   agentIsolation: (typeof AGENT_ISOLATIONS)[number];
+  /** Whether a session cut off mid-turn goes on at the next start. The backend reads
+   *  this key itself: absent or null is on, anything but a boolean is off. */
+  agentContinueAfterRestart: boolean;
+  /** Whether a session's agent may ask another agent for a second opinion. The backend reads
+   *  this key itself, by the same rule. */
+  letAgentsAskAgents: boolean;
+  /** Days without news after which the list shows a finished session under "Earlier";
+   *  0 = never. Only the page reads it. */
+  agentTidyAfterDays: (typeof AGENT_TIDY_DAYS)[number];
   /** Node base-image major version for the agent container image (digits, e.g.
    *  "24"). */
   agentImageNodeVersion: (typeof NODE_VERSIONS)[number];
@@ -341,11 +358,18 @@ export interface AppSettings {
   /** Check GitHub Releases for a new version on launch (install stays opt-in). */
   autoCheckUpdates: boolean;
   /** Periodically run a background `git fetch` for the open repo so the
-   *  behind-count and incoming commits stay current. Fetch only — never pulls,
-   *  merges, or touches the working tree. */
+   *  behind-count and incoming commits stay current. Never merges or touches
+   *  the working tree; `fastForwardBehind` decides whether other branches move
+   *  after it. */
   autoFetch: boolean;
   /** How often the background fetch runs, in minutes. */
   autoFetchInterval: AutoFetchInterval;
+  /** After a fetch that names no remote (the default one, or all with Git's
+   *  `fetch.all`), a pull that succeeds, or Update from upstream's fetch, move
+   *  each local branch that is only behind the remote branch of its own name that
+   *  it tracks up to it. Off by default; skips a branch it finds checked out in
+   *  any worktree. */
+  fastForwardBehind: boolean;
   /** Run the automated first review when a draft PR is created. Off by default — the review
    *  then waits until the draft is marked ready for review. */
   reviewDraftPrs: boolean;
@@ -396,6 +420,9 @@ export interface AppSettings {
    *  pull request's or worktree's files): flat list or compacted directory tree.
    *  Applied outside the bulk settings form (apply-on-change), like changesViewMode. */
   fileListViewMode: (typeof FILE_LIST_VIEW_MODES)[number];
+  /** How every image diff compares a changed image's two versions. Applied
+   *  outside the bulk settings form (apply-on-change), like changesViewMode. */
+  imageDiffView: (typeof IMAGE_DIFF_VIEWS)[number];
   /** Edit history dialog's commit order. Applied outside the bulk settings
    *  form (apply-on-change), like changesViewMode. */
   editHistoryOrder: (typeof EDIT_HISTORY_ORDERS)[number];
@@ -450,7 +477,59 @@ export function effectiveReviewAi(
 
 const MAX_RECENT_REPOS = 200;
 
-const getStore = memoizedStoreLoader("settings.json");
+/** Another instance's save empties the file before it fills it, and a scanner or a backup
+ *  can hold it for a moment. */
+const SAVE_PAUSE_MS = 150;
+
+/** What the last open failed with because the file couldn't be read, if it did. */
+let unreadable: { cause: unknown } | null = null;
+
+/** The plugin drops the error of its own first load, so only a re-read tells how the file
+ *  was. It runs before anything can write the defaults over an empty one. */
+const getStore = memoizedStoreLoader("settings.json", async (store) => {
+  unreadable = null;
+  try {
+    let found = await reread(store).catch(() => null);
+    if (found !== "read" && found !== "missing") {
+      await new Promise((resolve) => setTimeout(resolve, SAVE_PAUSE_MS));
+      found = await reread(store);
+    }
+    noteFile(found);
+  } catch (cause) {
+    unreadable = { cause };
+    throw cause;
+  }
+});
+
+type Found = StoreFile | "damaged";
+
+/** Rejects only when the file couldn't be read, not for what is in it. */
+async function reread(store: Store): Promise<Found> {
+  try {
+    return await reloadToleratingEmptyStore(store);
+  } catch (e) {
+    if (isDamagedStore(e)) return "damaged";
+    throw e;
+  }
+}
+
+/** How the values were lost, for as long as the file is like that. */
+let gone: "empty" | "damaged" | null = null;
+
+/** Takes note of a re-read that didn't fail. A file whose values this run had in memory
+ *  lost nothing: they still count, and the next save or the exit writes them back. */
+function noteFile(found: Found) {
+  const { isKnown, isUnreadable } = useSettingsFile.getState();
+  if (!isKnown && (found === "empty" || found === "damaged")) {
+    // Once: the user can have answered it since.
+    if (gone === null) setLost(true);
+    gone = found;
+  } else {
+    gone = null;
+    if (!isKnown) useSettingsFile.setState({ isKnown: true });
+  }
+  if (isUnreadable) useSettingsFile.setState({ isUnreadable: false });
+}
 
 /** The settings' MCP registry as a real array of objects — a corrupt container, or
  *  an element that isn't an object at all, reads as absent and is never substituted
@@ -469,10 +548,22 @@ export const asMcpServerArray = (value: unknown): McpServer[] =>
  *  among them) sees the object it repairs: absent fields read as their
  *  defaults and the fields it repairs read valid, while the rest, and whatever
  *  it passes through (a malformed `mcpServers` container, a server entry that
- *  isn't an object), are as stored. */
+ *  isn't an object), are as stored. For a file that couldn't be read, or holds no
+ *  settings, a {@link standIn} answers, and the next call looks at the file again. */
 export async function loadSettings(): Promise<AppSettings> {
-  const store = await getStore();
-  return healLoadedSettings(await store.get<Partial<AppSettings>>("settings"));
+  try {
+    const store = await getStore();
+    if (gone === "damaged") {
+      noteFile(await reread(store).catch(() => "damaged" as const));
+      if (gone === "damaged") return standIn();
+    }
+    return healLoadedSettings(
+      await store.get<Partial<AppSettings>>("settings"),
+    );
+  } catch (e) {
+    if (unreadable?.cause !== e) throw e;
+    return standIn();
+  }
 }
 
 /**
@@ -543,7 +634,7 @@ function serializedRecentRepoWrite<T>(fn: () => Promise<T>): Promise<T> {
   const locked = () =>
     withAppStoreLock("settings.json", async () => {
       const store = await getStore();
-      await reloadToleratingEmptyStore(store);
+      noteFile(await reloadToleratingEmptyStore(store));
       return writeWithRollback(store, async () => {
         // A failed entry's staged snapshot never reached disk.
         stagedSettings = null;
@@ -555,6 +646,35 @@ function serializedRecentRepoWrite<T>(fn: () => Promise<T>): Promise<T> {
     });
   const run = recentRepoWrites.then(locked, locked);
   recentRepoWrites = run.catch(() => undefined);
+  return run;
+}
+
+/**
+ * Where new agent sessions run, by the settings.json of now. Null = nobody can say, which
+ * {@link useSettingsFile} then has the reason for: the file can't be read, or its values
+ * were lost and only the default is left. A missing file is a first run, whose default counts.
+ *
+ * In the writers' chain and under their lock: a re-read between another writer's `set` and
+ * its save would drop what that one staged.
+ */
+export function readAgentIsolation(): Promise<
+  AppSettings["agentIsolation"] | null
+> {
+  const locked = () =>
+    withAppStoreLock("settings.json", async () => {
+      const store = await getStore();
+      noteFile(await reread(store));
+      const { agentIsolation } = await loadSettings();
+      if (!useSettingsFile.getState().isLost) return agentIsolation;
+      if (agentIsolation === DEFAULT_SETTINGS.agentIsolation) return null;
+      setLost(false);
+      return agentIsolation;
+    });
+  const run = recentRepoWrites.then(locked, locked).catch(() => {
+    useSettingsFile.setState({ isUnreadable: true });
+    return null;
+  });
+  recentRepoWrites = run;
   return run;
 }
 
@@ -889,14 +1009,21 @@ export function setBitbucketTokenExpiresAt(
  * reaches disk). Every other field is the user's intent. `mcpServers`, which
  * `relocateRecentRepo` also rewrites, stays the caller's: the user edits it here, and an
  * open form re-homes its draft copy via {@link subscribeMcpRehome}.
+ *
+ * A snapshot built on a stand-in for settings that couldn't be read gives only what was
+ * changed on it: its other fields are defaults nobody chose.
  */
-export function saveSettingsMerged(
+export async function saveSettingsMerged(
   settings: AppSettings,
 ): Promise<AppSettings> {
-  return serializedRecentRepoWrite(async () => {
+  let isPlaceChosen = false;
+  const saved = await serializedRecentRepoWrite(async () => {
     const fresh = await loadSettings();
+    const wanted = isStandIn(settings) ? overStored(settings, fresh) : settings;
+    // A save of something else brings the default along, which is no choice.
+    isPlaceChosen = wanted.agentIsolation !== fresh.agentIsolation;
     const committed: AppSettings = {
-      ...settings,
+      ...wanted,
       recentRepos: fresh.recentRepos,
       bitbucketTokenExpiresAt: fresh.bitbucketTokenExpiresAt,
     };
@@ -904,6 +1031,8 @@ export function saveSettingsMerged(
     await saveSettings(committed);
     return healLoadedSettings(committed);
   });
+  if (isPlaceChosen) setLost(false);
+  return saved;
 }
 
 /**
@@ -925,6 +1054,7 @@ export const PATCH_OWNED_SETTINGS = [
   "diffFileListCollapsed",
   "diffViewMode",
   "changesViewMode",
+  "imageDiffView",
 ] as const satisfies readonly (keyof AppSettings)[];
 
 function pinField<K extends keyof AppSettings>(

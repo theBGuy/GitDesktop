@@ -68,6 +68,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitStashCount: vi.fn(),
   readRepoBranchRules: vi.fn(),
   forgeStatus: vi.fn(),
+  forgeWebRemotes: vi.fn(async () => []),
   forgePrList: vi.fn(),
   forgePrsForBranch: vi.fn(async () => []),
   getSecret: vi.fn(),

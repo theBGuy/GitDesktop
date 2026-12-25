@@ -1,5 +1,6 @@
 import {
   type MutationCache,
+  type MutationKey,
   type QueryClient,
   queryOptions,
   type UseQueryResult,
@@ -135,43 +136,6 @@ export function useFileDiff(repo: string, file: WorkingFile | null) {
   return useQuery(fileDiffQueryOptions(repo, file, hide));
 }
 
-/**
- * A file's cumulative diff in an agent session worktree vs the session's base commit.
- * `base` is in the key so a restarted session's new base can't cache-hit; idle until
- * `enabled` (the step is expanded). While `live` it polls: the agent edits the worktree
- * through its own CLI, outside any app mutation that could invalidate this, so an open
- * diff would otherwise freeze.
- */
-export function useSessionFileDiff(
-  repo: string,
-  filePath: string,
-  base: string,
-  enabled: boolean,
-  live: boolean,
-) {
-  const hide = useHideWhitespace();
-  return useQuery({
-    queryKey: [
-      ...repoKeys.diff(repo, filePath, false),
-      "session-base",
-      base,
-      hide,
-    ],
-    queryFn: () =>
-      readViewDiff(hide, (iw) =>
-        api.gitSessionFileDiff(repo, filePath, base, iw),
-      ),
-    enabled: enabled && Boolean(repo && filePath && base),
-    // An errored read stops polling: each poll would flip `isFetching` and
-    // remount the failure notice and its Retry. Retry, invalidation and focus
-    // refetches still resume it, and a success re-arms the poll.
-    refetchInterval: (query) =>
-      enabled && live && query.state.status !== "error" ? 1500 : false,
-    refetchIntervalInBackground: false,
-    networkMode: "always",
-  });
-}
-
 export function useStage(repo: string) {
   return useRepoMutation(repo, (paths: string[]) => api.gitStage(repo, paths), {
     invalidate: workingTreeKeys(repo),
@@ -196,18 +160,61 @@ export function useOpState(repo: string) {
   return useQuery(opStateOptions(repo));
 }
 
+const repoOpKey = (repo: string) => ["repo-op", repo] as const;
+
+const repoOpFilter = (repo: string) =>
+  ({ mutationKey: repoOpKey(repo), status: "pending" }) as const;
+
+export type RunningRepoOp = "abort" | "continue";
+
+const runningKind = (
+  runs: { options: { mutationKey?: MutationKey } }[],
+): RunningRepoOp | null => {
+  const kind = runs[0]?.options.mutationKey?.[2];
+  return kind === "abort" || kind === "continue" ? kind : null;
+};
+
+/** Whether an Abort or a Continue runs in `repo`. Read from the mutation cache,
+ *  never an observer: that one goes idle once the user leaves the repository,
+ *  and coming back must find the buttons held. */
+export function useRepoOpRunning(repo: string): RunningRepoOp | null {
+  const select = useCallback(
+    (cache: MutationCache) => runningKind(cache.findAll(repoOpFilter(repo))),
+    [repo],
+  );
+  return useMutationCacheSnapshot(select, null);
+}
+
+/** {@link useRepoOpRunning} at a press, whose handler can come from an older
+ *  render. */
+export function repoOpRunningNow(
+  queryClient: QueryClient,
+  repo: string,
+): RunningRepoOp | null {
+  return runningKind(
+    queryClient.getMutationCache().findAll(repoOpFilter(repo)),
+  );
+}
+
 export function useOpAbort(repo: string) {
   return useRepoMutation(repo, (op: RepoOp) => api.gitOpAbort(repo, op), {
+    identity: [...repoOpKey(repo), "abort"],
     // Local git write — never park it offline.
     networkMode: "always",
   });
 }
 
 export function useOpContinue(repo: string) {
-  return useRepoMutation(repo, (op: RepoOp) => api.gitOpContinue(repo, op), {
-    // Local git write — never park it offline.
-    networkMode: "always",
-  });
+  return useRepoMutation(
+    repo,
+    (args: { op: RepoOp; skipPick?: string }) =>
+      api.gitOpContinue(repo, args.op, args.skipPick),
+    {
+      identity: [...repoOpKey(repo), "continue"],
+      // Local git write — never park it offline.
+      networkMode: "always",
+    },
+  );
 }
 
 /** How often an open conflict file re-reads from disk while its panel shows. */
@@ -740,8 +747,8 @@ export function useUnstage(repo: string) {
 const commitKey = (repo: string) => ["commit", repo] as const;
 
 /** Whether a commit runs in `repo`. Read from the mutation cache, never an
- *  observer: the commit box, the commit dialog and the palette each hold their
- *  own. */
+ *  observer: the commit box and the commit dialog each hold their own, and a
+ *  press in one must hold the other. */
 export function useCommitRunning(repo: string): boolean {
   const select = useCallback(
     (cache: MutationCache) =>
@@ -785,6 +792,19 @@ export function useCommit(repo: string) {
       // Local commit write — never park it offline.
       networkMode: "always",
     },
+  );
+}
+
+/** {@link useCommitRunning} at a press, whose handler can come from an older
+ *  render. */
+export function commitRunningNow(
+  queryClient: QueryClient,
+  repo: string,
+): boolean {
+  return (
+    queryClient
+      .getMutationCache()
+      .findAll({ mutationKey: commitKey(repo), status: "pending" }).length > 0
   );
 }
 

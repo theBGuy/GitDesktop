@@ -21,6 +21,7 @@ import type {
   MentionSource,
   MentionTrigger,
 } from "@/features/conversations/useMentionCandidates";
+import { FIND_MIRROR_ATTR } from "@/features/find/find-dom";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { eventToBinding, isImeKeydown } from "@/lib/hotkeys/binding";
 import { type PrNoun, prPill } from "@/lib/pulls/pr-state";
@@ -156,12 +157,15 @@ export function useMentionAutocomplete({
   textareaRef,
   value,
   onChange,
+  onPick,
   suspended,
 }: {
   mentions: MentionSource | undefined;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   value: string;
   onChange: (value: string) => void;
+  /** A candidate was completed; runs after `onChange` got the text that holds it. */
+  onPick?: (trigger: MentionTrigger, candidate: MentionCandidate) => void;
   /** Preview mode or a disabled editor: no token opens and an open one closes. */
   suspended: boolean;
 }) {
@@ -253,6 +257,10 @@ export function useMentionAutocomplete({
         rePlace(ta);
         return;
       }
+      // The find mirror behind the textarea scrolls with it, whichever of the
+      // two moved first, and the textarea's own scroll event re-places the box.
+      const behind = ta?.previousElementSibling;
+      if (behind?.hasAttribute(FIND_MIRROR_ATTR) && e.target === behind) return;
       setToken(null);
     };
     const onResize = () => setToken(null);
@@ -361,6 +369,7 @@ export function useMentionAutocomplete({
         ta.setSelectionRange(pos, pos);
       });
     }
+    onPick?.(token.trigger, candidate);
   }
 
   function handleKey(e: KeyboardEvent<HTMLTextAreaElement>): boolean {
@@ -625,7 +634,8 @@ function MentionPopover({
               // mousedown (not click) so the textarea doesn't blur before the insert
               onMouseDown={(e) => {
                 e.preventDefault();
-                onPick(c);
+                // The side buttons go back and forward.
+                if (e.button === 0) onPick(c);
               }}
               onMouseMove={() => onHover(i)}
               className={cn(

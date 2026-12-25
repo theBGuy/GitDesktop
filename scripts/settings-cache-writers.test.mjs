@@ -21,9 +21,7 @@
 // The masker can mistake division after a postfix increment for a regex
 // opener. A later slash on the same line closes it, hiding the direct write in
 // `i++ / 2; qc.setQueryData(settingsKeys.settings, previous); n / 2`.
-// Comments and string text normally disappear, but JSX type arguments keep
-// both. The scan counts one spurious write in
-// `<Widget</* qc.setQueryData(settingsKeys.settings, previous) */ number> />`.
+// Comments and string text disappear, in JSX type arguments too.
 // Every other spelling is outside the scan and is not pinned, among them:
 // `settingsKeys /* c */ .settings` or any other interior space or comment;
 // `["settings",]` (a trailing comma); `{ "queryKey": … }`, a shorthand

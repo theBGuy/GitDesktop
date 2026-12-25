@@ -4,12 +4,19 @@ import {
   deletedNothingToOpen,
   fileMenuOpens,
   hintSlots,
+  notInWorkingTree,
   type OpenChangedFileAction,
   openChangedFileAction,
+  openWorkingFileAction,
+  revealWorkingPath,
   runOpenChangedFile,
+  runOpenWorkingFile,
+  workingFilePath,
 } from "@/features/repository/open-changed-file";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import {
+  committedPathKind,
+  openNearestFolder,
   openWithDefault,
   openWithProgram,
   type PathKind,
@@ -41,6 +48,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   openWithProgram: vi.fn(async () => undefined),
   openWithDefault: vi.fn(async () => undefined),
   revealInExplorer: vi.fn(async () => undefined),
+  openNearestFolder: vi.fn(async () => undefined),
+  committedPathKind: vi.fn(),
   pathKind: vi.fn(),
 }));
 // The probe no longer reads the conflict sides; mocked so a call is visible.
@@ -64,6 +73,7 @@ beforeEach(() => {
   vi.mocked(openWithProgram).mockImplementation(async () => undefined);
   vi.mocked(openWithDefault).mockImplementation(async () => undefined);
   vi.mocked(revealInExplorer).mockImplementation(async () => undefined);
+  vi.mocked(committedPathKind).mockReset();
   vi.mocked(pathKind).mockReset();
 });
 
@@ -73,6 +83,7 @@ afterAll(() => {
 
 /** Neither probe ran: the existence probe nor the old conflict-sides read. */
 function expectNoProbe() {
+  expect(committedPathKind).not.toHaveBeenCalled();
   expect(pathKind).not.toHaveBeenCalled();
   expect(conflictSides).not.toHaveBeenCalled();
 }
@@ -826,5 +837,147 @@ describe("submodule rows", () => {
     held.resolve("dir");
     await first;
     expect(openSub).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a path with no status entry", () => {
+  const PATH = "docs/a b/naïve.md";
+  const ABS = "C:\\repo\\docs\\a b\\naïve.md";
+  const open = (via: "editor" | "default", editorPath = EDITOR) =>
+    openWorkingFileAction({
+      relPath: PATH,
+      repoPath: REPO,
+      editorPath,
+      windows: true,
+      via,
+    });
+  const run = (via: "editor" | "default") => () =>
+    runOpenWorkingFile(open(via), REPO, notInWorkingTree, "refuse");
+  const ROUTES: [string, () => Promise<void>][] = [
+    ["editor", run("editor")],
+    ["default", run("default")],
+    [
+      "reveal",
+      () => revealWorkingPath({ relPath: PATH, repoPath: REPO, windows: true }),
+    ],
+  ];
+  const opened = () =>
+    [openWithProgram, openWithDefault, revealInExplorer].flatMap(
+      (fn) => vi.mocked(fn).mock.calls,
+    );
+
+  it("joins with the platform's separator, the relative part included", () => {
+    expect(workingFilePath(REPO, PATH, true)).toBe(ABS);
+    expect(workingFilePath("/repo", PATH, false)).toBe(`/repo/${PATH}`);
+  });
+
+  it("always probes, and the editor route without an editor opens the default", () => {
+    const shared = {
+      relPath: PATH,
+      absolutePath: ABS,
+      probeWorkingFile: true,
+    };
+    expect(open("editor")).toEqual({
+      kind: "editor",
+      program: EDITOR,
+      ...shared,
+    });
+    for (const action of [open("editor", ""), open("default")])
+      expect(action).toEqual({ kind: "default", ...shared });
+  });
+
+  it("a failed probe toasts and opens nothing, on every route", async () => {
+    for (const [route, go] of ROUTES) {
+      vi.clearAllMocks();
+      const refused = new Error("invalid file path");
+      vi.mocked(committedPathKind).mockRejectedValueOnce(refused);
+      await go();
+      expect(toastError, route).toHaveBeenCalledExactlyOnceWith(refused);
+      expect(opened(), route).toEqual([]);
+    }
+  });
+
+  it("a missing path says so without claiming a deletion, on every route", async () => {
+    for (const [route, go] of ROUTES) {
+      vi.clearAllMocks();
+      vi.mocked(committedPathKind).mockResolvedValueOnce("missing");
+      await go();
+      expect(toast.info, route).toHaveBeenCalledExactlyOnceWith(
+        `${PATH} isn't in your working tree.`,
+      );
+      expect(opened(), route).toEqual([]);
+    }
+  });
+
+  it("a switch during the probe opens nothing and adds no second toast, failed or not", async () => {
+    for (const [route, go] of ROUTES)
+      for (const fails of [false, true]) {
+        vi.clearAllMocks();
+        if (fails)
+          vi.mocked(committedPathKind).mockRejectedValueOnce(new Error("gone"));
+        else vi.mocked(committedPathKind).mockResolvedValueOnce("file");
+        vi.mocked(refuseIfSwitched).mockReturnValueOnce(true);
+        await go();
+        expect(opened(), route).toEqual([]);
+        expect(toastError, route).not.toHaveBeenCalled();
+      }
+  });
+
+  it("a repeat while the probe runs is dropped, on every route", async () => {
+    for (const [route, go] of ROUTES) {
+      vi.clearAllMocks();
+      const answer = deferred<"file">();
+      vi.mocked(committedPathKind).mockReturnValueOnce(answer.promise);
+      const first = go();
+      await go();
+      expect(committedPathKind, route).toHaveBeenCalledTimes(1);
+      answer.resolve("file");
+      await first;
+      expect(opened(), route).toHaveLength(1);
+    }
+  });
+
+  it("asks the check for a commit's path, on every route", async () => {
+    for (const [route, go] of ROUTES) {
+      vi.clearAllMocks();
+      vi.mocked(committedPathKind).mockResolvedValueOnce("file");
+      await go();
+      expect(committedPathKind, route).toHaveBeenCalledExactlyOnceWith(
+        REPO,
+        PATH,
+      );
+      expect(pathKind, route).not.toHaveBeenCalled();
+    }
+  });
+
+  it("a Changes row that probes asks the working tree's own check, and opens a link", async () => {
+    vi.mocked(pathKind).mockResolvedValueOnce("symlink");
+    const row = decide(entry(PATH, "deleted", null));
+    await runOpenChangedFile(row, REPO, async () => false);
+    expect(pathKind).toHaveBeenCalledExactlyOnceWith(REPO, PATH);
+    expect(committedPathKind).not.toHaveBeenCalled();
+    expect(openWithDefault).toHaveBeenCalledExactlyOnceWith(ABS);
+  });
+
+  it("a link shows its folder and is never opened or revealed, on every route", async () => {
+    for (const [route, go] of ROUTES) {
+      vi.clearAllMocks();
+      vi.mocked(committedPathKind).mockResolvedValueOnce("symlink");
+      await go();
+      expect(openNearestFolder, route).toHaveBeenCalledExactlyOnceWith(
+        REPO,
+        PATH,
+      );
+      expect(opened(), route).toEqual([]);
+    }
+  });
+
+  it("reveals a file or a folder", async () => {
+    for (const kind of ["file", "dir"] as const) {
+      vi.clearAllMocks();
+      vi.mocked(committedPathKind).mockResolvedValueOnce(kind);
+      await revealWorkingPath({ relPath: PATH, repoPath: REPO, windows: true });
+      expect(revealInExplorer).toHaveBeenCalledExactlyOnceWith(ABS);
+    }
   });
 });

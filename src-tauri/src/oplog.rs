@@ -572,11 +572,12 @@ fn is_interrupted(
 /// Continue/Abort no handle to close), so the closure re-probes the marker files
 /// under the lock and is authoritative for that direction.
 ///
-/// Residual, accepted: git can finish an in-app continue between that probe and
-/// [`close_paused_op`]'s own locked RMW, so a check landing in those few
-/// milliseconds concludes the record first and the close then no-ops. Both run
-/// in-process and the window is order-of-ms; the cost is one history row reading
-/// "Ended outside the app" for an op that ended inside it.
+/// Residual, accepted: git clears its marker before the in-app route that ended the op
+/// reaches [`close_paused_op`]'s own locked RMW, so a check landing in between concludes
+/// the record first and the close then no-ops. For a pick ended by a commit that lasts as
+/// long as the user's `post-commit` hook, since git drops `CHERRY_PICK_HEAD` before it
+/// runs (measured, git 2.51.1); otherwise it is short. The cost is one history row
+/// reading "Ended outside the app" for an op that ended inside it.
 ///
 /// ALL stale records are concluded, not just the pre-newest ones — leaving any behind
 /// keeps the close-handle misattribution alive.
@@ -1332,6 +1333,56 @@ fn landing_in(path: &Path, repo: &str, id: &str) -> AppResult<Option<String>> {
         .and_then(|e| e.get(LANDING))
         .and_then(Value::as_str)
         .map(str::to_string))
+}
+
+/// The start tips (`preOpTip` and `originalSha`) of every `pending` or `paused` entry in
+/// the store, whichever repository filed it: a paused merge can still be finished after its
+/// starting checkout is gone, and a foreign entry's commit at worst leaves a branch alone.
+/// Every checkout resolves to the one app-wide file, except in tests, where each has its
+/// own. A store that can't be read, or holds anything but entries, is the `Err`. The same
+/// lock as [`read_repo_entries`].
+pub(crate) async fn unfinished_start_tips(checkouts: Vec<String>) -> AppResult<Vec<String>> {
+    crate::store_lock::locked_store_task(move || {
+        let mut paths = checkouts
+            .iter()
+            .map(|checkout| store_path(checkout))
+            .collect::<AppResult<Vec<_>>>()?;
+        paths.dedup();
+        let _guard = oplog_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let mut tips = Vec::new();
+        for path in paths {
+            collect_unfinished_start_tips(&read_store(&path)?, &mut tips)?;
+        }
+        Ok(tips)
+    })
+    .await
+}
+
+/// [`unfinished_start_tips`] over one store already read.
+fn collect_unfinished_start_tips(
+    store: &Map<String, Value>,
+    tips: &mut Vec<String>,
+) -> AppResult<()> {
+    let odd = || AppError::Command("the opslog store holds an unreadable entry".to_string());
+    for entries in store.values() {
+        for entry in entries.as_array().ok_or_else(odd)? {
+            let entry = entry.as_object().ok_or_else(odd)?;
+            if !entry.get("status").is_some_and(Value::is_string) {
+                return Err(odd());
+            }
+            if !is_unfinished_entry(entry) {
+                continue;
+            }
+            for key in ["preOpTip", "originalSha"] {
+                match entry.get(key) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(tip)) => tips.push(tip.clone()),
+                    Some(_) => return Err(odd()),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `repo`'s entries in stored order, read off the async runtime. The read takes no FILE
@@ -2878,6 +2929,31 @@ pub(crate) mod tests {
         );
         for id in ["foreign", "numeric", "missing"] {
             assert_eq!(landing(&repo, id).await.unwrap(), None, "{id}");
+        }
+    }
+
+    /// Both start tips of each pending or paused entry, under every repository key; an
+    /// entry in a shape no build writes fails the read instead of being passed over.
+    #[test]
+    fn unfinished_start_tips_read_every_key_and_refuse_an_odd_entry() {
+        let read = |store: Value| {
+            let mut tips = Vec::new();
+            collect_unfinished_start_tips(store.as_object().unwrap(), &mut tips).map(|()| tips)
+        };
+        let entry = |status: &str, tip: &str| json!({"status": status, "preOpTip": tip});
+        let store = json!({
+            "C:/one": [entry("done", "d"), entry("pending", "a"), entry("concluded", "e")],
+            "C:/two": [{"status": "paused", "originalSha": "b", "preOpTip": null}],
+        });
+        assert_eq!(read(store).unwrap(), ["a", "b"]);
+        assert!(read(json!({})).unwrap().is_empty());
+        for odd in [
+            json!({"C:/one": {}}),
+            json!({"C:/one": ["text"]}),
+            json!({"C:/one": [{"preOpTip": "a"}]}),
+            json!({"C:/one": [{"status": "paused", "preOpTip": 5}]}),
+        ] {
+            assert!(read(odd.clone()).is_err(), "{odd}");
         }
     }
 

@@ -21,7 +21,6 @@ import {
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { TaskRunConfirm } from "@/features/scripts/TaskRunConfirm";
 import { TaskRunView } from "@/features/scripts/TaskRunView";
-import type { AgentSession } from "@/features/sessions/store";
 import {
   closeLeftoverTerminals as closeLeftoverTerminalsForTests,
   disposeTerminalSessionsUnder,
@@ -37,6 +36,8 @@ import {
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
+import { CHECKOUT } from "./fixtures/agent/panel-sessions";
+import { summary } from "./fixtures/agent/summaries";
 import { unmockedCommands } from "./setup";
 
 const h = vi.hoisted(() => {
@@ -591,7 +592,7 @@ describe("TaskRunView when the terminal view's chunk fails to load", () => {
     });
   });
 
-  /** Fresh copies of the pane, the dock and their stores, over a view chunk
+  /** Fresh copies of both panes and their stores, over a view chunk
    *  whose first `failures` imports fail and whose next waits on `hold`. */
   async function freshHosts(failures: number, hold?: Promise<void>) {
     let left = failures;
@@ -607,12 +608,15 @@ describe("TaskRunView when the terminal view's chunk fails to load", () => {
     const { TaskRunView: FreshView } = await import(
       "@/features/scripts/TaskRunView"
     );
-    const { TerminalDock: FreshDock } = await import(
-      "@/features/terminal/TerminalDock"
+    const { TerminalPane, openTerminal } = await import(
+      "@/features/agent/panel/TerminalPane"
     );
-    const { useSessionTerminal } = await import(
-      "@/features/sessions/useSessionTerminal"
+    const agent = await import("@/features/agent/store");
+    // The pane's folder check brings its own copy of react-query.
+    const { QueryClient, QueryClientProvider } = await import(
+      "./fixtures/fresh-query-client"
     );
+    const client = new QueryClient();
     const store = await import("@/lib/stores/taskRun");
     const ui = await import("@/lib/stores/ui");
     const shells = await import("@/features/terminal/session-shells");
@@ -632,27 +636,20 @@ describe("TaskRunView when the terminal view's chunk fails to load", () => {
       if (!run) throw new Error("no run");
       return store.taskPtyId(run);
     };
-    const s = {
-      id: "dock-shared",
-      worktreePath: `${ROOT}/dock-shared`,
-      isolation: "worktree",
-    } as AgentSession;
-    function Dock() {
-      const t = useSessionTerminal(s);
+    const s = summary("shared", {
+      workspace: { ...CHECKOUT, path: `${ROOT}/shared` },
+    });
+    act(() => agent.useAgentStore.setState({ summaries: { [s.id]: s } }));
+    function Session() {
       return (
-        <div data-testid="dock">
-          <button type="button" onClick={t.toggleTerminal}>
-            Toggle terminal
-          </button>
-          <FreshDock
-            session={s}
-            open={t.terminalOpen}
-            onOpenChange={t.setTerminalOpen}
-            launch={t.launch}
-            onRestart={t.restartTerminal}
-            onStop={t.stopTerminal}
-          />
-        </div>
+        <QueryClientProvider client={client}>
+          <div data-testid="session">
+            <button type="button" onClick={() => openTerminal(s.id)}>
+              Open terminal
+            </button>
+            <TerminalPane sessionId={s.id} />
+          </div>
+        </QueryClientProvider>
       );
     }
     const teardown = async () => {
@@ -671,7 +668,7 @@ describe("TaskRunView when the terminal view's chunk fails to load", () => {
       for (const id of reg.terminalSessionsUnder(ROOT))
         reg.cancelTerminalFocus(id);
     };
-    return { FreshView, Dock, ui, reg, startTask, cancelAllFocus, teardown };
+    return { FreshView, Session, ui, startTask, cancelAllFocus, teardown };
   }
 
   it("a focused Retry in the pane hands its focus to the terminal", async () => {
@@ -691,20 +688,20 @@ describe("TaskRunView when the terminal view's chunk fails to load", () => {
     await teardown();
   });
 
-  it("a focused Retry in the dock hands its focus to the terminal", async () => {
-    const { Dock, cancelAllFocus, teardown } = await freshHosts(1);
-    render(<Dock />);
-    fireEvent.click(screen.getByRole("button", { name: "Toggle terminal" }));
+  it("a focused Retry in an agent session's pane hands its focus to the terminal", async () => {
+    const { Session, cancelAllFocus, teardown } = await freshHosts(1);
+    render(<Session />);
+    fireEvent.click(screen.getByRole("button", { name: "Open terminal" }));
     const retry = await screen.findByRole("button", { name: "Retry" });
     cancelAllFocus();
 
     retry.focus();
     fireEvent.click(retry);
-    const dock = screen.getByTestId("dock");
-    await waitFor(() => expect(dock.querySelector(".xterm")).not.toBeNull());
+    const host = screen.getByTestId("session");
+    await waitFor(() => expect(host.querySelector(".xterm")).not.toBeNull());
     await waitFor(() =>
       expect(document.activeElement?.closest(".xterm")).toBe(
-        dock.querySelector(".xterm"),
+        host.querySelector(".xterm"),
       ),
     );
     await teardown();
@@ -763,29 +760,29 @@ describe("TaskRunView when the terminal view's chunk fails to load", () => {
   });
 
   it("a Retry in one host mounts the terminal in every host showing the failure", async () => {
-    const { FreshView, Dock, startTask, teardown } = await freshHosts(1);
+    const { FreshView, Session, startTask, teardown } = await freshHosts(1);
     await startTask();
     const { container } = render(
       <>
         <FreshView />
-        <Dock />
+        <Session />
       </>,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Toggle terminal" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open terminal" }));
     await waitFor(() =>
       expect(screen.getAllByRole("button", { name: "Retry" })).toHaveLength(2),
     );
-    const dock = screen.getByTestId("dock");
+    const host = screen.getByTestId("session");
     const [paneRetry] = screen
       .getAllByRole("button", { name: "Retry" })
-      .filter((b) => !dock.contains(b));
+      .filter((b) => !host.contains(b));
     if (!paneRetry) throw new Error("no Retry in the pane");
 
     fireEvent.click(paneRetry);
     await waitFor(() =>
       expect(container.querySelectorAll(".xterm")).toHaveLength(2),
     );
-    expect(dock.querySelector(".xterm")).not.toBeNull();
+    expect(host.querySelector(".xterm")).not.toBeNull();
     expect(screen.queryByRole("button", { name: /Retry/ })).toBeNull();
     await teardown();
   });

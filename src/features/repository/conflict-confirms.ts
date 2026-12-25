@@ -1,7 +1,8 @@
 /**
- * The one wording for staging a conflicted file that may still carry conflict
- * markers. Mark resolved and every generic stage route (row button, menus,
- * Stage all, palette) ask through it, so no route poses a different question.
+ * The prompts on the way out of a conflict. The banner's Continue asks before it
+ * skips a cherry-pick with nothing staged. Mark resolved and every generic stage
+ * route (row button, menus, Stage all, palette) ask before they stage a conflicted
+ * file that may still carry conflict markers, so no route poses a different question.
  * Import-free: `scripts/conflict-confirms.test.mjs` loads it under Node's type
  * stripping. Prompts go through `useConfirm.getState().ask(...)`.
  */
@@ -106,5 +107,57 @@ export function markerStagePrompt(flags: MarkerFlag[], bulk: boolean) {
     body: clauses.join(" "),
     confirmLabel: "Stage anyway",
     confirmVariant: "destructive" as const,
+  };
+}
+
+/** Each path's base name, or for paths that share one, as many of the folders above
+ *  it as tell them apart. */
+function distinctNames(paths: string[]): string[] {
+  // A trailing slash stays with its name: git lists an untracked folder as `dir/`.
+  const split = paths.map((path) => path.split(/\/(?=.)/));
+  const tail = (parts: string[], depth: number) =>
+    parts.slice(-depth).join("/");
+  return split.map((parts, i) => {
+    let depth = 1;
+    while (
+      depth < parts.length &&
+      split.some(
+        (other, j) => j !== i && tail(other, depth) === tail(parts, depth),
+      )
+    )
+      depth += 1;
+    return tail(parts, depth);
+  });
+}
+
+/** "a", "a and b", "a, b and c". */
+function listed(names: string[]): string {
+  return names.length > 1
+    ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`
+    : names[0];
+}
+
+/** Asked before Continue skips a pick with nothing staged. Git can't tell a side kept
+ *  on purpose from a resolution that was never staged, so the prompt names the files
+ *  that could hold one; empty `paths` = they couldn't be read. */
+export function skipPickPrompt(paths: string[]) {
+  // Git lists an untracked folder as one entry, `dir/`, whatever it holds.
+  const noun = paths.some((path) => path.endsWith("/"))
+    ? "files or folders"
+    : "files";
+  const which =
+    paths.length <= 3
+      ? listed(distinctNames(paths))
+      : `${paths.length} ${noun}`;
+  const stageFirst =
+    paths.length === 0
+      ? "If you have unstaged changes that belong to this cherry-pick, go back and stage them first."
+      : `If the changes in ${which} belong to this cherry-pick, go back and stage them first.`;
+  return {
+    title: "Skip the cherry-pick?",
+    body: `Nothing is staged, so there's nothing to commit. ${stageFirst} If you skip it, your files stay as they are, but the original commit's message and author aren't used.`,
+    confirmLabel: "Skip cherry-pick",
+    confirmVariant: "default" as const,
+    cancelLabel: "Go back",
   };
 }

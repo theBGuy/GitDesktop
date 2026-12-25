@@ -22,8 +22,10 @@
 // legitimate `selectIssue(null)`: the issue view's four in-view opens of
 // another issue (`open` in `IssueSubIssues` and in `IssueRelationships`,
 // IssueRelations.tsx; `open` in `IssueLinksSection`, RemoteIssueViewParts.tsx;
-// `openRef`, RemoteIssueView.tsx), the issue that opens after a create or
-// promote (`openCreatedIssue`, CreateIssueDialog.tsx; CreateLocalIssueDialog;
+// `openRef` in `useTimelineReferences`, useTimelineReferences.ts, which both
+// timelines share and which arms through the `openIssue` navigator), the issue
+// that opens after a create or promote (`openCreatedIssue`,
+// CreateIssueDialog.tsx; CreateLocalIssueDialog;
 // `promoteForge`, PromoteLocalIssueDialog.tsx), the pull request that opens
 // after a local create or a promote (CreateLocalPrDialog; `promote`,
 // PromoteLocalPrDialog.tsx), and the Jira issue opened from outside the list
@@ -248,7 +250,8 @@ function functionBody(text, name) {
 
 const RELATIONS = "src/features/issues/IssueRelations.tsx";
 const PARTS = "src/features/issues/RemoteIssueViewParts.tsx";
-const VIEW = "src/features/issues/RemoteIssueView.tsx";
+const TIMELINE_REFERENCES =
+  "src/features/conversations/useTimelineReferences.ts";
 const CREATE_ISSUE = "src/features/issues/CreateIssueDialog.tsx";
 const CREATE_LOCAL_ISSUE = "src/features/issues/CreateLocalIssueDialog.tsx";
 const PROMOTE_ISSUE = "src/features/issues/PromoteLocalIssueDialog.tsx";
@@ -269,7 +272,11 @@ const SITES = [
   [RELATIONS, ["IssueSubIssues", "open"], ISSUE_PAIR],
   [RELATIONS, ["IssueRelationships", "open"], ISSUE_PAIR],
   [PARTS, ["IssueLinksSection", "open"], ISSUE_PAIR],
-  [VIEW, ["openRef"], ISSUE_PAIR],
+  [
+    TIMELINE_REFERENCES,
+    ["useTimelineReferences", "openRef"],
+    { arm: "openIssue", plain: "selectIssue" },
+  ],
   [CREATE_ISSUE, ["CreateIssueDialog", "openCreatedIssue"], ISSUE_PAIR],
   [CREATE_LOCAL_ISSUE, ["CreateLocalIssueDialog"], ISSUE_PAIR],
   [PROMOTE_ISSUE, ["PromoteLocalIssueDialog", "promoteForge"], ISSUE_PAIR],

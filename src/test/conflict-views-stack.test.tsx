@@ -2,9 +2,16 @@
 // DOM order of both conflict views; the layouts themselves are verified in the
 // running app.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRef, type ReactNode } from "react";
+import { toast } from "sonner";
 import {
   afterAll,
   afterEach,
@@ -13,6 +20,7 @@ import {
   expect,
   it,
   type Mock,
+  onTestFinished,
   vi,
 } from "vitest";
 import { revealElement } from "@/features/find/find-dom";
@@ -29,17 +37,23 @@ import {
 import { ResolveConflictsView } from "@/features/pulls/ResolveConflictsView";
 import { ResolveRemotePrView } from "@/features/pulls/ResolveRemotePrView";
 import { aiExcludePatterns } from "@/lib/ai/ignore";
-import { getSecret, readRepoInstructions } from "@/lib/git/api";
+import {
+  getSecret,
+  gitAbortRemotePrResolve,
+  readRepoInstructions,
+} from "@/lib/git/api";
 import {
   type ConflictSides,
   conflictSides,
   diffContents,
 } from "@/lib/git/conflict";
 import type { RepoStatus } from "@/lib/git/types";
+import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import type { LocalPr } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
+import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
@@ -59,11 +73,16 @@ type StatusRead = {
 
 let statusRead: StatusRead;
 
-// The finish and discard hooks stay real: no test here presses them, so none
-// reaches the backend.
+// Finish & push is a stub, since the real one pushes; the other hooks stay real, and
+// only the remote view's Discard is pressed here, over a mocked command.
+const finishResolve = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/git/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/queries")>()),
   useRepoStatus: () => statusRead,
+  useFinishRemotePrResolve: () => ({
+    mutateAsync: finishResolve,
+    isPending: false,
+  }),
 }));
 vi.mock("@/lib/settings/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/queries")>()),
@@ -87,6 +106,7 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   getSecret: vi.fn(),
+  gitAbortRemotePrResolve: vi.fn(),
   readRepoInstructions: vi.fn(),
 }));
 vi.mock("@/lib/git/conflict", async (importOriginal) => ({
@@ -238,6 +258,7 @@ const VIEWS: Record<
   remote: () => (
     <ResolveRemotePrView
       repoPath={REPO}
+      number={7}
       head={LONG_BRANCH}
       base="main"
       worktreePath={WT}
@@ -1091,4 +1112,85 @@ describe("a jump in the conflict editor", () => {
     expect(document.activeElement).toBe(headers[0]);
     expect(revealElement).not.toHaveBeenCalled();
   });
+});
+
+describe("a remote resolution that settles", () => {
+  /** Presses `button`, leaves when `away`, then lets the command settle. */
+  async function run(
+    button: "Finish & push" | "Discard",
+    away: boolean,
+    error?: unknown,
+  ) {
+    statusRead = statusOf([]);
+    let settle!: () => void;
+    const answer = new Promise<never>((resolve, reject) => {
+      const pushed = { status: "pushed" } as unknown as never;
+      settle = () => (error === undefined ? resolve(pushed) : reject(error));
+    });
+    const command =
+      button === "Discard" ? vi.mocked(gitAbortRemotePrResolve) : finishResolve;
+    command.mockReturnValue(answer);
+    const realAsk = useConfirm.getState().ask;
+    useConfirm.setState({ ask: vi.fn(async () => true) });
+    renderView("remote");
+    await userEvent.click(screen.getByRole("button", { name: button }));
+    await waitFor(() => expect(command).toHaveBeenCalledTimes(1));
+    if (away) act(() => useUiStore.setState({ repoPath: "C:/other" }));
+    await act(async () => settle());
+    useConfirm.setState({ ask: realAsk });
+  }
+
+  it.each([
+    ["Finish & push", false, `Conflicts resolved — pushed ${LONG_BRANCH}`],
+    [
+      "Finish & push",
+      true,
+      `Conflicts resolved in repo — pushed ${LONG_BRANCH}`,
+    ],
+    ["Discard", false, "Resolution discarded"],
+    ["Discard", true, "Resolution discarded in repo"],
+  ] as const)(
+    "%s with the user away: %s says %s",
+    async (button, away, line) => {
+      await run(button, away);
+      await waitFor(() =>
+        expect(vi.mocked(toast.success).mock.calls).toEqual([[line]]),
+      );
+    },
+  );
+
+  // Controls: drop a button's reason; red. Rank Finish's conflicts first; red.
+  it("a running discard holds every action with its reason", async () => {
+    vi.mocked(gitAbortRemotePrResolve).mockReturnValue(
+      new Promise(() => undefined),
+    );
+    const realAsk = useConfirm.getState().ask;
+    onTestFinished(() => useConfirm.setState({ ask: realAsk }));
+    useConfirm.setState({ ask: vi.fn(async () => true) });
+    renderView("remote");
+    const discard = screen.getByRole("button", { name: "Discard" });
+    await userEvent.click(discard);
+    await waitFor(() =>
+      expect(discard).toHaveAttribute("aria-disabled", "true"),
+    );
+    for (const name of ["Resolve all with AI", "Discard", "Finish & push"]) {
+      const held = screen.getByRole("button", { name });
+      expect(held).toHaveAttribute("aria-disabled", "true");
+      expect(held).not.toHaveAttribute("disabled");
+      expect(held).toHaveAccessibleDescription(ACT_PENDING_REASON);
+    }
+  });
+
+  it.each(["Finish & push", "Discard"] as const)(
+    "a failed %s notes the repository left",
+    async (button) => {
+      await run(button, true, { kind: "git", message: "boom" });
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+          expect.anything(),
+          expect.objectContaining({ description: "In repo" }),
+        ),
+      );
+    },
+  );
 });

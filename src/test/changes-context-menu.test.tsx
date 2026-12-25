@@ -15,7 +15,10 @@ import {
   type ChangesMenuActions,
   type FolderMenuCounts,
 } from "@/features/repository/ChangesContextMenu";
-import { deletedNothingToOpen } from "@/features/repository/open-changed-file";
+import {
+  deletedNothingToOpen,
+  workingFilePath,
+} from "@/features/repository/open-changed-file";
 import { copyText } from "@/lib/clipboard";
 import {
   getSecret,
@@ -234,6 +237,15 @@ it("poses as Windows before the reserved-name gates load", () => {
 });
 
 describe("single-file menu", () => {
+  it("a file's copied full path is the one the diff file menus build", async () => {
+    const { user, menu } = await openMenu({ target: row(modified) });
+    await user.click(item(menu, "Copy file path"));
+    expect(copyText).toHaveBeenCalledWith(
+      workingFilePath("C:\\repo", modified.path, isWindows),
+      "Path copied",
+    );
+  });
+
   it("F1: an unstaged modified file offers the full file menu", async () => {
     const { menu } = await openMenu({ target: row(modified) });
     expect(labels(menu)).toEqual([

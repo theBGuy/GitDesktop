@@ -13,8 +13,9 @@
 //!    immediately after `child`, in the scope that owns `child` until it is reaped; a
 //!    helper that needs the child borrows it while a guard is live.
 //! 2. Disarm only after a reap: once `child.wait()` returned Ok, whatever the exit
-//!    code. Every abandoned path (timeout, cancel, failed drain, failed wait, panic
-//!    unwind, dropped future) leaves the guard armed.
+//!    code. Every path that abandons an unreaped child (timeout, cancel, failed drain,
+//!    failed wait, panic unwind, dropped future) leaves the guard armed; a drain that
+//!    fails after the reap finds it already disarmed.
 //! 3. `kill_on_drop(true)` stays on every armed command: it covers the direct child
 //!    when arming failed.
 //! 4. A process the child spawns before the Windows job assignment lands does not join
@@ -63,8 +64,8 @@ impl TreeGuard {
     }
 
     /// Whether dropping this guard would kill a tree. False after a failed Windows arm.
-    // Its one production caller is agent.rs's `kill_process_tree`, which picks the job
-    // terminate or the `taskkill` fallback by it; tests call it on every platform.
+    // On Windows a caller that gets false walks the tree with `taskkill /T` itself, before
+    // the child is reaped; tests call it on every platform.
     #[cfg(any(windows, test))]
     pub(crate) fn is_armed(&self) -> bool {
         self.inner.is_some()
@@ -158,8 +159,8 @@ impl TreeJob {
     /// Consumes the guard, clearing the kill-on-close limit before its handle is
     /// closed. A child can leave legitimately detached descendants behind a command
     /// that SUCCEEDED (a background `gc --auto`), and those must outlive the guard.
-    /// Only a REAPED command disarms: every abandoned path (a timeout, a failed drain,
-    /// a failed wait) drops the guard still armed and takes the tree with it.
+    /// Only a REAPED command disarms: a path that abandons it unreaped (a timeout, a
+    /// failed drain, a failed wait) drops the guard still armed and takes the tree with it.
     ///
     /// A failure to clear leaks the handle instead of closing it: the kernel
     /// reclaims it at process exit, whereas closing a still-armed job would kill

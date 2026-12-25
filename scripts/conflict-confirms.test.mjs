@@ -3,14 +3,18 @@
 // titles itself after one file, and a file whose markers couldn't be read is
 // hedged ("possible", "any") rather than asserted, naming its refusal (binary,
 // too large) when the caller knows it, and a set of binary files alone asks
-// about the files as they are on disk, with no claim about markers.
+// about the files as they are on disk, with no claim about markers. Also pins the
+// prompt Continue asks before it skips a cherry-pick with nothing staged.
 //
 // The import reaches straight into `src/` under Node's type stripping, so
 // `conflict-confirms.ts` must stay free of runtime and aliased imports.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { markerStagePrompt } from "../src/features/repository/conflict-confirms.ts";
+import {
+  markerStagePrompt,
+  skipPickPrompt,
+} from "../src/features/repository/conflict-confirms.ts";
 
 const marked = (name) => ({ name, unchecked: false });
 const unchecked = (name) => ({ name, unchecked: true });
@@ -154,5 +158,60 @@ test("three flagged files are still named", () => {
   assert.ok(
     prompt.body.startsWith("a.ts, b.ts, c.ts still have conflict markers."),
     prompt.body,
+  );
+});
+
+const SKIP_LEAD = "Nothing is staged, so there's nothing to commit.";
+const SKIP_TAIL =
+  "If you skip it, your files stay as they are, but the original commit's message and author aren't used.";
+const stageFirst = (which) =>
+  `${SKIP_LEAD} If the changes in ${which} belong to this cherry-pick, go back and stage them first. ${SKIP_TAIL}`;
+
+test("the skip prompt names one file by its base name", () => {
+  assert.deepEqual(skipPickPrompt(["src/lib/a.txt"]), {
+    title: "Skip the cherry-pick?",
+    body: stageFirst("a.txt"),
+    confirmLabel: "Skip cherry-pick",
+    confirmVariant: "default",
+    cancelLabel: "Go back",
+  });
+});
+
+for (const [name, paths, which] of [
+  ["two files", ["a.txt", "src/b.txt"], "a.txt and b.txt"],
+  ["three files", ["a.txt", "b.txt", "c.txt"], "a.txt, b.txt and c.txt"],
+  ["four files as a count", ["a", "b", "c", "d"], "4 files"],
+  ["five files as a count", ["a", "b", "c", "d", "e"], "5 files"],
+  [
+    "a count that holds an untracked folder",
+    ["a", "b", "c", "new/"],
+    "4 files or folders",
+  ],
+  [
+    "twins by the folder that differs, the third file by its base name",
+    ["src/a/index.ts", "src/b/index.ts", "src/c.ts"],
+    "a/index.ts, b/index.ts and c.ts",
+  ],
+  [
+    "twins whose nearest folders match too",
+    ["x/lib/index.ts", "y/lib/index.ts"],
+    "x/lib/index.ts and y/lib/index.ts",
+  ],
+  [
+    "a twin at the repository's top",
+    ["index.ts", "src/index.ts"],
+    "index.ts and src/index.ts",
+  ],
+  ["an untracked folder", ["src/new/"], "new/"],
+]) {
+  test(`the skip prompt names ${name}`, () => {
+    assert.equal(skipPickPrompt(paths).body, stageFirst(which));
+  });
+}
+
+test("the skip prompt names no file when none could be read", () => {
+  assert.equal(
+    skipPickPrompt([]).body,
+    `${SKIP_LEAD} If you have unstaged changes that belong to this cherry-pick, go back and stage them first. ${SKIP_TAIL}`,
   );
 });

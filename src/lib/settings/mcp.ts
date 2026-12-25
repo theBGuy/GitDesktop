@@ -193,17 +193,6 @@ export function rehomeServerRepoKeys(
   return changed ? { servers: next, changed } : { servers, changed };
 }
 
-/** Whether an (agent, isolation) combination can run MCP servers at all.
- *  Claude / Copilot / opencode: BOTH host and container — each CLI auto-approves MCP
- *  tool calls non-interactively, and the container delivers the same config into the
- *  CLI's mounted home. Codex: container only — host `codex exec` cancels every MCP
- *  tool call (stdin EOF → "declined", an upstream limitation), while a container
- *  session bypasses approvals. Shared by the composer (gating) and the store. */
-export function mcpSupportedFor(agent: string, isContainer: boolean): boolean {
-  if (agent === "codex") return isContainer;
-  return agent === "claude" || agent === "copilot" || agent === "opencode";
-}
-
 /** Whether a specific server can run under `agent`. Codex's MCP config only takes
  *  local (stdio) servers cleanly (its remote support is bearer-token-only, not the
  *  arbitrary headers our http servers carry), so http servers aren't offered to it.

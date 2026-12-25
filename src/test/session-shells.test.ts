@@ -7,11 +7,9 @@ import {
   releaseFolder,
   restartSessionShell,
   runningTasksUnder,
-  setSessionShellOpen,
   shellPtyId,
   stopSessionShell,
   submoduleFolder,
-  toggleSessionShell,
   useSessionShellsStore,
 } from "@/features/terminal/session-shells";
 import {
@@ -152,12 +150,12 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-  // Focus is TerminalDock's to request, after the commit that shows the dock.
+  // Focus is the terminal pane's to request, after the commit that shows it.
   expect(requestTerminalFocus).not.toHaveBeenCalled();
 });
 
 describe("launchSessionShell", () => {
-  it("starts a host shell once with the start call and records it open", () => {
+  it("starts a host shell once with the start call and records it", () => {
     const s = host();
     launchSessionShell(s, []);
     const token = tokenOf(s.id);
@@ -169,7 +167,6 @@ describe("launchSessionShell", () => {
     });
     expect(shellOf(s.id)).toEqual({
       launch: { ports: [], token },
-      open: true,
       cwd: "C:/wt/feat",
     });
     expect(consumeShellFocusRequest(s.id)).toBe(true);
@@ -186,23 +183,13 @@ describe("launchSessionShell", () => {
     expect(shellOf(s.id)?.launch.ports).toEqual(["5173"]);
   });
 
-  it("a second launch only opens the dock", () => {
+  it("a second launch starts nothing and marks no focus", () => {
     const s = host();
     launchSessionShell(s, []);
     consumeShellFocusRequest(s.id);
-    setSessionShellOpen(s.id, false);
     launchSessionShell(s, ["9999"]);
     expect(startTerminalSession).toHaveBeenCalledTimes(1);
-    expect(shellOf(s.id)?.open).toBe(true);
     expect(shellOf(s.id)?.launch.ports).toEqual([]);
-    expect(consumeShellFocusRequest(s.id)).toBe(true);
-  });
-
-  it("a launch on an already open dock marks no focus", () => {
-    const s = host();
-    launchSessionShell(s, []);
-    consumeShellFocusRequest(s.id);
-    launchSessionShell(s, []);
     expect(consumeShellFocusRequest(s.id)).toBe(false);
   });
 
@@ -240,17 +227,8 @@ describe("restartSessionShell", () => {
       { kind: "container", cwd: "C:/wt/box", ports: ["5173"] },
     );
     expect(shellOf(s.id)?.launch.ports).toEqual(["5173"]);
-    expect(shellOf(s.id)?.open).toBe(true);
     expect(consumeShellFocusRequest(s.id)).toBe(true);
     expect(consumeShellFocusRequest(s.id)).toBe(false);
-  });
-
-  it("leaves a closed dock closed", () => {
-    const s = host();
-    launchSessionShell(s, []);
-    setSessionShellOpen(s.id, false);
-    restartSessionShell(s);
-    expect(shellOf(s.id)?.open).toBe(false);
   });
 
   it("does nothing without a record", () => {
@@ -282,71 +260,6 @@ describe("stopSessionShell", () => {
     stopSessionShell(s);
     await vi.waitFor(() => expect(toastError).toHaveBeenCalledWith(error));
     expect(shellOf(s.id)).toBeUndefined();
-  });
-});
-
-describe("toggleSessionShell", () => {
-  it("launches a host session's shell when it has none", () => {
-    const s = host();
-    toggleSessionShell(s);
-    expect(startTerminalSession).toHaveBeenCalledWith(
-      shellPtyId(s.id, tokenOf(s.id)),
-      { kind: "host", cwd: "C:/wt/feat", ports: [] },
-    );
-    expect(shellOf(s.id)?.open).toBe(true);
-  });
-
-  it("starts nothing for a container session without a record", () => {
-    const s = container();
-    toggleSessionShell(s);
-    expect(startTerminalSession).not.toHaveBeenCalled();
-    expect(shellOf(s.id)).toBeUndefined();
-  });
-
-  it("flips the dock once launched, marking focus only on open", () => {
-    const s = container();
-    launchSessionShell(s, []);
-    consumeShellFocusRequest(s.id);
-    toggleSessionShell(s);
-    expect(shellOf(s.id)?.open).toBe(false);
-    expect(consumeShellFocusRequest(s.id)).toBe(false);
-    toggleSessionShell(s);
-    expect(shellOf(s.id)?.open).toBe(true);
-    expect(consumeShellFocusRequest(s.id)).toBe(true);
-    expect(startTerminalSession).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("setSessionShellOpen and the focus mark", () => {
-  it("is a no-op without a record", () => {
-    const s = host();
-    setSessionShellOpen(s.id, true);
-    expect(shellOf(s.id)).toBeUndefined();
-    expect(consumeShellFocusRequest(s.id)).toBe(false);
-  });
-
-  it("marks closed→open once, never a same-value open, and clears on close", () => {
-    const s = host();
-    launchSessionShell(s, []);
-    consumeShellFocusRequest(s.id);
-    setSessionShellOpen(s.id, true);
-    expect(consumeShellFocusRequest(s.id)).toBe(false);
-
-    setSessionShellOpen(s.id, false);
-    setSessionShellOpen(s.id, true);
-    expect(consumeShellFocusRequest(s.id)).toBe(true);
-    expect(consumeShellFocusRequest(s.id)).toBe(false);
-
-    // A mark left unconsumed goes with the close.
-    setSessionShellOpen(s.id, false);
-    expect(consumeShellFocusRequest(s.id)).toBe(false);
-  });
-
-  it("a launch's mark goes with a close before any dock consumed it", () => {
-    const s = host();
-    launchSessionShell(s, []);
-    setSessionShellOpen(s.id, false);
-    expect(consumeShellFocusRequest(s.id)).toBe(false);
   });
 });
 

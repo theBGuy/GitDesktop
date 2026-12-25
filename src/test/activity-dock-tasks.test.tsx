@@ -48,6 +48,10 @@ const h = vi.hoisted(() => ({ reviews: [] as ReviewTask[] }));
 
 // The carry suite's mock set: git reads, settings and plugin stores, and the
 // dock's open claim without the app's repo-shell warm-up.
+// Its store reads the disk as soon as it loads.
+vi.mock("@/features/agent/agentNumber", () => ({
+  useAgentNumbers: { getState: () => ({ ensure: () => undefined }) },
+}));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   pathIsDir: vi.fn(async () => false),
@@ -77,9 +81,10 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
     "@/features/repository/open-claims"
   );
   const { useUiStore: store } = await import("@/lib/stores/ui");
+  const claims = createOpenClaims(() => store.getState().interactionEpoch);
   return {
-    claimRepoOpen: createOpenClaims(() => store.getState().interactionEpoch)
-      .claim,
+    claimRepoOpen: claims.claim,
+    reserveRepoOpenOrder: claims.reserveOrder,
   };
 });
 // The real task store runs; no process function may reach the PTY commands.

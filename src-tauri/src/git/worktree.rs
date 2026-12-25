@@ -2,7 +2,9 @@
 //! happens in an isolated branch checkout OUTSIDE the repo, so the user's working
 //! tree, index, and current branch are never touched no matter what the agent does.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
@@ -10,9 +12,10 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::error::{AppError, AppResult};
 use crate::git::branches::{
-    current_branch_name, delete_branch_ref_at, direct_tracking_target, full_object_id,
-    restore_upstream, RefDeleteAt, TrackedBy, UPSTREAM_WRITE_FAILED,
+    delete_branch_ref_at, direct_tracking_target, full_object_id, restore_upstream, RefDeleteAt,
+    TrackedBy, UPSTREAM_WRITE_FAILED,
 };
+use crate::git::commit::{or_landed, ExpectedLanding, LandedAs};
 use crate::git::runner::{
     acquire_repo_lock, acquire_repo_lock_unbounded, config_lock_busy, is_config_lock_contention,
     run_git, run_git_raw, run_git_raw_env, run_git_raw_input, run_git_worktree_admin,
@@ -33,6 +36,9 @@ pub struct WorktreeInfo {
     /// The commit the worktree was created from — the base for a session's
     /// cumulative `base..HEAD` diff. Resolved by `create`; empty from `list`.
     pub base: String,
+    /// What there is to say of the repository's hook, which failed after git had made it all.
+    #[serde(skip)]
+    pub hook_failed: Option<String>,
 }
 
 /// A worktree as shown in the **user-facing** worktree manager — richer than the
@@ -47,7 +53,9 @@ pub struct UserWorktree {
     pub branch: String,
     /// The worktree's HEAD commit sha (full).
     pub head: String,
-    /// The repo's main worktree (git always lists it first); undeletable.
+    /// The repo's main worktree (git always lists it first); undeletable. Its `path` names
+    /// the main checkout also where git lists the git folder instead (a submodule, a
+    /// separate git folder), and stays the git folder when no main checkout is known.
     pub is_main: bool,
     /// Detached HEAD — no branch checked out.
     pub is_detached: bool,
@@ -114,8 +122,13 @@ fn build_session_worktree_add_args<'a>(
     path: &'a str,
     base: &'a str,
 ) -> Vec<&'a str> {
-    vec!["worktree", "add", "--no-track", "-b", branch, path, base]
+    let add = ["worktree", "add", "--no-track", "-b", branch, path, base];
+    [&SEES_EDITS[..], &add].concat()
 }
+
+/// For a git that writes a session's index: with `core.ignoreStat` on it marks every file as one
+/// that never changes, and no look at the session's work would see an edit.
+const SEES_EDITS: [&str; 2] = ["-c", "core.ignoreStat=false"];
 
 /// The start point a new worktree branches from: trimmed, `HEAD` when absent or
 /// blank, and otherwise through the shared ref chokepoint before it reaches argv,
@@ -129,26 +142,227 @@ fn worktree_base_ref(base: Option<&str>) -> AppResult<&str> {
     Ok(base)
 }
 
-/// Creates a throwaway worktree off `base_ref` (default HEAD) on a fresh
-/// `gd/session/<id>` branch, under the app-data worktree root. Returns the new
-/// worktree's id/path/branch.
-#[tauri::command]
-pub async fn git_worktree_create(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    repo_path: String,
-    base_ref: Option<String>,
+/// Creates a session's worktree at `commit` on a fresh `gd/session/<id>` branch, under the
+/// app-data worktree root. A container's is `contained`: whoever made the commit, its
+/// checkout runs none of the hook files in it.
+pub(crate) async fn session_worktree_create(
+    app: &AppHandle,
+    state: &AppState,
+    repo_path: &str,
+    commit: &str,
+    contained: bool,
 ) -> AppResult<WorktreeInfo> {
-    let root = worktree_root(&app, &repo_path)?;
-    create_session_worktree(&state, &root, &repo_path, base_ref.as_deref()).await
+    let root = worktree_root(app, repo_path)?;
+    create_session_worktree(state, &root, repo_path, Some(commit), contained).await
 }
 
-/// The body of `git_worktree_create`, callable without an app handle.
+/// What a `worktree add` is about to make, read before it runs, so that a failed one is taken
+/// back without touching anything that was there. git takes back only what fails before its
+/// checkout ends: a failed hook or a timeout leaves the whole worktree, and any failure the
+/// branch of `-b`. The caller holds the repository's worktree-admin domain throughout.
+pub(crate) struct ToMake {
+    repo_path: String,
+    /// `None` = something stands there or is listed there already, or nobody can tell.
+    folder: Option<String>,
+    /// The branch and the commit it starts at; `None` = it is there already, or nobody can tell.
+    branch: Option<(String, String)>,
+}
+
+impl ToMake {
+    /// `new_branch`: the name and the start point of a `-b`.
+    pub(crate) async fn read(
+        repo_path: &str,
+        path: &str,
+        new_branch: Option<(&str, &str)>,
+    ) -> Self {
+        use crate::git::container_worktree::is_gone;
+        let folder = resolve_worktree_path(repo_path, path);
+        // An entry whose folder is gone, on a drive that isn't connected say, fails the add too.
+        let is_new = is_gone(Path::new(&folder))
+            && list_worktree_records(repo_path).await.is_ok_and(|all| {
+                let there = spelled_out(&folder);
+                all.iter().all(|one| spelled_out(&one.path) != there)
+            });
+        let mut branch = None;
+        if let Some((name, start)) = new_branch {
+            let at = format!("{start}^{{commit}}");
+            let read = ["rev-parse", "--verify", "--quiet", at.as_str()];
+            let read = run_git(Some(repo_path), &read, DEFAULT_TIMEOUT).await;
+            if let (Ok(at), TipRead::Absent) = (read, read_branch_tip(repo_path, name).await) {
+                branch = Some((name.to_string(), at.stdout_lossy().trim().to_string()));
+            }
+        }
+        Self {
+            repo_path: repo_path.to_string(),
+            folder: is_new.then_some(folder),
+            branch,
+        }
+    }
+
+    /// Whether the add that failed made the whole worktree, on `branch` at `tip`: git runs the
+    /// `post-checkout` hook last, once every file is there and the entry is no longer locked.
+    async fn is_whole(&self, branch: &str, tip: &str) -> bool {
+        let Some(folder) = &self.folder else {
+            return false;
+        };
+        let there = spelled_out(folder);
+        let is_made = |one: &WorktreeRecord| {
+            spelled_out(&one.path) == there
+                && one.locked.is_none()
+                && one.prunable.is_none()
+                && one.branch_name() == branch
+                && one.head.as_deref() == Some(tip)
+        };
+        let listed = list_worktree_records(&self.repo_path).await;
+        if !listed.is_ok_and(|all| all.iter().any(is_made)) {
+            return false;
+        }
+        // Against the commit, since an index that was never written misses no file.
+        let missing = [
+            "diff",
+            "--no-ext-diff",
+            "--no-renames",
+            "--name-only",
+            "--diff-filter=D",
+            "HEAD",
+            "--",
+        ];
+        let missing = run_git(Some(folder), &missing, DEFAULT_TIMEOUT).await;
+        missing.is_ok_and(|out| out.stdout.is_empty())
+    }
+
+    /// Takes back the folder, its entry and the branch, which stays when it left its start.
+    /// Gives `error`, which says so when the folder couldn't be deleted.
+    pub(crate) async fn take_back(self, state: &AppState, error: AppError) -> AppError {
+        let error = self.take_folder_back(error).await;
+        if let Some((name, start)) = &self.branch {
+            // Read by its exact name: another one in a different letter case can be the user's.
+            if read_branch_tip(&self.repo_path, name).await == TipRead::Present(start.clone()) {
+                let _ = delete_branch_ref_at(state, &self.repo_path, name, start).await;
+            }
+        }
+        error
+    }
+
+    /// [`Self::take_back`] for an add without a branch of its own.
+    pub(crate) async fn take_folder_back(&self, error: AppError) -> AppError {
+        use crate::git::container_worktree::is_gone;
+        let Some(folder) = &self.folder else {
+            return error;
+        };
+        // What a killed hook started can hold a file for a moment longer.
+        for wait_ms in [0, 200, 600, 1_500] {
+            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+            let target = folder.clone();
+            // Not by git, which doesn't get past every link a hook's install leaves on Windows.
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(target)).await;
+            if is_gone(Path::new(folder)) {
+                break;
+            }
+        }
+        // Forced twice: git keeps the entry locked until an add ends, and no prune drops it.
+        let entry = ["worktree", "remove", "--force", "--force", folder];
+        let _ = run_git_raw(Some(&self.repo_path), &entry, WORKTREE_OP_TIMEOUT).await;
+        if is_gone(Path::new(folder)) {
+            return error;
+        }
+        // Git removes no entry whose folder lost its `.git`, and prunes none that is locked.
+        for args in [&["worktree", "unlock", folder][..], &["worktree", "prune"]] {
+            let _ = run_git_raw(Some(&self.repo_path), args, DEFAULT_TIMEOUT).await;
+        }
+        AppError::Command(format!(
+            "{error}\nThe worktree made for it is still at {folder}."
+        ))
+    }
+}
+
+/// A folder's path for comparing it with git's own list.
+fn spelled_out(path: &str) -> String {
+    normalize_wt_path(&crate::git::container_worktree::resolved(Path::new(path)))
+}
+
+/// Runs `args`, a `worktree add` of `path` that the app makes for itself, and takes back what a
+/// failed one made. Never for a worktree the user asked for: that one stays, or nobody whose
+/// `post-checkout` hook always fails could make any.
+pub(crate) async fn add_own_worktree(
+    state: &AppState,
+    repo_path: &str,
+    path: &str,
+    args: &[&str],
+    new_branch: Option<(&str, &str)>,
+) -> AppResult<()> {
+    let domain = state.worktree_admin_lock(repo_path).await;
+    let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a worktree operation").await?;
+    let to_make = ToMake::read(repo_path, path, new_branch).await;
+    match run_git(Some(repo_path), args, WORKTREE_OP_TIMEOUT).await {
+        Ok(_) => Ok(()),
+        Err(error) => Err(to_make.take_back(state, error).await),
+    }
+}
+
+/// [`add_own_worktree`] for a session's worktree on `branch`, new at `start` or there already.
+/// One that git made wholly is used although the hook after it failed, or a hook that always
+/// fails would let nobody work. The answer = what to say of that hook.
+pub(crate) async fn add_session_worktree(
+    state: &AppState,
+    repo_path: &str,
+    path: &str,
+    args: &[&str],
+    branch: &str,
+    start: Option<&str>,
+) -> AppResult<Option<String>> {
+    let domain = state.worktree_admin_lock(repo_path).await;
+    let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a worktree operation").await?;
+    let new_branch = start.map(|start| (branch, start));
+    let to_make = ToMake::read(repo_path, path, new_branch).await;
+    let tip = match (&to_make.branch, start) {
+        (Some((_, start)), _) => TipRead::Present(start.clone()),
+        (None, Some(_)) => TipRead::Unreadable,
+        (None, None) => read_branch_tip(repo_path, branch).await,
+    };
+    let Err(error) = run_git(Some(repo_path), args, WORKTREE_OP_TIMEOUT).await else {
+        return Ok(None);
+    };
+    match tip {
+        TipRead::Present(tip) if to_make.is_whole(branch, &tip).await => {
+            Ok(Some(hook_failure(&error)))
+        }
+        _ => Err(to_make.take_back(state, error).await),
+    }
+}
+
+/// The hook's first line, which stands behind the one git begins with.
+fn hook_failure(error: &AppError) -> String {
+    let said = match error {
+        AppError::Timeout(_) => "it took too long".to_string(),
+        AppError::Git { code, stderr } => {
+            let mut lines = stderr.lines().map(str::trim);
+            let first =
+                lines.find(|line| !line.is_empty() && !line.starts_with("Preparing worktree ("));
+            first.map_or_else(|| format!("exit code {code}"), str::to_string)
+        }
+        other => other.to_string(),
+    };
+    format!("The repository's post-checkout hook failed: {said}")
+}
+
+/// Counts the folder a container session gets as a container's before git makes it.
+fn count_as_contained(path: &str, repo_path: &str) {
+    use crate::git::container_worktree::{count_known, LoggedSession};
+    count_known(&[LoggedSession {
+        worktree: path.to_string(),
+        repo: repo_path.to_string(),
+        container: true,
+    }]);
+}
+
+/// The body of [`session_worktree_create`], callable without an app handle.
 pub(crate) async fn create_session_worktree(
     state: &AppState,
     root: &Path,
     repo_path: &str,
     base_ref: Option<&str>,
+    contained: bool,
 ) -> AppResult<WorktreeInfo> {
     let base = worktree_base_ref(base_ref)?;
     let id = new_session_id();
@@ -156,22 +370,37 @@ pub(crate) async fn create_session_worktree(
     std::fs::create_dir_all(root)?;
     let path = root.join(&id);
     let path_str = path.to_string_lossy().into_owned();
-    run_git_worktree_admin(
-        state,
-        repo_path,
-        &build_session_worktree_add_args(&branch, &path_str, base),
-        WORKTREE_OP_TIMEOUT,
-    )
-    .await?;
+    if contained {
+        count_as_contained(&path_str, repo_path);
+    }
+    let args = build_session_worktree_add_args(&branch, &path_str, base);
+    let added = add_session_worktree(state, repo_path, &path_str, &args, &branch, Some(base));
+    let hook_failed = match added.await {
+        Ok(hook_failed) => hook_failed,
+        Err(error) => {
+            forget_session(&path_str).await;
+            return Err(error);
+        }
+    };
     record_session(&path_str, repo_path).await;
     // The fresh worktree's HEAD is exactly the base commit (no turns yet); record
     // it so the session diff can show the cumulative `base..HEAD` across turns.
-    let head = run_git(Some(&path_str), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
+    let head = match run_git(Some(&path_str), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await {
+        Ok(head) => head,
+        Err(error) => {
+            // No session comes of it, so nothing else would ever remove it.
+            let made = Some(branch);
+            let _ = remove_worktree(state, repo_path, &path_str, made, true, None).await;
+            forget_session(&path_str).await;
+            return Err(error);
+        }
+    };
     Ok(WorktreeInfo {
         id,
         path: path_str,
         branch,
         base: head.stdout_lossy().trim().to_string(),
+        hook_failed,
     })
 }
 
@@ -256,7 +485,14 @@ async fn list_user_worktrees_impl(
     if prune {
         prune_worktrees_if_free(state, repo_path).await;
     }
-    let raw = list_worktree_records(repo_path).await?;
+    let mut raw = list_worktree_records(repo_path).await?;
+    if let Some(main) = raw.first_mut() {
+        if !main.bare && holds_no_git_entry(&main.path) {
+            if let Some(checkout) = main_checkout(repo_path, &main.path).await {
+                main.path = checkout;
+            }
+        }
+    }
 
     let user = raw
         .into_iter()
@@ -282,9 +518,41 @@ async fn list_user_worktrees_impl(
     Ok(user)
 }
 
+/// Whether `folder` provably has no `.git`. Any other answer about it, an unreadable one
+/// included, is no proof.
+fn holds_no_git_entry(folder: &str) -> bool {
+    std::fs::symlink_metadata(Path::new(folder).join(".git"))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The main checkout of the repository in `git_folder`, as git spells it: the one the folder
+/// itself names (a submodule), else the one at `repo_path`, since a separate git folder names
+/// none. It counts only when its OWN git dir is `git_folder`: a wrong `core.worktree` can name
+/// any folder, a linked worktree of the same repository included. A failed run names none.
+async fn main_checkout(repo_path: &str, git_folder: &str) -> Option<String> {
+    for asked in [git_folder, repo_path] {
+        let top = ["rev-parse", "--show-toplevel"];
+        let Ok(top) = run_git(Some(asked), &top, DEFAULT_TIMEOUT).await else {
+            continue;
+        };
+        let top = stdout_path(&top.stdout_lossy()).to_string();
+        if !Path::new(&top).is_dir() {
+            continue;
+        }
+        let own = ["rev-parse", "--absolute-git-dir"];
+        let Ok(own) = run_git(Some(&top), &own, DEFAULT_TIMEOUT).await else {
+            continue;
+        };
+        if same_checkout(stdout_path(&own.stdout_lossy()), git_folder) {
+            return Some(top);
+        }
+    }
+    None
+}
+
 /// Creates a **user** worktree at `path`. With `new_branch`, branches `branch` off
 /// `base_ref` (default HEAD) and checks it out (`worktree add -b`); otherwise checks
-/// out the EXISTING `branch`. Distinct from `git_worktree_create`, which makes
+/// out the EXISTING `branch`. Distinct from [`session_worktree_create`], which makes
 /// app-internal `gd/session/*` worktrees under app-data. Never `--force`s: a branch
 /// already checked out elsewhere fails loudly with git's own message.
 #[tauri::command]
@@ -505,7 +773,11 @@ pub async fn git_worktree_unlock(
 }
 
 /// The body of `git_worktree_unlock`, callable without a Tauri `State`.
-async fn unlock_worktree(state: &AppState, repo_path: &str, path: &str) -> AppResult<()> {
+pub(crate) async fn unlock_worktree(
+    state: &AppState,
+    repo_path: &str,
+    path: &str,
+) -> AppResult<()> {
     let path = listed_worktree_path_arg(path)?;
     run_git_worktree_admin(
         state,
@@ -680,8 +952,7 @@ pub struct WorktreeTipMoved {
 /// Removes a session worktree and (when given) deletes its branch. `force` is
 /// needed to drop a worktree with uncommitted changes (a discarded session
 /// whose output was never committed) or a locked one. `expected_branch_tip` pins the
-/// branch: removal and delete run only while it still points there. `spare_files`: see
-/// [`remove_worktree_sparing`].
+/// branch: removal and delete run only while it still points there.
 #[tauri::command]
 pub async fn git_worktree_remove(
     state: State<'_, AppState>,
@@ -690,22 +961,19 @@ pub async fn git_worktree_remove(
     branch: Option<String>,
     force: bool,
     expected_branch_tip: Option<String>,
-    spare_files: Option<bool>,
 ) -> AppResult<WorktreeRemoveOutcome> {
-    remove_worktree_sparing(
+    remove_worktree(
         &state,
         &repo_path,
         &path,
         branch,
         force,
         expected_branch_tip,
-        spare_files.unwrap_or(false),
     )
     .await
 }
 
-/// [`remove_worktree_sparing`] with `spare_files` off.
-#[cfg(test)]
+/// The body of `git_worktree_remove`, callable without a Tauri `State`.
 pub(crate) async fn remove_worktree(
     state: &AppState,
     repo_path: &str,
@@ -714,35 +982,158 @@ pub(crate) async fn remove_worktree(
     force: bool,
     expected_branch_tip: Option<String>,
 ) -> AppResult<WorktreeRemoveOutcome> {
-    remove_worktree_sparing(
+    remove_worktree_after(
         state,
         repo_path,
         path,
         branch,
         force,
         expected_branch_tip,
-        false,
+        None,
     )
     .await
 }
 
-fn folder_not_removed(path: &str, e: &std::io::Error) -> AppError {
-    AppError::Command(format!(
-        "Couldn't remove the worktree at {path}: {e}. Close any program using that folder (editor, terminal, file watcher) and try again."
-    ))
+/// A caller's own check of a worktree that is about to be removed. It runs under the admin lock,
+/// so it must take none that a removal or a repair takes.
+pub(crate) type LastLook<'a> = Pin<Box<dyn Future<Output = AppResult<()>> + Send + 'a>>;
+
+/// What a removal does for a caller that answers for the folder.
+pub(crate) struct Answered<'a> {
+    pub(crate) last_look: LastLook<'a>,
+    /// A folder that git couldn't delete is left to the caller.
+    pub(crate) leaves_rest: bool,
 }
 
-/// The body of `git_worktree_remove`, callable without a Tauri `State`. With
-/// `spare_files`, an unforced call that finds the worktree already unregistered once it
-/// holds the lock deletes its folder only when that holds no file, and refuses otherwise.
-async fn remove_worktree_sparing(
+async fn folder_not_removed(path: &str, e: std::io::Error) -> AppError {
+    let way_out = match is_about_rights(&e) {
+        true => "",
+        false => {
+            " Close any program using that folder (editor, terminal, file watcher) and try again."
+        }
+    };
+    let why = format!("Couldn't remove the worktree at {path}: {e}.{way_out}");
+    // A large tree takes a while to look through.
+    let root = PathBuf::from(path);
+    let looking = tokio::task::spawn_blocking(move || no_access(&root, &e));
+    let no_access = looking.await.ok().flatten();
+    no_access.unwrap_or(AppError::Command(why))
+}
+
+/// Whether a delete failed over what this user may do, which closing a program doesn't end. Never
+/// on Windows, which says the same of a file that is in use.
+pub(crate) fn is_about_rights(e: &std::io::Error) -> bool {
+    cfg!(unix) && e.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// The error for a delete in `root` that failed with `e`, when the rights to a folder in there
+/// are why. `None` also when something else is, such as a locked file: the system's words say more
+/// then.
+#[cfg(unix)]
+pub(crate) fn no_access(root: &Path, e: &std::io::Error) -> Option<AppError> {
+    if !is_about_rights(e) {
+        return None;
+    }
+    let folder = shut_folder(root)?;
+    let below = folder.strip_prefix(root).unwrap_or(&folder);
+    let name = match below.as_os_str().is_empty() {
+        true => root,
+        false => below,
+    };
+    Some(AppError::Command(format!(
+        "GitDesktop isn't allowed to delete what is in {}. Give yourself access to it, then try again.",
+        crate::live::names::plain(&name.to_string_lossy())
+    )))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn no_access(_: &Path, _: &std::io::Error) -> Option<AppError> {
+    None
+}
+
+/// The first folder in `root` that this user can't read, or can't take anything out of although
+/// something is in it.
+#[cfg(unix)]
+fn shut_folder(root: &Path) -> Option<PathBuf> {
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let found = match std::fs::read_dir(&folder) {
+            Ok(found) => found,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Some(folder),
+            Err(_) => continue,
+        };
+        let mut is_empty = true;
+        for one in found.flatten() {
+            is_empty = false;
+            if one.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(one.path());
+            }
+        }
+        if !is_empty && !may_change(&folder) {
+            return Some(folder);
+        }
+    }
+    None
+}
+
+/// Gives this user's own folders in `root` back the right to change what is in them, before a
+/// delete is tried again: package managers take it away in hundreds of folders at once. Follows no
+/// link. Whether there was any.
+#[cfg(unix)]
+pub(crate) fn let_change(root: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    // SAFETY: it takes nothing and can't fail.
+    let me = unsafe { libc::geteuid() };
+    let mut itself = std::fs::OpenOptions::new();
+    itself.read(true);
+    itself.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let mut any = false;
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(open) = itself.open(&folder) else {
+            continue;
+        };
+        let shut = open.metadata().ok();
+        let shut = shut.filter(|there| there.uid() == me && there.mode() & 0o200 == 0);
+        if let Some(there) = shut {
+            let may = std::fs::Permissions::from_mode(there.mode() & 0o7777 | 0o200);
+            any |= open.set_permissions(may).is_ok();
+        }
+        for one in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            if one.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(one.path());
+            }
+        }
+    }
+    any
+}
+
+#[cfg(not(unix))]
+pub(crate) fn let_change(_: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn may_change(folder: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // SAFETY: `folder` is a NUL-ended string that outlives the call.
+    unsafe { libc::access(folder.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+/// `remove_worktree` for a caller that answers for the files in the folder: its last look runs
+/// once the removal holds the lock, which other removals can keep for minutes, and its error
+/// ends the call.
+pub(crate) async fn remove_worktree_after(
     state: &AppState,
     repo_path: &str,
     path: &str,
     branch: Option<String>,
     force: bool,
     expected_branch_tip: Option<String>,
-    spare_files: bool,
+    answered: Option<Answered<'_>>,
 ) -> AppResult<WorktreeRemoveOutcome> {
     let pin = expected_branch_tip
         .as_deref()
@@ -778,6 +1169,11 @@ async fn remove_worktree_sparing(
     // Nothing may error out of the wait: the removal IS the long operation.
     let domain = state.worktree_admin_lock(repo_path).await;
     let _guard = acquire_repo_lock_unbounded(&domain, "a worktree removal").await;
+    let mut leaves_rest = false;
+    if let Some(answered) = answered {
+        leaves_rest = answered.leaves_rest;
+        answered.last_look.await?;
+    }
 
     // The branch delete is decided from the tip read BEFORE the removal: the delete's
     // guards refuse a branch checked out in any worktree, and its compare-and-delete at
@@ -827,18 +1223,13 @@ async fn remove_worktree_sparing(
         Replaced::SetAside
     };
     let target = path.to_string();
-    tokio::task::spawn_blocking(move || restore_pointer(&target, replaced))
+    let restored = tokio::task::spawn_blocking(move || restore_pointer(&target, replaced))
         .await
-        .map_err(|e| AppError::Command(format!("Worktree removal task failed: {e}")))?
-        .map_err(|e| match e {
-            AppError::Io(e) => folder_not_removed(path, &e),
-            e => e,
-        })?;
-
-    // Read under the lock, before git runs: files in a folder whose worktree was already
-    // gone may be the user's. An unreadable registry removes nothing.
-    let sparing =
-        spare_files && !force && !lists_live(&list_worktree_records(repo_path).await?, path);
+        .map_err(|e| AppError::Command(format!("Worktree removal task failed: {e}")))?;
+    match restored {
+        Err(AppError::Io(e)) => return Err(folder_not_removed(path, e).await),
+        restored => restored?,
+    };
 
     // `git worktree remove` deletes the directory itself, but its recursive delete
     // mishandles Windows reparse points: a worktree with pnpm-installed deps
@@ -853,36 +1244,26 @@ async fn remove_worktree_sparing(
         // instead leaves the entry over a half-deleted directory, which
         // `worktree_is_registered` reports as unregistered so this fallback can finish
         // it. An unreadable registry counts as registered: never delete on a guess.
-        if worktree_is_registered(repo_path, path).await {
+        if worktree_is_registered(repo_path, path).await
+            || leaves_rest && Path::new(path).symlink_metadata().is_ok()
+        {
             return Err(git_err);
         }
         // Deleting a whole checkout runs for minutes on a large tree; keep it off the
         // async worker thread.
         let target = path.to_string();
-        let removed = tokio::task::spawn_blocking(move || {
-            if sparing && holds_file(Path::new(&target))? {
-                return Ok(false);
-            }
-            std::fs::remove_dir_all(target).map(|()| true)
-        })
-        .await
-        .map_err(|e| AppError::Command(format!("Worktree removal task failed: {e}")))?;
+        let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(target))
+            .await
+            .map_err(|e| AppError::Command(format!("Worktree removal task failed: {e}")))?;
         match removed {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(AppError::Command(format!(
-                    "Git has already removed this worktree, but there are still files in its \
-                     folder, {path}, so nothing was deleted. Move out what you need, delete the \
-                     folder, then try again."
-                )));
-            }
+            Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             // Removed despite an error partway (a child vanished under us) — good enough.
             Err(_) if !std::path::Path::new(path).exists() => {}
             // Still there — usually a file locked by another process (an editor, terminal, or
             // file watcher holding a handle in `node_modules`/`target`). Surface THAT cause
             // rather than git's stale "Invalid argument", so the message is actionable.
-            Err(e) => return Err(folder_not_removed(path, &e)),
+            Err(e) => return Err(folder_not_removed(path, e).await),
         }
         // Best-effort reconcile: a prune hiccup must never turn a successful removal
         // into a reported failure.
@@ -1435,6 +1816,23 @@ async fn delete_branch_if_unmoved(
     }
 }
 
+/// Deletes the branch of a session whose folder stays, by the rules of a removal: never one
+/// that a worktree has checked out.
+pub(crate) async fn delete_session_branch(
+    state: &AppState,
+    repo_path: &str,
+    branch: &str,
+) -> BranchCleanup {
+    match read_branch_tip(repo_path, branch).await {
+        TipRead::Present(tip) => {
+            let deleted = delete_branch_if_unmoved(state, repo_path, branch, &tip).await;
+            deleted.0
+        }
+        TipRead::Absent => BranchCleanup::NotRequested,
+        TipRead::Unreadable => BranchCleanup::SparedUnreadable,
+    }
+}
+
 /// Prunes stale worktree admin entries (a worktree whose directory was deleted
 /// out from under git, e.g. by an app crash). Safe to run on startup.
 #[tauri::command]
@@ -1443,228 +1841,165 @@ pub async fn git_worktree_prune(state: State<'_, AppState>, repo_path: String) -
     Ok(())
 }
 
-/// Stages everything (including untracked files) in a worktree and commits it,
-/// so an agent session's output becomes a clean, reviewable commit on its
-/// branch. Returns the new commit hash, or `None` when the agent changed
-/// nothing (no commit made). `expected_branch`: see `worktree_commit_all`.
-#[tauri::command]
-pub async fn git_worktree_commit_all(
-    state: State<'_, AppState>,
-    worktree_path: String,
-    message: String,
-    expected_branch: Option<String>,
-) -> AppResult<Option<String>> {
-    worktree_commit_all(&state, &worktree_path, &message, expected_branch.as_deref()).await
-}
-
-/// Whether a `status --porcelain` line leads with one of git's unmerged status pairs.
-fn is_unmerged_line(line: &str) -> bool {
-    matches!(
-        line.get(..3),
-        Some("DD " | "AU " | "UD " | "UA " | "DU " | "AA " | "UU ")
-    )
-}
-
-/// The operation stopped in `worktree_path`, during which git refuses a branch switch;
-/// `None` also when the state can't be read. A rebase first: its own steps leave the
-/// other markers too.
-async fn switch_blocker(worktree_path: &str) -> Option<&'static str> {
-    let op = crate::git::ops::op_state(worktree_path).await.ok()?;
+/// The operation that stands half way in a folder on the branch `on`, which git lets nobody
+/// switch away from. A rebase first: its steps leave the other marks too. `git am` leaves those
+/// of a rebase, on the branch.
+pub(crate) fn unfinished_operation(worktree_path: &str, on: Option<&str>) -> Option<&'static str> {
+    let git_folder = crate::git::ops::resolve_git_admin_dir(Path::new(worktree_path))?;
+    let state = crate::git::ops::op_state_at(&git_folder);
     [
-        (op.rebasing, "rebase"),
-        (op.merging, "merge"),
-        (op.cherry_picking, "cherry-pick"),
-        (op.reverting, "revert"),
+        (state.rebasing && on.is_none(), "rebase"),
+        (state.merging, "merge"),
+        (state.cherry_picking, "cherry-pick"),
+        (state.reverting, "revert"),
     ]
     .into_iter()
-    .find_map(|(stopped, name)| stopped.then_some(name))
+    .find_map(|(stands, name)| stands.then_some(name))
 }
 
-/// The refusal of a write whose HEAD isn't on `branch` (a short name), saying what
-/// didn't happen (`outcome`) and what to do after the switch (`retry`); `None` on it.
-async fn off_branch_refusal(
+/// Refuses to keep a session whose folder isn't on the session's own branch: only what that
+/// one holds is kept. `act` = what the user asked for, "keep" or "resume".
+pub(crate) async fn refuse_off_session_branch(
     worktree_path: &str,
     branch: &str,
-    outcome: &str,
-    retry: &str,
-) -> AppResult<Option<AppError>> {
-    let current = current_branch_name(worktree_path).await?;
-    if current.as_deref() == Some(branch) {
-        return Ok(None);
+    act: &str,
+) -> AppResult<()> {
+    let on = crate::git::branches::current_branch_name(worktree_path).await?;
+    if on.as_deref() == Some(branch) {
+        return Ok(());
     }
-    if let Some(op) = switch_blocker(worktree_path).await {
-        return Ok(Some(AppError::Command(format!(
-            "This session's worktree is in the middle of a {op}, so {outcome}. Finish or abort \
-             the {op} in a terminal, then {retry}."
-        ))));
-    }
-    Ok(Some(AppError::Command(match current {
-        Some(name) => format!(
-            "This session's worktree is on {name}, not on the session's own branch, so \
-             {outcome}. Switch it back to {branch}, then {retry}."
-        ),
-        // A plain switch would leave commits made here on no branch.
-        None => format!(
-            "This session's worktree isn't on the session's own branch, so {outcome}. If \
-             commits were made there, put them on a branch or bring them over first. Then \
-             switch it back to {branch} and {retry}."
-        ),
-    })))
-}
-
-/// The body of `git_worktree_commit_all`, callable without a Tauri `State`. With an
-/// `expected_branch` (a short name), a dirty worktree whose HEAD is anywhere else is
-/// refused with nothing staged; `None` commits wherever HEAD is.
-pub(crate) async fn worktree_commit_all(
-    state: &AppState,
-    worktree_path: &str,
-    message: &str,
-    expected_branch: Option<&str>,
-) -> AppResult<Option<String>> {
-    // One hold across the emptiness check → add → commit → HEAD read: otherwise a
-    // concurrent write lands between the check and `add -A` (sweeping files this
-    // commit never meant to carry), and the HEAD read can report someone else's commit
-    // as this one's. Lock-free runners only while held (see `run_git_mutating`).
-    // The WORKTREE's own working-tree domain, and unbounded: a session turn is
-    // background work that has to queue rather than fail the turn.
-    let domain = state.working_tree_lock(worktree_path).await;
-    let _guard = acquire_repo_lock_unbounded(&domain, "an agent session commit").await;
-
-    let status = run_git(
-        Some(worktree_path),
-        &["status", "--porcelain", "--untracked-files=normal"],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    let status = status.stdout_lossy();
-    if status.trim().is_empty() {
-        return Ok(None);
-    }
-    // `add -A` would mark conflicted files resolved with their markers in them, and the
-    // commit would then complete the merge. Ahead of the branch check: git refuses to
-    // switch branches over a conflict.
-    let unmerged = status.lines().filter(|l| is_unmerged_line(l)).count();
-    if unmerged > 0 {
-        let noun = if unmerged == 1 { "file" } else { "files" };
-        let way_out = match switch_blocker(worktree_path).await {
-            Some(op) => {
-                format!(" Finish or abort the {op} in a terminal, then send a message.")
-            }
-            None => String::new(),
-        };
-        return Err(AppError::Command(format!(
-            "Git still has unresolved conflicts in {unmerged} {noun}, so nothing was \
-             committed.{way_out}"
-        )));
-    }
-    if let Some(branch) = expected_branch {
-        let refusal = off_branch_refusal(
-            worktree_path,
-            branch,
-            "its edits weren't committed",
-            "send a message",
-        )
-        .await?;
-        if let Some(refusal) = refusal {
-            return Err(refusal);
+    let way_out = match unfinished_operation(worktree_path, on.as_deref()) {
+        Some(operation) => {
+            format!("It is in the middle of a {operation}: finish or cancel that first")
         }
-    }
-    run_git(Some(worktree_path), &["add", "-A"], DEFAULT_TIMEOUT).await?;
-    // Raw: a refusing `commit` writes its whole report to stdout and leaves
-    // stderr EMPTY (measured, git 2.51.1), which a stderr-only error renders as
-    // the bare "git exited with code 1".
-    let commit = run_git_raw(
-        Some(worktree_path),
-        &["commit", "-m", message],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    if commit.code != 0 {
-        return Err(AppError::Git {
-            code: commit.code,
-            stderr: commit.full_failure_text(),
-        });
-    }
-    let head = run_git(Some(worktree_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
-    Ok(Some(head.stdout_lossy().trim().to_string()))
+        None => "Switch it back".into(),
+    };
+    let on = on.map_or("no branch".to_string(), |on| format!("the branch {on}"));
+    Err(AppError::Command(format!(
+        "This session's folder is on {on}, not on {branch}. {way_out}, then {act} it."
+    )))
 }
 
-/// Collapses all of a session branch's per-turn commits since `base` into one
-/// commit with `message` (soft-reset to base, then re-commit the combined
-/// tree). Returns `false` when HEAD is already at `base` (nothing to squash).
-/// Used by "Keep" to turn the turn-by-turn checkpoints into a clean single
-/// commit before the branch becomes a PR. `expected_branch`: see `worktree_squash`.
-#[tauri::command]
-pub async fn git_worktree_squash(
-    state: State<'_, AppState>,
-    worktree_path: String,
-    base: String,
-    message: String,
-    expected_branch: String,
-) -> AppResult<bool> {
-    worktree_squash(&state, &worktree_path, &base, &message, &expected_branch).await
-}
-
-/// The body of `git_worktree_squash`, callable without a Tauri `State`. The soft reset
-/// moves whatever HEAD is on, so a HEAD anywhere but on `expected_branch` (a short name)
-/// is refused with nothing changed.
-async fn worktree_squash(
+/// Makes one commit of all of a session's since `base`, and leaves the branch where it was
+/// when that fails. Returns the new commit; `None` = nothing to squash: the branch is at `base`,
+/// whatever is staged there, or nothing differs from it. Refuses off `branch`, when that is named.
+pub(crate) async fn worktree_squash(
     state: &AppState,
     worktree_path: &str,
+    branch: Option<&str>,
     base: &str,
     message: &str,
-    expected_branch: &str,
-) -> AppResult<bool> {
-    // One hold across the HEAD check → soft-reset → commit: between the reset and the
-    // commit the branch sits rewound with every turn's changes staged, so a concurrent
-    // commit or discard there either loses the session's work or folds foreign changes
-    // into the squash. Lock-free runners only while held (see `run_git_mutating`).
-    // Unbounded for the same reason as `worktree_commit_all`.
+) -> AppResult<Option<String>> {
+    // One hold across the HEAD check → soft-reset → commit → way back: between the reset
+    // and the commit the branch sits rewound with every turn's changes staged, so a
+    // concurrent commit or discard there either loses the session's work or folds foreign
+    // changes into the squash. Lock-free runners only while held (see `run_git_mutating`).
+    // Unbounded: Keep waits for work that runs rather than fail.
     let domain = state.working_tree_lock(worktree_path).await;
     let _guard = acquire_repo_lock_unbounded(&domain, "a session squash").await;
 
-    let refusal = off_branch_refusal(
-        worktree_path,
-        expected_branch,
-        "nothing was combined",
-        "keep the session",
-    )
-    .await?;
-    if let Some(refusal) = refusal {
-        return Err(refusal);
+    if let Some(branch) = branch {
+        refuse_off_session_branch(worktree_path, branch, "keep").await?;
     }
-    let head = run_git(Some(worktree_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
-    if head.stdout_lossy().trim() == base.trim() {
-        return Ok(false);
+    let head_args = ["rev-parse", "HEAD"];
+    let head = run_git(Some(worktree_path), &head_args, DEFAULT_TIMEOUT).await?;
+    let head = head.stdout_lossy().trim().to_string();
+    if head == base.trim() {
+        return Ok(None);
     }
-    run_git(
-        Some(worktree_path),
-        &["reset", "--soft", base],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    commit_squashed(worktree_path, message).await?;
-    Ok(true)
+    // Turns that undo each other leave nothing to commit, and git refuses an empty commit. What
+    // the commit would hold is what is staged, not what the last one has.
+    if is_staged(worktree_path, base.trim()).await? {
+        return Ok(None);
+    }
+    let squashed = async {
+        let reset = ["reset", "--soft", base];
+        run_git(Some(worktree_path), &reset, DEFAULT_TIMEOUT).await?;
+        // Raw: a commit that refuses writes its whole report to stdout and leaves stderr empty
+        // (measured, git 2.51.1).
+        let commit = ["commit", "-m", message];
+        let landing = ExpectedLanding::before(worktree_path, LandedAs::Message(message)).await;
+        let run = run_git_raw(Some(worktree_path), &commit, WORKTREE_OP_TIMEOUT).await;
+        let (commit, landed) = or_landed(run, worktree_path, landing.as_ref()).await?;
+        if commit.code != 0 {
+            return Err(AppError::Git {
+                code: commit.code,
+                stderr: commit.full_failure_text(),
+            });
+        }
+        // No read may fail after the proof: the way back would undo a commit that landed.
+        if let Some(landed) = landed {
+            return Ok(landed);
+        }
+        let made = run_git(Some(worktree_path), &head_args, DEFAULT_TIMEOUT).await?;
+        Ok(made.stdout_lossy().trim().to_string())
+    };
+    let error = match squashed.await {
+        Ok(made) => return Ok(Some(made)),
+        Err(e) => e,
+    };
+    // A soft reset needs neither the index nor the files, so what a killed commit left there
+    // doesn't stop it.
+    let back = ["reset", "--soft", &head];
+    let Err(back) = run_git(Some(worktree_path), &back, DEFAULT_TIMEOUT).await else {
+        return Err(error);
+    };
+    let left = format!(
+        "The branch couldn't be put back either: {back}\nIts commits are safe, but no longer on it. To put it back, run this in {worktree_path}: git reset --soft {head}"
+    );
+    Err(match error {
+        AppError::Git { code, stderr } => AppError::Git {
+            code,
+            stderr: format!("{stderr}\n{left}"),
+        },
+        other => AppError::Command(format!("{other}\n{left}")),
+    })
 }
 
-/// Commits the squash `worktree_squash` staged by its soft reset, under its hold.
-async fn commit_squashed(worktree_path: &str, message: &str) -> AppResult<()> {
-    // Raw, for the same stdout-only commit refusal as `worktree_commit_all` — and
-    // this one leaves the branch rewound with everything staged, so the error the
-    // user reads has to say why.
-    // `--allow-empty` because turns that cancel out leave the base's own tree, and git
-    // would refuse that commit with the branch already rewound.
-    let commit = run_git_raw(
-        Some(worktree_path),
-        &["commit", "--allow-empty", "-m", message],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    if commit.code != 0 {
-        return Err(AppError::Git {
-            code: commit.code,
-            stderr: commit.full_failure_text(),
-        });
+/// Whether the index holds exactly the files of `commit`.
+async fn is_staged(worktree_path: &str, commit: &str) -> AppResult<bool> {
+    let args = [
+        "diff-index",
+        "--cached",
+        "--quiet",
+        "--ignore-submodules=none",
+        commit,
+        "--",
+    ];
+    let out = run_git_raw(Some(worktree_path), &args, DEFAULT_TIMEOUT).await?;
+    match out.code {
+        0 | 1 => Ok(out.code == 0),
+        code => Err(AppError::Git {
+            code,
+            stderr: out.full_failure_text(),
+        }),
+    }
+}
+
+/// Undoes a squash that was cut off between its reset and its commit: the branch is at `base`
+/// then, and the index still holds exactly what its last commit, `last_sha`, does. Anything
+/// else stays as it is, a last commit with `base`'s own files too: no squash begins there.
+pub(crate) async fn undo_cut_off_squash(
+    state: &AppState,
+    worktree_path: &str,
+    branch: &str,
+    base: &str,
+    last_sha: &str,
+) -> AppResult<()> {
+    let domain = state.working_tree_lock(worktree_path).await;
+    let _guard = acquire_repo_lock_unbounded(&domain, "a session squash").await;
+    refuse_off_session_branch(worktree_path, branch, "keep").await?;
+    let now = run_git(Some(worktree_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
+    if now.stdout_lossy().trim() != base.trim() || last_sha == base.trim() {
+        return Ok(());
+    }
+    let commit = format!("{last_sha}^{{commit}}");
+    // An error is a commit that is gone.
+    if is_staged(worktree_path, &commit).await.unwrap_or(false)
+        && !is_staged(worktree_path, base.trim()).await?
+    {
+        let back = ["reset", "--soft", &commit];
+        run_git(Some(worktree_path), &back, DEFAULT_TIMEOUT).await?;
     }
     Ok(())
 }
@@ -1673,34 +2008,23 @@ async fn commit_squashed(worktree_path: &str, message: &str) -> AppResult<()> {
 /// (not a fresh `-b`), so the user resumes where they left off. Prunes first in case
 /// a stale admin entry lingers from the prior removal; the branch must not be checked
 /// out elsewhere (Keep removes the worktree first). `base` is unchanged frontend-side
-/// so the cumulative `base..HEAD` diff still spans all turns.
-#[tauri::command]
-pub async fn git_worktree_resume(
-    state: State<'_, AppState>,
-    repo_path: String,
-    path: String,
-    branch: String,
-) -> AppResult<()> {
-    resume_session_worktree(&state, &repo_path, &path, &branch).await
-}
-
-/// The body of `git_worktree_resume`, callable without a Tauri `State`.
+/// so the cumulative `base..HEAD` diff still spans all turns. `contained`: see
+/// [`session_worktree_create`]. The answer: see [`add_session_worktree`].
 pub(crate) async fn resume_session_worktree(
     state: &AppState,
     repo_path: &str,
     path: &str,
     branch: &str,
-) -> AppResult<()> {
+    contained: bool,
+) -> AppResult<Option<String>> {
+    if contained {
+        count_as_contained(path, repo_path);
+    }
     let _ = run_git_worktree_admin(state, repo_path, &["worktree", "prune"], DEFAULT_TIMEOUT).await;
-    run_git_worktree_admin(
-        state,
-        repo_path,
-        &["worktree", "add", path, branch],
-        WORKTREE_OP_TIMEOUT,
-    )
-    .await?;
+    let args = [&SEES_EDITS[..], &["worktree", "add", path, branch]].concat();
+    let hook_failed = add_session_worktree(state, repo_path, path, &args, branch, None).await?;
     record_session(path, repo_path).await;
-    Ok(())
+    Ok(hook_failed)
 }
 
 /// Records a session's folder for the container hardening, off the async runtime, since
@@ -1709,6 +2033,16 @@ async fn record_session(path: &str, repo_path: &str) {
     let (path, repo) = (path.to_string(), repo_path.to_string());
     let _ = crate::store_lock::locked_store_task(move || {
         crate::git::container_worktree::session_made(&path, &repo);
+        Ok(())
+    })
+    .await;
+}
+
+/// Drops what is on record of a session's folder that is gone again.
+async fn forget_session(path: &str) {
+    let path = path.to_string();
+    let _ = crate::store_lock::locked_store_task(move || {
+        crate::git::container_worktree::unmark_if_gone(&path);
         Ok(())
     })
     .await;
@@ -1961,6 +2295,7 @@ fn worktree_infos(records: &[WorktreeRecord]) -> Vec<WorktreeInfo> {
             path: r.path.clone(),
             branch: r.branch_name().to_string(),
             base: String::new(),
+            hook_failed: None,
         })
         .collect()
 }
@@ -2199,9 +2534,15 @@ pub(crate) async fn ensure_gitdesktop_excluded(repo_path: &str) -> AppResult<boo
 pub(crate) async fn exclude_if_inside_gitdesktop(repo_path: &str, resolved_target: &str) {
     let result = async {
         let common = git_common_dir(repo_path).await?;
-        let anchored = main_root_from_common_dir(&common)
-            .is_some_and(|m| is_inside_gitdesktop_worktrees(&m, resolved_target))
-            || is_inside_gitdesktop_worktrees(repo_path, resolved_target);
+        let holds_target = |root: &str| is_inside_gitdesktop_worktrees(root, resolved_target);
+        let anchored = holds_target(repo_path)
+            || match main_root_from_common_dir(&common) {
+                Some(main) => holds_target(&main),
+                // The common dir's place says nothing about the main checkout's.
+                None => main_checkout(repo_path, &common)
+                    .await
+                    .is_some_and(|main| holds_target(&main)),
+            };
         if anchored {
             append_exclude(&common).await?;
         }
@@ -2272,7 +2613,12 @@ pub(crate) fn same_wt_path(a: &str, b: &str) -> bool {
 }
 
 /// [`same_wt_path`] with the filesystem's same-directory answer injected.
-fn wt_paths_match(a: &str, b: &str, windows: bool, same_dir: impl Fn(&str, &str) -> bool) -> bool {
+pub(crate) fn wt_paths_match(
+    a: &str,
+    b: &str,
+    windows: bool,
+    same_dir: impl Fn(&str, &str) -> bool,
+) -> bool {
     same_wt_spelling(a, b, windows, windows) || same_dir(a, b)
 }
 
@@ -2919,12 +3265,14 @@ branch refs/heads/gd/session/sess1
                     path: "C:/repos/app".into(),
                     branch: "master".into(),
                     base: String::new(),
+                    hook_failed: None,
                 },
                 WorktreeInfo {
                     id: "sess1".into(),
                     path: "C:/data/worktrees/abc/sess1".into(),
                     branch: "gd/session/sess1".into(),
                     base: String::new(),
+                    hook_failed: None,
                 },
             ]
         );
@@ -3950,6 +4298,8 @@ detached
         assert_eq!(
             args,
             [
+                "-c",
+                "core.ignoreStat=false",
                 "worktree",
                 "add",
                 "--no-track",
@@ -4055,6 +4405,265 @@ detached
         run(&repo_s, &["add", "-A"]).await;
         run(&repo_s, &["commit", "-qm", "seed"]).await;
         (base, repo_s)
+    }
+
+    /// A file that somebody locked fails a delete like a folder nobody may change.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delete_that_no_shut_folder_stops_is_told_in_the_systems_words() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_string_lossy().into_owned();
+        // Nothing is in it, so it can be deleted as it is.
+        let empty = root.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::set_permissions(&empty, PermissionsExt::from_mode(0o555)).unwrap();
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(no_access(root.path(), &denied()).is_none());
+        let said = folder_not_removed(&path, denied()).await.to_string();
+        let expected = format!("Couldn't remove the worktree at {path}: permission denied.");
+        assert_eq!(said, expected);
+        let held = std::io::Error::from(std::io::ErrorKind::ResourceBusy);
+        let said = folder_not_removed(&path, held).await.to_string();
+        assert!(said.contains("Close any program"), "{said}");
+    }
+
+    /// Git would mark every file it writes as one that never changes, and no look sees an edit.
+    #[tokio::test]
+    async fn a_sessions_worktree_shows_edits_whatever_the_settings_say() {
+        let (base, repo) = setup_repo("ignore-stat").await;
+        run(&repo, &["config", "core.ignoreStat", "true"]).await;
+        let state = AppState::default();
+        let root = base.path().join("sessions");
+        let made = create_session_worktree(&state, &root, &repo, None, false).await;
+        let made = made.unwrap();
+        let listed = ["ls-files", "-v"];
+        assert_eq!(run(&made.path, &listed).await.trim(), "H a.txt");
+        run(&repo, &["worktree", "remove", &made.path]).await;
+        let resumed = resume_session_worktree(&state, &repo, &made.path, &made.branch, false);
+        resumed.await.unwrap();
+        assert_eq!(run(&made.path, &listed).await.trim(), "H a.txt");
+        run(&repo, &["worktree", "remove", &made.path]).await;
+        run(&repo, &["worktree", "add", &made.path, &made.branch]).await;
+        assert_eq!(run(&made.path, &listed).await.trim(), "h a.txt", "control");
+    }
+
+    /// What a repository holds that a failed `worktree add` could have left.
+    async fn standing(repo: &str) -> String {
+        let refs = run(repo, &["for-each-ref"]).await;
+        refs + &run(repo, &TEST_PLAIN_LISTING_ARGV).await
+    }
+
+    /// The one place of a test's hook. `body` runs at the end of each checkout.
+    fn after_checkout(repo: &str, body: &str) {
+        let hook = Path::new(repo).join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        crate::test_exec::write_executable(&hook, &format!("#!/bin/sh\n{body}\n"));
+    }
+
+    /// Nobody would find what is left: it is listed nowhere, and the next start makes another.
+    #[tokio::test]
+    async fn a_session_that_doesnt_start_leaves_no_worktree_and_no_branch() {
+        let (base, repo) = setup_repo("start-fails").await;
+        let state = AppState::default();
+        let root = base.path().join("sessions");
+        let before = standing(&repo).await;
+        let marker = base.path().join("ran");
+        let ran = format!(
+            "echo x > \"{}\"",
+            marker.display().to_string().replace('\\', "/")
+        );
+        // The second leaves a folder that git no longer reads.
+        for end in ["rm a.txt\nexit 3", "rm .git"] {
+            after_checkout(&repo, &format!("{ran}\n{end}"));
+            let _ = std::fs::remove_file(&marker);
+            let made = create_session_worktree(&state, &root, &repo, None, false).await;
+            assert!(made.is_err(), "{end}");
+            assert!(marker.exists(), "control: {end}");
+            assert_eq!(standing(&repo).await, before, "{end}");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "{end}");
+        }
+    }
+
+    /// A hook that always fails would let nobody work otherwise.
+    #[tokio::test]
+    async fn a_sessions_worktree_is_used_when_only_the_hook_failed() {
+        let (base, repo) = setup_repo("session-hook-fails").await;
+        let state = AppState::default();
+        let root = base.path().join("sessions");
+        for (body, said) in [
+            ("echo\necho no install >&2\necho more\nexit 3", "no install"),
+            ("exit 3", "exit code 3"),
+        ] {
+            after_checkout(&repo, body);
+            let said = format!("The repository's post-checkout hook failed: {said}");
+            let made = create_session_worktree(&state, &root, &repo, None, false).await;
+            let made = made.unwrap();
+            assert_eq!(made.hook_failed.as_ref(), Some(&said));
+            assert!(Path::new(&made.path).join("a.txt").is_file());
+            run(&repo, &["worktree", "remove", &made.path]).await;
+            let resumed = resume_session_worktree(&state, &repo, &made.path, &made.branch, false);
+            assert_eq!(resumed.await.unwrap(), Some(said));
+            let on = run(&made.path, &["symbolic-ref", "--short", "HEAD"]).await;
+            assert_eq!(on.trim(), made.branch);
+            run(&repo, &["worktree", "remove", &made.path]).await;
+            // One that isn't whole goes, and the branch that was there stays.
+            after_checkout(&repo, "rm a.txt\nexit 3");
+            let resumed = resume_session_worktree(&state, &repo, &made.path, &made.branch, false);
+            assert!(resumed.await.is_err());
+            assert!(!Path::new(&made.path).exists());
+            assert!(standing(&repo).await.contains(&made.branch));
+        }
+        let late = hook_failure(&AppError::Timeout(600));
+        assert!(late.ends_with("failed: it took too long"), "{late}");
+    }
+
+    /// The next press would take the entry for a merge under way.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_folder_that_cant_be_deleted_leaves_no_entry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (base, repo) = setup_repo("held-take-back").await;
+        let before = standing(&repo).await;
+        let path = base.path().join("held").to_string_lossy().into_owned();
+        let to_make = ToMake::read(&repo, &path, None).await;
+        run(&repo, &["worktree", "add", "--lock", "--detach", &path]).await;
+        let file = Path::new(&path).join("a.txt");
+        let mut options = std::fs::OpenOptions::new();
+        // Others may read and write, but not delete.
+        let held = options.read(true).share_mode(3).open(&file).unwrap();
+        let error = to_make.take_folder_back(AppError::Timeout(600)).await;
+        assert!(error.to_string().contains("is still at"), "{error}");
+        assert!(file.exists(), "control");
+        assert_eq!(standing(&repo).await, before);
+        drop(held);
+    }
+
+    /// A killed `worktree add` keeps its entry locked, so git needs both forces.
+    #[tokio::test]
+    async fn a_worktree_that_ran_out_of_time_is_taken_back() {
+        let (base, repo) = setup_repo("add-timeout").await;
+        let state = AppState::default();
+        let before = standing(&repo).await;
+        let path = base.path().join("late").to_string_lossy().into_owned();
+        let to_make = ToMake::read(&repo, &path, Some(("late", "HEAD"))).await;
+        let args = ["worktree", "add", "-b", "late", &path];
+        // `sleep` runs, so the add is past its checkout.
+        let started = base.path().join("started");
+        let held = started.clone();
+        let shown = started.display().to_string().replace('\\', "/");
+        after_checkout(&repo, &format!("echo x > \"{shown}\"\nsleep 60"));
+        let add = tokio::spawn({
+            let (repo, args) = (repo.clone(), args.map(str::to_string));
+            async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_git_raw(Some(&repo), &args, TEST_GIT_HANG_GUARD).await
+            }
+        });
+        let reached = async {
+            while !held.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(TEST_GIT_HANG_GUARD, reached)
+            .await
+            .expect("the hook started");
+        add.abort();
+        assert!(add.await.is_err_and(|e| e.is_cancelled()));
+        assert_ne!(standing(&repo).await, before, "control");
+        let entry = Path::new(&repo).join(".git/worktrees/late");
+        let tip = run(&repo, &["rev-parse", "late"]).await;
+        assert!(to_make.is_whole("late", tip.trim()).await, "past its files");
+        assert!(!to_make.is_whole("late", &"0".repeat(40)).await);
+        assert!(!to_make.is_whole("other", tip.trim()).await);
+        // As a checkout that is cut off leaves it.
+        let index = std::fs::read(entry.join("index")).unwrap();
+        std::fs::remove_file(entry.join("index")).unwrap();
+        assert!(!to_make.is_whole("late", tip.trim()).await, "no index");
+        std::fs::write(entry.join("index"), index).unwrap();
+        std::fs::write(entry.join("locked"), "initializing").unwrap();
+        assert!(!to_make.is_whole("late", tip.trim()).await, "locked");
+        let error = to_make.take_back(&state, AppError::Timeout(600)).await;
+        assert!(matches!(error, AppError::Timeout(600)), "{error:?}");
+        assert!(!Path::new(&path).exists());
+        assert_eq!(standing(&repo).await, before);
+    }
+
+    /// With a hook that always fails nobody could make one otherwise.
+    #[tokio::test]
+    async fn a_worktree_of_the_users_stays_when_a_hook_fails() {
+        let (base, repo) = setup_repo("user-hook-fails").await;
+        run(&repo, &["branch", "there"]).await;
+        after_checkout(&repo, "echo no install >&2\nexit 3");
+        for (branch, is_new) in [("new", true), ("there", false)] {
+            let path = base.path().join(branch).to_string_lossy().into_owned();
+            let state = AppState::default();
+            let added = git_worktree_add_user_core(&state, &repo, &path, branch, is_new, None);
+            let error = added.await.unwrap_err();
+            assert!(
+                matches!(&error, AppError::Git { stderr, .. } if stderr.contains("no install")),
+                "{error:?}"
+            );
+            assert!(Path::new(&path).join("a.txt").is_file(), "{branch}");
+            let on = run(&path, &["symbolic-ref", "HEAD"]).await;
+            assert_eq!(on.trim().strip_prefix("refs/heads/"), Some(branch));
+            let listed = list_worktree_records(&repo).await.unwrap();
+            assert!(listed.iter().any(|one| one.branch_name() == branch));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_worktree_add_takes_back_only_what_it_made() {
+        let (base, repo) = setup_repo("add-fails").await;
+        let state = AppState::default();
+        run(&repo, &["branch", "there"]).await;
+        let at = |name: &str| base.path().join(name).to_string_lossy().into_owned();
+        // Locked, on a drive that isn't connected.
+        let away = at("away");
+        run(
+            &repo,
+            &["worktree", "add", "-q", "--lock", "-b", "away", &away],
+        )
+        .await;
+        std::fs::rename(&away, at("elsewhere")).unwrap();
+        let before = standing(&repo).await;
+        after_checkout(&repo, "exit 3");
+        let add = async |name: &str, branch: &str, is_new: bool| {
+            let path = at(name);
+            let (args, new_branch) = match is_new {
+                true => (
+                    vec!["worktree", "add", "-b", branch, &path, "HEAD"],
+                    Some((branch, "HEAD")),
+                ),
+                false => (vec!["worktree", "add", &path, branch], None),
+            };
+            let added = add_own_worktree(&state, &repo, &path, &args, new_branch);
+            added.await.unwrap_err();
+            (Path::new(&path).exists(), standing(&repo).await)
+        };
+        assert_eq!(add("a", "new", true).await, (false, before.clone()));
+        assert_eq!(add("b", "there", false).await, (false, before.clone()));
+        // Each of these was there before.
+        assert_eq!(add("c", "there", true).await, (false, before.clone()));
+        assert_eq!(add("away", "there", false).await, (false, before.clone()));
+        let path = at("mine");
+        std::fs::create_dir(&path).unwrap();
+        let to_make = ToMake::read(&repo, &path, None).await;
+        to_make.take_folder_back(AppError::GitNotFound).await;
+        assert!(Path::new(&path).is_dir());
+        // Where refs are files on a disk that ignores letter case, either name reads the other's.
+        run(&repo, &["branch", "Cased"]).await;
+        let to_make = ToMake::read(&repo, &at("e"), Some(("cased", "HEAD"))).await;
+        to_make.take_back(&state, AppError::GitNotFound).await;
+        assert!(standing(&repo).await.contains("refs/heads/Cased"));
+        // The hook put a commit on the branch.
+        after_checkout(
+            &repo,
+            "git -c core.hooksPath=/dev/null commit -q --allow-empty -m x\nexit 3",
+        );
+        let (is_there, after) = add("d", "moved", true).await;
+        assert!(!is_there);
+        assert!(after.contains("refs/heads/moved"), "{after}");
     }
 
     #[tokio::test]
@@ -4716,313 +5325,8 @@ detached
         );
     }
 
-    #[tokio::test]
-    async fn worktree_commit_all_includes_new_files_hidden_by_status_config() {
-        let (_base, repo) = setup_repo("commit-all-untracked").await;
-        run(&repo, &["config", "status.showUntrackedFiles", "no"]).await;
-        std::fs::write(std::path::Path::new(&repo).join("agent.txt"), "turn\n").unwrap();
-
-        let hash = worktree_commit_all(&AppState::default(), &repo, "session turn", None)
-            .await
-            .unwrap()
-            .expect("an untracked file alone produces a commit");
-        assert_eq!(
-            run(&repo, &["show", &format!("{hash}:agent.txt")]).await,
-            "turn\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn worktree_commit_all_commits_only_on_the_expected_branch() {
-        let (_base, repo) = setup_repo("commit-all-branch").await;
-        let state = AppState::default();
-        let own = run(&repo, &["symbolic-ref", "--short", "HEAD"]).await;
-        let own = own.trim();
-        for (switch, place, way_out) in [
-            (
-                &["checkout", "-qb", "scratch"][..],
-                "is on scratch, not on",
-                format!("Switch it back to {own}, then send a message."),
-            ),
-            (
-                &["checkout", "-q", "--detach"],
-                "isn't on",
-                format!(
-                    "If commits were made there, put them on a branch or bring them over first. \
-                     Then switch it back to {own} and send a message."
-                ),
-            ),
-        ] {
-            run(&repo, switch).await;
-            let head = run(&repo, &["rev-parse", "HEAD"]).await;
-            let clean = worktree_commit_all(&state, &repo, "turn", Some(own)).await;
-            assert!(matches!(clean, Ok(None)), "{place}: {clean:?}");
-
-            std::fs::write(Path::new(&repo).join("agent.txt"), place).unwrap();
-            let before = run(&repo, &["status", "--porcelain"]).await;
-            let refused = worktree_commit_all(&state, &repo, "turn", Some(own)).await;
-            let want = format!(
-                "This session's worktree {place} the session's own branch, so its edits \
-                 weren't committed. {way_out}"
-            );
-            assert!(
-                matches!(&refused, Err(AppError::Command(m)) if *m == want),
-                "{refused:?}"
-            );
-            assert_eq!(run(&repo, &["rev-parse", "HEAD"]).await, head);
-            assert_eq!(run(&repo, &["status", "--porcelain"]).await, before);
-
-            let unchecked = worktree_commit_all(&state, &repo, "turn", None).await;
-            assert!(matches!(unchecked, Ok(Some(_))), "{place}: {unchecked:?}");
-        }
-
-        run(&repo, &["checkout", "-q", own]).await;
-        std::fs::write(Path::new(&repo).join("own.txt"), "turn\n").unwrap();
-        let landed = worktree_commit_all(&state, &repo, "turn", Some(own)).await;
-        assert!(matches!(landed, Ok(Some(_))), "{landed:?}");
-    }
-
-    /// `setup_repo` stopped mid-merge with `files` conflicted (each added on both sides).
-    async fn conflicted_repo(marker: &str, files: &[&str]) -> (tempfile::TempDir, String) {
-        let (base, repo) = setup_repo(marker).await;
-        let write = |body: &str| {
-            for file in files {
-                std::fs::write(Path::new(&repo).join(file), body).unwrap();
-            }
-        };
-        run(&repo, &["branch", "side"]).await;
-        write("ours\n");
-        run(&repo, &["add", "-A"]).await;
-        run(&repo, &["commit", "-qm", "ours"]).await;
-        run(&repo, &["checkout", "-q", "side"]).await;
-        write("theirs\n");
-        run(&repo, &["add", "-A"]).await;
-        run(&repo, &["commit", "-qm", "theirs"]).await;
-        let merge = run_git_raw(Some(&repo), &["merge", "@{-1}"], TEST_GIT_HANG_GUARD)
-            .await
-            .unwrap();
-        assert_eq!(merge.code, 1, "{}", merge.full_failure_text());
-        (base, repo)
-    }
-
-    #[tokio::test]
-    async fn worktree_commit_all_refuses_unresolved_conflicts() {
-        for (files, count) in [(&["x.txt"][..], "1 file"), (&["x.txt", "y.txt"], "2 files")] {
-            let (_base, repo) = conflicted_repo("commit-all-conflict", files).await;
-            let head = run(&repo, &["rev-parse", "HEAD"]).await;
-            let merge_head = run(&repo, &["rev-parse", "MERGE_HEAD"]).await;
-            let unmerged = run(&repo, &["ls-files", "-u"]).await;
-            assert_eq!(unmerged.lines().count(), files.len() * 2, "{unmerged}");
-
-            let result =
-                worktree_commit_all(&AppState::default(), &repo, "session turn", None).await;
-            let want = format!(
-                "Git still has unresolved conflicts in {count}, so nothing was committed. \
-                 Finish or abort the merge in a terminal, then send a message."
-            );
-            assert!(
-                matches!(&result, Err(AppError::Command(m)) if *m == want),
-                "{result:?}"
-            );
-            assert_eq!(run(&repo, &["ls-files", "-u"]).await, unmerged);
-            assert_eq!(run(&repo, &["rev-parse", "MERGE_HEAD"]).await, merge_head);
-            assert_eq!(run(&repo, &["rev-parse", "HEAD"]).await, head);
-        }
-    }
-
-    /// Off the expected branch, a stopped rebase or merge is named ahead of the switch
-    /// git would refuse, with its conflicts open and once they are staged.
-    #[tokio::test]
-    async fn worktree_commit_all_names_the_operation_that_blocks_a_switch() {
-        let state = AppState::default();
-        for op in ["merge", "rebase", "cherry-pick"] {
-            let (_base, repo) = conflicted_repo("commit-all-op", &["x.txt"]).await;
-            if op != "merge" {
-                run(&repo, &["merge", "--abort"]).await;
-                let onto = run(&repo, &["rev-parse", "@{-1}"]).await;
-                let out = run_git_raw(Some(&repo), &[op, onto.trim()], TEST_GIT_HANG_GUARD)
-                    .await
-                    .unwrap();
-                assert_ne!(out.code, 0);
-            }
-            let refused = worktree_commit_all(&state, &repo, "turn", Some("own")).await;
-            let want = format!(
-                "Git still has unresolved conflicts in 1 file, so nothing was committed. \
-                 Finish or abort the {op} in a terminal, then send a message."
-            );
-            assert!(
-                matches!(&refused, Err(AppError::Command(m)) if *m == want),
-                "{refused:?}"
-            );
-
-            std::fs::write(Path::new(&repo).join("x.txt"), "both\n").unwrap();
-            run(&repo, &["add", "x.txt"]).await;
-            let refused = worktree_commit_all(&state, &repo, "turn", Some("own")).await;
-            let want = format!(
-                "This session's worktree is in the middle of a {op}, so its edits weren't \
-                 committed. Finish or abort the {op} in a terminal, then send a message."
-            );
-            assert!(
-                matches!(&refused, Err(AppError::Command(m)) if *m == want),
-                "{refused:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn worktree_commit_all_commits_a_resolved_merge() {
-        let (_base, repo) = conflicted_repo("commit-all-resolved", &["x.txt"]).await;
-        std::fs::write(Path::new(&repo).join("x.txt"), "both\n").unwrap();
-        run(&repo, &["add", "x.txt"]).await;
-
-        let hash = worktree_commit_all(&AppState::default(), &repo, "session turn", None)
-            .await
-            .unwrap()
-            .expect("a resolved merge produces a commit");
-        let parents = run(&repo, &["log", "-1", "--format=%P", &hash]).await;
-        assert_eq!(parents.split_whitespace().count(), 2, "{parents}");
-        assert_eq!(
-            run(&repo, &["show", &format!("{hash}:x.txt")]).await,
-            "both\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn worktree_commit_all_reads_the_status_pair_never_the_name() {
-        let (_base, repo) = setup_repo("commit-all-uu-name").await;
-        std::fs::write(Path::new(&repo).join("UU x.txt"), "turn\n").unwrap();
-
-        let hash = worktree_commit_all(&AppState::default(), &repo, "session turn", None)
-            .await
-            .unwrap()
-            .expect("an untracked file produces a commit");
-        assert_eq!(
-            run(&repo, &["show", &format!("{hash}:UU x.txt")]).await,
-            "turn\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn squash_of_turns_that_cancel_out_lands_one_commit() {
-        let (_base, repo) = setup_repo("squash-empty").await;
-        let base = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
-        let file = Path::new(&repo).join("turn.txt");
-        std::fs::write(&file, "turn\n").unwrap();
-        run(&repo, &["add", "-A"]).await;
-        run(&repo, &["commit", "-qm", "turn 1"]).await;
-        std::fs::remove_file(&file).unwrap();
-        run(&repo, &["add", "-A"]).await;
-        run(&repo, &["commit", "-qm", "turn 2"]).await;
-
-        // The command's own reset, then its commit step.
-        run(&repo, &["reset", "--soft", &base]).await;
-        let squashed = commit_squashed(&repo, "session").await;
-        assert!(squashed.is_ok(), "{squashed:?}");
-        let log = run(&repo, &["log", "--format=%s", &format!("{base}..HEAD")]).await;
-        assert_eq!(log, "session\n");
-        assert_eq!(
-            run(&repo, &["rev-parse", "HEAD^{tree}"]).await,
-            run(&repo, &["rev-parse", &format!("{base}^{{tree}}")]).await
-        );
-    }
-
-    #[tokio::test]
-    async fn squash_runs_only_on_the_expected_branch() {
-        let (_base, repo) = setup_repo("squash-branch").await;
-        let state = AppState::default();
-        let own = run(&repo, &["symbolic-ref", "--short", "HEAD"]).await;
-        let own = own.trim();
-        let base = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
-        for n in ["1", "2"] {
-            std::fs::write(Path::new(&repo).join("turn.txt"), n).unwrap();
-            run(&repo, &["add", "-A"]).await;
-            run(&repo, &["commit", "-qm", n]).await;
-        }
-        let refs = ["for-each-ref", "--format=%(refname) %(objectname)"];
-        for (switch, want) in [
-            (
-                &["checkout", "-qb", "scratch"][..],
-                format!(
-                    "This session's worktree is on scratch, not on the session's own branch, so \
-                     nothing was combined. Switch it back to {own}, then keep the session."
-                ),
-            ),
-            (
-                &["checkout", "-q", "--detach"],
-                format!(
-                    "This session's worktree isn't on the session's own branch, so nothing was \
-                     combined. If commits were made there, put them on a branch or bring them \
-                     over first. Then switch it back to {own} and keep the session."
-                ),
-            ),
-        ] {
-            run(&repo, switch).await;
-            std::fs::write(Path::new(&repo).join("staged.txt"), "staged\n").unwrap();
-            run(&repo, &["add", "staged.txt"]).await;
-            let tips = run(&repo, &refs).await;
-            let head = run(&repo, &["rev-parse", "HEAD"]).await;
-            let index = run(&repo, &["ls-files", "-s"]).await;
-            let refused = worktree_squash(&state, &repo, &base, "session", own).await;
-            assert!(
-                matches!(&refused, Err(AppError::Command(m)) if *m == want),
-                "{refused:?}"
-            );
-            assert_eq!(run(&repo, &refs).await, tips);
-            assert_eq!(run(&repo, &["rev-parse", "HEAD"]).await, head);
-            assert_eq!(run(&repo, &["ls-files", "-s"]).await, index);
-        }
-
-        std::fs::write(Path::new(&repo).join("turn.txt"), "conflict\n").unwrap();
-        run(&repo, &["add", "-A"]).await;
-        run(&repo, &["commit", "-qm", "3"]).await;
-        let rebase = ["rebase", "--onto", &base, "HEAD~1"];
-        let stopped = run_git_raw(Some(&repo), &rebase, TEST_GIT_HANG_GUARD)
-            .await
-            .unwrap();
-        assert_ne!(stopped.code, 0);
-        let refused = worktree_squash(&state, &repo, &base, "session", own).await;
-        let want = "This session's worktree is in the middle of a rebase, so nothing was \
-                    combined. Finish or abort the rebase in a terminal, then keep the session.";
-        assert!(
-            matches!(&refused, Err(AppError::Command(m)) if m == want),
-            "{refused:?}"
-        );
-        run(&repo, &["rebase", "--abort"]).await;
-
-        run(&repo, &["checkout", "-q", own]).await;
-        let squashed = worktree_squash(&state, &repo, &base, "session", own).await;
-        assert!(matches!(squashed, Ok(true)), "{squashed:?}");
-        let log = run(&repo, &["log", "--format=%s", &format!("{base}..HEAD")]).await;
-        assert_eq!(log, "session\n");
-        let tip = run(&repo, &["rev-parse", "HEAD"]).await;
-        let nothing = worktree_squash(&state, &repo, tip.trim(), "session", own).await;
-        assert!(matches!(nothing, Ok(false)), "{nothing:?}");
-    }
-
-    #[tokio::test]
-    async fn squash_still_reports_a_refusing_hook() {
-        let (_base, repo) = setup_repo("squash-hook").await;
-        let base = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
-        std::fs::write(Path::new(&repo).join("turn.txt"), "turn\n").unwrap();
-        run(&repo, &["add", "-A"]).await;
-        run(&repo, &["commit", "-qm", "turn 1"]).await;
-        let hooks = Path::new(&repo).join(".git").join("hooks");
-        std::fs::create_dir_all(&hooks).unwrap();
-        crate::test_exec::write_executable(
-            &hooks.join("pre-commit"),
-            "#!/bin/sh\necho refused by hook\nexit 1\n",
-        );
-
-        run(&repo, &["reset", "--soft", &base]).await;
-        let result = commit_squashed(&repo, "session").await;
-        assert!(
-            matches!(&result, Err(AppError::Git { stderr, .. }) if stderr.contains("refused by hook")),
-            "{result:?}"
-        );
-    }
-
     /// Sibling of `git::ops`'s rewrite interleave control, for the other compound
-    /// shape: status check → `add -A` → commit → HEAD read. The second task commits
+    /// shape, a turn's: `add -A` → commit → HEAD read. The second task commits
     /// through the normal mutating path once the turn observably holds the lock, and
     /// tokio's fair mutex queues it behind the whole turn — so neither side's work is
     /// lost and the hash handed back is the turn's OWN commit. Per-step locking let
@@ -5063,7 +5367,7 @@ detached
             })
         };
 
-        let hash = worktree_commit_all(&state, &repo_s, "session turn", None)
+        let hash = crate::live::commit_turn(&state, &repo_s, "session turn")
             .await
             .expect("committing a dirty worktree succeeds")
             .expect("a dirty worktree produces a commit");
@@ -5266,6 +5570,252 @@ detached
             registry(&repo_s).await.contains("/locked-wt"),
             "git never prunes a locked one"
         );
+    }
+
+    /// The passive user list, asked from `repo`.
+    async fn user_list(repo: &str) -> Vec<UserWorktree> {
+        list_user_worktrees_impl(&AppState::default(), repo, &Default::default(), None, false)
+            .await
+            .expect("the list answers")
+    }
+
+    /// The list's one main row, which comes first.
+    async fn main_row(repo: &str) -> UserWorktree {
+        let mut list = user_list(repo).await;
+        assert_eq!(list.iter().filter(|w| w.is_main).count(), 1, "{list:?}");
+        assert!(list[0].is_main, "{list:?}");
+        list.remove(0)
+    }
+
+    /// Each git argv `fut` spawned, joined by spaces, beside its output.
+    async fn spawned_by<F: Future>(fut: F) -> (F::Output, Vec<String>) {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            sink.lock().unwrap().push(args.join(" "));
+        });
+        let out = crate::git::runner::GIT_SPAWN_LOG.scope(hook, fut).await;
+        let log = log.lock().unwrap().clone();
+        (out, log)
+    }
+
+    struct Submodule {
+        _base: tempfile::TempDir,
+        superproject: String,
+        /// `<superproject>/libs/kolbot`, on branch `own` with a commit of its own.
+        folder: String,
+        /// `<superproject>/.git/modules/libs/kolbot`.
+        git_folder: String,
+        /// A linked worktree of the submodule, on branch `topic`.
+        linked: String,
+        /// The unrelated checkout the submodule was cloned from.
+        source: String,
+    }
+
+    async fn setup_submodule(marker: &str) -> Submodule {
+        let (base, superproject) = setup_repo(marker).await;
+        let beside = |name: &str| base.path().join(name).to_string_lossy().into_owned();
+        let inside = |parts: &[&str]| {
+            let root = std::path::PathBuf::from(&superproject);
+            let path = parts.iter().fold(root, |path, part| path.join(part));
+            path.to_string_lossy().into_owned()
+        };
+        let (source, linked) = (beside("source"), beside("linked"));
+        run(&superproject, &["clone", "-q", &superproject, &source]).await;
+        let add = ["submodule", "add", "-q", &source, "libs/kolbot"];
+        run(&superproject, &add).await;
+        run(&superproject, &["commit", "-qm", "add the submodule"]).await;
+
+        let folder = inside(&["libs", "kolbot"]);
+        run(&folder, &["config", "user.email", "t@t.local"]).await;
+        run(&folder, &["config", "user.name", "T"]).await;
+        run(&folder, &["switch", "-q", "-c", "own"]).await;
+        run(&folder, &["commit", "-q", "--allow-empty", "-m", "own"]).await;
+        let add = ["worktree", "add", "-q", "-b", "topic", &linked, "HEAD~1"];
+        run(&folder, &add).await;
+        Submodule {
+            git_folder: inside(&[".git", "modules", "libs", "kolbot"]),
+            _base: base,
+            folder,
+            linked,
+            source,
+            superproject,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_main_row_of_a_submodule_names_its_checkout() {
+        let sub = setup_submodule("list-submodule").await;
+        let head = run(&sub.folder, &["rev-parse", "HEAD"]).await;
+        for asked in [&sub.folder, &sub.linked, &sub.git_folder] {
+            let main = main_row(asked).await;
+            assert_eq!(
+                canonical_wt_path(&main.path),
+                canonical_wt_path(&sub.folder),
+                "asked from {asked}"
+            );
+            assert!(main.last_activity_ms.is_some(), "asked from {asked}");
+            assert_eq!((&*main.branch, &*main.head), ("own", head.trim()));
+            #[cfg(windows)]
+            assert!(!main.path.contains('\\'), "git's spelling: {}", main.path);
+        }
+        let rows: Vec<(String, bool)> = user_list(&sub.linked)
+            .await
+            .iter()
+            .map(|w| (canonical_wt_path(&w.path), w.is_main))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (canonical_wt_path(&sub.folder), true),
+                (canonical_wt_path(&sub.linked), false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_main_row_of_a_moved_submodule_names_its_new_folder() {
+        let sub = setup_submodule("list-moved").await;
+        run(&sub.superproject, &["mv", "libs/kolbot", "libs/moved"]).await;
+        let moved = Path::new(&sub.superproject).join("libs").join("moved");
+        let moved = moved.to_string_lossy().into_owned();
+        for asked in [&moved, &sub.linked] {
+            assert_eq!(
+                canonical_wt_path(&main_row(asked).await.path),
+                canonical_wt_path(&moved),
+                "asked from {asked}"
+            );
+        }
+    }
+
+    /// Only the checkout itself leads to a separate git folder, never the folder back to it.
+    #[tokio::test]
+    async fn the_main_row_beside_a_separate_git_folder_names_the_checkout_only_from_there() {
+        let (base, repo) = setup_repo("list-separate").await;
+        let beside = |name: &str| base.path().join(name).to_string_lossy().into_owned();
+        let (apart, git_folder, linked) = (beside("apart"), beside("apart.git"), beside("linked"));
+        let at = format!("--separate-git-dir={git_folder}");
+        run(&repo, &["clone", "-q", &at, &repo, &apart]).await;
+        let add = ["worktree", "add", "-q", "-b", "topic", &linked, "HEAD"];
+        run(&apart, &add).await;
+
+        assert_eq!(
+            canonical_wt_path(&main_row(&apart).await.path),
+            canonical_wt_path(&apart)
+        );
+        let unknown = main_row(&linked).await.path;
+        assert_eq!(canonical_wt_path(&unknown), canonical_wt_path(&git_folder));
+        assert_eq!(unknown, git_common_dir(&linked).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_main_row_of_a_bare_repository_stays_and_costs_no_extra_run() {
+        let (base, repo) = setup_repo("list-bare").await;
+        let beside = |name: &str| base.path().join(name).to_string_lossy().into_owned();
+        let (bare, linked) = (beside("bare.git"), beside("linked"));
+        run(&repo, &["clone", "-q", "--bare", &repo, &bare]).await;
+        let add = ["worktree", "add", "-q", "-b", "topic", &linked, "HEAD"];
+        run(&bare, &add).await;
+        for asked in [&bare, &linked] {
+            let (main, spawned) = spawned_by(main_row(asked)).await;
+            assert_eq!(canonical_wt_path(&main.path), canonical_wt_path(&bare));
+            assert_eq!(main.path, git_common_dir(asked).await.unwrap());
+            let extra = spawned.iter().filter(|argv| argv.contains("rev-parse"));
+            assert_eq!(extra.count(), 0, "asked from {asked}: {spawned:?}");
+        }
+    }
+
+    /// Asked from the linked worktree, where git itself ignores `core.worktree`.
+    #[tokio::test]
+    async fn a_wrong_core_worktree_never_names_the_main_row() {
+        let sub = setup_submodule("list-wrong").await;
+        let missing = Path::new(&sub.superproject).join("missing");
+        let config = Path::new(&sub.git_folder).join("config");
+        let config = config.to_string_lossy();
+        let mut shown = Vec::new();
+        for (what, wrong) in [
+            ("a missing folder", &*missing.to_string_lossy()),
+            ("another repository", &sub.source),
+            ("the linked worktree", &sub.linked),
+        ] {
+            let set = ["config", "--file", &config, "core.worktree", wrong];
+            run(&sub.superproject, &set).await;
+            let main = main_row(&sub.linked).await;
+            shown.push((what, canonical_wt_path(&main.path)));
+        }
+        let stays = canonical_wt_path(&sub.git_folder);
+        assert_eq!(
+            shown,
+            [
+                ("a missing folder", stays.clone()),
+                ("another repository", stays.clone()),
+                ("the linked worktree", stays),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_user_list_of_a_normal_repository_costs_only_the_listing() {
+        let listing = TEST_Z_LISTING_ARGV[..2].join(" ");
+        let (base, repo) = setup_repo("list-cost").await;
+        let linked = base.path().join("linked").to_string_lossy().into_owned();
+        let add = ["worktree", "add", "-q", "-b", "topic", &linked, "HEAD"];
+        run(&repo, &add).await;
+        for asked in [&repo, &linked] {
+            let (main, spawned) = spawned_by(main_row(asked)).await;
+            assert_eq!(canonical_wt_path(&main.path), canonical_wt_path(&repo));
+            assert!(!spawned.is_empty(), "asked from {asked}");
+            assert!(
+                spawned.iter().all(|argv| argv.starts_with(&listing)),
+                "asked from {asked}: {spawned:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worktree_inside_a_submodules_main_checkout_is_excluded_from_every_checkout() {
+        let sub = setup_submodule("exclude-submodule").await;
+        let file = Path::new(&sub.git_folder).join("info").join("exclude");
+        let lines = || {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            let ours = text.lines().filter(|l| *l == GITDESKTOP_WORKTREES_EXCLUDE);
+            ours.count()
+        };
+        let main = main_row(&sub.linked).await.path;
+        let outside = format!("{main}/elsewhere/topic");
+        exclude_if_inside_gitdesktop(&sub.linked, &outside).await;
+        assert_eq!(lines(), 0, "a target elsewhere");
+        let target = format!("{main}/.gitdesktop/worktrees/topic");
+        for time in ["first", "second"] {
+            exclude_if_inside_gitdesktop(&sub.linked, &target).await;
+            assert_eq!(lines(), 1, "the {time} time");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_exclude_asks_for_the_main_checkout_only_where_it_is_unknown() {
+        let (base, repo) = setup_repo("exclude-cost").await;
+        let beside = |name: &str| base.path().join(name).to_string_lossy().into_owned();
+        let (linked, elsewhere) = (beside("linked"), beside("elsewhere"));
+        let add = ["worktree", "add", "-q", "-b", "topic", &linked, "HEAD"];
+        run(&repo, &add).await;
+        let sub = setup_submodule("exclude-cost-submodule").await;
+        let within = |root: &str| format!("{root}/.gitdesktop/worktrees/topic");
+        for (asked, target, asks) in [
+            (&repo, &elsewhere, false),
+            (&linked, &elsewhere, false),
+            (&linked, &within(&repo), false),
+            (&sub.folder, &within(&sub.folder), false),
+            (&sub.linked, &elsewhere, true),
+        ] {
+            let (_, spawned) = spawned_by(exclude_if_inside_gitdesktop(asked, target)).await;
+            assert!(!spawned.is_empty(), "{target} from {asked}");
+            assert_eq!(
+                spawned.iter().any(|argv| argv.contains("--show-toplevel")),
+                asks,
+                "{target} from {asked}: {spawned:?}"
+            );
+        }
     }
 
     /// The branch delete is now gated on the tip, not on a whole-repo hold: an
@@ -7648,10 +8198,9 @@ detached
     }
 
     /// git's failed delete of a folder a program holds open: the worktree is
-    /// unregistered, its folder stands. An unforced removal then finishes it, unless it is
-    /// told to spare files and finds one.
+    /// unregistered, its folder stands. An unforced removal then finishes it.
     #[tokio::test]
-    async fn refusal_reads_the_folder_a_removal_left_and_a_retry_spares_its_files() {
+    async fn refusal_reads_the_folder_a_removal_left_and_a_retry_finishes_it() {
         for (file, want) in [
             (None, Leftover::Empty),
             (Some("held.log"), Leftover::Files),
@@ -7682,55 +8231,19 @@ detached
             );
 
             let state = AppState::default();
-            let spared = remove_worktree_sparing(&state, &repo, &wt, None, false, None, true).await;
-            if let Some(name) = file {
-                assert!(
-                    matches!(&spared, Err(AppError::Command(m)) if m.contains(&wt)
-                        && m.contains("so nothing was deleted")),
-                    "{spared:?}"
-                );
-                assert!(Path::new(&wt).join(name).exists());
+            for _ in 0..2 {
                 remove_worktree(&state, &repo, &wt, None, false, None)
                     .await
-                    .expect("a removal that spares nothing finishes");
-            } else {
-                spared.expect("a folder without files is finished");
+                    .expect("a folder that is left, or none");
+                assert!(!Path::new(&wt).exists());
             }
-            assert!(!Path::new(&wt).exists());
-        }
-    }
-
-    /// Prunable counts as unregistered: git no longer checks what such a folder holds.
-    #[tokio::test]
-    async fn sparing_removal_keeps_files_of_a_prunable_worktree_unless_forced() {
-        let (_base, repo, wt) = refusal_fixture("sparing-prunable").await;
-        std::fs::remove_file(Path::new(&wt).join(".git")).unwrap();
-        let state = AppState::default();
-        let refused = remove_worktree_sparing(&state, &repo, &wt, None, false, None, true).await;
-        assert!(matches!(refused, Err(AppError::Command(_))), "{refused:?}");
-        assert!(Path::new(&wt).join("a.txt").exists());
-        remove_worktree_sparing(&state, &repo, &wt, None, true, None, true)
-            .await
-            .expect("a forced removal spares nothing");
-        assert!(!Path::new(&wt).exists());
-    }
-
-    #[tokio::test]
-    async fn sparing_removal_of_a_live_worktree_or_a_missing_folder_goes_through() {
-        let (_base, repo, wt) = refusal_fixture("sparing-live").await;
-        let state = AppState::default();
-        for _ in 0..2 {
-            remove_worktree_sparing(&state, &repo, &wt, None, false, None, true)
-                .await
-                .expect("nothing here is spared");
-            assert!(!Path::new(&wt).exists());
         }
     }
 
     /// The target is empty, so following the link would read the folder as fileless.
     #[tokio::test]
-    async fn sparing_removal_counts_a_link_as_a_file_and_never_follows_it() {
-        let (base, repo, wt) = refusal_fixture("sparing-link").await;
+    async fn a_link_in_a_left_folder_counts_as_a_file() {
+        let (base, repo, wt) = refusal_fixture("leftover-link").await;
         run(&repo, &["worktree", "remove", &wt]).await;
         let target = base.path().join("target");
         std::fs::create_dir(&target).unwrap();
@@ -7744,9 +8257,6 @@ detached
 
         let read = worktree_remove_refusal(&repo, &wt).await.unwrap();
         assert_eq!(read.leftover, Some(Leftover::Files));
-        let state = AppState::default();
-        let refused = remove_worktree_sparing(&state, &repo, &wt, None, false, None, true).await;
-        assert!(matches!(refused, Err(AppError::Command(_))), "{refused:?}");
         assert!(target.exists() && link.exists());
     }
 
@@ -8012,5 +8522,137 @@ detached
             r#"{"locked":null,"lockReason":null,"dirty":null,"submodules":null}"#
         );
         assert!(!json.contains("lock_reason"), "{json}");
+    }
+    /// A linked worktree with two commits after its base, as an agent session leaves one.
+    async fn two_turns(marker: &str) -> (tempfile::TempDir, String, String, [String; 2]) {
+        let (base, repo) = setup_repo(marker).await;
+        let wt = add_linked(&base, &repo).await;
+        let from = run(&wt, &["rev-parse", "HEAD"]).await.trim().to_string();
+        for name in ["one", "two"] {
+            std::fs::write(Path::new(&wt).join(name), "x\n").unwrap();
+            run(&wt, &["add", "-A"]).await;
+            run(&wt, &["commit", "-qm", name]).await;
+        }
+        let head = run(&wt, &["rev-parse", "HEAD"]).await.trim().to_string();
+        (base, repo, wt, [from, head])
+    }
+
+    fn pre_commit(repo: &str, body: &str) -> PathBuf {
+        let hooks = Path::new(repo).join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        crate::test_exec::write_executable(&hook, &format!("#!/bin/sh\n{body}\n"));
+        hook
+    }
+
+    #[tokio::test]
+    async fn a_squash_makes_one_commit_or_leaves_the_branch() {
+        let (_base, repo, wt, [from, head]) = two_turns("squash").await;
+        let state = AppState::default();
+        let hook = pre_commit(&repo, "echo 'not today'\nexit 1");
+        let error = worktree_squash(&state, &wt, Some("linked-b"), &from, "all")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not today"), "{error}");
+        assert_eq!(run(&wt, &["rev-parse", "linked-b"]).await.trim(), head);
+        assert_eq!(run(&wt, &["status", "--porcelain"]).await, "");
+
+        std::fs::remove_file(hook).unwrap();
+        let made = worktree_squash(&state, &wt, Some("linked-b"), &from, "all")
+            .await
+            .unwrap();
+        let tip = run(&wt, &["rev-parse", "linked-b"]).await;
+        assert_eq!(made.as_deref(), Some(tip.trim()));
+        let log = run(&wt, &["log", "--format=%s", &format!("{from}..HEAD")]).await;
+        assert_eq!(log, "all\n");
+        let again = worktree_squash(&state, &wt, None, tip.trim(), "all").await;
+        assert_eq!(again.unwrap(), None, "nothing to squash");
+    }
+
+    /// A squash whose commit timed out: done when that commit provably landed, else back at
+    /// the turns, one that landed under another message included.
+    #[tokio::test]
+    async fn a_stopped_squash_is_done_only_when_its_commit_landed() {
+        use crate::git::runner::{expire_before_spawn, expire_in_hook, GIT_RUN_EXPIRY};
+        for case in ["landed", "reworded", "never ran"] {
+            let (dir, repo, wt, [from, head]) = two_turns("squash-stopped").await;
+            if case == "reworded" {
+                let hook = Path::new(&repo).join(".git/hooks/prepare-commit-msg");
+                std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+                crate::test_exec::write_executable(&hook, "#!/bin/sh\necho other > \"$1\"\n");
+            }
+            let (expiry, _hold) = if case == "never ran" {
+                (expire_before_spawn(&["commit"]), None)
+            } else {
+                let (expiry, hold) = expire_in_hook(&wt, "post-commit", &["commit"]).await;
+                (expiry, Some(hold))
+            };
+            let state = AppState::default();
+            let squash = worktree_squash(&state, &wt, Some("linked-b"), &from, "all\n\nmore");
+            let result = GIT_RUN_EXPIRY.scope(expiry, squash).await;
+            let tip = run(&wt, &["rev-parse", "linked-b"]).await;
+            if case == "landed" {
+                assert_eq!(result.unwrap().as_deref(), Some(tip.trim()));
+                let past = format!("{from}..linked-b");
+                assert_eq!(run(&wt, &["log", "--format=%s", &past]).await, "all\n");
+            } else {
+                assert!(
+                    matches!(result, Err(AppError::Timeout(600))),
+                    "{case}: {result:?}"
+                );
+                assert_eq!(tip.trim(), head, "{case}");
+            }
+            assert_eq!(run(&wt, &["status", "--porcelain"]).await, "", "{case}");
+            crate::proc_tree::test_support::remove_when_free(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_squash_off_the_sessions_branch_changes_nothing() {
+        let (_base, _repo, wt, [from, head]) = two_turns("squash-elsewhere").await;
+        let state = AppState::default();
+        run(&wt, &["checkout", "-q", "-b", "other"]).await;
+        std::fs::write(Path::new(&wt).join("staged"), "x\n").unwrap();
+        run(&wt, &["add", "-A"]).await;
+        for place in ["the branch other", "no branch"] {
+            if place == "no branch" {
+                run(&wt, &["checkout", "-q", "--detach"]).await;
+            }
+            let index = run(&wt, &["ls-files", "-s"]).await;
+            let squashed = worktree_squash(&state, &wt, Some("linked-b"), &from, "all").await;
+            let error = squashed.unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("is on {place}, not on linked-b")),
+                "{error}"
+            );
+            for tip in ["linked-b", "other", "HEAD"] {
+                assert_eq!(run(&wt, &["rev-parse", tip]).await.trim(), head, "{tip}");
+            }
+            assert_eq!(run(&wt, &["ls-files", "-s"]).await, index);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_squash_that_cant_go_back_says_how() {
+        let (_base, repo, wt, [from, head]) = two_turns("squash-stuck").await;
+        let state = AppState::default();
+        // What a git that was killed as it wrote the branch leaves.
+        let lock = Path::new(&repo).join(".git/refs/heads/linked-b.lock");
+        let spelled = lock.to_string_lossy().replace('\\', "/");
+        pre_commit(
+            &repo,
+            &format!("echo 'not today'\ntouch '{spelled}'\nexit 1"),
+        );
+        let error = worktree_squash(&state, &wt, Some("linked-b"), &from, "all")
+            .await
+            .unwrap_err();
+        let error = error.to_string();
+        let way = format!("git reset --soft {head}");
+        for part in ["not today", "couldn't be put back either", &way, &wt] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        std::fs::remove_file(lock).unwrap();
+        run(&wt, &["reset", "--soft", &head]).await;
+        assert_eq!(run(&wt, &["status", "--porcelain"]).await, "");
     }
 }

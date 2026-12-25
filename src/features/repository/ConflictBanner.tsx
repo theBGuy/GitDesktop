@@ -4,7 +4,15 @@ import {
   TrashIcon,
   WarningIcon,
 } from "@phosphor-icons/react";
-import { type RefObject, useEffect, useId, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  type RefObject,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
@@ -20,17 +28,22 @@ import { Spinner } from "@/components/ui/spinner";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
 import { PREFILTER_READ_REASON } from "@/lib/git/conflict-prefilter";
 import {
+  repoOpRunningNow,
   useDropStashBySha,
   useOpAbort,
   useOpContinue,
   useOpState,
+  useRepoOpRunning,
   useStashCount,
 } from "@/lib/git/queries";
 import type { RepoOp } from "@/lib/git/types";
 import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { anyOpenModal } from "@/lib/hotkeys/open-modal";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useAiEnabled, useReviewConfigured } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
+import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -43,6 +56,7 @@ import {
   opInfoTone,
   opPhrase,
 } from "./conflict-banner-state";
+import { skipPickPrompt } from "./conflict-confirms";
 import {
   STASH_DROP_GONE,
   STASH_DROP_MOVED,
@@ -78,6 +92,10 @@ const AI_ICON_ONLY =
   "@max-[505px]/conflict-banner:pr-1.5 @max-[505px]/conflict-banner:*:data-[slot=ai-label]:hidden";
 
 const BUSY_REASON = "An operation is in progress";
+
+/** For a pick found empty where no question can follow the press. */
+const NOTHING_STAGED_NOTICE =
+  "The cherry-pick is paused with nothing staged. Stage the files that belong to it, or press Continue cherry-pick again to skip this commit.";
 
 /** Clears the reapply marker only while it still names `stashSha`: a compound
  *  that ran meanwhile may have recorded a newer one. */
@@ -145,6 +163,24 @@ function ReapplyTail({ text, detail }: { text: string; detail?: string }) {
   );
 }
 
+/** `repoPath`'s own claim, as the ref the swap hook reads. The hook clears its ref on
+ *  either edge, but only a strip that goes uses the claim up: one that comes back is
+ *  the user returning to a Continue still running. */
+function useOwnClaim(
+  claims: RefObject<Set<string>>,
+  repoPath: string,
+  stripUp: boolean,
+): RefObject<boolean> {
+  return {
+    get current() {
+      return claims.current.has(repoPath);
+    },
+    set current(held) {
+      if (!held && !stripUp) claims.current.delete(repoPath);
+    },
+  };
+}
+
 /**
  * Guides an in-progress merge/rebase/cherry-pick/revert to its end: shows what's
  * mid-flight and how many conflicts remain, with Continue gated on every
@@ -167,24 +203,33 @@ export function ConflictBanner({
   landingRef: RefObject<HTMLElement | null>;
 }) {
   const opState = useOpState(repoPath);
+  const queryClient = useQueryClient();
   const abortOp = useOpAbort(repoPath);
   const continueOp = useOpContinue(repoPath);
+  const running = useRepoOpRunning(repoPath);
   const aiEnabled = useAiEnabled();
   const reviewConfigured = useReviewConfigured();
   const startAll = useConflictResolve((s) => s.startAll);
   const retireWalk = useConflictResolve((s) => s.retire);
   const prefilterHold = useConflictResolve((s) => s.prefiltering === repoPath);
-  const [confirmAbort, setConfirmAbort] = useState(false);
+  // The repository whose Abort dialog is open: this banner outlives a switch, so
+  // a settle in the one the user left must not close the dialog of the next.
+  const [confirmAbortIn, setConfirmAbortIn] = useState<string | null>(null);
   const stashCount = useStashCount(repoPath);
   const marker = useStashReapplyMarker((s) => s.marker);
   const drop = useDropStashBySha(repoPath);
   const confirmClosed = useConfirm((s) => s.request === null);
   const tailId = useId();
   const dropBtnRef = useRef<HTMLButtonElement>(null);
-  // A cancelled drop confirm wants focus back on Drop. The flag is read when the
-  // dialog has finished closing, never when ask() resolves: that happens inside
+  const continueBtnRef = useRef<HTMLButtonElement>(null);
+  // The repositories whose Continue wants focus landed when their strip goes, which is
+  // under the focused button: from the press until that, a failure or a question. A
+  // re-read can take the strip away long after the command answered.
+  const continueClaims = useRef(new Set<string>());
+  // The repository whose cancelled drop confirm wants focus back on Drop. Read when
+  // the dialog has finished closing, never when ask() resolves: that happens inside
   // the host's answer, while focus still sits on the dialog's own Cancel.
-  const pendingCancelRefocus = useRef(false);
+  const pendingCancelRefocus = useRef<string | null>(null);
 
   const conflictedCount = conflictedPaths.length;
   const op = activeRepoOp(opState.data);
@@ -202,6 +247,16 @@ export function ConflictBanner({
   // When Drop, Keep or a refusal unmounts the reapply rows and focus fell to
   // <body>, land it on the panel's landing target. Change-only: never on mount.
   useFocusOnControlsSwap(markerRows, landingRef);
+  useFocusOnControlsSwap(
+    op !== null,
+    landingRef,
+    useOwnClaim(continueClaims, repoPath, op !== null),
+  );
+  // A strip that went while another repository was on screen gives the hook no edge.
+  const opOver = opState.data !== undefined && op === null && running === null;
+  useLayoutEffect(() => {
+    if (opOver) continueClaims.current.delete(repoPath);
+  }, [opOver, repoPath]);
 
   const clearSha = clearMarker ? marker?.stashSha : undefined;
   useEffect(() => {
@@ -211,8 +266,11 @@ export function ConflictBanner({
   useEffect(() => {
     if (!confirmClosed) return;
     return afterDialogCloses(() => {
-      if (!pendingCancelRefocus.current) return;
-      pendingCancelRefocus.current = false;
+      const cancelledIn = pendingCancelRefocus.current;
+      if (cancelledIn === null) return;
+      pendingCancelRefocus.current = null;
+      // A switch cancels the confirm too, and Drop is then the next repository's.
+      if (!landedIn(cancelledIn).live) return;
       if (document.activeElement === document.body) {
         dropBtnRef.current?.focus();
       }
@@ -236,8 +294,8 @@ export function ConflictBanner({
   const aiLabel =
     conflictedCount === 1 ? "Resolve with AI" : "Resolve all with AI";
 
-  const busy = abortOp.isPending || continueOp.isPending;
-  const onError = (e: unknown) => toastError(e);
+  const busy = running !== null;
+  const onError = (e: unknown) => toastErrorFrom(repoPath, e);
   const opVerb = op ? OP_VERBS[op] : null;
   // A rebase deliberately paused at an `edit` (not a conflict): the user amends
   // the commit via the Changes tab, then continues.
@@ -257,44 +315,100 @@ export function ConflictBanner({
   // callbacks once the observer has no listeners. The op travels as an argument
   // because `op` is nullable at component scope.
   async function doContinue(target: RepoOp) {
+    // Only at the press: the skip the user agreed to sends a second run below.
+    if (repoOpRunningNow(queryClient, repoPath) !== null) return;
+    // The pick the user agreed to skip, sent on the second turn.
+    let skipPick: string | undefined;
     try {
-      const recorded = await continueOp.mutateAsync(target);
-      // Only a resolution that emptied the pick reaches this: a commit whose
-      // changes the destination already had never conflicts, so it is skipped
-      // inside the pick itself and never pauses here. The flag speaks for that
-      // one pick — a longer sequence may still have applied its remaining
-      // commits.
-      if (!recorded) {
-        toast.info("Commit skipped — your resolution left nothing to commit.");
-        return;
+      for (;;) {
+        continueClaims.current.add(repoPath);
+        const outcome = await continueOp.mutateAsync({ op: target, skipPick });
+        const { away, live } = landedIn(repoPath);
+        // Ended with no strip of this repository on screen: nothing is left to land for.
+        if (!live || continueBtnRef.current === null) dropFocusClaim();
+        if (outcome.kind === "completed") {
+          toast.success(
+            `${target === "merge" ? "Merge completed" : `${opVerb} continued`}${away}`,
+          );
+          break;
+        }
+        if (outcome.kind === "skipped") {
+          // Either line speaks for the skipped pick alone: a longer sequence may
+          // still have applied its remaining commits.
+          toast.info(
+            skipPick === undefined
+              ? `Commit skipped${away} — your resolution left nothing to commit.`
+              : `Commit skipped${away}. Your uncommitted changes are untouched.`,
+          );
+          break;
+        }
+        dropFocusClaim();
+        if (
+          refuseIfSwitched(
+            repoPath,
+            "it's still paused",
+            "before the cherry-pick finished",
+          )
+        )
+          return;
+        // Only a press may bring the question, so it never opens under a click meant
+        // for something else: not after hooks ran, not over a dialog opened while the
+        // answer was out, nor for a pick that changed between the question and its yes.
+        if (
+          outcome.kind === "nothingStaged" ||
+          skipPick !== undefined ||
+          useConfirm.getState().request !== null ||
+          anyOpenModal()
+        ) {
+          toast.warning(NOTHING_STAGED_NOTICE);
+          return;
+        }
+        // The dialog returns focus to what held it: WebKit gives a clicked button
+        // none, so the button takes it here.
+        if (document.activeElement === document.body)
+          continueBtnRef.current?.focus();
+        if (!(await useConfirm.getState().ask(skipPickPrompt(outcome.paths))))
+          return;
+        if (refuseIfSwitched(repoPath, "nothing was skipped")) return;
+        skipPick = outcome.pick;
       }
-      toast.success(
-        target === "merge" ? "Merge completed" : `${opVerb} continued`,
-      );
+      // The strip can unmount while the prompt still fades out, before Base UI
+      // returns focus to a button that is gone.
+      if (skipPick !== undefined) rescueOrphanedFocus();
     } catch (e) {
+      dropFocusClaim();
       onError(e);
     }
   }
 
+  function dropFocusClaim() {
+    continueClaims.current.delete(repoPath);
+  }
+
   async function doAbort(target: RepoOp) {
+    if (repoOpRunningNow(queryClient, repoPath) !== null) return;
+    const closeOwn = () =>
+      setConfirmAbortIn((openIn) => (openIn === repoPath ? null : openIn));
     // A walk or prefilter on this tree must not land on the files the abort
     // puts back.
     retireWalk(repoPath);
     try {
       await abortOp.mutateAsync(target);
-      setConfirmAbort(false);
-      toast.success(`Aborted the ${target}`);
+      closeOwn();
+      toast.success(`Aborted the ${target}${landedIn(repoPath).away}`);
     } catch (e) {
-      setConfirmAbort(false);
+      closeOwn();
       onError(e);
     }
   }
 
   /** A fast drop settles before the confirm's exit, so its strip can unmount
    *  while focus is still in the dialog; Base UI then returns focus to a removed
-   *  Drop button and it falls to `<body>`. */
+   *  Drop button and it falls to `<body>`. The refs follow the repository on screen,
+   *  so a run whose repository the user left by then moves nothing. */
   function rescueOrphanedFocus() {
     afterDialogCloses(() => {
+      if (!landedIn(repoPath).live) return;
       if (document.activeElement !== document.body) return;
       (dropBtnRef.current ?? landingRef.current)?.focus();
     });
@@ -303,7 +417,7 @@ export function ConflictBanner({
   async function doDrop() {
     // A superseding ask resolves ours false without the request passing through
     // null, so a flag left from that cancel must not fire on a later close.
-    pendingCancelRefocus.current = false;
+    pendingCancelRefocus.current = null;
     const recorded = useStashReapplyMarker.getState().marker;
     if (!recorded || recorded.repoPath !== repoPath) return;
     const ok = await useConfirm.getState().ask({
@@ -320,7 +434,7 @@ export function ConflictBanner({
       confirmVariant: "destructive",
     });
     if (!ok) {
-      pendingCancelRefocus.current = true;
+      pendingCancelRefocus.current = repoPath;
       return;
     }
     // The prompt was up for a while: the marker may have moved on. A repo
@@ -332,6 +446,7 @@ export function ConflictBanner({
       // settling compound retires it too), so both causes read as a change.
       toastStashMoved();
       await dialogClosed();
+      if (!landedIn(repoPath).live) return;
       // The strip that hosted Drop is gone or replaced, so wherever Base UI's
       // fallback put focus, it was never the user's choice: place it outright.
       (dropBtnRef.current ?? landingRef.current)?.focus();
@@ -487,25 +602,35 @@ export function ConflictBanner({
                   size="xs"
                   disabled={busy}
                   reason={BUSY_REASON}
-                  onClick={() => setConfirmAbort(true)}
+                  onClick={() => setConfirmAbortIn(repoPath)}
                 >
                   Abort
                 </DisabledReasonButton>
                 <DisabledReasonButton
+                  ref={continueBtnRef}
                   size="xs"
                   disabled={busy || conflictedCount > 0}
+                  // Always a reason: without one the button is natively disabled
+                  // while it runs, and drops the focus its press left on it.
                   reason={
                     conflictedCount > 0
                       ? "Resolve every conflict first"
-                      : undefined
+                      : BUSY_REASON
                   }
                   onClick={() => void doContinue(op)}
                 >
-                  {continueOp.isPending && <Spinner data-icon="inline-start" />}
+                  {running === "continue" && (
+                    <Spinner data-icon="inline-start" />
+                  )}
                   {OP_LABELS[op]}
                 </DisabledReasonButton>
 
-                <Dialog open={confirmAbort} onOpenChange={setConfirmAbort}>
+                <Dialog
+                  open={confirmAbortIn === repoPath}
+                  onOpenChange={(open) =>
+                    setConfirmAbortIn(open ? repoPath : null)
+                  }
+                >
                   <DialogContent>
                     <DialogHeader>
                       <DialogTitle className="pr-8">
@@ -522,16 +647,16 @@ export function ConflictBanner({
                     <DialogFooter>
                       <Button
                         variant="outline"
-                        onClick={() => setConfirmAbort(false)}
+                        onClick={() => setConfirmAbortIn(null)}
                       >
                         Keep going
                       </Button>
                       <Button
                         variant="destructive"
-                        disabled={abortOp.isPending}
+                        disabled={busy}
                         onClick={() => void doAbort(op)}
                       >
-                        {abortOp.isPending && (
+                        {running === "abort" && (
                           <Spinner data-icon="inline-start" />
                         )}
                         Abort {op}

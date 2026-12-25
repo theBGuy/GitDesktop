@@ -75,6 +75,33 @@ describe("a body's ancestors up to the search root", () => {
   });
 });
 
+describe("a textarea's mirror", () => {
+  const mirror = (text: string) =>
+    `<div data-find-mirror><pre>${text}</pre></div><textarea>${text}</textarea>`;
+
+  it("is read once, its whitespace exact, and never the textarea itself", () => {
+    const root = rootWith(mirror("a  b\ta b\na  b"));
+    expect(found(root, "a  b")).toEqual(["a  b", "a  b"]);
+    expect(found(root, "a b")).toEqual(["a b"]);
+    expect(hasSearchableProse(root)).toBe(true);
+  });
+
+  it("joins a pane's other text in document order, a match never crossing into it", () => {
+    const root = rootWith(
+      `${mirror("foo one")}${body("<p>foo two</p>")}${mirror("foo three")}`,
+    );
+    expect(foundIn(root, "foo")).toEqual(["foo one", "foo two", "foo three"]);
+    expect(found(root, "onefoo")).toEqual([]);
+  });
+
+  it("holds nothing under a hidden wrapper, or while its text is blank", () => {
+    const hidden = rootWith(`<div hidden>${mirror("foo")}</div>`);
+    expect(found(hidden, "foo")).toEqual([]);
+    expect(hasSearchableProse(hidden)).toBe(false);
+    expect(hasSearchableProse(rootWith(mirror(" \n<br>")))).toBe(false);
+  });
+});
+
 describe("inline style", () => {
   it("skips text under display: none and visibility: hidden or collapse", () => {
     const root = rootWith(

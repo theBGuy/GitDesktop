@@ -6,6 +6,7 @@ import type {
   DeltaDiff,
   DiffStatEntry,
   FileDiff,
+  RangeFile,
   StagedDiff,
 } from "../types";
 
@@ -46,6 +47,32 @@ export const gitBranchFileDiff = (
     repoPath,
     base,
     compare,
+    filePath,
+    ignoreWhitespace,
+  });
+
+/** The files that differ between two trees, compared directly rather than from a
+ *  merge base. `from` is a full commit id, or "" for the empty tree; `to` is a full
+ *  commit id or a full ref name, or null for the working tree, which also lists the
+ *  untracked files git doesn't ignore. `repoPath` is the worktree's top folder. */
+export const gitRangeFiles = (
+  repoPath: string,
+  from: string,
+  to: string | null,
+) => invoke<RangeFile[]>("git_range_files", { repoPath, from, to });
+
+/** One file's diff between the ends {@link gitRangeFiles} takes. */
+export const gitRangeFileDiff = (
+  repoPath: string,
+  from: string,
+  to: string | null,
+  filePath: string,
+  ignoreWhitespace = false,
+) =>
+  invoke<FileDiff>("git_range_file_diff", {
+    repoPath,
+    from,
+    to,
     filePath,
     ignoreWhitespace,
   });

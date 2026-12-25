@@ -11,6 +11,7 @@ const MIRRORED_PROPERTIES = [
   "height",
   "overflow-x",
   "overflow-y",
+  "scrollbar-gutter",
   "border-top-width",
   "border-right-width",
   "border-bottom-width",
@@ -62,8 +63,8 @@ export function getCaretCoordinates(
   style.visibility = "hidden";
   style.whiteSpace = "pre-wrap";
   style.wordWrap = "break-word";
-  // `overflow-x`/`overflow-y` ride the copy loop below: reproducing the textarea's
-  // own scrollbar gutter is what keeps the mirror's wrapping faithful.
+  // `overflow-x`/`overflow-y` and `scrollbar-gutter` ride the copy loop below: the
+  // room the textarea keeps for a scrollbar is what keeps the wrapping faithful.
   for (const prop of MIRRORED_PROPERTIES) {
     style.setProperty(prop, computed.getPropertyValue(prop));
   }

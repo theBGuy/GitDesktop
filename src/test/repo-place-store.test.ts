@@ -118,7 +118,6 @@ function listFiltersFor(tag: string): ListFilters {
   const picks: Partial<Record<keyof ListFilters, unknown>> = {
     prState: "merged",
     issueState: "closed",
-    sessionsTab: "kept",
     discussionsCategory: `${tag}-category`,
     actionsFacets: { status: `${tag}-status`, branch: { current: true } },
     changesKinds: ["new", "deleted"],

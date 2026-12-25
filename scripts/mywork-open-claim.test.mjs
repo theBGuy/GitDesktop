@@ -6,7 +6,12 @@
 // first, so the first's mutants still hit `openNotification`'s text) and the
 // Projects board's `openInClone`
 // (use-card-open.ts), whose file holds no other claim. Each declares
-// `const claimed = claimRepoOpen();` once, as a top-level statement of its body,
+// `const claimed = claimRepoOpen();` once, as a top-level statement of its body
+// (`openNotification` and `openTaskRun` claim the place they reserved at the
+// click instead, `const claimed = place.claim() ?? (() => false);`, declare that
+// `const place` once above it at the top level, and pass it to every navigator
+// call the way `stillValid` is passed, so a landing claims the click's own place
+// rather than a fresh one that outranks every open requested since),
 // ahead of its first `await`, `throw` and navigator call, and after its early
 // returns (the arms that never open a repo, which must not retire an open made
 // elsewhere); its `superseded` holds `!claimed()` as a whole operand of its
@@ -19,7 +24,10 @@
 // with no spread after it, the one `stillValid`, which is exactly the click's
 // generation and the navigator's own epoch, plus the refusals `openNotification`
 // alone re-asks as its landing applies (its `refusals` below), and declared once
-// (a nested `const stillValid` fails). Each also declares
+// (a nested `const stillValid` fails). Two of those refusals go through the
+// wrappers that also report an OS click's end, so each of them and their `ended`
+// (its `wrappers`) is declared once at the top level with its exact text and never
+// shadowed. Each also declares
 // `const departure = captureDeparture(useUiStore.getState().repoPath);` once,
 // as a top-level statement ahead of its first `await`, and every navigator call
 // passes that `departure` the way it passes `stillValid`, each shorthand a
@@ -69,6 +77,10 @@ const read = (rel) =>
 const NAVIGATOR =
   /(?<![\w$])(openPr|openIssue|openRun|openAgentTab|openRepoView)(?:\?\.)?\(/g;
 
+/** The claim of a site that names no `claim` of its own. */
+const FRESH_CLAIM = "claimRepoOpen()";
+const PLACE_CLAIM = "place.claim() ?? (() => false)";
+
 const SITES = {
   openItem: {
     file: "src/features/mywork/MyWorkScreen.tsx",
@@ -82,17 +94,28 @@ const SITES = {
     head: /\bexport function openNotification\s*\(/g,
     params: true,
     generation: "clickGen",
+    claim: PLACE_CLAIM,
+    place: "outside?.place ?? reserveRepoOpenOrder()",
     refusals: [
-      "!refusedByHiddenAi(queryClient, n)",
+      "!endedByHiddenAi()",
       "!refusedByDialog(n, true)",
-      "!(needsUpstream && refusedByLens(queryClient, target))",
+      "!(needsUpstream && endedByLens(target))",
     ],
+    wrappers: {
+      ended:
+        "(saidWhy: boolean) => { if (saidWhy) outside?.openedNothing(); return saidWhy; }",
+      endedByHiddenAi: "() => ended(refusedByHiddenAi(queryClient, n))",
+      endedByLens:
+        "(target: LiveTarget) => ended(refusedByLens(queryClient, target))",
+    },
   },
   openTaskRun: {
     file: "src/features/activity/open-notification.ts",
     head: /\bexport function openTaskRun\s*\(/g,
     params: true,
     generation: "clickGen",
+    claim: PLACE_CLAIM,
+    place: "reserveRepoOpenOrder()",
   },
   openInClone: {
     file: "src/features/projects/use-card-open.ts",
@@ -147,6 +170,8 @@ function depthAt(body, at) {
   return depth;
 }
 
+const escaped = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 const wordAt = (word) => new RegExp(`(?<![\\w$.])${word}(?![\\w$])`, "g");
 
 /** Whether no bracket opened before `from` closes before `to`: the block holding
@@ -173,6 +198,46 @@ function topLevelOr(expr) {
     }
   }
   return [...operands, expr.slice(start)];
+}
+
+/** `body`'s text from `from` to its first depth-0 `;`, whitespace dropped. */
+function statementAt(body, from) {
+  for (let i = from, depth = 0; i < body.length; i++) {
+    if (OPEN.has(body[i])) depth++;
+    else if (CLOSE.has(body[i])) depth--;
+    else if (depth === 0 && body[i] === ";")
+      return body.slice(from, i + 1).replace(/\s+/g, "");
+  }
+  return "";
+}
+
+/** Problems with the site's refusal wrappers: one that is missing, nested or
+ *  reworded, or a name bound a second time (any use but a call counts as one). */
+function wrapperProblems(name, body, wrappers) {
+  const problems = [];
+  for (const [wrapper, text] of Object.entries(wrappers)) {
+    const bound = [...body.matchAll(wordAt(wrapper))].filter(
+      (m) =>
+        !/^\s*\(/.test(body.slice(m.index + wrapper.length)) ||
+        /(?<![\w$])function\s*\*?\s*$/.test(body.slice(0, m.index)),
+    );
+    if (bound.length !== 1)
+      problems.push(
+        `${name}'s wrapper ${wrapper} is bound ${bound.length} times, want once`,
+      );
+    const at = body.indexOf(`const ${wrapper} =`);
+    if (
+      at === -1 ||
+      depthAt(body, at) !== 0 ||
+      !/[;{}]$/.test(body.slice(0, at).trimEnd()) ||
+      statementAt(body, at) !==
+        `const ${wrapper} = ${text};`.replace(/\s+/g, "")
+    )
+      problems.push(
+        `${name}'s wrapper ${wrapper} isn't its exact text at the top level of its body`,
+      );
+  }
+  return problems;
 }
 
 /** Problems with `name`'s claim in `text`, `[]` when pinned. Fails closed when
@@ -202,17 +267,38 @@ function claimProblems(name, text) {
     if (/(?<![\w$.])claimRepoOpen\s+as(?![\w$])/.test(masked))
       problems.push(`${site.file} imports claimRepoOpen under an alias`);
   }
-  const calls = [...body.matchAll(/(?<![\w$.])claimRepoOpen\s*\(/g)];
-  const decl = /(?<![\w$.])const claimed = claimRepoOpen\(\);/.exec(body);
+  const claim = site.claim ?? FRESH_CLAIM;
+  const calls = [
+    ...body.matchAll(
+      /(?<![\w$.])(?:claimRepoOpen|(?:outside\??\.)?place\.claim)\s*\(/g,
+    ),
+  ];
+  const decl = new RegExp(
+    `(?<![\\w$.])const claimed = ${escaped(claim)};`,
+  ).exec(body);
   if (calls.length !== 1 || !decl) {
     problems.push(
-      `expected one \`const claimed = claimRepoOpen();\` in ${name}, found ${calls.length} claim call(s)`,
+      `expected one \`const claimed = ${claim};\` in ${name}, found ${calls.length} claim call(s)`,
     );
     return problems;
   }
   const before = body.slice(0, decl.index).trimEnd();
   if (depthAt(body, decl.index) !== 0 || !/[;{}]$/.test(before))
     problems.push(`${name}'s claim isn't a top-level statement of its body`);
+  if (site.place) {
+    const places = [...body.matchAll(/(?<![\w$.])const place(?![\w$])/g)];
+    const at = places[0]?.index ?? -1;
+    if (
+      places.length !== 1 ||
+      !body.startsWith(`const place = ${site.place};`, at) ||
+      at > decl.index ||
+      depthAt(body, at) !== 0 ||
+      !/[;{}]$/.test(body.slice(0, at).trimEnd())
+    )
+      problems.push(
+        `${name} doesn't reserve its place once, at the top level above its claim`,
+      );
+  }
   const navs = [...body.matchAll(NAVIGATOR)];
   const firstAwait = wordAt("await").exec(body)?.index ?? -1;
   const firstThrow = wordAt("throw").exec(body)?.index ?? -1;
@@ -326,6 +412,21 @@ function claimProblems(name, text) {
       problems.push(
         `${name}'s ${call} call spreads after its departure, which can override it`,
       );
+    if (!site.place) continue;
+    const placed = topLevel(/(?<=[{,]\s*)place\s*,/g);
+    if (placed === null)
+      problems.push(
+        `${name}'s ${call} call doesn't pass its place as the shorthand property`,
+      );
+    const placeNamed = [...args.matchAll(wordAt("place"))].length;
+    if (placeNamed !== 1)
+      problems.push(
+        `${name}'s ${call} call names place ${placeNamed} times, want once`,
+      );
+    if (placed !== null && args.includes("...", placed))
+      problems.push(
+        `${name}'s ${call} call spreads after its place, which can override it`,
+      );
   }
   const captures = [...body.matchAll(/(?<![\w$.])captureDeparture\s*\(/g)];
   const depDecls = [...body.matchAll(/(?<![\w$.])const departure(?![\w$])/g)];
@@ -363,11 +464,13 @@ function claimProblems(name, text) {
     if (firstAwait !== -1 && firstAwait < (depEnd === -1 ? dep : depEnd))
       problems.push(`${name} can await before it captures its departure`);
   }
+  if (site.wrappers)
+    problems.push(...wrapperProblems(name, body, site.wrappers));
   const clauses = [
     `gen === ${site.generation}`,
     "useUiStore.getState().interactionEpoch === epochAtRequest",
     ...(site.refusals ?? []),
-  ].map((clause) => clause.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  ].map(escaped);
   const predicate = new RegExp(
     `(?<![\\w$.])const stillValid = \\(epochAtRequest: number\\) =>\\s*${clauses.join(" &&\\s*")};`,
   );
@@ -386,10 +489,15 @@ const once = (from, to) => (s) => s.replace(from, () => to);
 
 const CLAIM = "    const claimed = claimRepoOpen();\n";
 /** The claim in open-notification.ts's two routes. */
-const DOCK_CLAIM = "  const claimed = claimRepoOpen();\n";
+const DOCK_CLAIM = "  const claimed = place.claim() ?? (() => false);\n";
 /** openNotification's stillValid below its generation; openTaskRun has no refusals. */
 const NOTIFICATION_VALID =
-  "      useUiStore.getState().interactionEpoch === epochAtRequest &&\n      !refusedByHiddenAi(queryClient, n) &&\n      !refusedByDialog(n, true) &&\n      !(needsUpstream && refusedByLens(queryClient, target));\n";
+  "      useUiStore.getState().interactionEpoch === epochAtRequest &&\n      !endedByHiddenAi() &&\n      !refusedByDialog(n, true) &&\n      !(needsUpstream && endedByLens(target));\n";
+/** Its wrappers, as declared. */
+const ENDED_BY_HIDDEN_AI =
+  "  const endedByHiddenAi = () => ended(refusedByHiddenAi(queryClient, n));\n";
+const ENDED_BY_LENS =
+  "  const endedByLens = (target: LiveTarget) =>\n    ended(refusedByLens(queryClient, target));\n";
 
 /** `anchor`'s `stillValid,` line passed through a ternary that can drop it. */
 const ternary = (anchor, cond) =>
@@ -413,6 +521,10 @@ const elsewhere = (sup) =>
  *  stillValid) dropped. */
 const dropDeparture = (anchor, indent) =>
   once(`${anchor}${indent}departure,\n`, anchor);
+/** The `place,` line directly under `anchor` (a call's lines through its departure)
+ *  dropped. */
+const dropPlace = (anchor, indent) =>
+  once(`${anchor}${indent}place,\n`, anchor);
 /** The `departure,` line under `anchor` rewritten as `line`. */
 const reDeparture = (anchor, indent, line) =>
   once(`${anchor}${indent}departure,\n`, `${anchor}${indent}${line}\n`);
@@ -426,6 +538,12 @@ const qualified = (anchor, indent) =>
     anchor,
     `${indent}useUiStore.getState().openRepoView({ repoPath: "", repoName: "" });\n${anchor}`,
   );
+const RAW_REFUSAL = "stillValid calls the raw hidden-AI refusal";
+const NO_HIDDEN_AI = "the hidden-AI wrapper drops its refusal";
+const NO_LENS = "the lens wrapper drops its refusal";
+const ENDED_FALSE = "ended answers false";
+const WRAPPER_SHADOW = "a nested const shadow of the hidden-AI wrapper";
+const WRAPPER_FUNCTION = "a nested function shadow of the lens wrapper";
 const QUALIFIED = "a store-qualified openRepoView call without stillValid";
 const OPTIONAL = "an optional openIssue?.( call without stillValid";
 
@@ -464,7 +582,8 @@ const TOAST_CALL = "  useUiStore.getState().openPr({\n";
  *  end of the validate's catch and the check after it, its stillValid through
  *  the call, and the call. Each holds a line `openNotification` lacks, so a
  *  mutant never lands in `openNotification`, which sits above it. */
-const TASK_HEAD = "  onClose();\n  const claimed = claimRepoOpen();\n";
+const TASK_HEAD =
+  "  onClose();\n  const place = reserveRepoOpenOrder();\n  const claimed = place.claim() ?? (() => false);\n";
 const TASK_SUPERSEDED =
   "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    !claimed();\n  const missing = () =>\n";
 const TASK_VALIDATE =
@@ -704,8 +823,24 @@ const MUTANTS = {
         `${DOCK_CLAIM}    onClose();\n  if (t.type === "automation-result") {\n`,
       )(once(DOCK_CLAIM, "")(s)),
     "superseded no longer reads the claim": once(
-      "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    !claimed();\n",
-      "    useUiStore.getState().interactionEpoch !== startEpoch;\n",
+      "    outranked() ||\n    !claimed();\n",
+      "    outranked();\n",
+    ),
+    "a fresh claim in place of the click's own place": once(
+      DOCK_CLAIM,
+      "  const claimed = claimRepoOpen();\n",
+    ),
+    "a second claim of the place": once(
+      DOCK_CLAIM,
+      `${DOCK_CLAIM}  place.claim();\n`,
+    ),
+    "the place reserved after the click": once(
+      "const place = outside?.place ?? reserveRepoOpenOrder();\n",
+      "let place = outside?.place;\n  place ??= reserveRepoOpenOrder();\n",
+    ),
+    "an OS click's own place left out": once(
+      "const place = outside?.place ?? reserveRepoOpenOrder();\n",
+      "const place = reserveRepoOpenOrder();\n",
     ),
     "the claim read inside stillValid": once(
       "      gen === clickGen &&\n",
@@ -722,12 +857,13 @@ const MUTANTS = {
       "    await null;\n    openPr({\n",
     ),
     "the openPr call drops stillValid": once(
-      "      stillValid,\n      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
-      "      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+      "      stillValid,\n      departure,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+      "      departure,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
     ),
+    // The session arm above has the same first lines in its own check.
     "stillValid without the generation": once(
-      "      gen === clickGen &&\n",
-      "",
+      `      gen === clickGen &&\n${NOTIFICATION_VALID}`,
+      NOTIFICATION_VALID,
     ),
     "stillValid without the epoch": once(
       NOTIFICATION_VALID,
@@ -738,10 +874,31 @@ const MUTANTS = {
     ),
     "stillValid without the hidden-AI refusal": once(
       NOTIFICATION_VALID,
+      NOTIFICATION_VALID.replace("      !endedByHiddenAi() &&\n", () => ""),
+    ),
+    [RAW_REFUSAL]: once(
+      NOTIFICATION_VALID,
       NOTIFICATION_VALID.replace(
-        "      !refusedByHiddenAi(queryClient, n) &&\n",
-        () => "",
+        "!endedByHiddenAi()",
+        () => "!refusedByHiddenAi(queryClient, n)",
       ),
+    ),
+    [NO_HIDDEN_AI]: once(
+      ENDED_BY_HIDDEN_AI,
+      "  const endedByHiddenAi = () => ended(false);\n",
+    ),
+    [NO_LENS]: once(
+      ENDED_BY_LENS,
+      "  const endedByLens = (_target: LiveTarget) => ended(false);\n",
+    ),
+    [ENDED_FALSE]: once("    return saidWhy;\n", "    return false;\n"),
+    [WRAPPER_SHADOW]: once(
+      NAV_REPO_CALL,
+      `      const endedByHiddenAi = () => false;\n${NAV_REPO_CALL}`,
+    ),
+    [WRAPPER_FUNCTION]: once(
+      NAV_REPO_CALL,
+      `      function endedByLens() { return false; }\n${NAV_REPO_CALL}`,
     ),
     "stillValid without the dialog refusal": once(
       NOTIFICATION_VALID,
@@ -757,7 +914,7 @@ const MUTANTS = {
     "stillValid without the upstream lens": once(
       NOTIFICATION_VALID,
       NOTIFICATION_VALID.replace(
-        " &&\n      !(needsUpstream && refusedByLens(queryClient, target));",
+        " &&\n      !(needsUpstream && endedByLens(target));",
         () => ";",
       ),
     ),
@@ -778,7 +935,7 @@ const MUTANTS = {
       "gen > 0",
     ),
     "the openPr call's stillValid behind a ternary": ternary(
-      "      stillValid,\n      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+      "      stillValid,\n      departure,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
       "gen > 0",
     ),
     "the openRun call's target spread after its stillValid": once(
@@ -786,8 +943,8 @@ const MUTANTS = {
       "openRun({\n        runId: t.runId,\n        carryHistory: true,\n        stillValid,\n        ...target,\n",
     ),
     "superseded reads the claim only on a stale generation": once(
-      "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    !claimed();\n",
-      "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    (gen !== clickGen && !claimed());\n",
+      "    outranked() ||\n    !claimed();\n",
+      "    outranked() ||\n    (gen !== clickGen && !claimed());\n",
     ),
     "a nested const shadow of stillValid": once(
       NAV_REPO_CALL,
@@ -811,8 +968,28 @@ const MUTANTS = {
       "        ",
     ),
     "the openPr call drops departure": once(
+      "      stillValid,\n      departure,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+      "      stillValid,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+    ),
+    "the openRun call drops place": dropPlace(
+      "runId: t.runId,\n        carryHistory: true,\n        stillValid,\n        departure,\n",
+      "        ",
+    ),
+    "the openAgentTab call drops place": dropPlace(
+      "openAgentTab({\n        ...target,\n        carryHistory: true,\n        stillValid,\n        departure,\n",
+      "        ",
+    ),
+    "the openRepoView call drops place": dropPlace(
+      "tab: isRepoTab(t.tab) ? t.tab : undefined,\n        carryHistory: true,\n        stillValid,\n        departure,\n",
+      "        ",
+    ),
+    "the openPr call drops place": once(
+      "      stillValid,\n      departure,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
       "      stillValid,\n      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
-      "      stillValid,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+    ),
+    "the openPr call's place behind a ternary": once(
+      "      stillValid,\n      departure,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+      "      stillValid,\n      departure,\n      place: gen > 0 ? undefined : place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
     ),
   },
   openTaskRun: {
@@ -878,6 +1055,14 @@ const MUTANTS = {
     "the openRepoView call drops departure": dropDeparture(
       TASK_LAND,
       "      ",
+    ),
+    "the openRepoView call drops place": dropPlace(
+      `${TASK_LAND}      departure,\n`,
+      "      ",
+    ),
+    "a fresh claim in place of the click's own place": once(
+      TASK_HEAD,
+      "  onClose();\n  const claimed = claimRepoOpen();\n",
     ),
   },
   openInClone: {
@@ -1074,6 +1259,18 @@ const SOLE = [
     "the openIssue arm's stillValid in a nested object",
     "shorthand",
   ],
+  ...["openRun", "openAgentTab", "openRepoView", "openPr"].map((call) => [
+    "openNotification",
+    `the ${call} call drops place`,
+    `${call} call`,
+  ]),
+  ["openTaskRun", "the openRepoView call drops place", "openRepoView call"],
+  ["openNotification", RAW_REFUSAL, "isn't exactly its generation"],
+  ["openNotification", NO_HIDDEN_AI, "wrapper endedByHiddenAi isn't"],
+  ["openNotification", NO_LENS, "wrapper endedByLens isn't"],
+  ["openNotification", ENDED_FALSE, "wrapper ended isn't"],
+  ["openNotification", WRAPPER_SHADOW, "endedByHiddenAi is bound 2 times"],
+  ["openNotification", WRAPPER_FUNCTION, "endedByLens is bound 2 times"],
   ...Object.keys(SITES).flatMap((name) => [
     [name, AWAIT_CAPTURE, "before it captures"],
     [name, CAPTURE_ELSEWHERE, "from the folder on screen"],

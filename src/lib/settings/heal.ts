@@ -119,6 +119,10 @@ export const DEFAULT_AGENT_IDS = [
 /** The agent-session isolation modes offered in Settings. */
 export const AGENT_ISOLATIONS = ["worktree", "container"] as const;
 
+/** The days after which a finished agent session stands in "Earlier", in the order the
+ *  Settings picker lists them; 0 = never. */
+export const AGENT_TIDY_DAYS = [1, 3, 7, 14, 30, 0] as const;
+
 /** Node base-image majors offered for the agent container image (current LTS
  *  first). The Settings picker renders this list; `loadSettings` heals against it. */
 export const NODE_VERSIONS = ["24", "22", "20"] as const;
@@ -131,6 +135,14 @@ export const CHANGES_VIEW_MODES = ["list", "tree"] as const;
 
 /** The layouts offered in the file rails' view toggle (every list beside a diff). */
 export const FILE_LIST_VIEW_MODES = ["list", "tree"] as const;
+
+/** The ways a changed image's two versions are compared, in switcher order. */
+export const IMAGE_DIFF_VIEWS = [
+  "side-by-side",
+  "swipe",
+  "onion-skin",
+  "difference",
+] as const;
 
 /** The commit orders offered by the Edit history dialog's header toggle. */
 export const EDIT_HISTORY_ORDERS = ["newest-first", "oldest-first"] as const;
@@ -172,6 +184,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   closeToTray: true,
   agentIsolation: "worktree",
+  agentContinueAfterRestart: true,
+  letAgentsAskAgents: true,
+  agentTidyAfterDays: 7,
   agentImageNodeVersion: "24",
   agentImageProviders: ["claude", "codex"],
   globalInstructions: "",
@@ -193,6 +208,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoCheckUpdates: true,
   autoFetch: true,
   autoFetchInterval: "10",
+  fastForwardBehind: false,
   reviewDraftPrs: false,
   createPrsAsDraft: false,
   fetchLinkPreviews: true,
@@ -212,6 +228,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   diffHideWhitespace: false,
   changesViewMode: "list",
   fileListViewMode: "list",
+  imageDiffView: "side-by-side",
   editHistoryOrder: "newest-first",
   collapsedConversationSections: [],
   commentComposerCollapsed: false,
@@ -236,7 +253,7 @@ const THEME_MEMBERS = {
 const THEMES = Object.keys(THEME_MEMBERS) as ThemeSetting[];
 
 /** The stored value when it is one of `allowed`, else `fallback`. */
-const pick = <T extends string>(
+const pick = <T extends string | number>(
   value: unknown,
   allowed: readonly T[],
   fallback: T,
@@ -430,6 +447,15 @@ function healEnumerated(settings: AppSettings): AppSettings {
       AGENT_ISOLATIONS,
       DEFAULT_SETTINGS.agentIsolation,
     ),
+    // Read as `is_on` in the backend reads them, so the switches never say otherwise.
+    agentContinueAfterRestart:
+      (settings.agentContinueAfterRestart ?? true) === true,
+    letAgentsAskAgents: (settings.letAgentsAskAgents ?? true) === true,
+    agentTidyAfterDays: pick(
+      settings.agentTidyAfterDays,
+      AGENT_TIDY_DAYS,
+      DEFAULT_SETTINGS.agentTidyAfterDays,
+    ),
     agentImageNodeVersion: pick(
       settings.agentImageNodeVersion,
       NODE_VERSIONS,
@@ -440,6 +466,9 @@ function healEnumerated(settings: AppSettings): AppSettings {
       AUTO_FETCH_INTERVALS,
       DEFAULT_SETTINGS.autoFetchInterval,
     ),
+    // Only a real `true` counts: a truthy junk value would move branches for a
+    // user who never turned it on.
+    fastForwardBehind: settings.fastForwardBehind === true,
     theme: pick(settings.theme, THEMES, DEFAULT_SETTINGS.theme),
     zoom: healZoom(settings.zoom),
     sidebarTabs: healSidebarTabs(settings.sidebarTabs),
@@ -462,6 +491,11 @@ function healEnumerated(settings: AppSettings): AppSettings {
       settings.fileListViewMode,
       FILE_LIST_VIEW_MODES,
       DEFAULT_SETTINGS.fileListViewMode,
+    ),
+    imageDiffView: pick(
+      settings.imageDiffView,
+      IMAGE_DIFF_VIEWS,
+      DEFAULT_SETTINGS.imageDiffView,
     ),
     editHistoryOrder: pick(
       settings.editHistoryOrder,

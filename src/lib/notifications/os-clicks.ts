@@ -1,5 +1,6 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isAbsolutePath } from "@/lib/git/worktree-default-path";
+import { isMoment } from "@/lib/outside-order";
 import type {
   NotificationClick,
   NotificationTarget,
@@ -20,10 +21,20 @@ export const showOsNotification = (
     click: click ?? null,
   });
 
-/** The clicks waiting in the backend, oldest first; reading clears them. Each left the
- *  process and came back, so it goes through {@link readOsClick}. */
-export const takeOsClicks = () =>
-  invoke<unknown[]>("os_notification_take_clicks");
+/** The clicks waiting in the backend, oldest first, each with the moment it was made;
+ *  reading clears them. Each left the process and came back, so its `click` goes through
+ *  {@link readOsClick}. One without a readable moment is skipped. */
+export async function takeOsClicks(): Promise<
+  { at: number; click: unknown }[]
+> {
+  const taken = await invoke<unknown>("os_notification_take_clicks");
+  if (!Array.isArray(taken)) return [];
+  return taken.flatMap((item: unknown) => {
+    if (typeof item !== "object" || item === null) return [];
+    const { clickedAt, click } = item as Record<string, unknown>;
+    return isMoment(clickedAt) ? [{ at: clickedAt, click }] : [];
+  });
+}
 
 /** Calls `cb` when a click starts waiting for {@link takeOsClicks}. */
 export const onOsClickWaiting = (cb: () => void): Promise<UnlistenFn> =>
@@ -82,7 +93,8 @@ const TARGET_READERS: {
       : null,
   "automation-result": ({ id }) =>
     isId(id) ? { type: "automation-result", id } : null,
-  agent: () => ({ type: "agent" }),
+  agent: ({ sessionId }) =>
+    absentOr(sessionId, isId) ? { type: "agent", sessionId } : null,
   repo: ({ tab }) => (absentOr(tab, isRepoTab) ? { type: "repo", tab } : null),
 };
 

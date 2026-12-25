@@ -5697,9 +5697,8 @@ mod tests {
         git(&clone, &["add", "a.txt"]).await;
 
         let state = AppState::default();
-        assert!(crate::git::ops::op_continue(&state, &clone, "rebase")
-            .await
-            .expect("the resolved rebase continues to completion"));
+        let done = crate::git::ops::op_continue(&state, &clone, "rebase", None).await;
+        assert_eq!(done.unwrap(), crate::git::ops::OpContinueOutcome::Completed);
         assert!(!crate::git::ops::op_state(&clone).await.unwrap().rebasing);
         assert_eq!(drop_entry(&clone).await.status, "done");
     }
@@ -7006,8 +7005,8 @@ mod tests {
     }
 
     /// git refuses `file://` transport for submodule CLONE, and a repo-local
-    /// `protocol.file.allow` does not lift it — only a command-line `-c` does
-    /// (measured, git 2.51.1.windows.1). The fixture's own setup commands carry it;
+    /// `protocol.file.allow` does not lift it (measured, git 2.51.1.windows.1), so the
+    /// fixture's own setup commands carry it on the command line;
     /// nothing under test needs it, because the clone already holds every object the
     /// parity step checks out.
     const ALLOW_FILE_SUBMODULE: &str = "protocol.file.allow=always";

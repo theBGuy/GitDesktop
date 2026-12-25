@@ -54,6 +54,19 @@ const CUSTOM_DOCKERFILE_FROM: &str = "FROM gitdesktop-agent:latest";
 /// unix), removed when the guard drops — a guessable name in a shared temp dir can be
 /// pre-created or swapped by another local user before we write into it.
 pub(crate) fn private_temp_dir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    owner_only(prefix).tempdir()
+}
+
+/// [`private_temp_dir`] in a folder of the app's own, for one that a later run may have to
+/// clear away: in the system's, a name and an age don't prove that a folder is ours.
+pub(crate) fn private_temp_dir_in(
+    parent: &Path,
+    prefix: &str,
+) -> std::io::Result<tempfile::TempDir> {
+    owner_only(prefix).tempdir_in(parent)
+}
+
+fn owner_only(prefix: &str) -> tempfile::Builder<'_, 'static> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(prefix);
     #[cfg(unix)]
@@ -61,7 +74,7 @@ pub(crate) fn private_temp_dir(prefix: &str) -> std::io::Result<tempfile::TempDi
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    builder.tempdir()
+    builder
 }
 
 /// Writes `body` to a fresh, exclusively created `<prefix><random><suffix>` temp file
@@ -1201,8 +1214,7 @@ pub(crate) fn remove_seeded_creds(home: &Path, agent: &str) -> std::io::Result<(
 
 /// Removes a session's claude-home (on discard / kept-record delete) and force-
 /// removes any lingering container. Best-effort.
-#[tauri::command]
-pub async fn agent_sandbox_cleanup(app: AppHandle, session_id: String) -> AppResult<()> {
+pub(crate) async fn agent_sandbox_cleanup(app: AppHandle, session_id: String) -> AppResult<()> {
     // This deletes a directory by id, so reject any traversal before touching FS.
     crate::sessions::validate_id(&session_id)?;
     let home = agent_home_root(&app).map(|r| r.join(&session_id)).ok();
@@ -1372,10 +1384,18 @@ pub(crate) struct Workspace {
     path: String,
 }
 
+/// Why a container gets no other folder: what git reads in one is on record only for a
+/// session's own worktree.
+pub(crate) const NEEDS_A_WORKTREE: &str = "A container works only in a session's own worktree, and this session has none. Run it on this computer instead, or let it edit in a new worktree.";
+
+pub(crate) const NO_CHECKOUT: &str =
+    "A session in a container can't work in your current checkout.";
+
 /// Readies and records the session folder at `worktree_path` for a container's start.
 pub(crate) fn prepare_workspace(worktree_path: &str) -> AppResult<Workspace> {
     use crate::git::container_worktree::{mark, Start};
     let refusal = match mark(worktree_path)? {
+        Start::NotASession => NEEDS_A_WORKTREE.to_string(),
         Start::Ready => {
             return Ok(Workspace {
                 path: worktree_path.to_string(),
@@ -1579,14 +1599,7 @@ pub(crate) async fn container_shell_command(
 
     // Validate the ports before touching anything, so a bad spec fails before we
     // remove/start a container.
-    let mut port_args: Vec<String> = Vec::new();
-    let mut host_ports: Vec<u16> = Vec::new();
-    for spec in ports {
-        let (host, container) = parse_port_spec(spec)?;
-        port_args.push("-p".into());
-        port_args.push(format!("127.0.0.1:{host}:{container}"));
-        host_ports.push(host);
-    }
+    let (port_args, host_ports) = published_ports(ports)?;
 
     let workspace = ready_workspace(worktree_path).await?;
 
@@ -1610,6 +1623,24 @@ pub(crate) async fn container_shell_command(
         )
     };
     Ok((bin, args, tip))
+}
+
+/// The `-p` arguments for these specs, and the ports they take on this computer. An engine
+/// refuses to give one of those out twice.
+fn published_ports(specs: &[String]) -> AppResult<(Vec<String>, Vec<u16>)> {
+    let mut args = Vec::new();
+    let mut taken = Vec::new();
+    for spec in specs {
+        let (host, container) = parse_port_spec(spec)?;
+        if taken.contains(&host) {
+            return Err(AppError::InvalidArgument(format!(
+                "Port {host} is listed twice. List each port of this computer once."
+            )));
+        }
+        args.extend(["-p".to_string(), format!("127.0.0.1:{host}:{container}")]);
+        taken.push(host);
+    }
+    Ok((args, taken))
 }
 
 /// The `run …` argv of a test shell. `port_args` publish the user's chosen dev-server
@@ -2522,6 +2553,35 @@ mod tests {
         assert!(parse_port_spec("").is_err());
     }
 
+    /// Docker gives a port of this computer out once, whatever it leads to.
+    #[test]
+    fn a_port_of_this_computer_is_published_once() {
+        let of = |specs: &[&str]| {
+            let specs: Vec<String> = specs.iter().map(|one| one.to_string()).collect();
+            published_ports(&specs)
+        };
+        for (specs, port) in [
+            (vec!["5173", "5173"], 5173),
+            (vec!["5173:80", "3000", " 5173:81"], 5173),
+            (vec!["8080:80", "8080"], 8080),
+        ] {
+            match of(&specs) {
+                Err(AppError::InvalidArgument(why)) => assert_eq!(
+                    why,
+                    format!("Port {port} is listed twice. List each port of this computer once.")
+                ),
+                other => panic!("{specs:?}: {other:?}"),
+            }
+        }
+        let (args, taken) = of(&["5173", "5174:5173"]).unwrap();
+        assert_eq!(
+            args,
+            ["-p", "127.0.0.1:5173:5173", "-p", "127.0.0.1:5174:5173"]
+        );
+        assert_eq!(taken, [5173, 5174]);
+        assert_eq!(of(&[]).unwrap(), (Vec::new(), Vec::new()));
+    }
+
     #[test]
     fn render_dockerfile_selects_node_and_providers() {
         let df = render_dockerfile("24", &["claude".into(), "codex".into()]).unwrap();
@@ -2857,7 +2917,8 @@ mod tests {
     async fn a_container_cannot_change_how_git_runs_here() {
         use crate::git::container_worktree::{base_dir, unmark};
         use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
-        use crate::git::worktree::{remove_worktree, worktree_commit_all};
+        use crate::git::worktree::remove_worktree;
+        use crate::live::commit_turn;
         const NODE: &str = "node:20-slim";
         const STEP: Duration = Duration::from_secs(60);
 
@@ -2984,9 +3045,7 @@ mod tests {
                 "control: the swap reached this computer: {said}"
             );
 
-            let commit = worktree_commit_all(&state, &wt, "turn", None)
-                .await
-                .unwrap();
+            let commit = commit_turn(&state, &wt, "turn").await.unwrap();
             assert!(!marker.exists(), "the commit ran the folder's filter");
             let tip = git(&repo, &["rev-parse", "refs/heads/s"]).await;
             assert_eq!(commit.as_deref(), Some(tip.as_str()));

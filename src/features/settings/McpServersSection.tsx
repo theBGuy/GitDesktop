@@ -347,10 +347,11 @@ export const McpServersSection = withForm({
             <h2 className="text-sm font-medium">MCP servers</h2>
             <p className="text-xs text-muted-foreground">
               Register Model Context Protocol servers that agent sessions can
-              opt into. Each session passes{" "}
-              <strong className="font-medium">only</strong> the servers you pick
-              to its CLI in strict mode, so a run never inherits other MCP
-              servers on your machine. Secrets are stored in your OS keychain.
+              opt into. In a live session on this computer, Claude, Codex,
+              Copilot and opencode get{" "}
+              <strong className="font-medium">only</strong> the servers you
+              pick, and none from their own settings. Secrets are stored in your
+              OS keychain.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -385,8 +386,8 @@ export const McpServersSection = withForm({
 
         {list.length === 0 ? (
           <p className="text-xs text-muted-foreground">
-            No MCP servers yet. Add one to make it available in the agent
-            composer's server picker.
+            No MCP servers yet. Add one to make it available in the tools menu
+            of an agent session.
           </p>
         ) : (
           // A roving-focus list (arrow keys move between rows); grouped by scope.

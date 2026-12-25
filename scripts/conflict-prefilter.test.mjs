@@ -1207,9 +1207,12 @@ function pinHosts(src) {
       `${host} must self-heal its walk`,
     );
     assert.match(s, /\(s\) => s\.prefiltering === worktreePath/);
+    // The remote host's running discard holds this button too, behind the read.
     assert.match(
       s,
-      /reason=\{prefilterHold \? PREFILTER_READ_REASON : undefined\}/,
+      host === "remote"
+        ? /reason=\{\(\(\) => \{\s*switch \(true\) \{\s*case prefilterHold:\s*return PREFILTER_READ_REASON;\s*case busy:\s*return ACT_PENDING_REASON;/
+        : /reason=\{prefilterHold \? PREFILTER_READ_REASON : undefined\}/,
     );
     // Hidden, so the button keeps its name and nests no live region.
     assert.match(
@@ -1230,11 +1233,12 @@ function pinHosts(src) {
     src.remote,
     /startAll\(aiPaths, worktreePath, \{ seeded: true \}\);/,
   );
-  // A seeded run ends with its takeover: a confirmed discard retires it before
-  // the abort's await, and a PR switch retires the tree it left.
+  // A seeded run ends with its takeover: a confirmed discard, once nothing running
+  // refuses it, retires it before the abort's await, and a PR switch retires the
+  // tree it left.
   assert.match(
     src.pr,
-    /ask\(DISCARD_RESOLVE_CONFIRM\)\)\) return;\s*(?:\/\/[^\n]*\n\s*)*useConflictResolve\.getState\(\)\.retire\(target\.worktreePath\);\s*try \{/,
+    /ask\(DISCARD_RESOLVE_CONFIRM\)\)\) return;\s*if \(refuse\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*useConflictResolve\.getState\(\)\.retire\(target\.worktreePath\);\s*try \{/,
   );
   assert.match(
     src.pr,
@@ -1263,6 +1267,7 @@ test("the walk hosts check the generation, self-heal, hold and retire", () => {
       "s.prefiltering === repoPath",
     ],
     ["local", "reason={prefilterHold ? PREFILTER_READ_REASON : undefined}", ""],
+    ["remote", "return PREFILTER_READ_REASON;", "return undefined;"],
     ["remote", /\n\s*retireWalk\(worktreePath\);\n/, "\n"],
     ["banner", "    retireWalk(repoPath);\n", ""],
     ["remote", ", { seeded: true }", ""],

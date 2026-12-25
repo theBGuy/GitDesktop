@@ -33,6 +33,12 @@ export type PathKind = "missing" | "file" | "dir" | "symlink";
 export const pathKind = (repoPath: string, relPath: string) =>
   invoke<PathKind>("path_kind", { repoPath, relPath });
 
+/** What sits at a path taken from a commit, comparison or pull request; a final
+ *  link is never followed. Rejects for a place nothing may be opened from, such as
+ *  one inside a linked folder or the repository's `.git`. */
+export const committedPathKind = (repoPath: string, relPath: string) =>
+  invoke<PathKind>("committed_path_kind", { repoPath, relPath });
+
 export const openNearestFolder = (repoPath: string, relPath: string) =>
   invoke<void>("open_nearest_folder", { repoPath, relPath });
 

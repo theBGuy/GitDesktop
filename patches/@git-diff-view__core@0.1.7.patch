@@ -1,5 +1,5 @@
 diff --git a/dist/cjs/index.development.js b/dist/cjs/index.development.js
-index d66ede30dc83520441a67cc11e097c815e6119f1..6d166ccbc749e585233126a8780ff73b3b196ee9 100644
+index 91861ebc3d2291b2fe9b58caff0cc725a9db2ad5..6abc1a60a2c6ab541d469ff9bbafb8bf12dcea99 100644
 --- a/dist/cjs/index.development.js
 +++ b/dist/cjs/index.development.js
 @@ -1586,7 +1586,7 @@ const getUnifiedContentLine = (diffFile) => {
@@ -24,8 +24,20 @@ index d66ede30dc83520441a67cc11e097c815e6119f1..6d166ccbc749e585233126a8780ff73b
              prevHunkLine = typedI;
          }
          else if (typedI.type === exports.DiffLineType.Context) {
+@@ -3391,7 +3385,10 @@ class DiffMultiSelectManager {
+         __classPrivateFieldSet(this, _DiffMultiSelectManager_debounceUpdateVirtual, () => {
+             if (id)
+                 clearTimeout(id);
+-            id = setTimeout(() => __classPrivateFieldGet(this, _DiffMultiSelectManager_instances, "m", _DiffMultiSelectManager_updateVisual).call(this), 16);
++            id = setTimeout(() => {
++                if (!__classPrivateFieldGet(this, _DiffMultiSelectManager_isDestroyed, "f"))
++                    __classPrivateFieldGet(this, _DiffMultiSelectManager_instances, "m", _DiffMultiSelectManager_updateVisual).call(this);
++            }, 16);
+         }, "f");
+         Object.defineProperty(this, "__v_skip", { value: true });
+     }
 diff --git a/dist/cjs/index.production.js b/dist/cjs/index.production.js
-index 02eaaaf3bec6deb5fe34d003cc20b5ed5debc8d7..7bd4678a89aabc82b8d05ee15ec8c59820ef417a 100644
+index 4596d25e7cdeab2ad47c664056e362fd267ced27..db83c67565044126382304dfe85272db5a113514 100644
 --- a/dist/cjs/index.production.js
 +++ b/dist/cjs/index.production.js
 @@ -1539,7 +1539,7 @@ const getUnifiedContentLine = (diffFile) => {
@@ -37,8 +49,20 @@ index 02eaaaf3bec6deb5fe34d003cc20b5ed5debc8d7..7bd4678a89aabc82b8d05ee15ec8c598
              unifiedLines.push({ type: exports.DiffFileLineType.content, index, lineNumber: index + 1, unifiedLine: unifiedLine });
          }
      });
+@@ -3249,7 +3249,10 @@ class DiffMultiSelectManager {
+         __classPrivateFieldSet(this, _DiffMultiSelectManager_debounceUpdateVirtual, () => {
+             if (id)
+                 clearTimeout(id);
+-            id = setTimeout(() => __classPrivateFieldGet(this, _DiffMultiSelectManager_instances, "m", _DiffMultiSelectManager_updateVisual).call(this), 16);
++            id = setTimeout(() => {
++                if (!__classPrivateFieldGet(this, _DiffMultiSelectManager_isDestroyed, "f"))
++                    __classPrivateFieldGet(this, _DiffMultiSelectManager_instances, "m", _DiffMultiSelectManager_updateVisual).call(this);
++            }, 16);
+         }, "f");
+         Object.defineProperty(this, "__v_skip", { value: true });
+     }
 diff --git a/dist/esm/index.mjs b/dist/esm/index.mjs
-index 3c556870f2defb9f458f4a5d5561f15e955d6234..7efa7f5da80709d4f103f59af8a67257255ed43a 100644
+index a79513a24289e7584a8e72942b9613a5e0cc5789..46c453b731623464245e89585fce5d9d0796fa75 100644
 --- a/dist/esm/index.mjs
 +++ b/dist/esm/index.mjs
 @@ -1585,7 +1585,7 @@ const getUnifiedContentLine = (diffFile) => {
@@ -64,3 +88,15 @@ index 3c556870f2defb9f458f4a5d5561f15e955d6234..7efa7f5da80709d4f103f59af8a67257
              prevHunkLine = typedI;
          }
          else if (typedI.type === DiffLineType.Context) {
+@@ -3391,7 +3384,10 @@ class DiffMultiSelectManager {
+         __classPrivateFieldSet(this, _DiffMultiSelectManager_debounceUpdateVirtual, () => {
+             if (id)
+                 clearTimeout(id);
+-            id = setTimeout(() => __classPrivateFieldGet(this, _DiffMultiSelectManager_instances, "m", _DiffMultiSelectManager_updateVisual).call(this), 16);
++            id = setTimeout(() => {
++                if (!__classPrivateFieldGet(this, _DiffMultiSelectManager_isDestroyed, "f"))
++                    __classPrivateFieldGet(this, _DiffMultiSelectManager_instances, "m", _DiffMultiSelectManager_updateVisual).call(this);
++            }, 16);
+         }, "f");
+         Object.defineProperty(this, "__v_skip", { value: true });
+     }

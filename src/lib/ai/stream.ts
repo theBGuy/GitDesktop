@@ -44,7 +44,7 @@ export interface CliStreamOpts {
   onCost?: (costUsd: number | null) => void;
   /** Reasoning/effort level for the run ("" / absent = provider default) —
    *  review flows resolve it from the Review-effort setting; other callers
-   *  leave it unset. (Plan/sessions route effort via `agent_session`.) */
+   *  leave it unset. */
   effort?: string;
   /** Attach GitDesktop's own read-only MCP server to the run (reviews only), so an agentic
    *  reviewer can pull the PR diff, whole or one file at a time, and read files at any

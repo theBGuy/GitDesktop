@@ -58,6 +58,10 @@ import { useCommitCommentsGate } from "@/features/pulls/CommitComments";
 import { isConflictedEntry } from "@/features/repository/bulk-row-targets";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
 import { refuseWhilePublishing } from "@/features/repository/PublishPendingBanner";
+import {
+  useViewOnHost,
+  ViewCommitItem,
+} from "@/features/repository/view-on-host";
 import { branchNamePlaceholder } from "@/lib/ai/branch-prefixes";
 import { copyText } from "@/lib/clipboard";
 import { suppressContextMenu } from "@/lib/context-menu";
@@ -71,6 +75,7 @@ import {
   opStateOptions,
   refuseWhilePinnedBranchPushes,
   remoteBranchesOptions,
+  remotesOptions,
   repoKeys,
   repoStatusOptions,
   useBranches,
@@ -110,15 +115,20 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useListFilter } from "@/lib/stores/list-filters";
 import { echoingScrollToFn, useListScroll } from "@/lib/stores/list-scroll";
-import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
+import {
+  landedIn,
+  originNoteFor,
+  refuseIfSwitched,
+} from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { isAppError } from "@/lib/tauri/invoke";
-import { toastError, toastErrorWithNote } from "@/lib/toast";
+import { toastErrorWithNote } from "@/lib/toast";
 import { useDebouncedValue } from "@/lib/use-debounced-value";
 import {
   ARIA_DISABLED_CLASS,
@@ -204,7 +214,7 @@ import {
 } from "./history-search";
 import { type PickOntoHold, pickOntoHold } from "./pick-onto-hold";
 import { SquashDialog } from "./RewriteDialogs";
-import { useAmendWithConfirm } from "./useAmendCommit";
+import { refuseWhileCommitRuns, useAmendWithConfirm } from "./useAmendCommit";
 
 const FILTER_PLACEHOLDER = "Filter loaded commits, or search all history";
 
@@ -434,11 +444,13 @@ export function StatusLogSync({ repoPath }: { repoPath: string }) {
       if (actions.has("refresh-ref-set")) {
         // The reads that follow refs/heads or refs/remotes other than through
         // HEAD: branches, rewrite status, remote branches, the unpushed count,
-        // compare, divergence, merge previews, local-PR merge states and each
-        // commit's on-remote verdict. Each is re-read unless it landed after the
-        // stamp reading that saw the move (an in-app fetch's refresh settling
-        // after it) or is fetching now (one the head set just started). The
-        // prefixes are hand-spelled as headMoveAftermathKeys spells them.
+        // compare, divergence, merge previews, local-PR merge states, each
+        // commit's on-remote verdict and the remotes that hold it, the web
+        // remotes those holders are looked up in, and the remote names that
+        // split Compare's pick. Each is re-read unless it landed after the stamp
+        // reading that saw the move (an in-app fetch's refresh settling after it)
+        // or is fetching now (one the head set just started). The prefixes are
+        // hand-spelled as headMoveAftermathKeys spells them.
         const refStale = (q: Query) =>
           preMoveStale({
             fetchStatus: q.state.fetchStatus,
@@ -460,11 +472,24 @@ export function StatusLogSync({ repoPath }: { repoPath: string }) {
             predicate: refStale,
           });
         }
-        // commitOnRemoteOptions keys the verdict under its sha, beside commit
-        // reads no ref move changes.
+        // commitOnRemoteOptions and commitRemotesOptions key theirs under the
+        // sha, beside commit reads no ref move changes.
         void queryClient.invalidateQueries({
           queryKey: ["repo", repoPath, "commit"],
           predicate: (q) => q.queryKey[4] === "on-remote" && refStale(q),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["repo", repoPath, "commit"],
+          predicate: (q) => q.queryKey[4] === "remotes" && refStale(q),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ["repo", repoPath, "web-remotes"],
+          predicate: refStale,
+        });
+        void queryClient.invalidateQueries({
+          queryKey: remotesOptions(repoPath).queryKey,
+          exact: true,
+          predicate: refStale,
         });
       }
       if (actions.has("refresh-op-state")) {
@@ -509,6 +534,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   // deduped by react-query across the History surfaces).
   useCommitAuthorAvatarIndex(repoPath);
   const status = useRepoStatus(repoPath);
+  const viewOnHost = useViewOnHost(repoPath);
   const opState = useOpState(repoPath);
   const undoCommit = useUndoCommit(repoPath);
   const selectedCommitHash = useUiStore((s) => s.selectedCommitHash);
@@ -710,7 +736,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     searchActive ? debouncedQuery : "",
   );
 
-  const onError = (e: unknown) => toastError(e);
+  const onError = (e: unknown) => toastErrorFrom(repoPath, e);
 
   const currentBranch = status.data?.branch?.name ?? null;
   // Agent-session branches (`gd/session/*`) are app-internal — never offer them
@@ -747,7 +773,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           checkout: true,
           startPoint: branchHash,
         });
-        toast.success(`Created branch ${name}`);
+        toast.success(`Created branch ${name}${landedIn(repoPath).away}`);
         if (branchSessionRef.current === session) {
           branchSessionRef.current = null;
           setBranchHash(null);
@@ -766,7 +792,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       const session = tagSessionRef.current;
       try {
         await createTag.mutateAsync({ name, hash: tagHash });
-        toast.success(`Created tag ${name}`);
+        toast.success(`Created tag ${name}${landedIn(repoPath).away}`);
         if (tagSessionRef.current === session) {
           tagSessionRef.current = null;
           setTagHash(null);
@@ -822,7 +848,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       onError(e);
       return;
     }
-    toast.success(checkoutCommitSuccessToast(hash));
+    toast.success(checkoutCommitSuccessToast(hash, landedIn(checkoutIn).away));
   }
 
   // A merge commit routes to the mainline-parent dialog instead of the confirm.
@@ -838,7 +864,12 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       toast.info(PROMOTION_BLOCKS_CHECKOUT);
       return;
     }
-    void revertCommit.mutateAsync({ hash }).catch(onError);
+    void revertCommit
+      .mutateAsync({ hash })
+      .then(() =>
+        toast.success(`Reverted ${hash.slice(0, 7)}${landedIn(revertIn).away}`),
+      )
+      .catch(onError);
   }
 
   // `alreadyApplied` is the one thing the two menus word differently.
@@ -868,9 +899,11 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       return;
     }
     if (applied) {
-      toast.success(`Cherry-picked ${hash.slice(0, 7)}`);
+      toast.success(
+        `Cherry-picked ${hash.slice(0, 7)}${landedIn(pickIn).away}`,
+      );
     } else {
-      toast.info(alreadyApplied);
+      toast.info(alreadyApplied, { description: originNoteFor(pickIn) });
     }
   }
 
@@ -1243,8 +1276,9 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       toast.info(UNDO_DETACHED_ROOT);
       return;
     }
-    // Before the first prompt, so a running push refuses before any question;
-    // checked again after the last await below.
+    // Before the first prompt, so a running commit or push refuses before any
+    // question; checked again after the last await below.
+    if (refuseWhileCommitRuns(queryClient, repoPath)) return;
     if (
       refuseWhilePinnedBranchPushes(queryClient, repoPath, headBranchPin(head))
     )
@@ -1300,8 +1334,9 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           return;
         }
       }
-      // After the last await on both paths: a push of this branch began while
-      // a prompt or the message read was pending.
+      // After the last await on both paths: a commit, or a push of this branch,
+      // began while a prompt or the message read was pending.
+      if (refuseWhileCommitRuns(queryClient, repoPath)) return;
       if (
         refuseWhilePinnedBranchPushes(
           queryClient,
@@ -1345,7 +1380,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       setAnchorHash((a) => (a === undone ? null : a));
     }
     toast.success(
-      `Undid ${lastCommit.hash.slice(0, 7)} — changes are staged again`,
+      `Undid ${lastCommit.hash.slice(0, 7)}${landedIn(undoIn).away} — changes are staged again`,
     );
   }
 
@@ -1916,6 +1951,8 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       // Search results aren't contiguous recent history, so only the shared set.
       return (
         <CommitContextMenuItems
+          repoPath={repoPath}
+          viewOnHost={viewOnHost}
           hash={commit.hash}
           actions={{
             checkout: doCheckoutCommit,
@@ -2180,6 +2217,13 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
         <ContextMenuItem onClick={() => copyText(commit.hash, "SHA copied")}>
           Copy SHA
         </ContextMenuItem>
+        <ViewCommitItem
+          key={commit.hash}
+          item={ContextMenuItem}
+          repoPath={repoPath}
+          sha={commit.hash}
+          viewOnHost={viewOnHost}
+        />
       </>
     );
   }
@@ -2451,7 +2495,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
             </>
           )}
         </ContextMenuTrigger>
-        <ContextMenuContent className="min-w-60">
+        <ContextMenuContent className="max-w-(--available-width) min-w-60">
           {renderCommitMenu()}
         </ContextMenuContent>
       </ContextMenu>

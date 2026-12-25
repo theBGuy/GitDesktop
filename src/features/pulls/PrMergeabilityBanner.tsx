@@ -503,7 +503,8 @@ export function PrMergeabilityBanner({
   busy: boolean;
   /** Why both Resolve actions hold, ranked by the caller: every `busy` term, then
    *  offline (a resolve with no conflicts left pushes straight to the head). One
-   *  reason for each term keeps the buttons aria-disabled across every flip. */
+   *  reason for each term keeps the buttons aria-disabled across every flip. Discard
+   *  holds, and explains itself, on the `busy` terms alone. */
   resolveHeldReason?: string;
   /** Predicted conflicting paths; empty when the prediction is clean or unavailable. */
   conflictFiles: string[];
@@ -656,14 +657,15 @@ export function PrMergeabilityBanner({
               arm: a paused resolve keeps the server answer "conflicting", so the
               way out has to be reachable from that arm too. */}
           {hasResolveWorktree && (
-            <Button
+            <DisabledReasonButton
               variant="ghost"
               size="xs"
               disabled={busy}
+              reason={busy ? resolveHeldReason : undefined}
               onClick={onDiscard}
             >
               Discard
-            </Button>
+            </DisabledReasonButton>
           )}
           {conflicting && canResolveWithAi && (
             <DisabledReasonButton

@@ -115,6 +115,7 @@ import { providerLabel } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useGenerateChordHint } from "@/lib/hotkeys/useGenerateChord";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
+import { noteWithOrigin, toastErrorFrom } from "@/lib/origin-toast";
 import { type LocalPr, openPendingUpdate } from "@/lib/pulls/local";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import {
@@ -126,7 +127,7 @@ import {
 import { useAiEnabled } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
-import { landedIn } from "@/lib/stores/notifications";
+import { landedIn, originNoteFor } from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
@@ -198,18 +199,29 @@ const MERGED_VERB: Record<MergeStrategy, string> = {
 const LANDED_COPY: Record<
   "merged" | "already-merged",
   {
-    toast: (strategy: MergeStrategy, head: string, base: string) => string;
+    /** Toasts what `repo`'s merge did, naming it once the user has left it. */
+    announce: (
+      strategy: MergeStrategy,
+      head: string,
+      base: string,
+      repo: string,
+    ) => void;
     unrecorded: (head: string, base: string) => string;
   }
 > = {
   merged: {
-    toast: (strategy, head, base) =>
-      `${MERGED_VERB[strategy]} ${head} into ${base}`,
+    announce: (strategy, head, base, repo) =>
+      toast.success(
+        `${MERGED_VERB[strategy]} ${head} into ${base}${landedIn(repo).away}`,
+      ),
     unrecorded: () => MERGE_LANDED_UNRECORDED_NOTE,
   },
   "already-merged": {
-    toast: (_strategy, head, base) =>
-      `${head} is already part of ${base}, so no commit was written. This pull request is marked merged.`,
+    announce: (_strategy, head, base, repo) =>
+      toast.success(
+        `${head} is already part of ${base}, so no commit was written. This pull request is marked merged.`,
+        { description: originNoteFor(repo) },
+      ),
     unrecorded: alreadyMergedUnrecordedNote,
   },
 };
@@ -913,10 +925,10 @@ export function LocalPrView({
       (canStartResolve ||
         (strip.arm === "resume" && resolveHeldReason === undefined)),
   );
-  // Where focus lands when an update's takeover swaps in or out under it: the
-  // control that held it unmounts with the view it sat in.
+  // Where focus lands when a takeover swaps in or out under it, or one kind
+  // for the other: the control that held it unmounts with the view it sat in.
   const viewSinkRef = useRef<HTMLSpanElement>(null);
-  useFocusOnControlsSwap(updateTakeover, viewSinkRef);
+  useFocusOnControlsSwap(mergeTakeover ? "merge" : updateTakeover, viewSinkRef);
 
   // Off while an early return paints instead: no PR, or a takeover, which renders
   // its own view in place of this bar.
@@ -1169,11 +1181,11 @@ export function LocalPrView({
         if (outcome.recordFailure !== null) {
           toastErrorWithNote(
             outcome.recordFailure.error,
-            landed.unrecorded(pr.head, pr.base),
+            noteWithOrigin(repoPath, landed.unrecorded(pr.head, pr.base)),
           );
           return { outcome: "merged-unrecorded" };
         }
-        toast.success(landed.toast(strategy, pr.head, pr.base));
+        landed.announce(strategy, pr.head, pr.base, repoPath);
         return { outcome: "merged" };
       }
       // Conflicts: the merge is paused in an isolated worktree (the user's
@@ -1186,19 +1198,24 @@ export function LocalPrView({
         const copy = MERGE_REFUSED[outcome.refused];
         const { discard } = outcome;
         if ("error" in discard) {
-          toastErrorWithNote(discard.error, copy.abortFailed);
+          toastErrorWithNote(
+            discard.error,
+            noteWithOrigin(repoPath, copy.abortFailed),
+          );
           return { outcome: "failed", text: copy.abortFailed };
         }
         // The just-minted worktree is registered, so a removal always closes its
         // entry: only whether the worktree went decides the words.
         const text = discard.aborted.removed ? copy.message : copy.abortFailed;
-        toastError(new Error(text));
+        toastErrorFrom(repoPath, new Error(text));
         return { outcome: "failed", text };
       }
-      toast.warning("Merge has conflicts — resolve them to finish");
+      toast.warning(
+        `Merge${landedIn(repoPath).away} has conflicts — resolve them to finish`,
+      );
       return { outcome: "paused" };
     } catch (e) {
-      toastError(e);
+      toastErrorFrom(repoPath, e);
       return { outcome: "failed", text: presentError(e).summary };
     }
   }
@@ -1419,13 +1436,13 @@ export function LocalPrView({
     if (comparison.isError) void comparison.refetch();
   }
 
-  // Focus's landing on either side of an update takeover, named for where it is.
+  // Focus's landing on either side of a takeover, named for where it is.
   const viewSink = (
     <span
       ref={viewSinkRef}
       tabIndex={-1}
       role="group"
-      aria-label={updateTakeover ? "Conflict editor" : "Pull request"}
+      aria-label={takeover ? "Conflict editor" : "Pull request"}
       className="sr-only"
     />
   );
@@ -2010,6 +2027,7 @@ export function LocalPrView({
                 hash={selectedCommitHash}
                 filterSurface="local-pr-commits"
                 landsOnMount
+                headIsCurrent={headIsCurrent}
               />
             </div>
           </div>
@@ -2041,6 +2059,7 @@ export function LocalPrView({
             compare={pr.head}
             filterSurface="local-pr-files"
             revealInScrollHost
+            workingTree={headIsCurrent}
           />
         </div>
       )}

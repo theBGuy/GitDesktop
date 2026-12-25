@@ -6,7 +6,7 @@ import {
   MODEL_INPUT_SIZE_MIN,
   ModelPicker,
   modelInputSize,
-} from "@/features/sessions/AgentPickers";
+} from "@/features/agent/pickers/AgentPickers";
 
 vi.mock("@/lib/ai/agent", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/agent")>()),

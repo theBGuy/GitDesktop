@@ -181,7 +181,9 @@ jobs:
             clippy: true
             fmt: true
     runs-on: ${{ matrix.platform }}
-    timeout-minutes: 45
+    # Room for the macOS leg with clippy on a slow runner: up to 26 minutes of
+    # building, 13 of tests and 11 of linting (runs of 2026-12-23 and 24).
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
         with:

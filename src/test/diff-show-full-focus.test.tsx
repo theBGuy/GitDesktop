@@ -20,6 +20,7 @@ import {
 } from "vitest";
 import { DiffContent, GitDiffView } from "@/features/diff/DiffSurface";
 import { DiffPaneHold } from "@/features/diff/diff-pane-hold";
+import { TabPanel } from "@/features/repository/TabPanel";
 import { gitFileBase64 } from "@/lib/git/api";
 import { splitUnifiedDiff } from "@/lib/git/diff-split";
 import type { FileDiff } from "@/lib/git/types";
@@ -111,6 +112,10 @@ const showFull = () => screen.findByRole("button", { name: "Show full diff" });
 /** The diff's own landing: a group named for the diff it holds. */
 const diffGroup = (path = PATH) =>
   screen.getByRole("group", { name: `Diff of ${path}` });
+
+/** The path row's controls: the toolbar's focus landing. */
+const controlsOf = (container: HTMLElement) =>
+  container.querySelector('span.min-h-7[tabindex="-1"]');
 
 describe("Show full diff focus landing", () => {
   it("pressing it lands on the diff's named group, without scrolling", async () => {
@@ -281,6 +286,56 @@ describe("Show full diff focus landing", () => {
   });
 });
 
+describe("a toolbar that comes back while the diff's tab is hidden", () => {
+  const tabs = (text: string, active: boolean) => (
+    <>
+      <TabPanel active={active}>{content(PATH, text)}</TabPanel>
+      <TabPanel active={!active}>
+        <button type="button">other tab</button>
+      </TabPanel>
+    </>
+  );
+  const otherTab = () => screen.getByRole("button", { name: "other tab" });
+  /** The body of the placeholder an empty diff shows. */
+  const emptyBody = () =>
+    screen
+      .getByText("No changes to show")
+      .closest<HTMLElement>('[tabindex="-1"]') as HTMLElement;
+
+  /** Hides the tab with focus on `from`, moves focus to the other tab, and
+   *  shows the first again with a text diff. The other tab's control is still
+   *  `document.activeElement` in the commit that hides it. */
+  async function hideAndShow(from: () => HTMLElement) {
+    const { container, rerender } = render(tabs("", true));
+    expect(controlsOf(container)).not.toBeNull();
+    expect(emptyBody()).toHaveClass("outline-none");
+    act(() => from().focus());
+    expect(from()).toHaveFocus();
+    await act(async () => rerender(tabs("", false)));
+    act(() => otherTab().focus());
+    await act(async () => rerender(tabs(SHORT, false)));
+    expect(otherTab()).toHaveFocus();
+    const other = otherTab();
+    await act(async () => rerender(tabs(SHORT, true)));
+    await waitFor(() => expect(diffGroup()).toBeVisible());
+    expect(screen.queryByText("No changes to show")).toBeNull();
+    return { controls: controlsOf(container), other };
+  }
+
+  it("takes focus the placeholder's body held as the tab hid", async () => {
+    const { controls } = await hideAndShow(emptyBody);
+    expect(controls).toHaveFocus();
+  });
+
+  it("takes none when focus was outside that body as the tab hid", async () => {
+    const { other } = await hideAndShow(() =>
+      screen.getByRole("button", { name: "elsewhere" }),
+    );
+    // jsdom leaves focus on the control the other tab hid.
+    expect(document.activeElement).toBe(other);
+  });
+});
+
 describe("a forge patch's text typechange", () => {
   it("renders its creation section after the split, never an empty diff", async () => {
     const patch =
@@ -405,10 +460,6 @@ describe("the diff pane's language picker at a narrowing", () => {
       return wrap as HTMLElement;
     });
   }
-  /** The path row's controls: the toolbar's focus landing. */
-  const controlsOf = (container: HTMLElement) =>
-    container.querySelector('span.min-h-7[tabindex="-1"]');
-
   it("collapses its wrapper below the width and restores it at the shown width", async () => {
     const { container } = render(content(TS_PATH, diffText(TS_PATH, 1, 2)));
     const wrap = await pickerWrap(container);

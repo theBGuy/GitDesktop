@@ -57,13 +57,16 @@ const REVIEWED = {
   "src/features/actions/RunContextMenu.tsx": `${SETTLED_ONLY} (ActionsPanel rows render past the pending skeleton and ForgeNotReady)`,
   "src/features/mywork/MyWorkScreen.tsx":
     "every provider is a non-null ForgeProvider; a null LegError takes the length-1 branches",
-  "src/features/plan/PlanView.tsx": `${SETTLED_ONLY} (inside ghReady = forgeFeatureReady issueCreate)`,
+  "src/features/agent/conversation/use-end-actions.ts": `${SETTLED_ONLY} (inside forgeFeatureReady issueCreate)`,
   "src/features/issues/CreateIssueDialog.tsx": `${SETTLED_ONLY} (IssuesPanel openers gate on issueCreate; the sub-issue opener never reads the label)`,
   "src/features/issues/PromoteLocalIssueDialog.tsx": `${SETTLED_ONLY} (every use needs canPublishForge = issueCreate)`,
+  "src/features/issues/OtherRepoLink.tsx": `${SETTLED_ONLY} (renders only beside an href, which needs an answered GitHub or GitLab status)`,
   "src/features/issues/LocalIssueView.tsx": `${SETTLED_ONLY}, outside the fence (forge arm needs canPublishForge)`,
   "src/features/tags/CreateReleaseDialog.tsx": `${SETTLED_ONLY} (TagsPanel item and request effect gate on releaseCreate, TagDetailView's button on ghReady, the palette on releaseCreate; a repo switch closes it via useFinishAndSurface, and its View reopen needs the same repo)`,
   "src/features/repository/RepositoryMenu.tsx":
-    "no pending window: its labels render under settled gates, viewLabel reads the saved provider",
+    "its own labels render under settled gates; View on takes its label from useViewOnHost and can render before the probe settles",
+  "src/features/repository/view-on-host.tsx":
+    "no pending window: the label reads the saved provider, and a held item takes it",
   "src/features/repository/RepoList.tsx":
     "no pending window: providers persist with the owner that gates the item",
   "src/features/repository/RenameBranchDialog.tsx":

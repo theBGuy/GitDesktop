@@ -1,19 +1,11 @@
-//! Append-only, per-session transcript persistence for agent sessions.
+//! What the app reads of every agent session's log without opening the session: which worktrees
+//! are a session's, and which folders a container worked in.
 //!
-//! Each session is one JSON-Lines file at `<app_data>/sessions/<id>.jsonl`
-//! (beside `worktrees/`, so a session's transcript and its throwaway worktree
-//! share the same app-data isolation). Line 1 is the immutable `session` header;
-//! a turn appends a `turn` line (the prompt) when it starts and a `result` line
-//! (status + narration + the checkpoint commit) when it ends, with a second
-//! `result` line if leftover edits are committed later (the fold keeps the newest
-//! result). Mutable session fields (model, kept) are appended as `meta`/`status`
-//! events and folded last-wins on read.
-//!
-//! Nothing is ever rewritten — appends are O(1), so a long, resumable
-//! conversation never re-serializes its whole history (the failure mode of the
-//! previous single growing blob). Diffs are deliberately NOT stored: a result
-//! carries its commit hash and the diff is reconstructed from git (`base..commit`).
-//! See docs/agent-sessions.md.
+//! There are two stores. The live engine's (`agent-sessions/`) belongs to `live/`. The one of
+//! versions before it holds a JSON-Lines file per session at `<app_data>/sessions/<id>.jsonl`: a
+//! `session` header, then `turn`, `result`, `status` and `meta` lines. Those files are the
+//! user's: only a Keep still adds a line, and nothing deletes one, so an older version finds them.
+//! `live/import.rs` copies their sessions over.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,11 +15,12 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::error::{AppError, AppResult};
+use crate::git::container_worktree::{
+    count_known, count_unsaid, is_gone, mark_known, session_folders, LoggedSession,
+};
+use crate::git::worktree::canonical_wt_path;
 
-/// Serializes every transcript append process-wide. Writes are tiny and happen
-/// at turn granularity, so contention is negligible; this guarantees line
-/// ordering (the header stays line 1) and prevents interleaving when, say, a
-/// model change races a turn result on the same file.
+/// Serializes every append process-wide, so that lines never interleave.
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Back-compat default for sessions persisted before isolation was a field:
@@ -50,8 +43,8 @@ fn now_ms() -> i64 {
 
 // ----------------------------------------------------------------- on-disk schema (v1)
 
-/// One transcript line. Internally tagged on `t`; variants serialize to
-/// `"session" | "turn" | "result" | "status" | "meta"`.
+/// One transcript line, internally tagged on `t`. A `meta` line has no variant: nothing here
+/// reads or writes one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "camelCase")]
 enum Event {
@@ -59,7 +52,6 @@ enum Event {
     Turn(TurnEvent),
     Result(ResultEvent),
     Status(StatusEvent),
-    Meta(MetaEvent),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,11 +102,6 @@ struct ResultEvent {
     /// Terminal turn status as persisted: "done" or "error".
     status: String,
     narration: String,
-    /// The turn's interleaved transcript (prose + tool steps) as opaque JSON — the
-    /// frontend `TranscriptSegment[]`, stored verbatim so the activity log survives
-    /// a restart. Absent on turns persisted before this field existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    segments: Option<serde_json::Value>,
     commit_hash: Option<String>,
     cost_usd: Option<f64>,
     error: Option<String>,
@@ -126,96 +113,6 @@ struct StatusEvent {
     ts: i64,
     /// "kept" or "active".
     status: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MetaEvent {
-    ts: i64,
-    /// A mid-session model change. Absent on a resume-id-only meta event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    model: Option<String>,
-    /// The CLI's native resume id, captured from turn 1 (Codex thread / opencode
-    /// sessionID / Antigravity conversation id): lets a host session resume the right
-    /// conversation, never another session's. Absent for Claude / container / a model-only
-    /// meta event. The `codexThreadId` alias reads sessions persisted before the rename.
-    #[serde(
-        default,
-        alias = "codexThreadId",
-        skip_serializing_if = "Option::is_none"
-    )]
-    native_session_id: Option<String>,
-    /// A mid-session effort change. Absent on a model/resume-id-only meta event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    effort: Option<String>,
-    /// A mid-session MCP-server selection change (the full opted-in id list).
-    /// Absent on other meta events; folded last-wins like the rest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    mcp_servers: Option<Vec<String>>,
-}
-
-// ----------------------------------------------------------------- folded (read) view
-
-/// Mirrors the frontend `SessionTurn` exactly (camelCase), so a loaded session
-/// drops straight into the store. `statusText` is always "" on load.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoadedTurn {
-    prompt: String,
-    narration: String,
-    /// The interleaved transcript (`TranscriptSegment[]`), restored so the activity
-    /// log shows on reload instead of the flat prose. None on legacy turns.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    segments: Option<serde_json::Value>,
-    status: String,
-    status_text: String,
-    commit_hash: Option<String>,
-    cost_usd: Option<f64>,
-    error: Option<String>,
-}
-
-/// Mirrors the frontend `AgentSession`. `running` is always false (the CLI
-/// process is gone after a load); interrupted turns are already marked.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoadedSession {
-    id: String,
-    repo_path: String,
-    worktree_path: String,
-    branch: String,
-    base: String,
-    head_hash: String,
-    claude_session_id: String,
-    model: String,
-    isolation: String,
-    agent: String,
-    effort: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    native_session_id: Option<String>,
-    /// MCP server ids the session opted into (empty = none). From the header.
-    mcp_servers: Vec<String>,
-    running: bool,
-    kept: bool,
-    turns: Vec<LoadedTurn>,
-}
-
-/// New-session header fields supplied by the frontend on create.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NewSession {
-    id: String,
-    repo_path: String,
-    worktree_path: String,
-    branch: String,
-    base: String,
-    claude_session_id: String,
-    model: String,
-    isolation: String,
-    agent: String,
-    #[serde(default)]
-    effort: String,
-    #[serde(default)]
-    mcp_servers: Vec<String>,
 }
 
 // ----------------------------------------------------------------- paths + io
@@ -284,16 +181,44 @@ fn read_header(path: &Path) -> Option<Header> {
 /// switched into, or deleted by the user (the user dogfoods `gd/session/*` in a
 /// real repo). The manager pairs this with a secondary `gd/session/*`-branch +
 /// app-data-path filter as defense-in-depth, so a real session worktree stays
-/// hidden even if the registry entry is missing.
+/// hidden even if the registry entry is missing. It covers both session stores: this one and
+/// the live one (`agent-sessions/`), where only a session with its own worktree counts.
 pub(crate) fn session_worktree_paths(app: &AppHandle) -> std::collections::HashSet<String> {
+    let Ok(app_data) = app.path().app_data_dir() else {
+        return std::collections::HashSet::new();
+    };
+    // File work, and its callers are async commands: the runtime moves its other tasks away.
+    tokio::task::block_in_place(|| {
+        let mut read = READ_LOGS.lock().unwrap_or_else(|e| e.into_inner());
+        let prefix = crate::live::manager::store_prefix();
+        worktree_paths_under(&app_data, &prefix, &mut read)
+    })
+}
+
+/// What a live session's log has told so far. The log only grows, so the next look starts at
+/// `offset`, the end of the last whole line read.
+#[derive(Default)]
+struct ReadLog {
+    offset: u64,
+    worktree: Option<String>,
+}
+
+type ReadLogs = std::collections::BTreeMap<PathBuf, ReadLog>;
+
+static READ_LOGS: Mutex<ReadLogs> = Mutex::new(ReadLogs::new());
+
+/// `prefix` leads the live store's folder name in a cold-start window.
+fn worktree_paths_under(
+    app_data: &Path,
+    prefix: &str,
+    read: &mut ReadLogs,
+) -> std::collections::HashSet<String> {
     let mut set = std::collections::HashSet::new();
-    let Ok(dir) = sessions_dir(app) else {
-        return set;
+    let entries = |dir: &str| {
+        let rd = std::fs::read_dir(app_data.join(dir));
+        rd.into_iter().flatten().flatten()
     };
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return set;
-    };
-    for entry in rd.flatten() {
+    for entry in entries("sessions") {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
             continue;
@@ -304,177 +229,78 @@ pub(crate) fn session_worktree_paths(app: &AppHandle) -> std::collections::HashS
             }
         }
     }
+    let mut before = std::mem::take(read);
+    for entry in entries(&format!("{prefix}agent-sessions")) {
+        let log = entry.path().join("log.jsonl");
+        let mut known = before.remove(&log).unwrap_or_default();
+        match live_worktree(&log, &mut known) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(Some(path)) => {
+                set.insert(crate::git::worktree::normalize_wt_path(&path));
+            }
+            // A log that can't be read right now still owns the worktree it named.
+            Err(_) => set.extend(
+                known
+                    .worktree
+                    .as_deref()
+                    .map(crate::git::worktree::normalize_wt_path),
+            ),
+            Ok(None) => {}
+        }
+        read.insert(log, known);
+    }
     set
 }
 
-/// Reads a transcript file into events, skipping any unparseable line (e.g. a
-/// final line torn by a crash mid-append — at most the last event is lost).
-fn read_events(path: &Path) -> Vec<Event> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+/// The worktree a live session's log gives it now: one it can get, or lose, long after its first
+/// line. Reads what was appended since `known`, and everything when the file got shorter.
+fn live_worktree(log: &Path, known: &mut ReadLog) -> std::io::Result<Option<String>> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    let size = std::fs::metadata(log)?.len();
+    if size < known.offset {
+        *known = ReadLog::default();
+    }
+    if size == known.offset {
+        return Ok(known.worktree.clone());
+    }
+    let mut reader = std::io::BufReader::new(std::fs::File::open(log)?);
+    reader.seek(SeekFrom::Start(known.offset))?;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        let next = worktree_change(&line);
+        // The last line can be half written: it counts for this answer and is read again.
+        if line.last() != Some(&b'\n') {
+            return Ok(next.unwrap_or_else(|| known.worktree.clone()));
+        }
+        known.offset += read as u64;
+        if let Some(worktree) = next {
+            known.worktree = worktree;
+        }
+    }
+}
+
+/// What a log line says about the session's own worktree; `None` = nothing.
+fn worktree_change(line: &[u8]) -> Option<Option<String>> {
+    let text = std::str::from_utf8(line).ok()?;
+    // Parsing every line would make this read as slow as loading the session.
+    if !text.contains("\"sessionCreated\"") && !text.contains("\"sessionPatched\"") {
+        return None;
+    }
+    let event: serde_json::Value = serde_json::from_str(text).ok()?;
+    let workspace = match event["kind"].as_str()? {
+        "sessionCreated" => &event["record"]["workspace"],
+        "sessionPatched" => &event["patch"]["workspace"],
+        _ => return None,
     };
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<Event>(l).ok())
-        .collect()
+    let (mode, path) = (workspace["mode"].as_str()?, workspace["path"].as_str()?);
+    let own = mode == "worktree" && !path.is_empty();
+    Some(own.then(|| path.to_owned()))
 }
 
-/// A log's header: the first `session` line wherever it sits, since logs written
-/// before the frontend queued its writes can hold a turn line ahead of it.
-fn header_of(events: &[Event]) -> Option<&Header> {
-    events.iter().find_map(|e| match e {
-        Event::Session(h) => Some(h),
-        _ => None,
-    })
-}
-
-/// Folds an event log into a session view. A turn with no matching `result` is
-/// rendered as interrupted (nothing is running after a load). Returns None if
-/// the log has no header.
-fn fold(events: &[Event]) -> Option<LoadedSession> {
-    let header = header_of(events)?.clone();
-    let mut turns: Vec<LoadedTurn> = Vec::new();
-    // Each pushed turn's seq, index-aligned with `turns`. Writes are queued now, but
-    // older logs can hold lines out of order, so a result goes to the last folded turn
-    // carrying its seq, or waits in `held` for that turn's line; one still waiting at the
-    // end of the log goes to the last turn, the rule older logs were written under, and
-    // the turns come back in seq order.
-    let mut turn_seqs: Vec<u32> = Vec::new();
-    let mut held: Vec<&ResultEvent> = Vec::new();
-    let mut model = header.model.clone();
-    let mut effort = header.effort.clone();
-    let mut kept = false;
-    let mut head_hash = header.base.clone();
-    let mut native_session_id: Option<String> = None;
-    let mut mcp_servers = header.mcp_servers.clone();
-
-    for e in events {
-        match e {
-            Event::Session(_) => {}
-            Event::Turn(t) => {
-                model = t.model.clone();
-                turn_seqs.push(t.seq);
-                turns.push(LoadedTurn {
-                    prompt: t.prompt.clone(),
-                    narration: String::new(),
-                    segments: None,
-                    status: "error".into(),
-                    status_text: String::new(),
-                    commit_hash: None,
-                    cost_usd: None,
-                    error: Some("Interrupted by restart.".into()),
-                });
-                let i = turns.len() - 1;
-                held.retain(|r| {
-                    if r.seq != t.seq {
-                        return true;
-                    }
-                    apply_result(&mut turns[i], r);
-                    false
-                });
-            }
-            Event::Result(r) => {
-                let at = turn_seqs.iter().rposition(|&seq| seq == r.seq);
-                // The head follows the result lines' log order, wherever each lands. A
-                // line that repeats its turn's commit landed nothing new.
-                let repeated = match at {
-                    Some(i) => turns[i].commit_hash == r.commit_hash,
-                    None => held
-                        .iter()
-                        .any(|h| h.seq == r.seq && h.commit_hash == r.commit_hash),
-                };
-                if let Some(h) = r.commit_hash.as_ref().filter(|_| !repeated) {
-                    head_hash = h.clone();
-                }
-                match at {
-                    Some(i) => apply_result(&mut turns[i], r),
-                    None => held.push(r),
-                }
-            }
-            Event::Status(s) => match s.status.as_str() {
-                "kept" => kept = true,
-                "active" => kept = false,
-                _ => {}
-            },
-            Event::Meta(m) => {
-                if let Some(mm) = &m.model {
-                    model = mm.clone();
-                }
-                if let Some(ef) = &m.effort {
-                    effort = ef.clone();
-                }
-                if let Some(sid) = &m.native_session_id {
-                    native_session_id = Some(sid.clone());
-                }
-                if let Some(servers) = &m.mcp_servers {
-                    mcp_servers = servers.clone();
-                }
-            }
-        }
-    }
-    if let Some(turn) = turns.last_mut() {
-        for r in held {
-            apply_result(turn, r);
-        }
-    }
-    let mut ordered: Vec<(u32, LoadedTurn)> = turn_seqs.into_iter().zip(turns).collect();
-    ordered.sort_by_key(|(seq, _)| *seq);
-    let turns: Vec<LoadedTurn> = ordered.into_iter().map(|(_, turn)| turn).collect();
-
-    Some(LoadedSession {
-        id: header.id,
-        repo_path: header.repo_path,
-        worktree_path: header.worktree_path,
-        branch: header.branch,
-        base: header.base,
-        head_hash,
-        claude_session_id: header.claude_session_id,
-        model,
-        isolation: header.isolation,
-        agent: header.agent,
-        effort,
-        native_session_id,
-        mcp_servers,
-        running: false,
-        kept,
-        turns,
-    })
-}
-
-/// Writes a result line's outcome onto its turn.
-fn apply_result(turn: &mut LoadedTurn, r: &ResultEvent) {
-    turn.status = r.status.clone();
-    turn.narration = r.narration.clone();
-    turn.segments = r.segments.clone();
-    turn.commit_hash = r.commit_hash.clone();
-    turn.cost_usd = r.cost_usd;
-    turn.error = r.error.clone();
-}
-
-/// Loads + folds every `*.jsonl` in `dir`, in session creation order.
-fn load_dir(dir: &Path) -> Vec<LoadedSession> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut sessions: Vec<(i64, LoadedSession)> = Vec::new();
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let events = read_events(&path);
-        let Some(created) = header_of(&events).map(|h| h.created_at) else {
-            continue;
-        };
-        if let Some(s) = fold(&events) {
-            sessions.push((created, s));
-        }
-    }
-    sessions.sort_by_key(|(created, _)| *created);
-    sessions.into_iter().map(|(_, s)| s).collect()
-}
-
-/// A log's header wherever its line sits (see [`header_of`]), reading no further.
+/// A log's header wherever its line sits, reading no further: older versions could write a turn
+/// line ahead of it.
 fn find_header(path: &Path) -> Option<Header> {
     use std::io::BufRead;
     let file = std::fs::File::open(path).ok()?;
@@ -487,52 +313,152 @@ fn find_header(path: &Path) -> Option<Header> {
         })
 }
 
-/// Tells the git layer of every persisted session, kept ones included, so it treats the
-/// folder of a container session an older version started as a container's too.
-pub(crate) fn mark_container_sessions(dir: &Path) {
-    use crate::git::container_worktree::{mark_known, LoggedSession};
-    let Ok(logs) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let sessions: Vec<LoggedSession> = logs
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|log| log.extension().and_then(|s| s.to_str()) == Some("jsonl"))
-        .filter_map(|log| find_header(&log))
-        .map(|header| LoggedSession {
-            container: header.isolation == "container",
-            worktree: header.worktree_path,
-            repo: header.repo_path,
-        })
-        .collect();
-    mark_known(&sessions);
+/// The sessions of a store as the git layer wants to hear of them, kept ones included.
+#[derive(Default)]
+struct Logged {
+    sessions: Vec<LoggedSession>,
+    /// Isolated in a way this version doesn't know.
+    unknown: Vec<LoggedSession>,
+    /// A log is there that doesn't say what worked in its session's folder, or in which.
+    unread: bool,
 }
 
-/// The sessions in `dir`, with the container ones on record before any caller can run git
-/// on their folders.
-fn load_sessions(dir: &Path) -> Vec<LoadedSession> {
-    mark_container_sessions(dir);
-    load_dir(dir)
-}
-
-/// Deletes a session's log and, when its folder is gone too, its container record: a
-/// folder that is still there, or only out of reach, still holds what the agent wrote.
-fn remove_from_dir(dir: &Path, id: &str) -> AppResult<()> {
-    validate_id(id)?;
-    let path = dir.join(format!("{id}.jsonl"));
-    let header = find_header(&path);
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+impl Logged {
+    fn add(&mut self, isolation: &str, worktree: String, repo: String) {
+        let container = !matches!(isolation, "host" | "worktree");
+        let to = match isolation {
+            "host" | "worktree" | "container" => &mut self.sessions,
+            _ => &mut self.unknown,
+        };
+        to.push(LoggedSession {
+            worktree,
+            repo,
+            container,
+        });
     }
-    if let Some(folder) = header.map(|h| h.worktree_path) {
-        use crate::git::container_worktree::{is_gone, unmark};
-        if is_gone(Path::new(&folder)) {
-            unmark(&folder);
+}
+
+/// How much of the log of a session on this computer to read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lines {
+    /// Its first line says that no container worked in its folder.
+    First,
+    /// For the names of all its folders, while another log names none.
+    All,
+}
+
+fn logged_sessions(dir: &Path) -> Logged {
+    let mut logged = Logged::default();
+    let logs = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    for log in logs.map(|entry| entry.path()) {
+        if log.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+            continue;
+        }
+        match find_header(&log) {
+            Some(header) => {
+                logged.add(&header.isolation, header.worktree_path, header.repo_path);
+            }
+            None => logged.unread |= !is_gone(&log),
         }
     }
-    Ok(())
+    logged
+}
+
+/// Adds the sessions of the live stores, a cold-start window's too.
+fn add_live_sessions(app_data: &Path, lines: Lines, logged: &mut Logged) {
+    let stores = std::fs::read_dir(app_data).into_iter().flatten().flatten();
+    let stores = stores.filter(|store| {
+        let name = store.file_name();
+        name.to_string_lossy().ends_with("agent-sessions")
+    });
+    let folders = stores.flat_map(|store| std::fs::read_dir(store.path()).into_iter().flatten());
+    for folder in folders.flatten() {
+        let log = folder.path().join("log.jsonl");
+        if add_live_session(&log, lines, logged).is_none() {
+            // A folder without a log is no session.
+            logged.unread |= !is_gone(&log);
+        }
+    }
+}
+
+/// Adds a live session with a worktree of its own. Its first line says how it is isolated, for
+/// good; the later ones say where its folder and its repository are by now. `None` = the log
+/// can't be read.
+fn add_live_session(log: &Path, lines_of_hosts: Lines, logged: &mut Logged) -> Option<()> {
+    use std::io::BufRead;
+    let mut lines = std::io::BufReader::new(std::fs::File::open(log).ok()?).split(b'\n');
+    let first: serde_json::Value = serde_json::from_slice(&lines.next()?.ok()?).ok()?;
+    let record = &first["record"];
+    let isolation = record["isolation"].as_str()?;
+    let mut repo = record["repoPath"].as_str()?.to_owned();
+    let own = |workspace: &serde_json::Value| {
+        let is_own = workspace["mode"] == "worktree";
+        is_own.then(|| workspace["path"].as_str().unwrap_or_default().to_owned())
+    };
+    let mut worktree = own(&record["workspace"]);
+    if isolation != "host" || lines_of_hosts == Lines::All {
+        for line in lines {
+            let line = line.ok()?;
+            let text = String::from_utf8_lossy(&line);
+            if !text.contains("\"sessionPatched\"") {
+                continue;
+            }
+            let event: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let patch = &event["patch"];
+            if let Some(moved) = patch["repoPath"].as_str() {
+                repo = moved.to_owned();
+            }
+            if patch["workspace"].is_object() {
+                worktree = own(&patch["workspace"]);
+            }
+        }
+    }
+    if let Some(worktree) = worktree.filter(|path| !path.is_empty()) {
+        logged.add(isolation, worktree, repo);
+    }
+    Some(())
+}
+
+/// Tells the git layer of every session under `app_data`, so that it treats the folder of a
+/// container session as a container's also when an older version started it or its record is
+/// lost. They count on return. The answer looks up where git keeps each one, which can wait for
+/// a share that doesn't answer. The live stores come last: they know where a repository moved.
+///
+/// While a log can't be read, each session folder that no other log names counts too: it can be
+/// a container's. That, and an isolation nobody here knows, holds for this process only. A
+/// session can have got its folder after its first line, so every log is then read whole.
+#[must_use = "the rest of the work is in the answer"]
+pub(crate) fn count_container_sessions(app_data: &Path) -> impl FnOnce() + Send + 'static {
+    let read = |lines| {
+        let mut logged = logged_sessions(&app_data.join("sessions"));
+        add_live_sessions(app_data, lines, &mut logged);
+        logged
+    };
+    let mut logged = read(Lines::First);
+    if logged.unread {
+        logged = read(Lines::All);
+    }
+    let Logged {
+        sessions,
+        mut unknown,
+        unread,
+    } = logged;
+    if unread {
+        let named: std::collections::HashSet<String> = sessions
+            .iter()
+            .map(|session| canonical_wt_path(&session.worktree))
+            .collect();
+        let folders = session_folders().into_iter();
+        let folders = folders.filter(|folder| !named.contains(&canonical_wt_path(folder)));
+        unknown.extend(folders.map(|worktree| LoggedSession {
+            worktree,
+            repo: String::new(),
+            container: true,
+        }));
+    }
+    count_known(&sessions);
+    count_unsaid(&unknown);
+    move || mark_known(&sessions)
 }
 
 // ----------------------------------------------------------------- legacy migration
@@ -544,245 +470,190 @@ fn str_field(v: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
-/// One-shot migration of the previous single-file store
-/// (`agent-sessions.json`, a tauri-plugin-store blob of `{ "sessions": [...] }`)
-/// into per-session `.jsonl` files. Runs only when the `sessions/` dir does not
-/// yet exist; renames the legacy blob aside afterwards so it never repeats.
-fn migrate_legacy_if_needed(app: &AppHandle) -> AppResult<()> {
-    let dir = sessions_dir(app)?;
-    if dir.exists() {
-        return Ok(());
-    }
-    let app_data = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+/// Where the logs of the single-file store are built, beside `sessions/`.
+const COMING: &str = "sessions-coming";
+
+/// How long nothing in `sessions/` may change before a conversion that was cut off is ended: an
+/// older GitDesktop beside this one can be in the middle of its own.
+const STILL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Migration of the previous single-file store (`agent-sessions.json`, a tauri-plugin-store blob
+/// of `{ "sessions": [...] }`) into per-session `.jsonl` files. The blob is renamed aside once all
+/// of it is there, so as long as it isn't, a start goes on where the last one was cut off. False =
+/// another GitDesktop is at it, so what is in `sessions/` may be only a part.
+pub(crate) fn migrate_legacy(app_data: &Path) -> AppResult<bool> {
+    migrate(app_data, &mut || std::thread::sleep(STILL))
+}
+
+fn migrate(app_data: &Path, wait: &mut dyn FnMut()) -> AppResult<bool> {
     let legacy = app_data.join("agent-sessions.json");
     if !legacy.exists() {
-        return Ok(());
+        return Ok(true);
     }
-
+    let lock = crate::store_lock::lock_store(&legacy);
+    if !legacy.exists() {
+        return Ok(true);
+    }
+    if !lock.acquired() {
+        return Ok(false);
+    }
     let parsed: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&legacy)?).unwrap_or(serde_json::Value::Null);
-    let arr = parsed
-        .get("sessions")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let sessions = parsed["sessions"].as_array().into_iter().flatten();
+    let logs: Vec<_> = sessions.filter_map(converted).collect();
 
-    for s in &arr {
-        let id = str_field(s, "id");
-        if validate_id(&id).is_err() {
-            continue;
+    let (dir, coming) = (app_data.join("sessions"), app_data.join(COMING));
+    if coming.exists() {
+        std::fs::remove_dir_all(&coming)?;
+    }
+    if !logs.is_empty() {
+        std::fs::create_dir_all(&coming)?;
+        for (id, events) in &logs {
+            write_log(&coming.join(format!("{id}.jsonl")), events)?;
         }
-        append_to_dir(
-            &dir,
-            &id,
-            &Event::Session(Header {
-                v: 1,
-                id: id.clone(),
-                created_at: now_ms(),
-                repo_path: str_field(s, "repoPath"),
-                worktree_path: str_field(s, "worktreePath"),
-                branch: str_field(s, "branch"),
-                base: str_field(s, "base"),
-                claude_session_id: str_field(s, "claudeSessionId"),
-                model: str_field(s, "model"),
-                isolation: "worktree".into(),
-                agent: "claude".into(),
-                effort: String::new(),
-                mcp_servers: Vec::new(),
-            }),
-        )?;
-        let turns = s
-            .get("turns")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        for (i, t) in turns.iter().enumerate() {
-            let seq = i as u32;
-            append_to_dir(
-                &dir,
-                &id,
-                &Event::Turn(TurnEvent {
-                    seq,
-                    ts: now_ms(),
-                    prompt: str_field(t, "prompt"),
-                    model: str_field(s, "model"),
-                }),
-            )?;
-            // Transient statuses (running/committing) become "error" — a session
-            // that was mid-flight when last persisted was interrupted.
-            let status = if str_field(t, "status") == "done" {
-                "done"
-            } else {
-                "error"
-            };
-            append_to_dir(
-                &dir,
-                &id,
-                &Event::Result(ResultEvent {
-                    seq,
-                    ts: now_ms(),
-                    status: status.into(),
-                    narration: str_field(t, "narration"),
-                    // Legacy plan/session JSON never carried segments.
-                    segments: None,
-                    commit_hash: t
-                        .get("commitHash")
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
-                    cost_usd: t.get("costUsd").and_then(|v| v.as_f64()),
-                    error: t.get("error").and_then(|v| v.as_str()).map(String::from),
-                }),
-            )?;
-        }
-        if s.get("kept").and_then(|v| v.as_bool()).unwrap_or(false) {
-            append_to_dir(
-                &dir,
-                &id,
-                &Event::Status(StatusEvent {
-                    ts: now_ms(),
-                    status: "kept".into(),
-                }),
-            )?;
+        // In one step, unless an older version made the folder first.
+        if dir.exists() || std::fs::rename(&coming, &dir).is_err() {
+            if !is_still(&dir, wait) {
+                return Ok(false);
+            }
+            add_missing(&coming, &dir, &logs)?;
+            std::fs::remove_dir_all(&coming)?;
         }
     }
 
-    let _ = std::fs::rename(&legacy, legacy.with_extension("json.bak"));
+    let aside = (1..).map(|n| match n {
+        1 => "json.bak".to_string(),
+        n => format!("json.bak{n}"),
+    });
+    let mut aside = aside.map(|ending| legacy.with_extension(ending));
+    if let Some(aside) = aside.find(|aside| is_gone(aside)) {
+        let _ = std::fs::rename(&legacy, aside);
+    }
+    Ok(true)
+}
+
+/// Moves the logs in `coming` to `dir` that aren't there, or of which only the beginning is. Any
+/// other log there has gone on since, or is another session's.
+fn add_missing(coming: &Path, dir: &Path, logs: &[(String, Vec<Event>)]) -> AppResult<()> {
+    let _guard = WRITE_LOCK
+        .lock()
+        .map_err(|_| AppError::Command("transcript write lock poisoned".into()))?;
+    for (id, events) in logs {
+        let name = format!("{id}.jsonl");
+        let there = dir.join(&name);
+        if is_gone(&there) || is_beginning(&std::fs::read(&there)?, events) {
+            std::fs::rename(coming.join(&name), &there)?;
+        }
+    }
     Ok(())
 }
 
-// ----------------------------------------------------------------- commands
-
-/// Loads all persisted sessions (folded, in creation order), migrating the
-/// legacy single-file store on first run.
-#[tauri::command]
-pub async fn transcript_load_all(app: AppHandle) -> AppResult<Vec<LoadedSession>> {
-    migrate_legacy_if_needed(&app)?;
-    let dir = sessions_dir(&app)?;
-    crate::store_lock::locked_store_task(move || Ok(load_sessions(&dir))).await
+/// Whether two looks at `dir` find the same.
+fn is_still(dir: &Path, wait: &mut dyn FnMut()) -> bool {
+    let look = || {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let sizes = entries.map(|one| (one.file_name(), one.metadata().map(|m| m.len()).ok()));
+        sizes.collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = look();
+    wait();
+    look() == before
 }
 
-/// Writes a new session's header line (call once, when the session is created).
-#[tauri::command]
-pub async fn transcript_create(app: AppHandle, session: NewSession) -> AppResult<()> {
-    append_to_dir(
-        &sessions_dir(&app)?,
-        &session.id,
-        &Event::Session(Header {
-            v: 1,
-            id: session.id.clone(),
-            created_at: now_ms(),
-            repo_path: session.repo_path,
-            worktree_path: session.worktree_path,
-            branch: session.branch,
-            base: session.base,
-            claude_session_id: session.claude_session_id,
-            model: session.model,
-            isolation: session.isolation,
-            agent: session.agent,
-            effort: session.effort,
-            mcp_servers: session.mcp_servers,
-        }),
-    )
+/// Whether `log` is what a conversion to `events` had written when it was cut off. Only the times
+/// differ from one conversion to the next.
+fn is_beginning(log: &[u8], events: &[Event]) -> bool {
+    let timeless = |mut line: serde_json::Value| {
+        if let Some(fields) = line.as_object_mut() {
+            fields.remove("ts");
+            fields.remove("createdAt");
+        }
+        line
+    };
+    let mut lines: Vec<&[u8]> = log.split(|&b| b == b'\n').collect();
+    // What follows the last line's end: nothing, or a line that was never finished.
+    lines.pop();
+    lines.len() < events.len()
+        && lines.into_iter().zip(events).all(|(line, event)| {
+            let line = serde_json::from_slice(line).map(timeless).ok();
+            line.is_some() && line == serde_json::to_value(event).map(timeless).ok()
+        })
 }
 
-/// Records the start of a turn (its prompt + the model it runs with).
-#[tauri::command]
-pub async fn transcript_append_turn(
-    app: AppHandle,
-    id: String,
-    seq: u32,
-    prompt: String,
-    model: String,
-) -> AppResult<()> {
-    append_to_dir(
-        &sessions_dir(&app)?,
-        &id,
-        &Event::Turn(TurnEvent {
+fn write_log(path: &Path, events: &[Event]) -> AppResult<()> {
+    let mut text = String::new();
+    for event in events {
+        let line = serde_json::to_string(event)
+            .map_err(|e| AppError::Command(format!("serialize transcript event: {e}")))?;
+        text += &line;
+        text.push('\n');
+    }
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// The id and the log of one session of the single-file store.
+fn converted(s: &serde_json::Value) -> Option<(String, Vec<Event>)> {
+    let id = str_field(s, "id");
+    validate_id(&id).ok()?;
+    let mut events = vec![Event::Session(Header {
+        v: 1,
+        id: id.clone(),
+        created_at: now_ms(),
+        repo_path: str_field(s, "repoPath"),
+        worktree_path: str_field(s, "worktreePath"),
+        branch: str_field(s, "branch"),
+        base: str_field(s, "base"),
+        claude_session_id: str_field(s, "claudeSessionId"),
+        model: str_field(s, "model"),
+        isolation: "worktree".into(),
+        agent: "claude".into(),
+        effort: String::new(),
+        mcp_servers: Vec::new(),
+    })];
+    let turns = s["turns"].as_array().into_iter().flatten();
+    for (seq, t) in (0..).zip(turns) {
+        events.push(Event::Turn(TurnEvent {
             seq,
             ts: now_ms(),
-            prompt,
-            model,
-        }),
-    )
-}
-
-/// Records a turn's terminal result (status + coalesced narration + checkpoint).
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn transcript_append_result(
-    app: AppHandle,
-    id: String,
-    seq: u32,
-    status: String,
-    narration: String,
-    segments: Option<serde_json::Value>,
-    commit_hash: Option<String>,
-    cost_usd: Option<f64>,
-    error: Option<String>,
-) -> AppResult<()> {
-    append_to_dir(
-        &sessions_dir(&app)?,
-        &id,
-        &Event::Result(ResultEvent {
+            prompt: str_field(t, "prompt"),
+            model: str_field(s, "model"),
+        }));
+        // Transient statuses (running/committing) become "error" — a session
+        // that was mid-flight when last persisted was interrupted.
+        let status = if str_field(t, "status") == "done" {
+            "done"
+        } else {
+            "error"
+        };
+        events.push(Event::Result(ResultEvent {
             seq,
             ts: now_ms(),
-            status,
-            narration,
-            segments,
-            commit_hash,
-            cost_usd,
-            error,
-        }),
-    )
-}
-
-/// Records a mid-session `meta` change (folded last-wins): a model switch and/or
-/// the CLI's captured native resume id (Codex thread / opencode session / Antigravity
-/// conversation). Pass only
-/// the field that changed.
-#[tauri::command]
-pub async fn transcript_append_meta(
-    app: AppHandle,
-    id: String,
-    model: Option<String>,
-    native_session_id: Option<String>,
-    effort: Option<String>,
-    mcp_servers: Option<Vec<String>>,
-) -> AppResult<()> {
-    append_to_dir(
-        &sessions_dir(&app)?,
-        &id,
-        &Event::Meta(MetaEvent {
+            status: status.into(),
+            narration: str_field(t, "narration"),
+            commit_hash: t["commitHash"].as_str().map(String::from),
+            cost_usd: t["costUsd"].as_f64(),
+            error: t["error"].as_str().map(String::from),
+        }));
+    }
+    if s["kept"].as_bool().unwrap_or(false) {
+        events.push(Event::Status(StatusEvent {
             ts: now_ms(),
-            model,
-            native_session_id,
-            effort,
-            mcp_servers,
-        }),
-    )
+            status: "kept".into(),
+        }));
+    }
+    Some((id, events))
 }
 
-/// Records a Keep (`kept=true`) or Resume (`kept=false`).
-#[tauri::command]
-pub async fn transcript_set_kept(app: AppHandle, id: String, kept: bool) -> AppResult<()> {
-    append_to_dir(
-        &sessions_dir(&app)?,
-        &id,
-        &Event::Status(StatusEvent {
-            ts: now_ms(),
-            status: if kept { "kept" } else { "active" }.into(),
-        }),
-    )
-}
-
-/// Deletes a session's transcript (on discard / record removal). No-op if absent.
-#[tauri::command]
-pub async fn transcript_remove(app: AppHandle, id: String) -> AppResult<()> {
-    let dir = sessions_dir(&app)?;
-    crate::store_lock::locked_store_task(move || remove_from_dir(&dir, &id)).await
+/// Records a Keep in the older store's log, for a version that still reads it.
+pub(crate) fn mark_kept(app: &AppHandle, id: &str) -> AppResult<()> {
+    let kept = StatusEvent {
+        ts: now_ms(),
+        status: "kept".into(),
+    };
+    append_to_dir(&sessions_dir(app)?, id, &Event::Status(kept))
 }
 
 #[cfg(test)]
@@ -817,6 +688,82 @@ mod tests {
     }
 
     #[test]
+    fn a_conversion_that_was_cut_off_goes_on() {
+        let session = |id: &str| {
+            serde_json::json!({
+                "id": id, "repoPath": "C:/repo", "worktreePath": format!("C:/wt/{id}"),
+                "branch": format!("gd/session/{id}"), "base": "b0", "claudeSessionId": "c",
+                "model": "opus", "kept": true,
+                "turns": [{ "prompt": "do x", "status": "done", "narration": "did x" }],
+            })
+        };
+        let ids = ["a", "b", "c", "d"];
+        let store = serde_json::json!({ "sessions": ids.map(session) }).to_string();
+        let (_data, app) = temp_dir("cut-off");
+        let (json, dir) = (app.join("agent-sessions.json"), app.join("sessions"));
+        let log = |id: &str| std::fs::read_to_string(dir.join(format!("{id}.jsonl"))).unwrap();
+        let shape = |text: &str| -> Vec<serde_json::Value> {
+            let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
+            let timeless = |mut line: serde_json::Value| {
+                line.as_object_mut()
+                    .unwrap()
+                    .retain(|key, _| key != "ts" && key != "createdAt");
+                line
+            };
+            lines.map(timeless).collect()
+        };
+        let mut no_wait = || {};
+        let mut never = || panic!("nothing to wait for");
+
+        // The whole folder comes in one step, over what a killed build of it left.
+        std::fs::create_dir_all(app.join(COMING)).unwrap();
+        std::fs::write(app.join(COMING).join("a.jsonl"), "half").unwrap();
+        std::fs::write(&json, &store).unwrap();
+        migrate(&app, &mut never).unwrap();
+        let whole = ids.map(log);
+        assert_eq!(shape(&whole[0]).len(), 4);
+        assert!(!json.exists() && !app.join(COMING).exists());
+
+        // An older version was cut off in "b"; "d" has gone on since.
+        let whole_lines: Vec<&str> = whole[1].split_inclusive('\n').collect();
+        let half = whole_lines[2].split_at(9).0;
+        std::fs::write(dir.join("b.jsonl"), whole_lines[..2].concat() + half).unwrap();
+        std::fs::remove_file(dir.join("c.jsonl")).unwrap();
+        let more = whole[3].clone() + whole_lines[3];
+        std::fs::write(dir.join("d.jsonl"), &more).unwrap();
+        std::fs::write(&json, &store).unwrap();
+
+        // Not while something still writes there.
+        let mut writes = || std::fs::write(dir.join("other.jsonl"), "x").unwrap();
+        assert!(!migrate(&app, &mut writes).unwrap());
+        assert!(json.exists() && !dir.join("c.jsonl").exists());
+
+        assert!(migrate(&app, &mut no_wait).unwrap());
+        assert_eq!(log("a"), whole[0]);
+        for (at, id) in [(1, "b"), (2, "c")] {
+            assert_eq!(shape(&log(id)), shape(&whole[at]), "{id}");
+        }
+        assert_eq!(log("d"), more);
+        assert!(!json.exists() && !app.join(COMING).exists());
+        for aside in ["agent-sessions.json.bak", "agent-sessions.json.bak2"] {
+            assert_eq!(std::fs::read_to_string(app.join(aside)).unwrap(), store);
+        }
+    }
+
+    #[test]
+    fn nothing_is_converted_without_the_stores_lock() {
+        let (_data, app) = temp_dir("locked");
+        let json = app.join("agent-sessions.json");
+        std::fs::write(&json, r#"{"sessions":[{"id":"a"}]}"#).unwrap();
+        let held = crate::store_lock::lock_store(&json);
+        assert!(!migrate_legacy(&app).unwrap());
+        assert!(json.exists() && !app.join("sessions").exists() && !app.join(COMING).exists());
+        drop(held);
+        assert!(migrate_legacy(&app).unwrap());
+        assert!(!json.exists() && app.join("sessions").join("a.jsonl").exists());
+    }
+
+    #[test]
     fn validate_id_rejects_traversal() {
         assert!(validate_id("../etc").is_err());
         assert!(validate_id("a/b").is_err());
@@ -824,344 +771,179 @@ mod tests {
         assert!(validate_id("abc123-_").is_ok());
     }
 
-    #[test]
-    fn fold_pairs_results_and_tracks_head_and_kept() {
-        let events = vec![
-            header("s1", 10),
-            Event::Turn(TurnEvent {
-                seq: 0,
-                ts: 1,
-                prompt: "do x".into(),
-                model: "opus".into(),
-            }),
-            Event::Result(ResultEvent {
-                seq: 0,
-                ts: 2,
-                status: "done".into(),
-                narration: "did x".into(),
-                segments: None,
-                commit_hash: Some("c1".into()),
-                cost_usd: Some(0.5),
-                error: None,
-            }),
-            Event::Meta(MetaEvent {
-                ts: 3,
-                model: Some("sonnet".into()),
-                native_session_id: None,
-                effort: Some("high".into()),
-                mcp_servers: None,
-            }),
-            Event::Meta(MetaEvent {
-                ts: 4,
-                model: None,
-                native_session_id: Some("thread-xyz".into()),
-                effort: None,
-                mcp_servers: None,
-            }),
-            Event::Status(StatusEvent {
-                ts: 5,
-                status: "kept".into(),
-            }),
-        ];
-        let s = fold(&events).unwrap();
-        assert_eq!(s.turns.len(), 1);
-        assert_eq!(s.turns[0].status, "done");
-        assert_eq!(s.turns[0].narration, "did x");
-        assert_eq!(s.turns[0].commit_hash.as_deref(), Some("c1"));
-        assert_eq!(s.head_hash, "c1");
-        assert_eq!(s.model, "sonnet"); // meta last-wins
-        assert_eq!(s.effort, "high"); // effort meta folds like model
-
-        // a model-only meta then a resume-id-only meta each apply their own field
-        assert_eq!(s.native_session_id.as_deref(), Some("thread-xyz"));
-        assert!(s.kept);
-        assert!(!s.running);
+    /// A live session's log with `events`, as `live/log.rs` writes them.
+    fn live_log(app: &Path, id: &str, events: &[serde_json::Value]) -> PathBuf {
+        let dir = app.join("agent-sessions").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text: String = events.iter().map(|event| format!("{event}\n")).collect();
+        std::fs::write(dir.join("log.jsonl"), text).unwrap();
+        dir.join("log.jsonl")
     }
 
-    #[test]
-    fn fold_marks_resultless_turn_interrupted_even_when_not_last() {
-        // turn0 interrupted (no result), then a fresh turn1 completes.
-        let events = vec![
-            header("s2", 1),
-            Event::Turn(TurnEvent {
-                seq: 0,
-                ts: 1,
-                prompt: "first".into(),
-                model: "opus".into(),
-            }),
-            Event::Turn(TurnEvent {
-                seq: 1,
-                ts: 2,
-                prompt: "second".into(),
-                model: "opus".into(),
-            }),
-            Event::Result(ResultEvent {
-                seq: 1,
-                ts: 3,
-                status: "done".into(),
-                narration: "ok".into(),
-                segments: None,
-                commit_hash: Some("c2".into()),
-                cost_usd: None,
-                error: None,
-            }),
-        ];
-        let s = fold(&events).unwrap();
-        assert_eq!(s.turns[0].status, "error");
-        assert_eq!(s.turns[0].error.as_deref(), Some("Interrupted by restart."));
-        assert_eq!(s.turns[1].status, "done");
-        assert_eq!(s.head_hash, "c2");
+    fn workspace(mode: &str, path: &str) -> serde_json::Value {
+        serde_json::json!({ "mode": mode, "path": path, "branch": "", "base": "" })
     }
 
-    fn turn_event(seq: u32) -> Event {
-        Event::Turn(TurnEvent {
-            seq,
-            ts: i64::from(seq),
-            prompt: format!("turn {seq}"),
-            model: "opus".into(),
+    fn created(workspace: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "v": 2, "seq": 1, "at": 1, "kind": "sessionCreated",
+            "record": { "id": "x", "workspace": workspace },
         })
     }
 
-    fn result_event(seq: u32) -> Event {
-        Event::Result(ResultEvent {
-            seq,
-            ts: 10 + i64::from(seq),
-            status: "done".into(),
-            narration: format!("answer {seq}"),
-            segments: None,
-            commit_hash: Some(format!("c{seq}")),
-            cost_usd: None,
-            error: None,
-        })
+    fn patched(patch: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "v": 2, "seq": 2, "at": 1, "kind": "sessionPatched", "patch": patch })
     }
 
     #[test]
-    fn fold_applies_each_result_to_its_own_turn() {
-        // A Stop and a quick re-send: turn 0's result lands after turn 1's.
-        let events = vec![
-            header("s3", 1),
-            turn_event(0),
-            turn_event(1),
-            result_event(1),
-            result_event(0),
+    fn the_registry_holds_the_worktrees_of_both_stores() {
+        use serde_json::json;
+        let (_dir, app) = temp_dir("registry");
+        let known = std::cell::RefCell::new(ReadLogs::new());
+        let paths = |expected: &[&str]| {
+            // The one read keeps what it saw before, the other sees everything anew.
+            for read in [&mut *known.borrow_mut(), &mut ReadLogs::new()] {
+                let found = worktree_paths_under(&app, "", read);
+                let mut found: Vec<_> = found.into_iter().collect();
+                found.sort_unstable();
+                assert_eq!(found, expected);
+            }
+        };
+        paths(&[]);
+        append_to_dir(&app.join("sessions"), "old", &header("old", 1)).unwrap();
+        append_to_dir(&app.join("sessions"), "both", &header("both", 1)).unwrap();
+        paths(&["c:/wt/both", "c:/wt/old"]);
+
+        let own = |name: &str| workspace("worktree", &format!("C:\\WT\\{name}"));
+        let none = || workspace("none", "");
+        live_log(&app, "both", &[created(own("both"))]);
+        live_log(&app, "first-line", &[created(own("First"))]);
+        let later = [
+            created(none()),
+            patched(json!({ "workspace": own("later") })),
+            patched(json!({ "title": "t" })),
+            patched(json!({ "workspace": null })),
         ];
-        let s = fold(&events).unwrap();
-        assert_eq!(s.turns[0].narration, "answer 0");
-        assert_eq!(s.turns[0].commit_hash.as_deref(), Some("c0"));
-        assert_eq!(s.turns[1].narration, "answer 1");
-        assert_eq!(s.turns[1].commit_hash.as_deref(), Some("c1"));
-        // Log order decides: the last written result's commit, which can be the older
-        // of the two on the branch.
-        assert_eq!(s.head_hash, "c0");
-    }
-
-    #[test]
-    fn fold_never_moves_the_head_back_for_a_repeated_result() {
-        let folded = |events: &[Event]| fold(events).unwrap().head_hash;
-        // The next turn's start wrote turn 0's commit; its own late end writes it again.
-        assert_eq!(
-            folded(&[
-                header("s5", 1),
-                turn_event(0),
-                turn_event(1),
-                result_event(0),
-                result_event(1),
-                result_event(0),
-            ]),
-            "c1"
+        live_log(&app, "later", &later);
+        let back = patched(json!({ "workspace": none() }));
+        live_log(&app, "back", &[created(own("back")), back]);
+        live_log(
+            &app,
+            "checkout",
+            &[created(workspace("checkout", "C:/repo"))],
         );
-        // The same, with both of turn 0's results ahead of its turn line.
-        assert_eq!(
-            folded(&[
-                header("s6", 1),
-                result_event(0),
-                turn_event(1),
-                result_event(1),
-                result_event(0),
-                turn_event(0),
-            ]),
-            "c1"
-        );
+        live_log(&app, "none", &[created(none())]);
+        live_log(&app, "no-path", &[created(workspace("worktree", ""))]);
+        // A message that quotes a log line stays a message, a key of that name included.
+        let quoted = patched(json!({ "workspace": own("quoted") }));
+        let turn = json!({
+            "v": 2, "seq": 2, "at": 1, "kind": "turnStarted",
+            "turn": { "prompt": { "text": quoted.to_string() } },
+            "patch": quoted["patch"], "sessionPatched": quoted,
+        });
+        live_log(&app, "quoting", &[created(none()), turn]);
+        let torn = live_log(&app, "torn", &[created(own("torn"))]);
+        let mut file = std::fs::OpenOptions::new().append(true).open(torn).unwrap();
+        file.write_all(b"\xff\xfe\n").unwrap();
+        let cut = patched(json!({ "workspace": none() })).to_string();
+        file.write_all(&cut.as_bytes()[..cut.len() - 1]).unwrap();
+        std::fs::create_dir_all(app.join("agent-sessions/no-log")).unwrap();
+        std::fs::write(app.join("agent-sessions/imported.json"), "{}").unwrap();
+        paths(&[
+            "c:/wt/both",
+            "c:/wt/first",
+            "c:/wt/later",
+            "c:/wt/old",
+            "c:/wt/torn",
+        ]);
+
+        std::fs::remove_dir_all(app.join("sessions")).unwrap();
+        paths(&["c:/wt/both", "c:/wt/first", "c:/wt/later", "c:/wt/torn"]);
     }
 
     #[test]
-    fn fold_keeps_a_stopped_turns_late_result_off_the_turn_after_it() {
-        let events = vec![
-            header("s4", 1),
-            turn_event(0),
-            turn_event(1),
-            result_event(0),
-        ];
-        let s = fold(&events).unwrap();
-        assert_eq!(s.turns[0].status, "done");
-        assert_eq!(s.turns[0].narration, "answer 0");
-        assert_eq!(s.turns[1].status, "error");
-        assert_eq!(s.turns[1].error.as_deref(), Some("Interrupted by restart."));
-    }
+    fn the_registry_reads_only_what_was_added_to_a_log() {
+        use serde_json::json;
+        let (_dir, app) = temp_dir("registry-again");
+        let own = |name: &str| workspace("worktree", name);
+        let moved = |name: &str| patched(json!({ "workspace": own(name) })).to_string();
+        let log = live_log(&app, "s", &[created(own("first"))]);
+        let mut known = ReadLogs::new();
+        let mut path = |prefix: &str| {
+            let found = worktree_paths_under(&app, prefix, &mut known);
+            assert!(found.len() <= 1);
+            found.into_iter().next().unwrap_or_default()
+        };
+        let append = |bytes: &[u8]| {
+            let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            file.write_all(bytes).unwrap();
+        };
+        assert_eq!(path(""), "first");
 
-    #[test]
-    fn fold_puts_a_result_with_no_matching_turn_on_the_last_turn() {
-        let events = vec![
-            header("s5", 1),
-            turn_event(0),
-            turn_event(1),
-            result_event(7),
-        ];
-        let s = fold(&events).unwrap();
-        assert_eq!(s.turns[0].error.as_deref(), Some("Interrupted by restart."));
-        assert_eq!(s.turns[1].narration, "answer 7");
-        assert_eq!(s.head_hash, "c7");
-    }
+        // The same length with another name inside: an old line is not read again.
+        let text = std::fs::read_to_string(&log).unwrap();
+        std::fs::write(&log, text.replace("first", "other")).unwrap();
+        assert_eq!(path(""), "first");
+        append(format!("{}\n", patched(json!({ "title": "t" }))).as_bytes());
+        assert_eq!(path(""), "first");
 
-    #[test]
-    fn fold_holds_a_result_written_before_its_turn() {
-        // Async appends landing out of order: turn 1's result before turn 1's line.
-        let events = vec![
-            header("s6", 1),
-            turn_event(0),
-            result_event(0),
-            result_event(1),
-            turn_event(1),
-        ];
-        let s = fold(&events).unwrap();
-        assert_eq!(s.turns[0].narration, "answer 0");
-        assert_eq!(s.turns[1].status, "done");
-        assert_eq!(s.turns[1].narration, "answer 1");
-        assert_eq!(s.head_hash, "c1");
-    }
+        // A line that is only half there is read whole once it is.
+        let line = format!("{}\n", moved("second"));
+        let (half, rest) = line.split_at(60);
+        append(half.as_bytes());
+        assert_eq!(path(""), "first");
+        append(rest.as_bytes());
+        assert_eq!(path(""), "second");
+        // One that lacks nothing but its end counts at once.
+        append(moved("third").as_bytes());
+        assert_eq!(path(""), "third");
+        append(b"\n");
+        assert_eq!(path(""), "third");
 
-    #[test]
-    fn fold_lands_a_result_whose_turn_never_appears_on_the_last_turn() {
-        let events = vec![
-            header("s7", 1),
-            turn_event(0),
-            result_event(1),
-            turn_event(2),
-        ];
-        let s = fold(&events).unwrap();
-        assert_eq!(s.turns[0].error.as_deref(), Some("Interrupted by restart."));
-        assert_eq!(s.turns[1].narration, "answer 1");
-        assert_eq!(s.head_hash, "c1");
-    }
+        std::fs::write(&log, format!("{}\n", created(own("shorter")))).unwrap();
+        assert_eq!(path(""), "shorter");
 
-    #[test]
-    fn fold_reads_a_header_that_is_not_on_line_one() {
-        let events = vec![turn_event(0), header("s8", 1), result_event(0)];
-        let s = fold(&events).expect("the session loads");
-        assert_eq!(s.id, "s8");
-        assert_eq!(s.turns.len(), 1);
-        assert_eq!(s.turns[0].narration, "answer 0");
-    }
-
-    #[test]
-    fn fold_returns_swapped_turn_lines_in_seq_order() {
-        let events = vec![
-            header("s9", 1),
-            turn_event(1),
-            turn_event(0),
-            result_event(0),
-            result_event(1),
-        ];
-        let s = fold(&events).unwrap();
-        assert_eq!(s.turns[0].prompt, "turn 0");
-        assert_eq!(s.turns[0].narration, "answer 0");
-        assert_eq!(s.turns[1].prompt, "turn 1");
-        assert_eq!(s.turns[1].narration, "answer 1");
-    }
-
-    #[test]
-    fn meta_reads_legacy_codex_thread_id_key() {
-        // Sessions persisted before the rename wrote `codexThreadId`; the serde
-        // alias must still fold it into `native_session_id` so a host Codex session
-        // created earlier still resumes the right thread.
-        let line = r#"{"t":"meta","ts":7,"codexThreadId":"thread-legacy"}"#;
-        let ev: Event = serde_json::from_str(line).unwrap();
-        match ev {
-            Event::Meta(m) => assert_eq!(m.native_session_id.as_deref(), Some("thread-legacy")),
-            other => panic!("expected Meta, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn fold_requires_a_header() {
-        let events = vec![Event::Turn(TurnEvent {
-            seq: 0,
-            ts: 1,
-            prompt: "x".into(),
-            model: "m".into(),
-        })];
-        assert!(fold(&events).is_none());
-    }
-
-    #[test]
-    fn append_then_load_roundtrip_and_orders_by_creation() {
-        let (_dir, dir) = temp_dir("roundtrip");
-        // Two sessions written out of creation order on disk.
-        append_to_dir(&dir, "bbb", &header("bbb", 200)).unwrap();
-        append_to_dir(&dir, "aaa", &header("aaa", 100)).unwrap();
-        append_to_dir(
-            &dir,
-            "aaa",
-            &Event::Turn(TurnEvent {
-                seq: 0,
-                ts: 1,
-                prompt: "hi".into(),
-                model: "opus".into(),
-            }),
+        assert_eq!(path("coldstart-"), "");
+        std::fs::rename(
+            app.join("agent-sessions"),
+            app.join("coldstart-agent-sessions"),
         )
         .unwrap();
-        append_to_dir(
-            &dir,
-            "aaa",
-            &Event::Result(ResultEvent {
-                seq: 0,
-                ts: 2,
-                status: "done".into(),
-                narration: "hello".into(),
-                segments: None,
-                commit_hash: Some("c9".into()),
-                cost_usd: None,
-                error: None,
-            }),
-        )
-        .unwrap();
-
-        let loaded = load_dir(&dir);
-
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].id, "aaa"); // created 100 sorts before 200
-        assert_eq!(loaded[1].id, "bbb");
-        assert_eq!(loaded[0].turns[0].narration, "hello");
-        assert_eq!(loaded[0].head_hash, "c9");
+        assert_eq!(path("coldstart-"), "shorter");
+        std::fs::remove_dir_all(app.join("coldstart-agent-sessions/s")).unwrap();
+        assert_eq!(path("coldstart-"), "");
+        assert!(known.is_empty(), "a removed session is forgotten");
     }
 
+    #[cfg(windows)]
     #[test]
-    fn read_events_skips_a_torn_final_line() {
-        let (_dir, dir) = temp_dir("torn");
-        append_to_dir(&dir, "t1", &header("t1", 1)).unwrap();
-        // Simulate a crash mid-append: a partial trailing line.
-        let path = dir.join("t1.jsonl");
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        f.write_all(b"{\"t\":\"turn\",\"seq\":0,\"ts\":1,\"prom")
-            .unwrap();
-        let events = read_events(&path);
-        assert_eq!(events.len(), 1); // header survived, torn line dropped
-        assert!(fold(&events).is_some());
+    fn a_log_that_is_held_shut_keeps_its_worktree() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, app) = temp_dir("registry-held");
+        let log = live_log(&app, "s", &[created(workspace("worktree", "first"))]);
+        let mut known = ReadLogs::new();
+        let mut count = || worktree_paths_under(&app, "", &mut known).len();
+        assert_eq!(count(), 1);
+        let mut held = std::fs::OpenOptions::new();
+        let mut held = held.append(true).share_mode(0).open(&log).unwrap();
+        held.write_all(b"more\n").unwrap();
+        assert_eq!(count(), 1);
     }
 }
 
 #[cfg(test)]
 mod container_record_tests {
     use super::*;
-    use crate::git::container_worktree::{base_dir, is_container};
+    use crate::git::container_worktree::{base_dir, is_container, unmark_if_gone};
 
     /// A log in `dir` for a session folder with this `id`; returns the folder's path.
     fn log(dir: &Path, id: &str, isolation: &str, before: &str, after: &str) -> String {
         let base = base_dir().unwrap();
-        assert!(base.starts_with(std::env::temp_dir()), "{}", base.display());
+        // It can have a second name, and a test's own base goes by the resolved one.
+        let temp = std::env::temp_dir();
+        let resolved = dunce::canonicalize(&temp).unwrap();
+        let is_temp = base.starts_with(&temp) || base.starts_with(resolved);
+        assert!(is_temp, "{}", base.display());
         let folder = base.join("worktrees/00000000005e5510").join(id);
         let folder = folder.to_string_lossy().into_owned();
         let header = serde_json::json!({
@@ -1178,37 +960,195 @@ mod container_record_tests {
     }
 
     #[test]
-    fn loading_records_every_container_session() {
-        let logs = tempfile::tempdir().unwrap();
+    fn every_container_session_of_the_older_store_counts() {
+        let data = tempfile::tempdir().unwrap();
+        let logs = data.path().join("sessions");
+        std::fs::create_dir(&logs).unwrap();
         let turn = "{\"t\":\"turn\",\"seq\":0,\"ts\":1,\"prompt\":\"p\",\"model\":\"m\"}\n";
         let kept = "{\"t\":\"status\",\"ts\":2,\"status\":\"kept\"}\n";
         let marked = [
-            ("active", log(logs.path(), "ab01", "container", "", "")),
-            ("kept", log(logs.path(), "ab02", "container", "", kept)),
-            (
-                "turn first",
-                log(logs.path(), "ab03", "container", turn, ""),
-            ),
+            ("active", log(&logs, "ab01", "container", "", "")),
+            ("kept", log(&logs, "ab02", "container", "", kept)),
+            ("turn first", log(&logs, "ab03", "container", turn, "")),
         ];
-        let host = log(logs.path(), "ab04", "worktree", "", "");
+        let host = log(&logs, "ab04", "worktree", "", "");
         for (what, folder) in &marked {
-            assert!(!is_container(folder), "control: {what} before the load");
+            assert!(!is_container(folder), "control: {what} before the count");
         }
-        assert_eq!(load_sessions(logs.path()).len(), 4);
+        count_container_sessions(data.path())();
         for (what, folder) in &marked {
             assert!(is_container(folder), "{what}");
         }
         assert!(!is_container(&host), "a host session");
-
-        for id in ["ab01", "ab02", "ab03", "ab04"] {
-            remove_from_dir(logs.path(), id).unwrap();
-        }
         for (what, folder) in &marked {
+            unmark_if_gone(folder);
             assert!(!is_container(folder), "{what}, deleted");
         }
-        assert!(load_sessions(logs.path()).is_empty());
-        assert!(remove_from_dir(logs.path(), "ab01").is_ok(), "already gone");
-        assert!(remove_from_dir(logs.path(), "../ab01").is_err());
+    }
+
+    /// Writes a live session's log under `store`; returns its folder's path.
+    fn live(store: &Path, id: &str, isolation: &str, patches: &[serde_json::Value]) -> String {
+        let folder = base_dir().unwrap().join("worktrees/00000000005e5512");
+        let folder = folder.join(id).to_string_lossy().into_owned();
+        let own = serde_json::json!({
+            "mode": "worktree", "path": folder, "branch": "b", "base": "c",
+        });
+        let starts_there = patches.is_empty();
+        let nowhere = serde_json::json!({ "mode": "none", "path": "", "branch": "", "base": "" });
+        let created = serde_json::json!({
+            "seq": 1, "kind": "sessionCreated",
+            "record": {
+                "id": id, "repoPath": "C:/old", "isolation": isolation,
+                "workspace": if starts_there { &own } else { &nowhere },
+            },
+        });
+        let mut text = format!("{created}\n");
+        for patch in patches {
+            let mut patch = patch.clone();
+            if patch["workspace"] == "own" {
+                patch["workspace"] = own.clone();
+            }
+            let line = serde_json::json!({ "seq": 2, "kind": "sessionPatched", "patch": patch });
+            text += &format!("{line}\n");
+        }
+        let dir = store.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log.jsonl"), text).unwrap();
+        folder
+    }
+
+    /// Only the live engine knows these, and their records are lost.
+    #[test]
+    fn a_live_container_session_counts_from_the_start() {
+        use crate::git::container_worktree::{recorded_repository, unmark};
+        let data = tempfile::tempdir().unwrap();
+        let store = data.path().join("agent-sessions");
+        let cold = data.path().join("coldstart-agent-sessions");
+        let patches = [
+            serde_json::json!({ "workspace": "own" }),
+            serde_json::json!({ "repoPath": "C:/new" }),
+        ];
+        let marked = [
+            live(&store, "ab11", "container", &[]),
+            live(&store, "ab12", "container", &patches),
+            live(&cold, "ab13", "container", &[]),
+        ];
+        let host = live(&store, "ab14", "host", &[]);
+        std::fs::create_dir(store.join("ab15")).unwrap();
+        // It came over from the older store, whose log keeps the place it had then.
+        let old = data.path().join("sessions");
+        std::fs::create_dir(&old).unwrap();
+        let theirs = log(&old, "ab12", "container", "", "");
+        let path = old.join("ab12.jsonl");
+        let header = std::fs::read_to_string(&path).unwrap();
+        let header = header.replace("00000000005e5510", "00000000005e5512");
+        std::fs::write(path, header).unwrap();
+        assert_eq!(theirs.replace("5e5510", "5e5512"), marked[1], "control");
+        for folder in &marked {
+            assert!(!is_container(folder), "control: {folder}");
+        }
+        let rest = count_container_sessions(data.path());
+        for folder in &marked {
+            assert!(is_container(folder), "{folder}");
+        }
+        assert!(!is_container(&host), "a host session");
+        std::fs::create_dir_all(&marked[1]).unwrap();
+        rest();
+        let repo = recorded_repository(Path::new(&marked[1]));
+        assert_eq!(repo.as_deref(), Some("C:/new"), "where it moved");
+        std::fs::remove_dir_all(&marked[1]).unwrap();
+        for folder in &marked {
+            unmark(folder);
+        }
+    }
+
+    /// Nobody can say what worked in the folder, so it counts, and nothing of that is written.
+    #[test]
+    fn a_session_whose_log_says_nothing_counts_as_a_containers() {
+        use crate::git::container_worktree::{recorded_repository, unmark, use_test_base};
+        let data = tempfile::tempdir().unwrap();
+        use_test_base(Some(dunce::canonicalize(data.path()).unwrap()));
+        let (store, old) = (
+            data.path().join("agent-sessions"),
+            data.path().join("sessions"),
+        );
+        std::fs::create_dir(&old).unwrap();
+        let ids = [
+            "ab21", "ab22", "ab23", "ab24", "ab24a", "ab25", "ab26", "ab27", "ab28",
+        ];
+        // It got its folder after its first line.
+        let later = [serde_json::json!({ "workspace": "own" })];
+        let mut folders = Vec::new();
+        for id in ids {
+            let folder = match id < "ab25" {
+                true if id == "ab24a" => live(&store, id, "host", &later),
+                true => live(&store, id, if id == "ab21" { "vm" } else { "host" }, &[]),
+                false => log(
+                    &old,
+                    id,
+                    if id == "ab25" { "vm" } else { "worktree" },
+                    "",
+                    "",
+                ),
+            };
+            std::fs::create_dir_all(&folder).unwrap();
+            folders.push(folder);
+        }
+        let at = |id: &str| store.join(id).join("log.jsonl");
+        std::fs::write(at("ab22"), "no line of a log\n").unwrap();
+        std::fs::remove_file(at("ab23")).unwrap();
+        std::fs::create_dir(at("ab23")).unwrap();
+        std::fs::write(old.join("ab26.jsonl"), "no line of a log\n").unwrap();
+        for folder in &folders {
+            assert!(!is_container(folder), "control: {folder}");
+        }
+        count_container_sessions(data.path())();
+        let counted: Vec<&str> = ids
+            .into_iter()
+            .zip(&folders)
+            .filter(|(_, folder)| is_container(folder))
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(counted, ["ab21", "ab22", "ab23", "ab25", "ab26"]);
+        assert_eq!(recorded_repository(Path::new(&folders[1])), None);
+        let records = base_dir().unwrap().join("container-worktrees");
+        for (id, folder) in ids.into_iter().zip(&folders) {
+            let place = Path::new(folder).parent().unwrap().file_name().unwrap();
+            let record = format!("{}-{id}.json", place.to_string_lossy());
+            assert!(!records.join(record).exists(), "{id}");
+            unmark(folder);
+        }
+        use_test_base(None);
+    }
+
+    /// The page's first commands can run git on any folder.
+    #[test]
+    fn the_app_counts_them_before_any_command_runs() {
+        use crate::source_scan::{first_failing, flips, Scan};
+        let check = |scan: &Scan| {
+            let count = scan.reach("count_container_sessions");
+            let manager = scan.reach("of_app");
+            let counted = count.len() == 1 && manager.len() == 1;
+            first_failing(&[
+                (counted, "one count, one manager"),
+                (
+                    counted && scan.ordered(&[&count, &manager]),
+                    "the count first",
+                ),
+                (!scan.paths("rest").is_empty(), "the rest runs too"),
+            ])
+        };
+        let scan = Scan::of_fn("lib.rs", include_str!("lib.rs"), "run");
+        assert_eq!(check(&scan), Ok(()));
+        let text = crate::source_scan::open_text(&scan);
+        let without = text.replace("sessions::count_container_sessions(&data)", "|| ()");
+        flips(
+            &check,
+            &scan,
+            &without,
+            "no count",
+            "one count, one manager",
+        );
     }
 
     #[test]
@@ -1226,7 +1166,7 @@ mod container_record_tests {
         let entry = dunce::canonicalize(&entry).unwrap();
         let pointer = format!("gitdir: {}\n", slashes(&entry));
         std::fs::write(Path::new(&folder).join(".git"), pointer).unwrap();
-        mark_container_sessions(logs.path());
+        mark_known(&logged_sessions(logs.path()).sessions);
         let start = || crate::agent_sandbox::prepare_workspace(&folder).is_ok();
         assert!(!start(), "control: a repository that isn't there");
 
@@ -1234,27 +1174,27 @@ mod container_record_tests {
         let header = std::fs::read_to_string(&path).unwrap();
         let repo = slashes(&logs.path().join("repo"));
         std::fs::write(&path, header.replace("C:/repo", &repo)).unwrap();
-        mark_container_sessions(logs.path());
+        mark_known(&logged_sessions(logs.path()).sessions);
         assert!(start());
         std::fs::remove_dir_all(&folder).unwrap();
-        remove_from_dir(logs.path(), "ab06").unwrap();
+        unmark_if_gone(&folder);
         assert!(!is_container(&folder));
     }
 
     #[test]
-    fn a_deleted_log_keeps_the_record_of_a_folder_that_is_still_there() {
+    fn a_deleted_session_keeps_the_record_of_a_folder_that_is_still_there() {
         let logs = tempfile::tempdir().unwrap();
         let folder = log(logs.path(), "ab05", "container", "", "");
         std::fs::create_dir_all(&folder).unwrap();
-        mark_container_sessions(logs.path());
-        remove_from_dir(logs.path(), "ab05").unwrap();
+        mark_known(&logged_sessions(logs.path()).sessions);
+        unmark_if_gone(&folder);
         assert!(is_container(&folder));
         std::fs::remove_dir(&folder).unwrap();
         crate::git::container_worktree::unmark(&folder);
     }
 
     #[test]
-    fn a_deleted_log_keeps_the_record_of_a_folder_out_of_reach() {
+    fn a_deleted_session_keeps_the_record_of_a_folder_out_of_reach() {
         use crate::git::container_worktree::{cut_off, restore_reach};
         let logs = tempfile::tempdir().unwrap();
         let folder = log(logs.path(), "ab07", "container", "", "");
@@ -1267,20 +1207,15 @@ mod container_record_tests {
             header.replace("00000000005e5510", "00000000005e5511"),
         )
         .unwrap();
-        mark_container_sessions(logs.path());
+        mark_known(&logged_sessions(logs.path()).sessions);
         assert!(is_container(&own));
         let parent = Path::new(&own).parent().unwrap();
         cut_off(parent);
-        remove_from_dir(logs.path(), "ab07").unwrap();
+        unmark_if_gone(&own);
         restore_reach(parent);
         assert!(is_container(&own));
 
-        std::fs::write(
-            &path,
-            header.replace("00000000005e5510", "00000000005e5511"),
-        )
-        .unwrap();
-        remove_from_dir(logs.path(), "ab07").unwrap();
+        unmark_if_gone(&own);
         assert!(!is_container(&own), "control: gone");
     }
 }

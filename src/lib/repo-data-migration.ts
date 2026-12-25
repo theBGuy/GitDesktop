@@ -46,9 +46,10 @@ import { COLD_START, storeName } from "@/lib/test-mode";
 //   - `keep-new`  — single values: keep the new-key value if present, else the old.
 //
 // plans.json / research.json are handled separately: their items carry a RAW
-// checkout `repoPath`, rewritten in place. scripts.json likewise: its tasks are one
+// checkout `repoPath`, rewritten in place. Only builds before v0.19 write them, and the
+// Rust import of old sessions reads them. scripts.json likewise: its tasks are one
 // flat list carrying a per-repo `scope` plus per-repo run confirmations, re-homed
-// by `rehomeTaskScopes`. repo-tabs.json too: each tab holds its main folder's path
+// by `rehomeTaskScopes`. repo-tabs.json too: each tab holds its folder's path
 // beside the identity, re-homed by `rehomeRepoTabs` on the tab store's own queue.
 //
 // Deliberately excluded: settings.json (already moved — its MCP per-repo keys too, re-homed

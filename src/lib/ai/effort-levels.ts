@@ -22,7 +22,7 @@ export const EFFORT_DEFAULT_USED =
 
 /** The text mark of a blocked level, on the four levels only: the no-level
  *  option keeps its bare label in every state. */
-export const EFFORT_UNAVAILABLE_SUFFIX = " (unavailable)";
+const EFFORT_UNAVAILABLE_SUFFIX = " (unavailable)";
 
 const FALLBACK_REASON = "This effort level isn't available.";
 

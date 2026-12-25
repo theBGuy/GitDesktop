@@ -3888,6 +3888,7 @@ fn map_issue_system_note(
             // The note carries neither the referrer's title nor its project.
             source_title: String::new(),
             source_repo: String::new(),
+            source_url: String::new(),
             will_close: false,
             actor,
             date,
@@ -3901,6 +3902,7 @@ fn map_issue_system_note(
             canonical_kind: "issue".to_string(),
             canonical_number: n,
             canonical_repo: String::new(),
+            canonical_url: String::new(),
             actor,
             date,
         });
@@ -14975,7 +14977,7 @@ fn tail_cap(text: String, cap: usize) -> String {
 
 /// Clean a GitLab job trace into the plain text the log viewer expects: drop
 /// GitLab's `section_start/end:<ts>:<name>` fold markers, ANSI CSI escapes, and
-/// carriage returns — runner-formatting noise the GitHub `--log` path never emits.
+/// carriage returns.
 fn clean_trace(raw: &str) -> String {
     // 1. Drop the markers FIRST, while the CR GitLab puts after the section name
     //    still delimits it from the visible content. (Stripping CRs first would
@@ -15013,27 +15015,10 @@ fn clean_trace(raw: &str) -> String {
     }
     without_markers.push_str(rest);
 
-    // 2. Strip ANSI CSI escapes (ESC `[` … final byte 0x40–0x7E) and carriage returns.
-    let mut out = String::with_capacity(without_markers.len());
-    let mut it = without_markers.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == '\u{1b}' {
-            if it.peek() == Some(&'[') {
-                it.next();
-                for n in it.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&n) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if c == '\r' {
-            continue;
-        }
-        out.push(c);
-    }
-    out
+    // 2. Strip ANSI escapes and carriage returns.
+    let mut text = crate::forge::strip_ansi_escapes(&without_markers);
+    text.retain(|c| c != '\r');
+    text
 }
 
 /// A GitLab pipeline as `glab api …/pipelines` returns it (list + detail core).
@@ -17803,6 +17788,28 @@ struct GlabLinkedIssue {
     link_type: String,
     #[serde(default)]
     web_url: String,
+    references: GlabLinkReferences,
+}
+
+/// `relative` is spelled from the project the links were read for, `full` from the
+/// instance's root.
+#[derive(Deserialize)]
+struct GlabLinkReferences {
+    relative: String,
+    full: String,
+}
+
+impl GlabLinkReferences {
+    /// `""` when the item is of the project the links were read for, else its project's
+    /// (or, for a group-level epic, its group's) full path. Epics are spelled with `#`
+    /// or the older `&`, and a path can hold neither.
+    fn repo(&self) -> String {
+        if self.relative.starts_with('#') {
+            return String::new();
+        }
+        let path = self.full.rsplit_once(['#', '&']).map(|(path, _)| path);
+        path.unwrap_or(&self.full).to_string()
+    }
 }
 
 /// A related issue (issue link) as the frontend renders it. `link_id` is the
@@ -17821,10 +17828,14 @@ pub struct GitLabLinkedIssue {
     /// The link type, e.g. "relates_to".
     pub link_type: String,
     pub web_url: String,
+    /// `""` for an item of the viewed project (a guarantee, never an unknown), else the
+    /// other project's or group's full path: the number alone can't address it.
+    pub repo: String,
 }
 
 fn from_glab_linked_issue(l: GlabLinkedIssue) -> GitLabLinkedIssue {
     GitLabLinkedIssue {
+        repo: l.references.repo(),
         link_id: l.issue_link_id.to_string(),
         number: l.iid,
         title: l.title,
@@ -28458,14 +28469,15 @@ mod tests {
     #[test]
     fn maps_linked_issue_to_neutral() {
         // The live shape: a full issue object augmented with issue_link_id + link_type.
-        let json = r#"{
+        let json = r##"{
             "issue_link_id": 812,
             "iid": 4,
             "title": "Related crash on startup",
             "state": "opened",
             "link_type": "relates_to",
-            "web_url": "https://gitlab.com/g/r/-/issues/4"
-        }"#;
+            "web_url": "https://gitlab.com/g/r/-/issues/4",
+            "references": {"relative": "#4", "full": "g/r#4"}
+        }"##;
         let l = from_glab_linked_issue(serde_json::from_str(json).unwrap());
         // issue_link_id serialized as a STRING (repo id-over-IPC rule).
         assert_eq!(l.link_id, "812");
@@ -28475,21 +28487,63 @@ mod tests {
         assert_eq!(l.state, "OPEN");
         assert_eq!(l.link_type, "relates_to");
         assert_eq!(l.web_url, "https://gitlab.com/g/r/-/issues/4");
+        assert_eq!(l.repo, "");
     }
 
     #[test]
     fn linked_issue_maps_closed_state() {
-        let json = r#"{
+        let json = r##"{
             "issue_link_id": 900,
             "iid": 9,
             "title": "Fixed elsewhere",
             "state": "closed",
             "link_type": "relates_to",
-            "web_url": "https://gitlab.com/g/r/-/issues/9"
-        }"#;
+            "web_url": "https://gitlab.com/g/r/-/issues/9",
+            "references": {"relative": "#9", "full": "g/r#9"}
+        }"##;
         let l = from_glab_linked_issue(serde_json::from_str(json).unwrap());
         // closed → CLOSED.
         assert_eq!(l.state, "CLOSED");
+    }
+
+    #[test]
+    fn linked_issue_names_the_other_project() {
+        for (relative, full, repo) in [
+            ("#39682", "gitlab-org/gitlab#39682", ""),
+            (
+                "gitlab-runner#37391",
+                "gitlab-org/gitlab-runner#37391",
+                "gitlab-org/gitlab-runner",
+            ),
+            // A group-level epic, in both spellings.
+            ("gitlab-org#16007", "gitlab-org#16007", "gitlab-org"),
+            ("gitlab-org&16007", "gitlab-org&16007", "gitlab-org"),
+            (
+                "group/sub/project#4",
+                "group/sub/project#4",
+                "group/sub/project",
+            ),
+        ] {
+            let json = serde_json::json!({
+                "issue_link_id": 1,
+                "iid": 4,
+                "references": { "relative": relative, "full": full },
+            });
+            let l = from_glab_linked_issue(serde_json::from_value(json).unwrap());
+            let wire = serde_json::to_value(&l).unwrap();
+            assert_eq!(wire["repo"], repo, "{relative}");
+        }
+    }
+
+    #[test]
+    fn linked_issue_without_references_fails_the_read() {
+        // Absent references must never read as the viewed project's own issue.
+        for json in [
+            r#"{"issue_link_id": 1, "iid": 4}"#,
+            r##"{"issue_link_id": 1, "iid": 4, "references": {"relative": "#4"}}"##,
+        ] {
+            assert!(serde_json::from_str::<GlabLinkedIssue>(json).is_err());
+        }
     }
 
     // ── Multi-line range: parser refs, line_code, and read-side fallback ──────────

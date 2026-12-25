@@ -3,6 +3,9 @@
 # as binary are left alone.
 * text=auto eol=lf
 
+# Recorded agent conversations that tests replay — collapse in diffs
+src-tauri/src/live/**/fixtures/** linguist-generated
+
 # Vendored agent tooling — exclude from GitHub language stats and collapse in diffs
 .agents/** linguist-vendored
 .claude/** linguist-vendored

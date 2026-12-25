@@ -323,7 +323,10 @@ fn parse_upstream_track(track: &str) -> (u32, u32, bool) {
 /// remote followed by `/` (a remote name may itself hold `/`), else at the first
 /// `/`; `None` when either side would be empty. The same rule as Compare's
 /// `splitRemoteDisplay`, so against the same remote list the two agree on every row.
-fn split_remote_tracking<'a>(rest: &'a str, remotes: &[String]) -> Option<(&'a str, &'a str)> {
+pub(super) fn split_remote_tracking<'a>(
+    rest: &'a str,
+    remotes: &[String],
+) -> Option<(&'a str, &'a str)> {
     let mut slash = rest.find('/')?;
     for remote in remotes {
         if remote.len() > slash

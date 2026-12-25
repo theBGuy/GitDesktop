@@ -1,8 +1,8 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { LevelButtons } from "@/features/agent/composer/Level";
 import { PunchCard } from "@/features/repository/insights/PunchCard";
-import { ComposerOptions } from "@/features/sessions/AgentPickers";
 import { unmockedCommands } from "./setup";
 
 // Go back and Go forward default to Alt+Left / Alt+Right, and the window
@@ -66,25 +66,23 @@ describe("PunchCard", () => {
   });
 });
 
-describe("the composer's segmented control", () => {
-  async function renderOptions() {
-    const onMode = vi.fn();
-    render(<ComposerOptions mode="single" onMode={onMode} />);
-    await userEvent.click(screen.getByRole("button", { name: "Run options" }));
-    const radio = await screen.findByRole("radio", { name: "Single" });
-    return { onMode, radio };
+describe("the composer's level buttons", () => {
+  function renderLevels() {
+    const onPick = vi.fn();
+    render(<LevelButtons value="research" onPick={onPick} />);
+    return { onPick, button: screen.getByRole("button", { pressed: true }) };
   }
 
-  it("passes a chorded horizontal arrow through", async () => {
-    const { onMode, radio } = await renderOptions();
-    radio.focus();
+  it("pass a chorded horizontal arrow through", async () => {
+    const { onPick, button } = renderLevels();
+    button.focus();
     expect(await anyChordConsumed()).toBe(false);
-    expect(onMode).not.toHaveBeenCalled();
+    expect(onPick).not.toHaveBeenCalled();
   });
 
-  it("still moves the selection on a bare arrow", async () => {
-    const { onMode, radio } = await renderOptions();
-    expect(fireEvent.keyDown(radio, { key: "ArrowRight" })).toBe(false);
-    expect(onMode).toHaveBeenCalledWith("ensemble");
+  it("still move the pick on a bare arrow", () => {
+    const { onPick, button } = renderLevels();
+    expect(fireEvent.keyDown(button, { key: "ArrowRight" })).toBe(false);
+    expect(onPick).toHaveBeenCalledWith("plan");
   });
 });

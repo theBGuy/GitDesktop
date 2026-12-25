@@ -149,6 +149,7 @@ import {
   useUnlockUserWorktree,
   useUpdateBranchFrom,
   useUserWorktrees,
+  useWebRemotes,
 } from "@/lib/git/queries";
 import { isSessionBranchName } from "@/lib/git/ref-name";
 import type {
@@ -168,6 +169,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { noteWithOrigin, toastErrorFrom } from "@/lib/origin-toast";
 import {
   LOCAL_AUDIT_STATE,
   PR_AUDIT_TONE,
@@ -323,12 +325,14 @@ import {
   reportAutostashOutcome,
   useStashReapplyRecovery,
 } from "./useStashReapplyRecovery";
+import { linkRead, useViewOnHost, ViewOnHostItem } from "./view-on-host";
 import {
   LockWorktreeDialog,
   RenameWorktreeDialog,
   refuseWhileLeaving,
   worktreeItemLabel,
 } from "./WorktreesDialog";
+import { branchLinkState, type LinkBranch } from "./web-link-state";
 
 /** Sentence-initial form of the platform's secondary-click word — for
  *  status-icon hints where the phrase leads a sentence. */
@@ -1081,6 +1085,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // gated. Both reads are forge-neutral: they work for GitHub and GitLab alike.
   const gh = useForgeStatus(repoPath);
   const canGh = forgeFeatureReady(gh.data, "pullRequests");
+  const viewOnHost = useViewOnHost(repoPath);
+  // Read for the row menus, so only while the switcher is open.
+  const webRemotes = useWebRemotes(repoPath, open && viewOnHost.present);
   // The open pull requests a push of the checked-out branch would update,
   // numbered on the trigger. The branch on origin is resolved first and only
   // requests on that name count; with none resolved, nothing is asked or shown.
@@ -1879,7 +1886,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       setSwitchTarget({ name, remote, repo: repoPath });
       return;
     }
-    void runCheckout({ name, remote }, { onError });
+    void runCheckout(
+      { name, remote },
+      { onError: (e) => toastErrorFrom(repoPath, e) },
+    );
   }
 
   function bringAndSwitch() {
@@ -1924,7 +1934,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           setSwitchTarget(target);
           return;
         }
-        onError(e);
+        toastErrorFrom(target.repo, e);
       },
     });
   }
@@ -2206,8 +2216,12 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           }
         }
       } catch (e) {
-        if (switchedTo === undefined) onError(e);
-        else toastErrorWithNote(e, switchedAndKept(switchedTo, deleteTarget));
+        if (switchedTo === undefined) toastErrorFrom(deleteIn, e);
+        else
+          toastErrorWithNote(
+            e,
+            noteWithOrigin(deleteIn, switchedAndKept(switchedTo, deleteTarget)),
+          );
       }
     })().finally(() => {
       clearTarget();
@@ -4419,6 +4433,27 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     );
   };
 
+  // A row's page on its remote: a local branch's upstream, or the remote branch.
+  const viewOnHostItem = (row: LinkBranch, rowKey: string) => (
+    <ViewOnHostItem
+      // Another row's menu decides afresh whether the item shows.
+      key={rowKey}
+      item={ContextMenuItem}
+      repoPath={repoPath}
+      state={branchLinkState({
+        present: viewOnHost.present,
+        provider: viewOnHost.provider,
+        forge: viewOnHost.forge,
+        remotes: linkRead(webRemotes),
+        row,
+      })}
+      onPress={() => {
+        // The list stays open under the closing menu.
+        fallThroughGuardUntil.current = Date.now() + 300;
+      }}
+    />
+  );
+
   // A local row's items in the shared context menu, for the LIVE row the
   // menu's target resolves to on this render.
   const renderBranchMenu = (branch: Branch) => {
@@ -4869,6 +4904,15 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         >
           Copy branch name
         </ContextMenuItem>
+        {viewOnHostItem(
+          {
+            kind: "local",
+            branch,
+            list: linkRead(branches),
+            unborn: false,
+          },
+          `local ${branch.name}`,
+        )}
         <ContextMenuItem
           className={MENU_HELD_ROW_CLASS}
           disabled={archiveBlockedReason !== null}
@@ -5074,6 +5118,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         >
           Copy branch name
         </ContextMenuItem>
+        {viewOnHostItem(
+          { kind: "remote", branch },
+          `remote ${branch.remote} ${branch.name}`,
+        )}
         <ContextMenuSeparator />
         {/* The Remote section dedupes a name across remotes to one row, so
             this targets THIS row's remote; after invalidation a same-name row
@@ -5454,7 +5502,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
                   </div>
                 )}
                 <ContextMenuContent
-                  className="min-w-48"
+                  className="max-w-(--available-width) min-w-48"
                   // Back to the targeted row, kept mounted while the menu is
                   // open: the shared trigger around the list takes no focus.
                   // Only while focus is still in the menu or nowhere, never

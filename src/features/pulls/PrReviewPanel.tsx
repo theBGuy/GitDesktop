@@ -69,6 +69,7 @@ import {
 } from "@/lib/ai/types";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
+import { refusesEscape } from "@/lib/combobox-escape";
 import {
   DETAIL_BODY_MIN_CLASS,
   resetDetailColumn,
@@ -734,15 +735,20 @@ export function PrReviewPanel({
             <Combobox
               items={models}
               inputValue={reviewAi?.model ?? ""}
-              onInputValueChange={(v) => updateReview({ model: v })}
+              onInputValueChange={(v, details) => {
+                if (!refusesEscape(details)) updateReview({ model: v });
+              }}
               // UNCLAMPED on purpose: Base UI syncs the input to the selected
               // item's label as the popup finishes closing, and a null selection
               // syncs it to "" — clamping to the catalog would wipe a typed id.
               value={reviewAi?.model || null}
-              onValueChange={(v) => v && updateReview({ model: v })}
+              onValueChange={(v, details) => {
+                if (!refusesEscape(details) && v) updateReview({ model: v });
+              }}
               openOnInputClick
             >
               <ComboboxInput
+                aria-label="Model"
                 className="w-full"
                 placeholder={
                   defaultModelForProvider(provider) || "Account default"

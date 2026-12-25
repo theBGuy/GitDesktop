@@ -1166,8 +1166,6 @@ test("the autosave allowlist is exactly the lock ratchet's set-without-save stor
   assert.deepEqual(parseAutosaveStores(source(PLUGIN_STORE)).sort(), [
     "analytics.json",
     "notifications.json",
-    "plans.json",
-    "research.json",
   ]);
 });
 

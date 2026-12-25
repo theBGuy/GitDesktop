@@ -35,7 +35,7 @@ export const GUIDE_SECTIONS: GuideSection[] = [
 GitDesktop is a desktop Git client{{ai}} with AI built in{{/ai}}: GitHub Desktop-style
 fundamentals — status, staging, branches, history, diffs, sync — plus the full
 pull-request lifecycle, GitHub Actions, issues, discussions, releases, repository
-insights{{ai}}, and write-capable AI agent sessions{{/ai}}, all in one app.
+insights{{ai}}, and sessions with a coding agent{{/ai}}, all in one app.
 
 A few things to know up front:
 
@@ -61,11 +61,11 @@ A few things to know up front:
   themes from the command palette ({{kbd:command-palette}}). Choose which three tabs
   lead the repository sidebar, and in what order, under **Sidebar tabs**, and whether
   its tabs sit in a row on top or in a bar down the side.
-{{ai}}- **AI is optional.** Commit messages, PR descriptions, reviews, CI debugging, and
-  agent sessions can use Anthropic, OpenAI, Google AI Studio, OpenRouter, Ollama
-  (local or cloud), an OpenAI-compatible endpoint, or the Claude Code / Codex /
-  GitHub Copilot / opencode / Google Antigravity CLIs (Antigravity on Windows).
-  You can hide every AI feature in **Settings → General**.
+{{ai}}- **AI is optional.** Commit messages, PR descriptions, reviews and CI debugging can
+  use Anthropic, OpenAI, Google AI Studio, OpenRouter, Ollama (local or cloud), an
+  OpenAI-compatible endpoint, or the Claude Code / Codex / GitHub Copilot / opencode /
+  Google Antigravity CLIs (Antigravity on Windows). Agent sessions need one of those
+  CLIs. You can hide every AI feature in **Settings → General**.
 {{/ai}}
 ## Open your first repository
 
@@ -102,9 +102,12 @@ PATH, the setting says so: add \`export PATH="$HOME/.local/bin:$PATH"\` to your 
 profile (\`~/.zshrc\` on a Mac), then open a new terminal.
 
 If GitDesktop is already running, its window takes the request. If a dialog is open
-there, a message asks you to close it and run the command again. The Linux .deb and .rpm
-packages already include the command. *Set up the terminal command* in the command
-palette goes straight to the setting.
+there, a message asks you to close it and run the command again. If you also click a
+notification that takes you to a repository around the same time, whichever you did last
+decides what opens. If the notification's repository can't be opened, a command run in
+the last 15 seconds still goes ahead. The Linux .deb and .rpm packages already include
+the command. *Set up the terminal command* in the command palette goes straight to the
+setting.
 
 GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
 another repository in the meantime, or another dialog is open, you stay there, and a
@@ -232,8 +235,9 @@ issues hidden), apart from the **Mine** rows and the **Needs review** grouping e
 repository remembers (see *GitHub PRs*). Your tabs and their order are kept across
 restarts, and after a restart each repository tab opens its repository on the first
 of your three sidebar tabs (see *Finding your way around*), in the checkout it last
-used, its lists back at the top and on those starting filters. At launch nothing opens
-until you pick a tab.
+used, its lists back at the top and on those starting filters. The tab of a bare
+repository, or of one with a separate Git folder, always opens the folder it's named
+after. At launch nothing opens until you pick a tab.
 
 **What a tab you aren't on shows.** A tab you aren't on keeps watching its repository, in
 the checkout it would open in. A number shows how many files have changed there (staged,
@@ -258,8 +262,9 @@ repository, and a task running there keeps going. Close the one you're on while 
 remain and it stays at the end of the strip with **Keep**, so one click undoes it; close
 your last tab and the strip goes away, with the repository still open. **Remove…** on a
 repository's menu in the switcher or the welcome list closes its tab too when that row is
-the repository's main folder; a worktree's row, or the **Remove** on a missing folder's
-notice, leaves the tab. Drag a tab to reorder. When there are more
+the folder the tab is named after: the repository's main folder or, for a bare
+repository, one of its worktrees. Another worktree's row, or the **Remove** on a missing
+folder's notice, leaves the tab. Drag a tab to reorder. When there are more
 tabs than fit, the last ones fold into a **more** menu that counts them; the tab you're on,
 the **Keep** slot and **+** always stay in view. A tab whose folder has gone missing shows
 a warning, and stays until you close it.
@@ -383,6 +388,10 @@ what's inside.
   repository only after you confirm. A submodule with local changes, or one at a
   different commit than this repository records, asks a second time before that state is
   discarded, and so does one git can't read, since its local changes can't be checked.
+  While a worktree is inside the submodule's folder, which is where the submodule's own
+  new ones go by default, Remove stops and names the worktree to remove first. For a
+  submodule whose folder is a linked Git worktree, a worktree of a submodule nested in it
+  can stop Remove too, wherever it is.
 
 Updating fetches over the network; adding, removing, editing, and choosing a commit stage
 their change for you to commit. When you clone a repository, the **Clone submodules** checkbox initializes
@@ -886,15 +895,34 @@ the last list up, with a line above it saying it couldn't refresh.
   file is detected wrong (or turn highlighting off). A narrow pane drops the override's
   button from the toolbar; *Change diff language…* in the command palette (palette-only
   by default — bind a key in **Settings → Keyboard**) still opens the picker.
-- **Image diffs** render side by side, each side captioned with its pixel dimensions and
-  file size; a file too large to decode safely shows a **Too large to preview** pane
-  instead, with the file's size when it's known. A side that couldn't be read says why, with
-  **Retry** when reading it again could help. Click a rendered side, or Tab to it and
-  press Enter, to open it fullscreen: the image over a dimmed backdrop, its label and pixel
-  dimensions along the bottom, and a **Fit** / **100%** toggle. In **Fit** view ← and → move
-  between the old and new sides; at **100%** the arrow keys pan the zoomed image, and
-  Esc closes either way. The **SVG** preview above a text diff and the image diffs
-  inside the stashes dialog open the same viewer.
+- **Image diffs** caption each version with its pixel dimensions and file size, and show
+  the two side by side until you pick another view (below). A file too large to decode
+  safely shows a **Too large to preview** pane instead, with the file's size when it's
+  known. A side that couldn't be read says why, with **Retry** when reading it again could
+  help. In **Side by side**, or when only one version is drawn, click an image, or
+  {{key:tab}} to it and press {{key:enter}}, to open it fullscreen: the image over a
+  dimmed backdrop, with gray squares behind any see-through part, its label and pixel
+  dimensions along the bottom, and a **Fit** / **100%** toggle. In **Fit** view
+  {{key:left}} and {{key:right}} move between the old and new sides; at **100%** the arrow
+  keys pan the zoomed image, and {{key:escape}} closes either way. The **SVG** preview
+  above a text diff and the image diffs inside the stashes dialog open the same viewer.
+- **Image views** — when both the old and the new version of an image are drawn, a
+  switcher above them offers four ways to compare: **Side by side**, **Swipe**,
+  **Onion skin** and **Difference**. The last three lay both versions in one frame at the
+  same scale with their top-left corners together, so a change of size shows too.
+  **Swipe** puts the old version to the left of a line and the new one to the right; drag
+  anywhere on the image, or use the slider under it, to move the line. **Onion skin** lays
+  the new version over the old, and its slider sets how much of the new one shows.
+  **Difference** turns whatever is the same in both black, so what changed stands out.
+  Each slider starts in the middle and takes the arrow keys, {{key:home}} and
+  {{key:end}}. The switcher is one {{key:tab}} stop, and the arrow keys change the view at
+  once. The view you pick is remembered for every image diff, the SVG preview above a text
+  diff included. Run *Switch image view* from the command palette
+  ({{kbd:command-palette}}) to step to the next view while the switcher is on screen. To
+  use it in a dialog such as **View stashes**, where the palette can't open, assign it a
+  key binding in **Settings → Keyboard** (it has none by default). An added or deleted
+  image has no switcher, and neither does a pair with a side that's too large to preview,
+  couldn't be read or has no picture to show.
 - **Other binary files** show their size change under the binary-file notice, such as
   *1.2 MB → 725 KB · 486 KB smaller (−40%)*, or *Deleted file · 900 KB* for a removed one.
   When two different sizes round to the same figure, the line gives exact byte counts.
@@ -1063,17 +1091,18 @@ Write a **summary** (there's a 72-character budget indicator) and an optional
   nothing. Undoing a branch's *first* commit also asks — it has no parent to fall
   back to, so the branch ref goes with it. If another Git process commits or switches
   branches after History last showed it, or while the undo runs, Undo stops without
-  undoing anything and says so. While a merge, cherry-pick or revert is in progress,
-  Undo is held: its menu item says to finish or abort that first, and the shortcut and
-  command palette say the same before any other prompt. With unresolved conflicts and
-  no operation in progress, Undo is held the same way until they are resolved. Undo is
-  offered only while the latest commit is unpushed: on a branch with an upstream,
-  while the branch is ahead of it; on a branch with no upstream whose latest commit a
-  remote branch already has, its menu item says the commit is already pushed. While
-  History is still checking which commits are pushed, the menu item waits and says so,
-  and the shortcut says to try again in a moment. Undo checks the remotes once more just
-  before it runs, so a commit you pushed from a terminal a moment earlier stays where it
-  is and Undo says it's already pushed. If the repository's state can't be
+  undoing anything and says so. While a commit from the commit box is still running in
+  this repository, Undo asks you to try again when it finishes. While a merge, cherry-pick
+  or revert is in progress, Undo is held: its menu item says to finish or abort that
+  first, and the shortcut and command palette say the same before any other prompt. With
+  unresolved conflicts and no operation in progress, Undo is held the same way until they
+  are resolved. Undo is offered only while the latest commit is unpushed: on a branch with
+  an upstream, while the branch is ahead of it; on a branch with no upstream whose latest
+  commit a remote branch already has, its menu item says the commit is already pushed.
+  While History is still checking which commits are pushed, the menu item waits and says
+  so, and the shortcut says to try again in a moment. Undo checks the remotes once more
+  just before it runs, so a commit you pushed from a terminal a moment earlier stays where
+  it is and Undo says it's already pushed. If the repository's state can't be
   read, Undo stops without undoing anything and says so. On a detached first commit,
   or when the latest commit's parent was never fetched (the oldest commit of a shallow
   clone), there is nothing to undo onto, and Undo says so instead. Fetching more
@@ -1141,11 +1170,12 @@ loaded list.
 
 - **Amend** the most recent commit (reword, or fold in staged changes). If the commit
   box already holds a title or description other than that commit's message, Amend
-  asks before replacing it, and Cancel does nothing. When the branch's upstream already
-  has the commit, Amend asks first, because the branch will then need a force push. On a
-  branch with no upstream, it asks when a remote branch already has the commit, and says
-  so when it couldn't check. **Don't show again** in that prompt turns it off for both
-  cases. The amend stays tied to where you
+  asks before replacing it, and Cancel does nothing. While a commit from the
+  commit box is still running in this repository, Amend asks you to try again when it
+  finishes. When the branch's upstream already has the commit, Amend asks first, because
+  the branch will then need a force push. On a branch with no upstream, it asks when a
+  remote branch already has the commit, and says so when it couldn't check. **Don't show
+  again** in that prompt turns it off for both cases. The amend stays tied to where you
   started it: that commit, on that branch or on a detached HEAD. If a new commit
   lands, or HEAD detaches from that branch or reattaches from a detached
   start, the commit box holds the amend and says why until HEAD is back where you
@@ -1185,9 +1215,10 @@ loaded list.
   copy lands), or **Cherry-pick to branch…** to copy
   it (or a multi-selection) onto another branch and switch to it. A single commit that
   conflicts pauses on the destination branch so you can resolve it and continue; a
-  multi-commit batch rolls back automatically on any failure. A multi-commit
-  cherry-pick that includes a merge is disabled — select the merge on its own to
-  choose its mainline.
+  multi-commit batch rolls back automatically on any failure. Unstaged changes that Git
+  shows in tracked files at that point go to **Stashes** before the rollback; if it
+  can't finish, the error says what to do. A multi-commit cherry-pick that includes a
+  merge is disabled — select the merge on its own to choose its mainline.
 - **Reset** the current branch to a commit — a **mixed reset**, so the changes from later
   commits return to your working tree as uncommitted changes. If HEAD moves while the
   dialog is open, or another Git process commits or switches branches before the reset
@@ -1224,8 +1255,8 @@ loaded list.
   asks once before going ahead. Rewritten commits you leave alone keep their author
   date, and Git stamps their committer date with the time of the rewrite. On a row set
   to **edit**, its dates are applied after the pause and replace any set by hand during
-  it. A rewrite that changes only dates runs no Git hooks at all, so every commit it
-  touches, the ones above a dated commit included, keeps its message. Once the plan also
+  it. A rewrite that changes only dates skips the scripts in your hooks folder, so they
+  can't change a message, not even of the commits above a dated one. Once the plan also
   rewords, squashes, reorders, drops or edits, Git runs its pick hooks on each commit it
   has to move, and a failing hook stops the rewrite; a row that changes only its dates
   still keeps its message, a row set to **edit** keeps what its pause leaves, a hook's
@@ -1249,6 +1280,19 @@ loaded list.
 - **Create a branch** or **create a tag** at a commit, **check out** a commit (it asks
   first and explains the detached HEAD you land in), or copy
   its SHA.
+- **View on GitHub** (or **GitLab**, or **Bitbucket**) opens the commit's page in your
+  browser, one commit at a time. When several remotes have the commit, it opens on the
+  first of these with a web page: the remote your current branch tracks, \`origin\`, then
+  the others; the item names that host. It's held, with the reason on its label, until
+  the remotes have been checked (**checking…**), when that check failed (**couldn't check
+  the remotes**), when none of your remotes had the commit at your last fetch or push
+  (**not on your remotes**), and when GitDesktop can't tell the remote's web address
+  (**no web page for _remote_**). An item that already opens stays usable while the
+  remotes are checked again, unless a remote that comes first turns up and isn't
+  checked yet. The item is there whenever the ⋮ menu has its own **View on …** item.
+  *View commit on GitHub/GitLab/Bitbucket* in the command palette (palette-only by
+  default; bind a key in Settings) opens the page of the commit you're viewing in
+  **History**, **Compare** or a local pull request, or says why it can't.
 
 The commit detail view stays on screen if a background refresh fails, with a line saying it
 couldn't refresh and a **Retry**. A commit that fails to load says why and offers **Retry**.
@@ -1256,11 +1300,13 @@ couldn't refresh and a **Retry**. A commit that fails to load says why and offer
 ## Commit comments
 
 When the repo is connected to **GitHub**, **GitLab**, or **Bitbucket** and the commit is
-**pushed**, opening it shows a **comments pane** below the diff: a **whole-commit composer**
-plus its thread, and **clickable line numbers** on the diff — click or drag a range to anchor
-a comment to those lines (create / edit / delete your own). An **unpushed** commit shows a
-push hint instead, and a local-only repo shows no comment pane at all. If the app can't
-check whether the commit is on the remote, it says so and offers **Retry**.
+**pushed**, opening it shows a **comments pane** below the diff: a **whole-commit
+composer** plus its thread. You can also comment **on the diff's lines**: point at one and
+click its **+**, or drag across the line numbers first for a range (create / edit / delete
+your own). A range stays a range on **GitLab**; **GitHub** and **Bitbucket** anchor it to
+a single line, and the composer says so. An **unpushed** commit shows a push hint instead,
+and a local-only repo shows no comment pane at all. If the app can't check whether the
+commit is on the remote, it says so and offers **Retry**.
 
 ## Exploring a file's past
 
@@ -1273,6 +1319,22 @@ check whether the commit is on the remote, it says so and offers **Retry**.
 list (in **History**, or a PR's **Commits** tab), in a PR's **Files** tab, or in a
 **Compare** / local-PR file list. On those historical surfaces **Blame** is pinned at
 that commit or branch — you see the file *as of* that revision, not your working copy.
+
+In a commit, **Compare** or a pull request, the same menu copies the file's path, as
+**Copy file path** (the full path in the folder you have open) or **Copy relative file
+path**. When the diff belongs to the branch you have checked out, the menu also has an
+**In your working tree** group: **Show in Explorer**, **Open in _your editor_** (once
+you've set an external editor in **Settings**) and **Open with default program** (a file
+your system would run instead is refused). These act on the file as it is on disk now,
+not on the version in the diff. The group shows for a commit opened from **History** or
+**Compare** when that commit is in the history you have checked out, for **All changes**
+in **Compare**, and for a pull request, its commits included, while its branch is checked
+out here. If nothing is at that path now, and it isn't inside a linked folder, the group
+reads **Not in your working tree** and its items are held. For a folder, such as a
+submodule, or a link, it has only **Show in Explorer**. Choosing an item checks the path
+again first: if the file has gone, a short message says so, and if the check fails, or the
+path is inside a linked folder, nothing opens and the error is shown.
+
 The **Blame file…** command (from the command palette) opens a fuzzy picker of every
 tracked file and blames the one you choose as it is now.
 
@@ -1457,6 +1519,15 @@ the branch has one more open request; the palette action opens the one shown.
   that update offer is withheld, since a promotion branch takes its changes through
   promotions; the reason rides the menu item's label, and its own **Update from
   _origin/…_** is unaffected.
+- **View on GitHub** (or **GitLab**, or **Bitbucket**) in a branch's context menu opens
+  the branch's page in your browser, on the remote it tracks and under the name it has
+  there. A branch in the **Remote** section opens on its own remote. When there's no page
+  to open, the item is held and its label says why: the branch is **not published**, was
+  **deleted on the remote**, or has **no remote branch** because it tracks something else,
+  such as another local branch. As on a commit's menu, it can also say **checking…**,
+  **couldn't check the remotes** or **no web page for _remote_**. *View current branch
+  on GitHub/GitLab/Bitbucket* in the command palette (palette-only by default; bind a key
+  in Settings) opens the page of the branch you're on, or says why it can't.
 - **Change base…** — from the switcher's menu or the command palette — rebases the current
   branch onto a *different* branch, for the "I branched off the wrong one" case: pick the
   branch you meant to base on and the branch you actually did, and only your branch's own
@@ -1686,6 +1757,17 @@ or while the picked branch, or its remote, is gone. **Create local PR…** is of
 against a local branch. On a GitHub fork with no \`upstream\` remote, the **Remote** group
 starts with an **Add upstream remote** row, which adds the remote and fetches it.
 
+The icon button to the right of your branch's name, **Compare on GitHub** (or **GitLab**,
+or **Bitbucket**), opens the same comparison in your browser: what the current branch adds
+to the picked one, with both as they are on the remote, so commits you haven't pushed
+aren't in it. The button is held, with the reason on hover, until you pick a branch and
+the remotes have been checked; when either branch isn't on a remote (never published,
+deleted there, or tracking something else, such as another local branch); when the two
+are on different remotes, or are the same branch on one remote; and when GitDesktop can't
+check the branches or remotes, or can't tell the remote's web address. *Compare on
+GitHub/GitLab/Bitbucket* in the command palette (palette-only by default; bind a key in
+Settings) does the same, and is listed while the button can be pressed.
+
 The diff stays on screen if a background refresh fails, with a line saying it couldn't
 refresh and a **Retry**. One that fails to load says why and offers **Retry**.
 
@@ -1693,10 +1775,11 @@ A commit that carries tags shows them as chips beside its subject in the ahead a
 lists: the first two by name, then a **+N** whose hover text names them all.
 
 {{Secondaryclick}} any commit in the ahead or behind list for **Checkout commit**,
-**Cherry-pick commit**, **Create branch from commit…**, **Create tag…**, and **Copy SHA**.
-Commits in the ahead list (the ones on your branch) also offer **Revert changes in
-commit**. On a merge commit, both Revert and Cherry-pick first ask which parent counts
-as the mainline.
+**Cherry-pick commit**, **Create branch from commit…**, **Create tag…**, **Copy SHA**,
+and **View on GitHub** (or **GitLab**, or **Bitbucket**), which opens the commit's page
+in your browser (see *Commit actions* in *History & git operations*). Commits in the
+ahead list (the ones on your branch) also offer **Revert changes in commit**. On a merge
+commit, both Revert and Cherry-pick first ask which parent counts as the mainline.
 
 ## Branch rules
 
@@ -1975,19 +2058,45 @@ caret adds **Update from upstream** — also in the command palette ({{kbd:comma
 One click fetches upstream, resolves its default branch, and brings your current branch up to
 date: it **fast-forwards** silently when it can, creates a **merge commit** when the histories
 have cleanly diverged, and sends any conflicts to the **conflict editor** (below). It never
-pushes for you — once you're ahead, **Push** lights up on its own. (A plain **Fetch** never
-touches \`upstream\`, so this is how a fork sees the source repo's new commits.)
+pushes for you — once you're ahead, **Push** lights up on its own. (Unless Git's
+\`fetch.all\` setting is on, a plain **Fetch** reads only the remote of the branch you're on,
+which is usually your fork, so this is how a fork sees the source repo's new commits.)
 
 ## Auto-fetch
 
 By default, GitDesktop quietly fetches in the background so the ahead/behind counts stay
 current without pressing **Fetch**. It runs on an interval while the window is focused, once
 more when you return to the app or open a repo, and again right after you **merge a pull
-request** so the merge shows up locally without a manual Fetch. It only updates your view of the remote
-— it **never pulls, merges, or changes your files**, so pulling and pushing stay deliberate.
+request** so the merge shows up locally without a manual Fetch. By itself it only updates your
+view of the remote: it **never changes your files or the branch you have checked out**, so
+pulling and pushing stay deliberate.
 There are no toasts; the **Fetch** button simply spins while it works, and hovering it shows
 when the repo was last fetched. Turn it off, or change the interval, under
-**Settings → General**.
+**Settings → General**; the fetch after you merge a pull request runs either way.
+
+Turn on **Fast-forward other branches after a fetch or pull** under **Settings → General**
+(off by default) and GitDesktop also moves each local branch that tracks a remote branch of
+the same name, and is only behind it, up to that branch, so \`main\` already has what you last
+fetched when you switch to it. It runs after the header's **Fetch**, the background fetch, the
+fetches that follow merging a pull request or updating its branch, a **Pull** that succeeds,
+and the fetch in **Update from upstream**. Other fetches, such as the ones Compare, New pull
+request and **Add upstream remote** make, don't move anything. Unless Git's \`fetch.all\`
+setting is on, **Fetch** reads only the remote of the branch you're on, so with several remotes
+a branch that tracks another one moves up to what was last fetched from there.
+
+The branch you have checked out waits for **Pull**. Branches checked out in any worktree,
+branches with commits of their own, {{ai}}agent session branches, {{/ai}}and branches that
+track no remote branch, or one with another name, stay where they are, and no file changes. So
+a bookmark made with \`git branch before-x origin/main\` keeps its place. The branch of an
+open, approved **local PR** stays, so you merge what you approved, and a local PR's branch and
+its base stay while a merge or update of it is paused on conflicts. If the branch of a closed
+local PR moves, its approval is cleared, so you approve it again after reopening it.
+
+A branch you reset to an older commit counts as behind. A branch it can't move safely stays
+behind and is tried again the next time this runs. Where Git keeps a reflog for the branch,
+it shows each move as a GitDesktop fast-forward.{{ai}} If an automation is set to review *On
+new commits to a reviewed PR*, moving a local pull request's source branch counts as new
+commits.{{/ai}}
 
 ## Safer force push
 
@@ -2053,10 +2162,12 @@ file that is itself a symbolic link skips the per-region accepts{{ai}} and
 **Resolve with AI**{{/ai}}; its whole-file accepts replace or remove the link, not what it
 points to. A file under a linked folder, or a Windows folder link, refuses them too. Files
 mark themselves resolved as you go — the \`!\` badge clears — and the finish control stays
-disabled, saying so, until every conflict is resolved. When one side of a conflict removed
-a file, the editor names the removal instead of showing regions, and the same whole-file
-accept actions choose between keeping the file and taking the deletion; when you've edited
-the surviving file yourself, **Mark resolved** keeps that edit. A file you resolved outside
+disabled, saying so, until every conflict is resolved. When nothing is staged but some
+files have uncommitted changes, **Continue cherry-pick** asks before it skips the
+commit, so you can go back and stage them. When one side of a conflict removed a file,
+the editor names the removal instead of showing regions, and the same whole-file accept
+actions choose between keeping the file and taking the deletion; when you've edited the
+surviving file yourself, **Mark resolved** keeps that edit. A file you resolved outside
 GitDesktop (its conflict markers gone, but Git still listing it as conflicted) offers
 **Mark resolved** too, staging it exactly as it is on disk, and so does one you emptied,
 deleted while both sides still have a version of it, or left with markers the editor can't
@@ -2297,11 +2408,13 @@ into one **pushed N commits** row that expands to the commits (arrow-navigable),
 commit's short SHA is clickable — it jumps to that commit's detail. On GitHub, events show
 up as calm one-line entries: force-pushes, label added/removed, review requested, marked
 ready for review, converted to draft, closed, reopened, merged, renamed, assigned/unassigned,
-milestone added/removed, cross-referenced, issue linked/unlinked, and locked/unlocked. An
-**approval or changes-request that predates a later push is flagged stale** (**stale · N
-commits since**), so an out-of-date verdict never reads as current. The feed works for
-**GitLab MRs**, **Bitbucket PRs**, and **local PRs** too — see their sections below for the
-events each one reports.
+milestone added/removed, cross-referenced, issue linked/unlinked, and locked/unlocked. A
+row that names a pull request or issue in this repository jumps to it; one in another
+GitHub repository, and every one under the **Upstream** lens, opens on GitHub in your
+browser. An **approval or changes-request that predates a later push is flagged stale**
+(**stale · N commits since**), so an out-of-date verdict never reads as current. The feed
+works for **GitLab MRs**, **Bitbucket PRs**, and **local PRs** too — see their sections
+below for the events each one reports.
 A locked conversation shows a **locked** badge in the header, with GitHub's lock reason
 when it gives one. When GitHub or GitLab won't take a comment from you, the comment box
 and reactions turn read-only and the disabled button says why. With the box open, the
@@ -2404,7 +2517,9 @@ view (a dialog too full for even a small box scrolls instead), and a longer draf
 scrolls inside the box. In those dialogs, **Expand editor** (the arrows button at the
 right end of the Write / Preview row) or {{kbd:toggle-editor-expand}} grows the dialog
 to nearly the window's full height and gives the description all its spare height; the
-same button or shortcut shrinks it back, and every dialog opens at its usual size.
+same button or shortcut shrinks it back, and every dialog opens at its usual size. The
+merge dialog has the same button and shortcut for its message (see *Merge commit
+message*).
 
 Many dialogs and comment boxes ask before discarding text you've typed{{ai}} or
 generated{{/ai}} when you close them: **Discard this draft?** for something new (an item
@@ -2422,32 +2537,34 @@ A line comment on a commit's diff (in **History** or a pull request's **Commits*
 review comment on a pull request's **Files** tab, a Bitbucket pull request task and a Jira
 worklog edit ask on {{key:escape}} or **Cancel**; editing a comment you've posted or a
 pending review comment, a reply in a review thread or a discussion{{ai}}, and a trim of a
-previous AI review{{/ai}} ask on **Cancel**. Choosing another task's **Edit…** or another
-comment's **Reply**{{ai}}, opening another previous review over a trim, or pressing **Set
-up AI to generate** in the task dialog{{/ai}} while one holds unsaved text asks too, and
-after **Discard** it goes on to what you chose. Text a dialog fills in for you when it
-opens (a plan, a duplicate, the item's current title and description, a suggested commit
-message) doesn't count, and neither do picks on their own (labels, branches, a category, a
-status or dates, a review verdict, a task's interpreter). Closing doesn't ask while the
-dialog's own create is still sending, in the dialogs that create a pull request, merge
-request, local pull request, issue or Jira issue (the Jira issue dialog does ask if the
-repository's Jira link changed while it was sending), or while an issue's, pull request's
-or merge request's **Edit** dialog (not a local one's) is still saving; its text is
-read-only meanwhile. The merge dialog doesn't ask while its merge runs either: a merge
-that fails keeps your message for the same merge method. A pull request task, a worklog
-edit{{ai}}, a review trim{{/ai}} and a discussion reply hold **Cancel** while their
-own save or post is running. Where closing asks during the dialog's own send,
-the prompt says the send carries on. If a create or save fails after the dialog closed
-without asking, your draft comes back to retry when you next open the dialog you started
-it in within the same repository. That holds in those create dialogs (for a Jira issue,
-while the repository is still linked to the same Jira site and project), when creating a
-local issue, when creating a release for the same tag, and in the same item's **Edit**
-dialog (not a local one's). An open that hands the dialog new content (a duplicate, or the
-draft of a plan, a to-do or a session) shows that content instead. Opening **Compare**'s
-pull request or merge request dialog over a kept draft keeps its title and description and
-gives it the comparison's target and base branch, except while its create is still
-sending, when it keeps the branches it sent; a local pull request opened for named
-branches starts over on them{{ai}}, unless a generated draft waits there{{/ai}}.
+previous AI review{{/ai}} ask on **Cancel**. Choosing another task's **Edit…**, another
+comment's **Reply** or, on a commit's or pull request's diff, a **+** that starts
+another line comment{{ai}}, opening another previous review over a trim, or
+pressing **Set up AI to generate** in the task dialog{{/ai}} while one holds
+unsaved text asks too, and after **Discard** it goes on to what you chose. Text a
+dialog fills in for you when it opens (a plan, a duplicate, the item's current
+title and description, a suggested commit message) doesn't count, and neither do
+picks on their own (labels, branches, a category, a status or dates, a review
+verdict, a task's interpreter). Closing doesn't ask while the dialog's own create is
+still sending, in the dialogs that create a pull request, merge request, local pull
+request, issue or Jira issue (the Jira issue dialog does ask if the repository's Jira
+link changed while it was sending), or while an issue's, pull request's or merge
+request's **Edit** dialog (not a local one's) is still saving; its text is read-only
+meanwhile. The merge dialog doesn't ask while its merge runs either: a merge that fails
+keeps your message for the same merge method. A pull request task, a worklog edit{{ai}},
+a review trim{{/ai}} and a discussion reply hold **Cancel** while their own save or post
+is running. Where closing asks during the dialog's own send, the prompt says the send
+carries on. If a create or save fails after the dialog closed without asking, your draft
+comes back to retry when you next open the dialog you started it in within the same
+repository. That holds in those create dialogs (for a Jira issue, while the repository
+is still linked to the same Jira site and project), when creating a local issue, when
+creating a release for the same tag, and in the same item's **Edit** dialog (not a local
+one's). An open that hands the dialog new content (a duplicate, or the draft of a plan,
+a to-do or a session) shows that content instead. Opening **Compare**'s pull request or
+merge request dialog over a kept draft keeps its title and description and gives it the
+comparison's target and base branch, except while its create is still sending, when it
+keeps the branches it sent; a local pull request opened for named branches starts over
+on them{{ai}}, unless a generated draft waits there{{/ai}}.
 
 On **GitHub** and **GitLab**, images go in the comment box of a pull request, merge
 request or issue, in the description of a new pull request or issue (a sub-issue created
@@ -2524,11 +2641,11 @@ section with an anchor of its own.
 
 Images in a rendered body open fullscreen too. Click a screenshot in a description,
 comment, or discussion (or Tab to it and press Enter) and it fills the window over a
-dimmed backdrop, with its name and pixel dimensions along the bottom, a **Fit** /
-**100%** toggle, and **Open in browser** for an image the body loaded from the web.
-In **Fit** view ← and → step through the other images in the same body; at **100%**
-the arrow keys pan the zoomed image, and Esc closes the viewer. A linked image still
-follows its link, and badges and icons stay put.
+dimmed backdrop, with gray squares behind any see-through part, its name and pixel
+dimensions along the bottom, a **Fit** / **100%** toggle, and **Open in browser** for an
+image the body loaded from the web. In **Fit** view ← and → step through the other
+images in the same body; at **100%** the arrow keys pan the zoomed image, and Esc closes
+the viewer. A linked image still follows its link, and badges and icons stay put.
 
 ## Conflicts with the base branch
 
@@ -2564,9 +2681,12 @@ configured, and every proposal is yours to review before it lands.{{/ai}} Once e
 conflict is resolved, **Finish & push** commits the merge and pushes it to the pull
 request's **head branch**, so the pull request itself picks the resolution up. That push is
 **never forced**: if the head moved while you were working, it's refused and your
-resolution is kept rather than overwritten. **Discard** deletes the hidden worktree and
-touches nothing else. Leave a resolution unfinished and it's offered back the next time
-you open that pull request from any checkout of the repository, as **Continue resolving**.
+resolution is kept rather than overwritten. If a file in the hidden worktree has changes
+that aren't staged, such as an edit you made in your own editor after resolving it, the
+finish stops and names the file and the folder, so you can stage or undo it first.
+**Discard** deletes the hidden worktree and touches nothing else. Leave a resolution
+unfinished and it's offered back the next time you open that pull request from any
+checkout of the repository, as **Continue resolving**.
 A local PR resolves its conflicts the same way, finishing with **Finish update** and
 pushing nothing (see *Local PRs*).
 
@@ -2652,12 +2772,21 @@ publishes no mergeability of its own, so no blocked line arms there.
 Choosing a merge method opens the merge dialog, and for a merge commit or a squash it
 shows the message the merge will write. A **Commit message** row carries the default
 title, a count of the lines under it (such as **+3 lines**) and an **Edit** button.
-**Edit** opens **Title** and **Description** fields in place, filled with that default;
-the description scrolls once it passes about six lines. Once you change either field,
-**Reset to default** appears and puts the default back. On a hosted pull request, a
-message you leave alone, or change back to the default, isn't sent: the forge writes its
-own default or commit template at merge time, and only a message you changed replaces it
-(on a GitHub branch that requires a merge queue, the queue writes its own message).
+**Edit** opens **Title** and **Description** fields in place, filled with that default.
+Once you change either field, **Reset to default** appears and puts the default back. On
+a hosted pull request, a message you leave alone, or change back to the default, isn't
+sent: the forge writes its own default or commit template at merge time, and only a
+message you changed replaces it (on a GitHub branch that requires a merge queue, the
+queue writes its own message).
+
+The description grows with its text as far as the dialog has room for, its corner drags
+it taller within that room, and longer text scrolls inside it. **Expand editor** (the
+arrows button at the right end of the message's caption line) or
+{{kbd:toggle-editor-expand}} grows the dialog to nearly the window's full height and
+gives the description its spare height; the same button or shortcut shrinks it back.
+When a GitLab merge has two messages open, one button expands both and they share the
+space. {{kbd:focus-filter}} searches the description, or both descriptions when two are
+open (see *Find in page* in **Keyboard & navigation**).
 
 **GitHub** and **GitLab** show their own default. **Bitbucket** doesn't report one, so
 its row reads **Bitbucket's default message** and **Edit** starts from a draft in
@@ -2768,11 +2897,15 @@ the proposed replacement (a labeled block of just the replacement where the orig
 can't be recovered). That block gets an **Apply** button on **GitHub, GitLab, and
 Bitbucket** PRs alike — GitDesktop's
 local answer to GitHub's *Commit suggestion* (which has no public API): it writes the
-change straight to your **working tree**, first verifying the target lines still match what
-the reviewer saw (it refuses honestly if the file has drifted) and preserving the file's
-line endings and BOM. It **stages** the file only when it had no other local changes;
-otherwise it applies unstaged and tells you why. Apply is disabled with an explanation when
-the thread is **outdated** or a branch other than the PR's head is checked out. In the
+change straight to your **working tree**, first verifying that you haven't switched
+branches and that the target lines still match what the reviewer saw (it refuses if the
+file has drifted), and preserving the file's line endings and BOM. It **stages** the file
+only when it had no other local changes; otherwise it applies unstaged and tells you why.
+Apply is disabled with an explanation when the thread is **outdated**, when a branch other
+than the PR's head is checked out, when you're on a branch of your own on \`origin\` that
+only shares the PR's branch name, or when GitDesktop couldn't check whose branch it is. A
+fork's pull request checked out as \`owner/branch\` counts as the head on GitHub and
+Bitbucket; a fork's merge request checked out from GitLab counts as another branch. In the
 **Files** tab, the same threads are anchored **under their exact line** in the diff (both
 unified and split), so you read each comment next to the code it's about; outdated or
 unanchored threads stay in the Conversation tab instead. From either place you can
@@ -2783,11 +2916,13 @@ diff excerpt, and every reply — as Markdown.
 
 ## Compose your own review
 
-In the **Files** tab, **click a line number**, or **drag across a range** of them, to
-open an inline composer right under the diff. A dragged range lands as a **real multi-line
-anchor** on **GitHub and GitLab**; **Bitbucket** anchors at the last line, and the composer
-says so. Clicking the **+** on **any line** of a drag (not just its last) reopens the same
-range. From there you can:
+In the **Files** tab, point at a line and click its **+** to open an inline composer under
+that line. To comment on a **range**, **drag across the line numbers** first, then click
+the **+** on **any line** of the range. A range lands as a **real multi-line anchor**
+on **GitHub and GitLab**; **Bitbucket** anchors at the last line, and the composer says
+so. The **+** on the line of a comment you're already writing leaves that comment as it
+is, and a **+** that would start another one asks before discarding what you've typed.
+From the composer you can:
 
 - **Add single comment** — post one line comment immediately (it appears in the thread
   right away).
@@ -2855,11 +2990,17 @@ A PR's **Commits** tab is arrow-navigable — **↑ / ↓** to move, **Enter** t
 A hosted commit opens a **detail view**: its full message body, a changed-file list with
 per-file diffs, and a **copy SHA** control (a local PR's commit opens the full history
 commit detail instead). The detail view also carries **commit comments** — a whole-commit
-thread and **line-anchored comments** on the commit's diff (click a line, or drag a range),
-with create / edit / delete of your own, on GitHub, GitLab, and Bitbucket. A dragged range is
-a real range on **GitLab**; **GitHub** and **Bitbucket** commit comments anchor to a single
-line, and the composer says so. A line you expanded into view isn't in the commit's diff,
-so it can't take a comment; on **GitLab**, both ends of a range have to be in that diff.
+thread and **line-anchored comments** on the commit's diff (click a line's **+**, or drag
+across the line numbers first for a range), with create / edit / delete of your own, on
+GitHub, GitLab, and Bitbucket. A dragged range is a real range on **GitLab**; **GitHub**
+and **Bitbucket** commit comments anchor to a single line, and the composer says so. A
+line you expanded into view isn't in the commit's diff, so it can't take a comment; on
+**GitLab**, both ends of a range have to be in that diff.
+
+{{Secondaryclick}} a file here or on the **Files** tab to see its history or blame, to
+copy its path and, while the pull request's branch is checked out here, to show the file
+in your file manager or open it in your editor or its default program (see *Exploring a
+file's past* in *History & git operations*).
 
 The detail view keeps the commit's changes on screen if a background refresh fails, with a
 line saying it couldn't refresh and a **Retry**; while you're offline, the line says so
@@ -3160,7 +3301,8 @@ your branch and working tree are left untouched, so you don't need a clean tree 
 you're merging into the branch you're currently on). The PR view opens a **resolve
 surface** with the conflicted files and the in-app conflict editor (see *Syncing &
 conflicts*); once every conflict is resolved, **Finish merge** commits and marks the PR
-merged, or **Abort** throws the merge away.
+merged, or **Abort** throws the merge away. **Finish merge** and **Finish update** both
+stop when that worktree has changes that aren't staged, and name the files and the folder.
 
 **Managing the record** lives on the PR's list row, not the footer (which approves,
 merges, closes or publishes the PR): **{{Secondaryclick}}** a local PR to
@@ -3396,10 +3538,14 @@ avatar and a relative timestamp. Labels added and removed, assignment, milestone
 title renames, **mentioned this in** cross-references, linked pull requests,
 marked-as-duplicate, pin, lock, transfer, and close (with GitHub's close reason) or
 reopen all land there. A cross-reference, link, or duplicate row pointing inside this
-repository is clickable and jumps to the pull request or issue it names; browsing a
-fork's parent under the **Upstream** lens keeps those rows plain text. **GitLab**
-issues get the same feed for labels, state changes, milestones, assignment, locks,
-duplicates, and same-project mentions.
+repository jumps to the pull request or issue it names. One pointing at another GitHub
+repository, and every one under the **Upstream** lens, opens on GitHub in your browser.
+**GitLab** issues get the same feed for labels, state changes, milestones, assignment,
+locks, duplicates, and same-project mentions.
+
+In the sections below, a parent, sub-issue, dependency, or linked pull request from
+another repository shows that repository's name and opens on GitHub in your browser. A
+linked branch from another repository shows that repository's name too.
 
 - **Sub-issues** — break an issue into a parent/child checklist with completion tracking.
 - **Dependencies** — link issues as blocked-by / blocking.
@@ -3476,7 +3622,8 @@ past its date reads "Past due"), a **confidential** toggle (hides the issue from
 non-members), **time tracking** (type an **estimate** like \`3h\`, log **spent** time
 like \`45m\` or subtract with \`-15m\`, with a progress bar and an "over" note when
 spent exceeds the estimate), and **related issues** (link other issues in this project,
-with an inline picker; open one from the rail or unlink it). The **More actions** menu works too: **lock / unlock** the conversation (GitLab
+with an inline picker; open one from the rail or unlink it). A related issue from another
+project shows that project's name and opens on GitLab in your browser. The **More actions** menu works too: **lock / unlock** the conversation (GitLab
 locks without a reason, so there's no reason submenu), **duplicate** the issue, **move**
 it to another project you have access to (the original closes with a "moved" marker),
 and **delete** it (Owner-only). **Creating issues** works too — the New menu (or
@@ -3566,8 +3713,9 @@ requests too on GitLab), and render them as links, the same way the hosted issue
 {{ai}}
 ## Hand off to an agent
 
-From an issue, **Solve with agent** starts a write-capable agent session framed around
-that issue (see *Agent sessions*).{{/ai}}`,
+On an issue's page, **Plan** and **Solve with agent** open the box for a new agent session
+with the issue in it, set to plan or to edit. Read it over and press **Start** (see *Agent
+sessions*).{{/ai}}`,
   },
   {
     id: "projects",
@@ -4226,12 +4374,15 @@ below covers the provider differences).
   leave the field; a **previous tag** that doesn't exist is flagged as ignored
   (generated notes use their default range). Closing the dialog asks before discarding
   a title or notes you've typed or generated, whether you press {{key:escape}}, click
-  outside, or use the close button or **Cancel**.
+  outside, or use the close button or **Cancel**. {{kbd:focus-filter}} finds text in the
+  notes, in **Write** or **Preview**. While the find bar is open, {{key:escape}} closes
+  the bar first.
 - **Edit a release** — revise its title and notes any time, in an editor that fills the
   dialog. When a **GitHub** release carries a \`latest.json\` updater manifest, the dialog
   offers to update the manifest's notes in the same save, so the "what's new" that
   installed apps show on update matches the release page. Emptying the notes clears
-  them on the release; the manifest's notes stay as they were.
+  them on the release; the manifest's notes stay as they were. {{kbd:focus-filter}}
+  finds text in the notes here too, in **Write** or **Preview**.
 {{ai}}- **Generate release notes with AI** — draft the notes from the commits and
   changelog between this tag and the previous one, then edit before publishing.{{/ai}}
 
@@ -4667,137 +4818,446 @@ hand-authored to-dos you track in the app; see the *Issues* section.)`,
     ai: true,
     body: `# Agent sessions
 
-The **Agent** tab turns a configured CLI agent (Claude Code, Codex, GitHub Copilot,
-opencode, or Google Antigravity) into a hands-on teammate that can **research**,
-**plan**, and **implement** changes for you. An implementation session works in a
-separate git worktree on its own branch. It appears when AI features are enabled.
+In the **Agent** tab a coding agent on your computer can research a question, plan a
+change or edit your files, in one conversation you can follow, answer and steer. Each
+conversation is a **session**. GitDesktop works with **Claude Code**, **Codex**,
+**GitHub Copilot**, **opencode** and, on Windows, **Google Antigravity**. Each one needs
+its own CLI, installed and signed in. The tab is there while AI features are on.
 
-The **sidebar** lists your research, plans, and sessions. Each carries a stable **#N**
-identifier, so an entry can point at what it became — a research run shows the **plan** it
-turned into (*Turned into plan #12*), and a plan shows the **session** that implemented it
-(*Implemented · Ready to review #10*). Each row also shows its **provider · model**;
-**{{Secondaryclick}}** for a row's actions — a plan's include opening its **session** or filing it as
-a **local issue**. The **step-by-step activity log** of each entry is kept across restarts.
+**If you know Delegate, Plan and Research:** they are now the three levels of one
+session, **Research**, **Plan** and **Edit** (Edit is what Delegate did). You can change
+the level in the middle of a conversation, so a plan is carried out where it was
+written. Best-of-N is now **Send the same task to several agents**. Your older sessions,
+plans and research are in the list (see *Sessions from older versions*).
 
-## Research a topic (read-only)
+## Start a session
 
-**Research** runs a read-only, **web-enabled** agent that explores the web *and* your repo,
-then streams a **cited report** right here in the app. Pick an intent — and switch between
-them anytime from the follow-up composer, the way you'd switch a model:
+1. Press **New** above the list, or run *New agent session* from the command palette
+   ({{kbd:command-palette}}).
+2. Say what the agent should do.
+3. Pick a level: **Research**, **Plan** or **Edit**. The buttons beside it choose the
+   agent, its model and how hard it thinks. The row below the box chooses where it works
+   and what it may do without asking, and the line under that row says what your choices
+   mean.
+4. Press **Start** or {{key:enter}}.
 
-- **Brainstorm** — breadth-first. Surveys what's out there and surfaces several distinct
-  directions with rough tradeoffs and prior art (who else does this), so you can widen your
-  options before committing to one.
-- **Deep research** — depth-first. Investigates one direction rigorously — feasibility,
-  approaches, libraries, tradeoffs — grounded in primary sources, with a confidence note per
-  major claim and an explicit "what I couldn't verify".
+While you write:
 
-The natural flow: start in **Brainstorm** to widen your options, then **switch to Deep
-research** to flesh out the direction you chose — the whole conversation carries over, so the
-agent keeps everything it already explored. Keep refining with follow-up messages; the agent
-keeps its sources in context. When a report is ready you can **Turn it into a Plan** (it
-distills the whole session into a plan-ready brief to hand the planner, falling back to the
-full session if distillation is unavailable or stopped) or **Save report** as a local Markdown
-file (written to \`.gitdesktop/research/\` for you to review and commit — never committed for
-you). It searches and reads, and outside opencode it never changes your code. Pick any agent
-(**Claude**, **Codex**, **GitHub Copilot**, **opencode**, or **Antigravity**; the picker
-opens on your **Settings → AI** default agent), and each uses its own native web search
-and fetch, except Antigravity, which searches the web but can't open pages.
-(On opencode 1.x, web *search* needs its Exa integration enabled — web *fetch* always works.)
-On opencode, the session also loads the repository's own opencode config and plugins, which
-can widen what it does, so use another agent for a repository you don't trust. Antigravity
-research runs from an empty folder outside your repository and reads the repository's
-files by path, and can read any other file your user account can read the same way,
-without editing files or running commands.
+- **@** finds a file of the repository.
+- **#** finds an issue or a pull request (on GitLab, **!** finds a merge request) and
+  sends its description and comments along, up to 8,000 characters.
+- **/** opens the commands: \`/review\`, \`/test\`, \`/fix\`, \`/explain\`,
+  \`/refactor\`, the agent's own commands, your custom ones and its **Agent Skills**.
+  Skills are read from the project and from your home folder, the shared
+  \`.agents/skills\` folder included (with Antigravity, only from the project's).
+  \`/goal\` keeps the agent going until something is true (see *Goals*).
+- **Files and pictures** come in by pasting, by dropping them on the window or with the
+  **Attach files** button, up to 50 MB each. opencode takes text files up to 256 KB and
+  PNG, JPEG, GIF or WebP pictures up to 3.75 MB. An agent that runs one turn at a time,
+  as every agent does in a container, takes none.
 
-## Plan a task (read-only)
+The agent opens on your **Default agent** from **Settings → AI**. The model box lists
+what the agent's CLI reports. You can type another id, though Copilot and Antigravity
+refuse one their CLI doesn't offer, or leave the box empty for the agent's own default.
+Levels of effort a model lacks are listed with the reason. Antigravity takes its effort
+from the model you pick.
 
-**Plan a task** runs a read-only agent (the picker opens on your **Settings → AI**
-default agent) that explores the current repo and drafts an **agent-ready issue** —
-context, approach, affected files, acceptance criteria, and a test plan. It can ask
-clarifying questions; answer them and it refines the plan in the same conversation. File
-paths the plan cites in code spans are checked against the repo's tracked files, and any
-that look missing are listed in a warning above the plan's actions. The check is a
-heuristic and can miss a path, so check before filing. When the plan runs in a worktree,
-a path in the repository's main checkout starts with \`.../\` and that checkout's folder
-name, and isn't checked. From a finished plan you can **file it as a local issue, or as
-a GitHub or GitLab issue** (the new-issue form opens filled in with the plan), or **hand
-it straight to an implementing session**. On opencode, the planner also loads the
-repository's own opencode config and plugins, which can take it past read-only, so use
-another agent for a repository you don't trust. An Antigravity planner runs from an
-empty folder outside your repository and reads the repository's files by path, and can
-read any other file your user account can read the same way, without editing files or
-running commands.
+## Other ways to start
 
-## Delegate a task
+- **Start from an issue** puts its description and comments beside your text. **Plan**
+  and **Solve with agent** on an issue's own page do the same and set the level. Nothing
+  runs until you press **Start**.
+- **Start from a pull request** fetches its newest commit and starts a new worktree from
+  it. If it isn't from a branch of the repository and has files that can start
+  programs, such as an agent's hooks, GitDesktop names them and asks before a session on
+  this computer starts. Issues and pull requests on Bitbucket can't be picked here: check
+  the pull request out on its own page, then start from its branch.
+- **Send the same task to several agents** gives one task to two to five agents, each in
+  its own worktree. Pick an agent, a model and an effort for each. Once past sessions
+  have recorded a cost, a line estimates the total from each agent's own average and
+  names the agents it can't count. The sessions stand in the list one by one; look
+  through their changes and keep the best (see *Finish*).
 
-**Delegate** starts a write-capable session. Describe the task, pick the **agent** (it
-opens on your **Settings → AI** default agent), **model**, and **reasoning effort**
-(Low / Medium / High / Max; on opencode 2 the levels follow the chosen model, and levels
-it lacks show as unavailable with the reason; Antigravity sets effort through the model,
-so its levels all show as unavailable and you pick a model whose name ends in low, medium,
-high or xhigh instead), and send. The model box (the same one on research and plan
-runs) filters its suggestions as you type and takes any model id you type (on
-Antigravity, one without spaces or a leading dash), so a custom provider's models
-work without being on the list; for opencode, Codex, Copilot, and Antigravity it
-lists the models your CLI reports (opencode's custom providers included). Leave it
-empty for your account's default. The agent works in **its own git worktree** on a
-throwaway branch (\`gd/session/…\`), apart from your working tree, and commits a
-**checkpoint** each turn. It works in the open: the conversation shows a **step-by-step
-transcript** of each file it reads, edits, searches, and command it runs, interleaved
-with its narration. When GitDesktop can tell a conversation can't be continued (the
-agent doesn't have it, or the installed opencode can't continue it), the turn starts a
-fresh one and the timeline says so.
-**Expand any edit step** to see that file's diff inline, watch its
-**live changes** mid-turn, or read the cumulative diff under **Changes**. While
-whitespace changes are hidden, an expanded step whose diff shows changed lines says
-so above them, with **Show whitespace**, and a step whose only changes are whitespace
-says that instead, with the same button. If a step's diff
-fails to refresh, the last one stays with a line saying it couldn't refresh and a
-**Retry**, and its live changes pause until a refresh succeeds, such as after **Retry** or
-when you come back to the window. One that fails to load says why and offers **Retry**.
+## On a schedule
 
-In the composer you can:
+Set **When** to **Once**, **Every day**, **Every weekday** or **Every week**, pick the
+time, and **Start** becomes **Schedule**. Each time, a new session begins with the same
+words and choices. Your schedules are listed under the box, where you can **Run now**,
+**Pause** or **Delete** each one. The line under the list of sessions leads there.
 
-- Reference a file with **@** (autocomplete), so the agent reads the right file.
-- Run a **slash command** — built-ins like \`/review\`, \`/test\`, \`/fix\`,
-  \`/explain\`, and \`/refactor\`, plus the selected CLI's own commands (such as
-  \`/plan\` with Copilot or Codex), your custom commands, and the agent's **Agent
-  Skills**. Skills are read from the project and from your home folder, the shared
-  \`.agents/skills\` folder included, so a skill kept there shows up in the list
-  whichever agent you pick (with Antigravity, only the project's \`.agents/skills\`
-  folder is read). Command files are read from the project and your home folder (Codex
-  reads its commands from your home folder only).
-- Opt into **MCP servers** for the session from the **MCP** picker (appears once you've
-  registered some — see below).
-- Choose this session's **isolation** — worktree or container — under **Options**
-  (see *Isolation* below).
-- Continue the conversation across turns; **↑ / ↓** recall previous prompts.
+- They run only while GitDesktop is open, in the tray too. A time that passed more than
+  an hour ago is skipped.
+- A schedule takes words only, works with one agent, starts from a branch rather than a
+  pull request, and never edits your current checkout. A goal can't be scheduled.
+- Nobody may be there to answer. When the agent asks, its session waits under **Needs
+  you**, and that schedule starts nothing new until you answer. **Never asks** has to be
+  picked again for each schedule.
+- At most three scheduled sessions work at the same time. A schedule stops starting new
+  ones while five of its sessions wait for you to read them or to keep or discard their
+  worktree. **Run now** starts one all the same, unless the schedule's last session still
+  works or waits for your answer.
+- After three failed runs in a row a schedule pauses.
+
+## Research, Plan and Edit
+
+- **Research** reads your files and the web and changes nothing. **Brainstorm** looks
+  for several directions with their tradeoffs; **Deep research** follows one in depth
+  and names its sources. The result is a report you can **Copy** or, with **Save
+  report**, write to \`.gitdesktop/research/\` in the repository. Committing it is up to
+  you. Antigravity searches the web here but can't open pages.
+- **Plan** reads your files and changes nothing. It can ask you questions. Ask for a
+  plan and you get one with the approach, the files and how to test it; ask something
+  else and you get an answer. File paths the plan names that aren't in the repository
+  are listed at its top, apart from new files it proposes. **Create issue** turns the
+  plan into a local issue, or a GitHub or GitLab one.
+- **Edit** can change files.
+
+When a plan is ready, type what should be different, or press **Start editing**. The
+agent keeps the conversation and works on a new branch, or goes on in the worktree or
+checkout the session already has. If it has neither, the arrow beside the button also
+offers **In my current checkout** and, when a container is ready for that agent, **In a
+container, as a new session**, which opens the box for a new session with the plan in it.
+**Use another agent** hands the plan to a different one.
+
+The level is in a menu under the message box of a session, so you can go from research
+to a plan to edits, or back, at any time. When the running turn can't take a change, the
+page says **from the next turn** beside it.
+
+Research and Plan are held to reading by the agent's own rules. Codex and Antigravity
+can also read files outside the repository at these levels, and settings, rules, hooks
+or plugins of the agent, yours or the repository's, can let some actions run without
+asking. The page says so for the agent you picked. Look at what a repository brings
+along before you start an agent in one you don't trust.
+
+## Where it works
+
+At Edit you choose the place:
+
+- **New worktree** is a copy of the repository in a folder of its own, on its own branch
+  (\`gd/session/…\`). It starts from the branch named beside it. Your files stay as they
+  are, and the agent's changes are committed there after each turn.
+- **Current checkout** edits the files you have open. There is no extra branch, and
+  nothing is committed to yours: the changes are on the **Changes** tab, for you to look
+  through and commit. To show what each turn changed, GitDesktop keeps hidden snapshots
+  of your files in the repository until you discard the session. They leave out what Git
+  ignores, but a file you start to ignore during the session stays in them. One session
+  at a time can edit in a checkout.
+
+**Where it runs** is **This computer** or **Container**. On this computer, Codex works
+inside its own sandbox; the other agents' commands can reach outside the session's
+folder once they are allowed to run.
+
+**In a container.** With Docker or Podman, a session on any agent but Antigravity can
+edit inside a container that confines it and its commands. It needs a new worktree, not
+your current checkout. **Settings → AI** builds the image and sets the default. Research
+and Plan only read, so they run on this computer whatever the default is. The page says
+what is missing when a container can't start, with a way to **Set up in Settings…** where
+that helps. An agent there runs one turn at a time:
+
+- It can't ask, so at Edit the one permission on offer is **Never asks**, and you have
+  to pick it yourself.
+- It can't read a message while it works, so what you send waits for the next turn.
+- After going back or forking it starts from a summary of the conversation.
+
+GitDesktop keeps your repository's Git hooks from running on what an agent in a
+container wrote, because the agent can edit hook files:
+
+- They don't run in a container session's folder.
+- In a repository where such a session has worked, they also don't run when GitDesktop
+  merges a pull request, local or remote, or updates a branch in a checkout of its own
+  that you don't see. In every other repository they run there as usual.
+- In the separate checkout an AI review reads they never run, in any repository.
+
+Changes inside a repository nested in a container session's folder aren't saved by a turn
+or listed in **Changes**; commit them in that repository. If the agent put a repository
+of its own in the place of the session's, GitDesktop sets it aside, says where, and
+deletes it along with the session.
+
+The agent image installs opencode 2, so an image built earlier asks for a rebuild (about
+1 GB more to download) before opencode runs in a container. When this computer runs
+opencode 2, a container session copies its opencode sign-ins in at the start, and the
+conversation says so when that couldn't be done or there was nothing to copy.
+
+A repo can also layer **extra tools** into the agent container: commit a
+\`.gitdesktop/agent.Dockerfile\` (it must start \`FROM gitdesktop-agent:latest\`), and,
+after you review and confirm it in **Settings → AI**, GitDesktop builds it into a
+per-repo image this repo's container sessions then run in.
+
+A CLI that is too old for a live session, or doesn't start one, can also run one turn at
+a time on this computer, with much the same limits. Codex stays in its sandbox there:
+the one permission on offer is **Asks to go further**, but it can't ask, so its commands
+are told to stay offline. On Windows some may go online anyway. The page says so, and
+updating the CLI gives you the rest.
+
+## What it may do without asking
+
+**Permission** applies at Edit and can be changed in the middle of a session:
+
+- **Asks before every change** asks before each edit and command. Some agents let simple
+  commands that only read run without it.
+- **Asks to go further**, the default, changes files in its folder freely and asks
+  before commands and anything beyond. Codex runs commands inside its sandbox and asks
+  when one has to leave it. Files that can start programs, such as Git hooks and the
+  agents' own settings, still ask.
+- **Decides when to ask** leaves that to the agent. Claude offers it in an open session,
+  with the models that have it.
+- **Never asks** lets it reach everything on this computer. In a container it is held to
+  the container.
+
+What an agent can't hold to is said under the level, and GitDesktop never moves a
+session to a looser level by itself. The settings, rules and hooks from *Research, Plan
+and Edit* count here too.
+
+## Answer the agent
+
+When the agent needs an answer, a card opens above the message box, and the session
+moves to **Needs you** in the list, unless you snoozed it for a set time. The Agent tab
+counts those sessions, and a notification tells you when you're looking at something
+else. Click it to open the session.
+
+- **A request** shows the whole command, or the lines an edit adds and removes. The card
+  says so when the agent sent no lines, or when a part of the change can't be shown.
+  **Allow once**, **Allow for this session** or **Decline** it with the buttons, or with
+  the numbers on them once the card has the focus ({{key:shift+tab}} from the message
+  box). Some requests offer fewer answers. A long one opens in full with **Review all …
+  lines** before you can allow it. The same answers are in the command palette. When
+  several cards are open, they answer the one that has the focus.
+- **Say why.** Type into the message box to decline with a reason. Copilot and
+  Antigravity end their turn when you say no, so send the reason as your next message.
+- **A question** takes one of its answers or your own words. Copilot asks in its reply
+  instead of on a card.
+
+## While it works
+
+The conversation shows each file the agent reads, each command with its output, each
+edit and what the agent says about them. Steps of the same kind fold into one line.
+**View diff** on an edit opens the change in the panel beside the conversation.
+
+- **Send a message** and it reaches the agent in the middle of its turn (**Steer**).
+  {{key:mod+enter}} queues it for the next turn. Copilot can't be interrupted this way,
+  nor can an agent that runs one turn at a time, so your message waits in the queue.
+- **The queue** stands above the box. Reorder it with {{key:alt+up}} and
+  {{key:alt+down}}, or use **Send now**, **Edit** and **Remove** on a message. After a
+  stop or a failure the queue waits until you press **Resume queue**.
+- **Stop** ends the turn and keeps the edits it made. On Claude and opencode, **Stop
+  this command** ends one command and lets the turn go on.
+- **The small meter** by the button shows how much of the agent's memory for this
+  conversation is used, where the agent reports it.
+- {{key:up}} in an empty box brings back your earlier messages.
+- **Text that wasn't sent** waits above the box, for example when sending it failed or
+  the agent finished before reading it. **Edit** puts it back into the box, and so does
+  {{key:up}} with the newest one. GitDesktop keeps what you never sent for 60 days, with
+  its files and comments.
+
+## Goals
+
+Type \`/goal\` and what has to be true, for example \`/goal all tests pass\`. The agent
+then goes on turn after turn until that is met. You can begin a session with a goal or
+set one later (*Set a goal for the session* in the command palette).
+
+- A goal ends after 10 turns or 2 hours, or once its turns cost $10 or more where the
+  agent reports a cost. GitDesktop looks at these limits between turns, so the last turn
+  can run past them.
+- A goal also ends when two turns in a row change no file, when a turn fails or can't be
+  committed, when you decline a request, and when the agent needs you. The line above
+  the box says why it ended.
+- **Stop goal** ends it (*Stop the goal* in the palette) and lets the running turn
+  finish. **Go on** takes it up again. If the goal ended because the agent needs you,
+  your reply does that too. Either way it starts with fresh limits.
+- A goal needs Edit and one agent, takes only words, and can't be set in a side chat.
+
+## The side panel
+
+The panel beside the conversation has four tabs. In a narrow window they stand in a
+strip, one at a time.
+
+**Changes** shows what the agent did: **This turn**, the **Whole session**, or what is
+**Uncommitted**. It follows the agent while it works. {{Secondaryclick}} a file to open
+it, see its history or blame, or copy its path. To comment, press the **+** beside a
+line, or use **Comment on a line** in the bar above the diff. Your comments wait beside
+the message box and go along with your next message, each with its file, line and the
+text it is about.
+
+**Terminal** ({{kbd:agent-toggle-terminal}}) is a real shell in the session's folder, or
+inside its container. It keeps running, with its output, while you hide it or go to
+another session, tab or repository, so a dev server you start stays up. It ends when you
+keep, discard or delete the session, and when you quit GitDesktop or install an update.
+For a container you choose the ports to publish before it starts. When a container still
+runs after its shell has ended, the tab offers **Reconnect**, which leaves its server
+and ports as they are, and **Stop container**, which frees them.
+
+**Subagents** lists the helpers an agent started, with their steps. Antigravity doesn't
+report what its subagents do. Claude starts them only at Edit.
+
+**One agent can ask another.** During a turn an agent can ask another one you have
+installed for a second opinion. The other one reads files, changes nothing and answers in
+the same turn; it is stopped when that turn ends, and its provider sees what it reads.
+With Codex, rules you have set can still let a command run. You allow each start on a
+card, once or for the session, except at **Decides when to ask** and **Never asks**.
+
+- A session can have two such questions open at once and four in a turn, with four at
+  once in the whole app. Each has 15 minutes.
+- They stand in the **Subagents** tab. Open one to read it, stop it, discard it or write
+  to it yourself. **Add to chat** puts its answer into the session's message box.
+- When the other agent needs an answer from you, the session moves to **Needs you**, and
+  its row names who asks.
+- An agent in a container can't ask another one, and neither can one whose CLI runs one
+  turn at a time.
+- A goal's cost leaves out what the agent asked others.
+- Turn it off with **Let agents ask other agents** under **Settings → AI**, or untick
+  **Other agents** in a session's tools.
+
+**Side chat** answers a question while the session goes on. It starts with a summary of
+the conversation up to then, reads the same folder and changes nothing. It doesn't hear
+what the session does later.
+
+- Ask in the tab, with \`/side\` and your question, or by marking text in the
+  conversation and pressing **Ask in a side chat**.
+- **Add to chat** puts an answer into the message box of the session as a quote.
+- Side chats have no row of their own. The session's row shows a mark when one has news.
+  A search finds their words too: when only a side chat has them, picking the row opens
+  that chat. They go when you discard or delete the session. A kept session has to be
+  resumed before you can ask.
+
+## Go back, or try another way
+
+Every turn ends with two ways on:
+
+- **Edit from here** goes back to before that message. It and everything after it leave
+  the conversation, and your words return to the box so you can change them. In a
+  worktree you can also tick **Also put the files back as they were then**, which
+  replaces edits you made there yourself. In your own checkout the files stay as they
+  are.
+- **Fork** makes a second session that knows the conversation up to there. **Fork into a
+  new worktree** starts with the files as they were after that turn, or, for a session
+  in your current checkout, at your last commit. **Fork without editing** reads in the
+  same folder. If you start editing there later, its branch begins at the first session's
+  newest commit.
+
+Copilot and Antigravity can't go back in a conversation or branch it, so they continue
+from a summary.
+
+## Change the agent or the model
+
+Open the agent's button under the message box. A new model or effort counts from the
+next turn at the latest. A new agent takes over with your next message, once the one at
+work has finished. It gets a summary of the conversation, or remembers its own part when
+it has worked here before. Requests that are still open stay with the agent that asked.
+
+If the new agent doesn't offer the session's permission, the session goes on at a
+stricter one. Where only looser ones are left, nothing changes until you pick one. MCP
+servers the new agent can't use stay picked for the others. A session in a container
+can't change to Antigravity.
+
+## Finish
+
+- **Keep** removes the worktree and leaves the work on the session's branch. With more
+  than one commit you choose **Keep as one commit** or **Keep all … commits**. If the
+  worktree holds files that Git ignores and you could miss, such as local settings,
+  **Keep** names them and asks first, because no commit has them. For a task you gave to
+  several agents, **Keep and discard … others** joins this one's commits into one where it
+  can, and discards the sessions it counts. One that is still working stays, and so does
+  one that changes after the question.
+- **Discard** deletes the session, its worktree and its branch, unless the branch gained
+  commits from somewhere else. It names the ignored files that go too. A session in your
+  current checkout leaves its changes in your files, and has no **Keep**.
+- A kept session offers **Create PR** (a local pull request from its branch, proposed for
+  the branch the session started from) and **Delete**, which removes the conversation and
+  leaves the branch. **Resume** builds the worktree again so you can go on. The row shows
+  the state of a pull request on its branch.
+- If a session's worktree was deleted outside GitDesktop, **Changes** says so and offers
+  **Resume** too.
+- If a session's folder is only partly there, **Resume** makes it complete again. When
+  that would delete edits, or ignored files you could miss, it names them and stops. Move
+  them somewhere else, then resume again.
+
+Discard and Delete ask first. A session shows its **cost** where the agent reports one:
+Codex, Copilot and Antigravity don't.
+
+When a turn fails, or you stop it, the edits it made are committed as after any other
+turn. If Git refuses that commit, the edits stay in the worktree and are listed under
+**Uncommitted**. Send another message to have them committed, or commit them yourself.
+
+GitDesktop doesn't commit a turn that left conflicts, or that ended in the middle of a
+merge or a rebase. The turn says so, your queued messages wait, and **Keep** refuses
+until that is done. Ask the agent to finish, or resolve them yourself.
+
+GitDesktop commits only on the session's own branch. If the agent left the worktree
+somewhere else, first finish or abort any rebase, merge, cherry-pick or revert there, in
+a terminal. If the worktree isn't on a branch at all, create one for the commits made
+there, because switching away leaves them on none. Then switch back to the session's
+branch and send a message.
+
+**Keep** won't run while it would lose edits in the worktree. If a program held the
+folder open while Git removed it, files can stay behind. **Keep** then names the folder:
+move out what you need, delete it, and keep the session again.
+
+## The list of sessions
+
+Sessions stand in groups: **Needs you**, **Working**, **Ready for you**, **Snoozed** and
+**Earlier**. {{Secondaryclick}} a row to pin it, mark it as unread or move it to
+**Earlier**, and to keep or discard the session. **Snooze** puts it away for an hour,
+until tomorrow or Monday, or until it needs you. With a set time it stays silent until
+then, even when the agent asks you something, so pick **Until it needs you** if you want
+to hear of that.
+
+A session you have read moves to **Earlier** when nothing has happened in it for 7 days.
+Pinned, unread and interrupted sessions stay, and nothing is kept, discarded or deleted
+by the move. Change the time, or pick **Never**, under **Settings → AI** with **Move
+finished sessions to Earlier**. **Move out of Earlier** brings one back until you move
+it again yourself.
+
+The search field looks at titles, branches, agents and numbers (\`#12\`), and at what
+was said in the conversations. With the focus on a row, typing the start of a title
+jumps to it.
+
+## After a restart
+
+You can quit or update GitDesktop while a session works. A session that was in the
+middle of a turn goes on by itself at the next start, if that turn began in the last 24
+hours. An older one shows as **Interrupted** and waits until you press **Continue**. So
+does one whose agent you changed during that turn, or whose agent hadn't saved the
+conversation yet. To decide each time, turn off **Continue sessions after a restart**
+under **Settings → AI**. Messages that were still in the queue wait for **Resume
+queue**.
+
+## Sessions from older versions
+
+The first start brings your sessions, plans and research over. They are only read, so an
+older version still finds its own. If you keep one of these sessions later, GitDesktop
+notes that in its old file, because the worktree is gone for the older version too. Most
+stand under **Earlier**; work nobody has kept yet stands under **Ready for you**. A plan
+and the session that carried it out are two rows.
+
+An older version of GitDesktop doesn't show sessions made here, and an older session you
+go on with there continues from where it was before the move.
 
 ## MCP servers
 
 Register **Model Context Protocol** servers under **Settings → MCP servers** — local
-(\`stdio\`) processes or remote (HTTP) endpoints, with environment variables / headers and
-**secrets kept in your OS keychain**, never in your settings file. Edits to the list,
-secrets included, apply only when you press **Save changes**; **Discard** asks first and
-leaves stored secrets exactly as they were. Each session opts into the ones you choose
-from the composer's **MCP** picker. **Claude**, **Copilot**, and
-**opencode** run MCP servers on the **host** *or* in a **container**; **Codex** runs them
-in a **container** only (local/\`stdio\` servers — host Codex can't approve MCP tool calls,
-so it needs the container's sandbox). **Remote (HTTP)** servers are checked against your
-**AI allowed hosts** list: a server already in your registry keeps working and carries a
-**host not allowed** badge as a reminder, while adding a new server, importing one, or
-saving an edit needs its host on the list first. Each route offers a one-click
-**Allow host** that adds it; the registry browser keeps it in the row's expanded
-detail. In a container the servers run *inside* the sandbox, sharing an npm cache so an
-\`npx\` server is downloaded only once. A Claude run is **strict** — it gets *only* the
-servers you picked and never inherits others on your machine — while Copilot and opencode
-layer your picks onto their own config. The composer's **MCP** picker shows for every agent
-and tells you when a pick needs a container session — with Codex it points you at the
-**Isolation** control in the same **Options** popover. With **Antigravity** it says
-GitDesktop doesn't pass MCP servers to it yet. You can also change the selection
-**mid-session** — the picker appears in a running session's reply box too, and a new choice
-applies from your next turn.
+(\`stdio\`) processes or remote (HTTP) endpoints, with environment variables / headers
+and **secrets kept in your OS keychain**, never in your settings file. Edits to the
+list, secrets included, apply only when you press **Save changes**; **Discard** asks
+first and leaves stored secrets exactly as they were.
+
+Each session takes the ones you tick in its tools menu, which counts what is on
+(**No tools**, **2 tools** and so on). Its first entry, **Other agents**, is GitDesktop's
+own (see *The side panel*). In a running session the menu is behind the agent's button,
+and a change counts from the next turn at the latest. All five agents can use them at
+every level. **Codex** takes local (\`stdio\`) servers only. A server's tools ask before
+they run, unless you picked a permission that doesn't. When the agent runs one turn at a
+time they never ask, not even at Research and Plan. In a container the servers run
+*inside* it, sharing an npm cache so an \`npx\` server is downloaded only once. In a live
+session on this computer Claude, Codex, Copilot and opencode get the servers you ticked
+and none of the others in their own settings. An agent that runs one turn at a time there
+can't always do that, and Codex and Antigravity then can't use your servers; the page says
+which applies.
+
+**Remote (HTTP)** servers are checked against your **AI allowed hosts** list: a server
+already in your registry keeps working and carries a **host not allowed** badge as a
+reminder, while adding a new server, importing one, or saving an edit needs its host on
+the list first. Each route offers a one-click **Allow host** that adds it; the registry
+browser keeps it in the row's expanded detail.
 
 **The other direction — GitDesktop *as* a server.** At the bottom of the panel, **Use
 GitDesktop as an MCP server** lets any external MCP client (Claude Desktop, Cursor, Claude
@@ -4937,127 +5397,7 @@ When you open Settings **with a repo active**, each global server's row shows a 
 control: **On** (available and pre-selected here), **Optional** (available but off by
 default), **Off** (not offered in this repo), or **Default** to follow its global setting.
 That lets you keep a shared server on in one repo and off in another without touching the
-others.
-
-## Run several ways at once (Best-of-N)
-
-**Best-of-N** runs the same task across 2–5 arms, each with its own agent, model, and
-effort — so different providers attack the problem from different angles. On
-opencode 2 an arm's effort levels follow its model, and levels it lacks show as
-unavailable with the reason. An Antigravity arm takes its effort from its model and draws
-on your weekly Antigravity quota, and a container run can't include one. Each arm runs in
-its own worktree; review them side by side and **keep the best one** (it discards the
-rest). It's opt-in: a new session runs once unless you set **Run mode** to **Best-of-N**
-under the composer's **Options**. Because fanning out costs real money, a confirmation
-comes first. It shows a cost estimate averaged from your past sessions that recorded a
-cost, or, when there are none to go on, a reminder that each arm is billed separately.
-While the arms work, each one's session shows the ensemble's combined cost so far
-(counting the agents that report a cost). For a container run, an arm whose agent isn't
-in the built image gets a warning right in the dialog, so you can switch that arm (or
-rebuild the image) before spending.
-
-## Isolation
-
-Every session runs in its own **worktree** (a separate working copy on a session branch).
-On your host, **Codex** runs under its own OS-enforced sandbox, while nothing confines
-the other agents' commands to the worktree. Optionally, run a session inside a
-**Docker or Podman container**, which confines the agent and its commands to the
-container; its built-in **terminal** ({{kbd:agent-toggle-terminal}}) runs *inside* the
-container too, where you choose which dev-server port(s) to publish before it starts.
-Once an agent has worked in a container session's folder, GitDesktop doesn't run your
-repository's Git hooks there, because the agent can edit hook files. Set the default in
-**Settings → AI**.
-
-**Antigravity runs on this computer only.** An Antigravity session can't use a container,
-and GitDesktop passes it no MCP servers yet. Antigravity's Plan and Research runs start
-from an empty folder outside your repository. Its session turns start in the session's
-worktree, where it edits files and runs commands without asking, and those commands
-aren't confined to the worktree. Each session turn also loads the repository's own agy
-configuration (its \`.agents/\` folder), which can start programs that configuration
-names, such as hooks and MCP servers, so use another agent for a repository you don't
-trust. Web search stays available to Antigravity in every mode and can't be turned off.
-Session turns that make changes run with a home folder of their own: GitDesktop passes
-your global Git config through, but settings in it that start from your home folder
-don't apply to Git commands the agent runs itself (\`~/\` include paths, \`includeIf\`
-rules written with \`~\`, and the default global ignore file in your home folder). A
-commit the agent makes itself uses your default identity where such a rule would pick a
-work one; GitDesktop's own turn commits are unaffected. For Antigravity sessions, use
-absolute paths in your global Git config, and set \`core.excludesFile\` to your ignore
-file's absolute path if you rely on the default one.
-
-**The session terminal.** The session's terminal ({{kbd:agent-toggle-terminal}}) is a real
-shell in its worktree, or inside its container. It keeps running, with its output, while you
-hide it or switch to another session, tab or repository, so a dev server you start stays up.
-It ends when you keep, discard or delete the session (or stop a container session's
-terminal), and when you quit GitDesktop or install an update. Discarding a session
-stops what runs in its worktree first. Keeping one does too, once it has checked that
-nothing would be lost: when it would lose edits, when the worktree is on another
-branch, or when (with no squash) git is certain to refuse, Keep says so and leaves
-everything running. If something there can't be stopped, the worktree and its branch
-stay as they are and the app says why.
-
-**A container that's still running.** A session's container can keep running after its
-shell exits. When you open the terminal and one is still up, the **Terminal** button
-offers **Reconnect**, which opens a new shell in it and leaves its server and published
-ports as they are, or **Stop container**, which frees the ports. The dock's restart
-button reconnects the same way, and its **Stop** stops the container. When you start
-the terminal with ports, the dock's title lists the ports you asked for where it has
-room, and **Terminal · container** opens the full list.
-
-**Per session.** You don't have to take that default. The composer's **Options** popover
-carries an **Isolation** control (**Worktree** or **Container**) for the session you're
-about to start. It opens on your Settings default, and picking the other one overrides it
-for that session alone (the Options badge counts it only when it differs from your default;
-in Best-of-N every arm shares the pick). Isolation is settled when the session starts, so it
-never changes under a running agent — start a new session to switch; a running session shows
-the mode it got as a chip beside its branch in the header. Choose **Container** and
-GitDesktop checks readiness right there (Docker or Podman installed, the engine running, the
-agent image built) and keeps **Send** disabled until it is, naming what's missing (the
-composer says so outside the popover too, so a disabled **Send** is never a mystery). The
-states **Settings → AI** can fix (no container runtime, or the agent image not built yet)
-come with a jump straight to its **Isolation** section; a stopped engine you start
-yourself. Overriding *down* to **Worktree** when your default is a container says so
-plainly: that run happens on your host, where **Codex** still applies its own
-OS-enforced sandbox and the other agents' writes stay in the worktree by convention. The
-agent image installs opencode 2, so an image built earlier asks for a rebuild (about 1
-GB more to download) before opencode runs in a container. When this computer runs
-opencode 2, a container session copies its opencode sign-ins in at the start, and the
-timeline says so when the copy couldn't be made or there was nothing to copy.
-
-A repo can also layer **extra tools** into the agent container: commit a
-\`.gitdesktop/agent.Dockerfile\` (it must start
-\`FROM gitdesktop-agent:latest\`), and — after you review and confirm it in
-**Settings → AI** — GitDesktop builds it into a per-repo image this repo's container
-sessions then run in.
-
-## Finishing up
-
-A session shows its **cost** per turn. When you're happy, **Keep** it: that frees the
-worktree and leaves the work on the session's branch, as one commit when **Squash** is
-checked, otherwise as the commits it has. **Resume** later to keep going;
-**Discard** to throw it away; or turn a kept session into a **local PR**. Sessions persist
-across restarts, split into **Active** and **Kept** tabs with search.
-
-When a turn fails, or you stop it, GitDesktop commits the edits it made as it does for
-any other turn, so you can review, keep or discard them. If Git refuses that commit, or a
-merge still has conflicts, the edits stay uncommitted in the session's worktree, and
-**Changes** still shows them. When the session has commits too, **Show them** there
-switches to the uncommitted edits.
-
-GitDesktop commits only on the session's own branch. If the agent left the worktree
-somewhere else, first finish or abort any rebase, merge, cherry-pick or revert there, in
-a terminal. If the worktree isn't on a branch at all, create one for the commits made
-there, because switching away leaves them on none. Then switch back to the session's
-branch and send a message to have the edits committed.
-
-**Keep** removes the worktree, so it won't run while it would lose edits there: send the
-agent another message to commit them, or commit them yourself. If a program held the
-folder open while Git removed the worktree, files can stay behind in it. **Keep** then
-names the folder: move out what you need, delete it, and keep the session again.
-
-> Provider and model are chosen per session. Switching providers mid-session isn't
-> supported (each CLI keeps its own conversation), but you can change the model within a
-> provider between turns.`,
+others.`,
   },
   {
     id: "ai",
@@ -5087,7 +5427,7 @@ Bring your own model:
   model picker fills from the CLI's own catalog (opencode's custom providers included);
   opencode, Codex, and Antigravity start on your account's default model.
   opencode's own hosted catalog includes free models that need no sign-in. The
-  CLI agents are **write-capable** (they power agent sessions and plan mode) and can
+  CLI agents also power agent sessions, where they can change files, and can
   read repo files for deeper reviews. They also drive **generation** (commit messages,
   PR descriptions, and the rest): pick one under the AI provider or review model in
   Settings. Generation runs the CLI per request, so it's noticeably slower than an
@@ -5111,12 +5451,14 @@ Left off, security audits use the review model. The choice applies to both autom
 and the **Security audit** button on a PR; picking a model in the PR panel still overrides
 both for that one run.
 
-**Default agent.** Under **Agent sessions**, *Default agent* decides which CLI a new
-**Session**, **Plan**, or **Research** run opens on. On **Auto** those runs follow the AI
-provider above whenever it's an agent CLI (and start on Claude when it isn't) — so
-choosing Codex as your provider starts your agent runs on Codex too. Pick an agent
-explicitly to pin it whatever the provider is. Either way it's only the starting point:
-the composer's agent picker still chooses per run.
+**Default agent.** Under **Agent sessions**, *Default agent* decides which CLI new
+sessions open on. On **Auto** they follow the AI provider above whenever it's an agent
+CLI (and start on Claude when it isn't), so choosing Codex as your provider starts your
+sessions on Codex too. Pick an agent explicitly to pin it whatever the provider is.
+Either way it's only the starting point: each session can pick another. The same group
+holds **Continue sessions after a restart**, **Let agents ask other agents**, **Move
+finished sessions to Earlier** and the isolation new sessions start with (see *Agent
+sessions*).
 
 **Custom & LAN servers — allowed hosts.** To reach an Ollama or OpenAI-compatible server
 that isn't \`localhost\` (a box on your network, or a self-hosted endpoint), enter its URL in
@@ -5374,11 +5716,9 @@ tab menu (its place by default), or from the command palette ({{kbd:command-pale
   or rebase in progress in the repository holding it), the task keeps running; when the
   app can't tell, it stops the task first. A forced remove, where the dialog offers one,
   stops it first too.{{ai}}
-  Keeping or discarding an agent session stops a task running in its worktree first,
-  except that a **Keep** leaves the task running when it would lose edits or when the
-  worktree is on another branch. One that won't squash (**Squash** unchecked, or not
-  offered because there are fewer than two commits) also leaves it running when git is
-  certain to refuse removing the worktree.{{/ai}}
+  Keeping or discarding an agent session stops a task running in its worktree first. A
+  **Keep** that is certain to be refused leaves the task running, for example when it
+  would lose edits or when the worktree is on another branch.{{/ai}}
 - **Which file it runs.** A task pointed at a script in the repo names the **exact file**
   it resolved in this repository, in the confirmation and again in the running task's
   header, and says so when that file isn't there.
@@ -5427,60 +5767,71 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   request, issue or discussion conversation (local and Jira ones included), the
   comments listed under a commit, a project's status update history, a README in
   **Explore**, the description of a Dependabot alert, a security advisory or a GitLab
-  finding{{ai}}, the AI review you run on a pull request, an agent's replies in a
-  session, plan or research run{{/ai}} or the guide section you're reading. In a diff,
-  find searches a Markdown file's **Preview**, the review threads drawn on a pull
-  request's lines and the commit comments drawn on a commit's lines: on **Changes**, a
-  commit in **History**, **Compare**, local pull requests, a pull request's **Files**
-  and **Commits** tabs, and the diffs in **View stashes**, **Recover lost work** and
-  **File history**{{ai}}, plus an agent session's changes{{/ai}}. Only what the diff
-  draws is searched: the code lines are not, and neither is a folded thread (resolved
-  threads start folded), the box where you start a new comment on a line, or the lines
-  past **Show full diff**; a reply's **Preview** and a pending review comment are
-  searched. The comments drawn on a commit's lines and the comments listed under it are
-  two separate searches.{{ai}} In an agent conversation find searches the agent's
-  replies; your prompts and the tool steps are not searched. In an AI review it
-  searches the review you ran and, while you have one expanded under **Previous
-  reviews**, that saved review, whose matches come first; a folded saved review is not
-  searched, and a **Thought process** is searched only while it's open.{{/ai}} Every
-  match is highlighted and the bar counts them ("2 of 13"); {{key:enter}} /
-  {{key:shift+enter}} in the field, or {{key:f3}} / {{key:shift+f3}} outside a text
-  box, move to the next or previous match, and {{key:escape}} in the bar or the pane
-  you're reading (outside the text box of a new line comment you're writing, which
-  takes it first) closes the bar unless a menu, popup or preview card is open anywhere
-  on the page, which closes first; in a dialog it closes the bar first, then the menu,
-  then the dialog. Wherever {{kbd:focus-filter}} opens find, the shortcut works in a
-  text box only if it uses {{key:mod}} or {{key:alt}} and isn't reserved for editing
-  text. To open find, press the shortcut in the pane you're reading, including its
-  comment box (a diff counts only while it shows a Markdown **Preview**), or a second
-  time in the list or file filter. In this guide and **Explore**, {{kbd:focus-filter}}
-  opens find from anywhere. On **Projects**, it does so only while the status history
-  is expanded and has text to search. When the history is folded, the shortcut does
-  nothing. With the sidebar collapsed on any tab but **Compare**, {{kbd:focus-filter}}
-  opens find outside file lists and **Raw** diffs if there's text to search. A dialog
-  with no filter of its own (**File history**) does the same from anywhere in it but a
-  **Raw** diff. When a file filter is on screen, pressing {{kbd:focus-filter}} in the
-  file list or a **Raw** diff focuses that filter. On **Compare**, this applies across
-  the tab while it lists files, except in a Markdown **Preview** or a commit's comments
-  with text to search, where it opens find. To search a reading pane from a file list
-  or a **Raw** diff, use {{kbd:find-in-page}}, press {{kbd:focus-filter}} again in the
-  file filter, or press {{key:f3}} outside a text box. When the diff and another pane
-  on the screen (the comments listed under a commit) both have text to search, find
-  opens on the pane you're in; from anywhere else, on the pane whose bar is already
-  open, and otherwise on the diff. While a bar is open, {{key:f3}} outside a text box
-  steps through its matches from any pane. Moving to another file, or between **Raw**
-  and **Preview**, closes the diff's bar. On a pane with no text to search (a code
-  scanning alert, a diff that shows only code and folded threads{{ai}}, or a run the
-  agent hasn't answered yet{{/ai}}), find stays out of the way and {{kbd:focus-filter}}
-  does its usual job, focusing the list or file filter where the screen has one. With
-  the bar closed, {{key:f3}} / {{key:shift+f3}} open it on your last search, at its
-  first or last match when there is one; neither key does anything while you're typing
-  in a text box. **Match case** finds only text with the same capitals.
-  **Match whole word** skips a match where a letter, digit or underscore at its start
-  or end runs on into another one, so \`foo\` finds \`foo-bar\` but not \`food\` or
-  \`foo_bar\`. Your search and both toggles are remembered until the app closes. On an
-  older system web view find can't show matches, and it shows a notice naming what to
-  update instead.
+  finding{{ai}}, the AI review you run on a pull request, the conversation of an agent
+  session{{/ai}} or the guide section you're reading. It also searches text you're
+  writing: the description in the merge dialog, and the notes in the dialogs that create
+  and edit a release, in **Write** or **Preview** (titles are not searched).
+  In a diff, find searches a Markdown file's **Preview**, the review threads
+  drawn on a pull request's lines and the commit comments drawn on a commit's
+  lines: on **Changes**, a commit in **History**, **Compare**, local pull
+  requests, a pull request's **Files** and **Commits** tabs, and the diffs
+  in **View stashes**, **Recover lost work** and **File history**{{ai}}, plus
+  an agent session's changes{{/ai}}. Only what the diff draws is searched: the code
+  lines are not, and neither is a folded thread (resolved threads start folded), the box
+  where you start a new comment on a line, or the lines past **Show full diff**; a
+  reply's **Preview** and a pending review comment are searched. The comments drawn on a
+  commit's lines and the comments listed under it are two separate searches.{{ai}} In an
+  agent conversation find searches the agent's replies; your prompts and the tool steps
+  are not searched. In an AI review it searches the review you ran and, while you have
+  one expanded under **Previous reviews**, that saved review, whose matches come first;
+  a folded saved review is not searched, and a **Thought process** is searched only
+  while it's open.{{/ai}} Every match is highlighted and the bar counts them ("2 of
+  13"); {{key:enter}} / {{key:shift+enter}} in the field, or {{key:f3}} /
+  {{key:shift+f3}} outside a text box, move to the next or previous match, and
+  {{key:escape}} in the bar or the pane you're reading (outside the text box of a new
+  line comment you're writing, which takes it first) closes the bar unless a menu, popup
+  or preview card is open anywhere on the page, which closes first; in a dialog it
+  closes the bar first, then the menu, then the dialog (an open suggestion list, or a
+  menu you're in, closes before the bar). In the merge dialog and the dialogs that
+  create and edit a release, {{key:escape}} in the bar, or the bar's close button,
+  selects the current match in the text box, ready to type over (a **Preview** has
+  nothing to select), and {{key:escape}} pressed anywhere else in the dialog closes the
+  bar and leaves you where you are. Wherever {{kbd:focus-filter}} opens find,
+  the shortcut works in a text box only if it uses {{key:mod}} or {{key:alt}}
+  and isn't reserved for editing text. To open find, press the shortcut in
+  the pane you're reading, including its comment box (a diff counts only while it shows
+  a Markdown **Preview**), or a second time in the list or file filter. In this guide
+  and **Explore**, {{kbd:focus-filter}} opens find from anywhere. On **Projects**, it
+  does so only while the status history is expanded and has text to search. When the
+  history is folded, the shortcut does nothing. With the sidebar collapsed on any tab
+  but **Compare**, {{kbd:focus-filter}} opens find outside file lists and **Raw** diffs
+  if there's text to search. A dialog with no filter of its own (**File history**, the
+  merge dialog, and the dialogs that create and edit a release) does the same from
+  anywhere in it but a **Raw** diff; with no text to search, the shortcut does nothing
+  there. When a file filter is on screen, pressing {{kbd:focus-filter}} in
+  the file list or a **Raw** diff focuses that filter. On **Compare**, this
+  applies across the tab while it lists files, except in a Markdown **Preview**
+  or a commit's comments with text to search, where it opens find. To search
+  a reading pane from a file list or a **Raw** diff, use {{kbd:find-in-page}}, press
+  {{kbd:focus-filter}} again in the file filter, or press {{key:f3}} outside a text box.
+  When the diff and another pane on the screen (the comments listed under a commit) both
+  have text to search, find opens on the pane you're in; from anywhere else, on the pane
+  whose bar is already open, and otherwise on the diff. While a bar is open, {{key:f3}}
+  outside a text box steps through its matches from any pane. Moving to another file, or
+  between **Raw** and **Preview**, closes the diff's bar. Switching between **Write**
+  and **Preview** on a release's notes keeps the bar open and counts the matches in the
+  one showing. On a pane with no text to search (a code scanning alert, a diff
+  that shows only code and folded threads{{ai}}, or a run the agent hasn't
+  answered yet{{/ai}}), find stays out of the way and {{kbd:focus-filter}}
+  does its usual job, focusing the list or file filter where the screen has
+  one. With the bar closed, {{key:f3}} / {{key:shift+f3}} open it on your
+  last search, at its first or last match when there is one; neither key does anything
+  while you're typing in a text box. **Match case** finds only text with the same
+  capitals. **Match whole word** skips a match where a letter, digit or underscore at
+  its start or end runs on into another one, so \`foo\` finds \`foo-bar\` but not
+  \`food\` or \`foo_bar\`. Your search and both toggles are remembered until the app
+  closes. On an older system web view find can't show matches, and it shows a notice
+  naming what to update instead.
 - {{kbd:next-repo-tab}} next · {{kbd:previous-repo-tab}} previous repository tab (see
   *Repository tabs*); *Go to repository tab 1* to *9*, *Add repository to tabs*, *Close
   repository tab*, *Open repository in new tab…*, *Close other repository tabs*, *Move
@@ -5569,9 +5920,11 @@ Sections:
   until you show them again — your rules are kept), keep running in the **system tray** on
   close (so background work continues; launching the app again while it's running —
   tray-hidden or not — focuses the existing window), **automatically fetch from your
-  remotes** (a background fetch on an interval you pick — it never pulls, merges, or
-  changes your files), **automatically stash and reapply on pull, merge, rebase, and branch
-  updates** (an operation uncommitted changes would otherwise block recovers on its own,
+  remotes** (a background fetch on an interval you pick — it never changes your files or the
+  branch you have checked out), **fast-forward other branches after a fetch or pull** (off by
+  default: branches that track a remote branch of the same name and are only behind it move up
+  to it), **automatically stash and reapply on pull, merge, rebase, and branch updates**
+  (an operation uncommitted changes would otherwise block recovers on its own,
   no prompt), **reapply stashed changes after switching branches** (*Stash and switch*
   puts your changes back once the switch lands), **create pull requests as drafts** by
   default (off by default — pre-checks the Create-PR dialog's draft box, still
@@ -5604,7 +5957,9 @@ Sections:
   already in another slot swaps the two, and **Reset** returns the pickers to Changes,
   History, and Pull Requests. *Customize sidebar tabs* in the command palette opens it.
 {{ai}}- **AI** — providers, models, keys, instructions, and agent-session defaults: the
-  default agent, isolation (worktree / container), and the container image.
+  default agent, whether sessions continue after a restart, whether agents may ask each
+  other, when finished ones move to **Earlier**, isolation (this computer or a
+  container), and the container image.
 - **Slash commands** — manage built-in and custom agent commands.
 - **MCP servers** — register Model Context Protocol servers (secrets in your OS keychain)
   that agent sessions can opt into.
@@ -5613,30 +5968,32 @@ Sections:
   header's **Activity & notifications** bell, an OS notification, both, or neither (a
   source with both boxes clear records nothing, and a result outside a source's
   **Notify on** choice stays quiet too). OS notifications are sent only while the
-  window isn't focused{{ai}}, apart from **Agent tasks finish**, which pings even while
-  you're working elsewhere in the app{{/ai}}. Clicking one brings the window forward.
+  window isn't focused{{ai}}, apart from **Agent tasks finish** (a session finishes or
+  needs you), which pings even while you're working elsewhere in the app{{/ai}}.
+  Clicking one brings the window forward.
   When it has something to open, the click opens that, as clicking its entry in the bell
   does. If a dialog is open at that point, nothing opens and the app tells you so. On
   Windows, clicks work from the pop-up and from Action Center, even after you quit
   GitDesktop: the click starts the app, then opens the right place. A Windows click opens
   a repository only if it's open or in your repository list, or is a worktree of one that
-  is; otherwise the app comes forward and says why. Clicking the entry in the
-  bell has no such limit. On macOS and Linux, clicks work until you quit GitDesktop, and
+  is{{ai}}, or if the click is about an agent session that works there{{/ai}}; otherwise
+  the app comes forward and says why. Clicking the entry in the bell has no such limit.
+  On macOS and Linux, clicks work until you quit GitDesktop, and
   on macOS that includes entries in Notification Center. On those two, for a notification
   from before you quit, open its entry from the bell, if its source also lands there. On
   Linux with Wayland, the desktop may leave the window behind the others, with the right
   place already open. On Xfce, press the blank button in the pop-up, since clicking its
   text only closes it.
-  The sources are **CI checks finish**
-  (which also carries a **Watch** choice of *My pull requests only* or *All open
-  pull requests*), **Pull requests opened, merged, or closed**, **Creating a pull
-  request fails** (any failed create, including one that fails in the background
-  after you've moved on, such as minutes into a long push), **Reviews on my pull
-  requests**, and **Workflow runs finish on the current branch**{{ai}}, plus **AI reviews
-  I start**, **Automation results**, and **Agent tasks finish**{{/ai}}. Both CI sources
-  carry a **Notify on** choice (*Successes and failures*, *Failures only*, or
-  *Successes only*), so a green day can stay silent and a red one still reaches you;
-  *Failures only* covers runs that timed out or failed to start as well.{{ai}}
+  The sources are **CI checks finish** (which also carries a **Watch** choice of *My pull
+  requests only* or *All open pull requests*), **Pull requests opened, merged, or
+  closed**, **Creating a pull request fails** (any failed create, including one that
+  fails in the background after you've moved on, such as minutes into a long push),
+  **Reviews on my pull requests**, and **Workflow runs finish on the current
+  branch**{{ai}}, plus **AI reviews I start**, **Automation results**, and **Agent tasks
+  finish**{{/ai}}. Both CI sources carry a **Notify on** choice (*Successes and
+  failures*, *Failures only*, or *Successes only*), so a green day can stay silent and
+  a red one still reaches you; *Failures only* covers runs that timed out or failed to
+  start as well.{{ai}}
   **Automation results** carries a **Notify on** choice of its own (*Everything* or
   *Failures only*), so reviews that your automations post or leave ready can stay
   quiet while a failed automation still reaches you; a quieted ready review can be

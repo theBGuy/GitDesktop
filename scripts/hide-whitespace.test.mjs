@@ -535,11 +535,6 @@ const HOOKS = [
     false,
   ],
   [
-    "src/lib/git/queries/workingtree.ts",
-    "export function useSessionFileDiff(",
-    false,
-  ],
-  [
     "src/lib/git/queries/history.ts",
     "export function useCommitFileDiff(",
     true,
@@ -554,21 +549,30 @@ const HOOKS = [
     "export function useOrphanedStashFileDiff(",
     true,
   ],
+  [
+    "src/lib/git/queries/compare.ts",
+    "export function useRangeFileDiff(",
+    true,
+    "dir",
+  ],
   // Spreads the factory above; a placeholder could also ride its call.
   ["src/lib/git/queries/workingtree.ts", "export function useFileDiff(", false],
 ];
 
-function pinPlaceholder(text, anchor, keeps) {
+function pinPlaceholder(text, anchor, keeps, repo = "repo") {
   const body = bodyOf(text, anchor, false);
-  if (keeps && !body.includes("placeholderData: keepPreviousDataForRepo(repo)"))
+  if (
+    keeps &&
+    !body.includes(`placeholderData: keepPreviousDataForRepo(${repo})`)
+  )
     throw new Error(`${anchor} must keep keepPreviousDataForRepo`);
   if (!keeps && body.includes("placeholderData"))
     throw new Error(`${anchor} takes no placeholder`);
 }
 
 test("placeholders per hook: none for Changes, the repo's for the rest", () => {
-  for (const [rel, anchor, keeps] of HOOKS)
-    pinPlaceholder(source(rel), anchor, keeps);
+  for (const [rel, anchor, keeps, repo] of HOOKS)
+    pinPlaceholder(source(rel), anchor, keeps, repo);
   const wt = source(HOOKS[0][0]);
   red(
     (t) => pinPlaceholder(t, HOOKS[0][1], false),
@@ -588,10 +592,10 @@ test("placeholders per hook: none for Changes, the repo's for the rest", () => {
     ),
     "a placeholder on useFileDiff's spread",
   );
-  const cmp = source(HOOKS[3][0]);
-  const branch = bodyOf(cmp, HOOKS[3][1], false);
+  const cmp = source(HOOKS[2][0]);
+  const branch = bodyOf(cmp, HOOKS[2][1], false);
   red(
-    (t) => pinPlaceholder(t, HOOKS[3][1], true),
+    (t) => pinPlaceholder(t, HOOKS[2][1], true),
     cmp.replace(branch, () =>
       branch.replace(
         "placeholderData: keepPreviousDataForRepo(repo)",
@@ -782,12 +786,11 @@ const WRITER_HOOKS = {
   useSetHideWhitespace: { probe: "whitespaceComposerOpen", call: "" },
   useDiffViewMode: { probe: "lineComposerOpen", call: ".write" },
 };
-const TRANSCRIPT_FILE = "src/features/sessions/AgentTranscript.tsx";
+const COMMENTS_FILE = "src/features/pulls/CommitComments.tsx";
 const WRITER_ROSTER = {
   [SURFACE]: { useSetHideWhitespace: 1, useDiffViewMode: 2 },
   [VIEWER]: { useSetHideWhitespace: 1, useDiffViewMode: 1 },
-  [TRANSCRIPT_FILE]: { useSetHideWhitespace: 1 },
-  "src/features/pulls/CommitComments.tsx": { useSetHideWhitespace: 1 },
+  [COMMENTS_FILE]: { useSetHideWhitespace: 1 },
 };
 /** Writes held instead by a `readOnly` the probe sets when the sheet opens:
  *  [file, the write's trimmed line, the source lines the hold rides]. */
@@ -911,14 +914,14 @@ test("every diff-settings writer checks its composer probe first", () => {
   red(
     pinWriterGuards,
     withFile(
-      TRANSCRIPT_FILE,
+      COMMENTS_FILE,
       swap(
-        files.get(TRANSCRIPT_FILE),
+        files.get(COMMENTS_FILE),
         "    if (whitespaceComposerOpen()) {\n      toast.info(WHITESPACE_COMPOSER_HELD);\n",
         "    if (false) {\n      toast.info(WHITESPACE_COMPOSER_HELD);\n",
       ),
     ),
-    "the transcript's probe removed",
+    "the commit comments' probe removed",
   );
   red(
     pinWriterGuards,
@@ -972,9 +975,9 @@ test("every diff-settings writer checks its composer probe first", () => {
 
 const COMMANDS = [
   ["src/lib/git/api/workingtree.ts", "git_diff_file"],
-  ["src/lib/git/api/workingtree.ts", "git_session_file_diff"],
   ["src/lib/git/api/history.ts", "git_commit_file_diff"],
   ["src/lib/git/api/compare.ts", "git_branch_file_diff"],
+  ["src/lib/git/api/compare.ts", "git_range_file_diff"],
   ["src/lib/git/api/stashes.ts", "git_stash_file_diff"],
   ["src/lib/git/api/stashes.ts", "git_orphaned_stash_file_diff"],
 ];
@@ -1009,9 +1012,9 @@ test("every view-diff invoke sends the ignoreWhitespace key", () => {
 });
 
 const FETCHERS =
-  /\b(gitDiffFile|gitSessionFileDiff|gitCommitFileDiff|gitBranchFileDiff|gitStashFileDiff|gitOrphanedStashFileDiff)\(/g;
+  /\b(gitDiffFile|gitCommitFileDiff|gitBranchFileDiff|gitRangeFileDiff|gitStashFileDiff|gitOrphanedStashFileDiff)\(/g;
 const KEY_MARKS =
-  /repoKeys\.(diff|commitFileDiff|branchFileDiff)\(|"orphaned-stash-diff"|"session-worktree-diff"/;
+  /repoKeys\.(diff|commitFileDiff|branchFileDiff)\(|"orphaned-stash-diff"|"range-diff"/;
 
 /** Every view-diff fetch in `rel`: its innermost enclosing `readViewDiff(`
  *  call takes the mode first, and the callback's parameter is the fetch's last
@@ -1062,24 +1065,24 @@ function pinRoster(files) {
         throw new Error(`${rel}: a file-diff key must end in the mode axis`);
     }
   }
-  if (calls !== 6)
-    throw new Error(`expected 6 view-diff fetch sites, found ${calls}`);
-  if (keys !== 6)
-    throw new Error(`expected 6 file-diff key literals, found ${keys}`);
+  if (calls !== 5)
+    throw new Error(`expected 5 view-diff fetch sites, found ${calls}`);
+  if (keys !== 5)
+    throw new Error(`expected 5 file-diff key literals, found ${keys}`);
 }
 
 test("every view-diff fetch rides readViewDiff and keys on the mode", () => {
   const files = srcFiles();
   pinRoster(files);
-  const wtv = "src/features/sessions/WorktreeChangesView.tsx";
-  const view = files.get(wtv);
+  const range = "src/lib/git/queries/compare.ts";
+  const view = files.get(range);
   red(
     pinRoster,
     new Map(files).set(
-      wtv,
+      range,
       view.replace(
-        /readViewDiff\(hide, \(iw\) =>\s*gitDiffFile\(repoPath, path, false, untracked, iw\),\s*\)/,
-        () => "gitDiffFile(repoPath, path, false, untracked)",
+        /readViewDiff\(hide, \(iw\) =>\s*api\.gitRangeFileDiff\(dir, from \?\? "", to, file, iw\),\s*\)/,
+        () => 'api.gitRangeFileDiff(dir, from ?? "", to, file)',
       ),
     ),
     "an unwrapped fetch",
@@ -1087,19 +1090,19 @@ test("every view-diff fetch rides readViewDiff and keys on the mode", () => {
   red(
     pinRoster,
     new Map(files).set(
-      wtv,
+      range,
       `${view}\nexport const extra = () => readViewDiff(false, (iw) => gitDiffFile("r", "p", false, false, iw));\n`,
     ),
-    "a seventh fetch site",
+    "a sixth fetch site",
   );
   red(
     pinRoster,
     new Map(files).set(
-      wtv,
+      range,
       swap(
         view,
-        "      untracked,\n      hide,\n    ] as const,",
-        "      untracked,\n    ] as const,",
+        "      file,\n      hide,\n    ] as const,",
+        "      file,\n    ] as const,",
       ),
     ),
     "a key without the axis",
@@ -1136,118 +1139,22 @@ test("every fetch site: the mode goes first and the flag reaches the api", () =>
       controls++;
     }
   }
-  assert.equal(controls, 6);
-  const wtv = "src/features/sessions/WorktreeChangesView.tsx";
+  assert.equal(controls, 5);
+  const range = "src/lib/git/queries/compare.ts";
   assert.throws(
     () =>
       pinRoster(
         new Map(files).set(
-          wtv,
+          range,
           swap(
-            files.get(wtv),
-            "(iw) =>\n        gitDiffFile(repoPath, path, false, untracked, iw),",
-            "() =>\n        gitDiffFile(repoPath, path, false, untracked),",
+            files.get(range),
+            '(iw) =>\n        api.gitRangeFileDiff(dir, from ?? "", to, file, iw),',
+            '() =>\n        api.gitRangeFileDiff(dir, from ?? "", to, file),',
           ),
         ),
       ),
     /callback takes no flag/,
-    "the session worktree view's callback drops its flag",
-  );
-});
-
-const TRANSCRIPT = "src/features/sessions/AgentTranscript.tsx";
-const WS_ARM = "if (data.whitespaceOnly) {";
-const EMPTY_ARM = "if (!data.text.trim()) {";
-const SHOW_HANDLER = "const showWhitespace = (";
-const PASSES_HANDLER = "onClick={showWhitespace}";
-
-/** Both Show whitespace buttons (the whitespace-only arm's and the hidden
- *  note's on the diff arm) share one handler, which focuses the host before
- *  the flip; nothing else in InlineDiff flips the setting. */
-function pinInlineDiffArm(text) {
-  const body = bodyOf(text, "function InlineDiff(");
-  const masked = maskNonCode(body, true);
-  const arm = once(body, WS_ARM);
-  if (arm > once(body, EMPTY_ARM))
-    throw new Error(
-      "InlineDiff: the whitespace-only arm must precede the empty arm",
-    );
-  const at = once(body, SHOW_HANDLER);
-  const params = matchBrace(masked, at + SHOW_HANDLER.length - 1);
-  const open = masked.indexOf("{", params);
-  // Searches read the masked body (offsets kept), so a commented-out call
-  // never counts as one.
-  const handler = masked.slice(open, matchBrace(masked, open));
-  const focus = handler.indexOf("host?.focus(");
-  const flip = handler.indexOf("setHideWhitespace(false)");
-  if (focus < 0 || flip < 0 || focus > flip)
-    throw new Error("InlineDiff: the button focuses its host before the flip");
-  if (masked.split("setHideWhitespace(").length !== 2)
-    throw new Error("InlineDiff: only the shared handler flips the setting");
-  const close = matchBrace(masked, arm + WS_ARM.length - 1);
-  if (!masked.slice(arm, close).includes(PASSES_HANDLER))
-    throw new Error(
-      "InlineDiff: the whitespace-only arm's button must use the shared handler",
-    );
-  const last = masked.slice(once(body, "const note =\n"));
-  if (!last.includes("<GitDiffView") || !last.includes(PASSES_HANDLER))
-    throw new Error(
-      "InlineDiff: the diff arm's hidden note must use the shared handler",
-    );
-}
-
-test("the transcript's whitespace-only arm: ahead of the empty arm, focus first", () => {
-  const text = source(TRANSCRIPT);
-  pinInlineDiffArm(text);
-  const wsStart = once(text, `  ${WS_ARM}`);
-  const empty = `  ${EMPTY_ARM}\n    return shell(<InlineNote>No changes to show.</InlineNote>);\n  }\n`;
-  const emptyAt = once(text, empty);
-  const wsArm = text.slice(wsStart, emptyAt);
-  assert.throws(
-    () => pinInlineDiffArm(swap(text, wsArm + empty, empty + wsArm)),
-    /must precede the empty arm/,
-  );
-  assert.throws(
-    () =>
-      pinInlineDiffArm(
-        swap(text, "    host?.focus({ preventScroll: true });\n", ""),
-      ),
-    /focuses its host before the flip/,
-  );
-  // A commented-out call is no call: every search reads the masked body.
-  for (const line of [
-    "    host?.focus({ preventScroll: true });\n",
-    "    setHideWhitespace(false);\n  };\n",
-  ]) {
-    assert.throws(
-      () => pinInlineDiffArm(swap(text, line, `    // ${line.trimStart()}`)),
-      /focuses its host before the flip/,
-    );
-  }
-  const wsPass = text.indexOf(PASSES_HANDLER, wsStart);
-  assert.ok(wsPass > wsStart && wsPass < emptyAt, "the arm passes the handler");
-  const unpass = (i, kept = "") =>
-    `${text.slice(0, i)}onClick={() => {}}${kept}${text.slice(i + PASSES_HANDLER.length)}`;
-  for (const kept of ["", ` /* ${PASSES_HANDLER} */`]) {
-    assert.throws(
-      () => pinInlineDiffArm(unpass(wsPass, kept)),
-      /whitespace-only arm's button must use the shared handler/,
-    );
-    assert.throws(
-      () => pinInlineDiffArm(unpass(text.lastIndexOf(PASSES_HANDLER), kept)),
-      /hidden note must use the shared handler/,
-    );
-  }
-  assert.throws(
-    () =>
-      pinInlineDiffArm(
-        swap(
-          text,
-          '{WHITESPACE_HIDDEN_NOTE}{" "}\n',
-          '{WHITESPACE_HIDDEN_NOTE}{" "}\n        <button onClick={() => setHideWhitespace(false)} />\n',
-        ),
-      ),
-    /only the shared handler flips the setting/,
+    "the range diff's callback drops its flag",
   );
 });
 
@@ -1601,7 +1508,6 @@ const SETTING_READERS = [
   VIEWER,
   FORGE_WS_HOOK,
   "src/features/pulls/PrCommitDetail.tsx",
-  "src/features/sessions/WorktreeChangesView.tsx",
   "src/lib/git/queries/compare.ts",
   "src/lib/git/queries/history.ts",
   "src/lib/git/queries/stashes.ts",

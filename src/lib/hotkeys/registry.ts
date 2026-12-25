@@ -502,6 +502,24 @@ export const ACTIONS = [
     defaultBinding: "mod+shift+g",
   },
   {
+    id: "view-branch-on-forge",
+    label: "View current branch on GitHub/GitLab/Bitbucket",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "view-commit-on-forge",
+    label: "View commit on GitHub/GitLab/Bitbucket",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "compare-on-forge",
+    label: "Compare on GitHub/GitLab/Bitbucket",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
     id: "star-repository",
     label: "Star or unstar repository",
     category: "Repository",
@@ -1210,6 +1228,14 @@ export const ACTIONS = [
     defaultBinding: null,
   },
   {
+    id: "switch-image-view",
+    label: "Switch image view",
+    category: "Changes",
+    // Palette-only: live only while an image diff draws both versions, whose
+    // view switcher is then on screen.
+    defaultBinding: null,
+  },
+  {
     id: "open-changed-file",
     label: "Open changed file",
     category: "Changes",
@@ -1242,6 +1268,25 @@ export const ACTIONS = [
     category: "Agent",
     defaultBinding: null,
   },
+  // These two stand in for the one above while the session has several commits.
+  {
+    id: "agent-keep-one-commit",
+    label: "Keep agent session as one commit",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-keep-all-commits",
+    label: "Keep agent session with all its commits",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-keep-discard-others",
+    label: "Keep agent session and discard the others",
+    category: "Agent",
+    defaultBinding: null,
+  },
   {
     id: "agent-discard-session",
     label: "Discard agent session",
@@ -1268,7 +1313,7 @@ export const ACTIONS = [
   },
   {
     id: "agent-toggle-view",
-    label: "Toggle conversation / changes",
+    label: "Show or hide a session's changes",
     category: "Agent",
     defaultBinding: null,
   },
@@ -1289,7 +1334,121 @@ export const ACTIONS = [
   },
   {
     id: "agent-toggle-list-tab",
-    label: "Toggle active / kept sessions",
+    label: "Show or hide earlier sessions",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-stop-session",
+    label: "Stop the agent",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-continue-session",
+    label: "Continue the interrupted turn",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-pin-session",
+    label: "Pin or unpin the session",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-snooze-session",
+    label: "Snooze the session until it needs you",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-settle-session",
+    label: "Move the session to Earlier",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-mark-unread",
+    label: "Mark the session as unread",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-focus-composer",
+    label: "Focus the message box",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-jump-latest",
+    label: "Jump to the latest message",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-toggle-subagents",
+    label: "Show or hide subagents",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-side-chat",
+    label: "Ask in a side chat",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-set-goal",
+    label: "Set a goal for the session",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-stop-goal",
+    label: "Stop the goal",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-allow-once",
+    label: "Allow once",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-allow-session",
+    label: "Allow for this session",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-decline-request",
+    label: "Decline the request",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-comment-lines",
+    label: "Comment on a line",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-scope-turn",
+    label: "Show this turn's changes",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-scope-session",
+    label: "Show the whole session's changes",
+    category: "Agent",
+    defaultBinding: null,
+  },
+  {
+    id: "agent-open-changed-file",
+    label: "Open the session's changed file",
     category: "Agent",
     defaultBinding: null,
   },
@@ -1637,8 +1796,8 @@ export const ACTIONS = [
     id: "toggle-editor-expand",
     label: "Expand or collapse the description editor",
     category: "Navigation",
-    // Answered only by a dialog hosting a long-form description editor
-    // (useExpandableEditor), from its DialogContent keydown.
+    // Answered only by a dialog that calls `useExpandableEditor`, from its
+    // DialogContent keydown.
     defaultBinding: "mod+shift+e",
   },
 ] as const satisfies readonly ActionDef[];

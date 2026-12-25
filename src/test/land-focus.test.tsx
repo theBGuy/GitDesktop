@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Terminal } from "@xterm/xterm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { keepFocusInView, landFocus } from "@/components/confirm-swap-focus";
 
@@ -12,6 +13,42 @@ afterEach(() => {
 const prevented = (el: HTMLElement, key: string, repeat: boolean) =>
   !fireEvent.keyDown(el, { key, repeat });
 
+/** The listeners added to `els` from now on and not yet removed. */
+function liveListeners(...els: HTMLElement[]) {
+  const live: { el: HTMLElement; type: string; fn: unknown; opt: unknown }[] =
+    [];
+  for (const el of els) {
+    const add = el.addEventListener.bind(el);
+    const remove = el.removeEventListener.bind(el);
+    vi.spyOn(el, "addEventListener").mockImplementation((type, fn, opt) => {
+      live.push({ el, type, fn, opt });
+      add(type, fn, opt);
+    });
+    vi.spyOn(el, "removeEventListener").mockImplementation((type, fn, opt) => {
+      const at = live.findIndex(
+        (l) => l.el === el && l.type === type && l.fn === fn && l.opt === opt,
+      );
+      if (at >= 0) live.splice(at, 1);
+      remove(type, fn, opt);
+    });
+  }
+  return live;
+}
+
+/** The keydowns `at` hears from now on, a repeated one marked as held. */
+function hearKeys(at: HTMLElement | Document, capture: boolean) {
+  const heard: string[] = [];
+  const hear = (e: Event) => {
+    if (e instanceof KeyboardEvent)
+      heard.push(`${e.key}${e.repeat ? " held" : ""}`);
+  };
+  at.addEventListener("keydown", hear, capture);
+  return {
+    heard,
+    stop: () => at.removeEventListener("keydown", hear, capture),
+  };
+}
+
 function Buttons({ onPress }: { onPress: () => void }) {
   return (
     <>
@@ -21,6 +58,14 @@ function Buttons({ onPress }: { onPress: () => void }) {
       <button type="button">Elsewhere</button>
     </>
   );
+}
+
+/** Two buttons React doesn't own, so a test can remove or move one. */
+function boxOfTwo() {
+  const box = render(<div data-testid="box" />).getByTestId("box");
+  const first = box.appendChild(document.createElement("button"));
+  const second = box.appendChild(document.createElement("button"));
+  return { box, first, second };
 }
 
 describe("landFocus", () => {
@@ -81,6 +126,34 @@ describe("landFocus", () => {
     expect(prevented(target, "Enter", true)).toBe(false);
   });
 
+  it("keeps a held Enter from handlers that act on the key itself, until a fresh one", () => {
+    const heard: string[] = [];
+    const hear = (at: string) => (e: { repeat: boolean; key: string }) =>
+      heard.push(`${at} ${e.key}${e.repeat ? " held" : ""}`);
+    render(
+      <div onKeyDown={hear("wrapper")}>
+        <button type="button" onKeyDown={hear("target")}>
+          Target
+        </button>
+      </div>,
+    );
+    const target = screen.getByRole("button", { name: "Target" });
+    landFocus(target);
+    fireEvent.keyDown(target, { key: "Enter", repeat: true });
+    expect(heard).toEqual([]);
+    fireEvent.keyDown(target, { key: "ArrowDown", repeat: true });
+    fireEvent.keyDown(target, { key: "Enter" });
+    fireEvent.keyDown(target, { key: "Enter", repeat: true });
+    expect(heard).toEqual([
+      "target ArrowDown held",
+      "wrapper ArrowDown held",
+      "target Enter",
+      "wrapper Enter",
+      "target Enter held",
+      "wrapper Enter held",
+    ]);
+  });
+
   it("lets a held key other than Enter through, and a fresh one ends the guard", () => {
     render(<Buttons onPress={() => undefined} />);
     const target = screen.getByRole("button", { name: "Target" });
@@ -110,31 +183,128 @@ describe("landFocus", () => {
     expect(prevented(target, "Enter", true)).toBe(false);
   });
 
+  it("keeps a held Enter from a capture listener the landing already had, until a fresh one", () => {
+    render(<Buttons onPress={() => undefined} />);
+    const target = screen.getByRole("button", { name: "Target" });
+    const { heard } = hearKeys(target, true);
+    landFocus(target);
+    fireEvent.keyDown(target, { key: "Enter", repeat: true });
+    expect(heard).toEqual([]);
+    fireEvent.keyDown(target, { key: "Enter" });
+    fireEvent.keyDown(target, { key: "Enter", repeat: true });
+    expect(heard).toEqual(["Enter", "Enter held"]);
+  });
+
+  it("sends a landed terminal the next fresh Enter, and no held one", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    const terminal = new Terminal();
+    try {
+      terminal.open(host);
+      const sent: string[] = [];
+      terminal.onData((data) => sent.push(data));
+      const input = terminal.textarea as HTMLElement;
+      const enter = { key: "Enter", keyCode: 13 };
+      expect(landFocus(input)).toBe(true);
+      fireEvent.keyDown(input, { ...enter, repeat: true });
+      expect(sent).toEqual([]);
+      fireEvent.keyDown(input, enter);
+      expect(sent).toEqual(["\r"]);
+    } finally {
+      terminal.dispose();
+      host.remove();
+    }
+  });
+
+  it("leaves a held Enter to a capture listener on the document", () => {
+    render(<Buttons onPress={() => undefined} />);
+    const target = screen.getByRole("button", { name: "Target" });
+    const { heard, stop } = hearKeys(document, true);
+    landFocus(target);
+    fireEvent.keyDown(target, { key: "Enter", repeat: true });
+    stop();
+    expect(heard).toEqual(["Enter held"]);
+  });
+
+  it("leaves a sibling focused afterwards its own held Enter", () => {
+    render(<Buttons onPress={() => undefined} />);
+    const target = screen.getByRole("button", { name: "Target" });
+    const sibling = screen.getByRole("button", { name: "Elsewhere" });
+    const { heard } = hearKeys(sibling, false);
+    landFocus(target);
+    sibling.focus();
+    expect(prevented(sibling, "Enter", true)).toBe(false);
+    expect(heard).toEqual(["Enter held"]);
+  });
+
+  it("ends the guard of a landing removed without a focusout at the next key under its parent", () => {
+    const { box, first, second } = boxOfTwo();
+    const live = liveListeners(first, box);
+    landFocus(first);
+    first.remove();
+    // Still there, so the key below is what ends it.
+    expect(live.length).toBeGreaterThan(0);
+    expect(prevented(second, "Enter", true)).toBe(false);
+    expect(live).toEqual([]);
+  });
+
+  it("guards two landings under one parent each for itself", () => {
+    const { box, first, second } = boxOfTwo();
+    const live = liveListeners(first, second, box);
+    landFocus(first);
+    const perGuard = live.length;
+    // Leaving with no focusout keeps the first's guard beside the second's.
+    first.remove();
+    landFocus(second);
+    expect(live).toHaveLength(2 * perGuard);
+    expect(prevented(second, "Enter", true)).toBe(true);
+    // The first's guard ended there, and the second's is still in place.
+    expect(live).toHaveLength(perGuard);
+    expect(prevented(second, "Enter", true)).toBe(true);
+    box.prepend(first);
+    landFocus(first);
+    expect(prevented(first, "Enter", true)).toBe(true);
+    expect(prevented(second, "Enter", true)).toBe(false);
+  });
+
+  it("guards a landing that has no parent element", () => {
+    const root = document.documentElement;
+    root.tabIndex = -1;
+    try {
+      expect(root.parentElement).toBeNull();
+      expect(landFocus(root)).toBe(true);
+      expect(prevented(root, "Enter", true)).toBe(true);
+      expect(prevented(root, "Enter", false)).toBe(false);
+      expect(prevented(root, "Enter", true)).toBe(false);
+    } finally {
+      root.removeAttribute("tabindex");
+    }
+  });
+
   it("leaves no listener behind, a re-landing replacing the first guard", () => {
     render(<Buttons onPress={() => undefined} />);
     const target = screen.getByRole("button", { name: "Target" });
-    const live = new Set<unknown>();
-    const add = target.addEventListener.bind(target);
-    const remove = target.removeEventListener.bind(target);
-    vi.spyOn(target, "addEventListener").mockImplementation((type, fn, opt) => {
-      live.add(`${type}:${String(opt)}:${String(fn)}`);
-      live.add(fn);
-      add(type, fn, opt);
-    });
-    vi.spyOn(target, "removeEventListener").mockImplementation(
-      (type, fn, opt) => {
-        live.delete(`${type}:${String(opt)}:${String(fn)}`);
-        live.delete(fn);
-        remove(type, fn, opt);
-      },
-    );
+    const live = liveListeners(target, target.parentElement as HTMLElement);
     landFocus(target);
-    expect(live.size).toBeGreaterThan(0);
-    const first = new Set([...live].filter((x) => typeof x === "function"));
+    const first = live.map((l) => l.fn);
+    expect(first.length).toBeGreaterThan(0);
     landFocus(target);
-    for (const fn of first) expect(live.has(fn)).toBe(false);
+    expect(live).toHaveLength(first.length);
+    for (const l of live) expect(first).not.toContain(l.fn);
     fireEvent.keyDown(target, { key: "x", repeat: false });
-    expect(live.size).toBe(0);
+    expect(live).toEqual([]);
+  });
+
+  it("clears a guard from the old parent when its landing moved and landed again", () => {
+    const { box, first } = boxOfTwo();
+    const other = box.appendChild(document.createElement("div"));
+    const live = liveListeners(first, box, other);
+    landFocus(first);
+    other.append(first);
+    landFocus(first);
+    expect(prevented(first, "Enter", true)).toBe(true);
+    expect(live.filter((l) => l.el === box)).toEqual([]);
+    fireEvent.keyDown(first, { key: "x" });
+    expect(live).toEqual([]);
   });
 });
 

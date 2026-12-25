@@ -16,10 +16,13 @@ import {
 import { isDirtyTreeRefusal } from "@/lib/error-summary";
 import { shouldRetryQuery } from "@/lib/forge-backoff";
 import { isWindows } from "@/lib/hotkeys/binding";
+import { isInsideFolder } from "@/lib/path-tree";
 import { type AppError, isAppError } from "@/lib/tauri/invoke";
 import * as api from "../api";
-import { peekRepoIdentity } from "../repo-identity";
+import { normPath } from "../path";
+import { peekRepoIdentity, repoIdentityUnmemoized } from "../repo-identity";
 import type { RebasePin } from "../types";
+import { listUserWorktrees } from "../worktree";
 import {
   invalidateKeyHealingStraddles,
   keepPreviousDataForKeyAxes,
@@ -202,6 +205,7 @@ export type UpstreamUpdateOutcome =
 export function useUpdateFromUpstream(repo: string) {
   return useRepoMutation<void, UpstreamUpdateOutcome>(repo, async () => {
     await api.gitFetchRemote(repo, "upstream");
+    await api.gitFastForwardBehind(repo);
     const branch = await api.gitRemoteDefaultBranch(repo, "upstream");
     const ref = `upstream/${branch}`;
     // Strategy-free preview: only used to short-circuit the already-current
@@ -606,9 +610,10 @@ type SubmoduleRemoveAnswer =
   | { outcome: Awaited<ReturnType<typeof api.gitSubmoduleRemove>> }
   | { error: AppError };
 
-/** The answer `git_submodule_remove_core` (manage.rs) is certain to give an
+/** An answer `git_submodule_remove_core` (manage.rs) is certain to give an
  *  unforced remove of `path`, in its own words, from four reads run together
- *  and judged in its check order: unmerged paths, an operation in progress
+ *  and judged in its check order, up to the worktree check that
+ *  {@link worktreeInsideRefusal} predicts: unmerged paths, an operation in progress
  *  (merge, rebase, cherry-pick, revert), a `.gitmodules` with unstaged changes
  *  or untracked, a path the list doesn't hold, then a readable checkout whose
  *  HEAD is off the index gitlink or with any inner status row (its
@@ -673,6 +678,49 @@ async function certainSubmoduleRemoveAnswer(
     : null;
 }
 
+/** `refuse_worktrees_inside`'s sentence (manage.rs);
+ *  scripts/submodule-refusal-mirror.test.mjs pins the two equal. */
+const worktreeInsideMessage = (at: string) =>
+  `Can't remove the submodule while a worktree is inside its folder — remove the worktree at ${at} first.`;
+
+/** The backend's refusal, forced or not, of a submodule whose worktree list names a
+ *  linked worktree inside `folder`, the submodule's own. Null on doubt: the backend
+ *  walks the folder itself, so a worktree missed here is still refused there. Letter
+ *  case folds on Windows only, since elsewhere "x" and "X" can be two folders. One moved
+ *  away behind a symlink is refused on purpose, though the backend's walk follows no link:
+ *  git deletes the link, and the next prune drops that worktree's record, so what was moved
+ *  stops being a repository (measured, git 2.47.3 on Linux). */
+async function worktreeInsideRefusal(folder: string): Promise<AppError | null> {
+  const key = (p: string) => (isWindows ? normPath(p) : p);
+  const root = key(folder);
+  try {
+    const rows = await listUserWorktrees(folder, { prune: false });
+    for (const { path, isMain, lastActivityMs } of rows) {
+      const at = key(path);
+      if (isMain || !isInsideFolder(at, root)) continue;
+      // The backend enters no `.git` folder.
+      if (at.slice(root.length).split("/").includes(".git")) continue;
+      // The list drops prunable rows but keeps a locked one whose folder is gone, which
+      // has no activity to read.
+      if (lastActivityMs === null) continue;
+      // It also goes on naming a folder that another repository has taken over.
+      const [there, own] = await Promise.all([
+        repoIdentityUnmemoized(path),
+        repoIdentityUnmemoized(folder),
+      ]);
+      if (key(there) !== key(own)) continue;
+      const shown = isWindows ? path.replaceAll("/", "\\") : path;
+      return {
+        kind: "invalidArgument",
+        message: `invalid argument: ${worktreeInsideMessage(shown)}`,
+      };
+    }
+  } catch {
+    // An unread list or identity decides nothing.
+  }
+  return null;
+}
+
 /** Resolves to the removal's outcome — callers must read it: a `refusedDirty`
  *  or `refusedUnreadable` result mutated nothing and is not an error. A
  *  `refusedEmbedded` result is no error either: nothing was deleted and the
@@ -688,18 +736,20 @@ export function useRemoveSubmodule(repo: string) {
       deleteModuleData: boolean;
       deleteEmbeddedRepo: boolean;
     }) => {
-      // An unforced remove the backend is certain to refuse never runs and
-      // stops nothing: the predicted refusal answers it in the backend's words,
-      // so a wrong prediction costs a prompt, never a deletion while something
-      // runs in the folder. A forced remove, or any doubt, stops what runs there
-      // first, even where the backend then refuses (a needless stop); a refusal
-      // deleted nothing, so its stopped runs stay listed.
+      // A remove predicted to be refused never runs and stops nothing: the
+      // prediction answers it in the backend's words, so a wrong one costs a
+      // prompt, never a deletion while something runs in the folder. For a forced
+      // remove only a worktree inside the folder is predicted. Any other, and any
+      // doubt, stops what runs there first, even where the backend then refuses (a
+      // needless stop); a refusal deleted nothing, so its stopped runs stay listed.
       if (!args.force) {
         const answer = await certainSubmoduleRemoveAnswer(repo, args.path);
         if (answer && "error" in answer) throw answer.error;
         if (answer) return answer.outcome;
       }
       const folder = submoduleFolder(repo, args.path);
+      const worktreeInside = await worktreeInsideRefusal(folder);
+      if (worktreeInside) throw worktreeInside;
       const release = await releaseFolder(folder);
       try {
         const outcome = await api.gitSubmoduleRemove(

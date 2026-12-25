@@ -246,6 +246,22 @@ test("a resolve merge names its PR but no lens", () => {
   assert.equal(isPendingFor(writes, "resolve-merge", 8, "origin"), false);
 });
 
+test("a resolve's finish holds its own PR in its own lens", () => {
+  const writes = [
+    write("finish-resolve", {
+      number: 7,
+      lens: "origin",
+      head: "feat",
+      worktreePath: "C:/wt",
+      worktreeId: "wt",
+    }),
+  ];
+  assert.equal(isPendingFor(writes, "finish-resolve", 7, "origin"), true);
+  assert.equal(isPendingFor(writes, "finish-resolve", 7, "upstream"), false);
+  assert.equal(isPendingFor(writes, "finish-resolve", 8, "origin"), false);
+  assert.equal(isPendingFor(writes, "abort-resolve", 7, "origin"), false);
+});
+
 test("a repo-wide hold finds a pending write of its kind, whatever it targets", () => {
   const writes = [
     write("close", { number: 7, lens: "origin" }),

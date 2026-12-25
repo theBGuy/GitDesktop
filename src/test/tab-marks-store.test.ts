@@ -154,6 +154,22 @@ describe("tab marks", () => {
 });
 
 describe("tab boundaries", () => {
+  it("a tab moved off its Git folder keeps its mark and boundary", async () => {
+    const git = "c:/repos/proj/.bare";
+    const checkout = "C:/repos/proj/main";
+    h.disk.set("tabs", [A, { identity: git, path: git, name: ".bare" }]);
+    h.identity.set(checkout, git);
+    const { store, marks } = await setup();
+    const boundary = { at: 5, ackedRuns: new Set([1]) };
+    marks.ensureTabBoundary(git, boundary);
+    marks.setTabMark(git, yes, MARK);
+    await store.healRepoTab({ path: checkout, name: "main" });
+    expect(marks.getTabBoundary(git)).toEqual(boundary);
+    const view = renderHook(() => marks.useTabMarks());
+    expect(view.result.current.get(git)).toEqual(MARK);
+    expect(store.getRepoTabs()[1]?.path).toBe(checkout);
+  });
+
   it("ensureTabBoundary sets once; moveTabBoundary replaces", async () => {
     const { marks } = await setup();
     const view = renderHook(() => marks.useTabBoundary("c:/repos/alpha/.git"));
