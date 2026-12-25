@@ -1771,6 +1771,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `useTimelineReferences(repoPath)`; a chip opens in the app only through its
   `onOpenRef`, else on GitHub through `githubReferenceUrl`, and one with no url
   on the viewed host stays plain text.
+- **Issue rows from another repository** — on a parent, sub-issue, dependency,
+  linked pull request or GitLab related issue, `repo` is `""` when the backend
+  guarantees the item is in the repository the read was made for, else the
+  other repository's full path. `OtherRepoLink`
+  (`src/features/issues/OtherRepoLink.tsx`) is the one arm for the second kind:
+  it opens the item in the browser through `forgeReferenceUrl`, and stays plain
+  text when the item's url isn't on the viewed forge. A number from such a row
+  is never passed alone to a navigator, an exclude set (`viewedRepoNumbers`
+  builds those) or a write (a dependency write carries `targetUrl`).
 - **Force/retry threading** — a re-run or retry carries its force/trigger
   marker end-to-end; downstream code distinguishing "original vs re-run" reads
   the marker, never infers from timing.

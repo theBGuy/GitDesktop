@@ -3417,7 +3417,8 @@ locks, duplicates, and same-project mentions.
 - **Sub-issues** — break an issue into a parent/child checklist with completion tracking.
 - **Dependencies** — link issues as blocked-by / blocking.
 - **Development** — see linked PRs and branches, and **create a branch** wired to the
-  issue.
+  issue. A parent, sub-issue, dependency, or linked pull request from another repository
+  shows that repository's name and opens on GitHub in your browser.
 - **Projects** — chips in the side rail show which **GitHub Projects** the issue belongs to,
   and a picker links or unlinks it across the repository's projects and the owner's; your
   changes apply when the picker closes. The **Create issue** dialog carries a **Projects**
@@ -3489,7 +3490,8 @@ past its date reads "Past due"), a **confidential** toggle (hides the issue from
 non-members), **time tracking** (type an **estimate** like \`3h\`, log **spent** time
 like \`45m\` or subtract with \`-15m\`, with a progress bar and an "over" note when
 spent exceeds the estimate), and **related issues** (link other issues in this project,
-with an inline picker; open one from the rail or unlink it). The **More actions** menu works too: **lock / unlock** the conversation (GitLab
+with an inline picker; open one from the rail or unlink it). A related issue from another
+project shows that project's name and opens on GitLab in your browser. The **More actions** menu works too: **lock / unlock** the conversation (GitLab
 locks without a reason, so there's no reason submenu), **duplicate** the issue, **move**
 it to another project you have access to (the original closes with a "moved" marker),
 and **delete** it (Owner-only). **Creating issues** works too — the New menu (or

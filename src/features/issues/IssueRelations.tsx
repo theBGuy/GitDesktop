@@ -32,6 +32,7 @@ import {
 } from "@/features/conversations/remote-section-state";
 import { clipTitleFromText } from "@/lib/clip-title";
 import {
+  type IssueWriteVars,
   pendingIssueWrite,
   useAddSubIssue,
   useIssueDependencies,
@@ -53,6 +54,24 @@ import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { CreateIssueDialog } from "./CreateIssueDialog";
 import { issuePickerStatus } from "./issue-picker-status";
+import { OtherRepoLink } from "./OtherRepoLink";
+
+/** The numbers among `items` that name an issue of the viewed repository, for an
+ *  Add picker to exclude: another repository's #N says nothing about this one's. */
+export function viewedRepoNumbers(
+  items: readonly Pick<RelatedIssue, "number" | "repo">[],
+): number[] {
+  return items.filter((i) => i.repo === "").map((i) => i.number);
+}
+
+/** How a dependency write addresses a listed issue. The number alone would name
+ *  this repository's issue, so another repository's goes by url. */
+function dependencyTarget(issue: RelatedIssue) {
+  return {
+    target: issue.number,
+    targetUrl: issue.repo === "" ? null : issue.url,
+  };
+}
 
 /** Open/closed glyph for a related issue, so state isn't conveyed by text alone. */
 export function StateIcon({ state }: { state: string }) {
@@ -159,18 +178,24 @@ export function rowPending(
     : undefined;
 }
 
-/** A clickable related-issue row with an always-visible remove button. Callers
- *  that pass `pending` get it held while their unlink is in flight or parked, so
- *  a slow one can't double-fire; it spins only while the write runs, since a
- *  parked one isn't working. */
+/** A clickable related-issue row with an always-visible remove button. An issue of
+ *  another repository opens in the browser and never reaches `onOpen`. Callers
+ *  that pass `pending` get the remove held while their unlink is in flight or
+ *  parked, so a slow one can't double-fire; it spins only while the write runs. */
 export function RelatedRow({
+  repoPath,
   issue,
+  viewedUrl,
   onOpen,
   onRemove,
   pending,
   removeDisabledReason,
 }: {
+  repoPath: string;
   issue: RelatedIssue;
+  /** The web address of the issue on screen, which vouches for another project's
+   *  link on the same origin. GitLab only; the GitHub sections leave it out. */
+  viewedUrl?: string;
   onOpen: (n: number) => void;
   onRemove: () => void;
   /** Set while this row's own remove is pending. */
@@ -181,22 +206,45 @@ export function RelatedRow({
    *  visible but disabled. */
   removeDisabledReason?: string;
 }) {
+  const otherRepo = issue.repo !== "";
   return (
-    <div className="flex items-center gap-1.5 text-xs">
-      <StateIcon state={issue.state} />
-      <button
-        type="button"
-        onClick={() => onOpen(issue.number)}
-        className="min-w-0 flex-1 cursor-pointer truncate text-left hover:underline"
-        title={`#${issue.number} ${issue.title}`}
-      >
-        <span className="text-muted-foreground">#{issue.number}</span>{" "}
-        {issue.title}
-      </button>
+    <div
+      className={cn(
+        "flex gap-1.5 text-xs",
+        // Another repository's row can take two lines; Remove stays by the first.
+        otherRepo ? "items-start" : "items-center",
+      )}
+    >
+      {otherRepo ? (
+        <OtherRepoLink
+          repoPath={repoPath}
+          repo={issue.repo}
+          refText={`#${issue.number}`}
+          title={issue.title}
+          url={issue.url}
+          viewedUrl={viewedUrl}
+          lead={<StateIcon state={issue.state} />}
+          // Makes the first line as tall as Remove, like a viewed row.
+          className="flex-1 py-1"
+        />
+      ) : (
+        <>
+          <StateIcon state={issue.state} />
+          <button
+            type="button"
+            onClick={() => onOpen(issue.number)}
+            className="min-w-0 flex-1 cursor-pointer truncate text-left hover:underline"
+            title={`#${issue.number} ${issue.title}`}
+          >
+            <span className="text-muted-foreground">#{issue.number}</span>{" "}
+            {issue.title}
+          </button>
+        </>
+      )}
       <DisabledReasonButton
         variant="ghost"
         size="icon-xs"
-        aria-label={`Remove #${issue.number}`}
+        aria-label={`Remove ${issue.repo}#${issue.number}`}
         disabled={pending !== undefined || !!removeDisabledReason}
         reason={removeDisabledReason ?? pending?.reason}
         // Full opacity only for the running spinner.
@@ -215,6 +263,7 @@ export function RelatedRow({
 /** A labelled dependency list (Blocked by / Blocking). `removing` reports a row's
  *  pending unlink, if any, so its remove button can show pending + hold. */
 function RelationList({
+  repoPath,
   label,
   items,
   onOpen,
@@ -222,11 +271,12 @@ function RelationList({
   removing,
   removeDisabledReason,
 }: {
+  repoPath: string;
   label: string;
   items: RelatedIssue[];
   onOpen: (n: number) => void;
-  onRemove: (target: number) => void;
-  removing: (target: number) => RowPending | undefined;
+  onRemove: (issue: RelatedIssue) => void;
+  removing: (issue: RelatedIssue) => RowPending | undefined;
   /** Set when the viewer may not edit dependencies: each row's remove stays
    *  visible but disabled, with this text as its hint. */
   removeDisabledReason?: string;
@@ -237,10 +287,11 @@ function RelationList({
       {items.map((it) => (
         <RelatedRow
           key={it.id}
+          repoPath={repoPath}
           issue={it}
           onOpen={onOpen}
-          onRemove={() => onRemove(it.number)}
-          pending={removing(it.number)}
+          onRemove={() => onRemove(it)}
+          pending={removing(it)}
           removeDisabledReason={removeDisabledReason}
         />
       ))}
@@ -432,8 +483,7 @@ export function IssueSubIssues({
     (data ? undefined : sectionReadReason(relations, "sub-issues"));
   const exclude = new Set<number>([
     number,
-    ...(parent ? [parent.number] : []),
-    ...subIssues.map((s) => s.number),
+    ...viewedRepoNumbers(parent ? [parent, ...subIssues] : subIssues),
   ]);
 
   function open(n: number) {
@@ -462,7 +512,25 @@ export function IssueSubIssues({
       tabIndex={-1}
       className="space-y-2 border-y py-3 outline-none"
     >
-      {parent && (
+      {parent && parent.repo !== "" && (
+        <OtherRepoLink
+          repoPath={repoPath}
+          repo={parent.repo}
+          refText={`#${parent.number}`}
+          title={parent.title}
+          url={parent.url}
+          lead={
+            <>
+              <ArrowBendUpLeftIcon className="size-3.5 shrink-0" />
+              <span>Parent</span>
+              <StateIcon state={parent.state} />
+            </>
+          }
+          breadcrumb
+          className="w-full"
+        />
+      )}
+      {parent && parent.repo === "" && (
         <button
           type="button"
           onClick={() => open(parent.number)}
@@ -530,6 +598,7 @@ export function IssueSubIssues({
         {subIssues.map((s) => (
           <RelatedRow
             key={s.id}
+            repoPath={repoPath}
             issue={s}
             onOpen={open}
             onRemove={() =>
@@ -618,11 +687,7 @@ export function IssueRelationships({
   // From the cache, so a write still pending survives this section's remount.
   const pendingWrites = usePendingIssueWrites(repoPath);
   const dependencyPending = (
-    match: (v: {
-      relation: IssueRelation;
-      target: number;
-      add: boolean;
-    }) => boolean,
+    match: (v: IssueWriteVars["dependency"]) => boolean,
     inFlight: string,
   ) =>
     rowPending(
@@ -637,11 +702,18 @@ export function IssueRelationships({
     (v) => v.add,
     "Adding the relationship…",
   )?.reason;
-  const removing = (relation: IssueRelation) => (target: number) =>
-    dependencyPending(
-      (v) => !v.add && v.relation === relation && v.target === target,
+  // Matched on the url too: two repositories' rows can share a number.
+  const removing = (relation: IssueRelation) => (issue: RelatedIssue) => {
+    const { target, targetUrl } = dependencyTarget(issue);
+    return dependencyPending(
+      (v) =>
+        !v.add &&
+        v.relation === relation &&
+        v.target === target &&
+        v.targetUrl === targetUrl,
       "Removing this relationship…",
     );
+  };
   // Any dependency write on this issue holds the picker, as before.
   const pickerPending =
     pendingIssueWrite(
@@ -659,11 +731,11 @@ export function IssueRelationships({
   const blocking = dependencies.data?.blocking ?? [];
   const excludeBlockedBy = new Set<number>([
     number,
-    ...blockedBy.map((i) => i.number),
+    ...viewedRepoNumbers(blockedBy),
   ]);
   const excludeBlocking = new Set<number>([
     number,
-    ...blocking.map((i) => i.number),
+    ...viewedRepoNumbers(blocking),
   ]);
 
   function open(n: number) {
@@ -671,15 +743,27 @@ export function IssueRelationships({
     selectIssueWithAlign({ kind: "remote", id: String(n) });
   }
 
-  function removeDependency(relation: IssueRelation, target: number) {
+  function removeDependency(relation: IssueRelation, issue: RelatedIssue) {
     void setDep
-      .mutateAsync({ number, relation, target, add: false })
+      .mutateAsync({
+        number,
+        relation,
+        ...dependencyTarget(issue),
+        add: false,
+      })
       .catch(onError);
   }
 
   async function addDependency(relation: IssueRelation, target: number) {
     try {
-      await setDep.mutateAsync({ number, relation, target, add: true });
+      // The picker lists only this repository's issues, so the number is enough.
+      await setDep.mutateAsync({
+        number,
+        relation,
+        target,
+        targetUrl: null,
+        add: true,
+      });
     } catch (e) {
       onError(e);
       return;
@@ -727,20 +811,22 @@ export function IssueRelationships({
 
       {blockedBy.length > 0 && (
         <RelationList
+          repoPath={repoPath}
           label="Blocked by"
           items={blockedBy}
           onOpen={open}
-          onRemove={(t) => removeDependency("blocked_by", t)}
+          onRemove={(issue) => removeDependency("blocked_by", issue)}
           removing={removing("blocked_by")}
           removeDisabledReason={disabledReason}
         />
       )}
       {blocking.length > 0 && (
         <RelationList
+          repoPath={repoPath}
           label="Blocking"
           items={blocking}
           onOpen={open}
-          onRemove={(t) => removeDependency("blocking", t)}
+          onRemove={(issue) => removeDependency("blocking", issue)}
           removing={removing("blocking")}
           removeDisabledReason={disabledReason}
         />

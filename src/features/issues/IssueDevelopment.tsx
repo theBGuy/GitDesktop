@@ -43,6 +43,7 @@ import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { SectionReadLine, sectionReadFailed } from "./IssueRelations";
+import { OtherRepoLink } from "./OtherRepoLink";
 
 /** GitHub's default linked-branch name: `<number>-<slugified title>`. */
 function defaultBranchName(number: number, title: string): string {
@@ -56,7 +57,8 @@ function defaultBranchName(number: number, title: string): string {
 
 /**
  * GitHub's issue "Development" section: the PRs that close/reference the issue
- * and the branches linked to it. Clicking a PR opens it in the Pulls tab.
+ * and the branches linked to it. Clicking a PR opens it in the Pulls tab, or in
+ * the browser when it belongs to another repository.
  * "Create a branch" makes a new remote branch linked to the issue; linking an
  * existing PR/branch has no public mutation, so it links out to GitHub. A
  * meta-sidebar section (shows an empty state rather than hiding).
@@ -209,18 +211,35 @@ export function IssueDevelopment({
       {prs.map((pr) => {
         // The linked-PR payload carries no draft flag.
         const { Icon, tone, word } = prPill(pr.state, false);
-        return (
+        const lead = (
+          <>
+            <Icon className={cn("size-3.5 shrink-0", tone)} />
+            {/* The glyph's state in words for a reader; the trailing space keeps
+                it from running into the number in the accessible name. */}
+            <span className="sr-only">{`${word} `}</span>
+          </>
+        );
+        // Keyed by url: pull requests of two repositories can share a number.
+        return pr.repo !== "" ? (
+          <OtherRepoLink
+            key={pr.url}
+            repoPath={repoPath}
+            repo={pr.repo}
+            refText={prRef(provider, pr.number)}
+            title={pr.title}
+            url={pr.url}
+            lead={lead}
+            className="w-full"
+          />
+        ) : (
           <button
-            key={pr.number}
+            key={pr.url}
             type="button"
             onClick={() => openLinkedPr(pr.number)}
             className="flex w-full cursor-pointer items-center gap-1.5 text-left text-xs hover:underline"
             title={`${prRef(provider, pr.number)} ${pr.title}`}
           >
-            <Icon className={cn("size-3.5 shrink-0", tone)} />
-            {/* The glyph's state in words for a reader; the trailing space keeps
-                it from running into the number in the accessible name. */}
-            <span className="sr-only">{`${word} `}</span>
+            {lead}
             <span className="text-muted-foreground">
               {prRef(provider, pr.number)}
             </span>

@@ -27,6 +27,9 @@ export interface GitLabLinkedIssue {
   /** "relates_to" (the only link type the app creates). */
   linkType: string;
   webUrl: string;
+  /** As {@link RelatedIssue.repo}, a nested project path or, for an epic, its
+   *  group's path. */
+  repo: string;
 }
 
 export interface IssueInfo {
@@ -71,6 +74,10 @@ export interface RelatedIssue {
   /** "OPEN" or "CLOSED". */
   state: string;
   url: string;
+  /** "" is the backend's guarantee that the item is in the repository the read
+   *  was made for; anything else is the other repository's full path, where
+   *  `number` means nothing in this one. */
+  repo: string;
 }
 
 /** An issue's parent and sub-issues, with the completion summary. */
@@ -97,6 +104,8 @@ export interface LinkedPr {
   /** "OPEN", "CLOSED", or "MERGED". */
   state: string;
   url: string;
+  /** As {@link RelatedIssue.repo}. */
+  repo: string;
 }
 
 /** An issue's "Development" links: closing PRs + linked branches. */

@@ -19,6 +19,7 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
           title: "Fix login",
           state: "OPEN",
           url: "https://example.test/12",
+          repo: "",
         },
       ],
       branches: [],
