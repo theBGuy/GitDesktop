@@ -38,7 +38,6 @@ import { SPLIT_MIN_CONTAINER_PX } from "@/features/diff/split-threshold";
 import { PrFilesPane, prFilesEntity } from "@/features/pulls/RemotePrViewParts";
 import { ReviewComposer } from "@/features/pulls/ReviewComposer";
 import { TabPanel } from "@/features/repository/TabPanel";
-import { AgentTranscript } from "@/features/sessions/AgentTranscript";
 import {
   type FileBytes,
   forgeStatus,
@@ -47,7 +46,6 @@ import {
   gitDiffFile,
   gitFileBase64,
   gitObjectsPresent,
-  gitSessionFileDiff,
   gitStatus,
 } from "@/lib/git/api";
 import type {
@@ -71,7 +69,6 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitDiffFile: vi.fn(),
   gitFileBase64: vi.fn(),
   gitObjectsPresent: vi.fn(),
-  gitSessionFileDiff: vi.fn(),
   gitStatus: vi.fn(),
 }));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -167,7 +164,6 @@ beforeEach(() => {
   });
   vi.mocked(loadSettings).mockImplementation(async () => stored);
   vi.mocked(gitDiffFile).mockResolvedValue(DIFF);
-  vi.mocked(gitSessionFileDiff).mockResolvedValue(DIFF);
   vi.mocked(gitBlobSizes).mockResolvedValue({ oldSize: null, newSize: 7 });
   vi.mocked(gitObjectsPresent).mockResolvedValue(false);
   vi.mocked(gitApplyPartial).mockResolvedValue(undefined);
@@ -795,26 +791,6 @@ describe("a pull request's Files pane in a tab hidden and shown again", () => {
       expect(await words()).toBeInTheDocument();
       await expectFlips(layout);
       expect(await words()).toBeInTheDocument();
-    },
-  );
-});
-
-describe("an agent session's step diff in a tab hidden and shown again", () => {
-  it.each(LAYOUTS)(
-    "%s: keeps its rows, then switches layout",
-    async (layout) => {
-      const user = userEvent.setup();
-      const tab = await open(
-        <AgentTranscript
-          segments={[{ type: "tool", tool: "edit", target: `${REPO}/${PATH}` }]}
-          baseDir={REPO}
-          editDiffBase="b"
-        />,
-        layout,
-        () => user.click(screen.getByRole("button", { expanded: false })),
-      );
-      await expectSurvives(tab);
-      await expectFlips(layout);
     },
   );
 });

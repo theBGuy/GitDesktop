@@ -2429,12 +2429,13 @@ review comment on a pull request's **Files** tab, a Bitbucket pull request task 
 worklog edit ask on {{key:escape}} or **Cancel**; editing a comment you've posted or a
 pending review comment, a reply in a review thread or a discussion{{ai}}, and a trim of a
 previous AI review{{/ai}} ask on **Cancel**. Choosing another task's **Edit…**, another
-comment's **Reply** or a **+** that starts another line comment{{ai}}, opening another
-previous review over a trim, or pressing **Set up AI to generate** in the task
-dialog{{/ai}} while one holds unsaved text asks too, and after **Discard** it goes on to
-what you chose. Text a dialog fills in for you when it opens (a plan, a duplicate, the
-item's current title and description, a suggested commit message) doesn't count, and
-neither do picks on their own (labels, branches, a category, a status or dates, a review
+comment's **Reply** or, on a commit's or pull request's diff, a **+** that starts
+another line comment{{ai}}, opening another previous review over a trim, or
+pressing **Set up AI to generate** in the task dialog{{/ai}} while one holds
+unsaved text asks too, and after **Discard** it goes on to what you chose. Text a
+dialog fills in for you when it opens (a plan, a duplicate, the item's current
+title and description, a suggested commit message) doesn't count, and neither do
+picks on their own (labels, branches, a category, a status or dates, a review
 verdict, a task's interpreter). Closing doesn't ask while the dialog's own create is
 still sending, in the dialogs that create a pull request, merge request, local pull
 request, issue or Jira issue (the Jira issue dialog does ask if the repository's Jira

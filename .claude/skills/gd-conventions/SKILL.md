@@ -2826,8 +2826,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   arrived meanwhile, leave it to the diff's own group. A line box, a comment
   edit or a draft edit not redrawn since it opened takes focus itself on every
   show, whatever had it: the line box through `MarkdownEditor`'s autofocus
-  effect, which a show runs again (in Write mode only), the edits through
-  `CommentEditor`'s, a frame later.
+  effect, which a show runs again (in Write mode only), the edits through the
+  one in `src/features/conversations/CommentEditor.tsx`, a frame later. The
+  agent's Changes panel (`src/features/agent/panel/`) differs: its line widget
+  only reports the picked lines and closes at once, so a "+" there opens one
+  more editor and asks nothing. Its editors sit in anchor rows, several at a
+  time, with text and caret in the panel's `store.ts`, and call `useKeptDraft`
+  so the diff counts them. On a show the field that had focus takes it back only
+  if it is lost; their Cancel and save buttons carry no `aria-label`, so focus
+  that was on one goes to the diff's own group.
   While an editor holds rows or an arm, the pane draws one held paint, data
   only (the comment above DiffContent's `armHeld`): a `DiffLineAnchor` is a
   placement (side, line, `items`, editor `ids`, compared by value), and its body

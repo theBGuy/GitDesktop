@@ -16,6 +16,7 @@ import { usePanelStore } from "@/features/agent/panel/store";
 import { useAgentStore } from "@/features/agent/store";
 import { useGoneFolders } from "@/features/agent/store/folders";
 import type { DraftComment } from "@/features/agent/store/types";
+import { TabPanel } from "@/features/repository/TabPanel";
 import type { FileDiff, RangeFile } from "@/lib/git/types";
 import type { AppSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -137,6 +138,8 @@ interface Shown {
   tab: PanelTab;
   target?: PanelTarget;
   closed?: boolean;
+  /** Puts the panel in a repository tab: true shows that tab, false hides it. */
+  active?: boolean;
 }
 let steer: (change: Partial<Shown>) => void = () => undefined;
 /** Changes what the screen around the panel passes it. */
@@ -145,23 +148,28 @@ export const show = (change: Partial<Shown>) => act(async () => steer(change));
 function Screen({ first, hideTabs }: { first: Shown; hideTabs: boolean }) {
   const [shown, setShown] = useState(first);
   steer = (change) => setShown((now) => ({ ...now, ...change }));
+  const panel = shown.closed ? null : (
+    <SidePanel
+      sessionId={shown.id}
+      tab={shown.tab}
+      onTabChange={(tab) => setShown((now) => ({ ...now, tab }))}
+      target={shown.target}
+      maximized={false}
+      onToggleMaximized={() => undefined}
+      onClose={() => setShown((now) => ({ ...now, closed: true }))}
+      hideTabs={hideTabs}
+      renderStep={(step, turnId) => (
+        <p data-testid="step">{`${step.id} in ${turnId}`}</p>
+      )}
+    />
+  );
   return (
     <>
       <button type="button">outside</button>
-      {shown.closed ? null : (
-        <SidePanel
-          sessionId={shown.id}
-          tab={shown.tab}
-          onTabChange={(tab) => setShown((now) => ({ ...now, tab }))}
-          target={shown.target}
-          maximized={false}
-          onToggleMaximized={() => undefined}
-          onClose={() => setShown((now) => ({ ...now, closed: true }))}
-          hideTabs={hideTabs}
-          renderStep={(step, turnId) => (
-            <p data-testid="step">{`${step.id} in ${turnId}`}</p>
-          )}
-        />
+      {shown.active === undefined ? (
+        panel
+      ) : (
+        <TabPanel active={shown.active}>{panel}</TabPanel>
       )}
     </>
   );
