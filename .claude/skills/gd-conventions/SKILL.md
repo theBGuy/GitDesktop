@@ -994,8 +994,9 @@ chords).
   instead what the measured rest of the dialog leaves of its 85vh, never under
   8rem; a change to the dialog's fixed rows re-measures the sums in its comment.
   While the find bar is open, its height (`MERGE_FIND_ROW`, same file) comes
-  off after that floor, so opening it adds no outer scrollbar: a change to the
-  bar's height or to `FIND_BAR_GAP` re-measures it, and no jsdom test can.
+  off after that floor, so opening it adds no outer scrollbar until a box
+  reaches its own `min-h-24`: a change to the bar's height or to
+  `FIND_BAR_GAP` re-measures it, and no jsdom test can.
 - A popup that renders a `<Markdown>` body directly (a vendored
   `DialogContent`, `SheetContent` or `PopoverContent`, or a raw Base UI
   Dialog, AlertDialog or Popover `.Popup`, in the same file) names its
@@ -3058,8 +3059,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   Text being written is searched only through `SearchableTextarea`
   (`src/features/find/SearchableTextarea.tsx`): a mirror marked
   `FIND_MIRROR_ATTR`, which `FIND_PROSE_SELECTOR` lists, draws the same text
-  behind a transparent textarea. `className` goes on both layers, so no font,
-  padding or cap can drift; every other prop reaches the textarea alone. Both
+  behind a transparent textarea. `className` goes on both layers, so nothing
+  a caller passes can drift; the vendored Textarea's own padding, text size and
+  border are repeated on the mirror, and
+  `src/test/searchable-textarea.test.tsx` compares them. Of the other props, all
+  but `value`, `wrapperClassName` and `concealed` reach the textarea alone. Both
   layers also reserve a scrollbar's width (`[scrollbar-gutter:stable]`): Chromium
   keeps a scrollbar whose own narrower wrap still overflows, so after a deletion
   one layer could keep one the other lost, and marks would sit on the wrong
@@ -3073,13 +3077,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `src/App.css` must name the `pre`, since the base rules match every element.
   The host passes `landOnMatch: landOnTextareaMatch`, read at close time: Escape
   in the bar, and the close button, select the current match in its textarea
-  ahead of the opener, scrolled into view first, since the next key replaces
-  it. Escape anywhere else in the pane keeps focus and caret, a forced close
-  never asks, and a false answer (Preview, or a mirror behind its textarea)
-  lands as above. Every landing of a close goes through `focusGuarded`
-  (`src/components/confirm-swap-focus.tsx`), which ignores an Enter still held
-  from the press on the close button: unguarded, its repeat presses whatever
-  took focus, a merge button included.
+  ahead of the opener, then scroll it into view before the marks clear, since
+  the next key replaces it. Escape anywhere else in the pane keeps focus
+  and caret, a forced close never asks, and a false answer (Preview, or
+  a mirror behind its textarea) lands as above. Every landing of a close
+  goes through `focusGuarded` (`src/components/confirm-swap-focus.tsx`),
+  which ignores an Enter still held from the press on the close button:
+  unguarded, its repeat presses whatever took focus, a merge button included.
   A dialog host puts its own `open` in `available`, since a popup outlives its
   close by the exit animation, and passes `watchProse`, so an empty text opens
   no bar. For an Escape outside the pane (footer, header, the popup itself) its
@@ -3089,9 +3093,12 @@ one grep away on the named symbol. Grows via Conventions-sync.
   passes `half` returning that DialogContent, and it must sit on the
   DialogContent itself, where Base UI merges its own Escape handler. It also
   swallows every auto-repeated Escape, bar or not: one is left over from the
-  press that closed something above the dialog. A host whose own layout
-  change moves the match calls the hook's `revealCurrent` once the change has
-  laid out; it shows the match again without stepping.
+  press that closed something above the dialog. A combobox field in such a
+  dialog calls `refusesEscape` (`src/lib/combobox-escape.ts`) first in
+  `onInputValueChange` and `onValueChange`: Base UI otherwise empties the field
+  on Escape while its list is closed and keeps the key from the bar. A host
+  whose own layout change moves the match calls the hook's `revealCurrent`
+  once the change has laid out; it shows the match again without stepping.
   `MarkdownEditor`'s `searchable` swaps in `SearchableTextarea` and is passed by
   exactly the two release dialogs (`CreateReleaseDialog.tsx` and
   `TagDetailView.tsx` in `src/features/tags/`), whose fields sit in

@@ -72,6 +72,7 @@ import { useMentionCandidates } from "@/features/conversations/useMentionCandida
 import { closeDialogFindOnEscape } from "@/features/find/dialog-find-escape";
 import { awaitQueryInput } from "@/lib/ai/generate-inputs";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { refusesEscape } from "@/lib/combobox-escape";
 import { useAppForm } from "@/lib/form";
 import { normPath } from "@/lib/git/path";
 import {
@@ -779,7 +780,8 @@ export function CreateReleaseDialog({
                       b: { name: string },
                     ) => a.name === b.name}
                     inputValue={tag}
-                    onInputValueChange={(v: string) => {
+                    onInputValueChange={(v, details) => {
+                      if (refusesEscape(details)) return;
                       // The close-time sync below echoes the current text back;
                       // only a real edit un-settles the field.
                       if (v === form.getFieldValue("tag")) return;
@@ -790,9 +792,10 @@ export function CreateReleaseDialog({
                     // item's label as the popup finishes closing, and a null selection
                     // syncs it to "" — clamping to the list would wipe a typed tag.
                     value={tagValue}
-                    onValueChange={(t: { name: string } | null) =>
-                      t && form.setFieldValue("tag", t.name)
-                    }
+                    onValueChange={(t: { name: string } | null, details) => {
+                      if (!refusesEscape(details) && t)
+                        form.setFieldValue("tag", t.name);
+                    }}
                     open={tagOpen}
                     onOpenChange={(o) => {
                       setTagOpen(o);
@@ -897,14 +900,17 @@ export function CreateReleaseDialog({
                         b: { name: string },
                       ) => a.name === b.name}
                       inputValue={previousTag}
-                      onInputValueChange={setPreviousTagOverride}
+                      onInputValueChange={(v, details) => {
+                        if (!refusesEscape(details)) setPreviousTagOverride(v);
+                      }}
                       // UNCLAMPED, as on the tag field: a clamped selection would
                       // wipe a typed name on close. The generators read the
                       // clamped `effectivePreviousTag`, which the hint below names.
                       value={previousTagValue}
-                      onValueChange={(t: { name: string } | null) =>
-                        setPreviousTagOverride(t ? t.name : "")
-                      }
+                      onValueChange={(t: { name: string } | null, details) => {
+                        if (!refusesEscape(details))
+                          setPreviousTagOverride(t ? t.name : "");
+                      }}
                       openOnInputClick
                     >
                       <ComboboxInput

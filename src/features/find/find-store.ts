@@ -645,9 +645,10 @@ function landInView(
 
 /** Closes the bar wherever it is open. Where the host has a `landOnMatch`,
  *  Escape in the bar and the close button land on the current match, scrolling
- *  it into view, and Escape elsewhere in the pane moves nothing; otherwise both
- *  return focus to the opener while it is in view, else to what `landInView`
- *  picks; a forced close only takes focus the bar lost. */
+ *  it into view, and Escape elsewhere in the pane moves nothing. With no match,
+ *  or a landing that refuses, those two return focus as a host without
+ *  `landOnMatch` does: to the opener while it is in view, else to what
+ *  `landInView` picks. A forced close only takes focus the bar lost. */
 export function close(reason: CloseReason) {
   closeBar(true, reason);
 }

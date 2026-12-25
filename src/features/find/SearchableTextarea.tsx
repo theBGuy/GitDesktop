@@ -26,8 +26,11 @@ function textareaOf(
 /**
  * A textarea that find in page can search. Find reads and marks drawn text
  * only, so a mirror behind the transparent textarea draws the same text
- * invisibly in the same box; `className` goes on both, so no font, padding or
- * cap can drift between them. Every other prop reaches the textarea alone.
+ * invisibly in the same box. `className` goes on both, so nothing a caller
+ * passes can drift; the vendored Textarea's own padding, text size and border
+ * are repeated on the mirror, and searchable-textarea.test.tsx compares them.
+ * Of the other props, all but `value`, `wrapperClassName` and
+ * `concealed` reach the textarea alone.
  */
 export function SearchableTextarea({
   value,
@@ -125,9 +128,10 @@ export function SearchableTextarea({
 
 /** Selects the match in the textarea its mirror stands behind and focuses it
  *  without scrolling; an Enter still held from the close button's press types
- *  no newline over the selection. False when there is none, when the text under
- *  the match was replaced (the live range collapses), or when the mirror is
- *  behind the textarea, so the offsets no longer hold the same words. */
+ *  no newline over the selection. False when there is none, when it can't take
+ *  focus, when the text under the match was replaced (the live range collapses),
+ *  or when the mirror is behind it, so the offsets no longer hold the same
+ *  words. */
 export function landOnTextareaMatch(match: Range): boolean {
   if (match.collapsed) return false;
   const area = textareaOf(

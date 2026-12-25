@@ -828,8 +828,9 @@ function useSizeToggleFocus(
   return ref;
 }
 
-/** Once a size change has laid out, brings the focused description's caret and
- *  find's current match back into view. Only focus() scrolls a textarea to its
+/** Once a size change has laid out, brings the focused description's caret back
+ *  into view, or find's current match when no description holds focus: showing
+ *  both could scroll the caret away. Only focus() scrolls a textarea to its
  *  caret, and never to a range (measured in Chromium 161), so a focused one is
  *  re-focused with its selection collapsed for that moment. */
 function useKeepPlaceOnResize(
@@ -852,8 +853,7 @@ function useKeepPlaceOnResize(
         el.focus();
         el.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
         el.scrollIntoView({ block: "nearest" });
-      }
-      revealCurrent();
+      } else revealCurrent();
     });
     return () => cancelAnimationFrame(frame);
   }, [expanded, region, revealCurrent]);

@@ -1,5 +1,6 @@
 // The mention list closes when the page scrolls under its caret anchor, but not
-// for the find mirror behind the textarea, which only follows the textarea.
+// for the find mirror behind the textarea: the two scroll together, and the
+// textarea's own scroll event re-places the list.
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";

@@ -257,8 +257,8 @@ export function useMentionAutocomplete({
         rePlace(ta);
         return;
       }
-      // The find mirror behind the textarea only follows it, and the textarea's
-      // own scroll already re-placed the box.
+      // The find mirror behind the textarea scrolls with it, whichever of the
+      // two moved first, and the textarea's own scroll event re-places the box.
       const behind = ta?.previousElementSibling;
       if (behind?.hasAttribute(FIND_MIRROR_ATTR) && e.target === behind) return;
       setToken(null);

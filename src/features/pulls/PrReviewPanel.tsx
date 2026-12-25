@@ -56,11 +56,7 @@ import {
   findSuspectRefs,
   REF_TRIGGERS,
 } from "@/lib/ai/comment-branding";
-import {
-  modelPickerEmptyText,
-  refusesEscape,
-  useAvailableModels,
-} from "@/lib/ai/models";
+import { modelPickerEmptyText, useAvailableModels } from "@/lib/ai/models";
 import {
   defaultModelForProvider,
   PROVIDER_LABELS,
@@ -73,6 +69,7 @@ import {
 } from "@/lib/ai/types";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
+import { refusesEscape } from "@/lib/combobox-escape";
 import {
   DETAIL_BODY_MIN_CLASS,
   resetDetailColumn,

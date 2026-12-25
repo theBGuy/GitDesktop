@@ -41,6 +41,7 @@ import {
   forgeReleaseView,
   forgeStatus,
   ghReleaseGenerateNotes,
+  gitListTags,
 } from "@/lib/git/api";
 import type { ForgeStatus, ReleaseDetails } from "@/lib/git/types";
 import { useHotkeysListener } from "@/lib/hotkeys/hotkeys";
@@ -135,7 +136,7 @@ const RELEASE: ReleaseDetails = {
 
 const control = { setOpen: (_open: boolean) => undefined as void };
 
-function NewRelease() {
+function NewRelease({ initialTag }: { initialTag?: string }) {
   const [open, setOpen] = useState(true);
   control.setOpen = setOpen;
   return (
@@ -143,23 +144,27 @@ function NewRelease() {
       repoPath={REPO}
       open={open}
       onOpenChange={setOpen}
-      initialTag={TAG}
+      initialTag={initialTag}
     />
   );
 }
 
-function App({ edit }: { edit: boolean }) {
+function App({ edit, initialTag }: { edit: boolean; initialTag?: string }) {
   useHotkeysListener();
-  return edit ? <TagDetailView repoPath={REPO} tag={TAG} /> : <NewRelease />;
+  return edit ? (
+    <TagDetailView repoPath={REPO} tag={TAG} />
+  ) : (
+    <NewRelease initialTag={initialTag} />
+  );
 }
 
-function mount(edit: boolean) {
+function mount(edit: boolean, initialTag?: string) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   render(
     <QueryClientProvider client={client}>
-      <App edit={edit} />
+      <App edit={edit} initialTag={initialTag} />
       <ConfirmDialogHost />
     </QueryClientProvider>,
   );
@@ -173,7 +178,7 @@ const DIALOGS = [
     submit: /Publish release$/,
     prompt: "Discard this draft?",
     write: () => vi.mocked(forgeReleaseCreate),
-    open: async () => mount(false),
+    open: async () => mount(false, TAG),
   },
   {
     name: "Edit release",
@@ -531,6 +536,22 @@ describe.each(DIALOGS)("find in the notes of $name", (d) => {
     expect(count()).toHaveTextContent("1 of 2");
   });
 
+  it("a close in Preview whose opener is hidden lands on the pane", async () => {
+    const user = await d.open();
+    setNotes(NOTES);
+    act(() => notesBox().focus());
+    await user.keyboard(FIND_CHORD);
+    await user.type(findField(), "zebra");
+    await user.click(button("Preview"));
+    await nextFrame();
+    act(() => findField().focus());
+    const pane = titleBox(d).closest(".overflow-y-auto")?.parentElement;
+    expect(pane).toContainElement(bar());
+    await user.keyboard("{Escape}");
+    expect(bar()).toBeNull();
+    expect(pane).toHaveFocus();
+  });
+
   it("works while the write runs: the match is selected, typing changes nothing", async () => {
     d.write().mockReturnValue(new Promise(() => undefined) as never);
     const user = await openWithBar(d);
@@ -543,6 +564,137 @@ describe.each(DIALOGS)("find in the notes of $name", (d) => {
     expect(selected()).toBe("zebra");
     await user.keyboard("typed");
     expect(notesBox()).toHaveValue(NOTES);
+  });
+});
+
+describe("Escape in the tag fields of a New release", () => {
+  const TYPED = "v2.0.0";
+  const OLDER = "v0.9.0";
+  const tagBox = () =>
+    inDialog().getByRole<HTMLInputElement>("combobox", {
+      name: "Tag",
+      hidden: true,
+    });
+  const previousBox = () =>
+    inDialog().getByPlaceholderText<HTMLInputElement>("Automatic");
+  const list = () => screen.queryByRole("listbox");
+  type User = ReturnType<typeof mount>;
+
+  /** The empty dialog, in a repository with two tags. */
+  async function openEmpty() {
+    vi.mocked(gitListTags).mockResolvedValue(
+      [TAG, OLDER].map((name) => ({ name })) as never,
+    );
+    onTestFinished(() => void vi.mocked(gitListTags).mockResolvedValue([]));
+    const user = mount(false);
+    await waitFor(() => expect(previousBox()).toBeInTheDocument());
+    return user;
+  }
+
+  /** The dialog with a new tag, an older previous tag and notes filled in. */
+  async function openFilled() {
+    const user = await openEmpty();
+    for (const [field, text] of [
+      [tagBox, TYPED],
+      [previousBox, OLDER],
+    ] as const) {
+      await user.clear(field());
+      await user.type(field(), text);
+      expect(list()).not.toBeNull();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(list()).toBeNull());
+      expect(field()).toHaveValue(text);
+    }
+    setNotes(NOTES);
+    return user;
+  }
+
+  async function findFrom(user: User, from: HTMLElement, query: string) {
+    act(() => from.focus());
+    await user.keyboard(FIND_CHORD);
+    expect(findField()).toHaveFocus();
+    await user.type(findField(), query);
+    await nextFrame();
+  }
+
+  const FIELDS: [string, () => HTMLInputElement, string][] = [
+    ["Tag", tagBox, TYPED],
+    ["Previous tag", previousBox, OLDER],
+  ];
+
+  describe.each(FIELDS)("%s", (_, field, text) => {
+    it("closes only the bar and keeps the text", async () => {
+      const user = await openFilled();
+      await findFrom(user, titleBox(NEW), "zebra");
+      act(() => field().focus());
+      await user.keyboard("{Escape}");
+      expect(bar()).toBeNull();
+      expect(field()).toHaveValue(text);
+      expect(field()).toHaveFocus();
+      expect(prompts()).toHaveLength(0);
+    });
+
+    it("with no bar open, keeps the text and reaches the dialog, which asks", async () => {
+      const user = await openFilled();
+      act(() => field().focus());
+      await user.keyboard("{Escape}");
+      await screen.findByRole("dialog", { name: NEW.prompt });
+      expect(field()).toHaveValue(text);
+    });
+
+    it("with its list open, closes the list first, then the bar", async () => {
+      const user = await openFilled();
+      await findFrom(user, titleBox(NEW), "zebra");
+      await user.click(field());
+      expect(list()).not.toBeNull();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(list()).toBeNull());
+      expect(bar()).not.toBeNull();
+      expect(field()).toHaveValue(text);
+      await user.keyboard("{Escape}");
+      expect(bar()).toBeNull();
+      expect(field()).toHaveValue(text);
+      expect(prompts()).toHaveLength(0);
+    });
+
+    it("held in the find field with no match, returns focus to it and keeps its text", async () => {
+      const user = await openFilled();
+      await findFrom(user, field(), "absent");
+      expect(count()).toHaveTextContent("No matches");
+      const ask = vi.spyOn(useConfirm.getState(), "ask");
+      await user.keyboard("{Escape>5/}");
+      expect(bar()).toBeNull();
+      expect(field()).toHaveFocus();
+      expect(field()).toHaveValue(text);
+      expect(hasDialog()).toBe(true);
+      expect(ask).not.toHaveBeenCalled();
+      ask.mockRestore();
+    });
+
+    it("still empties by deleting, and takes a tag picked from its list", async () => {
+      const user = await openFilled();
+      await user.clear(field());
+      expect(field()).toHaveValue("");
+      await user.click(field());
+      await user.click(await screen.findByRole("option", { name: TAG }));
+      expect(field()).toHaveValue(TAG);
+    });
+  });
+
+  // Only the title and the notes count as a draft.
+  it("with only a tag typed, closes the list first, then the dialog without asking", async () => {
+    const user = await openEmpty();
+    const ask = vi.spyOn(useConfirm.getState(), "ask");
+    await user.type(tagBox(), TYPED);
+    expect(list()).not.toBeNull();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(list()).toBeNull());
+    expect(tagBox()).toHaveValue(TYPED);
+    expect(hasDialog()).toBe(true);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(hasDialog()).toBe(false));
+    expect(ask).not.toHaveBeenCalled();
+    ask.mockRestore();
   });
 });
 

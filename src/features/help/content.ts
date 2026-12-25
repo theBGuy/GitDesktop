@@ -2659,11 +2659,11 @@ Choosing a merge method opens the merge dialog, and for a merge commit or a squa
 shows the message the merge will write. A **Commit message** row carries the default
 title, a count of the lines under it (such as **+3 lines**) and an **Edit** button.
 **Edit** opens **Title** and **Description** fields in place, filled with that default.
-Once you change either field,
-**Reset to default** appears and puts the default back. On a hosted pull request, a
-message you leave alone, or change back to the default, isn't sent: the forge writes its
-own default or commit template at merge time, and only a message you changed replaces it
-(on a GitHub branch that requires a merge queue, the queue writes its own message).
+Once you change either field, **Reset to default** appears and puts the default back. On
+a hosted pull request, a message you leave alone, or change back to the default, isn't
+sent: the forge writes its own default or commit template at merge time, and only a
+message you changed replaces it (on a GitHub branch that requires a merge queue, the
+queue writes its own message).
 
 The description grows with its text as far as the dialog has room for, its corner drags
 it taller within that room, and longer text scrolls inside it. **Expand editor** (the
@@ -4243,7 +4243,8 @@ below covers the provider differences).
   (generated notes use their default range). Closing the dialog asks before discarding
   a title or notes you've typed or generated, whether you press {{key:escape}}, click
   outside, or use the close button or **Cancel**. {{kbd:focus-filter}} finds text in the
-  notes, in **Write** or **Preview**.
+  notes, in **Write** or **Preview**. While the find bar is open, {{key:escape}} closes
+  the bar first.
 - **Edit a release** — revise its title and notes any time, in an editor that fills the
   dialog. When a **GitHub** release carries a \`latest.json\` updater manifest, the dialog
   offers to update the manifest's notes in the same save, so the "what's new" that
@@ -5633,11 +5634,11 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   session{{/ai}} or the guide section you're reading. It also searches text you're
   writing: the description in the merge dialog, and the notes in the dialogs that create
   and edit a release, in **Write** or **Preview** (titles are not searched).
-  In a diff, find searches a Markdown
-  file's **Preview**, the review threads drawn on a pull request's lines and the commit
-  comments drawn on a commit's lines: on **Changes**, a commit in **History**,
-  **Compare**, local pull requests, a pull request's **Files** and **Commits** tabs, and
-  the diffs in **View stashes**, **Recover lost work** and **File history**{{ai}}, plus
+  In a diff, find searches a Markdown file's **Preview**, the review threads
+  drawn on a pull request's lines and the commit comments drawn on a commit's
+  lines: on **Changes**, a commit in **History**, **Compare**, local pull
+  requests, a pull request's **Files** and **Commits** tabs, and the diffs
+  in **View stashes**, **Recover lost work** and **File history**{{ai}}, plus
   an agent session's changes{{/ai}}. Only what the diff draws is searched: the code
   lines are not, and neither is a folded thread (resolved threads start folded), the box
   where you start a new comment on a line, or the lines past **Show full diff**; a
@@ -5658,9 +5659,9 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   create and edit a release, {{key:escape}} in the bar, or the bar's close button,
   selects the current match in the text box, ready to type over (a **Preview** has
   nothing to select), and {{key:escape}} pressed anywhere else in the dialog closes the
-  bar and leaves you where you are. Wherever {{kbd:focus-filter}}
-  opens find, the shortcut works in a text box only if it uses {{key:mod}} or
-  {{key:alt}} and isn't reserved for editing text. To open find, press the shortcut in
+  bar and leaves you where you are. Wherever {{kbd:focus-filter}} opens find,
+  the shortcut works in a text box only if it uses {{key:mod}} or {{key:alt}}
+  and isn't reserved for editing text. To open find, press the shortcut in
   the pane you're reading, including its comment box (a diff counts only while it shows
   a Markdown **Preview**), or a second time in the list or file filter. In this guide
   and **Explore**, {{kbd:focus-filter}} opens find from anywhere. On **Projects**, it
@@ -5670,10 +5671,10 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   if there's text to search. A dialog with no filter of its own (**File history**, the
   merge dialog, and the dialogs that create and edit a release) does the same from
   anywhere in it but a **Raw** diff; with no text to search, the shortcut does nothing
-  there. When a file filter is on screen,
-  pressing {{kbd:focus-filter}} in the file list or a **Raw** diff focuses that filter.
-  On **Compare**, this applies across the tab while it lists files, except in a Markdown
-  **Preview** or a commit's comments with text to search, where it opens find. To search
+  there. When a file filter is on screen, pressing {{kbd:focus-filter}} in
+  the file list or a **Raw** diff focuses that filter. On **Compare**, this
+  applies across the tab while it lists files, except in a Markdown **Preview**
+  or a commit's comments with text to search, where it opens find. To search
   a reading pane from a file list or a **Raw** diff, use {{kbd:find-in-page}}, press
   {{kbd:focus-filter}} again in the file filter, or press {{key:f3}} outside a text box.
   When the diff and another pane on the screen (the comments listed under a commit) both
@@ -5682,11 +5683,11 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   outside a text box steps through its matches from any pane. Moving to another file, or
   between **Raw** and **Preview**, closes the diff's bar. Switching between **Write**
   and **Preview** on a release's notes keeps the bar open and counts the matches in the
-  one showing. On a pane with no text to
-  search (a code scanning alert, a diff that shows only code and folded threads{{ai}},
-  or a run the agent hasn't answered yet{{/ai}}), find stays out of the way and
-  {{kbd:focus-filter}} does its usual job, focusing the list or file filter where the
-  screen has one. With the bar closed, {{key:f3}} / {{key:shift+f3}} open it on your
+  one showing. On a pane with no text to search (a code scanning alert, a diff
+  that shows only code and folded threads{{ai}}, or a run the agent hasn't
+  answered yet{{/ai}}), find stays out of the way and {{kbd:focus-filter}}
+  does its usual job, focusing the list or file filter where the screen has
+  one. With the bar closed, {{key:f3}} / {{key:shift+f3}} open it on your
   last search, at its first or last match when there is one; neither key does anything
   while you're typing in a text box. **Match case** finds only text with the same
   capitals. **Match whole word** skips a match where a letter, digit or underscore at

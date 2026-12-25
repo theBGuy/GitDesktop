@@ -3,10 +3,11 @@
 export const LONG_FORM_MAX_H = "max-h-[60vh]";
 
 /** The merge dialog's description cap at normal size: what is left of the
- *  dialog's 85vh, shared by the open boxes, so a long message never pushes the
- *  delete option below them out of view (never under 8rem). Everything but the
- *  boxes measured 318.5, 390.5 and 442.5px in Chromium, with a three-line dialog
- *  description, two-line message footers and the delete option on one line.
+ *  dialog's 85vh, shared by the open boxes, so a long message doesn't push the
+ *  delete option below them out of view, except in a window short enough for
+ *  the 8rem floor to win. Everything but the boxes measured 318.5, 390.5 and
+ *  442.5px in Chromium, with a three-line dialog description, two-line message
+ *  footers and the delete option on one line.
  *  An open find bar's height (MERGE_FIND_ROW) comes off after that floor, so
  *  opening it adds no outer scrollbar until a box reaches its own min-height. */
 export const MERGE_MESSAGE_MAX_H = {

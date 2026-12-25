@@ -1688,7 +1688,7 @@ describe("merge dialog: the description's size", () => {
 });
 
 describe("merge dialog: find in the descriptions", () => {
-  stubScrollIntoView();
+  const shown = stubScrollIntoView();
 
   const FIND_CHORD = "{Control>}f{/Control}";
   const findField = () => screen.getByRole("textbox", { name: "Find" });
@@ -1913,6 +1913,23 @@ describe("merge dialog: find in the descriptions", () => {
     ).toEqual([8]);
     expect(findField()).toHaveFocus();
     expect(count()).toHaveTextContent("2 of 2");
+  });
+
+  it("a size flip from a description keeps its caret in view, not the match", async () => {
+    const { user } = setup({
+      plan: squash({ title: TITLE, body: "foo one\nfoo two" }),
+    });
+    await pressEdit(user);
+    await find(user, "foo");
+    act(() => bodyBox().focus());
+    shown.length = 0;
+    vi.mocked(revealRange).mockClear();
+    await user.keyboard(EXPAND_CHORD);
+    expectSize(true);
+    await nextFrame();
+    expect(shown).toEqual([bodyBox()]);
+    expect(revealRange).not.toHaveBeenCalled();
+    expect(hasBar()).toBe(true);
   });
 
   it("the bar closes with the rows, handing its focus to the region", async () => {

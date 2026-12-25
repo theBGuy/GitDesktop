@@ -549,8 +549,8 @@ describe("Escape with the find bar open", () => {
     expect(bar()).not.toBeNull();
     expect(mergeDialog()).not.toBeNull();
     expect(onClose).not.toHaveBeenCalled();
-    // A fresh press from the same place does close it.
-    fireEvent.keyDown(cancelButton(), { key: "Escape" });
+    // A fresh press from the same place does close it, and is spent on that.
+    expect(fireEvent.keyDown(cancelButton(), { key: "Escape" })).toBe(false);
     expect(bar()).toBeNull();
   });
 
