@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createRef, useState } from "react";
+import { createRef, type ReactNode, useState } from "react";
 import {
   afterAll,
   afterEach,
@@ -13,17 +13,27 @@ import {
   vi,
 } from "vitest";
 import { Textarea } from "@/components/ui/textarea";
-import { FIND_MIRROR_ATTR, revealRange } from "@/features/find/find-dom";
+import {
+  FIND_MIRROR_ATTR,
+  revealRange,
+  revealRangeBeside,
+  scrollTextareaToMatch,
+  wholeInView,
+} from "@/features/find/find-dom";
 import {
   getSnapshot,
   resetFindStoreForTests,
+  revealCurrent,
   setPainterForTests,
+  step,
 } from "@/features/find/find-store";
 import {
   landOnTextareaMatch,
   SearchableTextarea,
 } from "@/features/find/SearchableTextarea";
 import { useFindScope } from "@/features/find/use-find-scope";
+import { ReviewThreadList } from "@/features/pulls/ReviewThreads";
+import type { ReviewThreadOut } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -45,11 +55,17 @@ vi.mock("@/features/find/highlight-registry", async (importOriginal) => ({
   highlightsSupported: vi.fn(() => true),
 }));
 
-// The real reveal, with its calls on record: jsdom has no layout to scroll.
+// The real reveals and view test, on record and replaceable: jsdom has no
+// layout to scroll or to judge.
 vi.mock("@/features/find/find-dom", async (importOriginal) => {
   const real =
     await importOriginal<typeof import("@/features/find/find-dom")>();
-  return { ...real, revealRange: vi.fn(real.revealRange) };
+  return {
+    ...real,
+    revealRange: vi.fn(real.revealRange),
+    revealRangeBeside: vi.fn(real.revealRangeBeside),
+    wholeInView: vi.fn(real.wholeInView),
+  };
 });
 
 const noop = () => undefined;
@@ -275,7 +291,7 @@ describe("the two layers' scroll", () => {
     };
   }
 
-  it("the mirror follows the textarea, and its late echo never pulls a moving textarea back", () => {
+  it("the mirror follows the textarea, and its late event never pulls a moving textarea back", () => {
     const onScroll = vi.fn();
     const { container } = render(
       <SearchableTextarea value="text" onChange={noop} onScroll={onScroll} />,
@@ -293,21 +309,6 @@ describe("the two layers' scroll", () => {
     expect(area.scrollTop).toBe(160);
     fireEvent.scroll(area);
     expect(mirror.scrollTop).toBe(160);
-  });
-
-  it("a mirror scroll moves the textarea, whose late echo never undoes a newer one", () => {
-    const { container } = render(
-      <SearchableTextarea value="text" onChange={noop} />,
-    );
-    const { mirror, area } = layers(container);
-    mirror.scrollTop = 300;
-    fireEvent.scroll(mirror);
-    expect(area.scrollTop).toBe(300);
-    mirror.scrollTop = 40;
-    fireEvent.scroll(area);
-    expect(mirror.scrollTop).toBe(40);
-    fireEvent.scroll(mirror);
-    expect(area.scrollTop).toBe(40);
   });
 
   it("a mirror that fell behind catches up when its text lands and when it shows again", () => {
@@ -335,6 +336,10 @@ interface HostProps {
   concealed?: boolean;
   readOnly?: boolean;
   onReset?: () => void;
+  onScroll?: () => void;
+  revealInScrollHost?: boolean;
+  /** Drawn in the pane, outside what find searches. */
+  aside?: ReactNode;
 }
 
 /** A pane shaped as a dialog body is: a title field, one or two descriptions. */
@@ -346,6 +351,9 @@ function Host({
   concealed,
   readOnly,
   onReset,
+  onScroll,
+  revealInScrollHost,
+  aside,
 }: HostProps) {
   const [typed, setTyped] = useState<string | null>(null);
   const find = useFindScope({
@@ -354,6 +362,7 @@ function Host({
     rowPad: "px-4",
     watchProse: true,
     landOnMatch: land ?? undefined,
+    revealInScrollHost,
   });
   return (
     <div
@@ -363,6 +372,7 @@ function Host({
       data-testid="pane"
     >
       {find.bar}
+      {aside}
       <div ref={find.rootRef}>
         <input aria-label="Title" defaultValue="foo title" />
         <button type="button" onClick={onReset}>
@@ -374,6 +384,7 @@ function Host({
           onChange={(e) => setTyped(e.target.value)}
           concealed={concealed}
           readOnly={readOnly}
+          onScroll={onScroll}
         />
         {second !== null && (
           <SearchableTextarea
@@ -676,6 +687,86 @@ describe("find over a searchable textarea", () => {
     }
   });
 
+  describe("a step that scrolls the match into view", () => {
+    const mirrorOf = (match: Range) =>
+      match.startContainer.parentElement?.closest(
+        `[${FIND_MIRROR_ATTR}]`,
+      ) as HTMLElement;
+    const offsets = (name: "First" | "Second" = "First") => {
+      const field = area(name);
+      return [field.previousElementSibling?.scrollTop, field.scrollTop];
+    };
+
+    /** Reveals put the match at `top` in its mirror from here on. */
+    function revealAt(top: number) {
+      vi.mocked(revealRange).mockImplementation((match) => {
+        mirrorOf(match).scrollTop = top;
+      });
+      onTestFinished(() => void vi.mocked(revealRange).mockReset());
+    }
+
+    it("moves the textarea with it before the step returns", async () => {
+      await openHost("foo");
+      expect(offsets()).toEqual([0, 0]);
+      revealAt(300);
+      let atReturn: unknown;
+      // Read inside the act: even a microtask of the step's comes later.
+      act(() => {
+        step(1);
+        atReturn = offsets();
+      });
+      expect(atReturn).toEqual([300, 300]);
+    });
+
+    it("moves only the textarea that holds the match", async () => {
+      await openHost("foo", { second: "foo three" });
+      revealAt(300);
+      act(() => step(-1));
+      expect(status()).toHaveTextContent("3 of 3");
+      expect(offsets("Second")).toEqual([300, 300]);
+      expect(offsets("First")).toEqual([0, 0]);
+    });
+
+    it.each([
+      ["longer text", "foo one\nfoo two\nand more"],
+      ["shorter text", "foo one\nfoo"],
+      ["text with a new start", "a new start, foo one\nfoo two"],
+    ])("keeps its place when %s lands next", async (_, first) => {
+      const { user, rerenderHost } = await openHost("foo");
+      revealAt(300);
+      await user.keyboard("{Enter}");
+      rerenderHost({ first });
+      expect(offsets()).toEqual([300, 300]);
+    });
+
+    it("is not undone by a textarea scroll whose event arrives after it", async () => {
+      const onScroll = vi.fn();
+      const { user } = await openHost("foo", { onScroll });
+      revealAt(300);
+      area("First").scrollTop = 700;
+      await user.keyboard("{Enter}");
+      fireEvent.scroll(area("First"));
+      expect(offsets()).toEqual([300, 300]);
+      expect(onScroll).toHaveBeenCalledTimes(1);
+    });
+
+    it("moves the textarea to where making room for the bar's row leaves the match", async () => {
+      const { user } = await openHost("foo", { revealInScrollHost: true });
+      revealAt(300);
+      vi.mocked(wholeInView).mockReturnValue(false);
+      vi.mocked(revealRangeBeside).mockImplementation((match) => {
+        mirrorOf(match).scrollTop = 260;
+      });
+      onTestFinished(() => {
+        vi.mocked(wholeInView).mockReset();
+        vi.mocked(revealRangeBeside).mockReset();
+      });
+      await user.keyboard("{Enter}");
+      expect(revealRangeBeside).toHaveBeenCalled();
+      expect(offsets()).toEqual([260, 260]);
+    });
+  });
+
   it("an Enter held on Close find presses nothing it lands on, with or without landOnMatch", async () => {
     for (const land of [landOnTextareaMatch, null]) {
       const onReset = vi.fn();
@@ -696,6 +787,39 @@ describe("find over a searchable textarea", () => {
     }
   });
 
+  it("an Enter held on Close find never toggles a review thread it lands on", async () => {
+    const thread: ReviewThreadOut = {
+      id: "T1",
+      reviewId: "",
+      path: "a.ts",
+      line: 1,
+      startLine: 0,
+      side: "new",
+      isResolved: false,
+      isOutdated: false,
+      diffHunk: "",
+      comments: [],
+    };
+    const header = () =>
+      document.querySelector<HTMLElement>("[data-thread-id]") as HTMLElement;
+    const { user } = await openHost(
+      "absent",
+      { aside: <ReviewThreadList threads={[thread]} onQuote={noop} /> },
+      header,
+    );
+    const toggles: MutationRecord[] = [];
+    const watch = new MutationObserver((r) => void toggles.push(...r));
+    onTestFinished(() => watch.disconnect());
+    watch.observe(header(), { attributeFilter: ["aria-expanded"] });
+    act(() => screen.getByRole("button", { name: "Close find" }).focus());
+    await user.keyboard("{Enter>5/}");
+    expect(screen.queryByRole("search")).toBeNull();
+    expect(header()).toHaveFocus();
+    expect(toggles).toHaveLength(0);
+    await user.keyboard("{Enter}");
+    expect(toggles).toHaveLength(1);
+  });
+
   /** Holds the re-count's frame, replaces the text and lets the observer hear
    *  of it, so the next close finds a re-count still queued. */
   async function replaceUnderHeldFrame(
@@ -710,6 +834,44 @@ describe("find over a searchable textarea", () => {
     await act(() => Promise.resolve());
     expect(frames).toHaveBeenCalled();
   }
+
+  describe("in the frame before a changed text is counted again", () => {
+    const three = "foo one\nfoo two\nfoo three";
+
+    it("a step goes on from the match's new place", async () => {
+      const { rerenderHost } = await openHost("foo", { first: three });
+      const reveals = recordReveals();
+      await replaceUnderHeldFrame(rerenderHost, `a new start, ${three}`);
+      act(() => step(1));
+      expect(reveals.map((r) => r.at)).toEqual([21]);
+      expect(status()).toHaveTextContent("2 of 3");
+    });
+
+    it("a step over fewer matches stays among them, and over none reveals nothing", async () => {
+      const { rerenderHost } = await openHost("foo", { first: three });
+      act(() => step(1));
+      const reveals = recordReveals();
+      await replaceUnderHeldFrame(rerenderHost, "only foo");
+      act(() => step(1));
+      expect(reveals.map((r) => r.at)).toEqual([5]);
+      expect(status()).toHaveTextContent("1 of 1");
+      rerenderHost({ first: "nothing here" });
+      await act(() => Promise.resolve());
+      act(() => step(1));
+      expect(reveals).toHaveLength(1);
+      expect(getSnapshot()).toMatchObject({ count: 0, current: -1 });
+    });
+
+    it("the host's own reveal shows the match's new place", async () => {
+      const { rerenderHost } = await openHost("foo", { first: three });
+      act(() => step(1));
+      const reveals = recordReveals();
+      await replaceUnderHeldFrame(rerenderHost, `a new start, ${three}`);
+      act(() => revealCurrent(getSnapshot().openOn as string));
+      expect(reveals.map((r) => r.at)).toEqual([21]);
+      expect(status()).toHaveTextContent("2 of 3");
+    });
+  });
 
   it("text replaced in the frame of the close: the match's new place is selected", async () => {
     const { user, rerenderHost } = await openHost("foo");
@@ -730,6 +892,28 @@ describe("find over a searchable textarea", () => {
     fireEvent.keyDown(findField(), { key: "Escape" });
     expect(title()).toHaveFocus();
     expect(selected(area("First"))).toBe("");
+  });
+});
+
+describe("scrollTextareaToMatch", () => {
+  it("moves nothing for a match in a Markdown body, a textarea beside it included", () => {
+    const { container } = render(
+      <div>
+        <div className="markdown-body">
+          <p>foo</p>
+        </div>
+        <Textarea defaultValue="foo" />
+      </div>,
+    );
+    const body = container.querySelector(".markdown-body") as HTMLElement;
+    const field = container.querySelector("textarea") as HTMLTextAreaElement;
+    body.scrollTop = 300;
+    field.scrollTop = 50;
+    const match = document.createRange();
+    match.selectNodeContents(body.querySelector("p") as HTMLElement);
+    scrollTextareaToMatch(match);
+    expect(field.scrollTop).toBe(50);
+    expect(body.scrollTop).toBe(300);
   });
 });
 

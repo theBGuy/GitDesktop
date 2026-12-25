@@ -101,22 +101,28 @@ export function revealFocusLanding(el: HTMLElement) {
 /** Each landed element's live held-Enter guard, removed by its release. */
 const heldEnterGuards = new WeakMap<HTMLElement, () => void>();
 
-/** Until `el` sees a fresh key or loses focus, an auto-repeated Enter on it is
- *  one still held from the press that moved focus here, so it is prevented:
- *  that cancels a button's click and a textarea's newline. Bubbling React
- *  handlers see it prevented; capture ones run first, from the root. */
+/** Swallows an Enter still held from the press that moved focus to `el`, until a
+ *  fresh key or a focusout. Listens on the parent to run before capture listeners
+ *  on `el` (xterm's) but after the key trackers on the document and window. A key
+ *  elsewhere under it also releases: removing `el` may fire no focusout. */
 function guardHeldEnter(el: HTMLElement) {
   heldEnterGuards.get(el)?.();
+  // Kept, so a release still finds it once `el` has been moved or removed.
+  const host = el.parentElement ?? el;
   const onKeyDown = (e: globalThis.KeyboardEvent) => {
-    if (!e.repeat) release();
-    else if (e.key === "Enter") e.preventDefault();
+    const onEl = e.target instanceof Node && el.contains(e.target);
+    if (!onEl || !e.repeat) release();
+    else if (e.key === "Enter") {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   };
   const release = () => {
-    el.removeEventListener("keydown", onKeyDown, true);
+    host.removeEventListener("keydown", onKeyDown, true);
     el.removeEventListener("focusout", release);
     if (heldEnterGuards.get(el) === release) heldEnterGuards.delete(el);
   };
-  el.addEventListener("keydown", onKeyDown, true);
+  host.addEventListener("keydown", onKeyDown, true);
   el.addEventListener("focusout", release);
   heldEnterGuards.set(el, release);
 }

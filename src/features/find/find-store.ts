@@ -13,6 +13,7 @@ import {
   revealRange,
   revealRangeBeside,
   scrollHostsOf,
+  scrollTextareaToMatch,
   searchProse,
   wholeInView,
 } from "./find-dom";
@@ -378,6 +379,7 @@ function reveal(id: string, current: number, from?: "opening" | "bar") {
   if (current < 0) return;
   revealRange(ranges[current], stop);
   if (inUse && !wholeInView(row)) revealRangeBeside(ranges[current], row, stop);
+  scrollTextareaToMatch(ranges[current]);
 }
 
 /** The host reveals a new row and its current match from the commit that
@@ -527,6 +529,12 @@ function queueRecount() {
   });
 }
 
+/** Runs a re-count still waiting for its frame: until it does, the change that
+ *  queued it may have moved or collapsed every range. */
+function settleRecount() {
+  if (recountQueuedFor === snapshot.session) recount();
+}
+
 /**
  * Opens the bar on `id` (or re-focuses it when already open there) on the last
  * query: the first match (the last, for `dir` -1) is current and, once the row
@@ -571,8 +579,7 @@ function closeBar(land: boolean, reason: CloseReason = "forced") {
   const heldFocus = bar ? bar.contains(document.activeElement) : focusIsLost();
   const landOnMatch =
     land && reason !== "forced" ? (scope?.landOnMatch() ?? null) : null;
-  // A change whose re-count is still queued may have moved every range.
-  if (landOnMatch && recountQueuedFor === snapshot.session) recount();
+  if (landOnMatch) settleRecount();
   const shown = land && pane?.isConnected && isRendered(pane) ? pane : null;
   // Escape pressed in the pane but not in the bar leaves focus and caret where
   // they are, as one from the dialog around it does: only the bar's own Escape
@@ -685,6 +692,7 @@ export function setOption(key: keyof FindOptions, value: boolean) {
 export function step(dir: 1 | -1, from?: "bar") {
   const id = snapshot.openOn;
   if (id === null || !scopeAnswers(id)) return;
+  settleRecount();
   if (ranges.length === 0) {
     reveal(id, -1, from);
     return;
@@ -696,11 +704,12 @@ export function step(dir: 1 | -1, from?: "bar") {
 }
 
 /** Shows the current match again as the bar's Next would, without a step: for a
- *  host whose own layout change moved it. Does nothing unless the bar is open
- *  on this scope with a match. */
+ *  host whose own layout change moved it. Does nothing unless the bar is open on
+ *  this scope; with no match it only runs a waiting re-count. */
 export function revealCurrent(id: string) {
-  if (snapshot.openOn === id && snapshot.current >= 0)
-    reveal(id, snapshot.current, "bar");
+  if (snapshot.openOn !== id) return;
+  settleRecount();
+  if (snapshot.current >= 0) reveal(id, snapshot.current, "bar");
 }
 
 /** Re-runs the search over changed content: keeps the ordinal, never scrolls.

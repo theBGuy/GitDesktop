@@ -615,6 +615,22 @@ export function revealRangeBeside(
   }
 }
 
+/** The textarea drawn over a mirror: always its next sibling. */
+export function textareaOf(
+  mirror: Element | null | undefined,
+): HTMLTextAreaElement | null {
+  const next = mirror?.nextElementSibling;
+  return next instanceof HTMLTextAreaElement ? next : null;
+}
+
+/** Scrolls a mirrored textarea to where a reveal left its mirror. Called in the
+ *  reveal's own task: whatever runs next sets the mirror from the textarea. */
+export function scrollTextareaToMatch(match: Range) {
+  const mirror = elementAround(match)?.closest(`[${FIND_MIRROR_ATTR}]`);
+  const area = textareaOf(mirror);
+  if (mirror && area) area.scrollTop = mirror.scrollTop;
+}
+
 /** Where every element from `start` up to `stop`, both included, is scrolled. */
 function scrollOffsets(start: Element | null, stop: Element) {
   const offsets: { el: Element; top: number; left: number }[] = [];

@@ -8,20 +8,12 @@ import {
 import { focusGuarded } from "@/components/confirm-swap-focus";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import { FIND_MIRROR_ATTR } from "./find-dom";
+import { FIND_MIRROR_ATTR, textareaOf } from "./find-dom";
 
 /** Each layer decides alone whether it shows a scrollbar, and can keep one the
  *  other has dropped. Reserving its width in both leaves nothing to disagree
  *  on: their lines always wrap at the same width. */
 const STABLE_WRAP = "[scrollbar-gutter:stable]";
-
-/** The textarea drawn over a mirror: always its next sibling. */
-function textareaOf(
-  mirror: Element | null | undefined,
-): HTMLTextAreaElement | null {
-  const next = mirror?.nextElementSibling;
-  return next instanceof HTMLTextAreaElement ? next : null;
-}
 
 /**
  * A textarea that find in page can search. Find reads and marks drawn text
@@ -46,21 +38,19 @@ export function SearchableTextarea({
   concealed?: boolean;
 }) {
   const mirrorRef = useRef<HTMLDivElement>(null);
-  // The offset both layers last agreed on. A scroll event arrives a frame late,
-  // so one that finds its layer still there is the echo of the other's write:
-  // copying it back would undo a scroll that has moved on since.
-  const agreedRef = useRef(0);
   // Deferred, so a keystroke in a long text paints before its copy is laid out.
   // Newlines are folded as the textarea's own `value` folds them, which keeps
   // the two texts' offsets equal.
   const text = useDeferredValue(value).replace(/\r\n?/g, "\n");
 
+  // The textarea alone holds the offset. Scroll events arrive a frame late, so
+  // nothing here listens to the mirror's: a find reveal scrolls the mirror and
+  // then the textarea in one call (`scrollTextareaToMatch`), and a mirror the
+  // browser clamped is set again from the textarea.
   const followTextarea = () => {
     const mirror = mirrorRef.current;
     const area = textareaOf(mirror);
-    if (!mirror || !area) return;
-    mirror.scrollTop = area.scrollTop;
-    agreedRef.current = mirror.scrollTop;
+    if (mirror && area) mirror.scrollTop = area.scrollTop;
   };
 
   // A mirror behind on its text clamps short of the textarea's offset, and one
@@ -70,16 +60,7 @@ export function SearchableTextarea({
 
   const onAreaScroll = (e: UIEvent<HTMLTextAreaElement>) => {
     onScroll?.(e);
-    if (e.currentTarget.scrollTop !== agreedRef.current) followTextarea();
-  };
-
-  // Find's reveal scrolls the mirror; the textarea goes with it.
-  const onMirrorScroll = (e: UIEvent<HTMLDivElement>) => {
-    const mirror = e.currentTarget;
-    const area = textareaOf(mirror);
-    if (!area || mirror.scrollTop === agreedRef.current) return;
-    area.scrollTop = mirror.scrollTop;
-    agreedRef.current = area.scrollTop;
+    followTextarea();
   };
 
   return (
@@ -98,7 +79,6 @@ export function SearchableTextarea({
         {...{ [FIND_MIRROR_ATTR]: "" }}
         aria-hidden="true"
         tabIndex={-1}
-        onScroll={onMirrorScroll}
         className={cn(
           "absolute inset-0 border px-2.5 py-2 text-xs",
           className,
