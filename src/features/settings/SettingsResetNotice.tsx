@@ -10,10 +10,6 @@ import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastComposedError } from "@/lib/toast";
 
-const NOTICE = "settings-reset";
-/** sonner removes a toast 200 ms after it was closed, with whatever took its id by then. */
-const EXIT_MS = 300;
-
 /** Reads the settings again. `keepSettings` publishes no snapshot and every gate asks the
  *  cached object, so whoever called it awaits this. */
 export const rereadSettings = (client: QueryClient) =>
@@ -34,6 +30,10 @@ const useFailedAnswer = create(() => ({ failure: null as Failure | null }));
 export const tellAnswerFailed = (error: unknown) =>
   useFailedAnswer.setState({ failure: { error } });
 
+/** The id of the notice that is up. Not the component's: the toast outlives it when the
+ *  error screen replaces the app. */
+let upId: string | number | null = null;
+
 const fileName = (path: string) => path.split(/[\\/]/).pop();
 
 /**
@@ -48,11 +48,7 @@ export function SettingsResetNotice() {
   const inSettings = useUiStore((s) => s.view === "settings");
   const failure = useFailedAnswer((s) => s.failure);
   const client = useQueryClient();
-  const isUp = useRef(false);
-  const closedAt = useRef(Number.NEGATIVE_INFINITY);
   const isKeeping = useRef(false);
-  /** The failed answer still to be told. */
-  const owed = useRef<Failure | null>(null);
 
   async function keepDefaults() {
     if (isKeeping.current) return;
@@ -70,8 +66,10 @@ export function SettingsResetNotice() {
     const kept = keptAt
       ? ` The damaged file was kept as ${fileName(keptAt)}.`
       : "";
-    toast("Your settings were reset", {
-      id: NOTICE,
+    upId = toast("Your settings were reset", {
+      // A new one gets its id from sonner, never a fixed one: frames after a toast was closed,
+      // sonner still deletes whatever has its id then.
+      id: upId ?? undefined,
       duration: Number.POSITIVE_INFINITY,
       description: `The settings file was empty or damaged, so GitDesktop is using its defaults. Automations, agent schedules, usage data, link previews and all AI features except agent sessions are paused until you've checked them.${kept}`,
       // The text over the buttons: sonner's own rules are unlayered.
@@ -90,21 +88,19 @@ export function SettingsResetNotice() {
           </Button>
         </div>
       ),
-      onDismiss: () => {
-        isUp.current = false;
-        closedAt.current = performance.now();
+      // An old notice can report late, or be closed again while it slides out.
+      onDismiss: ({ id }) => {
+        if (upId === id) upId = null;
       },
     });
   });
 
-  const show = useEffectEvent(() => {
+  const show = useEffectEvent((failed: Failure | null) => {
     if (isUnchecked) raise();
-    if (!owed.current) return;
-    const { error } = owed.current;
-    owed.current = null;
+    if (!failed) return;
     // Another window can have answered it meanwhile: then there is no button.
     toastKeepFailed(
-      error,
+      failed.error,
       isUnchecked
         ? "Your settings were saved. Choose Keep defaults to try again."
         : "Your settings were saved.",
@@ -116,28 +112,22 @@ export function SettingsResetNotice() {
   useEffect(() => {
     const before = last.current;
     last.current = { isUnchecked, inSettings, failure };
-    const isNewFailure = failure !== before.failure;
-    if (isNewFailure) owed.current = failure;
+    const newFailure = failure !== before.failure ? failure : null;
     if (isUnchecked !== before.isUnchecked) void rereadSettings(client);
     if (!isUnchecked) {
-      if (before.isUnchecked) toast.dismiss(NOTICE);
-      show();
+      // Without an id sonner would close every toast.
+      if (upId !== null) toast.dismiss(upId);
+      upId = null;
+      show(newFailure);
       return;
     }
     if (
+      upId !== null ||
       !before.isUnchecked ||
       (inSettings && !before.inSettings) ||
-      isNewFailure
+      newFailure
     )
-      isUp.current = true;
-    if (!isUp.current) return;
-    const wait = closedAt.current + EXIT_MS - performance.now();
-    if (wait <= 0) {
-      show();
-      return;
-    }
-    const timer = setTimeout(() => show(), wait);
-    return () => clearTimeout(timer);
+      show(newFailure);
   }, [isUnchecked, inSettings, failure, keptAt, client]);
 
   return null;

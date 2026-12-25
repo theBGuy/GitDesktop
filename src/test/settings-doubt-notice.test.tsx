@@ -9,6 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { toast } from "sonner";
 import {
   afterEach,
@@ -55,6 +56,14 @@ const saved = (): AppSettings => onDisk().settings;
 const keeps = () => disk.writes.filter((one) => one === "delete unchecked");
 const wait = (ms: number) =>
   act(() => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+/** Waits as the app would. `act` holds back React's updates until it ends, and with them
+ *  what sonner does after a toast's exit. */
+const elapse = (ms: number) => {
+  const end = performance.now() + ms;
+  return waitFor(() => expect(performance.now()).toBeGreaterThan(end), {
+    timeout: ms + 5000,
+  });
+};
 
 /** Saves fail; with `keep`, only the one that takes the mark off. */
 function failSaves(which: "all" | "keep" | "none") {
@@ -70,13 +79,15 @@ function failSaves(which: "all" | "keep" | "none") {
 let client: QueryClient;
 let leave = () => undefined as void;
 
-/** One window of the app: the notice, the toasts and the Settings screen. */
+/** One window of the app: the notice, the toasts and the Settings screen, laid out as in
+ *  main.tsx, where the error screen replaces the app but not the toasts. */
 async function launch() {
   vi.resetModules();
   const { SettingsResetNotice } = await import(
     "@/features/settings/SettingsResetNotice"
   );
   const { SettingsScreen } = await import("@/features/settings/SettingsScreen");
+  const { ErrorBoundary } = await import("@/components/ErrorBoundary");
   const { Toaster } = await import("@/components/ui/sonner");
   const { useUiStore } = await import("@/lib/stores/ui");
   const queries = await import("@/lib/settings/queries");
@@ -85,7 +96,11 @@ async function launch() {
   const { useSettingsFile } = await import("@/lib/settings/file-state");
   useUiStore.setState({ view: "welcome" });
   const recent: { add?: ReturnType<typeof queries.useAddRecentRepo> } = {};
+  let crash = () => undefined as void;
   function Host() {
+    const [isBroken, setIsBroken] = useState(false);
+    crash = () => setIsBroken(true);
+    if (isBroken) throw new Error("broken view");
     queries.useSettings();
     const add = queries.useAddRecentRepo();
     recent.add = add;
@@ -94,8 +109,10 @@ async function launch() {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const { unmount } = render(
     <QueryClientProvider client={client}>
-      <Host />
-      <SettingsResetNotice />
+      <ErrorBoundary>
+        <Host />
+        <SettingsResetNotice />
+      </ErrorBoundary>
       <Toaster closeButton />
     </QueryClientProvider>,
   );
@@ -113,6 +130,13 @@ async function launch() {
     doubt: () => settingsDoubt(cached()),
     file: useSettingsFile.getState,
     view: () => useUiStore.getState().view,
+    async breakDown() {
+      // React reports the error a boundary caught.
+      const report = vi.spyOn(console, "error").mockReturnValue();
+      act(() => crash());
+      report.mockRestore();
+      await screen.findByText("broken view");
+    },
     goTo,
     async openForm() {
       await goTo("settings");
@@ -135,6 +159,17 @@ const notice = async () => {
 const gone = () => waitFor(() => expect(notices()).toHaveLength(0));
 const press = async (user: ReturnType<typeof userEvent.setup>, name: string) =>
   user.click(within(await notice()).getByRole("button", { name }));
+/** Whether sonner is taking each notice down. Its element stays 200 ms longer. */
+const removals = () => notices().map((one) => one.dataset.removed);
+/** Frames of a busy machine: sonner takes two after a toast's exit to be done with its id. */
+function slowFrames(ms: number) {
+  vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) =>
+    window.setTimeout(() => run(performance.now()), ms),
+  );
+  vi.stubGlobal("cancelAnimationFrame", (id: number) =>
+    window.clearTimeout(id),
+  );
+}
 const save = () => screen.getByRole("button", { name: "Save changes" });
 const isClean = () =>
   waitFor(() =>
@@ -153,6 +188,7 @@ beforeEach(() => {
   resetDisk();
 });
 afterEach(async () => {
+  vi.unstubAllGlobals();
   // sonner outlives the window, with the toasts that were up.
   toast.dismiss();
   await wait(300);
@@ -236,6 +272,117 @@ describe("the notice", () => {
     await goTo("welcome");
     await wait(400);
     expect(notices()).toHaveLength(0);
+  });
+
+  it.each(["entering Settings", "a save whose answer failed"])(
+    "stays when %s brings it back while the closed one goes slowly",
+    async (how) => {
+      put({}, { unchecked: true });
+      const { user, goTo, openForm } = await launch();
+      const isSaved = how !== "entering Settings";
+      let write = () => undefined as void;
+      if (isSaved) {
+        await user.click(await openForm());
+        failSaves("keep");
+        disk.wait = new Promise<void>((resolve) => {
+          write = resolve;
+        });
+        fireEvent.click(save());
+      }
+      // Even a notice raised 300 ms after the close then comes between sonner's two frames.
+      // Frames from 100 ms on hide the fault: raised before the first, it cancels the removal.
+      slowFrames(75);
+      await press(user, "Close toast");
+      if (isSaved) {
+        disk.wait = null;
+        write();
+        await screen.findByText(NOT_MARKED);
+      } else await goTo("settings");
+      await elapse(1200);
+      expect(removals()).toEqual(["false"]);
+    },
+  );
+
+  it("is still one after the closed one was closed again", async () => {
+    put({}, { unchecked: true });
+    const { goTo } = await launch();
+    const close = within(await notice()).getByRole("button", {
+      name: "Close toast",
+    });
+    fireEvent.click(close);
+    await goTo("settings");
+    fireEvent.click(close);
+    await goTo("welcome");
+    await goTo("settings");
+    await elapse(700);
+    expect(removals()).toEqual(["false"]);
+  });
+
+  it("comes with a loss right after an answer, and stays one", async () => {
+    put({}, { unchecked: true });
+    const { api, goTo } = await launch();
+    await notice();
+    const reread = () => act(async () => void (await api.readAgentIsolation()));
+    slowFrames(200);
+    put({});
+    await reread();
+    // Between the two frames of the answered one.
+    await elapse(250);
+    disk.memory = {};
+    putSettings("[");
+    await reread();
+    await elapse(1200);
+    expect(removals()).toEqual(["false"]);
+    await goTo("settings");
+    await elapse(100);
+    expect(removals()).toEqual(["false"]);
+  });
+
+  it("closes no other toast when the answer comes while it goes", async () => {
+    put({}, { unchecked: true });
+    const { user, api, doubt } = await launch();
+    await press(user, "Close toast");
+    toast("Another one", { duration: Number.POSITIVE_INFINITY });
+    put({});
+    await act(async () => void (await api.readAgentIsolation()));
+    await waitFor(() => expect(doubt()).toBeNull());
+    await elapse(700);
+    expect(toasts().map((one) => one.textContent)).toEqual(["Another one"]);
+  });
+
+  it.each(["is up", "was closed"])(
+    "is there once after the error screen when it %s, and goes with the answer",
+    async (when) => {
+      put({}, { unchecked: true });
+      const { user, api, breakDown } = await launch();
+      await notice();
+      if (when === "was closed") {
+        await press(user, "Close toast");
+        await gone();
+      }
+      await breakDown();
+      expect(notices()).toHaveLength(when === "is up" ? 1 : 0);
+      await user.click(screen.getByRole("button", { name: "Try again" }));
+      await elapse(700);
+      expect(removals()).toEqual(["false"]);
+      put({});
+      await act(async () => void (await api.readAgentIsolation()));
+      await elapse(700);
+      expect(notices()).toHaveLength(0);
+    },
+  );
+
+  it("goes after the error screen when it was answered there", async () => {
+    put({}, { unchecked: true });
+    const { user, doubt, breakDown } = await launch();
+    await notice();
+    await breakDown();
+    await press(user, "Keep defaults");
+    await waitFor(() => expect(doubt()).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await elapse(700);
+    expect(notices()).toHaveLength(0);
+    expect(keeps()).toHaveLength(1);
   });
 
   it("goes once the defaults are kept, and comes with another loss", async () => {
@@ -431,7 +578,7 @@ describe("a saved Settings form", () => {
       await screen.findByText(
         "Your settings were saved. Choose Keep defaults to try again.",
       );
-      await wait(700);
+      await elapse(700);
       watch.disconnect();
       expect([...seen].join()).not.toContain("Settings saved");
       const fromFront = toasts().sort(
@@ -445,6 +592,10 @@ describe("a saved Settings form", () => {
         "Couldn't mark your settings as checked: ",
       );
       expect(fromFront[1]).toHaveTextContent(TITLE);
+      expect(fromFront.map((one) => one.dataset.removed)).toEqual([
+        "false",
+        "false",
+      ]);
       failSaves("none");
       await press(user, "Keep defaults");
       await gone();
