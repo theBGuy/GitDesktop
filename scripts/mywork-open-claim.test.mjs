@@ -24,7 +24,10 @@
 // with no spread after it, the one `stillValid`, which is exactly the click's
 // generation and the navigator's own epoch, plus the refusals `openNotification`
 // alone re-asks as its landing applies (its `refusals` below), and declared once
-// (a nested `const stillValid` fails). Each also declares
+// (a nested `const stillValid` fails). Two of those refusals go through the
+// wrappers that also report an OS click's end, so each of them and their `ended`
+// (its `wrappers`) is declared once at the top level with its exact text and never
+// shadowed. Each also declares
 // `const departure = captureDeparture(useUiStore.getState().repoPath);` once,
 // as a top-level statement ahead of its first `await`, and every navigator call
 // passes that `departure` the way it passes `stillValid`, each shorthand a
@@ -94,10 +97,17 @@ const SITES = {
     claim: PLACE_CLAIM,
     place: "outside?.place ?? reserveRepoOpenOrder()",
     refusals: [
-      "!refusedByHiddenAi(queryClient, n)",
+      "!endedByHiddenAi()",
       "!refusedByDialog(n, true)",
-      "!(needsUpstream && refusedByLens(queryClient, target))",
+      "!(needsUpstream && endedByLens(target))",
     ],
+    wrappers: {
+      ended:
+        "(saidWhy: boolean) => { if (saidWhy) outside?.openedNothing(); return saidWhy; }",
+      endedByHiddenAi: "() => ended(refusedByHiddenAi(queryClient, n))",
+      endedByLens:
+        "(target: LiveTarget) => ended(refusedByLens(queryClient, target))",
+    },
   },
   openTaskRun: {
     file: "src/features/activity/open-notification.ts",
@@ -188,6 +198,46 @@ function topLevelOr(expr) {
     }
   }
   return [...operands, expr.slice(start)];
+}
+
+/** `body`'s text from `from` to its first depth-0 `;`, whitespace dropped. */
+function statementAt(body, from) {
+  for (let i = from, depth = 0; i < body.length; i++) {
+    if (OPEN.has(body[i])) depth++;
+    else if (CLOSE.has(body[i])) depth--;
+    else if (depth === 0 && body[i] === ";")
+      return body.slice(from, i + 1).replace(/\s+/g, "");
+  }
+  return "";
+}
+
+/** Problems with the site's refusal wrappers: one that is missing, nested or
+ *  reworded, or a name bound a second time (any use but a call counts as one). */
+function wrapperProblems(name, body, wrappers) {
+  const problems = [];
+  for (const [wrapper, text] of Object.entries(wrappers)) {
+    const bound = [...body.matchAll(wordAt(wrapper))].filter(
+      (m) =>
+        !/^\s*\(/.test(body.slice(m.index + wrapper.length)) ||
+        /(?<![\w$])function\s*\*?\s*$/.test(body.slice(0, m.index)),
+    );
+    if (bound.length !== 1)
+      problems.push(
+        `${name}'s wrapper ${wrapper} is bound ${bound.length} times, want once`,
+      );
+    const at = body.indexOf(`const ${wrapper} =`);
+    if (
+      at === -1 ||
+      depthAt(body, at) !== 0 ||
+      !/[;{}]$/.test(body.slice(0, at).trimEnd()) ||
+      statementAt(body, at) !==
+        `const ${wrapper} = ${text};`.replace(/\s+/g, "")
+    )
+      problems.push(
+        `${name}'s wrapper ${wrapper} isn't its exact text at the top level of its body`,
+      );
+  }
+  return problems;
 }
 
 /** Problems with `name`'s claim in `text`, `[]` when pinned. Fails closed when
@@ -414,6 +464,8 @@ function claimProblems(name, text) {
     if (firstAwait !== -1 && firstAwait < (depEnd === -1 ? dep : depEnd))
       problems.push(`${name} can await before it captures its departure`);
   }
+  if (site.wrappers)
+    problems.push(...wrapperProblems(name, body, site.wrappers));
   const clauses = [
     `gen === ${site.generation}`,
     "useUiStore.getState().interactionEpoch === epochAtRequest",
@@ -440,7 +492,12 @@ const CLAIM = "    const claimed = claimRepoOpen();\n";
 const DOCK_CLAIM = "  const claimed = place.claim() ?? (() => false);\n";
 /** openNotification's stillValid below its generation; openTaskRun has no refusals. */
 const NOTIFICATION_VALID =
-  "      useUiStore.getState().interactionEpoch === epochAtRequest &&\n      !refusedByHiddenAi(queryClient, n) &&\n      !refusedByDialog(n, true) &&\n      !(needsUpstream && refusedByLens(queryClient, target));\n";
+  "      useUiStore.getState().interactionEpoch === epochAtRequest &&\n      !endedByHiddenAi() &&\n      !refusedByDialog(n, true) &&\n      !(needsUpstream && endedByLens(target));\n";
+/** Its wrappers, as declared. */
+const ENDED_BY_HIDDEN_AI =
+  "  const endedByHiddenAi = () => ended(refusedByHiddenAi(queryClient, n));\n";
+const ENDED_BY_LENS =
+  "  const endedByLens = (target: LiveTarget) =>\n    ended(refusedByLens(queryClient, target));\n";
 
 /** `anchor`'s `stillValid,` line passed through a ternary that can drop it. */
 const ternary = (anchor, cond) =>
@@ -481,6 +538,12 @@ const qualified = (anchor, indent) =>
     anchor,
     `${indent}useUiStore.getState().openRepoView({ repoPath: "", repoName: "" });\n${anchor}`,
   );
+const RAW_REFUSAL = "stillValid calls the raw hidden-AI refusal";
+const NO_HIDDEN_AI = "the hidden-AI wrapper drops its refusal";
+const NO_LENS = "the lens wrapper drops its refusal";
+const ENDED_FALSE = "ended answers false";
+const WRAPPER_SHADOW = "a nested const shadow of the hidden-AI wrapper";
+const WRAPPER_FUNCTION = "a nested function shadow of the lens wrapper";
 const QUALIFIED = "a store-qualified openRepoView call without stillValid";
 const OPTIONAL = "an optional openIssue?.( call without stillValid";
 
@@ -811,10 +874,31 @@ const MUTANTS = {
     ),
     "stillValid without the hidden-AI refusal": once(
       NOTIFICATION_VALID,
+      NOTIFICATION_VALID.replace("      !endedByHiddenAi() &&\n", () => ""),
+    ),
+    [RAW_REFUSAL]: once(
+      NOTIFICATION_VALID,
       NOTIFICATION_VALID.replace(
-        "      !refusedByHiddenAi(queryClient, n) &&\n",
-        () => "",
+        "!endedByHiddenAi()",
+        () => "!refusedByHiddenAi(queryClient, n)",
       ),
+    ),
+    [NO_HIDDEN_AI]: once(
+      ENDED_BY_HIDDEN_AI,
+      "  const endedByHiddenAi = () => ended(false);\n",
+    ),
+    [NO_LENS]: once(
+      ENDED_BY_LENS,
+      "  const endedByLens = (_target: LiveTarget) => ended(false);\n",
+    ),
+    [ENDED_FALSE]: once("    return saidWhy;\n", "    return false;\n"),
+    [WRAPPER_SHADOW]: once(
+      NAV_REPO_CALL,
+      `      const endedByHiddenAi = () => false;\n${NAV_REPO_CALL}`,
+    ),
+    [WRAPPER_FUNCTION]: once(
+      NAV_REPO_CALL,
+      `      function endedByLens() { return false; }\n${NAV_REPO_CALL}`,
     ),
     "stillValid without the dialog refusal": once(
       NOTIFICATION_VALID,
@@ -830,7 +914,7 @@ const MUTANTS = {
     "stillValid without the upstream lens": once(
       NOTIFICATION_VALID,
       NOTIFICATION_VALID.replace(
-        " &&\n      !(needsUpstream && refusedByLens(queryClient, target));",
+        " &&\n      !(needsUpstream && endedByLens(target));",
         () => ";",
       ),
     ),
@@ -1181,6 +1265,12 @@ const SOLE = [
     `${call} call`,
   ]),
   ["openTaskRun", "the openRepoView call drops place", "openRepoView call"],
+  ["openNotification", RAW_REFUSAL, "isn't exactly its generation"],
+  ["openNotification", NO_HIDDEN_AI, "wrapper endedByHiddenAi isn't"],
+  ["openNotification", NO_LENS, "wrapper endedByLens isn't"],
+  ["openNotification", ENDED_FALSE, "wrapper ended isn't"],
+  ["openNotification", WRAPPER_SHADOW, "endedByHiddenAi is bound 2 times"],
+  ["openNotification", WRAPPER_FUNCTION, "endedByLens is bound 2 times"],
   ...Object.keys(SITES).flatMap((name) => [
     [name, AWAIT_CAPTURE, "before it captures"],
     [name, CAPTURE_ELSEWHERE, "from the folder on screen"],

@@ -104,8 +104,9 @@ profile (\`~/.zshrc\` on a Mac), then open a new terminal.
 If GitDesktop is already running, its window takes the request. If a dialog is open
 there, a message asks you to close it and run the command again. If you also click a
 notification that takes you to a repository around the same time, whichever you did last
-decides what opens. The Linux .deb and .rpm packages already include the command. *Set up
-the terminal command* in the command palette goes straight to the setting.
+decides what opens. If the notification's repository can't be opened, the command still
+goes ahead. The Linux .deb and .rpm packages already include the command. *Set up the
+terminal command* in the command palette goes straight to the setting.
 
 GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
 another repository in the meantime, or another dialog is open, you stay there, and a

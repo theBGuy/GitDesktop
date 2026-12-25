@@ -10,6 +10,7 @@ import {
   openNotification,
   openTaskRun,
 } from "@/features/activity/open-notification";
+import { useAgentStore } from "@/features/agent/store";
 import { useLaunchRequests } from "@/features/launch/useLaunchRequests";
 import { useNotificationClicks } from "@/features/notifications/useNotificationClicks";
 import {
@@ -33,6 +34,7 @@ import {
 } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import { installTransport } from "@/lib/transport";
+import { working } from "./fixtures/agent/summaries";
 
 const h = vi.hoisted(() => ({
   handlers: new Map<string, Set<() => void>>(),
@@ -40,6 +42,8 @@ const h = vi.hoisted(() => ({
   gates: new Map<string, Promise<void>>(),
   /** The commands that fail once their gate opens. */
   failing: new Set<string>(),
+  /** What a command (with its folder) answers in place of the usual. */
+  answers: new Map<string, () => unknown>(),
   /** The plugin's live click listeners. */
   taps: new Set<(event: unknown) => void>(),
 }));
@@ -103,10 +107,11 @@ const RUN = { type: "run", runId: 9 } as const;
 const st = () => useUiStore.getState();
 
 // The app keeps the newest moment for good, so no case may reuse an earlier one's.
-let clock = Date.now() - 10_000_000;
-/** A moment later than every one before it. */
+let clock = Date.now();
+/** A moment later than every one before it, which the clock then shows. */
 const later = () => {
   clock += 1_000;
+  vi.setSystemTime(clock);
   return clock;
 };
 
@@ -114,6 +119,7 @@ let clicks: unknown[];
 let slot: unknown;
 let settings: AppSettings;
 let client: QueryClient;
+const onClone = vi.fn();
 let info: ReturnType<typeof vi.spyOn>;
 let rows: AppNotification[];
 /** Every repository and tab the store showed since the case began. */
@@ -145,8 +151,11 @@ async function answer(cmd: string, args: Record<string, unknown> = {}) {
   const launch = slot;
   if (cmd === "take_launch_request") slot = null;
   const taken = cmd === "os_notification_take_clicks" ? clicks.splice(0) : [];
-  await h.gates.get(at === "" ? cmd : `${cmd} ${at}`);
+  const key = at === "" ? cmd : `${cmd} ${at}`;
+  await h.gates.get(key);
   if (h.failing.has(cmd)) throw new Error(`failed: ${cmd}`);
+  const own = h.answers.get(key);
+  if (own !== undefined) return own();
   switch (cmd) {
     case "take_launch_request":
       return launch;
@@ -225,6 +234,25 @@ function openDialog(attr?: string) {
   document.body.append(el);
   return el;
 }
+/** A click whose folder is none of the user's, which only their worktree lists tell. */
+const unknown = () => about("C:/elsewhere");
+const UNKNOWN =
+  "GitDesktop couldn't find the folder for elsewhere in your repository list or open tabs, so nothing was opened.";
+/** Takes the command's repository out of the list, whose folders a click checks too: a
+ *  hold on the command's check would hold the click as well. */
+const unlistGamma = () => {
+  settings.recentRepos = settings.recentRepos.filter((r) => r.path !== GAMMA);
+};
+/** Windows reports one made now, which is refused before this returns. */
+async function refused(at = later()) {
+  const before = info.mock.calls.length;
+  await clicked(at, unknown());
+  await waitFor(() =>
+    expect(info.mock.calls.slice(before)).toEqual([[UNKNOWN]]),
+  );
+}
+/** Keeps an {@link unknown} click undecided until it is called. */
+const holdUnknown = () => hold(`git_worktree_list_user ${ALPHA}`);
 /** The repositories the store showed since the case began, in order. */
 const repos = () => [...new Set(seen.map((s) => s.split(" ")[0]))];
 const lands = (repo: string) => waitFor(() => expect(st().repoPath).toBe(repo));
@@ -233,7 +261,7 @@ function Both({ ready }: { ready: boolean }) {
   rows = useNotifications();
   // In App's order.
   useNotificationClicks({ ready });
-  useLaunchRequests({ ready, onClone: () => undefined });
+  useLaunchRequests({ ready, onClone });
   return null;
 }
 const tree = (ready: boolean, strict = false) => {
@@ -251,9 +279,12 @@ async function mount(ready = true, strict = false) {
 }
 
 beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ["Date"], now: clock });
   h.handlers.clear();
   h.gates.clear();
   h.failing.clear();
+  h.answers.clear();
+  onClone.mockReset();
   h.taps.clear();
   clicks = [];
   slot = null;
@@ -298,6 +329,7 @@ afterEach(async () => {
   await flush();
   stopRecording();
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   for (const el of document.querySelectorAll("body > [data-slot]")) el.remove();
 });
@@ -439,18 +471,18 @@ describe("with the app running", () => {
     ]);
   });
 
-  it("a newer click for an unknown folder ends the command too, with its own sentence alone", async () => {
+  it("a newer click for an unknown folder says so, and the command opens all the same", async () => {
+    unlistGamma();
     await mount();
+    await row();
     const validated = hold(`validate_repo ${GAMMA}`);
     await typed(later());
-    await clicked(later(), about("C:/elsewhere"));
+    await refused();
     await validated();
-    expect(seen).toEqual([]);
-    expect(info.mock.calls).toEqual([
-      [
-        "GitDesktop couldn't find the folder for elsewhere in your repository list or open tabs, so nothing was opened.",
-      ],
-    ]);
+    await lands(GAMMA);
+    expect(repos()).toEqual([GAMMA]);
+    expect(isRead()).toEqual([false]);
+    expect(info).toHaveBeenCalledTimes(1);
   });
 
   it("a click whose own take failed leaves a waiting command to open", async () => {
@@ -488,7 +520,7 @@ describe("with the app running", () => {
     expect(repos()).toEqual([ALPHA]);
   });
 
-  it("AI features hidden while a click waits are named, not a dialog opened since", async () => {
+  it("AI features hidden while a click waits are named for it, and a dialog opened since for the command", async () => {
     await mount();
     const taken = hold("take_launch_request");
     await typed(later());
@@ -501,6 +533,7 @@ describe("with the app running", () => {
     await taken();
     expect(info.mock.calls).toEqual([
       ["AI features are hidden, so nothing was opened."],
+      ["Close the open dialog, then run the command again."],
     ]);
   });
 
@@ -731,4 +764,609 @@ describe("with both waiting for the app to start", () => {
       expect(info).not.toHaveBeenCalled();
     },
   );
+});
+
+const CLONE: LaunchRequest = {
+  kind: "clone",
+  source: "octo/one",
+  parentDir: "C:/code",
+};
+/** An open made in the app, as the switcher makes it. */
+const openInApp = () =>
+  act(() => {
+    claimRepoOpen();
+    st().openRepo({ root: BETA, name: "beta" });
+  });
+const navigate = () => act(() => st().setRepoTab("history"));
+/** GAMMA's place in the store, whatever tab. */
+const openedGamma = () => repos().includes(GAMMA);
+
+describe("a click that opens nothing gives the command it beat its turn", () => {
+  beforeEach(unlistGamma);
+
+  it.each([
+    ["once the command's folder is read", false],
+    ["while the command's folder is read", true],
+  ])("when it ends late, %s", async (_n, held) => {
+    await mount();
+    const listed = holdUnknown();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    await clicked(later(), unknown());
+    if (!held) await validated();
+    expect(info).not.toHaveBeenCalled();
+    await listed();
+    expect(seen).toEqual(held ? [] : [`${GAMMA} changes`]);
+    await validated();
+    await lands(GAMMA);
+    expect(repos()).toEqual([GAMMA]);
+    expect(info.mock.calls).toEqual([[UNKNOWN]]);
+  });
+
+  it("also when the command is handed over only after the click ended", async () => {
+    await mount();
+    const [older, newer] = [later(), later()];
+    await refused(newer);
+    await typed(older);
+    await lands(GAMMA);
+    expect(info).toHaveBeenCalledTimes(1);
+  });
+
+  it("also when both were made at the same moment", async () => {
+    await mount();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    const at = later();
+    await typed(at);
+    await refused(at);
+    await validated();
+    await lands(GAMMA);
+  });
+
+  it("also when the click's moment lies ahead of the clock", async () => {
+    const start = later();
+    await mount();
+    const taken = hold("take_launch_request");
+    await typed(start - 1);
+    await clicked(start + 60_000, unknown());
+    clock += 5;
+    vi.setSystemTime(clock);
+    await taken();
+    await lands(GAMMA);
+    expect(info.mock.calls).toEqual([[UNKNOWN]]);
+  });
+
+  it.each([
+    ["running", true],
+    ["starting", false],
+  ])("a clone's dialog opens, with the app %s", async (_n, running) => {
+    const [older, newer] = [later(), later()];
+    const listed = holdUnknown();
+    if (running) {
+      await mount();
+      const taken = hold("os_notification_take_clicks");
+      await clicked(newer, unknown());
+      await typed(older, CLONE);
+      await taken();
+    } else {
+      pushClick(newer, unknown());
+      slot = { askedAt: older, request: CLONE };
+      const view = await mount(false);
+      view.rerender(tree(true));
+      await flush();
+    }
+    expect(onClone).not.toHaveBeenCalled();
+    await listed();
+    expect(onClone.mock.calls).toEqual([
+      [{ source: "octo/one", parentDir: "C:/code" }],
+    ]);
+    expect(info.mock.calls).toEqual([[UNKNOWN]]);
+  });
+
+  it.each([
+    ["the click's take answers last", "os_notification_take_clicks", false],
+    ["the command's take answers last", "take_launch_request", false],
+    ["the click takes long to decide", "lists", false],
+    ["React mounts twice", null, true],
+  ])("with both waiting for the app to start: %s", async (_n, key, strict) => {
+    slot = { askedAt: later(), request: OPEN };
+    pushClick(later(), unknown());
+    const answered =
+      key === "lists" ? holdUnknown() : key === null ? flush : hold(key);
+    const view = await mount(strict, strict);
+    view.rerender(tree(true, strict));
+    await flush();
+    await answered();
+    await lands(GAMMA);
+    await flush();
+    expect(repos()).toEqual([GAMMA]);
+    expect(info.mock.calls).toEqual([[UNKNOWN]]);
+  });
+
+  it("names a folder that is no repository once", async () => {
+    const error = vi.spyOn(toast, "error");
+    h.answers.set(`validate_repo ${GAMMA}`, () => {
+      throw { kind: "notARepo", message: "not a git repository" };
+    });
+    await mount();
+    const listed = holdUnknown();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    await clicked(later(), unknown());
+    await validated();
+    await listed();
+    expect(error.mock.calls).toEqual([[`${GAMMA} is not a git repository.`]]);
+    expect(seen).toEqual([]);
+  });
+
+  it("a dialog opened since then refuses the command in its own words", async () => {
+    await mount();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    await refused();
+    openDialog();
+    await validated();
+    expect(seen).toEqual([]);
+    expect(info.mock.calls).toEqual([
+      [UNKNOWN],
+      ["Close the open dialog, then run the command again."],
+    ]);
+  });
+});
+
+describe("a command handed its turn has an age limit", () => {
+  beforeEach(unlistGamma);
+
+  it.each([
+    ["15 seconds old opens", 15_000, [GAMMA]],
+    ["a moment older doesn't", 15_001, []],
+    ["typed ahead of a clock set back since doesn't", -1, []],
+  ])("%s", async (_n, age, opened) => {
+    await mount();
+    const listed = holdUnknown();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    const typedAt = later();
+    await typed(typedAt);
+    await clicked(later(), unknown());
+    vi.setSystemTime(typedAt + age);
+    await listed();
+    await waitFor(() => expect(info).toHaveBeenCalledTimes(1));
+    await validated();
+    await flush();
+    expect(repos()).toEqual(opened);
+    expect(info).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a command that had its turn is not brought back by a refused click", () => {
+  beforeEach(unlistGamma);
+
+  it.each([
+    ["was typed", false],
+    ["had its folder read", true],
+  ])("a dialog was open as it %s", async (_n, late) => {
+    await mount();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    let dialog = late ? null : openDialog();
+    await typed(later());
+    dialog ??= openDialog();
+    await validated();
+    expect(info.mock.calls).toEqual([
+      ["Close the open dialog, then run the command again."],
+    ]);
+    dialog.remove();
+    await refused();
+    await flush();
+    expect(seen).toEqual([]);
+  });
+
+  it("its Clone dialog was shown", async () => {
+    await mount();
+    await typed(later(), CLONE);
+    expect(onClone).toHaveBeenCalledTimes(1);
+    await refused();
+    await flush();
+    expect(onClone).toHaveBeenCalledTimes(1);
+  });
+
+  it("the user navigated between the click and its take", async () => {
+    await mount();
+    const [older, newer] = [later(), later()];
+    const taken = hold("os_notification_take_clicks");
+    await clicked(newer, unknown());
+    await typed(older);
+    navigate();
+    await taken();
+    await waitFor(() => expect(info.mock.calls).toEqual([[UNKNOWN]]));
+    await flush();
+    expect(openedGamma()).toBe(false);
+  });
+});
+
+describe("a click that opens something, or is beaten, keeps the command it beat ended", () => {
+  beforeEach(unlistGamma);
+
+  it("also after a later click is refused", async () => {
+    await mount();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    await clicked(later());
+    await lands(BETA);
+    await validated();
+    await refused();
+    await flush();
+    expect(repos()).toEqual([BETA]);
+  });
+
+  it.each([
+    ["refused too", unknown, []],
+    ["opened", () => about(ALPHA), [ALPHA]],
+  ])(
+    "a click beaten while it was being decided, by one that is %s",
+    async (_n, second, opened) => {
+      await mount();
+      const folderChecked = hold(`validate_repo ${BETA}`);
+      const validated = hold(`validate_repo ${GAMMA}`);
+      await typed(later());
+      await clicked(later());
+      await clicked(later(), second());
+      await folderChecked();
+      await validated();
+      await flush();
+      expect(repos()).toEqual(opened);
+    },
+  );
+
+  it("a click refused at the very moment another counts as made leaves that one to open", async () => {
+    await mount();
+    const now = later();
+    const taken = hold("take_launch_request");
+    const folderChecked = hold(`validate_repo ${BETA}`);
+    await typed(now - 1);
+    // Both moments lie ahead of the clock, so each counts as made now.
+    pushClick(
+      now + 10_000,
+      about(BETA, { kind: "agent-done", target: { type: "agent" } }),
+    );
+    await clicked(now + 20_000);
+    client.setQueryData(settingsKeys.settings, { ...settings, hideAi: true });
+    await taken();
+    await flush();
+    expect(info.mock.calls).toEqual([
+      ["AI features are hidden, so nothing was opened."],
+    ]);
+    expect(seen).toEqual([]);
+    await folderChecked();
+    await lands(BETA);
+    await flush();
+    expect(repos()).toEqual([BETA]);
+  });
+
+  it("two clicks refused one after the other leave the command to open", async () => {
+    await mount();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    await refused();
+    await refused();
+    await validated();
+    await lands(GAMMA);
+    expect(repos()).toEqual([GAMMA]);
+  });
+
+  it("a refused click, then one that opens: the second alone lands", async () => {
+    await mount();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    await refused();
+    await clicked(later());
+    await validated();
+    await lands(BETA);
+    await flush();
+    expect(repos()).toEqual([BETA]);
+  });
+
+  it("a newer command alone opens when it comes before the older one lands", async () => {
+    await mount();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    await refused();
+    await typed(later(), { kind: "open", path: BETA });
+    await validated();
+    await lands(BETA);
+    await flush();
+    expect(repos()).toEqual([BETA]);
+  });
+
+  it("a newer command typed while the click is decided opens alone", async () => {
+    await mount();
+    const listed = holdUnknown();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    await clicked(later(), unknown());
+    await typed(later(), { kind: "open", path: BETA });
+    await listed();
+    await validated();
+    await lands(BETA);
+    await flush();
+    expect(repos()).toEqual([BETA]);
+    expect(info).not.toHaveBeenCalled();
+  });
+});
+
+describe("a choice made in the app keeps the command ended", () => {
+  beforeEach(unlistGamma);
+
+  const choices: [string, () => void][] = [
+    ["a repository opened", openInApp],
+    ["a navigation", navigate],
+    ["Settings opened", () => act(() => st().openSettings())],
+  ];
+  const moments = ["before the click", "while it is decided", "after it ended"];
+  it.each(
+    choices.flatMap(([what, choose]) =>
+      moments.map((when) => [what, when, choose] as const),
+    ),
+  )("%s %s", async (_what, when, choose) => {
+    await mount();
+    const listed = holdUnknown();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    if (when === moments[0]) choose();
+    await clicked(later(), unknown());
+    if (when === moments[1]) choose();
+    await listed();
+    if (when === moments[2]) choose();
+    await validated();
+    await flush();
+    expect(openedGamma()).toBe(false);
+  });
+
+  it("a clone's too, once the user navigated", async () => {
+    await mount();
+    const [older, newer] = [later(), later()];
+    const listed = holdUnknown();
+    const taken = hold("os_notification_take_clicks");
+    await clicked(newer, unknown());
+    await typed(older, CLONE);
+    await taken();
+    navigate();
+    await listed();
+    expect(onClone).not.toHaveBeenCalled();
+  });
+});
+
+const GONE = "C:/repos/gone";
+const session = { type: "agent", sessionId: "a" } as const;
+/** A session of the list, whose own folder is `repoPath`. */
+const listSession = (repoPath: string) =>
+  useAgentStore.setState({
+    summaries: { a: working("a", { repoPath }) },
+    importState: null,
+  });
+const agentClick = (repoPath: string) =>
+  about(repoPath, { kind: "agent-done", target: session });
+const notARepo = () => {
+  throw { kind: "notARepo", message: "not a git repository" };
+};
+const upstream = (upstreamProject?: string) =>
+  about(BETA, {
+    target: {
+      type: "pr",
+      kind: "remote",
+      ref: "7",
+      lens: "upstream",
+      upstreamProject,
+    },
+  });
+/** The reads an upstream pull request's click waits for, as they let it land. */
+function upstreamReads() {
+  const origin = { host: "github.com", provider: "github", path: "up/one" };
+  h.answers.set(`forge_status ${BETA}`, () => ({
+    provider: "github",
+    authenticated: true,
+  }));
+  h.answers.set(`git_remotes ${BETA}`, () => ["origin", "upstream"]);
+  h.answers.set(`repo_origin_path ${BETA}`, () => origin);
+  return origin;
+}
+
+describe("how a click ends decides whether the command opens", () => {
+  let error: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    unlistGamma();
+    error = vi.spyOn(toast, "error");
+  });
+  afterEach(() =>
+    useAgentStore.setState(useAgentStore.getInitialState(), true),
+  );
+
+  /** A command, then `click`, both undecided until `during` ran. */
+  async function beaten(click: NotificationClick, during = () => undefined) {
+    await mount();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    await clicked(later(), click);
+    during();
+    await validated();
+    await flush();
+  }
+  const said = () => [...info.mock.calls, ...error.mock.calls].length;
+
+  it.each<[string, () => NotificationClick]>([
+    [
+      "its folder is gone",
+      () => {
+        h.answers.set(`validate_repo ${BETA}`, notARepo);
+        return about(BETA);
+      },
+    ],
+    [
+      "the user's folders can't be read",
+      () => {
+        vi.mocked(loadSettings).mockRejectedValue(new Error("unreadable"));
+        return unknown();
+      },
+    ],
+    [
+      "the upstream reads fail",
+      () => {
+        upstreamReads();
+        h.answers.delete(`git_remotes ${BETA}`);
+        return upstream();
+      },
+    ],
+    [
+      "the upstream remote can't be read",
+      () => {
+        upstreamReads();
+        h.answers.delete(`repo_origin_path ${BETA}`);
+        return upstream("up/one");
+      },
+    ],
+    [
+      "its origin is on another host",
+      () => {
+        upstreamReads().provider = "gitlab";
+        return upstream();
+      },
+    ],
+    [
+      "its upstream points elsewhere",
+      () => {
+        upstreamReads();
+        return upstream("up/other");
+      },
+    ],
+    [
+      "its upstream lens doesn't hold",
+      () => {
+        upstreamReads();
+        h.answers.set(`git_remotes ${BETA}`, () => ["origin"]);
+        return upstream();
+      },
+    ],
+    ["the session list can't be read", () => agentClick(BETA)],
+    [
+      "its session's folder is gone and no other is known",
+      () => {
+        listSession(GONE);
+        h.answers.set(`validate_repo ${GONE}`, notARepo);
+        return agentClick("C:/elsewhere");
+      },
+    ],
+    [
+      "its session's folder can't be checked",
+      () => {
+        listSession(GONE);
+        h.answers.set(`validate_repo ${GONE}`, () => {
+          throw new Error("denied");
+        });
+        return agentClick(BETA);
+      },
+    ],
+  ])("opens it: %s", async (_n, click) => {
+    await beaten(click());
+    await lands(GAMMA);
+    expect(repos()).toEqual([GAMMA]);
+    expect(said()).toBe(1);
+  });
+
+  it("opens it: something in the click threw", async () => {
+    info.mockImplementationOnce(() => {
+      throw new Error("unexpected");
+    });
+    await beaten(unknown());
+    await lands(GAMMA);
+  });
+
+  it.each([
+    [
+      "AI features were hidden",
+      "AI features are hidden, so nothing was opened.",
+    ],
+    [
+      "its upstream remote went",
+      "This pull request is in the upstream repository, and beta has no upstream remote now, so nothing was opened.",
+    ],
+  ])("opens it: %s while the landing warmed up", async (why, sentence) => {
+    upstreamReads();
+    await mount();
+    const warmed = hold(`warm ${BETA}`);
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    const hidesAi = why.startsWith("AI");
+    await clicked(
+      later(),
+      hidesAi
+        ? about(BETA, { kind: "agent-done", target: { type: "agent" } })
+        : upstream(),
+    );
+    expect(info).not.toHaveBeenCalled();
+    if (hidesAi)
+      client.setQueryData(settingsKeys.settings, { ...settings, hideAi: true });
+    else client.setQueryData(["repo", BETA, "remotes"], ["origin"]);
+    await warmed();
+    await validated();
+    await lands(GAMMA);
+    expect(repos()).toEqual([GAMMA]);
+    expect(info.mock.calls).toEqual([[sentence]]);
+  });
+
+  it("opens it: AI features were hidden while the click waited for a take", async () => {
+    await mount();
+    const taken = hold("take_launch_request");
+    await typed(later());
+    await clicked(
+      later(),
+      about(BETA, { kind: "agent-done", target: { type: "agent" } }),
+    );
+    client.setQueryData(settingsKeys.settings, { ...settings, hideAi: true });
+    await taken();
+    await lands(GAMMA);
+    expect(info.mock.calls).toEqual([
+      ["AI features are hidden, so nothing was opened."],
+    ]);
+  });
+
+  it("keeps it ended: the click showed the Agent tab without its session", async () => {
+    listSession(GONE);
+    h.answers.set(`validate_repo ${GONE}`, notARepo);
+    await beaten(agentClick(BETA));
+    expect(repos()).toEqual([BETA]);
+    expect(st().repoTab).toBe("agent");
+  });
+
+  it("keeps it ended: a dialog refused the session's landing", async () => {
+    vi.stubGlobal("__TAURI_INTERNALS__", { transformCallback: () => 1 });
+    listSession(ALPHA);
+    await mount();
+    const watched = hold("agent_sessions_watch");
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    await clicked(later(), agentClick(ALPHA));
+    openDialog();
+    await watched();
+    await validated();
+    expect(seen).toEqual([]);
+    expect(info.mock.calls).toEqual([
+      ["A dialog is open, so the notification wasn't opened."],
+    ]);
+  });
+
+  it("keeps it ended: a stored result that opens nothing ended no command", async () => {
+    await mount();
+    const folderChecked = hold(`validate_repo ${BETA}`);
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later());
+    await clicked(later());
+    await clicked(later(), {
+      ...unknown(),
+      repoId: undefined,
+      target: { type: "automation-result", id: "r1" },
+    });
+    await validated();
+    await folderChecked();
+    await flush();
+    expect(openedGamma()).toBe(false);
+    expect(info.mock.calls).toEqual([[UNKNOWN]]);
+  });
 });

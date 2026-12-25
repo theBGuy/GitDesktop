@@ -788,7 +788,9 @@ async function showResult(
  *  that left the process: it opens only a folder on screen, in the repository list or in
  *  a tab, or a worktree of one ({@link findKnownFolders}). `outside` is an OS click's own
  *  moment, the place it took when it was reported, and a wait for the terminal commands
- *  being taken: whichever of the two the user made last wins. */
+ *  being taken: whichever of the two the user made last wins. Its `openedNothing` runs
+ *  when a click that would have opened a repository opens nothing, unless a newer choice
+ *  or a dialog is why. */
 export function openNotification(
   n: NotificationClick,
   {
@@ -806,6 +808,7 @@ export function openNotification(
       at: number;
       place: RepoOpenPlace;
       answered: () => Promise<void>;
+      openedNothing: () => void;
     };
   },
 ) {
@@ -857,6 +860,15 @@ export function openNotification(
     });
     return;
   }
+  const ended = (saidWhy: boolean) => {
+    if (saidWhy) outside?.openedNothing();
+    return saidWhy;
+  };
+  let sessionLanding = false;
+  const landsSession = () => {
+    sessionLanding = true;
+    return true;
+  };
   // Claimed here, before the first await but after the arms that never open
   // a repo, so only a navigating click retires a pending open (the picker, a
   // held jump); one claimed during the resolve retires this click in turn.
@@ -872,6 +884,10 @@ export function openNotification(
     useUiStore.getState().interactionEpoch !== startEpoch ||
     outranked() ||
     !claimed();
+  // A landing asks these two again, and that late refusal ends the click as well.
+  const endedByHiddenAi = () => ended(refusedByHiddenAi(queryClient, n));
+  const endedByLens = (target: LiveTarget) =>
+    ended(refusedByLens(queryClient, target));
   // A session that is gone, or whose folder is, says so and leaves the row unread.
   // Not awaited, so the last check before each arm below stays the last word.
   const openItsSession = (id: string, folder: string | null) =>
@@ -881,14 +897,19 @@ export function openNotification(
       superseded,
       carryHistory: true,
       stillValid: (epochAtRequest) =>
+        landsSession() &&
         gen === clickGen &&
         useUiStore.getState().interactionEpoch === epochAtRequest &&
-        !refusedByHiddenAi(queryClient, n) &&
+        !endedByHiddenAi() &&
         !refusedByDialog(n, true),
       departure,
       place,
       onApplied: () => markClickRead(n),
-    }).catch(() => undefined);
+    })
+      .catch(() => false)
+      // It also answers false for the tab it showed without the session, whose own
+      // navigation supersedes this click, and for a landing refused above.
+      .then((shown) => ended(!shown && !sessionLanding && !superseded()));
   void (async () => {
     let known: KnownFolders | undefined;
     if (knownOnly) {
@@ -924,7 +945,7 @@ export function openNotification(
     // tells.
     if (outside && !superseded()) await outside.answered();
     if (superseded()) return;
-    if (refusedByHiddenAi(queryClient, n) || refusedByDialog(n)) return;
+    if (endedByHiddenAi() || refusedByDialog(n)) return;
     if (!target) {
       // A repository that moved has another identity than the row's stamp, but
       // its sessions know where it is.
@@ -935,23 +956,24 @@ export function openNotification(
       // Unread by design: the row is the retry affordance once the user has a
       // checkout of that repo open again.
       toast.info(NOT_FOUND[known?.unfound() ?? "gone"](n.repoName));
+      ended(true);
       return;
     }
     if (reads) {
       const { lens, remote } = reads;
-      if (refusedByRead(target, lens)) return;
+      if (ended(refusedByRead(target, lens))) return;
       // With no project to compare, a click the remote didn't answer still lands.
-      if (project !== "" && refusedByRead(target, remote)) return;
-      if (refusedByProvider(target, reads)) return;
+      if (project !== "" && ended(refusedByRead(target, remote))) return;
+      if (ended(refusedByProvider(target, reads))) return;
       if (
         project !== "" &&
         typeof remote === "object" &&
         "value" in remote &&
-        refusedByProject(target, project, remote.value.path)
+        ended(refusedByProject(target, project, remote.value.path))
       )
         return;
     }
-    if (needsUpstream && refusedByLens(queryClient, target)) return;
+    if (needsUpstream && endedByLens(target)) return;
     // A new-tab jump adds the target's tab only past every refusal above; a late
     // or failed add opens nothing, and the check below covers its wait.
     let tabReady = true;
@@ -974,9 +996,9 @@ export function openNotification(
     const stillValid = (epochAtRequest: number) =>
       gen === clickGen &&
       useUiStore.getState().interactionEpoch === epochAtRequest &&
-      !refusedByHiddenAi(queryClient, n) &&
+      !endedByHiddenAi() &&
       !refusedByDialog(n, true) &&
-      !(needsUpstream && refusedByLens(queryClient, target));
+      !(needsUpstream && endedByLens(target));
     // Every arm below marks the row read only through `onApplied`, so it
     // reads once its landing applies: a dirty Settings can hold the jump and
     // Keep editing cancel it, a superseded landing never applies, and an
@@ -1066,6 +1088,7 @@ export function openNotification(
     });
   })().catch(() => {
     // best-effort — an unexpected throw degrades the click to a no-op
+    ended(!superseded());
   });
 }
 

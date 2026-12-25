@@ -8,7 +8,10 @@ import {
   refusedByDialog,
   refusedByHiddenAi,
 } from "@/features/activity/open-notification";
-import { takesAnswered } from "@/features/launch/useLaunchRequests";
+import {
+  takesAnswered,
+  yieldToClick,
+} from "@/features/launch/useLaunchRequests";
 import {
   type RepoOpenPlace,
   reserveRepoOpenOrder,
@@ -23,6 +26,7 @@ import {
 import {
   isOvertaken,
   noteOutsideRequest,
+  noteSpentClick,
   trackClickTakes,
 } from "@/lib/outside-order";
 import { useSettings } from "@/lib/settings/queries";
@@ -31,8 +35,10 @@ import { useUiStore } from "@/lib/stores/ui";
 
 interface Waiting {
   click: NotificationClick;
-  /** When the user made it, in milliseconds since the epoch. */
+  /** When the user made it, in milliseconds since the epoch; once noted, the moment it
+   *  counts as. */
   at: number;
+  noted?: boolean;
   /** Its place among the user's opens, which its landing claims. */
   place: RepoOpenPlace;
   /** Taken from the backend, where our own Windows sender leaves its clicks. */
@@ -81,6 +87,13 @@ function take(announced: boolean) {
 /** Reads and clears the waiting clicks, oldest first. */
 const claimWaiting = () => waiting.splice(0);
 
+/** Lets a terminal command that this click beat open after all, unless the user has
+ *  navigated since the click (`unmoved` false). */
+function spend({ at, place }: Waiting, unmoved: boolean) {
+  const epoch = useUiStore.getState().interactionEpoch;
+  if (unmoved) noteSpentClick({ at, place, epoch });
+}
+
 /** Settles every waiting click that opens nothing, and notes those that open a
  *  repository, so that a terminal command knows which of the two is newer. */
 function sortWaiting(queryClient: QueryClient) {
@@ -92,7 +105,10 @@ function sortWaiting(queryClient: QueryClient) {
     if (opens && !place.stands()) continue;
     // The bell never shows such a row, so only an OS click reaches this, and it
     // goes ahead of the dialog refusal, whose message can point at the bell.
-    if (refusedByHiddenAi(queryClient, click)) continue;
+    if (refusedByHiddenAi(queryClient, click)) {
+      if (entry.noted) spend(entry, place.unmoved());
+      continue;
+    }
     // Ahead of the dialog refusal, which would name an opening that was never due,
     // and not through `openNotification`, which also closes the bell.
     if (!opens) {
@@ -100,18 +116,25 @@ function sortWaiting(queryClient: QueryClient) {
       continue;
     }
     // A stored result shows a dialog, which retires no open.
-    if (opensRepository(click.target)) noteOutsideRequest(at);
-    waiting.push(entry);
+    waiting.push(
+      opensRepository(click.target)
+        ? { ...entry, at: noteOutsideRequest(at), noted: true }
+        : entry,
+    );
   }
 }
 
 function openWaiting(queryClient: QueryClient) {
-  for (const { click, at, place, ours } of claimWaiting()) {
+  for (const entry of claimWaiting()) {
+    const { click, at, place, ours } = entry;
     // A newer request from outside the app wins, whichever landed first.
     if (isOvertaken(at)) continue;
     // Asked at the click too: an OS click arrives from outside the webview's modal
     // overlay, which can't stop it.
     if (refusedByDialog(click)) continue;
+    // The click's own jump counts as a navigation too, so this is read ahead of it.
+    const unmoved = place.unmoved();
+    if (entry.noted) yieldToClick(at);
     openNotification(click, {
       queryClient,
       onClose: () => useUiStore.getState().setActivityOpen(false),
@@ -119,7 +142,12 @@ function openWaiting(queryClient: QueryClient) {
       // the notification: ours came back from outside the process, and the plugin's
       // pop-up, shown when our own sender can't, follows the same rule.
       knownOnly: ours || isWindows,
-      outside: { at, place, answered: takesAnswered },
+      outside: {
+        at,
+        place,
+        answered: takesAnswered,
+        openedNothing: () => spend(entry, unmoved),
+      },
     });
   }
 }

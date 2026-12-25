@@ -1605,7 +1605,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `src/lib/outside-order.ts` keeps the newest one noted, only a request that
   can open a repository or the Clone dialog is noted, each hook waits for the
   other's takes before it lands, and an overtaken request lands nothing and
-  says nothing. `take_launch_request` hands over `askedAt` and
+  says nothing, except a terminal command whose click then opened nothing: it
+  lands on that click's moment and place, up to 15 s after it was typed. So an
+  exit of `openNotification` that says why it opens nothing goes through its
+  `ended`; a dialog's refusal doesn't. `take_launch_request` hands over `askedAt` and
   `os_notification_take_clicks` `clickedAt`, both in milliseconds; a click the
   notification plugin reports has only its callback's `Date.now()`. A new kind
   of request from outside notes itself there with its backend's moment.
