@@ -119,7 +119,7 @@ windows = { version = "0.62", features = [
   "Win32_System_Com",
   "Win32_UI_Notifications",
 ] }
-windows-core = "0.62"
+windows-core = "0.101"
 # Windows-only because WebView2's web clipboard adds CRs (src/lib/clipboard.ts);
 # the other platforms keep the web API.
 tauri-plugin-clipboard-manager = "2"
