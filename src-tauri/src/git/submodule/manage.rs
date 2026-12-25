@@ -120,18 +120,23 @@ fn inferred_added_path(
 /// `delete_module_data` additionally erases the submodule's repository data, which
 /// git otherwise keeps; for a submodule that is a linked worktree of a module repo, only
 /// that worktree, through git's own `worktree remove`, which keeps a locked one, since
-/// the module repo may be another checkout's. Otherwise the module dir for its name is
+/// the module repo may be another checkout's; a worktree inside what that deletes refuses
+/// the remove instead (`refuse_worktrees_in_data`). Otherwise the module dir for its name is
 /// deleted only when exactly one `.gitmodules` section names the submodule, neither the
 /// path nor any section name git accepts holds U+FFFD (`trusted_name`), the parent keeps
 /// no submodule repositories at configured paths (`submodule_path_config`), and the dir,
 /// read before deinit, proves this submodule's repository (`module_dir_proof`), and then
 /// only while no worktree is registered anywhere in it and no other repository is stored
-/// inside it (`why_kept_inside`), since the delete would take either with it, and while it
-/// still reads as the directory proved, re-checked right before the delete
-/// (`delete_proved`). A module dir that is absent or not proved stays, and the data counts
-/// as deleted only when the folder's `.git`, read first, placed it there or verifiably
+/// inside it (`why_kept_inside`), and no worktree lies in it (`worktree_inside`), since
+/// the delete would take any of them with it, and while it still reads as the directory
+/// proved, re-checked right before the delete (`delete_proved`). A module dir that is
+/// absent or not proved stays, and the data counts as deleted only when the folder's
+/// `.git`, read first, placed it there or verifiably
 /// elsewhere and nothing is left; otherwise the outcome names where it may still be, or
 /// says that Remove can't tell.
+/// Forced or not, and also where git can't read the submodule, a linked worktree inside the
+/// folder refuses the remove, naming that worktree, and so does a check for one that failed
+/// (`refuse_worktrees_inside`).
 #[tauri::command]
 pub async fn git_submodule_remove(
     state: State<'_, AppState>,
@@ -256,6 +261,10 @@ pub(crate) async fn git_submodule_remove_core(
         }
     }
 
+    // After the unforced verdicts, which the frontend predicts in this order, and before the
+    // move changes anything.
+    refuse_worktrees_inside(&worktree).await?;
+
     // An own `.git` directory git's absorb skips would be deleted by a forced deinit and
     // stops an unforced one, so Remove moves it into the module data first, under this lock.
     if !delete_embedded_repo {
@@ -281,6 +290,13 @@ pub(crate) async fn git_submodule_remove_core(
     if force && delete_module_data {
         let (gated, checkout, _) = child_gate(&repo_path, &worktree).await;
         (child, unreadable) = (gated, checkout == SubmoduleCheckout::Unreadable);
+    }
+    // Nothing has moved yet: a linked worktree's `.git` is a file, which the move above
+    // passes over. Refused rather than kept with a reason: deinit would clear the folder, and
+    // a later prune drop the admin dir with the worktree in it.
+    let linked = child.as_ref().filter(|child| child.is_linked_worktree());
+    if let Some(child) = linked.filter(|_| delete_module_data) {
+        refuse_worktrees_in_data(child).await?;
     }
     // What the later `git rm` would refuse, refused before deinit clears the folder (its
     // `.git` too, which a retry would need to place the data) or a linked worktree is
@@ -453,6 +469,147 @@ pub(crate) async fn git_submodule_remove_core(
         }
     }
     Ok(outcome)
+}
+
+/// Refuses a Remove that would delete a linked worktree with the folder, its uncommitted
+/// files included: an exclude hides one from the dirty verdict, and git's deinit clears it
+/// unasked, forced or not (measured, git 2.51.1). A check that failed refuses too, since
+/// no prompt before this names a worktree.
+async fn refuse_worktrees_inside(folder: &Path) -> AppResult<()> {
+    match checked_worktree_inside(folder.to_path_buf()).await? {
+        None => Ok(()),
+        Some(at) => Err(AppError::InvalidArgument(format!(
+            "Can't remove the submodule while a worktree is inside its folder — remove the \
+             worktree at {at} first."
+        ))),
+    }
+}
+
+/// Refuses a Remove that would delete a linked submodule's own git dir with a worktree in
+/// it: up to v0.18.1 the app put a nested submodule's new worktrees in its stored repository,
+/// and git's forced `worktree remove` deletes the whole admin dir.
+async fn refuse_worktrees_in_data(child: &ChildRepo) -> AppResult<()> {
+    let own = ["rev-parse", "--path-format=absolute", "--git-dir"];
+    let own = read_answer(child.read(&own).await).map_err(|why| unchecked_worktrees(&why))?;
+    match checked_worktree_inside(PathBuf::from(single_value(&own))).await? {
+        None => Ok(()),
+        Some(at) => Err(AppError::InvalidArgument(format!(
+            "Can't remove the submodule's repository data while a worktree is inside it — \
+             remove the worktree at {at} first."
+        ))),
+    }
+}
+
+/// [`worktree_inside`] off the async task: the worktree's path as a message shows it, or the
+/// refusal of a check that failed.
+async fn checked_worktree_inside(folder: PathBuf) -> AppResult<Option<String>> {
+    let walk = tokio::task::spawn_blocking(move || worktree_inside(&folder));
+    match walk.await {
+        Ok(Ok(found)) => Ok(found.map(|kept| {
+            let kept = dunce::canonicalize(&kept).unwrap_or(kept);
+            plain_path(&kept)
+        })),
+        Ok(Err(e)) => Err(unchecked_worktrees(&e.to_string())),
+        Err(e) => Err(unchecked_worktrees(&e.to_string())),
+    }
+}
+
+/// The refusal when Remove couldn't check for worktrees.
+fn unchecked_worktrees(why: &str) -> AppError {
+    AppError::InvalidArgument(format!(
+        "Can't remove the submodule: its worktrees couldn't be checked ({}).",
+        why.trim_end().trim_end_matches('.')
+    ))
+}
+
+/// The first linked worktree strictly below `folder`, any repository's: a directory whose
+/// `.git` is a file that [`names_admin_dir`]. Read from the folder, since git's records name
+/// the old place once a parent folder is renamed or the submodule moved, and a prune drops
+/// them. Neither a link (`folder` included) nor a `.git` directory is entered: git deletes a
+/// symlink without what it names, but git for Windows empties a junction's target (measured,
+/// 2.51.1), which this doesn't cover. What vanishes meanwhile is passed over; Err when a
+/// directory can't be listed or a `.git` file can't be read.
+fn worktree_inside(folder: &Path) -> std::io::Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(folder) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(e) if absent(&e) => return Ok(None),
+        Err(e) => return Err(naming(folder, e)),
+    }
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if absent(&e) => continue,
+            Err(e) => return Err(naming(&dir, e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| naming(&dir, e))?;
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(e) if absent(&e) => continue,
+                Err(e) => return Err(naming(&entry.path(), e)),
+            };
+            let name = entry.file_name();
+            if kind.is_dir() {
+                if name != ".git" {
+                    pending.push(entry.path());
+                }
+            } else if kind.is_file()
+                && name.eq_ignore_ascii_case(".git")
+                && dir != folder
+                && names_admin_dir(&dir, &entry.path())?
+            {
+                return Ok(Some(dir));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `git_file`, the `.git` file in `dir`, names a linked worktree's admin dir: a
+/// place directly in a `worktrees` folder that is missing, can't be looked up, or holds a
+/// `commondir`. A submodule named `worktrees/x` keeps a whole repository there, without one.
+/// The path is taken in the file's own bytes: one that isn't UTF-8 names a worktree too.
+fn names_admin_dir(dir: &Path, git_file: &Path) -> std::io::Result<bool> {
+    let text = match crate::hooks::read_if_regular(git_file, Some(MAX_GITFILE)) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(false),
+        Err(e) if absent(&e) => return Ok(false),
+        Err(e) => return Err(naming(git_file, e)),
+    };
+    let Some(named) = gitfile_target(&text) else {
+        return Ok(false);
+    };
+    #[cfg(unix)]
+    let named: &std::ffi::OsStr = std::os::unix::ffi::OsStrExt::from_bytes(named);
+    #[cfg(not(unix))]
+    let named = String::from_utf8_lossy(named).into_owned();
+    let admin = dir.join(named);
+    let store = admin.parent().and_then(Path::file_name);
+    if !store.is_some_and(|store| store.eq_ignore_ascii_case("worktrees")) {
+        return Ok(false);
+    }
+    // A drive-relative path names no place of its own.
+    if !admin.is_absolute() {
+        return Ok(true);
+    }
+    Ok(match std::fs::symlink_metadata(admin.join("commondir")) {
+        Err(e) if absent(&e) => std::fs::metadata(&admin).is_err(),
+        _ => true,
+    })
+}
+
+/// `kept` as a message shows it: one spelling of the separators and no verbatim prefix, a
+/// share's included.
+fn plain_path(kept: &Path) -> String {
+    let kept: PathBuf = kept.components().collect();
+    crate::git::worktree::strip_verbatim(&kept.display().to_string())
+}
+
+/// `e` with the path it is about.
+fn naming(at: &Path, e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{}: {e}", plain_path(at)))
 }
 
 /// The one section name Remove may act on for `path`, from `named`, every section naming
@@ -685,13 +842,19 @@ const HOLDS_A_REPOSITORY: &str = "another repository is stored inside it";
 const MODULE_DATA_CHANGED: &str = "it changed on disk while the submodule was being removed";
 
 /// Deletes the module data proved at `own` (canonical) once [`why_kept_inside`] finds nothing
-/// that keeps it and it still reads as the proved directory: a real directory, not a link,
-/// at the same canonical path, that [`is_git_dir`] reads (another repository put at that
-/// path passes too). This narrows, never closes, the window since the proof for a process
-/// that swaps the directory. Err(why) when it stays.
+/// that keeps it, no worktree lies in it, registered or not ([`worktree_inside`]: up to
+/// v0.18.1 the app put a submodule's new worktrees there), and it still reads as the proved
+/// directory: a real directory, not a link, at the same canonical path, that [`is_git_dir`]
+/// reads (another repository put at that path passes too). This narrows, never closes, the
+/// window since the proof for a process that swaps the directory. Err(why) when it stays.
 fn delete_proved(own: &Path) -> Result<(), String> {
     if let Some(why) = walk_verdict(why_kept_inside(own)) {
         return Err(why);
+    }
+    match worktree_inside(own) {
+        Ok(None) => {}
+        Ok(Some(kept)) => return Err(format!("a worktree is inside it at {}", plain_path(&kept))),
+        Err(e) => return walk_verdict(Err(e)).map_or(Ok(()), Err),
     }
     let couldnt = |e: std::io::Error| format!("Remove couldn't check it: {e}");
     // Not following links, `is_dir` is false for a link (a junction included).
@@ -6470,5 +6633,632 @@ mod tests {
         let kept = delete_proved(&own);
         assert!(own.join("objects").is_dir(), "the directory stays");
         assert_eq!(kept, Err(SHARED_MODULE_DATA.to_string()), "the reason");
+    }
+
+    /// Hides `/<at's first folder>` from the status of the repository at `repo`, through the
+    /// common dir's `info/exclude`, whether a folder or a link is there.
+    async fn hide(repo: &str, at: &str) {
+        let info = Path::new(&abs_git_path(repo, "--git-common-dir").await).join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        let hidden = at.split('/').next().unwrap();
+        std::fs::write(info.join("exclude"), format!("/{hidden}\n")).unwrap();
+    }
+
+    /// A worktree of the repository at `repo` ([`worktree_at`]), at `<repo>/<at>`, hidden.
+    async fn worktree_in(repo: &str, at: &str, relative: bool) -> PathBuf {
+        hide(repo, at).await;
+        let wt = Path::new(repo).join(at);
+        worktree_at(repo, &wt, relative).await;
+        let status = git(repo, &["status", "--porcelain"]).await;
+        assert_eq!(status, "", "fixture: hidden");
+        wt
+    }
+
+    /// A detached worktree of the repository at `repo`, at `wt`, with an untracked and an
+    /// edited file.
+    async fn worktree_at(repo: &str, wt: &Path, relative: bool) {
+        let paths = format!("worktree.useRelativePaths={relative}");
+        let wt_s = wt.to_string_lossy();
+        let add = ["-c", &paths, "worktree", "add", "-q", "--detach", &wt_s];
+        git(repo, &add).await;
+        for entry in std::fs::read_dir(wt).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "txt") {
+                std::fs::write(&path, "edited\n").unwrap();
+            }
+        }
+        std::fs::write(wt.join("draft.txt"), "draft\n").unwrap();
+        let status = git(&wt_s, &["status", "--porcelain"]).await;
+        assert!(
+            status.contains(" M ") && status.contains("?? draft.txt"),
+            "fixture: {status}"
+        );
+    }
+
+    /// Adds a submodule `nested`, named `name`, to the checkout `repo` and commits it.
+    async fn add_nested(dir: &Path, repo: &str, name: &str) -> String {
+        let inner = seed_repo(dir, "inner").await;
+        let add = ["submodule", "add", "-q", "--name", name, &inner, "nested"];
+        git(repo, &add).await;
+        commit_in(repo, "with-nested.txt", "with nested").await;
+        let nested = Path::new(repo).join("nested");
+        nested.to_string_lossy().into_owned()
+    }
+
+    /// What a Remove refused for a worktree must leave as it was: the parent's status, its
+    /// `.gitmodules` and submodule config, and every file of the folder with its text.
+    async fn kept_state(
+        host: &str,
+        path: &str,
+    ) -> (String, String, String, Vec<(PathBuf, String)>) {
+        let folder = Path::new(host).join(path);
+        let files = listing(&folder).into_iter().map(|at| {
+            let text = std::fs::read(folder.join(&at)).unwrap_or_default();
+            (at, String::from_utf8_lossy(&text).into_owned())
+        });
+        // Git's reads refresh a nested `.git/index`, so only the names inside a `.git` count.
+        let files = files.map(|(at, text)| {
+            let own = at
+                .parent()
+                .is_some_and(|up| up.iter().any(|part| part == ".git"));
+            (at, if own { String::new() } else { text })
+        });
+        (
+            git(host, &["status", "--porcelain"]).await,
+            std::fs::read_to_string(Path::new(host).join(".gitmodules")).unwrap(),
+            submodule_config(host).await,
+            files.collect(),
+        )
+    }
+
+    /// Runs Remove of `path` in `host` unforced and forced, each without and with its data,
+    /// and requires the refusal starting with `want` from each and the files of the worktree
+    /// at `kept` and all else as they were. `unreadable`: the unforced calls refuse as
+    /// unreadable instead.
+    async fn refused_with_worktree_kept(
+        host: &str,
+        path: &str,
+        kept: &Path,
+        want: &str,
+        unreadable: bool,
+    ) {
+        let state = AppState::default();
+        let before = kept_state(host, path).await;
+        for (force, data) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("force {force}, data {data}");
+            let result =
+                git_submodule_remove_core(&state, host.into(), path.into(), force, data, false)
+                    .await;
+            let draft = std::fs::read_to_string(kept.join("draft.txt")).ok();
+            assert_eq!(
+                draft.as_deref(),
+                Some("draft\n"),
+                "{case}: the file stays: {result:?}"
+            );
+            assert_eq!(kept_state(host, path).await, before, "{case}: unchanged");
+            if unreadable && !force {
+                let refused = matches!(&result, Ok(o) if o.refused_unreadable.is_some());
+                assert!(refused, "{case}: unreadable: {result:?}");
+                continue;
+            }
+            let Err(AppError::InvalidArgument(why)) = &result else {
+                panic!("{case}: refused: {result:?}");
+            };
+            assert!(why.starts_with(want), "{case}: {why}");
+        }
+    }
+
+    /// The refusal that names the worktree at `kept`.
+    fn worktree_refusal(kept: &Path) -> String {
+        let kept = dunce::canonicalize(kept).unwrap();
+        format!(
+            "Can't remove the submodule while a worktree is inside its folder — remove the \
+             worktree at {} first.",
+            kept.display()
+        )
+    }
+
+    /// Removes `libs/dep` from `host` and requires that its files are gone.
+    async fn removed(host: &str, force: bool, case: &str) {
+        let state = AppState::default();
+        let removal =
+            git_submodule_remove_core(&state, host.into(), "libs/dep".into(), force, false, false);
+        let result = removal.await;
+        let landed = matches!(&result, Ok(o) if !o.refused_dirty
+            && o.refused_unreadable.is_none()
+            && o.refused_embedded.is_none());
+        assert!(landed, "{case}, force {force}: removed: {result:?}");
+        let left = listing(&Path::new(host).join("libs/dep"));
+        assert_eq!(left, Vec::<PathBuf>::new(), "{case}, force {force}");
+    }
+
+    /// A worktree of the submodule inside its folder, hidden from its status, stops Remove in
+    /// every mode, at the app's own place and at another, whichever path format git wrote.
+    /// NC: skip the check → "the file stays".
+    #[tokio::test]
+    async fn remove_refuses_while_a_worktree_is_inside_the_folder() {
+        for (at, relative) in [
+            (".gitdesktop/worktrees/topic", false),
+            (".gitdesktop/worktrees/topic", true),
+            ("wt", false),
+        ] {
+            let (_dir, host, _dep) = host_with_submodule("rm-inside").await;
+            if relative && !git_writes_relative_worktrees(&host).await {
+                eprintln!("relative skipped: git before 2.48 writes only absolute worktree paths");
+                continue;
+            }
+            let kept = worktree_in(&sub_dir(&host), at, relative).await;
+            let git_file = std::fs::read_to_string(kept.join(".git")).unwrap();
+            let named = git_file.trim_end().strip_prefix("gitdir: ").unwrap();
+            assert_eq!(Path::new(named).is_relative(), relative, "fixture: {named}");
+            let want = worktree_refusal(&kept);
+            refused_with_worktree_kept(&host, "libs/dep", &kept, &want, false).await;
+        }
+    }
+
+    /// Git's record of a worktree names its old place once the parent's folder is renamed or
+    /// the submodule moved, and a prune then drops the record; the files still stop Remove.
+    /// NC: count only an admin dir that is there → "pruned true: the file stays".
+    #[tokio::test]
+    async fn remove_refuses_while_a_worktree_git_lost_track_of_is_inside() {
+        for (moved, pruned) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (dir, host, _dep) = host_with_submodule("rm-inside-lost").await;
+            let at = ".gitdesktop/worktrees/topic";
+            worktree_in(&sub_dir(&host), at, false).await;
+            let (host, path) = if moved {
+                git(&host, &["mv", "libs/dep", "libs/moved"]).await;
+                git(&host, &["commit", "-qm", "move dep"]).await;
+                (host, "libs/moved")
+            } else {
+                let renamed = dir.path().join("renamed");
+                std::fs::rename(&host, &renamed).unwrap();
+                (renamed.to_string_lossy().into_owned(), "libs/dep")
+            };
+            let sub = Path::new(&host).join(path);
+            let sub_s = sub.to_string_lossy().into_owned();
+            if pruned {
+                git(&sub_s, &["worktree", "prune", "--expire=now"]).await;
+                let listed = git(&sub_s, &crate::git::worktree::TEST_Z_LISTING_ARGV).await;
+                assert!(!listed.contains("topic"), "fixture: pruned: {listed}");
+            }
+            eprintln!("moved {moved}, pruned {pruned}");
+            let kept = sub.join(at);
+            refused_with_worktree_kept(&host, path, &kept, &worktree_refusal(&kept), false).await;
+        }
+    }
+
+    /// A worktree of a nested submodule inside that one's folder, whether its repository is
+    /// stored in the outer one's or is a `.git` directory of its own, which the walk passes.
+    #[tokio::test]
+    async fn remove_refuses_while_a_nested_submodules_worktree_is_inside() {
+        for own in [false, true] {
+            let (dir, host, dep) = host_with_submodule("rm-inside-nested").await;
+            let sub = sub_dir(&host);
+            if own {
+                git(&sub, &["clone", "-q", &dep, "nested"]).await;
+                git(&sub, &["submodule", "add", "-q", &dep, "nested"]).await;
+                commit_in(&sub, "with-nested.txt", "with nested").await;
+            } else {
+                add_nested(dir.path(), &sub, "deps/nested").await;
+            }
+            git(&host, &["commit", "-qam", "bump"]).await;
+            let nested = Path::new(&sub).join("nested");
+            assert_eq!(nested.join(".git").is_dir(), own, "fixture");
+            let kept = worktree_in(&nested.to_string_lossy(), "wt", false).await;
+            let want = worktree_refusal(&kept);
+            refused_with_worktree_kept(&host, "libs/dep", &kept, &want, false).await;
+        }
+    }
+
+    /// The submodule is itself a linked worktree, whose own `.git` file never counts; its
+    /// nested submodule has a worktree inside.
+    #[tokio::test]
+    async fn remove_refuses_a_linked_submodule_whose_nested_one_has_a_worktree_inside() {
+        let (dir, host, _dep) = host_with_submodule("rm-inside-linked").await;
+        let (wt, folder, _admin) = paired_layout(dir.path(), &host, "wt", false).await;
+        let nested = add_nested(dir.path(), &folder, "deps/nested").await;
+        git(&wt, &["commit", "-qam", "bump"]).await;
+        let kept = worktree_in(&nested, ".gitdesktop/worktrees/topic", false).await;
+        let want = worktree_refusal(&kept);
+        refused_with_worktree_kept(&wt, "libs/dep", &kept, &want, false).await;
+    }
+
+    /// Whose worktree it is doesn't matter: an unrelated repository's, and one whose `.git`
+    /// file WSL's git wrote, stop Remove too.
+    #[tokio::test]
+    async fn remove_refuses_while_another_repositorys_worktree_is_inside() {
+        let (_dir, host, dep) = host_with_submodule("rm-inside-other").await;
+        let sub = sub_dir(&host);
+        hide(&sub, "side").await;
+        let kept = Path::new(&sub).join("side/deep/wt");
+        worktree_at(&dep, &kept, false).await;
+        let want = worktree_refusal(&kept);
+        refused_with_worktree_kept(&host, "libs/dep", &kept, &want, false).await;
+
+        let wsl = "gitdir: /mnt/c/repos/host/.git/modules/libs/dep/worktrees/topic\n";
+        std::fs::write(kept.join(".git"), wsl).unwrap();
+        refused_with_worktree_kept(&host, "libs/dep", &kept, &want, false).await;
+    }
+
+    /// The dirty verdict comes first unforced, as the frontend predicts it; Force then meets
+    /// the worktree.
+    /// NC: check ahead of the dirty verdict → "dirty first".
+    #[tokio::test]
+    async fn remove_answers_dirty_before_a_worktree_inside() {
+        let (_dir, host, _dep) = host_with_submodule("rm-inside-dirty").await;
+        let sub = sub_dir(&host);
+        let kept = worktree_in(&sub, ".gitdesktop/worktrees/topic", false).await;
+        std::fs::write(Path::new(&sub).join("dep.txt"), "local\n").unwrap();
+        let state = AppState::default();
+        let remove = |force| {
+            git_submodule_remove_core(&state, host.clone(), "libs/dep".into(), force, false, false)
+        };
+        let unforced = remove(false).await;
+        assert!(
+            matches!(&unforced, Ok(outcome) if outcome.refused_dirty),
+            "dirty first: {unforced:?}"
+        );
+        let forced = remove(true).await;
+        assert!(kept.join("draft.txt").is_file(), "the file stays");
+        let why = forced.unwrap_err().to_string();
+        assert!(why.ends_with(&worktree_refusal(&kept)), "{why}");
+    }
+
+    /// A submodule git can't read refuses as unreadable unforced; forced, the worktree in its
+    /// folder is named.
+    /// NC: check only where git reads the submodule → "force true, data false: the file stays".
+    #[tokio::test]
+    async fn remove_refuses_while_a_worktree_is_inside_an_unreadable_submodule() {
+        let (_dir, host, _dep) = host_with_submodule("rm-inside-unreadable").await;
+        let sub = sub_dir(&host);
+        let kept = worktree_in(&sub, ".gitdesktop/worktrees/topic", false).await;
+        point_gitfile(&sub, &abs_git_path(&host, "--git-dir").await);
+        let want = worktree_refusal(&kept);
+        refused_with_worktree_kept(&host, "libs/dep", &kept, &want, true).await;
+    }
+
+    /// Holds `at` so that this process can't read it while the guard lives: a handle that
+    /// shares nothing on Windows, no permissions on unix. `None` for a user permissions
+    /// don't stop (root).
+    #[cfg(windows)]
+    fn unreadable(at: &Path) -> Option<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS, which opening a directory needs.
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).share_mode(0);
+        Some(options.custom_flags(BACKUP_SEMANTICS).open(at).unwrap())
+    }
+
+    #[cfg(unix)]
+    struct Unreadable(PathBuf, std::fs::Permissions);
+
+    #[cfg(unix)]
+    impl Drop for Unreadable {
+        fn drop(&mut self) {
+            std::fs::set_permissions(&self.0, self.1.clone()).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn unreadable(at: &Path) -> Option<Unreadable> {
+        use std::os::unix::fs::PermissionsExt;
+        let was = std::fs::metadata(at).unwrap().permissions();
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let held = Unreadable(at.to_path_buf(), was);
+        (std::fs::File::open(at).is_err()).then_some(held)
+    }
+
+    /// A folder that can't be listed, or a `.git` file that can't be read, may hide a worktree,
+    /// so both modes refuse with the reason.
+    /// NC: read a failed listing as empty → "refused: libs/dep/side".
+    #[tokio::test]
+    async fn remove_refuses_when_the_folder_cant_be_checked() {
+        for held in ["side", "side/wt/.git"] {
+            let (_dir, host, dep) = host_with_submodule("rm-inside-unlisted").await;
+            let sub = sub_dir(&host);
+            hide(&sub, "side").await;
+            let kept = Path::new(&sub).join("side/wt");
+            worktree_at(&dep, &kept, false).await;
+            let at = Path::new(&sub).join(held);
+            let Some(hold) = unreadable(&at) else {
+                eprintln!("skipped: permissions don't stop this user");
+                return;
+            };
+            let state = AppState::default();
+            let mut answers = Vec::new();
+            for force in [false, true] {
+                let removal = git_submodule_remove_core(
+                    &state,
+                    host.clone(),
+                    "libs/dep".into(),
+                    force,
+                    false,
+                    false,
+                );
+                answers.push(removal.await);
+            }
+            drop(hold);
+            for (force, result) in [false, true].into_iter().zip(answers) {
+                let why = result.map(|o| format!("{o:?}")).unwrap_err().to_string();
+                let want = format!(
+                    "Can't remove the submodule: its worktrees couldn't be checked ({}: ",
+                    plain_path(&at)
+                );
+                assert!(why.contains(&want), "refused: force {force}: {why}");
+            }
+            assert!(exists(&sub, "dep.txt"), "{held}: the checkout stays");
+            assert!(kept.join("draft.txt").is_file(), "{held}: the file stays");
+            let status = git(&host, &["status", "--porcelain"]).await;
+            assert_eq!(status, "", "{held}: unchanged");
+        }
+    }
+
+    /// No worktree inside, so Remove goes on: one outside the folder, whose files and record
+    /// stay; a stale record, with nothing or an ordinary folder at its place; a nested
+    /// submodule named `worktrees/x`, whose `.git` file names a whole repository.
+    /// NC: drop the `commondir` half → "named worktrees/x".
+    #[tokio::test]
+    async fn remove_goes_on_without_a_worktree_inside() {
+        for force in [false, true] {
+            for case in ["outside", "gone", "ordinary folder", "named worktrees/x"] {
+                let (dir, host, _dep) = host_with_submodule("rm-inside-none").await;
+                let sub = sub_dir(&host);
+                let outside = dir.path().join("host/libs/dep-wt");
+                match case {
+                    "outside" => worktree_at(&sub, &outside, false).await,
+                    "named worktrees/x" => {
+                        let nested = add_nested(dir.path(), &sub, "worktrees/x").await;
+                        git(&host, &["commit", "-qam", "bump"]).await;
+                        let named = std::fs::read_to_string(Path::new(&nested).join(".git"));
+                        let named = named.unwrap();
+                        assert!(named.trim_end().ends_with("/worktrees/x"), "{named}");
+                    }
+                    _ => {
+                        let stale = worktree_in(&sub, "wt", false).await;
+                        std::fs::remove_dir_all(&stale).unwrap();
+                        if case == "ordinary folder" {
+                            std::fs::create_dir(&stale).unwrap();
+                            std::fs::write(stale.join("notes.txt"), "").unwrap();
+                        }
+                    }
+                }
+                removed(&host, force, case).await;
+                if case == "outside" {
+                    assert!(outside.join("draft.txt").is_file(), "force {force}");
+                    let status = git(&outside.to_string_lossy(), &["status", "--porcelain"]).await;
+                    assert!(
+                        status.contains("?? draft.txt"),
+                        "still registered: {status}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A symlink in the folder that leads to a worktree elsewhere goes; the worktree survives.
+    /// Not so a junction on Windows, whose target git empties (measured, git 2.51.1).
+    /// NC: follow links → "a link".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_follows_no_link_to_a_worktree() {
+        for force in [false, true] {
+            let (dir, host, dep) = host_with_submodule("rm-inside-link").await;
+            let elsewhere = dir.path().join("elsewhere");
+            worktree_at(&dep, &elsewhere, false).await;
+            let sub = sub_dir(&host);
+            hide(&sub, "away").await;
+            link_dir(&Path::new(&sub).join("away"), &elsewhere);
+            removed(&host, force, "a link").await;
+            let draft = std::fs::read_to_string(elsewhere.join("draft.txt")).unwrap();
+            assert_eq!(draft, "draft\n");
+            assert!(elsewhere.join(".git").is_file());
+        }
+    }
+
+    /// Forced, without the data, a linked submodule's nested own repository with a worktree
+    /// elsewhere is no reason to refuse: the dry run stays without git's absorb.
+    #[tokio::test]
+    async fn forced_remove_of_a_linked_submodule_without_its_data_runs_no_absorb() {
+        let (dir, host, _dep) = host_with_submodule("rm-linked-nested-keep").await;
+        let (wt, nested, _sha) = nested_in_linked(dir.path(), &host, true).await;
+        removed(&wt, true, "nested").await;
+        assert!(!nested.exists());
+    }
+
+    /// The walk over a folder of a few thousand files finds nothing and says how long it took.
+    #[test]
+    fn worktree_inside_walks_a_large_folder() {
+        let dir = temp("inside-large");
+        for at in 0..400 {
+            let inner = dir.path().join(format!("a{}/b{at}", at % 20));
+            std::fs::create_dir_all(&inner).unwrap();
+            for file in 0..10 {
+                std::fs::write(inner.join(format!("{file}.txt")), "").unwrap();
+            }
+        }
+        for run in 0..3 {
+            let start = std::time::Instant::now();
+            assert_eq!(worktree_inside(dir.path()).unwrap(), None);
+            eprintln!(
+                "walk {run}: 4,000 files in 420 folders: {:?}",
+                start.elapsed()
+            );
+        }
+    }
+
+    /// Which `.git` files below the root name a worktree's admin dir. A `.git` directory isn't
+    /// entered, and neither a link in place of the folder nor nothing there holds a worktree.
+    /// NC: count only an admin dir that is there → "missing".
+    #[test]
+    fn worktree_inside_reads_git_files() {
+        let dir = temp("inside-files");
+        let folder = dir.path().join("sub");
+        let wt = folder.join("a/wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        for (admin, holds) in [("worktrees/whole", "HEAD"), ("worktrees/wt", "commondir")] {
+            let admin = dir.path().join(admin);
+            std::fs::create_dir_all(&admin).unwrap();
+            std::fs::write(admin.join(holds), "").unwrap();
+        }
+        let root = dir.path().to_string_lossy().into_owned();
+        let absolute = |at: &str| format!("gitdir: {root}/{at}\n");
+        let mut cases = vec![
+            ("there", absolute("worktrees/wt"), true),
+            ("relative", "gitdir: ../../../worktrees/wt\r\n".into(), true),
+            ("a whole repository", absolute("worktrees/whole"), false),
+            ("missing", absolute("worktrees/none"), true),
+            ("another case", absolute("none/Worktrees/x"), true),
+            ("a submodule's", absolute("modules/x"), false),
+            ("deeper", absolute("worktrees/x/modules/y"), false),
+            ("WSL's", "gitdir: /mnt/z/r/.git/worktrees/x\n".into(), true),
+            ("no git file", "worktrees/x\n".into(), false),
+            ("nothing", "gitdir: \n".into(), false),
+        ];
+        if cfg!(windows) {
+            cases.push(("drive-relative", "gitdir: C:x/worktrees/y\n".into(), true));
+        }
+        for (case, text, want) in cases {
+            std::fs::write(wt.join(".git"), text).unwrap();
+            let found = worktree_inside(&folder).unwrap();
+            assert_eq!(found, want.then(|| wt.clone()), "{case}");
+        }
+        std::fs::write(wt.join(".git"), absolute("worktrees/wt")).unwrap();
+        assert_eq!(worktree_inside(&wt).unwrap(), None, "the root's own");
+        let link = dir.path().join("link");
+        link_dir(&link, &folder);
+        assert_eq!(worktree_inside(&link).unwrap(), None, "a link to it");
+        let none = worktree_inside(&dir.path().join("none")).unwrap();
+        assert_eq!(none, None, "nothing there");
+        std::fs::rename(folder.join("a"), folder.join(".git")).unwrap();
+        assert_eq!(worktree_inside(&folder).unwrap(), None, "a .git directory");
+    }
+
+    /// A `.git` file naming an admin dir whose path isn't UTF-8 names a worktree all the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worktree_inside_reads_a_git_file_that_isnt_utf8() {
+        let dir = temp("inside-bytes");
+        let wt = dir.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(wt.join(".git"), b"gitdir: /r\xff/.git/worktrees/x\n").unwrap();
+        assert_eq!(worktree_inside(dir.path()).unwrap(), Some(wt));
+    }
+
+    /// Module data holding a worktree git lost track of, at the place the app gave a
+    /// submodule's new worktrees up to v0.18.1, stays and is named; the removal itself lands.
+    /// What git keeps there (hooks, a nested submodule's repository, another worktree's admin
+    /// dir) reads as no worktree, and without one the data goes.
+    /// NC: leave the walk out → "the file stays".
+    #[tokio::test]
+    async fn remove_keeps_module_data_holding_a_worktree_git_lost_track_of() {
+        for (force, lost) in [(false, true), (true, true), (false, false)] {
+            let case = format!("force {force}, lost {lost}");
+            let (dir, host, _dep) = host_with_submodule("rm-data-worktree").await;
+            let sub = sub_dir(&host);
+            add_nested(dir.path(), &sub, "nested").await;
+            git(&host, &["commit", "-qam", "bump"]).await;
+            let module = PathBuf::from(abs_git_path(&sub, "--git-dir").await);
+            std::fs::create_dir_all(module.join("hooks")).unwrap();
+            std::fs::write(module.join("hooks/pre-push"), "exit 0\n").unwrap();
+            let outside = dir.path().join("outside");
+            worktree_at(&sub, &outside, false).await;
+            assert!(module.join("worktrees/outside").is_dir(), "fixture");
+            assert!(module.join("modules/nested/HEAD").is_file(), "fixture");
+            assert_eq!(worktree_inside(&module).unwrap(), None, "git's own");
+            std::fs::remove_dir_all(&outside).unwrap();
+            if lost {
+                worktree_at(&sub, &module.join(".gitdesktop/worktrees/topic"), false).await;
+            }
+
+            let renamed = dir.path().join("renamed");
+            std::fs::rename(&host, &renamed).unwrap();
+            let host = renamed.to_string_lossy().into_owned();
+            git(&sub_dir(&host), &["worktree", "prune", "--expire=now"]).await;
+            let module = PathBuf::from(abs_git_path(&sub_dir(&host), "--git-dir").await);
+            assert!(!linked_worktrees(&module).unwrap(), "fixture: pruned");
+
+            let state = AppState::default();
+            let removal = git_submodule_remove_core(
+                &state,
+                host.clone(),
+                "libs/dep".into(),
+                force,
+                true,
+                false,
+            );
+            let outcome = removal.await.unwrap();
+            let staged = git(&host, &["status", "--porcelain"]).await;
+            assert!(staged.contains("D  libs/dep"), "{case}: {staged}");
+            let kept = module.join(".gitdesktop/worktrees/topic");
+            let draft = std::fs::read_to_string(kept.join("draft.txt")).ok();
+            let want = lost.then_some("draft\n");
+            assert_eq!(
+                draft.as_deref(),
+                want,
+                "{case}: the file stays: {outcome:?}"
+            );
+            assert_eq!(module.exists(), lost, "{case}: {outcome:?}");
+            assert_eq!(outcome.module_data_deleted, !lost, "{case}");
+            let want = lost.then(|| {
+                let kept = dunce::canonicalize(&kept).unwrap();
+                format!("a worktree is inside it at {}", kept.display())
+            });
+            assert_eq!(outcome.module_data_error, want, "{case}");
+        }
+    }
+
+    /// A linked submodule's data is its admin dir, which git's `worktree remove` deletes
+    /// whole: a worktree in there stops a Remove that takes the data, naming it, before
+    /// anything changes. Without the data the removal lands and the worktree stays.
+    /// NC: leave the check out → "the file stays".
+    #[tokio::test]
+    async fn remove_refuses_deleting_a_linked_submodules_data_holding_a_worktree() {
+        let state = AppState::default();
+        for keeping in [true, false] {
+            let (dir, host, _dep) = host_with_submodule("rm-admin-worktree").await;
+            let (wt, folder, admin) = paired_layout(dir.path(), &host, "wt", false).await;
+            let nested = add_nested(dir.path(), &folder, "nested").await;
+            git(&wt, &["commit", "-qam", "bump"]).await;
+            let kept = Path::new(&admin).join("modules/nested/.gitdesktop/worktrees/topic");
+            assert!(exists(&admin, "modules/nested/HEAD"), "fixture");
+            worktree_at(&nested, &kept, false).await;
+            let want = format!(
+                "Can't remove the submodule's repository data while a worktree is inside it — \
+                 remove the worktree at {} first.",
+                dunce::canonicalize(&kept).unwrap().display()
+            );
+            let draft = || std::fs::read_to_string(kept.join("draft.txt")).ok();
+
+            let before = (
+                kept_state(&wt, "libs/dep").await,
+                listing(Path::new(&admin)),
+            );
+            for force in [true, false] {
+                let removal = git_submodule_remove_core(
+                    &state,
+                    wt.clone(),
+                    "libs/dep".into(),
+                    force,
+                    true,
+                    false,
+                );
+                let result = removal.await;
+                let case = format!("force {force}: the file stays: {result:?}");
+                assert_eq!(draft().as_deref(), Some("draft\n"), "{case}");
+                let after = (
+                    kept_state(&wt, "libs/dep").await,
+                    listing(Path::new(&admin)),
+                );
+                assert_eq!(after, before, "force {force}: unchanged");
+                let Err(AppError::InvalidArgument(why)) = &result else {
+                    panic!("force {force}: refused: {result:?}");
+                };
+                assert_eq!(why, &want, "force {force}");
+            }
+
+            removed(&wt, keeping, "without the data").await;
+            assert_eq!(draft().as_deref(), Some("draft\n"), "without the data");
+        }
     }
 }

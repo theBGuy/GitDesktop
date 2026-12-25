@@ -116,6 +116,21 @@ test("an order reservation reads the epoch at its claim", () => {
   assert.equal(check(), false, "a move after it");
 });
 
+test("an order reservation can be claimed again, on the epoch of that claim", () => {
+  let epoch = 0;
+  const claims = createOpenClaims(() => epoch);
+  const place = claims.reserveOrder();
+  const first = place.claim();
+  epoch++;
+  const second = place.claim();
+  assert.equal(second(), true, "the epoch at the second claim");
+  assert.equal(first(), false, "the epoch at the first");
+  const newer = claims.claim();
+  assert.equal(second(), false);
+  assert.equal(place.claim(), null, "a third claim, after a newer open's");
+  assert.equal(newer(), true, "which it leaves standing");
+});
+
 test("an order reservation claims its own place, not a fresh one", () => {
   const claims = createOpenClaims(() => 0);
   const older = claims.claim();

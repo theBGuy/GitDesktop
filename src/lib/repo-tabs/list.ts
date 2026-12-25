@@ -9,10 +9,11 @@ import { norm } from "@/lib/repo-key";
 export interface RepoTabEntry {
   /** Worktree-stable repository key: repoIdentityStrict's output, verbatim. */
   identity: string;
-  /** The repository's MAIN checkout. Which checkout a pick opens is the caller's
-   *  lookup (the last-checkout record), never this field alone. */
+  /** The repository's MAIN checkout or, when none is known, the checkout the tab was
+   *  made from. Which checkout a pick opens is the caller's lookup (the last-checkout
+   *  record), never this field alone. */
   path: string;
-  /** The main checkout's folder name; the strip applies the user's alias at render. */
+  /** That checkout's name; the strip applies the user's alias at render. */
   name: string;
 }
 
@@ -79,6 +80,30 @@ export function insertOrHeal(entry: RepoTabEntry): TabChange {
     if (i === -1) return [...tabs, entry];
     return tabs.map((t, j) =>
       j === i ? { ...t, identity: entry.identity } : t,
+    );
+  };
+}
+
+/** Whether a tab names its repository's Git folder instead of a checkout. */
+export function namesGitFolder(tab: RepoTabEntry): boolean {
+  return normPath(tab.path) === normPath(tab.identity);
+}
+
+/** Gives `entry`'s identity's tab `entry`'s path and name in place, while the tab's
+ *  folder is still `from`, the one the caller judged. The stored identity keeps its own
+ *  spelling, which cells and marks key on. Changes nothing (returns `tabs` itself) when
+ *  `entry` names `from` or the Git folder, or when another tab already has its folder:
+ *  one tab per folder. */
+export function healTab(entry: RepoTabEntry, from: string): TabChange {
+  return (tabs) => {
+    const tab = tabWithIdentity(tabs, entry.identity);
+    const judged = normPath(from);
+    const at = normPath(entry.path);
+    if (!tab || normPath(tab.path) !== judged) return tabs;
+    if (at === judged || namesGitFolder(entry)) return tabs;
+    if (tabs.some((t) => t !== tab && normPath(t.path) === at)) return tabs;
+    return tabs.map((t) =>
+      t === tab ? { ...t, path: entry.path, name: entry.name } : t,
     );
   };
 }

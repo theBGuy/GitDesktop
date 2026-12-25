@@ -8,8 +8,13 @@ import {
 } from "@/features/repository/useOpenRepoByPath";
 import type { ClonePrefill } from "@/features/welcome/CloneRepoDialog";
 import { announceApp } from "@/lib/app-announce";
-import { type LaunchRequest, takeLaunchRequest } from "@/lib/git/api";
+import { type PendingLaunch, takeLaunchRequest } from "@/lib/git/api";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
+import {
+  clickTakesAnswered,
+  isOvertaken,
+  noteOutsideRequest,
+} from "@/lib/outside-order";
 
 const DIALOG_OPEN_REFUSAL =
   "Close the open dialog, then run the command again.";
@@ -20,8 +25,7 @@ let waiting: Waiting | null = null;
 let takes: Promise<void> = Promise.resolve();
 const landings = new Set<() => void>();
 
-interface Waiting {
-  request: LaunchRequest;
+interface Waiting extends PendingLaunch {
   /** Its place among the user's opens, which its landing claims. */
   place: RepoOpenPlace;
 }
@@ -30,16 +34,22 @@ interface Waiting {
  *  it the place reserved by this call. An earlier take can bring a newer hand-off's
  *  request, so the hand-off's own `announced` take, which then finds the slot
  *  empty, gives it its own place. Only the last take queued lands, whatever it
- *  answered itself. */
+ *  answered itself, and only once no click take is in flight: a newer click's note
+ *  must be in before a landing claims the place that would retire that click. */
 function take(announced: boolean) {
   const place = reserveRepoOpenOrder();
   const mine = takes
     .then(async () => {
-      const request = await takeLaunchRequest();
-      if (request !== null) waiting = { request, place };
-      else if (announced && waiting !== null) waiting = { ...waiting, place };
+      const pending = await takeLaunchRequest();
+      if (pending !== null) {
+        waiting = { ...pending, place };
+        // An invalid command opens nothing, so it outranks no other request.
+        if (pending.request.kind !== "invalid")
+          noteOutsideRequest(pending.askedAt);
+      } else if (announced && waiting !== null) waiting = { ...waiting, place };
     })
-    .finally(() => {
+    .finally(async () => {
+      await clickTakesAnswered();
       if (mine === takes) for (const land of landings) land();
     })
     .catch(() => undefined);
@@ -48,7 +58,7 @@ function take(announced: boolean) {
 
 /** Resolves once no take is in flight, those queued during the wait included.
  *  Outside the hook for the reason `claimWaiting` is. */
-async function takesAnswered() {
+export async function takesAnswered(): Promise<void> {
   let answered: Promise<void>;
   do {
     answered = takes;
@@ -65,16 +75,21 @@ function claimWaiting(): Waiting | null {
   return next;
 }
 
-/** Whether the user's own later choice outranks a request: a newer open always
- *  does. A navigation does only for an open that `waited` for the app, an older
- *  request's landing included: once the app is ready, an earlier hand-off's landing
- *  navigates while a later one is taken. */
-function isRetired({ request, place }: Waiting, waited: boolean): boolean {
+/** Whether the user's own later choice outranks a request: a newer open, or a newer
+ *  request from outside the app, always does. A navigation does only for an open that
+ *  `waited` for the app, an older request's landing included: once the app is ready,
+ *  an earlier hand-off's landing navigates while a later one is taken. */
+function isRetired(
+  { request, askedAt, place }: Waiting,
+  waited: boolean,
+): boolean {
   switch (request.kind) {
     case "open":
-      return !place.stands() || (waited && !place.unmoved());
+      return (
+        !place.stands() || isOvertaken(askedAt) || (waited && !place.unmoved())
+      );
     case "clone":
-      return !place.stands();
+      return !place.stands() || isOvertaken(askedAt);
     case "invalid":
       return false;
     default:
@@ -82,17 +97,18 @@ function isRetired({ request, place }: Waiting, waited: boolean): boolean {
   }
 }
 
-/** Opens the folder unless a newer open or a navigation retires it (silently), or
- *  a dialog is open when it requests the switch: one can open while the folder
- *  validates and warms up, and the switch would close it or change the repository
- *  under it. */
+/** Opens the folder unless a newer open, a navigation or a newer request from outside
+ *  the app retires it (silently, so those are asked first), or a dialog is open when
+ *  it requests the switch: one can open while the folder validates and warms up, and
+ *  the switch would close it or change the repository under it. */
 async function openFromTerminal(
   openByPath: ReturnType<typeof useOpenRepoByPath>,
   path: string,
-  place: RepoOpenPlace,
+  { askedAt, place }: Waiting,
 ) {
   let refused = false;
   const stillCurrent = place.claim(() => {
+    if (isOvertaken(askedAt)) return false;
     refused = anyOpenModal();
     return !refused;
   });
@@ -141,7 +157,7 @@ export function useLaunchRequests({
     }
     switch (request.kind) {
       case "open":
-        void openFromTerminal(openByPath, request.path, place);
+        void openFromTerminal(openByPath, request.path, next);
         return;
       case "clone":
         // Retires an older open still on its way, whose landing would change the
@@ -193,6 +209,7 @@ export function useLaunchRequests({
     let cancelled = false;
     const catchUp = async () => {
       await subscribedRef.current;
+      await clickTakesAnswered();
       await takesAnswered();
       if (cancelled) return;
       caughtUpRef.current = true;

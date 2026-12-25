@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UserWorktree } from "@/lib/git/worktree";
 import type { RepoTabEntry } from "@/lib/repo-tabs/list";
+import type { RepoPlace } from "@/lib/stores/repo-place";
 import { unmockedCommands } from "./setup";
 
 // `disk` is the store file and `cache` the plugin's in-memory copy: the first
@@ -26,6 +27,8 @@ const h = vi.hoisted(() => ({
   peek: new Map<string, string>(),
   identity: vi.fn<(repo: string) => Promise<string>>(),
   list: vi.fn<(repo: string, opts?: { prune?: boolean }) => Promise<unknown>>(),
+  validate: vi.fn<(path: string) => Promise<{ root: string; name: string }>>(),
+  freshIdentity: vi.fn<(repo: string) => Promise<string>>(),
 }));
 
 function copyInto(from: Map<string, unknown>, to: Map<string, unknown>) {
@@ -102,7 +105,12 @@ vi.mock("@/lib/plugin-store-rollback", () => ({
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentityStrict: (repo: string) => h.identity(repo),
+  repoIdentityUnmemoized: (repo: string) => h.freshIdentity(repo),
   peekRepoIdentity: (repo: string) => h.peek.get(repo),
+}));
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  validateRepo: (path: string) => h.validate(path),
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
@@ -123,6 +131,13 @@ function wt(path: string, isMain = false): UserWorktree {
   };
 }
 
+/** git's row for a bare repository: no HEAD, branch or detached line. */
+const bareRow = (path: string): UserWorktree => ({
+  ...wt(path, true),
+  head: "",
+  branch: "",
+});
+
 const tab = (n: number): RepoTabEntry => ({
   identity: `C:/repos/r${n}/.git`,
   path: `C:/repos/r${n}`,
@@ -138,6 +153,54 @@ const DEMO_ID = "C:/repos/demo/.git";
 const DEMO_CALLER = "C:\\repos\\demo";
 const DEMO_GIT = "C:/repos/demo";
 const DEMO_WT = "C:\\repos\\demo-wt";
+
+// Repositories whose Git folder is kept elsewhere. Their identity is that folder, and
+// git's main row is too wherever no main checkout is known.
+const BARE = "C:/repos/proj/.bare";
+const BARE_MAIN = "C:/repos/proj/main";
+const BARE_FEAT = "C:\\repos\\proj\\feat";
+// A bare repository in a folder named .git, which git lists at the folder's parent.
+const DOT_ROW = "C:/repos/dot";
+const DOT = "C:/repos/dot/.git";
+const DOT_MAIN = "C:/repos/dot/main";
+const DOT_SESSION = "C:/repos/sessions/s2";
+const APART = "D:/gitdirs/apart.git";
+const APART_WT = "C:/repos/apart-topic";
+const MODULE = "C:/repos/super/.git/modules/libs/kolbot";
+const SUBMODULE = "C:/repos/super/libs/kolbot";
+// An agent session's worktree of the bare repository, which its list leaves out.
+const SESSION_WT = "C:/repos/sessions/s1";
+
+/** Scripts those four over the default repositories. */
+function gitFoldersElsewhere() {
+  const folder = (p: string) => p.replaceAll("\\", "/").toLowerCase();
+  const repos: { id: string; rows: UserWorktree[]; unlisted: string[] }[] = [
+    {
+      id: BARE,
+      rows: [bareRow(BARE), wt(BARE_MAIN), wt("C:/repos/proj/feat")],
+      unlisted: [SESSION_WT],
+    },
+    {
+      id: DOT,
+      rows: [bareRow(DOT_ROW), wt(DOT_MAIN), wt("C:/repos/dot/feat")],
+      unlisted: [DOT_SESSION],
+    },
+    { id: APART, rows: [wt(APART, true), wt(APART_WT)], unlisted: [] },
+    { id: MODULE, rows: [wt(SUBMODULE, true)], unlisted: [] },
+  ];
+  const repoOf = (p: string) =>
+    repos.find((r) =>
+      [...r.rows.map((w) => w.path), ...r.unlisted].some(
+        (at) => folder(at) === folder(p),
+      ),
+    );
+  const identity = h.identity.getMockImplementation();
+  const list = h.list.getMockImplementation();
+  h.identity.mockImplementation(
+    async (p) => repoOf(p)?.id ?? (await identity?.(p)) ?? p,
+  );
+  h.list.mockImplementation(async (p) => repoOf(p)?.rows ?? list?.(p));
+}
 
 const seed = (tabs: unknown) => h.disk.set("tabs", structuredClone(tabs));
 const diskTabs = () => h.disk.get("tabs");
@@ -187,6 +250,13 @@ beforeEach(() => {
   // worktree of the folder without the suffix.
   h.identity.mockImplementation(
     async (p) => `${p.replace(/\\/g, "/").replace(/-wt$/, "")}/.git`,
+  );
+  // Every folder is a checkout still, of the repository its identity names.
+  h.validate.mockReset();
+  h.validate.mockImplementation(async (path) => ({ root: path, name: "x" }));
+  h.freshIdentity.mockReset();
+  h.freshIdentity.mockImplementation(
+    async (p) => (await h.identity.getMockImplementation()?.(p)) ?? p,
   );
   h.list.mockReset();
   h.list.mockImplementation(async (p) => {
@@ -497,6 +567,668 @@ describe("addRepoTab", () => {
       );
       expect(h.identity).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe("a repository whose Git folder is kept elsewhere", () => {
+  beforeEach(gitFoldersElsewhere);
+
+  const CASES = [
+    ["a bare repository's worktree", BARE, BARE_FEAT, "feat"],
+    ["a worktree of a bare .git folder", DOT, DOT_MAIN, "main"],
+    ["a separate Git folder's worktree", APART, APART_WT, "apart-topic"],
+    ["a submodule", MODULE, SUBMODULE, "kolbot"],
+  ] as const;
+
+  it.each(CASES)(
+    "adds and resolves %s at the checkout asked from",
+    async (_n, identity, path, name) => {
+      const entry = { identity, path, name };
+      seed([A]);
+      const store = await fresh();
+      expect(await store.addRepoTab({ path, name })).toEqual(entry);
+      expect(store.getRepoTabs()).toEqual([A, entry]);
+      expect(diskTabs()).toEqual([A, entry]);
+      await expect(store.resolveTabEntry({ path, name })).resolves.toEqual(
+        entry,
+      );
+    },
+  );
+
+  it.each(CASES)(
+    "re-points a tab onto %s at the checkout asked from",
+    async (_n, identity, path, name) => {
+      seed([A, B]);
+      const store = await fresh();
+      await store.loadRepoTabs();
+      const plan = store.planRetarget(A.path, { path, name }, "open");
+      await plan?.settled;
+      expect(plan?.land(A.path)).toBe(true);
+      expect(store.getRepoTabs()).toEqual([{ identity, path, name }, B]);
+    },
+  );
+
+  it("keeps the first worktree's tab when a second one is added", async () => {
+    const store = await fresh();
+    const first = await store.addRepoTab({ path: BARE_FEAT, name: "feat" });
+    const second = await store.addRepoTab({ path: BARE_MAIN, name: "main" });
+    expect(second).toEqual(first);
+    expect(diskTabs()).toEqual([first]);
+    expect(h.saves).toBe(1);
+  });
+});
+
+describe("a tab made from a worktree its list leaves out", () => {
+  beforeEach(gitFoldersElsewhere);
+
+  const SESSION = { path: SESSION_WT, name: "s1" };
+  const AT_GIT: RepoTabEntry = { identity: BARE, path: BARE, name: ".bare" };
+  const LISTED = { path: BARE_MAIN, name: "main" };
+
+  it("names the Git folder when added, until a listed worktree is opened", async () => {
+    seed([A]);
+    const store = await fresh();
+    const added = await store.addRepoTab(SESSION);
+    expect(added.path).toBe(BARE);
+    expect(diskTabs()).toEqual([A, AT_GIT]);
+    await store.healRepoTab(LISTED);
+    await vi.waitFor(() => expect(h.saves).toBe(2));
+    expect(store.getRepoTabs()).toEqual([A, { identity: BARE, ...LISTED }]);
+    expect(diskTabs()).toEqual([A, { identity: BARE, ...LISTED }]);
+  });
+
+  it("names git's main row for a bare .git folder, until a listed worktree is opened", async () => {
+    seed([A]);
+    const store = await fresh();
+    const added = await store.addRepoTab({ path: DOT_SESSION, name: "s2" });
+    expect(added).toEqual({ identity: DOT, path: DOT_ROW, name: "dot" });
+    await store.healRepoTab({ path: DOT_MAIN, name: "main" });
+    await vi.waitFor(() => expect(h.saves).toBe(2));
+    expect(diskTabs()).toEqual([
+      A,
+      { identity: DOT, path: DOT_MAIN, name: "main" },
+    ]);
+  });
+
+  it("names the Git folder when re-pointed, until a listed worktree is opened", async () => {
+    seed([A, B]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const plan = store.planRetarget(A.path, SESSION, "open");
+    await plan?.settled;
+    expect(plan?.land(A.path)).toBe(true);
+    expect(store.getRepoTabs()[0].path).toBe(BARE);
+    await vi.waitFor(() => expect(diskTabs()).toEqual([AT_GIT, B]));
+    await store.healRepoTab(LISTED);
+    await vi.waitFor(() => expect(h.saves).toBe(2));
+    expect(store.getRepoTabs()).toEqual([{ identity: BARE, ...LISTED }, B]);
+    expect(diskTabs()).toEqual([{ identity: BARE, ...LISTED }, B]);
+  });
+});
+
+describe("healRepoTab", () => {
+  beforeEach(gitFoldersElsewhere);
+
+  const BARE_TAB: RepoTabEntry = { identity: BARE, path: BARE, name: ".bare" };
+  const MODULE_TAB: RepoTabEntry = {
+    identity: MODULE,
+    path: MODULE,
+    name: "kolbot",
+  };
+  const MAIN = { path: BARE_MAIN, name: "main" };
+  const HEALED: RepoTabEntry = { identity: BARE, ...MAIN };
+  /** Makes every folder asked about missing, as validate_repo reports it. */
+  const foldersGone = () =>
+    h.validate.mockImplementation((path) =>
+      Promise.reject({ kind: "notARepo", message: path }),
+    );
+  // The save, which a heal doesn't wait for.
+  const saved = (n = 1) => vi.waitFor(() => expect(h.saves).toBe(n));
+
+  it.each<[string, RepoTabEntry[], number]>([
+    ["first", [BARE_TAB, A, B], 0],
+    [
+      "in the middle, in another case and slash form",
+      [A, { ...BARE_TAB, path: "c:\\Repos\\Proj\\.BARE" }, B],
+      1,
+    ],
+    [
+      "last, its identity in another spelling",
+      [A, B, { ...BARE_TAB, identity: "c:\\repos\\PROJ\\.bare" }],
+      2,
+    ],
+  ])("corrects a tab in place: %s", async (_n, tabs, index) => {
+    seed(tabs);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const deliveries = record(store);
+    const repointed = vi.fn();
+    store.onRepoTabRetargeted(repointed);
+    await store.healRepoTab(MAIN);
+    for (const delivered of deliveries)
+      expect(delivered.map((t) => t.identity)).toEqual(
+        tabs.map((t) => t.identity),
+      );
+    await saved();
+    const healed = { ...MAIN, identity: tabs[index].identity };
+    const expected = tabs.map((t, i) => (i === index ? healed : t));
+    expect(store.getRepoTabs()).toEqual(expected);
+    expect(diskTabs()).toEqual(expected);
+    expect(deliveries).toHaveLength(1);
+    expect(repointed).not.toHaveBeenCalled();
+    expect(h.list.mock.calls).toEqual([[BARE_MAIN, { prune: false }]]);
+  });
+
+  it("keeps the tab's cell, for a request already under way", async () => {
+    seed([A, BARE_TAB]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const listed = store.tabInstanceListed(BARE);
+    const departure = store.captureDeparture(BARE);
+    await store.healRepoTab(MAIN);
+    expect(listed()).toBe(true);
+    expect(departure.tab()).toEqual(HEALED);
+    await saved();
+    expect(listed()).toBe(true);
+  });
+
+  it("corrects a submodule's tab", async () => {
+    seed([A, MODULE_TAB]);
+    const store = await fresh();
+    await store.healRepoTab({ path: SUBMODULE, name: "kolbot" });
+    await saved();
+    const healed = { identity: MODULE, path: SUBMODULE, name: "kolbot" };
+    expect(store.getRepoTabs()).toEqual([A, healed]);
+    expect(diskTabs()).toEqual([A, healed]);
+  });
+
+  it("keeps the tab's saved place", async () => {
+    seed([A, BARE_TAB]);
+    const store = await fresh();
+    const places = await import("@/lib/stores/repo-place");
+    await store.loadRepoTabs();
+    const place = { path: BARE_MAIN } as unknown as RepoPlace;
+    places.saveRepoPlace(BARE, place);
+    await store.healRepoTab(MAIN);
+    await saved();
+    expect(store.getRepoTabs()).toEqual([A, HEALED]);
+    expect(places.takeRepoPlace(BARE)).toBe(place);
+  });
+
+  it("waits for a launch load still opening", async () => {
+    seed([A, BARE_TAB]);
+    const gate = gated();
+    const store = await fresh();
+    const heal = store.healRepoTab(MAIN);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(h.identity).not.toHaveBeenCalled();
+    gate.release();
+    await heal;
+    await saved();
+    expect(diskTabs()).toEqual([A, HEALED]);
+  });
+
+  it("puts the old entry back when the save fails, and the next landing corrects it", async () => {
+    seed([A, BARE_TAB, B]);
+    h.failSave = true;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    const deliveries = record(store);
+    await store.healRepoTab(MAIN);
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledOnce());
+    expect(deliveries).toEqual([
+      [A, HEALED, B],
+      [A, BARE_TAB, B],
+    ]);
+    expect(diskTabs()).toEqual([A, BARE_TAB, B]);
+    h.failSave = false;
+    await store.healRepoTab(MAIN);
+    await saved(2);
+    expect(store.getRepoTabs()).toEqual([A, HEALED, B]);
+    expect(diskTabs()).toEqual([A, HEALED, B]);
+  });
+
+  // Beside a bare .git folder, git's main row is the folder's parent, as an ordinary
+  // repository's is.
+  const DOT_TAB: RepoTabEntry = { identity: DOT, path: DOT_ROW, name: "dot" };
+  const IN_DOT = { path: DOT_MAIN, name: "main" };
+
+  it.each([
+    ["first", DOT_ROW, 0],
+    ["last, in another case and slash form", "c:\\Repos\\DOT", 2],
+  ])(
+    "corrects a tab saved beside a bare .git folder: %s",
+    async (_n, path, index) => {
+      const tabs = [A, B];
+      tabs.splice(index, 0, { ...DOT_TAB, path });
+      seed(tabs);
+      const store = await fresh();
+      await store.loadRepoTabs();
+      const deliveries = record(store);
+      await store.healRepoTab(IN_DOT);
+      await saved();
+      const expected = [A, B];
+      expected.splice(index, 0, { identity: DOT, ...IN_DOT });
+      expect(store.getRepoTabs()).toEqual(expected);
+      expect(diskTabs()).toEqual(expected);
+      expect(deliveries).toEqual([expected]);
+    },
+  );
+
+  it("leaves that tab as it is, spelling included, from a worktree its list leaves out", async () => {
+    const respelled = { ...DOT_TAB, path: "C:\\repos\\dot" };
+    seed([respelled]);
+    const store = await fresh();
+    await store.healRepoTab({ path: DOT_SESSION, name: "s2" });
+    expect(h.list).toHaveBeenCalledOnce();
+    expect(store.getRepoTabs()).toEqual([respelled]);
+    expect(h.locks).toBe(0);
+  });
+
+  it("leaves an ordinary repository's tab at its main checkout, from a linked worktree", async () => {
+    const demo = { identity: DEMO_ID, path: DEMO_CALLER, name: "demo" };
+    seed([A, demo]);
+    const store = await fresh();
+    await store.healRepoTab({ path: DEMO_WT, name: "demo-wt" });
+    expect(h.list.mock.calls).toEqual([[DEMO_WT, { prune: false }]]);
+    expect(h.validate).not.toHaveBeenCalled();
+    expect(store.getRepoTabs()).toEqual([A, demo]);
+    expect(h.locks + h.sets + h.saves).toBe(0);
+  });
+
+  it.each([
+    ["the main checkout", { path: DEMO_GIT, name: "demo" }],
+    ["another linked worktree", { path: "C:/repos/demo-two", name: "two" }],
+  ])(
+    "takes an ordinary repository's tab off its main row while Git calls it bare, and back from %s once repaired",
+    async (_n, landed) => {
+      const demo = { identity: DEMO_ID, path: DEMO_GIT, name: "demo" };
+      const inWorktree = { path: DEMO_WT, name: "demo-wt" };
+      const linked = [wt("C:/repos/demo-wt"), wt("C:/repos/demo-two")];
+      h.identity.mockResolvedValue(DEMO_ID);
+      h.list.mockResolvedValue([bareRow(DEMO_GIT), ...linked]);
+      seed([A, demo]);
+      const store = await fresh();
+      await store.healRepoTab(inWorktree);
+      await saved();
+      expect(store.getRepoTabs()).toEqual([
+        A,
+        { identity: DEMO_ID, ...inWorktree },
+      ]);
+      h.list.mockResolvedValue([wt(DEMO_GIT, true), ...linked]);
+      await store.healRepoTab(landed);
+      await saved(2);
+      expect(store.getRepoTabs()).toEqual([A, demo]);
+      expect(diskTabs()).toEqual([A, demo]);
+    },
+  );
+
+  it("asks git nothing with no tab listed", async () => {
+    const store = await fresh();
+    await store.healRepoTab(MAIN);
+    expect(h.identity).not.toHaveBeenCalled();
+    expect(h.list).not.toHaveBeenCalled();
+    expect(h.locks + h.sets + h.saves).toBe(0);
+  });
+
+  it("reads no worktrees for a landing in the tab's own folder, in another spelling", async () => {
+    h.identity.mockResolvedValue(BARE);
+    seed([A, HEALED]);
+    const store = await fresh();
+    await store.healRepoTab({ path: "c:\\Repos\\Proj\\Main", name: "x" });
+    expect(h.identity).toHaveBeenCalledOnce();
+    expect(h.list).not.toHaveBeenCalled();
+    expect(h.locks + h.sets + h.saves).toBe(0);
+  });
+
+  it.each([
+    ["a bare repository", BARE, "C:/repos/proj/gone", MAIN],
+    ["a bare .git folder", DOT, "C:/repos/dot/gone", IN_DOT],
+    [
+      "a separate Git folder",
+      APART,
+      "C:/repos/apart-gone",
+      { path: APART_WT, name: "apart-topic" },
+    ],
+  ])(
+    "moves the tab of %s off a worktree that is gone",
+    async (_n, identity, path, landed) => {
+      const tab = { identity, path, name: "gone" };
+      foldersGone();
+      seed([A, tab, B]);
+      const store = await fresh();
+      await store.loadRepoTabs();
+      const deliveries = record(store);
+      await store.healRepoTab(landed);
+      await saved();
+      const expected = [A, { identity, ...landed }, B];
+      expect(store.getRepoTabs()).toEqual(expected);
+      expect(diskTabs()).toEqual(expected);
+      expect(deliveries).toEqual([expected]);
+    },
+  );
+
+  it("leaves a tab at a worktree still listed, from another one", async () => {
+    const atFeat = { identity: BARE, path: BARE_FEAT, name: "feat" };
+    seed([A, atFeat]);
+    const store = await fresh();
+    await store.healRepoTab(MAIN);
+    expect(h.list.mock.calls).toEqual([[BARE_MAIN, { prune: false }]]);
+    expect(h.validate).not.toHaveBeenCalled();
+    expect(store.getRepoTabs()).toEqual([A, atFeat]);
+    expect(h.locks + h.sets + h.saves).toBe(0);
+  });
+
+  describe("whose folder the list doesn't name", () => {
+    const CHECKOUT = "C:/repos/apart";
+    const LINKED = { path: APART_WT, name: "apart-topic" };
+    const atCheckout = { identity: APART, path: CHECKOUT, name: "apart" };
+    const atLinked = { identity: APART, ...LINKED };
+
+    /** A separate Git folder with its main checkout, which git's list names only
+     *  when asked from there. */
+    beforeEach(() => {
+      const identity = h.identity.getMockImplementation();
+      const list = h.list.getMockImplementation();
+      h.identity.mockImplementation(async (p) =>
+        p === CHECKOUT ? APART : ((await identity?.(p)) ?? p),
+      );
+      h.list.mockImplementation(async (p) =>
+        p === CHECKOUT ? [wt(CHECKOUT, true), wt(APART_WT)] : list?.(p),
+      );
+    });
+
+    async function heal(tab: RepoTabEntry, landed: typeof MAIN) {
+      seed([A, tab, B]);
+      const store = await fresh();
+      await store.healRepoTab(landed);
+      return store;
+    }
+
+    it("stays at a main checkout that is still there", async () => {
+      const store = await heal(atCheckout, LINKED);
+      expect(h.validate.mock.calls).toEqual([[CHECKOUT]]);
+      expect(h.freshIdentity.mock.calls).toEqual([[CHECKOUT]]);
+      expect(store.getRepoTabs()).toEqual([A, atCheckout, B]);
+      expect(h.locks).toBe(0);
+    });
+
+    it("goes back to the main checkout from a linked worktree, and stays there on any later landing", async () => {
+      const inCheckout = { path: CHECKOUT, name: "apart" };
+      const store = await heal(atLinked, inCheckout);
+      await saved();
+      const expected = [A, atCheckout, B];
+      expect(store.getRepoTabs()).toEqual(expected);
+      expect(diskTabs()).toEqual(expected);
+      const deliveries = record(store);
+      for (const landed of [LINKED, inCheckout, LINKED, inCheckout])
+        await store.healRepoTab(landed);
+      expect(store.getRepoTabs()).toEqual(expected);
+      expect(deliveries).toEqual([]);
+      expect(h.saves).toBe(1);
+    });
+
+    it("moves to a worktree while the main checkout's drive is away, and back once it returns", async () => {
+      foldersGone();
+      const store = await heal(atCheckout, LINKED);
+      await saved();
+      expect(store.getRepoTabs()).toEqual([A, atLinked, B]);
+      await store.healRepoTab({ path: CHECKOUT, name: "apart" });
+      await saved(2);
+      expect(store.getRepoTabs()).toEqual([A, atCheckout, B]);
+      expect(diskTabs()).toEqual([A, atCheckout, B]);
+    });
+
+    it("goes back to the main checkout once its worktree is gone", async () => {
+      foldersGone();
+      h.list.mockImplementation(async () => [wt(CHECKOUT, true)]);
+      const store = await heal(atLinked, { path: CHECKOUT, name: "apart" });
+      await saved();
+      expect(store.getRepoTabs()).toEqual([A, atCheckout, B]);
+      expect(diskTabs()).toEqual([A, atCheckout, B]);
+    });
+
+    it("follows a submodule that was moved", async () => {
+      foldersGone();
+      const moved = {
+        identity: MODULE,
+        path: "C:/repos/super/old",
+        name: "old",
+      };
+      const store = await heal(moved, { path: SUBMODULE, name: "kolbot" });
+      await saved();
+      expect(store.getRepoTabs()[1]).toEqual({
+        identity: MODULE,
+        path: SUBMODULE,
+        name: "kolbot",
+      });
+    });
+
+    it.each([
+      [
+        "another repository's now",
+        () => h.freshIdentity.mockResolvedValue("C:/repos/new/.git"),
+      ],
+      [
+        "inside another checkout now",
+        () => h.validate.mockResolvedValue({ root: "C:/repos", name: "repos" }),
+      ],
+    ])("moves off a folder that is %s", async (_n, arrange) => {
+      arrange();
+      const store = await heal(atCheckout, LINKED);
+      await saved();
+      expect(store.getRepoTabs()).toEqual([A, atLinked, B]);
+      expect(diskTabs()).toEqual([A, atLinked, B]);
+    });
+
+    it.each([
+      [
+        "git timed out on",
+        () => h.validate.mockRejectedValue({ kind: "timeout", message: "15" }),
+      ],
+      [
+        "git is missing for",
+        () =>
+          h.validate.mockRejectedValue({ kind: "gitNotFound", message: "" }),
+      ],
+      [
+        "whose identity can't be read",
+        () => h.freshIdentity.mockRejectedValue(new Error("ipc down")),
+      ],
+      [
+        "whose identity git doesn't name",
+        () => h.freshIdentity.mockImplementation(async (p) => p),
+      ],
+    ])(
+      "stays at a folder %s, and the next landing asks again",
+      async (_n, arrange) => {
+        arrange();
+        const store = await heal(atCheckout, LINKED);
+        expect(store.getRepoTabs()).toEqual([A, atCheckout, B]);
+        expect(h.locks).toBe(0);
+        foldersGone();
+        await store.healRepoTab(LINKED);
+        await saved();
+        expect(store.getRepoTabs()).toEqual([A, atLinked, B]);
+      },
+    );
+
+    it.each([
+      ["an ordinary repository", DEMO_ID, { path: DEMO_WT, name: "demo-wt" }],
+      ["a submodule", MODULE, { path: SUBMODULE, name: "kolbot" }],
+    ])(
+      "stays for %s while the folder is still its own",
+      async (_n, identity, landed) => {
+        const tab = { identity, path: "C:/elsewhere/kept", name: "kept" };
+        h.freshIdentity.mockResolvedValue(identity);
+        const store = await heal(tab, landed);
+        expect(h.validate).toHaveBeenCalledOnce();
+        expect(store.getRepoTabs()).toEqual([A, tab, B]);
+        expect(h.locks + h.sets + h.saves).toBe(0);
+      },
+    );
+  });
+
+  // An unlisted folder never stands in: the entry is git's main row, which is the
+  // identity itself for the first and refused, and the folder's parent for the second.
+  it.each([
+    [
+      "stays",
+      BARE,
+      "C:/repos/proj/gone",
+      "C:/repos/proj/gone",
+      SESSION_WT,
+      MAIN,
+    ],
+    [
+      "waits on git's main row",
+      DOT,
+      "C:/repos/dot/gone",
+      DOT_ROW,
+      DOT_SESSION,
+      IN_DOT,
+    ],
+  ])(
+    "a tab whose worktree is gone %s after a landing its list leaves out, until a listed one",
+    async (_n, identity, path, meanwhile, session, listed) => {
+      foldersGone();
+      seed([A, { identity, path, name: "gone" }]);
+      const store = await fresh();
+      await store.healRepoTab({ path: session, name: "s" });
+      expect(store.getRepoTabs()[1].path).toBe(meanwhile);
+      await store.healRepoTab(listed);
+      const expected = [A, { identity, ...listed }];
+      await vi.waitFor(() => expect(diskTabs()).toEqual(expected));
+      expect(store.getRepoTabs()).toEqual(expected);
+    },
+  );
+
+  it.each<[string, (store: Store) => unknown, RepoTabEntry]>([
+    [
+      "re-pointed to another repository",
+      (store) => store.retargetRepoTab(DOT, D),
+      D,
+    ],
+    [
+      "moved to another folder of its own",
+      (store) => store.rehomeRepoTabs(DOT_ROW, "C:/repos/dot/feat", DOT),
+      { identity: DOT, path: "C:/repos/dot/feat", name: "feat" },
+    ],
+  ])(
+    "leaves a tab that was %s while the worktrees were read",
+    async (_n, change, expected) => {
+      seed([A, DOT_TAB]);
+      const rows = [bareRow(DOT_ROW), wt(DOT_MAIN), wt("C:/repos/dot/feat")];
+      let answer = (_rows: unknown) => undefined as void;
+      h.list.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            answer = resolve;
+          }),
+      );
+      const store = await fresh();
+      const heal = store.healRepoTab(IN_DOT);
+      await vi.waitFor(() => expect(h.list).toHaveBeenCalledOnce());
+      await change(store);
+      await saved();
+      answer(rows);
+      await heal;
+      expect(store.getRepoTabs()).toEqual([A, expected]);
+      expect(diskTabs()).toEqual([A, expected]);
+      expect(h.locks).toBe(1);
+    },
+  );
+
+  it("reads no worktrees for a landing in another repository, tabbed or not", async () => {
+    seed([A, BARE_TAB]);
+    const store = await fresh();
+    await store.healRepoTab({ path: A.path, name: A.name });
+    await store.healRepoTab({ path: C.path, name: C.name });
+    expect(h.identity.mock.calls).toEqual([[A.path], [C.path]]);
+    expect(h.list).not.toHaveBeenCalled();
+    expect(h.locks + h.sets + h.saves).toBe(0);
+    expect(store.getRepoTabs()).toEqual([A, BARE_TAB]);
+  });
+
+  it("changes nothing from a worktree its list leaves out, and a listed one corrects the tab", async () => {
+    seed([A, BARE_TAB]);
+    const store = await fresh();
+    await store.healRepoTab({ path: SESSION_WT, name: "s1" });
+    expect(store.getRepoTabs()).toEqual([A, BARE_TAB]);
+    expect(h.list).toHaveBeenCalledOnce();
+    expect(h.locks).toBe(0);
+    await store.healRepoTab(MAIN);
+    await saved();
+    expect(diskTabs()).toEqual([A, HEALED]);
+  });
+
+  it.each([
+    ["the identity", () => h.identity.mockRejectedValue(new Error("git"))],
+    ["the worktrees", () => h.list.mockRejectedValue(new Error("git"))],
+  ])("stays quiet when %s can't be read", async (_n, arrange) => {
+    seed([BARE_TAB]);
+    const warn = vi.spyOn(console, "warn");
+    arrange();
+    const store = await fresh();
+    await expect(store.healRepoTab(MAIN)).resolves.toBeUndefined();
+    expect(store.getRepoTabs()).toEqual([BARE_TAB]);
+    expect(h.locks).toBe(0);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("leaves the tab when another one already has the folder", async () => {
+    const taken = { ...A, path: BARE_MAIN };
+    seed([taken, BARE_TAB]);
+    const store = await fresh();
+    await store.healRepoTab(MAIN);
+    expect(h.list).toHaveBeenCalledOnce();
+    expect(store.getRepoTabs()).toEqual([taken, BARE_TAB]);
+    expect(h.locks).toBe(0);
+  });
+
+  it("keeps the first of two landings' checkouts", async () => {
+    seed([BARE_TAB]);
+    const store = await fresh();
+    await Promise.all([
+      store.healRepoTab(MAIN),
+      store.healRepoTab({ path: BARE_FEAT, name: "feat" }),
+    ]);
+    await saved();
+    expect(store.getRepoTabs()).toEqual([HEALED]);
+    expect(diskTabs()).toEqual([HEALED]);
+    expect(h.locks).toBe(1);
+  });
+
+  it("leaves a tab closed during its lookups closed", async () => {
+    seed([A, BARE_TAB]);
+    let answer = (_rows: unknown) => undefined as void;
+    h.list.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const store = await fresh();
+    const heal = store.healRepoTab(MAIN);
+    await vi.waitFor(() => expect(h.list).toHaveBeenCalledOnce());
+    await store.closeRepoTab(BARE);
+    answer([wt(BARE, true), wt(BARE_MAIN)]);
+    await heal;
+    expect(store.getRepoTabs()).toEqual([A]);
+    expect(diskTabs()).toEqual([A]);
+    expect(h.locks).toBe(1);
+  });
+
+  it("doesn't bring back a tab another window closed", async () => {
+    seed([A, BARE_TAB]);
+    const store = await fresh();
+    await store.loadRepoTabs();
+    h.onReload = () => h.disk.set("tabs", [A]);
+    await store.healRepoTab(MAIN);
+    await vi.waitFor(() => expect(store.getRepoTabs()).toEqual([A]));
+    expect(diskTabs()).toEqual([A]);
+    expect(h.sets).toBe(0);
   });
 });
 

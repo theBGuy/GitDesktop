@@ -14,6 +14,7 @@ import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ActivityDock } from "@/features/activity/ActivityDock";
 import { useNotificationClicks } from "@/features/notifications/useNotificationClicks";
+import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import {
   openAutomationResult,
   useAutomationResults,
@@ -111,7 +112,11 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
   );
   const { useUiStore: store } = await import("@/lib/stores/ui");
   const claims = createOpenClaims(() => store.getState().interactionEpoch);
-  return { claimRepoOpen: claims.claim, repoOpenWatermark: claims.watermark };
+  return {
+    claimRepoOpen: claims.claim,
+    repoOpenWatermark: claims.watermark,
+    reserveRepoOpenOrder: claims.reserveOrder,
+  };
 });
 
 /** A folder of the fake disk: its repository's root and identity, and its worktrees. */
@@ -121,6 +126,8 @@ interface Folder {
   worktrees?: string[];
 }
 let disk: Record<string, Folder>;
+/** Folders deleted whole: git can't tell about what was in them, as on a lost drive. */
+let deleted: string[];
 let calls: { cmd: string; args: Record<string, unknown> }[];
 let backend: unknown[];
 let show: () => Promise<boolean>;
@@ -144,7 +151,10 @@ async function answer(cmd: string, args: Record<string, unknown> = {}) {
     case "os_notification_show":
       return show();
     case "os_notification_take_clicks":
-      return takeClicks();
+      return (await takeClicks()).map((click) => ({
+        clickedAt: Date.now(),
+        click,
+      }));
     case "path_is_dir":
       return false;
     case "validate_repo": {
@@ -152,7 +162,14 @@ async function answer(cmd: string, args: Record<string, unknown> = {}) {
       return { root, name: root.split("/").pop() };
     }
     case "git_repo_identity":
-      return onDisk(args.repoPath).id;
+      // The backend answers the path itself where there is no repository.
+      try {
+        return onDisk(args.repoPath).id;
+      } catch {
+        if (deleted.some((d) => String(args.repoPath).startsWith(`${d}/`)))
+          throw { kind: "git", message: `cannot change to ${args.repoPath}` };
+        return args.repoPath;
+      }
     case "git_worktree_list_user": {
       if (args.prune !== false) throw new Error("the read would prune");
       const { path, worktrees = [path] } = onDisk(args.repoPath);
@@ -173,6 +190,39 @@ async function answer(cmd: string, args: Record<string, unknown> = {}) {
       unknownCommands.push(cmd);
       throw new Error(`unanswered command: ${cmd}`);
   }
+}
+
+type Override = (
+  cmd: string,
+  path: unknown,
+) => Promise<unknown> | null | undefined;
+/** Answers git through `override` where it gives a promise, else from the fake disk. */
+function overrideGit(override: Override) {
+  installTransport({
+    invoke: (cmd, args = {}) => {
+      const given = override(cmd, args.repoPath ?? args.path);
+      if (!given) return answer(cmd, args) as Promise<never>;
+      calls.push({ cmd, args });
+      return given as Promise<never>;
+    },
+  });
+}
+/** Answers each of `cmds` from the fake disk `ms` late. */
+function slowGit(ms: number, ...cmds: string[]) {
+  installTransport({
+    invoke: async (cmd, args) => {
+      const answered = answer(cmd, args);
+      if (cmds.includes(cmd)) await new Promise((r) => setTimeout(r, ms));
+      return (await answered) as never;
+    },
+  });
+}
+const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+/** A click made on fake timers, so its five seconds can be stepped through. */
+function clickedOnFakeTimers(click: NotificationClick) {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  backend.push(click);
+  fire();
 }
 
 const SCREEN = "C:/repos/alpha";
@@ -285,7 +335,7 @@ const navCalls = () =>
 const plainArgs = (arg: unknown) =>
   Object.fromEntries(
     Object.entries(arg as Record<string, unknown>).filter(
-      ([k, v]) => typeof v !== "function" && k !== "departure",
+      ([k, v]) => typeof v !== "function" && k !== "departure" && k !== "place",
     ),
   );
 /** Every argument the frontend handed the backend or a mocked function. */
@@ -330,6 +380,7 @@ beforeEach(async () => {
   calls = [];
   backend = [];
   unknownCommands = [];
+  deleted = [];
   show = async () => true;
   takeClicks = async () => backend.splice(0);
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -650,6 +701,29 @@ describe("a click waits until it can land", () => {
     expect(navs.openRun.mock.lastCall?.[0].runId).toBe(2);
   });
 
+  it.each([
+    ["the first event", 1, [BETA]],
+    ["the second", 2, []],
+  ])(
+    "one an earlier take brought lands on its own event's place: an open made after %s",
+    async (_n, before, lands) => {
+      await mount();
+      const answers = [deferred<unknown[]>(), deferred<unknown[]>()];
+      let asked = 0;
+      takeClicks = () => answers[asked++].promise;
+      fire();
+      if (before === 1) claimRepoOpen();
+      fire();
+      if (before === 2) claimRepoOpen();
+      // The first take reads the backend after both clicks reached it.
+      answers[0].resolve([run(BETA)]);
+      answers[1].resolve([]);
+      await flush();
+      expect(opened()).toEqual(lands);
+      expect(info).not.toHaveBeenCalled();
+    },
+  );
+
   it("a rejected take doesn't stop the next one", async () => {
     await mount();
     takeClicks = () => Promise.reject(new Error("no answer"));
@@ -806,7 +880,7 @@ describe("a click opens the user's own folders", () => {
   it.each([
     ["the list's", BETA, [BETA]],
     // The listing checkout's identity too, which the folder's has to match.
-    ["the worktree list's", FIX, [BETA, FIX, FIX]],
+    ["the worktree list's", FIX, [BETA, FIX]],
   ])(
     "in another case and slash, with git given %s spelling",
     async (_n, folder, identities) => {
@@ -1043,7 +1117,7 @@ describe("a click for any other folder is refused, and git never sees it", () =>
             : (answer(cmd, args) as Promise<never>),
       });
       await clicked(run(FIX));
-      refused(GONE);
+      refused(UNCHECKED);
     });
   });
 
@@ -1162,5 +1236,325 @@ describe("a click for any other folder is refused, and git never sees it", () =>
     fireEvent.click(await screen.findByRole("button", { name: /^unlisted/ }));
     await flush();
     expect(opened()).toEqual([EVIL]);
+  });
+});
+
+describe("a listed folder is proven before anything opens", () => {
+  const rejects =
+    (at: string): Override =>
+    (cmd, path) =>
+      cmd === "git_repo_identity" && path === at
+        ? Promise.reject(new Error("git is locked"))
+        : null;
+  const identityReads = (path: string) =>
+    askedOfGit("git_repo_identity").filter((p) => p === path);
+
+  beforeEach(() => {
+    withWorktrees();
+    list(BETA);
+  });
+
+  it("on one answer, so an old click whose second read would fail opens nothing", async () => {
+    await mount();
+    await row();
+    forget();
+    overrideGit((cmd, path) =>
+      identityReads(FIX).length > 0 ? rejects(FIX)(cmd, path) : null,
+    );
+    await clicked(run(FIX, "C:/repos/old/.git"));
+    refused(GONE);
+    expect(identityReads(FIX)).toEqual([FIX]);
+  });
+
+  it.each([
+    ["the folder's", FIX],
+    ["the listing checkout's", BETA],
+  ])(
+    "and with %s identity unread not even the main checkout opens",
+    async (_n, unread) => {
+      await mount();
+      await row();
+      overrideGit(rejects(unread));
+      await clicked(run(FIX, BETA_ID));
+      refused(UNCHECKED);
+    },
+  );
+
+  describe("and one whose identity can't be read", () => {
+    it.each<[string, string, string]>([
+      ["a repository", BETA, BETA_ID],
+      ["a submodule", SUB, SUB_ID],
+    ])(
+      "gives way to the main checkout of %s once it is gone with its parent",
+      async (_n, main, id) => {
+        disk[main] = { id, worktrees: [main, FIX] };
+        delete disk[FIX];
+        deleted = ["C:/worktrees"];
+        list(main);
+        await mount();
+        await clicked(run(FIX, id));
+        expect(opened()).toEqual([main]);
+        expect(info).not.toHaveBeenCalled();
+      },
+    );
+
+    it("says the checkout is gone then, for a click without an identity", async () => {
+      delete disk[FIX];
+      deleted = ["C:/worktrees"];
+      await mount();
+      await row();
+      await clicked(run(FIX));
+      refused(GONE);
+    });
+
+    it.each<[string, () => Promise<unknown>]>([
+      ["is there", async () => ({ root: FIX, name: "beta-fix" })],
+      [
+        "can't be checked",
+        () => Promise.reject({ kind: "timeout", message: "git took too long" }),
+      ],
+      ["is never checked", () => new Promise(() => undefined)],
+    ])("opens nothing while the folder %s", async (_n, validated) => {
+      await mount();
+      await row();
+      overrideGit((cmd, path) =>
+        cmd === "validate_repo" && path === FIX
+          ? validated()
+          : rejects(FIX)(cmd, path),
+      );
+      clickedOnFakeTimers(run(FIX, BETA_ID));
+      await pass(5_100);
+      refused(UNCHECKED);
+    });
+  });
+
+  it("and identities that never answer say so after five seconds", async () => {
+    await mount();
+    await row();
+    overrideGit((cmd) =>
+      cmd === "git_repo_identity" ? new Promise(() => undefined) : null,
+    );
+    clickedOnFakeTimers(run(FIX, BETA_ID));
+    await pass(4_900);
+    expect(info).not.toHaveBeenCalled();
+    await pass(200);
+    refused(UNCHECKED);
+  });
+
+  it("by a later list when the first one naming it is stale", async () => {
+    const gamma = "C:/repos/gamma";
+    disk[gamma] = { id: `${gamma}/.git`, worktrees: [gamma, FIX] };
+    disk[FIX] = { id: `${gamma}/.git`, worktrees: [gamma, FIX] };
+    list(BETA, gamma);
+    await mount();
+    forget();
+    await clicked(run(FIX));
+    expect(opened()).toEqual([FIX]);
+    expect(identityReads(FIX)).toEqual([FIX]);
+  });
+
+  it("and a stored result there is read under the lister's identity", async () => {
+    await mount();
+    await row();
+    const click = {
+      ...run(FIX),
+      target: { type: "automation-result", id: "r1" },
+    };
+    await clicked(click);
+    expect(vi.mocked(openAutomationResult).mock.calls).toEqual([
+      [FIX, "r1", BETA_ID, expect.any(Function)],
+    ]);
+    expect(rows[0].read).toBe(true);
+    vi.mocked(openAutomationResult).mockClear();
+    disk[FIX] = { id: `${FIX}/.git` };
+    await clicked(click);
+    expect(openAutomationResult).not.toHaveBeenCalled();
+    expect(info.mock.calls).toEqual([[GONE]]);
+  });
+});
+
+describe("the main checkout is looked for in the worktree lists", () => {
+  it.each<[string, () => void]>([
+    ["is dead", () => delete disk[FIX]],
+    [
+      "holds another repository now",
+      () => {
+        disk[FIX] = { id: `${FIX}/.git` };
+      },
+    ],
+  ])("when the listed worktree %s", async (_n, given) => {
+    disk[BETA] = { id: BETA_ID, worktrees: [BETA, SIBLING] };
+    disk[SIBLING] = { id: BETA_ID, worktrees: [BETA, SIBLING] };
+    given();
+    list(FIX, ...otherRepos(11), SIBLING);
+    await mount();
+    await clicked(run(FIX, BETA_ID));
+    await waitFor(() => expect(opened()).toEqual([BETA]));
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  // A tab saved before its list named the submodule's own folder still holds the git
+  // folder, whose root git answers as the submodule's.
+  describe("by a tab that names a submodule's git folder", () => {
+    beforeEach(() => {
+      const worktrees = [SUB, FIX];
+      for (const p of worktrees) disk[p] = { id: SUB_ID, worktrees };
+      disk[SUB_ID] = { root: SUB, id: SUB_ID, worktrees };
+      h.tabs = [tab(SUB_ID, SUB_ID)];
+    });
+
+    it.each<[string, string, string[]]>([
+      ["a worktree, the submodule unlisted", FIX, []],
+      ["a worktree, the submodule listed", FIX, [SUB]],
+      ["the submodule itself", SUB, []],
+    ])("%s", async (_n, folder, listed) => {
+      list(...listed);
+      await mount();
+      await clicked(run(folder, SUB_ID));
+      expect(opened()).toEqual([folder]);
+      expect(info).not.toHaveBeenCalled();
+    });
+
+    it("the submodule for a removed worktree", async () => {
+      delete disk[FIX];
+      disk[SUB].worktrees = [SUB];
+      disk[SUB_ID].worktrees = [SUB];
+      await mount();
+      await clicked(run(FIX, SUB_ID));
+      expect(opened()).toEqual([SUB]);
+    });
+
+    it.each<[string, () => Promise<unknown>]>([
+      ["fails", () => Promise.reject(new Error("git is locked"))],
+      ["never comes", () => new Promise(() => undefined)],
+    ])("nothing when that folder's identity %s", async (_n, identity) => {
+      await mount();
+      await row();
+      overrideGit((cmd, path) =>
+        cmd === "git_repo_identity" && path === SUB_ID ? identity() : null,
+      );
+      clickedOnFakeTimers(run(FIX, SUB_ID));
+      await pass(5_100);
+      refused(UNCHECKED);
+    });
+  });
+
+  it("but not by a folder left inside an enclosing repository's", async () => {
+    const left = "C:/super/.git/leftover";
+    const id = "C:/super/.git";
+    disk[left] = { root: "C:/super", id, worktrees: ["C:/super", FIX] };
+    disk[FIX] = { id };
+    h.tabs = [tab(left, id)];
+    await mount();
+    await row();
+    await clicked(run(FIX, id));
+    refused(GONE);
+  });
+
+  it("which name a submodule's own folder", async () => {
+    const worktrees = [SUB, SIBLING];
+    for (const p of worktrees) disk[p] = { id: SUB_ID, worktrees };
+    list(FIX, SIBLING);
+    await mount();
+    await clicked(run(FIX, SUB_ID));
+    expect(opened()).toEqual([SUB]);
+  });
+
+  it.each([
+    ["listed", [FIX, SIBLING]],
+    ["unlisted", [SIBLING]],
+  ])(
+    "but a bare folder is none, for a dead %s worktree",
+    async (_n, listed) => {
+      const bare = "C:/repos/proj.git";
+      disk[bare] = { id: bare };
+      disk[SIBLING] = { id: bare, worktrees: [bare, SIBLING] };
+      list(...listed);
+      await mount();
+      await clicked(run(FIX, bare));
+      expect(opened()).toEqual([SIBLING]);
+      expect(askedOfGit("validate_repo")).not.toContain(bare);
+    },
+  );
+
+  it("and lists that never answer end the search after five seconds", async () => {
+    list(FIX, ...otherRepos(2));
+    await mount();
+    await row();
+    overrideGit((cmd) =>
+      cmd === "git_worktree_list_user" ? new Promise(() => undefined) : null,
+    );
+    clickedOnFakeTimers(run(FIX, BETA_ID));
+    await pass(4_900);
+    expect(info).not.toHaveBeenCalled();
+    await pass(200);
+    refused(UNCHECKED);
+  });
+
+  it("only after the folder: slow identities don't cost a submodule's worktree its click", async () => {
+    const worktrees = [SUB, FIX];
+    for (const p of worktrees) disk[p] = { id: SUB_ID, worktrees };
+    const others = otherRepos(1);
+    list(...others, SUB);
+    await mount();
+    forget();
+    slowGit(1_000, "git_worktree_list_user", "git_repo_identity");
+    clickedOnFakeTimers(run(FIX, SUB_ID));
+    await pass(6_000);
+    expect(opened()).toEqual([FIX]);
+    expect(info).not.toHaveBeenCalled();
+    expect(askedOfGit("git_worktree_list_user")).toEqual([
+      SCREEN,
+      ...others,
+      SUB,
+    ]);
+  });
+
+  it("and running out of time there leaves the listed copies", async () => {
+    disk[SIBLING] = { id: SUB_ID, worktrees: [SUB, SIBLING] };
+    list(...otherRepos(8), SIBLING);
+    await mount();
+    forget();
+    slowGit(300, "git_worktree_list_user", "git_repo_identity");
+    clickedOnFakeTimers(run(FIX, SUB_ID));
+    await pass(5_100);
+    expect(askedOfGit("git_worktree_list_user")).toHaveLength(10);
+    // The time ran out ahead of the one identity that would have proven it.
+    expect(askedOfGit("git_repo_identity")).not.toContain(SIBLING);
+    await pass(10_000);
+    expect(opened()).toEqual([SIBLING]);
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a separate git folder", "C:/repos/apart.git", "C:/repos/apart", []],
+    [
+      "a submodule's git folder",
+      "C:/super/.git/modules/foo.git",
+      "C:/super/foo.git",
+      [SIBLING],
+    ],
+  ])("for %s that only ends in .git", async (_n, id, main, siblings) => {
+    const worktrees = [main, ...siblings];
+    for (const p of worktrees) disk[p] = { id, worktrees };
+    list(...otherRepos(10), worktrees[worktrees.length - 1]);
+    await mount();
+    await clicked(run(FIX, id));
+    await waitFor(() => expect(opened()).toEqual([main]));
+  });
+});
+
+describe("a click on an AI target with AI features hidden", () => {
+  it.each<[string, NotificationTarget]>([
+    ["a stored result", { type: "automation-result", id: "r1" }],
+    ["an agent session", { type: "agent" }],
+  ])("is refused under another kind: %s", async (_n, target) => {
+    settings.hideAi = true;
+    list(BETA);
+    await mount();
+    await row();
+    await clicked({ ...run(BETA, BETA_ID), target });
+    refused("AI features are hidden, so nothing was opened.");
+    expect(openAutomationResult).not.toHaveBeenCalled();
   });
 });

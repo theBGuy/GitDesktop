@@ -67,7 +67,11 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
   );
   const { useUiStore: store } = await import("@/lib/stores/ui");
   const claims = createOpenClaims(() => store.getState().interactionEpoch);
-  return { claimRepoOpen: claims.claim, repoOpenWatermark: claims.watermark };
+  return {
+    claimRepoOpen: claims.claim,
+    repoOpenWatermark: claims.watermark,
+    reserveRepoOpenOrder: claims.reserveOrder,
+  };
 });
 
 const result = (id: string): AutomationRunResult => ({

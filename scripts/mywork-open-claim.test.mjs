@@ -6,7 +6,12 @@
 // first, so the first's mutants still hit `openNotification`'s text) and the
 // Projects board's `openInClone`
 // (use-card-open.ts), whose file holds no other claim. Each declares
-// `const claimed = claimRepoOpen();` once, as a top-level statement of its body,
+// `const claimed = claimRepoOpen();` once, as a top-level statement of its body
+// (`openNotification` and `openTaskRun` claim the place they reserved at the
+// click instead, `const claimed = place.claim() ?? (() => false);`, declare that
+// `const place` once above it at the top level, and pass it to every navigator
+// call the way `stillValid` is passed, so a landing claims the click's own place
+// rather than a fresh one that outranks every open requested since),
 // ahead of its first `await`, `throw` and navigator call, and after its early
 // returns (the arms that never open a repo, which must not retire an open made
 // elsewhere); its `superseded` holds `!claimed()` as a whole operand of its
@@ -69,6 +74,10 @@ const read = (rel) =>
 const NAVIGATOR =
   /(?<![\w$])(openPr|openIssue|openRun|openAgentTab|openRepoView)(?:\?\.)?\(/g;
 
+/** The claim of a site that names no `claim` of its own. */
+const FRESH_CLAIM = "claimRepoOpen()";
+const PLACE_CLAIM = "place.claim() ?? (() => false)";
+
 const SITES = {
   openItem: {
     file: "src/features/mywork/MyWorkScreen.tsx",
@@ -82,6 +91,8 @@ const SITES = {
     head: /\bexport function openNotification\s*\(/g,
     params: true,
     generation: "clickGen",
+    claim: PLACE_CLAIM,
+    place: "outside?.place ?? reserveRepoOpenOrder()",
     refusals: [
       "!refusedByHiddenAi(queryClient, n)",
       "!refusedByDialog(n, true)",
@@ -93,6 +104,8 @@ const SITES = {
     head: /\bexport function openTaskRun\s*\(/g,
     params: true,
     generation: "clickGen",
+    claim: PLACE_CLAIM,
+    place: "reserveRepoOpenOrder()",
   },
   openInClone: {
     file: "src/features/projects/use-card-open.ts",
@@ -146,6 +159,8 @@ function depthAt(body, at) {
   }
   return depth;
 }
+
+const escaped = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const wordAt = (word) => new RegExp(`(?<![\\w$.])${word}(?![\\w$])`, "g");
 
@@ -202,17 +217,38 @@ function claimProblems(name, text) {
     if (/(?<![\w$.])claimRepoOpen\s+as(?![\w$])/.test(masked))
       problems.push(`${site.file} imports claimRepoOpen under an alias`);
   }
-  const calls = [...body.matchAll(/(?<![\w$.])claimRepoOpen\s*\(/g)];
-  const decl = /(?<![\w$.])const claimed = claimRepoOpen\(\);/.exec(body);
+  const claim = site.claim ?? FRESH_CLAIM;
+  const calls = [
+    ...body.matchAll(
+      /(?<![\w$.])(?:claimRepoOpen|(?:outside\??\.)?place\.claim)\s*\(/g,
+    ),
+  ];
+  const decl = new RegExp(
+    `(?<![\\w$.])const claimed = ${escaped(claim)};`,
+  ).exec(body);
   if (calls.length !== 1 || !decl) {
     problems.push(
-      `expected one \`const claimed = claimRepoOpen();\` in ${name}, found ${calls.length} claim call(s)`,
+      `expected one \`const claimed = ${claim};\` in ${name}, found ${calls.length} claim call(s)`,
     );
     return problems;
   }
   const before = body.slice(0, decl.index).trimEnd();
   if (depthAt(body, decl.index) !== 0 || !/[;{}]$/.test(before))
     problems.push(`${name}'s claim isn't a top-level statement of its body`);
+  if (site.place) {
+    const places = [...body.matchAll(/(?<![\w$.])const place(?![\w$])/g)];
+    const at = places[0]?.index ?? -1;
+    if (
+      places.length !== 1 ||
+      !body.startsWith(`const place = ${site.place};`, at) ||
+      at > decl.index ||
+      depthAt(body, at) !== 0 ||
+      !/[;{}]$/.test(body.slice(0, at).trimEnd())
+    )
+      problems.push(
+        `${name} doesn't reserve its place once, at the top level above its claim`,
+      );
+  }
   const navs = [...body.matchAll(NAVIGATOR)];
   const firstAwait = wordAt("await").exec(body)?.index ?? -1;
   const firstThrow = wordAt("throw").exec(body)?.index ?? -1;
@@ -326,6 +362,21 @@ function claimProblems(name, text) {
       problems.push(
         `${name}'s ${call} call spreads after its departure, which can override it`,
       );
+    if (!site.place) continue;
+    const placed = topLevel(/(?<=[{,]\s*)place\s*,/g);
+    if (placed === null)
+      problems.push(
+        `${name}'s ${call} call doesn't pass its place as the shorthand property`,
+      );
+    const placeNamed = [...args.matchAll(wordAt("place"))].length;
+    if (placeNamed !== 1)
+      problems.push(
+        `${name}'s ${call} call names place ${placeNamed} times, want once`,
+      );
+    if (placed !== null && args.includes("...", placed))
+      problems.push(
+        `${name}'s ${call} call spreads after its place, which can override it`,
+      );
   }
   const captures = [...body.matchAll(/(?<![\w$.])captureDeparture\s*\(/g)];
   const depDecls = [...body.matchAll(/(?<![\w$.])const departure(?![\w$])/g)];
@@ -367,7 +418,7 @@ function claimProblems(name, text) {
     `gen === ${site.generation}`,
     "useUiStore.getState().interactionEpoch === epochAtRequest",
     ...(site.refusals ?? []),
-  ].map((clause) => clause.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  ].map(escaped);
   const predicate = new RegExp(
     `(?<![\\w$.])const stillValid = \\(epochAtRequest: number\\) =>\\s*${clauses.join(" &&\\s*")};`,
   );
@@ -386,7 +437,7 @@ const once = (from, to) => (s) => s.replace(from, () => to);
 
 const CLAIM = "    const claimed = claimRepoOpen();\n";
 /** The claim in open-notification.ts's two routes. */
-const DOCK_CLAIM = "  const claimed = claimRepoOpen();\n";
+const DOCK_CLAIM = "  const claimed = place.claim() ?? (() => false);\n";
 /** openNotification's stillValid below its generation; openTaskRun has no refusals. */
 const NOTIFICATION_VALID =
   "      useUiStore.getState().interactionEpoch === epochAtRequest &&\n      !refusedByHiddenAi(queryClient, n) &&\n      !refusedByDialog(n, true) &&\n      !(needsUpstream && refusedByLens(queryClient, target));\n";
@@ -413,6 +464,10 @@ const elsewhere = (sup) =>
  *  stillValid) dropped. */
 const dropDeparture = (anchor, indent) =>
   once(`${anchor}${indent}departure,\n`, anchor);
+/** The `place,` line directly under `anchor` (a call's lines through its departure)
+ *  dropped. */
+const dropPlace = (anchor, indent) =>
+  once(`${anchor}${indent}place,\n`, anchor);
 /** The `departure,` line under `anchor` rewritten as `line`. */
 const reDeparture = (anchor, indent, line) =>
   once(`${anchor}${indent}departure,\n`, `${anchor}${indent}${line}\n`);
@@ -464,7 +519,8 @@ const TOAST_CALL = "  useUiStore.getState().openPr({\n";
  *  end of the validate's catch and the check after it, its stillValid through
  *  the call, and the call. Each holds a line `openNotification` lacks, so a
  *  mutant never lands in `openNotification`, which sits above it. */
-const TASK_HEAD = "  onClose();\n  const claimed = claimRepoOpen();\n";
+const TASK_HEAD =
+  "  onClose();\n  const place = reserveRepoOpenOrder();\n  const claimed = place.claim() ?? (() => false);\n";
 const TASK_SUPERSEDED =
   "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    !claimed();\n  const missing = () =>\n";
 const TASK_VALIDATE =
@@ -704,8 +760,24 @@ const MUTANTS = {
         `${DOCK_CLAIM}    onClose();\n  if (t.type === "automation-result") {\n`,
       )(once(DOCK_CLAIM, "")(s)),
     "superseded no longer reads the claim": once(
-      "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    !claimed();\n",
-      "    useUiStore.getState().interactionEpoch !== startEpoch;\n",
+      "    outranked() ||\n    !claimed();\n",
+      "    outranked();\n",
+    ),
+    "a fresh claim in place of the click's own place": once(
+      DOCK_CLAIM,
+      "  const claimed = claimRepoOpen();\n",
+    ),
+    "a second claim of the place": once(
+      DOCK_CLAIM,
+      `${DOCK_CLAIM}  place.claim();\n`,
+    ),
+    "the place reserved after the click": once(
+      "const place = outside?.place ?? reserveRepoOpenOrder();\n",
+      "let place = outside?.place;\n  place ??= reserveRepoOpenOrder();\n",
+    ),
+    "an OS click's own place left out": once(
+      "const place = outside?.place ?? reserveRepoOpenOrder();\n",
+      "const place = reserveRepoOpenOrder();\n",
     ),
     "the claim read inside stillValid": once(
       "      gen === clickGen &&\n",
@@ -722,8 +794,8 @@ const MUTANTS = {
       "    await null;\n    openPr({\n",
     ),
     "the openPr call drops stillValid": once(
-      "      stillValid,\n      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
-      "      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+      "      stillValid,\n      departure,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+      "      departure,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
     ),
     // The session arm above has the same first lines in its own check.
     "stillValid without the generation": once(
@@ -779,7 +851,7 @@ const MUTANTS = {
       "gen > 0",
     ),
     "the openPr call's stillValid behind a ternary": ternary(
-      "      stillValid,\n      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+      "      stillValid,\n      departure,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
       "gen > 0",
     ),
     "the openRun call's target spread after its stillValid": once(
@@ -787,8 +859,8 @@ const MUTANTS = {
       "openRun({\n        runId: t.runId,\n        carryHistory: true,\n        stillValid,\n        ...target,\n",
     ),
     "superseded reads the claim only on a stale generation": once(
-      "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    !claimed();\n",
-      "    useUiStore.getState().interactionEpoch !== startEpoch ||\n    (gen !== clickGen && !claimed());\n",
+      "    outranked() ||\n    !claimed();\n",
+      "    outranked() ||\n    (gen !== clickGen && !claimed());\n",
     ),
     "a nested const shadow of stillValid": once(
       NAV_REPO_CALL,
@@ -812,8 +884,28 @@ const MUTANTS = {
       "        ",
     ),
     "the openPr call drops departure": once(
+      "      stillValid,\n      departure,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+      "      stillValid,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+    ),
+    "the openRun call drops place": dropPlace(
+      "runId: t.runId,\n        carryHistory: true,\n        stillValid,\n        departure,\n",
+      "        ",
+    ),
+    "the openAgentTab call drops place": dropPlace(
+      "openAgentTab({\n        ...target,\n        carryHistory: true,\n        stillValid,\n        departure,\n",
+      "        ",
+    ),
+    "the openRepoView call drops place": dropPlace(
+      "tab: isRepoTab(t.tab) ? t.tab : undefined,\n        carryHistory: true,\n        stillValid,\n        departure,\n",
+      "        ",
+    ),
+    "the openPr call drops place": once(
+      "      stillValid,\n      departure,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
       "      stillValid,\n      departure,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
-      "      stillValid,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+    ),
+    "the openPr call's place behind a ternary": once(
+      "      stillValid,\n      departure,\n      place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
+      "      stillValid,\n      departure,\n      place: gen > 0 ? undefined : place,\n      onApplied: () => markClickRead(n),\n    });\n  })()",
     ),
   },
   openTaskRun: {
@@ -879,6 +971,14 @@ const MUTANTS = {
     "the openRepoView call drops departure": dropDeparture(
       TASK_LAND,
       "      ",
+    ),
+    "the openRepoView call drops place": dropPlace(
+      `${TASK_LAND}      departure,\n`,
+      "      ",
+    ),
+    "a fresh claim in place of the click's own place": once(
+      TASK_HEAD,
+      "  onClose();\n  const claimed = claimRepoOpen();\n",
     ),
   },
   openInClone: {
@@ -1075,6 +1175,12 @@ const SOLE = [
     "the openIssue arm's stillValid in a nested object",
     "shorthand",
   ],
+  ...["openRun", "openAgentTab", "openRepoView", "openPr"].map((call) => [
+    "openNotification",
+    `the ${call} call drops place`,
+    `${call} call`,
+  ]),
+  ["openTaskRun", "the openRepoView call drops place", "openRepoView call"],
   ...Object.keys(SITES).flatMap((name) => [
     [name, AWAIT_CAPTURE, "before it captures"],
     [name, CAPTURE_ELSEWHERE, "from the folder on screen"],

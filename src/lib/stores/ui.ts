@@ -841,6 +841,8 @@ export interface UiState {
     /** The caller's capture at its own request, for a caller that awaits before this
      *  call: the landing re-points only that tab. Without it the request is this call. */
     departure?: DepartureCell;
+    /** The caller's place among the opens: a held landing claims it, not a fresh one. */
+    place?: OpenPlace;
     /** Side effect that counts only if this landing applies (a read-mark), run
      *  inside the transition callback after `stillValid` passed, `beforeSelect`
      *  ran and the set applied: a refused landing, a cross-repo one superseded
@@ -867,6 +869,8 @@ export interface UiState {
     stillValid?: (epochAtRequest: number) => boolean;
     /** The caller's earlier capture; openPr's field of the same name carries the contract. */
     departure?: DepartureCell;
+    /** The caller's place; openPr's field of the same name carries the contract. */
+    place?: OpenPlace;
   }) => void;
   /** Open a repo (if not already) and land on a workflow run in the Actions tab —
    *  used by a notification's click-through. Atomic, like openPr. */
@@ -880,6 +884,8 @@ export interface UiState {
     stillValid?: (epochAtRequest: number) => boolean;
     /** The caller's earlier capture; openPr's field of the same name carries the contract. */
     departure?: DepartureCell;
+    /** The caller's place; openPr's field of the same name carries the contract. */
+    place?: OpenPlace;
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
@@ -895,6 +901,8 @@ export interface UiState {
     stillValid?: (epochAtRequest: number) => boolean;
     /** The caller's earlier capture; openPr's field of the same name carries the contract. */
     departure?: DepartureCell;
+    /** The caller's place; openPr's field of the same name carries the contract. */
+    place?: OpenPlace;
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
@@ -915,6 +923,8 @@ export interface UiState {
     stillValid?: (epochAtRequest: number) => boolean;
     /** The caller's earlier capture; openPr's field of the same name carries the contract. */
     departure?: DepartureCell;
+    /** The caller's place; openPr's field of the same name carries the contract. */
+    place?: OpenPlace;
     /** Landing side effect; openPr's field of the same name carries the contract. */
     onApplied?: () => void;
   }) => void;
@@ -1148,9 +1158,19 @@ export interface UiState {
   clearBoardReturn: () => void;
 }
 
-/** Starts the repo-shell warm-up for `root` and claims the open;
- *  `stillCurrent` fails once a newer open or any navigation arrived. */
-export type RepoShellWarmup = (root: string) => {
+/** An open's place, taken at its request. `claim` answers null once a newer open was
+ *  claimed, else the check that place holds from then on. */
+export interface OpenPlace {
+  claim: () => (() => boolean) | null;
+}
+
+/** Starts the repo-shell warm-up for `root` and claims the open, at `place` when
+ *  given; `stillCurrent` fails once a newer open or any navigation arrived, from the
+ *  start when `place` no longer stands. */
+export type RepoShellWarmup = (
+  root: string,
+  place?: OpenPlace,
+) => {
   settled: Promise<void>;
   stillCurrent: () => boolean;
 };
@@ -1195,11 +1215,14 @@ function skipRetargetPlan(): void {
  *  both. */
 export function claimWarmRepoShell(
   root: string,
+  place?: OpenPlace,
 ): ReturnType<RepoShellWarmup> | null {
   const skipPlan = skipNextRetargetPlan;
   skipNextRetargetPlan = false;
   if (!repoShellWarmup) return null;
-  const warm = repoShellWarmup.warm(root);
+  const warm = place
+    ? repoShellWarmup.warm(root, place)
+    : repoShellWarmup.warm(root);
   const plan = skipPlan
     ? null
     : planRetarget(useUiStore.getState().repoPath, { path: root }, "open");
@@ -1989,7 +2012,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       // (or one made before a warm-up is registered) lands now, unchanged.
       const warm =
         get().repoPath !== target.repoPath
-          ? claimWarmRepoShell(target.repoPath)
+          ? claimWarmRepoShell(target.repoPath, target.place)
           : null;
       if (!warm) {
         land();
@@ -2064,7 +2087,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       // Held across repos like openPr, which carries the rationale.
       const warm =
         get().repoPath !== target.repoPath
-          ? claimWarmRepoShell(target.repoPath)
+          ? claimWarmRepoShell(target.repoPath, target.place)
           : null;
       if (!warm) {
         land();
@@ -2122,7 +2145,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       // Held across repos like openPr, which carries the rationale.
       const warm =
         get().repoPath !== target.repoPath
-          ? claimWarmRepoShell(target.repoPath)
+          ? claimWarmRepoShell(target.repoPath, target.place)
           : null;
       if (!warm) {
         land();
@@ -2178,7 +2201,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       // Held across repos like openPr, which carries the rationale.
       const warm =
         get().repoPath !== target.repoPath
-          ? claimWarmRepoShell(target.repoPath)
+          ? claimWarmRepoShell(target.repoPath, target.place)
           : null;
       if (!warm) {
         land();
@@ -2247,7 +2270,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       // Held across repos like openPr, which carries the rationale.
       const warm =
         get().repoPath !== target.repoPath
-          ? claimWarmRepoShell(target.repoPath)
+          ? claimWarmRepoShell(target.repoPath, target.place)
           : null;
       if (!warm) {
         land();

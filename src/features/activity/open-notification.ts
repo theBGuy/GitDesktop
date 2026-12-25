@@ -6,8 +6,9 @@ import {
   NEW_TAB_DEPARTURE,
 } from "@/features/repo-tabs/use-tab-open";
 import {
-  claimRepoOpen,
+  type RepoOpenPlace,
   repoOpenWatermark,
+  reserveRepoOpenOrder,
 } from "@/features/repository/useOpenRepoByPath";
 import { openAutomationResult } from "@/lib/automations/results";
 import { repoOriginPath, validateRepo } from "@/lib/git/api";
@@ -17,9 +18,10 @@ import {
   repoIdentityUnmemoized,
 } from "@/lib/git/repo-identity";
 import type { RemoteLens, RepoInfo, RepoOrigin } from "@/lib/git/types";
-import { listUserWorktrees } from "@/lib/git/worktree";
+import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import { withDeadline } from "@/lib/local-landing/deadline";
+import { isOvertaken } from "@/lib/outside-order";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import {
   applyRepoLens,
@@ -92,16 +94,30 @@ const KNOWN_READ_BUDGET_MS = 5_000;
 interface KnownFolders {
   /** The click's folder; null when it isn't known. */
   folder: string | null;
-  /** The checkout whose worktree list named `folder`; absent when it is stored. A list
-   *  goes on naming a removed worktree's folder once another repository is in it. */
-  listedBy?: string;
+  /** Git's one answer for a `folder` a worktree list named, the listing checkout's own
+   *  repository too; absent when it is stored. A list goes on naming a removed
+   *  worktree's folder once another repository is in it. */
+  identity?: string;
   /** The main checkout its `repoId` names, else the folder of the open tab holding that
    *  repository; null when neither is known. */
   main: () => Promise<string | null>;
-  /** The deadline passed before the folder was decided, so nothing may open. */
-  late: boolean;
-  /** Why nothing opened, should nothing be found. */
-  unfound: keyof typeof NOT_FOUND;
+  /** Whether the folder is the user's couldn't be told, so nothing may open. */
+  undecided: boolean;
+  /** Why nothing opened, should nothing be found. Asked last: `main` can spend the
+   *  deadline. */
+  unfound: () => keyof typeof NOT_FOUND;
+}
+
+/** What the worktree lists of the user's checkouts told about a click. */
+interface ListSearch {
+  folder: string | null;
+  identity?: string;
+  main: string | null;
+  /** A list named the click's folder, whoever's it is now. */
+  named: boolean;
+  undecided: boolean;
+  /** The deadline cut the search short. */
+  spent: boolean;
 }
 
 /** What a click that found nothing to open says. */
@@ -151,22 +167,191 @@ async function findKnownFolders(
   };
 
   const stamp = n.repoId;
-  const mainOf = stamp === undefined ? null : parentDir(stamp);
+  const at = normPath(n.repoPath);
+  // Only a git folder named exactly `.git` sits in its main checkout; a submodule's, a
+  // bare one or `apart.git` doesn't, and their main checkout only a list can name.
+  const mainOf =
+    stamp !== undefined && normPath(stamp).endsWith("/.git")
+      ? parentDir(stamp)
+      : null;
   const readMain = async () => (mainOf === null ? null : storedAs(mainOf));
   const holding = (tabs: readonly RepoTabEntry[]) =>
     stamp === undefined ? undefined : tabWithIdentity(tabs, stamp);
+  const everyCheckout = (
+    tabs: readonly RepoTabEntry[],
+    list: readonly string[] | null,
+  ) => [
+    useUiStore.getState().repoPath,
+    ...tabs.map((t) => t.path),
+    ...(list ?? []),
+  ];
+  const identityOf = (path: string) =>
+    withDeadline<string | null>(repoIdentityUnmemoized(path), deadline, null);
+  // Whether nothing is at `path`, which an identity read leaves open for a folder deleted
+  // together with its parent: it fails there, as on a drive that is away.
+  const isGone = (path: string) =>
+    withDeadline(
+      validateRepo(path).then(
+        () => false,
+        (e) => isAppError(e) && e.kind === "notARepo",
+      ),
+      deadline,
+      false,
+    );
+
+  // Asks each checkout's worktree list for the click's folder, unless that is stored, and
+  // for the main checkout. Null once superseded.
+  const searchLists = async (
+    askable: readonly (string | null | undefined)[],
+    seeking: boolean,
+    storedMain: string | null,
+  ): Promise<ListSearch | null> => {
+    const found: ListSearch = {
+      folder: null,
+      main: storedMain,
+      named: false,
+      undecided: false,
+      spent: false,
+    };
+    const cutShort = () => ({ ...found, undecided: seeking, spent: true });
+    const isClicks = async (identity: () => Promise<string | null>) => {
+      const id = await identity();
+      if (id === null && Date.now() >= deadline) found.spent = true;
+      return id !== null && stamp !== undefined && samePath(id, stamp);
+    };
+    // The folder as the first list naming it spells it, with git's one answer for it.
+    let claimed: { path: string; id: string } | undefined;
+    const candidates: {
+      row: string;
+      identity: () => Promise<string | null>;
+    }[] = [];
+    const asked = new Set([at]);
+    for (const path of askable) {
+      if (path == null || asked.has(normPath(path))) continue;
+      if (Date.now() >= deadline) return cutShort();
+      asked.add(normPath(path));
+      let read: Promise<string | null> | undefined;
+      const identity = () => {
+        read ??= identityOf(path);
+        return read;
+      };
+      // Every list is a candidate when only the main checkout is looked for.
+      if (!seeking) void identity();
+      const rows = await withDeadline<UserWorktree[] | "late">(
+        listUserWorktrees(path, { prune: false }).catch(() => []),
+        deadline,
+        "late",
+      );
+      if (superseded()) return null;
+      if (rows === "late") return cutShort();
+      const named = (p: string) => rows.find((w) => samePath(w.path, p))?.path;
+      // A folder left out of its own list (an agent session's worktree is) counts only
+      // when it is its own root, or is its repository's git folder, as an older tab of a
+      // submodule names it; otherwise git answered for an enclosing repository. A folder
+      // that is no repository answers its own path too, but lists nothing. An unread
+      // identity settles neither: where this list matters, the reads below say so.
+      if (named(path) === undefined) {
+        const root = await withDeadline<string | null>(
+          validateRepo(path).then(
+            (repo) => repo.root,
+            () => "",
+          ),
+          deadline,
+          null,
+        );
+        if (superseded()) return null;
+        if (root === null) return cutShort();
+        if (!samePath(root, path)) {
+          const own = await identity();
+          if (superseded()) return null;
+          if (own !== null && !samePath(own, path)) continue;
+        }
+      }
+      const listed = seeking ? named(n.repoPath) : undefined;
+      if (listed !== undefined) {
+        found.named = true;
+        const [lister, read] = await Promise.all([
+          identity(),
+          claimed?.id ?? identityOf(listed),
+        ]);
+        if (superseded()) return null;
+        let id = read;
+        if (lister !== null && id === null && Date.now() < deadline) {
+          // Its own path is the answer of a folder that holds no repository.
+          if (await isGone(listed)) id = listed;
+          if (superseded()) return null;
+        }
+        // Unread is no mismatch: the folder may still be the user's.
+        if (lister === null || id === null)
+          return { ...found, undecided: true };
+        claimed ??= { path: listed, id };
+        if (samePath(lister, id)) {
+          found.folder = claimed.path;
+          found.identity = id;
+        }
+      }
+      // A main row equal to the `repoId` is the git folder: no main checkout is known.
+      // The folder named can hold another repository by now, so the asked checkout must
+      // be the one the `repoId` names.
+      const row = rows.find((w) => w.isMain)?.path;
+      if (
+        found.main === null &&
+        stamp !== undefined &&
+        row !== undefined &&
+        normPath(row) !== at &&
+        !samePath(row, stamp) &&
+        (mainOf === null || samePath(row, mainOf))
+      ) {
+        // Without the parent to go by, any list could be the one, and an identity read
+        // for each would spend the deadline before the folder is found.
+        if (mainOf === null && seeking && found.folder === null)
+          candidates.push({ row, identity });
+        else if (await isClicks(identity)) found.main = row;
+        if (superseded()) return null;
+      }
+      if (found.folder !== null) return found;
+      // A list naming the main checkout is the whole repository's.
+      if (found.main !== null) return found;
+    }
+    if (found.main !== null) return found;
+    for (const { row, identity } of candidates) {
+      if (Date.now() >= deadline) found.spent = true;
+      if (found.spent) break;
+      const matches = await isClicks(identity);
+      if (superseded()) return null;
+      if (matches) return { ...found, main: row };
+    }
+    return found;
+  };
+
   const stored = await storedAs(n.repoPath);
   if (superseded()) return null;
-  if (stored !== null)
+  if (stored !== null) {
+    let spent = false;
     return {
       folder: stored,
-      main: async () =>
-        (await readMain()) ?? holding(await readTabs())?.path ?? null,
-      late: false,
-      unfound: "gone",
+      main: async () => {
+        const known = await readMain();
+        if (known !== null || stamp === undefined || superseded()) return known;
+        const tabs = await readTabs();
+        if (superseded()) return null;
+        const list = await readList();
+        if (superseded()) return null;
+        const tab = holding(tabs);
+        const found = await searchLists(
+          tab ? [tab.path] : everyCheckout(tabs, list),
+          false,
+          null,
+        );
+        spent = found?.spent ?? false;
+        return found?.main ?? tab?.path ?? null;
+      },
+      undecided: false,
+      unfound: () => (spent ? "unchecked" : "gone"),
     };
+  }
 
-  let main = await readMain();
+  const main = await readMain();
   if (superseded()) return null;
   const tabs = await readTabs();
   if (superseded()) return null;
@@ -174,87 +359,25 @@ async function findKnownFolders(
   if (superseded()) return null;
   const tab = holding(tabs);
   // The repository's own checkout answers for all of its worktrees.
-  const askable =
+  const found = await searchLists(
     main !== null || tab !== undefined
       ? [main, tab?.path]
-      : [
-          useUiStore.getState().repoPath,
-          ...tabs.map((t) => t.path),
-          ...(list ?? []),
-        ];
-  let folder: string | null = null;
-  let listedBy: string | undefined;
-  let late = Date.now() >= deadline;
-  const asked = new Set<string>();
-  for (const path of askable) {
-    if (late) break;
-    if (path == null || asked.has(normPath(path))) continue;
-    asked.add(normPath(path));
-    const answer = await withDeadline<string[] | "late">(
-      listUserWorktrees(path, { prune: false }).then(
-        (rows) => rows.map((w) => w.path),
-        () => [],
-      ),
-      deadline,
-      "late",
-    );
-    if (superseded()) return null;
-    if (answer === "late") {
-      late = true;
-      break;
-    }
-    const named = (p: string) =>
-      answer.find((w) => normPath(w) === normPath(p)) ?? null;
-    // A folder left out of its own list counts only when it is its own root (a
-    // submodule is one; git names its main checkout by the folder under
-    // `.git/modules`); otherwise git answered for an enclosing repository. No main
-    // checkout is taken from such a list, since a nested submodule's can name a modules
-    // folder that looks like another's main checkout.
-    if (named(path) === null) {
-      const root = await withDeadline<string | null>(
-        validateRepo(path).then(
-          (repo) => repo.root,
-          () => "",
-        ),
-        deadline,
-        null,
-      );
-      if (superseded()) return null;
-      if (root === null) {
-        late = true;
-        break;
-      }
-      if (normPath(root) !== normPath(path)) continue;
-    } else if (main === null && mainOf !== null && stamp !== undefined) {
-      // As with `listedBy`, the folder named can hold another repository by now, so
-      // the asked checkout must be the one the stamp names.
-      const listedMain = named(mainOf);
-      if (listedMain !== null) {
-        const verdict = await withDeadline<"match" | "mismatch" | "unknown">(
-          identityVerdict(path, stamp),
-          deadline,
-          "unknown",
-        );
-        if (superseded()) return null;
-        if (verdict === "match") main = listedMain;
-      }
-    }
-    folder = named(n.repoPath);
-    if (folder !== null) listedBy = path;
-    // A list naming the main checkout is the whole repository's.
-    if (folder !== null || main !== null) break;
-  }
-  const unfound = () => {
-    if (late) return "unchecked";
-    if (folder !== null || main !== null || tab !== undefined) return "gone";
-    return list !== null && repoTabsRead() ? "unlisted" : "unchecked";
-  };
+      : everyCheckout(tabs, list),
+    true,
+    main,
+  );
+  if (found === null) return null;
   return {
-    folder,
-    listedBy,
-    main: async () => main ?? tab?.path ?? null,
-    late,
-    unfound: unfound(),
+    folder: found.folder,
+    identity: found.identity,
+    main: async () => found.main ?? tab?.path ?? null,
+    undecided: found.undecided,
+    unfound: () => {
+      if (found.undecided || found.spent) return "unchecked";
+      if (found.named || found.main !== null || tab !== undefined)
+        return "gone";
+      return list !== null && repoTabsRead() ? "unlisted" : "unchecked";
+    },
   };
 }
 
@@ -276,20 +399,24 @@ function parentDir(p: string): string | null {
   return cut > 0 ? p.slice(0, cut) : null;
 }
 
+/** Casefolded `normPath` is the app-wide path compare. */
+const samePath = (a: string, b: string) => normPath(a) === normPath(b);
+
 /** Whether a live checkout is the repository `stamp` names, on git's own answer: the
  *  memo outlives a folder another repository took over, so it never settles a match.
  *  Git answering the path itself found no repository there, a mismatch like any
  *  other. Only a failed read is "unknown", and not even that where the memo last held
- *  another repository. Casefolded `normPath` is the app-wide path compare. */
+ *  another repository. */
 async function identityVerdict(
   repoPath: string,
   stamp: string,
 ): Promise<"match" | "mismatch" | "unknown"> {
-  const names = (id: string, other: string) => normPath(id) === normPath(other);
   const fresh = await repoIdentityUnmemoized(repoPath).catch(() => null);
-  if (fresh !== null) return names(fresh, stamp) ? "match" : "mismatch";
+  if (fresh !== null) return samePath(fresh, stamp) ? "match" : "mismatch";
   const known = peekRepoIdentity(repoPath);
-  return known === undefined || names(known, stamp) || names(known, repoPath)
+  return known === undefined ||
+    samePath(known, stamp) ||
+    samePath(known, repoPath)
     ? "unknown"
     : "mismatch";
 }
@@ -329,20 +456,7 @@ async function resolveLiveTarget(
   const folder = known ? known.folder : n.repoPath;
   const captured = folder === null ? null : await readRepo(folder);
   if (superseded()) return null;
-  // A folder only a worktree list names must be the listing checkout's repository, on
-  // git's own answer for both; anything less than a match is no proof.
-  let proven = true;
-  if (captured && known?.listedBy !== undefined) {
-    const lister = await repoIdentityUnmemoized(known.listedBy).catch(
-      () => null,
-    );
-    if (superseded()) return null;
-    proven =
-      lister !== null &&
-      (await identityVerdict(captured.root, lister)) === "match";
-    if (superseded()) return null;
-  }
-  if (captured && proven) {
+  if (captured) {
     if (stamp === undefined) {
       // With no identity to check, only the stored folder itself is that
       // repository: git's walk-up answers an ENCLOSING repo for a folder that
@@ -352,9 +466,16 @@ async function resolveLiveTarget(
     }
     // Belt check: a folder recreated at the same path is a DIFFERENT repository,
     // so a mismatch falls into the ladder. An unknown identity stands only for the
-    // stored folder itself; an enclosing root the walk-up found must match.
-    const verdict = await identityVerdict(captured.root, stamp);
-    if (superseded()) return null;
+    // stored folder itself; an enclosing root the walk-up found must match. A listed
+    // folder keeps the answer that proved it: a second read could fail where the first
+    // named another repository.
+    let verdict: Awaited<ReturnType<typeof identityVerdict>>;
+    if (known?.identity !== undefined)
+      verdict = samePath(known.identity, stamp) ? "match" : "mismatch";
+    else {
+      verdict = await identityVerdict(captured.root, stamp);
+      if (superseded()) return null;
+    }
     const sameFolder = normPath(captured.root) === normPath(n.repoPath);
     if (verdict === "match" || (verdict === "unknown" && sameFolder)) {
       return { repoPath: captured.root, repoName: captured.name };
@@ -452,6 +573,15 @@ export function markClickRead(n: NotificationClick) {
   if (n.id !== undefined) markNotificationRead(n.id);
 }
 
+/** Which targets are AI features themselves, whatever kind their row carries. */
+const AI_TARGETS: Record<NotificationTarget["type"], boolean> = {
+  pr: false,
+  run: false,
+  "automation-result": true,
+  agent: true,
+  repo: false,
+};
+
 /** Whether `n` is about an AI feature the user has hidden, saying so when it is.
  *  Read from the settings cache at each ask, since a save can land while the click
  *  waits; with no settings cached nothing counts as hidden. */
@@ -459,7 +589,13 @@ export function refusedByHiddenAi(
   queryClient: QueryClient,
   n: NotificationClick,
 ): boolean {
-  if (!AI_NOTIFICATION_KINDS.has(n.kind)) return false;
+  // A hydrated row can hold any type.
+  const type: unknown = n.target?.type;
+  const aiTarget =
+    typeof type === "string" &&
+    Object.hasOwn(AI_TARGETS, type) &&
+    AI_TARGETS[type as NotificationTarget["type"]];
+  if (!aiTarget && !AI_NOTIFICATION_KINDS.has(n.kind)) return false;
   const settings = queryClient.getQueryData<AppSettings>(settingsKeys.settings);
   if (!settings?.hideAi) return false;
   toast.info("AI features are hidden, so nothing was opened.");
@@ -629,16 +765,17 @@ async function showResult(
     mayShow: () => boolean;
   },
 ) {
-  const repoId = typeof n.repoId === "string" ? n.repoId : undefined;
+  let repoId = typeof n.repoId === "string" ? n.repoId : undefined;
   let repoPath = n.repoPath;
   if (knownOnly && repoId === undefined) {
     const known = await findKnownFolders(n, superseded);
     if (known === null || superseded()) return;
-    if (known.folder === null) {
-      if (!refused()) toast.info(NOT_FOUND[known.unfound](n.repoName));
+    if (known.undecided || known.folder === null) {
+      if (!refused()) toast.info(NOT_FOUND[known.unfound()](n.repoName));
       return;
     }
     repoPath = known.folder;
+    repoId = known.identity;
   }
   // The stamped identity is the store key the result was written under, so
   // a result stays readable after its checkout is gone.
@@ -649,7 +786,9 @@ async function showResult(
  *  that still stands asks for open dialogs right before a stored result shows, or
  *  once its awaits settle and again as its landing applies. `knownOnly` is for a click
  *  that left the process: it opens only a folder on screen, in the repository list or in
- *  a tab, or a worktree of one ({@link findKnownFolders}). */
+ *  a tab, or a worktree of one ({@link findKnownFolders}). `outside` is an OS click's own
+ *  moment, the place it took when it was reported, and a wait for the terminal commands
+ *  being taken: whichever of the two the user made last wins. */
 export function openNotification(
   n: NotificationClick,
   {
@@ -657,11 +796,17 @@ export function openNotification(
     onClose,
     newTab = false,
     knownOnly = false,
+    outside,
   }: {
     queryClient: QueryClient;
     onClose: () => void;
     newTab?: boolean;
     knownOnly?: boolean;
+    outside?: {
+      at: number;
+      place: RepoOpenPlace;
+      answered: () => Promise<void>;
+    };
   },
 ) {
   const { openPr, openRun, openAgentTab, openRepoView } = useUiStore.getState();
@@ -673,6 +818,12 @@ export function openNotification(
     markClickRead(n);
     return;
   }
+  const place = outside?.place ?? reserveRepoOpenOrder();
+  // Never part of a `stillValid`: a terminal command that Settings' prompt for this
+  // click refused counts as newer, and would leave the user on Settings once they
+  // answered the prompt.
+  const outranked = () => outside !== undefined && isOvertaken(outside.at);
+  if (outranked() || !place.stands()) return;
   // Claimed before the first await and before either arm, so each click with
   // something to open supersedes a pending one. The store's `interactionEpoch` is
   // the other half of the guard: every user navigation or selection action bumps
@@ -690,7 +841,7 @@ export function openNotification(
     // Not a claim: showing a result opens no repository, so it yields to a
     // newer open without retiring a pending one.
     const noNewerOpen = repoOpenWatermark();
-    const overtaken = () => gen !== clickGen || !noNewerOpen();
+    const overtaken = () => gen !== clickGen || !noNewerOpen() || outranked();
     const refused = () =>
       refusedByHiddenAi(queryClient, n) || refusedByDialog(n);
     void showResult(n, t.id, {
@@ -709,15 +860,17 @@ export function openNotification(
   // Claimed here, before the first await but after the arms that never open
   // a repo, so only a navigating click retires a pending open (the picker, a
   // held jump); one claimed during the resolve retires this click in turn.
-  // Read only ahead of the navigator call, never in its `stillValid`: the
-  // navigator claims again, which would retire this one.
-  const claimed = claimRepoOpen();
+  // The navigators claim the same place again, so an open requested since the
+  // click outranks its landing too. Always claimed here: nothing awaited since
+  // `stands`.
+  const claimed = place.claim() ?? (() => false);
   const departure = newTab
     ? NEW_TAB_DEPARTURE
     : captureDeparture(useUiStore.getState().repoPath);
   const superseded = () =>
     gen !== clickGen ||
     useUiStore.getState().interactionEpoch !== startEpoch ||
+    outranked() ||
     !claimed();
   // A session that is gone, or whose folder is, says so and leaves the row unread.
   // Not awaited, so the last check before each arm below stays the last word.
@@ -733,6 +886,7 @@ export function openNotification(
         !refusedByHiddenAi(queryClient, n) &&
         !refusedByDialog(n, true),
       departure,
+      place,
       onApplied: () => markClickRead(n),
     }).catch(() => undefined);
   void (async () => {
@@ -743,7 +897,7 @@ export function openNotification(
       if (found === null || superseded()) return;
       known = found;
     }
-    const target = known?.late
+    const target = known?.undecided
       ? null
       : await resolveLiveTarget(n, superseded, known);
     // Until the view's own gate holds, it shows the fork's pull request of the same
@@ -766,6 +920,9 @@ export function openNotification(
       ]);
       reads = { lens, remote, origin };
     }
+    // A terminal command being taken can be the newer request, and only its answer
+    // tells.
+    if (outside && !superseded()) await outside.answered();
     if (superseded()) return;
     if (refusedByHiddenAi(queryClient, n) || refusedByDialog(n)) return;
     if (!target) {
@@ -777,7 +934,7 @@ export function openNotification(
       }
       // Unread by design: the row is the retry affordance once the user has a
       // checkout of that repo open again.
-      toast.info(NOT_FOUND[known?.unfound ?? "gone"](n.repoName));
+      toast.info(NOT_FOUND[known?.unfound() ?? "gone"](n.repoName));
       return;
     }
     if (reads) {
@@ -832,6 +989,7 @@ export function openNotification(
         carryHistory: true,
         stillValid,
         departure,
+        place,
         onApplied: () => markClickRead(n),
       });
       return;
@@ -846,6 +1004,7 @@ export function openNotification(
         carryHistory: true,
         stillValid,
         departure,
+        place,
         onApplied: () => markClickRead(n),
       });
       return;
@@ -857,6 +1016,7 @@ export function openNotification(
         carryHistory: true,
         stillValid,
         departure,
+        place,
         onApplied: () => markClickRead(n),
       });
       return;
@@ -901,6 +1061,7 @@ export function openNotification(
       carryHistory: true,
       stillValid,
       departure,
+      place,
       onApplied: () => markClickRead(n),
     });
   })().catch(() => {
@@ -920,7 +1081,8 @@ export function openTaskRun(
   const gen = ++clickGen;
   const startEpoch = useUiStore.getState().interactionEpoch;
   onClose();
-  const claimed = claimRepoOpen();
+  const place = reserveRepoOpenOrder();
+  const claimed = place.claim() ?? (() => false);
   const departure = newTab
     ? NEW_TAB_DEPARTURE
     : captureDeparture(useUiStore.getState().repoPath);
@@ -981,6 +1143,7 @@ export function openTaskRun(
       carryHistory: true,
       stillValid,
       departure,
+      place,
     });
   })().catch(() => {
     // best-effort — an unexpected throw degrades the click to a no-op
