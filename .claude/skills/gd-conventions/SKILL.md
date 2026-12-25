@@ -879,6 +879,11 @@ chords).
 - Avatars: vendored `Avatar`/`AvatarImage`/`AvatarFallback` (canonical:
   `AuthorAvatar` in `src/features/conversations/Thread.tsx`) — never
   hand-rolled `<img>`/background divs. Biome-ignore comments use `/*`, not `/**`.
+- A surface that draws a user's picture on a fixed dark or light background
+  puts its own backing behind the see-through parts, or a picture in that color
+  vanishes there. The full-size viewer's gray squares (`SQUARES` in
+  `src/components/image-lightbox.tsx`) and the Difference view's
+  `DIFFERENCE_BACKING` (`src/features/diff/image-views.tsx`) are the references.
 - Shared-ContextMenu suppression for non-target right-clicks goes through
   `suppressContextMenu` (`src/lib/context-menu.ts`) — `preventDefault` alone
   still opens Base UI's menu as an empty popup. A surface that opens such a
@@ -1070,6 +1075,12 @@ a breakpoint that gives room back too early overflows above a minimum that fits.
   they fetch nothing while hidden; the re-show refetches anything past its
   staleTime. Keep a heavy query's `enabled` gated on the active tab as a
   backstop; gate agent-surface notifications on the tab being watched.
+- Never keep content hidden until an image's `onLoad` without a time limit: an
+  `<img>` that mounts or changes `src` in a hidden `<Activity>` tab can lose
+  that event for good when its bytes are cached, and the content stays blank.
+  The image panes (`src/features/diff/ImageDiff.tsx`) send the `src` again when
+  a complete image hasn't reported, and show the pair after `REVEAL_LIMIT_MS`
+  either way.
 - Open-TRANSITION resets ride `useSeedOnOpen` (`src/lib/use-seed-on-open.ts`) —
   a bare `useEffect(() => { if (open) seed(); }, [open])` re-fires when a hidden
   `<Activity>` tab re-mounts its effects on show, wiping the user's draft. The
