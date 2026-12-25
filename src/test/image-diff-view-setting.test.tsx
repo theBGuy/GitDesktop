@@ -191,6 +191,24 @@ describe("the image diff view hooks", () => {
     ]);
   });
 
+  it("steps back too, wrapping both ways", async () => {
+    holdWrites();
+    const { hook, cachedSettings } = setup(DEFAULT_SETTINGS);
+    const stepped: unknown[] = [];
+    act(() => {
+      for (const by of [-1, -1, 1, 1] as const)
+        stepped.push(hook.result.current.step(by));
+    });
+    expect(stepped).toEqual([
+      "difference",
+      "onion-skin",
+      "difference",
+      "side-by-side",
+    ]);
+    expect(cachedSettings()?.imageDiffView).toBe("side-by-side");
+    await waitFor(() => expect(held).toHaveLength(4));
+  });
+
   it("a step from an earlier render reads the current view, and wraps", async () => {
     holdWrites();
     const { hook } = setup(DEFAULT_SETTINGS);

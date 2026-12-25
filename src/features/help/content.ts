@@ -891,11 +891,12 @@ the last list up, with a line above it saying it couldn't refresh.
   safely shows a **Too large to preview** pane instead, with the file's size when it's
   known. A side that couldn't be read says why, with **Retry** when reading it again could
   help. In **Side by side**, or when only one version is drawn, click an image, or
-  {{key:tab}} to it and press {{key:enter}}, to open it fullscreen: the image over a dimmed
-  backdrop, its label and pixel dimensions along the bottom, and a **Fit** / **100%**
-  toggle. In **Fit** view ← and → move between the old and new sides; at **100%** the
-  arrow keys pan the zoomed image, and Esc closes either way. The **SVG** preview above a
-  text diff and the image diffs inside the stashes dialog open the same viewer.
+  {{key:tab}} to it and press {{key:enter}}, to open it fullscreen: the image over a
+  dimmed backdrop, its label and pixel dimensions along the bottom, and a **Fit** /
+  **100%** toggle. In **Fit** view {{key:left}} and {{key:right}} move between the old and
+  new sides; at **100%** the arrow keys pan the zoomed image, and {{key:escape}} closes
+  either way. The **SVG** preview above a text diff and the image diffs inside the stashes
+  dialog open the same viewer.
 - **Image views** — when both the old and the new version of an image are drawn, a
   switcher above them offers four ways to compare: **Side by side**, **Swipe**,
   **Onion skin** and **Difference**. The last three lay both versions in one frame at the
@@ -907,11 +908,12 @@ the last list up, with a line above it saying it couldn't refresh.
   Each slider starts in the middle and takes the arrow keys, {{key:home}} and
   {{key:end}}. The switcher is one {{key:tab}} stop, and the arrow keys change the view at
   once. The view you pick is remembered for every image diff, the SVG preview above a text
-  diff included. *Switch image view* in the command palette (palette-only by default —
-  bind a key in **Settings → Keyboard**) steps to the next view while the switcher is on
-  screen. An added or deleted image has no switcher, and neither does a pair with a side
-  that's too large to preview or couldn't be read, or an SVG that gives no size to scale
-  by.
+  diff included. Run *Switch image view* from the command palette
+  ({{kbd:command-palette}}) to step to the next view while the switcher is on screen. To
+  use it in a dialog such as **View stashes**, where the palette can't open, assign it a
+  key binding in **Settings → Keyboard** (it has none by default). An added or deleted
+  image has no switcher, and neither does a pair with a side that's too large to preview,
+  couldn't be read or has no picture to show.
 - **Other binary files** show their size change under the binary-file notice, such as
   *1.2 MB → 725 KB · 486 KB smaller (−40%)*, or *Deleted file · 900 KB* for a removed one.
   When two different sizes round to the same figure, the line gives exact byte counts.

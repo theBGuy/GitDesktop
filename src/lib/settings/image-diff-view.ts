@@ -17,19 +17,22 @@ export function useSetImageDiffView(): (next: ImageDiffView) => boolean {
   return useSettingsFieldWriter("imageDiffView", { onError: toastError });
 }
 
-/** Steps to the next view, wrapping, read from the settings CACHE at call time,
- *  so two presses before a re-render step twice. Returns the view written, or
- *  null when the settings cache is empty. */
-export function useStepImageDiffView(): () => ImageDiffView | null {
+/** Steps one view on (or back, with -1), wrapping, from the settings CACHE at
+ *  call time, so two presses before a re-render step twice. Returns the view
+ *  written, or null when the settings cache is empty. */
+export function useStepImageDiffView(): (
+  step?: 1 | -1,
+) => ImageDiffView | null {
   const queryClient = useQueryClient();
   const write = useSetImageDiffView();
-  return () => {
+  return (step = 1) => {
     const current = queryClient.getQueryData<AppSettings>(
       settingsKeys.settings,
     );
     if (current === undefined) return null;
     const at = IMAGE_DIFF_VIEWS.indexOf(current.imageDiffView);
-    const next = IMAGE_DIFF_VIEWS[(at + 1) % IMAGE_DIFF_VIEWS.length];
+    const count = IMAGE_DIFF_VIEWS.length;
+    const next = IMAGE_DIFF_VIEWS[(at + step + count) % count];
     write(next);
     return next;
   };

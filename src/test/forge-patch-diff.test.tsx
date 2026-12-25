@@ -808,12 +808,32 @@ describe("a PR host's image panes across a pair change", () => {
       fireEvent.load(img);
     }
   }
+  /** Whether every figure is drawn: none in the unpainted stage, which is both
+   *  inert and clipped away. */
+  const painted = (view: { container: HTMLElement }) =>
+    figures(view).every(
+      (node) =>
+        !node.closest("[inert]") &&
+        !node.closest('[class~="[clip-path:inset(50%)]"]'),
+    );
+  /** Presses the Added image's opener, which no press reaches before the image
+   *  has loaded. */
+  function openAdded(view: { container: HTMLElement }) {
+    measure(view);
+    const opener = screen.getByRole("button", {
+      name: "View Added image fullscreen",
+    });
+    expect(opener.closest("[inert]")).toBeNull();
+    fireEvent.click(opener);
+  }
   /** Panes for pair 1 on screen. */
   async function onScreen(props: PaneProps) {
     const land = deferredReads();
     const pane = mountPane(props);
     await land("old-1", "new-1");
     await waitFor(() => expect(figures(pane)).toHaveLength(2));
+    measure(pane);
+    expect(painted(pane)).toBe(true);
     return { pane, land };
   }
   /** Counts, over the whole run, the mutations that left no panes and those
@@ -885,7 +905,6 @@ describe("a PR host's image panes across a pair change", () => {
       ...pairOf(NEW_SHA),
       data: png(PNG_BARE),
     });
-    measure(pane);
     await waitFor(() =>
       expect(pane.container.textContent).toContain("10 × 20"),
     );
@@ -943,9 +962,7 @@ describe("a PR host's image panes across a pair change", () => {
       );
     const pane = mountPane({ ...pairOf(NEW_SHA), data: png(PNG_BARE) });
     await waitFor(() => expect(figures(pane)).toHaveLength(1));
-    fireEvent.click(
-      screen.getByRole("button", { name: "View Added image fullscreen" }),
-    );
+    openAdded(pane);
     const shownAlt = () =>
       screen.queryByRole("dialog")?.querySelector("img")?.getAttribute("alt");
     await waitFor(() => expect(shownAlt()).toBe("Added"));
@@ -983,9 +1000,7 @@ describe("a PR host's image panes across a pair change", () => {
       });
     const pane = mountPane({ ...pairOf(NEW_SHA), data: png(PNG_BARE) });
     await waitFor(() => expect(figures(pane)).toHaveLength(1));
-    fireEvent.click(
-      screen.getByRole("button", { name: "View Added image fullscreen" }),
-    );
+    openAdded(pane);
     const dialog = await screen.findByRole("dialog");
     const shownImg = () => dialog.querySelector("img");
     await waitFor(() => expect(shownImg()?.getAttribute("alt")).toBe("Added"));
@@ -1182,6 +1197,8 @@ describe("a PR host's image panes across a pair change", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
     expect(srcOf(pane, "New")).toBeUndefined();
+    expect(figures(pane)).toHaveLength(2);
+    expect(painted(pane)).toBe(true);
   }, 10_000);
 
   it("shows a new pair's paused read as offline, with no Retry, never the kept image", async () => {
@@ -1231,9 +1248,12 @@ describe("a PR host's image panes across a pair change", () => {
     ).toBeInTheDocument();
     expect(srcOf(pane, "Old")).toBeUndefined();
     expect(srcOf(pane, "New")).toBe(pngSrc("new-1"));
+    expect(painted(pane)).toBe(true);
     // The in-flight side lands: it draws its own bytes, the failed side stays.
     await act(async () => newRead(bytes("new-2")));
     await waitFor(() => expect(srcOf(pane, "New")).toBe(pngSrc("new-2")));
+    // Not loaded yet, and the pair still on screen.
+    expect(painted(pane)).toBe(true);
     expect(screen.getByText(IMAGE_CAPTION_REASON.notImage)).toBeInTheDocument();
   });
 });
@@ -1390,6 +1410,8 @@ describe("an image pair's forge reads that can't run", () => {
     expect(
       await screen.findByText(IMAGE_CAPTION_REASON.notImage),
     ).toBeInTheDocument();
+    // The panes are busy until the side that did arrive has drawn.
+    fireEvent.load(screen.getByAltText("New"));
     expect(view.container.querySelector('[aria-busy="true"]')).toBeNull();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
@@ -1489,6 +1511,8 @@ describe("an image pair's forge reads that can't run", () => {
       expect(view.container.querySelectorAll("img")).toHaveLength(2),
     );
     const images = [...view.container.querySelectorAll("img")];
+    // The pair shows once both have loaded.
+    for (const img of images) fireEvent.load(img);
     onlineManager.setOnline(false);
     try {
       // A refetch parked offline never settles, so it is not awaited.
@@ -1502,7 +1526,11 @@ describe("an image pair's forge reads that can't run", () => {
       ]);
       const after = [...view.container.querySelectorAll("img")];
       expect(after).toHaveLength(2);
-      for (const [i, img] of after.entries()) expect(img).toBe(images[i]);
+      for (const [i, img] of after.entries()) {
+        expect(img).toBe(images[i]);
+        expect(img.closest("[inert]")).toBeNull();
+        expect(img.closest('[class~="[clip-path:inset(50%)]"]')).toBeNull();
+      }
       expect(
         screen.queryByText(offlinePendingMessage("this image")),
       ).toBeNull();

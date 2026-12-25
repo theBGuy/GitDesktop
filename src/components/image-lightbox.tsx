@@ -81,6 +81,16 @@ const HTTP_SRC = /^https?:\/\//i;
 const FIELD_BUTTON =
   "shrink-0 text-white/85 hover:bg-white/15 hover:text-white focus-visible:border-white/80 focus-visible:ring-white/80 disabled:opacity-40";
 
+/** The width for a picture that drew at none, as an SVG with only a `viewBox`
+ *  does in a button that shrinks to it. Any other keeps the browser's own size,
+ *  which these whole-number dimensions can miss. */
+function pictureWidth(size: { w: number; h: number }, mode: ZoomMode) {
+  if (!(size.w > 0 && size.h > 0)) return undefined;
+  return mode === "actual"
+    ? `${size.w}px`
+    : `min(${size.w}px, 96vw, ${size.w / size.h} * (92vh - 3rem))`;
+}
+
 /** The trailing path segment of an http(s) src, for images with no label. */
 export function fileNameFromSrc(src: string): string {
   if (!HTTP_SRC.test(src)) return "";
@@ -120,6 +130,8 @@ export function ImageLightbox({
     key: string;
     w: number;
     h: number;
+    /** It drew at no width of its own, so the viewer gives it one. */
+    collapsed: boolean;
   } | null>(null);
   const [failedKey, setFailedKey] = useState<string | null>(null);
   // The scrolling field, so the arrows can pan it at 100% without depending on
@@ -128,9 +140,10 @@ export function ImageLightbox({
 
   // Clearing the failure is what gives a reopen its retry: the <img> remounts
   // and fetches again, so a transient 401 or dropped connection isn't permanent.
+  // The measurement stays: a reopen during the fade-out keeps the <img>, which
+  // never loads again.
   useSeedOnOpen(open, () => {
     setZoomedKey(null);
-    setMeasured(null);
     setFailedKey(null);
   });
 
@@ -146,6 +159,9 @@ export function ImageLightbox({
   const loaded = measured?.key === key ? measured : null;
   const width = image.naturalWidth ?? loaded?.w;
   const height = image.naturalHeight ?? loaded?.h;
+  // From this image's own measurement, never the host's: that one can be a
+  // srcset pick's, scaled by its density, or a file header's.
+  const drawnWidth = loaded?.collapsed ? pictureWidth(loaded, mode) : undefined;
   const caption =
     image.label || image.alt || fileNameFromSrc(image.src) || "Image";
   const webUrl = image.webUrl ?? (HTTP_SRC.test(image.src) ? image.src : null);
@@ -230,8 +246,9 @@ export function ImageLightbox({
               <img
                 alt={image.alt}
                 // A percentage cap can't cross the shrink-wrapped button, so the
-                // fit size restates the dialog's own height minus the caption
-                // strip (h-11 plus its border) — keep the three in sync.
+                // fit size restates the dialog's own height minus 3rem, the
+                // caption strip (h-11) plus a little room — keep the three, and
+                // `pictureWidth`'s fit, in sync.
                 className={cn(
                   "block",
                   zoomed
@@ -240,14 +257,21 @@ export function ImageLightbox({
                 )}
                 key={key}
                 onError={() => setFailedKey(key)}
-                onLoad={(e) =>
-                  setMeasured({
+                onLoad={(e) => {
+                  const { naturalWidth, naturalHeight, offsetWidth } =
+                    e.currentTarget;
+                  setMeasured((prev) => ({
                     key,
-                    w: e.currentTarget.naturalWidth,
-                    h: e.currentTarget.naturalHeight,
-                  })
-                }
+                    w: naturalWidth,
+                    h: naturalHeight,
+                    // A reopened picture loads with the width it was given.
+                    collapsed:
+                      offsetWidth === 0 ||
+                      (prev?.key === key && prev.collapsed),
+                  }));
+                }}
                 src={image.src}
+                style={{ width: drawnWidth }}
               />
             </button>
           )}

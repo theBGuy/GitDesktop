@@ -1,6 +1,7 @@
 import {
   type CSSProperties,
   type ReactNode,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -10,6 +11,7 @@ import { IMAGE_CAPTION_REASON } from "@/components/markdown/markdown-images";
 import { Button } from "@/components/ui/button";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { offlinePendingMessage } from "@/features/conversations/remote-section-state";
+import { scrollHostsOf } from "@/features/find/find-dom";
 import { formatBytes } from "@/lib/format-bytes";
 import type { FileBytes } from "@/lib/git/api";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
@@ -68,6 +70,10 @@ export interface ImageRevs {
 }
 
 type PaneKey = "old" | "new";
+
+/** How long a new pair waits, drawn but unpainted, for its images to report: a
+ *  report that never comes would otherwise leave the pane blank for good. */
+const REVEAL_LIMIT_MS = 1000;
 
 /** Why a side has no bytes to show: a refusal (a linked, non-regular or
  *  refused path, or an invalid rev) answers the same on every read, and a read
@@ -145,11 +151,43 @@ function sizeText(size: ImageSize, bytes: number | null | undefined): string {
     : `${dimensions} · ${formatBytes(bytes).replace(" ", "\u00a0")}`;
 }
 
-/** One side's image. Every view draws it through the same elements, so its
- *  `<img>` never remounts: a new one decodes again and paints blank first. */
+/** Whether a picture in Side by side draws at no width of its own. Asked
+ *  without the width it was given, which goes back before anything paints, and
+ *  with its box held at its height: a pane that got shorter for that moment
+ *  would lose its scroll for good. null where it can't be asked: without a
+ *  layout box (a hidden tab) it has no width either way. */
+function collapsesAlone(node: HTMLImageElement): boolean | null {
+  const box = node.parentElement;
+  if (box === null || node.getClientRects().length === 0) return null;
+  const given = node.style.width;
+  box.style.minHeight = `${box.offsetHeight}px`;
+  node.style.width = "";
+  const collapses = node.offsetWidth === 0;
+  node.style.width = given;
+  box.style.minHeight = "";
+  return collapses;
+}
+
+/** Whether a picture in `root` reaches below the top edge of the pane that
+ *  scrolls it. */
+function showsPicture(root: HTMLElement | null): boolean {
+  const edge = root && scrollHostsOf(root).at(0)?.getBoundingClientRect().top;
+  return (
+    edge != null &&
+    Array.from(root?.querySelectorAll("img") ?? []).some(
+      (img) => img.getBoundingClientRect().bottom > edge,
+    )
+  );
+}
+
+/** One side's image. Every view draws it through the same elements, so a view
+ *  change never remounts its `<img>`: a new one decodes again and paints blank
+ *  first. */
 function ImageSide({
   label,
   size,
+  kept,
+  answered,
   bytes,
   src,
   layer,
@@ -162,6 +200,10 @@ function ImageSide({
   /** The parent's record of this side's measurement — the caption's only
    *  source, so the two can't disagree about which file is on screen. */
   size: ImageSize | undefined;
+  /** Its last measurement, which outlives new bytes until they measure. */
+  kept: ImageSize | undefined;
+  /** It has measured or failed to decode. */
+  answered: boolean;
   /** Rides the measured caption only, so it never adds a line of its own. */
   bytes?: number | null;
   src: string;
@@ -173,12 +215,31 @@ function ImageSide({
   /** The image failed to decode: it will never measure. */
   onFail: () => void;
 }) {
+  const image = useRef<HTMLImageElement>(null);
+  // An image that finishes loading before React commits it fires `load` at no
+  // handler. React sends it again on a visible mount, but not on the re-show of
+  // one that mounted hidden. Sent again, never read from `complete`: a broken
+  // image and an SVG of size zero look the same there.
+  useLayoutEffect(() => {
+    if (!answered && image.current?.complete) image.current.src = src;
+  }, [answered, src]);
+
   // An SVG with a `viewBox` and no size of its own has no width to give a box
-  // that shrinks to its content, and draws at 0 × 0.
+  // that shrinks to its content, and draws at 0 × 0, so it is given one. No
+  // other picture should be: the natural size of an SVG without a `viewBox` can
+  // have a ratio it isn't drawn at. null = not known, for a picture that loaded
+  // where it can't be asked; it gets the width until it can.
+  const [collapses, setCollapses] = useState<boolean | null>(null);
+  // From the kept size, so it doesn't collapse while new bytes load.
   const width =
-    layer === null && size && size.h > 0 && src.startsWith("data:image/svg")
-      ? fittedWidth(size)
+    layer === null && collapses !== false && kept && kept.w > 0 && kept.h > 0
+      ? fittedWidth(kept)
       : undefined;
+  // Back in Side by side, or in a tab shown again, it can be asked.
+  const askable = layer === null && collapses === null && size !== undefined;
+  useLayoutEffect(() => {
+    if (askable && image.current) setCollapses(collapsesAlone(image.current));
+  }, [askable]);
   return (
     <figure
       className={
@@ -198,6 +259,7 @@ function ImageSide({
         {/* The pointer's opener, so a right-click and a drag-out still reach
             the image; the button below is the keyboard's. */}
         <img
+          ref={image}
           alt={label}
           className={
             layer === null
@@ -217,12 +279,12 @@ function ImageSide({
               : undefined
           }
           onError={onFail}
-          onLoad={(e) =>
-            onMeasure({
-              w: e.currentTarget.naturalWidth,
-              h: e.currentTarget.naturalHeight,
-            })
-          }
+          onLoad={(e) => {
+            const node = e.currentTarget;
+            // An overlaid view gives the image its box's width.
+            setCollapses(layer === null ? collapsesAlone(node) : null);
+            onMeasure({ w: node.naturalWidth, h: node.naturalHeight });
+          }}
           src={src}
           style={{ width }}
         />
@@ -232,7 +294,7 @@ function ImageSide({
           <button
             ref={openRef}
             aria-label={`View ${label} image fullscreen`}
-            className="pointer-events-none absolute inset-0 outline-none focus-visible:ring-1 focus-visible:ring-ring/50"
+            className="pointer-events-none absolute inset-0 outline-none focus-visible:ring-1 focus-visible:ring-ring/50 forced-colors:focus-visible:outline-2 forced-colors:focus-visible:outline-solid"
             onClick={onOpen}
             type="button"
           />
@@ -336,10 +398,10 @@ interface PanesState {
   failed?: Partial<Record<PaneKey, true>>;
   /** Each drawn side's last measurement, which sizes an overlaid frame. It
    *  outlives new bytes on a mounted image, so the frame holds until they
-   *  measure, and goes once the side draws no image. */
+   *  measure, and goes once the side draws no image or fails to decode. */
   kept?: Partial<Record<PaneKey, ImageSize>>;
-  /** The pair has been on screen: from then on nothing hides it, whatever
-   *  loads next. */
+  /** The pair has been on screen: from then on no image still loading hides
+   *  it. A held first read still draws nothing. */
   revealed?: true;
   /** The side the viewer shows: a side, never a slot of the shown ones, which
    *  shift when a new-only pair gains its old side. */
@@ -413,7 +475,8 @@ export function ImagePanes({
   /** A forge-patch host: each side reads from its source, by sha. */
   forgePatch?: ForgePatch;
   /** Set where the panes sit above a diff's rows: read before and restored
-   *  after every change of their layout, so the reader's top line stays put. */
+   *  after a change of their layout, so the reader's top line stays put. A view
+   *  change that keeps a picture on screen leaves the scroll alone instead. */
   lineKeeper?: { readonly current: LineKeeper | null };
 }) {
   // A source not known yet reads nothing.
@@ -466,6 +529,9 @@ export function ImagePanes({
   ].join("|");
   const id = keeps ? filePath : pairId;
   const current = state.id === id ? state : null;
+  // Reset as soon as the id differs, not at the next measurement: a return to
+  // the earlier pair mounts new images, which its old record doesn't describe.
+  if (state.id !== id) setState({ id });
   // While a new pair's first reads are in flight, a forge-patch host draws
   // this file's last settled reads, so panes on screen never blank and swap
   // in one commit; a new read that failed or can't run shows at once.
@@ -481,15 +547,17 @@ export function ImagePanes({
     "new",
   );
   const drawnHeld = held && snapshot === null;
-  if (
+  // This render queues the pair just settled, whose new bytes drop their
+  // measurements: `current` still holds the previous pair's.
+  const settling =
     keeps &&
     !held &&
     (current?.settled === undefined ||
       !sameRead(current.settled.old.read, oldRead) ||
       !sameRead(current.settled.new.read, newRead) ||
       current.settled.old.path !== oldPath ||
-      current.settled.new.path !== filePath)
-  )
+      current.settled.new.path !== filePath);
+  if (settling)
     setState((prev) =>
       keepSettled(prev.id === id ? prev : { id }, {
         old: { read: oldRead, path: oldPath },
@@ -517,12 +585,15 @@ export function ImagePanes({
       const base: PanesState = prev.id === id ? prev : { id };
       return {
         ...base,
+        // New bytes on a local host leave the previous image's size here.
+        [key]: undefined,
         failed: { ...base.failed, [key]: true },
         kept: { ...base.kept, [key]: undefined },
       };
     });
-  // A load clears an earlier decode failure: a local host drops it nowhere
-  // else, and a repaired image would never get its switcher back.
+  // A load clears an earlier decode failure: on a local host nothing else does
+  // while the image stays mounted, so a repaired one would never get its
+  // switcher back.
   const markMeasured = (key: PaneKey, size: ImageSize) =>
     setState((prev) => {
       const base: PanesState = prev.id === id ? prev : { id };
@@ -568,22 +639,32 @@ export function ImagePanes({
   const shown = panes.filter(
     (pane): pane is Pane & { src: string } => pane.src !== null,
   );
-  // A size kept past its image would open the overlaid views before the next
-  // image measures.
+  // A side that left takes its record along: kept past its image, a size would
+  // caption the next one and open the overlaid views, and a size or a decode
+  // failure would settle the pair, all before that image loads.
   const outlived = (["old", "new"] as const).filter(
     (key) =>
-      current?.kept?.[key] !== undefined &&
+      (current?.kept?.[key] !== undefined || current?.failed?.[key]) &&
       !shown.some((pane) => pane.key === key),
   );
   if (outlived.length > 0)
     setState((prev) => {
-      const kept = { ...prev.kept };
-      for (const key of outlived) kept[key] = undefined;
-      return { ...prev, kept };
+      const next = {
+        ...prev,
+        failed: { ...prev.failed },
+        kept: { ...prev.kept },
+      };
+      for (const key of outlived) {
+        next[key] = undefined;
+        next.failed[key] = undefined;
+        next.kept[key] = undefined;
+      }
+      return next;
     });
 
   // One image over the other needs both, drawn and measured: a size of zero
-  // (an SVG that names none) gives them no common scale.
+  // gives them no common scale. And the pair on screen: kept sizes can both be
+  // there while new bytes still hold back its first paint.
   const storedView = useImageDiffView();
   const oldSize = current?.kept?.old;
   const newSize = current?.kept?.new;
@@ -599,6 +680,7 @@ export function ImagePanes({
     !current?.failed?.old &&
     !current?.failed?.new &&
     frame !== null &&
+    current?.revealed === true &&
     storedView !== null;
   const view: ImageDiffView = overlayReady ? storedView : "side-by-side";
   const { interactive } = useDiffPaneHold();
@@ -640,18 +722,35 @@ export function ImagePanes({
   };
   // A data: URL decodes after the bytes land, and the box sizes (and the w × h
   // caption appears) only then, so settle waits for every shown image of THIS
-  // pair to load or fail. Refused sides and the no-image line are final.
+  // pair to load or fail. New bytes on a mounted image of a local host don't
+  // unsettle it: the picture it had stays drawn until they decode. Refused
+  // sides and the no-image line are final.
   const loaded =
     !drawnHeld &&
+    !settling &&
     shown.every(
       (pane) =>
         current?.[pane.key] !== undefined || current?.failed?.[pane.key],
     );
   useReportPaneSettled(loaded && !panes.some((pane) => pane.pending));
   // An image paints as it loads, a frame before its size can bring the
-  // captions and the switcher, so a new pair stays unpainted until then.
+  // captions and the switcher, so a new pair (a new file on a forge-patch host)
+  // stays unpainted until then.
   if (loaded && !current?.revealed) patch({ revealed: true });
   const unpainted = !loaded && !current?.revealed;
+  // Reading the bytes doesn't count. A hide ends the wait, a show starts it anew.
+  const waiting = unpainted && !drawnHeld;
+  useEffect(() => {
+    if (!waiting) return;
+    const limit = window.setTimeout(
+      () =>
+        setState((prev) =>
+          prev.id === id ? { ...prev, revealed: true } : prev,
+        ),
+      REVEAL_LIMIT_MS,
+    );
+    return () => window.clearTimeout(limit);
+  }, [waiting, id]);
 
   // Every change of the panes' layout, a measured caption included. A kept size
   // changes a drawn frame only together with an entry here.
@@ -664,14 +763,38 @@ export function ImagePanes({
         current?.failed,
         overlayReady ? view : null,
       ]);
+  // Whoever changes the view with a picture on screen is looking at it, so the
+  // pane keeps its scroll while one still shows after the change; every other
+  // change hands the reader's line back, the switcher's first arrival included.
+  // After such a view change the keeper still holds the line where it was, and
+  // reads it anew only once the scroll has moved: until then no change hands it
+  // back while a picture still shows. On a tab's re-show DiffContent hands it
+  // back itself, whatever this decides.
+  const drawnView = overlayReady ? view : null;
+  const pictured = useRef(false);
+  const laidOut = useRef<{
+    view: ImageDiffView | null;
+    /** The scroll a view change left alone. */
+    left: number | null;
+  }>({ view: drawnView, left: null });
   // biome-ignore lint/correctness/useExhaustiveDependencies: it runs once per layout, which `layout` names
   useLayoutEffect(() => {
-    lineKeeper?.current?.restore();
+    const { root } = hosts.current;
+    const pane = lineKeeper && root ? scrollHostsOf(root).at(0) : undefined;
+    const { view: before, left } = laidOut.current;
+    const switched = before !== null && before !== drawnView;
+    const stays =
+      pane !== undefined &&
+      ((switched && pictured.current) || left === pane.scrollTop) &&
+      showsPicture(root);
+    laidOut.current = { view: drawnView, left: stays ? pane.scrollTop : null };
+    if (!stays) lineKeeper?.current?.restore();
   }, [lineKeeper, layout]);
 
-  // A view picked elsewhere (the palette, another window) leaves focus on the
-  // option it was on, now unchecked and off the tab order. The palette returns
-  // focus before it runs an action, so it is back by this commit.
+  // A view picked other than by a click (an arrow, the palette, a re-read of
+  // the settings) leaves focus on the option it was on, now unchecked and off
+  // the tab order. The palette returns focus before it runs an action, so it is
+  // back by this commit. No scroll: a focus never moves the pane.
   // biome-ignore lint/correctness/useExhaustiveDependencies: it runs once per view, which `view` names
   useLayoutEffect(() => {
     const { checked } = hosts.current;
@@ -695,8 +818,17 @@ export function ImagePanes({
         "flex flex-col items-center outline-none",
         !drawnHeld && "p-6",
       )}
+      // Here, not on the unpainted stage: inert hides that one from assistive
+      // tech.
+      aria-busy={drawnHeld || unpainted || undefined}
     >
-      {/* Mounted on every arm, so the read precedes each layout change. */}
+      {/* Mounted on every arm, so the reads precede each layout change. */}
+      <SnapshotMark
+        on={layout}
+        read={() => {
+          if (lineKeeper) pictured.current = showsPicture(hosts.current.root);
+        }}
+      />
       <SnapshotMark on={layout} read={() => lineKeeper?.current?.read()} />
       {content}
     </div>
@@ -802,6 +934,11 @@ export function ImagePanes({
               onFail={() => markFailed(pane.key)}
               onOpen={() => patch({ viewing: pane.key })}
               size={current?.[pane.key]}
+              kept={current?.kept?.[pane.key]}
+              answered={
+                current?.[pane.key] !== undefined ||
+                current?.failed?.[pane.key] === true
+              }
               bytes={pane.bytes}
               src={src}
             />

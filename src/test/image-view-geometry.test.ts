@@ -13,6 +13,10 @@ describe("the frame two images share", () => {
       w: 1024,
       h: 900,
     });
+    expect(frameSize({ w: 1024, h: 768 }, { w: 16, h: 900 })).toEqual({
+      w: 1024,
+      h: 900,
+    });
     expect(frameSize({ w: 5, h: 6 }, { w: 5, h: 6 })).toEqual({ w: 5, h: 6 });
   });
 
@@ -54,6 +58,12 @@ describe("a pointer's place across the frame", () => {
     [9000, 100],
   ])("reads x %i as %i", (x, at) => {
     expect(swipePositionFromPointer(x, rect)).toBe(at);
+  });
+
+  it("is exact right up to each end", () => {
+    const at = (x: number) =>
+      swipePositionFromPointer(x, { left: 0, width: 1000 });
+    expect([4, 5, 994, 995].map(at)).toEqual([0.4, 0.5, 99.4, 99.5]);
   });
 
   it("keeps the exact place, and answers a frame with no width", () => {

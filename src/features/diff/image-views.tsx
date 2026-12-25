@@ -6,6 +6,7 @@ import {
   type PointerEvent,
   type ReactNode,
   type Ref,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -24,6 +25,7 @@ import { IMAGE_DIFF_VIEWS } from "@/lib/settings/api";
 import {
   type ImageDiffView,
   useSetImageDiffView,
+  useStepImageDiffView,
 } from "@/lib/settings/image-diff-view";
 import { cn } from "@/lib/utils";
 import {
@@ -54,6 +56,16 @@ export function hasSlider(view: ImageDiffView): view is SliderView {
   return view in SLIDER_NAMES;
 }
 
+/** The slider's position as spoken: an end only at that end, so the key that
+ *  covers the last fraction has a new value to say. */
+function positionText(position: number): string {
+  const spoken =
+    position > 0 && position < 100
+      ? Math.min(99, Math.max(1, Math.round(position)))
+      : position;
+  return `${spoken}%`;
+}
+
 /** Checkerboard so transparency reads as transparency. */
 export const CHECKERBOARD: CSSProperties = {
   backgroundImage:
@@ -64,8 +76,13 @@ export const CHECKERBOARD: CSSProperties = {
 /** The frame's inline property holding the slider's position, 0 to 1. */
 const POSITION = "--image-view-position";
 
-// Difference blends over black, not the checkerboard: over anything else,
-// pixels that match would not come out black. Forced colors would repaint it.
+/** Difference flattens both layers on this one color, so what looks the same
+ *  cancels to black, while a change in transparency or an area only one image
+ *  reaches shows. The boxes' contrast keeps every opaque color off this one. */
+const DIFFERENCE_BACKING: CSSProperties = { backgroundColor: "#ff00ff" };
+
+// Difference's layers cover its frame, whose black shows only at a rounding
+// edge. Forced colors would repaint all of it.
 const FRAME_CLASS: Record<OverlaidView, string> = {
   swipe: "cursor-ew-resize touch-pan-y bg-background",
   "onion-skin": "bg-background",
@@ -76,7 +93,10 @@ const FRAME_CLASS: Record<OverlaidView, string> = {
  *  background, so at full opacity nothing of Old shows through or past it. */
 const LAYER: Record<
   OverlaidView,
-  Record<"old" | "new", { className?: string; style?: CSSProperties }>
+  Record<"old" | "new", { className?: string; style?: CSSProperties }> & {
+    /** On each image's box alone, never on what the layer paints itself. */
+    box?: string;
+  }
 > = {
   swipe: {
     old: {
@@ -96,8 +116,9 @@ const LAYER: Record<
     },
   },
   difference: {
-    old: {},
-    new: { className: "mix-blend-difference" },
+    old: { style: DIFFERENCE_BACKING },
+    new: { className: "mix-blend-difference", style: DIFFERENCE_BACKING },
+    box: "contrast-75",
   },
 };
 
@@ -107,11 +128,7 @@ export function overlayLayer(view: OverlaidView, side: "old" | "new") {
   return {
     className: cn("absolute inset-0", className),
     style,
-    // Black under each image flattens its soft edges the same way in both.
-    boxClassName: cn(
-      "absolute top-0 left-0",
-      view === "difference" && "bg-black",
-    ),
+    boxClassName: cn("absolute top-0 left-0", LAYER[view].box),
   };
 }
 
@@ -147,6 +164,7 @@ export function ImageViewSwitcher({
   checkedRef: Ref<HTMLButtonElement>;
 }) {
   const setView = useSetImageDiffView();
+  const stepView = useStepImageDiffView();
   const owners = chordOwners(useEffectiveBindings());
   const available = useAvailableActions();
 
@@ -161,13 +179,9 @@ export function ImageViewSwitcher({
     e.preventDefault();
     // Each move writes the setting and re-lays the panes.
     if (e.repeat) return;
-    const count = IMAGE_DIFF_VIEWS.length;
-    const next = (IMAGE_DIFF_VIEWS.indexOf(view) + arrow.delta + count) % count;
-    setView(IMAGE_DIFF_VIEWS[next]);
-    // The options are stable, so the next one takes focus straight away; no
-    // scroll, so the reader's line in a diff below stays put.
-    const radio = e.currentTarget.querySelectorAll('[role="radio"]')[next];
-    if (radio instanceof HTMLElement) radio.focus({ preventScroll: true });
+    // The panes move focus once the pick is drawn, so an arrow never leaves it
+    // on an option that isn't checked.
+    stepView(arrow.delta);
   };
 
   return (
@@ -211,7 +225,7 @@ export function OverlayCaption({
   detail,
 }: {
   label: string;
-  /** The size line; absent while the side's image is still decoding. */
+  /** The size line; absent while the side has no measurement. */
   detail: string | undefined;
 }) {
   return (
@@ -234,9 +248,9 @@ export interface Overlay {
 
 /**
  * The box the images sit in, on every arm that draws one, with the slider and
- * its position. It is never keyed and never conditional: either would remount
- * the images, which then decode again. The images come in as `children`, so
- * a drag re-renders no data URL.
+ * its position. It is never keyed on the view, nor conditional on it: either
+ * would remount the images, which then decode again. The images come in as
+ * `children`, so a drag re-renders no data URL.
  */
 export function ImageStage({
   id,
@@ -245,7 +259,8 @@ export function ImageStage({
   unpainted,
   children,
 }: {
-  /** The file or pair on screen: another one starts at the middle. */
+  /** The file or pair on screen: another one starts at the middle, as another
+   *  view does. */
   id: string;
   overlay: Overlay | null;
   sliderRef: Ref<HTMLInputElement>;
@@ -254,14 +269,22 @@ export function ImageStage({
   children: ReactNode;
 }) {
   const stamp = `${id}|${overlay?.view ?? ""}`;
-  // The exact position, 0 to 100; the slider shows it rounded.
+  // The exact position, 0 to 100.
   const [held, setHeld] = useState({ stamp, position: 50 });
   if (held.stamp !== stamp) setHeld({ stamp, position: 50 });
   const position = held.stamp === stamp ? held.position : 50;
   const moveTo = (next: number) => setHeld({ stamp, position: next });
 
-  // The last press and the position it moved from.
+  // The accepted press still held, and the position it moved from.
   const pressed = useRef<{ pointerId: number; from: typeof held } | null>(null);
+  // A drag ends when the position resets: the new one isn't its to move.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: it runs once per stamp, which `stamp` names
+  useLayoutEffect(
+    () => () => {
+      pressed.current = null;
+    },
+    [stamp],
+  );
   const follow = (e: PointerEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const border = e.currentTarget.clientLeft;
@@ -285,9 +308,12 @@ export function ImageStage({
               from: { stamp, position },
             };
             e.currentTarget.setPointerCapture(e.pointerId);
-            e.currentTarget.parentElement
-              ?.querySelector("input")
-              ?.focus({ preventScroll: true });
+            // Not for a touch, which can still turn into a scroll: focus would
+            // stay behind on a slider out of view.
+            if (e.pointerType !== "touch")
+              e.currentTarget.parentElement
+                ?.querySelector("input")
+                ?.focus({ preventScroll: true });
             follow(e);
           },
           // Without this the press moves focus on to the panes' root.
@@ -295,14 +321,32 @@ export function ImageStage({
             if (e.button === 0) e.preventDefault();
           },
           onPointerMove: (e: PointerEvent<HTMLDivElement>) => {
-            // The button too: a release the page never saw keeps the capture.
-            if (e.buttons & 1 && e.currentTarget.hasPointerCapture(e.pointerId))
+            // The button too: a release the page never saw can leave the
+            // capture. The capture too: the mouse has one id for every press,
+            // those made elsewhere included.
+            if (
+              e.buttons & 1 &&
+              pressed.current?.pointerId === e.pointerId &&
+              e.currentTarget.hasPointerCapture(e.pointerId)
+            )
               follow(e);
+          },
+          onPointerUp: (e: PointerEvent<HTMLDivElement>) => {
+            if (pressed.current?.pointerId !== e.pointerId) return;
+            // A release can land where no move was reported. The button and the
+            // capture for the same reasons as a move's.
+            if (
+              e.button === 0 &&
+              e.currentTarget.hasPointerCapture(e.pointerId)
+            )
+              follow(e);
+            pressed.current = null;
           },
           // The browser took the touch over to scroll the pane.
           onPointerCancel: (e: PointerEvent<HTMLDivElement>) => {
-            if (pressed.current?.pointerId === e.pointerId)
-              setHeld(pressed.current.from);
+            if (pressed.current?.pointerId !== e.pointerId) return;
+            setHeld(pressed.current.from);
+            pressed.current = null;
           },
         }
       : undefined;
@@ -312,8 +356,11 @@ export function ImageStage({
     <div
       className={cn(
         "flex w-full flex-col items-center",
-        unpainted && "invisible",
+        // Never `invisible`: a failed side's Retry transitions the inherited
+        // visibility, so it would paint a frame late.
+        unpainted && "[clip-path:inset(50%)]",
       )}
+      inert={unpainted}
     >
       {overlay && chrome && (
         <div
@@ -347,11 +394,12 @@ export function ImageStage({
       >
         {children}
         {overlay?.view === "swipe" && (
-          // Two tones, so the line shows on any image, as borders, which
-          // forced colors keep.
+          // Two tones, so the line shows on a light image and on a dark one, as
+          // borders, which forced colors keep; system colors keep them two
+          // tones there.
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-y-0 left-[calc(var(--image-view-position)*100%)] -ml-px border-r border-l border-r-foreground border-l-background"
+            className="pointer-events-none absolute inset-y-0 left-[calc(var(--image-view-position)*100%)] -ml-px border-r border-l border-r-foreground border-l-background forced-colors:border-l-[Canvas] forced-colors:border-r-[CanvasText]"
           />
         )}
       </div>
@@ -368,12 +416,15 @@ export function ImageStage({
             type="range"
             min={0}
             max={100}
-            step={1}
-            value={Math.round(position)}
+            // The exact position: rounded to an end short of it, the slider would
+            // leave End or Home nowhere to go.
+            step="any"
+            value={position}
             onChange={(e: ChangeEvent<HTMLInputElement>) =>
               moveTo(e.currentTarget.valueAsNumber)
             }
             aria-label={SLIDER_NAMES[overlay.view]}
+            aria-valuetext={positionText(position)}
             className="min-w-0 flex-1 cursor-pointer accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           />
           {overlay.view === "onion-skin" && <span>New</span>}
@@ -381,7 +432,7 @@ export function ImageStage({
       )}
       {overlay?.view === "difference" && (
         <p className="mt-3 text-xs text-muted-foreground">
-          Black areas are the same in both.
+          Black areas look the same in both.
         </p>
       )}
     </div>
