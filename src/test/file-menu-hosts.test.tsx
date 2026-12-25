@@ -94,10 +94,6 @@ vi.mock("@/lib/jira/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/jira/store")>()),
   getJiraLink: vi.fn(async () => null),
 }));
-vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/features/sessions/persistence")>()),
-  loadPersistedSessions: vi.fn(async () => []),
-}));
 vi.mock("@/lib/branch-rules/store", async (importOriginal) => {
   const { EMPTY_BRANCH_RULES } = await import("@/lib/branch-rules/types");
   return {

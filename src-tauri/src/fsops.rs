@@ -2248,8 +2248,7 @@ mod tests {
         std::fs::create_dir(root.path().join(".git")).unwrap();
         std::fs::write(root.path().join(".git/config"), b"x").unwrap();
         let mut spellings = vec![".GIT".to_string()];
-        #[cfg(windows)]
-        {
+        if cfg!(windows) {
             let read = std::process::Command::new("cmd.exe")
                 .args(["/d", "/c", "for %I in (.git) do @echo %~snxI"])
                 .current_dir(root.path())
