@@ -1377,19 +1377,23 @@ export function useSetIssueDependency(repo: string, lens: RemoteLens) {
         args.add,
         lens,
       ),
-    // Cross-issue: a dependency touches BOTH the source's and the target's detail
-    // subtrees (their `dependencies` sub-query is keyed by number) — no list-
-    // membership change, so scope to the two issues' details rather than repo-wide.
-    // Another repository's target isn't this lens's issue of that number.
-    onSettled: (_d, _e, args) =>
+    // Only the two issues' details list the link. A target sent by url is another
+    // repository's: on a fork, possibly the other lens's, whose copy re-reads (one
+    // needless read when it is some third repository's), never this lens's #N.
+    onSettled: (_d, _e, args) => {
+      const otherLens: RemoteLens = lens === "origin" ? "upstream" : "origin";
+      const touched: [RemoteLens, number][] = [
+        [lens, args.number],
+        [args.targetUrl === null ? lens : otherLens, args.target],
+      ];
       void Promise.all(
-        [args.number, ...(args.targetUrl === null ? [args.target] : [])].map(
-          (n) =>
-            queryClient.invalidateQueries({
-              queryKey: ["repo", repo, "issue", lens, n],
-            }),
+        touched.map(([l, n]) =>
+          queryClient.invalidateQueries({
+            queryKey: ["repo", repo, "issue", l, n],
+          }),
         ),
-      ),
+      );
+    },
   });
 }
 

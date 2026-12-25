@@ -7,6 +7,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
+import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -58,7 +59,8 @@ function defaultBranchName(number: number, title: string): string {
 /**
  * GitHub's issue "Development" section: the PRs that close/reference the issue
  * and the branches linked to it. Clicking a PR opens it in the Pulls tab, or in
- * the browser when it belongs to another repository.
+ * the browser when it belongs to another repository. A branch opens nothing, and
+ * one of another repository names it.
  * "Create a branch" makes a new remote branch linked to the issue; linking an
  * existing PR/branch has no public mutation, so it links out to GitHub. A
  * meta-sidebar section (shows an empty state rather than hiding).
@@ -247,16 +249,39 @@ export function IssueDevelopment({
           </button>
         );
       })}
-      {branches.map((b) => (
-        <div
-          key={b}
-          className="flex items-center gap-1.5 text-xs text-muted-foreground"
-          title={b}
-        >
-          <GitBranchIcon className="size-3.5 shrink-0" />
-          <span className="min-w-0 flex-1 truncate font-mono">{b}</span>
-        </div>
-      ))}
+      {branches.map((b) => {
+        // Branches of two repositories can share a name; neither part holds a space.
+        const key = `${b.repo} ${b.name}`;
+        return b.repo !== "" ? (
+          // `relative` keeps PathText's hidden copy inside the scroller.
+          <div
+            key={key}
+            className="relative flex min-w-0 items-start gap-1.5 text-xs text-muted-foreground"
+            title={key}
+          >
+            <span className="flex h-4 shrink-0 items-center">
+              <GitBranchIcon className="size-3.5 shrink-0" />
+            </span>
+            {/* Laid out as OtherRepoLink's text. The space doesn't show in a flex
+                row; it keeps the two parts apart in the row's text. */}
+            <span className="flex min-w-0 flex-wrap gap-x-2">
+              <PathText path={b.repo} title={key} className="max-w-full" />{" "}
+              <span className="min-w-0 max-w-full truncate font-mono">
+                {b.name}
+              </span>
+            </span>
+          </div>
+        ) : (
+          <div
+            key={key}
+            className="flex items-center gap-1.5 text-xs text-muted-foreground"
+            title={b.name}
+          >
+            <GitBranchIcon className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 truncate font-mono">{b.name}</span>
+          </div>
+        );
+      })}
       {!loaded
         ? reserve && (
             <SectionReadLine

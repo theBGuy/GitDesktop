@@ -337,20 +337,27 @@ describe("a row opens the item it names", () => {
 /** An other-repository row's reference and title, as its tooltip opens. */
 const plainTooltip = (list: List) =>
   `${list === PARENT ? "Parent: " : ""}${OTHER}#${N} ${TITLE.other}`;
+/** The words a row's lead reads out before its reference. */
+const leadWords = (list: List) => {
+  switch (list) {
+    case PARENT:
+      return "Parent ";
+    case LINKED_PRS:
+      return "Open pull request ";
+    default:
+      return "";
+  }
+};
 /** What such a row reads out: its lead's words, then the repository once, the
  *  number and the title. */
-const accessibleName = (list: List) => {
-  const lead = (() => {
-    switch (list) {
-      case PARENT:
-        return "Parent ";
-      case LINKED_PRS:
-        return "Open pull request ";
-      default:
-        return "";
-    }
-  })();
-  return `${lead}${OTHER}#${N} ${TITLE.other}`;
+const accessibleName = (list: List) =>
+  `${leadWords(list)}${OTHER}#${N} ${TITLE.other}`;
+
+/** What a row that is no control reads out: PathText's shown halves are hidden. */
+const heard = (row: HTMLElement) => {
+  const read = row.cloneNode(true) as HTMLElement;
+  for (const el of read.querySelectorAll("[aria-hidden]")) el.remove();
+  return read.textContent?.replace(/ +/g, " ").trim();
 };
 
 describe("a row says which repository it names", () => {
@@ -371,12 +378,104 @@ describe("a row says which repository it names", () => {
     },
   );
 
-  it("the viewed repository's row keeps the bare number", async () => {
-    mount(SUB_ISSUES, SIDES);
-    const button = (await pressable("viewed")) as HTMLElement;
-    expect(button).toHaveAttribute("title", `#${N} ${TITLE.viewed}`);
-    expect(button).toHaveAccessibleName(`#${N} ${TITLE.viewed}`);
-    expect(button.querySelector("svg")).toBeNull();
+  it.each(LISTS.map(([name, list]) => [name, list] as const))(
+    "the viewed repository's row keeps the bare number in %s",
+    async (_, list) => {
+      mount(list, ["viewed"]);
+      const button = (await pressable("viewed")) as HTMLElement;
+      const bare = `#${N} ${TITLE.viewed}`;
+      expect(button).toHaveAttribute(
+        "title",
+        list === PARENT ? `Parent: ${bare}` : bare,
+      );
+      // The parent and pull request rows are flex, which spaces their parts without
+      // any text between them, so jsdom reads those two joined.
+      const joined = (text: string | null) => text?.replaceAll(" ", "");
+      expect(joined(button.textContent)).toBe(joined(leadWords(list) + bare));
+      if (leadWords(list) === "") expect(button).toHaveAccessibleName(bare);
+      // The "opens in the browser" arrow is the one icon hidden by hand.
+      expect(button.querySelector("svg[aria-hidden]")).toBeNull();
+    },
+  );
+});
+
+/** Re-reads the issue's lists, never the forge status, which stays unanswered. */
+const reread = () =>
+  act(() => client.invalidateQueries({ queryKey: ["repo", REPO, "issue"] }));
+
+it.each(SIDES)(
+  "of two linked pull requests with one number, only the %s repository's stays",
+  async (side) => {
+    // The row ahead of the pair leaves too: a shared key strands a row only once
+    // React matches by key, which it starts at the first row that differs.
+    const first = {
+      ...prRow("viewed"),
+      number: 5,
+      title: "First row",
+      url: "https://github.com/acme/app/pull/5",
+    };
+    mount(
+      {
+        ...LINKED_PRS,
+        seed: (sides) =>
+          vi.mocked(ghIssueDevelopment).mockResolvedValue({
+            prs: [first, ...sides.map(prRow)],
+            branches: [],
+          }),
+      },
+      SIDES,
+    );
+    await screen.findByText("First row");
+    LINKED_PRS.seed([side]);
+    await reread();
+    await waitFor(() => expect(screen.queryByText("First row")).toBeNull());
+    const shown = SIDES.flatMap((s) =>
+      screen.queryAllByText(TITLE[s]).map(() => s),
+    );
+    expect(shown).toEqual([side]);
+  },
+);
+
+describe("two linked branches with one name", () => {
+  const BRANCH = "12-fix-crash";
+  const ROW: Record<Side, string> = {
+    viewed: BRANCH,
+    other: `${OTHER} ${BRANCH}`,
+  };
+  const branches = (sides: Side[], ahead: string[] = []): List => ({
+    ...LINKED_PRS,
+    seed: () =>
+      vi.mocked(ghIssueDevelopment).mockResolvedValue({
+        prs: [],
+        branches: [
+          ...ahead.map((name) => ({ name, repo: "" })),
+          ...sides.map((s) => ({
+            name: BRANCH,
+            repo: s === "viewed" ? "" : OTHER,
+          })),
+        ],
+      }),
+  });
+
+  it.each(SIDES)("the %s repository's row", async (side) => {
+    mount(branches(SIDES), SIDES);
+    const row = await screen.findByTitle(ROW[side]);
+    expect(heard(row)).toBe(ROW[side]);
+    expect(row.closest("button, a")).toBeNull();
+    expect(row.querySelector("button, a")).toBeNull();
+  });
+
+  it.each(SIDES)("only the %s repository's stays", async (side) => {
+    // A row leaves ahead of the pair, as for the pull requests above.
+    mount(branches(SIDES, ["first"]), SIDES);
+    await screen.findByTitle("first");
+    branches([side]).seed([side]);
+    await reread();
+    await waitFor(() => expect(screen.queryByTitle("first")).toBeNull());
+    const shown = SIDES.flatMap((s) =>
+      screen.queryAllByTitle(ROW[s]).map(() => s),
+    );
+    expect(shown).toEqual([side]);
   });
 });
 
@@ -396,10 +495,7 @@ describe("a row the viewed forge can't vouch for is plain text", () => {
       forge: host && status({ provider: list.forge, host }),
     });
     const text = await screen.findByTitle(plainTooltip(list));
-    // What the row reads out: its shown path halves are hidden from AT.
-    const read = text.cloneNode(true) as HTMLElement;
-    for (const el of read.querySelectorAll("[aria-hidden]")) el.remove();
-    expect(read).toHaveTextContent(accessibleName(list));
+    expect(heard(text)).toBe(accessibleName(list));
     expect(text.closest("button")).toBeNull();
     const before = useUiStore.getState();
     fireEvent.click(text);
@@ -457,18 +553,26 @@ describe("removing a dependency addresses the issue its row names", () => {
     expect(sibling).not.toHaveAttribute("aria-disabled", "true");
   });
 
-  it.each(SIDES)("settling the %s repository's row", async (side) => {
-    vi.mocked(ghIssueSetDependency).mockResolvedValue(undefined);
-    const details = ["repo", REPO, "issue", "origin", N];
-    client.setQueryData(details, ISSUE);
-    mount(BLOCKED_BY, SIDES);
-    fireEvent.click(await remove(side));
-    // The source's own list always re-reads, which dates the settle.
-    await waitFor(() => expect(ghIssueDependencies).toHaveBeenCalledTimes(2));
-    expect(client.getQueryState(details)?.isInvalidated).toBe(
-      side === "viewed",
-    );
-  });
+  const LENSES: RemoteLens[] = ["origin", "upstream"];
+  const SETTLES = SIDES.flatMap((side) =>
+    LENSES.map((lens) => [side, lens] as const),
+  );
+  it.each(SETTLES)(
+    "settling the %s repository's row, %s lens",
+    async (side, lens) => {
+      vi.mocked(ghIssueSetDependency).mockResolvedValue(undefined);
+      const details = (l: RemoteLens) => ["repo", REPO, "issue", l, N];
+      for (const l of LENSES) client.setQueryData(details(l), ISSUE);
+      mount(BLOCKED_BY, SIDES, { lens });
+      fireEvent.click(await remove(side));
+      // The source's own list always re-reads, which dates the settle.
+      await waitFor(() => expect(ghIssueDependencies).toHaveBeenCalledTimes(2));
+      // On a fork pair the other repository is the one under the other lens.
+      expect(
+        LENSES.filter((l) => client.getQueryState(details(l))?.isInvalidated),
+      ).toEqual(LENSES.filter((l) => (l === lens) === (side === "viewed")));
+    },
+  );
 });
 
 describe("an Add picker hides only this repository's linked issues", () => {

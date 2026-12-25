@@ -3414,11 +3414,14 @@ repository, and every one under the **Upstream** lens, opens on GitHub in your b
 **GitLab** issues get the same feed for labels, state changes, milestones, assignment,
 locks, duplicates, and same-project mentions.
 
+In the sections below, a parent, sub-issue, dependency, or linked pull request from
+another repository shows that repository's name and opens on GitHub in your browser. A
+linked branch from another repository shows that repository's name too.
+
 - **Sub-issues** — break an issue into a parent/child checklist with completion tracking.
 - **Dependencies** — link issues as blocked-by / blocking.
 - **Development** — see linked PRs and branches, and **create a branch** wired to the
-  issue. A parent, sub-issue, dependency, or linked pull request from another repository
-  shows that repository's name and opens on GitHub in your browser.
+  issue.
 - **Projects** — chips in the side rail show which **GitHub Projects** the issue belongs to,
   and a picker links or unlinks it across the repository's projects and the owner's; your
   changes apply when the picker closes. The **Create issue** dialog carries a **Projects**

@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
 
 /** The one arm for an issue-view row whose item belongs to another repository: its
  *  number means nothing here, so it names its repository and opens in the browser,
- *  or stays plain text when its url isn't on the viewed forge's host. */
+ *  or stays plain text when `forgeReferenceUrl` refuses its url. */
 export function OtherRepoLink({
   repoPath,
   repo,
@@ -47,7 +47,7 @@ export function OtherRepoLink({
       ? label
       : `${label} (opens on ${providerLabel(forge?.provider)})`;
   const muted = breadcrumb ? undefined : "text-muted-foreground";
-  // `relative` keeps the hidden copies inside the rail's scroller.
+  // `relative` keeps the hidden copies inside whichever scroller holds the row.
   const row = cn(
     "relative flex min-w-0 items-start gap-1.5 text-xs",
     className,
@@ -59,7 +59,7 @@ export function OtherRepoLink({
       )}{" "}
       {/* The title sits beside the reference when all of it fits there, else it takes
           a second line and truncates only there. The spaces between the parts don't
-          show in a flex row, but the accessible name needs them. */}
+          show in a flex row; they keep the parts apart in the row's text. */}
       <span className="flex min-w-0 flex-wrap gap-x-2">
         <span className={cn("flex min-w-0 max-w-full", muted)}>
           <PathText path={repo} title={tooltip} />

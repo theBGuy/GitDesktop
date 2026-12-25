@@ -74,9 +74,9 @@ export interface RelatedIssue {
   /** "OPEN" or "CLOSED". */
   state: string;
   url: string;
-  /** "" is the backend's guarantee that the item is in the repository the read
-   *  was made for; anything else is the other repository's full path, where
-   *  `number` means nothing in this one. */
+  /** "" is the backend's guarantee that the item is in the repository the read was
+   *  made for. Anything else is the item's own full path: treat it as another
+   *  repository's, where `number` alone addresses nothing. */
   repo: string;
 }
 
@@ -108,10 +108,17 @@ export interface LinkedPr {
   repo: string;
 }
 
+/** A branch linked to an issue. */
+export interface LinkedBranch {
+  name: string;
+  /** As {@link RelatedIssue.repo}. */
+  repo: string;
+}
+
 /** An issue's "Development" links: closing PRs + linked branches. */
 export interface IssueDevelopment {
   prs: LinkedPr[];
-  branches: string[];
+  branches: LinkedBranch[];
 }
 
 export interface IssueDetails {

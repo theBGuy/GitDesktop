@@ -1557,7 +1557,8 @@ pub struct RelatedIssue {
     pub state: String,
     pub url: String,
     /// `""` for an issue of the viewed repository (a guarantee, never an unknown),
-    /// else the other repository's `owner/name`: the number alone can't address it.
+    /// else the issue's own `owner/name`, to be treated as another repository's:
+    /// the number alone addresses nothing.
     #[serde(
         rename(deserialize = "repository"),
         deserialize_with = "name_with_owner"
@@ -1929,6 +1930,19 @@ pub struct LinkedPr {
     pub repo: String,
 }
 
+/// A branch linked to an issue.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedBranch {
+    pub name: String,
+    /// Same contract as [`RelatedIssue::repo`].
+    #[serde(
+        rename(deserialize = "repository"),
+        deserialize_with = "name_with_owner"
+    )]
+    pub repo: String,
+}
+
 const ISSUE_TIMELINE_QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ issue(number:$number){ timelineItems(last:100, itemTypes:[LABELED_EVENT, UNLABELED_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT, CROSS_REFERENCED_EVENT, CONNECTED_EVENT, DISCONNECTED_EVENT, MILESTONED_EVENT, DEMILESTONED_EVENT, CLOSED_EVENT, REOPENED_EVENT, RENAMED_TITLE_EVENT, PINNED_EVENT, UNPINNED_EVENT, LOCKED_EVENT, UNLOCKED_EVENT, MARKED_AS_DUPLICATE_EVENT, TRANSFERRED_EVENT]){ nodes{ __typename ... on LabeledEvent{ actor{login avatarUrl(size: 48) __typename} createdAt label{name color} } ... on UnlabeledEvent{ actor{login avatarUrl(size: 48) __typename} createdAt label{name color} } ... on AssignedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt assignee{ __typename ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Organization{login} } } ... on UnassignedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt assignee{ __typename ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Organization{login} } } ... on CrossReferencedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt willCloseTarget source{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } } ... on ConnectedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt source{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } subject{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } } ... on DisconnectedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt source{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } subject{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } } ... on MilestonedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt milestoneTitle } ... on DemilestonedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt milestoneTitle } ... on ClosedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt stateReason } ... on ReopenedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on RenamedTitleEvent{ actor{login avatarUrl(size: 48) __typename} createdAt previousTitle currentTitle } ... on PinnedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on UnpinnedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on LockedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt lockReason } ... on UnlockedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on MarkedAsDuplicateEvent{ actor{login avatarUrl(size: 48) __typename} createdAt canonical{ __typename ... on Issue{number url repository{nameWithOwner}} ... on PullRequest{number url repository{nameWithOwner}} } } ... on TransferredEvent{ actor{login avatarUrl(size: 48) __typename} createdAt fromRepository{nameWithOwner} } } } } } }"#;
 
 /// The issue's activity timeline — label/assignee/milestone changes, cross-references
@@ -1986,10 +2000,10 @@ pub async fn gh_issue_timeline(
 #[serde(rename_all = "camelCase")]
 pub struct IssueDevelopment {
     pub prs: Vec<LinkedPr>,
-    pub branches: Vec<String>,
+    pub branches: Vec<LinkedBranch>,
 }
 
-const DEVELOPMENT_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ nameWithOwner issue(number:$number){ closedByPullRequestsReferences(first:20,includeClosedPrs:true){ nodes{ number title url state repository{ nameWithOwner } } } linkedBranches(first:20){ nodes{ ref{ name } } } } } }";
+const DEVELOPMENT_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ nameWithOwner issue(number:$number){ closedByPullRequestsReferences(first:20,includeClosedPrs:true){ nodes{ number title url state repository{ nameWithOwner } } } linkedBranches(first:20){ nodes{ ref{ name repository{ nameWithOwner } } } } } } }";
 
 /// Reads an issue's linked/closing PRs + linked branches (GitHub's "Development"
 /// section). GraphQL-only; loads in parallel with the conversation.
@@ -2040,19 +2054,25 @@ fn parse_development(answer: &serde_json::Value) -> AppResult<IssueDevelopment> 
     for pr in &mut prs {
         pr.repo = repo_unless_viewed(viewed, std::mem::take(&mut pr.repo));
     }
-    let branches = issue
-        .and_then(|i| i.pointer("/linkedBranches/nodes"))
-        .and_then(|n| n.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|n| {
-                    n.pointer("/ref/name")
-                        .and_then(|x| x.as_str())
-                        .map(String::from)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+
+    #[derive(Deserialize)]
+    struct Link {
+        /// Null when the link has no branch to show, which is skipped.
+        r#ref: Option<LinkedBranch>,
+    }
+    let mut branches: Vec<LinkedBranch> = connection_nodes::<Link>(issue, "/linkedBranches/nodes")
+        .map_err(|e| {
+            gh_unreadable(
+                "the linked branches",
+                format!("could not parse linked branches: {e}"),
+            )
+        })?
+        .into_iter()
+        .filter_map(|link| link.r#ref)
+        .collect();
+    for branch in &mut branches {
+        branch.repo = repo_unless_viewed(viewed, std::mem::take(&mut branch.repo));
+    }
     Ok(IssueDevelopment { prs, branches })
 }
 
@@ -4514,6 +4534,18 @@ pub(crate) mod tests {
         })
     }
 
+    /// `node` as a linked branch; a null one stays null.
+    fn branch_link(node: &serde_json::Value) -> serde_json::Value {
+        if node.is_null() {
+            return serde_json::Value::Null;
+        }
+        let mut branch = serde_json::json!({ "name": "fix" });
+        if let Some(repository) = node.get("repository") {
+            branch["repository"] = repository.clone();
+        }
+        serde_json::json!({ "ref": branch })
+    }
+
     fn answer(viewed: Option<&str>, issue: serde_json::Value) -> serde_json::Value {
         let mut repository = serde_json::json!({ "issue": issue });
         if let Some(viewed) = viewed {
@@ -4528,24 +4560,30 @@ pub(crate) mod tests {
         nodes: &[serde_json::Value],
     ) -> Vec<(&'static str, Vec<String>)> {
         let list = serde_json::json!({ "nodes": nodes });
+        let links: Vec<_> = nodes.iter().map(branch_link).collect();
         let answer = answer(
             viewed,
             serde_json::json!({
                 "subIssues": list, "blockedBy": list, "blocking": list,
                 "closedByPullRequestsReferences": list,
+                "linkedBranches": { "nodes": links },
             }),
         );
         let issues = |rows: Vec<super::RelatedIssue>| rows.into_iter().map(|r| r.repo).collect();
         let subs = parse_relations(&answer).unwrap().sub_issues;
         let deps = parse_dependencies(&answer).unwrap();
-        let prs = parse_development(&answer).unwrap().prs;
+        let development = parse_development(&answer).unwrap();
         vec![
             ("subIssues", issues(subs)),
             ("blockedBy", issues(deps.blocked_by)),
             ("blocking", issues(deps.blocking)),
             (
                 "closedByPullRequestsReferences",
-                prs.into_iter().map(|p| p.repo).collect(),
+                development.prs.into_iter().map(|p| p.repo).collect(),
+            ),
+            (
+                "linkedBranches",
+                development.branches.into_iter().map(|b| b.repo).collect(),
             ),
         ]
     }
@@ -4594,11 +4632,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn blocked_by_and_blocking_each_read_their_own_list() {
+        let deps = parse_dependencies(&answer(
+            Some(VIEWED),
+            serde_json::json!({
+                "blockedBy": { "nodes": [node("octo/blocker")] },
+                "blocking": { "nodes": [node("octo/blocked")] },
+            }),
+        ))
+        .unwrap();
+        let ids =
+            |rows: Vec<super::RelatedIssue>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(deps.blocked_by), ["id-octo/blocker"]);
+        assert_eq!(ids(deps.blocking), ["id-octo/blocked"]);
+    }
+
+    #[test]
     fn a_null_list_item_is_skipped_beside_a_real_one() {
         let lists = listed_repos(Some(VIEWED), &[serde_json::Value::Null, node("octo/lib")]);
         for (list, repos) in lists {
             assert_eq!(repos, ["octo/lib"], "{list}");
         }
+    }
+
+    #[test]
+    fn a_link_without_its_branch_is_skipped_beside_a_real_one() {
+        let links = [
+            serde_json::json!({ "ref": null }),
+            branch_link(&node("octo/lib")),
+        ];
+        let development = parse_development(&answer(
+            Some(VIEWED),
+            serde_json::json!({ "linkedBranches": { "nodes": links } }),
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&development.branches).unwrap(),
+            serde_json::json!([{ "name": "fix", "repo": "octo/lib" }])
+        );
     }
 
     #[test]
@@ -4621,6 +4692,7 @@ pub(crate) mod tests {
         let mut bare = node(VIEWED);
         bare.as_object_mut().unwrap().remove("repository");
         let list = serde_json::json!({ "nodes": [bare] });
+        let links = serde_json::json!({ "nodes": [branch_link(&bare)] });
         let holding = |key: &str, value: &serde_json::Value| {
             answer(Some(VIEWED), serde_json::json!({ key: value }))
         };
@@ -4640,6 +4712,10 @@ pub(crate) mod tests {
             (
                 parse_development(&holding("closedByPullRequestsReferences", &list)).err(),
                 "could not parse linked PRs: ",
+            ),
+            (
+                parse_development(&holding("linkedBranches", &links)).err(),
+                "could not parse linked branches: ",
             ),
         ] {
             let error = error.expect(detail).to_string();
@@ -4677,7 +4753,10 @@ pub(crate) mod tests {
         for (query, lists) in [
             (RELATIONS_QUERY, &["parent{", "subIssues("][..]),
             (DEPENDENCIES_QUERY, &["blockedBy(", "blocking("][..]),
-            (DEVELOPMENT_QUERY, &["closedByPullRequestsReferences("][..]),
+            (
+                DEVELOPMENT_QUERY,
+                &["closedByPullRequestsReferences(", "linkedBranches("][..],
+            ),
         ] {
             let query: String = query.split_whitespace().collect();
             assert!(

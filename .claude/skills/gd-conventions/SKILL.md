@@ -1774,12 +1774,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **Issue rows from another repository** — on a parent, sub-issue, dependency,
   linked pull request or GitLab related issue, `repo` is `""` when the backend
   guarantees the item is in the repository the read was made for, else the
-  other repository's full path. `OtherRepoLink`
+  item's own full path (a GitLab epic's is its group's), to be treated as
+  another repository's. `OtherRepoLink`
   (`src/features/issues/OtherRepoLink.tsx`) is the one arm for the second kind:
   it opens the item in the browser through `forgeReferenceUrl`, and stays plain
-  text when the item's url isn't on the viewed forge. A number from such a row
+  text when that refuses the item's url. A number from such a row
   is never passed alone to a navigator, an exclude set (`viewedRepoNumbers`
-  builds those) or a write (a dependency write carries `targetUrl`).
+  builds those) or a write (a dependency write carries `targetUrl`). A linked
+  branch carries `repo` as well; its row only names the repository, since it
+  opens nothing.
 - **Force/retry threading** — a re-run or retry carries its force/trigger
   marker end-to-end; downstream code distinguishing "original vs re-run" reads
   the marker, never infers from timing.
