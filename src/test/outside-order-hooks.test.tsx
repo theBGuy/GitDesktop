@@ -471,6 +471,21 @@ describe("with the app running", () => {
     ]);
   });
 
+  it("a newer click that a dialog refuses ends a command typed ahead of the clock too", async () => {
+    await mount();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(later() + 60_000);
+    const dialog = openDialog();
+    await clicked(later());
+    dialog.remove();
+    await validated();
+    await flush();
+    expect(seen).toEqual([]);
+    expect(info.mock.calls).toEqual([
+      ["A dialog is open, so the notification wasn't opened."],
+    ]);
+  });
+
   it("a newer click for an unknown folder says so, and the command opens all the same", async () => {
     unlistGamma();
     await mount();
@@ -913,6 +928,15 @@ describe("a click that opens nothing gives the command it beat its turn", () => 
   });
 });
 
+it("a command no click handed on opens however long the app takes to start", async () => {
+  slot = { askedAt: later(), request: OPEN };
+  const view = await mount(false);
+  clock += 60_000;
+  vi.setSystemTime(clock);
+  view.rerender(tree(true));
+  await lands(GAMMA);
+});
+
 describe("a command handed its turn has an age limit", () => {
   beforeEach(unlistGamma);
 
@@ -934,6 +958,39 @@ describe("a command handed its turn has an age limit", () => {
     await flush();
     expect(repos()).toEqual(opened);
     expect(info).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["a click is taken", true],
+    ["the app isn't ready", false],
+  ])("which can pass while %s; a newer one opens", async (_n, ready) => {
+    const view = await mount();
+    const listed = holdUnknown();
+    const typedAt = later();
+    const validated = hold(`validate_repo ${GAMMA}`);
+    await typed(typedAt);
+    await clicked(later(), unknown());
+    let waited = async () => {
+      view.rerender(tree(true));
+      await flush();
+    };
+    if (ready) {
+      waited = hold("os_notification_take_clicks");
+      await clicked(later(), about(BETA, { target: undefined }));
+    } else view.rerender(tree(false));
+    await listed();
+    await waitFor(() => expect(info.mock.calls).toEqual([[UNKNOWN]]));
+    await validated();
+    expect(seen).toEqual([]);
+    clock = typedAt + 15_001;
+    vi.setSystemTime(clock);
+    await waited();
+    await flush();
+    expect(seen).toEqual([]);
+    expect(info).toHaveBeenCalledTimes(1);
+    await typed(later(), { kind: "open", path: BETA });
+    await lands(BETA);
+    expect(repos()).toEqual([BETA]);
   });
 });
 

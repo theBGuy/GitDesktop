@@ -26,8 +26,8 @@ import { useUiStore } from "@/lib/stores/ui";
 
 const DIALOG_OPEN_REFUSAL =
   "Close the open dialog, then run the command again.";
-/** How old a command may be when a click that opened nothing hands it its turn: such a
- *  click has no time limit of its own, and an open minutes late would surprise. */
+/** How old a command may be when it lands on the turn a click that opened nothing handed
+ *  it: such a click has no time limit of its own, and an open minutes late would surprise. */
 const HAND_ON_LIMIT_MS = 15_000;
 
 // Module state, not the hook's: a take clears the backend's one slot, so an
@@ -42,8 +42,11 @@ const landings = new Set<() => void>();
 interface Waiting extends PendingLaunch {
   /** Its place among the user's opens, which its landing claims. */
   place: RepoOpenPlace;
-  /** When it was typed, which `askedAt` no longer says once a click handed it on. */
+  /** When it was typed. `askedAt` is the moment it counts as among requests from outside:
+   *  now for one typed ahead of the clock, the click's once a click handed it on. */
   typedAt: number;
+  /** A click that opened nothing gave it its turn, which has an age limit. */
+  handedOn?: true;
   /** The store's `interactionEpoch` once its open started or a click handed it on: from
    *  then on any navigation retires it. */
   epoch?: number;
@@ -69,7 +72,7 @@ function take(announced: boolean) {
         // older command still waiting.
         if (pending.request.kind !== "invalid") {
           current = waiting;
-          noteOutsideRequest(pending.askedAt);
+          waiting.askedAt = noteOutsideRequest(pending.askedAt);
         } else if (current === replaced) current = null;
       } else if (announced && waiting !== null && waiting.epoch === undefined)
         waiting.place = place;
@@ -137,12 +140,25 @@ export function yieldToClick(at: number) {
   if (current !== null && isStanding(current, true)) yieldTo(current, at);
 }
 
+/** Whether a command is young enough to land on a turn handed to it. One typed ahead of
+ *  the clock, which was set back since, counts as too old. */
+function isInTime({ typedAt }: Waiting): boolean {
+  const age = Date.now() - typedAt;
+  return age >= 0 && age <= HAND_ON_LIMIT_MS;
+}
+
 /** Lands a command where the click that beat it stood, so whatever the user did since
- *  that click still outranks it. A newer command ends it, and so does its age; one typed
- *  ahead of the clock, which was set back since, counts as too old. */
+ *  that click still outranks it. A newer command ends it, and so does its age, asked again
+ *  as it lands: the waits here can outlast it. */
 async function handOn(command: Waiting, { at, place, epoch }: SpentClick) {
-  if (current !== null || waiting !== null) return;
-  const next: Waiting = { ...command, askedAt: at, place, epoch };
+  if (current !== null || waiting !== null || !isInTime(command)) return;
+  const next: Waiting = {
+    ...command,
+    askedAt: at,
+    place,
+    epoch,
+    handedOn: true,
+  };
   current = next;
   // The open the click cut off may have named a folder it couldn't open already, so a
   // failure here stays silent.
@@ -153,9 +169,7 @@ async function handOn(command: Waiting, { at, place, epoch }: SpentClick) {
       () => true,
       () => false,
     ));
-  const age = Date.now() - next.typedAt;
-  const isInTime = age >= 0 && age <= HAND_ON_LIMIT_MS;
-  if (!canOpen || !isInTime || waiting !== null) forget(next);
+  if (!canOpen || waiting !== null) forget(next);
   if (current !== next) return;
   waiting = next;
   // A newer request still being taken would be beaten by a landing now. Launch takes
@@ -226,6 +240,10 @@ export function useLaunchRequests({
       return;
     }
     if (!isStanding(next, waited)) return;
+    if (next.handedOn && !isInTime(next)) {
+      forget(next);
+      return;
+    }
     const by = overtakenBy(next.askedAt);
     if (by !== null) {
       yieldTo(next, by);

@@ -22,11 +22,13 @@ import {
 import { unmockedCommands } from "./setup";
 
 // `isWindows` is read once at import, and jsdom's empty platform reads as
-// neither: these cases spell Windows folders with backslashes.
+// neither: these cases spell Windows folders with backslashes, except where one
+// turns the platform off.
+const platform = vi.hoisted(() => ({ windows: true }));
 vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
   get isWindows() {
-    return true;
+    return platform.windows;
   },
 }));
 vi.mock("@/features/terminal/session-shells", async (importOriginal) => ({
@@ -161,6 +163,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  platform.windows = true;
   forgetSpy.mockImplementation(async () => undefined);
   vi.mocked(gitSubmoduleRemove).mockReset();
   vi.mocked(gitSubmoduleChanges).mockReset();
@@ -461,6 +464,26 @@ describe("a worktree inside the submodule's folder", () => {
       expect(gitSubmoduleRemove).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    ["off Windows, in another letter case, doesn't refuse", false, true, false],
+    ["off Windows, in the same spelling, refuses", false, false, true],
+    ["on Windows, in another letter case, refuses", true, true, true],
+  ])("a Git folder %s", async (_n, windows, otherCase, refuses) => {
+    platform.windows = windows;
+    const inside = `${FOLDER}/wt`;
+    listed(worktree(inside));
+    vi.mocked(repoIdentityUnmemoized).mockImplementation(async (p) =>
+      p === inside && otherCase ? GIT_FOLDER.toUpperCase() : GIT_FOLDER,
+    );
+    vi.mocked(gitSubmoduleRemove).mockResolvedValue(outcome());
+    const removal = renderRemove().current.mutateAsync(ARGS);
+    if (refuses)
+      await expect(removal).rejects.toMatchObject({ kind: "invalidArgument" });
+    else await expect(removal).resolves.toEqual(outcome());
+    expect(repoIdentityUnmemoized).toHaveBeenCalledTimes(2);
+    expect(gitSubmoduleRemove).toHaveBeenCalledTimes(refuses ? 0 : 1);
+  });
 
   it("waits behind the dirty answer of an unforced remove", async () => {
     listed(worktree(INSIDE));

@@ -70,7 +70,7 @@ export function folderName(path: string): string {
 }
 
 /** Appends `entry` unless its repository already has a tab. A tab with the
- *  entry's identity is kept unchanged; a tab at the entry's main path under
+ *  entry's identity is kept unchanged; a tab at the entry's path under
  *  another identity takes the entry's identity in place (one tab per folder). */
 export function insertOrHeal(entry: RepoTabEntry): TabChange {
   return (tabs) => {
@@ -153,7 +153,7 @@ export function moveTab(identity: string, toIndex: number): TabChange {
 
 /** Replaces `fromIdentity`'s tab with `entry` at the same index. Changes nothing
  *  (returns `tabs` itself) when no tab has `fromIdentity`, or when any tab already
- *  has `entry`'s identity or main path: one tab per repository and per folder. */
+ *  has `entry`'s identity or path: one tab per repository and per folder. */
 export function retargetTab(
   fromIdentity: string,
   entry: RepoTabEntry,
@@ -216,7 +216,7 @@ export function carryCells(
  *  matches by an identity in either on-disk form of the old path (the relocate
  *  migration's rule, under `norm`) or by its own path. The first match takes
  *  `moved` and, when given, `newKey`; later matches collapse into it. When the
- *  new folder already has a tab (by `newKey` or by main path), that tab stays
+ *  new folder already has a tab (by `newKey` or by its path), that tab stays
  *  as it is and every match goes: one tab per repository and per folder. */
 export function rehomeTabs(
   oldPath: string,

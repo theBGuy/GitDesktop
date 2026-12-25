@@ -389,7 +389,9 @@ what's inside.
   different commit than this repository records, asks a second time before that state is
   discarded, and so does one git can't read, since its local changes can't be checked.
   While a worktree is inside the submodule's folder, which is where the submodule's own
-  new ones go by default, Remove stops and names the worktree to remove first.
+  new ones go by default, Remove stops and names the worktree to remove first. For a
+  submodule whose folder is a linked Git worktree, a worktree of a submodule nested in it
+  can stop Remove too, wherever it is.
 
 Updating fetches over the network; adding, removing, editing, and choosing a commit stage
 their change for you to commit. When you clone a repository, the **Clone submodules** checkbox initializes

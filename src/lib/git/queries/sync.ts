@@ -686,7 +686,10 @@ const worktreeInsideMessage = (at: string) =>
 /** The backend's refusal, forced or not, of a submodule whose worktree list names a
  *  linked worktree inside `folder`, the submodule's own. Null on doubt: the backend
  *  walks the folder itself, so a worktree missed here is still refused there. Letter
- *  case folds on Windows only, since elsewhere "x" and "X" can be two folders. */
+ *  case folds on Windows only, since elsewhere "x" and "X" can be two folders. One moved
+ *  away behind a symlink is refused on purpose, though the backend's walk follows no link:
+ *  git deletes the link, and the next prune drops that worktree's record, so what was moved
+ *  stops being a repository (measured, git 2.47.3 on Linux). */
 async function worktreeInsideRefusal(folder: string): Promise<AppError | null> {
   const key = (p: string) => (isWindows ? normPath(p) : p);
   const root = key(folder);
@@ -705,7 +708,7 @@ async function worktreeInsideRefusal(folder: string): Promise<AppError | null> {
         repoIdentityUnmemoized(path),
         repoIdentityUnmemoized(folder),
       ]);
-      if (normPath(there) !== normPath(own)) continue;
+      if (key(there) !== key(own)) continue;
       const shown = isWindows ? path.replaceAll("/", "\\") : path;
       return {
         kind: "invalidArgument",
