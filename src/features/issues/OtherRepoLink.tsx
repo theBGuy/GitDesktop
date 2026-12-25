@@ -1,6 +1,7 @@
 import { ArrowSquareOutIcon } from "@phosphor-icons/react";
 import type { ReactNode } from "react";
 import { PathText } from "@/components/path-text";
+import { clipTitle } from "@/lib/clip-title";
 import { useForgeStatus } from "@/lib/git/queries";
 import { forgeReferenceUrl } from "@/lib/git/reference-url";
 import { providerLabel } from "@/lib/git/types";
@@ -35,17 +36,12 @@ export function OtherRepoLink({
   /** Icons and hidden state text shown before the reference. */
   lead?: ReactNode;
   /** The parent line: muted as a whole, brightening on hover instead of
-   *  underlining, with "Parent: " opening its tooltip. */
+   *  underlining. */
   breadcrumb?: boolean;
   className?: string;
 }) {
   const forge = useForgeStatus(repoPath).data;
   const href = forgeReferenceUrl(url, forge, viewedUrl);
-  const label = `${breadcrumb ? "Parent: " : ""}${repo}${refText} ${title}`;
-  const tooltip =
-    href === null
-      ? label
-      : `${label} (opens on ${providerLabel(forge?.provider)})`;
   const muted = breadcrumb ? undefined : "text-muted-foreground";
   // `relative` keeps the hidden copies inside whichever scroller holds the row.
   const row = cn(
@@ -62,19 +58,21 @@ export function OtherRepoLink({
           show in a flex row; they keep the parts apart in the row's text. */}
       <span className="flex min-w-0 flex-wrap gap-x-2">
         <span className={cn("flex min-w-0 max-w-full", muted)}>
-          <PathText path={repo} title={tooltip} />
+          <PathText path={repo} />
           <span className="shrink-0">{refText}</span>
         </span>{" "}
-        <span className="min-w-0 max-w-full truncate">{title}</span>
+        <span
+          className="min-w-0 max-w-full truncate"
+          onMouseEnter={clipTitle(title)}
+        >
+          {title}
+        </span>
       </span>
     </>
   );
   if (href === null)
     return (
-      <span
-        className={cn(row, breadcrumb && "text-muted-foreground")}
-        title={tooltip}
-      >
+      <span className={cn(row, breadcrumb && "text-muted-foreground")}>
         {body}
       </span>
     );
@@ -89,7 +87,8 @@ export function OtherRepoLink({
           ? "text-muted-foreground hover:text-foreground"
           : "underline-offset-2 hover:underline",
       )}
-      title={tooltip}
+      // Only where it opens: each part names itself when it is cut off.
+      title={`Open on ${providerLabel(forge?.provider)}`}
     >
       {body}
       <ArrowSquareOutIcon

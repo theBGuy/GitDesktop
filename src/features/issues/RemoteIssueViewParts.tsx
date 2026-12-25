@@ -20,6 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { LabelsPopover } from "@/features/conversations/LabelsPopover";
 import { ProjectFieldValues } from "@/features/conversations/ProjectFieldValues";
 import { ProjectsPopover } from "@/features/conversations/ProjectsPopover";
@@ -74,6 +75,9 @@ import {
   PendingWriteNote,
   RelatedRow,
   rowPending,
+  SectionReadLine,
+  sectionReadFailed,
+  sectionReadReason,
   viewedRepoNumbers,
 } from "./IssueRelations";
 
@@ -680,7 +684,9 @@ export function TimeTrackingControls({
   disabledReason,
   pendingReason,
 }: {
-  stats: GitLabTimeStats | undefined;
+  /** A loaded answer: over a missing one, an entry could replace an estimate the
+   *  user was never shown. */
+  stats: GitLabTimeStats;
   editable: boolean;
   pending: boolean;
   /** Words `pending` (saving, or parked offline) for the group's hint and a
@@ -698,10 +704,10 @@ export function TimeTrackingControls({
    *  above them is a read and stays live. */
   disabledReason?: string;
 }) {
-  const estimate = stats?.timeEstimate ?? 0;
-  const spent = stats?.totalTimeSpent ?? 0;
-  const humanEstimate = stats?.humanTimeEstimate ?? "";
-  const humanSpent = stats?.humanTotalTimeSpent ?? "";
+  const estimate = stats.timeEstimate;
+  const spent = stats.totalTimeSpent;
+  const humanEstimate = stats.humanTimeEstimate;
+  const humanSpent = stats.humanTotalTimeSpent;
   const hasAny = estimate > 0 || spent > 0;
   // Progress + overage (only meaningful when both sides exist).
   const pct =
@@ -871,12 +877,20 @@ function IssueTimeTrackingSection({
       ? { paused: timePending.every((p) => p.paused) }
       : undefined,
   );
+  const { hostRef, retryRef } = useRetryFocusRescue(sectionReadFailed(stats));
 
   return (
-    <div className="space-y-1.5">
+    <div ref={hostRef} tabIndex={-1} className="space-y-1.5 outline-none">
       <p className="text-xs font-medium text-muted-foreground">Time tracking</p>
-      {stats.isPending ? (
-        <p className="text-[11px] text-muted-foreground">Loading…</p>
+      {stats.data === undefined ? (
+        <>
+          <PendingWriteNote reason={pendingReason} />
+          <SectionReadLine
+            query={stats}
+            noun="time tracking"
+            retryRef={retryRef}
+          />
+        </>
       ) : (
         <TimeTrackingControls
           stats={stats.data}
@@ -937,8 +951,14 @@ function IssueLinksSection({
       ),
       "Removing this link…",
     );
-  // A second link while one is pending could name the same issue twice.
-  const addReason = disabledReason ?? linkReason;
+  const loaded = links.data !== undefined;
+  // A second link while one is pending could name the same issue twice, and the
+  // picker excludes the loaded links, so Add waits for both.
+  const addReason =
+    disabledReason ??
+    linkReason ??
+    (loaded ? undefined : sectionReadReason(links, "related issues"));
+  const { hostRef, retryRef } = useRetryFocusRescue(sectionReadFailed(links));
 
   const data = links.data ?? [];
   const exclude = new Set<number>([number, ...viewedRepoNumbers(data)]);
@@ -960,7 +980,7 @@ function IssueLinksSection({
   }
 
   return (
-    <div className="space-y-1.5">
+    <div ref={hostRef} tabIndex={-1} className="space-y-1.5 outline-none">
       <div className="flex items-center gap-2">
         <span className="text-xs font-medium text-muted-foreground">
           Related issues
@@ -996,8 +1016,12 @@ function IssueLinksSection({
       ))}
       <PendingWriteNote reason={linkReason} />
 
-      {links.isPending ? (
-        <p className="text-[11px] text-muted-foreground">Loading…</p>
+      {!loaded ? (
+        <SectionReadLine
+          query={links}
+          noun="related issues"
+          retryRef={retryRef}
+        />
       ) : (
         data.length === 0 &&
         !adding && (

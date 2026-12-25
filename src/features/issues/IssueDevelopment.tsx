@@ -26,6 +26,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
+import { clipTitle } from "@/lib/clip-title";
 import {
   useCreateLinkedBranch,
   useForgeStatus,
@@ -239,13 +240,17 @@ export function IssueDevelopment({
             type="button"
             onClick={() => openLinkedPr(pr.number)}
             className="flex w-full cursor-pointer items-center gap-1.5 text-left text-xs hover:underline"
-            title={`${prRef(provider, pr.number)} ${pr.title}`}
           >
             {lead}
             <span className="text-muted-foreground">
               {prRef(provider, pr.number)}
             </span>
-            <span className="min-w-0 flex-1 truncate">{pr.title}</span>
+            <span
+              className="min-w-0 flex-1 truncate"
+              onMouseEnter={clipTitle(pr.title)}
+            >
+              {pr.title}
+            </span>
           </button>
         );
       })}
@@ -257,7 +262,6 @@ export function IssueDevelopment({
           <div
             key={key}
             className="relative flex min-w-0 items-start gap-1.5 text-xs text-muted-foreground"
-            title={key}
           >
             <span className="flex h-4 shrink-0 items-center">
               <GitBranchIcon className="size-3.5 shrink-0" />
@@ -265,8 +269,11 @@ export function IssueDevelopment({
             {/* Laid out as OtherRepoLink's text. The space doesn't show in a flex
                 row; it keeps the two parts apart in the row's text. */}
             <span className="flex min-w-0 flex-wrap gap-x-2">
-              <PathText path={b.repo} title={key} className="max-w-full" />{" "}
-              <span className="min-w-0 max-w-full truncate font-mono">
+              <PathText path={b.repo} className="max-w-full" />{" "}
+              <span
+                className="min-w-0 max-w-full truncate font-mono"
+                onMouseEnter={clipTitle(b.name)}
+              >
                 {b.name}
               </span>
             </span>
@@ -275,10 +282,14 @@ export function IssueDevelopment({
           <div
             key={key}
             className="flex items-center gap-1.5 text-xs text-muted-foreground"
-            title={b.name}
           >
             <GitBranchIcon className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 truncate font-mono">{b.name}</span>
+            <span
+              className="min-w-0 flex-1 truncate font-mono"
+              onMouseEnter={clipTitle(b.name)}
+            >
+              {b.name}
+            </span>
           </div>
         );
       })}

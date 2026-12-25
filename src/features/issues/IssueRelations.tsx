@@ -30,7 +30,7 @@ import {
   offlinePendingMessage,
   refreshFailed,
 } from "@/features/conversations/remote-section-state";
-import { clipTitleFromText } from "@/lib/clip-title";
+import { clipTitle, clipTitleFromText } from "@/lib/clip-title";
 import {
   type IssueWriteVars,
   pendingIssueWrite,
@@ -119,7 +119,7 @@ export function sectionReadReason(query: SectionRead, noun: string): string {
  *  skeleton the height of the one-line empty state, so the answer grows the
  *  section downward instead of popping a line in; the offline line for a read
  *  parked with nothing loaded; or the failure with Retry, so a reserved slot
- *  never sits loading forever. `noun` is plural and lowercase ("sub-issues"). */
+ *  never sits loading forever. `noun` is lowercase ("sub-issues"). */
 export function SectionReadLine({
   query,
   noun,
@@ -234,7 +234,7 @@ export function RelatedRow({
             type="button"
             onClick={() => onOpen(issue.number)}
             className="min-w-0 flex-1 cursor-pointer truncate text-left hover:underline"
-            title={`#${issue.number} ${issue.title}`}
+            onMouseEnter={clipTitle(`#${issue.number} ${issue.title}`)}
           >
             <span className="text-muted-foreground">#{issue.number}</span>{" "}
             {issue.title}
@@ -535,12 +535,14 @@ export function IssueSubIssues({
           type="button"
           onClick={() => open(parent.number)}
           className="flex w-full items-center gap-1.5 text-left text-xs text-muted-foreground hover:text-foreground"
-          title={`Parent: #${parent.number} ${parent.title}`}
         >
           <ArrowBendUpLeftIcon className="size-3.5 shrink-0" />
           <span className="shrink-0">Parent</span>
           <StateIcon state={parent.state} />
-          <span className="truncate">
+          <span
+            className="truncate"
+            onMouseEnter={clipTitle(`#${parent.number} ${parent.title}`)}
+          >
             #{parent.number} {parent.title}
           </span>
         </button>

@@ -1,4 +1,8 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   act,
@@ -19,6 +23,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { offlinePendingMessage } from "@/features/conversations/remote-section-state";
 import { IssueDevelopment } from "@/features/issues/IssueDevelopment";
 import {
   IssueRelationships,
@@ -124,7 +129,7 @@ const relationships = (lens: RemoteLens) => (
 const development = (lens: RemoteLens) => (
   <IssueDevelopment repoPath={REPO} number={3} issue={ISSUE} lens={lens} />
 );
-const gitlabRail = (url: string) => (
+const gitlabRail = (url: string, pickerDisabledReason?: string) => (
   <IssueSidebar
     repoPath={REPO}
     number={3}
@@ -139,6 +144,7 @@ const gitlabRail = (url: string) => (
     canLinkIssues
     remoteLabel="GitLab"
     lens="origin"
+    pickerDisabledReason={pickerDisabledReason}
   />
 );
 
@@ -334,9 +340,6 @@ describe("a row opens the item it names", () => {
   );
 });
 
-/** An other-repository row's reference and title, as its tooltip opens. */
-const plainTooltip = (list: List) =>
-  `${list === PARENT ? "Parent: " : ""}${OTHER}#${N} ${TITLE.other}`;
 /** The words a row's lead reads out before its reference. */
 const leadWords = (list: List) => {
   switch (list) {
@@ -360,18 +363,35 @@ const heard = (row: HTMLElement) => {
   return read.textContent?.replace(/ +/g, " ").trim();
 };
 
+const parts = (row: HTMLElement) => [
+  row,
+  ...row.querySelectorAll<HTMLElement>("*"),
+];
+/** Every tooltip in the row, its own and its parts'. */
+const titles = (row: HTMLElement) =>
+  parts(row).flatMap((el) => el.getAttribute("title") ?? []);
+/** The row's tooltips after the pointer crossed every part, none of it clipped. */
+const titlesAfterHover = (row: HTMLElement) => {
+  for (const el of parts(row)) fireEvent.mouseEnter(el);
+  return titles(row);
+};
+/** jsdom lays nothing out, so a cut-off element is one stubbed to read as such. */
+const clip = (el: Element) => {
+  Object.defineProperty(el, "scrollWidth", { value: 200 });
+  Object.defineProperty(el, "clientWidth", { value: 100 });
+};
+
 describe("a row says which repository it names", () => {
-  const OPENS = { github: "opens on GitHub", gitlab: "opens on GitLab" };
+  const OPENS = { github: "Open on GitHub", gitlab: "Open on GitLab" };
 
   it.each(LISTS.map(([name, list]) => [name, list] as const))(
     "another repository's row in %s",
     async (_, list) => {
       mount(list, ["other"]);
       const button = (await pressable("other")) as HTMLElement;
-      expect(button).toHaveAttribute(
-        "title",
-        `${plainTooltip(list)} (${OPENS[list.forge]})`,
-      );
+      expect(button).toHaveAttribute("title", OPENS[list.forge]);
+      expect(titles(button)).toEqual([OPENS[list.forge]]);
+      expect(titlesAfterHover(button)).toEqual([OPENS[list.forge]]);
       expect(button).toHaveAccessibleName(accessibleName(list));
       const icons = button.querySelectorAll("svg");
       expect(icons[icons.length - 1]).toHaveAttribute("aria-hidden", "true");
@@ -384,10 +404,8 @@ describe("a row says which repository it names", () => {
       mount(list, ["viewed"]);
       const button = (await pressable("viewed")) as HTMLElement;
       const bare = `#${N} ${TITLE.viewed}`;
-      expect(button).toHaveAttribute(
-        "title",
-        list === PARENT ? `Parent: ${bare}` : bare,
-      );
+      expect(titles(button)).toEqual([]);
+      expect(titlesAfterHover(button)).toEqual([]);
       // The parent and pull request rows are flex, which spaces their parts without
       // any text between them, so jsdom reads those two joined.
       const joined = (text: string | null) => text?.replaceAll(" ", "");
@@ -457,10 +475,19 @@ describe("two linked branches with one name", () => {
       }),
   });
 
+  /** The rows holding the shared name; a row is no control, just a div. */
+  const rows = () =>
+    screen
+      .queryAllByText(BRANCH)
+      .map((name) => name.closest("div") as HTMLElement);
+
   it.each(SIDES)("the %s repository's row", async (side) => {
     mount(branches(SIDES), SIDES);
-    const row = await screen.findByTitle(ROW[side]);
-    expect(heard(row)).toBe(ROW[side]);
+    await screen.findAllByText(BRANCH);
+    expect(rows().map(heard)).toEqual(SIDES.map((s) => ROW[s]));
+    const row = rows()[SIDES.indexOf(side)];
+    expect(titles(row)).toEqual([]);
+    expect(titlesAfterHover(row)).toEqual([]);
     expect(row.closest("button, a")).toBeNull();
     expect(row.querySelector("button, a")).toBeNull();
   });
@@ -468,14 +495,59 @@ describe("two linked branches with one name", () => {
   it.each(SIDES)("only the %s repository's stays", async (side) => {
     // A row leaves ahead of the pair, as for the pull requests above.
     mount(branches(SIDES, ["first"]), SIDES);
-    await screen.findByTitle("first");
+    await screen.findByText("first");
     branches([side]).seed([side]);
     await reread();
-    await waitFor(() => expect(screen.queryByTitle("first")).toBeNull());
-    const shown = SIDES.flatMap((s) =>
-      screen.queryAllByTitle(ROW[s]).map(() => s),
-    );
-    expect(shown).toEqual([side]);
+    await waitFor(() => expect(screen.queryByText("first")).toBeNull());
+    expect(rows().map(heard)).toEqual([ROW[side]]);
+  });
+
+  it.each(SIDES)("a cut-off name in the %s repository's row", async (side) => {
+    mount(branches([side]), [side]);
+    const name = await screen.findByText(BRANCH);
+    clip(name);
+    fireEvent.mouseEnter(name);
+    expect(titles(rows()[0])).toEqual([BRANCH]);
+  });
+
+  it("a cut-off repository", async () => {
+    mount(branches(["other"]), ["other"]);
+    await screen.findByText(BRANCH);
+    const shown = screen.getByText("octo");
+    clip(shown);
+    fireEvent.mouseEnter(shown);
+    expect(titles(rows()[0])).toEqual([OTHER]);
+  });
+});
+
+describe("a cut-off part of a row shows its own text on hover", () => {
+  const OTHERS = LISTS.map(([name, list]) => [name, list] as const);
+
+  it.each(OTHERS)("another repository's title in %s", async (_, list) => {
+    mount(list, ["other"]);
+    const title = await screen.findByText(TITLE.other);
+    clip(title);
+    fireEvent.mouseEnter(title);
+    expect(title).toHaveAttribute("title", TITLE.other);
+  });
+
+  it.each(OTHERS)("another repository's name in %s", async (_, list) => {
+    mount(list, ["other"]);
+    const button = (await pressable("other")) as HTMLElement;
+    const shown = screen.getByText("octo");
+    clip(shown);
+    fireEvent.mouseEnter(shown);
+    expect(titles(button)).toEqual([button.title, OTHER]);
+  });
+
+  it.each(OTHERS)("the viewed repository's row in %s", async (_, list) => {
+    mount(list, ["viewed"]);
+    const cut = await screen.findByText(TITLE.viewed, { exact: false });
+    clip(cut);
+    fireEvent.mouseEnter(cut);
+    // A pull request's number sits outside the part that shrinks.
+    const text = list.pr ? TITLE.viewed : `#${N} ${TITLE.viewed}`;
+    expect(cut).toHaveAttribute("title", text);
   });
 });
 
@@ -494,8 +566,12 @@ describe("a row the viewed forge can't vouch for is plain text", () => {
     mount({ ...list, ui }, ["other"], {
       forge: host && status({ provider: list.forge, host }),
     });
-    const text = await screen.findByTitle(plainTooltip(list));
+    const title = await screen.findByText(TITLE.other);
+    // The title sits in the wrapping text, which sits in the row.
+    const text = title.parentElement?.parentElement as HTMLElement;
     expect(heard(text)).toBe(accessibleName(list));
+    expect(titles(text)).toEqual([]);
+    expect(titlesAfterHover(text)).toEqual([]);
     expect(text.closest("button")).toBeNull();
     const before = useUiStore.getState();
     fireEvent.click(text);
@@ -618,5 +694,111 @@ describe("an Add picker hides only this repository's linked issues", () => {
     const candidate = screen.queryByRole("option", { name: /Candidate/ });
     if (side === "other") expect(candidate).toBeInTheDocument();
     else expect(candidate).toBeNull();
+  });
+});
+
+describe("GitLab related issues say what their read did", () => {
+  const FAILED = "Couldn't load related issues.";
+  const EMPTY = "No related issues.";
+  const mountLinks = (seed: () => void, reason?: string) =>
+    mount(
+      {
+        ...GITLAB_LINKS,
+        seed,
+        ui: () => gitlabRail("https://gitlab.com/acme/app/-/issues/3", reason),
+      },
+      [],
+    );
+  const fail = () =>
+    void vi.mocked(forgeGlIssueLinks).mockRejectedValue(new Error("down"));
+  const retryButton = () =>
+    screen.findByRole("button", { name: "Retry loading related issues" });
+  const addButton = () =>
+    screen.getByRole("button", { name: "Link a related issue" });
+  const expectAddHeld = (reason: string) => {
+    expect(addButton()).toHaveAttribute("aria-disabled", "true");
+    expect(addButton()).toHaveAccessibleDescription(reason);
+  };
+  const expectAddLive = () => {
+    expect(addButton()).not.toHaveAttribute("aria-disabled", "true");
+    expect(addButton()).toBeEnabled();
+  };
+
+  it("a failed read, then Retry", async () => {
+    mountLinks(fail);
+    const retry = await retryButton();
+    expect(retry.closest("p")).toHaveTextContent(FAILED);
+    expect(screen.queryByText(EMPTY)).toBeNull();
+    expectAddHeld(FAILED);
+
+    let answer = (): void => undefined;
+    vi.mocked(forgeGlIssueLinks).mockReturnValue(
+      new Promise((resolve) => {
+        answer = () => resolve([linkRow("viewed")]);
+      }),
+    );
+    act(() => retry.focus());
+    await userEvent.setup().keyboard("{Enter}");
+    await waitFor(() => expect(retry).not.toBeInTheDocument());
+    expectAddHeld("Loading related issues…");
+    const section = document.activeElement;
+    expect(section).not.toBe(document.body);
+    expect(section).toContainElement(screen.getByText("Related issues"));
+
+    answer();
+    await screen.findByText(TITLE.viewed, { exact: false });
+    expectAddLive();
+    expect(document.activeElement).toBe(section);
+  });
+
+  it("a loaded, empty list", async () => {
+    mountLinks(() => GITLAB_LINKS.seed([]));
+    await screen.findByText(EMPTY);
+    expectAddLive();
+  });
+
+  it("a refresh that fails keeps the loaded list", async () => {
+    mountLinks(() => GITLAB_LINKS.seed(["viewed"]));
+    await screen.findByText(TITLE.viewed, { exact: false });
+    fail();
+    // The forge status never answers here, so only the issue's reads run again.
+    const queryKey = ["repo", REPO, "issue"];
+    await act(async () => {
+      await client.refetchQueries({ queryKey });
+      // The query tells its components a task later; unrendered, any check passes.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(
+      client
+        .getQueryCache()
+        .findAll({ queryKey })
+        .map((q) => q.state.status),
+    ).toEqual(["error"]);
+    expect(
+      screen.getByText(TITLE.viewed, { exact: false }),
+    ).toBeInTheDocument();
+    expectAddLive();
+    expect(screen.queryByText(/Couldn't load/)).toBeNull();
+  });
+
+  it("a read parked offline", async () => {
+    onlineManager.setOnline(false);
+    try {
+      mountLinks(() => GITLAB_LINKS.seed([]));
+      const offline = offlinePendingMessage("related issues");
+      // Once in the section's line and once in Add's reason.
+      await waitFor(() => expect(screen.getAllByText(offline)).toHaveLength(2));
+      expect(screen.queryByText(EMPTY)).toBeNull();
+      expectAddHeld(offline);
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it("the viewer's own reason outranks the wait", async () => {
+    const access = "You can't edit this";
+    mountLinks(fail, access);
+    await retryButton();
+    expectAddHeld(access);
   });
 });
