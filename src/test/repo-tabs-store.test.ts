@@ -920,6 +920,26 @@ describe("healRepoTab", () => {
     expect(h.locks + h.sets + h.saves).toBe(0);
   });
 
+  it.each([
+    ["moves off", true],
+    ["stays at", false],
+  ])(
+    "%s a locked worktree, which stays listed, by whether its folder is gone",
+    async (_n, gone) => {
+      const atFeat = { identity: BARE, path: BARE_FEAT, name: "feat" };
+      const locked = { ...wt(BARE_FEAT), isLocked: true };
+      h.list.mockResolvedValue([bareRow(BARE), wt(BARE_MAIN), locked]);
+      if (gone) foldersGone();
+      seed([A, atFeat]);
+      const store = await fresh();
+      await store.healRepoTab(MAIN);
+      expect(h.validate.mock.calls).toEqual([[BARE_FEAT]]);
+      if (gone) await saved();
+      expect(store.getRepoTabs()).toEqual([A, gone ? HEALED : atFeat]);
+      expect(h.saves).toBe(gone ? 1 : 0);
+    },
+  );
+
   describe("whose folder the list doesn't name", () => {
     const CHECKOUT = "C:/repos/apart";
     const LINKED = { path: APART_WT, name: "apart-topic" };

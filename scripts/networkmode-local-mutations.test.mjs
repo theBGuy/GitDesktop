@@ -245,6 +245,7 @@ const NEUTRAL_CALLEES = [
   "gitSubmodules",
   // The submodule remove's local refusal reads, taken before its release.
   "certainSubmoduleRemoveAnswer",
+  "worktreeInsideRefusal",
   "isDirtyTreeRefusal",
   "literalPathspec",
   "invalidateRepoAfterWrite",

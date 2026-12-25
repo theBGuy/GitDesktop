@@ -11,7 +11,9 @@ import {
   gitSubmodules,
 } from "@/lib/git/api";
 import { useRemoveSubmodule } from "@/lib/git/queries";
+import { repoIdentityUnmemoized } from "@/lib/git/repo-identity";
 import type { SubmoduleChanges, SubmoduleRemoveOutcome } from "@/lib/git/types";
+import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
 import {
   forgetSpy,
   releaseHandle,
@@ -50,6 +52,15 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitSubmodules: vi.fn(async () => [{ path: SUB, status: "ok" }]),
   // No unmerged path, and a settled .gitmodules.
   gitStatus: vi.fn(async () => ({ entries: [] })),
+}));
+
+vi.mock("@/lib/git/worktree", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
+  listUserWorktrees: vi.fn(),
+}));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityUnmemoized: vi.fn(),
 }));
 
 // The repository path ends in a separator and the submodule sits at a nested
@@ -104,6 +115,27 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+const GIT_FOLDER = "C:/repo/.git/modules/libs/x";
+/** A row as git spells it, after the submodule's own. */
+const worktree = (
+  path: string,
+  over: Partial<UserWorktree> = {},
+): UserWorktree => ({
+  path,
+  branch: "feat",
+  head: HEAD_SHA,
+  isMain: false,
+  isDetached: false,
+  isLocked: false,
+  lockReason: "",
+  lastActivityMs: 1,
+  ...over,
+});
+const listed = (...rows: UserWorktree[]) =>
+  vi
+    .mocked(listUserWorktrees)
+    .mockResolvedValue([worktree("C:/repo/libs/x", { isMain: true }), ...rows]);
+
 function renderRemove() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -124,6 +156,8 @@ const ARGS = {
 beforeEach(() => {
   vi.mocked(releaseFolder).mockImplementation(async (f) => releaseHandle(f));
   vi.mocked(gitSubmoduleChanges).mockResolvedValue(changes());
+  listed();
+  vi.mocked(repoIdentityUnmemoized).mockReset().mockResolvedValue(GIT_FOLDER);
 });
 
 afterEach(() => {
@@ -401,5 +435,92 @@ describe("an unforced remove the gate is certain to refuse keeps the submodule's
     await renderRemove().current.mutateAsync(ARGS);
     expect(releaseFolder).not.toHaveBeenCalled();
     expect(forgetSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("a worktree inside the submodule's folder", () => {
+  const INSIDE = "C:/Repo/libs/x/wt/feat";
+  const REFUSAL = {
+    kind: "invalidArgument",
+    message:
+      "invalid argument: Can't remove the submodule while a worktree is inside its folder — remove the worktree at C:\\Repo\\libs\\x\\wt\\feat first.",
+  };
+
+  it.each([false, true])(
+    "refuses in the backend's words, stops nothing and never asks it (force %s)",
+    async (force) => {
+      listed(worktree("C:/elsewhere"), worktree(INSIDE));
+      vi.mocked(gitSubmoduleRemove).mockResolvedValue(outcome());
+      await expect(
+        renderRemove().current.mutateAsync({ ...ARGS, force }),
+      ).rejects.toEqual(REFUSAL);
+      expect(listUserWorktrees).toHaveBeenCalledExactlyOnceWith(FOLDER, {
+        prune: false,
+      });
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expect(gitSubmoduleRemove).not.toHaveBeenCalled();
+    },
+  );
+
+  it("waits behind the dirty answer of an unforced remove", async () => {
+    listed(worktree(INSIDE));
+    vi.mocked(gitSubmoduleChanges).mockResolvedValue(
+      changes({ filesTotal: 1 }),
+    );
+    const result = renderRemove();
+    await expect(result.current.mutateAsync(ARGS)).resolves.toEqual(
+      outcome({ refusedDirty: true }),
+    );
+    await expect(
+      result.current.mutateAsync({ ...ARGS, force: true }),
+    ).rejects.toEqual(REFUSAL);
+    expect(releaseFolder).not.toHaveBeenCalled();
+    expect(gitSubmoduleRemove).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, () => unknown]>([
+    ["elsewhere", () => listed(worktree("C:/worktrees/feat"))],
+    [
+      "beside it under a longer name",
+      () => listed(worktree("C:/repo/libs/x2")),
+    ],
+    ["at the folder itself", () => listed(worktree("C:/repo/libs/x"))],
+    [
+      "in its own .git folder",
+      () => listed(worktree("C:/repo/libs/x/.git/modules/y/wt")),
+    ],
+    [
+      "locked, its folder gone",
+      () => listed(worktree(INSIDE, { isLocked: true, lastActivityMs: null })),
+    ],
+    [
+      "replaced by another repository",
+      () => {
+        listed(worktree(INSIDE));
+        vi.mocked(repoIdentityUnmemoized).mockImplementation(async (p) =>
+          p === INSIDE ? `${INSIDE}/.git` : GIT_FOLDER,
+        );
+      },
+    ],
+    [
+      "whose repository can't be read",
+      () => {
+        listed(worktree(INSIDE));
+        vi.mocked(repoIdentityUnmemoized).mockRejectedValue(new Error("git"));
+      },
+    ],
+    [
+      "that no list tells of",
+      () => vi.mocked(listUserWorktrees).mockRejectedValue(new Error("git")),
+    ],
+  ])("doesn't refuse when it is %s", async (_n, arrange) => {
+    arrange();
+    vi.mocked(gitSubmoduleRemove).mockResolvedValue(outcome());
+    for (const force of [false, true])
+      await expect(
+        renderRemove().current.mutateAsync({ ...ARGS, force }),
+      ).resolves.toEqual(outcome());
+    expect(releaseFolder).toHaveBeenCalledTimes(2);
+    expect(gitSubmoduleRemove).toHaveBeenCalledTimes(2);
   });
 });

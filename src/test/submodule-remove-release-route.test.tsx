@@ -19,6 +19,7 @@ import type {
   SubmoduleChanges,
   SubmoduleRemoveOutcome,
 } from "@/lib/git/types";
+import { listUserWorktrees } from "@/lib/git/worktree";
 import { pty } from "./pty-boundary";
 import {
   closesOf,
@@ -55,6 +56,10 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitSubmodules: vi.fn(),
   gitSubmoduleChanges: vi.fn(),
   gitSubmoduleRemove: vi.fn(),
+}));
+vi.mock("@/lib/git/worktree", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
+  listUserWorktrees: vi.fn(async () => []),
 }));
 
 const ROOT = "C:/repos";
@@ -137,6 +142,19 @@ describe("the submodule remove over the real task store", () => {
     expect(gitSubmoduleRemove).not.toHaveBeenCalled();
     await expectStillRunningWithStop(run);
   });
+
+  it.each([false, true])(
+    "a worktree list that can't be read stops and removes as usual (force %s)",
+    async (force) => {
+      vi.mocked(listUserWorktrees).mockRejectedValueOnce(
+        new Error("git took too long"),
+      );
+      const run = await startTask("build", FOLDER);
+      await expect(removeSubmodule(force)).resolves.toBe(REMOVED);
+      expect(atRemove).toEqual(["exited"]);
+      expect(closesOf(run)).toBe(1);
+    },
+  );
 
   it("a stop that succeeds removes, then forgets the run, and lifts the hold", async () => {
     await startTask("build", FOLDER);
@@ -329,7 +347,7 @@ describe("the refusal is predicted in the backend's own check order", () => {
   });
 });
 
-describe("a forced remove always stops first", () => {
+describe("a forced remove with no worktree inside always stops first", () => {
   it.each<[string, () => void]>([
     [
       "a merge in progress",

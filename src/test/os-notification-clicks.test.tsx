@@ -232,6 +232,8 @@ const FIX = "C:/worktrees/beta-fix";
 const SIBLING = "C:/worktrees/beta-two";
 const SUB = "C:/super/sub";
 const SUB_ID = "C:/super/.git/modules/sub";
+const BARE_ID = "C:/repos/beta.git";
+const REMOVED = "C:/worktrees/removed";
 const st = () => useUiStore.getState();
 const NAVS = ["openPr", "openRun", "openAgentTab", "openRepoView"] as const;
 type Nav = (typeof NAVS)[number];
@@ -862,6 +864,52 @@ describe("a click opens the user's own folders", () => {
     expect(opened()).toEqual([BETA]);
   });
 
+  // A list asked in the Git folder names it first, bare or separate (measured, git 2.51.1).
+  it.each<[string, string, string, string[]]>([
+    ["a bare repository, a sibling listed", BARE_ID, REMOVED, [SIBLING]],
+    ["a bare repository, nothing listed", BARE_ID, REMOVED, []],
+    ["a separate Git folder", "C:/repos/apart.git", "C:/repos/apart", []],
+  ])(
+    "a live worktree of %s, whose tab's folder is gone",
+    async (_n, id, gone, listed) => {
+      const worktrees = [id, SIBLING, FIX];
+      for (const p of worktrees) disk[p] = { id, worktrees };
+      h.tabs = [tab(gone, id)];
+      list(...listed);
+      await mount();
+      forget();
+      await clicked(run(FIX, id));
+      expect(opened()).toEqual([FIX]);
+      expect(info).not.toHaveBeenCalled();
+      expect(askedOfGit("git_worktree_list_user")).toEqual([gone, id]);
+    },
+  );
+
+  it.each<[string, string, string, string]>([
+    ["an ordinary repository", BETA_ID, BETA, BETA],
+    ["a bare one whose tab's folder is there", BARE_ID, BARE_ID, SIBLING],
+  ])("a worktree of %s on its tab's list alone", async (_n, id, main, at) => {
+    const worktrees = [main, SIBLING, FIX];
+    for (const p of worktrees) disk[p] = { id, worktrees };
+    h.tabs = [tab(at, id)];
+    await mount();
+    forget();
+    await clicked(run(FIX, id));
+    expect(opened()).toEqual([FIX]);
+    expect(askedOfGit("git_worktree_list_user")).toEqual([at]);
+  });
+
+  it("the main checkout of a removed listed worktree, by the tab's Git folder", async () => {
+    const worktrees = [SUB, SIBLING];
+    for (const p of [...worktrees, SUB_ID]) disk[p] = { id: SUB_ID, worktrees };
+    disk[SUB_ID].root = SUB;
+    h.tabs = [tab("C:/super/before", SUB_ID)];
+    list(FIX);
+    await mount();
+    await clicked(run(FIX, SUB_ID));
+    expect(opened()).toEqual([SUB]);
+  });
+
   it("a folder whose tab is read after the app is ready", async () => {
     const gate = deferred<void>();
     h.tabsGate = gate.promise;
@@ -1058,7 +1106,39 @@ describe("a click for any other folder is refused, and git never sees it", () =>
     expect(asked).not.toContain(outer);
   });
 
-  it("a listed main checkout that can't be read says the checkout is gone", async () => {
+  describe("a listed folder of the click's own", () => {
+    const unreadable =
+      (at: string): Override =>
+      (cmd, path) =>
+        cmd === "validate_repo" && path === at
+          ? Promise.reject({ kind: "git", message: "dubious ownership" })
+          : null;
+
+    it.each([
+      ["that can't be read says it couldn't be checked", BETA, UNCHECKED],
+      ["that is gone says so, whatever else can't be read", SCREEN, GONE],
+    ])("%s", async (_n, at, sentence) => {
+      if (at !== BETA) delete disk[BETA];
+      list(BETA, SCREEN);
+      await mount();
+      await row();
+      overrideGit(unreadable(at));
+      await clicked(run(BETA, BETA_ID));
+      refused(sentence);
+    });
+
+    it("that can't be read gives way to a listed copy", async () => {
+      withWorktrees();
+      list(BETA, SIBLING);
+      await mount();
+      overrideGit(unreadable(BETA));
+      await clicked(run(BETA, BETA_ID));
+      expect(opened()).toEqual([SIBLING]);
+      expect(info).not.toHaveBeenCalled();
+    });
+  });
+
+  it("a listed main checkout whose folder isn't there says the checkout is gone", async () => {
     delete disk[BETA];
     list(BETA);
     await mount();

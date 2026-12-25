@@ -106,6 +106,9 @@ interface KnownFolders {
   /** Why nothing opened, should nothing be found. Asked last: `main` can spend the
    *  deadline. */
   unfound: () => keyof typeof NOT_FOUND;
+  /** Set by {@link resolveLiveTarget} when `folder` couldn't be read, which doesn't say
+   *  that it is gone. */
+  unread?: boolean;
 }
 
 /** What the worktree lists of the user's checkouts told about a click. */
@@ -185,6 +188,10 @@ async function findKnownFolders(
     ...tabs.map((t) => t.path),
     ...(list ?? []),
   ];
+  // Where a tab's repository is asked for its worktrees. Its Git folder comes last, for
+  // when the tab's folder is gone. The app stored that with the user's own tab, so it is
+  // no folder only the click names.
+  const askableOf = (tab: RepoTabEntry) => [tab.path, tab.identity];
   const identityOf = (path: string) =>
     withDeadline<string | null>(repoIdentityUnmemoized(path), deadline, null);
   // Whether nothing is at `path`, which an identity read leaves open for a folder deleted
@@ -339,7 +346,7 @@ async function findKnownFolders(
         if (superseded()) return null;
         const tab = holding(tabs);
         const found = await searchLists(
-          tab ? [tab.path] : everyCheckout(tabs, list),
+          tab ? askableOf(tab) : everyCheckout(tabs, list),
           false,
           null,
         );
@@ -361,7 +368,7 @@ async function findKnownFolders(
   // The repository's own checkout answers for all of its worktrees.
   const found = await searchLists(
     main !== null || tab !== undefined
-      ? [main, tab?.path]
+      ? [main, ...(tab ? askableOf(tab) : [])]
       : everyCheckout(tabs, list),
     true,
     main,
@@ -445,8 +452,14 @@ async function resolveLiveTarget(
   superseded: () => boolean,
   known?: KnownFolders,
 ): Promise<LiveTarget | null> {
-  const readRepo = async (path: string): Promise<RepoInfo | null> => {
-    const info = await validateRepo(path).catch(() => null);
+  const readRepo = async (
+    path: string,
+    onError?: (e: unknown) => void,
+  ): Promise<RepoInfo | null> => {
+    const info = await validateRepo(path).catch((e: unknown) => {
+      onError?.(e);
+      return null;
+    });
     if (known && info && normPath(info.root) !== normPath(path)) return null;
     return info;
   };
@@ -454,7 +467,13 @@ async function resolveLiveTarget(
   // existed carries none and can only take the captured path or be refused.
   const stamp = typeof n.repoId === "string" ? n.repoId : undefined;
   const folder = known ? known.folder : n.repoPath;
-  const captured = folder === null ? null : await readRepo(folder);
+  const captured =
+    folder === null
+      ? null
+      : await readRepo(folder, (e) => {
+          // `notARepo` is also the backend's answer for a folder that isn't there.
+          if (known) known.unread = !(isAppError(e) && e.kind === "notARepo");
+        });
   if (superseded()) return null;
   if (captured) {
     if (stamp === undefined) {
@@ -955,7 +974,8 @@ export function openNotification(
       }
       // Unread by design: the row is the retry affordance once the user has a
       // checkout of that repo open again.
-      toast.info(NOT_FOUND[known?.unfound() ?? "gone"](n.repoName));
+      const why = known?.unread ? "unchecked" : (known?.unfound() ?? "gone");
+      toast.info(NOT_FOUND[why](n.repoName));
       ended(true);
       return;
     }

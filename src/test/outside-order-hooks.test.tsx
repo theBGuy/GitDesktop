@@ -1092,6 +1092,34 @@ describe("a click that opens something, or is beaten, keeps the command it beat 
   });
 });
 
+describe("a clone handed its turn while a newer command is being taken", () => {
+  beforeEach(unlistGamma);
+
+  it("shows no dialog, and the newer command alone lands", async () => {
+    onClone.mockImplementation(() => openDialog());
+    await mount();
+    const [older, newer] = [later(), later()];
+    const listed = holdUnknown();
+    let clicksTaken = hold("os_notification_take_clicks");
+    await clicked(newer, unknown());
+    await typed(older, CLONE);
+    await clicksTaken();
+    // The clone waits for this click take once its own click is refused.
+    clicksTaken = hold("os_notification_take_clicks");
+    await clicked(later(), about(BETA, { target: undefined }));
+    await listed();
+    await waitFor(() => expect(info.mock.calls).toEqual([[UNKNOWN]]));
+    const commandTaken = hold("take_launch_request");
+    await typed(later(), { kind: "open", path: BETA });
+    await clicksTaken();
+    await commandTaken();
+    await flush();
+    expect(onClone).not.toHaveBeenCalled();
+    expect(repos()).toEqual([BETA]);
+    expect(info).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("a choice made in the app keeps the command ended", () => {
   beforeEach(unlistGamma);
 

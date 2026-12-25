@@ -448,8 +448,10 @@ async function folderGone(tab: RepoTabEntry): Promise<boolean> {
  *  linked worktree while the main checkout is known, or a folder that is gone. The list
  *  can't tell a folder is gone, since asked from a linked worktree it leaves out a
  *  separate Git folder's main checkout, so a folder it doesn't name is asked about
- *  itself; that also keeps such a tab from moving back off its main checkout. Reads no identity while no tab is listed, and the
- *  worktree list only for a landing outside the tab's own folder. Never rejects. */
+ *  itself; that also keeps such a tab from moving back off its main checkout. So is a
+ *  locked worktree, which the list names even once its folder is gone. Reads no identity
+ *  while no tab is listed, and the worktree list only for a landing outside the tab's own
+ *  folder. Never rejects. */
 export async function healRepoTab(repo: {
   path: string;
   name: string;
@@ -465,11 +467,13 @@ export async function healRepoTab(repo: {
     const worktrees = await entryWorktrees(repo.path);
     const main = worktrees.find((w) => w.isMain);
     if (!main) return;
-    const listed = worktrees.some((w) => normPath(w.path) === folder);
+    const listed = worktrees.find((w) => normPath(w.path) === folder);
     const atMainRow = normPath(main.path) === folder;
     const noMain = noMainCheckout(main, identity);
     if (!namesGitFolder(tab) && !(atMainRow && noMain)) {
-      const keeps = listed ? atMainRow || noMain : !(await folderGone(tab));
+      const keeps = listed
+        ? atMainRow || (noMain && !(listed.isLocked && (await folderGone(tab))))
+        : !(await folderGone(tab));
       if (keeps) return;
     }
     mutateVoid(healTab(entryFrom(repo, identity, worktrees), tab.path));

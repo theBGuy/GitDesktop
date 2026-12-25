@@ -1742,9 +1742,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   leave the tree clean. Git decides for a registered worktree (an unreadable
   list counts as one); for a path git doesn't list, or lists only as
   prunable, `remove_worktree`'s fallback deletes the folder itself
-  once git refuses. A forced removal always releases first, but the
-  dialog offers one only for the refusals its classifier reads (dirty,
-  locked), and git's submodule refusal is not among them. Every release
+  once git refuses. A forced removal always releases first, except a
+  submodule with a worktree listed inside its folder, which
+  `worktreeInsideRefusal` answers forced or not. The worktree dialog offers
+  Force only for the refusals its classifier reads (dirty, locked), and
+  git's submodule refusal is not among them. Every release
   first awaits the close of the terminals a previous page load left
   running (`closeLeftoverTerminals`, a success-only latch): while it fails, no
   start and no folder write runs. A task run's stop has one owner, `stopRun`

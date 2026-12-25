@@ -104,9 +104,10 @@ profile (\`~/.zshrc\` on a Mac), then open a new terminal.
 If GitDesktop is already running, its window takes the request. If a dialog is open
 there, a message asks you to close it and run the command again. If you also click a
 notification that takes you to a repository around the same time, whichever you did last
-decides what opens. If the notification's repository can't be opened, the command still
-goes ahead. The Linux .deb and .rpm packages already include the command. *Set up the
-terminal command* in the command palette goes straight to the setting.
+decides what opens. If the notification's repository can't be opened, a command run in
+the last 15 seconds still goes ahead. The Linux .deb and .rpm packages already include
+the command. *Set up the terminal command* in the command palette goes straight to the
+setting.
 
 GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
 another repository in the meantime, or another dialog is open, you stay there, and a
@@ -235,8 +236,8 @@ repository remembers (see *GitHub PRs*). Your tabs and their order are kept acro
 restarts, and after a restart each repository tab opens its repository on the first
 of your three sidebar tabs (see *Finding your way around*), in the checkout it last
 used, its lists back at the top and on those starting filters. The tab of a bare
-repository always opens the worktree it's named after. At launch nothing opens until you
-pick a tab.
+repository, or of one with a separate Git folder, always opens the folder it's named
+after. At launch nothing opens until you pick a tab.
 
 **What a tab you aren't on shows.** A tab you aren't on keeps watching its repository, in
 the checkout it would open in. A number shows how many files have changed there (staged,

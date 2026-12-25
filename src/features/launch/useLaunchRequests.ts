@@ -65,7 +65,8 @@ function take(announced: boolean) {
       if (pending !== null) {
         const replaced = waiting;
         waiting = { ...pending, typedAt: pending.askedAt, place };
-        // An invalid command opens nothing, so it outranks no other request.
+        // An invalid command opens nothing, so it outranks no click, but it replaces an
+        // older command still waiting.
         if (pending.request.kind !== "invalid") {
           current = waiting;
           noteOutsideRequest(pending.askedAt);
@@ -157,9 +158,10 @@ async function handOn(command: Waiting, { at, place, epoch }: SpentClick) {
   if (!canOpen || !isInTime || waiting !== null) forget(next);
   if (current !== next) return;
   waiting = next;
-  // A newer request still being taken would be beaten by a landing now.
-  await takesAnswered();
+  // A newer request still being taken would be beaten by a landing now. Launch takes
+  // last: each ends by waiting for the click takes, but not the other way round.
   await clickTakesAnswered();
+  await takesAnswered();
   for (const land of landings) land();
 }
 
