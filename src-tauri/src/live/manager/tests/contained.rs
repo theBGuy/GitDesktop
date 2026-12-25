@@ -2,12 +2,14 @@
 //! included, and no git of ours may run any of it.
 
 use super::again::{last_commit, tip};
+use super::cut_off::marked;
 use super::end::{asked, conflicts, diverge, folder_of, side_chat, unsaved, LEFT_CONFLICTS};
 use super::*;
 use crate::agent_sandbox::NEEDS_A_WORKTREE;
 use crate::git::container_worktree::{base_dir, is_container, unmark};
 use crate::git::worktree::BranchCleanup;
-use crate::live::contract::{ForkInput, RemovingBy};
+use crate::live::contract::{ForkInput, RemovingBy, ToldGone};
+use crate::live::ignored::Told;
 use crate::test_exec::write_executable;
 
 const HOOKS: [&str; 6] = [
@@ -425,6 +427,67 @@ async fn a_resume_deletes_no_ignored_file_of_a_contained_folder() {
         assert_eq!(rig.logged(&id).record.removing_since, None);
         inside.ran_nothing("a resume");
         rig.manager.discard(&id, None, None).await.unwrap();
+    }
+}
+
+/// A marked session without its link and its rules. Its git folder is on record, so nothing says
+/// that the link is gone. The path is that of an ignored file.
+async fn lacks_its_rules(inside: &Contained, by: RemovingBy) -> (String, PathBuf) {
+    let (id, folder) = inside.finished(async |_| ()).await;
+    marked(&inside.rig, &id, by).await;
+    let ignored = Path::new(&folder.path).join("x.log");
+    std::fs::write(&ignored, "mine\n").unwrap();
+    for name in [".git", ".gitignore"] {
+        std::fs::remove_file(ignored.with_file_name(name)).unwrap();
+    }
+    (id, ignored)
+}
+
+/// The answer of a user whom the page asked about x.log.
+async fn told_of_it(inside: &Contained, id: &str) -> Option<Told> {
+    let asked = inside.rig.manager.ignored(id).await.unwrap();
+    assert_eq!(asked.names, ["x.log"]);
+    Some(Told {
+        names: asked.names,
+        key: asked.key,
+    })
+}
+
+#[tokio::test]
+async fn a_keep_of_a_contained_folder_names_what_a_missing_gitignore_hid() {
+    let inside = Contained::new().await;
+    for by in [RemovingBy::Keep, RemovingBy::HalfGone] {
+        let (id, ignored) = lacks_its_rules(&inside, by).await;
+        let told = told_of_it(&inside, &id).await;
+        inside.rig.manager.keep(&id, false, told).await.unwrap();
+        assert!(!ignored.parent().unwrap().exists(), "{by:?}");
+        inside.ran_nothing("a keep");
+    }
+}
+
+#[tokio::test]
+async fn a_discard_of_a_contained_folder_goes_by_missing_rules_too() {
+    let inside = Contained::new().await;
+    for by in [RemovingBy::Keep, RemovingBy::HalfGone] {
+        let (id, ignored) = lacks_its_rules(&inside, by).await;
+        let discard = |ignored| {
+            let told = ToldGone {
+                nothing: false,
+                ignored,
+            };
+            inside.rig.manager.discard(&id, None, Some(told))
+        };
+        let of_none = Told {
+            names: Vec::new(),
+            key: String::new(),
+        };
+        let refused = discard(Some(of_none)).await;
+        assert!(ignored.exists(), "{by:?}: deleted unnamed");
+        assert_eq!(code(refused), AgentSessionRefusal::ChangedSince);
+        let told = told_of_it(&inside, &id).await;
+        discard(told).await.unwrap();
+        assert!(!ignored.parent().unwrap().exists(), "{by:?}");
+        inside.ran_nothing("a discard");
     }
 }
 

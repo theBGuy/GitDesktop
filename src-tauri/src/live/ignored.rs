@@ -199,7 +199,8 @@ fn is_object_file(at: &Path) -> bool {
     read.is_ok() && (start.is_empty() || start.contains(&0))
 }
 
-/// `was_begun`: see `is_the_sessions`. Of a folder that isn't the session's nothing is deleted.
+/// `was_begun`: see `is_the_sessions`; the rules of a missing `.gitignore` count then, since it
+/// can be what is gone. Of a folder that isn't the session's nothing is deleted.
 /// `limit` is for all of it: where git starts slowly, a call's own shorter one would end it early.
 pub(crate) async fn look(
     folder: Folder<'_>,
@@ -235,8 +236,7 @@ async fn look_in_rest(folder: Folder<'_>, limit: Duration) -> AppResult<Ignored>
     let whole = match asked.is_empty() {
         true => HashSet::new(),
         false => {
-            // Git finds the rules of a missing file only in the index. Over a tracked file it can
-            // say no then, and more is named.
+            // Git finds the rules of a missing file only in the index.
             let with_index = ["check-ignore", "-z", "--stdin"];
             let ask = if lacks_rules { &with_index[..] } else { &ASK };
             whole_of(shared, git.run_with(ask, &asked).await?)?
@@ -264,6 +264,11 @@ async fn look_for(folder: Folder<'_>, was_begun: bool, limit: Duration) -> AppRe
     let admin = resolve_git_admin_dir(Path::new(path));
     if !admin.is_some_and(|admin| admin.is_dir()) {
         return Err(not_linked());
+    }
+    // Here, so that the question to the user and every later check of the answer look alike. A
+    // container's folder comes here without its link too.
+    if was_begun {
+        return look_in_rest(folder, limit).await;
     }
     let mut found = listed_in(path, limit).await?;
     if !is_container(path) {
@@ -571,6 +576,16 @@ mod tests {
                 was_built: false,
             };
             look(folder, false, limit).await
+        }
+
+        async fn look_once_begun(&self) -> AppResult<Ignored> {
+            let folder = Folder {
+                repo_path: &self.repo.to_string_lossy(),
+                path: &self.wt.to_string_lossy(),
+                branch: BRANCH,
+                was_built: false,
+            };
+            look(folder, true, TEST_GIT_HANG_GUARD).await
         }
 
         async fn names(&self) -> Vec<String> {
@@ -972,6 +987,20 @@ mod tests {
                 assert_eq!(rig.names_at_rest().await, named, "{left}");
             }
         }
+    }
+
+    /// The missing file can be what the removal took.
+    #[tokio::test]
+    async fn once_a_removal_began_a_look_goes_by_missing_rules_too() {
+        let rig = Rig::new("*.local\n").await;
+        write(&rig.wt, "draft.local", "1");
+        std::fs::remove_file(rig.wt.join(".gitignore")).unwrap();
+        assert_eq!(rig.names().await, [""; 0]);
+        let looked = rig.look_once_begun().await.unwrap();
+        assert_eq!(looked.names, ["draft.local"]);
+        rig.unlist();
+        let refused = rig.look_once_begun().await.unwrap_err();
+        assert!(refused.to_string().contains("isn't linked"), "{refused}");
     }
 
     /// A rule that only this worktree knows. With git's place given it would be unknown.

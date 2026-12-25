@@ -55,10 +55,13 @@ impl Act {
         }
     }
 
+    /// For a session that has none when its folder goes.
     fn mark(self) -> RemovingBy {
         match self {
             Self::Keep => RemovingBy::Keep,
-            Self::Resume => RemovingBy::Resume,
+            // `RemovingBy::Resume` is for the build alone: a half written file counts as git's
+            // under it.
+            Self::Resume => RemovingBy::HalfGone,
         }
     }
 }
@@ -719,9 +722,8 @@ impl<O: Outside> Manager<O> {
 
     /// The mark for a session whose Keep, Resume or Discard failed over a folder that `was_adrift`,
     /// if it has none: git may work in there again although files are missing, and the next turn
-    /// would commit them as deleted. Under that of a Keep a Resume would delete ignored files
-    /// unseen.
-    async fn left_half_gone(
+    /// would commit them as deleted.
+    pub(super) async fn left_half_gone(
         &self,
         before: &SessionRecord,
         was_adrift: bool,
@@ -729,8 +731,9 @@ impl<O: Outside> Manager<O> {
         if !was_adrift || before.kept || before.removing_since.is_some() {
             return None;
         }
-        // No git works in one that still is, so no turn starts there. It can be another folder in
-        // the worktree's place, which a mark would make the session's for a Discard.
+        // One that still is, is as it was before, or `clear` marked it before its first file went.
+        // It can be another folder in the worktree's place, which a mark would make the session's
+        // for a Discard.
         if rest::is_adrift(&before.workspace.path) {
             return None;
         }
@@ -748,13 +751,13 @@ impl<O: Outside> Manager<O> {
         };
         // In doubt it is.
         let is_partly = Box::pin(is_partly).await.unwrap_or(true);
-        is_partly.then(|| self.mark(RemovingBy::Resume))
+        is_partly.then(|| self.mark(RemovingBy::HalfGone))
     }
 
-    /// Whether a session's folder is only the rest of one, with nothing in it that is anybody's:
-    /// what is missing a removal took, and the branch holds it. Refuses when something is. False =
-    /// the folder is whole, or nothing says that it isn't: neither the session's mark nor a
-    /// missing link, which older versions left without a mark.
+    /// Whether a session's folder is only the rest of one, with no edit in it: what is missing a
+    /// removal took, and the branch holds it. Refuses when there is one. False = the folder is
+    /// whole, or nothing says that it isn't: neither the session's mark nor a missing link, which
+    /// older versions left without a mark. In one git let go of `clear` looks at the ignored files.
     pub(super) async fn is_a_rest(&self, record: &SessionRecord, act: Act) -> AppResult<bool> {
         let folder = folder_of(record);
         let is_adrift = rest::is_adrift(folder.path);
@@ -778,10 +781,11 @@ impl<O: Outside> Manager<O> {
                 let verb = act.verb();
                 let on = refuse_off_session_branch(folder.path, folder.branch, verb).await;
                 let is_nobodys = edits.is_empty() && on.is_ok();
-                let is_marked = record.removing_since.is_some();
+                let by = record.removing_by;
+                let had_begun = record.removing_since.is_some() && by != Some(RemovingBy::HalfGone);
                 // One that fails is needed only where the missing files can't be put back.
                 let mut looked = Ok(Ignored::default());
-                if is_nobodys && is_marked {
+                if is_nobodys && had_begun {
                     looked = untold(record, act).await;
                     if looked.as_ref().is_ok_and(|left| left.names.is_empty()) {
                         return Ok(true);
@@ -795,7 +799,7 @@ impl<O: Outside> Manager<O> {
                     return Ok(false);
                 }
                 on?;
-                if is_nobodys && !is_marked {
+                if is_nobodys && !had_begun {
                     looked = untold(record, act).await;
                 }
                 let ignored = looked?;
@@ -830,17 +834,18 @@ impl<O: Outside> Manager<O> {
         let last_look = Box::pin(async move {
             // Listed before the look, so that nothing is deleted that it didn't see.
             let contents = Contents::of(folder.path).await?;
-            let is_free = match rest_of(folder).await? {
+            let rest = rest_of(folder).await?;
+            let is_partly = matches!(rest, Rest::Partly { .. });
+            if is_partly {
+                refuse_off_session_branch(folder.path, folder.branch, act.verb()).await?;
+            }
+            let is_free = match rest {
                 Rest::Nothing => true,
-                Rest::Loose { edits } => edits.is_empty(),
-                Rest::Partly { edits } => {
-                    refuse_off_session_branch(folder.path, folder.branch, act.verb()).await?;
-                    edits.is_empty()
-                }
+                Rest::Loose { edits } | Rest::Partly { edits } => edits.is_empty(),
                 Rest::Whole => false,
             };
             if let (true, Some(told)) = (is_free, told) {
-                let was_begun = record.removing_since.is_some();
+                let was_begun = record.removing_since.is_some() || is_partly;
                 let left = ignored::look(folder, was_begun, REMOVAL_WAITS).await?;
                 if !told.covers(&left) {
                     return Err(ignored_left(left.names, told));
@@ -851,8 +856,7 @@ impl<O: Outside> Manager<O> {
                 if !ignored.names.is_empty() {
                     return Err(resuming_would_delete(folder.path, &ignored, None));
                 }
-                // Last, since a refusal leaves everything there. Under a Resume's mark a file that
-                // was cut short counts as git's; the branch holds more of it than the folder.
+                // Last, since a refusal leaves everything there.
                 if record.removing_since.is_none() {
                     self.begins(handle, record, act.mark()).await?;
                 }
@@ -1352,9 +1356,13 @@ impl<O: Outside> Manager<O> {
 }
 
 /// How long a question waits for what git ignores. It is asked without the answer then.
+#[cfg(not(test))]
 const QUESTION_WAITS: Duration = Duration::from_secs(10);
+/// A test wants the answer however busy the machine is.
+#[cfg(test)]
+const QUESTION_WAITS: Duration = crate::git::runner::TEST_GIT_HANG_GUARD;
 
-/// The same inside a Keep or a Discard, which nobody waits for and which fails without the
+/// The same inside a Keep, Resume or Discard, which nobody waits for and which fails without the
 /// answer.
 const REMOVAL_WAITS: Duration = Duration::from_secs(60);
 
@@ -1382,10 +1390,10 @@ async fn is_clean(workspace: &Workspace, isolation: Isolation) -> bool {
 }
 
 /// The files git ignores that would go although the user was never told of them: a Resume asks
-/// about none, and only a Keep or a Discard that had begun did.
+/// about none, and only the mark of a Keep or a Discard says that one of these did.
 async fn untold(record: &SessionRecord, act: Act) -> AppResult<Ignored> {
-    let had_begun = record.removing_since.is_some();
-    let was_told = had_begun && record.removing_by != Some(RemovingBy::Resume);
+    let by = record.removing_by;
+    let was_told = matches!(by, Some(RemovingBy::Keep | RemovingBy::Discard));
     match act {
         Act::Resume if !was_told => ignored::look_at_rest(folder_of(record), REMOVAL_WAITS).await,
         _ => Ok(Ignored::default()),

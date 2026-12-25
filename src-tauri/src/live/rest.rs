@@ -5,7 +5,8 @@
 //! longer knows can hold the user's newest work. Such a folder is compared with the branch.
 //!
 //! What a look doesn't see:
-//! - files git ignores, unless the `.gitignore` that says so is new or gone too;
+//! - files git ignores, unless the `.gitignore` that says so is new. A missing one still counts
+//!   where the branch has it;
 //! - a name that only changed its letter case, where the file system ignores case;
 //! - edits in a file the user told git to take for unchanged, and with `core.ignoreStat` on in one
 //!   that the user's or the agent's own git wrote into the index;

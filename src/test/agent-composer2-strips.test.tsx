@@ -528,6 +528,10 @@ describe("a folder that is only partly there", () => {
     ],
     ["resume", "Resume stopped half way. Choose Resume again to finish."],
     [
+      "halfGone",
+      "This session's folder is only partly there. Choose Resume to restore it.",
+    ],
+    [
       "unknown",
       "This session's folder is only partly there. Choose Keep, Resume or Discard.",
     ],

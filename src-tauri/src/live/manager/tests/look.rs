@@ -12,6 +12,7 @@ use super::*;
 use crate::git::runner::acquire_repo_lock_unbounded;
 use crate::git::worktree::BranchCleanup;
 use crate::live::contract::{RemovingBy, ToldGone};
+use crate::live::ignored::Told;
 #[cfg(unix)]
 use crate::live::rest::tests::reads_all;
 
@@ -82,6 +83,10 @@ impl Case {
 
     fn is_marked(&self) -> bool {
         self.rig.logged(&self.id).record.removing_since.is_some()
+    }
+
+    fn mark(&self) -> Option<RemovingBy> {
+        self.rig.logged(&self.id).record.removing_by
     }
 
     /// Keep and Resume refuse over \`files\`, tell the user to move them and to nothing else,
@@ -1175,8 +1180,7 @@ async fn a_resume_that_a_held_file_stopped_deletes_no_later_ignored_file() {
     let program = held_open(&case.at("b.txt"));
     let refused = why(case.resume().await);
     assert!(refused.contains("couldn't be deleted"), "{refused}");
-    let by = case.rig.logged(&case.id).record.removing_by;
-    assert_eq!(by, Some(RemovingBy::Resume));
+    assert_eq!(case.mark(), Some(RemovingBy::HalfGone));
     drop(program);
     case.write("x.log", "mine\n");
     let words = over_ignored(&case, &["x.log"], 0);
@@ -1217,7 +1221,7 @@ async fn b_cant_be_written(case: &Case) -> PathBuf {
 
 /// A resume can't put `b.txt` back. It names what it would delete, and until another one is done
 /// no message starts a turn, which would commit the file as deleted.
-async fn stays_half_resumed(case: &Case, ignored: &[&str]) {
+async fn stays_half_gone(case: &Case, ignored: &[&str]) {
     for press in ["first", "second"] {
         let refused = why(case.resume().await);
         let failed = "\nGitDesktop couldn't put the missing files back: ";
@@ -1228,14 +1232,14 @@ async fn stays_half_resumed(case: &Case, ignored: &[&str]) {
             assert!(case.at(name).exists(), "the {press} one deleted {name}");
         }
         let sent = case.rig.send(&case.id, "Go on").await;
-        assert_eq!(why(sent), RESUME_AGAIN, "after the {press} one");
-        let by = case.rig.logged(&case.id).record.removing_by;
-        assert_eq!(by, Some(RemovingBy::Resume), "the {press} one");
+        assert_eq!(why(sent), PARTLY_THERE, "after the {press} one");
+        assert_eq!(case.mark(), Some(RemovingBy::HalfGone), "the {press} one");
         assert_eq!(leftovers(case), 0);
     }
 }
 
-const RESUME_AGAIN: &str = "Resume stopped half way. Choose Resume again to finish.";
+const PARTLY_THERE: &str =
+    "This session's folder is only partly there. Choose Resume to restore it.";
 
 /// Resumes, and goes on with a turn. No commit of the session deletes a file.
 async fn is_whole_after_a_resume(case: &Case, ignored: &[&str]) {
@@ -1260,13 +1264,13 @@ async fn a_resume_that_cant_make_the_folder_whole_deletes_no_ignored_file() {
     }
     case.delete(".git");
     case.delete("b.txt");
-    stays_half_resumed(&case, &ignored).await;
+    stays_half_gone(&case, &ignored).await;
     std::fs::remove_file(cause).unwrap();
     is_whole_after_a_resume(&case, &ignored).await;
 }
 
 #[tokio::test]
-async fn a_refused_keep_that_cant_make_the_folder_whole_is_a_resume_to_finish() {
+async fn a_refused_keep_that_cant_make_the_folder_whole_leaves_it_half_gone() {
     let case = Case::new().await;
     let cause = b_cant_be_written(&case).await;
     case.write("x.log", "mine\n");
@@ -1274,9 +1278,10 @@ async fn a_refused_keep_that_cant_make_the_folder_whole_is_a_resume_to_finish() 
     case.delete("b.txt");
     let kept = case.rig.manager.keep(&case.id, true, told_of_none()).await;
     assert_eq!(code(kept), AgentSessionRefusal::IgnoredLeft);
-    let record = case.rig.logged(&case.id).record;
-    assert_eq!(record.removing_by, Some(RemovingBy::Resume));
-    stays_half_resumed(&case, &["x.log"]).await;
+    assert_eq!(case.mark(), Some(RemovingBy::HalfGone));
+    let sent = case.rig.send(&case.id, "Go on").await;
+    assert_eq!(why(sent), PARTLY_THERE);
+    stays_half_gone(&case, &["x.log"]).await;
     std::fs::remove_file(cause).unwrap();
     is_whole_after_a_resume(&case, &["x.log"]).await;
 }
@@ -1363,10 +1368,9 @@ async fn a_look_that_fails_keeps_no_later_resume_from_making_the_folder_whole() 
     let mut said = Vec::new();
     for press in ["first", "second"] {
         said.push(why(case.resume().await));
-        let by = case.rig.logged(&case.id).record.removing_by;
-        assert_eq!(by, Some(RemovingBy::Resume), "the {press} one");
+        assert_eq!(case.mark(), Some(RemovingBy::HalfGone), "the {press} one");
         let sent = case.rig.send(&case.id, "Go on").await;
-        assert_eq!(why(sent), RESUME_AGAIN, "after the {press} one");
+        assert_eq!(why(sent), PARTLY_THERE, "after the {press} one");
         assert!(case.at("a.txt").exists() && denied.0.exists());
         assert!(!case.at("b.txt").exists());
     }
@@ -1384,7 +1388,7 @@ async fn a_look_that_fails_keeps_no_later_resume_from_making_the_folder_whole() 
 /// The repository was moved, repaired there with git and moved back, so the folder's link leads
 /// nowhere until the discard repairs it.
 #[tokio::test]
-async fn a_refused_discard_that_linked_a_half_gone_folder_leaves_a_resume_to_finish() {
+async fn a_refused_discard_that_linked_a_folder_marks_it_half_gone() {
     let case = Case::new().await;
     let away = case.rig.root.path().join("elsewhere");
     std::fs::rename(&case.rig.repo, &away).unwrap();
@@ -1401,14 +1405,15 @@ async fn a_refused_discard_that_linked_a_half_gone_folder_leaves_a_resume_to_fin
     let discarded = case.rig.manager.discard(&case.id, None, Some(told)).await;
     assert_eq!(code(discarded), AgentSessionRefusal::ChangedSince);
     assert!(!case.is_adrift() && !case.at("a.txt").exists());
+    assert_eq!(case.mark(), Some(RemovingBy::HalfGone));
     let sent = case.rig.send(&case.id, "Go on").await;
-    assert_eq!(why(sent), RESUME_AGAIN);
+    assert_eq!(why(sent), PARTLY_THERE);
     is_whole_after_a_resume(&case, &["x.log"]).await;
 }
 
 /// Whatever it refuses over.
 #[tokio::test]
-async fn a_refused_resume_over_an_edit_is_one_to_finish_too() {
+async fn a_refused_resume_over_an_edit_leaves_it_half_gone_too() {
     let case = Case::new().await;
     let cause = b_cant_be_written(&case).await;
     case.write("mine.txt", "mine\n");
@@ -1417,7 +1422,7 @@ async fn a_refused_resume_over_an_edit_is_one_to_finish_too() {
     let refused = why(case.resume().await);
     assert!(refused.starts_with("1 file in what is left"), "{refused}");
     let sent = case.rig.send(&case.id, "Go on").await;
-    assert_eq!(why(sent), RESUME_AGAIN);
+    assert_eq!(why(sent), PARTLY_THERE);
     std::fs::remove_file(cause).unwrap();
     case.resume().await.unwrap();
     assert_eq!(case.read("mine.txt").as_deref(), Some("mine\n"));
@@ -1426,8 +1431,8 @@ async fn a_refused_resume_over_an_edit_is_one_to_finish_too() {
 }
 
 /// As the page says it when it found no ignored file.
-fn told_of_none() -> Option<crate::live::ignored::Told> {
-    Some(crate::live::ignored::Told {
+fn told_of_none() -> Option<Told> {
+    Some(Told {
         names: Vec::new(),
         key: String::new(),
     })
@@ -1446,6 +1451,262 @@ async fn a_refused_keep_leaves_a_folder_whole_that_lost_its_link() {
     case.resume().await.unwrap();
     assert_eq!(case.read("x.log").as_deref(), Some("mine\n"));
     is_as_built(&case).await;
+}
+
+// ------------------------------------------------------------- a folder only a resume completes
+
+/// The answer of a user whom the page asked about `files`.
+async fn told_of(case: &Case, files: &[&str]) -> Option<Told> {
+    let asked = case.rig.manager.ignored(&case.id).await.unwrap();
+    assert_eq!(asked.names, files);
+    Some(Told {
+        names: asked.names,
+        key: asked.key,
+    })
+}
+
+/// A folder without its link, the rules that hide `x.log` and a file that can't be put back. The
+/// other answer is what keeps it from that.
+async fn without_its_rules() -> (Case, PathBuf) {
+    let case = Case::new().await;
+    let cause = b_cant_be_written(&case).await;
+    case.write("x.log", "mine\n");
+    for name in [".git", ".gitignore", "b.txt"] {
+        case.delete(name);
+    }
+    (case, cause)
+}
+
+/// The same after a resume that refused over `x.log`.
+async fn half_gone_without_its_rules() -> (Case, PathBuf) {
+    let (case, cause) = without_its_rules().await;
+    let refused = why(case.resume().await);
+    let named = over_ignored(&case, &["x.log"], 0);
+    assert!(refused.starts_with(&format!("{named}\n")), "{refused}");
+    (case, cause)
+}
+
+#[tokio::test]
+async fn the_question_names_what_a_missing_gitignore_hid() {
+    let (case, _) = half_gone_without_its_rules().await;
+    told_of(&case, &["x.log"]).await;
+    // As a Keep that had begun leaves it.
+    let case = Case::new().await;
+    marked(&case.rig, &case.id, RemovingBy::Keep).await;
+    case.write("x.log", "mine\n");
+    case.delete(".gitignore");
+    told_of(&case, &["x.log"]).await;
+}
+
+#[tokio::test]
+async fn a_keep_names_what_a_missing_gitignore_hid() {
+    for was_resumed in [false, true] {
+        let (case, _) = match was_resumed {
+            true => half_gone_without_its_rules().await,
+            false => without_its_rules().await,
+        };
+        let keep = |told| case.rig.manager.keep(&case.id, true, told);
+        let refused = keep(told_of_none()).await;
+        assert!(case.at("x.log").exists(), "resumed before: {was_resumed}");
+        assert!(refused.as_ref().is_err_and(is_ignored_left));
+        let refused = why(refused);
+        let words = "x.log is in this session's folder since you were asked.";
+        assert!(refused.starts_with(words), "{refused}");
+        assert!(case.at("a.txt").exists());
+        assert_eq!(case.mark(), Some(RemovingBy::HalfGone));
+        keep(told_of(&case, &["x.log"]).await).await.unwrap();
+        assert!(!Path::new(&case.folder.path).exists());
+        assert!(case.rig.logged(&case.id).record.kept);
+    }
+}
+
+fn is_ignored_left(error: &AppError) -> bool {
+    let left = AgentSessionRefusal::IgnoredLeft;
+    matches!(error, AppError::AgentSession { code, .. } if *code == left)
+}
+
+#[tokio::test]
+async fn a_discard_goes_by_the_rules_of_a_missing_gitignore_too() {
+    let (case, _) = half_gone_without_its_rules().await;
+    let discard = |ignored| {
+        let told = ToldGone {
+            nothing: false,
+            ignored,
+        };
+        case.rig.manager.discard(&case.id, None, Some(told))
+    };
+    let refused = discard(told_of_none()).await;
+    assert!(case.at("x.log").exists() && case.at("a.txt").exists());
+    assert_eq!(code(refused), AgentSessionRefusal::ChangedSince);
+    assert_eq!(case.mark(), Some(RemovingBy::HalfGone));
+    let told = told_of(&case, &["x.log"]).await;
+    let discarded = discard(told).await.unwrap();
+    assert_eq!(discarded, Some(BranchCleanup::Deleted.into()));
+    assert!(!Path::new(&case.folder.path).exists());
+}
+
+/// No removal had begun there, so it is a folder like any other once its files are back.
+#[tokio::test]
+async fn a_keep_makes_a_half_gone_folder_whole_first() {
+    let (case, cause) = half_gone_without_its_rules().await;
+    std::fs::remove_file(cause).unwrap();
+    let kept = case.rig.manager.keep(&case.id, true, told_of_none()).await;
+    assert_eq!(code(kept), AgentSessionRefusal::IgnoredLeft);
+    is_as_built(&case).await;
+    assert_eq!(case.read("x.log").as_deref(), Some("mine\n"));
+    let told = told_of(&case, &["x.log"]).await;
+    case.rig.manager.keep(&case.id, true, told).await.unwrap();
+    assert!(!Path::new(&case.folder.path).exists());
+    assert!(case.rig.logged(&case.id).record.kept);
+}
+
+/// What a resume says over the one file `name` that isn't on the branch.
+fn over_an_edit(case: &Case, name: &str) -> String {
+    let path = &case.folder.path;
+    format!("1 file in what is left of this session's folder ({path}) isn't on its branch, and resuming it would delete that file. Move it somewhere else, then try again.\n{name}")
+}
+
+/// Only a build that was cut off leaves the beginning of a file.
+#[tokio::test]
+async fn a_file_shortened_in_a_half_gone_folder_is_an_edit() {
+    let (case, _) = half_gone_without_its_rules().await;
+    case.delete("x.log");
+    case.unlist();
+    case.write("a.txt", "on");
+    let words = over_an_edit(&case, "a.txt");
+    refuses_to_resume(&case, &words, &["a.txt", "d/x.txt"]).await;
+    assert_eq!(case.read("a.txt").as_deref(), Some("on"));
+    assert_eq!(case.mark(), Some(RemovingBy::HalfGone));
+}
+
+/// The same after a resume that stopped while it deleted.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_file_shortened_after_a_held_one_stopped_a_resume_is_an_edit() {
+    let case = Case::new().await;
+    case.unlist();
+    let program = held_open(&case.at("b.txt"));
+    let refused = why(case.resume().await);
+    assert!(refused.contains("couldn't be deleted"), "{refused}");
+    drop(program);
+    case.write("b.txt", "ne");
+    let words = over_an_edit(&case, "b.txt");
+    refuses_to_resume(&case, &words, &["b.txt"]).await;
+    assert_eq!(case.read("b.txt").as_deref(), Some("ne"));
+    assert_eq!(case.mark(), Some(RemovingBy::HalfGone));
+}
+
+/// Only the build after it can leave half a file.
+#[tokio::test]
+async fn a_resume_marks_what_it_deletes_as_half_gone() {
+    let case = Case::new().await;
+    case.unlist();
+    case.resume().await.unwrap();
+    let log = std::fs::read_to_string(case.rig.dir(&case.id).join("log.jsonl")).unwrap();
+    let marks = log.split("\"removingBy\":").skip(1);
+    let marks: Vec<&str> = marks
+        .filter_map(|rest| rest.split([',', '}']).next())
+        .collect();
+    assert_eq!(marks, ["\"halfGone\"", "\"resume\"", "null"]);
+}
+
+/// Nothing says then that the user was told of the ignored files.
+#[tokio::test]
+async fn a_mark_without_a_known_cause_lets_no_resume_delete() {
+    for by in [None, Some(RemovingBy::Unknown)] {
+        for lets_go in [true, false] {
+            let case = Case::new().await;
+            let mark = SessionPatch {
+                removing_since: Some(Some(1)),
+                removing_by: Some(by),
+                ..SessionPatch::default()
+            };
+            let handle = case.rig.manager.handle(&case.id).await.unwrap();
+            handle.patch(mark).await.unwrap();
+            handle.shutdown().await;
+            case.write("x.log", "mine\n");
+            if lets_go {
+                case.unlist();
+                let words = over_ignored(&case, &["x.log"], 0);
+                refuses_to_resume(&case, &words, &["x.log", "a.txt", "b.txt"]).await;
+            } else {
+                case.delete("a.txt");
+                case.resume().await.unwrap();
+                assert_eq!(case.read("x.log").as_deref(), Some("mine\n"), "{by:?}");
+                is_as_built(&case).await;
+            }
+        }
+    }
+}
+
+/// Two looks that differ would refuse for ever.
+#[tokio::test]
+async fn a_removal_finds_the_ignored_files_the_question_named() {
+    for has_submodule in [false, true] {
+        for by in [RemovingBy::Resume, RemovingBy::HalfGone] {
+            let mut ignored = vec!["d/y.log", "x.log"];
+            let case = match has_submodule {
+                true => with_submodule().await,
+                false => Case::new().await,
+            };
+            if has_submodule {
+                let info = format!(".git/worktrees/{}/modules/sub/info", case.id);
+                let info = Path::new(&case.rig.repo).join(info);
+                std::fs::create_dir_all(&info).unwrap();
+                std::fs::write(info.join("exclude"), "*.log\n").unwrap();
+                ignored.push("sub/z.log");
+            }
+            marked(&case.rig, &case.id, by).await;
+            for name in &ignored {
+                case.write(name, "mine\n");
+            }
+            case.delete("b.txt");
+            let told = told_of(&case, &ignored).await;
+            let manager = &case.rig.manager;
+            if by == RemovingBy::Resume {
+                manager.keep(&case.id, true, told).await.unwrap();
+            } else {
+                let told = ToldGone {
+                    nothing: false,
+                    ignored: told,
+                };
+                manager.discard(&case.id, None, Some(told)).await.unwrap();
+            }
+            assert!(!Path::new(&case.folder.path).exists());
+        }
+    }
+}
+
+/// The record a Keep or a Resume began with can be older than what it logged itself.
+#[tokio::test]
+async fn a_mark_that_is_in_the_log_already_stays() {
+    let case = Case::new().await;
+    let before = case.rig.logged(&case.id).record;
+    case.delete("a.txt");
+    let left = async || {
+        let patch = case.rig.manager.left_half_gone(&before, true).await;
+        patch.map(|patch| patch.removing_by.flatten())
+    };
+    assert_eq!(left().await, Some(Some(RemovingBy::HalfGone)));
+    marked(&case.rig, &case.id, RemovingBy::Keep).await;
+    assert_eq!(left().await, None);
+}
+
+#[tokio::test]
+async fn a_folder_git_cant_look_at_counts_as_half_gone() {
+    let case = Case::new().await;
+    let before = case.rig.logged(&case.id).record;
+    let is_marked = async || {
+        let patch = case.rig.manager.left_half_gone(&before, true).await;
+        patch.is_some()
+    };
+    assert!(!is_marked().await, "it is whole");
+    let config = Path::new(&case.rig.repo).join(".git/config");
+    let works = std::fs::read(&config).unwrap();
+    std::fs::write(&config, "[broken\n").unwrap();
+    let in_doubt = is_marked().await;
+    std::fs::write(&config, works).unwrap();
+    assert!(in_doubt);
 }
 
 /// One that comes between two of these would be deleted without having been seen, or a refusal
