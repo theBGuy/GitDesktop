@@ -14,8 +14,8 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
   }
 
   componentDidCatch(error: Error): void {
-    // Runs before React re-dispatches the same error to window.onerror, so this
-    // (fatal) report registers the error and the global handler skips it.
+    // The first report of an error object wins, so one that later reaches another
+    // reporter (a window listener, a catch) stays counted once, as fatal.
     trackCaughtError(error, true);
   }
 

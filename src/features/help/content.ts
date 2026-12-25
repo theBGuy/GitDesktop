@@ -886,15 +886,34 @@ the last list up, with a line above it saying it couldn't refresh.
   file is detected wrong (or turn highlighting off). A narrow pane drops the override's
   button from the toolbar; *Change diff language…* in the command palette (palette-only
   by default — bind a key in **Settings → Keyboard**) still opens the picker.
-- **Image diffs** render side by side, each side captioned with its pixel dimensions and
-  file size; a file too large to decode safely shows a **Too large to preview** pane
-  instead, with the file's size when it's known. A side that couldn't be read says why, with
-  **Retry** when reading it again could help. Click a rendered side, or Tab to it and
-  press Enter, to open it fullscreen: the image over a dimmed backdrop, its label and pixel
-  dimensions along the bottom, and a **Fit** / **100%** toggle. In **Fit** view ← and → move
-  between the old and new sides; at **100%** the arrow keys pan the zoomed image, and
-  Esc closes either way. The **SVG** preview above a text diff and the image diffs
-  inside the stashes dialog open the same viewer.
+- **Image diffs** caption each version with its pixel dimensions and file size, and show
+  the two side by side until you pick another view (below). A file too large to decode
+  safely shows a **Too large to preview** pane instead, with the file's size when it's
+  known. A side that couldn't be read says why, with **Retry** when reading it again could
+  help. In **Side by side**, or when only one version is drawn, click an image, or
+  {{key:tab}} to it and press {{key:enter}}, to open it fullscreen: the image over a
+  dimmed backdrop, with gray squares behind any see-through part, its label and pixel
+  dimensions along the bottom, and a **Fit** / **100%** toggle. In **Fit** view
+  {{key:left}} and {{key:right}} move between the old and new sides; at **100%** the arrow
+  keys pan the zoomed image, and {{key:escape}} closes either way. The **SVG** preview
+  above a text diff and the image diffs inside the stashes dialog open the same viewer.
+- **Image views** — when both the old and the new version of an image are drawn, a
+  switcher above them offers four ways to compare: **Side by side**, **Swipe**,
+  **Onion skin** and **Difference**. The last three lay both versions in one frame at the
+  same scale with their top-left corners together, so a change of size shows too.
+  **Swipe** puts the old version to the left of a line and the new one to the right; drag
+  anywhere on the image, or use the slider under it, to move the line. **Onion skin** lays
+  the new version over the old, and its slider sets how much of the new one shows.
+  **Difference** turns whatever is the same in both black, so what changed stands out.
+  Each slider starts in the middle and takes the arrow keys, {{key:home}} and
+  {{key:end}}. The switcher is one {{key:tab}} stop, and the arrow keys change the view at
+  once. The view you pick is remembered for every image diff, the SVG preview above a text
+  diff included. Run *Switch image view* from the command palette
+  ({{kbd:command-palette}}) to step to the next view while the switcher is on screen. To
+  use it in a dialog such as **View stashes**, where the palette can't open, assign it a
+  key binding in **Settings → Keyboard** (it has none by default). An added or deleted
+  image has no switcher, and neither does a pair with a side that's too large to preview,
+  couldn't be read or has no picture to show.
 - **Other binary files** show their size change under the binary-file notice, such as
   *1.2 MB → 725 KB · 486 KB smaller (−40%)*, or *Deleted file · 900 KB* for a removed one.
   When two different sizes round to the same figure, the line gives exact byte counts.
@@ -1230,6 +1249,19 @@ loaded list.
 - **Create a branch** or **create a tag** at a commit, **check out** a commit (it asks
   first and explains the detached HEAD you land in), or copy
   its SHA.
+- **View on GitHub** (or **GitLab**, or **Bitbucket**) opens the commit's page in your
+  browser, one commit at a time. When several remotes have the commit, it opens on the
+  first of these with a web page: the remote your current branch tracks, \`origin\`, then
+  the others; the item names that host. It's held, with the reason on its label, until
+  the remotes have been checked (**checking…**), when that check failed (**couldn't check
+  the remotes**), when none of your remotes had the commit at your last fetch or push
+  (**not on your remotes**), and when GitDesktop can't tell the remote's web address
+  (**no web page for _remote_**). An item that already opens stays usable while the
+  remotes are checked again, unless a remote that comes first turns up and isn't
+  checked yet. The item is there whenever the ⋮ menu has its own **View on …** item.
+  *View commit on GitHub/GitLab/Bitbucket* in the command palette (palette-only by
+  default; bind a key in Settings) opens the page of the commit you're viewing in
+  **History**, **Compare** or a local pull request, or says why it can't.
 
 The commit detail view stays on screen if a background refresh fails, with a line saying it
 couldn't refresh and a **Retry**. A commit that fails to load says why and offers **Retry**.
@@ -1237,11 +1269,13 @@ couldn't refresh and a **Retry**. A commit that fails to load says why and offer
 ## Commit comments
 
 When the repo is connected to **GitHub**, **GitLab**, or **Bitbucket** and the commit is
-**pushed**, opening it shows a **comments pane** below the diff: a **whole-commit composer**
-plus its thread, and **clickable line numbers** on the diff — click or drag a range to anchor
-a comment to those lines (create / edit / delete your own). An **unpushed** commit shows a
-push hint instead, and a local-only repo shows no comment pane at all. If the app can't
-check whether the commit is on the remote, it says so and offers **Retry**.
+**pushed**, opening it shows a **comments pane** below the diff: a **whole-commit
+composer** plus its thread. You can also comment **on the diff's lines**: point at one and
+click its **+**, or drag across the line numbers first for a range (create / edit / delete
+your own). A range stays a range on **GitLab**; **GitHub** and **Bitbucket** anchor it to
+a single line, and the composer says so. An **unpushed** commit shows a push hint instead,
+and a local-only repo shows no comment pane at all. If the app can't check whether the
+commit is on the remote, it says so and offers **Retry**.
 
 ## Exploring a file's past
 
@@ -1254,6 +1288,22 @@ check whether the commit is on the remote, it says so and offers **Retry**.
 list (in **History**, or a PR's **Commits** tab), in a PR's **Files** tab, or in a
 **Compare** / local-PR file list. On those historical surfaces **Blame** is pinned at
 that commit or branch — you see the file *as of* that revision, not your working copy.
+
+In a commit, **Compare** or a pull request, the same menu copies the file's path, as
+**Copy file path** (the full path in the folder you have open) or **Copy relative file
+path**. When the diff belongs to the branch you have checked out, the menu also has an
+**In your working tree** group: **Show in Explorer**, **Open in _your editor_** (once
+you've set an external editor in **Settings**) and **Open with default program** (a file
+your system would run instead is refused). These act on the file as it is on disk now,
+not on the version in the diff. The group shows for a commit opened from **History** or
+**Compare** when that commit is in the history you have checked out, for **All changes**
+in **Compare**, and for a pull request, its commits included, while its branch is checked
+out here. If nothing is at that path now, and it isn't inside a linked folder, the group
+reads **Not in your working tree** and its items are held. For a folder, such as a
+submodule, or a link, it has only **Show in Explorer**. Choosing an item checks the path
+again first: if the file has gone, a short message says so, and if the check fails, or the
+path is inside a linked folder, nothing opens and the error is shown.
+
 The **Blame file…** command (from the command palette) opens a fuzzy picker of every
 tracked file and blames the one you choose as it is now.
 
@@ -1438,6 +1488,15 @@ the branch has one more open request; the palette action opens the one shown.
   that update offer is withheld, since a promotion branch takes its changes through
   promotions; the reason rides the menu item's label, and its own **Update from
   _origin/…_** is unaffected.
+- **View on GitHub** (or **GitLab**, or **Bitbucket**) in a branch's context menu opens
+  the branch's page in your browser, on the remote it tracks and under the name it has
+  there. A branch in the **Remote** section opens on its own remote. When there's no page
+  to open, the item is held and its label says why: the branch is **not published**, was
+  **deleted on the remote**, or has **no remote branch** because it tracks something else,
+  such as another local branch. As on a commit's menu, it can also say **checking…**,
+  **couldn't check the remotes** or **no web page for _remote_**. *View current branch
+  on GitHub/GitLab/Bitbucket* in the command palette (palette-only by default; bind a key
+  in Settings) opens the page of the branch you're on, or says why it can't.
 - **Change base…** — from the switcher's menu or the command palette — rebases the current
   branch onto a *different* branch, for the "I branched off the wrong one" case: pick the
   branch you meant to base on and the branch you actually did, and only your branch's own
@@ -1667,6 +1726,17 @@ or while the picked branch, or its remote, is gone. **Create local PR…** is of
 against a local branch. On a GitHub fork with no \`upstream\` remote, the **Remote** group
 starts with an **Add upstream remote** row, which adds the remote and fetches it.
 
+The icon button to the right of your branch's name, **Compare on GitHub** (or **GitLab**,
+or **Bitbucket**), opens the same comparison in your browser: what the current branch adds
+to the picked one, with both as they are on the remote, so commits you haven't pushed
+aren't in it. The button is held, with the reason on hover, until you pick a branch and
+the remotes have been checked; when either branch isn't on a remote (never published,
+deleted there, or tracking something else, such as another local branch); when the two
+are on different remotes, or are the same branch on one remote; and when GitDesktop can't
+check the branches or remotes, or can't tell the remote's web address. *Compare on
+GitHub/GitLab/Bitbucket* in the command palette (palette-only by default; bind a key in
+Settings) does the same, and is listed while the button can be pressed.
+
 The diff stays on screen if a background refresh fails, with a line saying it couldn't
 refresh and a **Retry**. One that fails to load says why and offers **Retry**.
 
@@ -1674,10 +1744,11 @@ A commit that carries tags shows them as chips beside its subject in the ahead a
 lists: the first two by name, then a **+N** whose hover text names them all.
 
 {{Secondaryclick}} any commit in the ahead or behind list for **Checkout commit**,
-**Cherry-pick commit**, **Create branch from commit…**, **Create tag…**, and **Copy SHA**.
-Commits in the ahead list (the ones on your branch) also offer **Revert changes in
-commit**. On a merge commit, both Revert and Cherry-pick first ask which parent counts
-as the mainline.
+**Cherry-pick commit**, **Create branch from commit…**, **Create tag…**, **Copy SHA**,
+and **View on GitHub** (or **GitLab**, or **Bitbucket**), which opens the commit's page
+in your browser (see *Commit actions* in *History & git operations*). Commits in the
+ahead list (the ones on your branch) also offer **Revert changes in commit**. On a merge
+commit, both Revert and Cherry-pick first ask which parent counts as the mainline.
 
 ## Branch rules
 
@@ -2306,11 +2377,13 @@ into one **pushed N commits** row that expands to the commits (arrow-navigable),
 commit's short SHA is clickable — it jumps to that commit's detail. On GitHub, events show
 up as calm one-line entries: force-pushes, label added/removed, review requested, marked
 ready for review, converted to draft, closed, reopened, merged, renamed, assigned/unassigned,
-milestone added/removed, cross-referenced, issue linked/unlinked, and locked/unlocked. An
-**approval or changes-request that predates a later push is flagged stale** (**stale · N
-commits since**), so an out-of-date verdict never reads as current. The feed works for
-**GitLab MRs**, **Bitbucket PRs**, and **local PRs** too — see their sections below for the
-events each one reports.
+milestone added/removed, cross-referenced, issue linked/unlinked, and locked/unlocked. A
+row that names a pull request or issue in this repository jumps to it; one in another
+GitHub repository, and every one under the **Upstream** lens, opens on GitHub in your
+browser. An **approval or changes-request that predates a later push is flagged stale**
+(**stale · N commits since**), so an out-of-date verdict never reads as current. The feed
+works for **GitLab MRs**, **Bitbucket PRs**, and **local PRs** too — see their sections
+below for the events each one reports.
 A locked conversation shows a **locked** badge in the header, with GitHub's lock reason
 when it gives one. When GitHub or GitLab won't take a comment from you, the comment box
 and reactions turn read-only and the disabled button says why. With the box open, the
@@ -2431,32 +2504,34 @@ A line comment on a commit's diff (in **History** or a pull request's **Commits*
 review comment on a pull request's **Files** tab, a Bitbucket pull request task and a Jira
 worklog edit ask on {{key:escape}} or **Cancel**; editing a comment you've posted or a
 pending review comment, a reply in a review thread or a discussion{{ai}}, and a trim of a
-previous AI review{{/ai}} ask on **Cancel**. Choosing another task's **Edit…** or another
-comment's **Reply**{{ai}}, opening another previous review over a trim, or pressing **Set
-up AI to generate** in the task dialog{{/ai}} while one holds unsaved text asks too, and
-after **Discard** it goes on to what you chose. Text a dialog fills in for you when it
-opens (a plan, a duplicate, the item's current title and description, a suggested commit
-message) doesn't count, and neither do picks on their own (labels, branches, a category, a
-status or dates, a review verdict, a task's interpreter). Closing doesn't ask while the
-dialog's own create is still sending, in the dialogs that create a pull request, merge
-request, local pull request, issue or Jira issue (the Jira issue dialog does ask if the
-repository's Jira link changed while it was sending), or while an issue's, pull request's
-or merge request's **Edit** dialog (not a local one's) is still saving; its text is
-read-only meanwhile. The merge dialog doesn't ask while its merge runs either: a merge
-that fails keeps your message for the same merge method. A pull request task, a worklog
-edit{{ai}}, a review trim{{/ai}} and a discussion reply hold **Cancel** while their
-own save or post is running. Where closing asks during the dialog's own send,
-the prompt says the send carries on. If a create or save fails after the dialog closed
-without asking, your draft comes back to retry when you next open the dialog you started
-it in within the same repository. That holds in those create dialogs (for a Jira issue,
-while the repository is still linked to the same Jira site and project), when creating a
-local issue, when creating a release for the same tag, and in the same item's **Edit**
-dialog (not a local one's). An open that hands the dialog new content (a duplicate, or the
-draft of a plan, a to-do or a session) shows that content instead. Opening **Compare**'s
-pull request or merge request dialog over a kept draft keeps its title and description and
-gives it the comparison's target and base branch, except while its create is still
-sending, when it keeps the branches it sent; a local pull request opened for named
-branches starts over on them{{ai}}, unless a generated draft waits there{{/ai}}.
+previous AI review{{/ai}} ask on **Cancel**. Choosing another task's **Edit…**, another
+comment's **Reply** or, on a commit's or pull request's diff, a **+** that starts
+another line comment{{ai}}, opening another previous review over a trim, or
+pressing **Set up AI to generate** in the task dialog{{/ai}} while one holds
+unsaved text asks too, and after **Discard** it goes on to what you chose. Text a
+dialog fills in for you when it opens (a plan, a duplicate, the item's current
+title and description, a suggested commit message) doesn't count, and neither do
+picks on their own (labels, branches, a category, a status or dates, a review
+verdict, a task's interpreter). Closing doesn't ask while the dialog's own create is
+still sending, in the dialogs that create a pull request, merge request, local pull
+request, issue or Jira issue (the Jira issue dialog does ask if the repository's Jira
+link changed while it was sending), or while an issue's, pull request's or merge
+request's **Edit** dialog (not a local one's) is still saving; its text is read-only
+meanwhile. The merge dialog doesn't ask while its merge runs either: a merge that fails
+keeps your message for the same merge method. A pull request task, a worklog edit{{ai}},
+a review trim{{/ai}} and a discussion reply hold **Cancel** while their own save or post
+is running. Where closing asks during the dialog's own send, the prompt says the send
+carries on. If a create or save fails after the dialog closed without asking, your draft
+comes back to retry when you next open the dialog you started it in within the same
+repository. That holds in those create dialogs (for a Jira issue, while the repository
+is still linked to the same Jira site and project), when creating a local issue, when
+creating a release for the same tag, and in the same item's **Edit** dialog (not a local
+one's). An open that hands the dialog new content (a duplicate, or the draft of a plan,
+a to-do or a session) shows that content instead. Opening **Compare**'s pull request or
+merge request dialog over a kept draft keeps its title and description and gives it the
+comparison's target and base branch, except while its create is still sending, when it
+keeps the branches it sent; a local pull request opened for named branches starts over
+on them{{ai}}, unless a generated draft waits there{{/ai}}.
 
 On **GitHub** and **GitLab**, images go in the comment box of a pull request, merge
 request or issue, in the description of a new pull request or issue (a sub-issue created
@@ -2533,11 +2608,11 @@ section with an anchor of its own.
 
 Images in a rendered body open fullscreen too. Click a screenshot in a description,
 comment, or discussion (or Tab to it and press Enter) and it fills the window over a
-dimmed backdrop, with its name and pixel dimensions along the bottom, a **Fit** /
-**100%** toggle, and **Open in browser** for an image the body loaded from the web.
-In **Fit** view ← and → step through the other images in the same body; at **100%**
-the arrow keys pan the zoomed image, and Esc closes the viewer. A linked image still
-follows its link, and badges and icons stay put.
+dimmed backdrop, with gray squares behind any see-through part, its name and pixel
+dimensions along the bottom, a **Fit** / **100%** toggle, and **Open in browser** for an
+image the body loaded from the web. In **Fit** view ← and → step through the other
+images in the same body; at **100%** the arrow keys pan the zoomed image, and Esc closes
+the viewer. A linked image still follows its link, and badges and icons stay put.
 
 ## Conflicts with the base branch
 
@@ -2780,11 +2855,15 @@ the proposed replacement (a labeled block of just the replacement where the orig
 can't be recovered). That block gets an **Apply** button on **GitHub, GitLab, and
 Bitbucket** PRs alike — GitDesktop's
 local answer to GitHub's *Commit suggestion* (which has no public API): it writes the
-change straight to your **working tree**, first verifying the target lines still match what
-the reviewer saw (it refuses honestly if the file has drifted) and preserving the file's
-line endings and BOM. It **stages** the file only when it had no other local changes;
-otherwise it applies unstaged and tells you why. Apply is disabled with an explanation when
-the thread is **outdated** or a branch other than the PR's head is checked out. In the
+change straight to your **working tree**, first verifying that you haven't switched
+branches and that the target lines still match what the reviewer saw (it refuses if the
+file has drifted), and preserving the file's line endings and BOM. It **stages** the file
+only when it had no other local changes; otherwise it applies unstaged and tells you why.
+Apply is disabled with an explanation when the thread is **outdated**, when a branch other
+than the PR's head is checked out, when you're on a branch of your own on \`origin\` that
+only shares the PR's branch name, or when GitDesktop couldn't check whose branch it is. A
+fork's pull request checked out as \`owner/branch\` counts as the head on GitHub and
+Bitbucket; a fork's merge request checked out from GitLab counts as another branch. In the
 **Files** tab, the same threads are anchored **under their exact line** in the diff (both
 unified and split), so you read each comment next to the code it's about; outdated or
 unanchored threads stay in the Conversation tab instead. From either place you can
@@ -2795,11 +2874,13 @@ diff excerpt, and every reply — as Markdown.
 
 ## Compose your own review
 
-In the **Files** tab, **click a line number**, or **drag across a range** of them, to
-open an inline composer right under the diff. A dragged range lands as a **real multi-line
-anchor** on **GitHub and GitLab**; **Bitbucket** anchors at the last line, and the composer
-says so. Clicking the **+** on **any line** of a drag (not just its last) reopens the same
-range. From there you can:
+In the **Files** tab, point at a line and click its **+** to open an inline composer under
+that line. To comment on a **range**, **drag across the line numbers** first, then click
+the **+** on **any line** of the range. A range lands as a **real multi-line anchor**
+on **GitHub and GitLab**; **Bitbucket** anchors at the last line, and the composer says
+so. The **+** on the line of a comment you're already writing leaves that comment as it
+is, and a **+** that would start another one asks before discarding what you've typed.
+From the composer you can:
 
 - **Add single comment** — post one line comment immediately (it appears in the thread
   right away).
@@ -2867,11 +2948,17 @@ A PR's **Commits** tab is arrow-navigable — **↑ / ↓** to move, **Enter** t
 A hosted commit opens a **detail view**: its full message body, a changed-file list with
 per-file diffs, and a **copy SHA** control (a local PR's commit opens the full history
 commit detail instead). The detail view also carries **commit comments** — a whole-commit
-thread and **line-anchored comments** on the commit's diff (click a line, or drag a range),
-with create / edit / delete of your own, on GitHub, GitLab, and Bitbucket. A dragged range is
-a real range on **GitLab**; **GitHub** and **Bitbucket** commit comments anchor to a single
-line, and the composer says so. A line you expanded into view isn't in the commit's diff,
-so it can't take a comment; on **GitLab**, both ends of a range have to be in that diff.
+thread and **line-anchored comments** on the commit's diff (click a line's **+**, or drag
+across the line numbers first for a range), with create / edit / delete of your own, on
+GitHub, GitLab, and Bitbucket. A dragged range is a real range on **GitLab**; **GitHub**
+and **Bitbucket** commit comments anchor to a single line, and the composer says so. A
+line you expanded into view isn't in the commit's diff, so it can't take a comment; on
+**GitLab**, both ends of a range have to be in that diff.
+
+{{Secondaryclick}} a file here or on the **Files** tab to see its history or blame, to
+copy its path and, while the pull request's branch is checked out here, to show the file
+in your file manager or open it in your editor or its default program (see *Exploring a
+file's past* in *History & git operations*).
 
 The detail view keeps the commit's changes on screen if a background refresh fails, with a
 line saying it couldn't refresh and a **Retry**; while you're offline, the line says so
@@ -3409,10 +3496,10 @@ avatar and a relative timestamp. Labels added and removed, assignment, milestone
 title renames, **mentioned this in** cross-references, linked pull requests,
 marked-as-duplicate, pin, lock, transfer, and close (with GitHub's close reason) or
 reopen all land there. A cross-reference, link, or duplicate row pointing inside this
-repository is clickable and jumps to the pull request or issue it names; browsing a
-fork's parent under the **Upstream** lens keeps those rows plain text. **GitLab**
-issues get the same feed for labels, state changes, milestones, assignment, locks,
-duplicates, and same-project mentions.
+repository jumps to the pull request or issue it names. One pointing at another GitHub
+repository, and every one under the **Upstream** lens, opens on GitHub in your browser.
+**GitLab** issues get the same feed for labels, state changes, milestones, assignment,
+locks, duplicates, and same-project mentions.
 
 - **Sub-issues** — break an issue into a parent/child checklist with completion tracking.
 - **Dependencies** — link issues as blocked-by / blocking.

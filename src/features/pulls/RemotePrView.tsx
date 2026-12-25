@@ -101,6 +101,7 @@ import { AuthorAvatar, LabelChip } from "@/features/conversations/Thread";
 import { useCancelOnIdentityChange } from "@/features/conversations/useAiStream";
 import { useMentionCandidates } from "@/features/conversations/useMentionCandidates";
 import { useThreadJumpHotkeys } from "@/features/conversations/useThreadJumpHotkeys";
+import { useTimelineReferences } from "@/features/conversations/useTimelineReferences";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import type { LineWidget } from "@/features/diff/DiffSurface";
 import { useFindScope } from "@/features/find/use-find-scope";
@@ -170,7 +171,11 @@ import {
   type RemotePrResolveHandle,
 } from "@/lib/git/api";
 import { displayLogin } from "@/lib/git/bot-login";
-import { checkedOutNames } from "@/lib/git/checkout-route";
+import {
+  checkedOutNames,
+  prIsCheckedOut,
+  suggestionBranchHold,
+} from "@/lib/git/checkout-route";
 import {
   binaryRowPaths,
   sectionIsBinary,
@@ -202,6 +207,7 @@ import {
   remoteEpochOf,
   remoteUnchangedSince,
   repoKeys,
+  repoStatusOptions,
   TRIAGE_ACCESS_ITEM_REASON,
   triageAccessReason,
   useAbortRemotePrResolve,
@@ -283,6 +289,7 @@ import {
   prDiffTarget,
   prHeadSha,
   type RemoteLens,
+  type RepoStatus,
   savedProvider,
   shownProvider,
   shownProviderLabel,
@@ -311,7 +318,7 @@ import {
   useReviewDrafts,
 } from "@/lib/pulls/review-drafts";
 import { remoteStateMatches } from "@/lib/remote-state-filter";
-import { useRepoLens } from "@/lib/repo-lens/queries";
+import { useRemoteSlug, useRepoLens } from "@/lib/repo-lens/queries";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
@@ -1017,6 +1024,7 @@ export function RemotePrView({
   // targets the fork (origin) or its parent (upstream) — "origin" everywhere but a
   // GitHub fork whose lens is set upstream.
   const lens = useRepoLens(repoPath);
+  const timelineReferences = useTimelineReferences(repoPath);
   // Which PR is on screen. `repoPath` because a number is only unique within one
   // repo, and the lens because it can flip while this view stays MOUNTED —
   // removing the upstream remote collapses the gate, so the same number becomes a
@@ -1258,6 +1266,7 @@ export function RemotePrView({
   const comment = useCommentPr(repoPath, lens);
   const checkout = useCheckoutPr(repoPath);
   const repoStatus = useRepoStatus(repoPath);
+  const originSlug = useRemoteSlug(repoPath, "origin", lens === "upstream");
   const applySuggestion = useApplySuggestion(repoPath);
   const mergePr = useMergePr(repoPath);
   const closePr = useClosePr(repoPath);
@@ -4359,16 +4368,6 @@ export function RemotePrView({
         }
       : undefined;
 
-  // Gating inputs + the write for the per-suggestion Apply, shared by the
-  // Conversation thread block and the Files-tab anchors. `onApply` supplies
-  // `stageWhenClean: true` (SuggestionApply's arg omits it) so a clean file is staged
-  // like GitHub's "Commit suggestion".
-  const suggestionApply: SuggestionApply = {
-    headRefName: pr.headRefName,
-    currentBranch: repoStatus.data?.branch?.name ?? null,
-    onApply: (a) => applySuggestion.mutateAsync({ ...a, stageWhenClean: true }),
-  };
-
   const isOpen = pr.state === "OPEN";
   // GitHub owns a native stack's bases — retargeting one out from under the stack
   // is rejected, so the edit dialog's picker says why instead of letting the save
@@ -4762,6 +4761,7 @@ export function RemotePrView({
   const metaCells: ReactNode[] = [];
   const prFacts = {
     provider,
+    lens,
     headRefName: pr.headRefName,
     // gh keys on the PR repository's default branch; `useDefaultBranch` reads
     // origin's, so another lens, or a read not yet resolved, stays unknown — the
@@ -4770,8 +4770,56 @@ export function RemotePrView({
       (lens === "origin" ? defaultBranch.data : undefined) ?? null,
     crossRepository: pr.crossRepository,
     headRepositoryOwner: pr.headRepositoryOwner,
+    // The status names origin as the forge does now; its URL can hold the owner's
+    // name from before a rename.
+    originOwner: (forge.data?.repo ?? originSlug)?.split("/")[0] ?? null,
   };
   const checkoutTarget = plainCheckoutTarget(prFacts, pr.number, prNoun);
+  // For the file menus' working-tree items. The header's chip goes by
+  // `checkedOutNames` alone: on a branch of the user's own under one of those
+  // names, its Checkout could fast-forward that branch onto the fork's commits.
+  const prCheckedOut = prIsCheckedOut(prFacts, repoStatus.data?.branch);
+  // The per-suggestion Apply, shared by the Conversation thread block and the
+  // Files-tab anchors. `stageWhenClean` stages a clean file, like GitHub's
+  // "Commit suggestion".
+  const suggestionHold = (branch: RepoStatus["branch"] | undefined) =>
+    suggestionBranchHold(prFacts, branch, {
+      noun: prNoun,
+      worktreeOffered: canCheckout && isOpen,
+    });
+  const suggestionApply: SuggestionApply = {
+    branchHold: suggestionHold(repoStatus.data?.branch),
+    onApply: async (a) => {
+      // The hold on screen is as old as the last status poll. The factory's
+      // queryFn straight, never fetchQuery: that joins a poll begun before the
+      // press, and answers the cached status when its read is cancelled.
+      const status = await repoStatusOptions(repoPath).queryFn();
+      if (
+        refuseIfSwitched(
+          repoPath,
+          "the suggestion wasn't applied",
+          "while checking the branch",
+        )
+      )
+        return null;
+      const hold = suggestionHold(status.branch);
+      const expectedBranch = status.branch.name;
+      if (hold !== null || !expectedBranch) {
+        void queryClient.invalidateQueries({
+          queryKey: repoKeys.status(repoPath),
+          exact: true,
+        });
+        throw new Error(hold ?? `Check out the ${prNoun} to apply.`);
+      }
+      // The write waits for the working-tree lock, which a checkout may hold, so
+      // it checks this branch again once it has the lock.
+      return applySuggestion.mutateAsync({
+        ...a,
+        expectedBranch,
+        stageWhenClean: true,
+      });
+    },
+  };
   if (isOpen && canEditLabels) {
     metaCells.push(
       <LabelsPopover
@@ -5465,6 +5513,7 @@ export function RemotePrView({
                   <PrActivityFeed
                     pr={pr}
                     timeline={timeline}
+                    references={timelineReferences}
                     stale={detailsPlaceholder}
                     reactions={reactions.data}
                     claims={threadClaims}
@@ -5871,6 +5920,7 @@ export function RemotePrView({
                   canCommentCommits={canCommentCommits}
                   remoteLabel={remoteLabel}
                   provider={providerKey}
+                  workingTree={prCheckedOut}
                   lens={lens}
                 />
               );
@@ -5962,6 +6012,7 @@ export function RemotePrView({
               <PrFilesPane
                 filter={fileFilter}
                 binaryPaths={binaryPaths}
+                workingTree={prCheckedOut}
                 onSelectPath={pickPath}
                 fileDiff={fileDiff}
                 isPending={prDiff.isPending}

@@ -3,6 +3,7 @@ import {
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
@@ -13,6 +14,8 @@ import { TabPanel } from "@/features/repository/TabPanel";
 import {
   forgePrsForBranch,
   forgeStatus,
+  forgeWebLink,
+  forgeWebRemotes,
   gitBranches,
   gitCompareBranches,
   gitDefaultBranch,
@@ -28,6 +31,7 @@ import type {
   RemoteBranch,
   RepoStatus,
 } from "@/lib/git/types";
+import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { usePrCreateStore } from "@/lib/stores/pr-create";
@@ -49,6 +53,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitCompareBranches: vi.fn(),
   forgeStatus: vi.fn(),
   forgePrsForBranch: vi.fn(async () => []),
+  forgeWebLink: vi.fn(),
+  forgeWebRemotes: vi.fn(),
   gitBranchDivergence: vi.fn(() => new Promise(() => undefined)),
   // The Create PR dialog's reads, for the case that opens it.
   gitBranchAhead: vi.fn(async () => [{ hash: "a".repeat(40) }]),
@@ -57,6 +63,9 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   readRepoInstructions: vi.fn(async () => null),
   gitRemoteUrl: vi.fn(() => new Promise(() => undefined)),
   forgeRepoLabels: vi.fn(() => new Promise(() => undefined)),
+}));
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/ai/ignore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ai/ignore")>()),
@@ -208,6 +217,11 @@ beforeEach(() => {
   vi.mocked(gitFetchRemote).mockResolvedValue(undefined);
   vi.mocked(forgeStatus).mockResolvedValue(GITHUB);
   vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
+  vi.mocked(forgeWebRemotes).mockResolvedValue([
+    { name: "origin", provider: "github", lookup: false },
+    { name: "upstream", provider: "github", lookup: false },
+  ]);
+  vi.mocked(forgeWebLink).mockResolvedValue("https://github.com/x/compare");
 });
 
 afterEach(() => {
@@ -504,5 +518,157 @@ describe("Compare fetch across an away-and-back the panel never rendered", () =>
       await new Promise((r) => setTimeout(r, 30));
     });
     expect(gitFetchRemote).not.toHaveBeenCalled();
+  });
+});
+
+describe("Compare's web link", () => {
+  /** A branch tracking `remote/upstreamName`. */
+  const tracking = (
+    name: string,
+    remoteName: string,
+    upstreamName: string,
+    isCurrent = false,
+  ) => ({
+    ...branch(name, isCurrent),
+    upstream: `${remoteName}/${upstreamName}`,
+    upstreamGone: false,
+    upstreamRemote: remoteName,
+    upstreamRemoteRef: `refs/heads/${upstreamName}`,
+  });
+  const link = () => screen.findByRole("button", { name: "Compare on GitHub" });
+  const reason = (text: string) =>
+    waitFor(async () => {
+      const button = await link();
+      expect(button).toHaveAccessibleDescription(text);
+      expect(button).toHaveAttribute("aria-disabled", "true");
+      expect(button.closest(`[title="${text}"]`)).not.toBeNull();
+      expect(dispatchAction("compare-on-forge")).toBe(false);
+    });
+
+  beforeEach(() => {
+    vi.mocked(gitBranches).mockResolvedValue([
+      tracking("feat", "origin", "feature/y", true),
+      tracking("main", "origin", "trunk"),
+    ]);
+  });
+
+  it("opens what the current branch adds to the picked one, by their names on the remote", async () => {
+    const user = userEvent.setup();
+    storedPick("main");
+    renderPanel();
+    await waitFor(async () =>
+      expect(await link()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    const button = await link();
+    expect(button).toHaveAttribute("title", "Compare on GitHub");
+    expect(forgeWebLink).not.toHaveBeenCalled();
+    await user.click(button);
+    await waitFor(() =>
+      expect(openUrl).toHaveBeenCalledWith("https://github.com/x/compare"),
+    );
+    expect(forgeWebLink).toHaveBeenCalledExactlyOnceWith(REPO, "origin", {
+      kind: "compare",
+      base: "trunk",
+      head: "feature/y",
+    });
+  });
+
+  it("the palette entry opens the same page while the button is live", async () => {
+    storedPick("refs/remotes/origin/feature-x");
+    renderPanel();
+    await waitFor(() => expect(dispatchAction("compare-on-forge")).toBe(true));
+    await waitFor(() =>
+      expect(forgeWebLink).toHaveBeenCalledExactlyOnceWith(REPO, "origin", {
+        kind: "compare",
+        base: "feature-x",
+        head: "feature/y",
+      }),
+    );
+    await waitFor(() =>
+      expect(openUrl).toHaveBeenCalledExactlyOnceWith(
+        "https://github.com/x/compare",
+      ),
+    );
+  });
+
+  it("hands a Bitbucket address over as it was encoded", async () => {
+    const page =
+      "https://bitbucket.org/ws/r/branches/compare/feature/y%0Dtrunk";
+    vi.mocked(forgeWebLink).mockResolvedValue(page);
+    storedPick("main");
+    renderPanel();
+    await waitFor(() => expect(dispatchAction("compare-on-forge")).toBe(true));
+    await waitFor(() => expect(openUrl).toHaveBeenCalledExactlyOnceWith(page));
+  });
+
+  it("says a current branch without a commit isn't published", async () => {
+    const status = await gitStatus(REPO);
+    vi.mocked(gitStatus).mockResolvedValue({
+      ...status,
+      branch: { ...status.branch, oid: null },
+    });
+    vi.mocked(gitBranches).mockResolvedValue([
+      tracking("main", "origin", "trunk"),
+    ]);
+    storedPick("main");
+    renderPanel();
+    await reason("feat isn't published yet.");
+  });
+
+  it("holds with the reason, as title and description", async () => {
+    storedPick("refs/remotes/upstream/main");
+    renderPanel();
+    await reason("feat and upstream/main are on different remotes.");
+    act(() => storedPick("refs/remotes/origin/feature/y"));
+    await reason("origin/feature/y is no longer in your remote branches.");
+  });
+
+  it("holds when the pick is the branch's own remote copy", async () => {
+    vi.mocked(gitRemoteBranches).mockResolvedValue([
+      remote("origin", "feature/y"),
+    ]);
+    storedPick("refs/remotes/origin/feature/y");
+    renderPanel();
+    await reason("Both sides are the same branch on origin.");
+  });
+
+  it("holds with the placeholder's reason when nothing can be picked by default", async () => {
+    vi.mocked(gitBranches).mockResolvedValue([
+      tracking("feat", "origin", "feature/y", true),
+    ]);
+    renderPanel();
+    await reason("Pick a branch to compare against");
+  });
+
+  it("checks a remote pick until the remotes list has loaded", async () => {
+    vi.mocked(gitRemotes).mockReturnValue(new Promise(() => undefined));
+    storedPick("refs/remotes/origin/feature-x");
+    renderPanel();
+    await reason("Checking the remotes…");
+  });
+
+  it("reads the remotes only while the panel is on screen", async () => {
+    storedPick("main");
+    const view = renderPanel();
+    view.hide();
+    vi.mocked(forgeWebRemotes).mockClear();
+    await act(() =>
+      view.client.invalidateQueries({ queryKey: ["repo", REPO] }),
+    );
+    expect(forgeWebRemotes).not.toHaveBeenCalled();
+    view.show();
+    await waitFor(() => expect(forgeWebRemotes).toHaveBeenCalledTimes(1));
+  });
+
+  it("is missing without a hosted remote, and reads nothing for it", async () => {
+    vi.mocked(forgeStatus).mockResolvedValue({
+      ...GITHUB,
+      provider: null,
+    } as ForgeStatus);
+    storedPick("main");
+    renderPanel();
+    await screen.findByText("ahead work");
+    expect(screen.queryByRole("button", { name: /^Compare on/ })).toBeNull();
+    expect(forgeWebRemotes).not.toHaveBeenCalled();
   });
 });

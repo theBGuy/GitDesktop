@@ -125,6 +125,8 @@ interface PrCommitDetailProps {
   provider?: "github" | "gitlab" | "bitbucket";
   /** The origin|upstream lens the parent PR view resolved. */
   lens: RemoteLens;
+  /** The diff's branch is the one checked out here (see `FileRowActions`). */
+  workingTree?: boolean;
 }
 
 /** Adds/deletions in one file's unified-diff section (its `+`/`-` body lines,
@@ -158,6 +160,7 @@ export function PrCommitDetail({
   remoteLabel,
   provider = "github",
   lens,
+  workingTree,
 }: PrCommitDetailProps) {
   const diff = usePrCommitDiff(repoPath, number, commit.oid, lens);
   const comments = useCommitComments(repoPath, commit.oid, lens);
@@ -563,6 +566,8 @@ export function PrCommitDetail({
                           <FileRowActions
                             repoPath={repoPath}
                             blameRev={commit.oid}
+                            workingTree={workingTree}
+                            rowsOf={commit.oid}
                             onKeyDown={onFilesKeyDown}
                           >
                             <FileTreeRows
@@ -798,10 +803,10 @@ function PrCommitFileDiffSlot({
     { provider, repoPath, lens },
     pinned,
   );
-  // Line-anchored comment creation: when the viewer can comment, clicking a diff
-  // line opens the inline composer below it. Anchored to this file's section
+  // Line-anchored comment creation: when the viewer can comment, a diff line's
+  // "+" opens the inline composer below it. Anchored to this file's section
   // (GitHub recovers the diff `position` from it). Absent otherwise, so the diff
-  // stays read-only exactly as before.
+  // stays read-only.
   const widget = useMemo<LineWidget | undefined>(() => {
     if (!canComment) return undefined;
     return {

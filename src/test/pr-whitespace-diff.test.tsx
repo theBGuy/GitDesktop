@@ -15,6 +15,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import {
   afterEach,
   beforeAll,
@@ -33,6 +34,7 @@ import {
 import { whitespaceComposerOpen } from "@/features/diff/whitespace-mode";
 import { positionFromLine } from "@/features/pulls/CommitComments";
 import { PrCommitDetail } from "@/features/pulls/PrCommitDetail";
+import { TabPanel } from "@/features/repository/TabPanel";
 import {
   type FileBytes,
   forgeCommitCommentCreate,
@@ -57,8 +59,10 @@ import {
   saveSettingsPatch,
 } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useHideWhitespace } from "@/lib/settings/hide-whitespace";
 import { settingsKeys } from "@/lib/settings/queries";
 import { stubCanvas } from "./canvas-stub";
+import { watchedNodes } from "./watched-nodes";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -152,6 +156,15 @@ const NEW =
 const WS_TEXT =
   "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n" +
   "@@ -11,7 +11,7 @@ function g() {\n   line 8\n   line 9\n   line 10\n-  line 11\n+  line ELEVEN\n   line 12\n   line 13\n   line 14\n";
+// The forge's patch of OLD -> NEW, captured from `git diff` (git 2.51.1).
+const FORGE_TEXT =
+  "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n" +
+  "@@ -1,17 +1,17 @@\n function f() {\n" +
+  "-  line 1\n-  line 2\n-  line 3\n-  line 4\n-  line 5\n-  line 6\n" +
+  "+    line 1\n+    line 2\n+    line 3\n+    line 4\n+    line 5\n+    line 6\n" +
+  " }\n function g() {\n   line 7\n   line 8\n   line 9\n   line 10\n" +
+  "-  line 11\n+  line ELEVEN\n   line 12\n   line 13\n   line 14\n";
+const WS_HUNKS = WS_TEXT.slice(WS_TEXT.indexOf("@@ "));
 const bytes = (text: string): FileBytes =>
   ({
     base64: Buffer.from(text).toString("base64"),
@@ -299,18 +312,132 @@ describe("a slot without a repo under the mode (C10)", () => {
   });
 });
 
+describe("a slot with an editor open, across a tab switch", () => {
+  const plain: FileDiff = {
+    filePath: "f.txt",
+    text: FORGE_TEXT,
+    isBinary: false,
+    isTruncated: false,
+  };
+  const revs: ForgeWhitespaceRevs = {
+    state: "ready",
+    oldRev: OLD_SHA,
+    newRev: NEW_SHA,
+    source: { lens: "origin" },
+  };
+  /** A slot as a pull request host draws one: `round` renders it again. */
+  function Slot({
+    editing,
+    gone,
+  }: {
+    editing: boolean;
+    gone: boolean;
+    round: number;
+  }) {
+    const [root, setRoot] = useState<HTMLElement | null>(null);
+    const { data } = useForgeWhitespaceDiff({
+      plain,
+      placeholder: false,
+      repo: "/repo",
+      entity: "origin 7",
+      path: "f.txt",
+      revs,
+      root,
+    });
+    return (
+      <>
+        {!gone && (
+          <div ref={setRoot}>
+            {editing && <div data-diff-line-widget="whitespace" />}
+          </div>
+        )}
+        <output aria-label="Asked">
+          {useHideWhitespace() ? "hidden" : "shown"}
+        </output>
+        <output aria-label="Drawn">
+          {data?.whitespaceHidden ? "-w view" : "forge view"}
+        </output>
+      </>
+    );
+  }
+  const read = (name: string) =>
+    document.querySelector(`[aria-label="${name}"]`)?.textContent;
+
+  /** A slot with an editor open over the forge view, the -w view's reads
+   *  already cached, so a hidden slot could draw it at once. */
+  async function editingSlot() {
+    vi.mocked(forgeFileAtSha).mockImplementation(async (_repo, sha) =>
+      bytes(sha === OLD_SHA ? OLD : NEW),
+    );
+    vi.mocked(gitDiffBytesIgnoringWhitespace).mockResolvedValue({
+      hunks: WS_HUNKS,
+      isBinary: false,
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const setHide = (diffHideWhitespace: boolean) => {
+      const settings = { ...DEFAULT_SETTINGS, diffHideWhitespace };
+      vi.mocked(loadSettings).mockResolvedValue(settings);
+      return act(async () => {
+        client.setQueryData(settingsKeys.settings, settings);
+      });
+    };
+    let round = 0;
+    const ui = (active: boolean, editing: boolean, gone = false) => (
+      <QueryClientProvider client={client}>
+        <TabPanel active={active}>
+          <Slot editing={editing} gone={gone} round={round++} />
+        </TabPanel>
+      </QueryClientProvider>
+    );
+    await setHide(true);
+    const { rerender } = render(ui(true, false));
+    const set = (...args: Parameters<typeof ui>) =>
+      act(async () => rerender(ui(...args)));
+    await waitFor(() => expect(read("Drawn")).toBe("-w view"));
+    await setHide(false);
+    await waitFor(() => expect(read("Drawn")).toBe("forge view"));
+    await set(true, true);
+    return { set, setHide };
+  }
+
+  it("an editor that left with its rows holds nothing, and its rows are let go", async () => {
+    const watched = watchedNodes();
+    const { set, setHide } = await editingSlot();
+    await set(true, true, true);
+    expect(watched().filter((node) => !node.isConnected)).toEqual([]);
+    await setHide(true);
+    await waitFor(() => expect(read("Drawn")).toBe("-w view"));
+  });
+
+  it.each([
+    ["the setting turned on while hidden", false],
+    ["a hold already on when it hid", true],
+  ])("keeps its view until the editor closes: %s", async (_name, early) => {
+    const { set, setHide } = await editingSlot();
+    const expectHeld = async () => {
+      await waitFor(() => expect(read("Asked")).toBe("hidden"));
+      expect(read("Drawn")).toBe("forge view");
+    };
+    if (early) {
+      await setHide(true);
+      await expectHeld();
+    }
+    await set(false, true);
+    if (!early) await setHide(true);
+    await set(false, true);
+    await expectHeld();
+    await set(true, true);
+    await expectHeld();
+    await set(true, false);
+    await waitFor(() => expect(read("Drawn")).toBe("-w view"));
+  });
+});
+
 describe("the PR commit view under the mode (a commit this clone lacks)", () => {
   /** Non-zero hex, so the oid-width guard never reads a zero run. */
   const COMMIT = "abcdef0123".repeat(4);
-  // The forge's patch of OLD -> NEW, captured from `git diff` (git 2.51.1).
-  const FORGE_TEXT =
-    "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n" +
-    "@@ -1,17 +1,17 @@\n function f() {\n" +
-    "-  line 1\n-  line 2\n-  line 3\n-  line 4\n-  line 5\n-  line 6\n" +
-    "+    line 1\n+    line 2\n+    line 3\n+    line 4\n+    line 5\n+    line 6\n" +
-    " }\n function g() {\n   line 7\n   line 8\n   line 9\n   line 10\n" +
-    "-  line 11\n+  line ELEVEN\n   line 12\n   line 13\n   line 14\n";
-  const WS_HUNKS = WS_TEXT.slice(WS_TEXT.indexOf("@@ "));
   const ALL_ON = new Proxy({}, { get: () => true });
   const commit: PrCommitOut = {
     oid: COMMIT,
@@ -378,19 +505,27 @@ describe("the PR commit view under the mode (a commit this clone lacks)", () => 
     });
     client.setQueryData(settingsKeys.settings, settings);
     lastClient = client;
-    return render(
+    const ui = (active: boolean) => (
       <QueryClientProvider client={client}>
-        <PrCommitDetail
-          repoPath="/repo"
-          number={7}
-          commit={commit}
-          onBack={() => undefined}
-          canCommentCommits={opts.canComment ?? false}
-          remoteLabel="GitHub"
-          lens="origin"
-        />
-      </QueryClientProvider>,
+        <TabPanel active={active}>
+          <PrCommitDetail
+            repoPath="/repo"
+            number={7}
+            commit={commit}
+            onBack={() => undefined}
+            canCommentCommits={opts.canComment ?? false}
+            remoteLabel="GitHub"
+            lens="origin"
+          />
+        </TabPanel>
+      </QueryClientProvider>
     );
+    const view = render(ui(true));
+    return {
+      ...view,
+      /** Shows or hides the commit's tab. */
+      setTab: (active: boolean) => act(async () => view.rerender(ui(active))),
+    };
   }
 
   // Unmount before the file-level body wipe, which would strand portals.
@@ -589,6 +724,86 @@ describe("the PR commit view under the mode (a commit this clone lacks)", () => 
     expect(watch.painted).toEqual([]);
   }, 30_000);
 
+  it.each([
+    ["while its tab is hidden", false],
+    ["before its tab hides", true],
+  ])(
+    "keeps the forge text under an open composer through a tab switch when the setting turned on %s",
+    async (_name, early) => {
+      vi.mocked(forgeCommitComments).mockResolvedValue([]);
+      const user = userEvent.setup();
+      // Drawn once first, so both of the -w view's reads are in the cache and
+      // the hidden tab could draw it at once.
+      const { setTab } = mountCommit({ hide: true, canComment: true });
+      await waitFor(() => expect(newLine(14)).not.toBeNull(), {
+        timeout: 10_000,
+      });
+      expect(newLine(2)).toBeNull();
+      const setHide = (diffHideWhitespace: boolean) => {
+        const settings = { ...DEFAULT_SETTINGS, diffHideWhitespace };
+        vi.mocked(loadSettings).mockResolvedValue(settings);
+        return act(async () => {
+          lastClient?.setQueryData(settingsKeys.settings, settings);
+        });
+      };
+      await setHide(false);
+      await waitFor(() => expect(newLine(2)).not.toBeNull());
+      openComposerAt(14);
+      const editor = await screen.findByRole("textbox", {
+        name: "Comment on Line 14 · f.txt",
+      });
+      await user.type(editor, "On the edit");
+      /** The pane has read the setting and still draws the forge text. */
+      const expectForge = async () => {
+        await waitFor(() =>
+          expect(
+            document.querySelector(
+              '[aria-label="Diff options, whitespace changes hidden"]',
+            ),
+          ).not.toBeNull(),
+        );
+        await settle();
+        expect(newLine(2)).not.toBeNull();
+      };
+      if (early) {
+        await setHide(true);
+        await expectForge();
+      }
+      await setTab(false);
+      expect(editor).not.toBeVisible();
+      // A hidden pane hears the setting only once shown.
+      if (early) await expectForge();
+      else await setHide(true);
+      await setTab(true);
+      await expectForge();
+      expect(editor).toBeVisible();
+      expect(editor).toHaveValue("On the edit");
+      render(<ConfirmDialogHost />);
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      await user.click(
+        await screen.findByRole("button", { name: "Discard comment" }),
+      );
+      await waitFor(() => expect(newLine(2)).toBeNull());
+      expect(newLine(14)).not.toBeNull();
+    },
+    30_000,
+  );
+
+  it("draws the -w view turned on while its tab is hidden, with no composer open", async () => {
+    vi.mocked(forgeCommitComments).mockResolvedValue([]);
+    const { setTab } = mountCommit({ hide: false, canComment: true });
+    await waitFor(() => expect(newLine(2)).not.toBeNull(), {
+      timeout: 10_000,
+    });
+    await setTab(false);
+    const settings = { ...DEFAULT_SETTINGS, diffHideWhitespace: true };
+    vi.mocked(loadSettings).mockResolvedValue(settings);
+    act(() => lastClient?.setQueryData(settingsKeys.settings, settings));
+    await setTab(true);
+    await waitFor(() => expect(newLine(2)).toBeNull(), { timeout: 10_000 });
+    expect(newLine(14)).not.toBeNull();
+  }, 30_000);
+
   // A block duplicated above itself and re-indented: the `-w` hunk draws new
   // line 24, which the forge hunk does not (`git diff` / `git diff -w`, git
   // 2.51.1; the fixture pr-files-whitespace.test.tsx draws on the Files tab).
@@ -742,6 +957,8 @@ describe("the PR commit view under the mode (a commit this clone lacks)", () => 
     expect(held).toHaveAccessibleDescription(OFF_PATCH);
     await user.click(held);
     expect(forgeCommitCommentCreate).not.toHaveBeenCalled();
+    // Emptied, the box closes without asking.
+    await user.clear(offEditor);
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     // Line 23 is in the forge hunk: it posts where the forge section has it.
     openComposerAt(23);

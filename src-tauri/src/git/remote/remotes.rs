@@ -57,6 +57,12 @@ fn cache_put(repo: &str, name: &str, push: bool, url: &str) {
         );
 }
 
+/// Caches `url` as the fetch URL of `(repo, name)`, for another module's tests.
+#[cfg(test)]
+pub(crate) fn cache_stale_remote_url(repo: &str, name: &str, url: &str) {
+    cache_put(repo, name, false, url);
+}
+
 /// Drop both cached variants for `(repo, name)` so the next read re-resolves immediately:
 /// `set-url` moves what `--push` resolves too (git falls back to the fetch URL when no
 /// pushurl is set), so every URL write invalidates the pair.
@@ -96,6 +102,14 @@ async fn remote_url(repo_path: &str, name: &str, push: bool) -> AppResult<String
     if let Some(url) = cache_get(repo_path, name, push, REMOTE_URL_TTL) {
         return Ok(url);
     }
+    fresh_remote_url(repo_path, name, push).await
+}
+
+/// [`remote_url`] asked of git every time, its answer then cached. Clearing the entry and
+/// calling the cached reader is no substitute: a read begun before a `set-url` can finish
+/// in between and put the old URL back.
+pub(crate) async fn fresh_remote_url(repo_path: &str, name: &str, push: bool) -> AppResult<String> {
+    validate_remote_arg(name, "remote name")?;
     let argv: &[&str] = if push {
         &["remote", "get-url", "--push", name]
     } else {
@@ -571,6 +585,44 @@ mod tests {
         cache_invalidate(&repo, "origin");
         assert_eq!(url(true).await, "https://push.example/me/r.git");
         assert_eq!(url(false).await, "https://fetch.example/o/r.git");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_read_passes_a_cached_url_and_replaces_it() {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-remote-fresh-")
+            .tempdir()
+            .unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        let real = "https://fetch.example/o/r.git";
+        for argv in [
+            &["init", "-q"][..],
+            &["remote", "add", "origin", real],
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "https://push.example/o/r.git",
+            ],
+        ] {
+            run_git(Some(&repo), argv, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap();
+        }
+        for (push, real) in [(false, real), (true, "https://push.example/o/r.git")] {
+            let stale = "https://stale.example/old.git";
+            cache_put(&repo, "origin", push, stale);
+            let cached = remote_url(&repo, "origin", push).await.unwrap();
+            assert_eq!(cached, stale, "the command serves the cache");
+            let fresh = super::fresh_remote_url(&repo, "origin", push).await;
+            assert_eq!(fresh.unwrap(), real);
+            assert_eq!(cache_get(&repo, "origin", push, BIG).as_deref(), Some(real));
+        }
+        assert!(matches!(
+            super::fresh_remote_url(&repo, "-x", false).await,
+            Err(AppError::InvalidArgument(_))
+        ));
     }
 
     #[test]

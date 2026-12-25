@@ -80,6 +80,11 @@ import {
 import { usePrCapabilities } from "@/features/pulls/usePrCapabilities";
 import { isConflictedEntry } from "@/features/repository/bulk-row-targets";
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
+import {
+  openCommitPage,
+  useViewOnHost,
+  ViewCommitItem,
+} from "@/features/repository/view-on-host";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { copyText } from "@/lib/clipboard";
 import {
@@ -94,6 +99,7 @@ import { type CommitParent, headBranchPin } from "@/lib/git/api";
 import { sameDiffContent } from "@/lib/git/diff-content";
 import { splitUnifiedDiff } from "@/lib/git/diff-split";
 import {
+  commitInHistoryOptions,
   commitParentsOptions,
   opStateOptions,
   repoStatusOptions,
@@ -120,7 +126,7 @@ import {
   type RepoStatus,
 } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/handler-registry";
-import { useAvailableActions } from "@/lib/hotkeys/hotkeys";
+import { useAvailableActions, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { toastErrorFrom } from "@/lib/origin-toast";
 import { useConfirm } from "@/lib/stores/confirm";
 import {
@@ -250,6 +256,7 @@ export function CommitDetailView({
   hash,
   filterSurface = "history",
   landsOnMount = false,
+  headIsCurrent = true,
 }: {
   repoPath: string;
   hash: string;
@@ -257,6 +264,10 @@ export function CommitDetailView({
   filterSurface?: FileFilterSurface;
   /** A drill-in that replaced a list: a mount with focus lost lands it here. */
   landsOnMount?: boolean;
+  /** False where the commit is listed for a branch that isn't checked out here,
+   *  which leaves out the file menus' working-tree items even for a commit the
+   *  checked-out history holds. */
+  headIsCurrent?: boolean;
 }) {
   const details = useCommitDetails(repoPath, hash);
   const files = useCommitFiles(repoPath, hash);
@@ -422,6 +433,19 @@ export function CommitDetailView({
     ...repoStatusOptions(repoPath),
     select: selectHead,
   }).data;
+  // The commit the file rows belong to; undefined while they are the previous one's.
+  const rowsOf =
+    files.data !== undefined && !files.isPlaceholderData ? hash : undefined;
+  // Whether the commit is in HEAD's history, which is what makes today's file at
+  // a listed path this branch's file. Read once its own files are listed, so the
+  // answer is usually there by the first right-click, and a commit passed over
+  // before then costs nothing.
+  const headOid = head?.oid ?? null;
+  const inHistory = useQuery({
+    ...commitInHistoryOptions(repoPath, hash, headOid ?? ""),
+    enabled: headIsCurrent && headOid !== null && rowsOf !== undefined,
+  });
+  const queryClient = useQueryClient();
   const { requestAmend, forcePushDialog } = useAmendWithConfirm(repoPath);
   // HEAD's dates change here; any other commit routes through History's
   // palette action, which owns the editable set, and only for the commit
@@ -430,6 +454,13 @@ export function CommitDetailView({
   // The dialog belongs to the repository visit it opened in.
   useRepoVisitReset(repoPath, () => setEditDates(null));
   const visitKey = useRepoVisitKey(repoPath);
+  const viewOnHost = useViewOnHost(repoPath);
+  // A hidden tab's view unregisters, so the entry opens the commit on screen.
+  useHotkeyAction(
+    "view-commit-on-forge",
+    () => void openCommitPage(queryClient, repoPath, hash, viewOnHost),
+    viewOnHost.present,
+  );
   const datesRouteLive = useAvailableActions().has("edit-commit-dates");
   const storeSelectedHash = useUiStore((s) => s.selectedCommitHash);
   // Compare and a local pull request host this view too; there, History's
@@ -464,7 +495,6 @@ export function CommitDetailView({
   const checkoutCommit = useCheckoutCommit(repoPath);
   const revertCommit = useRevertCommit(repoPath);
   const cherryPick = useCherryPick(repoPath);
-  const queryClient = useQueryClient();
   // The live commit and repo, for the merge route's post-read staleness check.
   const liveHash = useLatestRef(hash);
   const liveRepo = useLatestRef(repoPath);
@@ -1062,6 +1092,12 @@ export function CommitDetailView({
                     >
                       Copy SHA
                     </DropdownMenuItem>
+                    <ViewCommitItem
+                      item={DropdownMenuItem}
+                      repoPath={repoPath}
+                      sha={hash}
+                      viewOnHost={viewOnHost}
+                    />
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
@@ -1112,7 +1148,9 @@ export function CommitDetailView({
               <ScrollArea className="min-h-0 flex-1 overflow-hidden">
                 <FileRowActions
                   repoPath={repoPath}
-                  blameRev={hash}
+                  blameRev={rowsOf}
+                  workingTree={headIsCurrent && inHistory.data === true}
+                  rowsOf={rowsOf}
                   onKeyDown={onFilesKeyDown}
                 >
                   <FileTreeRows

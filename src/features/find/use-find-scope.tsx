@@ -164,7 +164,7 @@ const NON_TEXT_INPUTS: ReadonlySet<string> = new Set([
 ]);
 
 /** A control the user types text into, where F3 is left alone. Narrower than
- *  the shared `isEditableTarget`, which counts every input. */
+ *  the shared `isEditableTarget`, which counts every input but a slider. */
 function isTextEntry(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;

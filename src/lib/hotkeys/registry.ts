@@ -502,6 +502,24 @@ export const ACTIONS = [
     defaultBinding: "mod+shift+g",
   },
   {
+    id: "view-branch-on-forge",
+    label: "View current branch on GitHub/GitLab/Bitbucket",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "view-commit-on-forge",
+    label: "View commit on GitHub/GitLab/Bitbucket",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "compare-on-forge",
+    label: "Compare on GitHub/GitLab/Bitbucket",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
     id: "star-repository",
     label: "Star or unstar repository",
     category: "Repository",
@@ -1189,6 +1207,14 @@ export const ACTIONS = [
     category: "Changes",
     // Palette-only: live only while a text diff's toolbar is on screen and the
     // pane is wide enough for split.
+    defaultBinding: null,
+  },
+  {
+    id: "switch-image-view",
+    label: "Switch image view",
+    category: "Changes",
+    // Palette-only: live only while an image diff draws both versions, whose
+    // view switcher is then on screen.
     defaultBinding: null,
   },
   {

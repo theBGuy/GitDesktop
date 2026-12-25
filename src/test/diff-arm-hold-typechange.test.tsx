@@ -29,6 +29,7 @@ import {
 } from "@/features/diff/editor-keep";
 import { DIFF_ROWS_HELD_REASON } from "@/features/diff/whitespace-mode";
 import { ReviewComposer } from "@/features/pulls/ReviewComposer";
+import { TabPanel } from "@/features/repository/TabPanel";
 import { forgeStatus } from "@/lib/git/api";
 import type { ForgeStatus } from "@/lib/git/types";
 import { loadSettings } from "@/lib/settings/api";
@@ -102,23 +103,31 @@ function mountPane(props: PaneProps, outside?: ReactNode) {
     defaultOptions: { queries: { retry: false } },
   });
   client.setQueryData(settingsKeys.settings, DEFAULT_SETTINGS);
-  const ui = (p: PaneProps) => (
+  const ui = (p: PaneProps, active = true) => (
     <QueryClientProvider client={client}>
       {outside}
       <ConfirmDialogHost />
-      <DiffContent
-        filePath="link"
-        data={undefined}
-        isPending={false}
-        isError={false}
-        repoPath="/repo"
-        renderAnchor={renderBody}
-        {...p}
-      />
+      <TabPanel active={active}>
+        <DiffContent
+          filePath="link"
+          data={undefined}
+          isPending={false}
+          isError={false}
+          repoPath="/repo"
+          renderAnchor={renderBody}
+          {...p}
+        />
+      </TabPanel>
     </QueryClientProvider>
   );
   const view = render(ui(props));
-  return { ...view, update: (p: PaneProps) => view.rerender(ui(p)) };
+  return {
+    ...view,
+    update: (p: PaneProps) => view.rerender(ui(p)),
+    /** Renders it in its tab, shown or hidden. */
+    inTab: (active: boolean, p: PaneProps) =>
+      act(async () => view.rerender(ui(p, active))),
+  };
 }
 
 /** Opens the line composer on the removed link's line. */
@@ -176,6 +185,79 @@ describe("a typechange's text half under an open composer, pushed to binary only
     expect(writes.thread).not.toHaveBeenCalled();
     expect(writes.draft).not.toHaveBeenCalled();
     expect(box).toHaveValue("kept");
+  });
+
+  const BINARY_BODY = "Binary file — no text diff available";
+  const heldSubmit = () =>
+    waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Add single comment" }),
+      ).toHaveAccessibleDescription(DIFF_ROWS_HELD_REASON),
+    );
+
+  it.each([
+    ["while its tab is hidden", false],
+    ["before its tab hides", true],
+  ])(
+    "keeps the text half through a tab switch when the push came %s",
+    async (_name, early) => {
+      const before = at(TO_BINARY, { lineWidget: widget });
+      const pushed = at(BINARY_ONLY, { lineWidget: widget });
+      const pane = mountPane(before);
+      await openOnLinkLine(pane.container);
+      const user = userEvent.setup();
+      const box = await screen.findByRole<HTMLTextAreaElement>("textbox");
+      await user.type(box, "kept");
+      if (early) {
+        await pane.inTab(true, pushed);
+        await heldSubmit();
+      }
+      await pane.inTab(false, early ? pushed : before);
+      expect(box).not.toBeVisible();
+      await pane.inTab(false, pushed);
+      await pane.inTab(true, pushed);
+      await heldSubmit();
+      expect(screen.queryByText(BINARY_BODY)).toBeNull();
+      expect(screen.getByRole("textbox")).toBe(box);
+      expect(box).toBeVisible();
+      expect(box).toHaveValue("kept");
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      await user.click(
+        await screen.findByRole("button", { name: "Discard comment" }),
+      );
+      expect(await screen.findByText(BINARY_BODY)).toBeVisible();
+      expect(screen.queryByRole("textbox")).toBeNull();
+    },
+  );
+
+  it("draws a push that came while the tab was hidden, with no composer open", async () => {
+    const pane = mountPane(at(TO_BINARY, { lineWidget: widget }));
+    await waitFor(() => expect(pane.container).toHaveTextContent("old-target"));
+    await pane.inTab(false, at(TO_BINARY, { lineWidget: widget }));
+    await pane.inTab(false, at(BINARY_ONLY, { lineWidget: widget }));
+    await pane.inTab(true, at(BINARY_ONLY, { lineWidget: widget }));
+    expect(await screen.findByText(BINARY_BODY)).toBeVisible();
+  });
+
+  it("another file's diff that came while the tab was hidden replaces an open composer", async () => {
+    const pane = mountPane(at(TO_BINARY, { lineWidget: widget }));
+    await openOnLinkLine(pane.container);
+    await userEvent.setup().type(await screen.findByRole("textbox"), "kept");
+    const other = at(BINARY_ONLY, {
+      lineWidget: widget,
+      filePath: "other",
+      data: {
+        filePath: "other",
+        text: BINARY_ONLY.replaceAll("link", "other"),
+        isBinary: true,
+        isTruncated: false,
+      },
+    });
+    await pane.inTab(false, at(TO_BINARY, { lineWidget: widget }));
+    await pane.inTab(false, other);
+    await pane.inTab(true, other);
+    expect(await screen.findByText(BINARY_BODY)).toBeVisible();
+    expect(screen.queryByRole("textbox")).toBeNull();
   });
 
   it("lands focus the field held on the binary body when Escape closes it", async () => {

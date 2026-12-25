@@ -80,6 +80,8 @@ export type ForgeTimelineEvent =
        *  GUARANTEE, not an unknown: GitHub always names the repo, and GitLab only
        *  emits same-project references. The reference chip's gate relies on it. */
       sourceRepo: string;
+      /** The referring entity's web address; `""` when the forge gave none. */
+      sourceUrl: string;
       /** Whether the referring entity would close this one on merge. Carried on the
        *  wire so a future closing-reference treatment needs no shape change; no
        *  renderer reads it today. */
@@ -94,6 +96,7 @@ export type ForgeTimelineEvent =
       sourceTitle: string;
       /** Same shape and same-repo contract as `crossReferenced`'s `sourceRepo`. */
       sourceRepo: string;
+      sourceUrl: string;
       /** true when the link was made, false when it was broken. */
       added: boolean;
       actor: ForgeUserRef;
@@ -129,6 +132,7 @@ export type ForgeTimelineEvent =
       /** The canonical entity's `owner/name` — same cross-repo reason and same
        *  empty-means-same-repo contract as `sourceRepo`. */
       canonicalRepo: string;
+      canonicalUrl: string;
       actor: ForgeUserRef;
       date: string;
     };

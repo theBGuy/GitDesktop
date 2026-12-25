@@ -256,6 +256,10 @@ export function remoteCompareRows(
  *  and Create's hold reason, so the two never disagree. */
 export const UPDATING_COMPARISON_COPY = "Updating the comparison…";
 
+/** Nothing picked and nothing to default to: the picker's placeholder, the
+ *  list's empty line and the web link's hold reason. */
+export const NO_PICK_COPY = "Pick a branch to compare against";
+
 /** Why a remote pick can't be compared any more: the status line's words (a
  *  failed fetch may lead them) and the Create PR hold's reason, so the two
  *  never disagree on the cause. */

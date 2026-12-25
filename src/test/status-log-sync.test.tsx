@@ -3,27 +3,36 @@ import {
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
-import { render, waitFor } from "@testing-library/react";
-import { useEffect } from "react";
+import { render, screen, waitFor } from "@testing-library/react";
+import { type ReactNode, useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StatusLogSync } from "@/features/history/HistoryPanel";
 import {
+  commitRemotes,
+  forgeWebRemotes,
   gitBranches,
   gitLog,
   gitOpState,
   gitRefsStamp,
+  gitRemotes,
   gitStatus,
   gitUnpushedCount,
   type UnpushedCount,
 } from "@/lib/git/api";
 import {
+  commitRemotesOptions,
   remoteBranchesOptions,
+  remotesOptions,
   repoKeys,
   useBranches,
+  useCommitRemotes,
   useLog,
   useOpState,
   useRefsStamp,
+  useRemotes,
   useRepoStatus,
+  useWebRemotes,
+  webRemotesOptions,
 } from "@/lib/git/queries";
 import type {
   BranchHead,
@@ -34,12 +43,15 @@ import type {
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  commitRemotes: vi.fn(),
+  forgeWebRemotes: vi.fn(),
   gitBranches: vi.fn(),
   gitBranchRewriteStatus: vi.fn(),
   gitLog: vi.fn(),
   gitOpState: vi.fn(),
   gitRefsStamp: vi.fn(),
   gitRemoteBranches: vi.fn(),
+  gitRemotes: vi.fn(),
   gitStatus: vi.fn(),
   gitUnpushedCount: vi.fn(),
 }));
@@ -187,12 +199,13 @@ async function reading(...keys: (readonly unknown[])[]) {
   await synced();
 }
 
-async function mount(opts: { count?: boolean } = {}) {
+async function mount(opts: { count?: boolean; reader?: ReactNode } = {}) {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
       <StatusLogSync repoPath={REPO} />
       <Probe />
+      {opts.reader}
     </QueryClientProvider>,
   );
   await waitFor(() => {
@@ -224,6 +237,9 @@ const REF_READS = [
   ["repo", REPO, "merge-preview", "feature", "merge"],
   ["repo", REPO, "local-pr-merge-states", []],
   ["repo", REPO, "commit", HASH_PARENT, "on-remote"],
+  commitRemotesOptions(REPO, HASH_PARENT).queryKey,
+  webRemotesOptions(REPO).queryKey,
+  remotesOptions(REPO).queryKey,
 ] as const;
 
 /** A commit read beside the on-remote verdict that no ref move changes. */
@@ -359,6 +375,44 @@ describe("the ref-derived reads follow the refs stamp", () => {
 
     await reading(STAMP);
     expect(gitBranches).toHaveBeenCalledTimes(2);
+  });
+
+  it("mounted readers of the holders, the web remotes and the remote names are asked again and show the new answer", async () => {
+    function Reader() {
+      const holders = useCommitRemotes(REPO, HASH_PARENT, true).data;
+      const remotes = useWebRemotes(REPO, true).data;
+      const names = useRemotes(REPO).data;
+      return (
+        <output>
+          {holders?.join()} of {remotes?.map((r) => r.name).join()} in{" "}
+          {names?.join()}
+        </output>
+      );
+    }
+    const remote = (name: string) => ({ name, provider: null, lookup: false });
+    vi.mocked(commitRemotes).mockResolvedValue([]);
+    vi.mocked(forgeWebRemotes).mockResolvedValue([remote("origin")]);
+    vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
+    await mount({ reader: <Reader /> });
+    await screen.findByText("of origin in origin");
+
+    vi.mocked(commitRemotes).mockResolvedValue(["fork"]);
+    vi.mocked(gitRemotes).mockResolvedValue(["fork", "origin"]);
+    vi.mocked(forgeWebRemotes).mockResolvedValue([
+      remote("fork"),
+      remote("origin"),
+    ]);
+    await reading(STAMP);
+    expect(commitRemotes).toHaveBeenCalledTimes(1);
+    expect(forgeWebRemotes).toHaveBeenCalledTimes(1);
+    expect(gitRemotes).toHaveBeenCalledTimes(1);
+
+    vi.mocked(gitRefsStamp).mockResolvedValue("f1:b");
+    await reading(STAMP);
+    await screen.findByText("fork of fork,origin in fork,origin");
+    expect(commitRemotes).toHaveBeenCalledTimes(2);
+    expect(forgeWebRemotes).toHaveBeenCalledTimes(2);
+    expect(gitRemotes).toHaveBeenCalledTimes(2);
   });
 
   it("fetches a ref-derived read once when HEAD and the stamp move in the same tick", async () => {
