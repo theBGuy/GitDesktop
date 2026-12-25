@@ -4799,14 +4799,21 @@ export function RemotePrView({
       )
         return null;
       const hold = suggestionHold(status.branch);
-      if (hold !== null) {
+      const expectedBranch = status.branch.name;
+      if (hold !== null || !expectedBranch) {
         void queryClient.invalidateQueries({
           queryKey: repoKeys.status(repoPath),
           exact: true,
         });
-        throw new Error(hold);
+        throw new Error(hold ?? `Check out the ${prNoun} to apply.`);
       }
-      return applySuggestion.mutateAsync({ ...a, stageWhenClean: true });
+      // The write waits for the working-tree lock, which a checkout may hold, so
+      // it checks this branch again once it has the lock.
+      return applySuggestion.mutateAsync({
+        ...a,
+        expectedBranch,
+        stageWhenClean: true,
+      });
     },
   };
   if (isOpen && canEditLabels) {

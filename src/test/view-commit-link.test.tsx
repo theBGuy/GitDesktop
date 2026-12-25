@@ -797,6 +797,7 @@ describe("openCommitPage", () => {
   } as const;
   const press = () => openCommitPage(client, REPO, FIRST, PRESSED);
   const forgeKey = forgeStatusOptions(REPO).queryKey;
+  const STILL_CHECKING = "Still checking the remotes. Try again in a moment.";
 
   it("uses a forge status that lands while its reads run", async () => {
     vi.mocked(forgeWebRemotes).mockResolvedValue([ORIGIN_GH]);
@@ -811,13 +812,34 @@ describe("openCommitPage", () => {
     expect(forgeStatus).not.toHaveBeenCalled();
   });
 
-  it("starts no probe for a status that never came, and says it couldn't check", async () => {
+  it("starts no probe for a status still on its way, and says it is still checking", async () => {
     vi.mocked(forgeWebRemotes).mockResolvedValue([ORIGIN_GH]);
+    await press();
+    void client.fetchQuery({
+      queryKey: forgeKey,
+      queryFn: () => new Promise<ForgeStatus>(() => undefined),
+    });
+    await press();
+    expect(vi.mocked(toast.info).mock.calls).toEqual([
+      [STILL_CHECKING],
+      [STILL_CHECKING],
+    ]);
+    expect(forgeStatus).not.toHaveBeenCalled();
+  });
+
+  it("says it couldn't check once the status read failed", async () => {
+    vi.mocked(forgeWebRemotes).mockResolvedValue([ORIGIN_GH]);
+    await client
+      .fetchQuery({
+        queryKey: forgeKey,
+        queryFn: () => Promise.reject(new Error("no gh")),
+        retry: false,
+      })
+      .catch(() => undefined);
     await press();
     expect(toast.info).toHaveBeenCalledExactlyOnceWith(
       "Couldn't check the remotes.",
     );
-    expect(forgeStatus).not.toHaveBeenCalled();
   });
 
   it("claims no page for a remote gh was asked about only from a settled status", async () => {
@@ -836,7 +858,7 @@ describe("openCommitPage", () => {
       queryFn: () => new Promise<ForgeStatus>(() => undefined),
     });
     await press();
-    expect(toast.info).toHaveBeenLastCalledWith("Couldn't check the remotes.");
+    expect(toast.info).toHaveBeenLastCalledWith(STILL_CHECKING);
     expect(forgeStatus).not.toHaveBeenCalled();
   });
 

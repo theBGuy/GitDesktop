@@ -235,17 +235,19 @@ export function ViewCommitItem({
   return <ViewOnHostItem item={item} repoPath={repoPath} state={state} />;
 }
 
-/** Why the palette entry opened nothing. Its reads have finished by then, so
- *  "checking" is a forge status still being read. */
+/** A palette press's own reads have finished when it answers, so what is still
+ *  "checking" is the forge status, which the press neither starts nor waits for. */
+const STILL_CHECKING = "Still checking the remotes. Try again in a moment.";
+
+/** Why the palette entry opened nothing. */
 const COMMIT_HOLD_TOAST: Record<
   CommitLinkHold,
   (sha: string, remote: string) => string
 > = {
-  checking: () => "Couldn't check the remotes.",
-  "check-failed": () => "Couldn't check the remotes.",
+  checking: () => STILL_CHECKING,
+  "check-failed": () => REMOTE_HOLD_SENTENCE["check-failed"](""),
   "not-on-remotes": (sha) => `Commit ${sha.slice(0, 7)} isn't on your remotes.`,
-  "no-web-page": (_sha, remote) =>
-    `${remote} has no web page GitDesktop can open.`,
+  "no-web-page": (_sha, remote) => REMOTE_HOLD_SENTENCE["no-web-page"](remote),
 };
 
 /** One finished run of a read that a press waits for. */
@@ -333,8 +335,10 @@ export function openBranchPage(
       toast.info(BRANCH_PLACE_SENTENCE[place.hold](branch));
       return;
     }
-    // The press's reads have finished, so a page still being checked waits on a
-    // forge status that is being read.
+    if (state.hold === "checking") {
+      toast.info(STILL_CHECKING);
+      return;
+    }
     const hold = state.hold === "no-web-page" ? state.hold : "check-failed";
     toast.info(REMOTE_HOLD_SENTENCE[hold](place.remote));
   });

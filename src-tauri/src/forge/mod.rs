@@ -2178,10 +2178,9 @@ pub(crate) async fn open_prs_on_remote_branch(
 ) -> AppResult<RemoteBranchPulls> {
     crate::git::branches::validate_ref_name(remote)?;
     crate::git::branches::validate_ref_name(branch)?;
-    // Drop the cached URL and re-read it, so the forge decision and origin's reads in the
+    // Asked of git and cached again, so the forge decision and origin's reads in the
     // GitLab and Bitbucket arms below answer for one fresh URL.
-    crate::git::remote::invalidate_remote_url_cache(repo_path, remote);
-    let url = crate::git::remote::git_remote_url(repo_path.to_string(), remote.to_string()).await?;
+    let url = crate::git::remote::fresh_remote_url(repo_path, remote, false).await?;
     let Some(host) = forge_url_host(&url) else {
         return Ok(RemoteBranchPulls::NoForge);
     };

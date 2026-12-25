@@ -11,7 +11,7 @@ use crate::forge::{
 };
 use crate::git::branches::validate_branch_name;
 use crate::git::history::validate_hash;
-use crate::git::remote::{git_remote_url, git_remotes, invalidate_remote_url_cache};
+use crate::git::remote::{fresh_remote_url, git_remote_url, git_remotes};
 
 /// One configured remote, as the link surfaces need it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -184,8 +184,8 @@ pub async fn forge_web_remotes(repo_path: String) -> AppResult<Vec<WebRemote>> {
 
 /// The browser address of `target` on `remote`. The target is refused before any spawn,
 /// and whether `gh` may name the address is decided again here, never taken from the
-/// caller. Every URL is read past the cache, so one just changed in a terminal never
-/// opens the old page.
+/// caller. Every URL is asked of git itself, never the cache, so one just changed in a
+/// terminal never opens the old page.
 #[tauri::command]
 pub async fn forge_web_link(
     repo_path: String,
@@ -195,8 +195,7 @@ pub async fn forge_web_link(
     validate_target(&target)?;
     let no_page =
         || AppError::InvalidArgument(format!("{remote} has no web page GitDesktop can open"));
-    invalidate_remote_url_cache(&repo_path, &remote);
-    let read = git_remote_url(repo_path.clone(), remote.clone()).await;
+    let read = fresh_remote_url(&repo_path, &remote, false).await;
     let url = url_if_set(&remote, read)?.ok_or_else(no_page)?;
     let glab_hosts = if needs_glab_hosts(&url) {
         glab::known_hosts().await
@@ -204,8 +203,7 @@ pub async fn forge_web_link(
         Vec::new()
     };
     let origin_host = if remote == "upstream" {
-        invalidate_remote_url_cache(&repo_path, "origin");
-        let read = git_remote_url(repo_path.clone(), "origin".to_string()).await;
+        let read = fresh_remote_url(&repo_path, "origin", false).await;
         url_if_set("origin", read)?.and_then(|url| remote_host(&url))
     } else {
         None
@@ -228,6 +226,7 @@ pub async fn forge_web_link(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::remote::cache_stale_remote_url;
     use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -570,8 +569,8 @@ mod tests {
         assert!(link("absent", commit()).await.is_err());
     }
 
-    /// Each URL is cached right before it changes. The last row's host is one only `gh`
-    /// could address, so its refusal shows that origin's was read again too.
+    /// Each call finds the address from before the change in the cache. The last row's host
+    /// is one only `gh` could address, so its refusal shows that origin's was read too.
     #[tokio::test]
     async fn forge_web_link_reads_a_url_changed_a_moment_ago() {
         let (_dir, repo) = repo_with(&[
@@ -588,18 +587,44 @@ mod tests {
         let link = || forge_web_link(repo.clone(), "upstream".into(), branch("main"));
         assert_eq!(link().await.unwrap(), "https://github.com/them/r/tree/main");
         set_url("upstream", "https://gitlab.com/moved/r.git").await;
+        cache_stale_remote_url(&repo, "upstream", "https://github.com/them/r.git");
         assert_eq!(
             link().await.unwrap(),
             "https://gitlab.com/moved/r/-/tree/main"
         );
         set_url("upstream", "https://git.example.invalid/them/r.git").await;
-        forge_web_remotes(repo.clone()).await.unwrap();
         set_url("origin", "https://github.com/me/r.git").await;
+        cache_stale_remote_url(&repo, "upstream", "https://gitlab.com/moved/r.git");
+        cache_stale_remote_url(&repo, "origin", "https://git.example.invalid/me/r.git");
         match link().await {
             Err(AppError::InvalidArgument(m)) => {
                 assert_eq!(m, "upstream has no web page GitDesktop can open")
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Clearing the cache and then calling the cached reader passes every test that can
+    /// be timed, and still races a read already running (`fresh_remote_url`).
+    #[test]
+    fn an_address_to_act_on_is_never_read_through_the_cache() {
+        for (file, source, name, reads) in [
+            (
+                "forge/web_links.rs",
+                include_str!("web_links.rs"),
+                "forge_web_link",
+                2,
+            ),
+            (
+                "forge/mod.rs",
+                include_str!("mod.rs"),
+                "open_prs_on_remote_branch",
+                1,
+            ),
+        ] {
+            let scan = crate::source_scan::Scan::of_fn(file, source, name);
+            assert_eq!(scan.calls("fresh_remote_url").len(), reads, "{name}");
+            assert!(scan.calls("git_remote_url").is_empty(), "{name}");
         }
     }
 

@@ -1091,8 +1091,46 @@ describe("Pull request file menus' working-tree items", () => {
 
     it("writes while the pull request's branch is still checked out", async () => {
       await pressAfter(() => undefined);
-      expect(gitReplaceFileLines).toHaveBeenCalledTimes(1);
+      expect(gitReplaceFileLines).toHaveBeenCalledExactlyOnceWith(
+        REPO,
+        "feat",
+        "src/a.ts",
+        1,
+        ["new src/a.ts"],
+        expect.any(Array),
+        true,
+      );
       expect(toastError).not.toHaveBeenCalled();
+    }, 30_000);
+
+    it("names the branch the press read, not the one on screen", async () => {
+      views[7] = async () =>
+        pr(7, { crossRepository: true, headRepositoryOwner: "alice" });
+      vi.mocked(forgeStatus).mockResolvedValue({
+        ...GITLAB,
+        provider: "github",
+      } as ForgeStatus);
+      await pressAfter(() => onBranch("alice/feat"));
+      expect(vi.mocked(gitReplaceFileLines).mock.calls).toEqual([
+        expect.arrayContaining([REPO, "alice/feat", "src/a.ts"]),
+      ]);
+    }, 30_000);
+
+    it("holds the button after the write itself finds another branch", async () => {
+      const refused = new Error("feat isn't checked out any more.");
+      await pressAfter(() =>
+        vi.mocked(gitReplaceFileLines).mockImplementationOnce(async () => {
+          onBranch("main");
+          throw refused;
+        }),
+      );
+      expect(toastError).toHaveBeenCalledExactlyOnceWith(refused);
+      // Well inside the 5 second poll.
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "Apply" }),
+        ).toHaveAccessibleDescription("Check out feat to apply."),
+      );
     }, 30_000);
 
     it("writes nothing once another branch is checked out, and says so", async () => {

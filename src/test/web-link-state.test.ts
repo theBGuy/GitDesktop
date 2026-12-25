@@ -154,6 +154,12 @@ describe("commitLinkState", () => {
       "origin",
     ],
     [
+      "an answer from before a failure still ranks",
+      ["origin", "mirror"],
+      { ...answered("mirror"), failed: true },
+      "mirror",
+    ],
+    [
       "an answered status decides through its re-read",
       ["mirror", "origin"],
       { ...answered("mirror"), fetching: true },

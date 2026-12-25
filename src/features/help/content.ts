@@ -2796,12 +2796,13 @@ the proposed replacement (a labeled block of just the replacement where the orig
 can't be recovered). That block gets an **Apply** button on **GitHub, GitLab, and
 Bitbucket** PRs alike — GitDesktop's
 local answer to GitHub's *Commit suggestion* (which has no public API): it writes the
-change straight to your **working tree**, first verifying the target lines still match what
-the reviewer saw (it refuses honestly if the file has drifted) and preserving the file's
-line endings and BOM. It **stages** the file only when it had no other local changes;
-otherwise it applies unstaged and tells you why. Apply is disabled with an explanation when
-the thread is **outdated**, when a branch other than the PR's head is checked out, or when
-you're on a branch of your own on \`origin\` that only shares the PR's branch name. A
+change straight to your **working tree**, first verifying that you haven't switched
+branches and that the target lines still match what the reviewer saw (it refuses if the
+file has drifted), and preserving the file's line endings and BOM. It **stages** the file
+only when it had no other local changes; otherwise it applies unstaged and tells you why.
+Apply is disabled with an explanation when the thread is **outdated**, when a branch other
+than the PR's head is checked out, when you're on a branch of your own on \`origin\` that
+only shares the PR's branch name, or when GitDesktop couldn't check whose branch it is. A
 fork's pull request checked out as \`owner/branch\` counts as the head on GitHub and
 Bitbucket; a fork's merge request checked out from GitLab counts as another branch. In the
 **Files** tab, the same threads are anchored **under their exact line** in the diff (both

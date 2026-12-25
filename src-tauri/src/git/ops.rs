@@ -3676,13 +3676,17 @@ pub struct ApplyLinesResult {
 /// Applies a reviewer `suggestion` to the local working tree: replaces the
 /// `expected_lines` at `start_line` with `replacement_lines`, but only after
 /// verifying the file still holds exactly `expected_lines` there (so an Apply
-/// on a drifted/outdated file is refused rather than corrupting it). The
-/// suggestion semantics (which lines, what replacement) live in the frontend;
-/// this is the provider-agnostic git-working-tree primitive behind them.
+/// on a drifted/outdated file is refused rather than corrupting it), and only
+/// if HEAD names `expected_branch` once the lock is held. A checkout outside that
+/// lock (`gh`'s, a terminal's) can still be under way: git moves HEAD last. The
+/// suggestion semantics (which lines, what replacement) live in the frontend; this
+/// is the provider-agnostic git-working-tree primitive behind them.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // one flat arg per field, IPC-shaped
 pub async fn git_replace_file_lines(
     state: State<'_, AppState>,
     repo_path: String,
+    expected_branch: String,
     file_path: String,
     start_line: u32,
     expected_lines: Vec<String>,
@@ -3692,6 +3696,7 @@ pub async fn git_replace_file_lines(
     replace_file_lines(
         &state,
         &repo_path,
+        &expected_branch,
         &file_path,
         start_line,
         &expected_lines,
@@ -3703,9 +3708,11 @@ pub async fn git_replace_file_lines(
 
 /// Testable core of [`git_replace_file_lines`] — takes a plain `&AppState` so
 /// the real-repo tokio tests can drive it (mirrors `rewrite_commits`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn replace_file_lines(
     state: &AppState,
     repo_path: &str,
+    expected_branch: &str,
     file_path: &str,
     start_line: u32,
     expected_lines: &[String],
@@ -3755,6 +3762,14 @@ pub(crate) async fn replace_file_lines(
     // below, never `run_git_mutating`, which would deadlock.
     let domain = state.working_tree_lock(repo_path).await;
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a file edit").await?;
+
+    // Under the lock, since the wait for it can be a checkout moving HEAD.
+    let head = crate::git::branches::current_branch_name(repo_path).await?;
+    if head.as_deref() != Some(expected_branch) {
+        return Err(AppError::Command(format!(
+            "The suggestion wasn't applied: {expected_branch} isn't checked out any more."
+        )));
+    }
 
     let repo_root = std::path::Path::new(repo_path);
     let target = repo_root.join(rel);
@@ -25950,6 +25965,30 @@ mod tests {
         }
     }
 
+    /// [`replace_file_lines`] naming the branch checked out now.
+    async fn replace_lines_here(
+        state: &AppState,
+        repo: &str,
+        file: &str,
+        start: u32,
+        expected: &[String],
+        replacement: &[String],
+        stage_when_clean: bool,
+    ) -> AppResult<ApplyLinesResult> {
+        let branch = head_branch(repo).await;
+        replace_file_lines(
+            state,
+            repo,
+            &branch,
+            file,
+            start,
+            expected,
+            replacement,
+            stage_when_clean,
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn replace_lines_refuses_git_dir_and_windows_spellings() {
         let (dir, repo) = setup_repo("replace-gate").await;
@@ -25961,7 +26000,7 @@ mod tests {
         #[cfg(windows)]
         cases.push(("a.txt.", DISCARD_WIN_TRAILING));
         for (path, why) in cases.drain(..) {
-            let err = replace_file_lines(
+            let err = replace_lines_here(
                 &state,
                 &repo,
                 path,
@@ -25983,7 +26022,7 @@ mod tests {
         #[cfg(windows)]
         missing.push("sub\\missing.txt");
         for path in missing.drain(..) {
-            let err = replace_file_lines(
+            let err = replace_lines_here(
                 &state,
                 &repo,
                 path,
@@ -26092,7 +26131,7 @@ mod tests {
             let (dir, repo) = setup_repo("replace-piece-endings").await;
             let state = AppState::default();
             commit_file(&repo, dir.path(), "mixed.txt", seed, "mixed-endings file").await;
-            replace_file_lines(
+            replace_lines_here(
                 &state,
                 &repo,
                 "mixed.txt",
@@ -26117,7 +26156,7 @@ mod tests {
         commit_file(&repo, dir.path(), "src.txt", "a\nb\nc\n", "seed").await;
 
         let state = AppState::default();
-        let res = replace_file_lines(
+        let res = replace_lines_here(
             &state,
             &repo,
             "src.txt",
@@ -26151,7 +26190,7 @@ mod tests {
         std::fs::write(dir.path().join("src.txt"), "a\nb\nCHANGED\n").unwrap();
 
         let state = AppState::default();
-        let res = replace_file_lines(
+        let res = replace_lines_here(
             &state,
             &repo,
             "src.txt",
@@ -26187,7 +26226,7 @@ mod tests {
 
         let state = AppState::default();
         // Expected "X" at line 2 but the file has "b" — drift, must be refused.
-        let res = replace_file_lines(
+        let res = replace_lines_here(
             &state,
             &repo,
             "src.txt",
@@ -26210,7 +26249,7 @@ mod tests {
 
         let state = AppState::default();
         // start_line 2 with two expected lines runs past EOF → mismatch.
-        let res = replace_file_lines(
+        let res = replace_lines_here(
             &state,
             &repo,
             "src.txt",
@@ -26230,7 +26269,7 @@ mod tests {
         commit_file(&repo, dir.path(), "src.txt", "a\r\nb\r\nc\r\n", "seed").await;
 
         let state = AppState::default();
-        let res = replace_file_lines(
+        let res = replace_lines_here(
             &state,
             &repo,
             "src.txt",
@@ -26256,7 +26295,7 @@ mod tests {
 
         let state = AppState::default();
         // Empty replacement = delete lines 2..3 ("b","c").
-        let res = replace_file_lines(&state, &repo, "src.txt", 2, &lines(&["b", "c"]), &[], false)
+        let res = replace_lines_here(&state, &repo, "src.txt", 2, &lines(&["b", "c"]), &[], false)
             .await
             .unwrap();
         assert!(!res.staged);
@@ -26273,7 +26312,7 @@ mod tests {
         commit_file(&repo, dir.path(), "src.txt", "a\nb\nc", "seed").await;
 
         let state = AppState::default();
-        let res = replace_file_lines(
+        let res = replace_lines_here(
             &state,
             &repo,
             "src.txt",
@@ -26301,7 +26340,7 @@ mod tests {
         commit_file(&repo, dir.path(), "src.txt", "a\nb\nc\nd\n", "seed").await;
         let state = AppState::default();
 
-        replace_file_lines(
+        replace_lines_here(
             &state,
             &repo,
             "src.txt",
@@ -26314,7 +26353,7 @@ mod tests {
         .unwrap();
         // Second apply anchors on line 4 ("d"), which must still match after the
         // first edit (only line 1 changed) — proving it saw the first's write.
-        replace_file_lines(
+        replace_lines_here(
             &state,
             &repo,
             "src.txt",
@@ -26340,18 +26379,18 @@ mod tests {
 
         // start_line 0 is not 1-based.
         assert!(
-            replace_file_lines(&state, &repo, "src.txt", 0, &lines(&["a"]), &[], false)
+            replace_lines_here(&state, &repo, "src.txt", 0, &lines(&["a"]), &[], false)
                 .await
                 .is_err()
         );
         // Empty expected_lines.
         assert!(
-            replace_file_lines(&state, &repo, "src.txt", 1, &[], &[], false)
+            replace_lines_here(&state, &repo, "src.txt", 1, &[], &[], false)
                 .await
                 .is_err()
         );
         // Traversal outside the repo.
-        assert!(replace_file_lines(
+        assert!(replace_lines_here(
             &state,
             &repo,
             "../escape.txt",
@@ -26364,10 +26403,82 @@ mod tests {
         .is_err());
         // Nonexistent file.
         assert!(
-            replace_file_lines(&state, &repo, "missing.txt", 1, &lines(&["a"]), &[], false)
+            replace_lines_here(&state, &repo, "missing.txt", 1, &lines(&["a"]), &[], false)
                 .await
                 .is_err()
         );
+    }
+
+    /// The refusal of a write that named `branch`.
+    fn moved_off(branch: &str) -> String {
+        format!("The suggestion wasn't applied: {branch} isn't checked out any more.")
+    }
+
+    #[tokio::test]
+    async fn replace_lines_refuses_another_branch_and_a_detached_head() {
+        let (dir, repo) = setup_repo("replace-other-branch").await;
+        commit_file(&repo, dir.path(), "src.txt", "a\nb\n", "seed").await;
+        let state = AppState::default();
+        git(&repo, &["switch", "-q", "-c", "feat/x"]).await;
+        let apply = async |branch: &str| {
+            let (old, new) = (lines(&["b"]), lines(&["B"]));
+            replace_file_lines(&state, &repo, branch, "src.txt", 2, &old, &new, true).await
+        };
+        let refused = async |branch: &str| {
+            let err = apply(branch).await.err().expect("the branch must refuse");
+            assert_eq!(command_message(err), moved_off(branch));
+            assert_eq!(
+                std::fs::read(dir.path().join("src.txt")).unwrap(),
+                b"a\nb\n"
+            );
+            assert_eq!(git(&repo, &["status", "--porcelain"]).await, "");
+        };
+        for other in ["feat", "x", "heads/feat/x"] {
+            refused(other).await;
+        }
+        git(&repo, &["switch", "-q", "--detach"]).await;
+        for detached in ["feat/x", "HEAD"] {
+            refused(detached).await;
+        }
+        git(&repo, &["switch", "-q", "feat/x"]).await;
+        assert!(apply("feat/x").await.unwrap().staged);
+    }
+
+    /// The lines match on both branches, so only the branch read can refuse.
+    #[tokio::test]
+    async fn replace_lines_refuses_a_branch_switched_while_it_waited() {
+        let (dir, repo) = setup_repo("replace-switched").await;
+        commit_file(&repo, dir.path(), "src.txt", "a\nb\n", "seed").await;
+        let branch = head_branch(&repo).await;
+        let state = AppState::default();
+        let domain = state.working_tree_lock(&repo).await;
+        let held = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a test").await;
+        let held = held.unwrap();
+        let users = || std::sync::Arc::strong_count(&domain.lock());
+        let idle = users();
+        let (old, new) = (lines(&["b"]), lines(&["B"]));
+        let write = replace_file_lines(&state, &repo, &branch, "src.txt", 2, &old, &new, true);
+        let switch_while_waiting = async {
+            // Its handle on the domain is one user, its queued wait the second.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while users() < idle + 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "never reached the wait"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            git(&repo, &["switch", "-q", "-c", "other"]).await;
+            drop(held);
+        };
+        let (refused, ()) = tokio::join!(write, switch_while_waiting);
+        let err = refused.err().expect("the new branch must refuse");
+        assert_eq!(command_message(err), moved_off(&branch));
+        assert_eq!(
+            std::fs::read(dir.path().join("src.txt")).unwrap(),
+            b"a\nb\n"
+        );
+        assert_eq!(git(&repo, &["status", "--porcelain"]).await, "");
     }
 
     #[tokio::test]

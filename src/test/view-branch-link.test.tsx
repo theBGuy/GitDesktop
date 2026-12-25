@@ -436,6 +436,37 @@ describe("the menu and the palette entry agree on the current branch", () => {
     expect(forgeStatus).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [
+      "is still being read",
+      () => new Promise<ForgeStatus>(() => undefined),
+      "Still checking the remotes. Try again in a moment.",
+    ],
+    [
+      "couldn't be read",
+      () => Promise.reject(new Error("no gh")),
+      "Couldn't check the remotes.",
+    ],
+  ])("the entry over a forge status that %s", async (_name, read, line) => {
+    vi.mocked(forgeWebRemotes).mockResolvedValue([
+      { name: "origin", provider: null, lookup: true },
+    ]);
+    const client = new QueryClient();
+    const { queryKey } = forgeStatusOptions(REPO);
+    client
+      .fetchQuery({ queryKey, queryFn: read, retry: false })
+      .catch(() => undefined);
+    await openBranchPage(
+      client,
+      REPO,
+      { name: "work", unborn: false },
+      { present: true, provider: "github", label: "GitHub", forge: "pending" },
+    );
+    expect(info).toHaveBeenCalledExactlyOnceWith(line);
+    expect(openUrl).not.toHaveBeenCalled();
+    expect(forgeStatus).not.toHaveBeenCalled();
+  });
+
   it("the entry says a failed read failed", async () => {
     await renderBoth();
     vi.mocked(gitBranches).mockRejectedValue(new Error("boom"));

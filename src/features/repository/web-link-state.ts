@@ -167,7 +167,9 @@ export function commitLinkState(
     /** The read keyed on `sha`, never another commit's. */
     holders: LinkRead<readonly string[]>;
     /** The current branch's upstream remote, null for none. It only ranks several
-     *  holders, so one holder never waits for it, and a failed read ranks none. */
+     *  holders, so one holder never waits for it. A failed read ranks none, unless it
+     *  has an answer from before: every holder has the commit, so that one still ranks
+     *  rather than let a failed status poll move the link to another remote. */
     upstreamRemote: LinkRead<string | null>;
   },
 ): LinkState<CommitLinkHold> {
