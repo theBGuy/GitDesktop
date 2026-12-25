@@ -621,7 +621,8 @@ export function deriveSyncControls(input: SyncControlsInput) {
     return aheadLabel;
   })();
 
-  // Fetch reads only the remotes; the other three also act on the branch.
+  // Fetch needs only the remotes read; the other three also act on the branch
+  // you're on.
   const unknownRead = (needsStatus: boolean): string | undefined => {
     let read: UnknownRead | undefined;
     if (!remotesKnown) read = input.remotesError ? "remotesFailed" : "remotes";

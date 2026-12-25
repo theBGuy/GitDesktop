@@ -8,6 +8,7 @@ import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { Spinner } from "@/components/ui/spinner";
 import { ReconnectDialog } from "@/features/accounts/ReconnectDialog";
 import { ActivityStrip } from "@/features/activity/ActivityDock";
+import { useAgentWatch } from "@/features/agent/store/app-watch";
 import { useMacAppMenu } from "@/features/app-menu/useMacAppMenu";
 import { AutomationHistoryDialogHost } from "@/features/automations/AutomationHistoryDialog";
 import { AutomationResultDialog } from "@/features/automations/AutomationResultDialog";
@@ -214,6 +215,9 @@ function App() {
   // this catches pushes to repos you've switched away from. Always mounted (any
   // view, welcome included); no-op unless a recent repo carries a pr-sync rule.
   useBackgroundPrSync();
+
+  // Agent sessions tell the tab badge about themselves before their tab was ever opened.
+  useAgentWatch();
 
   // Warm the work inbox's sources probe here rather than on its first render:
   // it reads two CLI configs plus the keyring over IPC, and paying for that at

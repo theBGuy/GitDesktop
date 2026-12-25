@@ -1004,8 +1004,10 @@ function restoreHoldProblems(text, masked, obj, restore, holds) {
  *  openNotification(), only the arms that open no repository mark ahead of the
  *  routed one (nothing to open, at the click; an automation result, in the
  *  callback that shows it, which can wait for a disk read), and each of the four
- *  jump navigators marks through its `onApplied`, so a cancelled, refused or
- *  superseded jump leaves its row unread. */
+ *  jump navigators, and `openSession`, marks through its `onApplied`, so a
+ *  cancelled, refused or superseded jump leaves its row unread. `openSession` hands
+ *  it to `openAgentTab`, or in the open repository sets the tab and calls it itself,
+ *  with no navigator; either way only once it selected the session. */
 function markReadProblems(text) {
   const masked = maskNonCode(text, false);
   const at = /export function openNotification\(/.exec(masked);
@@ -1028,7 +1030,8 @@ function markReadProblems(text) {
     /onApplied: \(\) =>\s*$/.test(body.slice(0, m.index)),
   );
   const callees = landed.map((m) => enclosingCallee(body, m.index)).sort();
-  if (JSON.stringify(callees) !== JSON.stringify([...JUMP_NAVIGATORS].sort()))
+  const jumps = [...JUMP_NAVIGATORS, "openSession"].sort();
+  if (JSON.stringify(callees) !== JSON.stringify(jumps))
     problems.push(
       `the jump navigators' onApplied read-marks are [${callees}], expected one each`,
     );
@@ -1557,8 +1560,8 @@ test("a Save continues only from its success arm, live, after the Automations wr
     ),
     // A move run from the failure arm.
     once(
-      "          return;\n        }\n        // keepDefaultValues",
-      "          leaveAfterSave.current?.run();\n          return;\n        }\n        // keepDefaultValues",
+      "          return;\n        }\n        // A draft made on a stand-in",
+      "          leaveAfterSave.current?.run();\n          return;\n        }\n        // A draft made on a stand-in",
     ),
     once(
       "    automationsAtSave.current =\n      saveAutomationsRef.current?.({ quiet: true }) ?? null;",

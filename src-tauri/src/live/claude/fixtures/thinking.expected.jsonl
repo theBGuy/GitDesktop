@@ -1,0 +1,13 @@
+{"id":"uuid_2","kind":"nativeId","replaces":false}
+{"item":{"id":"msg_1:0","text":"","type":"reasoning"},"kind":"item"}
+{"field":"text","itemId":"msg_1:0","kind":"delta","text":"I'm comparing 9"}
+{"field":"text","itemId":"msg_1:0","kind":"delta","text":".11 and 9.9, and 9.9 is the larger of the two since it equals 9.90. The user wants just the number, so I'll answer 9.9 briefly.\n\n"}
+{"item":{"id":"msg_1:0","text":"I'm comparing 9.11 and 9.9, and 9.9 is the larger of the two since it equals 9.90. The user wants just the number, so I'll answer 9.9 briefly.\n\n","type":"reasoning"},"kind":"item"}
+{"item":{"final":false,"id":"msg_1:1","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_1:1","kind":"delta","text":"**"}
+{"field":"text","itemId":"msg_1:1","kind":"delta","text":"9.9** is larger."}
+{"item":{"final":true,"id":"msg_1:1","text":"**9.9** is larger.","type":"text"},"kind":"item"}
+{"context":null,"costUsd":null,"kind":"meter","limits":[{"label":"Weekly limit","resetsAt":1798254000000,"usedPercent":53.0}]}
+{"kind":"nativeTurn","nativeId":"uuid_4"}
+{"context":{"used":5133,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"costUsd":0.00072961,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":1701,"cacheWrite":3342,"input":2,"output":88}}

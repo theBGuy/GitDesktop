@@ -146,6 +146,7 @@ const LOCAL_CALLEES = [
   "gitRebase",
   "gitRebaseOnto",
   "gitUpdateBranchFrom",
+  "gitFastForwardBehind",
   "gitBranchResetToUpstream",
   "gitMergeAutostash",
   "gitRebaseAutostash",
@@ -316,7 +317,12 @@ const SEQUENTIAL_COMPOUND = [
   {
     file: "src/lib/git/queries/sync.ts",
     hook: "useUpdateFromUpstream",
-    callees: ["api.gitFetchRemote", "api.gitRemoteDefaultBranch", "api.gitMerge"],
+    callees: [
+      "api.gitFetchRemote",
+      "api.gitFastForwardBehind",
+      "api.gitRemoteDefaultBranch",
+      "api.gitMerge",
+    ],
     reason:
       "the fetch feeds the merge sequentially (merge needs the fetched upstream ref); the default online mode parks the whole operation offline, which is right — neither arm should run without a connection",
   },

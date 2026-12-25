@@ -917,7 +917,7 @@ const INTERPRETER_KEYS: &[&str] = &[
 /// the Git root's `bin\bash.exe` / `usr\bin\bash.exe`), then falls back to
 /// well-known install locations.
 #[cfg(windows)]
-fn find_git_bash() -> Option<PathBuf> {
+pub(crate) fn find_git_bash() -> Option<PathBuf> {
     if let Some(git) = crate::agent::find_executable(&["git"]) {
         let mut anc = git.parent();
         for _ in 0..4 {
@@ -955,7 +955,7 @@ fn find_git_bash() -> Option<PathBuf> {
 /// On non-Windows, "Git Bash" is just bash — the frontend doesn't offer it there,
 /// but detection stays honest if it's ever queried.
 #[cfg(not(windows))]
-fn find_git_bash() -> Option<PathBuf> {
+pub(crate) fn find_git_bash() -> Option<PathBuf> {
     crate::agent::find_executable(&["bash"])
 }
 

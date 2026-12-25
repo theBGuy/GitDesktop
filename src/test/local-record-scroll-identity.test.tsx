@@ -66,10 +66,6 @@ vi.mock("@/lib/jira/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/jira/store")>()),
   getJiraLink: vi.fn(),
 }));
-vi.mock("@/features/sessions/persistence", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/features/sessions/persistence")>()),
-  loadPersistedSessions: vi.fn(async () => []),
-}));
 vi.mock("@/lib/branch-rules/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/branch-rules/store")>()),
   loadBranchRules: vi.fn(),

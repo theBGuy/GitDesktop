@@ -31,6 +31,7 @@ export type NotificationKind =
   | "pr-review"
   | "pr-comment"
   | "agent-done"
+  | "agent-needs-you"
   | "research-done"
   | "plan-done";
 
@@ -48,6 +49,7 @@ export const AI_NOTIFICATION_KINDS: ReadonlySet<string> =
     "review-posted",
     "review-failed",
     "agent-done",
+    "agent-needs-you",
     "research-done",
     "plan-done",
   ]);
@@ -80,7 +82,12 @@ export type NotificationTarget =
       /** Persisted AutomationRunResult id — opens the app-root result dialog. */
       id: string;
     }
-  | { type: "agent" }
+  | {
+      type: "agent";
+      /** The session to open. Absent on the rows of older versions, which open the tab;
+       *  a hydrated row is untrusted, so a reader checks that it is a string. */
+      sessionId?: string;
+    }
   | {
       type: "repo";
       /** The tab to land on; absent leaves the user's current tab. Narrowed with
@@ -485,8 +492,16 @@ export function refuseIfSwitched(
 /** Whether the inbox still holds the row `id` names; false for no id. */
 export const hasNotification = (id: string | undefined): boolean =>
   id !== undefined && useNotifStore.getState().items.some((i) => i.id === id);
-export const markNotificationRead = (id: string): void =>
-  useNotifStore.getState().markRead(id);
+/** Marks the row read. A click that starts the app can come before the inbox is read
+ *  from disk, so the mark is made again once it has been. */
+export function markNotificationRead(id: string): void {
+  const { hydrated, markRead } = useNotifStore.getState();
+  markRead(id);
+  if (hydrated) return;
+  void hydrateFromDisk()
+    .then(() => markRead(id))
+    .catch(() => undefined);
+}
 export const markAllNotificationsRead = (): void =>
   useNotifStore.getState().markAllRead();
 export const clearNotification = (id: string): void =>

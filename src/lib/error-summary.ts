@@ -62,6 +62,7 @@ const KIND_LABELS: Record<AppError["kind"], string> = {
   pushHeadMoved: "Push blocked",
   pushTipMoved: "Push blocked",
   pushForceMultiRef: "Push blocked",
+  agentSession: "Agent session",
 };
 
 /** The lowercase lead a kind's Rust `#[error]` attribute writes ahead of its

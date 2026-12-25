@@ -108,17 +108,18 @@
 // call (N17). Out of reach: a closure, macro or callee that changes them.
 //
 // N18 reads src-tauri/src/health.rs too, and holds each detect row to one
-// version observation: agent_detect and health::detect each hold one opencode
-// arm, which calls opencode_detection( once and no run_capture*(
+// version observation: detected, which production calls only in agent_detect and
+// once there, and health::detect each hold one opencode arm, agent_detect holds
+// none, the arm calls opencode_detection( once and no run_capture*(
 // (run_capture_parts included), the bodies of opencode_detection,
 // opencode_detection_with and opencode_verdict_with call no run_capture*(, and
 // production calls opencode_verdict_probe( only in opencode_verdict and
 // opencode_detection, once each, in either order. Counted on the masked view,
 // so a comment or literal spelling a call never counts. Out of reach: a probe
 // through another callee than opencode_verdict_probe or run_capture* (such as
-// capture_tree or a raw Command); a probe added in agent_detect or
-// health::detect outside the opencode arm; and what opencode_verdict_with does
-// with the probe it is handed.
+// capture_tree or a raw Command); a probe added in agent_detect,
+// detected or health::detect outside the opencode arm; and what
+// opencode_verdict_with does with the probe it is handed.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -359,7 +360,11 @@ function checkPinCallSites(text) {
       `agent_review must pass opencode_review_args repo_aware, got ${reviewDir[0]?.[1] ?? "nothing"}`,
     );
   const reviewSpawn = callsIn(masked, review, "stream_agent");
-  if (reviewSpawn.length !== 1 || reviewSpawn[0]?.[5] !== "&repo_path")
+  // Only a Copilot run is started elsewhere (agent/outside.rs), so for opencode it is the repo.
+  if (
+    reviewSpawn.length !== 1 ||
+    reviewSpawn[0]?.[5] !== "started_in.unwrap_or(&repo_path)"
+  )
     problems.push("agent_review must spawn stream_agent once, in &repo_path");
   // stream_agent's 12th parameter is the child's environment.
   if (reviewSpawn.length === 1 && reviewSpawn[0]?.[11] !== "&extra_env")
@@ -486,7 +491,10 @@ function checkPinCallSites(text) {
     problems.push("agent_session must pass opencode_session_args dir once");
   const hostSpawn =
     host.at < 0 ? [] : callsIn(masked, [host.at, session[1]], "stream_agent");
-  if (hostSpawn.length !== 1 || hostSpawn[0]?.[5] !== "&worktree_path")
+  if (
+    hostSpawn.length !== 1 ||
+    hostSpawn[0]?.[5] !== "started_in.unwrap_or(&worktree_path)"
+  )
     problems.push(
       "agent_session's host branch must spawn stream_agent once, in &worktree_path",
     );
@@ -612,7 +620,7 @@ const DISPATCHES = [
     id: "N2 host",
     fn: "agent_session",
     call: "opencode2_host_session",
-    head: 'let (opencode_v1_restart, opencode_v1_binary) = if kind == AgentKind::Opencode && !container { let binary = resolve(kind, bin_path.as_deref()).await.ok_or_else(|| { AppError::Command(format!("{} CLI not found. Install it or set its path in Settings.", kind.label())) })?; refuse_repo_programs(&worktree_path)?; match opencode_cli(&binary).await? { (crate::opencode2::Cli::V2(version), identity) => { return Box::pin(opencode2_host_session(',
+    head: 'let (opencode_v1_restart, opencode_v1_binary) = if kind == AgentKind::Opencode && !container { let binary = resolve(kind, None).await.ok_or_else(|| { AppError::Command(format!("{} CLI not found. Install it or set its path in Settings.", kind.label())) })?; refuse_repo_programs(&worktree_path)?; match opencode_cli(&binary).await? { (crate::opencode2::Cli::V2(version), identity) => { return Box::pin(opencode2_host_session(',
     tail: ")) .await; } (crate::opencode2::Cli::V1(_), _) => (opencode1_must_restart(resume, native_session_id.as_deref()), Some(binary)), } } else { (false, None) };",
     after: [["let mcp_names", /\blet\s+mcp_names\b/]],
     before: ["let mut mcp_config_path", /\blet\s+mut\s+mcp_config_path\b/],
@@ -637,7 +645,7 @@ const asMasked = (text) => collapse(text.replace(/"(?:[^"\\]|\\.)*"/g, " "));
 /** The host session's own lookup, whole: the 1.x branch takes the binary its
  *  dispatch classified, and only the other CLIs resolve again. */
 const HOST_BINARY =
-  'let binary = match opencode_v1_binary { Some(binary) => binary, None => resolve(kind, bin_path.as_deref()).await.ok_or_else(|| { AppError::Command(format!("{} CLI not found. Install it or set its path in Settings.", kind.label())) })?, };';
+  'let binary = match opencode_v1_binary { Some(binary) => binary, None => resolve(kind, None).await.ok_or_else(|| { AppError::Command(format!("{} CLI not found. Install it or set its path in Settings.", kind.label())) })?, };';
 
 
 /** N1, N2, N3, N12: the version gate in front of every opencode 2 path (N13 is
@@ -691,9 +699,9 @@ function checkVersionGate(masked, inTest, lines, lineAt, bodies, problems) {
   }
   const session = bodies.agent_session;
   const resolves = callsIn(masked, session, "resolve").length;
-  if (resolves !== 2)
+  if (resolves !== 3)
     problems.push(
-      `N2 host: agent_session must call resolve( 2 times (the dispatch's and the other CLIs' host lookup), saw ${resolves}`,
+      `N2 host: agent_session must call resolve( 3 times (the dispatch's, Copilot's for its servers and the other CLIs' host lookup), saw ${resolves}`,
     );
   const binaries = [...masked.slice(...session).matchAll(/\blet\s+binary\s*=/g)];
   const hostAt = binaries.length === 2 ? session[0] + binaries[1].index : -1;
@@ -1436,12 +1444,14 @@ function checkLockGate(code, masked, inTest, lines, lineAt, problems) {
 }
 
 /** N18's detect rows: each `fn`'s opencode arm, found by `arm` in the `code` view
- *  (health.rs's anchor is a string literal, which `masked` blanks). */
+ *  (health.rs's anchor is a string literal, which `masked` blanks). `entry` = the
+ *  command that alone calls `fn`, once, and holds no such arm itself. */
 const DETECT_ROWS = [
   {
     file: FILE,
-    fn: "agent_detect",
-    label: "agent_detect",
+    fn: "detected",
+    label: "detected",
+    entry: "agent_detect",
     arm: /\bif\s+kind\s*==\s*AgentKind::Opencode\s*\{/,
   },
   {
@@ -1456,6 +1466,25 @@ const DETECTION_FNS = [
   "opencode_detection_with",
   "opencode_verdict_with",
 ];
+
+/** The fn around each call of `name` outside the test modules, sorted. */
+function productionCallers(masked, name) {
+  const spans = testModuleSpans(masked);
+  const inTest = (index) =>
+    spans.some(([start, end]) => index >= start && index <= end);
+  const lines = masked.split("\n");
+  const fnAt = enclosingFnLookup(lines, lines);
+  const lineAt = (index) => masked.slice(0, index).split("\n").length;
+  const calls = new RegExp(`\\b${name}\\s*\\(`, "g");
+  return [...masked.matchAll(calls)]
+    .filter(
+      (m) =>
+        !inTest(m.index) &&
+        !/\bfn\s+$/.test(masked.slice(Math.max(0, m.index - 8), m.index)),
+    )
+    .map((m) => fnAt(lineAt(m.index) - 1))
+    .sort();
+}
 
 /** N18: each detect fn holds one opencode arm, which reads its version through one
  *  opencode_detection( call and never probes run_capture* itself; the bodies of
@@ -1512,6 +1541,24 @@ function checkDetectRows(texts) {
       problems.push(
         `N18: ${row.label}'s opencode arm must not call run_capture, saw ${probes}`,
       );
+    if (!row.entry) continue;
+    const entry = fnBody(masked, row.entry);
+    if (!entry) {
+      problems.push(`missing anchor: ${row.file} fn ${row.entry}`);
+      continue;
+    }
+    const own = [
+      ...code.slice(...entry).matchAll(new RegExp(row.arm.source, "g")),
+    ].length;
+    if (own !== 0)
+      problems.push(
+        `N18: ${row.entry} must hold no opencode arm of its own, saw ${own}`,
+      );
+    const callers = productionCallers(masked, row.fn);
+    if (callers.join(", ") !== row.entry)
+      problems.push(
+        `N18: ${row.fn}( must be called in production only in ${row.entry}, once, saw ${callers.join(", ") || "none"}`,
+      );
   }
   const agent = views[FILE];
   if (!agent) return problems;
@@ -1526,20 +1573,7 @@ function checkDetectRows(texts) {
     if (probes !== 0)
       problems.push(`N18: ${name} must not call run_capture, saw ${probes}`);
   }
-  const spans = testModuleSpans(masked);
-  const inTest = (index) =>
-    spans.some(([start, end]) => index >= start && index <= end);
-  const lines = masked.split("\n");
-  const fnAt = enclosingFnLookup(lines, lines);
-  const lineAt = (index) => masked.slice(0, index).split("\n").length;
-  const sites = [...masked.matchAll(/\bopencode_verdict_probe\s*\(/g)]
-    .filter(
-      (m) =>
-        !inTest(m.index) &&
-        !/\bfn\s+$/.test(masked.slice(Math.max(0, m.index - 8), m.index)),
-    )
-    .map((m) => fnAt(lineAt(m.index) - 1))
-    .sort();
+  const sites = productionCallers(masked, "opencode_verdict_probe");
   if (sites.join(", ") !== "opencode_detection, opencode_verdict")
     problems.push(
       `N18: opencode_verdict_probe( must be called in production only in opencode_verdict and opencode_detection, once each, saw ${sites.join(", ") || "none"}`,
@@ -1866,12 +1900,12 @@ test("P11: the resolver's dir is each run's --dir and spawn cwd", () => {
       "agent_review must pass opencode_review_args &repo_path once",
     ],
     [
-      "stdin_text,\n        &repo_path,\n        timeout,",
+      "stdin_text,\n        started_in.unwrap_or(&repo_path),\n        timeout,",
       "stdin_text,\n        &other_path,\n        timeout,",
       "agent_review must spawn stream_agent once, in &repo_path",
     ],
     [
-      "stdin_text,\n        &worktree_path,\n        SESSION_TIMEOUT,",
+      "stdin_text,\n        started_in.unwrap_or(&worktree_path),\n        SESSION_TIMEOUT,",
       "stdin_text,\n        &other_path,\n        SESSION_TIMEOUT,",
       "agent_session's host branch must spawn stream_agent once, in &worktree_path",
     ],
@@ -2099,7 +2133,7 @@ test("P15: pinned parameters, env vectors and self_names admit no ordinary edit"
   const OPENS_CONTAINER_ENV = `        ${CONTAINER_ENV}`;
   const REVIEW_ENV_LET = `    let extra_env = ${REVIEW_CALL};`;
   const CONTAINER_ENV_LET = `${CONTAINER_CALL}\n        } else {\n            Vec::new()\n        };`;
-  const HOST_ENV_LET = `${HOST_CALL}\n    } else {\n        Vec::new()\n    };`;
+  const HOST_ENV_LET = `${HOST_CALL}\n    } else {\n        limits.env(kind)\n    };`;
   const twice = (fn, name, saw) =>
     `${fn} must use ${name} exactly twice (its let, its spawn argument), saw ${saw}`;
   const reviewAnchor = "missing anchor: one let extra_env in agent_review";
@@ -2315,7 +2349,7 @@ const HOST_DISPATCH =
   "    let (opencode_v1_restart, opencode_v1_binary) = if kind";
 /** The host session's own binary statement, as rustfmt lays it out. */
 const HOST_LOOKUP =
-  "    let binary = match opencode_v1_binary {\n        Some(binary) => binary,\n        None => resolve(kind, bin_path.as_deref()).await.ok_or_else(|| {\n            AppError::Command(format!(\n                \"{} CLI not found. Install it or set its path in Settings.\",\n                kind.label()\n            ))\n        })?,\n    };\n";
+  "    let binary = match opencode_v1_binary {\n        Some(binary) => binary,\n        None => resolve(kind, None).await.ok_or_else(|| {\n            AppError::Command(format!(\n                \"{} CLI not found. Install it or set its path in Settings.\",\n                kind.label()\n            ))\n        })?,\n    };\n";
 const CONTAINER_DISPATCH =
   "        if kind == AgentKind::Opencode {\n            return Box::pin(opencode2_container_session(";
 
@@ -2454,7 +2488,7 @@ test("N2: agent_session's dispatches are pinned in text and place", () => {
 
 test("N2: the 1.x host branch runs the binary it classified", () => {
   const resolves =
-    "N2 host: agent_session must call resolve( 2 times (the dispatch's and the other CLIs' host lookup), saw 3";
+    "N2 host: agent_session must call resolve( 3 times (the dispatch's, Copilot's for its servers and the other CLIs' host lookup), saw 4";
   const statement = `N2 host: the 1.x host branch must run its classified binary: ${HOST_BINARY}`;
   const rebound =
     "N2 host: nothing may bind or name binary between the 1.x host lookup and its spawn, saw 1";
@@ -2555,8 +2589,8 @@ test("N2: the host lookup's sentence is not pinned, its refusal is", () => {
     checkPinCallSites(
       mutate(
         uniqueSwap(
-          `        let binary = resolve(kind, bin_path.as_deref()).await.ok_or_else(|| {\n            AppError::Command(format!(\n                ${sentence}`,
-          `        let binary = resolve(kind, bin_path.as_deref()).await.unwrap_or_default();\n${next}`,
+          `        let binary = resolve(kind, None).await.ok_or_else(|| {\n            AppError::Command(format!(\n                ${sentence}`,
+          `        let binary = resolve(kind, None).await.unwrap_or_default();\n${next}`,
         ),
       ),
     ),
@@ -2614,7 +2648,7 @@ test("N18: each detect row's opencode arm reads one observation", () => {
   const rows = (agent, health) => ({ [FILE]: agent, [HEALTH_FILE]: health });
   assert.deepEqual(checkDetectRows(rows(source, healthSource)), []);
   const AGENT_ARM =
-    "        let detection = Box::pin(opencode_detection(&binary)).await;\n";
+    "        let detection = Box::pin(opencode_detection(binary)).await;\n";
   const HEALTH_ARM =
     "        let detection = Box::pin(crate::agent::opencode_detection(&binary)).await;\n";
   const probe =
@@ -2639,7 +2673,7 @@ test("N18: each detect row's opencode arm reads one observation", () => {
       "agent arm probe",
       FILE,
       insertBefore(AGENT_ARM, probe),
-      ["N18: agent_detect's opencode arm must not call run_capture, saw 1"],
+      ["N18: detected's opencode arm must not call run_capture, saw 1"],
     ],
     [
       "health arm probe",
@@ -2652,7 +2686,7 @@ test("N18: each detect row's opencode arm reads one observation", () => {
       FILE,
       insertBefore(AGENT_ARM, "        let _ = opencode_detection(&binary).await;\n"),
       [
-        "N18: agent_detect's opencode arm must call opencode_detection( once, saw 2",
+        "N18: detected's opencode arm must call opencode_detection( once, saw 2",
       ],
     ],
     [
@@ -2696,7 +2730,38 @@ test("N18: each detect row's opencode arm reads one observation", () => {
         "    let version = printed\n",
         '    let _ = if kind == AgentKind::Opencode {\n        run_capture(&binary, &["--version"], DETECT_TIMEOUT).await.ok()\n    } else {\n        None\n    };\n',
       ),
-      ["N18: agent_detect must hold one opencode arm, saw 2"],
+      ["N18: detected must hold one opencode arm, saw 2"],
+    ],
+    [
+      "an arm in the command itself",
+      FILE,
+      insertBefore(
+        "    look_at(unread_versions(), kind, &binary, Instant::now(), || {\n",
+        '    if kind == AgentKind::Opencode {\n        let _ = run_capture(&binary, &["--version"], DETECT_TIMEOUT).await;\n    }\n',
+      ),
+      ["N18: agent_detect must hold no opencode arm of its own, saw 1"],
+    ],
+    [
+      "a second look at the row",
+      FILE,
+      insertBefore(
+        "    look_at(unread_versions(), kind, &binary, Instant::now(), || {\n",
+        "    let _ = detected(kind, &binary).await;\n",
+      ),
+      [
+        "N18: detected( must be called in production only in agent_detect, once, saw agent_detect, agent_detect",
+      ],
+    ],
+    [
+      "a command that no longer reads the row",
+      FILE,
+      uniqueSwap(
+        "detected(kind, &binary)",
+        "async { Err(AppError::InvalidArg(String::new())) }",
+      ),
+      [
+        "N18: detected( must be called in production only in agent_detect, once, saw none",
+      ],
     ],
     [
       "a second health arm",
@@ -2749,6 +2814,18 @@ test("N18: each detect row's opencode arm reads one observation", () => {
   }
   const unread = checkDetectRows(rows(source, null));
   assert.ok(unread.includes(`could not read ${HEALTH_FILE}`), unread.join("\n"));
+  for (const [from, to, missing] of [
+    [
+      "    let (printed, unsupported) = if kind == AgentKind::Opencode {",
+      "    let (printed, unsupported) = if matches!(kind, AgentKind::Opencode) {",
+      "detected's opencode arm",
+    ],
+    ["async fn detected(", "async fn looked_up(", `${FILE} fn detected`],
+    ["pub async fn agent_detect(", "pub async fn detect_agent(", `${FILE} fn agent_detect`],
+  ]) {
+    const found = checkDetectRows(rows(mutate(uniqueSwap(from, to)), healthSource));
+    assert.ok(found.includes(`missing anchor: ${missing}`), found.join("; "));
+  }
   const renamed = checkDetectRows(
     rows(
       source,
@@ -3263,8 +3340,8 @@ test("N5: each pin comes from its own entry function's parameters", () => {
     [
       "a mut read_only",
       uniqueSwap(
-        "    read_only: bool,\n    web: bool,\n    native_session_id: Option<String>,\n    mcp_specs: &[crate::mcp::McpServerSpec],\n    on_event: Channel<ReviewEvent>,\n) -> AppResult<Option<ReviewEvent>> {\n    let pin",
-        "    mut read_only: bool,\n    web: bool,\n    native_session_id: Option<String>,\n    mcp_specs: &[crate::mcp::McpServerSpec],\n    on_event: Channel<ReviewEvent>,\n) -> AppResult<Option<ReviewEvent>> {\n    let pin",
+        "    read_only: bool,\n    web: bool,\n    native_session_id: Option<String>,\n    mcp_specs: &[crate::mcp::McpServerSpec],\n    on_event: SharedSink,\n) -> AppResult<Option<ReviewEvent>> {\n    let pin",
+        "    mut read_only: bool,\n    web: bool,\n    native_session_id: Option<String>,\n    mcp_specs: &[crate::mcp::McpServerSpec],\n    on_event: SharedSink,\n) -> AppResult<Option<ReviewEvent>> {\n    let pin",
       ),
       ["opencode2_host_session must declare read_only without mut"],
     ],

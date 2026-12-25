@@ -128,6 +128,20 @@ test("angle brackets are a tag only with a letter after them", () => {
   );
 });
 
+test("a name in angle brackets that is no HTML stays", () => {
+  assert.equal(
+    plainFirstLine("Set the token in <TOKEN> of .env, see <your-name>"),
+    "Set the token in <TOKEN> of .env, see <your-name>",
+  );
+  assert.equal(plainFirstLine("a<br/>b <a href='x'>c</a> <CODE>"), "ab c <CODE>");
+});
+
+test("a number at the start of a lone line is no list", () => {
+  assert.equal(plainFirstLine("2. or 3.", true), "2. or 3.");
+  assert.equal(plainFirstLine("- **2.** or 3.", true), "2. or 3.");
+  assert.equal(plainFirstLine("2. second step"), "second step");
+});
+
 test("a line with a backtick in its would-be info string is prose, not a fence", () => {
   assert.equal(plainFirstLine("``` inline ``` text\nnext"), "inline text");
   // Inside a fence, a marker line with text after it doesn't close the fence.

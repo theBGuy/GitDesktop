@@ -27,7 +27,7 @@ export interface SlashCommand {
   /** Hint shown after the name in the menu, e.g. `[file]`. */
   argumentHint?: string;
   /** Built-in actions run instead of sending a prompt. */
-  action?: "clear";
+  action?: "clear" | "side" | "goal";
 }
 
 /** Starter commands every session gets. Tuned for an agent working in a

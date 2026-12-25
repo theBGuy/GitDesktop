@@ -135,43 +135,6 @@ export function useFileDiff(repo: string, file: WorkingFile | null) {
   return useQuery(fileDiffQueryOptions(repo, file, hide));
 }
 
-/**
- * A file's cumulative diff in an agent session worktree vs the session's base commit.
- * `base` is in the key so a restarted session's new base can't cache-hit; idle until
- * `enabled` (the step is expanded). While `live` it polls: the agent edits the worktree
- * through its own CLI, outside any app mutation that could invalidate this, so an open
- * diff would otherwise freeze.
- */
-export function useSessionFileDiff(
-  repo: string,
-  filePath: string,
-  base: string,
-  enabled: boolean,
-  live: boolean,
-) {
-  const hide = useHideWhitespace();
-  return useQuery({
-    queryKey: [
-      ...repoKeys.diff(repo, filePath, false),
-      "session-base",
-      base,
-      hide,
-    ],
-    queryFn: () =>
-      readViewDiff(hide, (iw) =>
-        api.gitSessionFileDiff(repo, filePath, base, iw),
-      ),
-    enabled: enabled && Boolean(repo && filePath && base),
-    // An errored read stops polling: each poll would flip `isFetching` and
-    // remount the failure notice and its Retry. Retry, invalidation and focus
-    // refetches still resume it, and a success re-arms the poll.
-    refetchInterval: (query) =>
-      enabled && live && query.state.status !== "error" ? 1500 : false,
-    refetchIntervalInBackground: false,
-    networkMode: "always",
-  });
-}
-
 export function useStage(repo: string) {
   return useRepoMutation(repo, (paths: string[]) => api.gitStage(repo, paths), {
     invalidate: workingTreeKeys(repo),

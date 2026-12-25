@@ -1,0 +1,28 @@
+{"id":"uuid_2","kind":"nativeId","replaces":false}
+{"item":{"id":"tool_1","name":"general-purpose","status":"running","type":"subagent"},"kind":"item"}
+{"context":null,"costUsd":null,"kind":"meter","limits":[{"label":"Weekly limit","resetsAt":1798254000000,"usedPercent":53.0}]}
+{"item":{"id":"tool_1","name":"general-purpose","status":"running","summary":"1 tool call","type":"subagent"},"kind":"item"}
+{"item":{"id":"tool_2","parentId":"tool_1","startedAt":1000,"status":"running","stoppable":false,"target":"C:\\work\\note.txt","title":"Read","tool":"read","type":"tool"},"kind":"item"}
+{"item":{"endedAt":1000,"id":"tool_2","output":{"droppedBytes":0,"text":"1\talpha\n2\t"},"parentId":"tool_1","startedAt":1000,"status":"done","stoppable":false,"target":"C:\\work\\note.txt","title":"Read","tool":"read","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_1","name":"general-purpose","status":"done","summary":"alpha","type":"subagent"},"kind":"item"}
+{"item":{"final":false,"id":"msg_3:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_3:0","kind":"delta","text":"The subagent re"}
+{"field":"text","itemId":"msg_3:0","kind":"delta","text":"ported that the first word of `note.txt` is **alpha**. I didn't open the file myself, so that rests on the subagent's read."}
+{"item":{"final":true,"id":"msg_3:0","text":"The subagent reported that the first word of `note.txt` is **alpha**. I didn't open the file myself, so that rests on the subagent's read.","type":"text"},"kind":"item"}
+{"kind":"nativeTurn","nativeId":"uuid_8"}
+{"context":{"used":22221,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"costUsd":0.00475988,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":53313,"cacheWrite":27412,"input":8,"output":347}}
+{"item":{"id":"tool_3","name":"general-purpose","status":"running","type":"subagent"},"kind":"item"}
+{"context":{"used":22511,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"item":{"final":false,"id":"msg_5:0","text":"","type":"text"},"kind":"item"}
+{"field":"text","itemId":"msg_5:0","kind":"delta","text":"LAUNCHED"}
+{"item":{"final":true,"id":"msg_5:0","text":"LAUNCHED","type":"text"},"kind":"item"}
+{"context":{"used":22884,"window":1000000},"costUsd":null,"kind":"meter","limits":null}
+{"kind":"nativeTurn","nativeId":"uuid_12"}
+{"costUsd":0.0006868499999999999,"error":null,"heldSteers":[],"kind":"turnDone","outcome":"done","usage":{"cacheRead":44485,"cacheWrite":702,"input":6,"output":202}}
+{"item":{"id":"tool_4","parentId":"tool_3","startedAt":1000,"status":"running","stoppable":false,"target":"node -e \"setTimeout(()=>console.log(6*7),3000)\"","title":"Run node command that prints 6*7 after a delay","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_3","name":"general-purpose","status":"running","summary":"1 tool call","type":"subagent"},"kind":"item"}
+{"kind":"request","request":{"action":"command","at":1000,"command":"node -e \"setTimeout(()=>console.log(6*7),3000)\"","cwd":"C:\\work","id":"uuid_14","itemId":"tool_4","options":[{"effect":"allowOnce","id":"allowOnce"},{"effect":"allowSession","id":"allowSession","label":"Allow `node -e \"setTimeout(()=>console.log(6*7),3000)\"` for this session"},{"effect":"decline","id":"decline"}],"reason":"Run node command that prints 6*7 after a delay","takesFeedback":true,"title":"Run this command?","turnId":"","type":"approval","why":""}}
+{"kind":"requestGone","requestId":"uuid_14"}
+{"item":{"endedAt":1000,"id":"tool_4","parentId":"tool_3","startedAt":1000,"status":"stopped","stoppable":false,"target":"node -e \"setTimeout(()=>console.log(6*7),3000)\"","title":"Run node command that prints 6*7 after a delay","tool":"run","type":"tool"},"kind":"item"}
+{"item":{"id":"tool_3","name":"general-purpose","status":"stopped","summary":"1 tool call","type":"subagent"},"kind":"item"}

@@ -360,6 +360,17 @@ const BRANCH_CHECKS = {
     assert.equal(heal({ sidebarTabNames: false }).sidebarTabNames, false);
     assertIdempotent(heal, { sidebarTabNames: false });
   },
+  "only a stored true turns on the fast-forward of other branches": (heal) => {
+    assert.equal(DEFAULT_SETTINGS.fastForwardBehind, false);
+    for (const junk of [undefined, null, "yes", "true", 1, {}, []])
+      assert.equal(
+        heal({ fastForwardBehind: junk }).fastForwardBehind,
+        false,
+        JSON.stringify(junk),
+      );
+    assert.equal(heal({ fastForwardBehind: true }).fastForwardBehind, true);
+    assertIdempotent(heal, { fastForwardBehind: true });
+  },
   "a hotkeys container that is no plain object heals to empty; entries stay": (
     heal,
   ) => {
@@ -444,6 +455,10 @@ const BRANCH_MUTANTS = {
       "healSidebarTabNames(settings.sidebarTabNames)",
       "settings.sidebarTabNames",
     ],
+  ],
+  // An unhealed value keeps every truthy non-boolean.
+  "only a stored true turns on the fast-forward of other branches": [
+    ["settings.fastForwardBehind === true", "settings.fastForwardBehind"],
   ],
   // An unhealed container keeps a null, a primitive or an array.
   "a hotkeys container that is no plain object heals to empty; entries stay": [

@@ -1,0 +1,416 @@
+{
+  "record": {
+    "id": "s1",
+    "createdAt": 1000,
+    "repoPath": "C:/repos/shop",
+    "title": "Round the cart total once",
+    "titleSource": "generated",
+    "workspace": {
+      "mode": "worktree",
+      "path": "C:/worktrees/s1",
+      "branch": "gd/session/s1",
+      "base": "aaa111"
+    },
+    "isolation": "host",
+    "agent": "codex",
+    "model": "gpt-5",
+    "effort": "high",
+    "access": "edit",
+    "permission": "askAll",
+    "mcpServers": [
+      "linear"
+    ],
+    "conversations": {
+      "claude": {
+        "id": "c-claude",
+        "cwd": "C:/repos/shop",
+        "lastTurnId": "t0"
+      },
+      "codex": {
+        "id": "c-codex",
+        "nativeId": "thread-9",
+        "cwd": "C:/worktrees/s1"
+      }
+    },
+    "links": [
+      {
+        "type": "issue",
+        "ref": "42",
+        "title": "Cart total is wrong"
+      },
+      {
+        "type": "forkOf",
+        "sessionId": "s0",
+        "turnId": "s0-t2"
+      },
+      {
+        "type": "savedReport",
+        "path": "C:/reports/cart.md"
+      }
+    ],
+    "kept": false,
+    "pinned": true,
+    "seenSeq": 30,
+    "importedFrom": {
+      "store": "delegate",
+      "at": 900
+    }
+  },
+  "turns": [
+    {
+      "id": "t1",
+      "index": 0,
+      "startedAt": 2000,
+      "trigger": "user",
+      "prompt": {
+        "text": "Fix the rounding",
+        "attachments": [
+          {
+            "id": "a1",
+            "name": "cart.png",
+            "mime": "image/png",
+            "bytes": 2048
+          }
+        ],
+        "comments": [
+          {
+            "path": "src/cart.ts",
+            "side": "new",
+            "line": 10,
+            "endLine": 12,
+            "excerpt": "return a + b",
+            "text": "Round here"
+          }
+        ],
+        "context": [
+          {
+            "type": "issue",
+            "title": "Cart total is wrong",
+            "body": "It is off by a cent.",
+            "ref": "42"
+          },
+          {
+            "type": "answer",
+            "title": "Which currency?",
+            "body": "All of them."
+          }
+        ]
+      },
+      "agent": "codex",
+      "model": "gpt-5",
+      "effort": "high",
+      "access": "edit",
+      "permission": "askAll",
+      "items": [
+        {
+          "type": "text",
+          "id": "t1/m1",
+          "text": "Hello, wörld 🎉",
+          "final": true
+        },
+        {
+          "type": "reasoning",
+          "id": "t1/r1",
+          "text": "Cents, then format."
+        },
+        {
+          "type": "subagent",
+          "id": "t1/a1",
+          "name": "Explorer",
+          "status": "done",
+          "summary": "Two call sites."
+        },
+        {
+          "type": "tool",
+          "id": "t1/c1",
+          "tool": "search",
+          "title": "Search",
+          "target": "cartTotal",
+          "status": "done",
+          "output": {
+            "text": "src/cart.ts:10",
+            "droppedBytes": 0
+          },
+          "parentId": "t1/a1",
+          "stoppable": false
+        },
+        {
+          "type": "tool",
+          "id": "t1/c2",
+          "tool": "run",
+          "title": "Run a command",
+          "target": "pnpm test",
+          "status": "done",
+          "output": {
+            "text": "line one\nline two\n",
+            "droppedBytes": 12
+          },
+          "exitCode": 0,
+          "startedAt": 2100,
+          "endedAt": 2200,
+          "stoppable": true
+        },
+        {
+          "type": "tool",
+          "id": "t1/c3",
+          "tool": "edit",
+          "title": "Edit",
+          "status": "done",
+          "files": [
+            {
+              "path": "src/cart.ts",
+              "change": "edit",
+              "additions": 3,
+              "deletions": 1
+            },
+            {
+              "path": "src/old.ts",
+              "change": "delete"
+            }
+          ],
+          "stoppable": false
+        },
+        {
+          "type": "tasks",
+          "id": "t1/k1",
+          "entries": [
+            {
+              "text": "Find it",
+              "status": "done"
+            },
+            {
+              "text": "Fix it",
+              "status": "doing"
+            }
+          ]
+        },
+        {
+          "type": "plan",
+          "id": "t1/p1",
+          "title": "Round once",
+          "markdown": "# Round once",
+          "state": "ready",
+          "missingPaths": [
+            "src/gone.ts"
+          ]
+        },
+        {
+          "type": "report",
+          "id": "t1/d1",
+          "title": "Rounding",
+          "markdown": "It rounds twice."
+        },
+        {
+          "type": "steer",
+          "id": "t1/s1",
+          "prompt": {
+            "text": "Use integers",
+            "attachments": [],
+            "comments": [],
+            "context": []
+          },
+          "state": "read"
+        },
+        {
+          "type": "answered",
+          "id": "t1/q1",
+          "requestId": "q0",
+          "summary": "Euro"
+        },
+        {
+          "type": "note",
+          "id": "t1/n1",
+          "code": "fresh",
+          "text": "Started a new conversation."
+        }
+      ],
+      "nativeId": "turn-native-1",
+      "before": "aaa111",
+      "outcome": "done",
+      "endedAt": 2500,
+      "usage": {
+        "input": 1200,
+        "output": 340,
+        "cacheRead": 800,
+        "cacheWrite": 20
+      },
+      "costUsd": 0.25,
+      "checkpoint": {
+        "type": "commit",
+        "hash": "bbb222",
+        "parent": "aaa111",
+        "files": 2,
+        "additions": 3,
+        "deletions": 41
+      }
+    },
+    {
+      "id": "t2",
+      "index": 1,
+      "startedAt": 3000,
+      "trigger": "queue",
+      "prompt": {
+        "text": "Queued 1",
+        "attachments": [],
+        "comments": [],
+        "context": []
+      },
+      "agent": "codex",
+      "model": "gpt-5",
+      "effort": "high",
+      "access": "edit",
+      "permission": "askAll",
+      "items": [
+        {
+          "type": "tool",
+          "id": "t2/c1",
+          "tool": "run",
+          "title": "Run a command",
+          "target": "pnpm dev",
+          "status": "stopped",
+          "output": {
+            "text": "ready in 210 ms\n",
+            "droppedBytes": 0
+          },
+          "startedAt": 3100,
+          "endedAt": 3500,
+          "stoppable": true
+        },
+        {
+          "type": "subagent",
+          "id": "t2/a1",
+          "name": "Explorer",
+          "status": "stopped"
+        }
+      ],
+      "outcome": "stopped",
+      "endedAt": 3500,
+      "checkpoint": {
+        "type": "snapshot",
+        "hash": "ccc333",
+        "files": 1,
+        "additions": 1,
+        "deletions": 0
+      }
+    },
+    {
+      "id": "t3",
+      "index": 2,
+      "startedAt": 4000,
+      "trigger": "user",
+      "prompt": {
+        "text": "Try the other way",
+        "attachments": [],
+        "comments": [],
+        "context": []
+      },
+      "agent": "codex",
+      "model": "gpt-5",
+      "effort": "high",
+      "access": "edit",
+      "permission": "askAll",
+      "researchStyle": "deep",
+      "before": "ddd444",
+      "items": [
+        {
+          "type": "note",
+          "id": "t3/n0",
+          "code": "fresh",
+          "text": "Started a new conversation."
+        }
+      ],
+      "outcome": "failed",
+      "error": "Codex exited",
+      "endedAt": 4100,
+      "hidden": true
+    },
+    {
+      "id": "t4",
+      "index": 3,
+      "startedAt": 5000,
+      "trigger": "continue",
+      "prompt": {
+        "text": "",
+        "attachments": [],
+        "comments": [],
+        "context": []
+      },
+      "agent": "codex",
+      "model": "gpt-5",
+      "effort": "high",
+      "access": "edit",
+      "permission": "askAll",
+      "items": [
+        {
+          "type": "text",
+          "id": "t4/m1",
+          "text": "Back on",
+          "final": false
+        }
+      ]
+    }
+  ],
+  "requests": [
+    {
+      "type": "question",
+      "id": "r2",
+      "turnId": "t1",
+      "at": 2095,
+      "blocking": false,
+      "questions": [
+        {
+          "id": "q1",
+          "text": "Which locales?",
+          "multi": true,
+          "allowText": false,
+          "options": [
+            {
+              "label": "de",
+              "detail": "Germany",
+              "recommended": true
+            },
+            {
+              "label": "fr",
+              "recommended": false
+            }
+          ]
+        },
+        {
+          "id": "q2",
+          "text": "Anything else?",
+          "multi": false,
+          "allowText": true,
+          "options": []
+        }
+      ]
+    }
+  ],
+  "queue": [
+    {
+      "id": "w2",
+      "prompt": {
+        "text": "Queued 2",
+        "attachments": [],
+        "comments": [],
+        "context": []
+      },
+      "at": 2302
+    }
+  ],
+  "paused": "rewound",
+  "meter": {
+    "context": {
+      "used": 9000,
+      "window": 200000
+    },
+    "limits": [
+      {
+        "label": "5 hours",
+        "usedPercent": 42.5,
+        "resetsAt": 9000
+      }
+    ],
+    "costUsd": 0.25
+  },
+  "seq": 51
+}

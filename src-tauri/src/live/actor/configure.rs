@@ -1,0 +1,332 @@
+//! Changes to a session's settings.
+
+use super::*;
+use crate::live::goal;
+
+/// What the next turn is started with. Everything else in a patch is about the record alone.
+const NEXT_TURN: [&str; 7] = [
+    "agent",
+    "model",
+    "effort",
+    "permission",
+    "researchStyle",
+    "access",
+    "mcpServers",
+];
+
+impl<H: Host> Actor<H> {
+    /// One at a time and in order: a later change is made on top of an earlier one, which may
+    /// wait for what its agent can do. A move reads the settings too, so they wait for each
+    /// other.
+    pub(super) fn configure_next(&mut self) {
+        let moves = |work: &Work| work.job == Job::Move;
+        while !self.previewing && !self.work.as_ref().is_some_and(moves) {
+            let Some(next) = self.configures.front() else {
+                return;
+            };
+            if let Some(key) = self.unknown_abilities(&next.input.patch) {
+                self.previewing = true;
+                let host = Arc::clone(&self.host);
+                let isolation = self.session.record.isolation;
+                self.asides.push(Box::pin(async move {
+                    let abilities = host.preview(key.0, isolation, key.1).await;
+                    Aside::Previewed(key, Box::new(abilities))
+                }));
+                return;
+            }
+            if let Some(next) = self.configures.pop_front() {
+                self.configure(next);
+            }
+        }
+    }
+
+    pub(super) fn aside_done(&mut self, aside: Aside) -> AppResult<()> {
+        match aside {
+            Aside::Forked => self.forking -= 1,
+            Aside::Previewed(key, abilities) => {
+                self.previewing = false;
+                let Some(next) = self.configures.pop_front() else {
+                    return Ok(());
+                };
+                match *abilities {
+                    Ok(abilities) => self.next = Some((key, abilities)),
+                    // Without it nothing says that the agent holds to the session's permission.
+                    Err(e) if key.1 == Access::Edit => return refuse(next.answer, e),
+                    Err(_) => {}
+                }
+                self.configure(next);
+            }
+        }
+        Ok(())
+    }
+
+    fn key_after(&self, patch: &SessionPatch) -> (Agent, Access) {
+        let record = &self.session.record;
+        (
+            patch.agent.unwrap_or(record.agent),
+            patch.access.unwrap_or(record.access),
+        )
+    }
+
+    /// The agent and access a patch leads to, when what that agent can do isn't known yet.
+    fn unknown_abilities(&self, patch: &SessionPatch) -> Option<(Agent, Access)> {
+        let asks = patch.agent.is_some() || patch.access.is_some() || patch.permission.is_some();
+        let key = self.key_after(patch);
+        (asks && self.abilities(key).is_none()).then_some(key)
+    }
+
+    pub(super) fn abilities(&self, key: (Agent, Access)) -> Option<&Capabilities> {
+        if key == self.known_for {
+            return Some(&self.capabilities);
+        }
+        let next = self.next.as_ref().filter(|(known, _)| *known == key);
+        next.map(|(_, abilities)| abilities)
+    }
+
+    /// Without a connection the pages know what the next turn's agent can do.
+    pub(super) fn show_next_abilities(&mut self) {
+        let record = &self.session.record;
+        let now = (record.agent, record.access);
+        if self.connected() {
+            return;
+        }
+        if let Some((key, abilities)) = self.next.take_if(|(key, _)| *key == now) {
+            self.known_for = key;
+            self.set_capabilities(abilities);
+        }
+    }
+
+    pub(super) fn took_abilities(&mut self, key: (Agent, Access), result: AppResult<Capabilities>) {
+        let record = &self.session.record;
+        if self.connected() || (record.agent, record.access) != key || self.known_for == key {
+            return;
+        }
+        match result {
+            Ok(abilities) => {
+                self.known_for = key;
+                self.set_capabilities(abilities);
+            }
+            // Asked again by whatever needs the answer.
+            Err(e) => self.set_capabilities(nothing_yet(e.to_string())),
+        }
+    }
+
+    fn configure(&mut self, Configuring { input, answer }: Configuring) {
+        let fields = field_names(&input);
+        let asked = input.patch.clone();
+        let switches = input
+            .patch
+            .agent
+            .is_some_and(|a| a != self.session.record.agent);
+        if let Err(e) = self.change_settings(*input, switches) {
+            let _ = answer.send(Err(e));
+            return;
+        }
+        self.show_next_abilities();
+        let later = |field: &String| NEXT_TURN.contains(&field.as_str());
+        let (next_turn, now) = fields.into_iter().partition(later);
+        let mut told = ConfigureResult { now, next_turn };
+        // A turn that is being prepared keeps what it was started with. One that runs keeps it
+        // when its agent is picked again: the page sends a model and an effort along then, which
+        // nobody pressed.
+        let reaches = !switches
+            && self.connected()
+            && self.agent == self.session.record.agent
+            && self.turn.as_ref().is_none_or(|turn| turn.asked);
+        let live: Vec<String> = if reaches {
+            let can = &self.capabilities;
+            let live = |field: &mut String| match field.as_str() {
+                "model" | "effort" => can.model_live,
+                "permission" => can.permission_live,
+                "access" => can.access_live,
+                _ => false,
+            };
+            told.next_turn.extract_if(.., live).collect()
+        } else {
+            Vec::new()
+        };
+        if live.is_empty() {
+            let _ = answer.send(Ok(told));
+            return;
+        }
+        let change = Box::new(only(&live, asked));
+        self.asks.push_back(Ask::Adjust {
+            change,
+            settings: None,
+            live,
+            told,
+            answer,
+        });
+    }
+
+    fn change_settings(&mut self, input: ConfigurePatch, switches: bool) -> AppResult<()> {
+        let mut patch = patch_of(input, &self.session)?;
+        let record = &self.session.record;
+        if switches {
+            // Another agent's models and levels mean nothing to this one.
+            patch.model.get_or_insert_default();
+            patch.effort.get_or_insert_default();
+        }
+        let key = self.key_after(&patch);
+        if key.1 == Access::Edit {
+            if record.workspace.path.is_empty() {
+                return Err(use_start_editing());
+            }
+            let permission = patch.permission.unwrap_or(record.permission);
+            let offered = self.abilities(key);
+            let checked =
+                patch.agent.is_some() || patch.access.is_some() || patch.permission.is_some();
+            if checked && !offered.is_some_and(|a| a.permissions.contains(&permission)) {
+                return Err(not_offered(permission));
+            }
+        }
+        let now = self.host.now_ms();
+        patch.goal = goal::changed(patch.goal.take(), key.1, &self.session, now)?;
+        if patch == SessionPatch::default() {
+            return Ok(());
+        }
+        self.record(SessionEvent::SessionPatched { patch })
+    }
+
+    /// The connection's settings with `change`, and nothing else of the record: that can hold
+    /// what the user set for the next turn, for another agent even. `None` = it can't be told.
+    pub(super) fn live_settings(&self, change: &SessionPatch) -> Option<TurnSettings> {
+        let mut settings = self.applied.clone()?;
+        if let Some(model) = &change.model {
+            settings.model.clone_from(model);
+        }
+        if let Some(effort) = &change.effort {
+            settings.effort.clone_from(effort);
+        }
+        settings.permission = change.permission.unwrap_or(settings.permission);
+        settings.access = change.access.unwrap_or(settings.access);
+        Some(settings)
+    }
+}
+
+/// Of a page's change what the driver makes in the running turn: the `live` fields.
+fn only(live: &[String], patch: SessionPatch) -> SessionPatch {
+    let is_live = |name: &str| live.iter().any(|field| field == name);
+    SessionPatch {
+        model: patch.model.filter(|_| is_live("model")),
+        effort: patch.effort.filter(|_| is_live("effort")),
+        permission: patch.permission.filter(|_| is_live("permission")),
+        access: patch.access.filter(|_| is_live("access")),
+        ..SessionPatch::default()
+    }
+}
+
+/// What a page's change comes to in `session`, apart from what its agent has to offer.
+fn patch_of(input: ConfigurePatch, session: &LoadedSession) -> AppResult<SessionPatch> {
+    let ConfigurePatch {
+        mut patch,
+        saved_report,
+    } = input;
+    if let Some(title) = &mut patch.title {
+        *title = title.trim().to_string();
+        if title.is_empty() {
+            return Err(AppError::InvalidArgument("A session needs a title.".into()));
+        }
+        patch.title_source = Some(TitleSource::User);
+    }
+    // "Everything so far" is what a page sends without having the session open.
+    patch.seen_seq = patch.seen_seq.map(|seen| seen.min(session.seq));
+    if let Some(path) = saved_report {
+        let mut links = session.record.links.clone();
+        links.retain(|link| !matches!(link, Link::SavedReport { .. }));
+        links.push(Link::SavedReport { path });
+        patch.links = Some(links);
+    }
+    Ok(patch)
+}
+
+/// No turn or connection has to know of it, so a session at rest takes it without an actor.
+pub(in crate::live) fn changes_the_row_alone(input: &ConfigurePatch) -> bool {
+    let fields = field_names(input);
+    let mut fields = fields.iter().map(String::as_str);
+    fields.all(|field| field != "goal" && !NEXT_TURN.contains(&field))
+}
+
+/// Such a change, for a session without an actor: what to log and what the page is told.
+pub(in crate::live) fn configured_at_rest(
+    input: ConfigurePatch,
+    session: &LoadedSession,
+) -> AppResult<(SessionPatch, ConfigureResult)> {
+    check_patch(&input.patch)?;
+    let told = ConfigureResult {
+        now: field_names(&input),
+        next_turn: Vec::new(),
+    };
+    Ok((patch_of(input, session)?, told))
+}
+
+/// Every field a patch names, as the page spells it.
+fn field_names(input: &ConfigurePatch) -> Vec<String> {
+    match serde_json::to_value(input) {
+        Ok(serde_json::Value::Object(fields)) => fields.into_iter().map(|(name, _)| name).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Refuses what no page may set: the rest of the record is the engine's own, and a value this
+/// build doesn't know grants nothing.
+pub(super) fn check_patch(patch: &SessionPatch) -> AppResult<()> {
+    let SessionPatch {
+        id,
+        created_at,
+        repo_path,
+        title: _,
+        title_source,
+        workspace,
+        isolation,
+        agent,
+        model: _,
+        effort: _,
+        access,
+        permission,
+        research_style,
+        mcp_servers: _,
+        conversations,
+        links,
+        group_id,
+        kept,
+        removing_since,
+        removing_by,
+        pinned: _,
+        settled_at: _,
+        snoozed_until: _,
+        seen_seq: _,
+        goal: _,
+        imported_from,
+    } = patch;
+    let own = id.is_some()
+        || created_at.is_some()
+        || repo_path.is_some()
+        || title_source.is_some()
+        || workspace.is_some()
+        || isolation.is_some()
+        || conversations.is_some()
+        || links.is_some()
+        || group_id.is_some()
+        || kept.is_some()
+        || removing_since.is_some()
+        || removing_by.is_some()
+        || imported_from.is_some();
+    let unknown = *agent == Some(Agent::Unknown)
+        || *access == Some(Access::Unknown)
+        || *permission == Some(Permission::Unknown)
+        || *research_style == Some(Some(ResearchStyle::Unknown));
+    if own || unknown {
+        return Err(AppError::InvalidArgument(
+            "This can't be changed in a session.".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(in crate::live) fn use_start_editing() -> AppError {
+    refusal(
+        AgentSessionRefusal::UseStartEditing,
+        "This session has no folder of its own to edit in yet. Start editing first.",
+    )
+}

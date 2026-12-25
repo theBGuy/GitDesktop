@@ -1,5 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { openSession } from "@/features/agent/store/entry";
 import {
   keepThenAddTab,
   NEW_TAB_DEPARTURE,
@@ -16,6 +17,7 @@ import {
   repoIdentityUnmemoized,
 } from "@/lib/git/repo-identity";
 import type { RemoteLens, RepoInfo, RepoOrigin } from "@/lib/git/types";
+import { listUserWorktrees } from "@/lib/git/worktree";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import { withDeadline } from "@/lib/local-landing/deadline";
 import type { PrSection } from "@/lib/pulls/pr-section";
@@ -25,7 +27,13 @@ import {
   type UpstreamLensGap,
   upstreamLensGap,
 } from "@/lib/repo-lens/queries";
-import { captureDeparture } from "@/lib/repo-tabs/store";
+import { type RepoTabEntry, tabWithIdentity } from "@/lib/repo-tabs/list";
+import {
+  captureDeparture,
+  getRepoTabs,
+  loadRepoTabs,
+  repoTabsRead,
+} from "@/lib/repo-tabs/store";
 import { type AppSettings, loadSettings } from "@/lib/settings/api";
 import { settingsKeys } from "@/lib/settings/queries";
 import {
@@ -35,6 +43,7 @@ import {
   type NotificationClick,
   type NotificationKind,
   type NotificationTarget,
+  repoNameFromPath,
 } from "@/lib/stores/notifications";
 import { type ActiveRun, taskFolderKey } from "@/lib/stores/taskRun";
 import { isRepoTab, useUiStore } from "@/lib/stores/ui";
@@ -72,6 +81,181 @@ export function opensSomething(
   if (target?.type === "automation-result")
     return typeof target.id === "string";
   return opensRepository(target);
+}
+
+/** How long deciding whether a `knownOnly` click's folder is known may take. */
+const KNOWN_READ_BUDGET_MS = 5_000;
+
+/** Which of a `knownOnly` click's folders are the user's. Each path is the spelling
+ *  the app stores, never the click's own: `normPath` lower-cases more letters than
+ *  Windows treats as equal, so a look-alike would otherwise reach git. */
+interface KnownFolders {
+  /** The click's folder; null when it isn't known. */
+  folder: string | null;
+  /** The checkout whose worktree list named `folder`; absent when it is stored. A list
+   *  goes on naming a removed worktree's folder once another repository is in it. */
+  listedBy?: string;
+  /** The main checkout its `repoId` names, else the folder of the open tab holding that
+   *  repository; null when neither is known. */
+  main: () => Promise<string | null>;
+  /** The deadline passed before the folder was decided, so nothing may open. */
+  late: boolean;
+  /** Why nothing opened, should nothing be found. */
+  unfound: keyof typeof NOT_FOUND;
+}
+
+/** What a click that found nothing to open says. */
+const NOT_FOUND = {
+  gone: (name: string) =>
+    `The checkout for ${name} no longer exists, and no other copy was found — nothing was opened.`,
+  unchecked: (name: string) =>
+    `GitDesktop couldn't check whether the folder for ${name} is one of yours, so nothing was opened.`,
+  unlisted: (name: string) =>
+    `GitDesktop couldn't find the folder for ${name} in your repository list or open tabs, so nothing was opened.`,
+};
+
+/**
+ * Finds a `knownOnly` click's folders among the user's own: the folder on screen, the
+ * repository list and the open tabs by text, then the worktrees of those. The click left
+ * the process, so no git command and no file access touches a folder only it names.
+ * Null once superseded.
+ */
+async function findKnownFolders(
+  n: NotificationClick,
+  superseded: () => boolean,
+): Promise<KnownFolders | null> {
+  const deadline = Date.now() + KNOWN_READ_BUDGET_MS;
+  let listRead: Promise<string[] | null> | undefined;
+  const readList = () => {
+    listRead ??= withDeadline<string[] | null>(
+      loadSettings().then((s) => s.recentRepos.map((r) => r.path)),
+      deadline,
+      null,
+    );
+    return listRead;
+  };
+  // The app can be ready before its tabs are read.
+  const readTabs = async (): Promise<readonly RepoTabEntry[]> => {
+    await withDeadline(loadRepoTabs(), deadline, undefined);
+    return getRepoTabs();
+  };
+  const storedAs = async (path: string): Promise<string | null> => {
+    const at = normPath(path);
+    const screen = useUiStore.getState().repoPath;
+    if (screen !== null && normPath(screen) === at) return screen;
+    const listed = (await readList())?.find((p) => normPath(p) === at);
+    if (listed !== undefined || superseded()) return listed ?? null;
+    return (
+      (await readTabs()).find((t) => normPath(t.path) === at)?.path ?? null
+    );
+  };
+
+  const stamp = n.repoId;
+  const mainOf = stamp === undefined ? null : parentDir(stamp);
+  const readMain = async () => (mainOf === null ? null : storedAs(mainOf));
+  const holding = (tabs: readonly RepoTabEntry[]) =>
+    stamp === undefined ? undefined : tabWithIdentity(tabs, stamp);
+  const stored = await storedAs(n.repoPath);
+  if (superseded()) return null;
+  if (stored !== null)
+    return {
+      folder: stored,
+      main: async () =>
+        (await readMain()) ?? holding(await readTabs())?.path ?? null,
+      late: false,
+      unfound: "gone",
+    };
+
+  let main = await readMain();
+  if (superseded()) return null;
+  const tabs = await readTabs();
+  if (superseded()) return null;
+  const list = await readList();
+  if (superseded()) return null;
+  const tab = holding(tabs);
+  // The repository's own checkout answers for all of its worktrees.
+  const askable =
+    main !== null || tab !== undefined
+      ? [main, tab?.path]
+      : [
+          useUiStore.getState().repoPath,
+          ...tabs.map((t) => t.path),
+          ...(list ?? []),
+        ];
+  let folder: string | null = null;
+  let listedBy: string | undefined;
+  let late = Date.now() >= deadline;
+  const asked = new Set<string>();
+  for (const path of askable) {
+    if (late) break;
+    if (path == null || asked.has(normPath(path))) continue;
+    asked.add(normPath(path));
+    const answer = await withDeadline<string[] | "late">(
+      listUserWorktrees(path, { prune: false }).then(
+        (rows) => rows.map((w) => w.path),
+        () => [],
+      ),
+      deadline,
+      "late",
+    );
+    if (superseded()) return null;
+    if (answer === "late") {
+      late = true;
+      break;
+    }
+    const named = (p: string) =>
+      answer.find((w) => normPath(w) === normPath(p)) ?? null;
+    // A folder left out of its own list counts only when it is its own root (a
+    // submodule is one; git names its main checkout by the folder under
+    // `.git/modules`); otherwise git answered for an enclosing repository. No main
+    // checkout is taken from such a list, since a nested submodule's can name a modules
+    // folder that looks like another's main checkout.
+    if (named(path) === null) {
+      const root = await withDeadline<string | null>(
+        validateRepo(path).then(
+          (repo) => repo.root,
+          () => "",
+        ),
+        deadline,
+        null,
+      );
+      if (superseded()) return null;
+      if (root === null) {
+        late = true;
+        break;
+      }
+      if (normPath(root) !== normPath(path)) continue;
+    } else if (main === null && mainOf !== null && stamp !== undefined) {
+      // As with `listedBy`, the folder named can hold another repository by now, so
+      // the asked checkout must be the one the stamp names.
+      const listedMain = named(mainOf);
+      if (listedMain !== null) {
+        const verdict = await withDeadline<"match" | "mismatch" | "unknown">(
+          identityVerdict(path, stamp),
+          deadline,
+          "unknown",
+        );
+        if (superseded()) return null;
+        if (verdict === "match") main = listedMain;
+      }
+    }
+    folder = named(n.repoPath);
+    if (folder !== null) listedBy = path;
+    // A list naming the main checkout is the whole repository's.
+    if (folder !== null || main !== null) break;
+  }
+  const unfound = () => {
+    if (late) return "unchecked";
+    if (folder !== null || main !== null || tab !== undefined) return "gone";
+    return list !== null && repoTabsRead() ? "unlisted" : "unchecked";
+  };
+  return {
+    folder,
+    listedBy,
+    main: async () => main ?? tab?.path ?? null,
+    late,
+    unfound: unfound(),
+  };
 }
 
 /** A live checkout a notification can be opened in. */
@@ -124,17 +308,41 @@ async function identityVerdict(
  * `normPath` — the keys are forward-slashed as git prints them while the ui store
  * holds `validate_repo`'s backslashed spelling, and Windows compares paths
  * case-insensitively.
+ *
+ * With `known`, the click's own two folders are read only as `known` names them, and
+ * every checkout counts only when it is its own root: git walks up, and an enclosing
+ * repository isn't known.
  */
 async function resolveLiveTarget(
   n: NotificationClick,
   superseded: () => boolean,
+  known?: KnownFolders,
 ): Promise<LiveTarget | null> {
+  const readRepo = async (path: string): Promise<RepoInfo | null> => {
+    const info = await validateRepo(path).catch(() => null);
+    if (known && info && normPath(info.root) !== normPath(path)) return null;
+    return info;
+  };
   // Hydrated rows are untrusted, so narrow at use; a row from before the field
   // existed carries none and can only take the captured path or be refused.
   const stamp = typeof n.repoId === "string" ? n.repoId : undefined;
-  const captured = await validateRepo(n.repoPath).catch(() => null);
+  const folder = known ? known.folder : n.repoPath;
+  const captured = folder === null ? null : await readRepo(folder);
   if (superseded()) return null;
-  if (captured) {
+  // A folder only a worktree list names must be the listing checkout's repository, on
+  // git's own answer for both; anything less than a match is no proof.
+  let proven = true;
+  if (captured && known?.listedBy !== undefined) {
+    const lister = await repoIdentityUnmemoized(known.listedBy).catch(
+      () => null,
+    );
+    if (superseded()) return null;
+    proven =
+      lister !== null &&
+      (await identityVerdict(captured.root, lister)) === "match";
+    if (superseded()) return null;
+  }
+  if (captured && proven) {
     if (stamp === undefined) {
       // With no identity to check, only the stored folder itself is that
       // repository: git's walk-up answers an ENCLOSING repo for a folder that
@@ -182,9 +390,10 @@ async function resolveLiveTarget(
   // mismatched target reads as a repo switch — firing a CROSS_REPO_RESET and
   // re-keying every path-keyed derivative. Proven like any other candidate, since
   // `validate_repo` walks UPWARD and can answer an enclosing repo.
-  const main = parentDir(stamp);
+  const main = known ? await known.main() : parentDir(stamp);
+  if (superseded()) return null;
   if (main) {
-    const info = await validateRepo(main).catch(() => null);
+    const info = await readRepo(main);
     if (superseded()) return null;
     if (info) {
       const verdict = await identityVerdict(info.root, stamp);
@@ -195,13 +404,13 @@ async function resolveLiveTarget(
     }
   }
 
-  // Any other clone in the repo list, most recent first.
+  // Another checkout of the same repository in the repo list, most recent first.
   const recents = await loadSettings()
     .then((s) => s.recentRepos.slice(0, MAX_RECENTS_SCANNED))
     .catch(() => []);
   if (superseded()) return null;
   for (const entry of recents) {
-    const info = await validateRepo(entry.path).catch(() => null);
+    const info = await readRepo(entry.path);
     if (superseded()) return null;
     if (!info) continue;
     const verdict = await identityVerdict(info.root, stamp);
@@ -299,11 +508,13 @@ function readBy<T>(
   );
 }
 
-/** The reads for every upstream click: the lens gate's caches, and the `upstream`
- *  remote, whose `provider` is still `origin`'s. */
+/** The reads for every upstream click: the lens gate's caches, the `upstream` remote for
+ *  its project, and `origin`. Either remote read's provider is `origin`'s; the separate
+ *  one is there because the `upstream` read rejects when that remote is a local folder. */
 interface UpstreamReads {
   lens: UpstreamRead<void>;
   remote: UpstreamRead<RepoOrigin>;
+  origin: UpstreamRead<RepoOrigin>;
 }
 
 /** Why an upstream pull request can't open in the checkout `name`; "late" is the
@@ -346,11 +557,21 @@ function refusedByRead(
   return false;
 }
 
-/** Whether `target`'s `origin` is on another host than GitHub, saying so when it is.
- *  The view reads by `origin`'s host, where the lens means nothing, so it would show
- *  that host's request of the same number. "" is a missing remote, not a host. */
-function refusedByProvider(target: LiveTarget, provider: string): boolean {
-  if (provider === "github" || provider === "") return false;
+/** Whether either read puts `target`'s `origin` on another host than GitHub, saying so
+ *  once. The view reads by that host, where the lens means nothing, so it would show its
+ *  request of the same number. "" is a missing remote, not a host. */
+function refusedByProvider(
+  target: LiveTarget,
+  { origin, remote }: UpstreamReads,
+): boolean {
+  const elsewhere = [origin, remote].some(
+    (read) =>
+      typeof read === "object" &&
+      "value" in read &&
+      read.value.provider !== "github" &&
+      read.value.provider !== "",
+  );
+  if (!elsewhere) return false;
   toast.info(UPSTREAM_REFUSAL.notGitHub(target.repoName));
   return true;
 }
@@ -384,19 +605,63 @@ function refusedByLens(queryClient: QueryClient, target: LiveTarget): boolean {
   return true;
 }
 
+/** Adds the tab of a new-tab jump; false = late or failed, so nothing opens. */
+async function addJumpTab(repoPath: string): Promise<boolean> {
+  const name = repoNameFromPath(repoPath);
+  const tab = await keepThenAddTab({ path: repoPath, name });
+  return tab !== "late" && tab !== "failed";
+}
+
+/** Shows a stored automation result. Without a `repoId` its store key has to be read
+ *  from git in the click's folder, so a `knownOnly` click needs that folder known. */
+async function showResult(
+  n: NotificationClick,
+  id: string,
+  {
+    knownOnly,
+    superseded,
+    refused,
+    mayShow,
+  }: {
+    knownOnly: boolean;
+    superseded: () => boolean;
+    refused: () => boolean;
+    mayShow: () => boolean;
+  },
+) {
+  const repoId = typeof n.repoId === "string" ? n.repoId : undefined;
+  let repoPath = n.repoPath;
+  if (knownOnly && repoId === undefined) {
+    const known = await findKnownFolders(n, superseded);
+    if (known === null || superseded()) return;
+    if (known.folder === null) {
+      if (!refused()) toast.info(NOT_FOUND[known.unfound](n.repoName));
+      return;
+    }
+    repoPath = known.folder;
+  }
+  // The stamped identity is the store key the result was written under, so
+  // a result stays readable after its checkout is gone.
+  await openAutomationResult(repoPath, id, repoId, mayShow);
+}
+
 /** Opens what a notification is about, for a bell row and an OS click alike. A click
  *  that still stands asks for open dialogs right before a stored result shows, or
- *  once its awaits settle and again as its landing applies. */
+ *  once its awaits settle and again as its landing applies. `knownOnly` is for a click
+ *  that left the process: it opens only a folder on screen, in the repository list or in
+ *  a tab, or a worktree of one ({@link findKnownFolders}). */
 export function openNotification(
   n: NotificationClick,
   {
     queryClient,
     onClose,
     newTab = false,
+    knownOnly = false,
   }: {
     queryClient: QueryClient;
     onClose: () => void;
     newTab?: boolean;
+    knownOnly?: boolean;
   },
 ) {
   const { openPr, openRun, openAgentTab, openRepoView } = useUiStore.getState();
@@ -425,21 +690,20 @@ export function openNotification(
     // Not a claim: showing a result opens no repository, so it yields to a
     // newer open without retiring a pending one.
     const noNewerOpen = repoOpenWatermark();
-    // The stamped identity is the store key the result was written under, so
-    // a result stays readable after its checkout is gone.
-    void openAutomationResult(
-      n.repoPath,
-      t.id,
-      typeof n.repoId === "string" ? n.repoId : undefined,
-      () => {
-        if (gen !== clickGen || !noNewerOpen()) return false;
-        if (refusedByHiddenAi(queryClient, n) || refusedByDialog(n))
-          return false;
+    const overtaken = () => gen !== clickGen || !noNewerOpen();
+    const refused = () =>
+      refusedByHiddenAi(queryClient, n) || refusedByDialog(n);
+    void showResult(n, t.id, {
+      knownOnly,
+      superseded: overtaken,
+      refused,
+      mayShow: () => {
+        if (overtaken() || refused()) return false;
         // Only now: a click that was overtaken or refused keeps its row unread.
         markClickRead(n);
         return true;
       },
-    );
+    });
     return;
   }
   // Claimed here, before the first await but after the arms that never open
@@ -455,12 +719,37 @@ export function openNotification(
     gen !== clickGen ||
     useUiStore.getState().interactionEpoch !== startEpoch ||
     !claimed();
+  // A session that is gone, or whose folder is, says so and leaves the row unread.
+  // Not awaited, so the last check before each arm below stays the last word.
+  const openItsSession = (id: string, folder: string | null) =>
+    void openSession(id, {
+      folder,
+      addTab: newTab && folder === null ? addJumpTab : undefined,
+      superseded,
+      carryHistory: true,
+      stillValid: (epochAtRequest) =>
+        gen === clickGen &&
+        useUiStore.getState().interactionEpoch === epochAtRequest &&
+        !refusedByHiddenAi(queryClient, n) &&
+        !refusedByDialog(n, true),
+      departure,
+      onApplied: () => markClickRead(n),
+    }).catch(() => undefined);
   void (async () => {
-    const target = await resolveLiveTarget(n, superseded);
+    let known: KnownFolders | undefined;
+    if (knownOnly) {
+      const found = await findKnownFolders(n, superseded);
+      // Never on to the ladder without it: ungated, that asks git about any folder.
+      if (found === null || superseded()) return;
+      known = found;
+    }
+    const target = known?.late
+      ? null
+      : await resolveLiveTarget(n, superseded, known);
     // Until the view's own gate holds, it shows the fork's pull request of the same
     // number, so an upstream one waits here for the reads that gate rests on, and for
-    // the remote's: its provider, and its project when the stamp (untrusted, as
-    // `repoId`) says which one the pull request is in.
+    // the remotes': `origin`'s provider, and `upstream`'s project when the stamp
+    // (untrusted, as `repoId`) says which one the pull request is in.
     const needsUpstream =
       t.type === "pr" && t.kind === "remote" && t.lens === "upstream";
     const project =
@@ -470,20 +759,25 @@ export function openNotification(
     let reads: UpstreamReads | undefined;
     if (target !== null && needsUpstream && !superseded()) {
       const deadline = Date.now() + UPSTREAM_READ_BUDGET_MS;
-      const [lens, remote] = await Promise.all([
+      const [lens, remote, origin] = await Promise.all([
         readBy(refreshUpstreamLens(queryClient, target.repoPath), deadline),
         readBy(repoOriginPath(target.repoPath, "upstream"), deadline),
+        readBy(repoOriginPath(target.repoPath), deadline),
       ]);
-      reads = { lens, remote };
+      reads = { lens, remote, origin };
     }
     if (superseded()) return;
     if (refusedByHiddenAi(queryClient, n) || refusedByDialog(n)) return;
     if (!target) {
+      // A repository that moved has another identity than the row's stamp, but
+      // its sessions know where it is.
+      if (t.type === "agent" && typeof t.sessionId === "string") {
+        openItsSession(t.sessionId, null);
+        return;
+      }
       // Unread by design: the row is the retry affordance once the user has a
       // checkout of that repo open again.
-      toast.info(
-        `The checkout for ${n.repoName} no longer exists, and no other copy was found — nothing was opened.`,
-      );
+      toast.info(NOT_FOUND[known?.unfound ?? "gone"](n.repoName));
       return;
     }
     if (reads) {
@@ -491,11 +785,14 @@ export function openNotification(
       if (refusedByRead(target, lens)) return;
       // With no project to compare, a click the remote didn't answer still lands.
       if (project !== "" && refusedByRead(target, remote)) return;
-      if (typeof remote === "object" && "value" in remote) {
-        const { provider, path } = remote.value;
-        if (refusedByProvider(target, provider)) return;
-        if (project !== "" && refusedByProject(target, project, path)) return;
-      }
+      if (refusedByProvider(target, reads)) return;
+      if (
+        project !== "" &&
+        typeof remote === "object" &&
+        "value" in remote &&
+        refusedByProject(target, project, remote.value.path)
+      )
+        return;
     }
     if (needsUpstream && refusedByLens(queryClient, target)) return;
     // A new-tab jump adds the target's tab only past every refusal above; a late
@@ -537,6 +834,10 @@ export function openNotification(
         departure,
         onApplied: () => markClickRead(n),
       });
+      return;
+    }
+    if (t.type === "agent" && typeof t.sessionId === "string") {
+      openItsSession(t.sessionId, target.repoPath);
       return;
     }
     if (t.type === "agent") {

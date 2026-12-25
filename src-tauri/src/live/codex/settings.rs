@@ -1,0 +1,520 @@
+//! What a session's settings mean to Codex: policies, the thread's config, its MCP servers,
+//! the version live sessions need, and what the connection can do.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Map, Value};
+
+use super::super::contract::{
+    Access, AttachmentSupport, Capabilities, CapabilityNote, Interrupt, Permission, QuestionSupport,
+};
+use super::super::driver::{Launch, ResolvedMcp, TurnSettings};
+use super::super::places;
+use crate::error::{AgentSessionRefusal, AppError, AppResult};
+
+/// The oldest Codex the app-server protocol was measured on.
+const OLDEST_LIVE: [u64; 3] = [0, 177, 4];
+
+/// The version in `initialize`'s `userAgent`: `<client>/<version> (<system>) …`.
+pub(super) fn version_in_user_agent(user_agent: &str) -> Option<&str> {
+    let (_, rest) = user_agent.split_once('/')?;
+    let version = rest.split_whitespace().next()?;
+    version_numbers(version).map(|_| version)
+}
+
+/// Three numbers; a pre-release or build suffix is ignored.
+fn version_numbers(version: &str) -> Option<[u64; 3]> {
+    let core = version.split(['-', '+']).next()?;
+    let mut numbers = core.split('.').map(|part| part.parse().ok());
+    let three = [numbers.next()??, numbers.next()??, numbers.next()??];
+    numbers.next().is_none().then_some(three)
+}
+
+pub(super) fn is_live_version(version: &str) -> bool {
+    version_numbers(version).is_some_and(|numbers| numbers >= OLDEST_LIVE)
+}
+
+fn note(feature: &str, text: impl Into<String>) -> CapabilityNote {
+    CapabilityNote {
+        feature: feature.into(),
+        text: text.into(),
+    }
+}
+
+/// It didn't answer in time, which says nothing about its version.
+pub(super) fn too_slow() -> CapabilityNote {
+    CapabilityNote {
+        feature: "live".into(),
+        text: "Codex didn't start as a live session.".into(),
+    }
+}
+
+pub(super) fn too_old(version: Option<&str>) -> CapabilityNote {
+    let version = version.map(|v| format!(" {v}")).unwrap_or_default();
+    note(
+        "live",
+        format!(
+            "Codex{version} is too old for live sessions. Update it to 0.177.4 or later to steer it and answer its questions."
+        ),
+    )
+}
+
+pub(super) fn in_a_container() -> CapabilityNote {
+    note(
+        "live",
+        "Codex can't be steered or asked while it runs in a container.",
+    )
+}
+
+/// What a driver reports when it can't run this Codex live: the caller opens `oneShot`.
+pub(super) fn not_live(why: CapabilityNote) -> Capabilities {
+    Capabilities {
+        live: false,
+        steer: false,
+        interrupt: Interrupt::Kill,
+        stop_item: false,
+        approvals: false,
+        questions: QuestionSupport::None,
+        decline_feedback: false,
+        permissions: Vec::new(),
+        permission_live: false,
+        model_live: false,
+        access_live: false,
+        move_folder: false,
+        fork: false,
+        rewind: false,
+        tasks: false,
+        subagents: false,
+        reasoning: false,
+        tool_output: false,
+        attachments: AttachmentSupport {
+            images: false,
+            files: false,
+        },
+        mcp: false,
+        web: false,
+        goal: false,
+        usage: false,
+        limits: false,
+        notes: vec![why],
+    }
+}
+
+pub(super) const CANT_STOP_ONE: &str = "Codex can't stop one command. Stop ends the whole turn.";
+
+/// What Codex loads that can let a command run without the user's answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Bypasses {
+    pub rules: bool,
+    pub hooks: bool,
+}
+
+impl Bypasses {
+    /// What counts when nobody could look.
+    pub const UNKNOWN: Self = Self {
+        rules: true,
+        hooks: true,
+    };
+
+    /// `folders` are those Codex says it loads. Only names are looked at, never what files hold.
+    pub fn find(codex_home: Option<PathBuf>, folders: Option<Vec<PathBuf>>) -> Self {
+        let (Some(home), Some(mut folders)) = (codex_home, folders) else {
+            return Self::UNKNOWN;
+        };
+        folders.push(home);
+        let hooks = |folder: &PathBuf| folder.join("hooks.json").try_exists().unwrap_or(true);
+        Self {
+            rules: folders
+                .iter()
+                .any(|folder| holds_rules(&folder.join("rules"))),
+            hooks: folders.iter().any(hooks),
+        }
+    }
+}
+
+fn holds_rules(folder: &Path) -> bool {
+    match std::fs::read_dir(folder) {
+        Ok(entries) => entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let extension = Path::new(&name).extension();
+            extension.is_some_and(|extension| extension.eq_ignore_ascii_case("rules"))
+        }),
+        Err(_) => folder.is_dir(),
+    }
+}
+
+/// What Codex may change unasked because a look for it got no answer.
+pub(super) fn unseen(kept: &places::Kept) -> Option<CapabilityNote> {
+    let text = match kept.is_unseen {
+        true => "GitDesktop couldn't check this folder's settings files in time, so Codex can change them without asking.",
+        false => "Git couldn't say where this repository's hooks are, so Codex can change them without asking.",
+    };
+    kept.is_unsure.then(|| note("editFreely", text))
+}
+
+/// `rewind` is false for a conversation in Codex's older history format.
+pub(super) fn live(rewind: bool, windows: bool, bypasses: Bypasses) -> Capabilities {
+    let mut notes = vec![
+        note(
+            "auto",
+            "Codex's automatic approval isn't available in GitDesktop yet.",
+        ),
+        note("stopItem", CANT_STOP_ONE),
+    ];
+    if !rewind {
+        notes.push(note(
+            "rewind",
+            "Codex can't go back in this conversation, because an older Codex started it.",
+        ));
+    }
+    if windows {
+        // Measured: under the unelevated sandbox `node` got online with the network off.
+        for feature in ["editFreely", "askAll"] {
+            notes.push(note(
+                feature,
+                "On Windows, Codex can't keep every command offline, so some may go online without asking.",
+            ));
+        }
+        // Its sandbox writes an access entry on every file there before the command runs.
+        notes.push(note(
+            "firstCommand",
+            "On Windows, Codex's first command in a folder can take a minute when the folder holds many files.",
+        ));
+    }
+    // Measured under its read-only sandbox, which keeps writes in and nothing else.
+    for feature in ["research", "plan"] {
+        let text = "Codex can read files outside this repository.";
+        notes.push(note(feature, text));
+    }
+    // Rules can't be switched off, and hooks stay on where the session may edit. Full access
+    // promises nothing either could break.
+    for (feature, edits) in [
+        ("research", false),
+        ("plan", false),
+        ("askAll", true),
+        ("editFreely", true),
+    ] {
+        let what = match (bypasses.rules, bypasses.hooks && edits) {
+            (true, true) => "rules and hooks",
+            (true, false) => "rules",
+            (false, true) => "hooks",
+            (false, false) => continue,
+        };
+        notes.push(note(
+            feature,
+            format!("Codex {what} can let a command run without asking and outside the sandbox."),
+        ));
+    }
+    Capabilities {
+        live: true,
+        steer: true,
+        interrupt: Interrupt::Clean,
+        stop_item: false,
+        approvals: true,
+        questions: QuestionSupport::Polling,
+        decline_feedback: true,
+        permissions: vec![Permission::AskAll, Permission::EditFreely, Permission::Full],
+        permission_live: true,
+        model_live: true,
+        access_live: true,
+        move_folder: true,
+        fork: true,
+        rewind,
+        tasks: true,
+        subagents: true,
+        reasoning: true,
+        tool_output: true,
+        attachments: AttachmentSupport {
+            images: true,
+            files: true,
+        },
+        mcp: true,
+        web: true,
+        goal: false,
+        usage: true,
+        limits: true,
+        notes,
+    }
+}
+
+/// Where Codex's sandbox can't start the Microsoft Store's PowerShell, the launcher takes the
+/// Store's folders off Codex's own `PATH` and gives its commands the full one back in a setting.
+/// It leaves that out when the command line of this Codex has no room for it.
+pub(super) fn short_path(launch: &Launch) -> Option<CapabilityNote> {
+    let short = launch.env.iter().any(|(name, _)| name == "PATH");
+    let gives_back = |arg: &String| arg.starts_with("shell_environment_policy.set.PATH=");
+    (short && !launch.args.iter().any(gives_back)).then(|| {
+        note(
+            "shell",
+            "GitDesktop couldn't give Codex's commands your full PATH, so they may not find programs from the Microsoft Store.",
+        )
+    })
+}
+
+/// `version` is what `codex --version` printed.
+pub(super) fn preview(version: Option<&str>) -> Capabilities {
+    let version = version.and_then(|printed| {
+        printed
+            .split_whitespace()
+            .rfind(|word| version_numbers(word).is_some())
+    });
+    match version {
+        Some(version) if is_live_version(version) => live(true, cfg!(windows), Bypasses::default()),
+        _ => not_live(too_old(version)),
+    }
+}
+
+/// The profile of a turn at "edit freely", by the name the thread's config gives it.
+const PROFILE: &str = "gitdesktop";
+/// What Codex's own `:workspace` keeps read-only.
+const KEPT_BY_CODEX: [&str; 3] = [".git", ".codex", ".agents"];
+
+/// The guarded places a sandboxed turn may read and not write. Only what is there: Codex makes
+/// an empty folder of each name that isn't (measured on 0.177.4).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Kept(Vec<String>);
+
+fn edits_freely(settings: &TurnSettings) -> bool {
+    (settings.access, settings.permission) == (Access::Edit, Permission::EditFreely)
+}
+
+impl Kept {
+    pub fn of(settings: &TurnSettings) -> Self {
+        let edits = settings.access == Access::Edit;
+        let there = settings.kept.names.iter().filter(|_| edits);
+        let ours = there.filter(|name| !KEPT_BY_CODEX.contains(&name.as_str()));
+        Self(ours.cloned().collect())
+    }
+
+    /// Whether a turn with these settings has other places to keep than the thread names. A look
+    /// that got no answer is no difference by itself, but once a kept place is gone the profile
+    /// keeps none of them.
+    pub fn is_outdated(&self, next: &TurnSettings) -> bool {
+        let is_known = !next.kept.is_unsure && *self != Self::of(next);
+        edits_freely(next) && (is_known || !self.are_there(next))
+    }
+
+    fn are_there(&self, settings: &TurnSettings) -> bool {
+        let mut names = self.0.iter();
+        names.all(|name| places::is_there(&settings.cwd, name))
+    }
+
+    fn profile(&self) -> Value {
+        let kept = self.0.iter().map(|name| (name.clone(), json!("read")));
+        let all = std::iter::once((".".to_string(), json!("write")));
+        let folder: Map<String, Value> = all.chain(kept).collect();
+        json!({ "extends": ":workspace", "filesystem": { ":workspace_roots": folder } })
+    }
+
+    /// The name of the profile, for a turn that has one. Without it the turn's own sandbox
+    /// counts: a place that went away since the thread opened would come back as a folder.
+    pub fn profile_for(&self, settings: &TurnSettings) -> Option<&'static str> {
+        (edits_freely(settings) && !self.0.is_empty() && self.are_there(settings))
+            .then_some(PROFILE)
+    }
+}
+
+/// How one turn may act.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Policy {
+    pub approval: Value,
+    pub sandbox: Value,
+}
+
+/// Refuses what Codex can't hold to, and anything this build can't read.
+pub(super) fn policy(settings: &TurnSettings) -> AppResult<Policy> {
+    let workspace = || {
+        json!({
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": false,
+            "excludeTmpdirEnvVar": false,
+            "excludeSlashTmp": false,
+        })
+    };
+    let (approval, sandbox) = match (settings.access, settings.permission) {
+        (Access::Unknown, _) | (_, Permission::Unknown) | (Access::Edit, Permission::Auto) => {
+            return Err(AppError::AgentSession {
+                code: AgentSessionRefusal::PermissionNotOffered,
+                message: "Codex can't run with this permission. Pick another one.".into(),
+            })
+        }
+        (Access::Research | Access::Plan, _) => (
+            // `never` refuses every server call; this asks for those and nothing else.
+            if settings.mcp.is_empty() {
+                json!("never")
+            } else {
+                json!({ "granular": {
+                    "sandbox_approval": false,
+                    "rules": false,
+                    "skill_approval": false,
+                    "request_permissions": false,
+                    "mcp_elicitations": true,
+                } })
+            },
+            json!({ "type": "readOnly", "networkAccess": false }),
+        ),
+        (Access::Edit, Permission::AskAll) => (json!("untrusted"), workspace()),
+        (Access::Edit, Permission::EditFreely) => (json!("on-request"), workspace()),
+        (Access::Edit, Permission::Full) => (json!("never"), json!({ "type": "dangerFullAccess" })),
+    };
+    Ok(Policy { approval, sandbox })
+}
+
+/// GitDesktop's effort level as Codex spells it; `None` = its own default.
+pub(super) fn effort(level: &str) -> Option<&'static str> {
+    match level {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" | "xhigh" => Some("high"),
+        _ => None,
+    }
+}
+
+/// The session's MCP servers as the thread's config names them.
+#[derive(Default)]
+pub(super) struct Servers {
+    config: Map<String, Value>,
+    /// The name Codex uses to the name the user gave.
+    names: BTreeMap<String, String>,
+}
+
+/// `configured` = the servers of the user's own Codex config, turned off here by name. Codex
+/// merges two entries of one name field by field, so a picked server never shares theirs.
+pub(super) fn servers(picked: &[ResolvedMcp], configured: &[String]) -> AppResult<Servers> {
+    let mut servers = Servers::default();
+    for name in configured {
+        servers
+            .config
+            .insert(name.clone(), json!({ "enabled": false }));
+    }
+    for ResolvedMcp(spec) in picked {
+        crate::mcp::validate_specs(std::slice::from_ref(spec))?;
+        if spec.transport != "stdio" {
+            return Err(AppError::Command(format!(
+                "Codex sessions support local (stdio) MCP servers only right now; \"{}\" is a remote server.",
+                spec.name
+            )));
+        }
+        let name = std::iter::once(spec.name.clone())
+            .chain((1..).map(|n| match n {
+                1 => format!("{}-gd", spec.name),
+                n => format!("{}-gd{n}", spec.name),
+            }))
+            .find(|name| !servers.config.contains_key(name))
+            .expect("the names never run out");
+        let env: Map<String, Value> = spec
+            .env
+            .iter()
+            .map(|entry| (entry.key.clone(), json!(entry.value)))
+            .collect();
+        servers.config.insert(
+            name.clone(),
+            json!({
+                "command": spec.command,
+                "args": spec.args,
+                "env": env,
+                // Unset, a tool that calls itself read-only runs without asking. Full access
+                // runs every tool all the same.
+                "default_tools_approval_mode": "prompt",
+            }),
+        );
+        servers.names.insert(name, spec.name.clone());
+    }
+    Ok(servers)
+}
+
+impl Servers {
+    /// What the user calls the server Codex calls `name`; `None` = not one of this session's.
+    pub fn picked(&self, name: &str) -> Option<&str> {
+        self.names.get(name).map(String::as_str)
+    }
+
+    pub fn shown<'a>(&'a self, name: &'a str) -> &'a str {
+        self.picked(name).unwrap_or(name)
+    }
+
+    /// The `config` of every thread request. It goes over stdin: a launch argument can be
+    /// read by any process.
+    pub fn thread_config(&self, access: Access, windows: bool, kept: &Kept) -> Value {
+        let mut config = json!({
+            // The account's own connectors. They are no entry of the user's config, so
+            // turning those off doesn't reach them.
+            "features.apps": false,
+            // A plugin brings servers and hooks that the user's config doesn't name either.
+            "features.plugins": false,
+            "mcp_servers": self.config,
+            // Always sent, or the user's own setting could widen it.
+            "web_search": match access {
+                Access::Research => "live",
+                _ => "cached",
+            },
+        });
+        // A hook is a program of the repository's, and one can answer an approval for the user.
+        if access != Access::Edit {
+            config["features.hooks"] = json!(false);
+        }
+        if windows {
+            config["windows"] = json!({ "sandbox": "unelevated" });
+        }
+        if !kept.0.is_empty() {
+            config["permissions"] = json!({ PROFILE: kept.profile() });
+        }
+        config
+    }
+}
+
+/// What `config/read` says that a session needs. The rest can hold secrets and is dropped.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct UserConfig {
+    pub servers: Vec<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// A config file, the user's or the repository's, has hooks of its own.
+    pub hooks: bool,
+    /// Where Codex loads rules and hooks from. A repository the user doesn't trust isn't among
+    /// them. `None` = Codex didn't say.
+    pub folders: Option<Vec<PathBuf>>,
+}
+
+/// The folder of one config layer, when it has one and Codex loads it.
+fn loaded_folder(layer: &Value) -> Option<PathBuf> {
+    let name = &layer["name"];
+    let file = || Path::new(name["file"].as_str()?).parent();
+    let folder = name["dotCodexFolder"].as_str().map(Path::new);
+    let folder = folder.or_else(file)?;
+    layer["disabledReason"]
+        .is_null()
+        .then(|| folder.to_path_buf())
+}
+
+pub(super) fn user_config(reply: &Value) -> UserConfig {
+    let config = &reply["config"];
+    let word = |key: &str| {
+        config[key]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let mut servers: Vec<String> = config["mcp_servers"]
+        .as_object()
+        .map(|servers| servers.keys().cloned().collect())
+        .unwrap_or_default();
+    servers.sort();
+    // With one hook set, every other event is there with an empty list.
+    let mut events = config["hooks"]
+        .as_object()
+        .into_iter()
+        .flat_map(|hooks| hooks.values());
+    let hooks = events.any(|groups| groups.as_array().is_some_and(|groups| !groups.is_empty()));
+    UserConfig {
+        servers,
+        model: word("model"),
+        effort: word("model_reasoning_effort"),
+        hooks,
+        folders: reply["layers"]
+            .as_array()
+            .map(|layers| layers.iter().filter_map(loaded_folder).collect()),
+    }
+}

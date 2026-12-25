@@ -4,7 +4,8 @@ use crate::error::{AppError, AppResult};
 use crate::git::history::unborn_head;
 use crate::git::ops::{discard_rel_path, discard_shown, linked_component, DISCARD_LINKED};
 use crate::git::runner::{
-    run_git, run_git_input, run_git_mutating_input, run_git_raw, GitOutput, DEFAULT_TIMEOUT,
+    run_git, run_git_input, run_git_mutating_input, run_git_raw, run_git_raw_env, GitOutput,
+    DEFAULT_TIMEOUT,
 };
 use crate::git::types::{BinaryKind, DiffStatEntry, FileDiff, StagedDiff};
 use crate::image_sniff::{dimensions_within_caps, has_raster_magic, sniff_image};
@@ -634,7 +635,7 @@ pub async fn git_apply_partial(
 }
 
 /// Cap on diff text shipped to the webview for rendering.
-const VIEWER_MAX_BYTES: usize = 1_000_000;
+pub(super) const VIEWER_MAX_BYTES: usize = 1_000_000;
 /// Default cap on staged diff text shipped for AI prompt building.
 const AI_DEFAULT_MAX_BYTES: usize = 1_000_000;
 
@@ -653,12 +654,24 @@ pub(crate) struct PathDiff {
 /// A failed probe or re-run is `Err`; a re-run without exactly one rename section
 /// keeps the single-path output. Both arrays carry options and revisions only: this
 /// function ends the revisions with one `--` on every run, and a second `--` would be
-/// a pathspec selecting a file named `--` (nothing when there is none).
+/// a pathspec selecting a file named `--` (nothing when there is none). The answer is
+/// the file's own diff, without the files of a folder at the same path ([`own_sections`]).
 pub(crate) async fn diff_with_rename_pairing(
     repo: &str,
     file_path: &str,
     content: &[&str],
     probe: &[&str],
+) -> AppResult<PathDiff> {
+    diff_with_rename_pairing_env(repo, file_path, content, probe, &[]).await
+}
+
+/// [`diff_with_rename_pairing`] with extra environment pairs on every run.
+pub(super) async fn diff_with_rename_pairing_env(
+    repo: &str,
+    file_path: &str,
+    content: &[&str],
+    probe: &[&str],
+    envs: &[(&str, &str)],
 ) -> AppResult<PathDiff> {
     debug_assert!(
         !content.contains(&"--") && !probe.contains(&"--"),
@@ -667,7 +680,11 @@ pub(crate) async fn diff_with_rename_pairing(
     let new_spec = crate::git::pathspec::literal(file_path);
     let mut args = content.to_vec();
     args.extend(["--", new_spec.as_str()]);
-    let single = run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?.stdout;
+    let single = run_git_raw_env(Some(repo), &args, envs, DEFAULT_TIMEOUT)
+        .await?
+        .exit_verdict()?
+        .stdout;
+    let single = own_sections(single, file_path);
     let unpaired = |stdout| PathDiff {
         stdout,
         old_path: None,
@@ -677,7 +694,9 @@ pub(crate) async fn diff_with_rename_pairing(
     }
     let mut probe_args = probe.to_vec();
     probe_args.push("--");
-    let names = run_git(Some(repo), &probe_args, DEFAULT_TIMEOUT).await?;
+    let names = run_git_raw_env(Some(repo), &probe_args, envs, DEFAULT_TIMEOUT)
+        .await?
+        .exit_verdict()?;
     // A source name that isn't UTF-8 can't round-trip into a pathspec.
     let Some(old) = rename_source(&names.stdout, file_path.as_bytes())
         .and_then(|old| String::from_utf8(old.to_vec()).ok())
@@ -686,7 +705,9 @@ pub(crate) async fn diff_with_rename_pairing(
     };
     let old_spec = crate::git::pathspec::literal(&old);
     args.push(old_spec.as_str());
-    let rerun = run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?;
+    let rerun = run_git_raw_env(Some(repo), &args, envs, DEFAULT_TIMEOUT)
+        .await?
+        .exit_verdict()?;
     Ok(match sole_rename_section(&rerun.stdout) {
         Some(stdout) => PathDiff {
             stdout,
@@ -694,6 +715,24 @@ pub(crate) async fn diff_with_rename_pairing(
         },
         None => unpaired(single),
     })
+}
+
+/// [`diff_with_rename_pairing`]'s text for a caller that answers a folder path with every
+/// file under it: with no rename to pair, the whole one-path run, so a path that is both
+/// a file and a folder keeps the sections of both.
+pub(crate) async fn diff_with_rename_pairing_all(
+    repo: &str,
+    path: &str,
+    content: &[&str],
+    probe: &[&str],
+) -> AppResult<Vec<u8>> {
+    let paired = diff_with_rename_pairing(repo, path, content, probe).await?;
+    if paired.old_path.is_some() {
+        return Ok(paired.stdout);
+    }
+    let spec = crate::git::pathspec::literal(path);
+    let args = [content, &["--", spec.as_str()]].concat();
+    Ok(run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?.stdout)
 }
 
 /// Whether diff output renders a file as an addition. Hunk lines always carry a
@@ -727,11 +766,9 @@ fn rename_source<'a>(name_status_z: &'a [u8], new_path: &[u8]) -> Option<&'a [u8
     None
 }
 
-/// The one section of a two-pathspec run that carries a `rename from`/`rename to`
-/// pair, after any preamble ahead of the first section (a `show` commit header),
-/// or `None` when the run holds zero or several. The source's literal pathspec
-/// also matches files under a directory now at that path, so extra sections occur.
-fn sole_rename_section(stdout: &[u8]) -> Option<Vec<u8>> {
+/// Where each file section of a diff starts. Hunk and commit-message lines carry a
+/// lead, so a line-start match can only be a section's header.
+fn section_starts(stdout: &[u8]) -> Vec<usize> {
     let mut starts = Vec::new();
     let mut at = 0;
     for line in stdout.split_inclusive(|&b| b == b'\n') {
@@ -740,6 +777,76 @@ fn sole_rename_section(stdout: &[u8]) -> Option<Vec<u8>> {
         }
         at += line.len();
     }
+    starts
+}
+
+/// The name a `diff --git a/<name> b/<name>` line gives both sides, as git spells it
+/// (the C-quoted body for a quoted one); `None` when the sides differ, as in a rename.
+fn header_name(line: &[u8]) -> Option<&[u8]> {
+    let names = line.strip_prefix(b"diff --git ")?.strip_suffix(b"\n")?;
+    let (old, new) = (
+        names.get(..names.len() / 2)?,
+        names.get(names.len() / 2 + 1..)?,
+    );
+    let side = |name: &'_ [u8], prefix: &[u8], quoted: &[u8]| -> Option<std::ops::Range<usize>> {
+        if name.starts_with(quoted) {
+            return Some(quoted.len()..name.len() - 1);
+        }
+        name.starts_with(prefix).then_some(prefix.len()..name.len())
+    };
+    let old = &old[side(old, b"a/", b"\"a/")?];
+    let new = &new[side(new, b"b/", b"\"b/")?];
+    (old == new).then_some(old)
+}
+
+/// A one-path diff without the files of a folder at that path. A literal pathspec also
+/// selects those when a file became a folder or a folder a file; the file's own
+/// sections (two for a type change) sort first and share one header. A request for a
+/// folder keeps every section: its first one is a file inside it, or its others aren't
+/// all below that file.
+fn own_sections(stdout: Vec<u8>, file_path: &str) -> Vec<u8> {
+    let starts = section_starts(&stdout);
+    let header = |start: usize| {
+        let len = stdout[start..].iter().position(|&b| b == b'\n');
+        &stdout[start..len.map_or(stdout.len(), |len| start + len + 1)]
+    };
+    let Some(first) = starts.first().map(|&start| header(start)) else {
+        return stdout;
+    };
+    let Some(name) = header_name(first) else {
+        return stdout;
+    };
+    // Headers name files from the repository root, the request from the folder git runs in.
+    let asked = crate::forge::c_quote_body_raw(file_path);
+    let asked = asked.unwrap_or_else(|| file_path.to_string());
+    let asked_for = name
+        .strip_suffix(asked.as_bytes())
+        .is_some_and(|lead| lead.is_empty() || lead.ends_with(b"/"));
+    let below = [b"a/", name, b"/"].concat();
+    let is_below = |line: &[u8]| line.windows(below.len()).any(|part| part == below);
+    if !asked_for
+        || !starts
+            .iter()
+            .all(|&start| header(start) == first || is_below(header(start)))
+    {
+        return stdout;
+    }
+    let mut own = stdout[..starts[0]].to_vec();
+    for (i, &start) in starts.iter().enumerate() {
+        if header(start) == first {
+            let end = starts.get(i + 1).copied().unwrap_or(stdout.len());
+            own.extend_from_slice(&stdout[start..end]);
+        }
+    }
+    own
+}
+
+/// The one section of a two-pathspec run that carries a `rename from`/`rename to`
+/// pair, after any preamble ahead of the first section (a `show` commit header),
+/// or `None` when the run holds zero or several. The source's literal pathspec
+/// also matches files under a directory now at that path, so extra sections occur.
+fn sole_rename_section(stdout: &[u8]) -> Option<Vec<u8>> {
+    let starts = section_starts(stdout);
     let mut found = None;
     for (i, &start) in starts.iter().enumerate() {
         let section = &stdout[start..starts.get(i + 1).copied().unwrap_or(stdout.len())];
@@ -851,78 +958,6 @@ pub async fn git_diff_file(
     })
 }
 
-/// Diff a single file in an agent **session** worktree against the session's base
-/// commit — the file's *cumulative* change across the whole session (committed
-/// turns AND the current uncommitted edits, unlike `git diff HEAD`, which resets
-/// per checkpoint commit). Powers the inline edit-step diff in the agent
-/// transcript. A brand-new file the agent just wrote is still untracked, so the
-/// base diff shows nothing — fall back to a full-file "added" diff (as
-/// `git_diff_file` does for untracked files). `repo_path` is the worktree.
-#[tauri::command]
-pub async fn git_session_file_diff(
-    repo_path: String,
-    file_path: String,
-    base: String,
-    ignore_whitespace: Option<bool>,
-) -> AppResult<FileDiff> {
-    // base → working tree: captures both committed-turn changes and uncommitted edits.
-    let out = diff_with_rename_pairing(
-        &repo_path,
-        &file_path,
-        &with_ignore_whitespace(
-            &["diff", "--no-ext-diff", "--no-color", &base],
-            ignore_whitespace,
-        ),
-        &["diff", "--no-ext-diff", "--name-status", "-z", &base],
-    )
-    .await?;
-    let old_path = out.old_path;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-
-    // Empty tracked diff + the file is untracked (a just-written new file) →
-    // show it as a full add, the same way git_diff_file handles untracked.
-    if text.trim().is_empty() {
-        // Literal pathspec: a `[slug]`-style path would match a glob-sibling's untracked file.
-        let spec = crate::git::pathspec::literal(&file_path);
-        let others = run_git(
-            Some(&repo_path),
-            &["ls-files", "--others", "--exclude-standard", "--", &spec],
-            DEFAULT_TIMEOUT,
-        )
-        .await?;
-        if !others.stdout_lossy().trim().is_empty() {
-            // `--no-index` takes a FILESYSTEM path, so this one stays raw (see
-            // git_diff_file); only the pathspec-taking probe above is literalized.
-            let mut args =
-                with_ignore_whitespace(&["diff", "--no-ext-diff", "--no-index"], ignore_whitespace);
-            args.extend(["--", "/dev/null", file_path.as_str()]);
-            let no_index = run_git_raw(Some(&repo_path), &args, DEFAULT_TIMEOUT).await?;
-            // exit 1 just means "differences found" for --no-index; >1 is a real error.
-            if no_index.code > 1 {
-                return Err(AppError::Git {
-                    code: no_index.code,
-                    stderr: no_index.stderr,
-                });
-            }
-            text = no_index.stdout_lossy();
-        }
-    }
-
-    let is_binary = text
-        .lines()
-        .any(|l| l.starts_with("Binary files ") && l.ends_with(" differ"));
-    let (text, is_truncated) = truncate_at_char_boundary(text, VIEWER_MAX_BYTES);
-
-    Ok(FileDiff {
-        file_path,
-        is_binary,
-        is_truncated,
-        text,
-        undecodable: false,
-        old_path,
-    })
-}
-
 #[tauri::command]
 pub async fn git_staged_diff(
     repo_path: String,
@@ -985,7 +1020,7 @@ const BIG_FILE_BYTES_DEFAULT: u64 = 512 * 1024 * 1024;
 /// order — it bounds the 5s poll's I/O on a tree full of not-yet-ignored files. A
 /// hard ceiling, not an accounting one: the reader carries what is left of it as its
 /// own cap, so a file that grows after its size check still cannot read past it.
-const UNTRACKED_READ_BUDGET: u64 = 64 * 1024 * 1024;
+pub(super) const UNTRACKED_READ_BUDGET: u64 = 64 * 1024 * 1024;
 /// Read window for the line count: the only memory a file's size can influence,
 /// so no untracked file is ever held whole.
 const LINE_COUNT_CHUNK: usize = 64 * 1024;
@@ -1075,7 +1110,7 @@ fn parse_diff_driver_binary(text: &str) -> Option<std::collections::HashMap<Stri
 /// untracked lane; exit 1 is git's "no match" and answers with an empty map. Read
 /// through the raw runner because `run_git` folds every non-zero exit into one error,
 /// which would make the expected no-match indistinguishable from a real failure.
-async fn diff_driver_binary_flags(
+pub(super) async fn diff_driver_binary_flags(
     repo_path: &str,
 ) -> Option<std::collections::HashMap<String, bool>> {
     let out = run_git_raw(
@@ -1121,7 +1156,9 @@ fn parse_configured_filters(text: &str) -> Option<std::collections::HashSet<Stri
 /// The filter drivers the repo actually configures. `None` = the probe FAILED and the
 /// caller blanks the whole untracked lane; exit 1 is git's "no match" and answers with
 /// an empty set. Raw runner for the same reason as [`diff_driver_binary_flags`].
-async fn configured_filter_drivers(repo_path: &str) -> Option<std::collections::HashSet<String>> {
+pub(super) async fn configured_filter_drivers(
+    repo_path: &str,
+) -> Option<std::collections::HashSet<String>> {
     let out = run_git_raw(
         Some(repo_path),
         &[
@@ -1145,7 +1182,7 @@ async fn configured_filter_drivers(repo_path: &str) -> Option<std::collections::
 /// What `.gitattributes` says about one untracked path. The default — no `diff`
 /// verdict, no conversion — is what a path no rule names carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct PathAttrs {
+pub(super) struct PathAttrs {
     diff: Option<DiffAttr>,
     /// What git stores is a CONVERSION of the worktree bytes, so any count taken from
     /// them is another file's: a `working-tree-encoding`, or a `filter` naming a driver
@@ -1165,7 +1202,7 @@ const REQUESTED_ATTRS: [&str; 3] = ["diff", "working-tree-encoding", "filter"];
 /// names a custom diff driver and `filters` a value that names a content filter; one
 /// the repo does not configure stays unresolved, since only git knows what running it
 /// would decide.
-fn parse_path_attrs(
+pub(super) fn parse_path_attrs(
     text: &str,
     drivers: &std::collections::HashMap<String, bool>,
     filters: &std::collections::HashSet<String>,
@@ -1223,7 +1260,7 @@ fn parse_path_attrs(
 /// `None` = the probe FAILED — `check-attr` has no expected non-zero exit, so `run_git`
 /// folding spawn, timeout and non-zero alike into one error is exactly the distinction
 /// this needs.
-async fn untracked_attr_output(repo_path: &str, paths: &[&str]) -> Option<String> {
+pub(super) async fn untracked_attr_output(repo_path: &str, paths: &[&str]) -> Option<String> {
     if paths.is_empty() {
         return Some(String::new());
     }
@@ -1253,7 +1290,7 @@ enum ReadOutcome {
 /// the probe FAILED: `--default` means an empty or unparsable answer is not something
 /// git should ever produce here, so reading one is a malformed result rather than a
 /// reason to fall back to the default.
-async fn untracked_big_file_threshold(repo_path: &str) -> Option<u64> {
+pub(super) async fn untracked_big_file_threshold(repo_path: &str) -> Option<u64> {
     let default = BIG_FILE_BYTES_DEFAULT.to_string();
     run_git(
         Some(repo_path),
@@ -1355,7 +1392,7 @@ fn counted(lines: u32, last: Option<u8>) -> ReadOutcome {
 /// the sniff once a driver name has resolved through its config, and the conversion
 /// flag, which keeps a path git would re-encode or filter at the blank slot.
 /// `big_file_bytes` is the repo's effective `core.bigFileThreshold`.
-fn untracked_line_stats(
+pub(super) fn untracked_line_stats(
     repo_path: &str,
     ls_files_z: &str,
     mut budget: u64,
@@ -1610,12 +1647,14 @@ pub fn parse_numstat_z(text: &str) -> Vec<DiffStatEntry> {
         .collect()
 }
 
-struct RawStat<'a> {
-    old_mode: &'a str,
+pub(super) struct RawStat<'a> {
+    pub(super) old_mode: &'a str,
     new_mode: &'a str,
-    old_id: &'a str,
+    pub(super) old_id: &'a str,
     new_id: &'a str,
-    status: &'a str,
+    pub(super) status: &'a str,
+    /// The path a rename or copy came from.
+    pub(super) source: Option<&'a str>,
 }
 
 impl RawStat<'_> {
@@ -1648,7 +1687,7 @@ pub fn parse_raw_numstat_z(text: &str) -> Vec<DiffStatEntry> {
 
 // Raw and numstat share one spawn so rename pairing agrees. The first non-raw
 // token ends the raw block permanently; path tokens are consumed by record count.
-fn raw_numstat_rows(
+pub(super) fn raw_numstat_rows(
     text: &str,
 ) -> (
     Vec<DiffStatEntry>,
@@ -1670,10 +1709,12 @@ fn raw_numstat_rows(
         let Some((mut path, mut after_path)) = after_header.split_once('\0') else {
             break;
         };
+        let mut source = None;
         if status.starts_with(['R', 'C']) {
             let Some((new_path, tail)) = after_path.split_once('\0') else {
                 break;
             };
+            source = Some(path);
             path = new_path;
             after_path = tail;
         }
@@ -1685,6 +1726,7 @@ fn raw_numstat_rows(
                 old_id,
                 new_id,
                 status,
+                source,
             },
         );
         rest = after_path;
@@ -1702,7 +1744,7 @@ fn raw_numstat_rows(
 // the remaining budget is skipped and keeps `bin`, and later files may still fit.
 const MODE_PROOF_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
-async fn prove_unstaged_modes(
+pub(super) async fn prove_unstaged_modes(
     repo: &str,
     entries: &mut [DiffStatEntry],
     raw: &std::collections::HashMap<&str, RawStat<'_>>,
@@ -3807,66 +3849,6 @@ mod tests {
         assert!(staged.trim().is_empty());
     }
 
-    /// `git_session_file_diff` shows a file's CUMULATIVE change vs the session
-    /// base — a committed-turn edit PLUS a later uncommitted edit (the base-aware
-    /// behavior `git diff HEAD` would miss after a checkpoint commit) — and
-    /// surfaces a brand-new untracked file as a full add via the fallback.
-    #[tokio::test]
-    async fn session_file_diff_is_cumulative_against_base() {
-        let _tmp = tempfile::Builder::new()
-            .prefix("gd-session-diff-")
-            .tempdir()
-            .expect("create temp dir");
-        let dir = _tmp.path().to_path_buf();
-        let repo = dir.to_string_lossy().into_owned();
-        let git = |args: Vec<&'static str>| {
-            let repo = repo.clone();
-            async move {
-                run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
-                    .await
-                    .unwrap()
-            }
-        };
-
-        git(vec!["init"]).await;
-        git(vec!["config", "user.email", "t@t"]).await;
-        git(vec!["config", "user.name", "t"]).await;
-        let file = dir.join("file.txt");
-        std::fs::write(&file, "base line\n").unwrap();
-        git(vec!["add", "."]).await;
-        git(vec!["commit", "-m", "base"]).await;
-        let base = git(vec!["rev-parse", "HEAD"])
-            .await
-            .stdout_lossy()
-            .trim()
-            .to_string();
-
-        // Turn 1: edit + commit (a checkpoint) — HEAD moves past base.
-        std::fs::write(&file, "base line\nFROM COMMITTED TURN\n").unwrap();
-        git(vec!["commit", "-am", "turn 1"]).await;
-        // Turn 2 (in progress): a further uncommitted edit.
-        std::fs::write(
-            &file,
-            "base line\nFROM COMMITTED TURN\nFROM UNCOMMITTED EDIT\n",
-        )
-        .unwrap();
-
-        let diff = git_session_file_diff(repo.clone(), "file.txt".into(), base.clone(), None)
-            .await
-            .unwrap();
-        assert!(diff.text.contains("FROM COMMITTED TURN"), "{}", diff.text);
-        assert!(diff.text.contains("FROM UNCOMMITTED EDIT"), "{}", diff.text);
-        assert!(!diff.is_binary);
-
-        // A brand-new untracked file surfaces as a full add (the fallback path).
-        std::fs::write(dir.join("new.txt"), "hello new file\n").unwrap();
-        let added = git_session_file_diff(repo.clone(), "new.txt".into(), base, None)
-            .await
-            .unwrap();
-        assert!(added.text.contains("+hello new file"), "{}", added.text);
-        assert!(added.text.contains("new.txt"), "{}", added.text);
-    }
-
     /// A repo whose committed files are inert header fixtures — headers only, nothing
     /// a decoder would act on. `core.autocrlf` is pinned so the byte-exact fixtures
     /// come back out of `git show` unchanged.
@@ -5486,6 +5468,129 @@ mod tests {
         assert_eq!((untracked.text, untracked.old_path), (raw, None));
     }
 
+    /// Every pane that reads one file through the shared helper shows a file that became
+    /// a folder, or a folder that became a file, as itself alone, while the MCP read of
+    /// a folder keeps every file under it.
+    #[tokio::test]
+    async fn a_file_swapped_with_a_folder_reads_alone_in_every_pane() {
+        let (_tmp, dir, repo) = rename_repo("gd-swap-panes-").await;
+        std::fs::create_dir(dir.join("h")).unwrap();
+        std::fs::write(dir.join("h/x"), "hx\n").unwrap();
+        std::fs::write(dir.join("g"), "g\n").unwrap();
+        commit_all(&repo, "base").await;
+        let base = git_ok(&repo, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        git_ok(&repo, &["rm", "-q", "g", "h/x"]).await;
+        std::fs::create_dir(dir.join("g")).unwrap();
+        std::fs::write(dir.join("g/x"), "new\n").unwrap();
+        std::fs::write(dir.join("g/y"), "new two\n").unwrap();
+        std::fs::write(dir.join("h"), "h is a file\n").unwrap();
+        git_ok(&repo, &["add", "-A"]).await;
+        let staged = |path: &str| git_diff_file(repo.clone(), path.into(), true, false, None);
+        let texts = vec![
+            ("staged g", staged("g").await.unwrap().text),
+            ("staged h", staged("h").await.unwrap().text),
+        ];
+        commit_all(&repo, "swap").await;
+        let head = git_ok(&repo, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let mut texts = texts;
+        for (label, path) in [("g", "g"), ("h", "h")] {
+            let range = crate::git::compare::git_range_file_diff(
+                repo.clone(),
+                base.clone(),
+                None,
+                path.into(),
+                None,
+            );
+            texts.push((label, range.await.unwrap().text));
+            let commit = crate::git::history::git_commit_file_diff(
+                repo.clone(),
+                head.clone(),
+                path.into(),
+                None,
+            );
+            texts.push((label, commit.await.unwrap().text));
+            let branch = crate::git::compare::git_branch_file_diff(
+                repo.clone(),
+                base.clone(),
+                head.clone(),
+                path.into(),
+                None,
+            );
+            texts.push((label, branch.await.unwrap().text));
+        }
+        for (label, text) in &texts {
+            assert_eq!(text.matches("diff --git ").count(), 1, "{label}: {text}");
+            let tail = if label.ends_with('g') {
+                "-g\n"
+            } else {
+                "+h is a file\n"
+            };
+            assert!(
+                text.trim_end_matches('\n').ends_with(tail.trim_end()),
+                "{label}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn own_sections_keeps_the_asked_file_and_every_folder_answer() {
+        let section = |old: &str, new: &str, body: &str| {
+            format!("diff --git {old} {new}\n{body} file mode 100644\n")
+        };
+        let same =
+            |name: &str, body: &str| section(&format!("a/{name}"), &format!("b/{name}"), body);
+        let own = |text: &str, path: &str| {
+            String::from_utf8(own_sections(text.as_bytes().to_vec(), path)).unwrap()
+        };
+        let lead = "commit 1\n\n    diff --git a/z b/z\n\n";
+        let (gone, inner) = (same("g", "deleted"), same("g/x", "new"));
+        let swapped = format!("{lead}{gone}{inner}");
+        assert_eq!(own(&swapped, "g"), format!("{lead}{gone}"));
+        // Run from a folder, the request names the file from there.
+        let deep = format!("{}{}", same("d/g", "deleted"), same("d/g/x", "new"));
+        assert_eq!(own(&deep, "g"), same("d/g", "deleted"));
+        // A type change is two sections under one header.
+        let retyped = format!("{gone}{}", same("g", "new"));
+        assert_eq!(own(&format!("{retyped}{inner}"), "g"), retyped);
+        // Quoted names, where only the inner file needs the quotes in the second.
+        let quoted = section("\"a/q\\\"\"", "\"b/q\\\"\"", "deleted");
+        let below = section("\"a/q\\\"/x\"", "\"b/q\\\"/x\"", "new");
+        assert_eq!(own(&format!("{quoted}{below}"), "q\""), quoted);
+        let below = section("\"a/g/\\t\"", "\"b/g/\\t\"", "new");
+        assert_eq!(own(&format!("{gone}{below}"), "g"), gone);
+        // Outside ASCII as the runner has git write it: as it is, in quotes too.
+        let (accented, both) = (char::from(0xe9), "deleted");
+        let name = format!("caf{accented}");
+        let (plain, below) = (same(&name, both), same(&format!("{name}/x"), "new"));
+        assert_eq!(own(&format!("{plain}{below}"), &name), plain);
+        let quoted_as = |side: &str, rest: &str| format!("\"{side}/{accented}\\\"{rest}\"");
+        let quoted = section(&quoted_as("a", ""), &quoted_as("b", ""), both);
+        let below = section(&quoted_as("a", "/x"), &quoted_as("b", "/x"), "new");
+        assert_eq!(
+            own(&format!("{quoted}{below}"), &format!("{accented}\"")),
+            quoted
+        );
+        // Folder answers: files side by side, one named like its folder, a rename inside.
+        for text in [
+            format!("{}{}", same("g/a", "new"), same("g/b", "new")),
+            format!("{}{}", same("g/g", "new"), same("g/h", "new")),
+            format!("{}{}", section("a/g/x", "b/g/y", "old"), same("g/z", "new")),
+            format!("{}{}", same("d/x", "deleted"), same("d/x/y", "new")),
+        ] {
+            let path = if text.contains("a/d/") { "d" } else { "g" };
+            assert_eq!(own(&text, path), text);
+        }
+        for text in ["", "diff --cc g\n", "diff --git \n", "diff --git a/g b/g"] {
+            assert_eq!(own(text, "g"), text);
+        }
+    }
+
     /// A failed probe is an error, never a defaulted "it's an add" verdict.
     #[tokio::test]
     async fn a_failed_rename_probe_is_an_error() {
@@ -5534,67 +5639,6 @@ mod tests {
             &["diff", "--no-ext-diff", "--name-status", "-z", "HEAD"],
         )
         .await;
-    }
-
-    /// A session base named like a tracked folder: the probe ends its revisions, so a
-    /// staged rename still pairs.
-    #[tokio::test]
-    async fn session_file_diff_reads_a_base_named_like_a_folder() {
-        let (_tmp, dir, repo) = rename_repo("gd-rename-session-sep-").await;
-        std::fs::write(dir.join("a.txt"), TEN).unwrap();
-        std::fs::create_dir(dir.join("release")).unwrap();
-        std::fs::write(dir.join("release").join("notes.txt"), "n\n").unwrap();
-        commit_all(&repo, "base").await;
-        git_ok(&repo, &["branch", "release"]).await;
-        git_ok(&repo, &["mv", "a.txt", "b.txt"]).await;
-        assert_ambiguous_without_separator(
-            &repo,
-            &["diff", "--no-ext-diff", "--name-status", "-z", "release"],
-        )
-        .await;
-        let d = git_session_file_diff(repo.clone(), "b.txt".into(), "release".into(), None)
-            .await
-            .unwrap();
-        assert!(
-            d.text.contains("rename from a.txt\nrename to b.txt\n"),
-            "{}",
-            d.text
-        );
-        assert_eq!(d.old_path.as_deref(), Some("a.txt"));
-    }
-
-    #[tokio::test]
-    async fn session_file_diff_pairs_a_committed_rename() {
-        let (_tmp, dir, repo) = rename_repo("gd-rename-session-").await;
-        std::fs::write(dir.join("a.txt"), TEN).unwrap();
-        let base = commit_all(&repo, "base").await;
-        git_ok(&repo, &["mv", "a.txt", "b.txt"]).await;
-        commit_all(&repo, "turn 1").await;
-        std::fs::write(dir.join("new.txt"), "agent wrote\n").unwrap();
-
-        let d = git_session_file_diff(repo.clone(), "b.txt".into(), base.clone(), None)
-            .await
-            .unwrap();
-        assert_pure_rename(&d, "a.txt", "b.txt");
-        let untracked = git_session_file_diff(repo.clone(), "new.txt".into(), base, None)
-            .await
-            .unwrap();
-        let raw = run_git_raw(
-            Some(&repo),
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-index",
-                "--",
-                "/dev/null",
-                "new.txt",
-            ],
-            TEST_GIT_HANG_GUARD,
-        )
-        .await
-        .unwrap()
-        .stdout_lossy();
-        assert_eq!((untracked.text, untracked.old_path), (raw, None));
     }
 
     async fn stash_diff(repo: &str, path: &str) -> FileDiff {
@@ -5957,22 +6001,6 @@ mod tests {
             .unwrap();
         assert!(plain.text.contains("new file mode"), "{}", plain.text);
         assert_eq!(hidden.text, plain.text);
-    }
-
-    #[tokio::test]
-    async fn session_file_diff_ignore_whitespace_empties_a_tracked_edit() {
-        let (_tmp, dir, repo) = rename_repo("gd-ws-session-").await;
-        std::fs::write(dir.join("f.rs"), WS_BASE).unwrap();
-        let base = commit_all(&repo, "base").await;
-        std::fs::write(dir.join("f.rs"), WS_EDIT).unwrap();
-        let plain = git_session_file_diff(repo.clone(), "f.rs".into(), base.clone(), None)
-            .await
-            .unwrap();
-        assert!(has_hunk(&plain.text), "{}", plain.text);
-        let hidden = git_session_file_diff(repo, "f.rs".into(), base, Some(true))
-            .await
-            .unwrap();
-        assert_eq!(hidden.text, "");
     }
 
     #[tokio::test]

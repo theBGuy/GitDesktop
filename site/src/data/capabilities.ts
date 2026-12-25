@@ -759,6 +759,11 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      "Keep other branches current — an opt-in setting fast-forwards branches that are only behind after a fetch or pull",
+  },
+  {
+    group: "Repository & workspace",
+    label:
       "Activity & notifications inbox — never miss a finished review or check",
     highlight: true,
   },
@@ -770,7 +775,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Clickable system notifications — click one to open the pull request, run or repository it's about (on Windows, while the pop-up is on screen)",
+      "Clickable system notifications — click one to open the pull request, run or repository it's about (on Windows, from Action Center too, even after you quit the app)",
   },
   {
     group: "Repository & workspace",
@@ -1105,8 +1110,95 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Delegate a task to a Claude, Codex, Copilot, opencode or Antigravity agent (Antigravity on Windows) — searchable model picker (live opencode, Codex, Copilot and Antigravity catalogs), any typed id accepted (on Antigravity, one without spaces or a leading dash)",
+      "Research, plan and edit in one session with Claude, Codex, Copilot, opencode or Antigravity (Antigravity on Windows)",
     highlight: true,
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Four permission levels, from asking before every change to never asking (which ones depends on the agent)",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Answer an agent's requests and questions in the app, with the whole command or the lines an edit would change in view: allow once, allow for the session, or decline and say why",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Steer an agent while it works (Claude, Codex, opencode, Antigravity; in a container, or with an older CLI, a message waits for the next turn), or queue messages for its next turns",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Go back to an earlier message, with the files as they were then if you like, or fork the session from there",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Attach files and pictures to a message by pasting, dropping or picking them",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Comment on lines of an agent's changes and send the comments with your next message",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Give an agent a goal to work toward turn after turn, with limits on turns, time and cost",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Schedule agent sessions: once, daily, on weekdays or weekly, while GitDesktop is open",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label: "Ask a side question in a side chat while the session goes on",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label: "Let one agent ask another for a second opinion, read-only",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label: "Change the agent or model in the middle of a session",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Work in a new worktree or in your current checkout, chosen per session",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Start a session from an issue or from a pull request's newest commit",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Sessions can go on by themselves after a restart or an update (can be turned off)",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Searchable model picker with the live opencode, Codex, Copilot and Antigravity catalogs, or type an id yourself (Copilot and Antigravity take only models they offer)",
   },
   {
     group: "AI · agents & sessions",
@@ -1122,19 +1214,20 @@ export const capabilities: Capability[] = [
   {
     group: "AI · agents & sessions",
     ai: true,
-    label: "Watch the agent work step by step, with an inline diff per edit",
+    label:
+      "Watch the agent work step by step, with its changes per turn or for the whole session beside the conversation",
   },
   {
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Best-of-N (opt-in) — run one task across agents/models and keep the best, with a cost estimate from past sessions that recorded one and a running total where agents report cost",
+      "Send the same task to two to five agents and keep the best, with a cost estimate from past sessions that recorded one",
   },
   {
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Run agents in a Docker/Podman sandbox (opt-in), per session or by default (every agent but Antigravity)",
+      "Run agents that edit in a Docker/Podman sandbox (opt-in), per session or by default (every agent but Antigravity; one turn at a time, without asking)",
   },
   {
     group: "AI · agents & sessions",
@@ -1163,23 +1256,30 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Plan a task into an agent-ready issue (read-only outside opencode) — recognized file paths checked against the repo; file it locally, on GitHub or on GitLab",
+      "Plan a change, with its file paths checked against the repo, then start editing in the same conversation or file it as an issue (local, GitHub or GitLab)",
   },
   {
     group: "AI · agents & sessions",
     ai: true,
-    label: "Hand an issue or plan to an agent to implement",
+    label: "Hand an issue to an agent to plan or to solve",
   },
   {
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Find in page through the AI review you run on a pull request, the saved reviews you expand under Previous reviews, and an agent's replies in a session, plan or research run",
+      "Find in page through the AI review you run on a pull request, the saved reviews you expand under Previous reviews, and the conversation of an agent session",
   },
   {
     group: "AI · agents & sessions",
     ai: true,
-    label: "Agent sessions — tabs, search & completion alerts",
+    label:
+      "Sessions sorted by what needs you, what works and what is ready, with search through the conversations and an alert when one finishes or needs you",
+  },
+  {
+    group: "AI · agents & sessions",
+    ai: true,
+    label:
+      "Pin and snooze sessions; finished ones move out of the way after a time you choose",
   },
   {
     group: "AI · agents & sessions",
@@ -1217,7 +1317,7 @@ export const capabilities: Capability[] = [
     group: "AI · MCP & providers",
     ai: true,
     label:
-      "Bring your own MCP servers, opted in per session (Codex in container sessions only, not Antigravity)",
+      "Bring your own MCP servers, opted in per session (local servers only with Codex)",
   },
   {
     group: "AI · MCP & providers",
@@ -1240,7 +1340,7 @@ export const capabilities: Capability[] = [
     group: "AI · MCP & providers",
     ai: true,
     label:
-      "Google Antigravity CLI with no API key, through your Google account (Windows, agy 1.5.20 or newer) — generation, reviews, agent sessions, Plan & Research; effort follows the model",
+      "Google Antigravity CLI with no API key, through your Google account (Windows, agy 1.5.20 or newer) — generation, reviews and agent sessions; effort follows the model",
   },
   {
     group: "AI · MCP & providers",

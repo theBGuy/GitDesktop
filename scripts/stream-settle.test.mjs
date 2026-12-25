@@ -1,7 +1,7 @@
 // Pins how one streaming agent-CLI run settles (src/lib/ai/stream-settle.ts):
 // the per-run settle machine runCliStream drives, and the channel gate that
-// runAgentReview / runAgentSession put between the Tauri channel, the command's
-// return value, and the caller's onEvent. A run settles exactly once, on a real
+// runAgentReview puts between the Tauri channel, the command's return value, and
+// the caller's onEvent. A run settles exactly once, on a real
 // terminal event; a return without one is incomplete unless a cancel was asked
 // for; a returned terminal waits (bounded) for the channel's own copy so late
 // deltas still land in order.

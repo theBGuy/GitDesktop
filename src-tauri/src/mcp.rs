@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 
 use crate::error::{AppError, AppResult};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyValue {
     pub key: String,
@@ -27,7 +27,7 @@ pub struct KeyValue {
 /// One opted-in server, passed from the frontend (resolved from the settings
 /// registry). Secret values are NOT here — `secret_keys` names the env/header
 /// entries whose values live in the keychain under `mcp-server/<id>/<key>`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerSpec {
     pub id: String,

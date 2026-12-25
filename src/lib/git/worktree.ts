@@ -14,14 +14,6 @@ export interface WorktreeInfo {
   base: string;
 }
 
-/** Creates a throwaway worktree off `baseRef` (default HEAD) on a fresh
- *  `gd/session/<id>` branch, for an agent session to run inside. */
-export const createWorktree = (repoPath: string, baseRef?: string) =>
-  invoke<WorktreeInfo>("git_worktree_create", {
-    repoPath,
-    baseRef: baseRef ?? null,
-  });
-
 /** Lists the repo's worktrees (for discovering orphans to clean up). */
 export const listWorktrees = (repoPath: string) =>
   invoke<WorktreeInfo[]>("git_worktree_list", { repoPath });
@@ -128,17 +120,14 @@ export interface WorktreeRemoveOutcome {
  *  branch moved since. `force` is required to drop a worktree with
  *  uncommitted changes. `expectedBranchTip` (full object id, only with a
  *  non-null `branch`) pins the delete; the key is sent only when it is a
- *  string, so a caller without a pin sends no `expectedBranchTip`. `spareFiles`
- *  (unforced only) refuses to delete a folder that still holds files when git had
- *  already unregistered its worktree before this call. The deleted branch's Keep
- *  local mark is normalized like a plain delete's. */
+ *  string, so a caller without a pin sends no `expectedBranchTip`. The deleted
+ *  branch's Keep local mark is normalized like a plain delete's. */
 export const removeWorktree = async (
   repoPath: string,
   path: string,
   branch: string | null,
   force: boolean,
   expectedBranchTip?: string | null,
-  spareFiles = false,
 ): Promise<WorktreeRemoveOutcome> => {
   const out = await invoke<WorktreeRemoveOutcome>("git_worktree_remove", {
     repoPath,
@@ -146,7 +135,6 @@ export const removeWorktree = async (
     branch,
     force,
     ...(typeof expectedBranchTip === "string" ? { expectedBranchTip } : {}),
-    ...(spareFiles ? { spareFiles } : {}),
   });
   const facts = deleteFactsOf({
     keptLocal: out.branchKeptLocal,
@@ -159,9 +147,9 @@ export const removeWorktree = async (
   };
 };
 
-/** Mirrors `WorktreeRemoveRefusal` in `src-tauri/src/git/worktree.rs`. Each axis
- *  is one of git's own unforced `worktree remove` refusals; null means that axis
- *  couldn't be read. A refusal is certain only when some axis is `true`. git's
+/** Mirrors `WorktreeRemoveRefusal` in `src-tauri/src/git/worktree.rs`, without its
+ *  `leftover`: then every axis is null, which reads as doubt. Each axis is one of
+ *  git's own unforced `worktree remove` refusals; null means that axis couldn't be read. A refusal is certain only when some axis is `true`. git's
  *  `validate_worktree` check, between the lock and submodules, has no axis. */
 export interface WorktreeRemoveRefusal {
   locked: boolean | null;
@@ -170,10 +158,6 @@ export interface WorktreeRemoveRefusal {
   lockReason: string | null;
   dirty: boolean | null;
   submodules: boolean | null;
-  /** Present, every axis then null, when git no longer has a worktree at the path but
-   *  its folder stands: a removal whose delete of the folder failed. "empty": no file
-   *  or link at any depth. */
-  leftover?: "empty" | "files";
 }
 
 /** Reads whether git's unforced `worktree remove`, run against `repoPath`, would
@@ -211,6 +195,13 @@ function gitError(raw: string, code: number): AppError {
   };
 }
 
+const UNCOMMITTED = "contains modified or untracked files";
+
+/** Whether a refusal of {@link worktreeRemoveRefusalError} is about files that no commit
+ *  has, for a caller that has better words for it than git. */
+export const isUncommittedRefusal = (refusal: AppError): boolean =>
+  refusal.message.includes(UNCOMMITTED);
+
 /** What the backend rejects with when git 2.51.1 refuses `worktree remove <path>`
  *  for the first axis git checks (locked, then submodules, then dirty; git's
  *  `validate_worktree` between the lock and submodules isn't mirrored) that
@@ -240,9 +231,7 @@ export function worktreeRemoveRefusalError(
         )
       : null;
   return refusal.dirty === true
-    ? refused(
-        `fatal: '${path}' contains modified or untracked files, use --force to delete it`,
-      )
+    ? refused(`fatal: '${path}' ${UNCOMMITTED}, use --force to delete it`)
     : null;
 }
 
@@ -266,42 +255,3 @@ export const touchPromoteWindow = (token: string) =>
 /** Closes the window {@link beginPromoteWindow} opened. */
 export const endPromoteWindow = (token: string) =>
   invoke<void>("git_promote_end", { token });
-
-/** Re-creates a kept session's worktree, checking out its EXISTING branch at
- *  `path` so the user can resume work (the branch already holds the kept work). */
-export const resumeWorktree = (
-  repoPath: string,
-  path: string,
-  branch: string,
-) => invoke<void>("git_worktree_resume", { repoPath, path, branch });
-
-/** Stages everything (incl. untracked) in a worktree and commits it. Returns
- *  the new commit hash, or null when the agent changed nothing. Used to commit
- *  each agent turn as a checkpoint. Rejects with nothing staged when there are
- *  edits and the worktree isn't on `expectedBranch` (a short name). */
-export const commitWorktreeAll = (
-  worktreePath: string,
-  message: string,
-  expectedBranch: string,
-) =>
-  invoke<string | null>("git_worktree_commit_all", {
-    worktreePath,
-    message,
-    expectedBranch,
-  });
-
-/** Collapses a session branch's per-turn commits since `base` into one commit.
- *  Returns false when HEAD is already at base. Rejects with nothing changed when the
- *  worktree isn't on `expectedBranch` (a short name). Used by Keep when squashing. */
-export const squashWorktree = (
-  worktreePath: string,
-  base: string,
-  message: string,
-  expectedBranch: string,
-) =>
-  invoke<boolean>("git_worktree_squash", {
-    worktreePath,
-    base,
-    message,
-    expectedBranch,
-  });

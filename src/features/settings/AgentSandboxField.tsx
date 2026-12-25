@@ -127,11 +127,12 @@ export function AgentSandboxField({
         Run agent sessions in an isolated container
       </label>
       <p className="text-xs text-muted-foreground">
-        Sessions normally run inside a throwaway git worktree only. Turn this on
-        to also run each session inside an ephemeral Docker/Podman container, so
-        the agent's file writes are confined to the worktree by the kernel — the
-        strongest isolation. Applies to sessions started afterward; needs Docker
-        or Podman installed, and each agent added to the image below.
+        Turn this on to start sessions that edit in a Docker or Podman container
+        of their own. The agent can then change only its container and its
+        session's worktree, which is the strongest isolation. It runs one turn
+        at a time there and doesn't ask. Research and Plan always run on this
+        computer. Applies to sessions started afterward; needs Docker or Podman
+        installed, and each agent added to the image below.
       </p>
       {enabled && (
         <div className="space-y-2 pt-1">
@@ -246,9 +247,8 @@ function StatusLine({
     return (
       <Row tone="warn">
         No Docker or Podman found, so sessions can't start in a container.
-        Install Docker or Podman, or turn this off to run sessions on the host,
-        each in its own worktree on its own branch, where only Codex's OS
-        sandbox confines an agent's commands.
+        Install Docker or Podman, or turn this off to run sessions on this
+        computer, where only Codex's OS sandbox confines an agent's commands.
       </Row>
     );
   }
@@ -289,7 +289,7 @@ function StatusLine({
   }
   return (
     <Row tone="ok">
-      {cap(status.runtime)} ready, image built — new sessions run in a
+      {cap(status.runtime)} ready, image built — new sessions that edit run in a
       container.
       {buildBtn("Rebuild to update", true)}
     </Row>

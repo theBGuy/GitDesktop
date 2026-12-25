@@ -1,7 +1,9 @@
 // Pins that every frontend call which deletes or moves a checkout folder stops
-// what runs inside it first. The five entry points are `removeWorktree`,
+// what runs inside it first. The eight entry points are `removeWorktree`,
 // `removeWorktreeForCleanup`, `deleteRepoFolder`, `gitSubmoduleRemove`
-// (`api.gitSubmoduleRemove(` included) and `moveUserWorktree`. Rule A (census,
+// (`api.gitSubmoduleRemove(` included), `moveUserWorktree` and the agent
+// engine's `keepSession`, `discardSession` and `resumeSession` (which first
+// deletes what is left of a partly-there folder). Rule A (census,
 // over every .ts/.tsx under src outside src/test): each call of one of them
 // sits inside the body of a ROSTER site in the same file that names that
 // callee, and each site holds exactly its expected number of calls; a call
@@ -13,7 +15,10 @@
 // `removeWorktreeForCleanup`, whose release lives inside it after its
 // fire-time refusals, so the proof is that function's body instead: it calls
 // `removeWorktreeFreeingBranch` (a direct site) and holds no direct
-// `removeWorktree(` call.
+// `removeWorktree(` call. A RELEASED site hands its call to the store's
+// `withFolderReleased`, inline or as its `write`, and holds no `write()` of its
+// own before that hand-over; the helper's own body is held to Rules B and C
+// around its `await write()`.
 // `removeWorktreeForCleanup`'s Rule A role: it is NOT a site a call may sit in.
 // Its declaration is no call (the keyword `function` precedes the name), and a
 // delete call written inside its body is reported as not in the roster, beside
@@ -24,7 +29,8 @@
 // re-export under another name, or `invoke("git_worktree_remove"` written
 // directly; a `releaseFolder` that sits earlier in the body on a branch that
 // does not lead to the call (it compares offsets, not control flow); whether the
-// released folder is the one deleted; or the forget half (forget only after a
+// released folder is the one deleted, or whether a released site's write that
+// skips the hand-over deletes nothing (the store tests pin both); or the forget half (forget only after a
 // successful delete or move), which the component and store tests pin. A
 // check-first site's certain-refusal arm returns, throws or skips the block
 // holding both the release and the delete, writing nothing, so the rules pass
@@ -49,7 +55,7 @@ import {
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
-const STORE = "src/features/sessions/store.ts";
+const STORE = "src/features/agent/store/actions.ts";
 const REMOVAL = "src/lib/stores/worktree-removal.ts";
 const REPO_DIALOGS = "src/features/repository/RepoDialogs.tsx";
 const SYNC = "src/lib/git/queries/sync.ts";
@@ -57,11 +63,44 @@ const CLEANUP = "src/features/repository/CleanupBranchesDialog.tsx";
 const WORKTREES = "src/lib/git/queries/worktrees.ts";
 
 const CENSUS =
-  /(?<![\w$])(removeWorktree|removeWorktreeForCleanup|deleteRepoFolder|gitSubmoduleRemove|moveUserWorktree)\s*\(/g;
+  /(?<![\w$])(removeWorktree|removeWorktreeForCleanup|deleteRepoFolder|gitSubmoduleRemove|moveUserWorktree|keepSession|discardSession|resumeSession)\s*\(/g;
 const RELEASE = /(?<![\w$])await releaseFolder\(/;
 const FREEING = /(?<![\w$])removeWorktreeFreeingBranch\s*\(/g;
 const FINALLY = /(?<![\w$])finally\s*\{/g;
 const DONE = /\??\.done\(\)/;
+const HANDOVER = /(?<![\w$])withFolderReleased\s*\(/g;
+const WRITE = /(?<![\w$])write\(\)/;
+
+/** Whether `callee`'s one call in `body` runs only behind the release helper:
+ *  inside the arguments of a `withFolderReleased(` call, or in the `write` such a
+ *  call is handed, with no `write()` ahead of it. */
+function handedOver(body, callee) {
+  const at = deleteCalls(body).find((c) => c.callee === callee)?.at ?? -1;
+  const written = /\bconst write = /.exec(body);
+  const inWrite =
+    written !== null &&
+    written.index < at &&
+    at < statementEnd(body, written.index);
+  return [...body.matchAll(HANDOVER)].some((m) => {
+    const open = m.index + m[0].length - 1;
+    const close = matchBrace(body, open);
+    if (at > open && at < close) return true;
+    return (
+      inWrite &&
+      /(?<![\w$])write(?![\w$(])/.test(body.slice(open, close)) &&
+      !WRITE.test(body.slice(0, m.index))
+    );
+  });
+}
+
+/** The offset of the `;` that ends the statement starting at `from`. */
+function statementEnd(body, from) {
+  for (let i = from; i < body.length; i++) {
+    if ("({[".includes(body[i])) i = matchBrace(body, i);
+    else if (body[i] === ";") return i;
+  }
+  return -1;
+}
 
 /** Whether `body` holds, after offset `from`, a `finally` block whose own
  *  text calls `done()`. */
@@ -80,20 +119,29 @@ const SITES = [
   {
     file: STORE,
     name: "keep",
-    head: /\bkeep: async \(id, squash\) => \{/g,
-    params: false,
-    callee: "removeWorktree",
+    head: /\bexport async function keep\(/g,
+    params: true,
+    callee: "keepSession",
     count: 1,
-    proof: "direct",
+    proof: "released",
   },
   {
     file: STORE,
-    name: "discard",
-    head: /\bdiscard: async \(id\) => \{/g,
-    params: false,
-    callee: "removeWorktree",
+    name: "discardNow",
+    head: /\basync function discardNow\(/g,
+    params: true,
+    callee: "discardSession",
     count: 1,
-    proof: "direct",
+    proof: "released",
+  },
+  {
+    file: STORE,
+    name: "resume",
+    head: /\bexport const resume = \(/g,
+    params: true,
+    callee: "resumeSession",
+    count: 1,
+    proof: "released",
   },
   {
     file: REMOVAL,
@@ -160,6 +208,14 @@ const WRAPPER = {
   params: true,
 };
 
+/** The released sites' helper; never a Rule A container. */
+const HELPER = {
+  file: STORE,
+  name: "withFolderReleased",
+  head: /\basync function withFolderReleased\(/g,
+  params: true,
+};
+
 /** `[open, close]` of a site's body in `masked`, or a problem string. */
 function siteBody(masked, site) {
   const heads = [...masked.matchAll(site.head)];
@@ -204,7 +260,7 @@ function problems(files) {
   if (out.length > 0) return out;
 
   const bodies = new Map();
-  for (const site of [...SITES, WRAPPER]) {
+  for (const site of [...SITES, WRAPPER, HELPER]) {
     const m = masked.get(site.file);
     const body = m === undefined ? `${site.file} · missing` : siteBody(m, site);
     if (typeof body === "string") out.push(body);
@@ -242,6 +298,14 @@ function problems(files) {
       );
 
   // Rule B: order.
+  const [hOpen, hClose] = bodies.get(HELPER);
+  const helper = masked.get(HELPER.file).slice(hOpen, hClose + 1);
+  const released = RELEASE.exec(helper);
+  const written = WRITE.exec(helper);
+  if (!released || !written || written.index < released.index)
+    out.push(`${HELPER.file} · ${HELPER.name} · write()`);
+  else if (!doneInFinally(helper, released.index))
+    out.push(`${HELPER.file} · ${HELPER.name} · done() not in a finally`);
   for (const site of SITES) {
     const m = masked.get(site.file);
     const [open, close] = bodies.get(site);
@@ -255,6 +319,8 @@ function problems(files) {
         out.push(`${site.file} · ${site.name} · done() not in a finally`);
         continue;
       }
+    } else if (site.proof === "released") {
+      ok = handedOver(body, site.callee);
     } else {
       const wm = masked.get(WRAPPER.file);
       const [wOpen, wClose] = bodies.get(WRAPPER);
@@ -305,9 +371,8 @@ function once(text, from, to) {
   return text.replace(from, () => to);
 }
 
-const DISCARD_RELEASE =
-  "      const release = await releaseFolder(s.worktreePath);\n";
-const DISCARD_CALL_END = "          throw e;\n        });\n";
+const HELPER_RELEASE = "  const release = await releaseFolder(folder);\n";
+const HELPER_WRITE = "    await write();\n";
 const SUBMODULE_RELEASE =
   "      const release = await releaseFolder(folder);\n";
 const SUBMODULE_CALL_END = "          args.deleteEmbeddedRepo,\n        );\n";
@@ -330,16 +395,16 @@ const MUTANTS = {
       return [`${REPO_DIALOGS}:${line} · deleteRepoFolder · not in the roster`];
     },
   },
-  "m3: discard's release moved below the delete": {
+  "m3: the helper's release moved below its write": {
     file: STORE,
-    edit: inBody(site("discard"), (body) =>
+    edit: inBody(HELPER, (body) =>
       once(
-        once(body, DISCARD_RELEASE, ""),
-        DISCARD_CALL_END,
-        DISCARD_CALL_END + DISCARD_RELEASE,
+        once(body, HELPER_RELEASE, ""),
+        HELPER_WRITE,
+        HELPER_WRITE + HELPER_RELEASE,
       ),
     ),
-    expected: ["src/features/sessions/store.ts · discard · removeWorktree"],
+    expected: [`${STORE} · withFolderReleased · write()`],
   },
   "m4: the wrapper calls removeWorktree directly": {
     file: REMOVAL,
@@ -418,6 +483,53 @@ const MUTANTS = {
     expected: [
       "src/lib/git/queries/worktrees.ts · useMoveUserWorktree · done() not in a finally",
     ],
+  },
+  "m11: keep writes beside the helper": {
+    file: STORE,
+    edit: inBody(site("keep"), (body) =>
+      once(
+        once(
+          body,
+          "() => api.keepSession(id, squash, agreed.told),",
+          "async () => {},",
+        ),
+        "    if (written) ",
+        "    await api.keepSession(id, squash);\n    if (written) ",
+      ),
+    ),
+    expected: [`${STORE} · keep · keepSession`],
+  },
+  "m12: discard writes ahead of the hand-over": {
+    file: STORE,
+    edit: inBody(site("discardNow"), (body) =>
+      once(
+        body,
+        '    if (mode === "worktree")\n',
+        '    await write();\n    if (mode === "worktree")\n',
+      ),
+    ),
+    expected: [`${STORE} · discardNow · discardSession`],
+  },
+  "m13: resume's hand-over dropped": {
+    file: STORE,
+    edit: inBody(site("resume"), (body) =>
+      once(body, "return withFolderReleased(", "return later("),
+    ),
+    expected: [`${STORE} · resume · resumeSession`],
+  },
+  "m14: the helper's done() dropped from its finally": {
+    file: STORE,
+    edit: inBody(HELPER, (body) => once(body, "release.done();", "")),
+    expected: [`${STORE} · withFolderReleased · done() not in a finally`],
+  },
+  "m15: a new discardSession call outside the roster": {
+    file: STORE,
+    edit: (text) =>
+      `${text}\nexport async function dropElsewhere() {\n  await api.discardSession("x");\n}\n`,
+    expected: (files) => {
+      const line = files.get(STORE).split("\n").length + 2;
+      return [`${STORE}:${line} · discardSession · not in the roster`];
+    },
   },
 };
 

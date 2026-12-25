@@ -5,11 +5,7 @@ import {
   type UserFolders,
   withoutLocalFileLinks,
 } from "@/lib/ai/local-file-links";
-import {
-  extractPlanDraft,
-  extractResearchReport,
-  splitCommitMessage,
-} from "@/lib/ai/prompt";
+import { splitCommitMessage } from "@/lib/ai/prompt";
 
 const same = (name: string, text: string) => [name, text, text] as const;
 
@@ -1765,16 +1761,6 @@ describe("every answer of a few parts, cleaned around its parse", () => {
     ...PARTS.flatMap((a) => PARTS.map((b) => [a, b])),
   ];
   const SITES: [string, string, (text: string) => string[]][] = [
-    [
-      "plan",
-      "Title: Fix it\n\n## Goal\n\n",
-      (text) => Object.values(extractPlanDraft(text)),
-    ],
-    [
-      "report",
-      "# Findings\n\n",
-      (text) => Object.values(extractResearchReport(text)),
-    ],
     [
       "commit message",
       "Fix it\n\n",

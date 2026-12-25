@@ -55,7 +55,7 @@ export const SOURCE_DESCRIPTIONS: Partial<Record<NotificationSource, string>> =
       "Approvals, change requests, comments, and requests for your review",
     reviews: "A review or security audit finishing in the background",
     automations: "Automated reviews ready, posted, or failed",
-    agents: "Sessions, plans, and research",
+    agents: "A session finishes or needs you",
   };
 
 /** Sources hidden with the AI surfaces. */

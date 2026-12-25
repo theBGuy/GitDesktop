@@ -1,0 +1,41 @@
+[
+ {
+  "type": "document",
+  "path": "C:/home/opencode.json",
+  "info": {
+   "policies": [
+    {
+     "action": "experimental.permission.save",
+     "resource": "*",
+     "effect": "allow"
+    }
+   ]
+  }
+ },
+ {
+  "type": "directory",
+  "path": "C:/home/opencode.json"
+ },
+ {
+  "type": "document",
+  "info": {
+   "policies": [
+    {
+     "action": "experimental.permission.save",
+     "resource": "*",
+     "effect": "deny"
+    },
+    {
+     "action": "mcp.use",
+     "resource": "*",
+     "effect": "deny"
+    },
+    {
+     "action": "mcp.use",
+     "resource": "gd-*",
+     "effect": "allow"
+    }
+   ]
+  }
+ }
+]

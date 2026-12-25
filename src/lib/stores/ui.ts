@@ -234,9 +234,6 @@ const DEFAULT_FINDINGS_LIMITS: FindingsLimits = {
 export type ChangesFilterKind =
   "included" | "excluded" | "new" | "modified" | "deleted";
 
-/** Which bucket the agent session list shows. */
-export type SessionListTab = "active" | "kept" | "archived";
-
 /** The Actions run filters' branch: "This branch" follows HEAD; a branch picked by name
  *  stays put. */
 export type RunBranchFacet = { current: true } | { name: string };
@@ -282,7 +279,6 @@ export interface ListFilters {
   /** The markers turned off, so the default (every marker on) is empty. */
   todoMarkersOff: readonly string[];
   projectsArchived: boolean;
-  sessionsTab: SessionListTab;
   sessionsSearch: string;
   depsSearch: string;
   depsDirectOnly: boolean;
@@ -340,7 +336,6 @@ export const DEFAULT_LIST_FILTERS: ListFilters = {
   todosSearch: "",
   todoMarkersOff: [],
   projectsArchived: false,
-  sessionsTab: "active",
   sessionsSearch: "",
   depsSearch: "",
   depsDirectOnly: false,

@@ -72,6 +72,7 @@ const DIALOG_ADOPTERS = {
 
 const DISCARD_ADOPTERS = {
   ...DIALOG_ADOPTERS,
+  "src/features/agent/panel/CommentEditor.tsx": 1,
   "src/features/conversations/CommentEditor.tsx": 1,
   "src/features/discussions/DiscussionView.tsx": 1,
   "src/features/issues/JiraIssueView.tsx": 1,

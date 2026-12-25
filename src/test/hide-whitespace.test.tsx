@@ -10,7 +10,6 @@ import {
   renderHook,
   screen,
   waitFor,
-  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
@@ -36,16 +35,13 @@ import {
   diffEditorOpen,
   LAYOUT_COMPOSER_HELD,
   lineComposerOpen,
-  SHOW_WHITESPACE_LABEL,
   WHITESPACE_ANNOUNCEMENT,
   WHITESPACE_COMPOSER_HELD,
-  WHITESPACE_HIDDEN_NOTE,
   WHITESPACE_ONLY_MESSAGE,
   WHITESPACE_SHEET_STAGING_NOTE,
   WHITESPACE_STRIP_COPY,
   whitespaceComposerOpen,
 } from "@/features/diff/whitespace-mode";
-import { AgentTranscript } from "@/features/sessions/AgentTranscript";
 import { toDraft } from "@/features/settings/settings-form";
 import {
   gitBlobSizes,
@@ -55,7 +51,6 @@ import {
   gitCommitFiles,
   gitDiffFile,
   gitOrphanedStashFileDiff,
-  gitSessionFileDiff,
   gitStatus,
   gitSubmoduleChanges,
 } from "@/lib/git/api";
@@ -71,7 +66,6 @@ import {
   useOrphanedStashFileDiff,
   usePrefetchCommit,
   usePrefetchCommitFileDiff,
-  useSessionFileDiff,
 } from "@/lib/git/queries";
 import type { FileDiff, RepoStatus, SubmoduleChanges } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
@@ -96,7 +90,6 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitStatus: vi.fn(),
   gitDiffFile: vi.fn(),
   gitBlobSizes: vi.fn(),
-  gitSessionFileDiff: vi.fn(),
   gitCommitFileDiff: vi.fn(),
   gitBranchFileDiff: vi.fn(),
   gitOrphanedStashFileDiff: vi.fn(),
@@ -1259,11 +1252,6 @@ describe("the view-diff hooks key and read by the mode", () => {
       () => useFileDiff("/r", { path: "x", staged: false, untracked: false }),
     ],
     [
-      "useSessionFileDiff",
-      gitSessionFileDiff,
-      () => useSessionFileDiff("/r", "x", "b", true, false),
-    ],
-    [
       "useCommitFileDiff",
       gitCommitFileDiff,
       () => useCommitFileDiff("/r", "h", "x"),
@@ -1933,312 +1921,6 @@ describe("the layout action off a laid-out diff", () => {
     await waitFor(() => expect(modeWrites()).toEqual(["split"]));
     await waitFor(() => expect(stored.diffViewMode).toBe("split"));
     expect(modeWrites()).toEqual(["split"]);
-  });
-});
-
-describe("an agent transcript's inline diff", () => {
-  /** An edit step answering `answer` per read, opened, with the mode `hide`. */
-  async function openStep(
-    user: ReturnType<typeof userEvent.setup>,
-    answer: (iw: boolean) => FileDiff,
-    hide = true,
-  ) {
-    vi.mocked(gitSessionFileDiff).mockImplementation(
-      async (...args: unknown[]) => answer(args.at(-1) === true),
-    );
-    render(
-      <AgentTranscript
-        segments={[{ type: "tool", tool: "edit", target: "/repo/x" }]}
-        baseDir="/repo"
-        editDiffBase="b"
-      />,
-      { wrapper: wrap(newClient(hide)) },
-    );
-    await user.click(screen.getByRole("button", { expanded: false }));
-  }
-  const whitespaceOnly = (iw: boolean) => diffOf(iw ? "" : TEXT);
-  const content = () => diffOf(TEXT);
-  const host = () => document.querySelector("[data-transcript-diff]");
-
-  it("says whitespace is hidden above a diff with content, and only then", async () => {
-    const user = userEvent.setup();
-    await openStep(user, content);
-    const note = await screen.findByText(WHITESPACE_HIDDEN_NOTE, {
-      exact: false,
-    });
-    expect(note.textContent).toBe(
-      `${WHITESPACE_HIDDEN_NOTE} ${SHOW_WHITESPACE_LABEL}`,
-    );
-    expect(
-      within(note).getByRole("button", { name: SHOW_WHITESPACE_LABEL }),
-    ).toBeTruthy();
-    const scroller = host()?.querySelector(".max-h-96");
-    expect(scroller?.contains(note)).toBe(false);
-    expect(
-      note.compareDocumentPosition(scroller as Node) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-  });
-
-  it("adds nothing with the mode off", async () => {
-    const user = userEvent.setup();
-    await openStep(user, content, false);
-    await waitFor(() =>
-      expect(vi.mocked(gitSessionFileDiff)).toHaveBeenCalled(),
-    );
-    await waitFor(() =>
-      expect(host()?.querySelector(".max-h-96 p")).toBeNull(),
-    );
-    expect(screen.queryByText(WHITESPACE_HIDDEN_NOTE, { exact: false })).toBe(
-      null,
-    );
-    expect(screen.queryByRole("button", { name: SHOW_WHITESPACE_LABEL })).toBe(
-      null,
-    );
-  });
-
-  it.each([
-    ["binary", () => ({ ...diffOf(""), isBinary: true }), /Binary file/],
-    ["empty", () => diffOf(""), /No changes to show/],
-    [
-      "header-only",
-      () => diffOf("diff --git a/x b/x\nold mode 100644\nnew mode 100755\n"),
-      /now executable/,
-    ],
-    ["whitespace-only", whitespaceOnly, new RegExp(WHITESPACE_ONLY_MESSAGE)],
-  ] as const)("the %s arm carries no hidden note", async (_, answer, arm) => {
-    const user = userEvent.setup();
-    await openStep(user, answer);
-    await screen.findByText(arm);
-    expect(screen.queryByText(WHITESPACE_HIDDEN_NOTE, { exact: false })).toBe(
-      null,
-    );
-  });
-
-  it.each([
-    ["the hidden note's", content],
-    ["the whitespace-only arm's", whitespaceOnly],
-  ] as const)(
-    "%s Show whitespace flips with focus on the host",
-    async (_, answer) => {
-      const user = userEvent.setup();
-      await openStep(user, answer);
-      const show = await screen.findByRole("button", {
-        name: SHOW_WHITESPACE_LABEL,
-      });
-      await user.click(show);
-      await waitFor(() =>
-        expect(flips()).toEqual([{ diffHideWhitespace: false }]),
-      );
-      expect(document.activeElement).toBe(host());
-      await waitFor(() =>
-        expect(
-          screen.queryByRole("button", { name: SHOW_WHITESPACE_LABEL }),
-        ).toBeNull(),
-      );
-      expect(document.activeElement).toBe(host());
-    },
-  );
-
-  it.each([
-    ["the hidden note's", content],
-    ["the whitespace-only arm's", whitespaceOnly],
-  ] as const)(
-    "%s Show whitespace refuses while a composer on a whitespace diff is open",
-    async (_, answer) => {
-      const user = userEvent.setup();
-      const info = vi.spyOn(toast, "info");
-      await openStep(user, answer);
-      const show = await screen.findByRole("button", {
-        name: SHOW_WHITESPACE_LABEL,
-      });
-      const composer = document.createElement("div");
-      composer.setAttribute("data-diff-line-widget", "whitespace");
-      document.body.append(composer);
-      try {
-        await user.click(show);
-        expect(info).toHaveBeenCalledWith(WHITESPACE_COMPOSER_HELD);
-        expect(flips()).toEqual([]);
-      } finally {
-        composer.remove();
-      }
-    },
-  );
-
-  it.each([
-    ["the hidden note's", content],
-    ["the whitespace-only arm's", whitespaceOnly],
-  ] as const)(
-    "%s Show whitespace flips past a composer on a PR's fixed patch",
-    async (_, answer) => {
-      const user = userEvent.setup();
-      const info = vi.spyOn(toast, "info");
-      await openStep(user, answer);
-      const show = await screen.findByRole("button", {
-        name: SHOW_WHITESPACE_LABEL,
-      });
-      const composer = document.createElement("div");
-      composer.setAttribute("data-diff-line-widget", "layout");
-      document.body.append(composer);
-      try {
-        await user.click(show);
-        await waitFor(() =>
-          expect(flips()).toEqual([{ diffHideWhitespace: false }]),
-        );
-        expect(info).not.toHaveBeenCalledWith(WHITESPACE_COMPOSER_HELD);
-      } finally {
-        composer.remove();
-      }
-    },
-  );
-
-  // Each mode's read draws its own rows: `hiddenrow` under -w, `shownrow` off.
-  const modeText = (word: string) =>
-    "diff --git a/x b/x\nindex 1111aaa..2222bbb 100644\n--- a/x\n+++ b/x\n" +
-    `@@ -1 +1 @@\n-${word} old\n+${word} new\n`;
-  /** A read gated per mode: each answers once its gate opens. */
-  function gatedReads() {
-    const gates = new Map<boolean, () => void>();
-    const opened = new Map<boolean, Promise<void>>();
-    for (const iw of [true, false])
-      opened.set(
-        iw,
-        new Promise<void>((resolve) => {
-          gates.set(iw, resolve);
-        }),
-      );
-    vi.mocked(gitSessionFileDiff).mockImplementation(
-      async (...args: unknown[]) => {
-        const iw = args.at(-1) === true;
-        await opened.get(iw);
-        return diffOf(modeText(iw ? "hiddenrow" : "shownrow"));
-      },
-    );
-    return (iw: boolean) => act(() => gates.get(iw)?.());
-  }
-  /** What a painted frame shows wrong: a loading line, no rows or both, or a
-   *  hidden note that disagrees with the rows under it. */
-  const paintedWrong = () => {
-    const rows = host()?.querySelector(".max-h-96")?.textContent ?? "";
-    if (rows.includes("Loading diff")) return "loading";
-    const hidden = rows.includes("hiddenrow");
-    if (hidden === rows.includes("shownrow"))
-      return `rows: ${hidden ? "both" : "none"}`;
-    const note =
-      screen.queryByText(WHITESPACE_HIDDEN_NOTE, { exact: false }) !== null;
-    if (hidden === note) return null;
-    return note ? "note over the shown rows" : "hidden rows without the note";
-  };
-  /** Every state still painted once its task's microtasks drained. */
-  const watchPainted = () => {
-    const painted: string[] = [];
-    const observer = new MutationObserver(() => {
-      let hops = 0;
-      const atTaskEnd = () => {
-        if (++hops < 2000) {
-          queueMicrotask(atTaskEnd);
-          return;
-        }
-        const bad = paintedWrong();
-        if (bad !== null) painted.push(bad);
-      };
-      queueMicrotask(atTaskEnd);
-    });
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-      attributes: true,
-    });
-    return { painted, stop: () => observer.disconnect() };
-  };
-  /** Opens the step with the mode on and its -w rows painted. */
-  async function openHidden(user: ReturnType<typeof userEvent.setup>) {
-    const release = gatedReads();
-    const client = newClient(true);
-    render(
-      <AgentTranscript
-        segments={[{ type: "tool", tool: "edit", target: "/repo/x" }]}
-        baseDir="/repo"
-        editDiffBase="b"
-      />,
-      { wrapper: wrap(client) },
-    );
-    await user.click(screen.getByRole("button", { expanded: false }));
-    return { client, release };
-  }
-  const settled = () => act(() => new Promise((r) => setTimeout(r, 50)));
-
-  it("a flip to an uncached mode keeps the step's rows and note until its read lands; a first open loads", async () => {
-    const user = userEvent.setup();
-    const { release } = await openHidden(user);
-    expect(await screen.findByText("Loading diff…")).toBeTruthy();
-    release(true);
-    await waitFor(() => expect(paintedWrong()).toBeNull());
-    const watch = watchPainted();
-    await user.click(
-      await screen.findByRole("button", { name: SHOW_WHITESPACE_LABEL }),
-    );
-    await waitFor(() =>
-      expect(flips()).toEqual([{ diffHideWhitespace: false }]),
-    );
-    await waitFor(() =>
-      expect(vi.mocked(gitSessionFileDiff).mock.calls.at(-1)?.at(-1)).toBe(
-        false,
-      ),
-    );
-    await settled();
-    expect(paintedWrong()).toBeNull();
-    expect(
-      screen.queryByText(WHITESPACE_HIDDEN_NOTE, { exact: false }),
-    ).not.toBeNull();
-    release(false);
-    await waitFor(() =>
-      expect(host()?.querySelector(".max-h-96")?.textContent).toContain(
-        "shownrow",
-      ),
-    );
-    await settled();
-    watch.stop();
-    expect(watch.painted).toEqual([]);
-    expect(paintedWrong()).toBeNull();
-  });
-
-  it("a flip served from the cache changes the rows and the note in one commit", async () => {
-    const user = userEvent.setup();
-    const { client, release } = await openHidden(user);
-    release(true);
-    release(false);
-    await user.click(
-      await screen.findByRole("button", { name: SHOW_WHITESPACE_LABEL }),
-    );
-    await waitFor(() =>
-      expect(host()?.querySelector(".max-h-96")?.textContent).toContain(
-        "shownrow",
-      ),
-    );
-    // Both modes are cached now: back on, then Show whitespace again.
-    const watch = watchPainted();
-    stored = { ...stored, diffHideWhitespace: true };
-    act(() => client.setQueryData(settingsKeys.settings, stored));
-    await waitFor(() =>
-      expect(host()?.querySelector(".max-h-96")?.textContent).toContain(
-        "hiddenrow",
-      ),
-    );
-    await settled();
-    await user.click(
-      await screen.findByRole("button", { name: SHOW_WHITESPACE_LABEL }),
-    );
-    await waitFor(() =>
-      expect(host()?.querySelector(".max-h-96")?.textContent).toContain(
-        "shownrow",
-      ),
-    );
-    await settled();
-    watch.stop();
-    expect(watch.painted).toEqual([]);
-    expect(paintedWrong()).toBeNull();
   });
 });
 

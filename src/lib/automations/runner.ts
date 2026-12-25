@@ -1223,9 +1223,13 @@ function buildFailureNotification({
         // Same semantics as the dock row's Re-run — both re-fire the same pass.
         run: () => rerunAutomation(event, mode, selfKey, { force }),
       },
+      // A kept commit partial keys it too: a joined row would open the other
+      // failure's result.
       dedupeKey: `automation-failed:${event.repoPath}:${event.kind}:${
         event.kind === "commit" ? event.hash : targetRef(event)
-      }:${action}`,
+      }:${action}${
+        event.kind === "commit" && keptPartial ? `:${partialResultId}` : ""
+      }`,
     },
     os: { title: `AI ${label} failed`, body: subtitle, focus: "unfocused" },
   };

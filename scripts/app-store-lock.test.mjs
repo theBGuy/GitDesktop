@@ -41,7 +41,7 @@ const INFRASTRUCTURE = "src/lib/plugin-store.ts";
 const DYNAMIC_MIGRATOR = "src/lib/repo-data-migration.ts";
 
 const ADOPTED = new Set([
-  "src/features/sessions/agentNumber.ts",
+  "src/features/agent/agentNumber.ts",
   "src/lib/ai/own-digest-store.ts",
   "src/lib/automations/dismissals.ts",
   "src/lib/automations/history.ts",
@@ -65,8 +65,6 @@ const ADOPTED = new Set([
 
 const EXEMPT = new Map([
   ["src/lib/analytics/posthog.ts", "single-key analytics"],
-  ["src/features/plan/persistence.ts", "zustand whole-state persistence"],
-  ["src/features/research/persistence.ts", "zustand whole-state persistence"],
   ["src/lib/stores/notifications.ts", "zustand whole-state persistence"],
   ["src/lib/review-notes/store.ts", "Rust writer with COLD_START fallback"],
 ]);
@@ -984,14 +982,6 @@ function exemptionFailure(file, result) {
       count: 2,
       functions: ["getDistinctId", "resetAnalyticsId"],
     },
-    "src/features/plan/persistence.ts": {
-      count: 1,
-      functions: ["savePersistedPlans"],
-    },
-    "src/features/research/persistence.ts": {
-      count: 1,
-      functions: ["savePersistedResearch"],
-    },
     "src/lib/stores/notifications.ts": { count: 1, functions: ["persist"] },
     "src/lib/review-notes/store.ts": {
       count: 3,
@@ -1048,13 +1038,7 @@ function exemptionFailure(file, result) {
     masked.includes("withAppStoreLock")
   )
     return `${EXEMPT.get(file)} exemption pins whole-state store.set persistence without a frontend lock`;
-  if (
-    [
-      "src/features/plan/persistence.ts",
-      "src/features/research/persistence.ts",
-      "src/lib/stores/notifications.ts",
-    ].includes(file)
-  ) {
+  if (file === "src/lib/stores/notifications.ts") {
     const pinned = expected.functions[0];
     const fn = functions.find((candidate) => candidate.name === pinned);
     if (!fn || /\bstore\s*\.\s*get\s*\(/.test(masked.slice(fn.open, fn.close)))
@@ -1065,16 +1049,6 @@ function exemptionFailure(file, result) {
     !masked.includes("useNotifStore.subscribe")
   )
     return "notifications exemption pins the zustand subscription persistence shape";
-  if (
-    file.endsWith("plan/persistence.ts") &&
-    !masked.includes("savePersistedPlans")
-  )
-    return "plan exemption pins savePersistedPlans whole-state persistence";
-  if (
-    file.endsWith("research/persistence.ts") &&
-    !masked.includes("savePersistedResearch")
-  )
-    return "research exemption pins savePersistedResearch whole-state persistence";
   return null;
 }
 
@@ -1550,12 +1524,12 @@ const fake = "store.set('string', 1)";`,
   const commentedAcquire = `export async function withAppStoreLock(file, fn) { if (COLD_START) return fn(); // invoke("app_store_lock_acquire", {}) try { return await fn(); } finally { await invoke("app_store_lock_release", {}); } }`;
   assert.match(helperShapeFailure(commentedAcquire) ?? "", /one code acquire/);
 
-  const plansGet = scanSource(
-    'import { memoizedStoreLoader } from "@/lib/plugin-store"; const getStore = memoizedStoreLoader("plans.json"); async function savePersistedPlans(runs) { const store = await getStore(); await store.get("plans"); await store.set("plans", runs); }',
-    "src/features/plan/persistence.ts",
+  const inboxGet = scanSource(
+    'import { memoizedStoreLoader } from "@/lib/plugin-store"; const getStore = memoizedStoreLoader("notifications.json"); async function persist(items) { const store = await getStore(); await store.get("items"); await store.set("items", items); }',
+    "src/lib/stores/notifications.ts",
   );
   assert.match(
-    exemptionFailure("src/features/plan/persistence.ts", plansGet),
+    exemptionFailure("src/lib/stores/notifications.ts", inboxGet),
     /zero store\.get/,
   );
 
