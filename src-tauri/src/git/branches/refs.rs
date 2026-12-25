@@ -63,11 +63,12 @@ pub(crate) async fn head_is_unborn(repo_path: &str) -> AppResult<bool> {
 /// An input already spelled as a full ref (`refs/...`) is returned untouched, so a
 /// branch literally named `refs/heads/x` can never capture it. A caller holding a FULL
 /// commit id passes `<id>^{commit}`, always that commit: no ref name can hold a `^`, and
-/// git reads a full id before any ref.
+/// git reads a full id before any ref. So a name with a `^` is returned before any git
+/// process; a bare full id is not, since a branch can be named with one.
 /// Callers validate `name` first. Not for inputs that may legitimately be TAGS: a tag
 /// sharing a branch's name would lose to the branch.
 pub(crate) async fn branch_first_rev(repo_path: &str, name: &str) -> String {
-    if name.starts_with("refs/") {
+    if name.starts_with("refs/") || name.contains('^') {
         return name.to_string();
     }
     // Ambiguous names answer empty on stdout with exit 0 (the error rides stderr).
@@ -365,6 +366,28 @@ mod tests {
                 "refs/heads/plain"
             ]
         );
+    }
+
+    /// A name that can't be a branch's costs no git process; the plain name shows the
+    /// log sees the ones that do run.
+    #[tokio::test]
+    async fn branch_first_rev_asks_git_nothing_about_a_name_no_branch_can_have() {
+        let (_g, repo, id, _) = seed_and_moved("branch-first-rev-caret").await;
+        let spawns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = spawns.clone();
+        let log = std::sync::Arc::new(move |_: &[&str]| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        crate::git::runner::GIT_SPAWN_LOG
+            .scope(log, async {
+                for name in [format!("{id}^{{commit}}"), "HEAD^".into(), "^x".into()] {
+                    assert_eq!(super::branch_first_rev(&repo, &name).await, name);
+                }
+                assert_eq!(spawns.load(std::sync::atomic::Ordering::Relaxed), 0);
+                super::branch_first_rev(&repo, &id).await;
+                assert_ne!(spawns.load(std::sync::atomic::Ordering::Relaxed), 0);
+            })
+            .await;
     }
 
     /// A repository holding the seed commit and a second commit on top of it, HEAD on

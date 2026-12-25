@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RepositoryView } from "@/features/repository/RepositoryView";
+import { repoStatusOptions } from "@/lib/git/queries";
+import type { RepoStatus } from "@/lib/git/types";
 import { useUiStore } from "@/lib/stores/ui";
 
 /** A module whose every export is an inert component or hook; `sidebar`
@@ -51,7 +53,26 @@ vi.mock("@/features/code-todos/CodeTodoDetailView", stub);
 vi.mock("@/features/code-todos/CodeTodosPanel", stub);
 vi.mock("@/features/commit/CommitBox", stub);
 vi.mock("@/features/commit/CommitDialog", stub);
-vi.mock("@/features/compare/BranchDiffView", stub);
+// The diff's props that decide what its file menu offers, as text.
+vi.mock("@/features/compare/BranchDiffView", async () => {
+  const { createElement } = await import("react");
+  return {
+    BranchDiffView: ({
+      base,
+      compare,
+      workingTree,
+    }: {
+      base: string;
+      compare: string;
+      workingTree?: boolean;
+    }) =>
+      createElement(
+        "div",
+        { "data-testid": "branch-diff" },
+        `${base}...${compare} workingTree=${workingTree ?? false}`,
+      ),
+  };
+});
 vi.mock("@/features/compare/ComparePanel", stub);
 vi.mock("@/features/discussions/DiscussionsPanel", stub);
 vi.mock("@/features/discussions/DiscussionView", stub);
@@ -124,5 +145,33 @@ describe("RepositoryView: the Actions run detail per repository visit", () => {
     const after = screen.getByTestId("run-slots");
     expect(after).not.toBe(before);
     expect(Number(after.textContent)).toBe(Number(before.textContent) + 1);
+  });
+});
+
+describe("RepositoryView: Compare's All changes", () => {
+  it("marks its diff as the checked-out branch's own", () => {
+    const client = new QueryClient();
+    client.setQueryData(repoStatusOptions(A).queryKey, {
+      branch: { name: "feature", detached: false },
+      entries: [],
+    } as unknown as RepoStatus);
+    act(() => {
+      useUiStore.setState({
+        view: "repo",
+        repoPath: A,
+        repoName: A,
+        repoTab: "compare",
+        compareBranch: "main",
+        compareCommitHash: null,
+      });
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <RepositoryView />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByTestId("branch-diff")).toHaveTextContent(
+      "main...feature workingTree=true",
+    );
   });
 });

@@ -2,6 +2,10 @@ import {
   ContextMenuItem,
   ContextMenuSeparator,
 } from "@/components/ui/context-menu";
+import {
+  ViewCommitItem,
+  type ViewOnHost,
+} from "@/features/repository/view-on-host";
 import { copyText } from "@/lib/clipboard";
 
 /** Callbacks the menu items invoke — owned by the parent panel, which holds the
@@ -23,9 +27,14 @@ export interface CommitMenuActions {
  * order.
  */
 export function CommitContextMenuItems({
+  repoPath,
+  viewOnHost,
   hash,
   actions,
 }: {
+  repoPath: string;
+  /** The panel's `useViewOnHost` answer. */
+  viewOnHost: ViewOnHost;
   hash: string;
   actions: CommitMenuActions;
 }) {
@@ -56,6 +65,13 @@ export function CommitContextMenuItems({
       <ContextMenuItem onClick={() => copyText(hash, "SHA copied")}>
         Copy SHA
       </ContextMenuItem>
+      <ViewCommitItem
+        key={hash}
+        item={ContextMenuItem}
+        repoPath={repoPath}
+        sha={hash}
+        viewOnHost={viewOnHost}
+      />
     </>
   );
 }

@@ -76,6 +76,8 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  commitRemotes: vi.fn(async () => ["origin"]),
+  forgeWebRemotes: vi.fn(async () => []),
   gitStatus: vi.fn(),
   gitBranches: vi.fn(),
   gitDefaultBranch: vi.fn(),

@@ -32,14 +32,20 @@ import {
   forgePrView,
   forgeStatus,
   gitFindRemotePrResolve,
+  gitRemotes,
+  gitRemoteUrl,
+  gitReplaceFileLines,
+  gitStatus,
 } from "@/lib/git/api";
 import { prContentRevsOptions } from "@/lib/git/queries";
 import type { ForgeStatus, PrDetails, ReviewThreadOut } from "@/lib/git/types";
 import type { ReviewDraft } from "@/lib/pulls/review-drafts";
+import { loadRepoLens } from "@/lib/repo-lens/store";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { invoke } from "@/lib/tauri/invoke";
+import { toastError } from "@/lib/toast";
 import { stubCanvas } from "./canvas-stub";
 
 // The pending-review drafts the view reads; none unless a test seeds them.
@@ -78,6 +84,14 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
   saveSettingsMerged: vi.fn(),
+}));
+vi.mock("@/lib/repo-lens/store", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/repo-lens/store")>()),
+  loadRepoLens: vi.fn(),
+}));
+vi.mock("@/lib/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/toast")>()),
+  toastError: vi.fn(),
 }));
 // Every read the view makes is answered here.
 /** The diff target the details fixtures name (base "main", no base sha). */
@@ -123,8 +137,13 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   }),
   gitFindRemotePrResolve: vi.fn(),
   gitMergeRemotePr: mergeRemotePr,
+  gitReplaceFileLines: vi.fn(async () => ({
+    staged: true,
+    hadLocalChanges: false,
+  })),
   gitFetch: vi.fn(async () => undefined),
   gitObjectsPresent: vi.fn(async () => false),
+  committedPathKind: vi.fn(async () => "file"),
   forgePrReactions: vi.fn(async () => ({ body: [], comments: {} })),
   forgeRepoWriteAccess: vi.fn(async () => ({
     canPush: null,
@@ -136,7 +155,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   getSecret: vi.fn(async () => null),
   gitBranches: vi.fn(async () => []),
   gitDefaultBranch: vi.fn(async () => "main"),
-  gitRemotes: vi.fn(async () => ["origin"]),
+  gitRemotes: vi.fn(),
+  gitRemoteUrl: vi.fn(),
   gitStatus: vi.fn(async () => ({
     branch: {
       name: "main",
@@ -392,6 +412,9 @@ beforeEach(() => {
   useFileFilterStore.setState({ texts: {} });
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(saveSettingsMerged).mockResolvedValue(DEFAULT_SETTINGS);
+  vi.mocked(loadRepoLens).mockResolvedValue("origin");
+  vi.mocked(gitRemotes).mockResolvedValue(["origin"]);
+  vi.mocked(gitRemoteUrl).mockRejectedValue(new Error("not read"));
   vi.mocked(forgeStatus).mockResolvedValue(GITLAB);
   vi.mocked(forgePrView).mockImplementation(async (_repo, number) =>
     views[number] ? views[number]() : pr(number),
@@ -895,6 +918,376 @@ describe("Pull request Files tab file filter", () => {
       onlineManager.setOnline(true);
     }
   }, 10_000);
+});
+
+describe("Pull request file menus' working-tree items", () => {
+  const onBranch = (name: string, upstream: object = {}) =>
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: { name, detached: false, oid: SHA, ...upstream },
+      entries: [],
+    } as unknown as Awaited<ReturnType<typeof gitStatus>>);
+  const openMenuOn = async (path: string) => {
+    fireEvent.contextMenu(
+      rail().querySelector(`[data-path="${path}"]`) as HTMLElement,
+    );
+    await screen.findByRole("menuitem", {
+      name: "Copy file path",
+      hidden: true,
+    });
+  };
+  const hasGroup = () =>
+    screen.queryByRole("group", {
+      name: "In your working tree",
+      hidden: true,
+    }) !== null;
+  const chip = () => screen.queryByRole("img", { name: /^Checked out/ });
+  const SUGGESTION = {
+    id: "T1",
+    reviewId: "",
+    path: "src/a.ts",
+    line: 1,
+    startLine: 0,
+    side: "new",
+    isResolved: false,
+    isOutdated: false,
+    diffHunk: "@@ -1 +1 @@\n-old src/a.ts\n+new src/a.ts",
+    comments: [
+      {
+        author: "octo",
+        authorAvatarUrl: "",
+        state: "",
+        body: "```suggestion\nbetter\n```",
+        date: "2026-01-01T00:00:00Z",
+        id: "C1",
+        url: "",
+        viewerDidAuthor: false,
+        isMinimized: false,
+        minimizedReason: "",
+        reviewId: "",
+      },
+    ],
+  } satisfies ReviewThreadOut;
+  afterEach(() => {
+    onBranch("main");
+  });
+
+  it.each([
+    ["the head is checked out", "feat", true],
+    ["another branch is", "main", false],
+  ])(
+    "Files and a commit follow the checkout, as the header's chip does: %s",
+    async (_name, branch, shown) => {
+      onBranch(branch);
+      lists[7] = ["src/a.ts"];
+      views[7] = async () =>
+        pr(7, {
+          commits: [
+            {
+              oid: SHA,
+              headline: "the commit",
+              date: "2026-01-01T00:00:00Z",
+              author: "someone",
+              messageBody: "",
+            },
+          ],
+        });
+      wire.answer = (cmd) =>
+        cmd === "forge_pr_commit_diff" ? patch(["src/c.ts"]) : undefined;
+      const user = userEvent.setup();
+      mount();
+      await openFilesTab(user);
+      await expectOpen("src/a.ts");
+      await waitFor(() => expect(chip() !== null).toBe(shown));
+      await openMenuOn("src/a.ts");
+      expect(hasGroup()).toBe(shown);
+      await user.keyboard("{Escape}");
+      await user.click(screen.getByRole("button", { name: /^Commits/ }));
+      await user.click(
+        await screen.findByRole("button", { name: /the commit/ }),
+      );
+      await waitFor(() => expect(rendered()).toEqual(["src/c.ts"]));
+      await openMenuOn("src/c.ts");
+      expect(hasGroup()).toBe(shown);
+    },
+    30_000,
+  );
+
+  it.each([
+    [
+      "the user's own branch on origin",
+      {
+        upstream: "origin/feat",
+        upstreamRemote: "origin",
+        upstreamBranch: "feat",
+      },
+      "Your branch feat isn't this pull request's. Check out the pull request in a worktree to apply.",
+    ],
+    [
+      "gh's checkout of it",
+      { upstream: null, upstreamRemote: null, upstreamBranch: null },
+      null,
+    ],
+  ])(
+    "a fork's head name on %s: the chip shows either way, the file menu and Apply only take the pull request's",
+    async (_name, upstream, applyHold) => {
+      vi.mocked(forgeStatus).mockResolvedValue({
+        ...GITLAB,
+        provider: "github",
+      } as ForgeStatus);
+      onBranch("feat", upstream);
+      lists[7] = ["src/a.ts"];
+      views[7] = async () =>
+        pr(7, { crossRepository: true, headRepositoryOwner: "alice" });
+      vi.mocked(forgePrReviewThreads).mockResolvedValue({
+        threads: [SUGGESTION],
+        threadsTruncated: false,
+      });
+      const user = userEvent.setup();
+      mount();
+      const apply = await screen.findByRole("button", { name: "Apply" });
+      await waitFor(() => expect(chip()).not.toBeNull());
+      expect(screen.queryByRole("button", { name: "Checkout" })).toBeNull();
+      // The way out the hold names: the caret stays beside the chip.
+      expect(
+        screen.getByRole("button", { name: /^Checkout options for/ }),
+      ).toBeEnabled();
+      expect(apply.getAttribute("aria-disabled") === "true").toBe(
+        applyHold !== null,
+      );
+      if (applyHold !== null)
+        expect(apply).toHaveAccessibleDescription(applyHold);
+      await user.click(apply);
+      expect(gitReplaceFileLines).toHaveBeenCalledTimes(
+        applyHold === null ? 1 : 0,
+      );
+      await openFilesTab(user);
+      await expectOpen("src/a.ts");
+      await openMenuOn("src/a.ts");
+      expect(hasGroup()).toBe(applyHold === null);
+    },
+    30_000,
+  );
+
+  describe("a press on Apply that was live on screen", () => {
+    const pressAfter = async (change: () => void) => {
+      onBranch("feat");
+      lists[7] = ["src/a.ts"];
+      vi.mocked(forgePrReviewThreads).mockResolvedValue({
+        threads: [SUGGESTION],
+        threadsTruncated: false,
+      });
+      const user = userEvent.setup();
+      mount();
+      const apply = await screen.findByRole("button", { name: "Apply" });
+      await waitFor(() =>
+        expect(apply).not.toHaveAttribute("aria-disabled", "true"),
+      );
+      const reads = vi.mocked(gitStatus).mock.calls.length;
+      change();
+      await user.click(apply);
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      expect(vi.mocked(gitStatus).mock.calls.length).toBeGreaterThan(reads);
+    };
+
+    it("writes while the pull request's branch is still checked out", async () => {
+      await pressAfter(() => undefined);
+      expect(gitReplaceFileLines).toHaveBeenCalledExactlyOnceWith(
+        REPO,
+        "feat",
+        "src/a.ts",
+        1,
+        ["new src/a.ts"],
+        expect.any(Array),
+        true,
+      );
+      expect(toastError).not.toHaveBeenCalled();
+    }, 30_000);
+
+    it("names the branch the press read, not the one on screen", async () => {
+      views[7] = async () =>
+        pr(7, { crossRepository: true, headRepositoryOwner: "alice" });
+      vi.mocked(forgeStatus).mockResolvedValue({
+        ...GITLAB,
+        provider: "github",
+      } as ForgeStatus);
+      await pressAfter(() => onBranch("alice/feat"));
+      expect(vi.mocked(gitReplaceFileLines).mock.calls).toEqual([
+        expect.arrayContaining([REPO, "alice/feat", "src/a.ts"]),
+      ]);
+    }, 30_000);
+
+    it("holds the button after the write itself finds another branch", async () => {
+      const refused = new Error("feat isn't checked out any more.");
+      await pressAfter(() =>
+        vi.mocked(gitReplaceFileLines).mockImplementationOnce(async () => {
+          onBranch("main");
+          throw refused;
+        }),
+      );
+      expect(toastError).toHaveBeenCalledExactlyOnceWith(refused);
+      // Well inside the 5 second poll.
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "Apply" }),
+        ).toHaveAccessibleDescription("Check out feat to apply."),
+      );
+    }, 30_000);
+
+    it("writes nothing once another branch is checked out, and says so", async () => {
+      await pressAfter(() => onBranch("main"));
+      expect(gitReplaceFileLines).not.toHaveBeenCalled();
+      expect(toastError).toHaveBeenCalledExactlyOnceWith(
+        new Error("Check out feat to apply."),
+      );
+    }, 30_000);
+
+    it("writes nothing for two presses whose reads overlap, and holds both buttons", async () => {
+      onBranch("feat");
+      lists[7] = ["src/a.ts"];
+      vi.mocked(forgePrReviewThreads).mockResolvedValue({
+        threads: [SUGGESTION, { ...SUGGESTION, id: "T2" }],
+        threadsTruncated: false,
+      });
+      const user = userEvent.setup();
+      mount();
+      const buttons = await screen.findAllByRole("button", { name: "Apply" });
+      expect(buttons).toHaveLength(2);
+      for (const button of buttons)
+        await waitFor(() =>
+          expect(button).not.toHaveAttribute("aria-disabled", "true"),
+        );
+      onBranch("main");
+      const onMain = await gitStatus(REPO);
+      const answers: (() => void)[] = [];
+      vi.mocked(gitStatus).mockImplementation(
+        () => new Promise((r) => answers.push(() => r(onMain))),
+      );
+      for (const button of buttons) await user.click(button);
+      expect(gitReplaceFileLines).not.toHaveBeenCalled();
+      expect(answers.length).toBeGreaterThanOrEqual(2);
+      onBranch("main");
+      await act(async () => {
+        for (const answer of answers) answer();
+      });
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
+      expect(gitReplaceFileLines).not.toHaveBeenCalled();
+      // Well inside the 5 second poll.
+      for (const button of buttons)
+        await waitFor(() =>
+          expect(button).toHaveAccessibleDescription(
+            "Check out feat to apply.",
+          ),
+        );
+    }, 30_000);
+
+    it("writes nothing when the branch can't be read, and shows why", async () => {
+      const failed = new Error("status failed");
+      await pressAfter(() => vi.mocked(gitStatus).mockRejectedValue(failed));
+      expect(gitReplaceFileLines).not.toHaveBeenCalled();
+      expect(toastError).toHaveBeenCalledExactlyOnceWith(failed);
+    }, 30_000);
+
+    it("writes nothing once another repository is open", async () => {
+      await pressAfter(() => {
+        const read = vi.mocked(gitStatus).getMockImplementation();
+        vi.mocked(gitStatus).mockImplementation(async (repo) => {
+          useUiStore.setState({ repoPath: "C:/other" });
+          if (!read) throw new Error("no status");
+          return read(repo);
+        });
+      });
+      expect(gitReplaceFileLines).not.toHaveBeenCalled();
+      expect(toastError).not.toHaveBeenCalled();
+    }, 30_000);
+  });
+
+  it.each([
+    [
+      "another owner's head",
+      "me/repo",
+      "me",
+      "Your branch feat isn't this pull request's. Check out the pull request in a worktree to apply.",
+    ],
+    [
+      "another owner's head, by the URL while the status names no repository",
+      null,
+      "me",
+      "Your branch feat isn't this pull request's. Check out the pull request in a worktree to apply.",
+    ],
+    [
+      "the user's own head, though origin's URL holds the owner's old name",
+      "alice/repo",
+      "alice-old",
+      null,
+    ],
+  ])(
+    "through upstream, origin's owner tells whose the branch is: %s",
+    async (_name, repo, urlOwner, applyHold) => {
+      vi.mocked(forgeStatus).mockResolvedValue({
+        ...GITLAB,
+        provider: "github",
+        repo,
+      } as ForgeStatus);
+      onBranch("feat", {
+        upstream: "origin/feat",
+        upstreamRemote: "origin",
+        upstreamBranch: "feat",
+      });
+      lists[7] = ["src/a.ts"];
+      views[7] = async () =>
+        pr(7, { crossRepository: true, headRepositoryOwner: "alice" });
+      vi.mocked(forgePrReviewThreads).mockResolvedValue({
+        threads: [SUGGESTION],
+        threadsTruncated: false,
+      });
+      vi.mocked(loadRepoLens).mockResolvedValue("upstream");
+      vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
+      vi.mocked(gitRemoteUrl).mockImplementation(async (_repo, name) =>
+        name === "origin"
+          ? `https://github.com/${urlOwner}/repo.git`
+          : "https://github.com/owner/repo.git",
+      );
+      mount();
+      const apply = await screen.findByRole("button", { name: "Apply" });
+      await waitFor(() =>
+        expect(gitRemoteUrl).toHaveBeenCalledWith(REPO, "origin"),
+      );
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      if (applyHold !== null)
+        await waitFor(() =>
+          expect(apply).toHaveAccessibleDescription(applyHold),
+        );
+      else expect(apply).not.toHaveAttribute("aria-disabled", "true");
+    },
+    30_000,
+  );
+
+  it("another pull request's placeholder rows get none, even once the shown one's land under the open menu", async () => {
+    onBranch("feat");
+    lists[7] = ["src/a.ts"];
+    lists[8] = ["src/b.ts"];
+    const user = userEvent.setup();
+    const { show } = mount();
+    await openFilesTab(user);
+    await expectOpen("src/a.ts");
+    await waitFor(() => expect(chip()).not.toBeNull());
+    onlineManager.setOnline(false);
+    try {
+      show(8);
+      await screen.findAllByText(/offline/i);
+      expect(rendered()).toEqual(["src/a.ts"]);
+      await openMenuOn("src/a.ts");
+      expect(hasGroup()).toBe(false);
+      act(() => onlineManager.setOnline(true));
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await waitFor(() =>
+      expect(document.querySelector('[data-path="src/b.ts"]')).not.toBeNull(),
+    );
+    expect(screen.queryByRole("menu", { hidden: true })).not.toBeNull();
+    expect(hasGroup()).toBe(false);
+  }, 30_000);
 });
 
 describe("Pull request Files tab whole-file reads", () => {

@@ -279,6 +279,11 @@ export const gitDiffBytesIgnoringWhitespace = (
 export const commitOnRemote = (repoPath: string, sha: string) =>
   invoke<boolean>("commit_on_remote", { repoPath, sha });
 
+/** The configured remotes whose remote-tracking refs reach the commit, sorted by
+ *  name. `[]` means none does; a check that couldn't run rejects. */
+export const commitRemotes = (repoPath: string, sha: string) =>
+  invoke<string[]>("commit_remotes", { repoPath, sha });
+
 /** Provider-neutral PR poll for the notification poller + remote pr-sync — the
  *  backend dispatches (GitHub `gh`, GitLab `glab`, Bitbucket HTTP) onto the same
  *  neutral `PrPollInfo`. GitLab/Bitbucket carry no check rollup or review decision

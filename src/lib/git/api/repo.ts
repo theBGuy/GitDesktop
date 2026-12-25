@@ -65,6 +65,31 @@ export const deleteRepoFolder = (path: string) =>
 export const forgeRepoUrl = (repoPath: string, lens?: RemoteLens) =>
   invoke<string>("forge_repo_url", { repoPath, lens: lens ?? null });
 
+export type WebLinkTarget =
+  | { kind: "commit"; sha: string }
+  | { kind: "branch"; name: string }
+  | { kind: "compare"; base: string; head: string };
+
+/** One configured remote. `provider` is null when its URL alone can't name an
+ *  address; `lookup` then says the backend may ask `gh` for it on a click. */
+export interface WebRemote {
+  name: string;
+  provider: ForgeProvider | null;
+  lookup: boolean;
+}
+
+/** Every configured remote, in git's order. Local reads only. */
+export const forgeWebRemotes = (repoPath: string) =>
+  invoke<WebRemote[]>("forge_web_remotes", { repoPath });
+
+/** The browser address of a commit, branch or comparison on `remote`. Names are
+ *  the ones the remote uses, unencoded and without `refs/heads/`. */
+export const forgeWebLink = (
+  repoPath: string,
+  remote: string,
+  target: WebLinkTarget,
+) => invoke<string>("forge_web_link", { repoPath, remote, target });
+
 /** A repo's visibility probe: visibility (lowercase "public" | "private" | "internal")
  *  plus fork provenance, in one round-trip. `isFork` is set only on positive API
  *  evidence; `parent` is the upstream slug when supplied. Rejects when visibility is
