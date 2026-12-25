@@ -104,6 +104,53 @@ function childrenOf(token: Token): Token[] {
   }
 }
 
+const INDENT = /^[ \t]+/gm;
+
+interface Part {
+  child: Token;
+  start: number;
+  end: number;
+}
+
+/** Where each child of `token` stands in `raw`, and the children that can't be found there.
+ *  Both sides are compared without their lines' indents: the lexer takes them off before it
+ *  reads inside a block, and can add some of its own. The places are in `raw` itself, so
+ *  what goes out is what was written. */
+function partsOf(token: Token, raw: string): { parts: Part[]; lost: Token[] } {
+  // One entry per indent, not per character: a long text can stand in a thousand lists.
+  const cuts: { at: number; gone: number }[] = [];
+  let gone = 0;
+  const flat = raw.replace(INDENT, (indent: string, start: number) => {
+    const at = start - gone;
+    gone += indent.length;
+    cuts.push({ at, gone });
+    return "";
+  });
+  let passed = 0;
+  /** The place in `raw` of a place in `flat`. Never ask for one before the last: the cuts
+   *  are passed only once. */
+  const placeOf = (index: number) => {
+    while (passed < cuts.length && cuts[passed].at <= index) passed++;
+    return index + (passed > 0 ? cuts[passed - 1].gone : 0);
+  };
+  const parts: Part[] = [];
+  const lost: Token[] = [];
+  let read = 0;
+  for (const child of childrenOf(token)) {
+    const part = child.raw.replace(INDENT, "");
+    if (!part) continue;
+    const hit = flat.indexOf(part, read);
+    if (hit < 0) {
+      lost.push(child);
+      continue;
+    }
+    read = hit + part.length;
+    const start = placeOf(hit);
+    parts.push({ child, start, end: placeOf(read - 1) + 1 });
+  }
+  return { parts, lost };
+}
+
 /** `text` with a placeholder for each remote picture that isn't in `shown` (by address),
  *  and those pictures in the order of their numbers. */
 export function gatePictures(
@@ -162,10 +209,10 @@ export function gatePictures(
     return (out + html.slice(from)).replace(BACKGROUND, "$1data-background");
   };
 
-  /** Null when a changed part can't be found in what was written: a list or a quote takes
-   *  its marks off the lines inside it. */
-  const rewrite = (token: Token): string | null => {
-    const { raw } = token;
+  /** `raw` is the token's text as it was written, indent included: without it a line could
+   *  become a list or a heading. Null when a changed part can't be found there: a quote
+   *  takes its marks off the lines inside it. */
+  const rewrite = (token: Token, raw: string): string | null => {
     switch (token.type) {
       case "html":
         return markup(raw);
@@ -182,18 +229,18 @@ export function gatePictures(
       case "code":
         return raw;
     }
+    // All places first: what the search holds is gone before the next level starts.
+    const { parts, lost } = partsOf(token, raw);
+    for (const child of lost) {
+      if (rewrite(child, child.raw) !== child.raw) return null;
+    }
     let out = "";
     let from = 0;
-    for (const child of childrenOf(token)) {
-      const next = rewrite(child);
+    for (const { child, start, end } of parts) {
+      const next = rewrite(child, raw.slice(start, end));
       if (next === null) return null;
-      const at = raw.indexOf(child.raw, from);
-      if (at < 0) {
-        if (next !== child.raw) return null;
-        continue;
-      }
-      out += raw.slice(from, at) + next;
-      from = at + child.raw.length;
+      out += raw.slice(from, start) + next;
+      from = end;
     }
     return out + raw.slice(from);
   };
@@ -202,7 +249,7 @@ export function gatePictures(
     .lexer(text)
     .map((block) => {
       const count = pictures.length;
-      const next = rewrite(block);
+      const next = rewrite(block, block.raw);
       if (next !== null) return next;
       pictures.length = count;
       return asText(block.raw);

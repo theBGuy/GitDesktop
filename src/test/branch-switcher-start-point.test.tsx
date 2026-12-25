@@ -3,7 +3,14 @@ import {
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import {
@@ -20,6 +27,8 @@ import { BranchSwitcher } from "@/features/repository/BranchSwitcher";
 import {
   forgeDetectForkPrForBranch,
   forgeStatus,
+  forgeWebLink,
+  forgeWebRemotes,
   getSecret,
   gitBranchDivergence,
   gitBranches,
@@ -33,7 +42,12 @@ import {
   gitStatus,
   readRepoBranchRules,
 } from "@/lib/git/api";
-import type { Branch, BranchHead, RemoteBranch } from "@/lib/git/types";
+import type {
+  Branch,
+  BranchHead,
+  ForgeStatus,
+  RemoteBranch,
+} from "@/lib/git/types";
 import { listUserWorktrees } from "@/lib/git/worktree";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { loadSettings } from "@/lib/settings/api";
@@ -62,12 +76,17 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitStashCount: vi.fn(),
   readRepoBranchRules: vi.fn(),
   forgeStatus: vi.fn(),
+  forgeWebLink: vi.fn(),
+  forgeWebRemotes: vi.fn(),
   getSecret: vi.fn(),
   // The publish route's reads.
   gitRemoteUrl: vi.fn(),
   gitRemotePushUrl: vi.fn(),
   forgeDetectForkPrForBranch: vi.fn(),
   gitPush: pushSpy,
+}));
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
@@ -273,6 +292,65 @@ describe("a branch tracking the remote's default branch under another name", () 
       name: "Publish as origin/feat",
     });
     expect(publish.getAttribute("aria-disabled")).not.toBe("true");
+  });
+
+  it("offers its page, and a remote-only row its own", async () => {
+    vi.mocked(forgeStatus).mockResolvedValue({
+      provider: "github",
+      implemented: {},
+    } as ForgeStatus);
+    vi.mocked(forgeWebRemotes).mockResolvedValue([
+      { name: "origin", provider: "github", lookup: false },
+      { name: "mirror", provider: "github", lookup: false },
+    ]);
+    vi.mocked(forgeWebLink).mockResolvedValue("https://github.com/o/r/tree/x");
+    reads.branches.push(startPointRow());
+    reads.remoteBranches = [
+      { name: "idea", remote: "mirror", lastCommitDate: "2026-11-01" },
+    ];
+    const { user } = renderSwitcher();
+    await openList(user);
+    for (const [name, remote, pushed] of [
+      ["feat", "origin", "main"],
+      ["idea", "mirror", "idea"],
+    ]) {
+      const menu = await openRowMenu(user, name);
+      const view = await within(menu).findByRole("menuitem", {
+        name: "View on GitHub",
+      });
+      expect(view.getAttribute("aria-disabled")).not.toBe("true");
+      await user.click(view);
+      expect(forgeWebLink).toHaveBeenLastCalledWith(REPO, remote, {
+        kind: "branch",
+        name: pushed,
+      });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    }
+  });
+
+  it("a row clicked while the menu is open decides afresh whether its page shows, in a menu capped to the window", async () => {
+    let answer: (status: ForgeStatus) => void = () => undefined;
+    vi.mocked(forgeStatus).mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    vi.mocked(forgeWebRemotes).mockResolvedValue([
+      { name: "origin", provider: "github", lookup: false },
+    ]);
+    reads.branches.push(startPointRow());
+    const { user } = renderSwitcher();
+    await openList(user);
+    const menu = await openRowMenu(user, "feat");
+    // A held item's long remote name can't push the menu past the window.
+    expect(menu).toHaveClass("max-w-(--available-width)");
+    await act(async () =>
+      answer({ provider: "github", implemented: {} } as ForgeStatus),
+    );
+    expect(screen.queryByRole("menuitem", { name: /^View on/ })).toBeNull();
+    fireEvent.contextMenu(await rowButton("main"));
+    await screen.findByRole("menuitem", { name: "View on GitHub" });
+    expect(menu).toBeInTheDocument();
   });
 
   it("asks the publish confirm when the remote lacks the name, then pushes with set-upstream", async () => {

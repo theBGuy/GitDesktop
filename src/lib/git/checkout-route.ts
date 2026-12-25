@@ -1,4 +1,5 @@
-import type { ForgeProvider } from "./types";
+import type { PrNoun } from "../pulls/pr-state";
+import type { BranchHead, ForgeProvider, RemoteLens } from "./types";
 
 /** Which engine runs a PR checkout: the gh CLI, or the app's own git engine. */
 export type CheckoutRoute = "gh" | "native";
@@ -121,4 +122,100 @@ export function checkedOutNames(pr: PrBranchFacts): ReadonlySet<string> {
   )
     names.add(pr.headRefName);
   return names;
+}
+
+export interface PrCheckoutFacts extends PrBranchFacts {
+  /** The remote the PR was read through. */
+  lens: RemoteLens;
+  /** Who owns `origin`, asked only through the upstream lens; null when unknown. */
+  originOwner: string | null;
+}
+
+/** The current branch as the status reads it; null or undefined for no answer. */
+type CurrentBranch =
+  | Pick<BranchHead, "name" | "upstream" | "upstreamRemote" | "upstreamBranch">
+  | null
+  | undefined;
+
+/** Whether the PR's head is known not to live on `origin`. Through upstream, a
+ *  cross-repository head may be the user's own fork's, which is origin, so there it
+ *  takes two known owners that differ. Origin's owner can still arrive, so without it
+ *  the answer is "unknown"; a head owner the forge doesn't name never will, and
+ *  holding on it would lock a GitLab fork's own author out, so that reads as false. */
+function headIsOffOrigin(pr: PrCheckoutFacts): boolean | "unknown" {
+  if (pr.lens === "origin") return pr.crossRepository === true;
+  if (pr.crossRepository !== true) return pr.crossRepository === false;
+  const owner = pr.headRepositoryOwner?.trim().toLowerCase();
+  const origin = pr.originOwner?.toLowerCase();
+  if (!owner) return false;
+  return origin ? owner !== origin : "unknown";
+}
+
+/** Whose a branch is that reads as the PR's by its name: the user's own when the
+ *  head isn't on origin yet the branch tracks its own name there, which no checkout
+ *  of a fork sets up; "unknown" when it may be theirs and we don't know where the head
+ *  lives or which remote the upstream is on. Another branch on origin proves nothing:
+ *  `git switch -c feat origin/main` tracks `main`. No upstream counts as the PR's too,
+ *  since gh's checkout of a fork's URL or `refs/pull/N/head` reads that way (measured,
+ *  git 2.51.1). */
+function branchOwner(
+  pr: PrCheckoutFacts,
+  branch: NonNullable<CurrentBranch>,
+): "pr" | "user" | "unknown" {
+  const offOrigin = headIsOffOrigin(pr);
+  if (offOrigin === false) return "pr";
+  if (branch.upstreamRemote === null)
+    return branch.upstream === null ? "pr" : "unknown";
+  if (
+    branch.upstreamRemote !== "origin" ||
+    branch.upstreamBranch !== branch.name
+  )
+    return "pr";
+  return offOrigin === "unknown" ? "unknown" : "user";
+}
+
+/** Whether the current branch is this PR checked out, and not the user's own
+ *  branch of the same name. It can't tell a branch of the user's that was never
+ *  pushed, that tracks another remote, or that tracks a branch of another name on
+ *  origin, from the PR's: all three answer true. An "unknown" owner answers false. */
+export function prIsCheckedOut(
+  pr: PrCheckoutFacts,
+  branch: CurrentBranch,
+): boolean {
+  return (
+    !!branch?.name &&
+    checkedOutNames(pr).has(branch.name) &&
+    branchOwner(pr, branch) === "pr"
+  );
+}
+
+/** Why a review suggestion can't go into the current branch, or null when it can.
+ *  The bare head name counts beside `checkedOutNames`, which knows no name for a
+ *  fork without a known owner. The worktree is named only where its checkout is
+ *  offered and makes a branch of another name than the one checked out here. On
+ *  another branch it names what the plain checkout makes of a fork, or the PR itself
+ *  where that isn't known; without a local name for the fork, the bare head. */
+export function suggestionBranchHold(
+  pr: PrCheckoutFacts,
+  branch: CurrentBranch,
+  { noun, worktreeOffered }: { noun: PrNoun; worktreeOffered: boolean },
+): string | null {
+  const name = branch?.name;
+  const local = prLocalBranch(pr);
+  if (!name || (name !== pr.headRefName && !checkedOutNames(pr).has(name))) {
+    const target =
+      pr.crossRepository === true && local !== null
+        ? (plainCheckoutBranch(pr) ?? `the ${noun}`)
+        : pr.headRefName;
+    return `Check out ${target} to apply.`;
+  }
+  const owner = branchOwner(pr, branch);
+  if (owner === "pr") return null;
+  const why =
+    owner === "user"
+      ? `Your branch ${name} isn't this ${noun}'s.`
+      : `Couldn't check whether your branch ${name} is this ${noun}'s.`;
+  return worktreeOffered && local !== null && local !== name
+    ? `${why} Check out the ${noun} in a worktree to apply.`
+    : why;
 }

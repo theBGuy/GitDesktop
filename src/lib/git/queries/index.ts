@@ -30,6 +30,7 @@ export * from "./stashes";
 export * from "./status";
 export * from "./sync";
 export * from "./tags-releases";
+export * from "./web-links";
 export * from "./webhooks";
 export * from "./workingtree";
 export * from "./worktrees";

@@ -465,6 +465,9 @@ describe("release notes: a range edit during the run drops its notes", () => {
 
   it("keeps From-GitHub notes across a tag-list refresh that leaves the range", async () => {
     await githubAcrossRefresh("v0.9.0");
-    expect(notesBox()).toHaveValue("## What's Changed\n* thing");
+    // They land in Preview, which hides the box from the accessibility tree.
+    expect(
+      screen.getByRole("textbox", { name: "Release notes", hidden: true }),
+    ).toHaveValue("## What's Changed\n* thing");
   });
 });

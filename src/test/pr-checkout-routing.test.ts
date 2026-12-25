@@ -5,7 +5,10 @@ import {
   checkedOutNames,
   checkoutRoute,
   type PrBranchFacts,
+  type PrCheckoutFacts,
+  prIsCheckedOut,
   prLocalBranch,
+  suggestionBranchHold,
 } from "@/lib/git/checkout-route";
 import type { ForgeProvider, ForgeStatus } from "@/lib/git/types";
 
@@ -172,6 +175,245 @@ describe("checkedOutNames", () => {
       expect(names(facts(provider, cross, owner, "main"))).toEqual(want);
     },
   );
+});
+
+/** The current branch as the status reads it, by what it tracks. */
+const TRACKING = {
+  "another branch on origin": {
+    upstream: "origin/dev",
+    upstreamRemote: "origin",
+    upstreamBranch: "dev",
+  },
+  "another remote": {
+    upstream: "alice/feat/x",
+    upstreamRemote: "alice",
+    upstreamBranch: "feat/x",
+  },
+  "an upstream git named no remote for": {
+    upstream: "dev",
+    upstreamRemote: null,
+    upstreamBranch: null,
+  },
+  "a ref on origin that is no branch": {
+    upstream: null,
+    upstreamRemote: "origin",
+    upstreamBranch: null,
+  },
+  // Also how gh's checkout of a fork's URL or refs/pull/N/head reads.
+  nothing: { upstream: null, upstreamRemote: null, upstreamBranch: null },
+} as const;
+const SAME_NAME = "the branch of its own name on origin";
+type Tracked = keyof typeof TRACKING | typeof SAME_NAME;
+const TRACKED = [SAME_NAME, ...Object.keys(TRACKING)] as Tracked[];
+const on = (name: string | null, tracked: Tracked = "nothing") => ({
+  name,
+  ...(tracked === SAME_NAME
+    ? {
+        upstream: `origin/${name}`,
+        upstreamRemote: "origin",
+        upstreamBranch: name,
+      }
+    : TRACKING[tracked]),
+});
+const through = (
+  lens: PrCheckoutFacts["lens"],
+  pr: PrBranchFacts,
+  originOwner: string | null = null,
+): PrCheckoutFacts => ({ ...pr, lens, originOwner });
+
+type Whose = "pr" | "user" | "unknown";
+const PRS: Record<Tracked, Whose> = {
+  [SAME_NAME]: "pr",
+  "another branch on origin": "pr",
+  "another remote": "pr",
+  "an upstream git named no remote for": "pr",
+  "a ref on origin that is no branch": "pr",
+  nothing: "pr",
+};
+/** Whose a branch is that reads as alice's pull request, by what it tracks and
+ *  whether the head is known not to live on origin. */
+const OFF_ORIGIN: Record<"yes" | "no" | "unknown", Record<Tracked, Whose>> = {
+  yes: {
+    ...PRS,
+    [SAME_NAME]: "user",
+    "an upstream git named no remote for": "unknown",
+  },
+  no: PRS,
+  unknown: {
+    ...PRS,
+    [SAME_NAME]: "unknown",
+    "an upstream git named no remote for": "unknown",
+  },
+};
+// Each way to read alice's head, with whether it is known not to live on origin.
+const HEADS = [
+  ["origin", true, null, "yes"],
+  ["origin", false, null, "no"],
+  ["origin", null, null, "no"],
+  ["upstream", false, null, "yes"],
+  ["upstream", false, "Alice", "yes"],
+  ["upstream", null, "me", "no"],
+  ["upstream", null, null, "no"],
+  ["upstream", true, "me", "yes"],
+  ["upstream", true, "Alice", "no"],
+  ["upstream", true, null, "unknown"],
+] as const;
+const BRANCHES = HEADS.flatMap(([lens, cross, originOwner, off]) =>
+  // The owner/head name is a fork's alone.
+  (cross === true ? ["feat/x", "alice/feat/x"] : ["feat/x"]).flatMap((name) =>
+    TRACKED.map(
+      (tracked) =>
+        [
+          lens,
+          cross,
+          originOwner,
+          name,
+          tracked,
+          OFF_ORIGIN[off][tracked],
+        ] as const,
+    ),
+  ),
+);
+
+describe("prIsCheckedOut", () => {
+  it.each(BRANCHES)(
+    "through %s, crossRepository %j, origin owned by %j, on %s tracking %s: the branch is the %s's",
+    (lens, cross, originOwner, name, tracked, whose) => {
+      const pr = through(lens, facts("github", cross, "alice"), originOwner);
+      expect(prIsCheckedOut(pr, on(name, tracked))).toBe(whose === "pr");
+    },
+  );
+
+  it("another branch, a detached HEAD and an unread status claim nothing", () => {
+    const fork = through("origin", facts("github", true, "alice"));
+    for (const branch of [on("main"), on(null), null, undefined])
+      expect(prIsCheckedOut(fork, branch)).toBe(false);
+  });
+});
+
+describe("suggestionBranchHold", () => {
+  const hold = (
+    pr: PrCheckoutFacts,
+    branch: Parameters<typeof suggestionBranchHold>[1],
+    noun: "pull request" | "merge request" = "pull request",
+    worktreeOffered = true,
+  ) => suggestionBranchHold(pr, branch, { noun, worktreeOffered });
+  const CHECK_OUT = "Check out feat/x to apply.";
+
+  it.each(BRANCHES)(
+    "through %s, crossRepository %j, origin owned by %j, on %s tracking %s: the branch is the %s's",
+    (lens, cross, originOwner, name, tracked, whose) => {
+      const pr = through(lens, facts("github", cross, "alice"), originOwner);
+      // No worktree is offered, so the reason is the branch's alone.
+      expect(hold(pr, on(name, tracked), "pull request", false)).toBe(
+        {
+          pr: null,
+          user: `Your branch ${name} isn't this pull request's.`,
+          unknown: `Couldn't check whether your branch ${name} is this pull request's.`,
+        }[whose],
+      );
+    },
+  );
+
+  it("holds the user's own main under another contributor's main, by both owners", () => {
+    const main = on("main", SAME_NAME);
+    const pr = (owner: string | null, originOwner: string | null) =>
+      through("upstream", facts("github", true, owner, "main"), originOwner);
+    expect(hold(pr("alice", "me"), main)).toBe(
+      "Your branch main isn't this pull request's. Check out the pull request in a worktree to apply.",
+    );
+    for (const [owner, originOwner] of [
+      ["me", "me"],
+      ["Me", "mE"],
+      [null, "me"],
+      ["  ", "me"],
+      [null, null],
+    ] as const)
+      expect(hold(pr(owner, originOwner), main)).toBeNull();
+    for (const owner of ["alice", "me"])
+      expect(hold(pr(owner, null), main)).toBe(
+        "Couldn't check whether your branch main is this pull request's. Check out the pull request in a worktree to apply.",
+      );
+  });
+
+  it.each([
+    ["GitHub's fork, checked out as owner/head", "github", "alice", "main"],
+    ["a fork named like the default", "github", "alice", "feat/x"],
+    ["one whose default branch is unknown", "github", "alice", null],
+    ["Bitbucket's fork", "bitbucket", "ws", "main"],
+  ] as const)("goes into %s", (_name, provider, owner, defaultBranch) => {
+    const pr = facts(provider, true, owner, "feat/x", defaultBranch);
+    for (const lens of ["origin", "upstream"] as const)
+      expect(hold(through(lens, pr), on(`${owner}/feat/x`))).toBeNull();
+  });
+
+  it("goes into a fork's bare head where no local name is known for it", () => {
+    const gitlab = through("origin", facts("gitlab", true, null));
+    expect(checkedOutNames(gitlab).size).toBe(0);
+    expect(hold(gitlab, on("feat/x"))).toBeNull();
+    const upstream = facts("github", true, "me", "feat/x", null);
+    expect(checkedOutNames(upstream).has("feat/x")).toBe(false);
+    expect(
+      hold(through("upstream", upstream, "me"), on("feat/x", SAME_NAME)),
+    ).toBeNull();
+  });
+
+  it("asks for the head on another branch, a detached HEAD or an unread status", () => {
+    const pr = through("origin", facts("github", true, "alice"));
+    for (const branch of [
+      on("main", SAME_NAME),
+      on("bob/feat/x"),
+      on(null),
+      null,
+      undefined,
+    ])
+      expect(hold(pr, branch)).toBe(CHECK_OUT);
+  });
+
+  it.each([
+    ["GitHub's fork", "github", "alice", "feat/x", "main", "feat/x"],
+    ["GitHub's fork's main", "github", "alice", "main", "main", null],
+    ["one of unknown default", "github", "alice", "feat/x", null, null],
+    ["Bitbucket's fork", "bitbucket", "ws", "feat/x", "main", "ws/feat/x"],
+    ["Bitbucket's fork's main", "bitbucket", "ws", "main", "main", "ws/main"],
+    ["GitLab's fork", "gitlab", null, "main", "main", "main"],
+    ["a deleted fork", "github", null, "main", "main", "main"],
+  ] as const)(
+    "on another branch names what the checkout makes of %s",
+    (_name, provider, owner, head, defaultBranch, makes) => {
+      const pr = through(
+        "origin",
+        facts(provider, true, owner, head, defaultBranch),
+      );
+      for (const noun of ["pull request", "merge request"] as const)
+        expect(hold(pr, on("dev"), noun)).toBe(
+          `Check out ${makes ?? `the ${noun}`} to apply.`,
+        );
+    },
+  );
+
+  it("names the worktree only where one is offered under another branch name", () => {
+    const own = on("feat/x", SAME_NAME);
+    const fork = through("origin", facts("github", true, "alice"));
+    const bare = "Your branch feat/x isn't this pull request's.";
+    expect(hold(fork, own)).toBe(
+      `${bare} Check out the pull request in a worktree to apply.`,
+    );
+    expect(hold(fork, own, "pull request", false)).toBe(bare);
+    // Both would check out the bare head, which the user's own branch holds.
+    const deletedFork = through("origin", facts("github", true, null));
+    expect(hold(deletedFork, own)).toBe(bare);
+    const parents = through("upstream", facts("github", false, "base"));
+    expect(hold(parents, own)).toBe(bare);
+    // The branch checked out already has the worktree's name for it.
+    expect(hold(fork, on("alice/feat/x", SAME_NAME))).toBe(
+      "Your branch alice/feat/x isn't this pull request's.",
+    );
+    const gitlab = through("origin", facts("gitlab", true, null));
+    expect(hold(gitlab, own, "merge request")).toBe(
+      "Your branch feat/x isn't this merge request's.",
+    );
+  });
 });
 
 describe("plainCheckoutTarget", () => {

@@ -33,6 +33,7 @@ import {
   type EDIT_HISTORY_ORDERS,
   type FILE_LIST_VIEW_MODES,
   healLoadedSettings,
+  type IMAGE_DIFF_VIEWS,
   type MCP_REPO_STATES,
   type MCP_TRANSPORTS,
   type NODE_VERSIONS,
@@ -63,6 +64,7 @@ export {
   EDIT_HISTORY_ORDERS,
   FILE_LIST_VIEW_MODES,
   healNotifications,
+  IMAGE_DIFF_VIEWS,
   isOutcomeSource,
   MCP_REPO_STATES,
   MCP_TRANSPORTS,
@@ -429,6 +431,9 @@ export interface AppSettings {
    *  pull request's or worktree's files): flat list or compacted directory tree.
    *  Applied outside the bulk settings form (apply-on-change), like changesViewMode. */
   fileListViewMode: (typeof FILE_LIST_VIEW_MODES)[number];
+  /** How every image diff compares a changed image's two versions. Applied
+   *  outside the bulk settings form (apply-on-change), like changesViewMode. */
+  imageDiffView: (typeof IMAGE_DIFF_VIEWS)[number];
   /** Edit history dialog's commit order. Applied outside the bulk settings
    *  form (apply-on-change), like changesViewMode. */
   editHistoryOrder: (typeof EDIT_HISTORY_ORDERS)[number];
@@ -1081,6 +1086,7 @@ export const PATCH_OWNED_SETTINGS = [
   "diffFileListCollapsed",
   "diffViewMode",
   "changesViewMode",
+  "imageDiffView",
 ] as const satisfies readonly (keyof AppSettings)[];
 
 function pinField<K extends keyof AppSettings>(

@@ -544,6 +544,28 @@ function openStateNames(masked) {
 // (`!open`) is the shape that may join.
 const OPEN_GATE_ALLOWED = new Map();
 
+/** Whether `masked`'s only call of a hook sits in the body of one component,
+ *  whose only tag sits between the file's one <DialogContent> tag and its end.
+ *  `at` finds the call, the component's `function Name(` and its tag; none or
+ *  several of any fails closed. */
+function calledInsideContent(masked, at) {
+  const only = (re) => {
+    const hits = [...masked.matchAll(re)];
+    return hits.length === 1 ? hits[0].index : -1;
+  };
+  const call = only(at.call);
+  const tag = only(at.tag);
+  const fn = only(at.component);
+  const from = only(/<DialogContent(?![\w$.])/g);
+  const to = only(/<\/DialogContent>/g);
+  if ([call, tag, fn, from, to].includes(-1)) return false;
+  // Past the opening tag, whose attributes are still the owner's.
+  if (tag < tagEnd(masked, from) || tag > to) return false;
+  const params = matchBrace(masked, masked.indexOf("(", fn));
+  const body = masked.indexOf("{", params);
+  return params > 0 && call > body && call < matchBrace(masked, body);
+}
+
 // T1 hook-level allowlist: `<file>|<hook>` -> the reason, and a check over the
 // file's masked text and the call's arguments that the reason still holds.
 const HOOK_GATE_ALLOWED = new Map([
@@ -555,6 +577,19 @@ const HOOK_GATE_ALLOWED = new Map([
       holds: (masked, args) =>
         /(?<![\w$])inDialog:\s*true(?![\w$])/.test(args.join(",")) &&
         /<HotkeyAction(?![\w$.])/.test(masked),
+    },
+  ],
+  [
+    "src/features/pulls/MergePrDialog.tsx|useFindScope",
+    {
+      reason:
+        "the call sits in MergeDialogBody, which renders inside DialogContent, so its registration already takes the dialog's modal scope",
+      holds: (masked) =>
+        calledInsideContent(masked, {
+          call: /(?<![\w$.])useFindScope\s*\(/g,
+          component: /(?<![\w$])function MergeDialogBody\(/g,
+          tag: /<MergeDialogBody(?![\w$.])/g,
+        }),
     },
   ],
 ]);
@@ -694,6 +729,41 @@ test("T1 controls: CommitDialog's pre-move hook call without its in-content pair
   assert.deepEqual(openGateProblems(withFile(rel, preMove)), [
     `${rel}: useCommitSubmit(…) hands the dialog's open state \`open\` to a hook that registers shortcuts`,
   ]);
+});
+
+test("T1 controls: the merge dialog's find call moved to the Dialog's owner, or its body outside the content", () => {
+  const rel = "src/features/pulls/MergePrDialog.tsx";
+  const text = CORPUS.get(rel).replaceAll("\r\n", "\n");
+  const problems = (mutated) => openGateProblems(withFile(rel, mutated));
+  const flagged = `${rel}: useFindScope(…) hands the dialog's open state \`open\` to a hook that registers shortcuts`;
+  /** The text from `start` up to `end`, each present once. */
+  const cut = (start, end) => {
+    for (const s of [start, end]) assert.equal(text.split(s).length, 2, s);
+    return text.slice(text.indexOf(start), text.indexOf(end));
+  };
+  const before = (source, anchor, added) => {
+    assert.equal(source.split(anchor).length, 2, anchor);
+    return source.split(anchor).join(added + anchor);
+  };
+  assert.deepEqual(problems(text), []);
+  const call = cut(
+    "  const find = useFindScope({",
+    "  const findRootRef = find.rootRef;",
+  );
+  const ownerReturn = "  return (\n    <Dialog open={open}";
+  assert.deepEqual(
+    problems(before(text.split(call).join(""), ownerReturn, call)),
+    [flagged],
+  );
+  assert.deepEqual(problems(before(text, ownerReturn, call)), [
+    flagged,
+    flagged,
+  ]);
+  const body = cut("        <MergeDialogBody", "      </DialogContent>");
+  assert.deepEqual(
+    problems(before(text.split(body).join(""), "      <DialogContent\n", body)),
+    [flagged],
+  );
 });
 
 test("T1 controls: a direct open-gated useHotkeyAction call, an empty corpus", () => {

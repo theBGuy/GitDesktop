@@ -503,10 +503,11 @@ const DISK_FLIPPED: Pick<AppSettings, PatchOwned> = {
   diffFileListCollapsed: true,
   diffViewMode: "split",
   changesViewMode: "tree",
+  imageDiffView: "swipe",
 };
 
 describe("the merged save and the Settings draft", () => {
-  it("owns exactly the thirteen fields the optimistic writers write", () => {
+  it("owns exactly the fourteen fields the optimistic writers write", () => {
     expect([...PATCH_OWNED_SETTINGS].sort()).toEqual(
       [
         "theme",
@@ -522,6 +523,7 @@ describe("the merged save and the Settings draft", () => {
         "diffFileListCollapsed",
         "diffViewMode",
         "changesViewMode",
+        "imageDiffView",
       ].sort(),
     );
   });

@@ -1044,6 +1044,7 @@ export function RepositoryView() {
                 base={compareBranch}
                 compare={currentName}
                 filterSurface="compare"
+                workingTree
               />
             ) : (
               <DiffPlaceholder

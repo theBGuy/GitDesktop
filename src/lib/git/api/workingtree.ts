@@ -163,9 +163,11 @@ export const gitApplyPartial = (
  *  file with `replacementLines` — GitHub's "Commit suggestion", applied locally.
  *  The backend verifies `expectedLines` still match before editing (a mismatch is
  *  a specific error), preserves each line's ending and the BOM, and stages the file only
- *  when `stageWhenClean` and it had no other local changes. */
+ *  when `stageWhenClean` and it had no other local changes. It refuses, writing
+ *  nothing, when HEAD names another branch than `expectedBranch` right before it. */
 export const gitReplaceFileLines = (
   repoPath: string,
+  expectedBranch: string,
   filePath: string,
   startLine: number,
   expectedLines: string[],
@@ -174,6 +176,7 @@ export const gitReplaceFileLines = (
 ) =>
   invoke<ApplyLinesResult>("git_replace_file_lines", {
     repoPath,
+    expectedBranch,
     filePath,
     startLine,
     expectedLines,

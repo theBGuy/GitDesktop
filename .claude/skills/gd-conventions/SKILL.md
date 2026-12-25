@@ -227,7 +227,10 @@ Component-layer mechanics (set by the spike; extend, don't re-derive):
   clipboard spellings it lists, in `src` outside that file and `src/test/`.
 - The React Compiler is ACTIVE under Vitest (vitest.config.ts merges
   vite.config.ts) — tests exercise the shipped artifact, so no render-count or
-  referential-identity assertions.
+  referential-identity assertions. The same config makes the diff library draw
+  from its store's release code (Node would load a development build whose
+  effect cleanups, as published, differ);
+  `src/test/diff-library-release-build.test.tsx` pins it.
 - jsdom shims live in setup.ts (`matchMedia`, `ResizeObserver`,
   `Element.prototype.getAnimations` — Base UI's ScrollArea and Dialog need the
   last one; without it every test still passes, but Vitest reports the thrown
@@ -797,7 +800,15 @@ chords).
   narrow-pane gutter rule queries (sized to the file's digits through
   `--gd-diff-digits`), and the host of the hover title for an `@@` row clipped
   by its one-line rule. A new host wraps its view the same way; the same suite
-  pins it.
+  pins it. Every library view also renders under a `DiffErrorBoundary`
+  (`src/features/diff/DiffErrorBoundary.tsx`): `landing` takes the focus dropped
+  when the error pane appears or goes, and `onError` clears host state that acts
+  on the rows; the same suite pins its presence. `resetKey` names the path and
+  holds the diff's text itself, never its length: another diff of the same
+  length must clear a held error, and the key is compared only while one is held.
+  A dialog a crash closes, or finds closing, takes a `finalFocus` onto that same
+  landing, for that crash alone (`crashedDiscard` in `DiffViewer.tsx`), since its
+  opener went with the rows.
   One gap remains: the staging viewer's Show full diff doesn't keep the line
   (only a focused press moves focus to the first revealed hunk).
 - A file rail's filter rides `DetailRail`'s `filter` prop
@@ -868,6 +879,11 @@ chords).
 - Avatars: vendored `Avatar`/`AvatarImage`/`AvatarFallback` (canonical:
   `AuthorAvatar` in `src/features/conversations/Thread.tsx`) — never
   hand-rolled `<img>`/background divs. Biome-ignore comments use `/*`, not `/**`.
+- A surface that draws a user's picture on a fixed dark or light background
+  puts its own backing behind the see-through parts, or a picture in that color
+  vanishes there. The full-size viewer's gray squares (`SQUARES` in
+  `src/components/image-lightbox.tsx`) and the Difference view's
+  `DIFFERENCE_BACKING` (`src/features/diff/image-views.tsx`) are the references.
 - Shared-ContextMenu suppression for non-target right-clicks goes through
   `suppressContextMenu` (`src/lib/context-menu.ts`) — `preventDefault` alone
   still opens Base UI's menu as an empty popup. A surface that opens such a
@@ -912,7 +928,8 @@ chords).
   project draft or status update body) passes `longForm` to `MarkdownField` /
   `MarkdownEditor`, whose cap is `LONG_FORM_MAX_H`
   (`src/components/long-form-size.ts`); another long-form box imports that
-  value, never a hand-written `max-h`. A dialog hosting one wires
+  value, never a hand-written `max-h` (the merge dialog's plain-text box has
+  its own constant there, below). A dialog hosting one wires
   `useExpandableEditor(open)` (`src/components/use-expandable-editor.ts`):
   `contentClass` on its DialogContent (both states: it carries
   `transition-none`), `bodyClass` on its scroll body, `composeKeyDown` around
@@ -977,6 +994,25 @@ chords).
   its cancel (a view act: the browser took the gesture over), or at a later
   key other than a bare modifier, an edit, a wheel or a press. It measures the
   line once per shrink.
+
+  A dialog whose box is plain text joins the script's second roster,
+  `PLAIN_TEXT_ADOPTERS` (the merge dialog, `src/features/pulls/MergePrDialog.tsx`):
+  every rule the script checks but the field's placement holds for it, and in
+  place of that it renders `SearchableTextarea` (see *Find in page*) capped by
+  `MERGE_MESSAGE_MAX_H`, and no Markdown field. Only that roster may pass the
+  hook's second argument, `available` (default true): false while the dialog
+  shows no editor, when both classes and the button read as collapsed and the
+  chord is left alone, while the user's choice is kept for the editor's return.
+  `MERGE_MESSAGE_MAX_H` (`long-form-size.ts`) is not `LONG_FORM_MAX_H` because
+  60vh would push the delete option out of view in a destructive confirm, and
+  `fit` can't prevent that here: the box is not a direct child of the scroll
+  body. Its three caps (one message listed, one open of two, both open) are
+  instead what the measured rest of the dialog leaves of its 85vh, never under
+  8rem; a change to the dialog's fixed rows re-measures the sums in its comment.
+  While the find bar is open, its height (`MERGE_FIND_ROW`, same file) comes
+  off after that floor, so opening it adds no outer scrollbar until a box
+  reaches its own `min-h-24`: a change to the bar's height or to
+  `FIND_BAR_GAP` re-measures it, and no jsdom test can.
 - A popup that renders a `<Markdown>` body directly (a vendored
   `DialogContent`, `SheetContent` or `PopoverContent`, or a raw Base UI
   Dialog, AlertDialog or Popover `.Popup`, in the same file) names its
@@ -1059,6 +1095,12 @@ a breakpoint that gives room back too early overflows above a minimum that fits.
   they fetch nothing while hidden; the re-show refetches anything past its
   staleTime. Keep a heavy query's `enabled` gated on the active tab as a
   backstop; gate agent-surface notifications on the tab being watched.
+- Never keep content hidden until an image's `onLoad` without a time limit: an
+  `<img>` that mounts or changes `src` in a hidden `<Activity>` tab can lose
+  that event for good when its bytes are cached, and the content stays blank.
+  The image panes (`src/features/diff/ImageDiff.tsx`) send the `src` again when
+  a complete image hasn't reported, and show the pair after `REVEAL_LIMIT_MS`
+  either way.
 - Open-TRANSITION resets ride `useSeedOnOpen` (`src/lib/use-seed-on-open.ts`) —
   a bare `useEffect(() => { if (open) seed(); }, [open])` re-fires when a hidden
   `<Activity>` tab re-mounts its effects on show, wiping the user's draft. The
@@ -1745,6 +1787,44 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `sameRepoSlug` (`src/features/projects/card-destination.ts`), the folder's
   one case-insensitive slug compare; a new projects surface imports it rather
   than comparing slugs inline.
+- **View on links** — whether a View on item for the open repository shows,
+  and which provider a HELD one names, is `useViewOnHost`
+  (`src/features/repository/view-on-host.tsx`; it never fetches the forge
+  status); a live one names the provider of the remote it opens. A panel calls
+  it once and passes the object down. The item is `ViewOnHostItem`, rendered
+  inside the menu's content (its mount decides whether it shows, so an open menu
+  gains it only when another row is right-clicked), over a `LinkState` from the
+  pure functions in `web-link-state.ts` (`commitLinkState`, `branchLinkState`;
+  Compare's `compareLinkState` builds on them). Every negative there ("not on
+  your remotes", "no web page", "on different remotes") needs a finished run of
+  every read it rests on, the forge status included where a remote needed it
+  (`ForgeFacts.waits`): one still running, a re-read included, says checking, and
+  one that failed says it couldn't check, a running one first (`firstWait`). A
+  live item stays live, unless a holder that ranks first turns up and isn't
+  checked yet. A re-read of a list a negative doesn't rest on never delays it
+  (one that never loaded can), and a holder known to have no page never holds a
+  link a later one opens.
+  The Rust side holds the same line (`url_if_set` in forge/web_links.rs: a remote
+  has no URL only when git exits 2, no such remote, or prints the remote's own
+  name; any other failure is an Err).
+- **Diff file menus** — a commit's, a comparison's or a pull request's file list
+  wraps its rows in `FileRowActions`
+  (`src/features/history/FileRowActions.tsx`). Its **In your working tree**
+  group shows only with both props: `workingTree`, true only while the diff
+  belongs to the branch checked out here (for a pull request `prIsCheckedOut` in
+  `src/lib/git/checkout-route.ts`, never a bare name compare: the user's own
+  branch can share a fork head's name), and `rowsOf`, the name of the diff
+  the rows list, undefined while they are still another's (a placeholder). A
+  commit and a comparison leave `blameRev` undefined then too; a pull request
+  always passes it, since its rows and head come from one read. The path comes
+  from someone's commit, so every click checks it on disk again with
+  `committed_path_kind` (fsops.rs; it follows no link, and errs for a place
+  reached through a linked folder), and a failed check opens nothing: both
+  routes, `runOpenWorkingFile` with `"refuse"` and `revealWorkingPath`, go
+  through it. For a folder, such as a submodule, or a link, the group has only
+  **Show in Explorer**; a link's opens the folder it is in (`openNearestFolder`),
+  since `revealInExplorer` follows links.
+  The Changes list keeps `path_kind`, whose failure still opens.
 - **App-level announcements** — a status a screen reader must hear after the
   view that raised it unmounts (a landing that switches repository) goes
   through `announceApp` (`src/lib/app-announce.ts`), read by the one
@@ -1756,6 +1836,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   open repository's cached lens stays observed app-wide (`OpenRepoLensKeeper`),
   so a session-only lens lives as long as the selections minted under it; a
   repository left behind keeps the default expiry.
+- **Timeline references** — every feed that renders `TimelineEventRow` passes
+  `useTimelineReferences(repoPath)`; a chip opens in the app only through its
+  `onOpenRef`, else on GitHub through `githubReferenceUrl`, and one with no url
+  on the viewed host stays plain text.
 - **Force/retry threading** — a re-run or retry carries its force/trigger
   marker end-to-end; downstream code distinguishing "original vs re-run" reads
   the marker, never infers from timing.
@@ -2821,21 +2905,46 @@ one grep away on the named symbol. Grows via Conventions-sync.
   those rows show an older text the line composers (`ReviewComposer`,
   `CommitLineComposer`) hold their submits with `DIFF_ROWS_HELD_REASON`
   (rows that catch up by themselves, a build waiting on its read, hold with
-  the loading reason instead). An
-  editor that marks itself for `DIFF_EDITOR_SELECTOR` without adopting the
-  hook is held across rebuilds within one record, never dropped; a record
-  move, or a new build on a host that names no record, drops it. A diff with
-  no `forgePatch` whose rows belong to a host record (a typechange's text
-  half) passes that record as `keepScope`. Each comment's editor and its
-  controls sit inside an element carrying `data-keep-id` (`KEEP_ID_ATTR`)
-  set to the editor's keep id, so a restore refocuses that comment's field
-  or the control that had focus (its Comment actions menu, a pending draft's
-  Edit), never a same-labelled one of another comment in the row. A control
-  is recorded only by its `aria-label`, so each of these carries one. While an
-  editor holds rows or an arm, the pane draws one held paint, data only (the
-  comment above DiffContent's `armHeld`): a `DiffLineAnchor` is a placement
-  (side, line, `items`, editor `ids`, compared by value), and its body comes
-  from the host's `renderAnchor`, passed straight through and read live by
+  the loading reason instead). A "+" on a line of another comment moves the
+  library's one widget, so `RenderedDiff` asks there, through one
+  `useDiscardGuard` over the kept record (`onAddWidgetClick`), while the open
+  line composer holds typed text or a running add; a new line composer keeps its
+  text under `LINE_COMPOSER_KEEP_ID` and marks an add with `setBusy`, and adds
+  no prompt of its own for that move. A "+" that would open the comment
+  already open leaves the composer as it is. A replacement of the rows, a layout
+  switch included, withdraws the question (`abandon()` on the guard). Within one
+  record the box and its text stay, and the next "+" asks afresh. An editor
+  that marks itself for `DIFF_EDITOR_SELECTOR` without adopting the hook is
+  held across rebuilds within one record, never dropped; a record move, or a
+  new build on a host that names no record, drops it. A diff with no
+  `forgePatch` whose rows belong to a host record (a typechange's text half)
+  passes that record as `keepScope`. Each comment's editor and its controls
+  sit inside an element carrying `data-keep-id` (`KEEP_ID_ATTR`) set to the
+  editor's keep id, so a restore refocuses that comment's field or the control
+  that had focus (its Comment actions menu, a pending draft's Edit), never a
+  same-labelled one of another comment in the row. A control is recorded only
+  by its `aria-label`, so each of these carries one. Focus a guard's discard
+  prompt holds counts as on the element the prompt hands it back to
+  (`discardPromptReturnsTo`), so a rebuild under the prompt refocuses the same
+  way. A tab hide follows the same rule whether or not an editor is open: on the
+  show, if focus is lost (`focusIsLost`), the labelled field or control that had
+  it gets it back. Anything else in a row, and another record's rows that
+  arrived meanwhile, leave it to the diff's own group. A line box, a comment
+  edit or a draft edit not redrawn since it opened takes focus itself on every
+  show, whatever had it: the line box through `MarkdownEditor`'s autofocus
+  effect, which a show runs again (in Write mode only), the edits through the
+  one in `src/features/conversations/CommentEditor.tsx`, a frame later. The
+  agent's Changes panel (`src/features/agent/panel/`) differs: its line widget
+  only reports the picked lines and closes at once, so a "+" there opens one
+  more editor and asks nothing. Its editors sit in anchor rows, several at a
+  time, with text and caret in the panel's `store.ts`, and call `useKeptDraft`
+  so the diff counts them. On a show the field that had focus takes it back only
+  if it is lost; their Cancel and save buttons carry no `aria-label`, so focus
+  that was on one goes to the diff's own group.
+  While an editor holds rows or an arm, the pane draws one held paint, data
+  only (the comment above DiffContent's `armHeld`): a `DiffLineAnchor` is a
+  placement (side, line, `items`, editor `ids`, compared by value), and its body
+  comes from the host's `renderAnchor`, passed straight through and read live by
   each row, never stored (an `Assert<IsData<…>>` beside each held type, from
   `src/features/diff/held-data.ts`, fails `tsc -b` when anything reachable
   from it is or may be callable, an optional member, a union constituent or a
@@ -2859,16 +2968,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `useKeptOpen`). A host pairs a placeholder's anchors itself, by text
   (the Files slot keeps its last own paint's placements, History gates on its
   settled read), and DiffContent draws exactly the anchors it is handed. Not covered: a push swapping an
-  outgoing body that is no capture node (arm landing, image arm); an
-  `<Activity>` hide during a hold; an arm change over a same-arm hold can draw
-  the panes above the rows from the refused candidate. Accepted: thread
-  positions are the forge's newest, so threads read before the details name
-  the new head place its lines on the older text; an editor whose item the
-  host drops goes with its card; items created since the held or older-head
-  paint stay off the rows until release (the Conversation tab and the
-  pending-review bar list them); a held card shows the live thread at the held
-  row; Apply reads the live branch, thread and section, its only content guard
-  the backend's expected-lines check.
+  outgoing body that is no capture node (arm landing, image arm); an arm
+  change over a same-arm hold can draw the panes above the rows from the
+  refused candidate. Accepted: thread positions are the forge's newest, so
+  threads read before the details name the new head place its lines on the
+  older text; an editor whose item the host drops goes with its card; items
+  created since the held or older-head paint stay off the rows until release
+  (the Conversation tab and the pending-review bar list them); a held card
+  shows the live thread at the held row; Apply reads the live branch, thread
+  and section, its only content guard the backend's expected-lines check.
 - **Forge-patch diff hosts** — a host whose diff text comes from a forge (a
   pull request's Files pane and commit drill-in) passes `forgePatch` beside
   its `contentRevs` / `imageRevs`: the hunk-match guard
@@ -3039,7 +3147,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   it then keeps the bar's row beside the match wherever both can show whole
   (`revealRangeBeside`, `find-dom.ts`), else the match keeps its place. Escape
   and the close button give focus, unscrolled, to the first in view (`inView`,
-  same file) that takes it: the opener, the landing (the pane by default), then
+  same file) that takes it, unless `landOnMatch` (below) took it first: the
+  opener, the landing (the pane by default), then
   under `revealInScrollHost` each scrolling host above the pane, nearest first
   (`scrollHostsOf`; `tabIndex={-1}` on the one meant to take focus), else the
   landing; a forced close skips the opener, and moves focus at all only when
@@ -3067,6 +3176,55 @@ one grep away on the named symbol. Grows via Conventions-sync.
   conversation's own composer sits outside its root; a thread Reply's
   Preview and a pending review comment draw inside anchor rows and stay
   searched (find never reads a textarea).
+
+  Text being written is searched only through `SearchableTextarea`
+  (`src/features/find/SearchableTextarea.tsx`): a mirror marked
+  `FIND_MIRROR_ATTR`, which `FIND_PROSE_SELECTOR` lists, draws the same text
+  behind a transparent textarea. `className` goes on both layers, so nothing
+  a caller passes can drift; the vendored Textarea's own padding, text size and
+  border are repeated on the mirror, and
+  `src/test/searchable-textarea.test.tsx` compares them. Of the other props, all
+  but `value`, `wrapperClassName` and `concealed` reach the textarea alone. Both
+  layers also reserve a scrollbar's width (`[scrollbar-gutter:stable]`): Chromium
+  keeps a scrollbar whose own narrower wrap still overflows, so after a deletion
+  one layer could keep one the other lost, and marks would sit on the wrong
+  words. A new property that changes a textarea's wrap width joins
+  `MIRRORED_PROPERTIES` (`src/lib/textarea-caret.ts`), or the mention list
+  misplaces. The
+  mirror is `aria-hidden`, takes no press or Tab stop and stays out of session
+  capture; its text is one text node in a `<pre>` under the marked element, so
+  its offsets are the textarea's, and follows typing through
+  `useDeferredValue`. The `[data-find-mirror] pre::highlight(…)` rules in
+  `src/App.css` must name the `pre`, since the base rules match every element.
+  The host passes `landOnMatch: landOnTextareaMatch`, read at close time: Escape
+  in the bar, and the close button, select the current match in its textarea
+  ahead of the opener, then scroll it into view before the marks clear, since
+  the next key replaces it. Escape anywhere else in the pane keeps focus
+  and caret, a forced close never asks, and a false answer (Preview, or
+  a mirror behind its textarea) lands as above. Every landing of a close
+  goes through `focusGuarded` (`src/components/confirm-swap-focus.tsx`),
+  which ignores an Enter still held from the press on the close button:
+  unguarded, its repeat presses whatever took focus, a merge button included.
+  A dialog host puts its own `open` in `available`, since a popup outlives its
+  close by the exit animation, and passes `watchProse`, so an empty text opens
+  no bar. For an Escape outside the pane (footer, header, the popup itself) its
+  DialogContent's `onKeyDown` calls `closeDialogFindOnEscape`
+  (`src/features/find/dialog-find-escape.ts`) first and stops on true: it closes
+  the bar and leaves focus where it is. It finds the bar only where the scope
+  passes `half` returning that DialogContent, and it must sit on the
+  DialogContent itself, where Base UI merges its own Escape handler. It also
+  swallows every auto-repeated Escape, bar or not: one is left over from the
+  press that closed something above the dialog. A combobox field in such a
+  dialog calls `refusesEscape` (`src/lib/combobox-escape.ts`) first in
+  `onInputValueChange` and `onValueChange`: Base UI otherwise empties the field
+  on Escape while its list is closed and keeps the key from the bar. A host
+  whose own layout change moves the match calls the hook's `revealCurrent`
+  once the change has laid out; it shows the match again without stepping.
+  `MarkdownEditor`'s `searchable` swaps in `SearchableTextarea` and is passed by
+  exactly the two release dialogs (`CreateReleaseDialog.tsx` and
+  `TagDetailView.tsx` in `src/features/tags/`), whose fields sit in
+  `ReleaseNotesPane`; `scripts/find-in-page.test.mjs` closes that list and the
+  importers of `SearchableTextarea`.
 - **Detail column reset** — a detail view resets its `DETAIL_SCROLL_CLASS`
   column per shown entity through `resetDetailColumn`
   (`src/lib/detail-column.ts`), never a bare `scrollTop = 0`: a child's

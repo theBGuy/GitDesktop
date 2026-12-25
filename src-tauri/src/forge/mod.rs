@@ -20,6 +20,7 @@ pub mod model;
 pub mod my_work;
 pub mod pr_content;
 pub mod session;
+pub mod web_links;
 
 use crate::error::{AppError, AppResult};
 use crate::forge::bitbucket::BitbucketForge;
@@ -314,7 +315,10 @@ pub(crate) fn web_repo_url(remote_url: &str) -> Option<String> {
         remote_authority(remote_url)
     }
     .filter(|a| is_safe_authority(a))?;
-    let path = remote_path(remote_url)?;
+    // Bare, either one would end the path in a browser and cut off a page added after it.
+    let path = remote_path(remote_url)?
+        .replace('?', "%3F")
+        .replace('#', "%23");
     Some(format!("{scheme}://{authority}/{path}"))
 }
 
@@ -2184,10 +2188,9 @@ pub(crate) async fn open_prs_on_remote_branch(
 ) -> AppResult<RemoteBranchPulls> {
     crate::git::branches::validate_ref_name(remote)?;
     crate::git::branches::validate_ref_name(branch)?;
-    // Drop the cached URL and re-read it, so the forge decision and origin's reads in the
+    // Asked of git and cached again, so the forge decision and origin's reads in the
     // GitLab and Bitbucket arms below answer for one fresh URL.
-    crate::git::remote::invalidate_remote_url_cache(repo_path, remote);
-    let url = crate::git::remote::git_remote_url(repo_path.to_string(), remote.to_string()).await?;
+    let url = crate::git::remote::fresh_remote_url(repo_path, remote, false).await?;
     let Some(host) = forge_url_host(&url) else {
         return Ok(RemoteBranchPulls::NoForge);
     };
@@ -7978,6 +7981,11 @@ mod tests {
         assert_eq!(
             web_repo_url("git@git.corp.internal:team/svc.git").as_deref(),
             Some("https://git.corp.internal/team/svc"),
+        );
+        // A query or fragment sign in the path stays part of the path.
+        assert_eq!(
+            web_repo_url("https://github.com/o/r?x#y").as_deref(),
+            Some("https://github.com/o/r%3Fx%23y"),
         );
         // Host-only (no path) → nothing to open.
         assert_eq!(web_repo_url("https://github.com"), None);

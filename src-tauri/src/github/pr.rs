@@ -11441,7 +11441,7 @@ pub async fn gh_pr_reactions(
     Ok(IssueReactions { body, comments })
 }
 
-const PR_TIMELINE_QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ timelineItems(last:100, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT, LABELED_EVENT, UNLABELED_EVENT, REVIEW_REQUESTED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT, CLOSED_EVENT, REOPENED_EVENT, MERGED_EVENT, RENAMED_TITLE_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT, CROSS_REFERENCED_EVENT, CONNECTED_EVENT, DISCONNECTED_EVENT, MILESTONED_EVENT, DEMILESTONED_EVENT, LOCKED_EVENT, UNLOCKED_EVENT]){ nodes{ __typename ... on HeadRefForcePushedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt beforeCommit{oid} afterCommit{oid} } ... on LabeledEvent{ actor{login avatarUrl(size: 48) __typename} createdAt label{name color} } ... on UnlabeledEvent{ actor{login avatarUrl(size: 48) __typename} createdAt label{name color} } ... on ReviewRequestedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt requestedReviewer{ __typename ... on User{login} ... on Team{slug} } } ... on ReadyForReviewEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on ConvertToDraftEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on ClosedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on ReopenedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on MergedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt commit{oid} } ... on RenamedTitleEvent{ actor{login avatarUrl(size: 48) __typename} createdAt previousTitle currentTitle } ... on AssignedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt assignee{ __typename ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Organization{login} } } ... on UnassignedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt assignee{ __typename ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Organization{login} } } ... on CrossReferencedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt willCloseTarget source{ __typename ... on Issue{number title repository{nameWithOwner}} ... on PullRequest{number title repository{nameWithOwner}} } } ... on ConnectedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt source{ __typename ... on Issue{number title repository{nameWithOwner}} ... on PullRequest{number title repository{nameWithOwner}} } subject{ __typename ... on Issue{number title repository{nameWithOwner}} ... on PullRequest{number title repository{nameWithOwner}} } } ... on DisconnectedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt source{ __typename ... on Issue{number title repository{nameWithOwner}} ... on PullRequest{number title repository{nameWithOwner}} } subject{ __typename ... on Issue{number title repository{nameWithOwner}} ... on PullRequest{number title repository{nameWithOwner}} } } ... on MilestonedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt milestoneTitle } ... on DemilestonedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt milestoneTitle } ... on LockedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt lockReason } ... on UnlockedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } } } } } }"#;
+const PR_TIMELINE_QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ timelineItems(last:100, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT, LABELED_EVENT, UNLABELED_EVENT, REVIEW_REQUESTED_EVENT, READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT, CLOSED_EVENT, REOPENED_EVENT, MERGED_EVENT, RENAMED_TITLE_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT, CROSS_REFERENCED_EVENT, CONNECTED_EVENT, DISCONNECTED_EVENT, MILESTONED_EVENT, DEMILESTONED_EVENT, LOCKED_EVENT, UNLOCKED_EVENT]){ nodes{ __typename ... on HeadRefForcePushedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt beforeCommit{oid} afterCommit{oid} } ... on LabeledEvent{ actor{login avatarUrl(size: 48) __typename} createdAt label{name color} } ... on UnlabeledEvent{ actor{login avatarUrl(size: 48) __typename} createdAt label{name color} } ... on ReviewRequestedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt requestedReviewer{ __typename ... on User{login} ... on Team{slug} } } ... on ReadyForReviewEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on ConvertToDraftEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on ClosedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on ReopenedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on MergedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt commit{oid} } ... on RenamedTitleEvent{ actor{login avatarUrl(size: 48) __typename} createdAt previousTitle currentTitle } ... on AssignedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt assignee{ __typename ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Organization{login} } } ... on UnassignedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt assignee{ __typename ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Organization{login} } } ... on CrossReferencedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt willCloseTarget source{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } } ... on ConnectedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt source{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } subject{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } } ... on DisconnectedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt source{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } subject{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } } ... on MilestonedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt milestoneTitle } ... on DemilestonedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt milestoneTitle } ... on LockedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt lockReason } ... on UnlockedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } } } } } }"#;
 
 /// Map one `timelineItems` node onto a [`ForgeTimelineEventOut`], or `None` when the
 /// `__typename` is missing/unrecognized (so one odd node can't break the batch).
@@ -11451,8 +11451,9 @@ const PR_TIMELINE_QUERY: &str = r#"query($owner:String!,$name:String!,$number:In
 /// never asks for. A caller's query must select, on each fragment it does request:
 /// `actor{login avatarUrl(size: 48) __typename}` (the unsized default is a 460px
 /// asset for a 16px slot), and on the `source`/`subject`/`canonical`
-/// entity fragments `number title repository{nameWithOwner}` — a reference can point
-/// into another repository, so the number alone can't address it.
+/// entity fragments `number title url repository{nameWithOwner}` (`canonical` needs no
+/// title) — a reference can point into another repository, so the number alone can't
+/// address it.
 pub(crate) fn map_timeline_node(node: &serde_json::Value) -> Option<ForgeTimelineEventOut> {
     let s = |p: &str| {
         node.pointer(p)
@@ -11471,7 +11472,7 @@ pub(crate) fn map_timeline_node(node: &serde_json::Value) -> Option<ForgeTimelin
             == Some("Bot"),
     };
     let date = s("/createdAt");
-    // A referenced PR/issue under `base` → (kind, number, title, owner/name).
+    // A referenced PR/issue under `base` → (kind, number, title, owner/name, url).
     let entity = |base: &str| {
         let kind = match node
             .pointer(&format!("{base}/__typename"))
@@ -11488,6 +11489,7 @@ pub(crate) fn map_timeline_node(node: &serde_json::Value) -> Option<ForgeTimelin
                 .unwrap_or(0),
             s(&format!("{base}/title")),
             s(&format!("{base}/repository/nameWithOwner")),
+            s(&format!("{base}/url")),
         )
     };
     match typename {
@@ -11562,12 +11564,14 @@ pub(crate) fn map_timeline_node(node: &serde_json::Value) -> Option<ForgeTimelin
             date,
         }),
         "CrossReferencedEvent" => {
-            let (source_kind, source_number, source_title, source_repo) = entity("/source");
+            let (source_kind, source_number, source_title, source_repo, source_url) =
+                entity("/source");
             Some(ForgeTimelineEventOut::CrossReferenced {
                 source_kind,
                 source_number,
                 source_title,
                 source_repo,
+                source_url,
                 will_close: node
                     .pointer("/willCloseTarget")
                     .and_then(serde_json::Value::as_bool)
@@ -11581,16 +11585,18 @@ pub(crate) fn map_timeline_node(node: &serde_json::Value) -> Option<ForgeTimelin
             // and `subject` is the linked PR — so prefer `subject`, falling back to
             // `source` only when it carries no number.
             let subject = entity("/subject");
-            let (source_kind, source_number, source_title, source_repo) = if subject.1 != 0 {
-                subject
-            } else {
-                entity("/source")
-            };
+            let (source_kind, source_number, source_title, source_repo, source_url) =
+                if subject.1 != 0 {
+                    subject
+                } else {
+                    entity("/source")
+                };
             Some(ForgeTimelineEventOut::Connected {
                 source_kind,
                 source_number,
                 source_title,
                 source_repo,
+                source_url,
                 added: typename == "ConnectedEvent",
                 actor,
                 date,
@@ -11621,11 +11627,13 @@ pub(crate) fn map_timeline_node(node: &serde_json::Value) -> Option<ForgeTimelin
             date,
         }),
         "MarkedAsDuplicateEvent" => {
-            let (canonical_kind, canonical_number, _, canonical_repo) = entity("/canonical");
+            let (canonical_kind, canonical_number, _, canonical_repo, canonical_url) =
+                entity("/canonical");
             Some(ForgeTimelineEventOut::MarkedAsDuplicate {
                 canonical_kind,
                 canonical_number,
                 canonical_repo,
+                canonical_url,
                 actor,
                 date,
             })
@@ -21220,7 +21228,7 @@ github.acme.com
         // Pin each fragment: fields omitted by GraphQL become blank mapper values.
         let actor = "actor{login avatarUrl(size: 48) __typename}";
         let assignee = " assignee{ __typename ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Organization{login} }";
-        let entity = "{ __typename ... on Issue{number title repository{nameWithOwner}} ... on PullRequest{number title repository{nameWithOwner}} }";
+        let entity = "{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} }";
         let cross_reference = format!(" willCloseTarget source{entity}");
         let linked = format!(" source{entity} subject{entity}");
         for (typename, fields) in [
@@ -21409,6 +21417,7 @@ github.acme.com
             "__typename": "CrossReferencedEvent", "actor": {"login": "a"}, "createdAt": "d",
             "willCloseTarget": true,
             "source": {"__typename": "PullRequest", "number": 42, "title": "Fix it",
+                       "url": "https://github.com/octocat/other/pull/42",
                        "repository": {"nameWithOwner": "octocat/other"}},
         })) {
             Some(ForgeTimelineEventOut::CrossReferenced {
@@ -21416,26 +21425,38 @@ github.acme.com
                 source_number,
                 source_title,
                 source_repo,
+                source_url,
                 will_close,
                 ..
             }) => {
                 assert_eq!((source_kind.as_str(), source_number), ("pr", 42));
                 assert_eq!(source_title, "Fix it");
                 assert_eq!(source_repo, "octocat/other");
+                assert_eq!(source_url, "https://github.com/octocat/other/pull/42");
                 assert!(will_close);
             }
             _ => panic!("expected CrossReferenced"),
         }
-        // An Issue source, no willCloseTarget, and no repository selected → "issue",
-        // false, and an empty repo (never a guessed one).
+        // An Issue source, no willCloseTarget, and no repository or url selected →
+        // "issue", false, and an empty repo and url (never guessed ones).
         assert!(matches!(
             node(serde_json::json!({
                 "__typename": "CrossReferencedEvent", "actor": {"login": "a"}, "createdAt": "d",
                 "source": {"__typename": "Issue", "number": 7, "title": "t"},
             })),
             Some(ForgeTimelineEventOut::CrossReferenced {
-                source_kind, source_repo, will_close: false, ..
-            }) if source_kind == "issue" && source_repo.is_empty()
+                source_kind, source_repo, source_url, will_close: false, ..
+            }) if source_kind == "issue" && source_repo.is_empty() && source_url.is_empty()
+        ));
+        // A null url reads as "" too, and the reference still classifies.
+        assert!(matches!(
+            node(serde_json::json!({
+                "__typename": "CrossReferencedEvent", "actor": {"login": "a"}, "createdAt": "d",
+                "source": {"__typename": "Issue", "number": 7, "title": "t",
+                           "url": serde_json::Value::Null},
+            })),
+            Some(ForgeTimelineEventOut::CrossReferenced { source_number: 7, source_url, .. })
+                if source_url.is_empty()
         ));
 
         // Connected: `subject` is the LINKED entity and wins; `source` is the issue
@@ -21443,19 +21464,23 @@ github.acme.com
         match node(serde_json::json!({
             "__typename": "ConnectedEvent", "actor": {"login": "a"}, "createdAt": "d",
             "source": {"__typename": "Issue", "number": 7, "title": "the issue",
+                       "url": "https://github.com/octocat/self/issues/7",
                        "repository": {"nameWithOwner": "octocat/self"}},
             "subject": {"__typename": "PullRequest", "number": 9, "title": "the pr",
+                        "url": "https://github.com/octocat/other/pull/9",
                         "repository": {"nameWithOwner": "octocat/other"}},
         })) {
             Some(ForgeTimelineEventOut::Connected {
                 source_kind,
                 source_number,
                 source_repo,
+                source_url,
                 added,
                 ..
             }) => {
                 assert_eq!((source_kind.as_str(), source_number), ("pr", 9));
                 assert_eq!(source_repo, "octocat/other");
+                assert_eq!(source_url, "https://github.com/octocat/other/pull/9");
                 assert!(added);
             }
             _ => panic!("expected Connected"),
@@ -21514,11 +21539,13 @@ github.acme.com
             node(serde_json::json!({
                 "__typename": "MarkedAsDuplicateEvent", "actor": {"login": "a"}, "createdAt": "d",
                 "canonical": {"__typename": "Issue", "number": 3,
+                              "url": "https://github.com/octocat/other/issues/3",
                               "repository": {"nameWithOwner": "octocat/other"}},
             })),
             Some(ForgeTimelineEventOut::MarkedAsDuplicate {
-                canonical_kind, canonical_number: 3, canonical_repo, ..
+                canonical_kind, canonical_number: 3, canonical_repo, canonical_url, ..
             }) if canonical_kind == "issue" && canonical_repo == "octocat/other"
+                && canonical_url == "https://github.com/octocat/other/issues/3"
         ));
         // A null canonical (deleted entity) → zeroed number + empty kind/repo, still
         // classified so the row can say "marked this as a duplicate".
@@ -21528,8 +21555,9 @@ github.acme.com
                 "canonical": serde_json::Value::Null,
             })),
             Some(ForgeTimelineEventOut::MarkedAsDuplicate {
-                canonical_kind, canonical_number: 0, canonical_repo, ..
+                canonical_kind, canonical_number: 0, canonical_repo, canonical_url, ..
             }) if canonical_kind.is_empty() && canonical_repo.is_empty()
+                && canonical_url.is_empty()
         ));
 
         // An unrecognized/missing __typename is skipped (None), not a panic.

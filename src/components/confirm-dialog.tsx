@@ -34,6 +34,7 @@ export function ConfirmDialog({
   heldReason,
   onConfirm,
   onOpenChangeComplete,
+  popupAttr,
 }: {
   open: boolean;
   onCancel: () => void;
@@ -51,6 +52,8 @@ export function ConfirmDialog({
   heldReason?: string;
   onConfirm: () => void;
   onOpenChangeComplete?: (open: boolean) => void;
+  /** A data attribute to mark this dialog's popup with. */
+  popupAttr?: `data-${string}`;
 }) {
   return (
     <Dialog
@@ -69,7 +72,7 @@ export function ConfirmDialog({
       }}
       onOpenChangeComplete={onOpenChangeComplete}
     >
-      <DialogContent>
+      <DialogContent {...(popupAttr ? { [popupAttr]: "" } : undefined)}>
         <DialogHeader>
           <DialogTitle className="pr-8">{title}</DialogTitle>
           {/* A body can name a path with nowhere to break. */}

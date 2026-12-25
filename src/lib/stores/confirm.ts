@@ -33,6 +33,10 @@ interface ConfirmOptions {
   heldReason?: string;
 }
 
+/** Set on the shared prompt's own popup, which nothing else may carry: tells
+ *  focus the prompt holds from focus in any other dialog. */
+export const CONFIRM_POPUP_ATTR = "data-confirm-popup";
+
 /** A live hold on ONE request's confirm button. `reason` holds the button and
  *  shows in the reserved line; `note` shows there once the button is free. `{}`
  *  keeps the line reserved, empty. */

@@ -55,6 +55,7 @@ import {
 import { useWalkSelfHeal } from "@/features/repository/use-walk-self-heal";
 import { useOpenSubmoduleAsRepo } from "@/features/repository/useOpenSubmoduleAsRepo";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { focusIsLost } from "@/lib/focus-lost";
 import type { DiscardLine, SelectedLine } from "@/lib/git/api";
 import {
   buildHunkPatch,
@@ -104,6 +105,7 @@ import {
   shortenLongLines,
   stagingContentMaxLines,
 } from "./cap-diff";
+import { DiffErrorBoundary } from "./DiffErrorBoundary";
 import { DiffLanguagePicker } from "./DiffLanguagePicker";
 import { DiffPlaceholder } from "./DiffPlaceholder";
 import {
@@ -405,6 +407,13 @@ const HELD_DIFF_REASON: Record<HeldDiffCause, string> = {
  *  version once anything is staged and the last commit otherwise. */
 type DiscardRestores = "remove" | "unknown" | "staged" | "commit";
 
+/** What a Discard confirm shows, made as it is asked: its copy can't change
+ *  while it's up or fading out. */
+interface DiscardCopy {
+  label: string;
+  restores: DiscardRestores;
+}
+
 const DISCARD_BODY: Record<
   DiscardRestores,
   (label: string, path: string) => string
@@ -603,11 +612,8 @@ function WorkingTreeDiff({
     ? "unified"
     : (settings.data?.diffViewMode ?? "unified");
   const [discard, setDiscard] = useState<{
-    label: string;
+    copy: DiscardCopy;
     run: () => void;
-    // Captured at open, like `run`: the close effect below drops the confirm
-    // once the text moves, so its copy can't change while it's up.
-    restores: DiscardRestores;
     // The diff text the confirm's `run` was built against — see the close
     // effect below.
     forText: string;
@@ -622,8 +628,17 @@ function WorkingTreeDiff({
       : liveEntry.staged != null
         ? "staged"
         : "commit";
-  // Declared with the hooks above the fallback's early return below.
-  const shownDiscard = useRetained(discard);
+  // Declared with the hooks above the fallback's early return below. Only the
+  // copy is retained: `run` holds the pressed button, and through a hunk's
+  // button its rows.
+  const shownDiscard = useRetained(discard?.copy ?? null);
+  // The last confirm asked before a renderer crash, open or already closing,
+  // since its opener went with the rows. By identity, so it never marks a later
+  // one.
+  const [crashedDiscard, setCrashedDiscard] = useState<DiscardCopy | null>(
+    null,
+  );
+  const confirmPopupRef = useRef<HTMLDivElement>(null);
   // The drag-selected lines to stage/unstage/discard — file-wide, since the
   // single whole-file view lets a selection span multiple hunks.
   const [selectionState, setSelectionState] = useState<{
@@ -1132,8 +1147,10 @@ function WorkingTreeDiff({
     }
     if (kind === "discard") {
       setDiscard({
-        label: `the hunk at ${hunkRangeText(hunk)}`,
-        restores: discardRestores,
+        copy: {
+          label: `the hunk at ${hunkRangeText(hunk)}`,
+          restores: discardRestores,
+        },
         forText,
         run: untracked
           ? () => discardLines(hunkAddedLines(hunk), focus)
@@ -1485,8 +1502,10 @@ function WorkingTreeDiff({
                           )
                         : null;
                       setDiscard({
-                        label: `${selection.length} selected ${selection.length === 1 ? "line" : "lines"}`,
-                        restores: discardRestores,
+                        copy: {
+                          label: `${selection.length} selected ${selection.length === 1 ? "line" : "lines"}`,
+                          restores: discardRestores,
+                        },
                         forText: diff.data?.text ?? "",
                         run: untracked
                           ? () => discardLines(lines, null, press)
@@ -1638,7 +1657,20 @@ function WorkingTreeDiff({
             />
           </div>
         ) : (
-          <>
+          // Never keyed on the layout: a switch would remount a crashed view
+          // and hide the crash. The hint sits inside, since the fallback has no
+          // line numbers and fills the pane's height.
+          <DiffErrorBoundary
+            resetKey={`${file.staged} ${file.path} ${shownView.text}`}
+            landing={focusSink}
+            // The toolbar, its hotkeys and the confirm outlive the rows, so
+            // nothing may be left for them to write that the pane can't show.
+            onError={() => {
+              clearSelection();
+              setCrashedDiscard(shownDiscard);
+              setDiscard(null);
+            }}
+          >
             {/* The drag-the-line-numbers hint is about the staging gutter, so
                 it stays out of Preview, which has no line numbers at all. */}
             {!whitespaceOff && (settings.data?.showLineStageHint ?? true) && (
@@ -1688,7 +1720,7 @@ function WorkingTreeDiff({
               showFull={showFull}
               onShowFull={() => setShowFull(true)}
             />
-          </>
+          </DiffErrorBoundary>
         )}
       </div>
 
@@ -1701,7 +1733,21 @@ function WorkingTreeDiff({
           if (!open) setConfirmClosing(false);
         }}
       >
-        <DialogContent>
+        <DialogContent
+          ref={confirmPopupRef}
+          // Set only for a crash: any function or element, even one answering
+          // the default, takes focus that has moved elsewhere since.
+          finalFocus={
+            crashedDiscard !== null && crashedDiscard === shownDiscard
+              ? () =>
+                  (focusIsLost() ||
+                    confirmPopupRef.current?.contains(
+                      document.activeElement,
+                    )) &&
+                  focusSink.current
+              : undefined
+          }
+        >
           <DialogHeader>
             <DialogTitle>Discard changes?</DialogTitle>
             <DialogDescription>
@@ -2560,11 +2606,15 @@ function StagingDiffView({
   // A held slot with no build keeps its "No changes" placeholder instead.
   const holdBlank = readsHold && diffFile === null;
 
-  // The library can expand collapsed context but offers no way back; track when
-  // the user has expanded so we can show a Collapse control. Reset per diff.
+  // The library can expand collapsed context but offers no way back, so a
+  // Collapse control shows once the user has. Reset per diff, in render: an
+  // effect reruns on each `<Activity>` show, which keeps the expanded lines.
   const [expanded, setExpanded] = useState(false);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a fresh diff starts collapsed
-  useEffect(() => setExpanded(false), [diffFile]);
+  const [prevDiffFile, setPrevDiffFile] = useState(diffFile);
+  if (prevDiffFile !== diffFile) {
+    setPrevDiffFile(diffFile);
+    if (expanded) setExpanded(false);
+  }
 
   // Keep latest callback/selection without re-creating the manager each render.
   const onSelectRef = useLatestRef(onSelect);

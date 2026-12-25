@@ -1335,12 +1335,14 @@ export function usePrReviewThreads(
  * locally). A staging-class edit, so it narrows invalidation to {@link workingTreeKeys}
  * like workingtree.ts's `useStage` — the whole-repo default would prefix-match the
  * review-threads key and force a needless GitHub GraphQL refetch even though no thread
- * changed. The backend verifies the expected lines before editing; a mismatch throws.
+ * changed. The backend verifies the branch and the expected lines before editing; a
+ * mismatch throws, and a throw refreshes the same keys.
  */
 export function useApplySuggestion(repo: string) {
   return useRepoMutation(
     repo,
     (args: {
+      expectedBranch: string;
       filePath: string;
       startLine: number;
       expectedLines: string[];
@@ -1349,6 +1351,7 @@ export function useApplySuggestion(repo: string) {
     }) =>
       api.gitReplaceFileLines(
         repo,
+        args.expectedBranch,
         args.filePath,
         args.startLine,
         args.expectedLines,

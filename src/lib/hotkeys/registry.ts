@@ -502,6 +502,24 @@ export const ACTIONS = [
     defaultBinding: "mod+shift+g",
   },
   {
+    id: "view-branch-on-forge",
+    label: "View current branch on GitHub/GitLab/Bitbucket",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "view-commit-on-forge",
+    label: "View commit on GitHub/GitLab/Bitbucket",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
+    id: "compare-on-forge",
+    label: "Compare on GitHub/GitLab/Bitbucket",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
     id: "star-repository",
     label: "Star or unstar repository",
     category: "Repository",
@@ -1192,6 +1210,14 @@ export const ACTIONS = [
     defaultBinding: null,
   },
   {
+    id: "switch-image-view",
+    label: "Switch image view",
+    category: "Changes",
+    // Palette-only: live only while an image diff draws both versions, whose
+    // view switcher is then on screen.
+    defaultBinding: null,
+  },
+  {
     id: "open-changed-file",
     label: "Open changed file",
     category: "Changes",
@@ -1752,8 +1778,8 @@ export const ACTIONS = [
     id: "toggle-editor-expand",
     label: "Expand or collapse the description editor",
     category: "Navigation",
-    // Answered only by a dialog hosting a long-form description editor
-    // (useExpandableEditor), from its DialogContent keydown.
+    // Answered only by a dialog that calls `useExpandableEditor`, from its
+    // DialogContent keydown.
     defaultBinding: "mod+shift+e",
   },
 ] as const satisfies readonly ActionDef[];
