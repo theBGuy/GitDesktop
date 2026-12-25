@@ -161,6 +161,65 @@ describe("a picture in the agent's text", () => {
     screen.getByText("End.");
   });
 
+  it.each([
+    ["a tag", `See <img\n  src="${FAR}"\n  width="9"> here`],
+    ["its words", `See ![a chart\n  of x](${FAR}) here`],
+    ["its link", `[![ci](${FAR})\n   ](https://ci.example/run)`],
+    ["a heading", `Title ![a\n  b](${FAR})\n===`],
+    ["a list item", `- item ![a\n    b](${FAR})`],
+    ["a list item continued by a tab", `- a\n\t![x](${FAR}) c\n\td`],
+    [
+      "its words after a line separator",
+      `x\n  ![a${String.fromCharCode(0x2028)}  b](${FAR})`,
+    ],
+  ])("waits for a press when %s runs on over an indented line", (_, text) => {
+    const { container } = draw(text);
+    screen.getByRole("button", { name: /^Show picture from far\.example/ });
+    expect(loading()).toEqual([]);
+    expect(container.querySelector("pre code")).toBeNull();
+  });
+
+  it.each([
+    ["a list", `text ![a](${FAR})\n    - not a list`],
+    ["a heading", `text ![a](${FAR})\n    # not a heading`],
+    ["a list inside bold text", `**x ![a](${FAR})\n    - b** end`],
+  ])("doesn't turn the indented line after it into %s", (_, text) => {
+    draw(text);
+    screen.getByRole("button", { name: /^Show picture from far\.example/ });
+    expect(screen.queryByRole("list")).toBeNull();
+    expect(screen.queryByRole("heading")).toBeNull();
+  });
+
+  it("is found where it stands, though the same words follow with less indent", () => {
+    const text = `![x\n   y](${FAR}) and ![x\ny](${FAR})`;
+    expect(gatePictures(text, new Set()).pictures).toHaveLength(2);
+  });
+
+  it("is found in a nested list that goes on without an indent", () => {
+    // The lexer's own text for the inner list has more indent than was written.
+    const text = `- - ![x](${FAR})\nc\n===`;
+    expect(gatePictures(text, new Set()).pictures).toHaveLength(1);
+  });
+
+  it("is found behind a blank line that holds spaces", () => {
+    const text = `- one\n  \n   ![x](${FAR})`;
+    expect(gatePictures(text, new Set()).pictures).toHaveLength(1);
+  });
+
+  it("leaves everything around it as it was written", () => {
+    const before = "one\n    - two **b\n\t c ";
+    const after = " d\n   e** three\n    # four\n  five";
+    const { text, pictures } = gatePictures(
+      `${before}![a\n    b](${FAR})${after}`,
+      new Set(),
+    );
+    expect(pictures.map(({ url }) => url)).toEqual([FAR]);
+    expect(text.split(/<span title="[^"]*">picture<\/span>/)).toEqual([
+      before,
+      after,
+    ]);
+  });
+
   it("isn't asked for by a pointer on a link either", async () => {
     const asks = () => unmockedCommands.includes("fetch_link_preview");
     unmockedCommands.length = 0;
