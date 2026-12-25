@@ -47,6 +47,20 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitCommit: vi.fn(),
 }));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: async (repo: string) => `${repo}/.git`,
+}));
+vi.mock("@/lib/commit-options/queries", () => ({
+  useCommitOptions: () => ({
+    read: {
+      status: "ready",
+      options: { signoff: false, pushAfterCommit: false },
+    },
+    retry: () => undefined,
+  }),
+  useSaveCommitOption: () => ({ mutateAsync: vi.fn() }),
+}));
 vi.mock("@/lib/branch-rules/queries", () => ({
   useEffectiveBranchRules: () => ({}),
   useEffectiveBranchRulesSettling: () => rules.settling,
@@ -108,6 +122,7 @@ const FAILED: CommitDraft = {
   aiGenerated: false,
   amendingHash: null,
   amendingBranch: null,
+  skipHooks: false,
 };
 
 /** The live fields in a draft's shape. */
@@ -120,6 +135,7 @@ function live(): CommitDraft {
     aiGenerated: s.commitAiGenerated,
     amendingHash: s.amendingHash,
     amendingBranch: s.amendingBranch,
+    skipHooks: s.commitSkipHooks,
   };
 }
 
@@ -130,6 +146,7 @@ function write(newer: Partial<CommitDraft>) {
   if (newer.body !== undefined) s.setCommitBody(newer.body);
   if (newer.coAuthors) s.setCommitCoAuthors(newer.coAuthors);
   if (newer.aiGenerated) s.setCommitAiGenerated(true);
+  if (newer.skipHooks) s.setCommitSkipHooks(true);
 }
 
 /** A commit pressed under `key` in `repo`; call the result to let it fail. */
@@ -213,6 +230,17 @@ const RULE: {
     newer: { title: "", aiGenerated: true, coAuthors: [bob] },
     want: { coAuthors: [ada, bob] },
   },
+  {
+    name: "the failed commit's skip-hooks flag stays on over newer text",
+    failed: { skipHooks: true },
+    newer: { title: "Next" },
+    want: { skipHooks: true, body: "Handles tabs.\n\nNext" },
+  },
+  {
+    name: "a skip-hooks flag ticked with newer text joins the failed draft",
+    newer: { title: "Next", skipHooks: true },
+    want: { skipHooks: true, body: "Handles tabs.\n\nNext" },
+  },
 ];
 
 describe("restoreCommitDraft", () => {
@@ -261,6 +289,16 @@ describe("restoreCommitDraft", () => {
     pressed(null)(FAILED);
     expect(live()).toEqual({ ...FAILED, body: "Handles tabs.\n\nNext" });
     expect(store().commitDrafts).toEqual({});
+  });
+
+  it("takes the live skip-hooks flag when the draft has no branch to key by", () => {
+    write({ title: "Next", skipHooks: true });
+    pressed(null)(FAILED);
+    expect(live()).toEqual({
+      ...FAILED,
+      body: "Handles tabs.\n\nNext",
+      skipHooks: true,
+    });
   });
 
   it("leaves another repository's detached draft alone", () => {
@@ -491,6 +529,7 @@ describe("restoreCommitDraft", () => {
       aiGenerated: true,
       amendingHash: null,
       amendingBranch: null,
+      skipHooks: false,
     };
     const BLANK: CommitDraft = {
       title: "",
@@ -499,12 +538,13 @@ describe("restoreCommitDraft", () => {
       aiGenerated: false,
       amendingHash: null,
       amendingBranch: null,
+      skipHooks: false,
     };
     /** Shows the gone branch's draft under the new name, `old` waiting under the old
      *  one; returns the settle. */
-    const meetGone = (old?: CommitDraft) => {
+    const meetGone = (old?: CommitDraft, gone: Partial<CommitDraft> = {}) => {
       store().loadCommitDraft(RENAMED);
-      write(GONE);
+      write({ ...GONE, ...gone });
       store().loadCommitDraft(MAIN);
       if (old) write(old);
       store().noteDraftMetByRename(RENAMED);
@@ -514,6 +554,7 @@ describe("restoreCommitDraft", () => {
 
     it.each<{
       name: string;
+      gone?: Partial<CommitDraft>;
       edit: () => void;
       under: Partial<CommitDraft>;
       alone: Partial<CommitDraft> | null;
@@ -549,20 +590,33 @@ describe("restoreCommitDraft", () => {
         alone: { title: "Mine", aiGenerated: true },
       },
       {
+        name: "a ticked skip-hooks flag",
+        edit: () => write({ skipHooks: true }),
+        under: { skipHooks: true },
+        alone: { skipHooks: true },
+      },
+      {
+        name: "a replaced title, without the gone draft's skip-hooks flag",
+        gone: { skipHooks: true },
+        edit: () => write({ title: "Mine" }),
+        under: { body: "Handles tabs.\n\nMine", aiGenerated: true },
+        alone: { title: "Mine", aiGenerated: true },
+      },
+      {
         name: "no edit at all",
         edit: () => undefined,
         under: {},
         alone: null,
       },
-    ])("$name", ({ edit, under, alone }) => {
-      const settle = meetGone(FAILED);
+    ])("$name", ({ gone, edit, under, alone }) => {
+      const settle = meetGone(FAILED, gone);
       edit();
       settle();
       expect(live()).toEqual({ ...FAILED, ...under });
       expect(store().commitDrafts[RENAMED]).toEqual(live());
 
       useUiStore.setState({ commitDrafts: {}, activeDraftKey: null });
-      const settleAlone = meetGone();
+      const settleAlone = meetGone(undefined, gone);
       edit();
       settleAlone();
       expect(live()).toEqual({ ...BLANK, ...alone });
@@ -1058,6 +1112,8 @@ describe("the dialog a commit was pressed in", () => {
     ["a title", () => store().setCommitTitle("Next")],
     ["a description", () => store().setCommitBody("More notes")],
     ["co-authors", () => store().setCommitCoAuthors([bob])],
+    // Through the store: the options menu is held while a commit runs.
+    ["a skip-hooks flag", () => store().setCommitSkipHooks(true)],
     ["a running generation", () => store().setGenerating(true)],
   ])("stays open over %s started since the press", async (_name, start) => {
     const { land } = await pressInDialog();

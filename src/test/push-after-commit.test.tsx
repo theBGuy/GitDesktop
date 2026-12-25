@@ -835,7 +835,8 @@ describe("a push that fails", () => {
       const run = await press(await mount());
       act(() => ui().setCommitTitle("The next one"));
       await run.land();
-      expect(events).toEqual([...COMMITTED, report]);
+      // A dialog that holds the next message stays open, so no "closed" here.
+      expect(events).toEqual(["success: Committed abc1234", report]);
       if (description !== undefined)
         expect(toast.error).toHaveBeenLastCalledWith(
           expect.anything(),

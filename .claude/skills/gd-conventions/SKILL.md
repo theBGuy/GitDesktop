@@ -1385,7 +1385,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   dismissal sits above it. The local submit matchers apply the exact-chord
   rule. Older handlers predate it and still break it (text-field Enter
   submits that act with Ctrl or Alt held, the mention list's Enter arm, the
-  Escape handlers of full-screen surfaces, the shortcut recorder).
+  Escape handlers of full-screen surfaces, the shortcut recorder). The image
+  view switcher takes its bare and Shift+arrows even when one is bound to an
+  enabled action, on purpose: Settings refuses to record those keys, and in a
+  dialog the check left the press doing nothing.
 - **Back/Forward history** — the recorder (the ui store subscriber at the
   end of `src/lib/stores/ui.ts`, whose rules are `recordNavigation` in
   `src/lib/stores/nav-history.ts`) observes committed location changes,

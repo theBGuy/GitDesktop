@@ -46,16 +46,18 @@ describe("the commit draft's skip-hooks flag", () => {
   it("turns off with the cleared draft and comes back with a restored one", () => {
     ui().setCommitSkipHooks(true);
     ui().clearCommitDraft();
+    const pending = ui().filePendingCommit(REPO, FEAT);
     expect(ui().commitSkipHooks).toBe(false);
     expect(ui().commitDrafts).toEqual({});
-    ui().restoreCommitDraft(draft(true), FEAT);
+    ui().restoreCommitDraft(draft(true), pending);
     expect(ui().commitSkipHooks).toBe(true);
     expect(ui().commitDrafts[FEAT]).toEqual(draft(true));
   });
 
   it("restores to its own branch after a switch, leaving the shown draft alone", () => {
+    const pending = ui().filePendingCommit(REPO, FEAT);
     ui().loadCommitDraft(MAIN);
-    ui().restoreCommitDraft(draft(true), FEAT);
+    ui().restoreCommitDraft(draft(true), pending);
     expect(ui().commitSkipHooks).toBe(false);
     ui().loadCommitDraft(FEAT);
     expect(ui().commitSkipHooks).toBe(true);
