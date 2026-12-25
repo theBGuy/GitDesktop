@@ -400,6 +400,34 @@ async fn a_half_removed_folder_with_a_link_is_made_whole() {
     }
 }
 
+/// No removal had begun there, so nobody was told of what git ignores.
+#[tokio::test]
+async fn a_resume_deletes_no_ignored_file_of_a_contained_folder() {
+    let inside = Contained::new().await;
+    let rig = &inside.rig;
+    for lets_go in [false, true] {
+        let (id, folder) = inside
+            .finished(async |folder| std::fs::write(folder.join("x.log"), "x\n").unwrap())
+            .await;
+        let at = |name: &str| Path::new(&folder.path).join(name);
+        std::fs::remove_file(at("a.txt")).unwrap();
+        if lets_go {
+            std::fs::remove_dir_all(Path::new(&rig.repo).join(".git/worktrees")).unwrap();
+            let refused = why(rig.manager.resume(&id).await);
+            assert!(refused.ends_with("then try again.\nx.log"), "{refused}");
+            assert!(!at("a.txt").exists());
+        } else {
+            std::fs::remove_file(at(".git")).unwrap();
+            rig.manager.resume(&id).await.unwrap();
+            assert!(at("a.txt").exists());
+        }
+        assert!(at("x.log").exists() && at(".husky/pre-commit").exists());
+        assert_eq!(rig.logged(&id).record.removing_since, None);
+        inside.ran_nothing("a resume");
+        rig.manager.discard(&id, None, None).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn copies_side_chats_and_other_agents_are_contained_too() {
     let inside = Contained::new().await;

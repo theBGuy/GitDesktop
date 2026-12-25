@@ -54,6 +54,13 @@ impl Act {
             Self::Resume => "resuming",
         }
     }
+
+    fn mark(self) -> RemovingBy {
+        match self {
+            Self::Keep => RemovingBy::Keep,
+            Self::Resume => RemovingBy::Resume,
+        }
+    }
 }
 
 /// What a discard did with a session's worktree. The TS mirror is `DiscardOutcome` in
@@ -542,6 +549,7 @@ impl<O: Outside> Manager<O> {
         self.others_leave(summary).await?;
         let handle = self.handle(id).await?;
         let lent = handle.lend(true).await?;
+        let was_adrift = rest::is_adrift(&summary.workspace.path);
         let result = match self.nobody_came(summary).await {
             Ok(()) => {
                 self.free_worktree(&handle, &lent, squash, told.as_ref())
@@ -551,7 +559,7 @@ impl<O: Outside> Manager<O> {
         };
         let patch = SessionPatch {
             kept: result.is_ok().then_some(true),
-            ..self.settled(&lent.record, &result).await
+            ..self.way_out(&lent.record, was_adrift, &result).await
         };
         self.give_back(&handle, id, patch).await?;
         if result.is_ok() && lent.record.imported_from.is_some() {
@@ -591,11 +599,7 @@ impl<O: Outside> Manager<O> {
         } = &record.workspace;
         self.has_branch(record).await?;
         if self.is_a_rest(record, Act::Keep).await? {
-            // The mark that is there covers this too.
-            if record.removing_since.is_none() {
-                self.begins(handle, record, RemovingBy::Keep).await?;
-            }
-            return self.clear(record, Act::Keep, told).await;
+            return self.clear(handle, record, Act::Keep, told).await;
         }
         if Path::new(path).is_dir() {
             if record.isolation == Isolation::Container {
@@ -665,7 +669,7 @@ impl<O: Outside> Manager<O> {
         };
         if self.is_a_rest(&marked, Act::Keep).await? {
             // Compared above, before anything of it went.
-            return self.clear(&marked, Act::Keep, None).await;
+            return self.clear(handle, &marked, Act::Keep, None).await;
         }
         nothing_is_lost(path, branch, false).await?;
         Err(error)
@@ -700,11 +704,51 @@ impl<O: Outside> Manager<O> {
     ) -> AppResult<()> {
         let patch = SessionPatch {
             kept: record.kept.then_some(false),
+            ..self.mark(by)
+        };
+        self.note(handle, &record.id, patch, None).await
+    }
+
+    fn mark(&self, by: RemovingBy) -> SessionPatch {
+        SessionPatch {
             removing_since: Some(Some(self.host().now_ms())),
             removing_by: Some(Some(by)),
             ..SessionPatch::default()
+        }
+    }
+
+    /// The mark for a session whose Keep, Resume or Discard failed over a folder that `was_adrift`,
+    /// if it has none: git may work in there again although files are missing, and the next turn
+    /// would commit them as deleted. Under that of a Keep a Resume would delete ignored files
+    /// unseen.
+    async fn left_half_gone(
+        &self,
+        before: &SessionRecord,
+        was_adrift: bool,
+    ) -> Option<SessionPatch> {
+        if !was_adrift || before.kept || before.removing_since.is_some() {
+            return None;
+        }
+        // No git works in one that still is, so no turn starts there. It can be another folder in
+        // the worktree's place, which a mark would make the session's for a Discard.
+        if rest::is_adrift(&before.workspace.path) {
+            return None;
+        }
+        // The row can lag behind the log, which says what this very call marked.
+        let dir = self.dir(&before.id);
+        let logged = blocking(move || reread(&dir, 0)).await.ok().flatten();
+        if logged.is_some_and(|read| read.session.record.removing_since.is_some()) {
+            return None;
+        }
+        let folder = folder_of(before);
+        let is_partly = async {
+            let is_linked = is_the_sessions(folder, false).await?
+                && is_a_worktree(folder.repo_path, folder.path).await?;
+            Ok::<_, AppError>(is_linked && matches!(rest_of(folder).await?, Rest::Partly { .. }))
         };
-        self.note(handle, &record.id, patch, None).await
+        // In doubt it is.
+        let is_partly = Box::pin(is_partly).await.unwrap_or(true);
+        is_partly.then(|| self.mark(RemovingBy::Resume))
     }
 
     /// Whether a session's folder is only the rest of one, with nothing in it that is anybody's:
@@ -733,16 +777,32 @@ impl<O: Outside> Manager<O> {
             Rest::Partly { edits } => {
                 let verb = act.verb();
                 let on = refuse_off_session_branch(folder.path, folder.branch, verb).await;
-                if edits.is_empty() && on.is_ok() {
-                    return Ok(true);
+                let is_nobodys = edits.is_empty() && on.is_ok();
+                let is_marked = record.removing_since.is_some();
+                // One that fails is needed only where the missing files can't be put back.
+                let mut looked = Ok(Ignored::default());
+                if is_nobodys && is_marked {
+                    looked = untold(record, act).await;
+                    if looked.as_ref().is_ok_and(|left| left.names.is_empty()) {
+                        return Ok(true);
+                    }
                 }
-                // Somebody works in it, so it becomes a folder like any other again: whoever
-                // commits in a half removed one deletes the missing files from the branch.
+                // Somebody works in it, or no removal had begun, so it becomes a folder like any
+                // other again: whoever commits in a half removed one deletes the missing files
+                // from the branch.
                 let put_back = rest::put_back(self.host().state(), folder).await;
                 if put_back.is_ok() && rest_of(folder).await? == Rest::Whole {
                     return Ok(false);
                 }
                 on?;
+                if is_nobodys && !is_marked {
+                    looked = untold(record, act).await;
+                }
+                let ignored = looked?;
+                if !ignored.names.is_empty() {
+                    let failed = put_back.err();
+                    return Err(resuming_would_delete(folder.path, &ignored, failed));
+                }
                 (edits, put_back)
             }
         };
@@ -758,9 +818,10 @@ impl<O: Outside> Manager<O> {
     }
 
     /// Deletes the rest of a session's folder, and makes git forget the worktree. What came into
-    /// it since the last look stays. `told`: see `keep`.
+    /// it since the last look stays. `told`: see `keep`. A session without a mark gets one.
     pub(super) async fn clear(
         &self,
+        handle: &Handle,
         record: &SessionRecord,
         act: Act,
         told: Option<&Told>,
@@ -785,6 +846,17 @@ impl<O: Outside> Manager<O> {
                     return Err(ignored_left(left.names, told));
                 }
             }
+            if is_free {
+                let ignored = untold(record, act).await?;
+                if !ignored.names.is_empty() {
+                    return Err(resuming_would_delete(folder.path, &ignored, None));
+                }
+                // Last, since a refusal leaves everything there. Under a Resume's mark a file that
+                // was cut short counts as git's; the branch holds more of it than the folder.
+                if record.removing_since.is_none() {
+                    self.begins(handle, record, act.mark()).await?;
+                }
+            }
             match is_free {
                 true => contents.delete().await,
                 false => Err(rest::changed_meanwhile()),
@@ -806,6 +878,21 @@ impl<O: Outside> Manager<O> {
         )
         .await?;
         Ok(())
+    }
+
+    /// What becomes of the mark once a Keep or a Discard is over.
+    async fn way_out<T>(
+        &self,
+        before: &SessionRecord,
+        was_adrift: bool,
+        result: &AppResult<T>,
+    ) -> SessionPatch {
+        if result.is_err() {
+            if let Some(mark) = self.left_half_gone(before, was_adrift).await {
+                return mark;
+            }
+        }
+        self.settled(before, result).await
     }
 
     /// What becomes of the mark: gone after a removal that is done, or that git refused before
@@ -890,6 +977,7 @@ impl<O: Outside> Manager<O> {
             Some(away) => self.nobody_came(away.row()).await,
             None => Ok(()),
         };
+        let was_adrift = rest::is_adrift(path);
         let built = match came {
             Ok(()) => self.rebuild(&handle, &record).await,
             Err(refused) => Err(refused),
@@ -899,7 +987,10 @@ impl<O: Outside> Manager<O> {
                 kept: record.kept.then_some(false),
                 ..unmarked()
             },
-            Err(_) => SessionPatch::default(),
+            Err(_) => {
+                let half_gone = self.left_half_gone(&record, was_adrift).await;
+                half_gone.unwrap_or_default()
+            }
         };
         self.give_back(&handle, id, patch).await?;
         self.tell_of_hook(id, built?).await;
@@ -916,12 +1007,7 @@ impl<O: Outside> Manager<O> {
         }
         self.has_branch(record).await?;
         if self.is_a_rest(record, Act::Resume).await? {
-            // Under the mark that is there. The one of a build says that a file may be half
-            // written, which isn't true of what a removal left.
-            if !is_marked {
-                self.begins(handle, record, RemovingBy::Keep).await?;
-            }
-            self.clear(record, Act::Resume, None).await?;
+            self.clear(handle, record, Act::Resume, None).await?;
         } else if holds_something(path)? {
             return match is_marked || is_a_worktree(repo_path, path).await? {
                 true => Ok(None),
@@ -981,10 +1067,11 @@ impl<O: Outside> Manager<O> {
                     .stop_test_container(&record.workspace.path)
                     .await;
             }
+            let was_adrift = rest::is_adrift(&record.workspace.path);
             let removed = self.delete_worktree(&handle, record, told.as_ref()).await;
             if removed.is_err() {
                 self.give_back_sides(sides).await;
-                let patch = self.settled(record, &removed).await;
+                let patch = self.way_out(record, was_adrift, &removed).await;
                 self.give_back(&handle, id, patch).await?;
                 return removed.map(Some);
             }
@@ -1294,6 +1381,17 @@ async fn is_clean(workspace: &Workspace, isolation: Isolation) -> bool {
         && modules.is_ok_and(|modules| modules.is_empty())
 }
 
+/// The files git ignores that would go although the user was never told of them: a Resume asks
+/// about none, and only a Keep or a Discard that had begun did.
+async fn untold(record: &SessionRecord, act: Act) -> AppResult<Ignored> {
+    let had_begun = record.removing_since.is_some();
+    let was_told = had_begun && record.removing_by != Some(RemovingBy::Resume);
+    match act {
+        Act::Resume if !was_told => ignored::look_at_rest(folder_of(record), REMOVAL_WAITS).await,
+        _ => Ok(Ignored::default()),
+    }
+}
+
 async fn goes_as_told(record: &SessionRecord, told: &ToldGone) -> AppResult<()> {
     let mut is_so = true;
     if let Some(ignored) = &told.ignored {
@@ -1428,15 +1526,31 @@ fn would_go_with_the_rest(
     failed: Option<AppError>,
 ) -> AppError {
     let doing = act.doing();
-    let mut why = match files.len() {
+    let why = match files.len() {
         1 => format!("1 file in what is left of this session's folder ({folder}) isn't on its branch, and {doing} it would delete that file. Move it somewhere else, then try again."),
         many => format!("{many} files in what is left of this session's folder ({folder}) aren't on its branch, and {doing} it would delete them. Move them somewhere else, then try again."),
     };
-    for file in files.iter().take(NAMED) {
+    let named = &files[..files.len().min(NAMED)];
+    with_files(why, named, files.len() - named.len(), failed)
+}
+
+/// `failed`: see `would_go_with_the_rest`.
+fn resuming_would_delete(folder: &str, left: &Ignored, failed: Option<AppError>) -> AppError {
+    let why = format!("What is left of this session's folder ({folder}) holds files that Git ignores. They aren't on its branch, and resuming it would delete them. Move them somewhere else, then try again.");
+    with_files(why, &left.names, left.more, failed)
+}
+
+fn with_files(
+    mut why: String,
+    named: &[String],
+    more: usize,
+    failed: Option<AppError>,
+) -> AppError {
+    for file in named {
         why += &format!("\n{file}");
     }
-    if files.len() > NAMED {
-        why += &format!("\nand {} more", files.len() - NAMED);
+    if more > 0 {
+        why += &format!("\nand {more} more");
     }
     if let Some(failed) = failed {
         why += &format!("\nGitDesktop couldn't put the missing files back: {failed}");

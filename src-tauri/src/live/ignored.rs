@@ -18,12 +18,14 @@ use sha2::{Digest, Sha256};
 
 use super::checkpoint::{fields, looked_everywhere, not_linked, raw_git, NO_HOOKS, SEES_ALL};
 use super::names;
-use super::rest::{holds_something, is_the_sessions, links_of, verbatim, Folder};
+use super::rest::{
+    holds_something, is_a_worktree, is_the_sessions, links_of, on_its_branch, verbatim, Folder,
+};
 use crate::error::{AppError, AppResult};
 use crate::git::container_worktree::is_container;
 use crate::git::nested_git::has_git_folder;
 use crate::git::ops::resolve_git_admin_dir;
-use crate::git::runner::run_git_raw_input;
+use crate::git::runner::{run_git_raw_input, GitOutput};
 
 /// The TS mirror is `IgnoredFiles` in `src/features/agent/api.ts`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -209,6 +211,44 @@ pub(crate) async fn look(
     looked.unwrap_or_else(|_| Err(took_too_long()))
 }
 
+/// The same of a session's folder with files missing, where nobody was told of anything. Git may
+/// not be able to work in it, and the rules of a missing `.gitignore` still count.
+pub(crate) async fn look_at_rest(folder: Folder<'_>, limit: Duration) -> AppResult<Ignored> {
+    let looking = Box::pin(look_in_rest(folder, limit));
+    let looked = tokio::time::timeout(limit, looking).await;
+    looked.unwrap_or_else(|_| Err(took_too_long()))
+}
+
+async fn look_in_rest(folder: Folder<'_>, limit: Duration) -> AppResult<Ignored> {
+    let (path, until) = (folder.path, Instant::now() + limit);
+    if !holds_something(path)? {
+        return Ok(Ignored::default());
+    }
+    let is_a_worktree = is_a_worktree(folder.repo_path, path).await?;
+    let aside = tempfile::tempdir()?;
+    let index = aside.path().join("index");
+    let (git, _) = on_its_branch(folder, is_a_worktree, &index).await?;
+    let lacks_rules = git.keep_missing_rules().await?;
+    let names = fields(&git.out(&LIST).await?);
+    let shared = shared_folders(&names);
+    let asked = any_files_in(&shared);
+    let whole = match asked.is_empty() {
+        true => HashSet::new(),
+        false => {
+            // Git finds the rules of a missing file only in the index. Over a tracked file it can
+            // say no then, and more is named.
+            let with_index = ["check-ignore", "-z", "--stdin"];
+            let ask = if lacks_rules { &with_index[..] } else { &ASK };
+            whole_of(shared, git.run_with(ask, &asked).await?)?
+        }
+    };
+    let mut found = Listed { names, whole };
+    if !is_container(path) {
+        add_modules(path, git.links().await?, &mut found, limit).await?;
+    }
+    missed_of(folder, found, until).await
+}
+
 fn took_too_long() -> AppError {
     AppError::Command(
         "Looking through this session's folder for files git ignores took too long.".into(),
@@ -227,17 +267,32 @@ async fn look_for(folder: Folder<'_>, was_begun: bool, limit: Duration) -> AppRe
     }
     let mut found = listed_in(path, limit).await?;
     if !is_container(path) {
-        for link in links_of(path).await? {
-            let module = Path::new(path).join(&link);
-            if has_git_folder(&module) {
-                let inside = listed_in(&module.to_string_lossy(), limit).await?;
-                let here = |name: String| format!("{link}/{name}");
-                found.names.extend(inside.names.into_iter().map(here));
-                found.whole.extend(inside.whole.into_iter().map(here));
-            }
+        add_modules(path, links_of(path).await?, &mut found, limit).await?;
+    }
+    missed_of(folder, found, until).await
+}
+
+/// Adds what git ignores in those of the submodules at `links` that it can look into.
+async fn add_modules(
+    path: &str,
+    links: Vec<String>,
+    found: &mut Listed,
+    limit: Duration,
+) -> AppResult<()> {
+    for link in links {
+        let module = Path::new(path).join(&link);
+        if has_git_folder(&module) {
+            let inside = listed_in(&module.to_string_lossy(), limit).await?;
+            let here = |name: String| format!("{link}/{name}");
+            found.names.extend(inside.names.into_iter().map(here));
+            found.whole.extend(inside.whole.into_iter().map(here));
         }
     }
-    let (root, repository) = (PathBuf::from(path), PathBuf::from(folder.repo_path));
+    Ok(())
+}
+
+async fn missed_of(folder: Folder<'_>, found: Listed, until: Instant) -> AppResult<Ignored> {
+    let (root, repository) = (PathBuf::from(folder.path), PathBuf::from(folder.repo_path));
     let looking = move || missed(&root, &repository, found, until);
     let missed = tokio::task::spawn_blocking(looking).await;
     let missed = missed.map_err(|e| AppError::Command(e.to_string()))??;
@@ -271,31 +326,45 @@ struct Listed {
     whole: HashSet<String>,
 }
 
+const LIST: [&str; 6] = [
+    "ls-files",
+    "--others",
+    "--ignored",
+    "--exclude-standard",
+    "--directory",
+    "-z",
+];
+
 async fn listed_in(folder: &str, limit: Duration) -> AppResult<Listed> {
-    let list = [
-        "ls-files",
-        "--others",
-        "--ignored",
-        "--exclude-standard",
-        "--directory",
-        "-z",
-    ];
-    let args = [&NO_HOOKS[..], &SEES_ALL, &list].concat();
+    let args = [&NO_HOOKS[..], &SEES_ALL, &LIST].concat();
     let out = raw_git(folder, &args, &[], limit).await?;
     looked_everywhere(folder, &out, true, links_of(folder)).await?;
     let names = fields(&out.stdout);
-    // Thousands of files can be in one of them.
-    let shared: BTreeSet<&str> = names
-        .iter()
-        .filter_map(|name| shared_folder(name))
-        .collect();
-    let whole = ignored_whole(folder, shared, limit).await?;
+    let whole = ignored_whole(folder, shared_folders(&names), limit).await?;
     Ok(Listed { names, whole })
+}
+
+/// Each once: thousands of files can be in one of them.
+fn shared_folders(names: &[String]) -> BTreeSet<&str> {
+    let folders = names.iter().filter_map(|name| shared_folder(name));
+    folders.collect()
 }
 
 /// Files that aren't there. A rule for some names only can match one of them (`bin/git*`), so
 /// they are unlike each other, and only what ignores them all ignores a file of any name.
 const ANY_FILES: [&str; 3] = ["gitdesktop-looks-here", "Q7.zz", "_0"];
+
+fn in_it(folder: &str) -> [String; 3] {
+    ANY_FILES.map(|name| format!("{folder}{name}"))
+}
+
+/// The input for `ASK`.
+fn any_files_in(folders: &BTreeSet<&str>) -> String {
+    let asked = folders.iter().flat_map(|folder| in_it(folder));
+    asked.map(|file| file + "\0").collect()
+}
+
+const ASK: [&str; 4] = ["check-ignore", "--no-index", "-z", "--stdin"];
 
 /// Those of `folders` in which git ignores `ANY_FILES`. A folder's own name says less: a rule can
 /// be for it while another takes a part of it back in, and `bin/*/` matches `bin/` but no file in
@@ -305,15 +374,17 @@ async fn ignored_whole(
     folders: BTreeSet<&str>,
     limit: Duration,
 ) -> AppResult<HashSet<String>> {
-    let in_it = |folder: &str| ANY_FILES.map(|name| format!("{folder}{name}"));
-    let asked = folders.iter().flat_map(|folder| in_it(folder));
-    let asked: String = asked.map(|file| file + "\0").collect();
+    let asked = any_files_in(&folders);
     if asked.is_empty() {
         return Ok(HashSet::new());
     }
-    let ask = ["check-ignore", "--no-index", "-z", "--stdin"];
-    let ask = [&NO_HOOKS[..], &ask].concat();
+    let ask = [&NO_HOOKS[..], &ASK].concat();
     let out = run_git_raw_input(Some(folder), &ask, Some(&asked), limit).await?;
+    whole_of(folders, out)
+}
+
+/// `out` = git's answer to `any_files_in` them.
+fn whole_of(folders: BTreeSet<&str>, out: GitOutput) -> AppResult<HashSet<String>> {
     match out.code {
         // 1 = none of them is.
         0 | 1 => {
@@ -854,6 +925,99 @@ mod tests {
         let looked = rig.look(TEST_GIT_HANG_GUARD).await.unwrap();
         assert_eq!((looked.names.len(), looked.more), (20, 5));
         assert_eq!(looked.names[0], "10.local");
+    }
+
+    impl Rig {
+        async fn names_at_rest(&self) -> Vec<String> {
+            let folder = Folder {
+                repo_path: &self.repo.to_string_lossy(),
+                path: &self.wt.to_string_lossy(),
+                branch: BRANCH,
+                was_built: false,
+            };
+            let looked = look_at_rest(folder, TEST_GIT_HANG_GUARD).await.unwrap();
+            assert_eq!(looked.more, 0);
+            looked.names
+        }
+
+        /// Git no longer lists the worktree.
+        fn unlist(&self) {
+            std::fs::remove_dir_all(self.repo.join(".git/worktrees/s1")).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_look_at_a_rest_leaves_out_the_same() {
+        for lets_go in [false, true] {
+            for lacks_rules in [false, true] {
+                let rig = Rig::new("node_modules\n*.local\nbuild/\n.env\n").await;
+                for name in ["node_modules/a/i.js", "part/build/deep/x.local"] {
+                    write(&rig.wt, name, "1");
+                }
+                for at in [&rig.wt, &rig.repo] {
+                    write(at, ".env", "KEY=1");
+                }
+                assert_eq!(rig.names().await, [""; 0]);
+                if lets_go {
+                    rig.unlist();
+                }
+                if lacks_rules {
+                    std::fs::remove_file(rig.wt.join(".gitignore")).unwrap();
+                }
+                let left = format!("let go {lets_go}, without its rules {lacks_rules}");
+                assert_eq!(rig.names_at_rest().await, [""; 0], "{left}");
+                write(&rig.wt, ".env", "KEY=2");
+                write(&rig.wt, "part/my notes.local", "1");
+                let named = [".env", "part/my notes.local"];
+                assert_eq!(rig.names_at_rest().await, named, "{left}");
+            }
+        }
+    }
+
+    /// A rule that only this worktree knows. With git's place given it would be unknown.
+    #[tokio::test]
+    async fn a_look_at_a_rest_goes_by_the_worktrees_own_settings() {
+        let rig = Rig::new("*.log\n").await;
+        let rules = rig.repo.parent().unwrap().join("rules");
+        std::fs::write(&rules, "*.own\n").unwrap();
+        git(&rig.repo, &["config", "extensions.worktreeConfig", "true"]).await;
+        let rules = rules.to_string_lossy().replace('\\', "/");
+        let own = ["config", "--worktree", "core.excludesFile", &rules];
+        git(&rig.wt, &own).await;
+        write(&rig.wt, "x.own", "1");
+        assert_eq!(rig.names_at_rest().await, ["x.own"]);
+    }
+
+    #[tokio::test]
+    async fn a_look_at_a_rest_goes_into_submodules_too() {
+        let rig = Rig::new("*.local\n").await;
+        let module = rig.repo.parent().unwrap().join("module");
+        repository(&module, "*.local\n").await;
+        let module = module.to_string_lossy().into_owned();
+        let local = ["-c", "protocol.file.allow=always"];
+        let add = [&local[..], &["submodule", "add", "-q", &module, "sub"]].concat();
+        git(&rig.wt, &add).await;
+        git(&rig.wt, &["commit", "-qm", "sub"]).await;
+        std::fs::remove_file(rig.wt.join("part/tracked")).unwrap();
+        write(&rig.wt, "sub/part/draft.local", "1");
+        assert_eq!(rig.names_at_rest().await, ["sub/part/draft.local"]);
+    }
+
+    #[tokio::test]
+    async fn a_look_at_a_rest_that_cannot_end_is_an_error() {
+        let rig = Rig::new("*.local\n").await;
+        write(&rig.wt, "draft.local", "1");
+        rig.unlist();
+        let (repo, wt) = (rig.repo.to_string_lossy(), rig.wt.to_string_lossy());
+        let folder = |branch| Folder {
+            repo_path: &repo,
+            path: &wt,
+            branch,
+            was_built: false,
+        };
+        assert!(look_at_rest(folder(BRANCH), Duration::ZERO).await.is_err());
+        let gone = look_at_rest(folder("gone"), TEST_GIT_HANG_GUARD).await;
+        assert!(gone.is_err());
     }
 
     /// An empty answer would say that nothing goes.

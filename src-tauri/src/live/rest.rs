@@ -485,7 +485,7 @@ pub(crate) async fn rest_of(folder: Folder<'_>) -> AppResult<Rest> {
 }
 
 /// Git on a folder through an index that isn't the worktree's own. No hook runs.
-struct Git<'a> {
+pub(super) struct Git<'a> {
     folder: &'a str,
     index: &'a str,
     /// Where git's own files are, for a folder that doesn't say.
@@ -519,8 +519,14 @@ impl<'a> Git<'a> {
         raw_git(self.folder, &self.argv(args), &envs, LIMIT).await
     }
 
+    pub(super) async fn run_with(&self, args: &[&str], input: &str) -> AppResult<GitOutput> {
+        let envs = [("GIT_INDEX_FILE", self.index)];
+        let (folder, args) = (Some(self.folder), self.argv(args));
+        run_git_raw_input_env(folder, &args, Some(input), &envs, LIMIT).await
+    }
+
     /// Of a git that must have looked everywhere.
-    async fn out(&self, args: &[&str]) -> AppResult<Vec<u8>> {
+    pub(super) async fn out(&self, args: &[&str]) -> AppResult<Vec<u8>> {
         let mut out = self.run(args).await?;
         if !looked_everywhere(self.folder, &out, false, self.links()).await? {
             out = self.run(args).await?;
@@ -553,8 +559,9 @@ impl<'a> Git<'a> {
     }
 
     /// Git takes the rules of a `.gitignore` that isn't there from the index when it is told not
-    /// to look for the file. Without them all that it hid reads as new. A failure errs that way.
-    async fn keep_rules(&self, missing: &[String]) {
+    /// to look for the file. Without them all that it hid reads as new, and none of it as ignored.
+    /// The answer = whether there are any such rules.
+    async fn keep_rules(&self, missing: &[String]) -> AppResult<bool> {
         let is_rules = |name: &&String| name.rsplit('/').next() == Some(".gitignore");
         let rules: Vec<&str> = missing
             .iter()
@@ -562,16 +569,28 @@ impl<'a> Git<'a> {
             .map(String::as_str)
             .collect();
         if rules.is_empty() {
-            return;
+            return Ok(false);
         }
-        let absent = self.argv(&["update-index", "-z", "--skip-worktree", "--stdin"]);
-        let (folder, names) = (Some(self.folder), format!("{}\0", rules.join("\0")));
-        let envs = [("GIT_INDEX_FILE", self.index)];
-        let _ = run_git_raw_input_env(folder, &absent, Some(&names), &envs, LIMIT).await;
+        let absent = ["update-index", "-z", "--skip-worktree", "--stdin"];
+        let names = format!("{}\0", rules.join("\0"));
+        let out = self.run_with(&absent, &names).await?;
+        match out.code {
+            0 => Ok(true),
+            code => Err(AppError::Git {
+                code,
+                stderr: out.full_failure_text(),
+            }),
+        }
+    }
+
+    /// The same of whichever are missing, for which the index needs no refresh.
+    pub(super) async fn keep_missing_rules(&self) -> AppResult<bool> {
+        let missing = fields(&self.out(&["ls-files", "--deleted", "-z"]).await?);
+        self.keep_rules(&missing).await
     }
 
     /// The submodules' paths.
-    async fn links(&self) -> AppResult<Vec<String>> {
+    pub(super) async fn links(&self) -> AppResult<Vec<String>> {
         let all = fields(&self.run(&["ls-files", "--stage", "-z"]).await?.stdout);
         let links = all.iter().filter_map(|one| {
             let (_, name) = one.strip_prefix(LINK_MODE)?.split_once('\t')?;
@@ -604,7 +623,8 @@ async fn in_a_worktree(
         git.out(&["read-tree", "HEAD"]).await?;
     }
     let (missing, _) = git.differing().await?;
-    git.keep_rules(&missing).await;
+    // Where it fails more reads as new.
+    let _ = git.keep_rules(&missing).await;
     let links = git.links().await?;
     let is_gone = |link: &String| {
         let module = Path::new(folder.path).join(link);
@@ -672,27 +692,41 @@ pub(super) async fn links_of(path: &str) -> AppResult<Vec<String>> {
     Git::new(path, &index, Vec::new())?.links().await
 }
 
-/// The files of a folder git can't work in that its branch doesn't hold as they are.
-async fn against_the_branch(folder: Folder<'_>) -> AppResult<Vec<String>> {
-    let common = git_common_dir(folder.repo_path).await?;
-    // Beside the index git makes a lock, so it gets a folder of its own.
-    let aside = tempfile::tempdir()?;
-    let index = aside.path().join("index");
-    let place = vec![
-        format!("--git-dir={common}"),
-        format!("--work-tree={}", folder.path),
-    ];
-    let git = Git::new(folder.path, &index, place)?;
+/// Git on a session's folder with the files of its branch as the index, and the branch's tip.
+/// `is_a_worktree` = git can work in the folder, so its own settings count. Beside `index`,
+/// which this makes, git makes a lock, so it needs a folder of its own.
+pub(super) async fn on_its_branch<'a>(
+    folder: Folder<'a>,
+    is_a_worktree: bool,
+    index: &'a Path,
+) -> AppResult<(Git<'a>, String)> {
+    let place = match is_a_worktree {
+        true => Vec::new(),
+        false => vec![
+            format!("--git-dir={}", git_common_dir(folder.repo_path).await?),
+            format!("--work-tree={}", folder.path),
+        ],
+    };
+    let git = Git::new(folder.path, index, place)?;
     let tip = exact_branch_tip(folder.repo_path, folder.branch).await?;
     let tip = tip.ok_or_else(|| command("This session's branch is gone.".into()))?;
     git.out(&["read-tree", &tip]).await?;
+    Ok((git, tip))
+}
+
+/// The files of a folder git can't work in that its branch doesn't hold as they are.
+async fn against_the_branch(folder: Folder<'_>) -> AppResult<Vec<String>> {
+    let aside = tempfile::tempdir()?;
+    let index = aside.path().join("index");
+    let (git, tip) = on_its_branch(folder, false, &index).await?;
     // The index knows no file's time yet, and `diff-files` takes such a file for changed.
     let refresh = ["update-index", "-q", "--refresh", "--ignore-submodules"];
     let envs = [("GIT_INDEX_FILE", git.index)];
     crate::git::runner::run_git_raw_env(Some(folder.path), &git.argv(&refresh), &envs, LIMIT)
         .await?;
     let (missing, changed) = git.differing().await?;
-    git.keep_rules(&missing).await;
+    // Where it fails more reads as new.
+    let _ = git.keep_rules(&missing).await;
     let mut edits = Vec::new();
     for name in changed {
         if !(folder.was_built && git.is_begun(&tip, &name).await) {

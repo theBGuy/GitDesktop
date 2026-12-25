@@ -205,6 +205,36 @@ async fn keep_and_resume_take_no_other_folder_either() {
     assert!(mine.exists() && rig.logged(&id).record.removing_since.is_none());
 }
 
+/// Nobody can say then whose the folder is. With a mark it would read as the rest of the
+/// session's, and a Discard would delete it.
+#[tokio::test]
+async fn a_folder_in_the_worktrees_place_gets_no_mark_when_git_fails() {
+    let rig = Rig::new().await.watched().await;
+    let config = Path::new(&rig.repo).join(".git/config");
+    let works = std::fs::read(&config).unwrap();
+    for act in ["keep", "resume", "discard"] {
+        let (id, _) = rig.finished(json!({}), "b.txt").await;
+        let folder = own_folder(&rig, &id).await;
+        let to = moved(&rig, &folder).await;
+        let mine = makes(&rig, There::Folder, &folder, &to).await;
+        std::fs::write(&config, "[broken\n").unwrap();
+        let failed = match act {
+            "keep" => rig.manager.keep(&id, false, None).await,
+            "resume" => rig.manager.resume(&id).await,
+            _ => rig.manager.discard(&id, None, None).await.map(|_| ()),
+        };
+        std::fs::write(&config, &works).unwrap();
+        let failed = why(failed);
+        assert!(failed.contains("config"), "{act}: {failed}");
+        let mark = rig.logged(&id).record.removing_by;
+
+        let outcome = rig.manager.discard(&id, None, None).await.unwrap();
+        assert!(mine.exists(), "deleted after a {act}, marked {mark:?}");
+        assert_eq!(outcome, stayed(&folder, BranchCleanup::SparedUnreadable));
+        assert_eq!(mark, None, "{act}");
+    }
+}
+
 #[tokio::test]
 async fn ignored_files_are_named_as_long_as_the_folder_is_there() {
     let rig = Rig::new().await.watched().await;
