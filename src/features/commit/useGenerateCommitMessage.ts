@@ -49,6 +49,8 @@ export function useGenerateCommitMessage(repoPath: string) {
   const generating = useUiStore((s) => s.generating);
 
   const generate = useCallback(async () => {
+    // Read at the press: a button that is animating out can still take a second one.
+    if (useUiStore.getState().generating) return;
     // The key is captured at start and re-checked at every write: setDraftFields
     // mirrors into commitDrafts under the LIVE key, so a moved key means the user
     // switched repo or branch — drop the remaining writes and abort the stream.

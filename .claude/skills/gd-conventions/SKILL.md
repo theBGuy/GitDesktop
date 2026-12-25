@@ -297,7 +297,8 @@ undo) share their wording through `src/features/history/commit-confirms.ts`: a
 new route to one of those ops imports the existing prompt, never re-spells it.
 Staging-over-conflict-markers prompts likewise live in
 `src/features/repository/conflict-confirms.ts`: the generic stage gate and
-Mark resolved both build theirs there.
+Mark resolved both build theirs there, and so does Continue's question before
+it skips a cherry-pick.
 A prompt asked from a closing Menu/Popover/ContextMenu item awaits
 `useCloseSettled`'s `waitClosed()`
 (`src/features/repository/publish-confirm.tsx`, its `onOpenChangeComplete`
@@ -597,6 +598,9 @@ chords).
 - Caught errors surface via `toastError` (`src/lib/toast.ts`), or `errorMessage`
   (`src/lib/tauri/invoke.ts`) where a toast is wrong (a terminal buffer) — never
   `String(e)`: `invoke` rejects a PLAIN AppError, stringified "[object Object]".
+  A run the user may have left behind in another repository fails through
+  `toastErrorFrom` (`src/lib/origin-toast.ts`), which names that repository; its
+  success line appends `landedIn(repo).away`.
 - External links open through `openExternalUrl`
   (`src/lib/open-external-url.ts`), never the opener plugin directly. A link
   that can't be opened raises the shared failure toast (`toastOpenLinkFailed`
@@ -2234,10 +2238,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   builds). Deletion pushes and cancel are reasoned exclusions. Some arms also
   hand it `prChecksRecheck` (`queries/pr-actions.ts`), so the PR's checks
   rollup and the list's CI badges are re-read with the run lists. Create, the
-  merge-resolve push (`useMergeRemotePr`), update-branch (on accept and on the
-  head move), reopen and merge name their PR; the finish-resolve push
-  (`useFinishRemotePrResolve`) covers every PR in its lens. A plain push,
-  re-run, re-run job, play job and approve name no PR and cover both lenses.
+  two resolve pushes (`useMergeRemotePr`, `useFinishRemotePrResolve`),
+  update-branch (on accept and on the head move), reopen and merge name their
+  PR. A plain push, re-run, re-run job, play job and approve name no PR and
+  cover both lenses.
   A remote rename hands none: the name it pushes has no PR yet.
   Merge hands them because a Bitbucket fast-forward puts the PR's head sha on
   the base, and Bitbucket's checks read that sha's statuses; for any other
@@ -3518,18 +3522,21 @@ one grep away on the named symbol. Grows via Conventions-sync.
   their gates and commit and again immediately before the branch moves, and
   both of those gate the move: `LostOrUnknown` stops with the branch unmoved,
   and so does `Closed` unless the branch already holds the commit, when the
-  finish carries on as landed. The merge finish renews once more before it
-  removes its worktree and does not act on the answer (the base already
-  moved). The update finish settles done first and removes its worktree
-  with no renewal. The merge abort renews before its removal and that
-  renewal gates it: `LostOrUnknown` releases the claim and refuses with
-  nothing removed, and `Closed` goes on unclaimed. The update discard, the
-  abandoned-entry sweep and a merge finish or abort that holds no claim
-  close through the conditional close (`oplog::close_unfinished` /
-  `finish_if_unfinished`), which refuses over a live claim. The claim is a
-  lease (`FINISH_CLAIM_TTL`, 120 s): a liveness bound, not mutual exclusion.
-  While holders keep running, two windows or processes never both move a
-  branch for one entry, and a crashed holder blocks for at most the limit.
+  finish carries on as landed. Both finishes also renew the claim (at once,
+  then every 40 s, `holding_claim`) while their commit runs and while they look
+  for unsaved work, so neither a slow hook nor a slow filter lapses it; those
+  answers gate nothing. The merge finish renews once more before it removes its
+  worktree and does not act on the answer (the base already moved). The update
+  finish settles done first and removes its worktree with no renewal. The merge
+  abort renews before its removal and that renewal gates it: `LostOrUnknown`
+  releases the claim and refuses with nothing removed, and `Closed` goes on
+  unclaimed. The update discard, the abandoned-entry sweep and a merge finish
+  or abort that holds no claim close through the conditional close
+  (`oplog::close_unfinished` / `finish_if_unfinished`), which refuses over a
+  live claim. The claim is a lease (`FINISH_CLAIM_TTL`, 120 s): a liveness
+  bound, not mutual exclusion. While holders keep running, two windows or
+  processes never both move a branch for one entry, and a crashed holder
+  blocks for at most the limit.
   It does not cover a holder stopped for longer than the limit that then
   resumes (process suspension), a wall-clock jump, or a journal lock that
   could not be acquired (`store_lock` fails open). A merge finish that holds
@@ -3546,6 +3553,29 @@ one grep away on the named symbol. Grows via Conventions-sync.
   provably holds the commit: the update discard's landed-under-claim done
   write, and a finish's (merge or update) done write when its settle fails.
   `reconcile` closes only `pending` entries and reads no claim.
+- **A hosted pull request's resolve worktree is held in process:** its finish
+  and its discard have no journal entry to claim, and every checkout of the
+  repository finds the same worktree. Both take `AppState::hold_resolve` (keyed
+  by the worktree in any spelling, released on drop) before they touch it; a new
+  command that commits a resolution in one or discards one takes it too. The
+  merge that makes the worktree and the sweep of leftover ones take none: neither
+  can lose resolved work, only an automatic merge the user retries. The view's
+  own hold (`finish-resolve`) is keyed by checkout path, so it can't see another
+  checkout's finish.
+- **A run that can make a commit waits for the user's hooks:** every such
+  `git commit`, `cherry-pick` and `revert` run takes `WORKTREE_OP_TIMEOUT`.
+  `cherry-pick --skip` is one, since it replays the rest of its sequence, and
+  so is an amend under `--no-verify` or `core.hooksPath`, which can still run a
+  hook. The commit after an agent session's turn (`live/checkpoint.rs`) isn't:
+  it runs with every hook off, on `DEFAULT_TIMEOUT`.
+  `every_commit_run_takes_the_worktree_budget` (git/ops.rs) pins each run. A
+  timed-out one is reported as landed only through `or_landed`
+  (git/commit.rs), which needs proof that HEAD is that run's commit, or, for a
+  local pull request's Rebase and merge, through `settle_timed_out_replay`
+  (git/ops.rs), which matches each new commit to its pick, in order, by author
+  and author date, and past the first pick needs `CHERRY_PICK_HEAD` to name the
+  last one, since a hook's own commit can pass for a pick; any doubt stays the
+  timeout.
 - **Test code runs git on `TEST_GIT_HANG_GUARD`** (`git/runner.rs`, test
   builds only): fixture helpers and direct calls to the plain spawn runners
   (`PLAIN_GIT_RUNNERS` in check L's script) in tests pass it, never

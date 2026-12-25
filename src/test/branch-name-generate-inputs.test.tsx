@@ -27,6 +27,7 @@ import { EMPTY_BRANCH_RULES } from "@/lib/branch-rules/types";
 import {
   gitBranchAhead,
   gitBranches,
+  gitCreateBranch,
   gitDefaultBranch,
   gitRemoteBranches,
   gitStagedDiff,
@@ -48,6 +49,7 @@ vi.mock("@/lib/ai/client", async (importOriginal) => ({
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitBranches: vi.fn(),
+  gitCreateBranch: vi.fn(),
   gitStagedDiff: vi.fn(),
   gitBranchDiff: vi.fn(),
   gitBranchAhead: vi.fn(),
@@ -468,6 +470,57 @@ describe("create dialog: a name never lands after the host closes it or the repo
       );
     },
   );
+});
+
+// Control: report through toastError; red: the away row.
+it.each([
+  ["home", undefined],
+  ["away", "In repo"],
+])("a create that fails with the user %s notes %s", async (where, note) => {
+  useUiStore.setState({ repoPath: REPO });
+  vi.mocked(gitBranches).mockResolvedValue(BRANCHES);
+  vi.mocked(gitRemoteBranches).mockResolvedValue([]);
+  vi.mocked(gitDefaultBranch).mockResolvedValue("main");
+  vi.mocked(toast.error).mockClear();
+  const held = deferred<void>();
+  vi.mocked(gitCreateBranch).mockReturnValueOnce(held.promise);
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <CreateBranchDialog
+        repoPath={REPO}
+        open
+        onOpenChange={() => undefined}
+        rulesConfig={EMPTY_BRANCH_RULES}
+        aiEnabled={false}
+        aiConfigured={false}
+        hasChanges={false}
+        headExists
+        entries={[]}
+        allBranchNames={["main"]}
+        committedFallback={null}
+        committedStatus="ready"
+        committedRev={null}
+        currentName="main"
+        defaultName="main"
+        onOpenSettings={() => undefined}
+      />
+    </QueryClientProvider>,
+  );
+  const user = userEvent.setup();
+  await user.type(
+    await screen.findByRole("textbox", { name: "Branch name" }),
+    "topic",
+  );
+  await user.click(screen.getByRole("button", { name: "Create branch" }));
+  await waitFor(() => expect(gitCreateBranch).toHaveBeenCalled());
+  if (where === "away")
+    act(() => useUiStore.setState({ repoPath: "C:/other" }));
+  await act(async () => held.reject({ kind: "git", message: "boom" }));
+  await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(toast.error).mock.calls[0][1]?.description).toBe(note);
 });
 
 describe("create dialog: a committed-work name lands only while the base is HEAD", () => {

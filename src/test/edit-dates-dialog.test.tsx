@@ -430,7 +430,11 @@ describe("Edit dates dialog", () => {
     await waitFor(() => expect(gitAmendCommitDates).toHaveBeenCalled());
     useUiStore.setState({ repoPath: "/repo-b", selectedCommitHash: HASH });
     settle(NEW_HASH);
-    await waitFor(() => expect(toast.success).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledExactlyOnceWith(
+        `Dates changed in repo-a — ${HASH.slice(0, 7)} is now ${NEW_HASH.slice(0, 7)}`,
+      ),
+    );
     expect(onDatesChanged).not.toHaveBeenCalled();
     expect(useUiStore.getState().selectedCommitHash).toBe(HASH);
   });
@@ -474,6 +478,29 @@ describe("Edit dates dialog", () => {
     await waitFor(() => expect(gitAmendCommitDates).toHaveBeenCalled());
     expect(screen.getByTestId("open").textContent).toBe("true");
     expect(await authorField()).toHaveValue("2026-11-08 10:00:00 +01:00");
+  });
+
+  it("notes the repository of a change that fails after the switch", async () => {
+    let fail: (e: unknown) => void = () => undefined;
+    vi.mocked(gitAmendCommitDates).mockImplementation(
+      () =>
+        new Promise<string>((_, reject) => {
+          fail = reject;
+        }),
+    );
+    vi.mocked(toast.error).mockReset();
+    renderHost();
+    await retype(await authorField(), "2026-11-08 10:00:00 +01:00");
+    await userEvent.click(primary());
+    await waitFor(() => expect(gitAmendCommitDates).toHaveBeenCalled());
+    useUiStore.setState({ repoPath: "/repo-b" });
+    fail(new Error("refused"));
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        expect.objectContaining({ description: "In repo-a" }),
+      ),
+    );
   });
 
   it("holds while an operation is in progress", async () => {

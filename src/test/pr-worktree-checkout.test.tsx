@@ -2708,3 +2708,75 @@ describe("native checkout wire shapes", () => {
     expect(call.args).toMatchObject({ force: true, expectedHead: HEAD_A });
   });
 });
+
+// Controls: drop the away part of any copy, or report through toastError; red: that
+// away row.
+describe.each([
+  ["home", "", undefined],
+  ["away", " in demo", "In demo"],
+])("a worktree checkout that settles with the user %s", (where, away, note) => {
+  it.each([
+    ["create", `Checked out #7${away} in a worktree`],
+    ["update", `Worktree updated to the PR${away}`],
+    ["current", `Worktree already up to date${away}.`],
+    ["reset", `Worktree reset to the PR${away}`],
+    ["failure", null],
+  ])("%s", async (kind, line) => {
+    let landed = false;
+    if (kind === "update" || kind === "current")
+      vi.mocked(listUserWorktrees).mockImplementation(async () => [
+        worktree({}),
+        worktree({
+          path: REVIEW_TREE,
+          branch: "feat/x",
+          isMain: false,
+          head: kind === "update" && landed ? HEAD_B : HEAD_A,
+        }),
+      ]);
+    if (kind === "reset")
+      vi.mocked(ghPrCheckoutWorktree).mockRejectedValueOnce(diverged());
+    const { user } = setup();
+    let settle!: () => void;
+    vi.mocked(ghPrCheckoutWorktree).mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          settle = () => {
+            landed = true;
+            if (kind === "failure") reject({ kind: "git", message: "boom" });
+            else resolve(undefined);
+          };
+        }),
+    );
+    if (kind === "update" || kind === "current") {
+      await openLoadedFromMenu(user);
+      await user.click(
+        await screen.findByRole("button", { name: "Update to PR" }),
+      );
+    } else {
+      await openFromMenu(user);
+      await user.click(screen.getByRole("button", { name: "Check out" }));
+    }
+    if (kind === "reset")
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Discard 1 commit and reset",
+        }),
+      );
+    await waitFor(() =>
+      expect(ghPrCheckoutWorktree).toHaveBeenCalledTimes(
+        kind === "reset" ? 2 : 1,
+      ),
+    );
+    if (where === "away")
+      act(() => useUiStore.setState({ repoPath: "C:/other" }));
+    await act(async () => settle());
+    if (line === null) {
+      await waitFor(() => expect(toastErrorSpy).toHaveBeenCalledTimes(1));
+      expect(toastErrorSpy.mock.calls[0][1]?.description).toBe(note);
+      expect(toastSuccess).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() => expect(toastSuccess).toHaveBeenCalledTimes(1));
+      expect(toastSuccess.mock.calls[0][0]).toBe(line);
+    }
+  });
+});

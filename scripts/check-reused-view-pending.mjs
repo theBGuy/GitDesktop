@@ -223,10 +223,6 @@ export const ALLOWLIST = [
     "CherryPickOntoDialog",
     [["cherryPickOnto", "useCherryPickOnto", ["isPending"], WORKING_TREE]],
   ),
-  ...entries("src/features/history/HistoryDialogs.tsx", "MergeParentDialog", [
-    ["revertCommit", "useRevertCommit", ["isPending"], WORKING_TREE],
-    ["cherryPick", "useCherryPick", ["isPending"], WORKING_TREE],
-  ]),
 ];
 
 const PENDING_PROPS = new Set(["isPending", "isPaused"]);

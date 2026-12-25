@@ -15,6 +15,7 @@ use crate::git::branches::{
     delete_branch_ref_at, direct_tracking_target, full_object_id, restore_upstream, RefDeleteAt,
     TrackedBy, UPSTREAM_WRITE_FAILED,
 };
+use crate::git::commit::{or_landed, ExpectedLanding, LandedAs};
 use crate::git::runner::{
     acquire_repo_lock, acquire_repo_lock_unbounded, config_lock_busy, is_config_lock_contention,
     run_git, run_git_raw, run_git_raw_env, run_git_raw_input, run_git_worktree_admin,
@@ -1876,12 +1877,18 @@ pub(crate) async fn worktree_squash(
         // Raw: a commit that refuses writes its whole report to stdout and leaves stderr empty
         // (measured, git 2.51.1).
         let commit = ["commit", "-m", message];
-        let commit = run_git_raw(Some(worktree_path), &commit, DEFAULT_TIMEOUT).await?;
+        let landing = ExpectedLanding::before(worktree_path, LandedAs::Message(message)).await;
+        let run = run_git_raw(Some(worktree_path), &commit, WORKTREE_OP_TIMEOUT).await;
+        let (commit, landed) = or_landed(run, worktree_path, landing.as_ref()).await?;
         if commit.code != 0 {
             return Err(AppError::Git {
                 code: commit.code,
                 stderr: commit.full_failure_text(),
             });
+        }
+        // No read may fail after the proof: the way back would undo a commit that landed.
+        if let Some(landed) = landed {
+            return Ok(landed);
         }
         let made = run_git(Some(worktree_path), &head_args, DEFAULT_TIMEOUT).await?;
         Ok(made.stdout_lossy().trim().to_string())
@@ -8267,6 +8274,44 @@ detached
         assert_eq!(log, "all\n");
         let again = worktree_squash(&state, &wt, None, tip.trim(), "all").await;
         assert_eq!(again.unwrap(), None, "nothing to squash");
+    }
+
+    /// A squash whose commit timed out: done when that commit provably landed, else back at
+    /// the turns, one that landed under another message included.
+    #[tokio::test]
+    async fn a_stopped_squash_is_done_only_when_its_commit_landed() {
+        use crate::git::runner::{expire_before_spawn, expire_in_hook, GIT_RUN_EXPIRY};
+        for case in ["landed", "reworded", "never ran"] {
+            let (dir, repo, wt, [from, head]) = two_turns("squash-stopped").await;
+            if case == "reworded" {
+                let hook = Path::new(&repo).join(".git/hooks/prepare-commit-msg");
+                std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+                crate::test_exec::write_executable(&hook, "#!/bin/sh\necho other > \"$1\"\n");
+            }
+            let (expiry, _hold) = if case == "never ran" {
+                (expire_before_spawn(&["commit"]), None)
+            } else {
+                let (expiry, hold) = expire_in_hook(&wt, "post-commit", &["commit"]).await;
+                (expiry, Some(hold))
+            };
+            let state = AppState::default();
+            let squash = worktree_squash(&state, &wt, Some("linked-b"), &from, "all\n\nmore");
+            let result = GIT_RUN_EXPIRY.scope(expiry, squash).await;
+            let tip = run(&wt, &["rev-parse", "linked-b"]).await;
+            if case == "landed" {
+                assert_eq!(result.unwrap().as_deref(), Some(tip.trim()));
+                let past = format!("{from}..linked-b");
+                assert_eq!(run(&wt, &["log", "--format=%s", &past]).await, "all\n");
+            } else {
+                assert!(
+                    matches!(result, Err(AppError::Timeout(600))),
+                    "{case}: {result:?}"
+                );
+                assert_eq!(tip.trim(), head, "{case}");
+            }
+            assert_eq!(run(&wt, &["status", "--porcelain"]).await, "", "{case}");
+            crate::proc_tree::test_support::remove_when_free(dir);
+        }
     }
 
     #[tokio::test]
