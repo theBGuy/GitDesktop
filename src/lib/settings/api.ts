@@ -15,7 +15,12 @@ import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { rehomeServerRepoKeys } from "@/lib/settings/mcp";
 import type { SidebarTabPosition, SidebarTabs } from "@/lib/sidebar-tabs";
 import type { ThemeSetting } from "@/lib/theme";
-import { setLost, useSettingsFile } from "./file-state";
+import {
+  forgetAnswer,
+  isLossAnswered,
+  setLost,
+  useSettingsFile,
+} from "./file-state";
 import {
   type AGENT_ISOLATIONS,
   type AGENT_TIDY_DAYS,
@@ -507,10 +512,16 @@ async function noteFile(found: StoreFile, store: Store) {
   const was = useSettingsFile.getState();
   // Without the mark, another instance's newer file is there.
   if (found === "set-aside" && !isUnchecked) noticeKeptCopy(store, false);
-  // Once, as the mark first shows: the user can have answered it since. Another instance can
-  // have noticed the loss first. Whoever wrote a mark that this run's start finds has noted it.
-  if (isUnchecked && !was.isUnchecked && (was.isKnown || found === "set-aside"))
+  // Once, as the mark first shows, whoever wrote it: a quit or a reload can come between that
+  // and its note. An answer on record is for this mark, since a read without one drops it,
+  // unless this very read lost the values again.
+  if (
+    isUnchecked &&
+    !was.isUnchecked &&
+    (found === "set-aside" || !isLossAnswered())
+  )
     setLost(true);
+  if (!isUnchecked) forgetAnswer();
   useSettingsFile.setState({
     isKnown: true,
     isUnreadable: false,
@@ -687,6 +698,7 @@ export async function keepSettings(): Promise<void> {
     await store.delete("keptAt");
   });
   useSettingsFile.setState({ isUnchecked: false, keptAt: null });
+  forgetAnswer();
 }
 
 /** Moves a repo to the top of the recents and resolves to the committed snapshot

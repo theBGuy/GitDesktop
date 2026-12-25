@@ -356,11 +356,12 @@ describe("relocate migration of review notes", () => {
     await migrateRepoData(OLD, WT_A);
     // A1
     expect(opened()).not.toContain(FILE);
-    expect(h.invoke).toHaveBeenCalledExactlyOnceWith("review_notes_relocate", {
-      oldPath: OLD,
-      newPath: WT_A,
-      newKey: ID,
-    });
+    // Both rounds: a file that was held can be read by the second.
+    const ask = [
+      "review_notes_relocate",
+      { oldPath: OLD, newPath: WT_A, newKey: ID },
+    ];
+    expect(h.invoke.mock.calls).toEqual([ask, ask]);
     // A rejected relocate leaves the later stores to migrate.
     expect(file("plans.json").disk).toEqual({
       plans: [{ id: "p1", repoPath: WT_A }],

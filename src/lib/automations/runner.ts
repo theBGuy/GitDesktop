@@ -312,17 +312,19 @@ function automationTarget(event: AutomationEvent): ReviewTarget {
  * Fire-and-forget entry point: runs every automation rule matching the
  * event, sequentially (one model stream at a time). Each rule reports its
  * own progress toast; a failing rule never blocks the action that
- * triggered it or the remaining rules. `onDoubt` runs when nothing was looked at
- * because the settings are in doubt, so a caller that fires once can fire again.
+ * triggered it or the remaining rules. `onUnread` runs when nothing was looked at,
+ * because the settings are in doubt or the rules couldn't be read, so a caller that
+ * fires once can fire again. Any other failure can follow a paid review and doesn't
+ * run it.
  */
 export function triggerAutomations(
   event: AutomationEvent,
   trigger?: AutomationTrigger,
-  onDoubt?: () => void,
+  onUnread?: () => void,
 ): void {
   void run(event, { trigger })
-    .then(({ doubt }) => {
-      if (doubt) onDoubt?.();
+    .then(({ doubt, rulesUnread }) => {
+      if (doubt || rulesUnread) onUnread?.();
     })
     .catch(() => undefined);
 }
@@ -364,6 +366,8 @@ interface RunOutcome {
   outcomes: RunActionOutcome[];
   /** The settings may not be the user's, so nothing was looked at. */
   doubt?: SettingsDoubt;
+  /** The rules couldn't be read, so nothing was looked at. */
+  rulesUnread?: { cause: unknown };
 }
 
 /** Options for one {@link run} pass. An object rather than positionals: the three
@@ -452,7 +456,12 @@ async function run(
   // disabled meanwhile must not execute. Lifecycle passes keep the cached read —
   // poll-tick frequency, and cross-instance staleness there is the accepted
   // sibling-store class.
-  const config = force ? await loadAutomationsFresh() : await loadAutomations();
+  let config: AutomationsConfigV2;
+  try {
+    config = force ? await loadAutomationsFresh() : await loadAutomations();
+  } catch (cause) {
+    return { matched: 0, attempted: 0, outcomes: [], rulesUnread: { cause } };
+  }
   const repo = await repoAutomationsFor(config, event.repoPath);
   // Whether this REPO has any automation at all, across every lifecycle — records
   // happen only when it does, so a repo the user never configured accrues zero rows
@@ -1314,7 +1323,7 @@ export function rerunAutomation(
       }
       // The stopped row is removed inside run() only when a replacement registers —
       // so every non-registering outcome below keeps it as a retry target.
-      const { matched, attempted, doubt } = await run(event, {
+      const { matched, attempted, doubt, rulesUnread } = await run(event, {
         only,
         replacesKey: staleKey,
         force,
@@ -1323,6 +1332,7 @@ export function rerunAutomation(
         // what carries the gate-skipping forward.
         trigger: "re-run",
       });
+      if (rulesUnread) throw rulesUnread.cause;
       if (doubt) {
         // It began after the check above.
         toast.info(SETTINGS_DOUBT_COPY[doubt]);
@@ -1577,7 +1587,7 @@ export function runAutomationNow(
       const current = await resolveTarget(true);
       if (!current) return;
 
-      const { matched, attempted, outcomes, doubt } = await run(
+      const { matched, attempted, outcomes, doubt, rulesUnread } = await run(
         {
           kind: "pr-sync",
           repoPath,
@@ -1598,6 +1608,7 @@ export function runAutomationNow(
         // window while the prompt sat open can't ride along on the user's yes.
         { force: true, modes, trigger: "run-now" },
       );
+      if (rulesUnread) throw rulesUnread.cause;
       if (doubt) {
         // It began while the confirm was open.
         toast.info(SETTINGS_DOUBT_COPY[doubt]);

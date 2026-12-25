@@ -1136,6 +1136,20 @@ function settingsShapeFailure(result) {
   return null;
 }
 
+/** The writes that run inside the chain's lock without its callback around them, which
+ *  settingsShapeFailure pins: each function for the one kind it has. */
+const SETTINGS_CHAIN_WRITES = { saveSettings: "set", keepSettings: "delete" };
+const isSettingsChainWrite = (result, failure) =>
+  result.file === "src/lib/settings/api.ts" &&
+  result.functions.some(
+    (fn) =>
+      Object.hasOwn(SETTINGS_CHAIN_WRITES, fn.name) &&
+      failure.message ===
+        `${SETTINGS_CHAIN_WRITES[fn.name]} write is outside a withAppStoreLock callback` &&
+      failure.line >= lineOf(result.source, fn.open) &&
+      failure.line <= lineOf(result.source, fn.close),
+  );
+
 function scanTree() {
   const files = [...sourceFiles(SRC)];
   if (files.length === 0)
@@ -1178,15 +1192,7 @@ function scanTree() {
           continue;
         if (
           result.classification === "ADOPTED" &&
-          path === "src/lib/settings/api.ts" &&
-          /outside a withAppStoreLock callback/.test(failure.message) &&
-          // Both run inside the chain's lock, which settingsShapeFailure pins.
-          result.functions.some(
-            (fn) =>
-              ["saveSettings", "keepSettings"].includes(fn.name) &&
-              failure.line >= lineOf(result.source, fn.open) &&
-              failure.line <= lineOf(result.source, fn.close),
-          )
+          isSettingsChainWrite(result, failure)
         )
           continue;
         failures.push(`${path}:${failure.line}: ${failure.message}`);
@@ -1527,6 +1533,33 @@ const fake = "store.set('string', 1)";`,
         ),
       ) ?? "",
       /delete exactly unchecked and keptAt/,
+      what,
+    );
+  }
+
+  const setsSettings = '  await store.set("settings", settings);\n';
+  for (const [what, from, added, expected] of [
+    ["the file as it is", removesMark, "", []],
+    ["a save in keepSettings", removesMark, "await store.save();", ["save"]],
+    ["a set in keepSettings", removesMark, 'await store.set("a", 1);', ["set"]],
+    ["a save in saveSettings", setsSettings, "await store.save();", ["save"]],
+    [
+      "a delete in saveSettings",
+      setsSettings,
+      'await store.delete("a");',
+      ["delete"],
+    ],
+  ]) {
+    assert.equal(realSettings.split(from).length, 2, what);
+    const result = scanSource(
+      realSettings.replace(from, () => `${from}${added}\n`),
+      settingsApi,
+    );
+    assert.deepEqual(
+      result.failures
+        .filter((failure) => !isSettingsChainWrite(result, failure))
+        .map((failure) => failure.message),
+      expected.map((k) => `${k} write is outside a withAppStoreLock callback`),
       what,
     );
   }

@@ -50,8 +50,10 @@ export interface ReviewComposerProps {
   provider: "github" | "gitlab" | "bitbucket";
   /** This file's unified-diff section, for prefilling a suggestion's code. */
   fileSection: string;
-  /** Current pending-review size — drives the Add-to-review button label. */
-  draftCount: number;
+  /** Current pending-review size — drives the Add-to-review button label. Undefined
+   *  while the pending comments aren't known: a review may be under way then, so the
+   *  shortcut must not post in public. */
+  draftCount: number | undefined;
   canCreateThread: boolean;
   /** The origin|upstream lens the parent PR view resolved (scopes the thread). */
   lens: RemoteLens;
@@ -262,6 +264,7 @@ export function ReviewComposer({
     // remount it mid-submit.
     setBusy(true);
     try {
+      setTriedForReview((tried) => [...tried, commentKey]);
       await addDraft.mutateAsync({
         id: crypto.randomUUID(),
         path,
@@ -281,12 +284,27 @@ export function ReviewComposer({
     }
   }
 
+  // The comments whose add to the review was tried here: once one failed, the shortcut
+  // must not post it in public. By comment, since a host's switch can hand this instance
+  // to another one and back.
+  const commentKey = JSON.stringify([
+    repoPath,
+    lens,
+    number,
+    path,
+    side,
+    line,
+    fromLine,
+  ]);
+  const [triedForReview, setTriedForReview] = useState<readonly string[]>([]);
+  const reviewFirst = draftCount !== 0 || triedForReview.includes(commentKey);
+
   // mod+Enter: add-to-review when a review is already in progress, else the
   // single-comment path (mirrors the primary button's meaning below).
   function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (eventToBinding(e) === "mod+enter") {
       e.preventDefault();
-      if (draftCount > 0) addToReview();
+      if (reviewFirst) addToReview();
       else if (canCreateThread) addSingleComment();
     } else if (e.key === "Escape") {
       // Close only this widget — don't leak Escape to global handlers. A held
@@ -355,7 +373,7 @@ export function ReviewComposer({
             size="sm"
             disabled={blockedReason !== null || pending}
             reason={submitReason}
-            title={draftCount > 0 ? undefined : SUBMIT_HINT}
+            title={reviewFirst ? undefined : SUBMIT_HINT}
             onClick={addSingleComment}
           >
             Add single comment
@@ -366,7 +384,7 @@ export function ReviewComposer({
           size="sm"
           disabled={blockedReason !== null || pending}
           reason={submitReason}
-          title={draftCount > 0 ? SUBMIT_HINT : undefined}
+          title={reviewFirst ? SUBMIT_HINT : undefined}
           onClick={addToReview}
         >
           {addToReviewLabel}

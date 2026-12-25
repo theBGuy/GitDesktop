@@ -113,6 +113,11 @@ vi.mock(
   "@/features/agent/api",
   async () => (await import("./fixtures/agent/store-harness")).fakeApi,
 );
+// A read that failed would put a second Retry in the issues list.
+vi.mock("@/lib/issues/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/issues/local")>()),
+  listLocalIssues: async () => [],
+}));
 vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
   listLocalPrs: vi.fn(),

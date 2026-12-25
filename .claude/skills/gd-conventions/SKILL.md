@@ -2489,9 +2489,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   The `hand-rolled-store-open` guard allowlists the relocate migration alone.
   The plugin drops the error of its own first load, so the opener re-reads a
   store whose memory is empty after it, once more after a pause, and tells its
-  `onOpen` hook how the file was; a store in `AUTOSAVE_STORES` that still can't
-  be read is closed and its open rejects, since its writes never re-read. For a
-  store the opener opened, the tolerant reload hands a damaged file (for
+  `onOpen` hook how the file was; a store that still can't be read is closed and
+  its open rejects, so the next call reads the file again. For a store the opener
+  opened, the tolerant reload hands a damaged file (for
   `settings.json` a zero-byte or missing one too) to the `app_store_set_aside`
   command, which moves it to `<name>.damaged` and writes what replaces it. When
   the step saved the values in memory again, nothing is re-read, since that
@@ -2555,13 +2555,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **Settings in doubt** — whether settings are the user's is asked through
   `settingsDoubt` / `refuseInDoubt` (`src/lib/settings/trust.ts`), of the object
   the values came from, never through `isUnchecked`, which drives the notice
-  alone. An AI request asks the object its provider came from, before a key is
-  read (the `ungated-ai-request` check is the ratchet), and `aiExcludePatterns`
-  takes the whole settings object. A new surface whose default is less careful
-  than what a user may have chosen gates on it too, and an automation poller
-  gates before it marks a head as fired. `keepSettings` is called only by the
-  notice (`SettingsResetNotice`) and the Settings form, each reading the
-  settings again after it.
+  and tells a Settings save whether to answer it. An AI request asks the object
+  its provider came from, before a key is read (the `ungated-ai-request` check
+  is the ratchet), and `aiExcludePatterns` takes the whole settings object. A
+  new surface whose default is less careful than what a user may have chosen
+  gates on it too, and an automation poller gates before it marks a head as
+  fired. `keepSettings` is called only by the notice (`SettingsResetNotice`)
+  and by the Settings form when the notice was due at the press, each reading
+  the settings again after it.
 - **Per-record repo scope** — a record offered per-repo-or-globally carries a
   `scope` string: the `"global"` sentinel (also the absent-value default) or
   an identity key. Reads match BOTH key forms (raw + identity, most-preferred
@@ -2591,9 +2592,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   flag: `memoizedStoreLoader` retries after a transient failure, so a store
   marked ready on an empty read will write that empty snapshot over data it
   never read (re-attempting on the write path is what makes it self-heal).
-  An autosave store's open rejects for a file that can't be read, which is what
-  makes a `hydrate` over its `getStore()` reject; so does the open of
-  `settings.json`, through its `onOpen` hook. Any other store opens empty.
+  Every store's open rejects while its file can't be read, which is what makes a
+  `hydrate` over its `getStore()` reject. A query over a store spreads
+  `rereadWhileUnread` (`src/lib/unread-store.ts`), since an always-mounted
+  reader never remounts, and its consumers ask `isUnread` / `isFirstRead` (same
+  file), never `isError` / `isPending`: those flip with every re-read. A form or
+  list over it shows `LoadFailed` (`src/components/load-failed.tsx`) in place of
+  its controls while unread. `repo-lens` alone answers a default (its reason is at
+  `loadRepoLens`). `useDeletedBranches` alone doesn't spread it: it runs only while
+  Recover lost work is open, which has a failed arm of its own.
   The flag alone suffices only where the state provably cannot change before
   the read lands — `agentNumber`, whose `ensure` won't mint while it's false.
 - **Ref names vs short refs** — HEAD's branch comes from
@@ -3179,8 +3186,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `app_store_set_aside` command; the page never saves after it. Both run under
   one mutex, so code under it never waits for the main thread. While
   settings.json holds `"unchecked": true`, its defaults are nobody's choice: a
-  Rust reader that decides what AI may see or start refuses, or reads the
-  switch as off, whatever is stored. A test in that module pins the registration.
+  Rust reader that decides what an MCP recipe may show AI, or what agents may
+  start by themselves, refuses or reads the switch as off, whatever is stored.
+  Agent sessions the user starts go on. A test in that module pins the
+  registration.
 - **Untrusted JSON** (CLI output, forge APIs): TS derivers `typeof`/shape-guard
   each field with `try/catch` per item; Rust uses tolerant serde (`Option<T>`,
   null-tolerant defaults) over strict shapes. Grammar-validate command/URL
@@ -3372,10 +3381,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   replace underneath both (torn-file safety, not lost-update safety). The GUI's
   review-notes reads, writes and relocation all route through the locked
   `review_notes_*` Tauri commands, so the plugin store holds no copy that a later
-  save could write back (cold-start test mode is the
-  one exception: it aliases the store file and has no second writer). A NEW
-  store module with more than one process writing adopts `store_lock` — don't
-  assume last-writer-wins is acceptable.
+  save could write back (cold-start test mode is the one exception: it aliases
+  the store file and has no second writer). A NEW store module with more than
+  one process writing adopts `store_lock` — don't assume last-writer-wins is
+  acceptable.
 - **A journal entry a record names is finished through a claim:** a finish
   or merge abort of an entry whose handles left its start (a local PR's
   paused merge or branch update) takes `oplog::claim_finish` before it

@@ -93,17 +93,7 @@ describe("the open", () => {
     expect(file.reads).toBe(2);
   });
 
-  it("goes on without the values of a store whose every write re-reads", async () => {
-    const { openerOf } = await start();
-    const file = putFile("a.json", '{"x":1}');
-    file.isLocked = true;
-    const store = await openerOf("a.json")();
-    expect(await store.length()).toBe(0);
-    expect(file.reads).toBe(3);
-    expect(file.isOpen).toBe(true);
-  });
-
-  it.each(["analytics.json", "notifications.json"])(
+  it.each(["a.json", "analytics.json", "notifications.json"])(
     "of %s fails while its file is held, and works later",
     async (name) => {
       const { openerOf } = await start();
@@ -143,7 +133,9 @@ describe("the open", () => {
       { store: "coldstart-b-settings.json", markUnchecked: true },
     ]);
     await noticed(1);
-    expect(texts()[0]).toMatch(/^coldstart-b-a\.json was damaged/);
+    expect(texts()[0]).toMatch(
+      /^GitDesktop couldn't read coldstart-b-a\.json\. /,
+    );
   });
 });
 
@@ -158,7 +150,7 @@ describe("a re-read", () => {
     expect(keptCopyOf(store)).toBe(KEPT);
     await noticed(1);
     expect(texts()).toEqual([
-      "a.json was damaged. GitDesktop kept it as a.json.damaged and saved your current data again.",
+      "GitDesktop couldn't read a.json. It kept that file as a.json.damaged and saved your current data again.",
     ]);
   });
 
@@ -169,7 +161,7 @@ describe("a re-read", () => {
     expect(file.reads).toBe(2);
     await noticed(1);
     expect(texts()).toEqual([
-      "a.json was damaged. GitDesktop kept it as a.json.damaged and started a new one.",
+      "GitDesktop couldn't read a.json. It kept that file as a.json.damaged.",
     ]);
   });
 
@@ -191,7 +183,7 @@ describe("a re-read", () => {
     expect(await reloadToleratingEmptyStore(store)).toBe("set-aside");
     expect(await store.get("x")).toBe(2);
     await noticed(1);
-    expect(texts()[0]).toContain("started a new one");
+    expect(texts()[0]).toMatch(/ as a\.json\.damaged\.$/);
   });
 
   it("says what the step failed with, which can name the kept file", async () => {
@@ -235,7 +227,7 @@ describe("a re-read", () => {
     expect(file.text).toBe('{"x":1}');
     expect(step.kept).toEqual({ [KEPT]: '{"x":2}' });
     await noticed(1);
-    expect(texts()[0]).toContain("started a new one");
+    expect(texts()[0]).toMatch(/ as a\.json\.damaged\.$/);
   });
 
   it.each(["held", "missing"])(
@@ -478,7 +470,7 @@ describe("the notice", () => {
       saved: true,
     });
     expect(texts()).toEqual([
-      "settings.json was damaged. GitDesktop kept it as settings.json.damaged-2 and saved your current data again.",
+      "GitDesktop couldn't read settings.json. It kept that file as settings.json.damaged-2 and saved your current data again.",
     ]);
   });
 
@@ -498,7 +490,7 @@ describe("the notice", () => {
     expect(await reloadToleratingEmptyStore(store)).toBe("rewritten");
     await noticed(1);
     expect(texts()[0]).toContain(
-      "kept it as settings.json.damaged-3 and saved",
+      "kept that file as settings.json.damaged-3 and saved",
     );
   });
 });

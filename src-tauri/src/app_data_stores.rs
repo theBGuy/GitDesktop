@@ -342,7 +342,7 @@ pub async fn app_store_set_aside(
     .await
 }
 
-/// Takes no store lock: the page calls this while it holds that lock itself.
+/// Takes no store lock: the caller can hold the store's, which isn't re-entrant.
 fn step<M: Memory>(
     files: &impl Files,
     path: &Path,

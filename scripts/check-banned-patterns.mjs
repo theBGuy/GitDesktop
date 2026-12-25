@@ -5376,20 +5376,26 @@ const AI_REQUEST_MODULES = [
 /** What opens an AI request: this app's functions, the AI SDK's, its provider
  *  packages, and the raw command. */
 const AI_REQUEST_RE =
-  /\b(?:createAiClient|createCliClient|createModel|resolveModel|runAgenticStream|streamAi|useAiTextStream|runCliStream|runAgentReview|streamText|generateText|streamObject|generateObject|ToolLoopAgent|createAnthropic|createOpenAI|createOpenRouter|createOllama|agent_review)\b|@ai-sdk\/|@openrouter\/ai-sdk-provider|\bollama-ai-provider/;
+  /\b(?:createAiClient|createCliClient|createModel|resolveModel|runAgenticStream|streamAi|useAiTextStream|runCliStream|runAgentReview|streamText|generateText|streamObject|generateObject|ToolLoopAgent|callCompletionApi|\w+ChatTransport|createAgentUIStream(?:Response)?|pipeAgentUIStreamToResponse|createProviderRegistry|createAnthropic|createOpenAI|createOpenRouter|createOllama|agent_review)\b|@ai-sdk\/|@openrouter\/ai-sdk-provider|\bollama-ai-provider/;
 /** The AI SDK's requests whose bare name is a plain word, by their import, and the
  *  whole package taken at once. */
 const AI_PACKAGE_RE =
   /\b(?:import|export)\b[^;"']*?(?:\{[^}]*?\b(?:embed|embedMany|rerank|gateway|createGateway|generateImage|experimental_\w+|Experimental_Agent)\b[^}]*\}|\*(?: as \w+)?) from ["']ai["']|(?<!\btypeof )\bimport\( ?["'`]ai["'`]/g;
+/** A provider's own SDK, by its import. A type of it sends nothing. */
+const VENDOR_SDK_RE =
+  /(?:\b(?:import|export)\b(?! type\b)(?:(?:(?!\b(?:import|export)\b)[^;"'`()])*? from)? |(?<!\btypeof )\b(?:import|require)\( ?)["'`](?:openai|@anthropic-ai\/sdk)(?:\/[^"'`]*)?["'`]/g;
 const REFUSES_IN_DOUBT_RE = /\brefuseInDoubt\(/;
 /** Scanner: each line naming an AI request in a file that never calls
  *  `refuseInDoubt`. The call is looked for in the code alone; a file that can't be
- *  lexed throws. */
+ *  lexed throws. Not seen: a gate in another function, on another object, in dead code
+ *  or swallowed by a `catch`; a second, ungated request in a file that has a gate; a
+ *  local function merely named `refuseInDoubt`; another vendor's SDK. */
 const ungatedAiRequest = (fileView, file) => {
   const hits = [
     ...new Set([
       ...perLine(AI_REQUEST_RE)(fileView),
       ...perFile(AI_PACKAGE_RE)(fileView),
+      ...perFile(VENDOR_SDK_RE)(fileView),
     ]),
   ].sort((a, b) => a - b);
   if (hits.length === 0) return hits;
@@ -6470,7 +6476,7 @@ export const CHECKS = [
       hint: `every .ts/.tsx under src/ except src/test/ and ${AI_REQUEST_MODULES.join(", ")}`,
     },
     message:
-      "an AI request asks `refuseInDoubt(settings)` (src/lib/settings/trust.ts) of the settings object its provider came from, before a key is read: when settings.json couldn't be read or was lost, the app runs on defaults, and those would send files the user keeps from AI to a provider the user may not have chosen. This flags every line that names a request function, the AI SDK's (`embed` and its other plain words by their import from `ai`), one of its provider packages or the `agent_review` command in a file with no `refuseInDoubt(` call; one in a comment or a string is no call. Not seen: a request built on `guardedFetch` or on any raw `fetch`, the webview's or `@tauri-apps/plugin-http`'s; a second request in an allowlisted file; a new Rust command that calls a provider; a second, ungated request in a file that has a `refuseInDoubt(` call; a call that asks the wrong settings object or comes too late; a request function newly exported from a defining module under a new name; a provider config handed to another module (the review panel hands `startReview` one, and asks first). A request that must run in doubt takes an allowlist entry with its reason",
+      "an AI request asks `refuseInDoubt(settings)` (src/lib/settings/trust.ts) of the settings object its provider came from, before a key is read: when settings.json couldn't be read or was lost, the app runs on defaults, and those would send files the user keeps from AI to a provider the user may not have chosen. This flags every line that names a request function, the AI SDK's (`embed` and its other plain words by their import from `ai`), one of its provider packages, an import of `openai` or `@anthropic-ai/sdk`, or the `agent_review` command in a file with no `refuseInDoubt(` call; one in a comment or a string is no call. Not seen: a request built on `guardedFetch` or on any raw `fetch`, the webview's or `@tauri-apps/plugin-http`'s; a second request in an allowlisted file; a new Rust command that calls a provider; a second, ungated request in a file that has a `refuseInDoubt(` call; a call that asks the wrong settings object, comes too late, sits in another function or in dead code, or is swallowed by a `catch`; a local function that is merely named `refuseInDoubt`; another vendor's SDK; a request function newly exported from a defining module under a new name; a provider config handed to another module (the review panel hands `startReview` one, and asks first). A request that must run in doubt takes an allowlist entry with its reason",
   },
   {
     name: "raw-opener-import",

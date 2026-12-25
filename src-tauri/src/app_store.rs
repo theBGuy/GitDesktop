@@ -10,8 +10,8 @@
 //! Only the AI-generation fields the MCP recipe tools need are surfaced. A missing
 //! file or key yields the empty defaults. A file that can't be read, holds no settings,
 //! is marked unchecked or is missing beside a damaged one that was kept is an error, and
-//! so are ignore patterns that aren't text: a recipe that went on without them would show
-//! AI the files the user excluded.
+//! so are a missing app-data folder and ignore patterns that aren't text: a recipe that
+//! went on without them would show AI the files the user excluded.
 
 use std::path::{Path, PathBuf};
 
@@ -176,12 +176,13 @@ fn parse_ai_generation_settings(settings: &Map<String, Value>) -> AppResult<AiGe
     })
 }
 
-/// Read the AI-generation settings the recipe tools need. No store folder, a file that was
-/// never there and missing keys fall back to the empty defaults. Settings that are there and can't be
-/// known are an error, which the recipes answer with before they read anything else.
+/// Read the AI-generation settings the recipe tools need. A file that was never there and
+/// missing keys fall back to the empty defaults. Settings that can't be known are an error,
+/// also when there is no folder to look for them in, and the recipes answer with it before
+/// they read anything else.
 pub(crate) async fn read_ai_generation_settings() -> AppResult<AiGenSettings> {
     let Some(path) = store_path() else {
-        return Ok(AiGenSettings::default());
+        return Err(AppError::Command(UNREADABLE.into()));
     };
     crate::store_lock::locked_store_task(move || read_from(&path)).await
 }

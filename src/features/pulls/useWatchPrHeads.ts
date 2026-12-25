@@ -46,10 +46,12 @@ export function useWatchPrHeads(repoPath: string) {
     networkMode: "always",
   });
 
+  // Once per completed poll, not once per answer: an equal answer keeps `data`'s identity,
+  // and a head that the runner gave back unlooked-at waits for the next run of this.
   useEffect(() => {
     if (!automationsOn) return;
     const data = tips.data;
-    if (!data) return;
+    if (!data || tips.dataUpdatedAt === 0) return;
     for (const pr of openPrs) {
       const head = tipInPairs(data, pr.head);
       if (!head) continue;
@@ -65,5 +67,5 @@ export function useWatchPrHeads(repoPath: string) {
         commitSubjects: [],
       });
     }
-  }, [tips.data, openPrs, repoPath, automationsOn]);
+  }, [tips.data, tips.dataUpdatedAt, openPrs, repoPath, automationsOn]);
 }

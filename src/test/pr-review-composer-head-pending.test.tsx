@@ -71,9 +71,10 @@ const SECTION =
 function composer(
   headPending: HeadPendingKind | null,
   provider: "github" | "gitlab" | "bitbucket" = "gitlab",
-  draftCount = 0,
+  draftCount: number | "unread" = 0,
   headUnproven = false,
   headCold: HeadPendingKind | null = null,
+  line = 2,
 ) {
   const onClose = vi.fn();
   return {
@@ -86,10 +87,10 @@ function composer(
           number={7}
           path="f.txt"
           side="new"
-          line={2}
+          line={line}
           provider={provider}
           fileSection={SECTION}
-          draftCount={draftCount}
+          draftCount={draftCount === "unread" ? undefined : draftCount}
           canCreateThread
           lens="origin"
           onClose={onClose}
@@ -250,6 +251,63 @@ describe("the review composer over an older head's diff (AC-A10, AC-A11)", () =>
     expect(writes.thread).toHaveBeenCalledWith(
       expect.objectContaining({ line: 2, side: "new", body: "kept" }),
     );
+  });
+});
+
+describe("the review composer while the pending comments are unread", () => {
+  it("the shortcut adds to the review and posts nothing", async () => {
+    render(composer(null, "gitlab", "unread").node);
+    const user = userEvent.setup();
+    expect(screen.queryByRole("button", { name: "Start a review" })).toBeNull();
+    await user.click(editor());
+    await user.keyboard("kept{Control>}{Enter}{/Control}");
+    expect(writes.draft).toHaveBeenCalledTimes(1);
+    expect(writes.thread).not.toHaveBeenCalled();
+  });
+
+  /** A failed add on line 2, then the count reads zero; `show` hands the same instance
+   *  to the comment on another line. */
+  async function afterFailedAdd() {
+    writes.draft.mockRejectedValueOnce(new Error("held"));
+    const { rerender } = render(composer(null, "gitlab", "unread").node);
+    const user = userEvent.setup();
+    await user.click(editor());
+    await user.keyboard("kept{Control>}{Enter}{/Control}");
+    await waitFor(() => expect(editor()).not.toHaveAttribute("readonly"));
+    expect(writes.draft).toHaveBeenCalledTimes(1);
+    const box = editor();
+    const show = (line: number) =>
+      rerender(composer(null, "gitlab", 0, false, null, line).node);
+    show(2);
+    const press = async () => {
+      editor().focus();
+      await user.keyboard("{Control>}{Enter}{/Control}");
+    };
+    return { box, show, press };
+  }
+
+  it("text whose add failed still goes to the review once the count reads zero", async () => {
+    const { box, show, press } = await afterFailedAdd();
+    show(3);
+    show(2);
+    expect(editor()).toBe(box);
+    expect(editor()).toHaveValue("kept");
+    expect(single()).not.toHaveAttribute("title");
+    await press();
+    expect(writes.draft).toHaveBeenCalledTimes(2);
+    expect(writes.thread).not.toHaveBeenCalled();
+  });
+
+  it("another comment in the same instance posts as a single one", async () => {
+    const { box, show, press } = await afterFailedAdd();
+    show(3);
+    expect(editor()).toBe(box);
+    expect(single()).toHaveAttribute("title");
+    await press();
+    expect(writes.thread).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ line: 3 }),
+    );
+    expect(writes.draft).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -291,7 +291,7 @@ const useNotifStore = create<NotifState>()((set, get) => ({
 }));
 
 /** Read the persisted inbox and merge it under whatever has been pushed already.
- *  REJECTS when the file can't be read, because the open of this autosave store does,
+ *  REJECTS when the file can't be read, because the store's open does,
  *  leaving `hydrated` false — {@link persist} writes the WHOLE list, so hydrating as
  *  empty on a failed read would let the next push persist a near-empty inbox over
  *  history this process never read. An absent file is not a failure: `get` answers

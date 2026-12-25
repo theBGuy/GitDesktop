@@ -85,7 +85,7 @@ import {
   stageMcpSecretSets,
 } from "./mcp/secret-ops";
 import { NotificationsSection } from "./NotificationsSection";
-import { rereadSettings, toastKeepFailed } from "./SettingsResetNotice";
+import { rereadSettings, tellAnswerFailed } from "./SettingsResetNotice";
 import {
   discardActs,
   discardConfirmBody,
@@ -319,6 +319,8 @@ export function SettingsScreen() {
         automationsAtSave.current = null;
         const current = settings.data;
         if (!current) return;
+        // A loss that only this save's own read finds is one the user hasn't been told of.
+        const wasNoticeDue = useSettingsFile.getState().isUnchecked;
         try {
           await saveSettings.mutateAsync({ ...current, ...value });
         } catch (e) {
@@ -332,20 +334,19 @@ export function SettingsScreen() {
           return;
         }
         // A draft made on a stand-in or on unchecked settings holds defaults that the
-        // write can leave out, so from here on what was saved counts. The save answers
-        // the notice too: read again before anything goes on, so the cache holds what was
-        // just saved, also when a newer settings write kept it out.
+        // write can leave out, so from here on what was saved counts. The save answers a
+        // notice that was due at the press too: read again before anything goes on, so the
+        // cache holds what was just saved, also when a newer settings write kept it out.
         for (const draft of [value, form.state.values])
           measureFrom(draft, { ...current, ...pressed });
-        if (useSettingsFile.getState().isUnchecked) {
+        let isAnswerFailed = false;
+        if (wasNoticeDue && useSettingsFile.getState().isUnchecked) {
           try {
             await keepSettings();
             await rereadSettings(queryClient);
           } catch (e) {
-            toastKeepFailed(
-              e,
-              "Your settings were saved. Choose Keep defaults to try again.",
-            );
+            isAnswerFailed = true;
+            tellAnswerFailed(e);
           }
         }
         const committed = queryClient.getQueryData<AppSettings>(
@@ -406,7 +407,8 @@ export function SettingsScreen() {
             });
           else toast.error(title);
         } else {
-          toast.success("Settings saved");
+          // The error of a failed answer says it too, and has to stay in front.
+          if (!isAnswerFailed) toast.success("Settings saved");
           // The move is read live, after every Automations write landed (a
           // failure stays), and runs only if nothing happened since it was
           // requested, so this late resume never retires a newer action.

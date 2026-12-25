@@ -49,10 +49,10 @@ export function storeLoadOptions(file: string): {
  * memory is read once more here. One with values isn't: they prove that the file was read,
  * and a re-read could drop what the relocate migration has staged in the same instance.
  *
- * `onOpen` hears how the file was, before anybody gets the store. When it rejects, so does
- * the open, and the store is closed, so the next call reads the file again. The same holds
- * for an unreadable file of a store in {@link AUTOSAVE_STORES}: its writes never re-read, so
- * they would put an empty store over it.
+ * `onOpen` hears how the file was, before anybody gets the store. When it rejects, or when
+ * the file still can't be read, so does the open, and the store is closed, so the next call
+ * reads the file again. An empty store in its place would pass for an answer: readers keep
+ * it, and a form saves its whole record over the real one.
  */
 export function memoizedStoreLoader(
   file: string,
@@ -65,7 +65,7 @@ export function memoizedStoreLoader(
     try {
       const read = await readAtOpen(store);
       await onOpen?.(store, read);
-      if ("cause" in read && AUTOSAVE_STORES.has(file)) throw read.cause;
+      if ("cause" in read) throw read.cause;
     } catch (e) {
       await store.close().catch(() => undefined);
       throw e;
@@ -209,7 +209,7 @@ export type StoreFile =
  *  test. The parse signature is the message's TAIL, so anchoring it at the end is what
  *  keeps an error that merely QUOTES the string — a wrapper appending context, a future
  *  plugin message naming the case — from being read as the case itself. */
-function nothingToPreserve(e: unknown): "missing" | "empty" | null {
+export function nothingToPreserve(e: unknown): "missing" | "empty" | null {
   const text = e instanceof Error ? e.message : String(e);
   if (MISSING_FILE_IO_CODES.some((code) => text.includes(code)))
     return "missing";

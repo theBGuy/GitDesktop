@@ -75,12 +75,12 @@ describe("the mark in the file", () => {
     expect(app.isUncheckedSettings(settings)).toBe(true);
     expect(app.isStandIn(settings)).toBe(false);
     expect(app.file()).toMatchObject({
-      isLost: false,
+      isLost: true,
       isUnchecked: true,
       keptAt,
     });
     expect(disk.reads).toBe(1);
-    expect(localStorage).toHaveLength(0);
+    expect({ ...localStorage }).toEqual({ "gd-settings-lost": "1" });
   });
 
   it.each([false, "true", 1, null])(
@@ -261,10 +261,12 @@ describe("a loss that this run didn't find itself", () => {
     expect(await app.readAgentIsolation()).toBe("worktree");
   });
 
-  it("isn't asked about again by a restart over the marked file", async () => {
+  it("is asked about by a start over the marked file, until it is answered", async () => {
     put(MARK);
     const app = await openWindow();
-    expect(await app.readAgentIsolation()).toBe("worktree");
+    expect(await app.readAgentIsolation()).toBeNull();
+    expect(await app.readAgentIsolation()).toBeNull();
+    app.setLost(false);
     expect(await app.readAgentIsolation()).toBe("worktree");
     expect(app.file()).toMatchObject({ isLost: false, ...MARK_SEEN });
   });

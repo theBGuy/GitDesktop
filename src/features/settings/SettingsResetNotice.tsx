@@ -1,6 +1,7 @@
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useEffectEvent, useRef } from "react";
 import { toast } from "sonner";
+import { create } from "zustand";
 import { Button } from "@/components/ui/button";
 import { presentError } from "@/lib/error-summary";
 import { keepSettings } from "@/lib/settings/api";
@@ -18,7 +19,7 @@ const EXIT_MS = 300;
 export const rereadSettings = (client: QueryClient) =>
   client.refetchQueries({ queryKey: settingsKeys.settings, exact: true });
 
-export function toastKeepFailed(error: unknown, description?: string) {
+function toastKeepFailed(error: unknown, description?: string) {
   toastComposedError({
     title: `Couldn't mark your settings as checked: ${presentError(error).summary}`,
     description,
@@ -26,22 +27,32 @@ export function toastKeepFailed(error: unknown, description?: string) {
   });
 }
 
+type Failure = { error: unknown };
+const useFailedAnswer = create(() => ({ failure: null as Failure | null }));
+/** For a saved form whose answer failed. The notice tells it, since sonner shows the newest
+ *  toast in front: the error has to come after the notice whose button it names. */
+export const tellAnswerFailed = (error: unknown) =>
+  useFailedAnswer.setState({ failure: { error } });
+
 const fileName = (path: string) => path.split(/[\\/]/).pop();
 
 /**
  * Tells the user that the settings were lost and that the app runs on its defaults, and
  * holds the way out. Up until they answered, by its button or a saved Settings form.
  * Entering Settings brings a dismissed one back, since whoever finds the defaults right has
- * nothing to save there.
+ * nothing to save there, and so does {@link tellAnswerFailed}.
  */
 export function SettingsResetNotice() {
   const isUnchecked = useSettingsFile((s) => s.isUnchecked);
   const keptAt = useSettingsFile((s) => s.keptAt);
   const inSettings = useUiStore((s) => s.view === "settings");
+  const failure = useFailedAnswer((s) => s.failure);
   const client = useQueryClient();
   const isUp = useRef(false);
   const closedAt = useRef(Number.NEGATIVE_INFINITY);
   const isKeeping = useRef(false);
+  /** The failed answer still to be told. */
+  const owed = useRef<Failure | null>(null);
 
   async function keepDefaults() {
     if (isKeeping.current) return;
@@ -86,27 +97,48 @@ export function SettingsResetNotice() {
     });
   });
 
-  const last = useRef({ isUnchecked: false, inSettings: false });
+  const show = useEffectEvent(() => {
+    if (isUnchecked) raise();
+    if (!owed.current) return;
+    const { error } = owed.current;
+    owed.current = null;
+    // Another window can have answered it meanwhile: then there is no button.
+    toastKeepFailed(
+      error,
+      isUnchecked
+        ? "Your settings were saved. Choose Keep defaults to try again."
+        : "Your settings were saved.",
+    );
+  });
+
+  const last = useRef({ isUnchecked: false, inSettings: false, failure });
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new kept path updates the text
   useEffect(() => {
     const before = last.current;
-    last.current = { isUnchecked, inSettings };
+    last.current = { isUnchecked, inSettings, failure };
+    const isNewFailure = failure !== before.failure;
+    if (isNewFailure) owed.current = failure;
     if (isUnchecked !== before.isUnchecked) void rereadSettings(client);
     if (!isUnchecked) {
       if (before.isUnchecked) toast.dismiss(NOTICE);
+      show();
       return;
     }
-    if (!before.isUnchecked || (inSettings && !before.inSettings))
+    if (
+      !before.isUnchecked ||
+      (inSettings && !before.inSettings) ||
+      isNewFailure
+    )
       isUp.current = true;
     if (!isUp.current) return;
     const wait = closedAt.current + EXIT_MS - performance.now();
     if (wait <= 0) {
-      raise();
+      show();
       return;
     }
-    const timer = setTimeout(() => raise(), wait);
+    const timer = setTimeout(() => show(), wait);
     return () => clearTimeout(timer);
-  }, [isUnchecked, inSettings, keptAt, client]);
+  }, [isUnchecked, inSettings, failure, keptAt, client]);
 
   return null;
 }

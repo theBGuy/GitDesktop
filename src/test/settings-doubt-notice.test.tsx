@@ -10,7 +10,15 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { type AppSettings, DEFAULT_SETTINGS } from "@/lib/settings/api";
 import { disk, putSettings, resetDisk, step } from "./fixtures/settings-disk";
 
@@ -133,6 +141,10 @@ const isClean = () =>
     expect(screen.queryByText("You have unsaved changes")).toBeNull(),
   );
 
+// The first import of the Settings screen transforms most of the app.
+beforeAll(async () => {
+  await import("@/features/settings/SettingsScreen");
+}, 180_000);
 beforeEach(() => {
   localStorage.clear();
   Element.prototype.scrollIntoView = vi.fn();
@@ -321,8 +333,7 @@ describe("a saved Settings form", () => {
     await user.click(await openForm());
     failSaves("keep");
     await user.click(save());
-    expect(await screen.findByText("Settings saved")).toBeInTheDocument();
-    expect(screen.getByText(NOT_MARKED)).toBeInTheDocument();
+    expect(await screen.findByText(NOT_MARKED)).toBeInTheDocument();
     expect(
       screen.getByText(
         "Your settings were saved. Choose Keep defaults to try again.",
@@ -366,6 +377,130 @@ describe("a saved Settings form", () => {
     },
   );
 
+  it("leaves a loss that only the save found for the user to answer", async () => {
+    putSettings('{"settings":{"hideAi":true,"aiIgnorePatterns":"secr');
+    disk.isLocked = true;
+    const { user, doubt, openForm } = await launch();
+    expect(doubt()).toBe("unreadable");
+    const box = await openForm();
+    await user.click(box);
+    disk.isFreeForWrites = true;
+    fireEvent.click(save());
+    await screen.findByText("Settings saved");
+    await wait(600);
+    expect(notices()).toHaveLength(1);
+    expect(doubt()).toBe("unchecked");
+    expect(keeps()).toEqual([]);
+    expect(onDisk()).toMatchObject({ unchecked: true, keptAt: KEPT });
+    expect(saved().createPrsAsDraft).toBe(true);
+    await isClean();
+    expect(box).toBeChecked();
+    // It is up now, so the next one answers it.
+    await user.click(box);
+    await user.click(save());
+    await gone();
+    await waitFor(() => expect(doubt()).toBeNull());
+    expect(saved().createPrsAsDraft).toBe(false);
+  });
+
+  it.each(["is still up", "was closed long ago", "is just closing"])(
+    "shows the error of a save whose mark stayed in front of a notice that %s",
+    async (when) => {
+      put({}, { unchecked: true });
+      const { user, openForm } = await launch();
+      await user.click(await openForm());
+      const close = async () => press(user, "Close toast");
+      if (when === "was closed long ago") {
+        await close();
+        await gone();
+      }
+      failSaves("keep");
+      let write = () => undefined as void;
+      disk.wait = new Promise<void>((resolve) => {
+        write = resolve;
+      });
+      fireEvent.click(save());
+      if (when === "is just closing") await close();
+      const seen = new Set<string>();
+      const watch = new MutationObserver(() => {
+        for (const one of toasts()) seen.add(one.textContent ?? "");
+      });
+      watch.observe(document.body, { childList: true, subtree: true });
+      disk.wait = null;
+      write();
+      await screen.findByText(
+        "Your settings were saved. Choose Keep defaults to try again.",
+      );
+      await wait(700);
+      watch.disconnect();
+      expect([...seen].join()).not.toContain("Settings saved");
+      const fromFront = toasts().sort(
+        (a, b) => Number(a.dataset.index) - Number(b.dataset.index),
+      );
+      expect(fromFront.map((one) => one.dataset.front)).toEqual([
+        "true",
+        "false",
+      ]);
+      expect(fromFront[0]).toHaveTextContent(
+        "Couldn't mark your settings as checked: ",
+      );
+      expect(fromFront[1]).toHaveTextContent(TITLE);
+      failSaves("none");
+      await press(user, "Keep defaults");
+      await gone();
+    },
+  );
+
+  it("names no button when another window took the mark away before the answer failed", async () => {
+    put({}, { unchecked: true });
+    const { user, api, doubt, openForm } = await launch();
+    await user.click(await openForm());
+    failSaves("keep");
+    const stop = api.subscribeSettingsWritten(() => {
+      stop();
+      put({ createPrsAsDraft: true });
+    });
+    await user.click(save());
+    expect(
+      await screen.findByText("Your settings were saved."),
+    ).toBeInTheDocument();
+    expect(screen.getByText(NOT_MARKED)).toBeInTheDocument();
+    await gone();
+    await wait(400);
+    expect(notices()).toHaveLength(0);
+    expect(toasts()).toHaveLength(1);
+    expect(doubt()).toBeNull();
+    await isClean();
+  });
+
+  it("keeps a change back to the default after a Discard while the save wrote and a mark that stayed", async () => {
+    put({}, { unchecked: true });
+    const { user, doubt, openForm } = await launch();
+    const box = await openForm();
+    await user.click(box);
+    failSaves("keep");
+    let write = () => undefined as void;
+    disk.wait = new Promise<void>((resolve) => {
+      write = resolve;
+    });
+    fireEvent.click(save());
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    const { useConfirm } = await import("@/lib/stores/confirm");
+    await act(async () => useConfirm.getState().request?.resolve(true, false));
+    expect(box).not.toBeChecked();
+    disk.wait = null;
+    write();
+    await screen.findByText(NOT_MARKED);
+    await waitFor(() => expect(box).toBeChecked());
+    failSaves("none");
+    await user.click(box);
+    await press(user, "Keep defaults");
+    await waitFor(() => expect(doubt()).toBeNull());
+    await wait(100);
+    expect(box).not.toBeChecked();
+    expect(screen.getByText("You have unsaved changes")).toBeInTheDocument();
+  });
+
   it("keeps an open change back to the default when the notice is answered", async () => {
     // The file already holds a value of its own beside the mark.
     put({ createPrsAsDraft: true }, { unchecked: true });
@@ -394,7 +529,7 @@ describe("a saved Settings form", () => {
       await user.click(box);
       failSaves("keep");
       await user.click(save());
-      await screen.findByText("Settings saved");
+      await screen.findByText(NOT_MARKED);
       await isClean();
       expect(saved()[field]).toBe(true);
       failSaves("none");
@@ -416,7 +551,7 @@ describe("a saved Settings form", () => {
     await user.click(box);
     failSaves("keep");
     await user.click(save());
-    await screen.findByText("Settings saved");
+    await screen.findByText(NOT_MARKED);
     await isClean();
     failSaves("none");
     await user.click(box);

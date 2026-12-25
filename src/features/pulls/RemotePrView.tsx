@@ -4344,7 +4344,7 @@ export function RemotePrView({
               fromLine={fromLine}
               provider={providerKey}
               fileSection={fileSections.get(effectivePath) ?? ""}
-              draftCount={draftCount}
+              draftCount={drafts.data?.length}
               canCreateThread={canCreateThread}
               lens={lens}
               onClose={onClose}

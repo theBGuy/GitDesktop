@@ -171,6 +171,12 @@ const STAR_CHECKING_ITEM_REASON = "checking";
 const STAR_RATE_LIMITED_ITEM_REASON = "rate limited";
 const STAR_FAILED_ITEM_REASON = "couldn't check";
 
+/** Undefined = not read yet, or it couldn't be: then neither verb would be sure. */
+function jiraMenuLabel(link: object | null | undefined): string {
+  if (link === undefined) return "Jira project…";
+  return link === null ? "Link Jira project…" : "Change Jira project…";
+}
+
 export function RepositoryMenu({ repoPath }: { repoPath: string }) {
   const gh = useForgeStatus(repoPath);
   const forkIntentLabelId = useId();
@@ -816,7 +822,7 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
         </DropdownMenuItem>
         <DropdownMenuItem onClick={() => setJiraOpen(true)}>
           <KanbanIcon />
-          {jiraLink.data ? "Change Jira project…" : "Link Jira project…"}
+          {jiraMenuLabel(jiraLink.data)}
         </DropdownMenuItem>
         {canOpenRepoSettings ? (
           <DropdownMenuItem onClick={openRepoSettings}>
@@ -903,7 +909,6 @@ export function RepositoryMenu({ repoPath }: { repoPath: string }) {
         repoPath={repoPath}
         open={jiraOpen}
         onOpenChange={setJiraOpen}
-        existingLink={jiraLink.data ?? null}
       />
       {/* Open-gated (unlike the always-mounted siblings above) so its lazy
           chunk loads on demand, not on boot. `open` stays true while

@@ -120,6 +120,7 @@ import {
 import { useUiStore } from "@/lib/stores/ui";
 import { formatDuration, validEpochMs } from "@/lib/time";
 import { toastError } from "@/lib/toast";
+import { rereadWhileUnread } from "@/lib/unread-store";
 import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
@@ -258,6 +259,7 @@ export function PrReviewPanel({
     // Local reads (app-data store, CLI probes) must not park on react-query's
     // default "online" mode offline; the same holds for every `networkMode` here.
     networkMode: "always",
+    ...rereadWhileUnread,
   });
   const keptPartial = useMemo(() => {
     const record = partialRun.data;

@@ -38,6 +38,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   Reflect.deleteProperty(window, "__GD_INSTANCE_ID__");
 });
@@ -167,6 +168,136 @@ describe("a damaged file", () => {
     expect(file()).toMatchObject({ isLost: false, isUnchecked: false });
     expect(onDisk()).toEqual({ settings: container });
     expect(step.kept).toEqual({ [KEPT]: "{" });
+  });
+});
+
+describe("a loss that the page hasn't noted, or whose question was answered", () => {
+  const LOST_FILE = '{"settings":{"agentIsolation":"container"';
+  const mark = () => putSettings(JSON.stringify({ unchecked: true }));
+  const asks = async (app: Awaited<ReturnType<typeof launch>>) => {
+    expect(await app.readAgentIsolation()).toBeNull();
+    expect(app.file()).toMatchObject({ isLost: true, isUnreadable: false });
+  };
+
+  it("is asked about after a quit when the read after the step failed", async () => {
+    putSettings(LOST_FILE);
+    step.onMoved = () => {
+      disk.isLocked = true;
+    };
+    const app = await launch();
+    expect(app.isStandIn(await app.loadSettings())).toBe(true);
+    disk.isLocked = false;
+    step.onMoved = null;
+    expect(onDisk()).toEqual({ unchecked: true, keptAt: KEPT });
+    quit();
+    await asks(await launch());
+  });
+
+  it("is asked about when the page was loaded again before it noted the loss", async () => {
+    putSettings(LOST_FILE);
+    const app = await launch();
+    // The first page never gets another answer.
+    disk.onGet = () => new Promise(() => undefined);
+    void app.loadSettings();
+    await vi.waitFor(() => expect(onDisk()?.unchecked).toBe(true));
+    expect(localStorage).toHaveLength(0);
+    disk.onGet = null;
+    await asks(await launch());
+  });
+
+  it("isn't asked about again over the marked file once it was answered", async () => {
+    mark();
+    const app = await launch();
+    await asks(app);
+    app.setLost(false);
+    expect(await app.readAgentIsolation()).toBe("worktree");
+    quit();
+    const next = await launch();
+    expect(await next.readAgentIsolation()).toBe("worktree");
+    expect(next.file()).toMatchObject({ isLost: false, isUnchecked: true });
+  });
+
+  it.each(["the settings are kept", "another window kept them"])(
+    "forgets the answer when %s, so the next loss is asked about",
+    async (how) => {
+      mark();
+      const app = await launch();
+      await asks(app);
+      app.setLost(false);
+      if (how === "the settings are kept") await app.keepSettings();
+      else {
+        putSettings(DEFAULT_SETTINGS);
+        await app.readAgentIsolation();
+      }
+      expect(localStorage).toHaveLength(0);
+      quit();
+      mark();
+      await asks(await launch());
+    },
+  );
+
+  it("is asked about when it comes after an answer and this run finds it itself", async () => {
+    mark();
+    const app = await launch();
+    await app.readAgentIsolation();
+    app.setLost(false);
+    quit();
+    putSettings("[");
+    await asks(await launch());
+  });
+
+  it("takes an answer given while the marked file can't be read", async () => {
+    putSettings(LOST_FILE);
+    await asks(await launch());
+    quit();
+    disk.isLocked = true;
+    const app = await launch();
+    expect(await app.readAgentIsolation()).toBeNull();
+    expect(app.file()).toMatchObject({ isLost: true, isKnown: false });
+    app.setLost(false);
+    disk.isLocked = false;
+    expect(await app.readAgentIsolation()).toBe("worktree");
+    expect(app.file()).toMatchObject({ isLost: false, isUnchecked: true });
+    quit();
+    expect(await (await launch()).readAgentIsolation()).toBe("worktree");
+  });
+
+  it("is still asked about after a restart when only the settings were kept", async () => {
+    putSettings(LOST_FILE);
+    const app = await launch();
+    await asks(app);
+    await app.keepSettings();
+    await asks(app);
+    expect(app.file().isUnchecked).toBe(false);
+    quit();
+    await asks(await launch());
+  });
+
+  it("isn't asked about in a second window once it was answered in the first", async () => {
+    putSettings(DEFAULT_SETTINGS);
+    const [first, second] = [await launch(), await launch()];
+    await second.loadSettings();
+    mark();
+    await asks(first);
+    first.setLost(false);
+    expect(await second.readAgentIsolation()).toBe("worktree");
+    expect(second.file()).toMatchObject({ isLost: false, isUnchecked: true });
+  });
+
+  it("is asked about once in each run when the browser keeps no record", async () => {
+    const refuse = () => {
+      throw new Error("denied");
+    };
+    for (const name of ["getItem", "setItem", "removeItem"] as const)
+      vi.spyOn(Storage.prototype, name).mockImplementation(refuse);
+    mark();
+    for (const _ of ["first", "second"]) {
+      const app = await launch();
+      await asks(app);
+      app.setLost(false);
+      expect(await app.readAgentIsolation()).toBe("worktree");
+      quit();
+    }
   });
 });
 
@@ -317,6 +448,7 @@ describe("a file that a crash left empty", () => {
     putSettings(DEFAULT_SETTINGS);
     vi.stubEnv("VITE_COLD_START", "1");
     const cold = await launch();
+    await cold.loadSettings();
     expect(cold.file().isLost).toBe(false);
     cold.setLost(true);
     Object.assign(window, { __GD_INSTANCE_ID__: "b" });

@@ -5940,6 +5940,21 @@ test("ungated-ai-request flags every name that opens an AI request", () => {
     'const { embed } = await import("ai");',
     "const { embed } = await import(`ai`);",
     'await invoke("agent_review", { args });',
+    "await callCompletionApi({ api });",
+    "const transport = new DefaultChatTransport({ api });",
+    "const transport = new TextStreamChatTransport({ api });",
+    "const stream = await createAgentUIStream({ agent });",
+    "return createAgentUIStreamResponse({ agent });",
+    "pipeAgentUIStreamToResponse({ agent });",
+    "const registry = createProviderRegistry({ acme });",
+    'import OpenAI from "openai";',
+    'import { zodTextFormat } from "openai/helpers/zod";',
+    'const { default: OpenAI } = await import("openai");',
+    'import Anthropic from "@anthropic-ai/sdk";',
+    "const sdk = await import('@anthropic-ai/sdk');",
+    'const OpenAI = require("openai");',
+    'export { OpenAI } from "openai";',
+    'import "openai/shims/web";',
   ]) {
     assert.deepEqual(ungatedAiRequest(`const a = 1;\n${line}\n`), [2], line);
     assert.deepEqual(
@@ -5974,6 +5989,14 @@ test("ungated-ai-request flags every name that opens an AI request", () => {
     'const actual = await original<typeof import("ai")>();',
     'import { embed } from "./embed";\nimport { tool } from "ai";',
     "const embed = rerank(gateway);",
+    'const provider = "openai";',
+    'import { icon } from "./openai";',
+    'import { types } from "openai-types";',
+    'import type OpenAI from "openai";',
+    'export interface A { b: string }\nimport type { ChatModel } from "openai/resources";',
+    'export type { Message } from "@anthropic-ai/sdk";',
+    'const actual = await original<typeof import("openai")>();',
+    'const letters = Array.from("openai");',
   ])
     assert.deepEqual(ungatedAiRequest(`${line}\n`), [], line);
   // A file it can't read is refused, not passed.

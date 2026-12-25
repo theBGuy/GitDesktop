@@ -4306,11 +4306,10 @@ mod tests {
         }
     }
 
-    /// The store override is process-wide, so the tests that depend on the settings
-    /// store take this lock: one installs an override, the other requires none. Any
-    /// future test driving `build_commit_recipe` or `build_pr_recipe` reads the store
-    /// too and must join the lock (and install its override through the guard below).
-    /// Poisoning is ignored — the guarded state is one override slot, not invariant data.
+    /// The store override is process-wide, so every test that drives a recipe takes this
+    /// lock and installs an override through the guard below: without one a test build has
+    /// no store folder, and the recipes refuse. Poisoning is ignored — the guarded state is
+    /// one override slot, not invariant data.
     static SETTINGS_STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn settings_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -4390,15 +4389,15 @@ mod tests {
 
     /// The branch recipe counts ignored UNTRACKED names in its hidden-files note: the
     /// fold has to happen before the note is assembled, or an ignored new file goes
-    /// undisclosed. Exact counts hold because no settings store is read under
-    /// `cfg(test)` (app_store's `resolve_store_dir`), so the repo's own ignore file is
-    /// the whole pattern set.
+    /// undisclosed. Exact counts hold because the store folder has no settings file, so the
+    /// repo's own ignore file is the whole pattern set.
     // Held across awaits deliberately — the guard IS the serialization (see SETTINGS_STORE_LOCK).
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn branch_recipe_counts_ignored_untracked_names() {
         let _guard = settings_lock();
-        let (_tmp, repo_s) = branch_ignore_fixture().await;
+        let (tmp, repo_s) = branch_ignore_fixture().await;
+        let _override = SettingsDirOverride::set(tmp.path());
 
         let mcp = GitDesktopMcp::with_options(repo_s, false, false, false, false);
         let recipe = mcp.build_branch_recipe().await.expect("assemble recipe");
@@ -4419,8 +4418,7 @@ mod tests {
 
     /// The store IS consulted when one is resolvable — pinned through the override arm
     /// with a pattern a user could really hold (`*` hides everything, so the recipe
-    /// must refuse and say why). The twin above owes its exactness to the arm that
-    /// keeps the developer's real store out of every test.
+    /// must refuse and say why).
     // Held across awaits deliberately — the guard IS the serialization (see SETTINGS_STORE_LOCK).
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
@@ -4448,8 +4446,8 @@ mod tests {
         );
     }
 
-    /// Settings that are there and can't be known stop all three recipes: going on without
-    /// the ignore patterns would show AI the files the user excluded.
+    /// Settings that can't be known stop all three recipes: going on without the ignore
+    /// patterns would show AI the files the user excluded.
     // Held across awaits deliberately — the guard IS the serialization (see SETTINGS_STORE_LOCK).
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
@@ -4477,7 +4475,6 @@ mod tests {
         std::fs::write(repo.join("staged.txt"), "staged\n").unwrap();
         git(&repo_s, &["add", "-A"]).await;
 
-        let _override = SettingsDirOverride::set(&store_dir);
         let mcp = GitDesktopMcp::with_options(repo_s, false, false, false, false);
         let answers = || async {
             let range = PrRecipeArgs {
@@ -4491,6 +4488,19 @@ mod tests {
             ]
             .map(|answer| answer.map(drop).map_err(|e| e.message.to_string()))
         };
+        let unreadable = || {
+            Err(
+                "GitDesktop couldn't read your settings, so it doesn't know which files to keep \
+                 from AI. Nothing was generated. Try again."
+                    .to_owned(),
+            )
+        };
+        assert_eq!(
+            answers().await,
+            [unreadable(), unreadable(), unreadable()],
+            "no store folder"
+        );
+        let _override = SettingsDirOverride::set(&store_dir);
         let store = store_dir.join("settings.json");
         assert_eq!(answers().await, [Ok(()), Ok(()), Ok(())], "no file");
         std::fs::write(&store, r#"{"settings":{"aiIgnorePatterns":"*.lock"}}"#).unwrap();
@@ -4536,14 +4546,7 @@ mod tests {
         }
         std::fs::remove_file(&store).unwrap();
         std::fs::create_dir(&store).unwrap();
-        let refused = || {
-            Err(
-                "GitDesktop couldn't read your settings, so it doesn't know which files to keep \
-                 from AI. Nothing was generated. Try again."
-                    .to_owned(),
-            )
-        };
-        assert_eq!(answers().await, [refused(), refused(), refused()]);
+        assert_eq!(answers().await, [unreadable(), unreadable(), unreadable()]);
     }
 
     /// Preference order: the remote-tracking `origin/<default>` wins when it exists,
@@ -4609,6 +4612,7 @@ mod tests {
             .prefix("gd-pr-recipe-shadow-test-")
             .tempdir()
             .expect("create temp dir");
+        let _override = SettingsDirOverride::set(base.path());
         let repo_s = base.path().to_string_lossy().into_owned();
         git(&repo_s, &["init", "-q"]).await;
         git(&repo_s, &["config", "user.email", "t@t.local"]).await;

@@ -4,6 +4,7 @@ import { useEffect, useId, useState } from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL_X_HIDDEN } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { LoadFailed } from "@/components/load-failed";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,7 +25,9 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
 import { forgeBbAccount } from "@/lib/git/api";
@@ -32,13 +35,14 @@ import { jiraSetAccount, jiraSetAccountFromBitbucket } from "@/lib/jira/api";
 import {
   useClearJiraLink,
   useJiraAccount,
+  useJiraLink,
   useJiraProjectSearch,
   useSaveJiraLink,
 } from "@/lib/jira/queries";
-import type { JiraLink } from "@/lib/jira/store";
 import type { JiraAccountInfo, JiraProject } from "@/lib/jira/types";
 import { openExternalUrl } from "@/lib/open-external-url";
 import { toastError } from "@/lib/toast";
+import { isUnread } from "@/lib/unread-store";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 
@@ -63,19 +67,23 @@ function normalizeSiteHost(raw: string): string {
  * only — draft + dirty, Save persists the `{siteHost, projectKey, projectName}`
  * link to app-data; Discard/Esc confirms nothing. Editing an existing link
  * prefills both steps and offers a destructive Unlink (which clears the link,
- * not the keyring credential).
+ * not the keyring credential). It offers nothing to edit until the stored link is
+ * known, so a save never replaces one the user wasn't shown.
  */
 export function RepoJiraDialog({
   repoPath,
   open,
   onOpenChange,
-  existingLink,
 }: {
   repoPath: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  existingLink: JiraLink | null;
 }) {
+  const linkRead = useJiraLink(repoPath);
+  const existingLink = linkRead.data ?? null;
+  const linkKnown = linkRead.data !== undefined;
+  const unread = isUnread(linkRead);
+  const { hostRef, retryRef } = useRetryFocusRescue(unread);
   const save = useSaveJiraLink(repoPath);
   const clear = useClearJiraLink(repoPath);
   const bbAccount = useQuery({
@@ -117,9 +125,9 @@ export function RepoJiraDialog({
     debouncedQuery,
   );
 
-  // Seed the draft from an existing link when the dialog opens; reset on close so
-  // a reopen reflects persisted state, not stale in-flight edits.
-  useSeedOnOpen(open, () => {
+  // Seed the draft from an existing link when the dialog opens, or once the link is
+  // read, so a reopen reflects persisted state, not stale in-flight edits.
+  useSeedOnOpen(open && linkKnown, () => {
     if (existingLink) {
       setSiteInput(existingLink.siteHost);
       setProject({
@@ -261,6 +269,60 @@ export function RepoJiraDialog({
   const canOfferBb =
     showCredentialFields && !!bbAccount.data && siteHost.length > 0;
 
+  // The same elements as the form's below, so the open dialog and its focus host stay
+  // when the link arrives. The footer's buttons are keyed: by position, a focused Cancel
+  // would turn into Unlink.
+  if (!linkKnown)
+    return (
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent className="flex max-h-[85vh] flex-col sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="pr-8">Jira project</DialogTitle>
+            <DialogDescription>
+              Browse a Jira Cloud project's issues alongside this repository.
+              The link is stored on this device — it changes nothing on your
+              Jira site.
+            </DialogDescription>
+          </DialogHeader>
+          <div
+            ref={hostRef}
+            tabIndex={-1}
+            className="min-h-0 flex-1 outline-none"
+          >
+            {unread ? (
+              <LoadFailed
+                message="Couldn't load this repository's Jira link."
+                onRetry={() => void linkRead.refetch()}
+                retryRef={retryRef}
+              />
+            ) : (
+              <Skeleton className="h-40 w-full" />
+            )}
+          </div>
+          <DialogFooter className="items-center">
+            <Button
+              key="cancel"
+              variant="outline"
+              onClick={() => onOpenChange(false)}
+            >
+              Cancel
+            </Button>
+            <DisabledReasonButton
+              key="save"
+              disabled
+              reason={
+                unread
+                  ? "Couldn't load this repository's Jira link"
+                  : "Loading…"
+              }
+            >
+              Save
+            </DisabledReasonButton>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    );
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="flex max-h-[85vh] flex-col sm:max-w-lg">
@@ -275,7 +337,14 @@ export function RepoJiraDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className={cn(DIALOG_SCROLL_X_HIDDEN, "min-h-0 flex-1 space-y-4")}>
+        <div
+          ref={hostRef}
+          tabIndex={-1}
+          className={cn(
+            DIALOG_SCROLL_X_HIDDEN,
+            "min-h-0 flex-1 space-y-4 outline-none",
+          )}
+        >
           {/* ── Connect ─────────────────────────────────────────────────── */}
           <div className="space-y-2">
             <Label htmlFor="jira-site">Jira site</Label>
@@ -462,6 +531,7 @@ export function RepoJiraDialog({
         <DialogFooter className="items-center">
           {existingLink && (
             <Button
+              key="unlink"
               variant="outline"
               size="sm"
               className="mr-auto text-destructive"
@@ -473,10 +543,15 @@ export function RepoJiraDialog({
               Unlink project
             </Button>
           )}
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button
+            key="cancel"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+          >
             Cancel
           </Button>
           <DisabledReasonButton
+            key="save"
             disabled={!canSave || !dirty || save.isPending}
             reason={
               saveReason ??

@@ -9,7 +9,7 @@ export type SettingsDoubt = "unreadable" | "unchecked";
 /** What an AI run that was refused in doubt says. */
 export const SETTINGS_DOUBT_COPY: Record<SettingsDoubt, string> = {
   unreadable:
-    "GitDesktop couldn't read your settings, so it doesn't know which AI provider to use or which files to keep from it. Nothing was sent. Try again.",
+    "GitDesktop couldn't read settings.json, so it doesn't know which AI provider to use or which files to keep from it. Nothing was sent. Try again.",
   unchecked:
     "Your settings were reset, so GitDesktop doesn't know which AI provider to use or which files to keep from it. Nothing was sent. Check your settings first.",
 };

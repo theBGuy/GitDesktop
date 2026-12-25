@@ -13,6 +13,7 @@ import {
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { useMutation } from "@/lib/started-mutation";
 import { toastError } from "@/lib/toast";
+import { rereadWhileUnread } from "@/lib/unread-store";
 
 /** One pending draft comment in a not-yet-submitted batch review. `id` is a local
  *  uuid (these drafts never leave the client until the review is submitted). */
@@ -295,6 +296,7 @@ export function useReviewDrafts(
     staleTime: Number.POSITIVE_INFINITY,
     // A local store read: react-query's default "online" mode would park it offline.
     networkMode: "always",
+    ...rereadWhileUnread,
   });
 }
 

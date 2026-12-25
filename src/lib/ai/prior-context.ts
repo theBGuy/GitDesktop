@@ -24,8 +24,8 @@ export interface PriorContext {
 
 /**
  * Loads the previous review for a PR + mode (if any) and computes a two-dot
- * delta of what changed since. All SOFT and best-effort: a missing prior, an
- * un-fetched remote SHA, a rewritten branch, or any git failure degrades to
+ * delta of what changed since. All SOFT and best-effort: a missing or unreadable
+ * prior, an un-fetched remote SHA, a rewritten branch, or any git failure degrades to
  * "prior findings without a delta" (or nothing) — it never blocks the review.
  * The full current diff stays the authoritative source of truth.
  *
@@ -52,7 +52,9 @@ export async function resolvePriorContext(
   currentHeadSha: string | undefined,
   exclude: string[],
 ): Promise<PriorContext> {
-  const prior = await getLatestReview(repoPath, lens, kind, ref, mode);
+  const prior = await getLatestReview(repoPath, lens, kind, ref, mode).catch(
+    () => undefined,
+  );
   if (!prior?.text.trim()) return {};
   const base: PriorContext = {
     priorFindings: prior.text,

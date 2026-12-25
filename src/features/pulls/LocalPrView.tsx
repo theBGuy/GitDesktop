@@ -24,6 +24,7 @@ import { toast } from "sonner";
 import { keepFocusInView } from "@/components/confirm-swap-focus";
 import { DetailTitleRow } from "@/components/detail-title-row";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { LoadFailed } from "@/components/load-failed";
 import { Markdown } from "@/components/markdown/markdown";
 import { usePanelPortalContainer } from "@/components/panel-portal";
 import { ProviderIcon } from "@/components/provider-icon";
@@ -131,6 +132,7 @@ import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
+import { isUnread } from "@/lib/unread-store";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
@@ -948,8 +950,19 @@ export function LocalPrView({
   }, [canLinkIssues]);
 
   if (!pr) {
+    if (prs.data !== undefined)
+      return (
+        <DiffPlaceholder message="This local pull request no longer exists" />
+      );
+    if (!isUnread(prs)) return <DiffPlaceholder message="Loading…" />;
+    // The same element as the loaded view's root, so it catches Retry's focus.
     return (
-      <DiffPlaceholder message="This local pull request no longer exists" />
+      <div tabIndex={-1} data-focus-rescue="" className="p-4 outline-none">
+        <LoadFailed
+          message="Couldn't load your local pull requests."
+          onRetry={() => void prs.refetch()}
+        />
+      </div>
     );
   }
 

@@ -23,7 +23,8 @@ interface BlockedMode {
  * Per-`(kind, repo, ref)` EVERY head already fired for, `sameSha`-matched — an
  * eventually-consistent poll can re-serve a PREVIOUS head right after a push, and that
  * stale head must not fire again. Never reclaimed (the dedup must survive a repo view
- * unmounting), except a head the runner didn't look at with the settings in doubt;
+ * unmounting), except a head the runner didn't look at, with the settings in doubt or
+ * the rules unreadable;
  * bounded by the real pushes per PR this session, and resets on restart.
  */
 const firedHeads = new Map<string, string[]>();
@@ -108,7 +109,7 @@ const CATCH_UP_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
  * SYNCHRONOUSLY (before any await) so a poll tick racing an in-flight async
  * eligibility check can't double-enter the same PR. Entries stay even when
  * eligibility later fails; a genuinely missed catch-up retries after a restart. One goes
- * when the runner looked at nothing because the settings were in doubt.
+ * when the runner looked at nothing: the settings in doubt, or the rules unreadable.
  */
 const catchUpAttempted = new Set<string>();
 

@@ -20,6 +20,7 @@ import {
 } from "react";
 import { create } from "zustand";
 import { ListRowSkeletons } from "@/components/list-row-skeleton";
+import { LoadFailed } from "@/components/load-failed";
 import { RelativeTime } from "@/components/relative-time";
 import { Button } from "@/components/ui/button";
 import {
@@ -29,6 +30,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import {
   type AutomationHistoryEntry,
   type AutomationOutcomeCode,
@@ -62,6 +64,7 @@ import { useReviewTasks } from "@/lib/stores/reviews";
 import { useUiStore } from "@/lib/stores/ui";
 import { COLD_START_AUTOMATIONS_OFF } from "@/lib/test-mode";
 import { validEpochMs } from "@/lib/time";
+import { isUnread, rereadWhileUnread } from "@/lib/unread-store";
 import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
 
@@ -500,7 +503,10 @@ function AutomationHistoryBody({
     // Local reads must not park on react-query's default "online" mode offline;
     // the same holds for every `networkMode` in this file.
     networkMode: "always",
+    ...rereadWhileUnread,
   });
+  const historyUnread = isUnread(history);
+  const { hostRef, retryRef } = useRetryFocusRescue(historyUnread);
   const [focusedId, setFocusedId] = useState<string | null>(null);
 
   // An entry with no id can't be keyed, focused, or arrow-navigated, so it is
@@ -510,6 +516,9 @@ function AutomationHistoryBody({
   );
 
   const config = automations.data;
+  // Rules nobody has read are no rules that are off: until then nothing here says "off" or
+  // offers to set some up.
+  const rulesKnown = config !== undefined;
   const lifecycleRows = LIFECYCLE_EVENTS.map((lifecycle) => ({
     lifecycle,
     actions: config
@@ -629,7 +638,11 @@ function AutomationHistoryBody({
   return (
     // Full-bleed to the dialog's edges so the banners read as strips and the
     // rows as a list, not as inset cards.
-    <div className="-mx-4 -mb-4 min-h-0 flex-1 overflow-x-hidden overflow-y-auto border-t">
+    <div
+      ref={hostRef}
+      tabIndex={-1}
+      className="-mx-4 -mb-4 min-h-0 flex-1 overflow-x-hidden overflow-y-auto border-t outline-none"
+    >
       {COLD_START_AUTOMATIONS_OFF && (
         <Banner tone="info">
           Automations are off in cold-start test mode.
@@ -643,20 +656,30 @@ function AutomationHistoryBody({
       {/* The effective config IS the answer to "why did nothing run for that
           event" — stated once here rather than repeated on every absent row. */}
       <div className="border-b px-3 py-2">
-        {lifecycleRows.map(({ lifecycle, actions }) => (
-          <p
-            key={lifecycle}
-            className="truncate text-[11px] text-muted-foreground"
-            onMouseEnter={clipTitleFromText}
-          >
-            <span className="font-medium">{LIFECYCLE_LABELS[lifecycle]}:</span>{" "}
-            {actions.length === 0
-              ? "off"
-              : actions.map((a) => ACTION_LABELS[a.action]).join(" + ")}
+        {!rulesKnown ? (
+          <p className="text-[11px] text-muted-foreground">
+            {isUnread(automations)
+              ? "Couldn't load your automations."
+              : "Loading…"}
           </p>
-        ))}
+        ) : (
+          lifecycleRows.map(({ lifecycle, actions }) => (
+            <p
+              key={lifecycle}
+              className="truncate text-[11px] text-muted-foreground"
+              onMouseEnter={clipTitleFromText}
+            >
+              <span className="font-medium">
+                {LIFECYCLE_LABELS[lifecycle]}:
+              </span>{" "}
+              {actions.length === 0
+                ? "off"
+                : actions.map((a) => ACTION_LABELS[a.action]).join(" + ")}
+            </p>
+          ))
+        )}
       </div>
-      {rows.length > 0 && !anyEnabled && (
+      {rows.length > 0 && !anyEnabled && rulesKnown && (
         <Banner tone="warning">
           No automation is enabled for this repository
           {newestStamp ? (
@@ -670,13 +693,21 @@ function AutomationHistoryBody({
           )}
         </Banner>
       )}
-      {history.isPending ? (
+      {historyUnread ? (
+        <div className="p-3">
+          <LoadFailed
+            message="Couldn't load automation history."
+            onRetry={() => void history.refetch()}
+            retryRef={retryRef}
+          />
+        </div>
+      ) : history.isPending ? (
         <ListRowSkeletons rows={4} lines={2} name="automation history" />
       ) : (
         <HistoryList
           rows={rows}
           provider={provider}
-          anyEnabled={anyEnabled}
+          anyEnabled={anyEnabled || !rulesKnown}
           isLive={isLive}
           onListKeyDown={onListKeyDown}
           onOpenTarget={openTarget}
@@ -705,6 +736,7 @@ function HistoryList({
 }: {
   rows: AutomationHistoryEntry[];
   provider: ForgeProvider | null | undefined;
+  /** False only when the rules were read and none is on. */
   anyEnabled: boolean;
   /** Whether THIS instance holds a running/queued automation run for the row's
    *  target in that outcome's mode. */

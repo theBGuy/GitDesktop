@@ -9,6 +9,7 @@ import {
 import { toast } from "sonner";
 import { DIALOG_SCROLL_X_HIDDEN } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { LoadFailed } from "@/components/load-failed";
 import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { MarkdownEditor } from "@/components/markdown-editor";
 import {
@@ -24,6 +25,7 @@ import {
   SUMMARY_DISCARD_BODY,
   useDiscardGuard,
 } from "@/components/use-discard-guard";
+import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { presentError, reviewMayHavePosted } from "@/lib/error-summary";
 import type { ReviewVerdict } from "@/lib/git/api";
 import { useForgeGhHost } from "@/lib/git/host";
@@ -50,6 +52,7 @@ import {
 } from "@/lib/pulls/review-drafts";
 import { type ConfirmRequest, useConfirm } from "@/lib/stores/confirm";
 import { toastError } from "@/lib/toast";
+import { isUnread } from "@/lib/unread-store";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
 
@@ -216,6 +219,10 @@ export function SubmitReviewDialog({
 
   const draftList = drafts.data ?? [];
   const count = draftList.length;
+  // Holds Submit: a list that nobody read, or an old one whose re-read failed, would post
+  // the review without the comments it leaves out.
+  const draftsUnread = isUnread(drafts) || drafts.isError;
+  const { hostRef, retryRef } = useRetryFocusRescue(draftsUnread);
   // Clamp to a verdict whose radio is actually offered: a stale
   // `approve`/`request_changes` (e.g. caps changed while the dialog was closed,
   // or the option was never shown) must never submit. Comment is always offered.
@@ -265,11 +272,17 @@ export function SubmitReviewDialog({
       localReviewWrites,
       "clear-drafts",
       (v: ClearReviewDraftsVars) => v.number === number,
-    ) !== undefined || drafts.isFetching;
+    ) !== undefined ||
+    drafts.isFetching ||
+    drafts.data === undefined;
   // `locked` carries the press-time `sending`, so a second press before the
   // cache notification lands can't post the review twice.
   const submitHeld =
-    locked || submitInFlight || sentLeaving || headHeldReason !== null;
+    locked ||
+    submitInFlight ||
+    sentLeaving ||
+    draftsUnread ||
+    headHeldReason !== null;
   // Submit holds offline rather than park: a parked post keeps `pending` set,
   // which locks this dialog open until the connection returns.
   const offlineHold = useOfflineHold();
@@ -429,13 +442,29 @@ export function SubmitReviewDialog({
         <DialogHeader className="min-w-0">
           <DialogTitle>Submit review</DialogTitle>
           <DialogDescription>
-            {count > 0
-              ? `Submits your verdict and summary with ${count} pending comment${count === 1 ? "" : "s"} on ${remoteLabel}.`
-              : `No pending comments — this submits your verdict and summary only on ${remoteLabel}.`}
+            {drafts.data === undefined || draftsUnread
+              ? `Submits your verdict, your summary and any pending comments on ${remoteLabel}.`
+              : count > 0
+                ? `Submits your verdict and summary with ${count} pending comment${count === 1 ? "" : "s"} on ${remoteLabel}.`
+                : `No pending comments — this submits your verdict and summary only on ${remoteLabel}.`}
           </DialogDescription>
         </DialogHeader>
 
-        <div className={cn(DIALOG_SCROLL_X_HIDDEN, "min-w-0 space-y-3")}>
+        <div
+          ref={hostRef}
+          tabIndex={-1}
+          className={cn(
+            DIALOG_SCROLL_X_HIDDEN,
+            "min-w-0 space-y-3 outline-none",
+          )}
+        >
+          {draftsUnread && (
+            <LoadFailed
+              message="Couldn't load your pending comments."
+              onRetry={() => void drafts.refetch()}
+              retryRef={retryRef}
+            />
+          )}
           <RadioGroup
             aria-label="Review verdict"
             value={effectiveVerdict}
@@ -510,6 +539,8 @@ export function SubmitReviewDialog({
                   return "A summary is required to request changes.";
                 case submitInFlight:
                   return pendingWriteReason(submitPaused, ACT_PENDING_REASON);
+                case draftsUnread && !locked:
+                  return "Couldn't load your pending comments";
                 case locked || sentLeaving:
                   return ACT_PENDING_REASON;
                 default:
