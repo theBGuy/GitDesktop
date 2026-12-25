@@ -29,10 +29,12 @@ import {
 import {
   type DiscardGuard,
   type DiscardPrompt,
+  discardPromptReturnsTo,
   useDiscardGuard,
   useTextBaseline,
 } from "@/components/use-discard-guard";
 import { useConfirm } from "@/lib/stores/confirm";
+import { holdExitAnimations } from "./hold-exit-animations";
 
 type DialogDetails = Parameters<DiscardGuard["onOpenChange"]>[1];
 
@@ -844,6 +846,28 @@ describe("focus after Keep editing", () => {
     },
   );
 
+  // Control: read `returnTo` off the focused element alone; it is a button of
+  // the closing prompt, and focus stays on the corner X.
+  it("asked again while the earlier prompt holds focus: focus returns to the field", async () => {
+    const { user, controls } = renderHost();
+    await openHost(user);
+    await user.type(body(), "Half a thought");
+    act(() => controls.guard?.requestClose());
+    await waitFor(() =>
+      expect(promptDialog()?.contains(document.activeElement)).toBe(true),
+    );
+    act(() => {
+      controls.guard?.abandon();
+      controls.guard?.requestClose();
+    });
+    expect(promptDialog()?.contains(document.activeElement)).toBe(true);
+    const stolen = onPromptClosed(() => cornerX().focus());
+    await keepEditing(user);
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    await waitFor(() => expect(stolen()).toBe(true));
+    await waitFor(() => expect(document.activeElement).toBe(body()));
+  });
+
   // Control: make the rAF callback focus unconditionally (drop the lost-or-
   // in-dialog condition); focus is pulled back off the Open button.
   it("leaves focus the user moved outside the dialog", async () => {
@@ -1194,5 +1218,152 @@ describe("ConfirmDialog", () => {
     act(() => keep.focus());
     await userEvent.setup().keyboard("{Enter}");
     await waitFor(() => expect(answered).toBe(false));
+  });
+});
+
+describe("abandon", () => {
+  const press = (name: string) =>
+    fireEvent.click(
+      within(promptDialog() as HTMLElement).getByRole("button", { name }),
+    );
+  async function asking() {
+    const view = renderHost();
+    await openHost(view.user);
+    await view.user.type(body(), "Half a thought");
+    act(() => view.controls.guard?.requestClose());
+    await waitFor(() => expect(promptDialog()).not.toBeNull());
+    return view;
+  }
+  /** Outlasts the task a confirmed discard closes in. */
+  const later = () =>
+    act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  async function expectAsksAgain({
+    controls,
+    onOpenChange,
+  }: Awaited<ReturnType<typeof asking>>) {
+    await later();
+    expect(closedWith(onOpenChange)).toHaveLength(0);
+    expect(body().value).toBe("Half a thought");
+    act(() => controls.guard?.requestClose());
+    await waitFor(() => expect(promptDialog()).not.toBeNull());
+    press("Discard draft");
+    await waitFor(() => expect(hostDialog()).toBeNull());
+    expect(closedWith(onOpenChange)).toEqual([[false, undefined]]);
+  }
+
+  it("withdraws the live prompt, closes nothing, and asks again", async () => {
+    const view = await asking();
+    act(() => view.controls.guard?.abandon());
+    expect(useConfirm.getState().request).toBeNull();
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    await expectAsksAgain(view);
+  });
+
+  // Control: drop the session bump; the answer still closes.
+  it("voids an answer given in the same task", async () => {
+    const view = await asking();
+    act(() => {
+      useConfirm.getState().answer(true);
+      view.controls.guard?.abandon();
+    });
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    await expectAsksAgain(view);
+  });
+
+  // Control: keep `pending`; requestClose stays blocked by the dropped answer.
+  it("drops a confirmed discard whose prompt is still closing", async () => {
+    const view = await asking();
+    const exit = holdExitAnimations();
+    press("Discard draft");
+    await act(async () => undefined);
+    act(() => view.controls.guard?.abandon());
+    act(() => view.controls.guard?.requestClose());
+    expect(useConfirm.getState().request).not.toBeNull();
+    await act(async () => exit.release());
+    await waitFor(() => expect(promptDialog()).not.toBeNull());
+    press("Keep editing");
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    await expectAsksAgain(view);
+  });
+
+  it("drops a confirmed discard whose prompt has closed, before its task runs", async () => {
+    const view = await asking();
+    const exit = holdExitAnimations();
+    press("Discard draft");
+    await act(async () => undefined);
+    // The close is a task away once the store hears the prompt has gone.
+    act(() => {
+      useConfirm.getState().noteCloseCompleted();
+      view.controls.guard?.abandon();
+    });
+    await act(async () => exit.release());
+    await waitFor(() => expect(promptDialog()).toBeNull());
+    await expectAsksAgain(view);
+  });
+
+  // Control: drop the reset in `abandon`; the request is swallowed.
+  it("asks afresh in the same task, and the withdrawn prompt's late answer leaves that one up", async () => {
+    const { controls, onOpenChange } = await asking();
+    const first = useConfirm.getState().request;
+    act(() => {
+      controls.guard?.abandon();
+      controls.guard?.requestClose();
+    });
+    const second = useConfirm.getState().request;
+    expect(second).not.toBeNull();
+    expect(second).not.toBe(first);
+    await later();
+    expect(useConfirm.getState().request).toBe(second);
+    expect(closedWith(onOpenChange)).toHaveLength(0);
+    // The answer is still the guard's to take: another request asks nothing new.
+    act(() => controls.guard?.requestClose());
+    expect(useConfirm.getState().request).toBe(second);
+    press("Discard draft");
+    await waitFor(() => expect(hostDialog()).toBeNull());
+    await later();
+    expect(closedWith(onOpenChange)).toEqual([[false, undefined]]);
+  });
+
+  // Control: keep the entry until a close completes; none ever does.
+  it("withdrawn before its popup drew, a prompt holds no focus", async () => {
+    const { user, controls } = renderHost();
+    await openHost(user);
+    await user.type(body(), "Half a thought");
+    let whileAsked: HTMLElement | null = null;
+    act(() => {
+      controls.guard?.requestClose();
+      body().blur();
+      whileAsked = discardPromptReturnsTo();
+      controls.guard?.abandon();
+      expect(document.activeElement).toBe(document.body);
+      expect(discardPromptReturnsTo()).toBeNull();
+    });
+    expect(whileAsked).toBe(body());
+    await later();
+    expect(promptDialog()).toBeNull();
+    act(() => (document.activeElement as HTMLElement).blur());
+    expect(discardPromptReturnsTo()).toBeNull();
+  });
+
+  it("leaves another caller's prompt alone", async () => {
+    const { user, controls, onOpenChange } = renderHost();
+    await openHost(user);
+    await user.type(body(), "Half a thought");
+    let answered: boolean | null = null;
+    act(() => {
+      void useConfirm
+        .getState()
+        .ask({ title: "Other", body: "Body.", confirmLabel: "Go" })
+        .then((ok) => {
+          answered = ok;
+        });
+    });
+    const other = useConfirm.getState().request;
+    act(() => controls.guard?.abandon());
+    await later();
+    expect(useConfirm.getState().request).toBe(other);
+    expect(answered).toBeNull();
+    expect(closedWith(onOpenChange)).toHaveLength(0);
+    act(() => useConfirm.getState().answer(false));
   });
 });

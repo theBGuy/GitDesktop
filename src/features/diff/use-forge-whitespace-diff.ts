@@ -28,6 +28,7 @@ import {
   whitespaceSide,
   whitespaceSides,
 } from "./forge-whitespace";
+import { useConnectedRoot } from "./use-connected-root";
 import { diffEditorOpen } from "./whitespace-mode";
 
 /** A slot's revs, with the source as the content source names it. */
@@ -50,7 +51,8 @@ const EDITOR_MARKS = [
 
 /** Whether an editor is open under `root`, kept live by an observer. A
  *  listed comment's edit holds nothing: its row is pinned to the list. */
-function useEditorOpen(root: HTMLElement | null): boolean {
+function useEditorOpen(attached: HTMLElement | null): boolean {
+  const root = useConnectedRoot(attached);
   const subscribe = useCallback(
     (onChange: () => void) => {
       if (root === null) return () => undefined;

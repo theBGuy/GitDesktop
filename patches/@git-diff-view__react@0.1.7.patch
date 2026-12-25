@@ -1,0 +1,26 @@
+diff --git a/dist/cjs/index.production.js b/dist/cjs/index.production.js
+index a4b41c04ade414dddd470bad1e42d7d68b142a0d..73cf2aa59a37e31dd7e4f45ba279267f4fe67915 100644
+--- a/dist/cjs/index.production.js
++++ b/dist/cjs/index.production.js
+@@ -1666,7 +1666,7 @@ const DiffViewWithRef = (props, ref) => {
+         return cb;
+     }, [diffFile, diffViewTheme]);
+     // fix react strict mode error
+-    useUnmount(() => { var _b; return ((_b = diffFile === null || diffFile === void 0 ? void 0 : diffFile.clear) === null || _b === void 0 ? void 0 : _b.call(diffFile)); }, [diffFile]);
++    useUnmount(() => { var _a; return ((_a = diffFile === null || diffFile === void 0 ? void 0 : diffFile._destroy) === null || _a === void 0 ? void 0 : _a.call(diffFile) ); }, [diffFile]);
+     React.useImperativeHandle(ref, () => ({ getDiffFileInstance: () => diffFile }), [diffFile]);
+     if (!diffFile)
+         return null;
+diff --git a/dist/esm/index.mjs b/dist/esm/index.mjs
+index b8e9deb500341146a949317606cd1313e4922b13..05b6d97dad3ff77a1d604dd0987d5587f0730ae9 100644
+--- a/dist/esm/index.mjs
++++ b/dist/esm/index.mjs
+@@ -1648,7 +1648,7 @@ const DiffViewWithRef = (props, ref) => {
+         return cb;
+     }, [diffFile, diffViewTheme]);
+     // fix react strict mode error
+-    useUnmount(() => { var _a, _b; return (process.env.NODE_ENV === "development" ? (_a = diffFile === null || diffFile === void 0 ? void 0 : diffFile._destroy) === null || _a === void 0 ? void 0 : _a.call(diffFile) : (_b = diffFile === null || diffFile === void 0 ? void 0 : diffFile.clear) === null || _b === void 0 ? void 0 : _b.call(diffFile)); }, [diffFile]);
++    useUnmount(() => { var _a; return ((_a = diffFile === null || diffFile === void 0 ? void 0 : diffFile._destroy) === null || _a === void 0 ? void 0 : _a.call(diffFile) ); }, [diffFile]);
+     useImperativeHandle(ref, () => ({ getDiffFileInstance: () => diffFile }), [diffFile]);
+     if (!diffFile)
+         return null;

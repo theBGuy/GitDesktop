@@ -1,0 +1,31 @@
+diff --git a/dist/cjs/index.production.js b/dist/cjs/index.production.js
+index 87cab33989f5df26ba8fba0e7b075304c5752f0b..a4201e73191cc5bd14abd6513c5c6912bb3a7f92 100644
+--- a/dist/cjs/index.production.js
++++ b/dist/cjs/index.production.js
+@@ -422,7 +422,7 @@ const createHook = (reactiveState, readonlyState, initialState, lifeCycle, deepS
+                 return () => {
+                     // fix React strictMode issue
+                     {
+-                        ControllerInstance.stop();
++                        ControllerInstance.setActive(false);
+                     }
+                     controllerList.delete(ControllerInstance);
+                 };
+diff --git a/dist/esm/index.mjs b/dist/esm/index.mjs
+index 2a757affe5a0ea62f8ce9c0e981366874621e99c..9a48e34bbe81fd0380ce561f7ba2cb0878d831a1 100644
+--- a/dist/esm/index.mjs
++++ b/dist/esm/index.mjs
+@@ -701,12 +701,9 @@ const createHook = (reactiveState, readonlyState, initialState, lifeCycle, deepS
+                 controllerList.add(ControllerInstance);
+                 return () => {
+                     // fix React strictMode issue
+-                    if (process.env.NODE_ENV === "development") {
++                    {
+                         ControllerInstance.setActive(false);
+                     }
+-                    else {
+-                        ControllerInstance.stop();
+-                    }
+                     controllerList.delete(ControllerInstance);
+                 };
+             }, [ControllerInstance]);

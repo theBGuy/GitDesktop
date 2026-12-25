@@ -69,7 +69,8 @@ export const DIFF_ROWS_HELD_REASON =
 // (scripts/hide-whitespace.test.mjs pins the roster).
 
 /** Every editor that can be open inside a rendered diff: the line composer, and inside an anchor row a
- *  comment edit, a thread Reply box or a pending draft's edit. A rebuild of the diff drops their text. */
+ *  comment edit, a thread Reply box or a pending draft's edit. A rebuild of the diff drops their text
+ *  unless the editor keep (editor-keep.tsx) puts it back. */
 export const DIFF_EDITOR_SELECTOR =
   "[data-diff-line-widget], [data-diff-anchor] [data-thread-editing], [data-diff-anchor] [data-diff-editor]";
 

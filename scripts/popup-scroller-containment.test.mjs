@@ -56,10 +56,8 @@
 // drifts either way, or an arm with no finding, fails. An aliased import of
 // the vendored ScrollArea or a vendored roster wrapper, a namespace import of
 // a Base UI or vendored ui module, a string import name (`{ "X" as Y }`), a
-// non-ASCII character in code (the scan reads ASCII names only; a known false
-// red: a quoted non-ASCII string-literal type in JSX type arguments,
-// `<Select<"…"> />`, stays visible to it), any tag whose classes
-// are judged (DialogContent, a popup, a tag inside a popup's range, a
+// non-ASCII character in code (the scan reads ASCII names only), any tag whose
+// classes are judged (DialogContent, a popup, a tag inside a popup's range, a
 // ScrollArea) holding an unbraced JSX element as an attribute value
 // (`render=<div />`: ts-mask's tagEnd, shared with the other scans that
 // import it, stops at that element's `>`, so the tag's range can't be read),

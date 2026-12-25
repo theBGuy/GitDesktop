@@ -12,4 +12,12 @@ allowBuilds:
   sharp: true
 
 patchedDependencies:
+  # As published, a destroyed selection manager still runs its delayed redraw,
+  # which takes a dragged range's highlight off the layout drawn since.
   "@git-diff-view/core@0.1.7": patches/@git-diff-view__core@0.1.7.patch
+  # As published, its effect cleanup empties the on-screen diff outside
+  # development, and hiding an <Activity> tab runs it without an unmount.
+  "@git-diff-view/react@0.1.7": patches/@git-diff-view__react@0.1.7.patch
+  # The store react draws its rows from. As published, its effect cleanup stops
+  # each row for good outside development: after a tab switch "+" opens nothing.
+  "reactivity-store@0.4.1": patches/reactivity-store@0.4.1.patch

@@ -1234,11 +1234,13 @@ couldn't refresh and a **Retry**. A commit that fails to load says why and offer
 ## Commit comments
 
 When the repo is connected to **GitHub**, **GitLab**, or **Bitbucket** and the commit is
-**pushed**, opening it shows a **comments pane** below the diff: a **whole-commit composer**
-plus its thread, and **clickable line numbers** on the diff — click or drag a range to anchor
-a comment to those lines (create / edit / delete your own). An **unpushed** commit shows a
-push hint instead, and a local-only repo shows no comment pane at all. If the app can't
-check whether the commit is on the remote, it says so and offers **Retry**.
+**pushed**, opening it shows a **comments pane** below the diff: a **whole-commit
+composer** plus its thread. You can also comment **on the diff's lines**: point at one and
+click its **+**, or drag across the line numbers first for a range (create / edit / delete
+your own). A range stays a range on **GitLab**; **GitHub** and **Bitbucket** anchor it to
+a single line, and the composer says so. An **unpushed** commit shows a push hint instead,
+and a local-only repo shows no comment pane at all. If the app can't check whether the
+commit is on the remote, it says so and offers **Retry**.
 
 ## Exploring a file's past
 
@@ -2428,32 +2430,34 @@ A line comment on a commit's diff (in **History** or a pull request's **Commits*
 review comment on a pull request's **Files** tab, a Bitbucket pull request task and a Jira
 worklog edit ask on {{key:escape}} or **Cancel**; editing a comment you've posted or a
 pending review comment, a reply in a review thread or a discussion{{ai}}, and a trim of a
-previous AI review{{/ai}} ask on **Cancel**. Choosing another task's **Edit…** or another
-comment's **Reply**{{ai}}, opening another previous review over a trim, or pressing **Set
-up AI to generate** in the task dialog{{/ai}} while one holds unsaved text asks too, and
-after **Discard** it goes on to what you chose. Text a dialog fills in for you when it
-opens (a plan, a duplicate, the item's current title and description, a suggested commit
-message) doesn't count, and neither do picks on their own (labels, branches, a category, a
-status or dates, a review verdict, a task's interpreter). Closing doesn't ask while the
-dialog's own create is still sending, in the dialogs that create a pull request, merge
-request, local pull request, issue or Jira issue (the Jira issue dialog does ask if the
-repository's Jira link changed while it was sending), or while an issue's, pull request's
-or merge request's **Edit** dialog (not a local one's) is still saving; its text is
-read-only meanwhile. The merge dialog doesn't ask while its merge runs either: a merge
-that fails keeps your message for the same merge method. A pull request task, a worklog
-edit{{ai}}, a review trim{{/ai}} and a discussion reply hold **Cancel** while their
-own save or post is running. Where closing asks during the dialog's own send,
-the prompt says the send carries on. If a create or save fails after the dialog closed
-without asking, your draft comes back to retry when you next open the dialog you started
-it in within the same repository. That holds in those create dialogs (for a Jira issue,
-while the repository is still linked to the same Jira site and project), when creating a
-local issue, when creating a release for the same tag, and in the same item's **Edit**
-dialog (not a local one's). An open that hands the dialog new content (a duplicate, or the
-draft of a plan, a to-do or a session) shows that content instead. Opening **Compare**'s
-pull request or merge request dialog over a kept draft keeps its title and description and
-gives it the comparison's target and base branch, except while its create is still
-sending, when it keeps the branches it sent; a local pull request opened for named
-branches starts over on them{{ai}}, unless a generated draft waits there{{/ai}}.
+previous AI review{{/ai}} ask on **Cancel**. Choosing another task's **Edit…**, another
+comment's **Reply** or, on a commit's or pull request's diff, a **+** that starts
+another line comment{{ai}}, opening another previous review over a trim, or
+pressing **Set up AI to generate** in the task dialog{{/ai}} while one holds
+unsaved text asks too, and after **Discard** it goes on to what you chose. Text a
+dialog fills in for you when it opens (a plan, a duplicate, the item's current
+title and description, a suggested commit message) doesn't count, and neither do
+picks on their own (labels, branches, a category, a status or dates, a review
+verdict, a task's interpreter). Closing doesn't ask while the dialog's own create is
+still sending, in the dialogs that create a pull request, merge request, local pull
+request, issue or Jira issue (the Jira issue dialog does ask if the repository's Jira
+link changed while it was sending), or while an issue's, pull request's or merge
+request's **Edit** dialog (not a local one's) is still saving; its text is read-only
+meanwhile. The merge dialog doesn't ask while its merge runs either: a merge that fails
+keeps your message for the same merge method. A pull request task, a worklog edit{{ai}},
+a review trim{{/ai}} and a discussion reply hold **Cancel** while their own save or post
+is running. Where closing asks during the dialog's own send, the prompt says the send
+carries on. If a create or save fails after the dialog closed without asking, your draft
+comes back to retry when you next open the dialog you started it in within the same
+repository. That holds in those create dialogs (for a Jira issue, while the repository
+is still linked to the same Jira site and project), when creating a local issue, when
+creating a release for the same tag, and in the same item's **Edit** dialog (not a local
+one's). An open that hands the dialog new content (a duplicate, or the draft of a plan,
+a to-do or a session) shows that content instead. Opening **Compare**'s pull request or
+merge request dialog over a kept draft keeps its title and description and gives it the
+comparison's target and base branch, except while its create is still sending, when it
+keeps the branches it sent; a local pull request opened for named branches starts over
+on them{{ai}}, unless a generated draft waits there{{/ai}}.
 
 On **GitHub** and **GitLab**, images go in the comment box of a pull request, merge
 request or issue, in the description of a new pull request or issue (a sub-issue created
@@ -2789,11 +2793,13 @@ diff excerpt, and every reply — as Markdown.
 
 ## Compose your own review
 
-In the **Files** tab, **click a line number**, or **drag across a range** of them, to
-open an inline composer right under the diff. A dragged range lands as a **real multi-line
-anchor** on **GitHub and GitLab**; **Bitbucket** anchors at the last line, and the composer
-says so. Clicking the **+** on **any line** of a drag (not just its last) reopens the same
-range. From there you can:
+In the **Files** tab, point at a line and click its **+** to open an inline composer under
+that line. To comment on a **range**, **drag across the line numbers** first, then click
+the **+** on **any line** of the range. A range lands as a **real multi-line anchor**
+on **GitHub and GitLab**; **Bitbucket** anchors at the last line, and the composer says
+so. The **+** on the line of a comment you're already writing leaves that comment as it
+is, and a **+** that would start another one asks before discarding what you've typed.
+From the composer you can:
 
 - **Add single comment** — post one line comment immediately (it appears in the thread
   right away).
@@ -2861,11 +2867,12 @@ A PR's **Commits** tab is arrow-navigable — **↑ / ↓** to move, **Enter** t
 A hosted commit opens a **detail view**: its full message body, a changed-file list with
 per-file diffs, and a **copy SHA** control (a local PR's commit opens the full history
 commit detail instead). The detail view also carries **commit comments** — a whole-commit
-thread and **line-anchored comments** on the commit's diff (click a line, or drag a range),
-with create / edit / delete of your own, on GitHub, GitLab, and Bitbucket. A dragged range is
-a real range on **GitLab**; **GitHub** and **Bitbucket** commit comments anchor to a single
-line, and the composer says so. A line you expanded into view isn't in the commit's diff,
-so it can't take a comment; on **GitLab**, both ends of a range have to be in that diff.
+thread and **line-anchored comments** on the commit's diff (click a line's **+**, or drag
+across the line numbers first for a range), with create / edit / delete of your own, on
+GitHub, GitLab, and Bitbucket. A dragged range is a real range on **GitLab**; **GitHub**
+and **Bitbucket** commit comments anchor to a single line, and the composer says so. A
+line you expanded into view isn't in the commit's diff, so it can't take a comment; on
+**GitLab**, both ends of a range have to be in that diff.
 
 The detail view keeps the commit's changes on screen if a background refresh fails, with a
 line saying it couldn't refresh and a **Retry**; while you're offline, the line says so
