@@ -2060,10 +2060,12 @@ file that is itself a symbolic link skips the per-region accepts{{ai}} and
 **Resolve with AI**{{/ai}}; its whole-file accepts replace or remove the link, not what it
 points to. A file under a linked folder, or a Windows folder link, refuses them too. Files
 mark themselves resolved as you go — the \`!\` badge clears — and the finish control stays
-disabled, saying so, until every conflict is resolved. When one side of a conflict removed
-a file, the editor names the removal instead of showing regions, and the same whole-file
-accept actions choose between keeping the file and taking the deletion; when you've edited
-the surviving file yourself, **Mark resolved** keeps that edit. A file you resolved outside
+disabled, saying so, until every conflict is resolved. When nothing is staged but some
+files have uncommitted changes, **Continue cherry-pick** asks before it skips the
+commit, so you can go back and stage them. When one side of a conflict removed a file,
+the editor names the removal instead of showing regions, and the same whole-file accept
+actions choose between keeping the file and taking the deletion; when you've edited the
+surviving file yourself, **Mark resolved** keeps that edit. A file you resolved outside
 GitDesktop (its conflict markers gone, but Git still listing it as conflicted) offers
 **Mark resolved** too, staging it exactly as it is on disk, and so does one you emptied,
 deleted while both sides still have a version of it, or left with markers the editor can't

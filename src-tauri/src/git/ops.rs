@@ -649,13 +649,20 @@ async fn index_is_head(repo: &str) -> bool {
     matches!(out, Ok(out) if out.code == 0)
 }
 
-/// Whether a failed pick stopped on a commit with nothing in it, which `--skip` ends. git's
+/// The pick a failed run stopped on with nothing in its commit, which `--skip` ends. git's
 /// words alone don't say so: a hook that refuses the commit can print them, and the skip
 /// would then reset its staged changes. Raw stderr, since stdout can carry them too.
-async fn stopped_on_an_empty_pick(repo: &str, stderr: &str) -> bool {
-    (stderr.contains("is now empty") || stderr.contains("--allow-empty"))
-        && matches!(marker_oid(repo, "CHERRY_PICK_HEAD").await, Ok(Some(_)))
-        && index_is_head(repo).await
+async fn stopped_on_an_empty_pick(repo: &str, stderr: &str) -> Option<String> {
+    if !stderr.contains("is now empty") && !stderr.contains("--allow-empty") {
+        return None;
+    }
+    empty_pick(repo).await
+}
+
+/// The pick in progress while the index holds nothing HEAD lacks, unmerged entries included.
+async fn empty_pick(repo: &str) -> Option<String> {
+    let pick = marker_oid(repo, "CHERRY_PICK_HEAD").await.ok()??;
+    index_is_head(repo).await.then_some(pick)
 }
 
 /// Whether a resolve worktree has no merge left to conclude and nothing staged. A read that
@@ -1557,32 +1564,58 @@ fn op_continue_timeout(op: &str, git_dir: Option<&Path>) -> std::time::Duration 
     }
 }
 
+/// What [`op_continue`] did, as the banner words it.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum OpContinueOutcome {
+    /// The operation went on or ended.
+    Completed,
+    /// The pick had nothing to commit and was skipped. Speaks for that pick alone: a
+    /// sequence's later ones can have been committed.
+    Skipped,
+    /// Found before anything ran, so nothing changed: `pick`, a full id, has nothing staged;
+    /// `paths`, from the repository's top, hold unstaged or untracked work, and are empty when
+    /// they couldn't be read.
+    AskToSkip { pick: String, paths: Vec<String> },
+    /// Found after git ran: its continue stopped on a pick with nothing staged while files hold
+    /// such work or couldn't be read, or its skip stopped on a sequence's next empty pick. Still
+    /// paused; a sequence's earlier picks can have been committed.
+    NothingStaged,
+}
+
 /// Finishes an in-progress operation once every conflict is resolved and
 /// staged. A merge concludes with its commit; rebase/cherry-pick/revert continue
 /// with `core.editor=true` so git never tries to open an editor.
 /// Empty-fold recovery applies to any rebase continued here, terminal-started included.
-///
-/// `false` means the pending cherry-pick was dropped as empty instead of
-/// committed (the resolution left nothing to commit); `true` that the operation
-/// completed normally. Callers must say which happened — the frontend's
-/// "continued" copy would otherwise promise a commit that was never made.
+/// `skip_pick` is the user's yes to skipping exactly that pick, as an
+/// [`OpContinueOutcome::AskToSkip`] named it; a yes that no longer fits is dropped.
 #[tauri::command]
 pub async fn git_op_continue(
     state: State<'_, AppState>,
     repo_path: String,
     op: String,
-) -> AppResult<bool> {
-    op_continue(&state, &repo_path, &op).await
+    skip_pick: Option<String>,
+) -> AppResult<OpContinueOutcome> {
+    op_continue(&state, &repo_path, &op, skip_pick.as_deref()).await
 }
 
 /// Testable core of [`git_op_continue`] — takes a plain `&AppState` so real-repo
-/// tokio tests can drive it. Same `bool` contract. One working-tree hold covers
+/// tokio tests can drive it. One working-tree hold covers
 /// continuation, recovery/skip, classification, and journal close. At a rebase's merge
 /// step whose resolved index equals HEAD the merge is recorded first
 /// ([`merge_step_record_args`], which names the reads that refuse); such a read's error
 /// returns before any commit or continue runs. A timed-out merge, cherry-pick or revert
 /// whose commit provably landed counts as completed ([`or_landed`]).
-pub(crate) async fn op_continue(state: &AppState, repo_path: &str, op: &str) -> AppResult<bool> {
+pub(crate) async fn op_continue(
+    state: &AppState,
+    repo_path: &str,
+    op: &str,
+    skip_pick: Option<&str>,
+) -> AppResult<OpContinueOutcome> {
     validate_op(op)?;
     let args: Vec<&str> = match op {
         // `--cleanup=strip` is load-bearing: with no editor run, cleanup defaults
@@ -1599,6 +1632,29 @@ pub(crate) async fn op_continue(state: &AppState, repo_path: &str, op: &str) -> 
         holder_label(subcommand_of(&args)),
     )
     .await?;
+    // Ahead of the continue: the question belongs to the press, and the user's `pre-commit`,
+    // which git runs before it finds the commit empty, can take minutes.
+    let empty = match op {
+        "cherry-pick" => empty_pick(repo_path).await,
+        _ => None,
+    };
+    if let Some(pick) = empty {
+        if skip_pick == Some(pick.as_str()) {
+            return skip_empty_pick(repo_path).await;
+        }
+        // The skip loses the pick's message and author, and git can't tell a side kept on
+        // purpose from a resolution that isn't staged, so the user decides.
+        match unsaved_paths(repo_path, false).await {
+            // Nothing on disk to lose, so git's own continue settles it, as for any pick.
+            Ok((paths, _)) if paths.is_empty() => {}
+            read => {
+                return Ok(OpContinueOutcome::AskToSkip {
+                    pick,
+                    paths: read.map(|(paths, _)| paths).unwrap_or_default(),
+                })
+            }
+        }
+    }
     let git_dir = if op == "rebase" {
         Some(absolute_git_dir_strict(repo_path).await?)
     } else {
@@ -1675,24 +1731,17 @@ pub(crate) async fn op_continue(state: &AppState, repo_path: &str, op: &str) -> 
         // is what lets Continue finish an all-ours resolution. Cherry-pick only —
         // `revert --continue` writes no such advice for the same resolution
         // (measured), so there is nothing to match on there.
-        // Files that are only unstaged stay on disk: git can't tell a resolution among them
-        // from the user's own edits.
-        if op == "cherry-pick" && stopped_on_an_empty_pick(repo_path, &out.stderr).await {
-            // In a sequence the skip replays the picks left, committing under the user's
-            // hooks (measured, git 2.51.1).
-            let skip =
-                run_git_raw_index_retry(repo_path, &["cherry-pick", "--skip"], WORKTREE_OP_TIMEOUT)
-                    .await?;
-            if skip.code == 0 {
-                // The skip ended the pick just as a commit would, so the journal's
-                // paused record closes here too.
-                crate::oplog::close_paused_pick(repo_path, crate::oplog::PausedOutcome::Continued)
-                    .await;
-                return Ok(false);
-            }
-            return Err(
-                classify_failure(repo_path, op, &[], skip.code, skip.full_failure_text()).await,
-            );
+        if op == "cherry-pick"
+            && stopped_on_an_empty_pick(repo_path, &out.stderr)
+                .await
+                .is_some()
+        {
+            // A sequence's next pick, or files a hook wrote. The press is long past, so the next
+            // one asks.
+            return match unsaved_paths(repo_path, false).await {
+                Ok((paths, _)) if paths.is_empty() => skip_empty_pick(repo_path).await,
+                _ => Ok(OpContinueOutcome::NothingStaged),
+            };
         }
         // Empty baseline, unlike every other site: a refused `--continue` reports
         // the paths the operation the CALLER named is already paused on, so they
@@ -1720,7 +1769,30 @@ pub(crate) async fn op_continue(state: &AppState, repo_path: &str, op: &str) -> 
         }
         _ => {}
     }
-    Ok(true)
+    Ok(OpContinueOutcome::Completed)
+}
+
+/// Ends a pick that has nothing to commit, files on disk left as they are. In a sequence the
+/// skip replays the picks left, committing under the user's hooks (measured, git 2.51.1), and
+/// stopping on the next empty one is [`OpContinueOutcome::NothingStaged`], for the next
+/// Continue to settle. Lock-free runners only: the caller holds the tree.
+async fn skip_empty_pick(repo_path: &str) -> AppResult<OpContinueOutcome> {
+    let skip =
+        run_git_raw_index_retry(repo_path, &["cherry-pick", "--skip"], WORKTREE_OP_TIMEOUT).await?;
+    if skip.code != 0 {
+        if stopped_on_an_empty_pick(repo_path, &skip.stderr)
+            .await
+            .is_some()
+        {
+            return Ok(OpContinueOutcome::NothingStaged);
+        }
+        let said = skip.full_failure_text();
+        return Err(classify_failure(repo_path, "cherry-pick", &[], skip.code, said).await);
+    }
+    // The skip ended the pick just as a commit would, so the journal's paused record closes
+    // here too.
+    crate::oplog::close_paused_pick(repo_path, crate::oplog::PausedOutcome::Continued).await;
+    Ok(OpContinueOutcome::Skipped)
 }
 
 /// The commit that records a rebase's merge step before `rebase --continue`, or `None` to
@@ -2591,7 +2663,10 @@ pub(crate) async fn git_cherry_pick_core(
     if out.code == 0 {
         return Ok(true);
     }
-    if stopped_on_an_empty_pick(&repo_path, &out.stderr).await {
+    if stopped_on_an_empty_pick(&repo_path, &out.stderr)
+        .await
+        .is_some()
+    {
         let skip =
             run_git_raw_index_retry(&repo_path, &["cherry-pick", "--skip"], WORKTREE_OP_TIMEOUT)
                 .await?;
@@ -2987,7 +3062,10 @@ pub(crate) async fn cherry_pick_onto_with_timeouts(
                 applied += 1;
                 continue;
             }
-            if stopped_on_an_empty_pick(repo_path, &out.stderr).await {
+            if stopped_on_an_empty_pick(repo_path, &out.stderr)
+                .await
+                .is_some()
+            {
                 let skip = match run_git_raw_index_retry(
                     repo_path,
                     &["cherry-pick", "--skip"],
@@ -17651,8 +17729,13 @@ mod tests {
 
         std::fs::write(stop.work.join("f.txt"), "resolved\n").unwrap();
         git(&stop.repo, &["add", "f.txt"]).await;
-        let (continued, spawned) =
-            spawn_logged(op_continue(&AppState::default(), &stop.repo, "rebase")).await;
+        let (continued, spawned) = spawn_logged(op_continue(
+            &AppState::default(),
+            &stop.repo,
+            "rebase",
+            None,
+        ))
+        .await;
         continued.unwrap();
         // The resolution changes the index, so git's own continue records the merge.
         assert!(
@@ -17773,7 +17856,7 @@ mod tests {
         let stop = merge_step_stop("merge-step-head", false).await;
         let side = resolve_merge_step_to_head(&stop).await;
         assert_eq!(merge_head_owner(&stop.git_dir), MergeHeadOwner::Own);
-        op_continue(&AppState::default(), &stop.repo, "rebase")
+        op_continue(&AppState::default(), &stop.repo, "rebase", None)
             .await
             .unwrap();
         let merge = assert_merge_step_kept(&stop, &side).await;
@@ -17819,7 +17902,7 @@ mod tests {
         .unwrap();
         assert_eq!(stat.code, 1, "premise: the stat read sees t.txt as changed");
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "premise: same bytes");
-        op_continue(&AppState::default(), &stop.repo, "rebase")
+        op_continue(&AppState::default(), &stop.repo, "rebase", None)
             .await
             .unwrap();
         let merge = assert_merge_step_kept(&stop, &side).await;
@@ -17842,7 +17925,7 @@ mod tests {
         assert!(remaining[0].starts_with("pick "), "premise: {remaining:?}");
         std::fs::write(&todo, "").unwrap();
         let side = resolve_merge_step_to_head(&stop).await;
-        op_continue(&AppState::default(), &stop.repo, "rebase")
+        op_continue(&AppState::default(), &stop.repo, "rebase", None)
             .await
             .unwrap();
         let merge = assert_merge_step_kept(&stop, &side).await;
@@ -17871,7 +17954,7 @@ mod tests {
         );
         let side = resolve_merge_step_to_head(&stop).await;
         assert_eq!(merge_head_owner(&stop.git_dir), MergeHeadOwner::Own);
-        op_continue(&AppState::default(), &stop.repo, "rebase")
+        op_continue(&AppState::default(), &stop.repo, "rebase", None)
             .await
             .unwrap();
         let merge = assert_merge_step_kept(&stop, &side).await;
@@ -17887,7 +17970,7 @@ mod tests {
         std::fs::remove_file(stop.git_dir.join("refs/rewritten").join(&stop.label)).unwrap();
         let side = resolve_merge_step_to_head(&stop).await;
         assert_eq!(merge_head_owner(&stop.git_dir), MergeHeadOwner::Doubt);
-        op_continue(&AppState::default(), &stop.repo, "rebase")
+        op_continue(&AppState::default(), &stop.repo, "rebase", None)
             .await
             .unwrap();
         let merge = assert_merge_step_kept(&stop, &side).await;
@@ -17901,7 +17984,7 @@ mod tests {
         let stop = merge_step_stop("merge-step-head-dirty", false).await;
         resolve_merge_step_to_head(&stop).await;
         std::fs::write(stop.work.join("t.txt"), "dirty\n").unwrap();
-        let err = op_continue(&AppState::default(), &stop.repo, "rebase").await;
+        let err = op_continue(&AppState::default(), &stop.repo, "rebase", None).await;
         assert!(err.is_err(), "{err:?}");
         assert_eq!(
             git(
@@ -17955,8 +18038,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(probe.code, 128, "premise: {}", probe.full_failure_text());
-        let (failed, spawned) =
-            spawn_logged(op_continue(&AppState::default(), &stop.repo, "rebase")).await;
+        let (failed, spawned) = spawn_logged(op_continue(
+            &AppState::default(),
+            &stop.repo,
+            "rebase",
+            None,
+        ))
+        .await;
         assert!(
             matches!(failed, Err(AppError::Git { code: 128, .. })),
             "{failed:?}"
@@ -18010,6 +18098,7 @@ mod tests {
             &AppState::default(),
             &stop.repo,
             "rebase",
+            None,
         )))
         .await;
         assert!(
@@ -18035,8 +18124,13 @@ mod tests {
             std::io::ErrorKind::NotFound,
             "premise: {read:?}"
         );
-        let (failed, spawned) =
-            spawn_logged(op_continue(&AppState::default(), &stop.repo, "rebase")).await;
+        let (failed, spawned) = spawn_logged(op_continue(
+            &AppState::default(),
+            &stop.repo,
+            "rebase",
+            None,
+        ))
+        .await;
         assert!(matches!(failed, Err(AppError::Io(_))), "{failed:?}");
         assert_refused_merge_step_untouched(&stop, &spawned, &head).await;
     }
@@ -18071,7 +18165,7 @@ mod tests {
         assert_eq!(last_done_tokens(&stop.git_dir)[2], original, "premise");
         let side = resolve_merge_step_to_head(&stop).await;
         assert_eq!(merge_head_owner(&stop.git_dir), MergeHeadOwner::Own);
-        op_continue(&AppState::default(), &stop.repo, "rebase")
+        op_continue(&AppState::default(), &stop.repo, "rebase", None)
             .await
             .unwrap();
         let merge = assert_merge_step_kept(&stop, &side).await;
@@ -18095,8 +18189,13 @@ mod tests {
         let side = resolve_merge_step_to_head(&stop).await;
         // `--no-verify` skips pre-commit and commit-msg, not this hook.
         write_hook(&stop.repo, "prepare-commit-msg", "exit 1");
-        let (failed, spawned) =
-            spawn_logged(op_continue(&AppState::default(), &stop.repo, "rebase")).await;
+        let (failed, spawned) = spawn_logged(op_continue(
+            &AppState::default(),
+            &stop.repo,
+            "rebase",
+            None,
+        ))
+        .await;
         assert!(failed.is_err(), "{failed:?}");
         assert!(
             spawned
@@ -18123,7 +18222,7 @@ mod tests {
         assert!(stop.git_dir.join("rebase-merge").exists());
 
         std::fs::remove_file(stop.git_dir.join("hooks/prepare-commit-msg")).unwrap();
-        op_continue(&AppState::default(), &stop.repo, "rebase")
+        op_continue(&AppState::default(), &stop.repo, "rebase", None)
             .await
             .unwrap();
         let merge = assert_merge_step_kept(&stop, &side).await;
@@ -18178,8 +18277,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(same.code, 0, "premise: the index equals HEAD");
-        let (continued, spawned) =
-            spawn_logged(op_continue(&AppState::default(), &stop.repo, "rebase")).await;
+        let (continued, spawned) = spawn_logged(op_continue(
+            &AppState::default(),
+            &stop.repo,
+            "rebase",
+            None,
+        ))
+        .await;
         continued.unwrap();
         assert!(
             !spawned
@@ -18195,7 +18299,7 @@ mod tests {
         let stop = merge_step_stop("merge-step-head-wt", true).await;
         let side = resolve_merge_step_to_head(&stop).await;
         assert_eq!(merge_head_owner(&stop.git_dir), MergeHeadOwner::Own);
-        op_continue(&AppState::default(), &stop.repo, "rebase")
+        op_continue(&AppState::default(), &stop.repo, "rebase", None)
             .await
             .unwrap();
         let merge = assert_merge_step_kept(&stop, &side).await;
@@ -18226,7 +18330,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(files.code, 1, "premise: the gitlink reads as changed");
-        op_continue(&AppState::default(), &stop.repo, "rebase")
+        op_continue(&AppState::default(), &stop.repo, "rebase", None)
             .await
             .unwrap();
         let merge = assert_merge_step_kept(&stop, &side).await;
@@ -19111,9 +19215,12 @@ mod tests {
                         .await
                         .unwrap();
                 assert!(Path::new(&message).ends_with("message-squash"));
-                assert!(op_continue(&AppState::default(), &repo, "rebase")
-                    .await
-                    .unwrap());
+                assert_eq!(
+                    op_continue(&AppState::default(), &repo, "rebase", None)
+                        .await
+                        .unwrap(),
+                    OpContinueOutcome::Completed
+                );
             } else {
                 assert_eq!(out.code, 0, "{}", out.full_failure_text());
             }
@@ -19260,9 +19367,12 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                assert!(op_continue(&AppState::default(), &repo, "rebase")
-                    .await
-                    .unwrap());
+                assert_eq!(
+                    op_continue(&AppState::default(), &repo, "rebase", None)
+                        .await
+                        .unwrap(),
+                    OpContinueOutcome::Completed
+                );
                 assert!(!rebasing(&repo).await);
                 let group = if phase == "before-edit" {
                     "HEAD~1"
@@ -19417,7 +19527,7 @@ mod tests {
                 start_with_todo(&repo, &base, &plan_start(&repo).await, &todo)
                     .await
                     .unwrap();
-                let continued = op_continue(&state, &repo, "rebase");
+                let continued = op_continue(&state, &repo, "rebase", None);
                 let continued = GIT_RUN_EXPIRY.scope(expiry, continued).await;
                 let timed_out = matches!(continued, Err(AppError::Timeout(600)));
                 assert!(timed_out, "{continued:?}");
@@ -19500,9 +19610,12 @@ mod tests {
         // Resolve to A's parent so the pending pick of A also applies cleanly.
         std::fs::write(dir.path().join("a.txt"), "v0\n").unwrap();
         git(&repo, &["add", "a.txt"]).await;
-        assert!(op_continue(&AppState::default(), &repo, "rebase")
-            .await
-            .unwrap());
+        assert_eq!(
+            op_continue(&AppState::default(), &repo, "rebase", None)
+                .await
+                .unwrap(),
+            OpContinueOutcome::Completed
+        );
         assert!(!rebasing(&repo).await);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("a.txt"))
@@ -20600,7 +20713,7 @@ mod tests {
             &["commit", "--amend", "--no-edit", "--date=@1000000000 +0000"],
         )
         .await;
-        op_continue(&AppState::default(), &repo, "rebase")
+        op_continue(&AppState::default(), &repo, "rebase", None)
             .await
             .unwrap();
         assert!(!rebasing(&repo).await);
@@ -22275,15 +22388,18 @@ mod tests {
         let (_dir, repo, target_tip) = setup_paused_pick("continue-empty-pick").await;
         git(&repo, &["checkout", "--ours", "a.txt"]).await;
         git(&repo, &["add", "a.txt"]).await;
+        install_counted_hook(&repo, "exit 0");
 
         let state = AppState::default();
-        let recorded = op_continue(&state, &repo, "cherry-pick")
+        let recorded = op_continue(&state, &repo, "cherry-pick", None)
             .await
             .expect("continue must finish a pick emptied by its own resolution");
-        assert!(
-            !recorded,
+        assert_eq!(
+            recorded,
+            OpContinueOutcome::Skipped,
             "the skipped pick recorded no commit, and the banner's copy keys on that"
         );
+        assert_eq!(hook_runs(&repo), 1, "git's continue ran");
         assert!(
             !op_state(&repo).await.unwrap().cherry_picking,
             "the escape must leave nothing in progress"
@@ -22315,8 +22431,8 @@ mod tests {
         git(&repo, &["add", "a.txt"]).await;
 
         let state = AppState::default();
-        let recorded = op_continue(&state, &repo, "cherry-pick").await;
-        assert!(matches!(recorded, Ok(false)), "{recorded:?}");
+        let recorded = op_continue(&state, &repo, "cherry-pick", None).await;
+        assert_eq!(recorded.unwrap(), OpContinueOutcome::Skipped);
         assert_ne!(rev(&repo, "HEAD").await, start, "a commit was made");
         assert_eq!(rev(&repo, "HEAD~1").await, start, "and only one");
         let subject = git(&repo, &["log", "-1", "--format=%s"]).await;
@@ -22350,7 +22466,7 @@ mod tests {
         git(&repo, &["add", "a.txt"]).await;
         install_update_hook(&repo, "pre-commit", SAYS_NOTHING_TO_COMMIT);
 
-        assert_hooks_refusal(op_continue(&AppState::default(), &repo, "cherry-pick").await);
+        assert_hooks_refusal(op_continue(&AppState::default(), &repo, "cherry-pick", None).await);
         assert_eq!(rev(&repo, "HEAD").await, target_tip);
         assert!(op_state(&repo).await.unwrap().cherry_picking);
         assert_eq!(git(&repo, &["show", ":a.txt"]).await, "resolved\n");
@@ -22451,10 +22567,14 @@ mod tests {
         git(&repo, &["add", "a.txt"]).await;
 
         let state = AppState::default();
-        let recorded = op_continue(&state, &repo, "cherry-pick")
+        let recorded = op_continue(&state, &repo, "cherry-pick", None)
             .await
             .expect("a resolved pick must continue");
-        assert!(recorded, "a pick that commits must answer true");
+        assert_eq!(
+            recorded,
+            OpContinueOutcome::Completed,
+            "a pick that commits"
+        );
         assert!(!op_state(&repo).await.unwrap().cherry_picking);
         assert_ne!(
             rev(&repo, "HEAD").await,
@@ -22606,11 +22726,12 @@ mod tests {
                 let start = rev(&repo, "HEAD").await;
 
                 let state = AppState::default();
-                let result = stopped(&repo, verb, lands, op_continue(&state, &repo, op)).await;
+                let result =
+                    stopped(&repo, verb, lands, op_continue(&state, &repo, op, None)).await;
                 let moved = rev(&repo, "HEAD").await != start;
                 assert_eq!(moved, lands, "{op}");
                 if lands {
-                    assert!(matches!(result, Ok(true)), "{op}: {result:?}");
+                    assert_eq!(result.unwrap(), OpContinueOutcome::Completed, "{op}");
                     assert!(!op_in_progress(&repo).await, "{op}");
                 } else {
                     let timed_out = matches!(result, Err(AppError::Timeout(600)));
@@ -23223,7 +23344,7 @@ mod tests {
         std::fs::write(dir.path().join("a.txt"), "resolved\n").unwrap();
         git(&repo, &["add", "a.txt"]).await;
         let app = AppState::default();
-        op_continue(&app, &repo, "revert").await.unwrap();
+        op_continue(&app, &repo, "revert", None).await.unwrap();
         assert!(!op_state(&repo).await.unwrap().reverting);
         assert_eq!(subjects(&repo).await.len(), 4, "the revert commit landed");
     }
@@ -24310,7 +24431,9 @@ mod tests {
             "the rebase must conflict for --continue to have something to refuse"
         );
 
-        let err = op_continue(&state, &repo, "rebase").await.unwrap_err();
+        let err = op_continue(&state, &repo, "rebase", None)
+            .await
+            .unwrap_err();
         let AppError::Conflict { op, paths, report } = &err else {
             panic!("expected a conflict error, got {err:?}");
         };
@@ -26637,12 +26760,7 @@ mod tests {
             "op_continue",
             "run_git_raw_index_retry",
             None,
-            &[
-                "WORKTREE_OP_TIMEOUT",
-                "continue_timeout",
-                "timeout",
-                "WORKTREE_OP_TIMEOUT",
-            ],
+            &["WORKTREE_OP_TIMEOUT", "continue_timeout", "timeout"],
         ),
         (
             "op_continue",
@@ -27221,8 +27339,8 @@ mod tests {
                 "&args, continue_timeout).await;",
                 "&args, DEFAULT_TIMEOUT).await;",
                 "op_continue: `run_git_raw_index_retry` budgets [WORKTREE_OP_TIMEOUT, \
-                 DEFAULT_TIMEOUT, timeout, WORKTREE_OP_TIMEOUT], expected \
-                 [WORKTREE_OP_TIMEOUT, continue_timeout, timeout, WORKTREE_OP_TIMEOUT]",
+                 DEFAULT_TIMEOUT, timeout], expected \
+                 [WORKTREE_OP_TIMEOUT, continue_timeout, timeout]",
             ),
             (
                 &ops,
@@ -27274,10 +27392,11 @@ mod tests {
     /// The production fns of the five files that hold a commit-making argv, with each argv's
     /// verb in source order: (file, fn, verbs). `merge_step_record_args` only builds its
     /// argv; `op_continue` runs it.
-    const COMMIT_ARGV: [(&str, &str, &[&str]); 15] = [
+    const COMMIT_ARGV: [(&str, &str, &[&str]); 16] = [
         ("commit.rs", "git_commit_core_expecting", &["commit"]),
         ("ops.rs", "recover_empty_folds", &["commit"]),
-        ("ops.rs", "op_continue", &["commit", "cherry-pick"]),
+        ("ops.rs", "op_continue", &["commit"]),
+        ("ops.rs", "skip_empty_pick", &["cherry-pick"]),
         ("ops.rs", "merge_step_record_args", &["commit", "commit"]),
         ("ops.rs", "git_revert_core", &["revert", "revert --quit"]),
         (
@@ -27311,7 +27430,7 @@ mod tests {
 
     /// The runs behind `COMMIT_ARGV`: (file, row, why). A row lists every call of its runner
     /// in its fn, so reads and merges that share the runner hold their places too.
-    const COMMIT_RUNS: [(&str, RunRow, &str); 20] = [
+    const COMMIT_RUNS: [(&str, RunRow, &str); 21] = [
         (
             "commit.rs",
             (
@@ -27338,12 +27457,17 @@ mod tests {
                 "op_continue",
                 "run_git_raw_index_retry",
                 None,
-                &[
-                    "WORKTREE_OP_TIMEOUT",
-                    "continue_timeout",
-                    "timeout",
-                    "WORKTREE_OP_TIMEOUT",
-                ],
+                &["WORKTREE_OP_TIMEOUT", "continue_timeout", "timeout"],
+            ),
+            HOOKS,
+        ),
+        (
+            "ops.rs",
+            (
+                "skip_empty_pick",
+                "run_git_raw_index_retry",
+                None,
+                &["WORKTREE_OP_TIMEOUT"],
             ),
             HOOKS,
         ),
@@ -29557,7 +29681,7 @@ mod tests {
         git(&repo, &["add", "a.txt"]).await;
 
         let state = AppState::default();
-        op_continue(&state, &repo, "merge").await.unwrap();
+        op_continue(&state, &repo, "merge", None).await.unwrap();
 
         let msg = git(&repo, &["log", "-1", "--format=%B"]).await;
         assert!(
@@ -29618,7 +29742,7 @@ mod tests {
         git(&repo, &["add", "a.txt"]).await;
 
         let state = AppState::default();
-        op_continue(&state, &repo, "merge").await.unwrap();
+        op_continue(&state, &repo, "merge", None).await.unwrap();
 
         let msg = git(&repo, &["log", "-1", "--format=%B"]).await;
         assert!(
@@ -34534,11 +34658,64 @@ mod tests {
         assert!(entry.get("finishClaim").is_none(), "the claim was released");
     }
 
-    /// Continue skips a pick kept as ours, or one with nothing HEAD lacks, and leaves the
-    /// unstaged edit and the untracked file beside it on disk.
+    /// The exact JSON `OpContinueOutcome` reads in `src/lib/git/types/oplog.ts`.
+    #[test]
+    fn op_continue_outcome_serializes_to_the_ts_wire_shape() {
+        let json = |outcome: OpContinueOutcome| serde_json::to_string(&outcome).unwrap();
+        assert_eq!(
+            json(OpContinueOutcome::Completed),
+            r#"{"kind":"completed"}"#
+        );
+        assert_eq!(json(OpContinueOutcome::Skipped), r#"{"kind":"skipped"}"#);
+        let ask = OpContinueOutcome::AskToSkip {
+            pick: "p".into(),
+            paths: vec!["d/a.txt".into()],
+        };
+        assert_eq!(
+            json(ask),
+            r#"{"kind":"askToSkip","pick":"p","paths":["d/a.txt"]}"#
+        );
+        assert_eq!(
+            json(OpContinueOutcome::NothingStaged),
+            r#"{"kind":"nothingStaged"}"#
+        );
+    }
+
+    /// Continue on the paused pick with the user's yes to skipping `skip_pick`, if any.
+    async fn continue_pick(repo: &str, skip_pick: Option<&str>) -> OpContinueOutcome {
+        let done = op_continue(&AppState::default(), repo, "cherry-pick", skip_pick).await;
+        done.unwrap()
+    }
+
+    /// Installs a `pre-commit` that adds a line to `.git/runs` and then runs `body`.
+    fn install_counted_hook(repo: &str, body: &str) {
+        install_update_hook(repo, "pre-commit", &format!("echo x >> .git/runs\n{body}"));
+    }
+
+    fn hook_runs(repo: &str) -> usize {
+        let runs = std::fs::read_to_string(Path::new(repo).join(".git/runs"));
+        runs.unwrap_or_default().lines().count()
+    }
+
+    fn asks(pick: &str, paths: &[&str]) -> OpContinueOutcome {
+        OpContinueOutcome::AskToSkip {
+            pick: pick.to_string(),
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    /// Beside an unstaged edit or an untracked file, Continue asks before it skips a pick kept
+    /// as ours, or one with nothing HEAD lacks. A yes to another pick asks again; a yes to this
+    /// one skips it. No hook runs for any of it, and the files keep their text.
     #[tokio::test]
-    async fn op_continue_skips_an_empty_pick_and_keeps_the_files_beside_it() {
-        for conflict in [true, false] {
+    async fn op_continue_asks_before_it_skips_beside_unsaved_files() {
+        const EDIT: (&str, &str) = ("b.txt", "ONE\n2\n3\n4\nFIVE\nmy edit\n");
+        const STRAY: (&str, &str) = ("stray.txt", "stray\n");
+        for (conflict, beside) in [
+            (true, &[EDIT][..]),
+            (true, &[STRAY]),
+            (false, &[EDIT, STRAY]),
+        ] {
             let (dir, repo) = setup_repo("continue-beside").await;
             let base = head_branch(&repo).await;
             let write = |file: &str, text: &str| {
@@ -34561,29 +34738,277 @@ mod tests {
             git(&repo, &["switch", "-q", &base]).await;
             commit("ours\n", "ONE\n2\n3\n4\nFIVE\n").await;
             let head = rev(&repo, "HEAD").await;
-            let beside = [
-                ("b.txt", "ONE\n2\n3\n4\nFIVE\nmy edit\n"),
-                ("stray.txt", "stray\n"),
-            ];
+            let picked = rev(&repo, "feature").await;
             for (file, text) in beside {
                 write(file, text);
             }
             let pick = ["cherry-pick", "feature"];
             let pick = run_git_raw(Some(&repo), &pick, TEST_GIT_HANG_GUARD).await;
             assert_ne!(pick.unwrap().code, 0, "fixture: the pick stops");
-            assert!(op_state(&repo).await.unwrap().cherry_picking, "fixture");
             if conflict {
                 git(&repo, &["checkout", "--ours", "a.txt"]).await;
                 git(&repo, &["add", "a.txt"]).await;
             }
-            let done = op_continue(&AppState::default(), &repo, "cherry-pick").await;
-            assert!(matches!(done, Ok(false)), "conflict {conflict}: {done:?}");
+            install_counted_hook(&repo, "exit 0");
+
+            let names: Vec<&str> = beside.iter().map(|(file, _)| *file).collect();
+            let ask = asks(&picked, &names);
+            assert_eq!(continue_pick(&repo, None).await, ask);
+            assert_eq!(continue_pick(&repo, Some(&head)).await, ask, "another pick");
+            assert!(op_state(&repo).await.unwrap().cherry_picking, "{names:?}");
+
+            let yes = continue_pick(&repo, Some(&picked)).await;
+            assert_eq!(yes, OpContinueOutcome::Skipped, "{names:?}");
+            assert_eq!(hook_runs(&repo), 0, "{names:?}");
             assert_eq!(rev(&repo, "HEAD").await, head);
             assert!(!op_state(&repo).await.unwrap().cherry_picking);
             for (file, text) in beside {
                 let kept = std::fs::read_to_string(dir.path().join(file)).unwrap();
-                assert_eq!(kept, text, "conflict {conflict}: {file}");
+                assert_eq!(kept, *text, "conflict {conflict}: {file}");
             }
+        }
+    }
+
+    /// A resolution a failing hook unstaged is asked about, its record still paused. Staged
+    /// again, a yes given meanwhile commits it under the pick's own message and author.
+    #[tokio::test]
+    async fn op_continue_commits_what_was_staged_since_the_question() {
+        let (dir, repo, target_tip) = setup_paused_pick("continue-staged-since").await;
+        let picked = rev(&repo, "feature").await;
+        std::fs::write(dir.path().join("a.txt"), "resolved\n").unwrap();
+        // Before it is resolved in the index, a yes skips nothing either.
+        let early = op_continue(
+            &AppState::default(),
+            &repo,
+            "cherry-pick",
+            Some(picked.as_str()),
+        )
+        .await;
+        assert!(early.is_err(), "{early:?}");
+        assert!(op_state(&repo).await.unwrap().cherry_picking);
+
+        git(&repo, &["add", "a.txt"]).await;
+        install_counted_hook(&repo, "git reset -q -- .\necho 'hook says no' >&2\nexit 1");
+        match op_continue(&AppState::default(), &repo, "cherry-pick", None).await {
+            Err(AppError::Git { stderr, .. }) => {
+                assert!(stderr.contains("hook says no"), "{stderr}")
+            }
+            other => panic!("expected the hook's refusal, got {other:?}"),
+        }
+        let ask = asks(&picked, &["a.txt"]);
+        assert_eq!(continue_pick(&repo, None).await, ask);
+        assert_eq!(hook_runs(&repo), 1, "none for the question");
+        assert_eq!(pick_record(&repo).await.status, "paused");
+        assert_eq!(rev(&repo, "HEAD").await, target_tip);
+
+        std::fs::remove_file(dir.path().join(".git/hooks/pre-commit")).unwrap();
+        git(&repo, &["config", "user.name", "someone else"]).await;
+        git(&repo, &["add", "a.txt"]).await;
+        let yes = continue_pick(&repo, Some(&picked)).await;
+        assert_eq!(yes, OpContinueOutcome::Completed);
+        assert_eq!(rev(&repo, "HEAD~1").await, target_tip);
+        let made = git(&repo, &["log", "-1", "--format=%an|%cn|%s"]).await;
+        assert_eq!(made.trim(), "t|someone else|feature edit");
+        assert_eq!(git(&repo, &["show", "HEAD:a.txt"]).await, "resolved\n");
+        assert_eq!(pick_record(&repo).await.status, "done");
+    }
+
+    /// Files that turn up only while git's continue runs, here a hook's, are reported: Continue
+    /// neither asks nor skips after its own run, and the next one asks.
+    #[tokio::test]
+    async fn op_continue_reports_files_its_own_run_left() {
+        let (dir, repo, target_tip) = setup_paused_pick("continue-own-run").await;
+        let picked = rev(&repo, "feature").await;
+        git(&repo, &["checkout", "--ours", "a.txt"]).await;
+        git(&repo, &["add", "a.txt"]).await;
+        install_counted_hook(&repo, "echo made > made.txt");
+        let done = continue_pick(&repo, None).await;
+        assert_eq!(done, OpContinueOutcome::NothingStaged);
+        assert_eq!(hook_runs(&repo), 1);
+        assert_eq!(pick_record(&repo).await.status, "paused");
+        assert_eq!(rev(&repo, "HEAD").await, target_tip);
+        assert_eq!(rev(&repo, "CHERRY_PICK_HEAD").await, picked);
+        let ask = asks(&picked, &["made.txt"]);
+        assert_eq!(continue_pick(&repo, None).await, ask);
+        assert_eq!(hook_runs(&repo), 1, "none for the question");
+        assert!(dir.path().join("made.txt").exists());
+    }
+
+    /// Files that can't be read are no reason to skip without asking. The record stays paused
+    /// until the yes.
+    #[tokio::test]
+    async fn op_continue_asks_when_it_cant_read_the_files() {
+        use crate::git::runner::{expire_before_spawn, GIT_RUN_EXPIRY};
+        let (dir, repo, target_tip) = setup_paused_pick("continue-unread").await;
+        let picked = rev(&repo, "feature").await;
+        git(&repo, &["checkout", "--ours", "a.txt"]).await;
+        git(&repo, &["add", "a.txt"]).await;
+        std::fs::write(dir.path().join("stray.txt"), "stray\n").unwrap();
+        let unread =
+            GIT_RUN_EXPIRY.scope(expire_before_spawn(&["status"]), continue_pick(&repo, None));
+        assert_eq!(unread.await, asks(&picked, &[]));
+        assert_eq!(pick_record(&repo).await.status, "paused");
+
+        let yes = continue_pick(&repo, Some(&picked)).await;
+        assert_eq!(yes, OpContinueOutcome::Skipped);
+        assert_eq!(pick_record(&repo).await.status, "done");
+        assert_eq!(rev(&repo, "HEAD").await, target_tip);
+        assert!(dir.path().join("stray.txt").exists());
+    }
+
+    /// A skip that stops on the sequence's next empty pick is no error: that pick stays paused,
+    /// its record too, and the next Continue asks about it.
+    #[tokio::test]
+    async fn op_continue_skips_two_empty_picks_in_a_row_one_yes_each() {
+        let (dir, repo, _) = setup_paused_pick("continue-two-empty").await;
+        // Its record stays paused, and stands for the sequence below.
+        git(&repo, &["cherry-pick", "--abort"]).await;
+        git(&repo, &["switch", "-q", "feature"]).await;
+        for file in ["b.txt", "c.txt", "d.txt"] {
+            commit_file(&repo, dir.path(), file, "x\n", file).await;
+        }
+        git(&repo, &["switch", "-q", "target"]).await;
+        for file in ["b.txt", "c.txt"] {
+            commit_file(&repo, dir.path(), file, "x\n", "already here").await;
+        }
+        let head = rev(&repo, "HEAD").await;
+        let (one, two) = (rev(&repo, "feature~2").await, rev(&repo, "feature~1").await);
+        let stray = dir.path().join("stray.txt");
+        std::fs::write(&stray, "stray\n").unwrap();
+        let picks = ["cherry-pick", "feature~2", "feature~1", "feature"];
+        let stop = run_git_raw(Some(&repo), &picks, TEST_GIT_HANG_GUARD).await;
+        assert_ne!(stop.unwrap().code, 0, "fixture: the first pick is empty");
+
+        let ask = asks(&one, &["stray.txt"]);
+        assert_eq!(continue_pick(&repo, None).await, ask);
+        let yes = continue_pick(&repo, Some(&one)).await;
+        assert_eq!(yes, OpContinueOutcome::NothingStaged);
+        assert_eq!(rev(&repo, "HEAD").await, head);
+        assert_eq!(pick_record(&repo).await.status, "paused");
+
+        let ask = asks(&two, &["stray.txt"]);
+        assert_eq!(continue_pick(&repo, None).await, ask);
+        let yes = continue_pick(&repo, Some(&two)).await;
+        assert_eq!(yes, OpContinueOutcome::Skipped);
+        assert_eq!(rev(&repo, "HEAD~1").await, head);
+        let subject = git(&repo, &["log", "-1", "--format=%s"]).await;
+        assert_eq!(subject.trim(), "d.txt");
+        assert_eq!(pick_record(&repo).await.status, "done");
+        assert_eq!(std::fs::read_to_string(&stray).unwrap(), "stray\n");
+    }
+
+    /// A skip git refuses, here over a file added by name only, leaves the pick and its record
+    /// paused. With the file out of the index the same yes skips.
+    #[tokio::test]
+    async fn op_continue_keeps_the_record_paused_when_the_skip_fails() {
+        let (dir, repo, target_tip) = setup_paused_pick("continue-skip-fails").await;
+        let picked = rev(&repo, "feature").await;
+        git(&repo, &["checkout", "--ours", "a.txt"]).await;
+        git(&repo, &["add", "a.txt"]).await;
+        let named = dir.path().join("named.txt");
+        std::fs::write(&named, "named\n").unwrap();
+        git(&repo, &["add", "-N", "named.txt"]).await;
+        let ask = asks(&picked, &["named.txt"]);
+        assert_eq!(continue_pick(&repo, None).await, ask);
+
+        let yes = Some(picked.as_str());
+        let failed = op_continue(&AppState::default(), &repo, "cherry-pick", yes).await;
+        match failed {
+            Err(AppError::Git { code: 128, stderr }) => {
+                assert!(stderr.contains("not uptodate"), "{stderr}")
+            }
+            other => panic!("expected git to refuse the skip, got {other:?}"),
+        }
+        assert!(op_state(&repo).await.unwrap().cherry_picking);
+        assert_eq!(pick_record(&repo).await.status, "paused");
+        assert_eq!(std::fs::read_to_string(&named).unwrap(), "named\n");
+
+        git(&repo, &["reset", "-q", "--", "named.txt"]).await;
+        let done = continue_pick(&repo, yes).await;
+        assert_eq!(done, OpContinueOutcome::Skipped);
+        assert_eq!(pick_record(&repo).await.status, "done");
+        assert_eq!(rev(&repo, "HEAD").await, target_tip);
+        assert_eq!(std::fs::read_to_string(&named).unwrap(), "named\n");
+    }
+
+    /// This side renamed the folder the pick adds a file to, and the user moved that file back
+    /// to the pick's own name without staging it there.
+    #[tokio::test]
+    async fn op_continue_asks_about_a_file_moved_back_to_the_picks_name() {
+        let (dir, repo) = setup_repo("continue-moved-back").await;
+        let base = head_branch(&repo).await;
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        std::fs::create_dir(&old).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(old.join(name), format!("{name}\n1\n2\n3\n")).unwrap();
+        }
+        git(&repo, &["add", "-A"]).await;
+        git(&repo, &["commit", "-q", "-m", "folder"]).await;
+        git(&repo, &["switch", "-q", "-c", "feature"]).await;
+        commit_file(&repo, dir.path(), "old/new.txt", "picked\n", "adds").await;
+        git(&repo, &["switch", "-q", &base]).await;
+        git(&repo, &["mv", "old", "new"]).await;
+        git(&repo, &["commit", "-q", "-m", "rename"]).await;
+        let pick = ["cherry-pick", "feature"];
+        let pick = run_git_raw(Some(&repo), &pick, TEST_GIT_HANG_GUARD).await;
+        assert_ne!(pick.unwrap().code, 0, "fixture: the pick stops");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::rename(new.join("new.txt"), old.join("new.txt")).unwrap();
+        git(&repo, &["add", "new"]).await;
+
+        let picked = rev(&repo, "feature").await;
+        assert_eq!(continue_pick(&repo, None).await, asks(&picked, &["old/"]));
+        assert!(op_state(&repo).await.unwrap().cherry_picking);
+    }
+
+    /// A sequence that stops on an empty pick after committing the one before says so, and the
+    /// next Continue asks about that pick; a yes to the earlier one doesn't cover it. The skip
+    /// goes on with the rest.
+    #[tokio::test]
+    async fn op_continue_asks_about_the_empty_pick_of_a_sequence() {
+        use crate::git::runner::{expire_before_spawn, GIT_RUN_EXPIRY};
+        for unread in [false, true] {
+            let (dir, repo) = setup_repo("continue-second-empty").await;
+            let base = head_branch(&repo).await;
+            git(&repo, &["switch", "-q", "-c", "feature"]).await;
+            commit_file(&repo, dir.path(), "a.txt", "theirs\n", "one").await;
+            commit_file(&repo, dir.path(), "b.txt", "b\n", "two").await;
+            commit_file(&repo, dir.path(), "c.txt", "c\n", "three").await;
+            git(&repo, &["switch", "-q", &base]).await;
+            commit_file(&repo, dir.path(), "a.txt", "ours\n", "ours").await;
+            commit_file(&repo, dir.path(), "b.txt", "b\n", "has two").await;
+            let (one, two) = (rev(&repo, "feature~2").await, rev(&repo, "feature~1").await);
+            let stray = dir.path().join("stray.txt");
+            if !unread {
+                std::fs::write(&stray, "stray\n").unwrap();
+            }
+            let picks = ["cherry-pick", "feature~2", "feature~1", "feature"];
+            let stop = run_git_raw(Some(&repo), &picks, TEST_GIT_HANG_GUARD).await;
+            assert_ne!(stop.unwrap().code, 0, "fixture: the first pick conflicts");
+            std::fs::write(dir.path().join("a.txt"), "resolved\n").unwrap();
+            git(&repo, &["add", "a.txt"]).await;
+
+            let run = continue_pick(&repo, None);
+            let stopped = if unread {
+                // The tree is clean, so a read that worked would skip.
+                let expiry = expire_before_spawn(&["status"]);
+                GIT_RUN_EXPIRY.scope(expiry, run).await
+            } else {
+                run.await
+            };
+            assert_eq!(stopped, OpContinueOutcome::NothingStaged, "unread {unread}");
+            std::fs::write(&stray, "stray\n").unwrap();
+            let last = ["log", "-3", "--format=%s"];
+            assert_eq!(git(&repo, &last).await, "one\nhas two\nours\n");
+            let ask = asks(&two, &["stray.txt"]);
+            assert_eq!(continue_pick(&repo, None).await, ask);
+            assert_eq!(continue_pick(&repo, Some(&one)).await, ask);
+
+            let yes = continue_pick(&repo, Some(&two)).await;
+            assert_eq!(yes, OpContinueOutcome::Skipped);
+            assert_eq!(git(&repo, &last).await, "three\none\nhas two\n");
+            assert!(!op_state(&repo).await.unwrap().cherry_picking);
+            assert!(stray.exists());
         }
     }
 

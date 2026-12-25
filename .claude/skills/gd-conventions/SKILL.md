@@ -294,7 +294,8 @@ undo) share their wording through `src/features/history/commit-confirms.ts`: a
 new route to one of those ops imports the existing prompt, never re-spells it.
 Staging-over-conflict-markers prompts likewise live in
 `src/features/repository/conflict-confirms.ts`: the generic stage gate and
-Mark resolved both build theirs there.
+Mark resolved both build theirs there, and so does Continue's question before
+it skips a cherry-pick.
 A prompt asked from a closing Menu/Popover/ContextMenu item awaits
 `useCloseSettled`'s `waitClosed()`
 (`src/features/repository/publish-confirm.tsx`, its `onOpenChangeComplete`

@@ -167,10 +167,15 @@ export function useOpAbort(repo: string) {
 }
 
 export function useOpContinue(repo: string) {
-  return useRepoMutation(repo, (op: RepoOp) => api.gitOpContinue(repo, op), {
-    // Local git write — never park it offline.
-    networkMode: "always",
-  });
+  return useRepoMutation(
+    repo,
+    (args: { op: RepoOp; skipPick?: string }) =>
+      api.gitOpContinue(repo, args.op, args.skipPick),
+    {
+      // Local git write — never park it offline.
+      networkMode: "always",
+    },
+  );
 }
 
 /** How often an open conflict file re-reads from disk while its panel shows. */

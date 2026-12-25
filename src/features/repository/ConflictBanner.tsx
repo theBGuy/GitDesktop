@@ -28,9 +28,11 @@ import {
 } from "@/lib/git/queries";
 import type { RepoOp } from "@/lib/git/types";
 import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import { useAiEnabled, useReviewConfigured } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
+import { refuseIfSwitched } from "@/lib/stores/notifications";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -43,6 +45,7 @@ import {
   opInfoTone,
   opPhrase,
 } from "./conflict-banner-state";
+import { skipPickPrompt } from "./conflict-confirms";
 import {
   STASH_DROP_GONE,
   STASH_DROP_MOVED,
@@ -78,6 +81,10 @@ const AI_ICON_ONLY =
   "@max-[505px]/conflict-banner:pr-1.5 @max-[505px]/conflict-banner:*:data-[slot=ai-label]:hidden";
 
 const BUSY_REASON = "An operation is in progress";
+
+/** For a pick found empty where no question can follow the press. */
+const NOTHING_STAGED_NOTICE =
+  "The cherry-pick is paused with nothing staged. Stage the files that belong to it, or press Continue cherry-pick again to skip this commit.";
 
 /** Clears the reapply marker only while it still names `stashSha`: a compound
  *  that ran meanwhile may have recorded a newer one. */
@@ -181,6 +188,10 @@ export function ConflictBanner({
   const confirmClosed = useConfirm((s) => s.request === null);
   const tailId = useId();
   const dropBtnRef = useRef<HTMLButtonElement>(null);
+  const continueBtnRef = useRef<HTMLButtonElement>(null);
+  // Set while a Continue runs, and after one that went on or skipped, until the strip
+  // next unmounts: that is under the focused button, on a re-read that can come late.
+  const continueEndsOp = useRef(false);
   // A cancelled drop confirm wants focus back on Drop. The flag is read when the
   // dialog has finished closing, never when ask() resolves: that happens inside
   // the host's answer, while focus still sits on the dialog's own Cancel.
@@ -202,6 +213,7 @@ export function ConflictBanner({
   // When Drop, Keep or a refusal unmounts the reapply rows and focus fell to
   // <body>, land it on the panel's landing target. Change-only: never on mount.
   useFocusOnControlsSwap(markerRows, landingRef);
+  useFocusOnControlsSwap(op !== null, landingRef, continueEndsOp);
 
   const clearSha = clearMarker ? marker?.stashSha : undefined;
   useEffect(() => {
@@ -257,21 +269,63 @@ export function ConflictBanner({
   // callbacks once the observer has no listeners. The op travels as an argument
   // because `op` is nullable at component scope.
   async function doContinue(target: RepoOp) {
+    // The pick the user agreed to skip, sent on the second turn.
+    let skipPick: string | undefined;
     try {
-      const recorded = await continueOp.mutateAsync(target);
-      // Only a resolution that emptied the pick reaches this: a commit whose
-      // changes the destination already had never conflicts, so it is skipped
-      // inside the pick itself and never pauses here. The flag speaks for that
-      // one pick — a longer sequence may still have applied its remaining
-      // commits.
-      if (!recorded) {
-        toast.info("Commit skipped — your resolution left nothing to commit.");
-        return;
+      for (;;) {
+        continueEndsOp.current = true;
+        const outcome = await continueOp.mutateAsync({ op: target, skipPick });
+        if (outcome.kind === "completed") {
+          toast.success(
+            target === "merge" ? "Merge completed" : `${opVerb} continued`,
+          );
+          break;
+        }
+        if (outcome.kind === "skipped") {
+          // Either line speaks for the skipped pick alone: a longer sequence may
+          // still have applied its remaining commits.
+          toast.info(
+            skipPick === undefined
+              ? "Commit skipped — your resolution left nothing to commit."
+              : "Commit skipped. Your uncommitted changes are untouched.",
+          );
+          break;
+        }
+        continueEndsOp.current = false;
+        if (
+          refuseIfSwitched(
+            repoPath,
+            "it's still paused",
+            "before the cherry-pick finished",
+          )
+        )
+          return;
+        // Only a press may bring the question, so it never opens under a click meant
+        // for something else: not after hooks ran, not over a dialog opened while the
+        // answer was out, nor for a pick that changed between the question and its yes.
+        if (
+          outcome.kind === "nothingStaged" ||
+          skipPick !== undefined ||
+          useConfirm.getState().request !== null ||
+          anyOpenModal()
+        ) {
+          toast.warning(NOTHING_STAGED_NOTICE);
+          return;
+        }
+        // The dialog returns focus to what held it: WebKit gives a clicked button
+        // none, so the button takes it here.
+        if (document.activeElement === document.body)
+          continueBtnRef.current?.focus();
+        if (!(await useConfirm.getState().ask(skipPickPrompt(outcome.paths))))
+          return;
+        if (refuseIfSwitched(repoPath, "nothing was skipped")) return;
+        skipPick = outcome.pick;
       }
-      toast.success(
-        target === "merge" ? "Merge completed" : `${opVerb} continued`,
-      );
+      // The strip can unmount while the prompt still fades out, before Base UI
+      // returns focus to a button that is gone.
+      if (skipPick !== undefined) rescueOrphanedFocus();
     } catch (e) {
+      continueEndsOp.current = false;
       onError(e);
     }
   }
@@ -492,12 +546,15 @@ export function ConflictBanner({
                   Abort
                 </DisabledReasonButton>
                 <DisabledReasonButton
+                  ref={continueBtnRef}
                   size="xs"
                   disabled={busy || conflictedCount > 0}
+                  // Always a reason: without one the button is natively disabled
+                  // while it runs, and drops the focus its press left on it.
                   reason={
                     conflictedCount > 0
                       ? "Resolve every conflict first"
-                      : undefined
+                      : BUSY_REASON
                   }
                   onClick={() => void doContinue(op)}
                 >
