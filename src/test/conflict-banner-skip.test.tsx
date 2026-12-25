@@ -18,7 +18,9 @@ import {
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { ConflictBanner } from "@/features/repository/ConflictBanner";
+import { TabPanel } from "@/features/repository/TabPanel";
 import {
+  gitDropStashBySha,
   gitOpAbort,
   gitOpContinue,
   gitOpState,
@@ -28,12 +30,14 @@ import type { OpContinueOutcome, RepoOp } from "@/lib/git/types";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
+import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitDropStashBySha: vi.fn(),
   gitOpAbort: vi.fn(),
   gitOpContinue: vi.fn(),
   gitOpState: vi.fn(),
@@ -73,6 +77,7 @@ let warning: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
   vi.mocked(gitOpContinue).mockReset();
   vi.mocked(gitOpAbort).mockReset();
+  vi.mocked(gitDropStashBySha).mockReset();
   vi.mocked(toastError).mockClear();
   vi.mocked(toastErrorWithNote).mockClear();
   info = vi.spyOn(toast, "info");
@@ -114,7 +119,7 @@ function Harness({ repo }: { repo: string }) {
       <ConflictBanner
         repoPath={repo}
         conflictedPaths={[]}
-        statusUpdatedAt={1}
+        statusUpdatedAt={Date.now()}
         landingRef={landing}
       />
       <span ref={landing} tabIndex={-1} data-testid="landing" />
@@ -123,22 +128,28 @@ function Harness({ repo }: { repo: string }) {
   );
 }
 
-/** The banner on a paused operation, nothing pressed yet. */
-async function renderIdle(op: RepoOp = "cherry-pick") {
+// The last render's client, for tests that refetch.
+let bannerClient: QueryClient;
+
+/** The banner on a paused operation, or on none; nothing pressed yet. */
+async function renderIdle(op: RepoOp | null = "cherry-pick") {
   opIs(op);
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  bannerClient = client;
   client.setQueryData(settingsKeys.settings, structuredClone(DEFAULT_SETTINGS));
-  const tree = (repo: string) => (
+  const tree = (repo: string, active = true) => (
     <QueryClientProvider client={client}>
-      <Harness repo={repo} />
+      <TabPanel active={active}>
+        <Harness repo={repo} />
+      </TabPanel>
     </QueryClientProvider>
   );
   const { rerender } = render(tree(REPO));
   const label = op === "merge" ? "Finish merge" : "Continue cherry-pick";
   const user = userEvent.setup();
-  await screen.findByRole("button", { name: label });
+  if (op !== null) await screen.findByRole("button", { name: label });
   return {
     user,
     // Reached behind the open prompt too, which hides the page from roles.
@@ -146,6 +157,11 @@ async function renderIdle(op: RepoOp = "cherry-pick") {
     show: (repo: string) => {
       act(() => useUiStore.setState({ repoPath: repo }));
       rerender(tree(repo));
+    },
+    /** Another tab over this one, and back. */
+    hideAndShow: () => {
+      rerender(tree(REPO, false));
+      rerender(tree(REPO));
     },
   };
 }
@@ -677,4 +693,207 @@ describe("an Abort still running when the user leaves", () => {
       [error, "In repo-a"],
     ]);
   });
+});
+
+describe("focus work that outlives a repository switch", () => {
+  const SHA = "abcdef0123".repeat(4);
+  const landing = () => screen.getByTestId("landing");
+  /** Outlasts the wait for a closing dialog (300 ms at most). */
+  const outlast = () => act(() => new Promise((r) => setTimeout(r, 350)));
+
+  // Control: drop the rescue's repository check; red: the away row.
+  it.each(["home", "away"])(
+    "an agreed skip that ends with the user %s",
+    async (where) => {
+      answers(ask(PICK, "a.txt"));
+      const { user, show } = await renderBanner();
+      await prompt();
+      const { answer } = heldContinue();
+      await user.click(
+        screen.getByRole("button", { name: "Skip cherry-pick" }),
+      );
+      await promptGone();
+      if (where === "away") show(REPO_B);
+      // The strip stays up, so only the rescue can move focus.
+      act(() => (document.activeElement as HTMLElement | null)?.blur());
+      expect(document.body).toHaveFocus();
+      await answer({ kind: "skipped" });
+      await outlast();
+      if (where === "away") expect(document.body).toHaveFocus();
+      else expect(landing()).toHaveFocus();
+    },
+  );
+
+  // Control: drop the check inside the wait only; red here, green above, since the
+  // switch comes between the run's end and the rescue.
+  it("a skip that ends just before the switch", async () => {
+    answers(ask(PICK, "a.txt"), { kind: "skipped" });
+    const { user, show } = await renderBanner();
+    await prompt();
+    await user.click(screen.getByRole("button", { name: "Skip cherry-pick" }));
+    await waitFor(() => expect(info).toHaveBeenCalledWith(AGREED_SKIP));
+    show(REPO_B);
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    await outlast();
+    expect(document.body).toHaveFocus();
+  });
+
+  // Control: drop the layout effect that scopes the claim; red.
+  it("a Continue left running claims nothing when the next repository's strip goes", async () => {
+    // B visited first: its operation is cached, so the switch swaps no strip and
+    // the claim is still standing when B's own strip goes.
+    const { user, button, show } = await renderIdle();
+    show(REPO_B);
+    await screen.findByRole("button", { name: "Continue cherry-pick" });
+    show(REPO);
+    heldContinue();
+    await user.click(button() as HTMLElement);
+    await heldButtons(true);
+    show(REPO_B);
+    await heldButtons(false);
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    opIs(null);
+    await act(() => bannerClient.invalidateQueries());
+    await waitFor(() =>
+      expect(screen.queryByText("Continue cherry-pick")).toBeNull(),
+    );
+    expect(document.body).toHaveFocus();
+  });
+
+  // Controls: keep the claim when it is dropped, when the swap has used it, or when the
+  // run ends away; red: that claim's rows. Clear it on every leave; red: running.
+  it.each([
+    ["dropped", "a switch there and back"],
+    ["dropped", "a hide and show"],
+    ["used", "a switch there and back"],
+    ["used", "a hide and show"],
+    ["settled away", "a switch there and back"],
+    ["still running", "a switch there and back"],
+    ["still running", "a hide and show"],
+  ])("a claim %s, after %s", async (claim, trip) => {
+    const { show, hideAndShow, answer, fail } = await renderWaiting();
+    const stripGone = async () => {
+      opIs(null);
+      await act(() => bannerClient.invalidateQueries());
+      await waitFor(() =>
+        expect(screen.queryByText("Continue cherry-pick")).toBeNull(),
+      );
+    };
+    if (claim === "dropped") await fail({ kind: "command", message: "boom" });
+    if (claim === "used") {
+      await answer({ kind: "completed" });
+      await stripGone();
+      await waitFor(() => expect(landing()).toHaveFocus());
+      opIs("cherry-pick");
+      await act(() => bannerClient.invalidateQueries());
+      await screen.findByRole("button", { name: "Continue cherry-pick" });
+    }
+    if (trip === "a hide and show") hideAndShow();
+    else {
+      show(REPO_B);
+      await heldButtons(false);
+      if (claim === "settled away") await answer({ kind: "completed" });
+      show(REPO);
+    }
+    await heldButtons(claim === "still running");
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    await stripGone();
+    if (claim === "still running") expect(landing()).toHaveFocus();
+    else expect(document.body).toHaveFocus();
+  });
+
+  const mark = (repoPath: string) =>
+    useStashReapplyMarker.getState().record({
+      repoPath,
+      stashSha: SHA,
+      operationLabel: "pull",
+      recordedAt: 0,
+    });
+  const dropButton = () => screen.findByRole("button", { name: /^Drop/ });
+
+  /** The strip over a kept backup stash, with Drop pressed. */
+  async function askToDrop() {
+    vi.mocked(gitStashCount).mockResolvedValue(1);
+    const banner = await renderIdle(null);
+    act(() => mark(REPO));
+    await banner.user.click(await dropButton());
+    await prompt();
+    return banner;
+  }
+
+  // Control: drop the cancelled confirm's repository check; red: the switch row.
+  it.each(["Cancel", "a switch"])(
+    "a drop question closed by %s",
+    async (how) => {
+      const { user, show } = await askToDrop();
+      if (how === "Cancel")
+        await user.click(screen.getByRole("button", { name: "Cancel" }));
+      else {
+        show(REPO_B);
+        act(() => mark(REPO_B));
+      }
+      // Base UI has returned focus by the time the dialog is gone; the refocus under
+      // test runs a frame later.
+      await promptGone();
+      act(() => (document.activeElement as HTMLElement | null)?.blur());
+      await outlast();
+      if (how === "Cancel") expect(await dropButton()).toHaveFocus();
+      else {
+        expect(await dropButton()).toBeInTheDocument();
+        expect(document.body).toHaveFocus();
+      }
+    },
+  );
+
+  // Control: drop the rescue's repository check; red: both away rows.
+  it.each([
+    ["fails", "home"],
+    ["fails", "away"],
+    ["lands", "away"],
+  ])("a drop that %s with the user %s", async (how, where) => {
+    let settle!: () => void;
+    vi.mocked(gitDropStashBySha).mockImplementation(
+      () =>
+        new Promise((resolve, reject) => {
+          settle = () =>
+            how === "fails"
+              ? reject({ kind: "git", message: "boom" })
+              : resolve({ kind: "dropped" });
+        }),
+    );
+    const { user, show } = await askToDrop();
+    await user.click(screen.getByRole("button", { name: "Drop stash" }));
+    await waitFor(() => expect(gitDropStashBySha).toHaveBeenCalledTimes(1));
+    await promptGone();
+    if (where === "away") show(REPO_B);
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    await act(async () => settle());
+    await outlast();
+    if (where === "away") expect(document.body).toHaveFocus();
+    else expect(await dropButton()).toHaveFocus();
+  });
+
+  // The confirmed offer moved on, so its focus is placed outright. Control: drop
+  // that placement's repository check; red: the away row.
+  it.each(["home", "away"])(
+    "a drop whose stash moved on, with the user %s after it",
+    async (where) => {
+      const { user, show } = await askToDrop();
+      act(() =>
+        useStashReapplyMarker.setState((s) => ({
+          marker: s.marker && { ...s.marker, stashSha: NEXT_PICK },
+        })),
+      );
+      await user.click(screen.getByRole("button", { name: "Drop stash" }));
+      await waitFor(() => expect(info).toHaveBeenCalledTimes(1));
+      expect(gitDropStashBySha).not.toHaveBeenCalled();
+      if (where === "away") {
+        show(REPO_B);
+        act(() => (document.activeElement as HTMLElement | null)?.blur());
+      }
+      await outlast();
+      if (where === "away") expect(document.body).toHaveFocus();
+      else expect(await dropButton()).toHaveFocus();
+    },
+  );
 });

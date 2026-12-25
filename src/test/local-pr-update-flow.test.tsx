@@ -33,6 +33,7 @@ import {
   gitConflictPreview,
   gitDefaultBranch,
   gitDiscardLocalPrUpdate,
+  gitFinishLocalPrMerge,
   gitMergeAutostash,
   gitMergeLocalPr,
   gitStatus,
@@ -105,6 +106,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitDiscardLocalPrUpdate: vi.fn(),
   gitMergeLocalPr: vi.fn(),
   gitAbortLocalPrMerge: vi.fn(),
+  gitFinishLocalPrMerge: vi.fn(),
   gitUpdateBranchFrom: vi.fn(),
   gitMergeAutostash: vi.fn(),
   gitBranchDiffFiles: vi.fn(async () => []),
@@ -1863,6 +1865,34 @@ describe("LocalPrView: the merge dialog", () => {
       expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
       expect(toastErrorWithNote).not.toHaveBeenCalled();
       expect(toastError).not.toHaveBeenCalled();
+    },
+  );
+
+  // Control: key the focus swap on the update takeover alone; red: both rows.
+  it.each(["Finish merge", "Abort"])(
+    "%s on a paused merge lands focus on the pull request",
+    async (name) => {
+      const user = userEvent.setup();
+      useConfirm.setState({ ask: vi.fn(async () => true) });
+      vi.mocked(gitStatus).mockResolvedValue(statusOn("main", false));
+      vi.mocked(gitFinishLocalPrMerge).mockResolvedValue(MERGED);
+      vi.mocked(gitAbortLocalPrMerge).mockResolvedValue(DISCARDED);
+      records = [makePr({ pendingMerge: PENDING_MERGE })];
+      renderView();
+      const press = await screen.findByRole("button", { name });
+      await waitFor(() => expect(press).toBeEnabled());
+      await waitFor(() =>
+        expect(press).not.toHaveAttribute("aria-disabled", "true"),
+      );
+      expect(
+        screen.getByRole("group", { name: "Conflict editor" }),
+      ).toBeInTheDocument();
+      await user.click(press);
+      await waitFor(() =>
+        expect(screen.queryByText(/^Resolving conflicts/)).toBeNull(),
+      );
+      expect(records[0].pendingMerge ?? null).toBeNull();
+      expect(screen.getByRole("group", { name: "Pull request" })).toHaveFocus();
     },
   );
 

@@ -31,6 +31,7 @@ export type PrWriteKind =
   | "checkout"
   | "update-branch"
   | "resolve-merge"
+  | "finish-resolve"
   | "abort-resolve"
   | "labels"
   | "submit-review"
@@ -45,6 +46,18 @@ export const PR_WRITES_KEY = ["pr-write"] as const;
  *  across a PR switch, while a repo switch pins the write to the repo it fired in. */
 export const prWriteKey = (kind: PrWriteKind, repo: string) =>
   [...PR_WRITES_KEY, kind, repo] as const;
+
+/** What a remote resolution's finish and its discard carry, shared by the mutations'
+ *  generics and the scans' casts. A discard names no PR. */
+export type FinishResolveVars = {
+  number: number;
+  lens: RemoteLens;
+  head: string;
+  worktreePath: string;
+  worktreeId: string;
+  message?: string;
+};
+export type AbortResolveVars = { worktreePath: string };
 
 /** One in-flight PR write. `target` is the PR number its variables carry (the
  *  stack number for "stack-dissolve"); `lens` is null where they carry none;

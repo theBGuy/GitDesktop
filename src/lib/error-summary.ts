@@ -232,6 +232,14 @@ const SSH_KEX_NOTICE = new Set([
   "** The server may need to be upgraded. See https://openssh.com/pq.html",
 ]);
 
+/** The line `git status` opens with, whole. A commit, revert or pick with nothing to
+ *  record prints that report. */
+const STATUS_FIRST_LINE = /^(?:On branch|HEAD detached (?:at|from)) \S+$/;
+/** The line that report closes with when nothing is staged (wt-status.c); its file
+ *  rows are indented, so none reads as it. */
+const STATUS_CLOSING_LINE =
+  /^(?:nothing to commit|nothing added to commit|no changes added to commit)\b/;
+
 /** Git's meter for filtered files, then git-lfs's announcement of the file it
  *  fetches. Whole and sized, since prose that starts the same is a reason. */
 const FILTER_PROGRESS =
@@ -289,12 +297,18 @@ function collapseSpaces(line: string): string {
   return line.replace(/\s+/g, " ");
 }
 
-/** First meaningful line of a message, prefix-stripped and space-collapsed. Falls
- *  back to the first non-empty line (then the whole trimmed text) so a summary is
- *  never blank. */
+/** First meaningful line of a message, prefix-stripped and space-collapsed. When that
+ *  is where a `git status` report opens, its closing line speaks instead; text above
+ *  the report, such as a hook's, still leads. Falls back to the first non-empty line
+ *  (then the whole trimmed text) so a summary is never blank. */
 function firstMeaningfulLine(message: string): string {
   const lines = message.split("\n");
-  const meaningful = lines.find((l) => !isNoiseLine(l));
+  const at = lines.findIndex((l) => !isNoiseLine(l));
+  const first = at === -1 ? undefined : lines[at];
+  const meaningful =
+    first !== undefined && STATUS_FIRST_LINE.test(first.trimEnd())
+      ? (lines.slice(at + 1).find((l) => STATUS_CLOSING_LINE.test(l)) ?? first)
+      : first;
   if (meaningful) return collapseSpaces(stripToolPrefix(meaningful));
   const nonEmpty = lines.find((l) => l.trim() !== "");
   return collapseSpaces(

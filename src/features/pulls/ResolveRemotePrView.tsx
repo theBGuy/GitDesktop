@@ -3,10 +3,10 @@ import {
   SparkleIcon,
   WarningIcon,
 } from "@phosphor-icons/react";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
-import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
 import {
@@ -24,14 +24,23 @@ import { ConflictFileView } from "@/features/repository/ConflictFileView";
 import { ConflictResolveView } from "@/features/repository/ConflictResolveView";
 import { useWalkSelfHeal } from "@/features/repository/use-walk-self-heal";
 import { PREFILTER_READ_REASON } from "@/lib/git/conflict-prefilter";
+import { normPath } from "@/lib/git/path";
 import {
+  PR_WRITES_KEY,
+  pendingWriteMatching,
+  remoteResolveRunNow,
   useAbortRemotePrResolve,
   useFinishRemotePrResolve,
+  usePendingRepoWrites,
   useRepoStatus,
 } from "@/lib/git/queries";
 import type { FileEntry, RemoteLens } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
-import { refuseWhileOffline, useOfflineHold } from "@/lib/offline-writes";
+import {
+  ACT_PENDING_REASON,
+  refuseWhileOffline,
+  useOfflineHold,
+} from "@/lib/offline-writes";
 import { toastErrorFrom } from "@/lib/origin-toast";
 import { useAiEnabled, useReviewConfigured } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -50,6 +59,37 @@ export const DISCARD_RESOLVE_CONFIRM = {
   confirmLabel: "Discard resolution",
   confirmVariant: "destructive",
 } as const;
+
+const DISCARD_REFUSED = {
+  "finish-resolve":
+    "The resolution is being finished, so nothing was discarded.",
+  "abort-resolve": "The resolution is already being discarded.",
+} as const;
+
+/** Matches the writes on `worktreePath` in either spelling: a fresh resolution carries
+ *  the path as minted, the lookup git's listing of it. */
+const onWorktree = (worktreePath: string) => {
+  const path = normPath(worktreePath);
+  return (v: { worktreePath: string }) => normPath(v.worktreePath) === path;
+};
+
+/** Whether a Discard of `worktreePath` stops because its finish or another discard
+ *  runs, saying so. Asked at the press and again after the question: the discard
+ *  deletes the worktree under a running commit. */
+export function refuseDiscardWhileRunning(
+  queryClient: QueryClient,
+  repoPath: string,
+  worktreePath: string,
+): boolean {
+  const run = remoteResolveRunNow(
+    queryClient,
+    repoPath,
+    onWorktree(worktreePath),
+  );
+  if (run === null) return false;
+  toast.info(DISCARD_REFUSED[run]);
+  return true;
+}
 
 /** Shared by the render derivation and the selection effect so both classify a
  *  conflict the same way. */
@@ -71,6 +111,7 @@ const conflictedEntries = (entries: FileEntry[]) =>
  */
 export function ResolveRemotePrView({
   repoPath,
+  number,
   head,
   base,
   worktreePath,
@@ -80,6 +121,7 @@ export function ResolveRemotePrView({
   onDone,
 }: {
   repoPath: string;
+  number: number;
   head: string;
   base: string;
   worktreePath: string;
@@ -92,8 +134,19 @@ export function ResolveRemotePrView({
   onDone: () => void;
 }) {
   const status = useRepoStatus(worktreePath);
-  const finish = useFinishRemotePrResolve(repoPath, lens);
+  const queryClient = useQueryClient();
+  const finish = useFinishRemotePrResolve(repoPath);
   const abort = useAbortRemotePrResolve(repoPath);
+  // This worktree's own finish and discard, from the cache: the run outlives the
+  // instance that started it.
+  const prWrites = usePendingRepoWrites(PR_WRITES_KEY[0], repoPath);
+  const onThisWorktree = onWorktree(worktreePath);
+  const finishing =
+    pendingWriteMatching(prWrites, "finish-resolve", onThisWorktree) !==
+    undefined;
+  const aborting =
+    pendingWriteMatching(prWrites, "abort-resolve", onThisWorktree) !==
+    undefined;
   const aiEnabled = useAiEnabled();
   const reviewConfigured = useReviewConfigured();
   // Same AI-resolution store the Changes tab drives: `activePath` decides whether
@@ -171,7 +224,7 @@ export function ResolveRemotePrView({
   useFocusOnControlsSwap(done, paneSinkRef);
   const listRef = useRevealSelectedRow(selectedPath);
   const canResolveWithAi = aiEnabled && reviewConfigured && remaining > 0;
-  const busy = finish.isPending || abort.isPending;
+  const busy = finishing || aborting;
   // Finish pushes, so it holds offline rather than park — a parked push would
   // keep `busy` set, holding Discard too, until the connection returns.
   const offlineHold = useOfflineHold();
@@ -183,9 +236,13 @@ export function ResolveRemotePrView({
   // sit over a worktree the backend had already consumed.
   async function onFinish() {
     if (refuseWhileOffline()) return;
+    if (remoteResolveRunNow(queryClient, repoPath, onThisWorktree) !== null)
+      return;
     retireWalk(worktreePath);
     try {
       const outcome = await finish.mutateAsync({
+        number,
+        lens,
         head,
         worktreePath,
         worktreeId,
@@ -210,7 +267,9 @@ export function ResolveRemotePrView({
   }
 
   async function onAbort() {
+    if (refuseDiscardWhileRunning(queryClient, repoPath, worktreePath)) return;
     if (!(await useConfirm.getState().ask(DISCARD_RESOLVE_CONFIRM))) return;
+    if (refuseDiscardWhileRunning(queryClient, repoPath, worktreePath)) return;
     retireWalk(worktreePath);
     try {
       await abort.mutateAsync({ worktreePath });
@@ -251,7 +310,16 @@ export function ResolveRemotePrView({
                 size="xs"
                 variant="ghost"
                 disabled={busy || prefilterHold}
-                reason={prefilterHold ? PREFILTER_READ_REASON : undefined}
+                reason={(() => {
+                  switch (true) {
+                    case prefilterHold:
+                      return PREFILTER_READ_REASON;
+                    case busy:
+                      return ACT_PENDING_REASON;
+                    default:
+                      return undefined;
+                  }
+                })()}
                 onClick={() => startAll(conflictedPaths, worktreePath)}
               >
                 {prefilterHold ? (
@@ -262,31 +330,33 @@ export function ResolveRemotePrView({
                 {remaining === 1 ? "Resolve with AI" : "Resolve all with AI"}
               </DisabledReasonButton>
             )}
-            <Button
+            <DisabledReasonButton
               variant="outline"
               size="xs"
               disabled={busy}
+              reason={busy ? ACT_PENDING_REASON : undefined}
               onClick={() => void onAbort()}
             >
               Discard
-            </Button>
+            </DisabledReasonButton>
             <DisabledReasonButton
               size="xs"
               disabled={busy || remaining > 0 || !!offlineHold}
-              // The spinner speaks for a running write; the reasons cover the rest.
               reason={(() => {
                 switch (true) {
+                  case busy:
+                    return ACT_PENDING_REASON;
                   case remaining > 0:
                     return "Resolve every conflict first";
-                  case busy:
-                    return undefined;
                   default:
                     return offlineHold;
                 }
               })()}
               onClick={() => void onFinish()}
             >
-              {finish.isPending && <Spinner data-icon="inline-start" />}
+              {/* The label carries the state; an unhidden spinner would name the
+                  button "Loading Finish …". */}
+              {finishing && <Spinner aria-hidden data-icon="inline-start" />}
               Finish &amp; push
             </DisabledReasonButton>
           </div>

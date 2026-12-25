@@ -164,6 +164,18 @@ it("a pick that settles after the switch names its repository", async () => {
   expect(success.mock.calls).toEqual([["Cherry-picked abcdef0 in repo-a"]]);
 });
 
+// Control: drop the away part of the revert's line; red: the away row.
+it.each([
+  ["away", "Reverted abcdef0 in repo-a"],
+  ["back home", "Reverted abcdef0"],
+])("a merge revert settled with the user %s says %s", async (where, line) => {
+  const success = vi.spyOn(toast, "success").mockClear();
+  const { settle, back } = await leaveMidRun("revert");
+  if (where === "back home") back();
+  await settle(true);
+  expect(success.mock.calls).toEqual([[line]]);
+});
+
 it("a pick already applied notes the repository left", async () => {
   const info = vi.spyOn(toast, "info");
   const { settle } = await leaveMidRun("cherry-pick");
@@ -175,8 +187,10 @@ it("a pick already applied notes the repository left", async () => {
 
 it("a revert that fails after the switch notes the repository left", async () => {
   const error = { kind: "git", message: "boom" };
+  const success = vi.spyOn(toast, "success").mockClear();
   const { fail } = await leaveMidRun("revert");
   await fail(error);
+  expect(success).not.toHaveBeenCalled();
   expect(vi.mocked(toastErrorWithNote).mock.calls).toEqual([
     [error, "In repo-a"],
   ]);

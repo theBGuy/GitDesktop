@@ -20,6 +20,7 @@ import {
   expect,
   it,
   type Mock,
+  onTestFinished,
   vi,
 } from "vitest";
 import { revealElement } from "@/features/find/find-dom";
@@ -47,6 +48,7 @@ import {
   diffContents,
 } from "@/lib/git/conflict";
 import type { RepoStatus } from "@/lib/git/types";
+import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import type { LocalPr } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -256,6 +258,7 @@ const VIEWS: Record<
   remote: () => (
     <ResolveRemotePrView
       repoPath={REPO}
+      number={7}
       head={LONG_BRANCH}
       base="main"
       worktreePath={WT}
@@ -1155,6 +1158,28 @@ describe("a remote resolution that settles", () => {
       );
     },
   );
+
+  // Controls: drop a button's reason; red. Rank Finish's conflicts first; red.
+  it("a running discard holds every action with its reason", async () => {
+    vi.mocked(gitAbortRemotePrResolve).mockReturnValue(
+      new Promise(() => undefined),
+    );
+    const realAsk = useConfirm.getState().ask;
+    onTestFinished(() => useConfirm.setState({ ask: realAsk }));
+    useConfirm.setState({ ask: vi.fn(async () => true) });
+    renderView("remote");
+    const discard = screen.getByRole("button", { name: "Discard" });
+    await userEvent.click(discard);
+    await waitFor(() =>
+      expect(discard).toHaveAttribute("aria-disabled", "true"),
+    );
+    for (const name of ["Resolve all with AI", "Discard", "Finish & push"]) {
+      const held = screen.getByRole("button", { name });
+      expect(held).toHaveAttribute("aria-disabled", "true");
+      expect(held).not.toHaveAttribute("disabled");
+      expect(held).toHaveAccessibleDescription(ACT_PENDING_REASON);
+    }
+  });
 
   it.each(["Finish & push", "Discard"] as const)(
     "a failed %s notes the repository left",

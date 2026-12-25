@@ -7,6 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { toast } from "sonner";
 import {
   afterEach,
   beforeEach,
@@ -29,11 +30,13 @@ import {
   forgeStatus,
   ghCommitAuthorAvatars,
   gitAmendCommitDates,
+  gitCheckoutCommit,
   gitCommitDetails,
   gitCommitFileDiff,
   gitCommitFiles,
   gitLog,
   gitOpState,
+  gitRevert,
   gitStatus,
   readRepoBranchRules,
 } from "@/lib/git/api";
@@ -44,6 +47,7 @@ import {
   registerHandler,
   unregisterHandler,
 } from "@/lib/hotkeys/handler-registry";
+import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
@@ -58,7 +62,10 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeStatus: vi.fn(),
   ghCommitAuthorAvatars: vi.fn(),
   gitAmendCommitDates: vi.fn(),
+  gitCheckoutCommit: vi.fn(),
+  gitRevert: vi.fn(),
   gitCommitDetails: vi.fn(),
+  gitCommitParents: vi.fn(async () => []),
   gitCommitFileDiff: vi.fn(),
   gitCommitFiles: vi.fn(),
   gitLog: vi.fn(),
@@ -600,4 +607,39 @@ describe("CommitDetailView Edit dates…", () => {
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     expect(screen.queryByRole("dialog", { name: "Edit dates" })).toBeNull();
   });
+});
+
+// Control: pass an empty away; red: the away row.
+it.each([
+  [
+    "home",
+    "Checkout commit",
+    gitCheckoutCommit,
+    "Checked out abcdef0 — HEAD is detached",
+  ],
+  [
+    "away",
+    "Checkout commit",
+    gitCheckoutCommit,
+    "Checked out abcdef0 in repo — HEAD is detached",
+  ],
+  ["home", "Revert changes in commit", gitRevert, "Reverted abcdef0"],
+  ["away", "Revert changes in commit", gitRevert, "Reverted abcdef0 in repo"],
+])("with the user %s, %s says so", async (where, item, command, line) => {
+  serveHead(HASH);
+  const success = vi.spyOn(toast, "success");
+  onTestFinished(() => success.mockRestore());
+  let land!: () => void;
+  vi.mocked(command).mockReset();
+  vi.mocked(command).mockImplementation(
+    () => new Promise<void>((resolve) => (land = resolve)),
+  );
+  await editDatesItem((row) => expect(row).toBeInTheDocument());
+  fireEvent.click(screen.getByRole("menuitem", { name: item }));
+  await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+  act(() => useConfirm.getState().answer(true));
+  await waitFor(() => expect(command).toHaveBeenCalledTimes(1));
+  if (where === "away") act(() => useUiStore.setState({ repoPath: "/other" }));
+  await act(async () => land());
+  await waitFor(() => expect(success.mock.calls).toEqual([[line]]));
 });

@@ -183,6 +183,7 @@ import {
 } from "@/lib/git/diff-split";
 import { forgeFileRows } from "@/lib/git/forge-file-rows";
 import { useForgeGhHost } from "@/lib/git/host";
+import { normPath } from "@/lib/git/path";
 import {
   forgeFeatureReady,
   glMrMergeStateOptions,
@@ -205,6 +206,7 @@ import {
   prUpdateBranchKeys,
   recheckRunsAfterPush,
   remoteEpochOf,
+  remoteResolveRunNow,
   remoteUnchangedSince,
   repoKeys,
   repoStatusOptions,
@@ -392,6 +394,7 @@ import {
 import {
   DISCARD_RESOLVE_CONFIRM,
   ResolveRemotePrView,
+  refuseDiscardWhileRunning,
 } from "./ResolveRemotePrView";
 import { ReviewComposer } from "./ReviewComposer";
 import { ReviewersPopover, userRefHint } from "./ReviewersPopover";
@@ -1653,6 +1656,7 @@ export function RemotePrView({
   const setDraftPending = writePending("set-draft");
   const updateBranchPending = writePending("update-branch");
   const resolveMergePending = writePending("resolve-merge");
+  const finishResolvePending = writePending("finish-resolve");
   // A stack create or add holds the offer of every PR it names, whichever PR fired it.
   const stackWritePending = isStackWritePendingFor(
     pendingWrites,
@@ -2254,6 +2258,15 @@ export function RemotePrView({
     // back, so a resolve waits for it.
     if (detailsStale || resolve || resolveMergePending || abortResolvePending)
       return;
+    // Nor may it reopen a worktree this PR's finish is committing in.
+    if (
+      remoteResolveRunNow(
+        queryClient,
+        repoPath,
+        (v) => v.number === number && v.lens === lens,
+      ) !== null
+    )
+      return;
     // A resolve with no conflicts left pushes straight to the head, so it holds
     // offline with the merge-class writes.
     if (refuseWhileOffline()) return;
@@ -2311,12 +2324,18 @@ export function RemotePrView({
   /** Leaves the takeover over `worktreePath` only: by the time its finish or discard
    *  settles, the one on screen may be another PR's. */
   const closeResolve = (worktreePath: string) =>
-    setResolve((cur) => (cur?.worktreePath === worktreePath ? null : cur));
+    setResolve((cur) =>
+      cur && normPath(cur.worktreePath) === normPath(worktreePath) ? null : cur,
+    );
 
   async function discardResolve() {
     const target = resolve ?? findResolve.data;
     if (!target) return;
+    const refuse = () =>
+      refuseDiscardWhileRunning(queryClient, repoPath, target.worktreePath);
+    if (refuse()) return;
     if (!(await useConfirm.getState().ask(DISCARD_RESOLVE_CONFIRM))) return;
+    if (refuse()) return;
     // At the request, so a failed discard still ends its tree's AI run.
     useConflictResolve.getState().retire(target.worktreePath);
     try {
@@ -2340,6 +2359,7 @@ export function RemotePrView({
       (canResolveConflicts || resolveWorktree !== null) &&
       !resolve &&
       !resolveMergePending &&
+      !finishResolvePending &&
       !abortResolvePending &&
       !offlineHold,
   );
@@ -4671,6 +4691,7 @@ export function RemotePrView({
         </header>
         <ResolveRemotePrView
           repoPath={repoPath}
+          number={number}
           head={pr.headRefName}
           base={pr.baseRefName}
           worktreePath={resolve.worktreePath}
@@ -5275,7 +5296,12 @@ export function RemotePrView({
         provider={shown}
         forkBlocked={!!pr.crossRepository}
         hasResolveWorktree={resolveWorktree !== null}
-        busy={resolveMergePending || abortResolvePending || detailsPlaceholder}
+        busy={
+          resolveMergePending ||
+          finishResolvePending ||
+          abortResolvePending ||
+          detailsPlaceholder
+        }
         // Ranked like `busy` above it, then offline; the running write outranks it.
         resolveHeldReason={(() => {
           switch (true) {
@@ -5283,7 +5309,9 @@ export function RemotePrView({
               return staleReason;
             case resolveMergePending:
               return ACT_PENDING_REASON;
-            // A Discard holds Resolve too, but isn't Resolve's own write.
+            // Neither a finish nor a Discard is Resolve's own write.
+            case finishResolvePending:
+              return "Finishing the resolution…";
             case abortResolvePending:
               return "Discarding the resolution…";
             default:

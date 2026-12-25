@@ -5,7 +5,14 @@ import {
   WarningIcon,
 } from "@phosphor-icons/react";
 import { useQueryClient } from "@tanstack/react-query";
-import { type RefObject, useEffect, useId, useRef, useState } from "react";
+import {
+  type RefObject,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
@@ -200,13 +207,13 @@ export function ConflictBanner({
   // Set while a Continue runs, and after one that went on or skipped, until the strip
   // next unmounts: that is under the focused button, on a re-read that can come late.
   const continueEndsOp = useRef(false);
-  // The repository whose Continue set that claim: one settling late in a repository
-  // the user left must not clear the claim of the one on screen.
+  // The repository whose Continue set that claim, null once it is dropped or used: one
+  // settling late in a repository the user left must not clear the one on screen.
   const claimedIn = useRef<string | null>(null);
-  // A cancelled drop confirm wants focus back on Drop. The flag is read when the
-  // dialog has finished closing, never when ask() resolves: that happens inside
+  // The repository whose cancelled drop confirm wants focus back on Drop. Read when
+  // the dialog has finished closing, never when ask() resolves: that happens inside
   // the host's answer, while focus still sits on the dialog's own Cancel.
-  const pendingCancelRefocus = useRef(false);
+  const pendingCancelRefocus = useRef<string | null>(null);
 
   const conflictedCount = conflictedPaths.length;
   const op = activeRepoOp(opState.data);
@@ -225,6 +232,16 @@ export function ConflictBanner({
   // <body>, land it on the panel's landing target. Change-only: never on mount.
   useFocusOnControlsSwap(markerRows, landingRef);
   useFocusOnControlsSwap(op !== null, landingRef, continueEndsOp);
+  // After the swap hook, which reads the claim in the commit that switches: from
+  // then on it stands only in its own repository, there and back. One the hook has
+  // used by the time the user leaves never comes back.
+  useLayoutEffect(() => {
+    continueEndsOp.current = claimedIn.current === repoPath;
+    return () => {
+      if (claimedIn.current === repoPath && !continueEndsOp.current)
+        claimedIn.current = null;
+    };
+  }, [repoPath]);
 
   const clearSha = clearMarker ? marker?.stashSha : undefined;
   useEffect(() => {
@@ -234,8 +251,11 @@ export function ConflictBanner({
   useEffect(() => {
     if (!confirmClosed) return;
     return afterDialogCloses(() => {
-      if (!pendingCancelRefocus.current) return;
-      pendingCancelRefocus.current = false;
+      const cancelledIn = pendingCancelRefocus.current;
+      if (cancelledIn === null) return;
+      pendingCancelRefocus.current = null;
+      // A switch cancels the confirm too, and Drop is then the next repository's.
+      if (!landedIn(cancelledIn).live) return;
       if (document.activeElement === document.body) {
         dropBtnRef.current?.focus();
       }
@@ -289,7 +309,9 @@ export function ConflictBanner({
         continueEndsOp.current = true;
         claimedIn.current = repoPath;
         const outcome = await continueOp.mutateAsync({ op: target, skipPick });
-        const { away } = landedIn(repoPath);
+        const { away, live } = landedIn(repoPath);
+        // Ended out of sight: no strip of this repository is left under the focus.
+        if (!live) dropFocusClaim();
         if (outcome.kind === "completed") {
           toast.success(
             `${target === "merge" ? "Merge completed" : `${opVerb} continued`}${away}`,
@@ -346,7 +368,9 @@ export function ConflictBanner({
   }
 
   function dropFocusClaim() {
-    if (claimedIn.current === repoPath) continueEndsOp.current = false;
+    if (claimedIn.current !== repoPath) return;
+    continueEndsOp.current = false;
+    claimedIn.current = null;
   }
 
   async function doAbort(target: RepoOp) {
@@ -368,9 +392,11 @@ export function ConflictBanner({
 
   /** A fast drop settles before the confirm's exit, so its strip can unmount
    *  while focus is still in the dialog; Base UI then returns focus to a removed
-   *  Drop button and it falls to `<body>`. */
+   *  Drop button and it falls to `<body>`. The refs follow the repository on screen,
+   *  so a run whose repository the user left by then moves nothing. */
   function rescueOrphanedFocus() {
     afterDialogCloses(() => {
+      if (!landedIn(repoPath).live) return;
       if (document.activeElement !== document.body) return;
       (dropBtnRef.current ?? landingRef.current)?.focus();
     });
@@ -379,7 +405,7 @@ export function ConflictBanner({
   async function doDrop() {
     // A superseding ask resolves ours false without the request passing through
     // null, so a flag left from that cancel must not fire on a later close.
-    pendingCancelRefocus.current = false;
+    pendingCancelRefocus.current = null;
     const recorded = useStashReapplyMarker.getState().marker;
     if (!recorded || recorded.repoPath !== repoPath) return;
     const ok = await useConfirm.getState().ask({
@@ -396,7 +422,7 @@ export function ConflictBanner({
       confirmVariant: "destructive",
     });
     if (!ok) {
-      pendingCancelRefocus.current = true;
+      pendingCancelRefocus.current = repoPath;
       return;
     }
     // The prompt was up for a while: the marker may have moved on. A repo
@@ -408,6 +434,7 @@ export function ConflictBanner({
       // settling compound retires it too), so both causes read as a change.
       toastStashMoved();
       await dialogClosed();
+      if (!landedIn(repoPath).live) return;
       // The strip that hosted Drop is gone or replaced, so wherever Base UI's
       // fallback put focus, it was never the user's choice: place it outright.
       (dropBtnRef.current ?? landingRef.current)?.focus();

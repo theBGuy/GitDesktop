@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
@@ -26,14 +27,17 @@ import {
 import { HistoryPanel } from "@/features/history/HistoryPanel";
 import {
   gitAmendCommitDates,
+  gitCheckoutCommit,
   gitCherryPick,
   gitCommit,
   gitCommitDetails,
   gitCommitFiles,
+  gitCreateBranch,
   gitLog,
   gitOpState,
   gitRevert,
   gitStatus,
+  gitTag,
   gitUndoCommit,
   gitUnpushedCount,
   gitUnpushedMessages,
@@ -60,7 +64,10 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitAmendCommitDates: vi.fn(),
+  gitCheckoutCommit: vi.fn(),
   gitCherryPick: vi.fn(),
+  gitCreateBranch: vi.fn(),
+  gitTag: vi.fn(),
   gitCommit: vi.fn(),
   gitLog: vi.fn(),
   gitStatus: vi.fn(),
@@ -366,6 +373,67 @@ describe("a menu run that settles after the user left the repository", () => {
     };
   }
 
+  // Control: drop the away part of a row's line; red: its away case.
+  describe.each([
+    ["home", ""],
+    ["away", " in repo"],
+  ])("with the user %s", (where, away) => {
+    const parent = HASH_PARENT.slice(0, 7);
+    it.each([
+      [
+        "Create branch from commit…",
+        gitCreateBranch,
+        `Created branch topic${away}`,
+      ],
+      ["Create tag…", gitTag, `Created tag topic${away}`],
+      [
+        "Checkout commit",
+        gitCheckoutCommit,
+        `Checked out ${parent}${away} — HEAD is detached`,
+      ],
+      ["Revert changes in commit", gitRevert, `Reverted ${parent}${away}`],
+      [
+        "undo",
+        gitUndoCommit,
+        `Undid ${HASH_HEAD.slice(0, 7)}${away} — changes are staged again`,
+      ],
+    ])("%s says so", async (item, command, line) => {
+      let land!: () => void;
+      vi.mocked(command as typeof gitUndoCommit).mockImplementation(
+        () => new Promise<void>((resolve) => (land = resolve)),
+      );
+      const container = await renderPanel({});
+      if (item === "undo") dispatchAction("undo-commit");
+      else {
+        fireEvent.contextMenu(
+          container.querySelector(
+            `[data-hash="${HASH_PARENT}"]`,
+          ) as HTMLElement,
+        );
+        fireEvent.click(await screen.findByRole("menuitem", { name: item }));
+        if (/^(Checkout|Revert)/.test(item)) {
+          await waitFor(() =>
+            expect(useConfirm.getState().request).not.toBeNull(),
+          );
+          act(() => useConfirm.getState().answer(true));
+        } else {
+          const dialog = await screen.findByRole("dialog");
+          await userEvent.type(within(dialog).getByRole("textbox"), "topic");
+          await userEvent.click(
+            within(dialog).getByRole("button", { name: /^Create/ }),
+          );
+        }
+      }
+      await waitFor(() => expect(command).toHaveBeenCalledTimes(1));
+      if (where === "away")
+        act(() => useUiStore.setState({ repoPath: "/other" }));
+      await act(async () => land());
+      await waitFor(() =>
+        expect(vi.mocked(toast.success).mock.calls).toEqual([[line]]),
+      );
+    });
+  });
+
   it("names it on a pick that landed", async () => {
     const { land } = await leaveMidRun("Cherry-pick commit");
     await land(true);
@@ -389,6 +457,7 @@ describe("a menu run that settles after the user left the repository", () => {
       expect.anything(),
       expect.objectContaining({ description: "In repo" }),
     );
+    expect(toast.success).not.toHaveBeenCalled();
   });
 });
 

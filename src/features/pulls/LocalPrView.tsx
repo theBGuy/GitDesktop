@@ -925,10 +925,10 @@ export function LocalPrView({
       (canStartResolve ||
         (strip.arm === "resume" && resolveHeldReason === undefined)),
   );
-  // Where focus lands when an update's takeover swaps in or out under it: the
-  // control that held it unmounts with the view it sat in.
+  // Where focus lands when a takeover swaps in or out under it, or one kind
+  // for the other: the control that held it unmounts with the view it sat in.
   const viewSinkRef = useRef<HTMLSpanElement>(null);
-  useFocusOnControlsSwap(updateTakeover, viewSinkRef);
+  useFocusOnControlsSwap(mergeTakeover ? "merge" : updateTakeover, viewSinkRef);
 
   // Off while an early return paints instead: no PR, or a takeover, which renders
   // its own view in place of this bar.
@@ -1436,13 +1436,13 @@ export function LocalPrView({
     if (comparison.isError) void comparison.refetch();
   }
 
-  // Focus's landing on either side of an update takeover, named for where it is.
+  // Focus's landing on either side of a takeover, named for where it is.
   const viewSink = (
     <span
       ref={viewSinkRef}
       tabIndex={-1}
       role="group"
-      aria-label={updateTakeover ? "Conflict editor" : "Pull request"}
+      aria-label={takeover ? "Conflict editor" : "Pull request"}
       className="sr-only"
     />
   );

@@ -2205,10 +2205,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   builds). Deletion pushes and cancel are reasoned exclusions. Some arms also
   hand it `prChecksRecheck` (`queries/pr-actions.ts`), so the PR's checks
   rollup and the list's CI badges are re-read with the run lists. Create, the
-  merge-resolve push (`useMergeRemotePr`), update-branch (on accept and on the
-  head move), reopen and merge name their PR; the finish-resolve push
-  (`useFinishRemotePrResolve`) covers every PR in its lens. A plain push,
-  re-run, re-run job, play job and approve name no PR and cover both lenses.
+  two resolve pushes (`useMergeRemotePr`, `useFinishRemotePrResolve`),
+  update-branch (on accept and on the head move), reopen and merge name their
+  PR. A plain push, re-run, re-run job, play job and approve name no PR and
+  cover both lenses.
   A remote rename hands none: the name it pushes has no PR yet.
   Merge hands them because a Bitbucket fast-forward puts the PR's head sha on
   the base, and Bitbucket's checks read that sha's statuses; for any other
@@ -3470,6 +3470,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   provably holds the commit: the update discard's landed-under-claim done
   write, and a finish's (merge or update) done write when its settle fails.
   `reconcile` closes only `pending` entries and reads no claim.
+- **A hosted pull request's resolve worktree is held in process:** its finish
+  and its discard have no journal entry to claim, and every checkout of the
+  repository finds the same worktree. Both take `AppState::hold_resolve` (keyed
+  by the worktree in any spelling, released on drop) before they touch it; a new
+  command that commits a resolution in one or discards one takes it too. The
+  merge that makes the worktree and the sweep of leftover ones take none: neither
+  can lose resolved work, only an automatic merge the user retries. The view's
+  own hold (`finish-resolve`) is keyed by checkout path, so it can't see another
+  checkout's finish.
 - **A run that can make a commit waits for the user's hooks:** every such
   `git commit`, `cherry-pick` and `revert` run takes `WORKTREE_OP_TIMEOUT`.
   `cherry-pick --skip` is one, since it replays the rest of its sequence, and

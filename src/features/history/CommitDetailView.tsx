@@ -787,7 +787,7 @@ export function CommitDetailView({
       onError(e);
       return;
     }
-    toast.success(checkoutCommitSuccessToast(hash));
+    toast.success(checkoutCommitSuccessToast(hash, landedIn(checkoutIn).away));
   }
 
   // This view's commit carries no merge flag, so the parents are read on demand:
@@ -822,7 +822,12 @@ export function CommitDetailView({
       toast.info(PROMOTION_BLOCKS_CHECKOUT);
       return;
     }
-    void revertCommit.mutateAsync({ hash }).catch(onError);
+    void revertCommit
+      .mutateAsync({ hash })
+      .then(() =>
+        toast.success(`Reverted ${hash.slice(0, 7)}${landedIn(revertIn).away}`),
+      )
+      .catch(onError);
   }
 
   async function doCherryPick() {

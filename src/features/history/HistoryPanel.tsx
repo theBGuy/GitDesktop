@@ -773,7 +773,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           checkout: true,
           startPoint: branchHash,
         });
-        toast.success(`Created branch ${name}`);
+        toast.success(`Created branch ${name}${landedIn(repoPath).away}`);
         if (branchSessionRef.current === session) {
           branchSessionRef.current = null;
           setBranchHash(null);
@@ -792,7 +792,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       const session = tagSessionRef.current;
       try {
         await createTag.mutateAsync({ name, hash: tagHash });
-        toast.success(`Created tag ${name}`);
+        toast.success(`Created tag ${name}${landedIn(repoPath).away}`);
         if (tagSessionRef.current === session) {
           tagSessionRef.current = null;
           setTagHash(null);
@@ -848,7 +848,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       onError(e);
       return;
     }
-    toast.success(checkoutCommitSuccessToast(hash));
+    toast.success(checkoutCommitSuccessToast(hash, landedIn(checkoutIn).away));
   }
 
   // A merge commit routes to the mainline-parent dialog instead of the confirm.
@@ -864,7 +864,12 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       toast.info(PROMOTION_BLOCKS_CHECKOUT);
       return;
     }
-    void revertCommit.mutateAsync({ hash }).catch(onError);
+    void revertCommit
+      .mutateAsync({ hash })
+      .then(() =>
+        toast.success(`Reverted ${hash.slice(0, 7)}${landedIn(revertIn).away}`),
+      )
+      .catch(onError);
   }
 
   // `alreadyApplied` is the one thing the two menus word differently.
@@ -1375,7 +1380,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       setAnchorHash((a) => (a === undone ? null : a));
     }
     toast.success(
-      `Undid ${lastCommit.hash.slice(0, 7)} — changes are staged again`,
+      `Undid ${lastCommit.hash.slice(0, 7)}${landedIn(undoIn).away} — changes are staged again`,
     );
   }
 

@@ -688,6 +688,9 @@ export function MergeParentDialog({
     try {
       if (op === "revert") {
         await revertCommit.mutateAsync({ hash, mainline });
+        toast.success(
+          `Reverted ${hash.slice(0, 7)}${landedIn(startedIn).away}`,
+        );
       } else if (await cherryPick.mutateAsync({ hash, mainline })) {
         toast.success(
           `Cherry-picked ${hash.slice(0, 7)}${landedIn(startedIn).away}`,
