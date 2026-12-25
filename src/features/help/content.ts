@@ -2547,10 +2547,10 @@ request's **head branch**, so the pull request itself picks the resolution up. T
 **never forced**: if the head moved while you were working, it's refused and your
 resolution is kept rather than overwritten. If a file in the hidden worktree has changes
 that aren't staged, such as an edit you made in your own editor after resolving it, the
-finish stops and names the file and the folder, so you can stage it first. **Discard**
-deletes the hidden worktree and touches nothing else. Leave a resolution unfinished and
-it's offered back the next time you open that pull request from any checkout of the
-repository, as **Continue resolving**.
+finish stops and names the file and the folder, so you can stage or undo it first.
+**Discard** deletes the hidden worktree and touches nothing else. Leave a resolution
+unfinished and it's offered back the next time you open that pull request from any
+checkout of the repository, as **Continue resolving**.
 A local PR resolves its conflicts the same way, finishing with **Finish update** and
 pushing nothing (see *Local PRs*).
 

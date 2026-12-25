@@ -650,41 +650,6 @@ async fn stopped_on_an_empty_pick(repo: &str, stderr: &str) -> bool {
         && index_is_head(repo).await
 }
 
-const PICK_UNSTAGED: &str =
-    "The resolution isn't staged, so nothing was committed.\nStage your files again, then choose Continue cherry-pick.";
-
-/// Whether a path the pick `of` changes (against its first parent) holds unstaged or
-/// untracked work while `of` is still the pick in progress: its resolution, unstaged since.
-/// Not seen: one under a name the pick doesn't have, after a rename on this side.
-async fn pick_left_unstaged(repo: &str, of: &str) -> AppResult<bool> {
-    if marker_oid(repo, "CHERRY_PICK_HEAD").await?.as_deref() != Some(of) {
-        return Ok(false);
-    }
-    let (unsaved, _) = unsaved_paths(repo, false, "--untracked-files=all").await?;
-    if unsaved.is_empty() {
-        return Ok(false);
-    }
-    let args = [
-        "log",
-        "-1",
-        "--first-parent",
-        "-m",
-        "--root",
-        "--no-relative",
-        "--no-renames",
-        "--ignore-submodules=none",
-        "--name-only",
-        "--format=",
-        "-z",
-        of,
-    ];
-    let changes = run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?;
-    let changes = changes.stdout_lossy();
-    Ok(changes
-        .split('\0')
-        .any(|path| unsaved.iter().any(|u| u == path)))
-}
-
 /// Whether a resolve worktree has no merge left to conclude and nothing staged. A read that
 /// fails is a no, so the commit runs and git answers.
 async fn nothing_left_to_commit(worktree_path: &str) -> bool {
@@ -745,25 +710,25 @@ enum FinishStep {
 /// path always does, an ignored one never. git shows some files as modified in every fresh
 /// checkout (CRLF blobs under a `text` attribute, a raw file under a filter; measured, git
 /// 2.51.1), so one that reads as git would write it again is saved. Any doubt is unsaved.
-async fn unsaved_paths(
-    repo: &str,
-    staged_counts: bool,
-    untracked: &str,
-) -> AppResult<(Vec<String>, bool)> {
+async fn unsaved_paths(repo: &str, staged_counts: bool) -> AppResult<(Vec<String>, bool)> {
     let top = crate::git::runner::worktree_toplevel(repo).await?;
     let args = [
         "status",
         "--porcelain=v2",
         "-z",
-        untracked,
-        "--no-renames",
+        "--untracked-files=normal",
         "--ignore-submodules=none",
+        "--no-renames",
     ];
     let status = run_git(Some(&top), &args, DEFAULT_TIMEOUT).await?;
     let (mut unsaved, mut maybe_same) = (Vec::new(), Vec::new());
     let mut staged_only = false;
     for record in status.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
         let record = String::from_utf8_lossy(record);
+        // A header: `status.showStash` adds one (measured, git 2.51.1).
+        if record.starts_with("# ") {
+            continue;
+        }
         if let Some(path) = record.strip_prefix("? ") {
             unsaved.push(path.to_string());
             continue;
@@ -831,17 +796,23 @@ async fn without_case_twins(top: &str, mut changed: Vec<String>) -> Vec<String> 
 /// The paths of `files` (path, index blob) whose bytes on disk aren't what git would check
 /// out for them; every one of them when git can't say. One git run for all: the size
 /// `cat-file` prints is the blob's, not the filtered text's (measured, git 2.51.1), so a
-/// name that is no object marks where each text ends.
+/// name that is no object marks where each text ends. Requests end in a newline, since `-z`
+/// needs git 2.38, so a name a line can't carry is never asked and counts as changed.
 async fn changed_on_disk(top: &str, files: Vec<(String, String)>) -> Vec<String> {
     if files.is_empty() {
         return Vec::new();
     }
+    // git drops the blanks a requested name starts with.
+    let fits_a_line = |path: &str| {
+        !path.contains('\n') && !path.ends_with('\r') && !path.starts_with([' ', '\t'])
+    };
     let mark = format!("gd-{}", uuid::Uuid::new_v4().simple());
     let asked = files
         .iter()
-        .map(|(path, blob)| format!("{blob} {path}\0{mark} x\0"))
+        .filter(|(path, _)| fits_a_line(path))
+        .map(|(path, blob)| format!("{blob} {path}\n{mark} x\n"))
         .collect::<String>();
-    let args = ["cat-file", "--batch", "--filters", "-z"];
+    let args = ["cat-file", "--batch", "--filters"];
     let read = run_git_raw_input(Some(top), &args, Some(&asked), WORKTREE_OP_TIMEOUT).await;
     let read = match read {
         Ok(out) if out.code == 0 => out.stdout,
@@ -851,6 +822,10 @@ async fn changed_on_disk(top: &str, files: Vec<(String, String)>) -> Vec<String>
     let mut rest = &read[..];
     let mut changed = Vec::new();
     for (path, _) in files {
+        if !fits_a_line(&path) {
+            changed.push(path);
+            continue;
+        }
         let at = rest.windows(end.len()).position(|w| w == end.as_bytes());
         let answer = &rest[..at.unwrap_or(0)];
         rest = &rest[at.map_or(rest.len(), |at| at + end.len())..];
@@ -877,15 +852,14 @@ async fn refuse_unsaved_work(
     step: FinishStep,
 ) -> AppResult<()> {
     let staged_counts = step != FinishStep::BeforeCommit;
-    let untracked = "--untracked-files=normal";
-    let (paths, staged_only) = unsaved_paths(worktree_path, staged_counts, untracked).await?;
+    let (paths, staged_only) = unsaved_paths(worktree_path, staged_counts).await?;
     if paths.is_empty() {
         return Ok(());
     }
     let FinishWords { noun, button, .. } = words;
     let state = if staged_only { "committed" } else { "staged" };
     let remedy = match step {
-        FinishStep::AfterReplay => "Move them out of its folder",
+        FinishStep::AfterReplay => "Copy out what you want to keep and undo them in its folder",
         _ => "Stage them or undo them in its folder",
     };
     Err(AppError::Command(format!(
@@ -895,10 +869,11 @@ async fn refuse_unsaved_work(
     )))
 }
 
+/// With no record, a merge that landed and one that ended without a commit look the same.
 fn merge_ended(words: &FinishWords) -> AppError {
     AppError::Command(format!(
-        "Git no longer has this merge in progress, so it wasn't finished.\n\
-         A hook or another Git command ended it. {}",
+        "Git no longer has this merge in progress, so it can't be finished.\n\
+         An earlier try may have finished it, or a hook or another Git command ended it. {}",
         words.restart
     ))
 }
@@ -933,6 +908,7 @@ async fn refuse_without_merge(
         tip,
         "--not",
         start,
+        "--",
     ];
     let merges = run_git(Some(worktree_path), &args, DEFAULT_TIMEOUT).await?;
     if merges.stdout.is_empty() {
@@ -1691,16 +1667,9 @@ pub(crate) async fn op_continue(state: &AppState, repo_path: &str, op: &str) -> 
         // is what lets Continue finish an all-ours resolution. Cherry-pick only —
         // `revert --continue` writes no such advice for the same resolution
         // (measured), so there is nothing to match on there.
-        let empty = op == "cherry-pick" && stopped_on_an_empty_pick(repo_path, &out.stderr).await;
-        // A later pick of the sequence was never resolved here, so only this one is asked.
-        let unstaged = match of.as_deref() {
-            Some(of) if empty => pick_left_unstaged(repo_path, of).await,
-            _ => Ok(false),
-        };
-        if matches!(unstaged, Ok(true)) {
-            return Err(AppError::Command(PICK_UNSTAGED.to_string()));
-        }
-        if empty && unstaged.is_ok() {
+        // Files that are only unstaged stay on disk: git can't tell a resolution among them
+        // from the user's own edits.
+        if op == "cherry-pick" && stopped_on_an_empty_pick(repo_path, &out.stderr).await {
             // In a sequence the skip replays the picks left, committing under the user's
             // hooks (measured, git 2.51.1).
             let skip =
@@ -9485,10 +9454,11 @@ pub(crate) async fn finish_remote_pr_resolve(
     // pending AND nothing staged.
     if !nothing_left_to_commit(worktree_path).await {
         // The merge's commit takes MERGE_MSG with it, so a file staged after one a refusal
-        // below held back goes in under that commit's message.
-        let prepared = absolute_git_dir(worktree_path)
-            .await
-            .is_some_and(|dir| dir.join("MERGE_MSG").exists());
+        // below held back goes in under that commit's message. Never a live merge: HEAD is
+        // then the pull request's own commit.
+        let git_dir = absolute_git_dir_strict(worktree_path).await?;
+        let committed =
+            !git_dir.join("MERGE_HEAD").try_exists()? && !git_dir.join("MERGE_MSG").try_exists()?;
         // No `-m` ⇒ git's prepared MERGE_MSG; `--no-edit` (plus a no-op editor)
         // keeps it non-interactive either way. `--cleanup=strip` is load-bearing:
         // with no editor run, cleanup defaults to `whitespace`, which leaves
@@ -9496,7 +9466,7 @@ pub(crate) async fn finish_remote_pr_resolve(
         // shows on the forge (measured, git 2.51.1).
         let args: Vec<&str> = match message.map(str::trim) {
             Some(m) if !m.is_empty() => vec!["commit", "-m", m],
-            _ if !prepared => vec!["commit", "--reuse-message=HEAD"],
+            _ if committed => vec!["commit", "--reuse-message=HEAD"],
             _ => vec![
                 "-c",
                 "core.editor=true",
@@ -21745,6 +21715,8 @@ mod tests {
         let target_tip = rev(&repo, "HEAD").await;
         git(&repo, &["checkout", "feature"]).await;
         let feature_tip = rev(&repo, "HEAD").await;
+        // No edit to set aside, and no reason to stop the rollback.
+        std::fs::write(dir.path().join("notes.txt"), "mine\n").unwrap();
 
         let state = AppState::default();
         match cherry_pick_onto(&state, &repo, &[c1, c2], "target", None).await {
@@ -21785,7 +21757,9 @@ mod tests {
         );
         assert!(!op_state(&repo).await.unwrap().cherry_picking);
         let status = git(&repo, &["status", "--porcelain"]).await;
-        assert!(status.trim().is_empty(), "tree should be clean: {status}");
+        assert_eq!(status.trim(), "?? notes.txt");
+        let notes = std::fs::read_to_string(dir.path().join("notes.txt")).unwrap();
+        assert_eq!(notes, "mine\n");
     }
 
     /// The switch onto the target, in a linked worktree, queues on the config-write
@@ -23039,6 +23013,46 @@ mod tests {
         // The abort takes WORKTREE_OP_TIMEOUT whatever the caller passed, so nothing is
         // left mid-pick either way.
         assert!(!op_state(&repo).await.unwrap().cherry_picking);
+    }
+
+    /// Edits stashed ahead of a reset and a switch home that both fail are still named on the
+    /// line the app shows.
+    #[tokio::test]
+    async fn cherry_pick_onto_failed_rollback_still_names_the_stash() {
+        let (dir, repo) = setup_repo("pick-onto-fail-stash").await;
+        git(&repo, &["branch", "target"]).await;
+        git(&repo, &["switch", "-q", "-c", "feature"]).await;
+        commit_file(&repo, dir.path(), "b.txt", "b\n", "one").await;
+        let c1 = rev(&repo, "HEAD").await;
+        commit_file(&repo, dir.path(), "a.txt", "feature\n", "two").await;
+        let c2 = rev(&repo, "HEAD").await;
+        git(&repo, &["switch", "-q", "target"]).await;
+        commit_file(&repo, dir.path(), "a.txt", "target\n", "target edit").await;
+        git(&repo, &["switch", "-q", "feature"]).await;
+        install_update_hook(&repo, "post-commit", "echo mine > b.txt");
+        let failed = cherry_pick_onto_with_timeouts(
+            &AppState::default(),
+            &repo,
+            &[c1, c2],
+            "target",
+            None,
+            DEFAULT_TIMEOUT,
+            NO_BUDGET,
+        )
+        .await;
+        let message = match failed.map(|_| ()) {
+            Err(AppError::Git { stderr, .. }) => stderr,
+            other => panic!("expected a Git error, got {other:?}"),
+        };
+        assert_eq!(
+            message.lines().next().unwrap(),
+            "The cherry-pick failed and its automatic rollback also failed. \
+             Changes that weren't committed are in Stashes."
+        );
+        assert_eq!(head_branch(&repo).await, "target");
+        assert_eq!(stash_messages(&repo).await, [STASHED_ON_TARGET]);
+        let kept = git(&repo, &["show", "stash@{0}:b.txt"]).await;
+        assert_eq!(kept.trim(), "mine");
     }
 
     /// A non-Git failure whose rollback also fails can't pass through untouched —
@@ -34009,7 +34023,7 @@ mod tests {
     }
 
     const STAGE_THEM: &str = "Stage them or undo them in its folder";
-    const MOVE_THEM: &str = "Move them out of its folder";
+    const UNDO_THEM: &str = "Copy out what you want to keep and undo them in its folder";
 
     /// A finish never removes a worktree holding work that isn't staged, whichever way it came
     /// to be unstaged, and commits nothing on that press. Staged again, it finishes with it.
@@ -34097,25 +34111,124 @@ mod tests {
         }
     }
 
-    /// A completed replay takes no more commits, so its refusal asks for the files to be moved
-    /// out, on the press that replayed and on the next; then that replay lands.
+    /// A completed replay takes no more commits, so its refusal asks for the files to be undone,
+    /// on the press that replayed and on the next. Once they are, that replay lands.
     #[tokio::test]
-    async fn a_completed_replay_refuses_unsaved_work_until_it_is_moved_out() {
-        for (hook, state) in [
-            ("echo late > late.txt; git add late.txt", "committed"),
-            ("echo late > late.txt", "staged"),
+    async fn a_completed_replay_refuses_unsaved_work_until_it_is_undone() {
+        for (hook, state, file) in [
+            (
+                "echo late > late.txt; git add late.txt",
+                "committed",
+                "late.txt",
+            ),
+            ("echo late > late.txt", "staged", "late.txt"),
+            ("echo late >> a.txt; git add a.txt", "committed", "a.txt"),
+            ("echo late >> a.txt", "staged", "a.txt"),
         ] {
             let p = Paused::new("rebase", "late").await;
             p.hook("post-commit", hook);
-            p.refuses_unsaved(state, MOVE_THEM, "late.txt").await;
+            p.refuses_unsaved(state, UNDO_THEM, file).await;
             let replayed = rev(&p.wt, "HEAD").await;
-            p.refuses_unsaved(state, MOVE_THEM, "late.txt").await;
-            p.git(&["rm", "-q", "--cached", "--ignore-unmatch", "late.txt"])
-                .await;
-            std::fs::remove_file(Path::new(&p.wt).join("late.txt")).unwrap();
+            p.refuses_unsaved(state, UNDO_THEM, file).await;
+            if file == "a.txt" {
+                p.git(&["restore", "--source=HEAD", "--staged", "--worktree", file])
+                    .await;
+            } else {
+                p.git(&["rm", "-q", "--cached", "--ignore-unmatch", file])
+                    .await;
+                std::fs::remove_file(Path::new(&p.wt).join(file)).unwrap();
+            }
             p.lands().await;
             assert_eq!(p.tip().await, replayed);
         }
+    }
+
+    /// `status.showStash` adds a header line to git's status, which is no path. The merge's
+    /// finish and the pull request's read it through the check every flow shares.
+    #[tokio::test]
+    async fn a_finish_reads_no_path_from_a_status_header() {
+        for flow in ["merge", "forge"] {
+            let p = Paused::new(flow, "stash-header").await;
+            git(&p.repo, &["config", "status.showStash", "true"]).await;
+            std::fs::write(Path::new(&p.repo).join("a.txt"), "stashed\n").unwrap();
+            git(&p.repo, &["stash", "push", "-q"]).await;
+            let status = p.git(&["status", "--porcelain=v2"]).await;
+            assert!(status.starts_with("# stash 1"), "fixture: {status}");
+            p.lands().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unsaved_paths_counts_a_deleted_file_and_one_added_by_name_only() {
+        let (dir, repo) = setup_repo("unsaved-paths").await;
+        assert_eq!(unsaved_paths(&repo, true).await.unwrap().0, [""; 0]);
+        std::fs::remove_file(dir.path().join("a.txt")).unwrap();
+        std::fs::write(dir.path().join("named.txt"), "named\n").unwrap();
+        git(&repo, &["add", "-N", "named.txt"]).await;
+        let (paths, staged_only) = unsaved_paths(&repo, false).await.unwrap();
+        assert_eq!(paths, ["a.txt", "named.txt"]);
+        assert!(!staged_only);
+    }
+
+    /// Always-modified files under names no line can carry count as changed, and the ones
+    /// beside them still get their own answers.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsaved_paths_never_asks_git_for_a_name_that_breaks_a_line() {
+        let (dir, repo) = setup_repo("unsaved-names").await;
+        let names = ["\tw", " w", "w\none.txt", "w\r", "w three.txt", "w two.txt"];
+        let write = |text: &str| {
+            for name in names {
+                std::fs::write(dir.path().join(name), format!("{name}{text}")).unwrap();
+            }
+        };
+        write("\r\nraw\r\n");
+        git(&repo, &["add", "-A"]).await;
+        git(&repo, &["commit", "-q", "-m", "raw"]).await;
+        let info = dir.path().join(".git").join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(info.join("attributes"), "*w* text\n").unwrap();
+        write("\r\nraw\r\n");
+        let status = git(&repo, &["status", "--porcelain", "-z"]).await;
+        assert_eq!(status.matches(" M ").count(), 6, "fixture: {status:?}");
+        let unsaved = unsaved_paths(&repo, true).await.unwrap().0;
+        assert_eq!(unsaved, ["\tw", " w", "w\none.txt", "w\r"]);
+    }
+
+    /// A push that landed but came back as an error leaves the tracking ref at the worktree's
+    /// own HEAD: git has nothing in progress, and nothing on record says the merge landed.
+    #[tokio::test]
+    async fn remote_pr_finish_refuses_a_merge_the_tracking_ref_already_holds() {
+        let p = Paused::new("forge", "tracked").await;
+        p.git(&["commit", "-q", "-m", "landed"]).await;
+        let landed = rev(&p.wt, "HEAD").await;
+        let tracking = "refs/remotes/origin/feature";
+        git(&p.repo, &["update-ref", tracking, &landed]).await;
+        assert_eq!(
+            command_message(p.finish().await.unwrap_err()),
+            "Git no longer has this merge in progress, so it can't be finished.\n\
+             An earlier try may have finished it, or a hook or another Git command ended it. \
+             Discard it and start again."
+        );
+        p.assert_kept().await;
+    }
+
+    /// A live merge without its prepared message never goes in under the message and author of
+    /// the pull request's own commit: git refuses it for want of a message.
+    #[tokio::test]
+    async fn remote_pr_finish_never_gives_a_live_merge_heads_message() {
+        let p = Paused::new("forge", "no-message").await;
+        let git_dir = absolute_git_dir(&p.wt).await.unwrap();
+        std::fs::remove_file(git_dir.join("MERGE_MSG")).unwrap();
+        assert!(git_dir.join("MERGE_HEAD").exists(), "fixture: a live merge");
+        match p.finish().await {
+            Err(AppError::Git { stderr, .. }) => {
+                assert!(stderr.contains("empty commit message"), "{stderr}")
+            }
+            other => panic!("expected git's own refusal, got {other:?}"),
+        }
+        p.assert_kept().await;
+        assert_eq!(rev(&p.wt, "HEAD").await, p.start, "no commit");
     }
 
     /// A file git calls modified in every fresh checkout never blocks a finish, before or
@@ -34270,6 +34383,19 @@ mod tests {
         }
     }
 
+    /// A merge committed by hand lands with a tracked file named `HEAD` beside it.
+    #[tokio::test]
+    async fn a_finish_lands_a_merge_that_tracks_a_file_named_head() {
+        for flow in ["merge", "update", "forge"] {
+            let p = Paused::new(flow, "file-head").await;
+            p.write("HEAD", "a file\n");
+            p.git(&["add", "-A"]).await;
+            p.git(&["commit", "-q", "-m", "by hand"]).await;
+            p.lands().await;
+            assert_eq!(p.landed("HEAD").await, "a file\n", "{flow}");
+        }
+    }
+
     /// A hook that replaces the finished merge by a commit with one parent.
     #[tokio::test]
     async fn a_merge_finish_refuses_a_commit_that_is_no_merge() {
@@ -34348,54 +34474,55 @@ mod tests {
         assert!(entry.get("finishClaim").is_none(), "the claim was released");
     }
 
-    /// Continue never skips a pick whose resolution is only unstaged, a new file or a changed
-    /// one; other dirty files don't stop the skip.
+    /// Continue skips a pick kept as ours, or one with nothing HEAD lacks, and leaves the
+    /// unstaged edit and the untracked file beside it on disk.
     #[tokio::test]
-    async fn op_continue_keeps_a_pick_whose_resolution_is_unstaged() {
-        for case in ["changed", "new", "other"] {
-            let (dir, repo) = setup_repo("continue-unstaged").await;
+    async fn op_continue_skips_an_empty_pick_and_keeps_the_files_beside_it() {
+        for conflict in [true, false] {
+            let (dir, repo) = setup_repo("continue-beside").await;
             let base = head_branch(&repo).await;
-            commit_file(&repo, dir.path(), "o.txt", "o\n", "other").await;
+            let write = |file: &str, text: &str| {
+                std::fs::write(dir.path().join(file), text).unwrap();
+            };
+            let commit = |a: &'static str, b: &'static str| {
+                if conflict {
+                    write("a.txt", a);
+                }
+                write("b.txt", b);
+                let repo = repo.clone();
+                async move {
+                    git(&repo, &["add", "-A"]).await;
+                    git(&repo, &["commit", "-q", "-m", b]).await;
+                }
+            };
+            commit("v1\n", "1\n2\n3\n4\n5\n").await;
             git(&repo, &["switch", "-q", "-c", "feature"]).await;
-            std::fs::create_dir(dir.path().join("d")).unwrap();
-            std::fs::write(dir.path().join("d").join("n.txt"), "new\n").unwrap();
-            commit_file(&repo, dir.path(), "a.txt", "theirs\n", "feat").await;
-            git(&repo, &["add", "-A"]).await;
-            git(&repo, &["commit", "-q", "--amend", "--no-edit"]).await;
+            commit("theirs\n", "ONE\n2\n3\n4\n5\n").await;
             git(&repo, &["switch", "-q", &base]).await;
-            commit_file(&repo, dir.path(), "a.txt", "mine\n", "base edit").await;
+            commit("ours\n", "ONE\n2\n3\n4\nFIVE\n").await;
             let head = rev(&repo, "HEAD").await;
-            let pick = run_git_raw(
-                Some(&repo),
-                &["cherry-pick", "feature"],
-                TEST_GIT_HANG_GUARD,
-            );
-            assert_ne!(pick.await.unwrap().code, 0, "fixture: the pick conflicts");
-            git(&repo, &["checkout", "--ours", "a.txt"]).await;
-            git(&repo, &["add", "a.txt"]).await;
-            match case {
-                "changed" => {
-                    git(&repo, &["rm", "-q", "-f", "d/n.txt"]).await;
-                    std::fs::write(dir.path().join("a.txt"), "resolved\n").unwrap();
-                }
-                "new" => drop(git(&repo, &["reset", "-q", "--", "d"]).await),
-                _ => {
-                    git(&repo, &["rm", "-q", "-f", "d/n.txt"]).await;
-                    std::fs::write(dir.path().join("o.txt"), "dirty\n").unwrap();
-                    std::fs::write(dir.path().join("stray.txt"), "stray\n").unwrap();
-                }
+            let beside = [
+                ("b.txt", "ONE\n2\n3\n4\nFIVE\nmy edit\n"),
+                ("stray.txt", "stray\n"),
+            ];
+            for (file, text) in beside {
+                write(file, text);
+            }
+            let pick = ["cherry-pick", "feature"];
+            let pick = run_git_raw(Some(&repo), &pick, TEST_GIT_HANG_GUARD).await;
+            assert_ne!(pick.unwrap().code, 0, "fixture: the pick stops");
+            assert!(op_state(&repo).await.unwrap().cherry_picking, "fixture");
+            if conflict {
+                git(&repo, &["checkout", "--ours", "a.txt"]).await;
+                git(&repo, &["add", "a.txt"]).await;
             }
             let done = op_continue(&AppState::default(), &repo, "cherry-pick").await;
-            assert_eq!(rev(&repo, "HEAD").await, head, "{case}");
-            if case == "other" {
-                assert!(matches!(done, Ok(false)), "{done:?}");
-                assert!(!op_state(&repo).await.unwrap().cherry_picking);
-            } else {
-                assert_eq!(command_message(done.unwrap_err()), PICK_UNSTAGED, "{case}");
-                assert!(op_state(&repo).await.unwrap().cherry_picking, "{case}");
-                git(&repo, &["add", "-A"]).await;
-                let done = op_continue(&AppState::default(), &repo, "cherry-pick").await;
-                assert!(matches!(done, Ok(true)), "{case}: {done:?}");
+            assert!(matches!(done, Ok(false)), "conflict {conflict}: {done:?}");
+            assert_eq!(rev(&repo, "HEAD").await, head);
+            assert!(!op_state(&repo).await.unwrap().cherry_picking);
+            for (file, text) in beside {
+                let kept = std::fs::read_to_string(dir.path().join(file)).unwrap();
+                assert_eq!(kept, text, "conflict {conflict}: {file}");
             }
         }
     }
@@ -34494,11 +34621,11 @@ mod tests {
         }
 
         /// The retry refused over `a.txt`, which isn't `state` and can't join the replay.
-        async fn assert_retry_asks_to_move(&self, state: &str) {
+        async fn assert_retry_asks_to_undo(&self, state: &str) {
             let retried = merge_refusal(self.retry().await);
             let lead = format!("This merge has changes that aren't {state}, ");
             assert!(retried.starts_with(&lead), "{retried}");
-            assert!(retried.contains(MOVE_THEM), "{retried}");
+            assert!(retried.contains(UNDO_THEM), "{retried}");
             assert!(retried.contains("again: a.txt."), "{retried}");
             self.assert_kept().await;
         }
@@ -35220,7 +35347,7 @@ mod tests {
         std::fs::write(Path::new(&r.wt).join("a.txt"), "corrected-a\n").unwrap();
         git(&r.wt, &["add", "a.txt"]).await;
 
-        r.assert_retry_asks_to_move("committed").await;
+        r.assert_retry_asks_to_undo("committed").await;
         let staged = git(&r.wt, &["diff", "--cached", "--name-only"]).await;
         assert_eq!(staged.trim(), "a.txt");
         let kept = std::fs::read_to_string(Path::new(&r.wt).join("a.txt")).unwrap();
@@ -35233,7 +35360,7 @@ mod tests {
         std::fs::write(Path::new(&r.wt).join("a.txt"), "corrected-a\n").unwrap();
         assert_eq!(git(&r.wt, &["diff", "--cached", "--name-only"]).await, "");
 
-        r.assert_retry_asks_to_move("staged").await;
+        r.assert_retry_asks_to_undo("staged").await;
         let changed = git(&r.wt, &["diff", "--name-only"]).await;
         assert_eq!(changed.trim(), "a.txt");
         let kept = std::fs::read_to_string(Path::new(&r.wt).join("a.txt")).unwrap();
