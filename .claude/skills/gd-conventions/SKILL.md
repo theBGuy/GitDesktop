@@ -404,7 +404,8 @@ chords).
   its accessible name from a visually hidden full-path copy behind
   `aria-hidden` visual spans, so a text query on such a path finds that copy
   and an exact `textContent` holds the path twice; a test reads the shown text
-  with the copy removed.
+  with the copy removed. Use `PathText` only in a monospaced font with no
+  letter-spacing, because its limit is counted in `ch`.
 - A `SelectControl`/`SelectField` `items` Record silently reorders integer-like
   keys to the front (JS object semantics) — any picker whose option values are
   user-supplied identifiers that can be all-digits (logins, slugs) must pass
