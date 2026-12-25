@@ -1609,9 +1609,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   caller whose own awaits precede the navigator call claims (`claimRepoOpen`)
   before them and checks that claim before calling, so a newer click retires
   an older held landing and a newer open retires the click (My work's
-  `openItem`, `cloneForReview` and `openClonedPr`, the board's `openInClone`,
-  `openNotification` and `openTaskRun` in
-  `src/features/activity/open-notification.ts`). A bell row and an OS
+  `openItem`, `cloneForReview` and `openClonedPr`, the board's `openInClone`).
+  `openNotification` and `openTaskRun`
+  (`src/features/activity/open-notification.ts`) reserve ONE place instead
+  (`reserveRepoOpenOrder`; an OS click's is reserved when the click is
+  reported), claim it at their start and hand it to the navigator as `place`,
+  whose landing claims that same place (`claimWarmRepoShell(root, place)`), so
+  an open requested after the click retires it; a stored automation result
+  opens no repository and claims nothing. A navigator called without a `place`
+  claims a fresh one. A bell row and an OS
   notification click both go through `openNotification`, so a new notification
   target is routed there once. A click that left the process (our Windows
   sender, `src/lib/notifications/os-clicks.ts`) is read through `readOsClick`
@@ -1619,6 +1625,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   repository list or in a tab, or a worktree of one, spelled as the app or Git
   lists it; a new `NotificationTarget` type or field joins `TARGET_READERS`
   there, and a new producer the rows in `src/test/os-click-reader.test.ts`.
+  Requests from outside (an OS click, a terminal command) are ordered by the
+  moment the user made them, not by which take answers first:
+  `src/lib/outside-order.ts` keeps the newest one noted, only a request that
+  can open a repository or the Clone dialog is noted, each hook waits for the
+  other's takes before it lands, and an overtaken request lands nothing and
+  says nothing, except a terminal command whose click then opened nothing: it
+  lands on that click's moment and place, up to 15 s after it was typed. So an
+  exit of `openNotification` that says why it opens nothing goes through its
+  `ended`; a dialog's refusal doesn't. `take_launch_request` hands over `askedAt` and
+  `os_notification_take_clicks` `clickedAt`, both in milliseconds; a click the
+  notification plugin reports has only its callback's `Date.now()`. A new kind
+  of request from outside notes itself there with its backend's moment.
   Beside the claim, the caller
   captures the departing tab (`captureDeparture`, `src/lib/repo-tabs/store.ts`)
   and passes it as the navigator's `departure`, so the landing re-points only
@@ -1640,15 +1658,28 @@ one grep away on the named symbol. Grows via Conventions-sync.
   popup element (null once the run no longer owns it), so a newer open, or any
   other dialog open when it requests the switch, one stacked over its own
   included, keeps the screen and the result is recorded with a toast that
-  offers Open. Both of these claim the place they reserved at the request,
-  never a fresh one, which would outrank every open requested meanwhile.
+  offers Open. A terminal's request, a finished dialog, a notification click
+  (bell row or OS) and a task row all claim the place they reserved at the
+  request, never a fresh one, which would outrank every open requested
+  meanwhile.
 - **Repository tabs** — the kept list lives in `src/lib/repo-tabs/store.ts`
   (`repo-tabs.json`): one ordered list keyed by repository identity, each
-  entry naming the main checkout. Every mutation is a pure change, applied to
+  entry naming the main checkout or, where none is known (a bare repository, or
+  a separate Git folder asked from a linked worktree: the list's main row is
+  then bare or equals the identity), the checkout it was made from.
+  `git_worktree_list_user`'s `isMain` row names the main CHECKOUT where one is
+  known, a submodule's included, while `list_worktree_records` keeps git's own
+  rows. `healRepoTab`, called on every landing by `repo-tabs/subscribe.ts`,
+  corrects a saved entry that names its Git folder, a main row that is no
+  checkout, a linked worktree while the main checkout is known, or a folder
+  that is gone (asked of the folder itself, since the list can leave out a
+  main checkout), in place and through its own change
+  (`healTab`, list.ts), never through `retargetRepoTab`, which is announced as
+  a re-point. Every mutation is a pure change, applied to
   the in-memory view at once and again to the disk list re-read under
   `withAppStoreLock` + `writeWithRollback`; nothing saves the view. The one
   insert is `addRepoTab`, which returns a tab of the same identity unchanged
-  and heals a tab at the same main folder to the new identity in place
+  and heals a tab at the same folder to the new identity in place
   (`insertOrHeal`, list.ts). The one re-point is `retargetRepoTab`, reached
   only through a plan's `land`, and a relocate re-homes a tab through
   `rehomeRepoTabs` (repo-data-migration.ts), not `IDENTITY_STORES`, since an
@@ -1671,7 +1702,7 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `<Activity>`): the first `HIDDEN_TAB_WATCH_CAP` non-current tabs in strip
   order, through `useLatchedWatchedTabs` given the store's own array (it
   compares tab objects by reference). A tab's watch folder is its reopen
-  hint held to the tab's identity, else its main folder; both are re-checked
+  hint held to the tab's identity, else the entry's own folder; both are re-checked
   every `WATCH_IDENTITY_RECHECK_MS` whether the page is hidden or not; while
   re-checks fail, the last confirmed answer holds until the first re-check
   after the identity read's grace (two memo windows) runs out. Marks
@@ -1736,9 +1767,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   leave the tree clean. Git decides for a registered worktree (an unreadable
   list counts as one); for a path git doesn't list, or lists only as
   prunable, `remove_worktree`'s fallback deletes the folder itself
-  once git refuses. A forced removal always releases first, but the
-  dialog offers one only for the refusals its classifier reads (dirty,
-  locked), and git's submodule refusal is not among them. Every release
+  once git refuses. A forced removal always releases first, except a
+  submodule with a worktree listed inside its folder, which
+  `worktreeInsideRefusal` answers forced or not. The worktree dialog offers
+  Force only for the refusals its classifier reads (dirty, locked), and
+  git's submodule refusal is not among them. Every release
   first awaits the close of the terminals a previous page load left
   running (`closeLeftoverTerminals`, a success-only latch): while it fails, no
   start and no folder write runs. A task run's stop has one owner, `stopRun`

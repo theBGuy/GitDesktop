@@ -761,7 +761,7 @@ function heldLandingProblems(text) {
     const tail =
       landClose === -1
         ? null
-        : /^\s*;\s*const warm =\s*get\(\)\.repoPath !== target\.repoPath\s*\?\s*claimWarmRepoShell\(target\.repoPath\)\s*:\s*null;\s*if \(!warm\) \{\s*land\(\);\s*return;\s*\}\s*holdNavigation\(/.exec(
+        : /^\s*;\s*const warm =\s*get\(\)\.repoPath !== target\.repoPath\s*\?\s*claimWarmRepoShell\(target\.repoPath, target\.place\)\s*:\s*null;\s*if \(!warm\) \{\s*land\(\);\s*return;\s*\}\s*holdNavigation\(/.exec(
             value.slice(landClose + 1),
           );
     const callOpen = tail ? landClose + tail[0].length : -1;
@@ -1768,8 +1768,13 @@ test("a held cross-repo jump re-runs the leave guard before it lands", () => {
     ),
     // A same-repo jump held, or one without a warm-up no longer landing at once.
     once(
-      "        get().repoPath !== target.repoPath\n          ? claimWarmRepoShell(target.repoPath)\n          : null;\n",
-      "        claimWarmRepoShell(target.repoPath);\n",
+      "        get().repoPath !== target.repoPath\n          ? claimWarmRepoShell(target.repoPath, target.place)\n          : null;\n",
+      "        claimWarmRepoShell(target.repoPath, target.place);\n",
+    ),
+    // A held jump claiming a fresh place over its caller's own.
+    once(
+      "claimWarmRepoShell(target.repoPath, target.place)",
+      "claimWarmRepoShell(target.repoPath)",
     ),
     once("      if (!warm) {\n        land();\n        return;\n      }\n", ""),
     // A stillValid member re-checking Settings for a jump its caller retired.

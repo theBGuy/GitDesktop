@@ -102,9 +102,12 @@ PATH, the setting says so: add \`export PATH="$HOME/.local/bin:$PATH"\` to your 
 profile (\`~/.zshrc\` on a Mac), then open a new terminal.
 
 If GitDesktop is already running, its window takes the request. If a dialog is open
-there, a message asks you to close it and run the command again. The Linux .deb and .rpm
-packages already include the command. *Set up the terminal command* in the command
-palette goes straight to the setting.
+there, a message asks you to close it and run the command again. If you also click a
+notification that takes you to a repository around the same time, whichever you did last
+decides what opens. If the notification's repository can't be opened, a command run in
+the last 15 seconds still goes ahead. The Linux .deb and .rpm packages already include
+the command. *Set up the terminal command* in the command palette goes straight to the
+setting.
 
 GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
 another repository in the meantime, or another dialog is open, you stay there, and a
@@ -232,8 +235,9 @@ issues hidden), apart from the **Mine** rows and the **Needs review** grouping e
 repository remembers (see *GitHub PRs*). Your tabs and their order are kept across
 restarts, and after a restart each repository tab opens its repository on the first
 of your three sidebar tabs (see *Finding your way around*), in the checkout it last
-used, its lists back at the top and on those starting filters. At launch nothing opens
-until you pick a tab.
+used, its lists back at the top and on those starting filters. The tab of a bare
+repository, or of one with a separate Git folder, always opens the folder it's named
+after. At launch nothing opens until you pick a tab.
 
 **What a tab you aren't on shows.** A tab you aren't on keeps watching its repository, in
 the checkout it would open in. A number shows how many files have changed there (staged,
@@ -258,8 +262,9 @@ repository, and a task running there keeps going. Close the one you're on while 
 remain and it stays at the end of the strip with **Keep**, so one click undoes it; close
 your last tab and the strip goes away, with the repository still open. **Remove…** on a
 repository's menu in the switcher or the welcome list closes its tab too when that row is
-the repository's main folder; a worktree's row, or the **Remove** on a missing folder's
-notice, leaves the tab. Drag a tab to reorder. When there are more
+the folder the tab is named after: the repository's main folder or, for a bare
+repository, one of its worktrees. Another worktree's row, or the **Remove** on a missing
+folder's notice, leaves the tab. Drag a tab to reorder. When there are more
 tabs than fit, the last ones fold into a **more** menu that counts them; the tab you're on,
 the **Keep** slot and **+** always stay in view. A tab whose folder has gone missing shows
 a warning, and stays until you close it.
@@ -383,6 +388,10 @@ what's inside.
   repository only after you confirm. A submodule with local changes, or one at a
   different commit than this repository records, asks a second time before that state is
   discarded, and so does one git can't read, since its local changes can't be checked.
+  While a worktree is inside the submodule's folder, which is where the submodule's own
+  new ones go by default, Remove stops and names the worktree to remove first. For a
+  submodule whose folder is a linked Git worktree, a worktree of a submodule nested in it
+  can stop Remove too, wherever it is.
 
 Updating fetches over the network; adding, removing, editing, and choosing a commit stage
 their change for you to commit. When you clone a repository, the **Clone submodules** checkbox initializes
@@ -5940,8 +5949,9 @@ Sections:
   Windows, clicks work from the pop-up and from Action Center, even after you quit
   GitDesktop: the click starts the app, then opens the right place. A Windows click opens
   a repository only if it's open or in your repository list, or is a worktree of one that
-  is; otherwise the app comes forward and says why. Clicking the entry in the
-  bell has no such limit. On macOS and Linux, clicks work until you quit GitDesktop, and
+  is{{ai}}, or if the click is about an agent session that works there{{/ai}}; otherwise
+  the app comes forward and says why. Clicking the entry in the bell has no such limit.
+  On macOS and Linux, clicks work until you quit GitDesktop, and
   on macOS that includes entries in Notification Center. On those two, for a notification
   from before you quit, open its entry from the bell, if its source also lands there. On
   Linux with Wayland, the desktop may leave the window behind the others, with the right

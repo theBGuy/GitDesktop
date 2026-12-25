@@ -79,7 +79,7 @@ function answers(
 }
 
 /** One watched tab's folder: the reopen hint's worktree while it holds the tab's
- *  repository, else the tab's main folder while that does, else none. Both reads
+ *  repository, else the tab's own folder while that does, else none. Both reads
  *  re-check every WATCH_IDENTITY_RECHECK_MS, page hidden or not, so a folder that
  *  changed hands stops being read under this tab within one identity memo window
  *  plus one re-check while re-checks answer. A failing re-check keeps the last

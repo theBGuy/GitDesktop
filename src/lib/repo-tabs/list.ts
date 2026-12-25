@@ -9,10 +9,11 @@ import { norm } from "@/lib/repo-key";
 export interface RepoTabEntry {
   /** Worktree-stable repository key: repoIdentityStrict's output, verbatim. */
   identity: string;
-  /** The repository's MAIN checkout. Which checkout a pick opens is the caller's
-   *  lookup (the last-checkout record), never this field alone. */
+  /** The repository's MAIN checkout or, when none is known, the checkout the tab was
+   *  made from. Which checkout a pick opens is the caller's lookup (the last-checkout
+   *  record), never this field alone. */
   path: string;
-  /** The main checkout's folder name; the strip applies the user's alias at render. */
+  /** That checkout's name; the strip applies the user's alias at render. */
   name: string;
 }
 
@@ -69,7 +70,7 @@ export function folderName(path: string): string {
 }
 
 /** Appends `entry` unless its repository already has a tab. A tab with the
- *  entry's identity is kept unchanged; a tab at the entry's main path under
+ *  entry's identity is kept unchanged; a tab at the entry's path under
  *  another identity takes the entry's identity in place (one tab per folder). */
 export function insertOrHeal(entry: RepoTabEntry): TabChange {
   return (tabs) => {
@@ -79,6 +80,30 @@ export function insertOrHeal(entry: RepoTabEntry): TabChange {
     if (i === -1) return [...tabs, entry];
     return tabs.map((t, j) =>
       j === i ? { ...t, identity: entry.identity } : t,
+    );
+  };
+}
+
+/** Whether a tab names its repository's Git folder instead of a checkout. */
+export function namesGitFolder(tab: RepoTabEntry): boolean {
+  return normPath(tab.path) === normPath(tab.identity);
+}
+
+/** Gives `entry`'s identity's tab `entry`'s path and name in place, while the tab's
+ *  folder is still `from`, the one the caller judged. The stored identity keeps its own
+ *  spelling, which cells and marks key on. Changes nothing (returns `tabs` itself) when
+ *  `entry` names `from` or the Git folder, or when another tab already has its folder:
+ *  one tab per folder. */
+export function healTab(entry: RepoTabEntry, from: string): TabChange {
+  return (tabs) => {
+    const tab = tabWithIdentity(tabs, entry.identity);
+    const judged = normPath(from);
+    const at = normPath(entry.path);
+    if (!tab || normPath(tab.path) !== judged) return tabs;
+    if (at === judged || namesGitFolder(entry)) return tabs;
+    if (tabs.some((t) => t !== tab && normPath(t.path) === at)) return tabs;
+    return tabs.map((t) =>
+      t === tab ? { ...t, path: entry.path, name: entry.name } : t,
     );
   };
 }
@@ -128,7 +153,7 @@ export function moveTab(identity: string, toIndex: number): TabChange {
 
 /** Replaces `fromIdentity`'s tab with `entry` at the same index. Changes nothing
  *  (returns `tabs` itself) when no tab has `fromIdentity`, or when any tab already
- *  has `entry`'s identity or main path: one tab per repository and per folder. */
+ *  has `entry`'s identity or path: one tab per repository and per folder. */
 export function retargetTab(
   fromIdentity: string,
   entry: RepoTabEntry,
@@ -191,7 +216,7 @@ export function carryCells(
  *  matches by an identity in either on-disk form of the old path (the relocate
  *  migration's rule, under `norm`) or by its own path. The first match takes
  *  `moved` and, when given, `newKey`; later matches collapse into it. When the
- *  new folder already has a tab (by `newKey` or by main path), that tab stays
+ *  new folder already has a tab (by `newKey` or by its path), that tab stays
  *  as it is and every match goes: one tab per repository and per folder. */
 export function rehomeTabs(
   oldPath: string,

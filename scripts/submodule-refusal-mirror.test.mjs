@@ -310,6 +310,40 @@ test("a TS change on its own fails (in-memory mutation)", async () => {
   }
 });
 
+/** The one text `pattern` captures in `source`, its `placeholder` as `<at>`. */
+function sentence(source, pattern, placeholder) {
+  const found = [...source.matchAll(pattern)];
+  if (found.length !== 1) throw new Error(`${found.length} of ${pattern}`);
+  return found[0][1].replace(placeholder, () => "<at>");
+}
+/** Rust joins a string's line that ends in a backslash to the next one's text. */
+const rustSentence = (manage) =>
+  sentence(
+    manage,
+    /async fn refuse_worktrees_inside\([^}]*?InvalidArgument\(format!\(\s*"([^"]*)"/g,
+    "{at}",
+  ).replace(/\\\n\s*/g, "");
+const tsSentence = (sync) =>
+  sentence(
+    sync,
+    /const worktreeInsideMessage = \(at: string\) =>\s*`([^`]*)`;/g,
+    "${at}",
+  );
+
+test("a worktree inside the folder is refused in the backend's sentence", () => {
+  const manage = read("src-tauri/src/git/submodule/manage.rs");
+  const rust = rustSentence(manage);
+  assert.match(rust, /^Can't remove the submodule while .* at <at> first\.$/);
+  assert.equal(tsSentence(SYNC), rust);
+  // Either side changed on its own fails (in-memory mutation).
+  const words = "is inside its folder";
+  assert.notEqual(tsSentence(replaced(words, "is in its folder")), rust);
+  const at = manage.indexOf("async fn refuse_worktrees_inside(");
+  const changed =
+    manage.slice(0, at) + manage.slice(at).replace(words, "is in its folder");
+  assert.notEqual(rustSentence(changed), rust);
+});
+
 test("a fixture off its shape fails closed (in-memory mutation)", async () => {
   for (const [what, edit, error] of [
     ["a missing case", (f) => delete f.midOpRevert, /fixture cases /],

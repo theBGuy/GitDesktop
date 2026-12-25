@@ -71,6 +71,8 @@ const nt = vi.hoisted(() => ({
   clears: [] as { id: string; menuShown: boolean }[],
   // While set, every menu's close-settle wait is this promise.
   closeHeld: null as Promise<void> | null,
+  /** Called as anything claims an open. */
+  claimed: vi.fn(),
 }));
 vi.mock("@/features/repository/publish-confirm", async (importOriginal) => {
   const actual =
@@ -138,8 +140,21 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
   const { useUiStore: store } = await import("@/lib/stores/ui");
   const claims = createOpenClaims(() => store.getState().interactionEpoch);
   return {
-    claimRepoOpen: vi.fn(claims.claim),
+    claimRepoOpen: () => {
+      nt.claimed();
+      return claims.claim();
+    },
     repoOpenWatermark: claims.watermark,
+    reserveRepoOpenOrder: () => {
+      const place = claims.reserveOrder();
+      return {
+        ...place,
+        claim: () => {
+          nt.claimed();
+          return place.claim();
+        },
+      };
+    },
   };
 });
 vi.mock("@/features/terminal/sessions", async (importOriginal) => ({
@@ -365,7 +380,7 @@ const flush = () =>
 const plainArgs = (arg: unknown) =>
   Object.fromEntries(
     Object.entries(arg as Record<string, unknown>).filter(
-      ([k, v]) => typeof v !== "function" && k !== "departure",
+      ([k, v]) => typeof v !== "function" && k !== "departure" && k !== "place",
     ),
   );
 
@@ -382,7 +397,7 @@ beforeEach(() => {
   nt.reviews = [];
   nt.clears = [];
   nt.closeHeld = null;
-  vi.mocked(claimRepoOpen).mockClear();
+  nt.claimed.mockClear();
   vi.mocked(openAutomationResult).mockReset();
   vi.mocked(loadSettings).mockImplementation(async () =>
     structuredClone(DEFAULT_SETTINGS),
@@ -725,7 +740,7 @@ describe("N7: the middle-click acts on an admitted row's body only", () => {
     expect(st().activityOpen).toBe(true);
     expect(nt.keep).not.toHaveBeenCalled();
     expect(openAutomationResult).not.toHaveBeenCalled();
-    expect(claimRepoOpen).not.toHaveBeenCalled();
+    expect(nt.claimed).not.toHaveBeenCalled();
   });
 
   it("does nothing while a tab add runs", async () => {
@@ -739,7 +754,7 @@ describe("N7: the middle-click acts on an admitted row's body only", () => {
     await flush();
     expect(st().activityOpen).toBe(true);
     expect(nt.keep).not.toHaveBeenCalled();
-    expect(claimRepoOpen).not.toHaveBeenCalled();
+    expect(nt.claimed).not.toHaveBeenCalled();
   });
 });
 
@@ -767,7 +782,7 @@ describe("N11: the middle-click acts exactly where a plain click opens a reposit
     ]);
     fireEvent.click(await notifRow("the event"));
     await flush();
-    const plainClaims = vi.mocked(claimRepoOpen).mock.calls.length > 0;
+    const plainClaims = nt.claimed.mock.calls.length > 0;
     act(() => st().setActivityOpen(true));
     middleClick(await notifRow("the event"));
     const middleActs = !st().activityOpen;
@@ -1090,7 +1105,7 @@ describe("N6: while a tab add runs the item is held and says why", () => {
     await flush();
     expect(st().activityOpen).toBe(true);
     expect(nt.keep).not.toHaveBeenCalled();
-    expect(claimRepoOpen).not.toHaveBeenCalled();
+    expect(nt.claimed).not.toHaveBeenCalled();
   });
 });
 

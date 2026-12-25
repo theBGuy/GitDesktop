@@ -48,7 +48,8 @@ export function createOpenClaims(getEpoch: () => number) {
      *  navigation must not retire. `stands` fails only once an open requested
      *  later is claimed, and `unmoved` once the epoch moved since the request.
      *  `claim` is null once it no longer stands, else it claims that place and
-     *  returns the check `claim` returns, its epoch read at the CLAIM. */
+     *  returns the check `claim` returns, its epoch read at the CLAIM. A place that
+     *  still stands may be claimed again, which reads the epoch anew. */
     reserveOrder: () => {
       const request = ++issued;
       const requestEpoch = getEpoch();
