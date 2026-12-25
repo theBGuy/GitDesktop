@@ -1046,7 +1046,7 @@ async fn a_resume_deletes_no_ignored_file_that_nobody_was_told_of() {
     is_as_built(&case).await;
 }
 
-/// The mark of a removal would say that the user asked for it, and was told.
+/// It asks nothing itself, so it names the file, whatever the user answered before the Keep.
 #[tokio::test]
 async fn a_refused_keep_lets_no_later_resume_delete() {
     let case = Case::new().await;
@@ -1155,7 +1155,7 @@ async fn a_resume_makes_a_folder_whole_with_an_ignored_folder_nobody_may_read() 
     open_again(&shut);
 }
 
-/// The user asked for no removal there, and was told of nothing.
+/// Also where the one that stopped took the `.gitignore` that names it.
 #[tokio::test]
 async fn a_resume_deletes_no_ignored_file_that_came_after_one_stopped() {
     let case = Case::new().await;
@@ -1190,20 +1190,51 @@ async fn a_resume_that_a_held_file_stopped_deletes_no_later_ignored_file() {
     is_as_built(&case).await;
 }
 
-/// The user asked for that removal, and was told of the ignored files then.
+/// Under the mark of the Keep or Discard that stopped.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_resume_after_a_held_file_stopped_a_keep_or_discard_deletes_no_later_ignored_file() {
+    for by in [RemovingBy::Keep, RemovingBy::Discard] {
+        let case = Case::new().await;
+        let program = held_open(&case.at("b.txt"));
+        let stopped = match by {
+            RemovingBy::Keep => case.keep().await,
+            _ => {
+                let discarded = case.rig.manager.discard(&case.id, None, None).await;
+                discarded.map(|_| ())
+            }
+        };
+        assert!(stopped.is_err(), "{by:?}");
+        assert_eq!(case.mark(), Some(by));
+        assert!(!case.at("a.txt").exists(), "{by:?} took nothing");
+        drop(program);
+        case.write("x.log", "mine\n");
+        let words = over_ignored(&case, &["x.log"], 0);
+        refuses_to_resume(&case, &words, &["x.log", "b.txt"]).await;
+        assert_eq!(case.read("x.log").as_deref(), Some("mine\n"), "{by:?}");
+        case.delete("x.log");
+        case.resume().await.unwrap();
+        is_as_built(&case).await;
+    }
+}
+
+/// Nobody could miss what is there, so all of it goes, and no file is put back into it.
 #[tokio::test]
 async fn a_resume_after_a_keep_or_discard_began_builds_the_folder_again() {
     for by in [RemovingBy::Keep, RemovingBy::Discard] {
         for lets_go in [false, true] {
             let case = Case::new().await;
+            ignores_too(&case, "node_modules/\n");
             marked(&case.rig, &case.id, by).await;
-            case.write("x.log", "mine\n");
+            std::fs::create_dir(case.at("node_modules")).unwrap();
+            case.write("node_modules/made.txt", "x\n");
             case.delete("a.txt");
             if lets_go {
                 case.unlist();
             }
             case.resume().await.unwrap();
-            assert!(!case.at("x.log").exists(), "{by:?}");
+            let is_there = case.at("node_modules").exists();
+            assert!(!is_there, "{by:?}, let go: {lets_go}");
             is_as_built(&case).await;
         }
     }
@@ -1220,8 +1251,9 @@ async fn b_cant_be_written(case: &Case) -> PathBuf {
 }
 
 /// A resume can't put `b.txt` back. It names what it would delete, and until another one is done
-/// no message starts a turn, which would commit the file as deleted.
-async fn stays_half_gone(case: &Case, ignored: &[&str]) {
+/// no message starts a turn, which would commit the file as deleted. `by` = the mark then, and
+/// `unsent` = what a message is refused with under it.
+async fn stays_half_gone(case: &Case, ignored: &[&str], by: RemovingBy, unsent: &str) {
     for press in ["first", "second"] {
         let refused = why(case.resume().await);
         let failed = "\nGitDesktop couldn't put the missing files back: ";
@@ -1232,8 +1264,8 @@ async fn stays_half_gone(case: &Case, ignored: &[&str]) {
             assert!(case.at(name).exists(), "the {press} one deleted {name}");
         }
         let sent = case.rig.send(&case.id, "Go on").await;
-        assert_eq!(why(sent), PARTLY_THERE, "after the {press} one");
-        assert_eq!(case.mark(), Some(RemovingBy::HalfGone), "the {press} one");
+        assert_eq!(why(sent), unsent, "after the {press} one");
+        assert_eq!(case.mark(), Some(by), "the {press} one");
         assert_eq!(leftovers(case), 0);
     }
 }
@@ -1264,9 +1296,35 @@ async fn a_resume_that_cant_make_the_folder_whole_deletes_no_ignored_file() {
     }
     case.delete(".git");
     case.delete("b.txt");
-    stays_half_gone(&case, &ignored).await;
+    stays_half_gone(&case, &ignored, RemovingBy::HalfGone, PARTLY_THERE).await;
     std::fs::remove_file(cause).unwrap();
     is_whole_after_a_resume(&case, &ignored).await;
+}
+
+/// The same where a Keep or a Discard began. Its mark stays the one it left.
+#[tokio::test]
+async fn a_resume_that_cant_undo_a_keep_or_discard_deletes_no_ignored_file() {
+    for (by, unsent) in [
+        (
+            RemovingBy::Keep,
+            "Keep stopped half way. Choose Keep again to finish.",
+        ),
+        (
+            RemovingBy::Discard,
+            "Discard stopped half way. Keep saves the committed work on the branch and deletes the rest.",
+        ),
+    ] {
+        let case = Case::new().await;
+        let cause = b_cant_be_written(&case).await;
+        marked(&case.rig, &case.id, by).await;
+        let since = case.rig.logged(&case.id).record.removing_since;
+        case.write("x.log", "mine\n");
+        case.delete("b.txt");
+        stays_half_gone(&case, &["x.log"], by, unsent).await;
+        assert_eq!(case.rig.logged(&case.id).record.removing_since, since);
+        std::fs::remove_file(cause).unwrap();
+        is_whole_after_a_resume(&case, &["x.log"]).await;
+    }
 }
 
 #[tokio::test]
@@ -1281,7 +1339,7 @@ async fn a_refused_keep_that_cant_make_the_folder_whole_leaves_it_half_gone() {
     assert_eq!(case.mark(), Some(RemovingBy::HalfGone));
     let sent = case.rig.send(&case.id, "Go on").await;
     assert_eq!(why(sent), PARTLY_THERE);
-    stays_half_gone(&case, &["x.log"]).await;
+    stays_half_gone(&case, &["x.log"], RemovingBy::HalfGone, PARTLY_THERE).await;
     std::fs::remove_file(cause).unwrap();
     is_whole_after_a_resume(&case, &["x.log"]).await;
 }
@@ -1610,10 +1668,17 @@ async fn a_resume_marks_what_it_deletes_as_half_gone() {
     assert_eq!(marks, ["\"halfGone\"", "\"resume\"", "null"]);
 }
 
-/// Nothing says then that the user was told of the ignored files.
+/// None of them says what the user knows of the ignored files that are there now.
 #[tokio::test]
-async fn a_mark_without_a_known_cause_lets_no_resume_delete() {
-    for by in [None, Some(RemovingBy::Unknown)] {
+async fn no_mark_lets_a_resume_delete_an_ignored_file() {
+    for by in [
+        None,
+        Some(RemovingBy::Unknown),
+        Some(RemovingBy::Keep),
+        Some(RemovingBy::Discard),
+        Some(RemovingBy::Resume),
+        Some(RemovingBy::HalfGone),
+    ] {
         for lets_go in [true, false] {
             let case = Case::new().await;
             let mark = SessionPatch {
@@ -1629,12 +1694,16 @@ async fn a_mark_without_a_known_cause_lets_no_resume_delete() {
                 case.unlist();
                 let words = over_ignored(&case, &["x.log"], 0);
                 refuses_to_resume(&case, &words, &["x.log", "a.txt", "b.txt"]).await;
+                assert_eq!(case.mark(), by);
+                let to = case.rig.root.path().join("x.log");
+                std::fs::rename(case.at("x.log"), to).unwrap();
+                case.resume().await.unwrap();
             } else {
                 case.delete("a.txt");
                 case.resume().await.unwrap();
                 assert_eq!(case.read("x.log").as_deref(), Some("mine\n"), "{by:?}");
-                is_as_built(&case).await;
             }
+            is_as_built(&case).await;
         }
     }
 }

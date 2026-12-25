@@ -5,7 +5,10 @@
 //! name, by what git or the file itself says), and what the repository's own folder has at the
 //! same path, byte for byte, unless a link leads from there back into the
 //! session's folder. What it doesn't see: ignored files in a submodule
-//! of a container's folder, where git is kept from looking, or of another submodule.
+//! of a container's folder, where git is kept from looking, or of another submodule; and what is
+//! staged but not committed in a folder with a mark, or in what a removal left of one. There it
+//! goes by the session's branch and not by the worktree's own index, so it can leave a name out
+//! or add one.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs::Metadata;
@@ -212,8 +215,8 @@ pub(crate) async fn look(
     looked.unwrap_or_else(|_| Err(took_too_long()))
 }
 
-/// The same of a session's folder with files missing, where nobody was told of anything. Git may
-/// not be able to work in it, and the rules of a missing `.gitignore` still count.
+/// The same of a session's folder with files missing, for a Resume, which asks about nothing. Git
+/// may not be able to work in it, and the rules of a missing `.gitignore` still count.
 pub(crate) async fn look_at_rest(folder: Folder<'_>, limit: Duration) -> AppResult<Ignored> {
     let looking = Box::pin(look_in_rest(folder, limit));
     let looked = tokio::time::timeout(limit, looking).await;

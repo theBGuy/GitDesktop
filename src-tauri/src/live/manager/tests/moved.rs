@@ -186,7 +186,7 @@ async fn a_folder_that_lost_its_link_goes_with_its_session() {
     }
 }
 
-/// All that isn't on the branch is a file git ignores, which the look at a rest doesn't see.
+/// All that isn't on the branch is a file git ignores, which `rest_of` doesn't see.
 #[tokio::test]
 async fn keep_and_resume_take_no_other_folder_either() {
     let rig = Rig::new().await.watched().await;

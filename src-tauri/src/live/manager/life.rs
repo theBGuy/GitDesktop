@@ -757,7 +757,9 @@ impl<O: Outside> Manager<O> {
     /// Whether a session's folder is only the rest of one, with no edit in it: what is missing a
     /// removal took, and the branch holds it. Refuses when there is one. False = the folder is
     /// whole, or nothing says that it isn't: neither the session's mark nor a missing link, which
-    /// older versions left without a mark. In one git let go of `clear` looks at the ignored files.
+    /// older versions left without a mark. A Resume it also refuses over ignored files somebody
+    /// could miss, where git still lists the worktree and the missing files can't be put back;
+    /// `clear` looks at those before it deletes.
     pub(super) async fn is_a_rest(&self, record: &SessionRecord, act: Act) -> AppResult<bool> {
         let folder = folder_of(record);
         let is_adrift = rest::is_adrift(folder.path);
@@ -791,9 +793,9 @@ impl<O: Outside> Manager<O> {
                         return Ok(true);
                     }
                 }
-                // Somebody works in it, or no removal had begun, so it becomes a folder like any
-                // other again: whoever commits in a half removed one deletes the missing files
-                // from the branch.
+                // Somebody works in it or could miss something, or no removal had begun, so it
+                // becomes a folder like any other again: whoever commits in a half removed one
+                // deletes the missing files from the branch.
                 let put_back = rest::put_back(self.host().state(), folder).await;
                 if put_back.is_ok() && rest_of(folder).await? == Rest::Whole {
                     return Ok(false);
@@ -1389,14 +1391,13 @@ async fn is_clean(workspace: &Workspace, isolation: Isolation) -> bool {
         && modules.is_ok_and(|modules| modules.is_empty())
 }
 
-/// The files git ignores that would go although the user was never told of them: a Resume asks
-/// about none, and only the mark of a Keep or a Discard says that one of these did.
+/// The files git ignores that somebody could miss and `act` has yet to name. A Resume asks about
+/// none, so it has to name them, whatever the mark. A Keep compares them with what the user was
+/// told where it looks itself.
 async fn untold(record: &SessionRecord, act: Act) -> AppResult<Ignored> {
-    let by = record.removing_by;
-    let was_told = matches!(by, Some(RemovingBy::Keep | RemovingBy::Discard));
     match act {
-        Act::Resume if !was_told => ignored::look_at_rest(folder_of(record), REMOVAL_WAITS).await,
-        _ => Ok(Ignored::default()),
+        Act::Resume => ignored::look_at_rest(folder_of(record), REMOVAL_WAITS).await,
+        Act::Keep => Ok(Ignored::default()),
     }
 }
 

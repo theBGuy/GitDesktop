@@ -402,7 +402,7 @@ async fn a_half_removed_folder_with_a_link_is_made_whole() {
     }
 }
 
-/// No removal had begun there, so nobody was told of what git ignores.
+/// A resume asks about no ignored file, so it has to name those it would delete.
 #[tokio::test]
 async fn a_resume_deletes_no_ignored_file_of_a_contained_folder() {
     let inside = Contained::new().await;

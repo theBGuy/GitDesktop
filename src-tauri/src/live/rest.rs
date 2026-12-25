@@ -13,6 +13,8 @@
 //! - a repository somebody made inside a folder of tracked files: git passes over it, and its own
 //!   removal deletes it too;
 //! - what is staged and nowhere else, once git's own folder for the worktree is gone;
+//! - in a container's worktree, what isn't committed in a submodule whose `.git` works: git is
+//!   kept from looking into it;
 //! - on Windows a file called `nul`, which nobody wants, and what is in a folder `x.` while there
 //!   is a folder `x` too: git reads that one twice.
 
