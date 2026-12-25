@@ -17788,6 +17788,28 @@ struct GlabLinkedIssue {
     link_type: String,
     #[serde(default)]
     web_url: String,
+    references: GlabLinkReferences,
+}
+
+/// `relative` is spelled from the project the links were read for, `full` from the
+/// instance's root.
+#[derive(Deserialize)]
+struct GlabLinkReferences {
+    relative: String,
+    full: String,
+}
+
+impl GlabLinkReferences {
+    /// `""` when the item is of the project the links were read for, else its project's
+    /// (or, for a group-level epic, its group's) full path. Epics are spelled with `#`
+    /// or the older `&`, and a path can hold neither.
+    fn repo(&self) -> String {
+        if self.relative.starts_with('#') {
+            return String::new();
+        }
+        let path = self.full.rsplit_once(['#', '&']).map(|(path, _)| path);
+        path.unwrap_or(&self.full).to_string()
+    }
 }
 
 /// A related issue (issue link) as the frontend renders it. `link_id` is the
@@ -17806,10 +17828,14 @@ pub struct GitLabLinkedIssue {
     /// The link type, e.g. "relates_to".
     pub link_type: String,
     pub web_url: String,
+    /// `""` for an item of the viewed project (a guarantee, never an unknown), else the
+    /// other project's or group's full path: the number alone can't address it.
+    pub repo: String,
 }
 
 fn from_glab_linked_issue(l: GlabLinkedIssue) -> GitLabLinkedIssue {
     GitLabLinkedIssue {
+        repo: l.references.repo(),
         link_id: l.issue_link_id.to_string(),
         number: l.iid,
         title: l.title,
@@ -28443,14 +28469,15 @@ mod tests {
     #[test]
     fn maps_linked_issue_to_neutral() {
         // The live shape: a full issue object augmented with issue_link_id + link_type.
-        let json = r#"{
+        let json = r##"{
             "issue_link_id": 812,
             "iid": 4,
             "title": "Related crash on startup",
             "state": "opened",
             "link_type": "relates_to",
-            "web_url": "https://gitlab.com/g/r/-/issues/4"
-        }"#;
+            "web_url": "https://gitlab.com/g/r/-/issues/4",
+            "references": {"relative": "#4", "full": "g/r#4"}
+        }"##;
         let l = from_glab_linked_issue(serde_json::from_str(json).unwrap());
         // issue_link_id serialized as a STRING (repo id-over-IPC rule).
         assert_eq!(l.link_id, "812");
@@ -28460,21 +28487,63 @@ mod tests {
         assert_eq!(l.state, "OPEN");
         assert_eq!(l.link_type, "relates_to");
         assert_eq!(l.web_url, "https://gitlab.com/g/r/-/issues/4");
+        assert_eq!(l.repo, "");
     }
 
     #[test]
     fn linked_issue_maps_closed_state() {
-        let json = r#"{
+        let json = r##"{
             "issue_link_id": 900,
             "iid": 9,
             "title": "Fixed elsewhere",
             "state": "closed",
             "link_type": "relates_to",
-            "web_url": "https://gitlab.com/g/r/-/issues/9"
-        }"#;
+            "web_url": "https://gitlab.com/g/r/-/issues/9",
+            "references": {"relative": "#9", "full": "g/r#9"}
+        }"##;
         let l = from_glab_linked_issue(serde_json::from_str(json).unwrap());
         // closed → CLOSED.
         assert_eq!(l.state, "CLOSED");
+    }
+
+    #[test]
+    fn linked_issue_names_the_other_project() {
+        for (relative, full, repo) in [
+            ("#39682", "gitlab-org/gitlab#39682", ""),
+            (
+                "gitlab-runner#37391",
+                "gitlab-org/gitlab-runner#37391",
+                "gitlab-org/gitlab-runner",
+            ),
+            // A group-level epic, in both spellings.
+            ("gitlab-org#16007", "gitlab-org#16007", "gitlab-org"),
+            ("gitlab-org&16007", "gitlab-org&16007", "gitlab-org"),
+            (
+                "group/sub/project#4",
+                "group/sub/project#4",
+                "group/sub/project",
+            ),
+        ] {
+            let json = serde_json::json!({
+                "issue_link_id": 1,
+                "iid": 4,
+                "references": { "relative": relative, "full": full },
+            });
+            let l = from_glab_linked_issue(serde_json::from_value(json).unwrap());
+            let wire = serde_json::to_value(&l).unwrap();
+            assert_eq!(wire["repo"], repo, "{relative}");
+        }
+    }
+
+    #[test]
+    fn linked_issue_without_references_fails_the_read() {
+        // Absent references must never read as the viewed project's own issue.
+        for json in [
+            r#"{"issue_link_id": 1, "iid": 4}"#,
+            r##"{"issue_link_id": 1, "iid": 4, "references": {"relative": "#4"}}"##,
+        ] {
+            assert!(serde_json::from_str::<GlabLinkedIssue>(json).is_err());
+        }
     }
 
     // ── Multi-line range: parser refs, line_code, and read-side fallback ──────────

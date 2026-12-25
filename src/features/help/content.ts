@@ -3503,6 +3503,10 @@ repository, and every one under the **Upstream** lens, opens on GitHub in your b
 **GitLab** issues get the same feed for labels, state changes, milestones, assignment,
 locks, duplicates, and same-project mentions.
 
+In the sections below, a parent, sub-issue, dependency, or linked pull request from
+another repository shows that repository's name and opens on GitHub in your browser. A
+linked branch from another repository shows that repository's name too.
+
 - **Sub-issues** — break an issue into a parent/child checklist with completion tracking.
 - **Dependencies** — link issues as blocked-by / blocking.
 - **Development** — see linked PRs and branches, and **create a branch** wired to the
@@ -3578,7 +3582,8 @@ past its date reads "Past due"), a **confidential** toggle (hides the issue from
 non-members), **time tracking** (type an **estimate** like \`3h\`, log **spent** time
 like \`45m\` or subtract with \`-15m\`, with a progress bar and an "over" note when
 spent exceeds the estimate), and **related issues** (link other issues in this project,
-with an inline picker; open one from the rail or unlink it). The **More actions** menu works too: **lock / unlock** the conversation (GitLab
+with an inline picker; open one from the rail or unlink it). A related issue from another
+project shows that project's name and opens on GitLab in your browser. The **More actions** menu works too: **lock / unlock** the conversation (GitLab
 locks without a reason, so there's no reason submenu), **duplicate** the issue, **move**
 it to another project you have access to (the original closes with a "moved" marker),
 and **delete** it (Owner-only). **Creating issues** works too — the New menu (or

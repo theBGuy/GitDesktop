@@ -109,16 +109,6 @@ export const ALLOWLIST = [
     ["targetDetails", "useIssueDetails", ["isPaused"], QUERY],
     ["details", "useIssueDetails", ["isPending", "isPaused"], QUERY],
   ]),
-  ...entries(
-    "src/features/issues/RemoteIssueViewParts.tsx",
-    "IssueTimeTrackingSection",
-    [["stats", "useGlIssueTimeStats", ["isPending"], QUERY]],
-  ),
-  ...entries(
-    "src/features/issues/RemoteIssueViewParts.tsx",
-    "IssueLinksSection",
-    [["links", "useGlIssueLinks", ["isPending"], QUERY]],
-  ),
   ...entries("src/features/issues/JiraIssueView.tsx", "StatusMenu", [
     ["transitions", "useJiraTransitions", ["isPaused"], QUERY],
   ]),

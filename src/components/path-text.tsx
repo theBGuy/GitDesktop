@@ -3,11 +3,9 @@ import { cn } from "@/lib/utils";
 
 const isSep = (ch: string) => ch === "/" || ch === "\\";
 
-/** JetBrains Mono's measured advance (exactly 0.6em at 10-16 px; CSS `1ch` is
- *  shorter). Every PathText renders in that font today; a font change, or a new
- *  site under a proportional font, must re-measure it. */
-const GLYPH_ADVANCE_EM = 0.6;
-/** Covers the layout engine flooring the rounded width to 1/64 px. */
+/** Inside the rounding, keeps a row exactly as wide as its path from landing a
+ *  hair under a whole number of letters; outside, covers the layout engine
+ *  flooring the rounded width to 1/64 px. */
 const ROUND_SLACK_PX = 0.05;
 
 const PRINTABLE_ASCII = /^[\x20-\x7E]*$/;
@@ -17,9 +15,12 @@ const PRINTABLE_ASCII = /^[\x20-\x7E]*$/;
 const COLLAPSIBLE_SPACE = / {2}| $/;
 
 /** Caps the head at the space beside an `n`-glyph leaf, in whole glyphs, so
- *  the clipped head's leftover sits after the leaf rather than before it. */
+ *  the clipped head's leftover sits after the leaf rather than before it.
+ *  Some engines round the drawn letter to device pixels, so its width in em
+ *  varies with text size and app zoom; `1ch` follows it. That holds only in a
+ *  monospaced font with no letter-spacing, so a site without both breaks it. */
 const headMaxWidth = (n: number) =>
-  `max(calc(round(down, calc(100% - ${n} * ${GLYPH_ADVANCE_EM}em), ${GLYPH_ADVANCE_EM}em) + ${ROUND_SLACK_PX}px), ${2 * GLYPH_ADVANCE_EM}em)`;
+  `max(calc(round(down, calc(100% - ${n} * 1ch + ${ROUND_SLACK_PX}px), 1ch) + ${ROUND_SLACK_PX}px), 2ch)`;
 
 /**
  * The app's one file/directory path display: middle truncation via two flex
@@ -31,7 +32,7 @@ const headMaxWidth = (n: number) =>
  * overflows itself; it keeps the path's own leading/trailing whitespace, which
  * is identity in a git path. The accessible name rides an sr-only full copy
  * behind `aria-hidden` visual spans, since flex items would join with a space.
- * The head snaps to whole 0.6em glyphs, so it is gated to printable ASCII; an
+ * The head snaps to whole `1ch` glyphs, so it is gated to printable ASCII; an
  * engine without `round()` drops the declaration and keeps the plain layout.
  */
 export function PathText({
