@@ -892,11 +892,11 @@ the last list up, with a line above it saying it couldn't refresh.
   known. A side that couldn't be read says why, with **Retry** when reading it again could
   help. In **Side by side**, or when only one version is drawn, click an image, or
   {{key:tab}} to it and press {{key:enter}}, to open it fullscreen: the image over a
-  dimmed backdrop, its label and pixel dimensions along the bottom, and a **Fit** /
-  **100%** toggle. In **Fit** view {{key:left}} and {{key:right}} move between the old and
-  new sides; at **100%** the arrow keys pan the zoomed image, and {{key:escape}} closes
-  either way. The **SVG** preview above a text diff and the image diffs inside the stashes
-  dialog open the same viewer.
+  dimmed backdrop, with gray squares behind any see-through part, its label and pixel
+  dimensions along the bottom, and a **Fit** / **100%** toggle. In **Fit** view
+  {{key:left}} and {{key:right}} move between the old and new sides; at **100%** the arrow
+  keys pan the zoomed image, and {{key:escape}} closes either way. The **SVG** preview
+  above a text diff and the image diffs inside the stashes dialog open the same viewer.
 - **Image views** — when both the old and the new version of an image are drawn, a
   switcher above them offers four ways to compare: **Side by side**, **Swipe**,
   **Onion skin** and **Difference**. The last three lay both versions in one frame at the
@@ -2521,11 +2521,11 @@ section with an anchor of its own.
 
 Images in a rendered body open fullscreen too. Click a screenshot in a description,
 comment, or discussion (or Tab to it and press Enter) and it fills the window over a
-dimmed backdrop, with its name and pixel dimensions along the bottom, a **Fit** /
-**100%** toggle, and **Open in browser** for an image the body loaded from the web.
-In **Fit** view ← and → step through the other images in the same body; at **100%**
-the arrow keys pan the zoomed image, and Esc closes the viewer. A linked image still
-follows its link, and badges and icons stay put.
+dimmed backdrop, with gray squares behind any see-through part, its name and pixel
+dimensions along the bottom, a **Fit** / **100%** toggle, and **Open in browser** for an
+image the body loaded from the web. In **Fit** view ← and → step through the other
+images in the same body; at **100%** the arrow keys pan the zoomed image, and Esc closes
+the viewer. A linked image still follows its link, and badges and icons stay put.
 
 ## Conflicts with the base branch
 

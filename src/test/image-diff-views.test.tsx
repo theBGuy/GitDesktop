@@ -555,36 +555,18 @@ describe("the image view switcher", () => {
     ]);
   });
 
-  it("leaves a bare arrow to an enabled action it is bound to, and only then", async () => {
-    // The step action is enabled while the switcher shows; nothing registers
-    // the other one.
-    await onScreen({
-      settings: {
-        hotkeys: {
-          "switch-image-view": "right",
-          "toggle-hide-whitespace": "left",
-        },
-      },
-    });
-    const at = radio("Side by side");
-    act(() => at.focus());
-    expect(fireEvent.keyDown(at, { key: "ArrowRight" })).toBe(true);
-    expect(checkedView()).toBe("Side by side");
-    expect(fireEvent.keyDown(at, { key: "ArrowLeft" })).toBe(false);
-    await waitFor(() => expect(checkedView()).toBe("Difference"));
-  });
-
-  it("leaves a shifted arrow to the action bound to it, and steps on the bare one", async () => {
-    await onScreen({
-      settings: { hotkeys: { "switch-image-view": "shift+right" } },
-    });
-    const at = radio("Side by side");
-    act(() => at.focus());
-    const shifted = { key: "ArrowRight", shiftKey: true };
-    expect(fireEvent.keyDown(at, shifted)).toBe(true);
-    expect(checkedView()).toBe("Side by side");
-    expect(fireEvent.keyDown(at, { key: "ArrowRight" })).toBe(false);
-    await waitFor(() => expect(checkedView()).toBe("Swipe"));
+  it("takes its own arrows, one bound to an app action included", async () => {
+    await onScreen({ settings: { hotkeys: { "switch-image-view": "right" } } });
+    const steps = [
+      ["Side by side", {}, "Swipe"],
+      ["Swipe", { shiftKey: true }, "Onion skin"],
+    ] as const;
+    for (const [from, shift, to] of steps) {
+      act(() => radio(from).focus());
+      const right = { key: "ArrowRight", ...shift };
+      expect(fireEvent.keyDown(radio(from), right)).toBe(false);
+      await waitFor(() => expect(checkedView()).toBe(to));
+    }
   });
 
   it("returns to the saved view with a toast when a pick can't be saved", async () => {
@@ -1918,6 +1900,23 @@ describe("the reader's line in the diff below", () => {
     await scrollTo(50);
     grow(100);
     expect(top).toBe(110);
+  });
+
+  it("is handed back after a scroll away and back to where such a change left it", async () => {
+    const { pick, scrollTo } = await onPane(20, { above: 400 });
+    await pick("swipe");
+    await scrollTo(50);
+    await scrollTo(20);
+    grow(80);
+    expect(top).toBe(80);
+  });
+
+  it("isn't handed back for a scroll event that moved nothing", async () => {
+    const { pick } = await onPane(20, { above: 400 });
+    await pick("swipe");
+    fireEvent.scroll(screen.getByTestId("scroller"));
+    grow(80);
+    expect(top).toBe(20);
   });
 
   it("is handed back when the switcher first arrives", async () => {

@@ -8,7 +8,12 @@ import {
   MagnifyingGlassPlusIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { type KeyboardEvent, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  type KeyboardEvent,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -80,6 +85,15 @@ const HTTP_SRC = /^https?:\/\//i;
 // dark palette rather than the theme-following defaults of the ghost variant.
 const FIELD_BUTTON =
   "shrink-0 text-white/85 hover:bg-white/15 hover:text-white focus-visible:border-white/80 focus-visible:ring-white/80 disabled:opacity-40";
+
+/** Squares behind a picture's see-through parts. Fixed grays: a black and a
+ *  white picture both stand out on each of them, in every theme. */
+const SQUARES: CSSProperties = {
+  backgroundColor: "#6b6b6b",
+  backgroundImage:
+    "conic-gradient(#8a8a8a 25%, transparent 0 50%, #8a8a8a 0 75%, transparent 0)",
+  backgroundSize: "16px 16px",
+};
 
 /** The width for a picture that drew at none, as an SVG with only a `viewBox`
  *  does in a button that shrinks to it. Any other keeps the browser's own size,
@@ -250,7 +264,7 @@ export function ImageLightbox({
                 // caption strip (h-11) plus a little room — keep the three, and
                 // `pictureWidth`'s fit, in sync.
                 className={cn(
-                  "block",
+                  "block forced-color-adjust-none",
                   zoomed
                     ? "max-h-none max-w-none"
                     : "max-h-[calc(92vh-3rem)] max-w-[96vw]",
@@ -271,7 +285,9 @@ export function ImageLightbox({
                   }));
                 }}
                 src={image.src}
-                style={{ width: drawnWidth }}
+                // Not before the load: a picture that arrives in pieces would
+                // show them where its rows are still missing.
+                style={{ width: drawnWidth, ...(loaded && SQUARES) }}
               />
             </button>
           )}

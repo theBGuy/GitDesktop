@@ -11,16 +11,7 @@ import {
   useState,
 } from "react";
 import { toggleVariants } from "@/components/ui/toggle";
-import {
-  chordOwners,
-  hasChordModifier,
-  isImeKeydown,
-  isMac,
-} from "@/lib/hotkeys/binding";
-import {
-  useAvailableActions,
-  useEffectiveBindings,
-} from "@/lib/hotkeys/hotkeys";
+import { hasChordModifier, isImeKeydown, isMac } from "@/lib/hotkeys/binding";
 import { IMAGE_DIFF_VIEWS } from "@/lib/settings/api";
 import {
   type ImageDiffView,
@@ -132,12 +123,12 @@ export function overlayLayer(view: OverlaidView, side: "old" | "new") {
   };
 }
 
-/** Each arrow's step, and the binding its bare press would carry. */
-const ARROWS: Record<string, { delta: 1 | -1; binding: string } | undefined> = {
-  ArrowRight: { delta: 1, binding: "right" },
-  ArrowDown: { delta: 1, binding: "down" },
-  ArrowLeft: { delta: -1, binding: "left" },
-  ArrowUp: { delta: -1, binding: "up" },
+/** Each arrow's step through the views. */
+const ARROWS: Record<string, 1 | -1 | undefined> = {
+  ArrowRight: 1,
+  ArrowDown: 1,
+  ArrowLeft: -1,
+  ArrowUp: -1,
 };
 
 const RADIO_CLASS = cn(
@@ -151,7 +142,8 @@ const RADIO_CLASS = cn(
 
 /**
  * The four views as a radio group: one tab stop, on the checked view, and the
- * arrow keys pick at once with focus following.
+ * arrow keys pick at once with focus following. Not the shared `ToggleGroup`,
+ * whose arrows only move focus.
  */
 export function ImageViewSwitcher({
   view,
@@ -165,23 +157,18 @@ export function ImageViewSwitcher({
 }) {
   const setView = useSetImageDiffView();
   const stepView = useStepImageDiffView();
-  const owners = chordOwners(useEffectiveBindings());
-  const available = useAvailableActions();
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     // A chorded arrow belongs to the app's shortcut listener.
     if (hasChordModifier(e) || isImeKeydown(e)) return;
-    const arrow = ARROWS[e.key];
-    if (arrow === undefined) return;
-    // So does a bare one bound to an action that can run.
-    const owner = owners.get(`${e.shiftKey ? "shift+" : ""}${arrow.binding}`);
-    if (owner !== undefined && available.has(owner)) return;
+    const step = ARROWS[e.key];
+    if (step === undefined) return;
     e.preventDefault();
     // Each move writes the setting and re-lays the panes.
     if (e.repeat) return;
     // The panes move focus once the pick is drawn, so an arrow never leaves it
     // on an option that isn't checked.
-    stepView(arrow.delta);
+    stepView(step);
   };
 
   return (

@@ -790,6 +790,19 @@ export function ImagePanes({
     laidOut.current = { view: drawnView, left: stays ? pane.scrollTop : null };
     if (!stays) lineKeeper?.current?.restore();
   }, [lineKeeper, layout]);
+  // Once the reader scrolls away, the scroll a view change left no longer counts,
+  // back at the same place or not. An event that finds the pane still there says
+  // nothing: it can arrive late, for a scroll made before the view change.
+  useEffect(() => {
+    const { root } = hosts.current;
+    const pane = lineKeeper && root ? scrollHostsOf(root).at(0) : undefined;
+    if (!pane) return;
+    const onScroll = () => {
+      if (laidOut.current.left !== pane.scrollTop) laidOut.current.left = null;
+    };
+    pane.addEventListener("scroll", onScroll, { passive: true });
+    return () => pane.removeEventListener("scroll", onScroll);
+  }, [lineKeeper]);
 
   // A view picked other than by a click (an arrow, the palette, a re-read of
   // the settings) leaves focus on the option it was on, now unchecked and off

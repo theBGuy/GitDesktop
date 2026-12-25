@@ -1,5 +1,6 @@
-// The width the full-size viewer gives a picture. jsdom lays out and decodes
-// nothing, so the width is asserted as a style.
+// The width the full-size viewer gives a picture, and the squares behind it.
+// jsdom lays out and decodes nothing, so both are asserted as styles; it drops
+// a conic gradient, so the squares as their base color and size.
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it } from "vitest";
@@ -147,6 +148,29 @@ describe("the full-size viewer's picture", () => {
     load(60, 30);
     expect(shown().style.width).toBe("min(60px, 96vw, 2 * (92vh - 3rem))");
   });
+
+  const squares = (alt?: string) => {
+    const { backgroundColor, backgroundSize } = shown(alt).style;
+    return [backgroundColor, backgroundSize];
+  };
+  it.each([
+    ["laid out by itself", 300],
+    ["didn't", 0],
+  ])(
+    "puts squares behind a picture once it has loaded, when it %s",
+    (_, laidOut) => {
+      render(<Viewer images={[svg(), svg({ alt: "Other" })]} />);
+      // Forced colors would drop them.
+      expect(shown().classList).toContain("forced-color-adjust-none");
+      expect(squares()).toEqual(["", ""]);
+      load(300, 150, undefined, laidOut);
+      expect(squares()).toEqual(["rgb(107, 107, 107)", "16px 16px"]);
+      press("Next image");
+      expect(squares("Other")).toEqual(["", ""]);
+      load(20, 10, "Other", laidOut);
+      expect(squares("Other")).toEqual(["rgb(107, 107, 107)", "16px 16px"]);
+    },
+  );
 
   it("never carries one picture's width to the next", () => {
     render(<Viewer images={[svg(), svg({ alt: "Other" })]} />);
