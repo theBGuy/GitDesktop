@@ -886,15 +886,34 @@ the last list up, with a line above it saying it couldn't refresh.
   file is detected wrong (or turn highlighting off). A narrow pane drops the override's
   button from the toolbar; *Change diff language…* in the command palette (palette-only
   by default — bind a key in **Settings → Keyboard**) still opens the picker.
-- **Image diffs** render side by side, each side captioned with its pixel dimensions and
-  file size; a file too large to decode safely shows a **Too large to preview** pane
-  instead, with the file's size when it's known. A side that couldn't be read says why, with
-  **Retry** when reading it again could help. Click a rendered side, or Tab to it and
-  press Enter, to open it fullscreen: the image over a dimmed backdrop, its label and pixel
-  dimensions along the bottom, and a **Fit** / **100%** toggle. In **Fit** view ← and → move
-  between the old and new sides; at **100%** the arrow keys pan the zoomed image, and
-  Esc closes either way. The **SVG** preview above a text diff and the image diffs
-  inside the stashes dialog open the same viewer.
+- **Image diffs** caption each version with its pixel dimensions and file size, and show
+  the two side by side until you pick another view (below). A file too large to decode
+  safely shows a **Too large to preview** pane instead, with the file's size when it's
+  known. A side that couldn't be read says why, with **Retry** when reading it again could
+  help. In **Side by side**, or when only one version is drawn, click an image, or
+  {{key:tab}} to it and press {{key:enter}}, to open it fullscreen: the image over a
+  dimmed backdrop, with gray squares behind any see-through part, its label and pixel
+  dimensions along the bottom, and a **Fit** / **100%** toggle. In **Fit** view
+  {{key:left}} and {{key:right}} move between the old and new sides; at **100%** the arrow
+  keys pan the zoomed image, and {{key:escape}} closes either way. The **SVG** preview
+  above a text diff and the image diffs inside the stashes dialog open the same viewer.
+- **Image views** — when both the old and the new version of an image are drawn, a
+  switcher above them offers four ways to compare: **Side by side**, **Swipe**,
+  **Onion skin** and **Difference**. The last three lay both versions in one frame at the
+  same scale with their top-left corners together, so a change of size shows too.
+  **Swipe** puts the old version to the left of a line and the new one to the right; drag
+  anywhere on the image, or use the slider under it, to move the line. **Onion skin** lays
+  the new version over the old, and its slider sets how much of the new one shows.
+  **Difference** turns whatever is the same in both black, so what changed stands out.
+  Each slider starts in the middle and takes the arrow keys, {{key:home}} and
+  {{key:end}}. The switcher is one {{key:tab}} stop, and the arrow keys change the view at
+  once. The view you pick is remembered for every image diff, the SVG preview above a text
+  diff included. Run *Switch image view* from the command palette
+  ({{kbd:command-palette}}) to step to the next view while the switcher is on screen. To
+  use it in a dialog such as **View stashes**, where the palette can't open, assign it a
+  key binding in **Settings → Keyboard** (it has none by default). An added or deleted
+  image has no switcher, and neither does a pair with a side that's too large to preview,
+  couldn't be read or has no picture to show.
 - **Other binary files** show their size change under the binary-file notice, such as
   *1.2 MB → 725 KB · 486 KB smaller (−40%)*, or *Deleted file · 900 KB* for a removed one.
   When two different sizes round to the same figure, the line gives exact byte counts.
@@ -2534,11 +2553,11 @@ section with an anchor of its own.
 
 Images in a rendered body open fullscreen too. Click a screenshot in a description,
 comment, or discussion (or Tab to it and press Enter) and it fills the window over a
-dimmed backdrop, with its name and pixel dimensions along the bottom, a **Fit** /
-**100%** toggle, and **Open in browser** for an image the body loaded from the web.
-In **Fit** view ← and → step through the other images in the same body; at **100%**
-the arrow keys pan the zoomed image, and Esc closes the viewer. A linked image still
-follows its link, and badges and icons stay put.
+dimmed backdrop, with gray squares behind any see-through part, its name and pixel
+dimensions along the bottom, a **Fit** / **100%** toggle, and **Open in browser** for an
+image the body loaded from the web. In **Fit** view ← and → step through the other
+images in the same body; at **100%** the arrow keys pan the zoomed image, and Esc closes
+the viewer. A linked image still follows its link, and badges and icons stay put.
 
 ## Conflicts with the base branch
 
