@@ -724,7 +724,8 @@ enum FinishStep {
 /// one of them is only staged. A staged change counts under `staged_counts`; an untracked
 /// path always does, an ignored one never. git shows some files as modified in every fresh
 /// checkout (CRLF blobs under a `text` attribute, a raw file under a filter; measured, git
-/// 2.51.1), so one that reads as git would write it again is saved. Any doubt is unsaved.
+/// 2.51.1), so one that reads as git would write it again is saved. Any doubt is unsaved, a
+/// name that isn't UTF-8 included: decoded, it can spell another file's.
 async fn unsaved_paths(repo: &str, staged_counts: bool) -> AppResult<(Vec<String>, bool)> {
     let top = crate::git::runner::worktree_toplevel(repo).await?;
     let args = [
@@ -739,6 +740,7 @@ async fn unsaved_paths(repo: &str, staged_counts: bool) -> AppResult<(Vec<String
     let (mut unsaved, mut maybe_same) = (Vec::new(), Vec::new());
     let mut staged_only = false;
     for record in status.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let exact = std::str::from_utf8(record).is_ok();
         let record = String::from_utf8_lossy(record);
         // A header: `status.showStash` adds one (measured, git 2.51.1).
         if record.starts_with("# ") {
@@ -761,7 +763,8 @@ async fn unsaved_paths(repo: &str, staged_counts: bool) -> AppResult<(Vec<String
                 staged_only |= xy.ends_with('.');
                 unsaved.push(path.to_string());
             }
-        } else if xy.ends_with('M')
+        } else if exact
+            && xy.ends_with('M')
             && sub.starts_with('N')
             && in_index == on_disk
             && in_index.starts_with("100")
@@ -785,7 +788,7 @@ async fn without_case_twins(top: &str, mut changed: Vec<String>) -> Vec<String> 
         return changed;
     }
     let index = run_git(Some(top), &["ls-files", "-s", "-z"], DEFAULT_TIMEOUT).await;
-    let index = index.map(|out| out.stdout_lossy()).unwrap_or_default();
+    let index = index.map(|out| out.stdout).unwrap_or_default();
     let on_disk = |path: &str| std::fs::canonicalize(Path::new(top).join(path)).ok();
     let twins = |a: &str, b: &str| {
         a != b
@@ -793,8 +796,8 @@ async fn without_case_twins(top: &str, mut changed: Vec<String>) -> Vec<String> 
             && on_disk(a).is_some_and(|a| on_disk(b) == Some(a))
     };
     // `mode blob stage<TAB>path`.
-    let entries = index.split('\0').filter_map(|entry| {
-        let (about, path) = entry.split_once('\t')?;
+    let entries = index.split(|&b| b == 0).filter_map(|entry| {
+        let (about, path) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
         let blob = about.split(' ').nth(1)?;
         let twin = changed.iter().any(|c| twins(c, path));
         twin.then(|| (path.to_string(), blob.to_string()))
@@ -6874,7 +6877,8 @@ pub(crate) async fn finish_local_pr_merge(
             Some(_) => FinishStep::AfterReplay,
             None => FinishStep::BeforeCommit,
         };
-        refuse_unsaved_work(worktree_path, &MERGE_FINISH, before).await?;
+        let look = refuse_unsaved_work(worktree_path, &MERGE_FINISH, before);
+        holding_claim(&key, claim, CLAIM_RENEWAL_EVERY, look).await?;
         // The one HEAD the checks below, the replay's marker and the base move all use.
         let new_sha = match (strategy, &replayed) {
             (_, Some(head)) => head.clone(),
@@ -6943,7 +6947,8 @@ pub(crate) async fn finish_local_pr_merge(
                 head
             }
             _ => {
-                let run = commit_resolved_merge(worktree_path, message);
+                let squash_start = (strategy == "squash").then_some(start.as_str());
+                let run = commit_resolved_merge(worktree_path, message, squash_start);
                 holding_claim(&key, claim, CLAIM_RENEWAL_EVERY, run).await?;
                 worktree_head(worktree_path).await?
             }
@@ -6983,9 +6988,9 @@ pub(crate) async fn finish_local_pr_merge(
         if makes_merge {
             refuse_without_merge(worktree_path, &start, &new_sha, &MERGE_FINISH).await?;
         }
-        refuse_unsaved_work(worktree_path, &MERGE_FINISH, after).await?;
-        // Re-asserted here as an early refusal (the commit above renews the claim while it
-        // runs but acts on no answer, and the gates renew nothing), and again by the fence
+        let look = refuse_unsaved_work(worktree_path, &MERGE_FINISH, after);
+        holding_claim(&key, claim, CLAIM_RENEWAL_EVERY, look).await?;
+        // An early refusal, since the renewals above act on no answer. The fence asks again
         // right before base moves.
         let fence = claim.map(|(token, id)| ClaimFence {
             key: &key,
@@ -7078,15 +7083,15 @@ pub(crate) async fn finish_local_pr_merge(
     })
 }
 
-/// How often a finish renews its claim while it commits: exactly a third of the claim's
-/// limit (`FINISH_CLAIM_TTL`), so one missed renewal doesn't lapse it.
+/// How often a finish renews its claim while it commits or looks for unsaved work: exactly a
+/// third of the claim's limit (`FINISH_CLAIM_TTL`), so one missed renewal doesn't lapse it.
 const CLAIM_RENEWAL_EVERY: std::time::Duration = std::time::Duration::from_secs(40);
 
-/// Awaits `run`, a finish's commit, renewing `claim` (token, op id) at once and then every
-/// `every`, so the user's hooks can outlast its limit without another window removing the
-/// worktree under them. A renewal's answer stops nothing: the gates after the run read the
-/// claim again. One in flight as the run ends may still finish, and writes only while this
-/// token holds the claim.
+/// Awaits `run`, a finish's commit or its look for unsaved work, renewing `claim` (token, op
+/// id) at once and then every `every`, so the user's hooks and filters can outlast its limit
+/// without another window removing the worktree under them. A renewal's answer stops nothing:
+/// the gates after the run read the claim again. One in flight as the run ends may still
+/// finish, and writes only while this token holds the claim.
 async fn holding_claim<T>(
     key: &str,
     claim: Option<(&str, &str)>,
@@ -7658,7 +7663,15 @@ async fn merge_entry_is_done(repo_path: &str, op_id: &str) -> bool {
 
 /// Concludes a resolved merge (or squash) in a resolve worktree with a commit of the
 /// INDEX only (`commit -m`, never `-a`), so an edit left unstaged there never rides it.
-async fn commit_resolved_merge(worktree_path: &str, message: &str) -> AppResult<()> {
+///
+/// `squash_start` is the tip a squash began at: what is staged after its commit joins that
+/// commit, since a squash promises one. A merge's stands, and a commit on top of it is
+/// ordinary history.
+async fn commit_resolved_merge(
+    worktree_path: &str,
+    message: &str,
+    squash_start: Option<&str>,
+) -> AppResult<()> {
     // If the user committed the resolution by hand there is nothing left to commit.
     //
     // An unfinished MERGE always commits, even with nothing staged: an
@@ -7669,12 +7682,15 @@ async fn commit_resolved_merge(worktree_path: &str, message: &str) -> AppResult<
     // unchanged here and pinned by a test.
     if !nothing_left_to_commit(worktree_path).await {
         // Immune to `commit.cleanup`, which could strip `#` lines of a confirmed message.
-        let commit = run_git_raw(
-            Some(worktree_path),
-            &["commit", "--cleanup=whitespace", "-m", message],
-            WORKTREE_OP_TIMEOUT,
-        )
-        .await?;
+        let mut args = vec!["commit", "--cleanup=whitespace", "-m", message];
+        if let Some(start) = squash_start {
+            // A failed read is an error: a retry is free, a second commit on base is not.
+            if head_is_one_commit_on(worktree_path, start).await? {
+                // What was staged can take the commit back to the start's own files.
+                args.extend(["--amend", "--allow-empty"]);
+            }
+        }
+        let commit = run_git_raw(Some(worktree_path), &args, WORKTREE_OP_TIMEOUT).await?;
         if commit.code != 0 {
             // Both streams: a refusing `commit` can report on stdout with stderr EMPTY
             // (`a_refusing_commit_reports_on_stdout_with_stderr_empty`).
@@ -7685,6 +7701,16 @@ async fn commit_resolved_merge(worktree_path: &str, message: &str) -> AppResult<
         }
     }
     Ok(())
+}
+
+/// Whether HEAD's only parent is `start`, a full id. Through the shallow graft, as
+/// `commit --amend` reads them.
+async fn head_is_one_commit_on(worktree_path: &str, start: &str) -> AppResult<bool> {
+    let args = ["rev-list", "--no-walk", "--parents", "HEAD", "--"];
+    let out = run_git(Some(worktree_path), &args, DEFAULT_TIMEOUT).await?;
+    // HEAD's own id leads.
+    let line = out.stdout_lossy();
+    Ok(line.split_whitespace().skip(1).eq([start]))
 }
 
 /// The journal op kind of a local PR's conflict-resolving branch update.
@@ -8546,10 +8572,11 @@ pub(crate) async fn finish_local_pr_update(
             )));
         }
         refuse_ended_merge(worktree_path, &journal.pre_op_tip, &UPDATE_FINISH).await?;
-        refuse_unsaved_work(worktree_path, &UPDATE_FINISH, FinishStep::BeforeCommit).await?;
-        let subject = update_merge_subject(base, head);
-        let run = commit_resolved_merge(worktree_path, &subject);
         let claim = Some((token.as_str(), op_id));
+        let look = refuse_unsaved_work(worktree_path, &UPDATE_FINISH, FinishStep::BeforeCommit);
+        holding_claim(&journal.key, claim, CLAIM_RENEWAL_EVERY, look).await?;
+        let subject = update_merge_subject(base, head);
+        let run = commit_resolved_merge(worktree_path, &subject, None);
         holding_claim(&journal.key, claim, CLAIM_RENEWAL_EVERY, run).await?;
         let new_sha = worktree_head(worktree_path).await?;
         if new_sha == journal.pre_op_tip {
@@ -8564,7 +8591,8 @@ pub(crate) async fn finish_local_pr_update(
         }
         let start = &journal.pre_op_tip;
         refuse_without_merge(worktree_path, start, &new_sha, &UPDATE_FINISH).await?;
-        refuse_unsaved_work(worktree_path, &UPDATE_FINISH, FinishStep::AfterCommit).await?;
+        let look = refuse_unsaved_work(worktree_path, &UPDATE_FINISH, FinishStep::AfterCommit);
+        holding_claim(&journal.key, claim, CLAIM_RENEWAL_EVERY, look).await?;
         // Head at the result, or past it and holding it, is a finish that moved it and
         // then lost its reply. Read as the exact ref, so neither a case twin nor a
         // `refs/heads/…`-named branch answers for head.
@@ -8579,8 +8607,7 @@ pub(crate) async fn finish_local_pr_update(
         if !head_is_current {
             refuse_session_holder(repo_path, &stored_head, managed_base, session_paths).await?;
         }
-        // Re-asserted here as an early refusal (the commit above renews the claim while it
-        // runs but acts on no answer, and the gates renew nothing), and again by the fence
+        // An early refusal, since the renewals above act on no answer. The fence asks again
         // right before head moves.
         let fence = ClaimFence {
             key: &journal.key,
@@ -27809,7 +27836,8 @@ mod tests {
         }
         assert_eq!(moved, [23, 8], "floored and exempt budgets moved");
         // A new run beside listed ones, and a listed run gone.
-        let anchor = "        let commit = run_git_raw(\n            Some(worktree_path),";
+        let anchor =
+            "        let commit = run_git_raw(Some(worktree_path), &args, WORKTREE_OP_TIMEOUT)";
         let added = ops.replacen(
             anchor,
             &format!(
@@ -34139,6 +34167,14 @@ mod tests {
             nlf(git(at, &["show", &format!("{}:{file}", self.branch)]).await)
         }
 
+        /// The subjects the moved branch gained on its own line, newest first.
+        async fn landed_subjects(&self) -> Vec<String> {
+            let at = self.bare.as_ref().unwrap_or(&self.repo);
+            let range = format!("{}..{}", self.start, self.branch);
+            let log = git(at, &["log", "--first-parent", "--format=%s", &range]).await;
+            log.lines().map(str::to_string).collect()
+        }
+
         async fn finish(&self) -> AppResult<String> {
             let state = AppState::default();
             match (self.flow, &self.update) {
@@ -34271,7 +34307,8 @@ mod tests {
     }
 
     /// Work left unsaved by the commit's own hooks: unstaged by one that lets the commit
-    /// through, or a correction staged after it. Nothing moves, and the next press takes it.
+    /// through, or a correction staged after it. Nothing moves, and the next press takes it:
+    /// into a squash's one commit, on top of a merge's.
     /// A squash or rebase with nothing staged fails in git instead.
     #[tokio::test]
     async fn a_finish_refuses_unsaved_work_its_own_commit_left() {
@@ -34292,7 +34329,94 @@ mod tests {
             p.refuses_unsaved("committed", STAGE_THEM, "late.txt").await;
             p.lands().await;
             assert_eq!(p.landed("late.txt").await, "late\n", "{flow}");
+            let subjects = p.landed_subjects().await;
+            if flow == "squash" {
+                assert_eq!(subjects, ["m"]);
+            } else {
+                assert_eq!(subjects.len(), 2, "{flow}: {subjects:?}");
+                assert_eq!(subjects[0], subjects[1], "{flow}: under the same message");
+            }
         }
+    }
+
+    /// A squash whose `pre-commit` rewrites a resolved file without staging it lands as one
+    /// commit holding the rewritten file.
+    #[tokio::test]
+    async fn a_squash_finish_takes_a_hooks_rewrite_into_its_one_commit() {
+        let p = Paused::new("squash", "rewritten").await;
+        p.hook("pre-commit", "echo formatted > a.txt");
+        p.refuses_unsaved("staged", STAGE_THEM, "a.txt").await;
+        p.git(&["add", "a.txt"]).await;
+        p.lands().await;
+        assert_eq!(p.landed_subjects().await, ["m"]);
+        assert_eq!(p.landed("a.txt").await, "formatted\n");
+        assert_eq!(p.landed("b.txt").await, "added\n");
+    }
+
+    /// A squash whose `pre-commit` takes its only change back to base's own text still lands,
+    /// as one commit with base's files, unless a hook refuses that commit.
+    #[tokio::test]
+    async fn a_squash_finish_lands_one_empty_commit_when_a_hook_undid_its_change() {
+        let p = Paused::new("squash", "undone").await;
+        p.git(&["rm", "-q", "-f", "b.txt"]).await;
+        p.hook("pre-commit", &format!("git show {}:a.txt > a.txt", p.start));
+        p.refuses_unsaved("staged", STAGE_THEM, "a.txt").await;
+        p.git(&["add", "a.txt"]).await;
+        let head = rev(&p.wt, "HEAD").await;
+
+        p.hook("pre-commit", "echo 'hook says no' >&2\nexit 1");
+        match p.finish().await {
+            Err(AppError::Git { stderr, .. }) => {
+                assert!(stderr.contains("hook says no"), "{stderr}")
+            }
+            other => panic!("expected the hook's refusal, got {other:?}"),
+        }
+        p.assert_kept().await;
+        assert_eq!(rev(&p.wt, "HEAD").await, head);
+
+        p.unhook("pre-commit");
+        p.lands().await;
+        assert_eq!(p.landed_subjects().await, ["m"]);
+        let tree = |of: &str| format!("{of}^{{tree}}");
+        let landed = rev(&p.repo, &tree(&p.branch)).await;
+        assert_eq!(landed, rev(&p.repo, &tree(&p.start)).await);
+    }
+
+    /// What is staged on top of commits made by hand in a squash's checkout joins a single one,
+    /// under the squash's message, and never rewrites several.
+    #[tokio::test]
+    async fn a_squash_finish_adds_to_one_commit_made_by_hand_and_not_to_two() {
+        for (by_hand, landed) in [
+            (&["one"][..], &["m"][..]),
+            (&["one", "two"], &["m", "two", "one"]),
+        ] {
+            let p = Paused::new("squash", "by-hand").await;
+            for name in by_hand {
+                p.write("b.txt", &format!("{name}\n"));
+                p.git(&["add", "-A"]).await;
+                p.git(&["commit", "-q", "-m", name]).await;
+            }
+            p.write("late.txt", "late\n");
+            p.git(&["add", "-A"]).await;
+            p.lands().await;
+            assert_eq!(p.landed_subjects().await, landed);
+            assert_eq!(p.landed("a.txt").await, "resolved\n");
+            assert_eq!(p.landed("late.txt").await, "late\n");
+        }
+    }
+
+    /// A squash that can't read whether its commit is there commits nothing.
+    #[tokio::test]
+    async fn a_squash_finish_commits_nothing_over_parents_it_cant_read() {
+        use crate::git::runner::{expire_before_spawn, GIT_RUN_EXPIRY};
+        let p = Paused::new("squash", "unread-parents").await;
+        let run = commit_resolved_merge(&p.wt, "m", Some(&p.start));
+        let run = GIT_RUN_EXPIRY.scope(expire_before_spawn(&["rev-list"]), run);
+        let refused = run.await;
+        assert!(matches!(refused, Err(AppError::Timeout(_))), "{refused:?}");
+        assert_eq!(rev(&p.wt, "HEAD").await, p.start);
+        p.lands().await;
+        assert_eq!(p.landed_subjects().await, ["m"]);
     }
 
     /// A completed replay takes no more commits, so its refusal asks for the files to be undone,
@@ -34352,6 +34476,24 @@ mod tests {
         let (paths, staged_only) = unsaved_paths(&repo, false).await.unwrap();
         assert_eq!(paths, ["a.txt", "named.txt"]);
         assert!(!staged_only);
+    }
+
+    /// An edited file whose name isn't UTF-8 counts as changed, also while the file that name
+    /// decodes to holds what git has for it.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn unsaved_paths_never_reads_another_file_for_a_name_it_cant_spell() {
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, repo) = setup_repo("unsaved-undecodable").await;
+        let odd = dir.path().join(std::ffi::OsStr::from_bytes(b"w-\xff"));
+        std::fs::write(&odd, "one\n").unwrap();
+        std::fs::write(dir.path().join("w-\u{FFFD}"), "one\n").unwrap();
+        git(&repo, &["add", "-A"]).await;
+        git(&repo, &["commit", "-q", "-m", "two names"]).await;
+        assert_eq!(unsaved_paths(&repo, true).await.unwrap().0, [""; 0]);
+        std::fs::write(&odd, "edited\n").unwrap();
+        let unsaved = unsaved_paths(&repo, true).await.unwrap().0;
+        assert_eq!(unsaved, ["w-\u{FFFD}"]);
     }
 
     /// Always-modified files under names no line can carry count as changed, and the ones
@@ -42575,7 +42717,7 @@ mod tests {
         let watch = tokio::time::timeout(TEST_GIT_HANG_GUARD, watch);
         let every = std::time::Duration::from_millis(20);
         let claim = Some(("mine", op.as_str()));
-        let run = commit_resolved_merge(&wt, "m");
+        let run = commit_resolved_merge(&wt, "m", None);
         let (committed, watched) = tokio::join!(holding_claim(&repo, claim, every, run), watch);
         watched.expect("two renewals while the hook holds");
         committed.expect("the commit lands once its hook is let go");
@@ -42635,11 +42777,11 @@ mod tests {
         }
     }
 
-    /// Each finish's commit runs under the renewal of the claim it holds, on an interval
-    /// that is exactly a third of the claim's limit: a claim blocks up to three intervals and
-    /// lapses at three.
+    /// Each finish's commit and its looks for unsaved work run under the renewal of the claim it
+    /// holds, on an interval that is exactly a third of the claim's limit: a claim blocks up to
+    /// three intervals and lapses at three.
     #[tokio::test]
-    async fn every_finish_commit_renews_its_claim_at_a_third_of_the_limit() {
+    async fn every_long_finish_step_renews_its_claim_at_a_third_of_the_limit() {
         let (_dir, repo, _holder, _root, _base, _wt, op) =
             paused_local_merge("lpr-claim-interval").await;
         let taken = chrono::Utc::now();
@@ -42656,44 +42798,49 @@ mod tests {
                 "finish_local_pr_merge",
                 "holding_claim",
                 Some(3),
-                &["run", "run"],
+                &["look", "run", "run", "look"],
             ),
-            ("finish_local_pr_update", "holding_claim", Some(3), &["run"]),
+            (
+                "finish_local_pr_update",
+                "holding_claim",
+                Some(3),
+                &["look", "run", "look"],
+            ),
             (
                 "finish_local_pr_merge",
                 "holding_claim",
                 Some(0),
-                &["&key", "&key"],
+                &["&key"; 4],
             ),
             (
                 "finish_local_pr_merge",
                 "holding_claim",
                 Some(1),
-                &["claim", "claim"],
+                &["claim"; 4],
             ),
             (
                 "finish_local_pr_merge",
                 "holding_claim",
                 Some(2),
-                &["CLAIM_RENEWAL_EVERY", "CLAIM_RENEWAL_EVERY"],
+                &["CLAIM_RENEWAL_EVERY"; 4],
             ),
             (
                 "finish_local_pr_update",
                 "holding_claim",
                 Some(0),
-                &["&journal.key"],
+                &["&journal.key"; 3],
             ),
             (
                 "finish_local_pr_update",
                 "holding_claim",
                 Some(1),
-                &["claim"],
+                &["claim"; 3],
             ),
             (
                 "finish_local_pr_update",
                 "holding_claim",
                 Some(2),
-                &["CLAIM_RENEWAL_EVERY"],
+                &["CLAIM_RENEWAL_EVERY"; 3],
             ),
         ];
         let ops = production_half(include_str!("ops.rs"));
@@ -42711,44 +42858,77 @@ mod tests {
         assert_eq!(
             violations(&unrenewed),
             vec![
-                "finish_local_pr_update: `holding_claim` budgets [], expected [run]",
-                "finish_local_pr_update: `holding_claim` budgets [], expected [&journal.key]",
-                "finish_local_pr_update: `holding_claim` budgets [], expected [claim]",
-                "finish_local_pr_update: `holding_claim` budgets [], expected \
-                 [CLAIM_RENEWAL_EVERY]"
+                "finish_local_pr_update: `holding_claim` budgets [look, look], expected \
+                 [look, run, look]",
+                "finish_local_pr_update: `holding_claim` budgets [&journal.key, &journal.key], \
+                 expected [&journal.key, &journal.key, &journal.key]",
+                "finish_local_pr_update: `holding_claim` budgets [claim, claim], expected \
+                 [claim, claim, claim]",
+                "finish_local_pr_update: `holding_claim` budgets [CLAIM_RENEWAL_EVERY, \
+                 CLAIM_RENEWAL_EVERY], expected [CLAIM_RENEWAL_EVERY, CLAIM_RENEWAL_EVERY, \
+                 CLAIM_RENEWAL_EVERY]"
             ]
         );
+        // Each look for unsaved work without its claim, one at a time.
+        for (call, unheld) in [
+            (
+                "holding_claim(&key, claim, CLAIM_RENEWAL_EVERY, look).await?",
+                [
+                    "finish_local_pr_merge: `holding_claim` budgets [run, run, look], expected \
+                     [look, run, run, look]",
+                    "finish_local_pr_merge: `holding_claim` budgets [look, run, run], expected \
+                     [look, run, run, look]",
+                ],
+            ),
+            (
+                "holding_claim(&journal.key, claim, CLAIM_RENEWAL_EVERY, look).await?",
+                [
+                    "finish_local_pr_update: `holding_claim` budgets [run, look], expected \
+                     [look, run, look]",
+                    "finish_local_pr_update: `holding_claim` budgets [look, run], expected \
+                     [look, run, look]",
+                ],
+            ),
+        ] {
+            let sites: Vec<usize> = fns.match_indices(call).map(|(at, _)| at).collect();
+            assert_eq!(sites.len(), 2, "{call}");
+            for (at, first) in sites.into_iter().zip(unheld) {
+                let bare = crate::source_scan::spliced(&fns, at..at + call.len(), "look.await?");
+                assert_eq!(violations(&bare)[0], first);
+            }
+        }
         for (call, unclaimed, expected) in [
             (
                 "claim, CLAIM_RENEWAL_EVERY, run)",
                 "claim, CLAIM_RENEWAL_EVERY, other)",
-                "finish_local_pr_merge: `holding_claim` budgets [other, run], expected \
-                 [run, run]",
+                "finish_local_pr_merge: `holding_claim` budgets [look, other, run, look], \
+                 expected [look, run, run, look]",
             ),
             (
                 "holding_claim(&key, claim,",
                 "holding_claim(&key, None,",
-                "finish_local_pr_merge: `holding_claim` budgets [None, claim], expected \
-                 [claim, claim]",
+                "finish_local_pr_merge: `holding_claim` budgets [None, claim, claim, claim], \
+                 expected [claim, claim, claim, claim]",
             ),
             (
                 "holding_claim(&journal.key, claim,",
                 "holding_claim(&journal.key, None,",
-                "finish_local_pr_update: `holding_claim` budgets [None], expected [claim]",
+                "finish_local_pr_update: `holding_claim` budgets [None, claim, claim], \
+                 expected [claim, claim, claim]",
             ),
         ] {
             let bare = fns.replacen(call, unclaimed, 1);
             assert_eq!(violations(&bare), vec![expected]);
         }
-        let second = "holding_claim(&key,";
-        let at = fns.rfind(second).expect("the merge's second call");
+        let last = "holding_claim(&key,";
+        let at = fns.rfind(last).expect("the merge's last call");
         let wrong_key =
-            crate::source_scan::spliced(&fns, at..at + second.len(), "holding_claim(&repo_path,");
+            crate::source_scan::spliced(&fns, at..at + last.len(), "holding_claim(&repo_path,");
         assert_eq!(
             violations(&wrong_key),
             vec![
-                "finish_local_pr_merge: `holding_claim` budgets [&key, &repo_path], expected \
-                 [&key, &key]"
+                "finish_local_pr_merge: `holding_claim` budgets [&key, &key, &key, &repo_path], \
+                 expected [&key, &key, &key, &key]"
             ]
         );
 

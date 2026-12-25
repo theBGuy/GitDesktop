@@ -1,25 +1,40 @@
 // Continue on a cherry-pick with nothing staged: the banner asks before the pick
-// is skipped, and a yes covers exactly the pick that was asked about.
+// is skipped, and a yes covers exactly the pick that was asked about. A run holds
+// and reports for its own repository, also after the user left it.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
 import { toast } from "sonner";
-import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { ConfirmDialogHost } from "@/components/confirm-dialog-host";
 import { ConflictBanner } from "@/features/repository/ConflictBanner";
-import { gitOpContinue, gitOpState, gitStashCount } from "@/lib/git/api";
+import {
+  gitOpAbort,
+  gitOpContinue,
+  gitOpState,
+  gitStashCount,
+} from "@/lib/git/api";
 import type { OpContinueOutcome, RepoOp } from "@/lib/git/types";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
+import { toastError, toastErrorWithNote } from "@/lib/toast";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitOpAbort: vi.fn(),
   gitOpContinue: vi.fn(),
   gitOpState: vi.fn(),
   gitStashCount: vi.fn(),
@@ -27,6 +42,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
   toastError: vi.fn(),
+  toastErrorWithNote: vi.fn(),
 }));
 // The banner's AI action reads the provider's key; it is out of this suite.
 vi.mock("@/lib/settings/queries", async (importOriginal) => ({
@@ -56,7 +72,9 @@ let warning: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
   vi.mocked(gitOpContinue).mockReset();
+  vi.mocked(gitOpAbort).mockReset();
   vi.mocked(toastError).mockClear();
+  vi.mocked(toastErrorWithNote).mockClear();
   info = vi.spyOn(toast, "info");
   success = vi.spyOn(toast, "success");
   warning = vi.spyOn(toast, "warning");
@@ -105,7 +123,8 @@ function Harness({ repo }: { repo: string }) {
   );
 }
 
-async function renderBanner(op: RepoOp = "cherry-pick") {
+/** The banner on a paused operation, nothing pressed yet. */
+async function renderIdle(op: RepoOp = "cherry-pick") {
   opIs(op);
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -119,7 +138,7 @@ async function renderBanner(op: RepoOp = "cherry-pick") {
   const { rerender } = render(tree(REPO));
   const label = op === "merge" ? "Finish merge" : "Continue cherry-pick";
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: label }));
+  await screen.findByRole("button", { name: label });
   return {
     user,
     // Reached behind the open prompt too, which hides the page from roles.
@@ -129,6 +148,13 @@ async function renderBanner(op: RepoOp = "cherry-pick") {
       rerender(tree(repo));
     },
   };
+}
+
+/** {@link renderIdle} with Continue pressed. */
+async function renderBanner(op: RepoOp = "cherry-pick") {
+  const banner = await renderIdle(op);
+  await banner.user.click(banner.button() as HTMLElement);
+  return banner;
 }
 
 const prompt = () => screen.findByRole("dialog");
@@ -312,17 +338,27 @@ it("a repository switch while the prompt is up skips nothing", async () => {
   );
 });
 
-/** A Continue whose answer is still out. */
-async function renderWaiting() {
+/** Queues a Continue whose answer stays out until one of these is called. */
+function heldContinue() {
   let answer!: (o: OpContinueOutcome) => void;
+  let fail!: (e: unknown) => void;
   vi.mocked(gitOpContinue).mockImplementationOnce(
-    () => new Promise((resolve) => (answer = resolve)),
+    () =>
+      new Promise((resolve, reject) => {
+        answer = resolve;
+        fail = reject;
+      }),
   );
-  const banner = await renderBanner();
   return {
-    ...banner,
     answer: (o: OpContinueOutcome) => act(async () => answer(o)),
+    fail: (e: unknown) => act(async () => fail(e)),
   };
+}
+
+/** A Continue whose answer is still out. */
+async function renderWaiting(op?: RepoOp) {
+  const run = heldContinue();
+  return { ...(await renderBanner(op)), ...run };
 }
 
 it.each<[string, OpContinueOutcome]>([
@@ -423,4 +459,222 @@ it("a failed skip shows its error and leaves the pick paused", async () => {
   expect(info).not.toHaveBeenCalled();
   await promptGone();
   await waitFor(() => expect(button()).toHaveFocus());
+});
+
+const abortButton = () => screen.getByText("Abort").closest("button");
+
+/** Waits until Abort and Continue are both held, or both free. */
+const heldButtons = (held: boolean) =>
+  waitFor(() => {
+    for (const label of ["Abort", "Continue cherry-pick"])
+      expect(
+        screen
+          .getByText(label)
+          .closest("button")
+          ?.getAttribute("aria-disabled") === "true",
+      ).toBe(held);
+  });
+
+it("a Continue holds only its own repository, there and back", async () => {
+  const { user, button, show, answer } = await renderWaiting();
+  await heldButtons(true);
+  show(REPO_B);
+  await heldButtons(false);
+  expect(button()?.querySelector("svg")).toBeNull();
+  const inB = heldContinue();
+  await user.click(button() as HTMLElement);
+  expect(vi.mocked(gitOpContinue).mock.calls.map((c) => c[0])).toEqual([
+    REPO,
+    REPO_B,
+  ]);
+  await inB.answer({ kind: "completed" });
+  expect(success.mock.calls).toEqual([["Cherry-picking continued"]]);
+  await heldButtons(false);
+  show(REPO);
+  await heldButtons(true);
+  expect(button()?.querySelector("svg")).not.toBeNull();
+  await answer({ kind: "completed" });
+  await heldButtons(false);
+  expect(button()?.querySelector("svg")).toBeNull();
+});
+
+it("a second press made before the first one rendered sends nothing", async () => {
+  heldContinue();
+  const { button } = await renderIdle();
+  act(() => {
+    button()?.click();
+    button()?.click();
+  });
+  await heldButtons(true);
+  expect(gitOpContinue).toHaveBeenCalledTimes(1);
+});
+
+it.each<[string, RepoOp, OpContinueOutcome, string]>([
+  [
+    "cherry-pick",
+    "cherry-pick",
+    { kind: "completed" },
+    "Cherry-picking continued in repo-a",
+  ],
+  ["merge", "merge", { kind: "completed" }, "Merge completed in repo-a"],
+  [
+    "skip",
+    "cherry-pick",
+    { kind: "skipped" },
+    "Commit skipped in repo-a — your resolution left nothing to commit.",
+  ],
+])(
+  "a %s that lands after the switch names its repository",
+  async (_name, op, outcome, line) => {
+    const { show, answer } = await renderWaiting(op);
+    show(REPO_B);
+    await answer(outcome);
+    expect([...success.mock.calls, ...info.mock.calls]).toEqual([[line]]);
+  },
+);
+
+it("an agreed skip that lands after the switch names its repository", async () => {
+  answers(ask(PICK, "a.txt"));
+  const { user, show } = await renderBanner();
+  await prompt();
+  const { answer } = heldContinue();
+  await user.click(screen.getByRole("button", { name: "Skip cherry-pick" }));
+  await promptGone();
+  show(REPO_B);
+  await answer({ kind: "skipped" });
+  expect(info.mock.calls).toEqual([
+    ["Commit skipped in repo-a. Your uncommitted changes are untouched."],
+  ]);
+});
+
+it("a Continue that fails after the switch names its repository", async () => {
+  const error = { kind: "command", message: "boom" };
+  const { show, fail } = await renderWaiting();
+  show(REPO_B);
+  await fail(error);
+  expect(vi.mocked(toastErrorWithNote).mock.calls).toEqual([
+    [error, "In repo-a"],
+  ]);
+  expect(toastError).not.toHaveBeenCalled();
+});
+
+it("a failure in the repository left keeps the focus landing of the one on screen", async () => {
+  const { user, button, show, fail } = await renderWaiting();
+  show(REPO_B);
+  await heldButtons(false);
+  const inB = heldContinue();
+  await user.click(button() as HTMLElement);
+  await fail({ kind: "command", message: "boom" });
+  opIs(null);
+  await inB.answer({ kind: "completed" });
+  await waitFor(() =>
+    expect(screen.queryByText("Continue cherry-pick")).toBeNull(),
+  );
+  await waitFor(() => expect(screen.getByTestId("landing")).toHaveFocus());
+});
+
+it("a failure in the repository left spares a claim whose own Continue has settled", async () => {
+  const { user, button, show, fail } = await renderWaiting();
+  show(REPO_B);
+  await heldButtons(false);
+  answers({ kind: "completed" });
+  // The re-read after B's Continue is slow, so B's strip is still up when A fails.
+  let settle!: () => void;
+  const slow = new Promise<void>((resolve) => (settle = resolve));
+  const before = await gitOpState(REPO_B);
+  vi.mocked(gitOpState).mockImplementation(async () => {
+    await slow;
+    return { ...before, cherryPicking: false };
+  });
+  await user.click(button() as HTMLElement);
+  await waitFor(() => expect(success).toHaveBeenCalledTimes(1));
+  await fail({ kind: "command", message: "boom" });
+  expect(button()).toBeInTheDocument();
+  await act(async () => settle());
+  await waitFor(() =>
+    expect(screen.queryByText("Continue cherry-pick")).toBeNull(),
+  );
+  await waitFor(() => expect(screen.getByTestId("landing")).toHaveFocus());
+});
+
+describe("an Abort still running when the user leaves", () => {
+  async function leaveMidAbort() {
+    let settle!: () => void;
+    let fail!: (e: unknown) => void;
+    vi.mocked(gitOpAbort).mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          settle = resolve;
+          fail = reject;
+        }),
+    );
+    const banner = await renderIdle();
+    await banner.user.click(abortButton() as HTMLElement);
+    await prompt();
+    await banner.user.click(
+      screen.getByRole("button", { name: "Abort cherry-pick" }),
+    );
+    expect(gitOpAbort).toHaveBeenCalledExactlyOnceWith(REPO, "cherry-pick");
+    banner.show(REPO_B);
+    await promptGone();
+    await heldButtons(false);
+    return {
+      ...banner,
+      settle: () => act(async () => settle()),
+      fail: (e: unknown) => act(async () => fail(e)),
+    };
+  }
+
+  it("leaves the next repository's open dialog open", async () => {
+    const { user, settle } = await leaveMidAbort();
+    await user.click(abortButton() as HTMLElement);
+    await prompt();
+    await settle();
+    expect(success.mock.calls).toEqual([["Aborted the cherry-pick in repo-a"]]);
+    // Outlasts the dialog's own exit, which removes it a few frames late.
+    await act(() => new Promise((r) => setTimeout(r, 100)));
+    expect(screen.getByRole("dialog")).toHaveAccessibleName(
+      "Abort the cherry-pick?",
+    );
+    expect(
+      screen.getByRole("button", { name: "Abort cherry-pick" }),
+    ).toBeEnabled();
+  });
+
+  it("ignores a second Abort press made before the first one rendered", async () => {
+    vi.mocked(gitOpAbort).mockReturnValue(new Promise(() => undefined));
+    const { user } = await renderIdle();
+    await user.click(abortButton() as HTMLElement);
+    await prompt();
+    const confirm = screen.getByRole("button", { name: "Abort cherry-pick" });
+    act(() => {
+      confirm.click();
+      confirm.click();
+    });
+    await waitFor(() => expect(confirm).toBeDisabled());
+    expect(gitOpAbort).toHaveBeenCalledTimes(1);
+  });
+
+  it("still holds its own repository on the way back", async () => {
+    const { show, settle } = await leaveMidAbort();
+    show(REPO);
+    await prompt();
+    const confirm = screen.getByRole("button", { name: /Abort cherry-pick/ });
+    expect(confirm).toBeDisabled();
+    expect(confirm.querySelector("svg")).not.toBeNull();
+    await heldButtons(true);
+    await settle();
+    await promptGone();
+    expect(success.mock.calls).toEqual([["Aborted the cherry-pick"]]);
+    await heldButtons(false);
+  });
+
+  it("names its repository when it fails", async () => {
+    const error = { kind: "command", message: "boom" };
+    const { fail } = await leaveMidAbort();
+    await fail(error);
+    expect(vi.mocked(toastErrorWithNote).mock.calls).toEqual([
+      [error, "In repo-a"],
+    ]);
+  });
 });

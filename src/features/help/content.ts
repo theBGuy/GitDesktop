@@ -1166,9 +1166,9 @@ loaded list.
   it (or a multi-selection) onto another branch and switch to it. A single commit that
   conflicts pauses on the destination branch so you can resolve it and continue; a
   multi-commit batch rolls back automatically on any failure. Unstaged changes that Git
-  shows in tracked files go to **Stashes** first; if the rollback can't finish, the
-  error says what to do. A multi-commit cherry-pick that includes a merge is
-  disabled — select the merge on its own to choose its mainline.
+  shows in tracked files at that point go to **Stashes** before the rollback; if it
+  can't finish, the error says what to do. A multi-commit cherry-pick that includes a
+  merge is disabled — select the merge on its own to choose its mainline.
 - **Reset** the current branch to a commit — a **mixed reset**, so the changes from later
   commits return to your working tree as uncommitted changes. If HEAD moves while the
   dialog is open, or another Git process commits or switches branches before the reset

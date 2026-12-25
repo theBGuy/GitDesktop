@@ -1854,6 +1854,7 @@ describe("LocalPrView: the merge dialog", () => {
       await waitFor(() =>
         expect(toast.success).toHaveBeenCalledWith(
           "feat is already part of main, so no commit was written. This pull request is marked merged.",
+          { description: undefined },
         ),
       );
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -1961,6 +1962,88 @@ describe("LocalPrView: the merge dialog", () => {
     );
     expect(toast.success).not.toHaveBeenCalled();
     expect(toastError).not.toHaveBeenCalled();
+  });
+
+  describe("once the user left the repository", () => {
+    const refused = new Error("refused");
+    const unwritten = new Error("store locked");
+    const KEPT =
+      "This pull request is no longer open, and the paused merge couldn't be discarded, so it is still there.";
+
+    it.each<
+      [
+        string,
+        LocalPrMergeOutcome | Error,
+        { write?: Error; closed?: boolean; discard?: Error },
+        unknown[],
+      ]
+    >([
+      ["landed", MERGED, {}, ["Merged feat into main in repo"]],
+      [
+        "had nothing to write",
+        ALREADY,
+        {},
+        [
+          "feat is already part of main, so no commit was written. This pull request is marked merged.",
+          { description: "In repo" },
+        ],
+      ],
+      [
+        "landed without its record",
+        MERGED,
+        { write: unwritten },
+        [unwritten, `In repo · ${MERGE_LANDED_UNRECORDED_NOTE}`],
+      ],
+      [
+        "paused",
+        PAUSED,
+        {},
+        ["Merge in repo has conflicts — resolve them to finish"],
+      ],
+      [
+        "found the record closed",
+        PAUSED,
+        { closed: true },
+        [
+          expect.objectContaining({
+            message:
+              "This pull request is no longer open, so the paused merge was discarded.",
+          }),
+          "In repo",
+        ],
+      ],
+      [
+        "couldn't discard a refused one",
+        PAUSED,
+        { closed: true, discard: refused },
+        [refused, `In repo · ${KEPT}`],
+      ],
+      ["failed", refused, {}, [refused, "In repo"]],
+    ])("a merge that %s names it", async (_name, answer, how, want) => {
+      const user = userEvent.setup();
+      vi.mocked(listLocalPrs).mockImplementation(async () => records);
+      const run = deferred<LocalPrMergeOutcome>();
+      vi.mocked(gitMergeLocalPr).mockReturnValue(run.promise);
+      if (how.discard)
+        vi.mocked(gitAbortLocalPrMerge).mockRejectedValue(how.discard);
+      else vi.mocked(gitAbortLocalPrMerge).mockResolvedValue(DISCARDED);
+      records = [makePr({ approved: true })];
+      renderView();
+      await openDialog(user);
+      await user.click(await mergeConfirm());
+      await waitFor(() => expect(gitMergeLocalPr).toHaveBeenCalledTimes(1));
+      if (how.write) vi.mocked(updateLocalPr).mockRejectedValue(how.write);
+      if (how.closed) records = [makePr({ approved: true, status: "closed" })];
+      act(() => useUiStore.setState({ repoPath: OTHER_REPO }));
+      await act(async () =>
+        answer instanceof Error ? run.reject(answer) : run.resolve(answer),
+      );
+      const raised = () =>
+        [toast.success, toast.warning, toastError, toastErrorWithNote].flatMap(
+          (spy) => vi.mocked(spy).mock.calls as unknown[][],
+        );
+      await waitFor(() => expect(raised()).toEqual([want]));
+    });
   });
 
   it("a landed merge's record write holds Close with its saving reason", async () => {

@@ -42,6 +42,7 @@ import {
   useCherryPick,
   useCherryPickOnto,
   useCommitParents,
+  useCommitPickRunning,
   useDeleteLocalTag,
   useDeleteTagOnOrigin,
   usePendingRepoWrites,
@@ -55,7 +56,12 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
-import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
+import { toastErrorFrom } from "@/lib/origin-toast";
+import {
+  landedIn,
+  originNoteFor,
+  refuseIfSwitched,
+} from "@/lib/stores/notifications";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { isAppError } from "@/lib/tauri/invoke";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
@@ -496,23 +502,24 @@ export function CherryPickOntoDialog({
       if (isAppError(e) && e.kind === "conflict") {
         toastErrorWithNote(
           e,
-          `You're now on ${target} — resolve the conflicts there, then continue the cherry-pick.`,
+          `You're now on ${target}${landedIn(startedIn).away} — resolve the conflicts there, then continue the cherry-pick.`,
         );
       } else {
-        onError(e);
+        toastErrorFrom(startedIn, e);
       }
       if (stillOpen()) close();
       return;
     }
     const { applied, skipped } = result;
+    const { away } = landedIn(startedIn);
     if (applied === 0) {
       toast.info(
-        `Nothing to copy onto ${target} — those changes are already there.`,
+        `Nothing to copy onto ${target}${away} — those changes are already there.`,
       );
     } else {
       const note = skipped > 0 ? ` (${skipped} already present)` : "";
       toast.success(
-        `Copied ${applied} commit${applied === 1 ? "" : "s"} onto ${target}${note}`,
+        `Copied ${applied} commit${applied === 1 ? "" : "s"} onto ${target}${away}${note}`,
       );
     }
     // Another repo's dialog and selection are never this pick's to clear (a
@@ -636,7 +643,7 @@ export function MergeParentDialog({
 }) {
   const revertCommit = useRevertCommit(repoPath);
   const cherryPick = useCherryPick(repoPath);
-  const pending = revertCommit.isPending || cherryPick.isPending;
+  const pending = useCommitPickRunning(repoPath);
   const shown = useRetained(target);
   const shownIn = useRetained(openedIn);
   const choice = useMainlineChoice(
@@ -682,12 +689,14 @@ export function MergeParentDialog({
       if (op === "revert") {
         await revertCommit.mutateAsync({ hash, mainline });
       } else if (await cherryPick.mutateAsync({ hash, mainline })) {
-        toast.success(`Cherry-picked ${hash.slice(0, 7)}`);
+        toast.success(
+          `Cherry-picked ${hash.slice(0, 7)}${landedIn(startedIn).away}`,
+        );
       } else {
-        toast.info(alreadyApplied);
+        toast.info(alreadyApplied, { description: originNoteFor(startedIn) });
       }
     } catch (e) {
-      onError(e);
+      toastErrorFrom(startedIn, e);
       closeIfStillOpen();
       return;
     }

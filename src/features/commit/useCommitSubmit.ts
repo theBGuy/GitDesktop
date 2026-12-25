@@ -21,10 +21,10 @@ import {
 } from "@/lib/git/queries";
 import type { AmendRace, ChangeKind, FileEntry } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useAiConfigured, useAiEnabled } from "@/lib/settings/queries";
-import { originNoteFor } from "@/lib/stores/notifications";
+import { landedIn, originNoteFor } from "@/lib/stores/notifications";
 import { commitDraftKey, isEmptyDraft, useUiStore } from "@/lib/stores/ui";
-import { toastError, toastErrorWithNote } from "@/lib/toast";
 import { useGenerateCommitMessage } from "./useGenerateCommitMessage";
 
 /** Points the live commit fields at `branchName`'s saved draft. While a remote
@@ -378,10 +378,12 @@ export function useCommitSubmit(
       // A raced amend still landed, so it closes and clears like any other; only the
       // report differs, a warning since the commit itself succeeded.
       if (result.raced) {
-        toast.warning(racedAmendMessage(result.raced, expectedHead));
+        toast.warning(racedAmendMessage(result.raced, expectedHead), {
+          description: originNoteFor(repoPath),
+        });
       } else {
         toast.success(
-          `${wasAmending ? "Amended" : "Committed"} ${result.hash.slice(0, 7)}`,
+          `${wasAmending ? "Amended" : "Committed"} ${result.hash.slice(0, 7)}${landedIn(repoPath).away}`,
         );
       }
       // Amending rewrites an existing commit; only new commits fire
@@ -412,9 +414,7 @@ export function useCommitSubmit(
           restore();
         });
       } else restore();
-      const originNote = originNoteFor(repoPath);
-      if (originNote) toastErrorWithNote(e, originNote);
-      else toastError(e);
+      toastErrorFrom(repoPath, e);
       // A failed commit doesn't refresh status, so a moved HEAD would otherwise
       // stay unheld until the next poll.
       void queryClient.invalidateQueries({

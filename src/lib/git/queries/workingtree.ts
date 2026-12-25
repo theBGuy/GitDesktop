@@ -1,5 +1,6 @@
 import {
   type MutationCache,
+  type MutationKey,
   type QueryClient,
   queryOptions,
   type UseQueryResult,
@@ -159,8 +160,45 @@ export function useOpState(repo: string) {
   return useQuery(opStateOptions(repo));
 }
 
+const repoOpKey = (repo: string) => ["repo-op", repo] as const;
+
+const repoOpFilter = (repo: string) =>
+  ({ mutationKey: repoOpKey(repo), status: "pending" }) as const;
+
+export type RunningRepoOp = "abort" | "continue";
+
+const runningKind = (
+  runs: { options: { mutationKey?: MutationKey } }[],
+): RunningRepoOp | null => {
+  const kind = runs[0]?.options.mutationKey?.[2];
+  return kind === "abort" || kind === "continue" ? kind : null;
+};
+
+/** Whether an Abort or a Continue runs in `repo`. Read from the mutation cache,
+ *  never an observer: that one goes idle once the user leaves the repository,
+ *  and coming back must find the buttons held. */
+export function useRepoOpRunning(repo: string): RunningRepoOp | null {
+  const select = useCallback(
+    (cache: MutationCache) => runningKind(cache.findAll(repoOpFilter(repo))),
+    [repo],
+  );
+  return useMutationCacheSnapshot(select, null);
+}
+
+/** {@link useRepoOpRunning} at a press, whose handler can come from an older
+ *  render. */
+export function repoOpRunningNow(
+  queryClient: QueryClient,
+  repo: string,
+): RunningRepoOp | null {
+  return runningKind(
+    queryClient.getMutationCache().findAll(repoOpFilter(repo)),
+  );
+}
+
 export function useOpAbort(repo: string) {
   return useRepoMutation(repo, (op: RepoOp) => api.gitOpAbort(repo, op), {
+    identity: [...repoOpKey(repo), "abort"],
     // Local git write — never park it offline.
     networkMode: "always",
   });
@@ -172,6 +210,7 @@ export function useOpContinue(repo: string) {
     (args: { op: RepoOp; skipPick?: string }) =>
       api.gitOpContinue(repo, args.op, args.skipPick),
     {
+      identity: [...repoOpKey(repo), "continue"],
       // Local git write — never park it offline.
       networkMode: "always",
     },

@@ -32,11 +32,12 @@ import {
 import type { FileEntry, RemoteLens } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { refuseWhileOffline, useOfflineHold } from "@/lib/offline-writes";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useAiEnabled, useReviewConfigured } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
+import { landedIn } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
 const baseName = (path: string) => path.split("/").pop() || path;
@@ -190,16 +191,21 @@ export function ResolveRemotePrView({
         worktreeId,
       });
       if (outcome.status === "pushed") {
-        toast.success(`Conflicts resolved — pushed ${head}`);
+        toast.success(
+          `Conflicts resolved${landedIn(repoPath).away} — pushed ${head}`,
+        );
         onDone();
         return;
       }
       // Unreachable by contract: finish either pushes or errors — it never hands
       // back conflicts (that shape belongs to the local sibling's rebase path).
       // Surfaced rather than swallowed, so a contract drift can't pass silently.
-      toastError(new Error("The resolve finished with an unexpected result."));
+      toastErrorFrom(
+        repoPath,
+        new Error("The resolve finished with an unexpected result."),
+      );
     } catch (e) {
-      toastError(e);
+      toastErrorFrom(repoPath, e);
     }
   }
 
@@ -208,10 +214,10 @@ export function ResolveRemotePrView({
     retireWalk(worktreePath);
     try {
       await abort.mutateAsync({ worktreePath });
-      toast.success("Resolution discarded");
+      toast.success(`Resolution discarded${landedIn(repoPath).away}`);
       onDone();
     } catch (e) {
-      toastError(e);
+      toastErrorFrom(repoPath, e);
     }
   }
 

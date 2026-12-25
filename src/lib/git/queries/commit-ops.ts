@@ -1,8 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
+import { type MutationCache, useQuery } from "@tanstack/react-query";
+import { useCallback } from "react";
 import * as api from "../api";
 import type { CommitDate, RewriteStep } from "../types";
 import { repoKeys } from "./core";
-import { useRepoMutation } from "./internal";
+import { useMutationCacheSnapshot, useRepoMutation } from "./internal";
 
 /** Moves the CURRENT branch to `hash` and keeps the working tree (mixed). The
  *  backend refuses unless HEAD is still `expectedHead` on `expectedBranch`, the
@@ -74,11 +75,27 @@ export interface CommitPickArgs {
   mainline?: number;
 }
 
+const commitPickKey = (repo: string) => ["commit-pick", repo] as const;
+
+/** Whether a revert or a cherry-pick onto the current branch runs in `repo`. Read
+ *  from the mutation cache: an observer goes idle once the user leaves the
+ *  repository, and coming back must find the hold. */
+export function useCommitPickRunning(repo: string): boolean {
+  const select = useCallback(
+    (cache: MutationCache) =>
+      cache.findAll({ mutationKey: commitPickKey(repo), status: "pending" })
+        .length > 0,
+    [repo],
+  );
+  return useMutationCacheSnapshot(select, false);
+}
+
 export function useRevertCommit(repo: string) {
   return useRepoMutation(
     repo,
     (args: CommitPickArgs) => api.gitRevert(repo, args.hash, args.mainline),
     {
+      identity: [...commitPickKey(repo), "revert"],
       // Local history write — never park it offline.
       networkMode: "always",
     },
@@ -90,6 +107,7 @@ export function useCherryPick(repo: string) {
     repo,
     (args: CommitPickArgs) => api.gitCherryPick(repo, args.hash, args.mainline),
     {
+      identity: [...commitPickKey(repo), "cherry-pick"],
       // Local history write — never park it offline.
       networkMode: "always",
     },
@@ -143,6 +161,7 @@ export function useCherryPickOnto(repo: string) {
         args.mainline,
       ),
     {
+      identity: ["cherry-pick-onto", repo],
       // Local history write — never park it offline.
       networkMode: "always",
     },

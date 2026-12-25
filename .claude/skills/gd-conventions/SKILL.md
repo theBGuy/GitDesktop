@@ -594,6 +594,9 @@ chords).
 - Caught errors surface via `toastError` (`src/lib/toast.ts`), or `errorMessage`
   (`src/lib/tauri/invoke.ts`) where a toast is wrong (a terminal buffer) — never
   `String(e)`: `invoke` rejects a PLAIN AppError, stringified "[object Object]".
+  A run the user may have left behind in another repository fails through
+  `toastErrorFrom` (`src/lib/origin-toast.ts`), which names that repository; its
+  success line appends `landedIn(repo).away`.
 - External links open through `openExternalUrl`
   (`src/lib/open-external-url.ts`), never the opener plugin directly. A link
   that can't be opened raises the shared failure toast (`toastOpenLinkFailed`
@@ -3348,20 +3351,21 @@ one grep away on the named symbol. Grows via Conventions-sync.
   their gates and commit and again immediately before the branch moves, and
   both of those gate the move: `LostOrUnknown` stops with the branch unmoved,
   and so does `Closed` unless the branch already holds the commit, when the
-  finish carries on as landed. Both finishes also renew the claim as their
-  commit starts and every 40 s while it runs (`holding_claim`), so a slow hook
-  doesn't lapse it; those answers gate nothing. The merge finish renews once
-  more before it removes its worktree and does not act on the answer (the base
-  already moved). The update finish settles done first and removes its worktree
-  with no renewal. The merge abort renews before its removal and that
-  renewal gates it: `LostOrUnknown` releases the claim and refuses with
-  nothing removed, and `Closed` goes on unclaimed. The update discard, the
-  abandoned-entry sweep and a merge finish or abort that holds no claim
-  close through the conditional close (`oplog::close_unfinished` /
-  `finish_if_unfinished`), which refuses over a live claim. The claim is a
-  lease (`FINISH_CLAIM_TTL`, 120 s): a liveness bound, not mutual exclusion.
-  While holders keep running, two windows or processes never both move a
-  branch for one entry, and a crashed holder blocks for at most the limit.
+  finish carries on as landed. Both finishes also renew the claim (at once,
+  then every 40 s, `holding_claim`) while their commit runs and while they look
+  for unsaved work, so neither a slow hook nor a slow filter lapses it; those
+  answers gate nothing. The merge finish renews once more before it removes its
+  worktree and does not act on the answer (the base already moved). The update
+  finish settles done first and removes its worktree with no renewal. The merge
+  abort renews before its removal and that renewal gates it: `LostOrUnknown`
+  releases the claim and refuses with nothing removed, and `Closed` goes on
+  unclaimed. The update discard, the abandoned-entry sweep and a merge finish
+  or abort that holds no claim close through the conditional close
+  (`oplog::close_unfinished` / `finish_if_unfinished`), which refuses over a
+  live claim. The claim is a lease (`FINISH_CLAIM_TTL`, 120 s): a liveness
+  bound, not mutual exclusion. While holders keep running, two windows or
+  processes never both move a branch for one entry, and a crashed holder
+  blocks for at most the limit.
   It does not cover a holder stopped for longer than the limit that then
   resumes (process suspension), a wall-clock jump, or a journal lock that
   could not be acquired (`store_lock` fails open). A merge finish that holds
@@ -3379,9 +3383,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   write, and a finish's (merge or update) done write when its settle fails.
   `reconcile` closes only `pending` entries and reads no claim.
 - **A run that can make a commit waits for the user's hooks:** every such
-  `git commit`, `cherry-pick` and `revert` run takes `WORKTREE_OP_TIMEOUT`,
-  with no exceptions: `cherry-pick --skip` replays the rest of its sequence,
-  and an amend under `--no-verify` or `core.hooksPath` can still run a hook.
+  `git commit`, `cherry-pick` and `revert` run takes `WORKTREE_OP_TIMEOUT`.
+  `cherry-pick --skip` is one, since it replays the rest of its sequence, and
+  so is an amend under `--no-verify` or `core.hooksPath`, which can still run a
+  hook. The commit after an agent session's turn (`live/checkpoint.rs`) isn't:
+  it runs with every hook off, on `DEFAULT_TIMEOUT`.
   `every_commit_run_takes_the_worktree_budget` (git/ops.rs) pins each run. A
   timed-out one is reported as landed only through `or_landed`
   (git/commit.rs), which needs proof that HEAD is that run's commit, or, for a

@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useEffect } from "react";
+import { toast } from "sonner";
 import {
   afterAll,
   afterEach,
@@ -659,9 +660,11 @@ describe("a commit that fails after the user typed on", () => {
   /** Commits "Fix parser" / "Handles tabs." and leaves it running. */
   async function startCommit() {
     let fail!: (e: unknown) => void;
+    let land!: (result: Awaited<ReturnType<typeof gitCommit>>) => void;
     vi.mocked(gitCommit).mockImplementation(
       () =>
-        new Promise((_, reject) => {
+        new Promise((resolve, reject) => {
+          land = resolve;
           fail = reject;
         }),
     );
@@ -687,6 +690,8 @@ describe("a commit that fails after the user typed on", () => {
       title,
       body,
       rerender: () => rerender(box()),
+      land: (result: Parameters<typeof land>[0]) =>
+        act(async () => land(result)),
       fail: async () => {
         await act(async () =>
           fail({ kind: "git", message: "hook failed", stderr: "hook failed" }),
@@ -795,6 +800,38 @@ describe("a commit that fails after the user typed on", () => {
     );
     expect(toastError).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["home", "Committed 2222222"],
+    ["away", "Committed 2222222 in repo"],
+  ])("a commit that lands with the user %s says %s", async (where, line) => {
+    const success = vi.spyOn(toast, "success");
+    const { land } = await startCommit();
+    if (where === "away") goToB();
+    await land({ hash: "2222222", raced: null });
+    expect(success.mock.calls).toEqual([[line]]);
+    success.mockRestore();
+  });
+
+  it.each([
+    ["home", undefined],
+    ["away", "In repo"],
+  ])(
+    "a raced amend that lands with the user %s notes %s",
+    async (where, description) => {
+      const warning = vi.spyOn(toast, "warning");
+      const { land } = await startCommit();
+      if (where === "away") goToB();
+      await land({
+        hash: "2222222",
+        raced: { branch: "other", detached: false, rewrote: null },
+      });
+      expect(warning.mock.calls).toEqual([
+        [expect.stringContaining("so the amend landed there"), { description }],
+      ]);
+      warning.mockRestore();
+    },
+  );
 
   it("names no repository when the user is back in it", async () => {
     const { fail } = await startCommit();

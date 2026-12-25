@@ -13,7 +13,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { toast } from "sonner";
 import {
   afterEach,
@@ -71,6 +71,7 @@ import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { type LocalPr, listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 import { invoke } from "@/lib/tauri/invoke";
 import { stubCanvas } from "./canvas-stub";
@@ -84,6 +85,8 @@ import { holdExitAnimations } from "./hold-exit-animations";
 const seen = vi.hoisted(() => ({
   surfaceProps: [] as Record<string, unknown>[],
   findOptions: [] as Record<string, unknown>[],
+  /** Draws the real conflict takeover instead of nothing. */
+  realTakeover: false,
 }));
 
 // The local Files diff draws nothing; the stub records what BranchDiffView
@@ -221,12 +224,18 @@ vi.mock("@/lib/jira/store", async (importOriginal) => ({
 vi.mock("@/lib/use-container-width", () => ({
   useContainerWidth: () => [() => undefined, 900],
 }));
-vi.mock("@/features/pulls/ResolveRemotePrView", async (importOriginal) => ({
-  ...(await importOriginal<
-    typeof import("@/features/pulls/ResolveRemotePrView")
-  >()),
-  ResolveRemotePrView: () => null,
-}));
+vi.mock("@/features/pulls/ResolveRemotePrView", async (importOriginal) => {
+  const real =
+    await importOriginal<
+      typeof import("@/features/pulls/ResolveRemotePrView")
+    >();
+  const { ResolveRemotePrView } = real;
+  return {
+    ...real,
+    ResolveRemotePrView: (props: ComponentProps<typeof ResolveRemotePrView>) =>
+      seen.realTakeover ? <ResolveRemotePrView {...props} /> : null,
+  };
+});
 // Plugin-store reads bypass the rejecting transport, so each is mocked here.
 vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
@@ -2378,6 +2387,134 @@ describe("a pull request header with an unbroken branch name", () => {
         await within(header).findByText(name + suffix),
       ).not.toHaveAttribute("title");
   }, 30_000);
+
+  // Control: the takeover's `onDone` back to `setResolve(null)`; red: the second
+  // request's takeover closes with the first one's finish.
+  it("a finish that settles late closes only its own request's resolution", async () => {
+    vi.mocked(gitFindRemotePrResolve).mockImplementation(
+      async (_repo, number) => ({
+        worktreePath: `C:/wt-${number}`,
+        worktreeId: `wt-${number}`,
+      }),
+    );
+    const rejecting = vi.mocked(invoke).getMockImplementation();
+    seen.realTakeover = true;
+    onTestFinished(() => {
+      seen.realTakeover = false;
+      vi.mocked(invoke).mockImplementation(rejecting as typeof invoke);
+    });
+    let shown = 7;
+    const finishes = new Map<unknown, () => void>();
+    vi.mocked(invoke).mockImplementation((async (
+      cmd: string,
+      args?: Record<string, unknown>,
+    ) => {
+      if (cmd === "git_merge_remote_pr")
+        return {
+          status: "conflicts",
+          worktreePath: `C:/wt-${shown}`,
+          worktreeId: `wt-${shown}`,
+          conflicts: ["src/a.ts"],
+        };
+      if (cmd === "git_finish_remote_pr_resolve")
+        return new Promise<{ status: string }>((resolve) => {
+          finishes.set(args?.worktreePath, () => resolve({ status: "pushed" }));
+        });
+      throw new Error(`unanswered read: ${cmd}`);
+    }) as typeof invoke);
+    const user = userEvent.setup();
+    const c = client();
+    const openAndFinish = async () => {
+      await user.click(
+        await screen.findByRole(
+          "button",
+          { name: "Continue resolving" },
+          { timeout: 10_000 },
+        ),
+      );
+      const finish = await screen.findByRole("button", {
+        name: "Finish & push",
+      });
+      await waitFor(() =>
+        expect(finish).not.toHaveAttribute("aria-disabled", "true"),
+      );
+      await user.click(finish);
+      await waitFor(() => expect(finishes.has(`C:/wt-${shown}`)).toBe(true));
+    };
+    const settle = (number: number) =>
+      act(async () => finishes.get(`C:/wt-${number}`)?.());
+    const takeover = () =>
+      screen.queryByRole("button", { name: /Finish & push/ });
+
+    selectRemote(7);
+    const { rerender } = render(remoteView(c, 7));
+    await openAndFinish();
+    shown = 8;
+    selectRemote(8);
+    rerender(remoteView(c, 8));
+    await waitFor(() => expect(takeover()).toBeNull());
+    await openAndFinish();
+    await settle(7);
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(takeover()).toBeInTheDocument();
+    await settle(8);
+    await waitFor(() => expect(takeover()).toBeNull());
+  }, 30_000);
+
+  it.each([
+    [
+      "Discard",
+      "git_abort_remote_pr_resolve",
+      (repo: string) => `Resolution discarded in ${repo}`,
+    ],
+    [
+      "Continue resolving",
+      "git_merge_remote_pr",
+      (repo: string) =>
+        `No conflicts after all — merged main into #7 in ${repo} and pushed`,
+    ],
+  ] as const)(
+    "names the repository when %s settles after a switch",
+    async (button, command, line) => {
+      vi.mocked(gitFindRemotePrResolve).mockResolvedValue({
+        worktreePath: "C:/wt",
+        worktreeId: "wt",
+      });
+      const rejecting = vi.mocked(invoke).getMockImplementation();
+      const realAsk = useConfirm.getState().ask;
+      const success = vi.spyOn(toast, "success");
+      onTestFinished(() => {
+        vi.mocked(invoke).mockImplementation(rejecting as typeof invoke);
+        useConfirm.setState({ ask: realAsk });
+        success.mockRestore();
+      });
+      useConfirm.setState({ ask: async () => true });
+      let settle: (() => void) | undefined;
+      vi.mocked(invoke).mockImplementation(((cmd: string) =>
+        cmd === command
+          ? new Promise<{ status: string }>((resolve) => {
+              settle = () => resolve({ status: "pushed" });
+            })
+          : Promise.reject(
+              new Error(`unanswered read: ${cmd}`),
+            )) as typeof invoke);
+      selectRemote(7);
+      render(remoteView(client(), 7));
+      await userEvent.click(
+        await screen.findByRole(
+          "button",
+          { name: button },
+          { timeout: 10_000 },
+        ),
+      );
+      await waitFor(() => expect(settle).toBeDefined());
+      act(() => useUiStore.setState({ repoPath: "C:/other" }));
+      await act(async () => settle?.());
+      const name = REPO.split("/").at(-1) ?? "";
+      await waitFor(() => expect(success).toHaveBeenCalledWith(line(name)));
+    },
+    30_000,
+  );
 
   it("wraps both names in the loaded local header", async () => {
     vi.mocked(listLocalPrs).mockResolvedValue([

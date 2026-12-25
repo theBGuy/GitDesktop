@@ -301,6 +301,7 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import { PR_NOUN, prStateWord } from "@/lib/pulls/pr-state";
 import {
@@ -314,7 +315,7 @@ import { useRepoLens } from "@/lib/repo-lens/queries";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
-import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { queuedMergeKey, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
@@ -2268,9 +2269,9 @@ export function RemotePrView({
       if (outcome.status === "pushed") {
         // Deliberately unguarded, and self-contextualizing instead: the push
         // landed on the forge whether or not the user navigated away, and the
-        // named PR keeps the toast honest from any screen.
+        // named PR and repository keep the toast honest from any screen.
         toast.success(
-          `No conflicts after all — merged ${info.baseRefName} into #${number} and pushed`,
+          `No conflicts after all — merged ${info.baseRefName} into #${number}${landedIn(repoPath).away} and pushed`,
         );
         return;
       }
@@ -2294,9 +2295,14 @@ export function RemotePrView({
       // than leaving the user on an unchanged view wondering what happened.
       toast.error("Could not open the conflict resolution worktree");
     } catch (e) {
-      onError(e);
+      toastErrorFrom(repoPath, e);
     }
   }
+
+  /** Leaves the takeover over `worktreePath` only: by the time its finish or discard
+   *  settles, the one on screen may be another PR's. */
+  const closeResolve = (worktreePath: string) =>
+    setResolve((cur) => (cur?.worktreePath === worktreePath ? null : cur));
 
   async function discardResolve() {
     const target = resolve ?? findResolve.data;
@@ -2308,14 +2314,10 @@ export function RemotePrView({
       await abortRemotePrResolve.mutateAsync({
         worktreePath: target.worktreePath,
       });
-      // Functional: by now the takeover may be another PR's resolve, which this
-      // discard never touched.
-      setResolve((cur) =>
-        cur?.worktreePath === target.worktreePath ? null : cur,
-      );
-      toast.success("Resolution discarded");
+      closeResolve(target.worktreePath);
+      toast.success(`Resolution discarded${landedIn(repoPath).away}`);
     } catch (e) {
-      onError(e);
+      toastErrorFrom(repoPath, e);
     }
   }
 
@@ -4676,7 +4678,7 @@ export function RemotePrView({
           worktreeId={resolve.worktreeId}
           lens={lens}
           aiPaths={resolve.aiPaths}
-          onDone={() => setResolve(null)}
+          onDone={() => closeResolve(resolve.worktreePath)}
         />
       </div>
     );

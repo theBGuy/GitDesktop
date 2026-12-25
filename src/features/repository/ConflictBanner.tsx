@@ -4,6 +4,7 @@ import {
   TrashIcon,
   WarningIcon,
 } from "@phosphor-icons/react";
+import { useQueryClient } from "@tanstack/react-query";
 import { type RefObject, useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -20,19 +21,22 @@ import { Spinner } from "@/components/ui/spinner";
 import { useFocusOnControlsSwap } from "@/features/diff/use-hidden-trigger-focus";
 import { PREFILTER_READ_REASON } from "@/lib/git/conflict-prefilter";
 import {
+  repoOpRunningNow,
   useDropStashBySha,
   useOpAbort,
   useOpContinue,
   useOpState,
+  useRepoOpRunning,
   useStashCount,
 } from "@/lib/git/queries";
 import type { RepoOp } from "@/lib/git/types";
 import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useAiEnabled, useReviewConfigured } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
-import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
@@ -174,14 +178,18 @@ export function ConflictBanner({
   landingRef: RefObject<HTMLElement | null>;
 }) {
   const opState = useOpState(repoPath);
+  const queryClient = useQueryClient();
   const abortOp = useOpAbort(repoPath);
   const continueOp = useOpContinue(repoPath);
+  const running = useRepoOpRunning(repoPath);
   const aiEnabled = useAiEnabled();
   const reviewConfigured = useReviewConfigured();
   const startAll = useConflictResolve((s) => s.startAll);
   const retireWalk = useConflictResolve((s) => s.retire);
   const prefilterHold = useConflictResolve((s) => s.prefiltering === repoPath);
-  const [confirmAbort, setConfirmAbort] = useState(false);
+  // The repository whose Abort dialog is open: this banner outlives a switch, so
+  // a settle in the one the user left must not close the dialog of the next.
+  const [confirmAbortIn, setConfirmAbortIn] = useState<string | null>(null);
   const stashCount = useStashCount(repoPath);
   const marker = useStashReapplyMarker((s) => s.marker);
   const drop = useDropStashBySha(repoPath);
@@ -192,6 +200,9 @@ export function ConflictBanner({
   // Set while a Continue runs, and after one that went on or skipped, until the strip
   // next unmounts: that is under the focused button, on a re-read that can come late.
   const continueEndsOp = useRef(false);
+  // The repository whose Continue set that claim: one settling late in a repository
+  // the user left must not clear the claim of the one on screen.
+  const claimedIn = useRef<string | null>(null);
   // A cancelled drop confirm wants focus back on Drop. The flag is read when the
   // dialog has finished closing, never when ask() resolves: that happens inside
   // the host's answer, while focus still sits on the dialog's own Cancel.
@@ -248,8 +259,8 @@ export function ConflictBanner({
   const aiLabel =
     conflictedCount === 1 ? "Resolve with AI" : "Resolve all with AI";
 
-  const busy = abortOp.isPending || continueOp.isPending;
-  const onError = (e: unknown) => toastError(e);
+  const busy = running !== null;
+  const onError = (e: unknown) => toastErrorFrom(repoPath, e);
   const opVerb = op ? OP_VERBS[op] : null;
   // A rebase deliberately paused at an `edit` (not a conflict): the user amends
   // the commit via the Changes tab, then continues.
@@ -269,15 +280,19 @@ export function ConflictBanner({
   // callbacks once the observer has no listeners. The op travels as an argument
   // because `op` is nullable at component scope.
   async function doContinue(target: RepoOp) {
+    // Only at the press: the skip the user agreed to sends a second run below.
+    if (repoOpRunningNow(queryClient, repoPath) !== null) return;
     // The pick the user agreed to skip, sent on the second turn.
     let skipPick: string | undefined;
     try {
       for (;;) {
         continueEndsOp.current = true;
+        claimedIn.current = repoPath;
         const outcome = await continueOp.mutateAsync({ op: target, skipPick });
+        const { away } = landedIn(repoPath);
         if (outcome.kind === "completed") {
           toast.success(
-            target === "merge" ? "Merge completed" : `${opVerb} continued`,
+            `${target === "merge" ? "Merge completed" : `${opVerb} continued`}${away}`,
           );
           break;
         }
@@ -286,12 +301,12 @@ export function ConflictBanner({
           // still have applied its remaining commits.
           toast.info(
             skipPick === undefined
-              ? "Commit skipped — your resolution left nothing to commit."
-              : "Commit skipped. Your uncommitted changes are untouched.",
+              ? `Commit skipped${away} — your resolution left nothing to commit.`
+              : `Commit skipped${away}. Your uncommitted changes are untouched.`,
           );
           break;
         }
-        continueEndsOp.current = false;
+        dropFocusClaim();
         if (
           refuseIfSwitched(
             repoPath,
@@ -325,21 +340,28 @@ export function ConflictBanner({
       // returns focus to a button that is gone.
       if (skipPick !== undefined) rescueOrphanedFocus();
     } catch (e) {
-      continueEndsOp.current = false;
+      dropFocusClaim();
       onError(e);
     }
   }
 
+  function dropFocusClaim() {
+    if (claimedIn.current === repoPath) continueEndsOp.current = false;
+  }
+
   async function doAbort(target: RepoOp) {
+    if (repoOpRunningNow(queryClient, repoPath) !== null) return;
+    const closeOwn = () =>
+      setConfirmAbortIn((openIn) => (openIn === repoPath ? null : openIn));
     // A walk or prefilter on this tree must not land on the files the abort
     // puts back.
     retireWalk(repoPath);
     try {
       await abortOp.mutateAsync(target);
-      setConfirmAbort(false);
-      toast.success(`Aborted the ${target}`);
+      closeOwn();
+      toast.success(`Aborted the ${target}${landedIn(repoPath).away}`);
     } catch (e) {
-      setConfirmAbort(false);
+      closeOwn();
       onError(e);
     }
   }
@@ -541,7 +563,7 @@ export function ConflictBanner({
                   size="xs"
                   disabled={busy}
                   reason={BUSY_REASON}
-                  onClick={() => setConfirmAbort(true)}
+                  onClick={() => setConfirmAbortIn(repoPath)}
                 >
                   Abort
                 </DisabledReasonButton>
@@ -558,11 +580,18 @@ export function ConflictBanner({
                   }
                   onClick={() => void doContinue(op)}
                 >
-                  {continueOp.isPending && <Spinner data-icon="inline-start" />}
+                  {running === "continue" && (
+                    <Spinner data-icon="inline-start" />
+                  )}
                   {OP_LABELS[op]}
                 </DisabledReasonButton>
 
-                <Dialog open={confirmAbort} onOpenChange={setConfirmAbort}>
+                <Dialog
+                  open={confirmAbortIn === repoPath}
+                  onOpenChange={(open) =>
+                    setConfirmAbortIn(open ? repoPath : null)
+                  }
+                >
                   <DialogContent>
                     <DialogHeader>
                       <DialogTitle className="pr-8">
@@ -579,16 +608,16 @@ export function ConflictBanner({
                     <DialogFooter>
                       <Button
                         variant="outline"
-                        onClick={() => setConfirmAbort(false)}
+                        onClick={() => setConfirmAbortIn(null)}
                       >
                         Keep going
                       </Button>
                       <Button
                         variant="destructive"
-                        disabled={abortOp.isPending}
+                        disabled={busy}
                         onClick={() => void doAbort(op)}
                       >
-                        {abortOp.isPending && (
+                        {running === "abort" && (
                           <Spinner data-icon="inline-start" />
                         )}
                         Abort {op}

@@ -123,16 +123,20 @@ import { dispatchAction, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { OFFLINE_WRITE_REASON } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { prRefForNoun } from "@/lib/pulls/pr-state";
 import { useLensGate } from "@/lib/repo-lens/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
-import { refuseIfSwitched } from "@/lib/stores/notifications";
+import {
+  landedIn,
+  originNoteFor,
+  refuseIfSwitched,
+} from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { compareInstantsNewestFirst } from "@/lib/time";
-import { toastError } from "@/lib/toast";
 import { useOnline } from "@/lib/use-online";
 import { useRetained } from "@/lib/use-retained";
 import { cn, PLACEHOLDER_FADE } from "@/lib/utils";
@@ -821,7 +825,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
   const createBranch = useCreateBranch(repoPath);
   const createTag = useCreateTag(repoPath);
 
-  const onError = (e: unknown) => toastError(e);
+  const onError = (e: unknown) => toastErrorFrom(repoPath, e);
 
   const branchForm = useAppForm({
     ...createRefFromCommitFormOpts,
@@ -932,9 +936,13 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
       return;
     }
     if (applied) {
-      toast.success(`Cherry-picked ${hash.slice(0, 7)}`);
+      toast.success(
+        `Cherry-picked ${hash.slice(0, 7)}${landedIn(pickIn).away}`,
+      );
     } else {
-      toast.info(CHERRY_PICK_ALREADY_APPLIED);
+      toast.info(CHERRY_PICK_ALREADY_APPLIED, {
+        description: originNoteFor(pickIn),
+      });
     }
   }
 

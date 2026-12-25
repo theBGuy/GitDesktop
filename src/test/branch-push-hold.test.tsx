@@ -3,7 +3,7 @@ import {
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import {
@@ -376,4 +376,62 @@ describe("CherryPickOntoDialog while the destination pushes", () => {
     await waitFor(() => expect(gitCherryPickOnto).toHaveBeenCalled());
     expect(info).not.toHaveBeenCalled();
   });
+
+  /** Runs a pick onto dev and leaves the repository before it settles. */
+  async function leaveMidPick() {
+    let settle!: (r: Awaited<ReturnType<typeof gitCherryPickOnto>>) => void;
+    let fail!: (e: unknown) => void;
+    vi.mocked(gitCherryPickOnto).mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          settle = resolve;
+          fail = reject;
+        }),
+    );
+    renderPick("dev", vi.fn());
+    await userEvent.click(screen.getByRole("button", { name: "Cherry-pick" }));
+    await waitFor(() => expect(gitCherryPickOnto).toHaveBeenCalled());
+    act(() => useUiStore.setState({ repoPath: OTHER }));
+    return {
+      settle: (applied: number, skipped: number) =>
+        act(async () => settle({ applied, skipped })),
+      fail: (e: unknown) => act(async () => fail(e)),
+    };
+  }
+
+  it.each([
+    [2, 1, "Copied 2 commits onto dev in repo (1 already present)"],
+    [
+      0,
+      1,
+      "Nothing to copy onto dev in repo — those changes are already there.",
+    ],
+  ])(
+    "a pick that settles after the switch (%i applied, %i present) says %s",
+    async (applied, skipped, line) => {
+      const success = vi.spyOn(toast, "success");
+      const { settle } = await leaveMidPick();
+      await settle(applied, skipped);
+      expect([...success.mock.calls, ...info.mock.calls]).toEqual([[line]]);
+    },
+  );
+
+  it.each([
+    [
+      "conflict",
+      "You're now on dev in repo — resolve the conflicts there, then continue the cherry-pick.",
+    ],
+    ["git", "In repo"],
+  ])(
+    "a pick that ends in a %s error after the switch notes %s",
+    async (kind, description) => {
+      const error = vi.spyOn(toast, "error");
+      const { fail } = await leaveMidPick();
+      await fail({ kind, message: "boom" });
+      expect(error).toHaveBeenCalledExactlyOnceWith(
+        expect.anything(),
+        expect.objectContaining({ description }),
+      );
+    },
+  );
 });

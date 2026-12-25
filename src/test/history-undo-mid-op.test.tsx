@@ -26,11 +26,13 @@ import {
 import { HistoryPanel } from "@/features/history/HistoryPanel";
 import {
   gitAmendCommitDates,
+  gitCherryPick,
   gitCommit,
   gitCommitDetails,
   gitCommitFiles,
   gitLog,
   gitOpState,
+  gitRevert,
   gitStatus,
   gitUndoCommit,
   gitUnpushedCount,
@@ -48,6 +50,7 @@ import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
+import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -57,10 +60,12 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitAmendCommitDates: vi.fn(),
+  gitCherryPick: vi.fn(),
   gitCommit: vi.fn(),
   gitLog: vi.fn(),
   gitStatus: vi.fn(),
   gitOpState: vi.fn(),
+  gitRevert: vi.fn(),
   gitCommitDetails: vi.fn(),
   gitCommitFiles: vi.fn(),
   gitUndoCommit: vi.fn(),
@@ -329,6 +334,61 @@ describe("Undo while a push runs", () => {
     dispatchAction("undo-commit");
     await waitFor(() => expect(gitUndoCommit).toHaveBeenCalled());
     expect(toast.info).not.toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE);
+  });
+});
+
+describe("a menu run that settles after the user left the repository", () => {
+  /** Confirms `name` on the parent commit and leaves; the callbacks settle it. */
+  async function leaveMidRun(name: string) {
+    let land!: (applied: boolean) => void;
+    let fail!: (e: unknown) => void;
+    const run = vi.fn(
+      () =>
+        new Promise<boolean>((resolve, reject) => {
+          land = resolve;
+          fail = reject;
+        }),
+    );
+    vi.mocked(gitCherryPick).mockImplementation(run);
+    vi.mocked(gitRevert).mockImplementation(async () => void (await run()));
+    const container = await renderPanel({});
+    fireEvent.contextMenu(
+      container.querySelector(`[data-hash="${HASH_PARENT}"]`) as HTMLElement,
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name }));
+    await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    act(() => useUiStore.setState({ repoPath: "/other" }));
+    return {
+      land: (applied: boolean) => act(async () => land(applied)),
+      fail: (e: unknown) => act(async () => fail(e)),
+    };
+  }
+
+  it("names it on a pick that landed", async () => {
+    const { land } = await leaveMidRun("Cherry-pick commit");
+    await land(true);
+    expect(vi.mocked(toast.success).mock.calls).toEqual([
+      [`Cherry-picked ${HASH_PARENT.slice(0, 7)} in repo`],
+    ]);
+  });
+
+  it("notes it on a pick with nothing to apply", async () => {
+    const { land } = await leaveMidRun("Cherry-pick commit");
+    await land(false);
+    expect(vi.mocked(toast.info).mock.calls).toEqual([
+      [expect.any(String), { description: "In repo" }],
+    ]);
+  });
+
+  it("notes it on a revert that failed", async () => {
+    const { fail } = await leaveMidRun("Revert changes in commit");
+    await fail({ kind: "git", message: "boom" });
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.objectContaining({ description: "In repo" }),
+    );
   });
 });
 
