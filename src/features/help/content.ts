@@ -4741,6 +4741,8 @@ words and choices. Your schedules are listed under the box, where you can **Run 
 
 - They run only while GitDesktop is open, in the tray too. A time that passed more than
   an hour ago is skipped.
+- They start nothing while GitDesktop runs on its defaults after your settings were lost,
+  until you've checked them (see *Settings & updates*). **Run now** still works.
 - A schedule takes words only, works with one agent, starts from a branch rather than a
   pull request, and never edits your current checkout. A goal can't be scheduled.
 - Nobody may be there to answer. When the agent asks, its session waits under **Needs
@@ -5216,8 +5218,10 @@ The server also exposes GitDesktop's own **AI generation recipes** (always on, n
 \`generate_commit_message\`, \`generate_pr_description\`, and \`generate_branch_name\` each hand
 the agent the *same* fully assembled context and prompt the in-app feature builds — the
 staged or branch diff (with the same low-value-file budgeting), recent commit subjects as a
-style reference, your repo and global instructions, and \`.aiignore\` filtering. The tools
-don't call a model; the agent completes the returned prompt with its own inference, so you
+style reference, your repo and global instructions, and \`.aiignore\` filtering. They refuse
+while your settings can't be read, or were lost and not checked yet, so files you keep from
+AI aren't handed over. The tools don't call a model; the agent completes the returned
+prompt with its own inference, so you
 can trigger GitDesktop's generation from any client. The same three recipes are also exposed
 as native **MCP prompts** (\`commit-message\`, \`pr-description\`, \`branch-name\`) — the
 slash-command-like primitive many clients surface — each handing your model the assembled
@@ -5749,6 +5753,12 @@ repository. A move made while a save is still writing waits for it and continues
 lands; if the save fails, Settings stays open with your changes. Edits wait behind a
 **Save changes** / **Discard** bar: **Discard** asks first and counts any secret values
 you typed, and a failed save says so and keeps the bar up until one succeeds.
+
+If the settings file is empty or damaged when GitDesktop starts, GitDesktop uses its
+defaults and says so in a notice. Until you press **Keep defaults** there or save Settings,
+usage data and link previews are paused{{ai}}, and so are automations, agent schedules and
+every AI feature except agent sessions. You can still start agent sessions yourself. Until
+then they don't continue by themselves after a restart or ask other agents{{/ai}}.
 
 Sections:
 

@@ -1,11 +1,20 @@
 // What a start learns of settings.json before it takes the place for its agents from there.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
-import { disk, putSettings, quit } from "./fixtures/settings-disk";
+import {
+  disk,
+  putSettings,
+  quit,
+  resetDisk,
+  step,
+} from "./fixtures/settings-disk";
 
 vi.mock(
   "@/lib/app-store-lock",
   async () => (await import("./fixtures/settings-disk")).storeLock,
+);
+vi.mock("@/lib/tauri/invoke", async (original) =>
+  (await import("./fixtures/settings-disk")).withStoreStep(await original()),
 );
 
 /** The app right after its start: nothing opened the file yet. */
@@ -15,15 +24,17 @@ async function launch() {
   const { setLost, useSettingsFile } = await import(
     "@/lib/settings/file-state"
   );
-  return { ...api, setLost, file: useSettingsFile.getState };
+  const marks = await import("@/lib/settings/stand-in");
+  return { ...api, ...marks, setLost, file: useSettingsFile.getState };
 }
 const container = { ...DEFAULT_SETTINGS, agentIsolation: "container" };
+const KEPT = "C:\\data\\settings.json.damaged";
+const onDisk = () => JSON.parse(disk.text ?? "null");
 
 beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
-  putSettings(null);
-  Object.assign(disk, { wait: null, isOpen: false, reads: 0 });
+  resetDisk();
 });
 
 afterEach(() => {
@@ -108,21 +119,35 @@ describe("where new sessions run", () => {
 describe("a damaged file", () => {
   it("is lost, and never one to try again", async () => {
     putSettings("{");
-    const { loadSettings, readAgentIsolation, file } = await launch();
-    expect((await loadSettings()).agentIsolation).toBe("worktree");
-    expect(await readAgentIsolation()).toBeNull();
-    expect(file()).toMatchObject({ isLost: true, isUnreadable: false });
+    const app = await launch();
+    const settings = await app.loadSettings();
+    expect(settings.agentIsolation).toBe("worktree");
+    expect(app.isStandIn(settings)).toBe(false);
+    expect(app.isUncheckedSettings(settings)).toBe(true);
+    expect(await app.readAgentIsolation()).toBeNull();
+    expect(app.file()).toMatchObject({
+      isLost: true,
+      isUnreadable: false,
+      isUnchecked: true,
+      keptAt: KEPT,
+    });
+    expect(onDisk()).toEqual({ unchecked: true, keptAt: KEPT });
   });
 
-  it("is replaced as the app closes, so that the next run can save", async () => {
+  it("is moved aside at once, so that this run can save", async () => {
     putSettings("{");
-    const { loadSettings } = await launch();
-    await loadSettings();
+    const { addRecentRepo } = await launch();
+    await addRecentRepo({ path: "C:/repos/shop", name: "shop" });
+    expect(onDisk()).toMatchObject({
+      settings: { recentRepos: [{ name: "shop" }] },
+      unchecked: true,
+      keptAt: KEPT,
+    });
+    expect(disk.writes).toEqual(["set settings", "save"]);
+    expect(step.kept).toEqual({ [KEPT]: "{" });
     quit();
     const next = await launch();
     expect(await next.readAgentIsolation()).toBeNull();
-    await next.addRecentRepo({ path: "C:/repos/shop", name: "shop" });
-    expect(disk.text).toContain("shop");
   });
 
   it("asks once: an answer counts while the file is still like that", async () => {
@@ -133,24 +158,65 @@ describe("a damaged file", () => {
     expect(await readAgentIsolation()).toBe("worktree");
   });
 
-  it("is read again when somebody repaired it", async () => {
-    putSettings("{");
-    const { loadSettings } = await launch();
-    const { isStandIn } = await import("@/lib/settings/stand-in");
-    expect(isStandIn(await loadSettings())).toBe(true);
-    putSettings(container);
-    const settings = await loadSettings();
-    expect(isStandIn(settings)).toBe(false);
-    expect(settings.agentIsolation).toBe("container");
-  });
-
   it("loses nothing while this run has its values", async () => {
     putSettings(container);
     const { loadSettings, readAgentIsolation, file } = await launch();
     await loadSettings();
     putSettings("{");
     expect(await readAgentIsolation()).toBe("container");
-    expect(file().isLost).toBe(false);
+    expect(file()).toMatchObject({ isLost: false, isUnchecked: false });
+    expect(onDisk()).toEqual({ settings: container });
+    expect(step.kept).toEqual({ [KEPT]: "{" });
+  });
+});
+
+describe.each([
+  ["damaged", "{", "Failed to deserialize store."],
+  ["empty", "", "Couldn't set aside the file"],
+])("a file that is %s and can't be replaced", (_, text, cause) => {
+  it("is only unreadable at the first look, until it can be read", async () => {
+    putSettings(text);
+    step.isFailing = true;
+    const app = await launch();
+    const settings = await app.loadSettings();
+    expect(app.isStandIn(settings)).toBe(true);
+    expect(app.isUncheckedSettings(settings)).toBe(false);
+    // Both looks of the open asked for the step, and one more pair with the next call.
+    expect(step.calls).toHaveLength(2);
+    expect(await app.readAgentIsolation()).toBeNull();
+    expect(step.calls).toHaveLength(4);
+    expect(app.file()).toMatchObject({ isLost: false, isUnreadable: true });
+    expect(disk.text).toBe(text);
+    putSettings(container);
+    const read = await app.loadSettings();
+    expect(app.isStandIn(read)).toBe(false);
+    expect(read.agentIsolation).toBe("container");
+  });
+
+  it("counts as lost once the step gets through", async () => {
+    putSettings(text);
+    step.isFailing = true;
+    const app = await launch();
+    await app.loadSettings();
+    step.isFailing = false;
+    expect(app.isUncheckedSettings(await app.loadSettings())).toBe(true);
+    expect(app.file().isLost).toBe(true);
+  });
+
+  it("leaves this run its values, and no save gets through", async () => {
+    putSettings(container);
+    const app = await launch();
+    await app.loadSettings();
+    putSettings(text);
+    step.isFailing = true;
+    expect(await app.readAgentIsolation()).toBeNull();
+    expect((await app.loadSettings()).agentIsolation).toBe("container");
+    const write = app.addRecentRepo({ path: "C:/repos/shop", name: "shop" });
+    const error = await write.catch((e: unknown) => e);
+    expect(JSON.stringify(error)).toContain(cause);
+    expect(step.calls).toHaveLength(2);
+    expect(app.file()).toMatchObject({ isLost: false, isUnreadable: true });
+    expect(disk.text).toBe(text);
   });
 });
 
@@ -158,27 +224,49 @@ describe("the first look at the file", () => {
   it.each(["half-written", "held"])(
     "tries again when it is %s",
     async (how) => {
-      putSettings(how === "held" ? DEFAULT_SETTINGS : "{");
-      disk.isLocked = how === "held";
+      const isHeld = how === "held";
+      const fill = () =>
+        putSettings({ ...container, agentIsolation: "worktree", zoom: 1.5 });
+      putSettings(isHeld ? DEFAULT_SETTINGS : "{");
+      disk.isLocked = isHeld;
+      if (!isHeld) step.onStart = fill;
       const { loadSettings, readAgentIsolation, file } = await launch();
       const settings = loadSettings();
-      await vi.waitFor(() => expect(disk.reads).toBe(2), { interval: 5 });
-      putSettings({ ...container, agentIsolation: "worktree", zoom: 1.5 });
+      if (isHeld) {
+        await vi.waitFor(() => expect(disk.reads).toBe(2), { interval: 5 });
+        fill();
+      }
       expect((await settings).zoom).toBe(1.5);
       expect(await readAgentIsolation()).toBe("worktree");
       expect(file()).toMatchObject({ isLost: false, isUnreadable: false });
+      expect(step.calls).toHaveLength(isHeld ? 0 : 1);
+      expect(step.kept).toEqual({});
     },
   );
 
   it.each([
-    ["a normal start", DEFAULT_SETTINGS],
-    ["a first run", null],
-  ])("reads it once beside the plugin's own at %s", async (_, content) => {
+    ["a normal start", DEFAULT_SETTINGS, 1],
+    ["a first run", null, 3],
+  ])("reads it no more than needed at %s", async (_, content, reads) => {
     putSettings(content);
     const { loadSettings } = await launch();
     await loadSettings();
     await loadSettings();
-    expect(disk.reads).toBe(2);
+    expect(disk.reads).toBe(reads);
+  });
+
+  it("is unreadable when another writer is still in the middle of it", async () => {
+    putSettings("");
+    const app = await launch();
+    let looks = 0;
+    // The step finds it whole, and the read after that finds the next save.
+    step.onStart = () => {
+      putSettings(DEFAULT_SETTINGS);
+      queueMicrotask(() => putSettings(looks++ ? "{" : ""));
+    };
+    expect(app.isStandIn(await app.loadSettings())).toBe(true);
+    expect(step.calls).toHaveLength(2);
+    expect(app.file()).toMatchObject({ isLost: false, isKnown: false });
   });
 });
 
@@ -187,9 +275,18 @@ describe("a file that a crash left empty", () => {
     putSettings("");
     const { addRecentRepo, readAgentIsolation, file } = await launch();
     await addRecentRepo({ path: "C:/repos/shop", name: "shop" });
-    expect(disk.text).toContain("shop");
+    expect(onDisk()).toMatchObject({
+      settings: { recentRepos: [{ name: "shop" }] },
+      unchecked: true,
+    });
     expect(await readAgentIsolation()).toBeNull();
-    expect(file()).toMatchObject({ isLost: true, isUnreadable: false });
+    expect(file()).toMatchObject({
+      isLost: true,
+      isUnreadable: false,
+      isUnchecked: true,
+      keptAt: null,
+    });
+    expect(step.kept).toEqual({});
   });
 
   it("stays lost when the page is loaded again, and after a restart", async () => {
@@ -230,12 +327,11 @@ describe("a file that a crash left empty", () => {
 
   it("isn't one that another window is just saving", async () => {
     putSettings("");
+    step.onStart = () => putSettings(DEFAULT_SETTINGS);
     const { readAgentIsolation, file } = await launch();
-    const place = readAgentIsolation();
-    await vi.waitFor(() => expect(disk.reads).toBe(2), { interval: 5 });
-    putSettings(DEFAULT_SETTINGS);
-    expect(await place).toBe("worktree");
-    expect(file().isLost).toBe(false);
+    expect(await readAgentIsolation()).toBe("worktree");
+    expect(step.calls).toHaveLength(1);
+    expect(file()).toMatchObject({ isLost: false, isUnchecked: false });
   });
 
   it("counts again once a place is saved in Settings", async () => {
@@ -264,6 +360,8 @@ describe("a file that a crash left empty", () => {
     await loadSettings();
     putSettings("");
     expect(await readAgentIsolation()).toBe("worktree");
-    expect(file().isLost).toBe(false);
+    expect(file()).toMatchObject({ isLost: false, isUnchecked: false });
+    expect(onDisk()).toEqual({ settings: DEFAULT_SETTINGS });
+    expect(step.kept).toEqual({});
   });
 });

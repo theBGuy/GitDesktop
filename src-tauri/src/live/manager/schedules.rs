@@ -270,7 +270,7 @@ impl<O: Outside> Manager<O> {
         all.sort_by_key(|one| one.schedule.next_at);
         for one in all {
             // Asked before each: starting the one before may have taken long.
-            if self.host().shows_ai().await.is_err() || self.list().is_closed() {
+            if !self.host().starts_schedules().await || self.list().is_closed() {
                 return;
             }
             // One whose repository moved must not start at the old place.

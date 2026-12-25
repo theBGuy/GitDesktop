@@ -656,6 +656,32 @@ test("settings keeps reload, rollback, callback, and forced save in order", () =
   }
 });
 
+// A snapshot healed by hand loses the "unchecked" stamp, so the page would take defaults
+// nobody chose for the user's settings.
+function assertOneHealingPlace(text) {
+  const masked = maskNonCode(text, false);
+  const start = masked.indexOf("export async function loadSettings(");
+  const loads = [start, masked.indexOf("\n}\n", start)];
+  const snapshot = masked.indexOf("const committedSnapshot = (");
+  const snapshots = [snapshot, masked.indexOf(";\n", snapshot)];
+  const owners = [...masked.matchAll(/\bhealLoadedSettings\s*\(/g)].map(
+    ({ index }) =>
+      [loads, snapshots].findIndex(([from, to]) => index > from && index < to),
+  );
+  assert.deepEqual(owners.sort(), [0, 1], "one call in each healing place");
+}
+
+test("settings are healed only by loadSettings and the committed snapshot", () => {
+  const text = source("src/lib/settings/api.ts");
+  assertOneHealingPlace(text);
+  const mutant = text.replace(
+    "return committedSnapshot(committed, settings);",
+    "return healLoadedSettings(committed);",
+  );
+  assert.notEqual(mutant, text);
+  assert.throws(() => assertOneHealingPlace(mutant), /one call in each/);
+});
+
 test("mutation control: an imported helper without a call fails adoption", () => {
   assert.throws(
     () =>
@@ -1119,11 +1145,7 @@ function derivePluginStoreOpeners(files) {
 }
 
 // A floor, not the roster: a scanner that stops recognizing one fails here.
-const OPENERS = [
-  PLUGIN_STORE,
-  "src/lib/repo-data-migration.ts",
-  "src/lib/analytics/posthog.ts",
-];
+const OPENERS = [PLUGIN_STORE, "src/lib/repo-data-migration.ts"];
 
 function assertPluginStoreOpeners(files) {
   const openers = derivePluginStoreOpeners(files);
@@ -1561,7 +1583,7 @@ test("canonical helpers over literal, identifier and spread sites pass", () => {
 });
 
 test("mutation control: a real opener rewritten to a type-only import fails the floor", () => {
-  const file = "src/lib/analytics/posthog.ts";
+  const file = "src/lib/repo-data-migration.ts";
   const files = [...srcFiles()];
   const mutant = files.map(([name, text]) => [
     name,
@@ -1575,7 +1597,7 @@ test("mutation control: a real opener rewritten to a type-only import fails the 
   assert.notDeepEqual(mutant, files);
   assert.throws(
     () => assertPluginStoreOpeners(mutant),
-    /OPENERS floor: src\/lib\/analytics\/posthog\.ts is not derived/,
+    /OPENERS floor: src\/lib\/repo-data-migration\.ts is not derived/,
   );
 });
 
@@ -1687,13 +1709,10 @@ test("mutation control: a store module with zero or two literal openers fails cl
 });
 
 test("mutation control: an autoSave option outside plugin-store.ts fails", () => {
-  const file = "src/lib/analytics/posthog.ts";
+  const file = "src/lib/repo-data-migration.ts";
   const text = source(file);
   for (const options of ["{ autoSave: true }", '{ "autoSave": true }']) {
-    const mutant = text.replace(
-      'storeLoadOptions("analytics.json")',
-      () => options,
-    );
+    const mutant = text.replace("storeLoadOptions(file)", () => options);
     assert.notEqual(mutant, text);
     assert.equal(autoSaveHits([[file, mutant]]).length, 1, options);
   }

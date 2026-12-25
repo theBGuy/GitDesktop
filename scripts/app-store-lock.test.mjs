@@ -1085,7 +1085,9 @@ function settingsShapeFailure(result) {
   const setWrites = result.writes.filter((write) => write.kind === "set");
   if (
     setWrites.length !== 1 ||
-    result.writes.some((write) => !["set", "save"].includes(write.kind)) ||
+    result.writes.some(
+      (write) => !["set", "save", "delete"].includes(write.kind),
+    ) ||
     containingFunction(setWrites[0]?.index, result.functions)?.name !==
       "saveSettings"
   )
@@ -1117,6 +1119,20 @@ function settingsShapeFailure(result) {
     if (!declaration && !/^\s*\(/.test(after))
       return "saveSettings must not be referenced except as a call";
   }
+
+  const deletes = result.writes.filter((write) => write.kind === "delete");
+  const keys = deletes.map((write) => firstStoreArgument(result.source, write));
+  if (
+    keys.sort().join() !== "keptAt,unchecked" ||
+    deletes.some(
+      ({ index }) =>
+        containingFunction(index, result.functions)?.name !== "keepSettings" ||
+        !serializedRanges.some(
+          ({ start, end }) => index > start && index < end,
+        ),
+    )
+  )
+    return "settings API must delete exactly unchecked and keptAt, inside keepSettings' chain entry";
   return null;
 }
 
@@ -1164,16 +1180,13 @@ function scanTree() {
           result.classification === "ADOPTED" &&
           path === "src/lib/settings/api.ts" &&
           /outside a withAppStoreLock callback/.test(failure.message) &&
-          (() => {
-            const fn = result.functions.find(
-              (candidate) => candidate.name === "saveSettings",
-            );
-            return (
-              fn &&
+          // Both run inside the chain's lock, which settingsShapeFailure pins.
+          result.functions.some(
+            (fn) =>
+              ["saveSettings", "keepSettings"].includes(fn.name) &&
               failure.line >= lineOf(result.source, fn.open) &&
-              failure.line <= lineOf(result.source, fn.close)
-            );
-          })()
+              failure.line <= lineOf(result.source, fn.close),
+          )
         )
           continue;
         failures.push(`${path}:${failure.line}: ${failure.message}`);
@@ -1487,6 +1500,36 @@ const fake = "store.set('string', 1)";`,
     "src/lib/settings/api.ts",
   );
   assert.match(settingsShapeFailure(settingsDelete), /exactly one store\.set/);
+
+  const settingsApi = "src/lib/settings/api.ts";
+  const realSettings = readFileSync(join(ROOT, settingsApi), "utf8");
+  const removesMark = '    await store.delete("unchecked");\n';
+  for (const [what, from, to] of [
+    ["another key", removesMark, '    await store.delete("settings");\n'],
+    [
+      "a third delete",
+      removesMark,
+      `${removesMark}    await store.delete("settings");\n`,
+    ],
+    ["one delete fewer", removesMark, ""],
+    [
+      "a delete outside keepSettings",
+      "  stagedSettings = settings;\n",
+      `  stagedSettings = settings;\n${removesMark}`,
+    ],
+  ]) {
+    assert.equal(realSettings.split(from).length, 2, what);
+    assert.match(
+      settingsShapeFailure(
+        scanSource(
+          realSettings.replace(from, () => to),
+          settingsApi,
+        ),
+      ) ?? "",
+      /delete exactly unchecked and keptAt/,
+      what,
+    );
+  }
 
   const settingsOrder = scanSource(
     'import { memoizedStoreLoader } from "@/lib/plugin-store"; import { withAppStoreLock } from "@/lib/app-store-lock"; const getStore = memoizedStoreLoader("settings.json"); async function saveSettings(value) { const store = await getStore(); await store.set("settings", value); } function serializedRecentRepoWrite(fn) { return withAppStoreLock("settings.json", async () => { const store = await getStore(); await store.save(); await fn(); await reloadToleratingEmptyStore(store); }); }',

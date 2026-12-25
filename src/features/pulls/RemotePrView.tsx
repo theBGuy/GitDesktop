@@ -4245,7 +4245,7 @@ export function RemotePrView({
               ),
             )
             .then(prDiffText),
-          aiExcludePatterns(repoPath, settings.aiIgnorePatterns),
+          aiExcludePatterns(repoPath, settings),
         ]);
         // The rows the review panel builds, read from the diff just awaited.
         const files = forgeFileRows(

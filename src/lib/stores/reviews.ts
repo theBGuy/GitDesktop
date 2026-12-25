@@ -77,6 +77,7 @@ import {
 } from "@/lib/pulls/reviews-history";
 import { queryClient } from "@/lib/query-client";
 import { loadSettings } from "@/lib/settings/api";
+import { refuseInDoubt } from "@/lib/settings/trust";
 import { errorMessage } from "@/lib/tauri/invoke";
 
 export interface ReviewContext {
@@ -865,6 +866,8 @@ export async function startReview(
       unlessAborted(runAbort.signal, () => loadSettings()),
     ]);
     if (control.cancelled || !snapshot) return;
+    // Agentic runs too: the provider is as unknown as the ignore list.
+    refuseInDoubt(appSettings);
     const { at, loaded } = snapshot;
     snapshotHead = at?.head;
     // Applied to a NON-agentic review's diff, so a file withheld from generation
@@ -875,7 +878,7 @@ export async function startReview(
     const excludePatterns = agenticRun
       ? []
       : await unlessAborted(runAbort.signal, () =>
-          aiExcludePatterns(target.repoPath, appSettings.aiIgnorePatterns),
+          aiExcludePatterns(target.repoPath, appSettings),
         );
     if (control.cancelled) return;
     const filtered = await unlessAborted(runAbort.signal, () =>

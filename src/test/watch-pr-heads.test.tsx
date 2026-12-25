@@ -7,6 +7,7 @@ import { useWatchPrHeads } from "@/features/pulls/useWatchPrHeads";
 import { maybeFireSync } from "@/lib/automations/sync";
 import { gitBranchTips } from "@/lib/git/api";
 import type { LocalPr } from "@/lib/pulls/local";
+import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 
 const REPO = "/r";
 const SHA = "a".repeat(40);
@@ -30,7 +31,9 @@ vi.mock("sonner", () => ({
 vi.mock("@/lib/pulls/queries", () => ({
   useLocalPrs: () => ({ data: h.prs }),
 }));
-vi.mock("@/lib/settings/queries", () => ({ useAiEnabled: () => true }));
+vi.mock("@/lib/settings/queries", () => ({
+  useSettings: () => ({ data: DEFAULT_SETTINGS }),
+}));
 vi.mock("@/lib/automations/sync", () => ({ maybeFireSync: vi.fn() }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),

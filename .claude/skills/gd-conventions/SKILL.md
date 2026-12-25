@@ -2486,6 +2486,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (`src/lib/plugin-store.ts`), never a hand-rolled `??= load(storeName(…))` or a
   bare `store.reload()`: the former memoizes a REJECTED load (store dead until
   restart), the latter swallows an unreadable file and saves the cache over it.
+  The `hand-rolled-store-open` guard allowlists the relocate migration alone.
+  The plugin drops the error of its own first load, so the opener re-reads a
+  store whose memory is empty after it, once more after a pause, and tells its
+  `onOpen` hook how the file was; a store in `AUTOSAVE_STORES` that still can't
+  be read is closed and its open rejects, since its writes never re-read. For a
+  store the opener opened, the tolerant reload hands a damaged file (for
+  `settings.json` a zero-byte or missing one too) to the `app_store_set_aside`
+  command, which moves it to `<name>.damaged` and writes what replaces it. When
+  the step saved the values in memory again, nothing is re-read, since that
+  could drop what a writer has staged; otherwise the reload reads once more and
+  goes by what the file holds. It saves nothing itself, takes no lock, and so
+  changes the file from readers too. It rejects as before, without a second
+  read, when the step fails, and for a store it did not open.
   The `raw-store-reload` guard allowlists two files. `writeWithRollback`'s own
   `reload({ ignoreDefaults: true })` (below): the tolerant reload treats a
   missing or empty file as success without touching memory, so the failed
@@ -2539,6 +2552,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `useThemeFollowsSettings` applies every later change the cache shows (a
   re-read, another window's included). `scripts/settings-cache-writers.test.mjs`
   pins where that cache entry is written.
+- **Settings in doubt** — whether settings are the user's is asked through
+  `settingsDoubt` / `refuseInDoubt` (`src/lib/settings/trust.ts`), of the object
+  the values came from, never through `isUnchecked`, which drives the notice
+  alone. An AI request asks the object its provider came from, before a key is
+  read (the `ungated-ai-request` check is the ratchet), and `aiExcludePatterns`
+  takes the whole settings object. A new surface whose default is less careful
+  than what a user may have chosen gates on it too, and an automation poller
+  gates before it marks a head as fired. `keepSettings` is called only by the
+  notice (`SettingsResetNotice`) and the Settings form, each reading the
+  settings again after it.
 - **Per-record repo scope** — a record offered per-repo-or-globally carries a
   `scope` string: the `"global"` sentinel (also the absent-value default) or
   an identity key. Reads match BOTH key forms (raw + identity, most-preferred
@@ -2568,6 +2591,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   flag: `memoizedStoreLoader` retries after a transient failure, so a store
   marked ready on an empty read will write that empty snapshot over data it
   never read (re-attempting on the write path is what makes it self-heal).
+  An autosave store's open rejects for a file that can't be read, which is what
+  makes a `hydrate` over its `getStore()` reject; so does the open of
+  `settings.json`, through its `onOpen` hook. Any other store opens empty.
   The flag alone suffices only where the state provably cannot change before
   the read lands — `agentNumber`, whose `ensure` won't mint while it's false.
 - **Ref names vs short refs** — HEAD's branch comes from
@@ -3143,6 +3169,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   crash (v0.12.1 About page). (guard: `system_health_future_stays_small`,
   src-tauri/src/health.rs — per-command by choice; a new command joining
   capture-buffer futures adds its own.)
+- **The store plugin is registered only through `app_data_stores::register`**
+  (`src-tauri/src/app_data_stores.rs`), which puts our quit guard ahead of it:
+  the plugin saves every open store as the app exits, over whatever another
+  process wrote, so the guard closes them first and saves only a store whose
+  file is empty or damaged while its memory holds values. A change set in
+  memory whose save hasn't run at the quit is lost. A damaged store file is
+  moved to `<name>.damaged` and replaced in one step, by the guard or by the
+  `app_store_set_aside` command; the page never saves after it. Both run under
+  one mutex, so code under it never waits for the main thread. While
+  settings.json holds `"unchecked": true`, its defaults are nobody's choice: a
+  Rust reader that decides what AI may see or start refuses, or reads the
+  switch as off, whatever is stored. A test in that module pins the registration.
 - **Untrusted JSON** (CLI output, forge APIs): TS derivers `typeof`/shape-guard
   each field with `try/catch` per item; Rust uses tolerant serde (`Option<T>`,
   null-tolerant defaults) over strict shapes. Grammar-validate command/URL
@@ -3333,8 +3371,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `review_notes.rs` its `notes_lock()` mutex — with the atomic whole-file
   replace underneath both (torn-file safety, not lost-update safety). The GUI's
   review-notes reads, writes and relocation all route through the locked
-  `review_notes_*` Tauri commands, so the plugin store, which saves every store
-  it has open at exit, holds no copy to write back (cold-start test mode is the
+  `review_notes_*` Tauri commands, so the plugin store holds no copy that a later
+  save could write back (cold-start test mode is the
   one exception: it aliases the store file and has no second writer). A NEW
   store module with more than one process writing adopts `store_lock` — don't
   assume last-writer-wins is acceptable.

@@ -78,6 +78,12 @@ import {
   effectiveReviewAi,
   loadSettings,
 } from "@/lib/settings/api";
+import {
+  refuseInDoubt,
+  SETTINGS_DOUBT_COPY,
+  type SettingsDoubt,
+  settingsDoubt,
+} from "@/lib/settings/trust";
 import { useConfirm } from "@/lib/stores/confirm";
 import {
   type NotificationTarget,
@@ -306,13 +312,19 @@ function automationTarget(event: AutomationEvent): ReviewTarget {
  * Fire-and-forget entry point: runs every automation rule matching the
  * event, sequentially (one model stream at a time). Each rule reports its
  * own progress toast; a failing rule never blocks the action that
- * triggered it or the remaining rules.
+ * triggered it or the remaining rules. `onDoubt` runs when nothing was looked at
+ * because the settings are in doubt, so a caller that fires once can fire again.
  */
 export function triggerAutomations(
   event: AutomationEvent,
   trigger?: AutomationTrigger,
+  onDoubt?: () => void,
 ): void {
-  void run(event, { trigger }).catch(() => undefined);
+  void run(event, { trigger })
+    .then(({ doubt }) => {
+      if (doubt) onDoubt?.();
+    })
+    .catch(() => undefined);
 }
 
 /** One action's decision in a {@link run} pass. Every code point below is reached
@@ -350,6 +362,8 @@ interface RunOutcome {
   matched: number;
   attempted: number;
   outcomes: RunActionOutcome[];
+  /** The settings may not be the user's, so nothing was looked at. */
+  doubt?: SettingsDoubt;
 }
 
 /** Options for one {@link run} pass. An object rather than positionals: the three
@@ -401,11 +415,12 @@ function forcedActions(
 }
 
 /**
- * Runs the automation rules matching `event`, unless AI features are hidden or this is
- * a cold-start instance without the automations opt-in — either pauses automations, so
- * it returns immediately with a zero outcome. See {@link RunOptions} for the knobs.
- * Returns a {@link RunOutcome} so a re-run can tell "rule gone" from "blocked" from
- * "started", and so every decision it made lands in the history store.
+ * Runs the automation rules matching `event`, unless AI features are hidden, the
+ * settings are in doubt or this is a cold-start instance without the automations
+ * opt-in: each pauses automations, so it returns immediately with a zero outcome. See
+ * {@link RunOptions} for the knobs. Returns a {@link RunOutcome} so a re-run can tell
+ * "rule gone" from "blocked" from "started", and so every decision it made lands in the
+ * history store.
  */
 async function run(
   event: AutomationEvent,
@@ -424,10 +439,13 @@ async function run(
   // the history store, which is why neither this gate nor the next one records.
   if (COLD_START_AUTOMATIONS_OFF)
     return { matched: 0, attempted: 0, outcomes: [] };
+  const settings = await loadSettings();
+  // Settings in doubt can show AI that the user hid, so no rule is read and no claim taken.
+  const doubt = settingsDoubt(settings);
+  if (doubt) return { matched: 0, attempted: 0, outcomes: [], doubt };
   // Hiding AI features PAUSES automations: no NEW run starts while `hideAi` is set
   // (an in-flight run still completes and delivers — deliberate). Rules are kept and
   // resume when AI is shown again. The paused/resumed markers cover this stretch.
-  const settings = await loadSettings();
   if (settings.hideAi) return { matched: 0, attempted: 0, outcomes: [] };
   // Force passes read through to disk: they are rare, user-initiated, and about to
   // spend money against a mode set a confirm named, so a mode another instance
@@ -1243,9 +1261,9 @@ function buildFailureNotification({
  * cancelled run wrote one, and the pr-sync `sameSha(dismissedHead, headSha)` gate would
  * otherwise make the re-run a silent no-op. The run then flows through the normal pipeline
  * scoped to `only`. If the rule was disabled since, nothing matches and we toast rather
- * than leave a dead button. While AI features are hidden — or in a cold-start instance
- * that never opted automations in — it stops before the clear: a paused re-run must not
- * consume the watermark.
+ * than leave a dead button. While AI features are hidden or the settings are in doubt,
+ * or in a cold-start instance that never opted automations in, it stops before the
+ * clear: a paused re-run must not consume the watermark.
  *
  * `opts.force` carries the ORIGINATING pass's mode through: retrying a stopped Run-now
  * must skip the same gates the Run-now did, or the retry of a run the user started by
@@ -1271,7 +1289,13 @@ export function rerunAutomation(
         toast.info("Automations are off in cold-start test mode.");
         return;
       }
-      if ((await loadSettings()).hideAi) {
+      const settings = await loadSettings();
+      const paused = settingsDoubt(settings);
+      if (paused) {
+        toast.info(SETTINGS_DOUBT_COPY[paused]);
+        return;
+      }
+      if (settings.hideAi) {
         toast.info("Automations are paused while AI features are hidden.");
         return;
       }
@@ -1290,7 +1314,7 @@ export function rerunAutomation(
       }
       // The stopped row is removed inside run() only when a replacement registers —
       // so every non-registering outcome below keeps it as a retry target.
-      const { matched, attempted } = await run(event, {
+      const { matched, attempted, doubt } = await run(event, {
         only,
         replacesKey: staleKey,
         force,
@@ -1299,7 +1323,10 @@ export function rerunAutomation(
         // what carries the gate-skipping forward.
         trigger: "re-run",
       });
-      if (matched === 0) {
+      if (doubt) {
+        // It began after the check above.
+        toast.info(SETTINGS_DOUBT_COPY[doubt]);
+      } else if (matched === 0) {
         // The rule genuinely no longer applies (disabled / conditions changed).
         toast.info(`Automated ${label} for this ${noun} is turned off.`);
       } else if (attempted === 0) {
@@ -1405,7 +1432,13 @@ export function runAutomationNow(
         toast.info("Automations are off in cold-start test mode.");
         return;
       }
-      if ((await loadSettings()).hideAi) {
+      const settings = await loadSettings();
+      const paused = settingsDoubt(settings);
+      if (paused) {
+        toast.info(SETTINGS_DOUBT_COPY[paused]);
+        return;
+      }
+      if (settings.hideAi) {
         toast.info("Automations are paused while AI features are hidden.");
         return;
       }
@@ -1544,7 +1577,7 @@ export function runAutomationNow(
       const current = await resolveTarget(true);
       if (!current) return;
 
-      const { matched, attempted, outcomes } = await run(
+      const { matched, attempted, outcomes, doubt } = await run(
         {
           kind: "pr-sync",
           repoPath,
@@ -1565,7 +1598,10 @@ export function runAutomationNow(
         // window while the prompt sat open can't ride along on the user's yes.
         { force: true, modes, trigger: "run-now" },
       );
-      if (matched === 0) {
+      if (doubt) {
+        // It began while the confirm was open.
+        toast.info(SETTINGS_DOUBT_COPY[doubt]);
+      } else if (matched === 0) {
         // Every confirmed mode was disabled between the confirm and the run.
         toast.info(NO_PR_AUTOMATION_COPY);
       } else if (attempted === 0) {
@@ -1910,6 +1946,7 @@ async function generateReviewText(
     ),
     unlessAborted(signal, () => loadSettings()),
   ]);
+  refuseInDoubt(appSettings);
   if (snapshot === "head-moved") return snapshot;
   const { diff } = snapshot;
   // The record keeps the event's head when it names one, else the head read here.
@@ -1926,7 +1963,7 @@ async function generateReviewText(
   const excludePatterns = agenticRun
     ? []
     : await unlessAborted(signal, () =>
-        aiExcludePatterns(event.repoPath, appSettings.aiIgnorePatterns),
+        aiExcludePatterns(event.repoPath, appSettings),
       );
   if (signal.aborted) return null;
 

@@ -4,7 +4,8 @@ import { maybeFireSync } from "@/lib/automations/sync";
 import { gitBranchTips } from "@/lib/git/api";
 import { branchTipPairs, tipInPairs } from "@/lib/git/branch-tip-pairs";
 import { useLocalPrs } from "@/lib/pulls/queries";
-import { useAiEnabled } from "@/lib/settings/queries";
+import { useSettings } from "@/lib/settings/queries";
+import { settingsDoubt } from "@/lib/settings/trust";
 
 /**
  * Watches each OPEN LOCAL PR's head branch for new commits and fires a `pr-sync`
@@ -13,12 +14,16 @@ import { useAiEnabled } from "@/lib/settings/queries";
  * remote PRs, `usePrNotifications` watches the GitHub head OID, which also covers
  * heads that aren't local — forks / pushed elsewhere.) `maybeFireSync` debounces
  * by head; the runner gates whether to actually re-review. Mount once per repo.
- * Both the poll and the dispatch are paused while AI features are hidden.
+ * Both the poll and the dispatch are paused while AI features are hidden, and until
+ * settings that are the user's have been read.
  */
 export function useWatchPrHeads(repoPath: string) {
-  // This poll exists only to feed automations, which pause with AI hidden — so it
-  // stops entirely, and cached tips can't dispatch after the flip.
-  const aiEnabled = useAiEnabled();
+  // This poll exists only to feed automations, so it stops entirely while they pause,
+  // and cached tips can't dispatch. `maybeFireSync` counts a head as fired also when the
+  // runner skips it with AI hidden, so nothing reaches it before the runner would act.
+  const { data: settings } = useSettings();
+  const automationsOn =
+    settings !== undefined && !settings.hideAi && !settingsDoubt(settings);
   const prs = useLocalPrs(repoPath);
   const openPrs = useMemo(
     () => (prs.data ?? []).filter((p) => p.status === "open"),
@@ -32,7 +37,7 @@ export function useWatchPrHeads(repoPath: string) {
   const tips = useQuery({
     queryKey: ["branch-tips", repoPath, headBranches],
     queryFn: () => gitBranchTips(repoPath, headBranches).then(branchTipPairs),
-    enabled: Boolean(repoPath) && headBranches.length > 0 && aiEnabled,
+    enabled: Boolean(repoPath) && headBranches.length > 0 && automationsOn,
     refetchInterval: 10_000,
     refetchIntervalInBackground: false,
     // The read rejects when git fails, and the next poll is its retry.
@@ -42,7 +47,7 @@ export function useWatchPrHeads(repoPath: string) {
   });
 
   useEffect(() => {
-    if (!aiEnabled) return;
+    if (!automationsOn) return;
     const data = tips.data;
     if (!data) return;
     for (const pr of openPrs) {
@@ -60,5 +65,5 @@ export function useWatchPrHeads(repoPath: string) {
         commitSubjects: [],
       });
     }
-  }, [tips.data, openPrs, repoPath, aiEnabled]);
+  }, [tips.data, openPrs, repoPath, automationsOn]);
 }

@@ -85,6 +85,8 @@ function mockStorePlugin() {
         delete f.memory[key];
         return had;
       }
+      case "plugin:store|length":
+        return Object.keys(f.memory).length;
       case "plugin:store|keys":
         return Object.keys(f.memory);
       case "plugin:store|entries":

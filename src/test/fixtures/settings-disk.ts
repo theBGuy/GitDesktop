@@ -1,8 +1,10 @@
 // A settings.json in memory, behind the plugin that keeps it: its first load drops every
 // error, a re-read reports them. The texts are the plugin's own on Windows. A test file
-// mocks the lock itself:
+// mocks the lock itself, and the Rust step for a damaged file when it can meet one:
 //   vi.mock("@/lib/app-store-lock", async () =>
 //     (await import("./fixtures/settings-disk")).storeLock);
+//   vi.mock("@/lib/tauri/invoke", async (original) =>
+//     (await import("./fixtures/settings-disk")).withStoreStep(await original()));
 
 interface Disk {
   /** What the file holds; null = there is none. */
@@ -12,15 +14,51 @@ interface Disk {
   isFreeForWrites: boolean;
   /** What the plugin keeps of it. */
   memory: Record<string, unknown>;
+  /** The plugin's reads of the file, its first load included. */
   reads: number;
-  /** The plugin has it open, and saves it when the app exits. */
+  /** The plugin has it open. */
   isOpen: boolean;
   /** Holds every re-read until it settles. */
   wait: Promise<unknown> | null;
+  /** Every save of the plugin's rejects. */
+  isSaveFailing: boolean;
+  /** The plugin can't say how many keys it has in memory. */
+  isLengthFailing: boolean;
+  /** Runs once the plugin has its answer for a key, which waits for a promise this gives. */
+  onGet: ((key: string) => void | Promise<void>) | null;
+  /** The page's commands that change something, in their order. */
+  writes: string[];
 }
-// `vi.resetModules` gives the app a new copy of this module.
-const holder = globalThis as unknown as { settingsDisk?: Disk };
-holder.settingsDisk ??= {
+
+interface Step {
+  /** Each call as it came in. */
+  calls: { store: string; markUnchecked: boolean }[];
+  /** It rejects and leaves the file as it was. */
+  isFailing: boolean;
+  /** Runs as the step starts, while it settles. */
+  onStart: (() => void) | null;
+  /** Runs once the damaged file has been moved. */
+  onMoved: (() => void) | null;
+  /** What the moved file turns out to hold: another process's finished save, which can't get
+   *  its name back. */
+  movedText: string | null;
+  /** A moved file can't go back either after the save that should replace it failed. */
+  isMoveBackFailing: boolean;
+  /** The kept files, by path, the newest last. */
+  kept: Record<string, string>;
+}
+
+const idleStep = (): Step => ({
+  calls: [],
+  isFailing: false,
+  onStart: null,
+  onMoved: null,
+  movedText: null,
+  isMoveBackFailing: false,
+  kept: {},
+});
+
+const file = (): Disk => ({
   text: null,
   isLocked: false,
   isFreeForWrites: false,
@@ -28,8 +66,29 @@ holder.settingsDisk ??= {
   reads: 0,
   isOpen: false,
   wait: null,
+  isSaveFailing: false,
+  isLengthFailing: false,
+  onGet: null,
+  writes: [],
+});
+// `vi.resetModules` gives the app a new copy of this module.
+const holder = globalThis as unknown as {
+  settingsDisk?: {
+    settings: Disk;
+    others: Map<string, Disk>;
+    step: Step;
+    byRid: Map<number, Disk>;
+  };
 };
-export const disk: Disk = holder.settingsDisk;
+holder.settingsDisk ??= {
+  settings: file(),
+  others: new Map(),
+  step: idleStep(),
+  byRid: new Map(),
+};
+const { others, byRid } = holder.settingsDisk;
+export const disk: Disk = holder.settingsDisk.settings;
+export const step: Step = holder.settingsDisk.step;
 
 /** Writes the file, as another window or a crash would. */
 export function putSettings(settings: object | string | null) {
@@ -40,10 +99,115 @@ export function putSettings(settings: object | string | null) {
       : JSON.stringify({ settings });
 }
 
-/** What the plugin does as the app exits. */
+/** Gives another store a file of its own. One without is empty, and has no file whatever is
+ *  saved to it. */
+export function putFile(name: string, text: string | null): Disk {
+  const put = others.get(name) ?? file();
+  put.text = text;
+  others.set(name, put);
+  return put;
+}
+
+/** Everything as it was before the first test. */
+export function resetDisk() {
+  others.clear();
+  Object.assign(disk, file());
+  Object.assign(step, idleStep());
+}
+
+/** A store that holds only the mark holds nothing of the user's. */
+const hasValues = ({ memory }: Disk) =>
+  Object.keys(memory).some((key) => key !== "unchecked" && key !== "keptAt");
+const save = (one: Disk) => {
+  if (one.isSaveFailing) throw "There is not enough space on the disk.";
+  one.text = JSON.stringify(one.memory);
+};
+function stateOf({ text }: Disk) {
+  if (text === null) return "missing";
+  if (text === "") return "empty";
+  try {
+    JSON.parse(text);
+    return "read";
+  } catch {
+    return "damaged";
+  }
+}
+const keptName = (name: string) => `C:\\data\\${name}.damaged`;
+function moveAside(name: string, one: Disk): string {
+  const base = keptName(name);
+  let path = base;
+  for (let i = 2; path in step.kept; i++) path = `${base}-${i}`;
+  step.kept[path] = one.text ?? "";
+  one.text = null;
+  return path;
+}
+
+const newestKept = (name: string) =>
+  Object.keys(step.kept)
+    .filter((path) => path.startsWith(keptName(name)) && step.kept[path])
+    .at(-1);
+const stepError = (cause: unknown) => ({
+  kind: "command",
+  message: `Couldn't set aside the file: ${cause}`,
+});
+const DENIED = "Access is denied. (os error 5)";
+export const STEP_FAILED = stepError(DENIED);
+
+/** `act` in src-tauri/src/app_data_stores.rs, case by case. */
+function act(name: string, one: Disk, markUnchecked: boolean) {
+  const state = stateOf(one);
+  const hadValues = hasValues(one);
+  const isWritten = hadValues || markUnchecked;
+  if (state === "read" || (state === "empty" && !isWritten)) return null;
+  let keptAt: string | null = null;
+  if (state === "missing") {
+    keptAt = (!hadValues && markUnchecked && newestKept(name)) || null;
+    if (keptAt === null) return null;
+  }
+  const { text, memory } = { text: one.text, memory: { ...one.memory } };
+  if (state === "damaged") {
+    keptAt = moveAside(name, one);
+    step.kept[keptAt] = step.movedText ?? step.kept[keptAt];
+    step.onMoved?.();
+    // A newer file is there, or nothing is to be written.
+    if (one.text !== null || !isWritten) return { keptAt, restored: false };
+  }
+  if (!hadValues) {
+    one.memory.unchecked = true;
+    // The first kept file is the one with the user's settings.
+    if (keptAt) one.memory.keptAt ??= keptAt;
+  }
+  try {
+    save(one);
+  } catch (e) {
+    if (state === "damaged" && keptAt && step.isMoveBackFailing)
+      throw stepError(
+        `${e}. The damaged file is now ${keptAt}, because it couldn't be moved back: ${DENIED}`,
+      );
+    // A missing file has no way back, so its memory keeps the mark.
+    if (state === "missing") throw stepError(e);
+    one.text = keptAt ? step.kept[keptAt] : text;
+    if (keptAt) delete step.kept[keptAt];
+    one.memory = memory;
+    throw stepError(e);
+  }
+  return { keptAt, restored: hadValues && step.movedText === null };
+}
+
+/** What the app does as it exits: the guard closes every store, and writes one whose file is
+ *  empty or damaged while it has values. */
 export function quit() {
-  if (disk.isOpen) disk.text = JSON.stringify(disk.memory);
-  disk.isOpen = false;
+  const open = [["settings.json", disk] as const, ...others].filter(
+    ([, { isOpen }]) => isOpen,
+  );
+  for (const [name, one] of open) {
+    try {
+      if (hasValues(one) && !one.isLocked) act(name, one, false);
+    } catch {
+      // The guard logs it, and closes the store all the same.
+    }
+    one.isOpen = false;
+  }
 }
 
 const MISSING = "The system cannot find the file specified. (os error 2)";
@@ -51,49 +215,99 @@ const LOCKED =
   "The process cannot access the file because it is being used by another process. (os error 32)";
 const broken = (why: string) => `Failed to deserialize store. ${why}`;
 
-function read(): Record<string, unknown> {
-  disk.reads++;
-  if (disk.isLocked) throw LOCKED;
-  if (disk.text === null) throw MISSING;
-  if (disk.text === "")
+function read(one: Disk): Record<string, unknown> {
+  one.reads++;
+  if (one.isLocked) throw LOCKED;
+  if (one.text === null) throw MISSING;
+  if (one.text === "")
     throw broken("EOF while parsing a value at line 1 column 0");
   try {
-    return JSON.parse(disk.text);
+    return JSON.parse(one.text);
   } catch {
     throw broken("EOF while parsing an object at line 1 column 1");
   }
 }
 
-// The plugin's own page half runs, over its commands. The app has one store open here.
+const SETTINGS_FILE = /^(coldstart-([a-z0-9-]+-)?)?settings\.json$/;
+const fileOf = (path: string) =>
+  SETTINGS_FILE.test(path) ? disk : others.get(path);
+
+/** `app_store_set_aside`. */
+async function setAside(args: { store: string; markUnchecked: boolean }) {
+  step.calls.push(args);
+  step.onStart?.();
+  const one = fileOf(args.store);
+  if (step.isFailing || !one?.isOpen || one.isLocked) throw STEP_FAILED;
+  return act(args.store, one, args.markUnchecked);
+}
+
+/** The page's `invoke` with the step in it; every other command goes on as before. */
+export const withStoreStep = (
+  original: typeof import("@/lib/tauri/invoke"),
+) => ({
+  ...original,
+  invoke: (command: string, args?: Record<string, unknown>) =>
+    command === "app_store_set_aside"
+      ? setAside(args as Parameters<typeof setAside>[0])
+      : original.invoke(command, args),
+});
+
+// The plugin's own page half runs, over its commands.
 (window as unknown as { __TAURI_INTERNALS__: object }).__TAURI_INTERNALS__ = {
-  async invoke(command: string, args: { key?: string; value?: unknown } = {}) {
-    const { key = "", value } = args;
-    switch (command) {
-      case "plugin:store|load":
-        if (disk.isOpen) return 1;
-        disk.isOpen = true;
+  async invoke(
+    command: string,
+    args: { path?: string; rid?: number; key?: string; value?: unknown } = {},
+  ) {
+    const { path = "", rid = 0, key = "", value } = args;
+    if (command === "plugin:store|load") {
+      const one = fileOf(path) ?? file();
+      if (!one.isOpen) {
+        one.isOpen = true;
         try {
-          disk.memory = read();
+          one.memory = read(one);
         } catch {
-          disk.memory = {};
+          one.memory = {};
         }
-        return 1;
-      case "plugin:store|get":
-        return [structuredClone(disk.memory[key]), key in disk.memory];
+      }
+      byRid.set(byRid.size + 1, one);
+      return byRid.size;
+    }
+    const one = byRid.get(rid);
+    if (!one) throw new Error(`no store for ${command}`);
+    const isBacked = one === disk || [...others.values()].includes(one);
+    const write = /^plugin:store.(set|delete|clear|save)$/.exec(command)?.[1];
+    if (write) one.writes.push(key ? `${write} ${key}` : write);
+    switch (command) {
+      case "plugin:store|get": {
+        const answer = [structuredClone(one.memory[key]), key in one.memory];
+        await one.onGet?.(key);
+        return answer;
+      }
+      case "plugin:store|length":
+        if (one.isLengthFailing) throw "no such store";
+        return Object.keys(one.memory).length;
       case "plugin:store|entries":
-        return Object.entries(structuredClone(disk.memory));
+        return Object.entries(structuredClone(one.memory));
       case "plugin:store|set":
-        disk.memory[key] = structuredClone(value);
+        one.memory[key] = structuredClone(value);
+        return;
+      case "plugin:store|delete": {
+        const had = key in one.memory;
+        delete one.memory[key];
+        return had;
+      }
+      case "plugin:store|clear":
+        one.memory = {};
         return;
       case "plugin:store|reload":
-        await disk.wait;
-        disk.memory = read();
+        await one.wait;
+        one.memory = read(one);
         return;
       case "plugin:store|save":
-        disk.text = JSON.stringify(disk.memory);
+        if (isBacked) save(one);
         return;
       case "plugin:resources|close":
-        disk.isOpen = false;
+        one.isOpen = false;
         return;
       default:
         throw new Error(`unmocked command: ${command}`);

@@ -5365,6 +5365,47 @@ const rawOpenerImport = (fileView) => {
   return [...hits];
 };
 
+/** The modules that define what sends an AI request. */
+const AI_REQUEST_MODULES = [
+  "src/lib/ai/agent.ts",
+  "src/lib/ai/cli-client.ts",
+  "src/lib/ai/client.ts",
+  "src/lib/ai/model-factory.ts",
+  "src/lib/ai/stream.ts",
+];
+/** What opens an AI request: this app's functions, the AI SDK's, its provider
+ *  packages, and the raw command. */
+const AI_REQUEST_RE =
+  /\b(?:createAiClient|createCliClient|createModel|resolveModel|runAgenticStream|streamAi|useAiTextStream|runCliStream|runAgentReview|streamText|generateText|streamObject|generateObject|ToolLoopAgent|createAnthropic|createOpenAI|createOpenRouter|createOllama|agent_review)\b|@ai-sdk\/|@openrouter\/ai-sdk-provider|\bollama-ai-provider/;
+/** The AI SDK's requests whose bare name is a plain word, by their import, and the
+ *  whole package taken at once. */
+const AI_PACKAGE_RE =
+  /\b(?:import|export)\b[^;"']*?(?:\{[^}]*?\b(?:embed|embedMany|rerank|gateway|createGateway|generateImage|experimental_\w+|Experimental_Agent)\b[^}]*\}|\*(?: as \w+)?) from ["']ai["']|(?<!\btypeof )\bimport\( ?["'`]ai["'`]/g;
+const REFUSES_IN_DOUBT_RE = /\brefuseInDoubt\(/;
+/** Scanner: each line naming an AI request in a file that never calls
+ *  `refuseInDoubt`. The call is looked for in the code alone; a file that can't be
+ *  lexed throws. */
+const ungatedAiRequest = (fileView, file) => {
+  const hits = [
+    ...new Set([
+      ...perLine(AI_REQUEST_RE)(fileView),
+      ...perFile(AI_PACKAGE_RE)(fileView),
+    ]),
+  ].sort((a, b) => a - b);
+  if (hits.length === 0) return hits;
+  let masked;
+  try {
+    masked = maskNonCode(fileView.source, !file || file.endsWith(".tsx"));
+  } catch (e) {
+    if (e instanceof ScanError)
+      throw new Error(
+        `ungated-ai-request: cannot lex ${file ?? "<input>"}: ${e.message}`,
+      );
+    throw e;
+  }
+  return REFUSES_IN_DOUBT_RE.test(masked) ? [] : hits;
+};
+
 /** Scanner: OPEN_EXTERNAL_URL exports `openExternalUrl` and nothing else, so it
  *  can't hand the raw binding to a file the token scan would read as clean.
  *  Reads maskNonCode's output, so string and comment text can neither supply
@@ -6412,6 +6453,26 @@ export const CHECKS = [
       'clipboard access goes through writeClipboard / copyText (src/lib/clipboard.ts), which writes through the native plugin on Windows inside Tauri because WebView2\'s web clipboard turns each LF into CRLF, and through the web API everywhere else — a direct navigator.clipboard read or write, an execCommand call other than "insertText" / "delete", clipboardData.setData, or the clipboard-manager plugin reached by import or raw invoke bypasses that rule (CRs come back on Windows, or the plugin runs where it shouldn\'t); the helper only writes, so a navigator.clipboard read, or any other site it genuinely can\'t serve, needs an allowlist entry with rationale',
   },
   {
+    name: "ungated-ai-request",
+    // The defining modules get a provider config, not the settings it came from.
+    appliesTo: (file) =>
+      !AI_REQUEST_MODULES.includes(file) && !file.startsWith("src/test/"),
+    scan: ungatedAiRequest,
+    allowlist: [
+      // Test connection: the user is choosing the provider right there, and it
+      // sends a fixed prompt.
+      "src/features/settings/AiProviderSection.tsx",
+      // The label pick runs on the settings its useAiStream run already passed.
+      "src/features/pulls/useGeneratePrDescription.ts",
+    ],
+    expectScanned: {
+      atLeast: 500,
+      hint: `every .ts/.tsx under src/ except src/test/ and ${AI_REQUEST_MODULES.join(", ")}`,
+    },
+    message:
+      "an AI request asks `refuseInDoubt(settings)` (src/lib/settings/trust.ts) of the settings object its provider came from, before a key is read: when settings.json couldn't be read or was lost, the app runs on defaults, and those would send files the user keeps from AI to a provider the user may not have chosen. This flags every line that names a request function, the AI SDK's (`embed` and its other plain words by their import from `ai`), one of its provider packages or the `agent_review` command in a file with no `refuseInDoubt(` call; one in a comment or a string is no call. Not seen: a request built on `guardedFetch` or on any raw `fetch`, the webview's or `@tauri-apps/plugin-http`'s; a second request in an allowlisted file; a new Rust command that calls a provider; a second, ungated request in a file that has a `refuseInDoubt(` call; a call that asks the wrong settings object or comes too late; a request function newly exported from a defining module under a new name; a provider config handed to another module (the review panel hands `startReview` one, and asks first). A request that must run in doubt takes an allowlist entry with its reason",
+  },
+  {
     name: "raw-opener-import",
     // The helper IS the idiom; tests mock the plugin by specifier.
     appliesTo: (file) =>
@@ -6668,10 +6729,6 @@ export const CHECKS = [
       // modules cached — a memoized per-file opener is the wrong shape for it, and
       // it holds no long-lived memo to poison.
       "src/lib/repo-data-migration.ts",
-      // Opens `analytics.json` per call rather than memoizing, so it has no
-      // rejected-memo to pin; converting it is a follow-up, not an exception to
-      // the rule.
-      "src/lib/analytics/posthog.ts",
     ],
     message:
       "app-data stores open through memoizedStoreLoader (src/lib/plugin-store.ts) — a hand-rolled `storePromise ??= load(...)` memoizes a REJECTED load just as readily as a resolved one, so a single unreadable file leaves that store dead until the app restarts; route it through the helper or add an allowlist entry with rationale",

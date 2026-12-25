@@ -1,10 +1,11 @@
 import { load, type Store } from "@tauri-apps/plugin-store";
+import { invoke } from "@/lib/tauri/invoke";
 import { storeName } from "@/lib/test-mode";
 
 // The two mechanics every `@tauri-apps/plugin-store`-backed app-data store shares:
 // opening its file once per session, and re-reading it before a read-modify-write.
-// Both used to be copy-pasted per store, and both had a failure mode the copies got
-// wrong in the same way — see each helper.
+// Nothing here writes a store: what replaces a damaged file is written by the Rust step
+// that moves it aside.
 
 /** Stores whose writes `set` without a `save()` by design, persisted by the
  *  plugin's ~100 ms autosave debounce. Every other store's writes force-save
@@ -14,6 +15,10 @@ const AUTOSAVE_STORES: ReadonlySet<string> = new Set([
   "analytics.json",
   "notifications.json",
 ]);
+
+/** Stores whose file says so when its values were lost, by their bare names: defaults are
+ *  a danger there, so an empty file counts as a loss like a damaged one. */
+const MARKS_LOSS: ReadonlySet<string> = new Set(["settings.json"]);
 
 /**
  * The load options for one store file, keyed on its BARE name (before `storeName`
@@ -40,19 +45,27 @@ export function storeLoadOptions(file: string): {
  * later microtask: `??=` has already stored the promise by the time `.catch` runs,
  * so the reset can never erase a NEWER memo, and the next call retries the load.
  *
- * `onOpen` runs before anybody gets the store. When it rejects, so does the open, and
- * the store is closed: the plugin saves every open one as the app exits, which would put
- * an empty store over a file that couldn't be read.
+ * The plugin drops the error of its own first load, so a store that opens with nothing in
+ * memory is read once more here. One with values isn't: they prove that the file was read,
+ * and a re-read could drop what the relocate migration has staged in the same instance.
+ *
+ * `onOpen` hears how the file was, before anybody gets the store. When it rejects, so does
+ * the open, and the store is closed, so the next call reads the file again. The same holds
+ * for an unreadable file of a store in {@link AUTOSAVE_STORES}: its writes never re-read, so
+ * they would put an empty store over it.
  */
 export function memoizedStoreLoader(
   file: string,
-  onOpen?: (store: Store) => Promise<void>,
+  onOpen?: (store: Store, read: StoreOpenRead) => void | Promise<void>,
 ): () => Promise<Store> {
   let opened: Promise<Store> | null = null;
   const open = async () => {
     const store = await load(storeName(file), storeLoadOptions(file));
+    openedAs.set(store, { file, name: storeName(file) });
     try {
-      await onOpen?.(store);
+      const read = await readAtOpen(store);
+      await onOpen?.(store, read);
+      if ("cause" in read && AUTOSAVE_STORES.has(file)) throw read.cause;
     } catch (e) {
       await store.close().catch(() => undefined);
       throw e;
@@ -66,6 +79,70 @@ export function memoizedStoreLoader(
     });
     return opened;
   };
+}
+
+/** How the open found the file: an answer, or why it still couldn't be read. */
+export type StoreOpenRead = { found: StoreFile } | { cause: unknown };
+
+/** Another instance's save empties the file before it fills it, and a scanner or a backup
+ *  can hold it for a moment. */
+const SAVE_PAUSE_MS = 150;
+
+async function readAtOpen(store: Store): Promise<StoreOpenRead> {
+  if ((await store.length().catch(() => 0)) > 0)
+    return { found: withOwedLoss(store, "read") };
+  const first = await reloadToleratingEmptyStore(store).catch(() => null);
+  if (first !== null && first !== "empty") return { found: first };
+  await new Promise((resolve) => setTimeout(resolve, SAVE_PAUSE_MS));
+  try {
+    return { found: await reloadToleratingEmptyStore(store) };
+  } catch (cause) {
+    return { cause };
+  }
+}
+
+interface OpenedStore {
+  /** Its bare name. */
+  file: string;
+  /** The name the plugin opened it with. */
+  name: string;
+}
+
+/** The plugin's store object doesn't know its own file. One that isn't in here was opened
+ *  elsewhere, and its damaged file is left alone. */
+const openedAs = new WeakMap<Store, OpenedStore>();
+
+/** Where each store's damaged file was last kept in this run, by the opened name: a store
+ *  that is closed and opened again is another object. */
+const keptCopies = new Map<string, string>();
+
+/** Stores whose values the step found lost while the re-read after it failed. The file reads
+ *  as healthy from then on, so the next answer has to say it. */
+const owedLosses = new Set<string>();
+
+function withOwedLoss(store: Store, found: StoreFile): StoreFile {
+  const name = openedAs.get(store)?.name;
+  return name !== undefined && owedLosses.delete(name) ? "set-aside" : found;
+}
+
+/** Where this store's damaged file was last kept in this run, if it was. */
+export function keptCopyOf(store: Store): string | null {
+  return keptCopies.get(openedAs.get(store)?.name ?? "") ?? null;
+}
+
+/** Raises the notice for this store's kept file; nothing when none was kept. */
+export function noticeKeptCopy(store: Store, saved: boolean): void {
+  const name = openedAs.get(store)?.name;
+  const keptAt = keptCopyOf(store);
+  if (name === undefined || keptAt === null) return;
+  // On demand: every store module's import graph would carry the toaster otherwise.
+  void import("@/lib/store-set-aside-notice")
+    .then(({ noticeStoreSetAside }) =>
+      noticeStoreSetAside({ name, keptAt, saved }),
+    )
+    .catch((e: unknown) =>
+      console.warn("[store] couldn't show where a damaged file was kept", e),
+    );
 }
 
 /**
@@ -91,8 +168,8 @@ const MISSING_FILE_IO_CODES = ["(os error 2)", "(os error 3)"];
  * crash mid-save can leave the file empty. An empty file has nothing left to
  * preserve, so tolerating it restores the self-heal the catch-everything used to
  * give: the mutation proceeds and the next `save()` rewrites the file. A TRUNCATED
- * but non-empty file rethrows instead, because its bytes may still hold recoverable
- * content — and it can't reach this string anyway: `default_serialize` is
+ * but non-empty file counts as damaged instead, and is kept aside, because its bytes may
+ * still hold recoverable content — and it can't reach this string anyway: `default_serialize` is
  * `to_vec_pretty`, so any non-zero prefix opens with `{` and parses as "EOF while
  * parsing an OBJECT".
  *
@@ -103,7 +180,7 @@ const MISSING_FILE_IO_CODES = ["(os error 2)", "(os error 3)"];
  * column 1"; `"{\"a\": 1"` → "…an object at line 1 column 7"; `"not json"` →
  * "expected ident at line 1 column 2". Only the serde TAIL is matched, never the
  * plugin's "Failed to deserialize store. " prefix. A whitespace-only file misses by
- * position ("line 2 column 0" for a lone newline) and so rethrows — the safe
+ * position ("line 2 column 0" for a lone newline) and so counts as damaged — the safe
  * direction, and unreachable from a truncated write of `{`-leading JSON.
  */
 const EMPTY_FILE_PARSE_ERROR = "EOF while parsing a value at line 1 column 0";
@@ -115,12 +192,17 @@ export const isDamagedStore = (e: unknown): boolean =>
     "Failed to deserialize store.",
   );
 
-/** What a re-read found: a file with values, none, or one of zero bytes. */
-export type StoreFile = "read" | "missing" | "empty";
+/** What a re-read found. "rewritten": the file was damaged or empty, and holds the values in
+ *  memory again. "set-aside": the file was damaged, or a store that marks a loss had an empty
+ *  one or only a kept copy, and memory now holds what the file does. That can be nothing, a
+ *  newer save of another instance, or this run's own values beside a kept file that may be newer.
+ *  Whether anything was lost, only the mark in the file tells. */
+export type StoreFile =
+  "read" | "missing" | "empty" | "set-aside" | "rewritten";
 
-/** The two signatures above are the whole tolerated set — every reload failure with
- *  provably nothing on disk left to preserve. Anything unmatched fails SAFE: it
- *  rethrows, which is the strict behavior.
+/** The two signatures above are every reload failure with provably nothing on disk left
+ *  to preserve. Anything unmatched is never tolerated: it is damage to set aside, or it
+ *  rethrows.
  *
  *  The match modes differ on purpose. An io code sits MID-string by construction (the
  *  OS prose precedes it, and the plugin may frame it), so it can only be a substring
@@ -150,21 +232,86 @@ function nothingToPreserve(e: unknown): "missing" | "empty" | null {
  * the in-memory state stands and the next `save()` writes the file (the zero-byte arm
  * is {@link EMPTY_FILE_PARSE_ERROR}).
  *
- * EVERY other failure rethrows, which aborts the caller's read-modify-write. That is
- * the point: a transient io error or a file that parses to nothing usable means we do
- * not know what is on disk, and saving the in-memory cache over it would destroy
- * whatever we failed to read. The rejection propagates unchanged, and the caller
- * decides what it means. The answer says which of the tolerated cases it was.
+ * A DAMAGED file of a store {@link memoizedStoreLoader} opened is moved aside, and what
+ * replaces it is written, by one Rust step ({@link setAside}), for readers and writers alike
+ * and without a lock of its own here: the caller can hold the store's, which isn't
+ * re-entrant. For a store that marks a loss, a zero-byte or missing file goes the same way: a
+ * kept copy beside a missing one tells a loss from a first run.
+ *
+ * EVERY other failure rethrows unchanged, which aborts the caller's read-modify-write. That
+ * is the point: after a transient io error we do not know what is on disk, and saving the
+ * in-memory cache over it would destroy whatever we failed to read.
  */
 export async function reloadToleratingEmptyStore(
   store: Store,
 ): Promise<StoreFile> {
+  return withOwedLoss(store, await reread(store));
+}
+
+async function reread(store: Store): Promise<StoreFile> {
   try {
     await store.reload({ ignoreDefaults: true });
     return "read";
   } catch (e) {
     const nothing = nothingToPreserve(e);
-    if (nothing === null) throw e;
-    return nothing;
+    const opened = openedAs.get(store);
+    const marksLoss = opened !== undefined && MARKS_LOSS.has(opened.file);
+    if (nothing !== null && !marksLoss) return nothing;
+    if (opened === undefined || (nothing === null && !isDamagedStore(e)))
+      throw e;
+    return setAside(store, opened.name, marksLoss, nothing ? null : { e });
   }
+}
+
+/** Hands a damaged, empty or missing file to the Rust step, then goes by what it answers. After
+ *  an error the file isn't read again: another instance may be between its move and its save,
+ *  and "missing" would read as a first run. `damage` is null for a file without bytes. */
+async function setAside(
+  store: Store,
+  name: string,
+  marksLoss: boolean,
+  damage: { e: unknown } | null,
+): Promise<StoreFile> {
+  const step = await invoke<{
+    keptAt: string | null;
+    restored: boolean;
+  } | null>("app_store_set_aside", {
+    store: name,
+    markUnchecked: marksLoss,
+  }).catch((e: unknown) => {
+    if (damage === null) throw e;
+    // It can name the only place where the file is now.
+    console.warn("[store] couldn't set a damaged file aside", e);
+    throw damage.e;
+  });
+  if (step === null) {
+    // It is whole, or missing with no loss behind it. Read in either case, since another
+    // instance can have finished it only after our read. Anything else now is a writer in
+    // mid-save.
+    try {
+      await store.reload({ ignoreDefaults: true });
+      return "read";
+    } catch (e) {
+      const nothing = nothingToPreserve(e);
+      if (nothing === null || (nothing === "empty" && marksLoss)) throw e;
+      return nothing;
+    }
+  }
+  if (step.keptAt === null) keptCopies.delete(name);
+  else {
+    keptCopies.set(name, step.keptAt);
+    // A lost file of a store that marks it is its owner's to tell.
+    if (step.restored || !marksLoss) noticeKeptCopy(store, step.restored);
+  }
+  // No re-read: memory and file are the same, and it could drop what a writer beside this
+  // one has just staged.
+  if (step.restored) return "rewritten";
+  // Until an answer gets out: withOwedLoss clears it.
+  if (marksLoss) owedLosses.add(name);
+  try {
+    await store.reload({ ignoreDefaults: true });
+  } catch (e) {
+    if (nothingToPreserve(e) !== "missing") throw e;
+  }
+  return "set-aside";
 }

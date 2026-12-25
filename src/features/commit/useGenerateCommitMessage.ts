@@ -73,10 +73,7 @@ export function useGenerateCommitMessage(repoPath: string) {
     const cleanBody = createRunCleaner(repoPath);
     const buffer = await run(
       async (settings) => {
-        const exclude = await aiExcludePatterns(
-          repoPath,
-          settings.aiIgnorePatterns,
-        );
+        const exclude = await aiExcludePatterns(repoPath, settings);
 
         const [staged, commits, repoInstructions] = await Promise.all([
           gitStagedDiff(repoPath, { maxBytes: RAW_DIFF_MAX_BYTES, exclude }),

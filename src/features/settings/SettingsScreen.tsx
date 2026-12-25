@@ -35,14 +35,20 @@ import {
   notificationsSignature,
   useNotificationsDraft,
 } from "@/lib/notifications/matrix";
-import { type AppSettings, subscribeMcpRehome } from "@/lib/settings/api";
+import {
+  type AppSettings,
+  keepSettings,
+  subscribeMcpRehome,
+} from "@/lib/settings/api";
+import { useSettingsFile } from "@/lib/settings/file-state";
 import { rehomeServerRepoKeys } from "@/lib/settings/mcp";
 import {
   settingsKeys,
   useSaveSettings,
   useSettings,
 } from "@/lib/settings/queries";
-import { isStandIn, overStored } from "@/lib/settings/stand-in";
+import { measureFrom, overStored } from "@/lib/settings/stand-in";
+import { settingsDoubt } from "@/lib/settings/trust";
 import { type ConfirmRequest, useConfirm } from "@/lib/stores/confirm";
 import { SETTINGS_ANCHOR_PANEL, useUiStore } from "@/lib/stores/ui";
 import { toastComposedError } from "@/lib/toast";
@@ -79,13 +85,14 @@ import {
   stageMcpSecretSets,
 } from "./mcp/secret-ops";
 import { NotificationsSection } from "./NotificationsSection";
+import { rereadSettings, toastKeepFailed } from "./SettingsResetNotice";
 import {
   discardActs,
   discardConfirmBody,
   resetsAfterSave,
   stableStringify,
 } from "./save-reset";
-import { settingsFormOpts, toDraft } from "./settings-form";
+import { type SettingsDraft, settingsFormOpts, toDraft } from "./settings-form";
 import { TerminalSection } from "./TerminalSection";
 import { UpdatesSection } from "./UpdatesSection";
 
@@ -99,6 +106,13 @@ import { UpdatesSection } from "./UpdatesSection";
 const SyntaxSection = lazy(() =>
   import("./SyntaxSection").then((m) => ({ default: m.SyntaxSection })),
 );
+
+/** Whether `settings` replace the ones in doubt that `draft` was made on. */
+function replaces(settings: AppSettings, draft: SettingsDraft): boolean {
+  const was = settingsDoubt(draft as AppSettings);
+  const now = settingsDoubt(settings);
+  return was !== null && now !== "unreadable" && now !== was;
+}
 
 const PANELS = [
   { id: "general", label: "General" },
@@ -317,12 +331,27 @@ export function SettingsScreen() {
           });
           return;
         }
-        // A draft made on a stand-in for unread settings holds defaults that the
-        // write left out, so from here on what was saved counts.
+        // A draft made on a stand-in or on unchecked settings holds defaults that the
+        // write can leave out, so from here on what was saved counts. The save answers
+        // the notice too: read again before anything goes on, so the cache holds what was
+        // just saved, also when a newer settings write kept it out.
+        for (const draft of [value, form.state.values])
+          measureFrom(draft, { ...current, ...pressed });
+        if (useSettingsFile.getState().isUnchecked) {
+          try {
+            await keepSettings();
+            await rereadSettings(queryClient);
+          } catch (e) {
+            toastKeepFailed(
+              e,
+              "Your settings were saved. Choose Keep defaults to try again.",
+            );
+          }
+        }
         const committed = queryClient.getQueryData<AppSettings>(
           settingsKeys.settings,
         );
-        if (isStandIn(value) && committed) value = toDraft(committed);
+        if (committed && replaces(committed, value)) value = toDraft(committed);
         // keepDefaultValues everywhere we reset-with-values: otherwise reset
         // rewrites the form's defaultValues and the per-render options sync
         // (which still sees settingsFormOpts' static defaults) clobbers the
@@ -422,6 +451,7 @@ export function SettingsScreen() {
   // The same flip as render state: a panel that measures its layout (the AI
   // panel's deep-link landing) waits for the saved values, not the defaults.
   const [formSeeded, setFormSeeded] = useState(false);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a Save's end runs what it held up
   useEffect(() => {
     if (settings.data && !seeded.current) {
       seeded.current = true;
@@ -430,18 +460,17 @@ export function SettingsScreen() {
       form.reset(toDraft(settings.data), { keepDefaultValues: true });
       return;
     }
-    // The file could be read at last: what the user changed so far, over it.
-    if (
-      settings.data &&
-      isStandIn(form.state.values) &&
-      !isStandIn(settings.data)
-    ) {
+    // A Save's own write can bring them, so this waits until the Save has said what the
+    // draft is measured against.
+    if (saveLock.current) return;
+    // The user's settings are here at last: what was changed so far, over them.
+    if (settings.data && replaces(settings.data, form.state.values)) {
       mcpBaseline.current = settings.data.mcpServers;
       form.reset(toDraft(overStored(form.state.values, settings.data)), {
         keepDefaultValues: true,
       });
     }
-  }, [settings.data, form]);
+  }, [settings.data, form, saveLocked]);
 
   // A relocate re-homes the SAVED mcpServers keys; the draft gets the same move so
   // Save can't write the pre-relocate keys back and an untouched draft stays clean.

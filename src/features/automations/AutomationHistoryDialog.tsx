@@ -56,6 +56,7 @@ import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { PR_SIGIL } from "@/lib/pulls/pr-state";
 import { applyRepoLens } from "@/lib/repo-lens/queries";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
+import { settingsDoubt } from "@/lib/settings/trust";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { useReviewTasks } from "@/lib/stores/reviews";
 import { useUiStore } from "@/lib/stores/ui";
@@ -422,8 +423,10 @@ export function AutomationHistoryDialogHost() {
   // a Settings draft, and lives on this always-mounted host rather than in the
   // General panel — that panel only renders while it is the active one, so a
   // flip saved from another panel would record nothing. The first observation
-  // seeds the ref: a mount is not a flip.
-  const savedHideAi = useSettings().data?.hideAi;
+  // seeds the ref: a mount is not a flip. Settings in doubt don't say what the user
+  // saved, so they are none.
+  const { data: settings } = useSettings();
+  const savedHideAi = settingsDoubt(settings) ? undefined : settings?.hideAi;
   const recordedHideAi = useRef<boolean | undefined>(undefined);
   useEffect(() => {
     if (savedHideAi === undefined) return;

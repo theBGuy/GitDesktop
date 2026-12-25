@@ -30,6 +30,9 @@ vi.mock(
   "@/lib/app-store-lock",
   async () => (await import("../settings-disk")).storeLock,
 );
+vi.mock("@/lib/tauri/invoke", async (original) =>
+  (await import("../settings-disk")).withStoreStep(await original()),
+);
 vi.mock("sonner", () => ({
   toast: Object.assign(vi.fn(), { info: vi.fn(), error: vi.fn() }),
 }));
