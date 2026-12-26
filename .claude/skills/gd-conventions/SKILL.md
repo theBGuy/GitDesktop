@@ -3364,6 +3364,27 @@ one grep away on the named symbol. Grows via Conventions-sync.
   the Merge dialog's merge, its stash route and Update in place refuse without
   reading it. Exempt: fresh throwaway checkouts. A caller of an argv builder
   runs the guard itself (guard: check-rust-invariants check H, per function).
+- **Git never deletes a folder on Windows without `git::junctions::Removal`:**
+  git for Windows up to 2.53 deletes through a junction, and from 2.54 on it
+  leaves the folder behind with exit 0 (measured, 2.51.1, 2.53.0, 2.56.0). A
+  call that makes git delete a folder (`worktree remove`, `submodule deinit`,
+  `git rm` of a submodule) runs inside `Removal::run`. After an exit 0 the
+  caller deletes what is left only when `is_left()` says so and git is done
+  with the folder: a worktree it no longer lists, a submodule folder it cleared
+  or removed. An unforced call that found a link asks git's own check first, and
+  after a yes git still runs unforced, so it checks again right before it
+  deletes. It takes one force only when a cleared link alone makes the tree read
+  dirty or stops git's check, or when a submodule's folder is a link to a clone.
+  After a no, `worktree remove` keeps every link in place, since a cleared one can
+  hide the only reason. A temporary worktree goes through
+  `git::worktree::force_remove_worktree`. While a junction out of a submodule's
+  folder is in place, at the folder or anywhere in it, Remove runs no git call
+  that absorbs (`absorbgitdirs`, `deinit`, `git rm` without `--cached`, a dry
+  run too): git would follow it and move a repository of the user's. One that
+  deletes nothing runs inside `Removal::ask`, and `is_unchanged` reads, links in
+  place, what a cleared one hides or makes. Links below a `.git` move with it.
+  Pass absolute paths: a relative one meets no link. Guard: the scan test in
+  `git/junctions.rs`. Our own `std::fs::remove_dir_all` removes a link as one.
 - **A container session's folder is untrusted input to git:** a container start
   gets its workspace mounts only from `agent_sandbox::prepare_workspace`, and
   production git runs only through `git_call`'s wrappers in `git/runner.rs`,
