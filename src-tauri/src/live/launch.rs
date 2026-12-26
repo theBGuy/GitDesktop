@@ -317,9 +317,7 @@ pub(crate) fn forget_files(app: &AppHandle, conversation_id: &str) {
 fn forget_container_files(data: &Path, conversation_id: &str) {
     let home = data.join("agent-home").join(conversation_id);
     for agent in ["claude", "codex", "copilot", "opencode"] {
-        if let Some((file, _)) = crate::agent_sandbox::container_mcp_config(agent) {
-            let _ = std::fs::remove_file(home.join(agent).join(file));
-        }
+        crate::agent_sandbox::forget_tools_file(&home.join(agent), agent);
     }
 }
 

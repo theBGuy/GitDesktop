@@ -221,6 +221,41 @@ fn a_containers_files_go_for_one_conversation_only() {
         .any(|lit| lit.value() == Some("agent-home")));
 }
 
+/// What a crash left of a tools file holds the same secrets, and an agent can close its folder.
+#[test]
+fn a_tools_file_a_crash_left_goes_for_every_agent_and_no_sign_in_does() {
+    let folder = Folder::new("left");
+    let home = folder.0.join("agent-home").join(ID);
+    let put = |agent: &str, name: String| {
+        let file = home.join(agent).join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        file
+    };
+    let left = |file: &str| crate::fsops::temp_name(file, "tmp");
+    let (mut gone, mut kept) = (Vec::new(), Vec::new());
+    for (agent, tools, sign_in) in [
+        ("claude", "mcp.json", ".credentials.json"),
+        ("codex", "config.toml", "auth.json"),
+        ("copilot", "mcp-config.json", "auth.json"),
+        ("opencode", "opencode-mcp.json", "auth.json"),
+    ] {
+        gone.extend([put(agent, tools.into()), put(agent, left(tools))]);
+        kept.extend([put(agent, sign_in.into()), put(agent, left(sign_in))]);
+        kept.push(put(agent, "history.jsonl".into()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            const NO_WRITE: u32 = 0o555;
+            let closed = std::fs::Permissions::from_mode(NO_WRITE);
+            std::fs::set_permissions(home.join(agent), closed).unwrap();
+        }
+    }
+    forget_container_files(&folder.0, ID);
+    let still = |files: &[PathBuf]| files.iter().filter(|file| file.exists()).count();
+    assert_eq!((still(&gone), still(&kept)), (0, kept.len()));
+}
+
 // --------------------------------------------------------- Copilot's own servers
 
 /// Cut from `copilot mcp list --json` of 1.0.105 in a trusted folder.

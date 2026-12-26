@@ -123,27 +123,46 @@ where
 }
 
 /// Writes `body` to `path` as a new file only its owner can read (Windows: whoever the folder
-/// lets in), then moves it over whatever has that name: a link there is replaced, never
-/// followed. A folder there is removed first, once the new file is whole.
+/// lets in), then moves it over whatever has that name, never following a link. A plain file
+/// there, or a link to one, stays until the new file has its place; on Windows its read-only mark
+/// can be off when the write still fails. A folder there, and on Windows a link to one, is
+/// removed first, once the new file is whole.
 pub(crate) async fn write_owner_only(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let temp = new_owner_only(&path.with_file_name(temp_name(&name, "tmp")), body)?;
     if stands_as_a_folder(path)? {
         while_held_open(|| remove_off_thread(path)).await?;
     }
-    let moved = while_held_open(|| std::future::ready(std::fs::rename(&temp, path))).await;
-    match moved {
-        // Windows also answers so for a file marked read-only, which no wait helps.
-        Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
-            remove_off_thread(path).await.map_err(|_| e)?;
-            std::fs::rename(&temp, path)
-        }
-        other => other,
+    let put = || while_held_open(|| std::future::ready(std::fs::rename(&temp, path)));
+    let moved = put().await;
+    // No wait helps against a file marked read-only, which Windows doesn't replace.
+    #[cfg(windows)]
+    if matches!(&moved, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied)
+        && take_read_only_off(path)
+    {
+        return put().await;
     }
+    moved
 }
 
-/// A new owner-only file holding `body`, removed when the returned guard drops while the file
-/// still has this name.
+/// Takes the read-only mark off what stands at `path`, a link's own mark for a link. Whether
+/// there was one and it is off.
+#[cfg(windows)]
+fn take_read_only_off(path: &Path) -> bool {
+    let Ok(there) = path.symlink_metadata() else {
+        return false;
+    };
+    let mut rights = there.permissions();
+    if !rights.readonly() {
+        return false;
+    }
+    #[allow(clippy::permissions_set_readonly_false)]
+    rights.set_readonly(false);
+    std::fs::set_permissions(path, rights).is_ok()
+}
+
+/// A new owner-only file holding `body`. The returned guard removes it, where the system lets
+/// it, when it drops while the file still has this name.
 fn new_owner_only(path: &Path, body: &[u8]) -> std::io::Result<tempfile::TempPath> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
@@ -152,13 +171,14 @@ fn new_owner_only(path: &Path, body: &[u8]) -> std::io::Result<tempfile::TempPat
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(path)?;
     let temp = tempfile::TempPath::try_from_path(path)?;
-    // The handle closes before the guard drops: Windows removes no file that is open here.
+    // The handle closes before the guard can drop: on Windows a deleted file can keep its name
+    // until its last handle closes.
     let written = file.write_all(body);
     drop(file);
     written.map(|()| temp)
 }
 
-/// Whether `path` is what no rename replaces: a folder, and on Windows a link to one.
+/// Whether `path` is what a rename may not replace: a folder, and on Windows a link to one.
 fn stands_as_a_folder(path: &Path) -> std::io::Result<bool> {
     let kind = match path.symlink_metadata() {
         Ok(there) => there.file_type(),
@@ -184,8 +204,8 @@ pub(crate) async fn remove_off_thread(path: &Path) -> std::io::Result<()> {
 }
 
 /// Removes a file, a link as a link, or a folder without following a link in it. On unix a
-/// folder closed to its owner gets its owner's rights back, by its path, so nothing may be
-/// running in it.
+/// folder closed to its owner gets its owner's rights back, and no link is followed for that,
+/// whatever still runs in it.
 pub(crate) fn remove_entry(path: &Path) -> std::io::Result<()> {
     let there = path.symlink_metadata()?;
     if there.is_dir() {
@@ -197,58 +217,139 @@ pub(crate) fn remove_entry(path: &Path) -> std::io::Result<()> {
         }
         return removed;
     }
-    let Err(refused) = std::fs::remove_file(path) else {
-        return Ok(());
-    };
-    // Windows removes a link to a folder only as a folder, and can keep a file marked
-    // read-only. The mark comes off a plain file alone: on a link it would change the target.
     #[cfg(windows)]
     {
-        if !there.is_file() {
-            return std::fs::remove_dir(path).map_err(|_| refused);
+        // Windows removes a link to a folder only as a folder, and can keep what is marked
+        // read-only.
+        let as_folder = std::os::windows::fs::FileTypeExt::is_symlink_dir(&there.file_type());
+        let remove = || match as_folder {
+            true => std::fs::remove_dir(path),
+            false => std::fs::remove_file(path),
+        };
+        let removed = remove();
+        if removed.is_err() && take_read_only_off(path) {
+            return remove();
         }
-        let mut rights = there.permissions();
-        if rights.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            rights.set_readonly(false);
-            std::fs::set_permissions(path, rights)?;
-            return std::fs::remove_file(path);
-        }
+        removed
     }
-    Err(refused)
+    #[cfg(not(windows))]
+    std::fs::remove_file(path)
 }
 
-/// [`own_again`] for `folder` and every real folder below it, each before it is listed. A list
-/// instead of recursion, since an agent chooses the depth.
+/// An open folder, closed when dropped.
 #[cfg(unix)]
-fn own_all_again(folder: &Path) {
-    let mut to_visit = vec![folder.to_path_buf()];
-    while let Some(folder) = to_visit.pop() {
-        own_again(&folder);
-        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
-            // The entry's own type: a link to a folder is not one.
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                to_visit.push(entry.path());
+struct OpenFolder(std::ptr::NonNull<libc::DIR>);
+
+#[cfg(unix)]
+impl OpenFolder {
+    /// Opens the real folder `name` in the open folder `parent` (`AT_FDCWD`: by its whole
+    /// path), and no link of that name.
+    fn at(parent: libc::c_int, name: &std::ffi::CStr) -> Option<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `name` is a NUL-ended string that outlives the call.
+        let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: the call above opened it, and nothing else holds it.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: `fd` is an open folder. The stream takes it over only when there is one.
+        let stream = std::ptr::NonNull::new(unsafe { libc::fdopendir(fd.as_raw_fd()) })?;
+        let _ = fd.into_raw_fd();
+        Some(Self(stream))
+    }
+
+    fn fd(&self) -> libc::c_int {
+        // SAFETY: the stream is open until `self` drops.
+        unsafe { libc::dirfd(self.0.as_ptr()) }
+    }
+
+    /// The names in it that can be a folder's. An error ends the list like its end does.
+    fn folders(&self) -> Vec<std::ffi::CString> {
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: the stream is open, and no other thread reads it.
+            let entry = unsafe { libc::readdir(self.0.as_ptr()) };
+            if entry.is_null() {
+                return names;
+            }
+            // SAFETY: `entry` and its NUL-ended name stay valid until the next `readdir`. The
+            // name can be shorter than its field, so no reference to the field is made.
+            let (kind, name) = unsafe {
+                let name = &raw const (*entry).d_name;
+                ((*entry).d_type, std::ffi::CStr::from_ptr(name.cast()))
+            };
+            // Some file systems don't say what an entry is.
+            let maybe = matches!(kind, libc::DT_DIR | libc::DT_UNKNOWN);
+            if maybe && !matches!(name.to_bytes(), b"." | b"..") {
+                names.push(name.to_owned());
             }
         }
     }
 }
 
-/// Gives this user's own folder its owner's rights back. Nothing on Windows, and nothing for
-/// a link: a change of rights would reach its target.
+#[cfg(unix)]
+impl Drop for OpenFolder {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns the stream, and nothing uses it after this.
+        unsafe { libc::closedir(self.0.as_ptr()) };
+    }
+}
+
+/// [`own_again`] for `folder`, by its whole path, and every real folder below it, each before it
+/// is opened. Every name below it is looked up in its parent's open folder: a folder swapped for
+/// a link meanwhile is not followed, and no path grows too long. A list instead of recursion,
+/// since an agent chooses the depth; a folder closes once the last one from it was taken off
+/// the list.
+#[cfg(unix)]
+fn own_all_again(folder: &Path) {
+    use std::rc::Rc;
+    let mut to_visit: Vec<(Option<Rc<OpenFolder>>, _)> = Vec::new();
+    to_visit.extend(c_path(folder).map(|path| (None, path)));
+    while let Some((parent, name)) = to_visit.pop() {
+        let within = parent.as_ref().map_or(libc::AT_FDCWD, |open| open.fd());
+        own_at(within, &name);
+        if let Some(open) = OpenFolder::at(within, &name).map(Rc::new) {
+            let below = open.folders().into_iter();
+            to_visit.extend(below.map(|name| (Some(Rc::clone(&open)), name)));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn c_path(path: &Path) -> Option<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes()).ok()
+}
+
+/// Gives the owner's rights back to the real folder `name` in the open folder `parent`
+/// (`AT_FDCWD`: by its whole path), and does nothing for a link. Through the parent, since a
+/// folder without any rights can't be opened itself.
+#[cfg(unix)]
+fn own_at(parent: libc::c_int, name: &std::ffi::CStr) {
+    const OWNER: libc::mode_t = 0o700;
+    const RIGHTS: libc::mode_t = 0o7777;
+    let mut there = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let nofollow = libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: `name` is a NUL-ended string and `there` has room for the answer.
+    if unsafe { libc::fstatat(parent, name.as_ptr(), there.as_mut_ptr(), nofollow) } != 0 {
+        return;
+    }
+    // SAFETY: the call succeeded, so it filled `there`.
+    let mode = unsafe { there.assume_init() }.st_mode;
+    if mode & libc::S_IFMT == libc::S_IFDIR && mode & OWNER != OWNER {
+        // SAFETY: `name` is a NUL-ended string that outlives the call.
+        unsafe { libc::fchmodat(parent, name.as_ptr(), (mode & RIGHTS) | OWNER, nofollow) };
+    }
+}
+
+/// Gives this user's own folder its owner's rights back, where the system allows it. Nothing
+/// on Windows, and nothing for a link.
 pub(crate) fn own_again(folder: &Path) {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        const OWNER: u32 = 0o700;
-        let Some(there) = folder.symlink_metadata().ok().filter(|m| m.is_dir()) else {
-            return;
-        };
-        let mode = there.permissions().mode();
-        if mode & OWNER != OWNER {
-            let rights = std::fs::Permissions::from_mode(mode | OWNER);
-            let _ = std::fs::set_permissions(folder, rights);
-        }
+    if let Some(path) = c_path(folder) {
+        own_at(libc::AT_FDCWD, &path);
     }
     #[cfg(not(unix))]
     let _ = folder;
@@ -1942,6 +2043,43 @@ mod tests {
         assert_eq!(names_in(dir.path()), [name.as_str()]);
     }
 
+    /// Every rename of a file made in the folder is refused, though the old file could be
+    /// deleted: it came in with rights of its own.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_owner_only_write_that_windows_refuses_leaves_the_old_file() {
+        const EVERYONE: &str = "*S-1-1-0";
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, before) = (dir.path().join("folder"), dir.path().join("before"));
+        std::fs::create_dir(&folder).unwrap();
+        let rights = |change: &[&str]| {
+            let mut icacls = std::process::Command::new("icacls");
+            let done = icacls.arg(&folder).args(change).output().unwrap();
+            assert!(done.status.success(), "{done:?}");
+        };
+        let deny = |of: &str| rights(&["/deny", &format!("{EVERYONE}:{of}")]);
+        // To delete a file out of the folder, and to delete one made in it.
+        deny("(DC)");
+        deny("(OI)(IO)(DE)");
+        let files = ["mcp.json", "another.json"].map(|name| {
+            std::fs::write(&before, "old").unwrap();
+            std::fs::rename(&before, folder.join(name)).unwrap();
+            folder.join(name)
+        });
+        let new = folder.join("new");
+        std::fs::write(&new, "").unwrap();
+        let premise = [
+            std::fs::remove_file(&new).is_err(),
+            std::fs::remove_file(&files[1]).is_ok(),
+        ];
+        let written = write_owner_only(&files[0], b"new").await;
+        let left = std::fs::read_to_string(&files[0]);
+        rights(&["/remove:d", EVERYONE]);
+        assert_eq!(premise, [true; 2], "a new file stays, an old one may go");
+        assert_eq!(written.unwrap_err().raw_os_error(), Some(5));
+        assert_eq!(left.unwrap(), "old");
+    }
+
     /// Runs `while_held_open` over an operation that answers `answer(call)`, counted from 1.
     async fn tried(
         answer: impl Fn(usize) -> std::io::Result<()>,
@@ -2017,6 +2155,49 @@ mod tests {
         assert!(names_in(dir.path()).is_empty());
     }
 
+    /// The error is that of the call a link to a folder needs.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_link_to_a_folder_says_that_it_is_held() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let dir = tempfile::tempdir().unwrap();
+        let (outside, link) = (dir.path().join("outside"), dir.path().join("link"));
+        std::fs::create_dir(&outside).unwrap();
+        crate::test_junction::make_junction(&link, &outside);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+            .open(&link)
+            .unwrap();
+        let refused = remove_entry(&link).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(32), "{refused}");
+        drop(held);
+        remove_entry(&link).unwrap();
+        assert_eq!(names_in(dir.path()), ["outside"]);
+    }
+
+    /// The mark is the link's own, so taking it off changes nothing outside.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_marked_read_only_goes_and_its_target_keeps_its_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let (outside, link) = (dir.path().join("outside"), dir.path().join("link"));
+        std::fs::create_dir(&outside).unwrap();
+        crate::test_junction::make_junction(&link, &outside);
+        for at in [&link, &outside] {
+            let mut rights = at.symlink_metadata().unwrap().permissions();
+            rights.set_readonly(true);
+            std::fs::set_permissions(at, rights).unwrap();
+        }
+        remove_entry(&link).unwrap();
+        assert_eq!(names_in(dir.path()), ["outside"]);
+        assert!(outside.metadata().unwrap().permissions().readonly());
+        assert!(take_read_only_off(&outside));
+    }
+
     #[cfg(unix)]
     #[test]
     fn own_again_adds_the_owners_rights_to_a_folder_and_never_through_a_link() {
@@ -2031,8 +2212,95 @@ mod tests {
         std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(CLOSED)).unwrap();
         own_again(&link);
         assert_eq!(mode(), CLOSED);
+        own_all_again(&link);
+        assert_eq!(mode(), CLOSED);
+        // By its name in an open folder too, as the folders below the first are changed.
+        let parent = OpenFolder::at(libc::AT_FDCWD, &c_path(dir.path()).unwrap()).unwrap();
+        own_at(parent.fd(), c"link");
+        assert_eq!(mode(), CLOSED);
         own_again(&folder);
         assert_eq!(mode(), 0o755);
+        assert!(OpenFolder::at(parent.fd(), c"folder").is_some());
+        assert!(OpenFolder::at(parent.fd(), c"link").is_none());
+    }
+
+    #[cfg(unix)]
+    const ALL_RIGHTS: libc::mode_t = 0o700;
+
+    /// Makes a folder of `mode` in the open folder `parent`.
+    #[cfg(unix)]
+    fn make_folder(parent: &OpenFolder, name: &std::ffi::CStr, mode: libc::mode_t) {
+        // SAFETY: `name` is a NUL-ended string that outlives the call.
+        let made = unsafe { libc::mkdirat(parent.fd(), name.as_ptr(), mode) };
+        assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    /// `depth` folders called `name` in `folder`, each in the one before, and in the last one a
+    /// folder nobody may even list.
+    #[cfg(unix)]
+    fn make_chain(folder: &Path, name: &std::ffi::CStr, depth: usize) {
+        let mut open = OpenFolder::at(libc::AT_FDCWD, &c_path(folder).unwrap()).unwrap();
+        for _ in 0..depth {
+            make_folder(&open, name, ALL_RIGHTS);
+            open = OpenFolder::at(open.fd(), name).unwrap();
+        }
+        make_folder(&open, c"closed", 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_folder_below_the_longest_path_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top");
+        std::fs::create_dir(&top).unwrap();
+        let (name, depth) = ("n".repeat(200), 40);
+        assert!(name.len() * depth > libc::PATH_MAX as usize);
+        make_chain(&top, &std::ffi::CString::new(name).unwrap(), depth);
+        remove_entry(&top).unwrap();
+        assert!(names_in(dir.path()).is_empty());
+    }
+
+    /// Every kind of closed folder beside each other and in each other, beside a long chain.
+    #[cfg(unix)]
+    #[test]
+    fn a_wide_closed_tree_goes_and_leaves_no_folder_open() {
+        use std::os::unix::fs::PermissionsExt;
+        const CLOSED: [u32; 3] = [0o000, 0o300, 0o555];
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("top");
+        std::fs::create_dir(&top).unwrap();
+        make_chain(&top, c"chain", 60);
+        let close = |folder: &Path, mode| {
+            let rights = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(folder, rights).unwrap();
+        };
+        for each in 0..200 {
+            let outer = top.join(each.to_string());
+            let inner = outer.join("inner");
+            std::fs::create_dir_all(&inner).unwrap();
+            std::fs::write(inner.join("file"), "").unwrap();
+            // macOS takes no name that isn't text.
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let no_text = inner.join(std::ffi::OsStr::from_bytes(b"no-\xff-text"));
+                std::fs::create_dir(&no_text).unwrap();
+                close(&no_text, CLOSED[each % 3]);
+            }
+            close(&inner, CLOSED[each / 3 % 3]);
+            close(&outer, CLOSED[each % 3]);
+        }
+        close(&top, CLOSED[2]);
+        remove_entry(&top).unwrap();
+        assert!(names_in(dir.path()).is_empty());
+        // Told apart by their names, since other tests have files open too.
+        #[cfg(target_os = "linux")]
+        {
+            let open = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+            let ours = open.filter_map(|one| std::fs::read_link(one.path()).ok());
+            let ours: Vec<_> = ours.filter(|at| at.starts_with(dir.path())).collect();
+            assert!(ours.is_empty(), "{ours:?}");
+        }
     }
 
     #[test]
