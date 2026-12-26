@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import {
   afterAll,
@@ -27,6 +27,9 @@ import {
   listDrafts,
   type ReviewDraft,
   updateDraft,
+  useAddReviewDraft,
+  useRemoveReviewDraft,
+  useUpdateReviewDraft,
 } from "@/lib/pulls/review-drafts";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
@@ -151,6 +154,7 @@ function mockStorePlugin() {
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: async () => ID,
+  repoIdentityStrict: async () => ID,
 }));
 vi.mock("@/lib/app-store-lock", () => ({
   withAppStoreLock: async (_file: string, fn: () => Promise<unknown>) => fn(),
@@ -396,6 +400,36 @@ function EntityView() {
   );
 }
 
+interface Writes {
+  add: () => Promise<unknown>;
+  edit: () => Promise<unknown>;
+  delete: () => Promise<unknown>;
+}
+/** The writes of pull request `number`'s comments in `lens`, handed to a test. */
+function Writer({
+  lens,
+  number,
+  give,
+}: {
+  lens: "origin" | "upstream";
+  number: number;
+  give: (writes: Writes) => void;
+}) {
+  const { mutateAsync: add } = useAddReviewDraft(REPO, lens, number);
+  const { mutateAsync: edit } = useUpdateReviewDraft(REPO, lens, number);
+  const { mutateAsync: remove } = useRemoveReviewDraft(REPO, lens, number);
+  useEffect(
+    () =>
+      give({
+        add: () => add(D2),
+        edit: () => edit({ id: D1.id, body: EDITED }),
+        delete: () => remove(D1.id),
+      }),
+    [give, add, edit, remove],
+  );
+  return null;
+}
+
 const submitButton = () =>
   inDialog().getByRole("button", { name: "Submit review", hidden: true });
 const flushTask = () =>
@@ -459,3 +493,45 @@ describe("a dialog left open through an earlier post's success", () => {
     expect(inDialog().getByText(/^No pending comments/)).toBeInTheDocument();
   });
 });
+
+it.each([
+  ["add", "this pull request", "origin", 7, true],
+  ["edit", "this pull request", "origin", 7, true],
+  ["delete", "this pull request", "origin", 7, true],
+  ["add", "another one", "origin", 8, false],
+  ["add", "the same number in the other lens", "upstream", 7, false],
+] as const)(
+  "a pending comment's %s, on %s, holds Submit only for its own",
+  async (write, _of, lens, number, holds) => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    let writes: Writes | undefined;
+    const give = (next: Writes) => {
+      writes = next;
+    };
+    render(
+      <QueryClientProvider client={client}>
+        <Host />
+        <Writer lens={lens} number={number} give={give} />
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(submitButton()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    const release = armGate("save");
+    await act(async () => void writes?.[write]());
+    await flushTask();
+    expect(client.isMutating()).toBe(1);
+    expect(client.isFetching()).toBe(0);
+    if (holds) {
+      expect(submitButton()).toHaveAttribute("aria-disabled", "true");
+      expect(submitButton()).toHaveAccessibleDescription(ACT_PENDING_REASON);
+    } else expect(submitButton()).not.toHaveAttribute("aria-disabled", "true");
+    release();
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    await waitFor(() =>
+      expect(submitButton()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+  },
+);

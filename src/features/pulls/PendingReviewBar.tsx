@@ -237,6 +237,9 @@ export function PendingReviewBar({
     setLastPrKey(prKey);
     setConfirmDiscard(false);
   }
+  // Discard deletes all that is stored, so it is never offered over a list that couldn't be
+  // read again: its prompt would count from the old one.
+  if (drafts.isError && confirmDiscard) setConfirmDiscard(false);
 
   async function discard() {
     // A press on a confirm still animating out after a switch would clear the
@@ -251,11 +254,11 @@ export function PendingReviewBar({
     }
   }
 
-  if (count === 0)
+  if (count === 0 || drafts.isError)
     return (
       <DegradedListNotice
         noun="pending comments"
-        degraded={isUnread(drafts)}
+        degraded={isUnread(drafts) || drafts.isError}
         message="Couldn't load your pending comments."
         onRetry={() => void drafts.refetch()}
         className="border-y bg-muted/40 py-1.5 text-xs"

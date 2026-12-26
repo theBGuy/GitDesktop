@@ -29,9 +29,9 @@ export const useSettingsFile = create(() => ({
   isUnreadable: false,
   /** Its values were in memory at some point, or it never had any. */
   isKnown: false,
-  /** The file holds the "unchecked" mark, as of the last look at it. For the notice, and for
-   *  a Settings save that may answer it: whether settings are in doubt is asked of the
-   *  settings object. */
+  /** The file holds the "unchecked" mark, as of the last look at it. For the notice, a
+   *  Settings save that may answer it, and `loadSettings`, which looks at the file again while
+   *  it is true: whether settings are in doubt is asked of the settings object. */
   isUnchecked: false,
   /** Where the damaged file was kept, when it was: the "keptAt" beside the mark. */
   keptAt: null as string | null,

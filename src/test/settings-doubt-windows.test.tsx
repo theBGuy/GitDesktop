@@ -1,9 +1,21 @@
 // Two instances over one settings.json. This one started on a file whose settings were lost;
 // the other saved real ones and answered the notice. This page can learn that the mark is
 // gone before its cache holds the user's values, and nothing may run on a default then.
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, renderHook, waitFor } from "@testing-library/react";
+import {
+  hashKey,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { type ReactNode, useState } from "react";
+import { toast } from "sonner";
 import { beforeEach, expect, it, vi } from "vitest";
 import { type AppSettings, DEFAULT_SETTINGS } from "@/lib/settings/api";
 import { disk, putSettings, resetDisk } from "./fixtures/settings-disk";
@@ -179,6 +191,8 @@ const OWN: AppSettings = {
 beforeEach(() => {
   localStorage.clear();
   resetDisk();
+  h.analytics.length = 0;
+  h.previews.length = 0;
 });
 
 it("runs on nothing but the other instance's settings, before and after it has read them", async () => {
@@ -272,7 +286,6 @@ it("runs on nothing but the other instance's settings, before and after it has r
 it("takes the other instance's settings in by itself, with no notice left to press", async () => {
   putSettings(JSON.stringify({ unchecked: true, settings: DEFAULT_SETTINGS }));
   vi.resetModules();
-  const { readAgentIsolation } = await import("@/lib/settings/api");
   const { useSettings } = await import("@/lib/settings/queries");
   const { settingsDoubt } = await import("@/lib/settings/trust");
   const { result } = renderHook(useSettings, {
@@ -287,10 +300,75 @@ it("takes the other instance's settings in by itself, with no notice left to pre
     expect(settingsDoubt(result.current.data)).toBe("unchecked"),
   );
   putSettings(OWN);
-  await readAgentIsolation();
-  expect(settingsDoubt(result.current.data)).toBe("unchecked");
   await waitFor(() => expect(settingsDoubt(result.current.data)).toBeNull(), {
-    timeout: 4000,
+    timeout: 10_000,
   });
   expect(result.current.data?.ai.provider).toBe("ollama");
+});
+
+it("stays in doubt when the settings are read while an answer fails", async () => {
+  putSettings(JSON.stringify({ unchecked: true, settings: DEFAULT_SETTINGS }));
+  vi.resetModules();
+  vi.mocked(toast).mockClear();
+  const { default: App } = await import("@/App");
+  const { settingsKeys, useFetchLinkPreviews } = await import(
+    "@/lib/settings/queries"
+  );
+  const { settingsDoubt } = await import("@/lib/settings/trust");
+  function Page() {
+    h.previews.push(useFetchLinkPreviews());
+    return null;
+  }
+  const client = new QueryClient();
+  const state = () => client.getQueryState<AppSettings>(settingsKeys.settings);
+  const doubt = () => settingsDoubt(state()?.data);
+  render(
+    <QueryClientProvider client={client}>
+      <App />
+      <Page />
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(toast).toHaveBeenCalled());
+  await waitFor(() => expect(doubt()).toBe("unchecked"));
+  const isRead = () => waitFor(() => expect(state()?.fetchStatus).toBe("idle"));
+  await isRead();
+  // What the notice holds, which nothing draws here.
+  render(vi.mocked(toast).mock.calls[0][1]?.action as ReactNode);
+  const keep = () =>
+    fireEvent.click(screen.getByRole("button", { name: "Keep defaults" }));
+
+  let write = () => undefined as void;
+  disk.saveWait = new Promise<void>((resolve) => {
+    write = resolve;
+  });
+  keep();
+  await waitFor(() => expect(disk.writes.at(-1)).toBe("save"));
+  let hasBegun = state()?.fetchStatus === "fetching";
+  const stop = client.getQueryCache().subscribe((event) => {
+    if (
+      event.type === "updated" &&
+      event.action.type === "fetch" &&
+      event.query.queryHash === hashKey(settingsKeys.settings)
+    )
+      hasBegun = true;
+  });
+  await waitFor(() => expect(hasBegun).toBe(true), { timeout: 10_000 });
+  stop();
+  // Long enough for a read that doesn't wait.
+  await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+  expect(doubt()).toBe("unchecked");
+  expect(state()?.fetchStatus).toBe("fetching");
+  disk.isSaveFailing = true;
+  await act(async () => write());
+  await isRead();
+  expect(doubt()).toBe("unchecked");
+  expect(h.analytics.flat()).not.toContain(true);
+  expect(h.previews).not.toContain(true);
+
+  disk.isSaveFailing = false;
+  keep();
+  await waitFor(() => expect(doubt()).toBeNull());
+  await waitFor(() => expect(h.analytics.at(-1)?.[0]).toBe(true));
+  expect(h.previews.at(-1)).toBe(true);
+  expect(disk.text).toBe(JSON.stringify({ settings: DEFAULT_SETTINGS }));
 });

@@ -2638,15 +2638,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   pins where that cache entry is written.
 - **Settings in doubt** — whether settings are the user's is asked through
   `settingsDoubt` / `refuseInDoubt` (`src/lib/settings/trust.ts`), of the object
-  the values came from, never through `isUnchecked`, which drives the notice
-  and tells a Settings save whether to answer it. An AI request asks the object
-  its provider came from, before a key is read (the `ungated-ai-request` check
-  is the ratchet), and `aiExcludePatterns` takes the whole settings object. A
-  new surface whose default is less careful than what a user may have chosen
-  gates on it too, and an automation poller gates before it marks a head as
-  fired. `keepSettings` is called only by the notice (`SettingsResetNotice`)
-  and by the Settings form when the notice was due at the press, each reading
-  the settings again after it.
+  the values came from, never through `isUnchecked`, which drives the notice,
+  tells a Settings save whether to answer it, and sends `loadSettings` through
+  the writers' queue to read the file again. So code inside a settings write
+  calls `readSettings` (private to `settings/api.ts`), never `loadSettings`,
+  which would wait for the write it is in. An AI request asks the object its
+  provider came from, before a key is read (the `ungated-ai-request` check is
+  the ratchet), and `aiExcludePatterns` takes the whole settings object. A new
+  surface whose default is less careful than what a user may have chosen gates
+  on it too, and an automation poller gates before it marks a head as fired.
+  `keepSettings` is called only by the notice (`SettingsResetNotice`) and by
+  the Settings form when the notice was due at the press, each reading the
+  settings again after it.
 - **Per-record repo scope** — a record offered per-repo-or-globally carries a
   `scope` string: the `"global"` sentinel (also the absent-value default) or
   an identity key. Reads match BOTH key forms (raw + identity, most-preferred
@@ -2894,7 +2897,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **In-diff editor keep** — an editor that can open in a diff row (the line
   composer, and in an anchor row a comment edit, a thread Reply or a pending
   draft's edit) keeps its text through `useKeptDraft`
-  (`src/features/diff/editor-keep.tsx`). A rebuild of the rows restores it on
+  (`src/features/diff/editor-keep.tsx`). What it has to remember about that
+  text (`ReviewComposer`: this comment was meant for the review) goes into the
+  draft's `notes`, never into state of its own, which a rebuild of the rows
+  drops while the text comes back. A rebuild of the rows restores it on
   the same line number (an insert above it holds) when that line and its two
   neighbours still read the same: a provable file edge (before line 1, or past
   the end of a whole-file build) reads as a sentinel no line's text equals, so

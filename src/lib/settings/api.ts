@@ -547,16 +547,10 @@ export const asMcpServerArray = (value: unknown): McpServer[] =>
       )
     : [];
 
-/** Loads settings through {@link healLoadedSettings}, so every caller (the
- *  settings query, main.tsx's boot theme reconcile and the RMW writers below
- *  among them) sees the object it repairs: absent fields read as their
- *  defaults and the fields it repairs read valid, while the rest, and whatever
- *  it passes through (a malformed `mcpServers` container, a server entry that
- *  isn't an object), are as stored. Settings read from a file marked "unchecked" carry
- *  the {@link stampUnchecked stamp}. For a file that couldn't be read, a damaged or empty
- *  one that couldn't be replaced included, a {@link standIn} answers, and the next call
- *  looks at the file again. */
-export async function loadSettings(): Promise<AppSettings> {
+/** The settings in the plugin's memory, for this module only: it doesn't wait for the chain
+ *  below, so outside it a read can meet a write that then fails. Settings read beside the
+ *  "unchecked" mark carry the {@link stampUnchecked stamp}. */
+async function readSettings(): Promise<AppSettings> {
   try {
     const store = await getStore();
     // Before and after: a write queued in this window can take in another window's marked
@@ -629,8 +623,10 @@ function publishSettingsWritten(): void {
  * Every settings.json read-modify-write runs in one critical section: serialized
  * in-process by this module-level promise chain, and across app instances and windows
  * by the advisory `withAppStoreLock` on the file. Inside it the store is reloaded from
- * disk (so `loadSettings` reads current state, not this runtime's launch-time cache) and
+ * disk (so `readSettings` reads current state, not this runtime's launch-time cache) and
  * force-saved after `fn` (autosave is off for this store, so only that save persists).
+ * `fn` never awaits {@link loadSettings}, which can queue behind the entry it is called from:
+ * the two would wait for each other.
  *
  * The no-op-when-unchanged guards inside each helper MUST stay inside this critical
  * section (they read the reloaded state) — do not hoist them out. The lock is held for
@@ -662,6 +658,33 @@ function serializedRecentRepoWrite<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/** The settings, healed; a {@link standIn} for a file that can't be read, which the next call
+ *  tries again. From memory, unless the page knows of the "unchecked" mark or this very read
+ *  meets one it doesn't know of (a failed save's rollback can take it in). Then it is an entry
+ *  of the writers' chain that reads the file again: it waits for an answer under way and finds
+ *  a file that was put back. When that fails, memory answers, stamped even without the mark,
+ *  which a rollback that couldn't restore leaves out. */
+export async function loadSettings(): Promise<AppSettings> {
+  const isMarkKnown = () => useSettingsFile.getState().isUnchecked;
+  if (!isMarkKnown()) {
+    const settings = await readSettings();
+    if (!isUncheckedSettings(settings) || isMarkKnown()) return settings;
+  }
+  const locked = () =>
+    withAppStoreLock("settings.json", async () => {
+      try {
+        const store = await getStore();
+        await noteFile(await reloadToleratingEmptyStore(store), store);
+      } catch {
+        return stampUnchecked(await readSettings(), true);
+      }
+      return readSettings();
+    });
+  const run = recentRepoWrites.then(locked, locked);
+  recentRepoWrites = run.catch(() => undefined);
+  return run;
+}
+
 /**
  * Where new agent sessions run, by the settings.json of now. Null = nobody can say, which
  * {@link useSettingsFile} then has the reason for: the file can't be read, or its values
@@ -679,7 +702,7 @@ export function readAgentIsolation(): Promise<
     withAppStoreLock("settings.json", async () => {
       const store = await getStore();
       await noteFile(await reloadToleratingEmptyStore(store), store);
-      const { agentIsolation } = await loadSettings();
+      const { agentIsolation } = await readSettings();
       if (!useSettingsFile.getState().isLost) return agentIsolation;
       if (agentIsolation === DEFAULT_SETTINGS.agentIsolation) return null;
       setLost(false);
@@ -694,7 +717,8 @@ export function readAgentIsolation(): Promise<
 }
 
 /** The user has seen the defaults: removes the mark and the kept path from settings.json.
- *  `isUnchecked` is false by the time it resolves, and still true when it rejects.
+ *  `isUnchecked` is false by the time it resolves. When it rejects, it is what the last look
+ *  at the file found: false when another window answered first.
  *  A settings chain entry: never call it from inside another one. */
 export async function keepSettings(): Promise<void> {
   await serializedRecentRepoWrite(async () => {
@@ -716,7 +740,7 @@ export function addRecentRepo(repo: {
   name: string;
 }): Promise<AppSettings> {
   return serializedRecentRepoWrite(async () => {
-    const settings = await loadSettings();
+    const settings = await readSettings();
     // Windows paths are case-insensitive; compare them that way to dedupe
     const samePath = (a: string, b: string) =>
       a.toLowerCase() === b.toLowerCase();
@@ -780,7 +804,7 @@ export async function persistRepoOwners(
   if (owners.length === 0) return null;
   const ids = await identitiesBeforeLock(owners);
   return serializedRecentRepoWrite(async () => {
-    const settings = await loadSettings();
+    const settings = await readSettings();
     // Index the probes by repo IDENTITY and resolve each existing row's identity too, so a
     // row matches an entry for a sibling worktree of the same repo.
     const byIdentity = new Map(ids.map((id, i) => [id, owners[i]] as const));
@@ -850,7 +874,7 @@ export async function persistRepoVisibility(
   if (entries.length === 0) return;
   const ids = await identitiesBeforeLock(entries);
   await serializedRecentRepoWrite(async () => {
-    const settings = await loadSettings();
+    const settings = await readSettings();
     const byIdentity = new Map(ids.map((id, i) => [id, entries[i]] as const));
     const rowIdentities = await Promise.all(
       settings.recentRepos.map((r) => repoIdentity(r.path)),
@@ -888,7 +912,7 @@ export function setRepoAlias(
   alias: string,
 ): Promise<AppSettings> {
   return serializedRecentRepoWrite(async () => {
-    const settings = await loadSettings();
+    const settings = await readSettings();
     const trimmed = alias.trim();
     const committed = {
       ...settings,
@@ -903,7 +927,7 @@ export function setRepoAlias(
 
 export function removeRecentRepo(path: string): Promise<AppSettings> {
   return serializedRecentRepoWrite(async () => {
-    const settings = await loadSettings();
+    const settings = await readSettings();
     const committed = {
       ...settings,
       recentRepos: settings.recentRepos.filter((r) => r.path !== path),
@@ -947,7 +971,7 @@ export async function relocateRecentRepo(
   // rejects; a raw-path fallback still matches, as reads key on [path, identity].
   const newKey = await repoIdentity(newPath);
   const result = await serializedRecentRepoWrite(async () => {
-    const settings = await loadSettings();
+    const settings = await readSettings();
     const mcp = rehomeServerRepoKeys(settings.mcpServers, oldPath, newKey);
     const old = settings.recentRepos.find((r) => samePath(r.path, oldPath));
     let recentRepos = settings.recentRepos;
@@ -1020,7 +1044,7 @@ export function setBitbucketTokenExpiresAt(
   value: string | null,
 ): Promise<void> {
   return serializedRecentRepoWrite(async () => {
-    const settings = await loadSettings();
+    const settings = await readSettings();
     if (settings.bitbucketTokenExpiresAt === value) return;
     await saveSettings({ ...settings, bitbucketTokenExpiresAt: value });
   });
@@ -1047,7 +1071,7 @@ export async function saveSettingsMerged(
 ): Promise<AppSettings> {
   let isPlaceChosen = false;
   const saved = await serializedRecentRepoWrite(async () => {
-    const fresh = await loadSettings();
+    const fresh = await readSettings();
     const isDraftOfDoubt =
       isStandIn(settings) ||
       (isUncheckedSettings(settings) && !isUncheckedSettings(fresh));
@@ -1113,7 +1137,7 @@ export type SettingsPatch = Partial<
  */
 export function saveSettingsPatch(patch: SettingsPatch): Promise<AppSettings> {
   return serializedRecentRepoWrite(async () => {
-    const settings = await loadSettings();
+    const settings = await readSettings();
     const committed = { ...settings, ...patch };
     await saveSettings(committed);
     return committedSnapshot(committed, settings);

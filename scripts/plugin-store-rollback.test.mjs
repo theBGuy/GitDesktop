@@ -660,7 +660,7 @@ test("settings keeps reload, rollback, callback, and forced save in order", () =
 // nobody chose for the user's settings.
 function assertOneHealingPlace(text) {
   const masked = maskNonCode(text, false);
-  const start = masked.indexOf("export async function loadSettings(");
+  const start = masked.indexOf("async function readSettings(");
   const loads = [start, masked.indexOf("\n}\n", start)];
   const snapshot = masked.indexOf("const committedSnapshot = (");
   const snapshots = [snapshot, masked.indexOf(";\n", snapshot)];
@@ -671,7 +671,7 @@ function assertOneHealingPlace(text) {
   assert.deepEqual(owners.sort(), [0, 1], "one call in each healing place");
 }
 
-test("settings are healed only by loadSettings and the committed snapshot", () => {
+test("settings are healed only by readSettings and the committed snapshot", () => {
   const text = source("src/lib/settings/api.ts");
   assertOneHealingPlace(text);
   const mutant = text.replace(
@@ -680,6 +680,29 @@ test("settings are healed only by loadSettings and the committed snapshot", () =
   );
   assert.notEqual(mutant, text);
   assert.throws(() => assertOneHealingPlace(mutant), /one call in each/);
+});
+
+// While the settings are in doubt, loadSettings is a chain entry of its own, so one that
+// another entry awaits never comes back. The module's one call is made ahead of the queue.
+function assertNoEntryQueues(text) {
+  const masked = maskNonCode(text, false);
+  const start = masked.indexOf("async function identitiesBeforeLock(");
+  const end = masked.indexOf("\n}\n", start);
+  const calls = [...masked.matchAll(/(?<!\bfunction\s+)\bloadSettings\b/g)].map(
+    ({ index }) => index > start && index < end,
+  );
+  assert.deepEqual(calls, [true], "loadSettings only ahead of the queue");
+}
+
+test("no settings chain entry waits for a read that queues", () => {
+  const text = source("src/lib/settings/api.ts");
+  assertNoEntryQueues(text);
+  const mutant = text.replace(
+    "const settings = await readSettings();",
+    "const settings = await loadSettings();",
+  );
+  assert.notEqual(mutant, text);
+  assert.throws(() => assertNoEntryQueues(mutant), /only ahead of the queue/);
 });
 
 test("mutation control: an imported helper without a call fails adoption", () => {

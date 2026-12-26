@@ -94,7 +94,7 @@ export function SettingsResetNotice() {
       // sonner still deletes whatever has its id then.
       id: upId ?? undefined,
       duration: Number.POSITIVE_INFINITY,
-      description: `The settings file was empty or damaged, so GitDesktop is using its defaults. Automations, agent schedules, usage data, link previews and all AI features except agent sessions are paused until you've checked them.${kept}`,
+      description: `The settings file was empty or damaged, so GitDesktop is using its defaults. Automations, agent schedules, usage data, link previews and AI features are paused until you've checked them. Agent sessions you start and the AI setup in Settings still work.${kept}`,
       // The text over the buttons: sonner's own rules are unlayered.
       classNames: { toast: "flex-wrap", content: "basis-full!" },
       // One element: sonner's own buttons would close the toast before the write landed.

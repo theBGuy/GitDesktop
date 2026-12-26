@@ -36,7 +36,8 @@ export const settingsKeys = {
   secret: (provider: AiProviderId) => ["secret-present", provider] as const,
 };
 
-/** How often settings in doubt are read again. */
+/** How often settings in doubt are read again. Each read looks at the file, so one that was
+ *  put back, or answered in another window, ends the doubt here too. */
 export const STAND_IN_REREAD_MS = 3000;
 
 const MARKS = [isStandIn, isUncheckedSettings];

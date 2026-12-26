@@ -79,6 +79,8 @@ interface KeptRecord {
    *  the widget never reopens on an anchor whose line moved under the range. */
   anchorTexts: LineTexts | null;
   text: string;
+  /** The editor's own notes on `text` (`KeptDraft.notes`). */
+  notes: readonly string[];
   busy: boolean;
   /** `claimed`: an editor with this key is mounted. `released`: its editor
    *  unmounted in a commit not yet judged. `handover`: released in the commit
@@ -106,6 +108,7 @@ function spanOf(row: KeptRowValue): Span {
 }
 
 const WIDGET_KEY = "widget";
+const NO_NOTES: readonly string[] = [];
 
 function keyOf(
   kind: KeptRowValue["kind"],
@@ -326,7 +329,12 @@ export function createEditorKeep() {
       const r = records.get(keyOf(row.kind, row.side, row.line, id));
       return r !== undefined && rides(r, row) ? r : null;
     },
-    claim(row: KeptRowValue, id: string, text: string): KeptToken {
+    claim(
+      row: KeptRowValue,
+      id: string,
+      text: string,
+      notes = NO_NOTES,
+    ): KeptToken {
       const key = keyOf(row.kind, row.side, row.line, id);
       const prev = records.get(key);
       const span = spanOf(row);
@@ -345,6 +353,7 @@ export function createEditorKeep() {
         prev.state = "claimed";
         prev.focus = null;
         prev.text = text;
+        prev.notes = notes;
         prev.file = row.file;
         prev.record = row.record;
         notify();
@@ -362,6 +371,7 @@ export function createEditorKeep() {
         lineTexts: lineTextsOf(row.file, span),
         anchorTexts: anchorTextsOf(row.file, row.side, row.line, span),
         text,
+        notes,
         busy: false,
         state: "claimed",
         gen: 0,
@@ -380,6 +390,9 @@ export function createEditorKeep() {
     },
     write(r: KeptToken, text: string) {
       if (records.get(r.key) === r) r.text = text;
+    },
+    note(r: KeptToken, notes: readonly string[]) {
+      if (records.get(r.key) === r) r.notes = notes;
     },
     setBusy(r: KeptToken, busy: boolean) {
       if (records.get(r.key) !== r || r.busy === busy) return;
@@ -762,6 +775,10 @@ export function useKeptOpen(
 export interface KeptDraft {
   text: string;
   setText: (next: string | ((prev: string) => string)) => void;
+  /** What the editor noted about this text: it comes back with the text and
+   *  goes when `forget` drops it. */
+  notes: readonly string[];
+  addNote: (note: string) => void;
   /** This editor was open, with this text, before its rows remounted. */
   restored: boolean;
   /** Drops the record: for a direct post as it sends, for an add, an edit or
@@ -787,6 +804,12 @@ export function useKeptDraft(id: string | null): KeptDraft {
   if (restored && id === null) setRestored(false);
   const [text, setTextState] = useState(seed?.text ?? "");
   const textRef = useRef(text);
+  const [notes, setNotesState] = useState(seed?.notes ?? NO_NOTES);
+  const notesRef = useRef(notes);
+  const setNotes = (next: readonly string[]) => {
+    notesRef.current = next;
+    setNotesState(next);
+  };
   const tokenRef = useRef<KeptToken | null>(null);
   const keep = row?.keep;
   const kind = row?.kind;
@@ -815,6 +838,7 @@ export function useKeptDraft(id: string | null): KeptDraft {
       { keep, kind, side, line, file, record, span },
       id,
       textRef.current,
+      notesRef.current,
     );
     tokenRef.current = token;
     return () => keep.release(token);
@@ -828,11 +852,19 @@ export function useKeptDraft(id: string | null): KeptDraft {
       if (keep !== undefined && tokenRef.current !== null)
         keep.write(tokenRef.current, value);
     },
+    notes,
+    addNote: (note) => {
+      setNotes([...notesRef.current, note]);
+      if (keep !== undefined && tokenRef.current !== null)
+        keep.note(tokenRef.current, notesRef.current);
+    },
     restored,
-    forget: () =>
-      keep === undefined || tokenRef.current === null
+    forget: () => {
+      setNotes(NO_NOTES);
+      return keep === undefined || tokenRef.current === null
         ? true
-        : keep.forget(tokenRef.current),
+        : keep.forget(tokenRef.current);
+    },
     setBusy: (busy) => {
       if (keep !== undefined && tokenRef.current !== null)
         keep.setBusy(tokenRef.current, busy);

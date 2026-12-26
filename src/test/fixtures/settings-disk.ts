@@ -20,6 +20,8 @@ interface Disk {
   isOpen: boolean;
   /** Holds every re-read until it settles. */
   wait: Promise<unknown> | null;
+  /** Holds every save of the plugin's until it settles. */
+  saveWait: Promise<unknown> | null;
   /** Every save of the plugin's rejects. */
   isSaveFailing: boolean;
   /** The plugin can't say how many keys it has in memory. */
@@ -28,6 +30,8 @@ interface Disk {
   onGet: ((key: string) => void | Promise<void>) | null;
   /** The page's commands that change something, in their order. */
   writes: string[];
+  /** How often the page took the store's lock. */
+  locks: number;
 }
 
 interface Step {
@@ -70,10 +74,12 @@ const file = (): Disk => ({
   reads: 0,
   isOpen: false,
   wait: null,
+  saveWait: null,
   isSaveFailing: false,
   isLengthFailing: false,
   onGet: null,
   writes: [],
+  locks: 0,
 });
 // `vi.resetModules` gives the app a new copy of this module.
 const holder = globalThis as unknown as {
@@ -327,6 +333,7 @@ export const withStoreStep = (
         one.memory = read(one);
         return;
       case "plugin:store|save":
+        await one.saveWait;
         if (isBacked) save(one);
         return;
       case "plugin:resources|close":
@@ -340,6 +347,7 @@ export const withStoreStep = (
 
 export const storeLock = {
   withAppStoreLock: (_file: string, fn: () => Promise<unknown>) => {
+    disk.locks++;
     if (disk.isFreeForWrites) disk.isLocked = false;
     return fn();
   },

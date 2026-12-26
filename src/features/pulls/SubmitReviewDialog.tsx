@@ -49,6 +49,7 @@ import {
   LOCAL_REVIEW_WRITES_FAMILY,
   useClearReviewDrafts,
   useReviewDrafts,
+  useWritingReviewDraft,
 } from "@/lib/pulls/review-drafts";
 import { type ConfirmRequest, useConfirm } from "@/lib/stores/confirm";
 import { toastError } from "@/lib/toast";
@@ -275,12 +276,16 @@ export function SubmitReviewDialog({
     ) !== undefined ||
     drafts.isFetching ||
     drafts.data === undefined;
+  // A review sent now would leave out a comment being added, or post one as it was
+  // before its edit or deletion.
+  const writing = useWritingReviewDraft(repoPath, lens, number);
   // `locked` carries the press-time `sending`, so a second press before the
   // cache notification lands can't post the review twice.
   const submitHeld =
     locked ||
     submitInFlight ||
     sentLeaving ||
+    writing ||
     draftsUnread ||
     headHeldReason !== null;
   // Submit holds offline rather than park: a parked post keeps `pending` set,
@@ -541,7 +546,7 @@ export function SubmitReviewDialog({
                   return pendingWriteReason(submitPaused, ACT_PENDING_REASON);
                 case draftsUnread && !locked:
                   return "Couldn't load your pending comments";
-                case locked || sentLeaving:
+                case locked || sentLeaving || writing:
                   return ACT_PENDING_REASON;
                 default:
                   return offlineHold;

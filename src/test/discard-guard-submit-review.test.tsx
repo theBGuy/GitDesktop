@@ -65,6 +65,7 @@ const { DRAFTS, NO_DRAFTS, shownDrafts, clearDrafts } = vi.hoisted(() => {
 });
 vi.mock("@/lib/pulls/review-drafts", () => ({
   LOCAL_REVIEW_WRITES_FAMILY: "local-review-write",
+  useWritingReviewDraft: () => false,
   useReviewDrafts: () => ({ data: shownDrafts.list }),
   useClearReviewDrafts: () => ({
     isPending: false,

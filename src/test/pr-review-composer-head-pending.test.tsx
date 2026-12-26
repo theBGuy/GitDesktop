@@ -32,6 +32,7 @@ import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 const writes = vi.hoisted(() => ({
   thread: vi.fn(async () => undefined),
   draft: vi.fn(async () => undefined),
+  surelyNone: vi.fn(async () => true),
 }));
 vi.mock("@/lib/git/queries", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/queries")>()),
@@ -39,6 +40,7 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
 }));
 vi.mock("@/lib/pulls/review-drafts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/review-drafts")>()),
+  surelyNoDrafts: writes.surelyNone,
   useAddReviewDraft: () => ({ mutateAsync: writes.draft }),
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
@@ -67,6 +69,10 @@ afterEach(cleanup);
 const SECTION =
   "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n" +
   "@@ -1,3 +1,3 @@\n line 1\n-line 2\n+line two\n line 3\n";
+/** The same file changed further down, so line 2 isn't in its patch. */
+const ELSEWHERE =
+  "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n" +
+  "@@ -31,2 +31,2 @@\n line 31\n-line 32\n+line thirty-two\n";
 
 function composer(
   headPending: HeadPendingKind | null,
@@ -75,6 +81,7 @@ function composer(
   headUnproven = false,
   headCold: HeadPendingKind | null = null,
   line = 2,
+  section = SECTION,
 ) {
   const onClose = vi.fn();
   return {
@@ -89,7 +96,7 @@ function composer(
           side="new"
           line={line}
           provider={provider}
-          fileSection={SECTION}
+          fileSection={section}
           draftCount={draftCount === "unread" ? undefined : draftCount}
           canCreateThread
           lens="origin"
@@ -117,6 +124,10 @@ function expectHeld(reason: string) {
   }
 }
 
+/** Lets the shortcut's question to the store be answered, and what follows it run. */
+const answered = () =>
+  act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
 /** Types a draft, then presses every way to submit it: both buttons and the
  *  chord. Nothing writes and the text stays. */
 async function expectSubmitsWriteNothing(
@@ -127,6 +138,7 @@ async function expectSubmitsWriteNothing(
   for (const button of submitButtons()) await user.click(button);
   editor().focus();
   await user.keyboard("{Control>}{Enter}{/Control}");
+  await answered();
   expect(writes.thread).not.toHaveBeenCalled();
   expect(writes.draft).not.toHaveBeenCalled();
   expect(editor()).toHaveValue("kept");
@@ -233,6 +245,34 @@ describe("the review composer over an older head's diff (AC-A10, AC-A11)", () =>
     expect(editor()).toHaveValue("kept");
   });
 
+  it.each([
+    ["the head turns pending", "loading", SECTION],
+    ["the line leaves the patch", null, ELSEWHERE],
+  ] as const)(
+    "%s while the shortcut asks the store: the comment goes to the review",
+    async (_name, headPending, section) => {
+      let tell: (isNone: boolean) => void = () => undefined;
+      writes.surelyNone.mockReturnValueOnce(
+        new Promise((resolve) => {
+          tell = resolve;
+        }),
+      );
+      const { rerender } = render(composer(null).node);
+      const user = userEvent.setup();
+      await user.click(editor());
+      await user.keyboard("kept{Control>}{Enter}{/Control}");
+      expect(writes.surelyNone).toHaveBeenCalledTimes(1);
+      rerender(
+        composer(headPending, "gitlab", 0, false, null, 2, section).node,
+      );
+      await act(async () => tell(true));
+      expect(writes.thread).not.toHaveBeenCalled();
+      expect(writes.draft).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ line: 2, side: "new", body: "kept" }),
+      );
+    },
+  );
+
   it("lifts in place: the same editor keeps its text and posts once", async () => {
     const held = composer("loading");
     const view = render(held.node);
@@ -282,8 +322,9 @@ describe("the review composer while the pending comments are unread", () => {
     const press = async () => {
       editor().focus();
       await user.keyboard("{Control>}{Enter}{/Control}");
+      await answered();
     };
-    return { box, show, press };
+    return { box, show, press, user };
   }
 
   it("text whose add failed still goes to the review once the count reads zero", async () => {
@@ -296,6 +337,22 @@ describe("the review composer while the pending comments are unread", () => {
     await press();
     expect(writes.draft).toHaveBeenCalledTimes(2);
     expect(writes.thread).not.toHaveBeenCalled();
+  });
+
+  it("a comment written after that text was discarded posts as a single one", async () => {
+    const { box, show, press, user } = await afterFailedAdd();
+    show(2);
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Discard comment" }),
+    );
+    // This host keeps the composer mounted.
+    await waitFor(() => expect(box).toHaveValue(""));
+    await user.type(box, "new");
+    expect(single()).toHaveAttribute("title");
+    await press();
+    expect(writes.thread).toHaveBeenCalledTimes(1);
+    expect(writes.draft).toHaveBeenCalledTimes(1);
   });
 
   it("another comment in the same instance posts as a single one", async () => {

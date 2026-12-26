@@ -1429,6 +1429,42 @@ describe("a pull request painted for another one selected offline", () => {
       );
     }, 30_000);
 
+    // Controls: offer it whatever the read said; red: the second press. Leave the prompt
+    // open; red: the prompt.
+    it("the palette offers no discard over pending comments that couldn't be read again, and its prompt closes for good", async () => {
+      const c = client();
+      await openSection(c, "Conversation");
+      act(() => seedDrafts(c, 7, ["One"]));
+      await openDiscard();
+      const prompt = () => screen.queryByText("Discard pending review?");
+      /** Whether the action was enabled, so that it ran. */
+      const press = () => {
+        let ran = false;
+        act(() => {
+          ran = dispatchAction("discard-pending-review");
+        });
+        return ran;
+      };
+      await waitFor(() => expect(prompt()).toBeInTheDocument());
+      // No store answers here, so the read fails over the seeded list.
+      const queryKey = ["repo", REPO, "pr", "origin", 7, "review-drafts"];
+      await act(() => c.refetchQueries({ queryKey }));
+      expect(c.getQueryState(queryKey)).toMatchObject({
+        status: "error",
+        data: [{ body: "One" }],
+      });
+      await waitFor(() => expect(prompt()).toBeNull());
+      expect(press()).toBe(false);
+
+      act(() => seedDrafts(c, 7, ["One", "Two"]));
+      await frames();
+      expect(prompt()).toBeNull();
+      expect(press()).toBe(true);
+      expect(
+        await screen.findByText(/deletes all 2 pending comments/),
+      ).toBeInTheDocument();
+    }, 30_000);
+
     // Online with both pull requests read, the switch paints #8 at once under
     // the bar's own confirm. Control: drop the bar's refusal; red: a clear for #8.
     it("the bar's discard confirm pressed while it animates out clears nothing", async () => {
@@ -1476,15 +1512,14 @@ describe("a pull request painted for another one selected offline", () => {
       expect(writes(c)).toEqual([]);
       await act(async () => exit.release());
 
-      // No store answers here, so each clear fails and leaves its confirm open.
+      // No store answers here: each clear fails, and so does the re-read after it, which
+      // closes the confirm.
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-      const fresh = await pressDiscard();
-      await user.click(fresh);
-      await waitFor(() => expect(writes(c)).toHaveLength(1));
-      await waitFor(() =>
-        expect(fresh).not.toHaveAttribute("aria-disabled", "true"),
-      );
-      await user.click(fresh);
+      await user.click(await pressDiscard());
+      await waitFor(() => expect(writes(c)).toEqual([{ number: 8 }]));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      act(() => seedDrafts(c, 8, ["Draft for eight"]));
+      await user.click(await pressDiscard());
       await waitFor(() =>
         expect(writes(c)).toEqual([{ number: 8 }, { number: 8 }]),
       );

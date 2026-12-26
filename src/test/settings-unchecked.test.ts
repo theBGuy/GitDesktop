@@ -12,6 +12,9 @@ import {
   step,
 } from "./fixtures/settings-disk";
 
+// Every window imports the settings modules anew.
+vi.setConfig({ testTimeout: 60_000 });
+
 const h = vi.hoisted(() => ({ notice: vi.fn() }));
 vi.mock(
   "@/lib/app-store-lock",
@@ -241,6 +244,185 @@ describe("the mark in the file", () => {
       expect(step.calls).toHaveLength(1);
     },
   );
+});
+
+describe("a read of the settings", () => {
+  /** Holds the plugin's saves until the answer is called. */
+  function holdSaves() {
+    let letGo = () => undefined as void;
+    disk.saveWait = new Promise<void>((resolve) => {
+      letGo = resolve;
+    });
+    return letGo;
+  }
+
+  it("answers from memory, with no lock and no wait, while no mark is known", async () => {
+    putSettings({ zoom: 1.5 });
+    const app = await openWindow();
+    await app.loadSettings();
+    putSettings({ zoom: 2 });
+    expect((await app.loadSettings()).zoom).toBe(1.5);
+    expect(disk).toMatchObject({ reads: 1, locks: 0 });
+    const letGo = holdSaves();
+    const saved = app.saveSettingsPatch({ zoom: 1.25 });
+    await vi.waitFor(() => expect(disk.writes.at(-1)).toBe("save"));
+    expect((await app.loadSettings()).zoom).toBe(1.25);
+    expect(disk).toMatchObject({ reads: 2, locks: 1 });
+    letGo();
+    await saved;
+  });
+
+  it("finds a file that was put back while the mark is known", async () => {
+    put({ ...MARK, settings: {} });
+    const app = await openWindow();
+    await app.loadSettings();
+    putSettings({ zoom: 1.5 });
+    expect(disk.locks).toBe(0);
+    const settings = await app.loadSettings();
+    expect(disk.locks).toBe(1);
+    expect(settings.zoom).toBe(1.5);
+    expect(app.isUncheckedSettings(settings)).toBe(false);
+    expect(app.file()).toMatchObject({ isUnchecked: false, keptAt: null });
+    // From here on it is a read like any other.
+    const { reads, locks } = disk;
+    await app.loadSettings();
+    expect(disk).toMatchObject({ reads, locks });
+  });
+
+  /** A window whose memory holds the mark that a failed save's rollback took in, and whose
+   *  page doesn't know of it. */
+  async function markedByRollback() {
+    putSettings({ zoom: 1.5 });
+    const app = await openWindow();
+    await app.loadSettings();
+    const letGo = holdSaves();
+    const saved = app.saveSettingsPatch({ zoom: 1.25 });
+    await vi.waitFor(() => expect(disk.writes.at(-1)).toBe("save"));
+    put({ ...MARK, settings: {} });
+    disk.isSaveFailing = true;
+    letGo();
+    await expect(saved).rejects.toMatch("not enough space");
+    expect(disk.memory).toMatchObject(MARK);
+    expect(app.file().isUnchecked).toBe(false);
+    return app;
+  }
+
+  it("takes note of a mark that a failed save's rollback took in", async () => {
+    const app = await markedByRollback();
+    const { locks } = disk;
+    expect(app.isUncheckedSettings(await app.loadSettings())).toBe(true);
+    expect(app.file()).toMatchObject({ isLost: true, ...MARK_SEEN });
+    expect(disk.locks).toBe(locks + 1);
+  });
+
+  it("finds a file that was put back after such a rollback", async () => {
+    const app = await markedByRollback();
+    putSettings({ zoom: 1.5 });
+    const settings = await app.loadSettings();
+    expect(settings.zoom).toBe(1.5);
+    expect(app.isUncheckedSettings(settings)).toBe(false);
+    expect(app.file()).toMatchObject({ isLost: false, isUnchecked: false });
+  });
+
+  it.each([
+    ["works", false],
+    ["fails", true],
+  ])("waits for an answer that %s", async (_, isFailing) => {
+    put({ ...MARK, settings: {} });
+    const app = await openWindow();
+    await app.loadSettings();
+    const letGo = holdSaves();
+    const kept = app.keepSettings().catch(() => undefined);
+    await vi.waitFor(() => expect(disk.writes.at(-1)).toBe("save"));
+    let isBack = false;
+    const read = app.loadSettings().finally(() => {
+      isBack = true;
+    });
+    // Long enough for one that doesn't wait.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(isBack).toBe(false);
+    disk.isSaveFailing = isFailing;
+    letGo();
+    await kept;
+    expect(app.isUncheckedSettings(await read)).toBe(isFailing);
+    expect(app.file().isUnchecked).toBe(isFailing);
+  });
+
+  it.each([
+    ["is held", () => Object.assign(disk, { isLocked: true })],
+    [
+      "is damaged and can't be set aside",
+      () => {
+        disk.text = "{";
+        step.isFailing = true;
+      },
+    ],
+  ])("stays in doubt while the file %s", async (_, block) => {
+    vi.spyOn(console, "warn").mockReturnValue();
+    put({ ...MARK, settings: { zoom: 1.5 } });
+    const app = await openWindow();
+    await app.loadSettings();
+    // As an answer leaves it whose rollback couldn't restore the memory.
+    delete disk.memory.unchecked;
+    block();
+    for (const _ of ["first", "second"]) {
+      const settings = await app.loadSettings();
+      expect(settings.zoom).toBe(1.5);
+      expect(app.isUncheckedSettings(settings)).toBe(true);
+      expect(app.isStandIn(settings)).toBe(false);
+      expect(app.file()).toMatchObject(MARK_SEEN);
+    }
+    step.isFailing = false;
+    putSettings({ zoom: 2 });
+    const settings = await app.loadSettings();
+    expect(settings.zoom).toBe(2);
+    expect(app.isUncheckedSettings(settings)).toBe(false);
+  });
+
+  it("gets through beside every writer while the mark is known", async () => {
+    put({ ...MARK, settings: {} });
+    const app = await openWindow();
+    await app.loadSettings();
+    const { path } = REPO;
+    const owners = [
+      { path, owner: "me", host: null, provider: "github", repoName: "shop" },
+    ];
+    const writers = [
+      () => app.addRecentRepo(REPO),
+      () => app.persistRepoOwners(owners),
+      () => app.persistRepoVisibility([{ path, visibility: "private" }]),
+      () => app.setRepoAlias(path, "Shop"),
+      () => app.relocateRecentRepo(path, "D:/shop"),
+      () => app.setBitbucketTokenExpiresAt("2027-01-01"),
+      () => app.saveSettingsPatch({ zoom: 1.5 }),
+      () => app.saveSettingsMerged({ ...DEFAULT_SETTINGS, autoFetch: false }),
+      () => app.readAgentIsolation(),
+    ];
+    for (const write of writers) {
+      const [, settings] = await Promise.all([write(), app.loadSettings()]);
+      expect(app.isUncheckedSettings(settings)).toBe(true);
+    }
+    expect(onDisk()).toMatchObject({
+      ...MARK,
+      settings: {
+        recentRepos: [
+          {
+            path: "D:/shop",
+            alias: "Shop",
+            owner: "me",
+            visibility: "private",
+          },
+        ],
+        bitbucketTokenExpiresAt: "2027-01-01",
+        zoom: 1.5,
+        autoFetch: false,
+      },
+    });
+    await app.removeRecentRepo("D:/shop");
+    expect(onDisk().settings.recentRepos).toEqual([]);
+    await app.keepSettings();
+    expect(app.isUncheckedSettings(await app.loadSettings())).toBe(false);
+  });
 });
 
 describe("a loss that this run didn't find itself", () => {
@@ -624,7 +806,8 @@ describe("the cached settings", () => {
     expect(isUncheckedSettings(second)).toBe(false);
     await read();
     expect(cached()).toBe(second);
-    disk.memory = { ...disk.memory, ...MARK };
+    put({ ...onDisk(), ...MARK });
+    disk.memory = onDisk();
     await read();
     expect(isUncheckedSettings(cached())).toBe(true);
     expect({ ...cached() }).toMatchObject({ zoom: second.zoom });

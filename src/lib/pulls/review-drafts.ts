@@ -1,9 +1,16 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  hashKey,
+  type QueryClient,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { withAppStoreLock } from "@/lib/app-store-lock";
+import { usePendingRepoWrites } from "@/lib/git/queries";
 import {
   foldIdentityKey,
   mergeById,
   repoIdentity,
+  repoIdentityStrict,
 } from "@/lib/git/repo-identity";
 import type { RemoteLens } from "@/lib/git/types";
 import {
@@ -73,9 +80,8 @@ function mergeDrafts(keep: PrDrafts | undefined, extra: PrDrafts): PrDrafts {
 // Keyed by the repo's worktree-stable identity (not its checkout path) so draft
 // reviews are shared across the main checkout and every worktree. Reads merge in
 // any drafts still under a legacy checkout-path key (folded on the next write).
-async function readMerged(repo: string): Promise<PrDrafts> {
+async function readMerged(repo: string, id: string): Promise<PrDrafts> {
   const store = await getStore();
-  const id = await repoIdentity(repo);
   const primary = (await store.get<PrDrafts>(id)) ?? {};
   const legacy = id === repo ? {} : ((await store.get<PrDrafts>(repo)) ?? {});
   return mergeDrafts(primary, legacy);
@@ -128,16 +134,47 @@ function foldLegacyKey(
   return next;
 }
 
+function draftsOf(
+  all: PrDrafts,
+  lens: RemoteLens,
+  number: number,
+): ReviewDraft[] {
+  const own = all[draftKey(lens, number)];
+  const legacy = legacyDraftKey(lens, number);
+  const legacyDrafts = legacy === undefined ? undefined : all[legacy];
+  return legacyDrafts ? mergeById(own, legacyDrafts) : (own ?? []);
+}
+
+/** Rejects while the repository can't be looked up: under the checkout path alone, its
+ *  comments would read as none. */
 export async function listDrafts(
   repo: string,
   lens: RemoteLens,
   number: number,
 ): Promise<ReviewDraft[]> {
-  const all = await readMerged(repo);
-  const own = all[draftKey(lens, number)];
-  const legacy = legacyDraftKey(lens, number);
-  const legacyDrafts = legacy === undefined ? undefined : all[legacy];
-  return legacyDrafts ? mergeById(own, legacyDrafts) : (own ?? []);
+  const id = await repoIdentityStrict(repo);
+  return draftsOf(await readMerged(repo, id), lens, number);
+}
+
+/** Whether this PR surely has no pending comment, asked before a comment goes out in
+ *  public. False also stands for every doubt, and it never rejects; a damaged file set
+ *  aside earlier counts as holding none, since its notice has told the user. It runs behind
+ *  this app's writes, in memory before their save, and re-reads the file for others'. */
+export async function surelyNoDrafts(
+  repo: string,
+  lens: RemoteLens,
+  number: number,
+): Promise<boolean> {
+  return serialize(async () => {
+    const id = await repoIdentityStrict(repo);
+    // The folder itself is what stands in for a repository that git doesn't find.
+    if (id === repo) return false;
+    return withAppStoreLock(STORE_FILE, async () => {
+      const found = await reloadToleratingEmptyStore(await getStore());
+      if (found !== "read" && found !== "missing") return false;
+      return draftsOf(await readMerged(repo, id), lens, number).length === 0;
+    });
+  }).catch(() => false);
 }
 
 export async function addDraft(
@@ -284,6 +321,25 @@ export async function clearSentDrafts(
 const reviewDraftsKey = (repo: string, lens: RemoteLens, number: number) =>
   ["repo", repo, "pr", lens, number, "review-drafts"] as const;
 
+/** Has a PR's drafts read again once a write of them settled: under every checkout path,
+ *  since the lists are cached by path and stored by repository. Never awaits: the write
+ *  stops being pending right after, and the lists must be owed a read by then. */
+function rereadDrafts(
+  queryClient: QueryClient,
+  lens: RemoteLens,
+  number: number,
+): void {
+  const everyCheckout = {
+    predicate: ({ queryKey }: { queryKey: readonly unknown[] }) =>
+      hashKey(queryKey) ===
+      hashKey(reviewDraftsKey(String(queryKey[1]), lens, number)),
+  };
+  // An invalidation joins a first read that still runs, which may have looked before
+  // the write, so that one ends here.
+  void queryClient.cancelQueries(everyCheckout);
+  void queryClient.invalidateQueries(everyCheckout);
+}
+
 /** The persisted pending-review drafts for a PR/MR. */
 export function useReviewDrafts(
   repo: string,
@@ -300,6 +356,20 @@ export function useReviewDrafts(
   });
 }
 
+/** Filter prefix for the local review-draft writes a view reads back from the cache. */
+export const LOCAL_REVIEW_WRITES_FAMILY = "local-review-write";
+
+const DRAFT_WRITES = ["add-draft", "update-draft", "remove-draft"] as const;
+
+/** The key of a write of one draft. The PR rides its trailing elements, so
+ *  {@link useWritingReviewDraft} finds the writes of its own PR alone. */
+const draftWriteKey = (
+  kind: (typeof DRAFT_WRITES)[number],
+  repo: string,
+  lens: RemoteLens,
+  number: number,
+) => [LOCAL_REVIEW_WRITES_FAMILY, kind, repo, lens, String(number)] as const;
+
 export function useAddReviewDraft(
   repo: string,
   lens: RemoteLens,
@@ -307,14 +377,25 @@ export function useAddReviewDraft(
 ) {
   const queryClient = useQueryClient();
   return useMutation({
+    mutationKey: draftWriteKey("add-draft", repo, lens, number),
     mutationFn: (draft: ReviewDraft) => addDraft(repo, lens, number, draft),
     // Local draft write — never park it offline.
     networkMode: "always",
-    onSettled: () =>
-      void queryClient.invalidateQueries({
-        queryKey: reviewDraftsKey(repo, lens, number),
-      }),
+    onSettled: () => rereadDrafts(queryClient, lens, number),
   });
+}
+
+/** Whether a comment of this PR's pending review is being added, edited or deleted from
+ *  this checkout: until that settles, the cached list can still be the one before it. */
+export function useWritingReviewDraft(
+  repo: string,
+  lens: RemoteLens,
+  number: number,
+): boolean {
+  return usePendingRepoWrites(LOCAL_REVIEW_WRITES_FAMILY, repo, [
+    lens,
+    String(number),
+  ]).some((w) => DRAFT_WRITES.some((kind) => kind === w.kind));
 }
 
 export function useUpdateReviewDraft(
@@ -324,6 +405,7 @@ export function useUpdateReviewDraft(
 ) {
   const queryClient = useQueryClient();
   return useMutation({
+    mutationKey: draftWriteKey("update-draft", repo, lens, number),
     mutationFn: (args: { id: string; body: string }) =>
       updateDraft(repo, lens, number, args.id, args.body),
     // Local draft write — never park it offline.
@@ -332,10 +414,7 @@ export function useUpdateReviewDraft(
     // draft cards are keyed per draft id, so switching PR replaces them all and
     // mutate-scoped callbacks stop firing once the observer loses its listeners.
     onError: (e) => toastError(e),
-    onSettled: () =>
-      void queryClient.invalidateQueries({
-        queryKey: reviewDraftsKey(repo, lens, number),
-      }),
+    onSettled: () => rereadDrafts(queryClient, lens, number),
   });
 }
 
@@ -346,20 +425,15 @@ export function useRemoveReviewDraft(
 ) {
   const queryClient = useQueryClient();
   return useMutation({
+    mutationKey: draftWriteKey("remove-draft", repo, lens, number),
     mutationFn: (id: string) => removeDraft(repo, lens, number, id),
     // Local draft write — never park it offline.
     networkMode: "always",
     // Mutation-level: see useUpdateReviewDraft.
     onError: (e) => toastError(e),
-    onSettled: () =>
-      void queryClient.invalidateQueries({
-        queryKey: reviewDraftsKey(repo, lens, number),
-      }),
+    onSettled: () => rereadDrafts(queryClient, lens, number),
   });
 }
-
-/** Filter prefix for the local review-draft writes a view reads back from the cache. */
-export const LOCAL_REVIEW_WRITES_FAMILY = "local-review-write";
 
 /** A draft clear's variables, shared by the mutation's generic and the readers' casts. */
 export type ClearReviewDraftsVars = {
@@ -393,9 +467,6 @@ export function useClearReviewDrafts(
     onError: (e) => {
       if (!silent) toastError(e);
     },
-    onSettled: (_d, _e, args) =>
-      void queryClient.invalidateQueries({
-        queryKey: reviewDraftsKey(repo, lens, args.number),
-      }),
+    onSettled: (_d, _e, args) => rereadDrafts(queryClient, lens, args.number),
   });
 }

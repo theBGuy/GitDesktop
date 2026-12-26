@@ -44,7 +44,7 @@ vi.mock("@/lib/automations/store", async (importOriginal) => {
 
 const TITLE = "Your settings were reset";
 const TEXT =
-  "The settings file was empty or damaged, so GitDesktop is using its defaults. Automations, agent schedules, usage data, link previews and all AI features except agent sessions are paused until you've checked them.";
+  "The settings file was empty or damaged, so GitDesktop is using its defaults. Automations, agent schedules, usage data, link previews and AI features are paused until you've checked them. Agent sessions you start and the AI setup in Settings still work.";
 const KEPT = "C:\\data\\settings.json.damaged";
 const NOT_MARKED = /^Couldn't mark your settings as checked: /;
 const put = (settings: Partial<AppSettings>, mark: object = {}) =>
@@ -760,12 +760,33 @@ describe("a saved Settings form", () => {
     expect(screen.getByText("Another one")).toBeInTheDocument();
   });
 
-  it("names no button when another window took the mark away before the answer failed", async () => {
+  it("answers nothing when another window did right after it wrote", async () => {
     put({}, { unchecked: true });
     const { user, api, doubt, openForm } = await launch();
     await user.click(await openForm());
     failSaves("keep");
     const stop = api.subscribeSettingsWritten(() => {
+      stop();
+      put({ createPrsAsDraft: true });
+    });
+    await user.click(save());
+    await screen.findByText("Settings saved");
+    await gone();
+    expect(keeps()).toEqual([]);
+    expect(screen.queryByText(NOT_MARKED)).toBeNull();
+    expect(doubt()).toBeNull();
+    await isClean();
+  });
+
+  it("names no button when another window took the mark away before the answer failed", async () => {
+    put({}, { unchecked: true });
+    const { user, doubt, openForm } = await launch();
+    await user.click(await openForm());
+    failSaves("keep");
+    // The read after the save still finds the mark, and the answer's own doesn't.
+    const stop = client.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated" || event.action.type !== "success") return;
+      if (event.action.manual || !saved().createPrsAsDraft) return;
       stop();
       put({ createPrsAsDraft: true });
     });

@@ -154,6 +154,7 @@ function mockStorePlugin() {
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   repoIdentity: async () => ID,
+  repoIdentityStrict: async () => ID,
 }));
 vi.mock("@/lib/app-store-lock", () => ({
   withAppStoreLock: async (_file: string, fn: () => Promise<unknown>) => fn(),

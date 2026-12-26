@@ -73,7 +73,10 @@ vi.mock("@/lib/tauri/invoke", async (original) => {
   return (await import("./fixtures/settings-disk")).withStoreStep({
     ...real,
     invoke: (async (command: string) => {
-      if (command === "git_repo_identity") return `${REPO}/.git`;
+      if (command === "git_repo_identity") {
+        if (h.isGitSilent) throw new Error("git didn't answer");
+        return `${REPO}/.git`;
+      }
       if (command === "claim_automation_run") {
         h.claims++;
         // Another window has the run, so no review starts.
@@ -119,6 +122,7 @@ const h = vi.hoisted(() => ({
   claims: 0,
   polls: 0,
   provider: "github",
+  isGitSilent: false,
   submit: vi.fn(async () => ({ posted: 1, total: 1, verdictApplied: false })),
 }));
 
@@ -318,6 +322,7 @@ beforeEach(() => {
   h.claims = 0;
   h.polls = 0;
   h.provider = "github";
+  h.isGitSilent = false;
   h.submit.mockClear();
   useUiStore.setState(useUiStore.getInitialState(), true);
   useRepoNotificationsDialog.getState().close();
@@ -763,6 +768,152 @@ it("the pending-review bar says that it couldn't read, and shows the review then
   expect(screen.queryByText(/Couldn't load/)).toBeNull();
   expect(screen.getByText(/1 pending comment$/)).toBeInTheDocument();
 });
+
+it("pending comments of a repository that can't be looked up read as unread, not as none", async () => {
+  putFile("pr-review-drafts.json", JSON.stringify(DRAFTS));
+  h.isGitSilent = true;
+  // No other case resolves this checkout.
+  const worktree = `${REPO}-worktree`;
+  render(
+    <>
+      <PendingReviewBar
+        repoPath={worktree}
+        lens="origin"
+        number={7}
+        onSubmit={close}
+      />
+      <SubmitReviewDialog
+        repoPath={worktree}
+        number={7}
+        open
+        onOpenChange={close}
+        caps={{ canApprove: true, canRequestChanges: true }}
+        remoteLabel="GitHub"
+        prNoun="pull request"
+        lens="origin"
+      />
+    </>,
+    { wrapper: inClient(newClient()) },
+  );
+  await tick(1_000);
+  const submit = () => screen.getByRole("button", { name: "Submit review" });
+  await throughRereads(() => {
+    // The bar's own, and the dialog's.
+    expect(
+      screen.getAllByText("Couldn't load your pending comments."),
+    ).toHaveLength(2);
+    expect(submit()).toHaveAttribute("aria-disabled", "true");
+  });
+  h.isGitSilent = false;
+  await tick(REREAD_MS + 1_000);
+  expect(screen.queryByText(/Couldn't load/)).toBeNull();
+  expect(screen.getByText(/1 pending comment$/)).toBeInTheDocument();
+  expect(submit()).not.toHaveAttribute("aria-disabled", "true");
+});
+
+it("the pending-review bar says too that it couldn't read an empty list again", async () => {
+  const file = putFile("pr-review-drafts.json", "{}");
+  let isFailing = false;
+  let isSlow = false;
+  file.onGet = async () => {
+    if (isSlow) await new Promise((resolve) => setTimeout(resolve, 2_000));
+    if (isFailing) throw "the store can't answer";
+  };
+  const client = newClient();
+  render(
+    <PendingReviewBar
+      repoPath={REPO}
+      lens="origin"
+      number={7}
+      onSubmit={close}
+    />,
+    { wrapper: inClient(client) },
+  );
+  await tick(1_000);
+  const notice = () =>
+    screen.queryByText("Couldn't load your pending comments.");
+  expect(notice()).toBeNull();
+  isFailing = true;
+  await act(() =>
+    client.invalidateQueries({
+      predicate: ({ queryKey }) => queryKey.includes("review-drafts"),
+    }),
+  );
+  await tick(100);
+  expect(notice()).toBeInTheDocument();
+  isSlow = true;
+  let running = 0;
+  await throughRereads(() => {
+    running += client.isFetching();
+    expect(notice()).toBeInTheDocument();
+  });
+  expect(running).toBeGreaterThan(0);
+  isFailing = false;
+  await tick(2 * REREAD_MS);
+  expect(notice()).toBeNull();
+});
+
+it.each([
+  ["its prompt closed", false],
+  ["its prompt open", true],
+])(
+  "the pending-review bar offers no discard over a list it couldn't read again, %s",
+  async (_name, asks) => {
+    const file = putFile("pr-review-drafts.json", JSON.stringify(DRAFTS));
+    let isFailing = false;
+    file.onGet = () => {
+      if (isFailing) throw "the store can't answer";
+    };
+    const client = newClient();
+    render(
+      <PendingReviewBar
+        repoPath={REPO}
+        lens="origin"
+        number={7}
+        onSubmit={close}
+      />,
+      { wrapper: inClient(client) },
+    );
+    await tick(1_000);
+    // The buttons under an open prompt are hidden from the accessibility tree.
+    const discard = () =>
+      screen.queryByRole("button", { name: "Discard", hidden: true });
+    const prompt = () => screen.queryByText("Discard pending review?");
+    expect(screen.getByText(/1 pending comment$/)).toBeInTheDocument();
+    if (asks) {
+      await act(async () => discard()?.click());
+      await tick(500);
+      expect(prompt()).toBeInTheDocument();
+    }
+    isFailing = true;
+    await act(() =>
+      client.invalidateQueries({
+        predicate: ({ queryKey }) => queryKey.includes("review-drafts"),
+      }),
+    );
+    await tick(100);
+    await throughRereads(() => {
+      expect(
+        screen.getByText("Couldn't load your pending comments."),
+      ).toBeInTheDocument();
+      expect(discard()).toBeNull();
+      expect(screen.queryByText(/[0-9] pending comment/)).toBeNull();
+      expect(prompt()).toBeNull();
+    });
+    const [[key, lists]] = Object.entries(DRAFTS);
+    const [first] = lists["origin#7"];
+    file.memory[key] = {
+      ...lists,
+      "origin#7": [first, { ...first, id: "second" }],
+    };
+    isFailing = false;
+    await tick(2 * REREAD_MS);
+    expect(screen.queryByText(/Couldn't load/)).toBeNull();
+    expect(screen.getByText(/2 pending comments$/)).toBeInTheDocument();
+    expect(discard()).toBeInTheDocument();
+    expect(prompt()).toBeNull();
+  },
+);
 
 it.each([
   {
