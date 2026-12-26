@@ -125,6 +125,26 @@ describe("OpRecoveryBanner and an update's journal entry", () => {
     expect(screen.queryByText(INTERRUPTED)).toBeNull();
   });
 
+  it.each(["update_local_pr_head", "merge_local_pr"] as const)(
+    "is silent for a %s until the local PRs are read, while another kind shows",
+    async (op) => {
+      vi.mocked(listLocalPrs).mockRejectedValue(new Error("held"));
+      vi.mocked(gitOplogCheck).mockResolvedValue([
+        entry({ op, label: "Owned" }),
+        entry({ id: "op-2", op: "rewrite_commits", label: "Reword" }),
+      ]);
+      render(<OpRecoveryBanner repoPath={REPO} />, { wrapper });
+      await screen.findByText("Interrupted: Reword");
+      await waitFor(() =>
+        expect(qc.getQueryState(localPrKey(REPO))?.status).toBe("error"),
+      );
+      expect(screen.queryByText("Interrupted: Owned")).toBeNull();
+      vi.mocked(listLocalPrs).mockResolvedValue([]);
+      await act(() => qc.refetchQueries({ queryKey: localPrKey(REPO) }));
+      expect(await screen.findByText("Interrupted: Owned")).toBeVisible();
+    },
+  );
+
   it("reports the same entry once its PR is closed", async () => {
     await renderBanner(
       [pr({ status: "closed", pendingUpdate: update })],

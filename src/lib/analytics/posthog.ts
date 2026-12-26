@@ -1,7 +1,6 @@
-import { load } from "@tauri-apps/plugin-store";
 import type { PostHog } from "posthog-js";
-import { storeLoadOptions } from "@/lib/plugin-store";
-import { COLD_START, storeName } from "@/lib/test-mode";
+import { memoizedStoreLoader } from "@/lib/plugin-store";
+import { COLD_START } from "@/lib/test-mode";
 
 /**
  * Public privacy-policy URL. Set this once the policy is hosted; the UI hides
@@ -11,16 +10,19 @@ export const PRIVACY_POLICY_URL = "https://gitdesktop.app/privacy";
 
 let initialized = false;
 // posthog-js (~190KB) is imported lazily on first init so it stays off the boot
-// path; null until initAnalytics loads it. track() and the sync/reset helpers
-// no-op while it's null.
+// path; null until a start got through, together with `initialized`. track() and the
+// sync/reset helpers no-op while it's null.
 let posthog: PostHog | null = null;
 
-function analyticsStore() {
-  return load(storeName("analytics.json"), storeLoadOptions("analytics.json"));
-}
+/** What the settings said last. A start reads it again after its awaits. */
+let wanted = { enabled: false, replay: false };
+/** The start in flight, which later callers join. */
+let starting: Promise<void> | null = null;
+
+const getStore = memoizedStoreLoader("analytics.json");
 
 async function getDistinctId(): Promise<string> {
-  const store = await analyticsStore();
+  const store = await getStore();
   let id = await store.get<string>("distinct_id");
   if (!id) {
     id = crypto.randomUUID();
@@ -29,10 +31,13 @@ async function getDistinctId(): Promise<string> {
   return id;
 }
 
+/** Starts analytics when `enabled`, at most once. Never rejects: a start that failed is
+ *  logged, and the next call starts again. */
 export async function initAnalytics(
   enabled: boolean,
   replay: boolean,
 ): Promise<void> {
+  wanted = { enabled, replay };
   if (initialized) return;
   if (!enabled || COLD_START) return;
 
@@ -47,19 +52,34 @@ export async function initAnalytics(
     return;
   }
 
-  // Mark initialized only once we commit to init, so a launch with analytics
-  // disabled (or missing key) can still be turned on later at runtime.
-  initialized = true;
-  const distinctId = await getDistinctId();
+  starting ??= start(key, host);
+  return starting;
+}
 
+async function start(key: string, host: string): Promise<void> {
+  try {
+    const distinctId = await getDistinctId();
+    // Load posthog-js now (not at module load) to keep it out of the boot bundle.
+    const { default: ph } = await import("posthog-js");
+    // No await from here to the finally: nobody may join a start that has given up.
+    if (wanted.enabled) beginCapture(ph, key, host, distinctId);
+  } catch (e) {
+    console.warn("[analytics] couldn't start", e);
+  } finally {
+    starting = null;
+  }
+}
+
+function beginCapture(
+  ph: PostHog,
+  key: string,
+  host: string,
+  distinctId: string,
+) {
   // The dashboard host mirrors the ingestion host without the "i." ingestion
   // subdomain (eu.i.posthog.com -> eu.posthog.com), so switching region is a
   // pure VITE_POSTHOG_HOST change. Non-cloud/self-hosted hosts pass through.
   const uiHost = host.replace(".i.posthog.com", ".posthog.com");
-
-  // Load posthog-js now (not at module load) to keep it out of the boot bundle.
-  const { default: ph } = await import("posthog-js");
-  posthog = ph;
 
   ph.init(key, {
     api_host: host,
@@ -96,7 +116,14 @@ export async function initAnalytics(
     bootstrap: { distinctID: distinctId },
   });
 
-  if (replay) ph.startSessionRecording();
+  // Only now: track() must never reach a library that wasn't started.
+  posthog = ph;
+  initialized = true;
+
+  // The library keeps an opt-out over restarts, and the setting says on.
+  if (ph.has_opted_out_capturing())
+    ph.opt_in_capturing({ captureEventName: false });
+  if (wanted.replay) ph.startSessionRecording();
 }
 
 /**
@@ -107,6 +134,7 @@ export async function syncAnalytics(
   enabled: boolean,
   replay: boolean,
 ): Promise<void> {
+  wanted = { enabled, replay };
   if (!enabled) {
     if (initialized) posthog?.opt_out_capturing(); // stops events + recording
     return;
@@ -122,11 +150,14 @@ export async function syncAnalytics(
 
 /**
  * Data-subject control: rotate the anonymous id and reset PostHog state so the
- * user is unlinkable from their prior events/recordings going forward.
+ * user is unlinkable from their prior events/recordings going forward. Rejects, with
+ * nothing rotated, when the id can't be read.
  */
 export async function resetAnalyticsId(): Promise<void> {
-  const store = await analyticsStore();
+  const store = await getStore();
   await store.set("distinct_id", crypto.randomUUID());
+  // A start in flight can have read the old id. It never rejects.
+  await starting;
   if (initialized) posthog?.reset();
 }
 

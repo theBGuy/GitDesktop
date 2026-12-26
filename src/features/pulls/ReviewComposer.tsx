@@ -3,6 +3,7 @@ import {
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useRef,
   useState,
 } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -24,8 +25,9 @@ import { useCreateReviewThread } from "@/lib/git/queries";
 import type { RemoteLens } from "@/lib/git/types";
 import { eventToBinding, SUBMIT_HINT } from "@/lib/hotkeys/binding";
 import { PR_NOUN } from "@/lib/pulls/pr-state";
-import { useAddReviewDraft } from "@/lib/pulls/review-drafts";
+import { surelyNoDrafts, useAddReviewDraft } from "@/lib/pulls/review-drafts";
 import { toastError } from "@/lib/toast";
+import { useLatestRef } from "@/lib/use-latest-ref";
 import {
   HEAD_COLD_REVIEW_REASON,
   HEAD_PENDING_REVIEW_REASON,
@@ -41,7 +43,8 @@ export const OFF_PATCH_REVIEW_REASON: Record<"line" | "range", string> = {
     "Some lines in this range aren't in the pull request's diff for this file.",
 };
 
-/** Why the composer's controls hold while its own add runs. */
+/** Why the composer's controls hold while its own add runs, or while the shortcut asks
+ *  the store where its comment goes. */
 export const ADD_PENDING_REASON = "Adding your comment…";
 
 export interface ReviewComposerProps {
@@ -56,8 +59,10 @@ export interface ReviewComposerProps {
   provider: "github" | "gitlab" | "bitbucket";
   /** This file's unified-diff section, for prefilling a suggestion's code. */
   fileSection: string;
-  /** Current pending-review size — drives the Add-to-review button label. */
-  draftCount: number;
+  /** The last known size of the pending review, undefined before the first read. The
+   *  review button's label and the shortcut's hint go by it; before the shortcut posts
+   *  in public, it asks the store itself. */
+  draftCount: number | undefined;
   canCreateThread: boolean;
   /** The origin|upstream lens the parent PR view resolved (scopes the thread). */
   lens: RemoteLens;
@@ -110,13 +115,15 @@ export function ReviewComposer({
   const {
     text: body,
     setText: setBody,
+    notes: triedForReview,
+    addNote,
     restored,
     forget,
     setBusy,
   } = useKeptDraft(LINE_COMPOSER_KEEP_ID);
-  // The adds running or landed, each by the comment and the text it was sent
-  // for: a host's switch can hand this instance to another comment and back
-  // with other text, which an add neither holds nor closes.
+  // What was sent from here and runs or landed, each by its comment and its text: a
+  // host's switch can hand this instance to another comment and back with other
+  // text, which an add neither holds nor closes.
   const target = JSON.stringify([
     repoPath,
     lens,
@@ -140,8 +147,9 @@ export function ReviewComposer({
     open: true,
     isDirty: () => body.trim() !== "",
     prompt: { kind: "comment" },
-    // Only Add to review can be in flight here: a single comment closes the
-    // composer in the tick it posts.
+    // In flight here is an add, or a shortcut's comment, which can still go either
+    // way (`sendByShortcut`). The single-comment button closes the composer in the
+    // tick it posts, so it never gets here.
     sendingBody: () => (pending ? ADDING_DISCARD_BODY : null),
     onOpenChange: (next) => {
       if (next) return;
@@ -175,6 +183,13 @@ export function ReviewComposer({
   }, [closeDue]);
   const createThread = useCreateReviewThread(repoPath, lens);
   const addDraft = useAddReviewDraft(repoPath, lens, number);
+  // The comment on screen, and the one the two writes above are set up for: they take
+  // a render's options in an effect, which a hidden tab doesn't run.
+  const shown = useLatestRef(target);
+  const wired = useRef(target);
+  useEffect(() => {
+    wired.current = target;
+  }, [target]);
   const mentions = useMentionCandidates({ repoPath, lens, provider });
 
   // The multi-line range, normalized: [from, line] with from <= line.
@@ -273,39 +288,48 @@ export function ReviewComposer({
     );
   }
 
-  async function addSingleComment() {
-    if (
-      !canCreateThread ||
-      !body.trim() ||
-      pending ||
-      heldReason !== null ||
-      offPatchReason !== null
-    )
-      return;
-    setAdds((all) => [...all, { target, body, landed: false }]);
-    // Posting is optimistic (the thread lands in the cache immediately), so close
-    // right away — the synthetic thread renders under the line without waiting.
-    // The failure rides the promise (detached, so the close still happens on this
-    // tick): closing unmounts this composer, and react-query drops per-call mutate
-    // callbacks once an observer has no listeners.
+  const isUnheld = heldReason === null && offPatchReason === null;
+  const canSend = body.trim() !== "" && !pending && isUnheld;
+  // Read after the shortcut's question: a push can hold the submits meanwhile.
+  const canPostNow = useLatestRef(canCreateThread && isUnheld);
+
+  /** Holds the composer for the comment as it is now, until it lands or is let go. */
+  function hold() {
+    const sent = { target, body, landed: false };
+    setAdds((all) => [...all, sent]);
+    return sent;
+  }
+  const land = (sent: { target: string; body: string }) =>
+    setAdds((all) =>
+      all.map((a) => (a === sent ? { ...sent, landed: true } : a)),
+    );
+  const letGo = (sent: { target: string; body: string }) =>
+    setAdds((all) => all.filter((a) => a !== sent));
+
+  /** Posting is optimistic: the thread is in the cache at once, and renders under the
+   *  line while it is sent. The failure rides the promise, since react-query drops
+   *  per-call callbacks once the closed composer's observer has no listeners. */
+  function post() {
     void createThread
       .mutateAsync({ number, path, line, side, startLine, body: body.trim() })
       .catch((e) => toastError(e));
+  }
+
+  function addSingleComment() {
+    if (!canCreateThread || !canSend) return;
+    hold();
+    post();
     forget();
     onClose();
   }
 
-  async function addToReview() {
-    if (
-      !body.trim() ||
-      pending ||
-      heldReason !== null ||
-      offPatchReason !== null
-    )
-      return;
-    const sent = { target, body, landed: false };
-    setAdds((all) => [...all, sent]);
+  function addToReview() {
+    if (canSend) void addHeld(hold());
+  }
+
+  async function addHeld(sent: { target: string; body: string }) {
     try {
+      addNote(target);
       await addDraft.mutateAsync({
         id: crypto.randomUUID(),
         path,
@@ -315,22 +339,40 @@ export function ReviewComposer({
         body: body.trim(),
         createdAt: new Date().toISOString(),
       });
-      setAdds((all) =>
-        all.map((a) => (a === sent ? { ...sent, landed: true } : a)),
-      );
+      land(sent);
     } catch (e) {
       toastError(e);
-      setAdds((all) => all.filter((a) => a !== sent));
+      letGo(sent);
     }
   }
 
-  // mod+Enter: add-to-review when a review is already in progress, else the
-  // single-comment path (mirrors the primary button's meaning below).
+  /** Posts in public only when the store says that no review is under way (the count can
+   *  be older than an add from elsewhere) and nothing holds a post by then; else it goes to
+   *  the review. Closing the composer changes neither: its prompt says it is still added. */
+  async function sendByShortcut() {
+    if (reviewFirst) return addToReview();
+    if (!canCreateThread || !canSend) return;
+    const sent = hold();
+    const isPublic = await surelyNoDrafts(repoPath, lens, number);
+    // Handed to another comment meanwhile, whose pull request the writes would go to.
+    if (shown.current !== target || wired.current !== target) letGo(sent);
+    else if (isPublic && canPostNow.current) {
+      post();
+      land(sent);
+    } else await addHeld(sent);
+  }
+
+  // A comment whose add to the review was tried stays meant for it: once the add
+  // failed, the shortcut must not post it in public. By comment, since a host's switch
+  // can hand this instance to another one and back.
+  const reviewFirst = draftCount !== 0 || triedForReview.includes(target);
+
+  // mod+Enter does what the button that carries its hint does, unless the store or a hold
+  // says otherwise by then (`sendByShortcut`).
   function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (eventToBinding(e) === "mod+enter") {
       e.preventDefault();
-      if (draftCount > 0) addToReview();
-      else if (canCreateThread) addSingleComment();
+      void sendByShortcut();
     } else if (e.key === "Escape") {
       // Close only this widget — don't leak Escape to global handlers. A held
       // key's repeat neither closes nor asks again.
@@ -398,7 +440,7 @@ export function ReviewComposer({
             size="sm"
             disabled={blockedReason !== null || pending}
             reason={submitReason}
-            title={draftCount > 0 ? undefined : SUBMIT_HINT}
+            title={reviewFirst ? undefined : SUBMIT_HINT}
             onClick={addSingleComment}
           >
             Add single comment
@@ -409,7 +451,7 @@ export function ReviewComposer({
           size="sm"
           disabled={blockedReason !== null || pending}
           reason={submitReason}
-          title={draftCount > 0 ? SUBMIT_HINT : undefined}
+          title={reviewFirst ? SUBMIT_HINT : undefined}
           onClick={addToReview}
         >
           {addToReviewLabel}

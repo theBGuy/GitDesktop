@@ -1,15 +1,16 @@
 //! Resolves a session's MCP server ids from settings, every turn.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use super::contract::{Agent, Capabilities, Isolation, SessionRecord, AGENTS_ID, CAN_ASK};
 use super::door::{Door, SERVER_NAME};
 use super::driver::ResolvedMcp;
 use super::redact::filled_in;
+use crate::app_data_stores::{is_away, is_marked, newest_kept, UNCHECKED};
 use crate::error::{AppError, AppResult};
 use crate::mcp::{KeyValue, McpServerSpec};
 
@@ -22,11 +23,49 @@ type Settings = Map<String, Value>;
 const READ_ATTEMPTS: usize = 5;
 const READ_PAUSE: Duration = Duration::from_millis(40);
 
-/// The settings object of settings.json. Unlike `app_store`, a file that can't be read is an
-/// error here: defaults would run the turn without the servers and rules the user set.
+/// The settings object of settings.json. A file that can't be read is an error: defaults would
+/// run the turn without the servers and rules the user set.
 pub(super) async fn read_settings() -> Result<Settings, Unreadable> {
-    let path = settings_path()?;
-    settings_from(|| tokio::fs::read(&path)).await
+    settings_at(&settings_path()?).await
+}
+
+/// The same, or `None` while they are lost: then the file holds defaults nobody chose.
+pub(super) async fn read_chosen_settings() -> Result<Option<Settings>, Unreadable> {
+    chosen_at(&settings_path()?).await
+}
+
+pub(super) async fn settings_at(path: &Path) -> Result<Settings, Unreadable> {
+    settings_from(|| read_at(path)).await
+}
+
+pub(super) async fn chosen_at(path: &Path) -> Result<Option<Settings>, Unreadable> {
+    let file = file_from(|| read_at(path)).await?;
+    match is_marked(&file) {
+        true => Ok(None),
+        false => settings_of(file).map(Some),
+    }
+}
+
+/// "Not found" stays that only for a file that was never there. One that is out of reach is an
+/// error. One missing beside a kept copy was lost and not replaced yet, so it reads as marked.
+async fn read_at(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Error;
+    let read = tokio::fs::read(path).await;
+    let Err(e) = &read else { return read };
+    if e.kind() != std::io::ErrorKind::NotFound {
+        return read;
+    }
+    let (cause, path) = (e.to_string(), path.to_owned());
+    // Listing a folder blocks, and an away share can take long to answer.
+    let kept = tokio::task::spawn_blocking(move || match is_away(&path) {
+        true => Err(Error::other(cause)),
+        // Whatever kind this error has, it doesn't say that there are no settings.
+        false => newest_kept(&path).map_err(Error::other),
+    });
+    match kept.await.map_err(Error::other)?? {
+        None => read,
+        Some(_) => Ok(json!({ (UNCHECKED): true }).to_string().into_bytes()),
+    }
 }
 
 /// Why the settings can't be read. Neither cause quotes the file: it holds header and variable
@@ -64,13 +103,21 @@ fn settings_error(cause: impl std::fmt::Display) -> AppError {
     ))
 }
 
-pub(super) async fn settings_from<F, R>(mut read: F) -> Result<Settings, Unreadable>
+pub(super) async fn settings_from<F, R>(read: F) -> Result<Settings, Unreadable>
+where
+    F: FnMut() -> R,
+    R: Future<Output = std::io::Result<Vec<u8>>>,
+{
+    settings_of(file_from(read).await?)
+}
+
+/// The whole file, empty when there is none.
+async fn file_from<F, R>(mut read: F) -> Result<Map<String, Value>, Unreadable>
 where
     F: FnMut() -> R,
     R: Future<Output = std::io::Result<Vec<u8>>>,
 {
     let mut attempt = 1;
-    let damaged = |why: &str| Unreadable::Damaged(why.into());
     let file: Value = loop {
         let why = match read().await {
             // Parsed to `Value` only: serde's errors about a typed field quote what they found.
@@ -87,14 +134,29 @@ where
         attempt += 1;
         tokio::time::sleep(READ_PAUSE).await;
     };
-    let Value::Object(mut file) = file else {
-        return Err(damaged("settings.json isn't an object"));
-    };
-    match file.remove("settings") {
-        None => Ok(Map::new()),
-        Some(Value::Object(settings)) => Ok(settings),
-        Some(_) => Err(damaged("\"settings\" isn't an object")),
+    match file {
+        Value::Object(file) => Ok(file),
+        _ => Err(Unreadable::Damaged("settings.json isn't an object".into())),
     }
+}
+
+fn settings_of(mut file: Map<String, Value>) -> Result<Settings, Unreadable> {
+    let mut settings = match file.remove("settings") {
+        None => Map::new(),
+        Some(Value::Object(settings)) => settings,
+        Some(_) => {
+            let why = "\"settings\" isn't an object";
+            return Err(Unreadable::Damaged(why.into()));
+        }
+    };
+    // A marked file holds defaults nobody chose, and these two start agents the user didn't. They
+    // are off whatever is stored, since any settings write stores the defaults, which are on.
+    if is_marked(&file) {
+        for key in ["agentContinueAfterRestart", "letAgentsAskAgents"] {
+            settings.insert(key.into(), Value::Bool(false));
+        }
+    }
+    Ok(settings)
 }
 
 fn json_cause(error: &serde_json::Error) -> String {
@@ -407,9 +469,7 @@ mod tests {
     use super::*;
     use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
     use crate::live::redact::{redact, Part, Secrets};
-    use serde_json::json;
     use std::cell::Cell;
-    use std::path::Path;
 
     const SECRET: &str = "s3cret-value";
     const PATH_KEY: &str = r"C:\repos\app";
@@ -523,7 +583,50 @@ mod tests {
     // ------------------------------------------------------------- settings
 
     async fn read_file(path: &Path) -> AppResult<Settings> {
-        Ok(settings_from(|| tokio::fs::read(path)).await?)
+        Ok(settings_at(path).await?)
+    }
+
+    #[tokio::test]
+    async fn a_file_out_of_reach_is_closed_and_not_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let link = crate::app_data_stores::test_support::dead_link(root.path());
+        let read = settings_at(&link.join("settings.json")).await;
+        assert!(matches!(read, Err(Unreadable::Closed(_))), "{read:?}");
+        // Whether a copy was kept can't be told either while one can't be looked at.
+        let settings = root.path().join("settings.json");
+        assert_eq!(settings_at(&settings).await.unwrap(), Map::new());
+        std::fs::rename(&link, root.path().join("settings.json.damaged")).unwrap();
+        let read = settings_at(&settings).await;
+        assert!(matches!(read, Err(Unreadable::Closed(_))), "{read:?}");
+    }
+
+    #[tokio::test]
+    async fn a_file_missing_beside_a_kept_copy_reads_as_marked() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = root.path().join("settings.json");
+        let kept = root.path().join("settings.json.damaged");
+        let switches = |settings: &Settings| {
+            let continues = is_on(settings.get("agentContinueAfterRestart"));
+            (continues, lets_agents_ask(settings))
+        };
+        // Reserved and never used.
+        std::fs::write(&kept, "").unwrap();
+        assert_eq!(
+            switches(&settings_at(&settings).await.unwrap()),
+            (true, true)
+        );
+        assert_eq!(chosen_at(&settings).await.unwrap(), Some(Map::new()));
+
+        std::fs::write(&kept, "{ cut").unwrap();
+        assert_eq!(
+            switches(&settings_at(&settings).await.unwrap()),
+            (false, false)
+        );
+        assert_eq!(chosen_at(&settings).await.unwrap(), None);
+
+        std::fs::write(&settings, r#"{"settings":{"hideAi":true}}"#).unwrap();
+        let chosen = chosen_at(&settings).await.unwrap().unwrap();
+        assert_eq!(Value::Object(chosen), json!({ "hideAi": true }));
     }
 
     #[tokio::test]
@@ -536,6 +639,56 @@ mod tests {
         std::fs::write(&path, r#"{"settings":{"globalInstructions":"g"}}"#).unwrap();
         let read = read_file(&path).await.unwrap();
         assert_eq!(global_instructions(&read).unwrap(), "g");
+    }
+
+    #[tokio::test]
+    async fn both_agent_switches_are_off_while_the_file_is_unchecked() {
+        const SWITCHES: [&str; 2] = ["agentContinueAfterRestart", "letAgentsAskAgents"];
+        let read = |file: Value| async move {
+            let read = || std::future::ready(Ok(file.to_string().into_bytes()));
+            settings_from(read).await.unwrap()
+        };
+        let on = |settings: &Settings| SWITCHES.map(|key| is_on(settings.get(key)));
+        let others = json!({ "globalInstructions": "g", "hideAi": true, "mcpServers": [
+            with(&stdio("theirs"), "enabled", json!(true)),
+        ]});
+        let codex = record(json!({ "agent": "codex", "mcpServers": [AGENTS_ID] }));
+
+        for stored in [
+            None,
+            Some(json!(true)),
+            Some(json!(false)),
+            Some(json!(null)),
+        ] {
+            let mut settings = others.clone();
+            for key in SWITCHES {
+                if let Some(stored) = &stored {
+                    settings[key] = stored.clone();
+                }
+            }
+            let today = is_on(stored.as_ref());
+            for (mark, wanted) in [
+                (json!(true), false),
+                (json!(false), today),
+                (json!("true"), today),
+                (json!(1), today),
+                (json!(null), today),
+            ] {
+                let file = json!({ "settings": settings, "unchecked": mark });
+                let mut read = read(file).await;
+                assert_eq!(on(&read), [wanted; 2], "{mark}: {stored:?}");
+                assert_eq!(may_ask_others(&read, &codex, None), wanted, "{mark}");
+                let ours = wanted.then_some(AGENTS_ID);
+                let ids: Vec<_> = ours.into_iter().chain(["theirs"]).collect();
+                assert_eq!(defaults_from(&read, &[], Agent::Codex).unwrap(), ids);
+                assert_eq!(global_instructions(&read).unwrap(), "g");
+                read.retain(|key, _| !SWITCHES.contains(&key.as_str()));
+                assert_eq!(Value::Object(read), others);
+            }
+        }
+        let unmarked = read(json!({})).await;
+        assert_eq!((on(&unmarked), unmarked.len()), ([true; 2], 0));
+        assert_eq!(on(&read(json!({ "unchecked": true })).await), [false; 2]);
     }
 
     #[tokio::test]

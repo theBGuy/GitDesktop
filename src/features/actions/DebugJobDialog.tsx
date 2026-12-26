@@ -18,10 +18,11 @@ import { Spinner } from "@/components/ui/spinner";
 import { buildDebugPrompt, extractAgentPrompt } from "@/lib/ai/prompt";
 import { PROVIDER_LABELS } from "@/lib/ai/providers";
 import { useAiTextStream } from "@/lib/ai/stream";
-import type { AiSettings } from "@/lib/ai/types";
 import { copyText } from "@/lib/clipboard";
 import { forgeJobLogs, type RunJob } from "@/lib/github/actions";
+import type { AppSettings } from "@/lib/settings/api";
 import { useSettings } from "@/lib/settings/queries";
+import { refuseInDoubt } from "@/lib/settings/trust";
 import { toastError } from "@/lib/toast";
 import { isFailureConclusion } from "./status";
 
@@ -44,7 +45,8 @@ export function DebugJobDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const settings = useSettings();
-  const reviewAi = settings.data?.reviewAi;
+  const stored = settings.data;
+  const reviewAi = stored?.reviewAi;
   const { run, cancel, reset, generating, text, status } = useAiTextStream();
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [logsError, setLogsError] = useState<string | null>(null);
@@ -53,7 +55,7 @@ export function DebugJobDialog({
   const startedJobId = useRef<string | null>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
 
-  async function runDebug(j: RunJob, ai: AiSettings) {
+  async function runDebug(j: RunJob, from: AppSettings) {
     // Stop any prior run before starting a new one (e.g. switching jobs). Done
     // before the log fetch so the aborted run settles while `cancelled` is still
     // set and doesn't surface an error toast.
@@ -63,6 +65,7 @@ export function DebugJobDialog({
     setLoadingLogs(true);
     let logs: string;
     try {
+      refuseInDoubt(from);
       logs = await forgeJobLogs(repoPath, j);
     } catch (e) {
       toastError(e);
@@ -84,7 +87,7 @@ export function DebugJobDialog({
       failedSteps,
       logs,
     });
-    await run(ai, { system, prompt, repoPath });
+    await run(from.reviewAi, { system, prompt, repoPath });
   }
 
   // Kick off automatically the first time a job is selected — once per job, not
@@ -92,9 +95,9 @@ export function DebugJobDialog({
   // mounted (the parent always renders it), so the run keeps streaming while
   // hidden and reopening resumes it. Only the Cancel button stops a run.
   const start = useEffectEvent(() => {
-    if (job && reviewAi) {
+    if (job && stored?.reviewAi) {
       startedJobId.current = job.id;
-      void runDebug(job, reviewAi);
+      void runDebug(job, stored);
     }
   });
   useEffect(() => {
@@ -161,7 +164,7 @@ export function DebugJobDialog({
                   variant="outline"
                   size="sm"
                   disabled={busy || !reviewAi}
-                  onClick={() => reviewAi && runDebug(job, reviewAi)}
+                  onClick={() => stored?.reviewAi && runDebug(job, stored)}
                 >
                   <ArrowClockwiseIcon data-icon="inline-start" />
                   {text.trim() || logsError ? "Re-run" : "Analyze"}

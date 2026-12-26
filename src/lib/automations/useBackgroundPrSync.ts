@@ -6,6 +6,7 @@ import { forgeBackgroundStatuses, forgePrPoll } from "@/lib/git/api";
 import { repoIdentity } from "@/lib/git/repo-identity";
 import { watcherCovers } from "@/lib/repo-tabs/watch";
 import { loadSettings } from "@/lib/settings/api";
+import { settingsDoubt } from "@/lib/settings/trust";
 import { useUiStore } from "@/lib/stores/ui";
 import { COLD_START_AUTOMATIONS_OFF } from "@/lib/test-mode";
 
@@ -64,6 +65,8 @@ export function useBackgroundPrSync(): void {
       // makes no forge calls — and, gating first, no store reads either.
       if (COLD_START_AUTOMATIONS_OFF) return { polled: 0 };
       const settings = await loadSettings();
+      // Settings in doubt pause automations too, for as long as the doubt lasts.
+      if (settingsDoubt(settings)) return { polled: 0 };
       // Hiding AI features pauses automations, so a paused tick makes no forge call.
       // Settings are read per tick, so flipping it takes effect on the next one.
       if (settings.hideAi) return { polled: 0 };

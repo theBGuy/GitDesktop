@@ -11,6 +11,7 @@ import {
   REPO_SHELL_WARM_STALE_MS,
 } from "@/lib/query-cache-times";
 import { useMutation } from "@/lib/started-mutation";
+import { rereadWhileUnread } from "@/lib/unread-store";
 import {
   createLocalPr,
   deleteLocalPr,
@@ -46,7 +47,7 @@ export function localPrsOptions(repo: string) {
 }
 
 export function useLocalPrs(repo: string) {
-  return useQuery(localPrsOptions(repo));
+  return useQuery({ ...localPrsOptions(repo), ...rereadWhileUnread });
 }
 
 /** Filter prefix for every local-PR RECORD write (`[family, op, repo]`), the
@@ -112,6 +113,7 @@ export function useReviewHistory(
     queryKey: reviewHistoryKey(repo, lens, kind, ref),
     queryFn: () => listReviews(repo, lens, kind, ref),
     networkMode: "always",
+    ...rereadWhileUnread,
   });
 }
 
@@ -129,6 +131,7 @@ export function useReviewPartials(
     queryKey: reviewPartialsKey(repo, lens, kind, ref),
     queryFn: () => listPartialReviews(repo, lens, kind, ref),
     networkMode: "always",
+    ...rereadWhileUnread,
   });
 }
 
