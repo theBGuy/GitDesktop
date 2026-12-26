@@ -120,6 +120,7 @@ import { useConfirm } from "@/lib/stores/confirm";
 import { useListFilter } from "@/lib/stores/list-filters";
 import {
   echoingScrollToFn,
+  type ListFilterScroll,
   useListFilterMark,
   useListScroll,
 } from "@/lib/stores/list-scroll";
@@ -531,6 +532,10 @@ function undoMidOpOf(
   return op?.merging ? "mid-merge" : null;
 }
 
+/** A message search's text with its letter case dropped. Only A to Z: whether git's -i
+ *  also ignores the case of other letters (É, é) differs by build. */
+const foldCase = (q: string) => q.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
 export function HistoryPanel({ repoPath }: { repoPath: string }) {
   const queryClient = useQueryClient();
   const log = useLog(repoPath);
@@ -751,7 +756,9 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     setHistoryDatesHold(datesHold);
     return () => setHistoryDatesHold(null);
   }, [datesHold, setHistoryDatesHold]);
-  const search = useCommitSearch(repoPath, searchActive ? debouncedQuery : "");
+  // One read, and one list position, for every spelling that finds the same commits.
+  const searchQuery = foldCase(debouncedQuery);
+  const search = useCommitSearch(repoPath, searchActive ? searchQuery : "");
   const shaLookup = useCommitPrefixLookup(
     repoPath,
     searchActive ? debouncedQuery : "",
@@ -1475,9 +1482,10 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       shaPending);
   // Search all's rows follow the debounced query, not the box, and are its own once
   // both arms answered or died: the SHA arm's hits lead, so grep rows move under them.
-  const filterKey = JSON.stringify(
-    searchActive ? ["all", debouncedQuery] : ["loaded", query],
-  );
+  // Text not asked for yet has no value.
+  const filterKey = searchActive
+    ? ["all", foldCase(filterText.trim()) === searchQuery ? searchQuery : null]
+    : ["loaded", query];
   const filterDrawn =
     !searchActive || ((search.data !== undefined || grepFailed) && !shaPending);
   // CommitList, which hosts the scroll hook, unmounts whenever nothing matches.
@@ -2740,7 +2748,7 @@ function CommitList({
   commits: CommitSummary[];
   selected: Set<string>;
   selectedCommitHash: string | null;
-  filterKey: string;
+  filterKey: ListFilterScroll["key"];
   /** False while `commits` still lacks rows of `filterKey`. */
   filterDrawn: boolean;
   /** The gated unpushed view's HEAD-order commits; the top `unpushedCount`
@@ -2830,7 +2838,9 @@ function CommitList({
     const reveal = (): number | null => {
       // A return keeps its restored offset; the hash is still taken as seen.
       if (scroll.returning()) return null;
-      if (!selectedCommitHash) return null;
+      // A commit dropped from the picks is still the store's, but isn't highlighted.
+      if (!selectedCommitHash || !isHighlighted(selectedCommitHash))
+        return null;
       const idx = commits.findIndex((c) => c.hash === selectedCommitHash);
       if (idx < 0) return null;
       virtualizer.scrollToIndex(idx, { align: "auto" });

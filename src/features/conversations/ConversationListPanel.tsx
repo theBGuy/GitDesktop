@@ -492,11 +492,13 @@ export function ConversationListPanel<
    *  at the top, a settled one stays where it is), and the align scrolls to
    *  its row when the list draws it. */
   scrollArrival?: boolean;
-  /** The feature panel's filter for the list's scroll; omitted while the panel
-   *  cannot name it yet. */
+  /** The feature panel's filter for the list's scroll; omitted, no filter change
+   *  moves the list. */
   scrollFilter?: {
-    /** Every control that narrows the rows, as one comparable string. */
-    key: string;
+    /** Every control that narrows the rows. Each choice that can be unknown is
+     *  a part of its own, null while the panel can't name it and never left
+     *  out; the rest may share one. */
+    key: ListFilterScroll["key"];
     /** False while rows of another filter are still on screen. */
     drawn: boolean;
     /** `data-row` of the highlighted row (`local:<id>`, `remote:<number>`,

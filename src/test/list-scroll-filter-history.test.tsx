@@ -127,6 +127,8 @@ function layoutShims() {
       this.scrollTop = Math.max(0, Math.min(options.top, end));
     },
   });
+  // What the arrow keys ask of a row that is drawn already.
+  define(Element.prototype, "scrollIntoView", { value: () => undefined });
   define(HTMLElement.prototype, "clientHeight", { get: () => VIEWPORT });
   define(HTMLElement.prototype, "clientWidth", { get: () => 300 });
   define(HTMLElement.prototype, "scrollHeight", {
@@ -567,6 +569,24 @@ describe("a filter nothing matches", () => {
     await expectInView(hashOf(150));
   });
 
+  it("then no filter shows the highlighted commit, not one picked and dropped", async () => {
+    await scrolledTo(footOf(150));
+    clickRow(hashOf(150));
+    await rest();
+    userScroll(0);
+    await rest();
+    await addPick(hashOf(5));
+    await addPick(hashOf(5));
+    expect(st().selectedCommitHash).toBe(hashOf(5));
+    expect(row(hashOf(5))).not.toHaveClass("bg-accent");
+    type("zzz");
+    clampEmptied();
+    type("");
+    await rowsDrawn();
+    await expectInView(hashOf(150));
+    expect(row(hashOf(150))).toHaveClass("bg-accent");
+  });
+
   it("ends a restore that was still pending when the rows went", async () => {
     const resize = stubResizeObserver();
     shims.range.cap = 400;
@@ -655,13 +675,128 @@ describe("Search all history", () => {
     shims.calls.length = 0;
     type("drop");
     expect(shims.calls).toEqual([]);
-    expectAt(4000);
+    expect(port().scrollTop).toBe(4000);
+    // Left now, a return opens at the top of what was typed.
+    expect(st().listScroll.history).toBe(0);
     await wait(DEBOUNCE);
     expectAt(0);
     expect(shims.calls).toEqual([0]);
     await rest();
     expect(row(hashOf(1))).not.toBeNull();
     expectAt(0);
+  });
+
+  /** Search all's results for `q` drawn, as git finds them: whatever the case of A to
+   *  Z, and here not of É, as in some builds. */
+  async function searched(q: string, selected?: string) {
+    grep = async (asked, repo) => {
+      const word = asked === "École" ? "drop" : "keep";
+      return history(repo).filter((c) => c.subject.includes(word));
+    };
+    await scrolledTo(0, selected);
+    type(q);
+    searchAll();
+    await waitFor(() => rowCount(150));
+    await rest();
+  }
+  const searches = () =>
+    vi.mocked(gitLog).mock.calls.filter((call) => call[3]).length;
+
+  it("moves nothing between two letter cases it was typed in before", async () => {
+    await searched("keep");
+    type("KEEP");
+    await wait(DEBOUNCE);
+    await waitFor(() => rowCount(150));
+    await rest();
+    userScroll(4000);
+    await rest();
+    shims.calls.length = 0;
+    type("keep");
+    await wait(DEBOUNCE);
+    await expectUnmoved(4000);
+  });
+
+  it("reads nothing again for another letter case, and keeps the list where it is", async () => {
+    await searched("keep", hashOf(150));
+    // Commit 150 is the 76th result, in view a little above the foot.
+    userScroll(footOf(75) + 100);
+    await rest();
+    shims.calls.length = 0;
+    const before = searches();
+    type("KEEP");
+    await wait(DEBOUNCE);
+    expect(searches()).toBe(before);
+    await expectUnmoved(footOf(75) + 100);
+    await expectInView(hashOf(150));
+  });
+
+  it("goes by the filter rule for an accented letter's other case, which may find others", async () => {
+    await searched("école", hashOf(150));
+    type("École");
+    await wait(DEBOUNCE);
+    await waitFor(() => expect(row(hashOf(1))).not.toBeNull());
+    await rest();
+    userScroll(4000);
+    await rest();
+    type("école");
+    await wait(DEBOUNCE);
+    await expectInView(hashOf(150));
+    // The 76th result, which was above the box.
+    expect(port().scrollTop).toBe(75 * ROW);
+  });
+
+  const leaveAndReturn = async () => {
+    act(() => {
+      st().openRepo({ root: B, name: B });
+      st().setRepoTab("history");
+    });
+    await rowsDrawn(B);
+    act(() => {
+      st().openRepo({ root: A, name: A });
+      st().setRepoTab("history");
+    });
+    await rowsDrawn(A);
+    await rest();
+  };
+
+  it.each([
+    ["with no scroll in between", false],
+    ["with a scroll in between", true],
+  ])(
+    "left before it asks for new text, %s, opens at the top",
+    async (_, scrolls) => {
+      await searched("keep");
+      userScroll(4000);
+      await rest();
+      type("École");
+      if (scrolls) {
+        port().scrollTop = 4100;
+        fireEvent.scroll(port());
+      }
+      await leaveAndReturn();
+      expect(st().listFilters.historySearch).toBe("École");
+      expectAt(0);
+    },
+  );
+
+  it("left before it asks, with the text as it was again, opens where it was", async () => {
+    await searched("keep");
+    userScroll(4000);
+    await rest();
+    type("keepx");
+    expect(st().listScroll.history).toBe(0);
+    type("keep ");
+    expect(st().listScroll.history).toBe(4000);
+    await leaveAndReturn();
+    expectAt(4000);
+  });
+
+  it("holds nothing for another letter case", async () => {
+    await searched("keep");
+    userScroll(4000);
+    await rest();
+    type("KEEP");
+    expect(st().listScroll.history).toBe(4000);
   });
 
   it("opens by the filter rule when edited while a return's query is still reading", async () => {
@@ -682,6 +817,19 @@ describe("Search all history", () => {
 });
 
 describe("with the filter unchanged", () => {
+  it("an arrow key past the foot brings the commit it selects into view", async () => {
+    await scrolledTo(footOf(20));
+    clickRow(hashOf(20));
+    row(hashOf(20))?.focus();
+    await rest();
+    expectAt(footOf(20));
+    fireEvent.keyDown(document.activeElement ?? port(), { key: "ArrowDown" });
+    await rest();
+    expect(st().selectedCommitHash).toBe(hashOf(21));
+    expectAt(footOf(21));
+    expect(row(hashOf(21))).toHaveFocus();
+  });
+
   /** "keep" typed, commit 140 selected off screen, the list at 1000. */
   async function filteredAt1000() {
     const client = await scrolledTo(300, hashOf(140));

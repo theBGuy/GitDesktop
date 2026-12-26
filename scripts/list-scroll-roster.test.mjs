@@ -144,22 +144,22 @@ export function scrollCalls(text, file) {
 export const callTabs = (text, file) =>
   scrollCalls(text, file).map((c) => c.tab);
 
-/** Whether `span`, a masked opening tag, passes `scrollFilter=` itself: one inside
- *  another attribute's braces, or a literal `{undefined}`, does not count. */
-function passesScrollFilter(span) {
-  for (const m of span.matchAll(
-    /(?<=\s)scrollFilter=(?!\{\s*undefined\s*\})/g,
-  )) {
+/** The matches of `attr` in `span`, a masked opening tag, that are its own: one
+ *  inside another attribute's braces belongs to a nested tag. */
+const ownAttrs = (span, attr) =>
+  [...span.matchAll(attr)].filter((m) => {
     const before = span.slice(0, m.index);
-    if (before.split("{").length === before.split("}").length) return true;
-  }
-  return false;
-}
+    return before.split("{").length === before.split("}").length;
+  });
 
-/** Every `scrollTab="<key>"` or `scrollTab={"<key>"}` attribute on a
- *  `<ConversationListPanel` opening tag in code (not in a comment or text), as
- *  its value, read from the original at the masked match's offsets, and whether
- *  that tag passes `scrollFilter`. Throws on a tag that never closes. */
+/** A `scrollFilter` that passes something: not a literal `{undefined}`. */
+const SCROLL_FILTER = /(?<=\s)scrollFilter=(?!\{\s*undefined\s*\})/g;
+
+/** Every `scrollTab="<key>"` or `scrollTab={"<key>"}` attribute a
+ *  `<ConversationListPanel` opening tag in code (not in a comment or text)
+ *  passes itself, as its value, read from the original at the masked match's
+ *  offsets, and whether that tag passes `scrollFilter`. Throws on a tag that
+ *  never closes. */
 export function panelTags(text, file) {
   const code = masked(text, file);
   const out = [];
@@ -168,13 +168,13 @@ export function panelTags(text, file) {
     if (end < 0)
       throw new Error(`${file}: a <ConversationListPanel tag never closes`);
     const span = code.slice(tag.index, end);
-    for (const m of span.matchAll(/(?<=\s)scrollTab=(?:\{\s*)?"/g)) {
+    for (const m of ownAttrs(span, /(?<=\s)scrollTab=(?:\{\s*)?"/g)) {
       const at = tag.index + m.index + m[0].length;
       const close = code.indexOf('"', at);
       if (close >= 0 && close < end)
         out.push({
           tab: text.slice(at, close),
-          filter: passesScrollFilter(span),
+          filter: ownAttrs(span, SCROLL_FILTER).length > 0,
         });
     }
   }
@@ -393,6 +393,23 @@ test("controls: each failure arm names what failed", () => {
     ),
     pullsProblem,
   );
+  // Nested in another attribute of the twin's tag, in either spelling.
+  for (const [tab, , panel] of ROSTER.filter((r) => r[2] !== undefined))
+    for (const value of [`"${tab}"`, `{"${tab}"}`]) {
+      const edited = readRepo(panel).replace(
+        `scrollTab="${tab}"`,
+        `extra={<Other scrollTab=${value} />}`,
+      );
+      assert.ok(edited.includes("extra={<Other"), `the control edits ${panel}`);
+      assert.deepEqual(
+        rosterProblems(
+          tabs,
+          ROSTER,
+          editing(panel, () => edited),
+        ),
+        [`${tab}: ${panel} passes no scrollTab="${tab}"`],
+      );
+    }
   assert.deepEqual(
     rosterProblems(
       tabs,

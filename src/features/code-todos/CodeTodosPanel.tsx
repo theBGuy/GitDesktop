@@ -226,23 +226,30 @@ export function CodeTodosPanel({
       }),
   });
 
-  // Brings the active row into view once per selection, when first drawn, and once per
-  // unfold of its group (`toggleGroup`); a return keeps its restored offset. Never for a
-  // rescan that shifts the row or draws it again: the user may have scrolled away.
+  // Brings the active row into view once per selection, if the first list drawn under it
+  // holds the row, and once per unfold of its group (`toggleGroup`). Never for a rescan
+  // that shifts the row or brings it (back): the user may have scrolled away.
   const activeDrawn = activeFlatIndex >= 0;
   const shown = useRef<{ key: string | null; done: boolean }>({
     key: null,
     done: false,
   });
-  // biome-ignore lint/correctness/useExhaustiveDependencies: virtualizer + scroll are read live; scroll on active change
+  // A restored offset takes the place of the selection's reveal, drawn or not. Read on
+  // every commit, as `returning` holds for one; never the mount commit, where it is
+  // unreliable, since the scroller reaches the hook through state.
+  useLayoutEffect(() => {
+    if (scroll.returning()) shown.current = { key: activeKey, done: true };
+  });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the virtualizer is read live; scroll on active change
   useEffect(() => {
     if (shown.current.key !== activeKey)
       shown.current = { key: activeKey, done: false };
-    if (!activeDrawn || shown.current.done) return;
+    // No list is drawn without its scroller; one just removed is still in the state.
+    if (!scrollEl?.isConnected || shown.current.done) return;
     shown.current.done = true;
-    if (scroll.returning()) return;
+    if (!activeDrawn) return;
     virtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });
-  }, [activeKey, activeDrawn]);
+  }, [activeKey, activeDrawn, scrollEl]);
 
   function toggleMarker(marker: string) {
     toggleListFilterValue(repoPath, "todoMarkersOff", marker);

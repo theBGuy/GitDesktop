@@ -97,10 +97,9 @@ const STATUS = {
   capabilities: { ci: true },
   implemented: { ci: true },
 } as unknown as ForgeStatus;
-const ON_MAIN = {
-  branch: { name: "main" },
-  entries: [],
-} as unknown as RepoStatus;
+const onBranch = (name: string | null) =>
+  ({ branch: { name }, entries: [] }) as unknown as RepoStatus;
+const ON_MAIN = onBranch("main");
 
 const run = (n: number) =>
   ({
@@ -267,6 +266,15 @@ async function pickInPopover(name: string) {
   await user.click(screen.getByRole("combobox", { name: /^Filter runs/ }));
   await user.click(await screen.findByRole("option", { name }));
   await user.keyboard("{Escape}");
+}
+
+/** Checks out `name`, or detaches HEAD, and reads the status again. */
+async function checkout(client: QueryClient, name: string | null) {
+  vi.mocked(gitStatus).mockImplementation(async () => onBranch(name));
+  await act(() =>
+    client.invalidateQueries({ queryKey: ["repo", A, "status"] }),
+  );
+  await ticks();
 }
 
 /** Lets what is already answered land, and the reads behind it. */
@@ -694,17 +702,41 @@ describe("a workflow picked for the Actions list", () => {
     await ticks();
     expectTop();
     // A checkout changes what This branch filters by, with the same facets stored.
-    vi.mocked(gitStatus).mockResolvedValue({
-      branch: { name: "dev" },
-      entries: [],
-    } as unknown as RepoStatus);
-    await act(() =>
-      client.invalidateQueries({ queryKey: ["repo", A, "status"] }),
-    );
-    await ticks();
+    await checkout(client, "dev");
     await drawn(100);
     expect(scroller().scrollTop).toBeGreaterThan(0);
     expectInView(150);
+  });
+
+  it.each([
+    ["another branch", "main", "dev"],
+    ["a detached HEAD", "main", null],
+    ["a branch again after a detached HEAD", null, "dev"],
+  ])("in the section is over once This branch is %s", async (_, from, name) => {
+    vi.mocked(gitStatus).mockResolvedValue(onBranch(from));
+    setFacets({ branch: { current: true } });
+    select(150);
+    const { client } = renderList();
+    await allDrawn(from === null ? 200 : 100);
+    pickInSection("wf-7");
+    await ticks();
+    expectTop();
+    await checkout(client, name);
+    await drawn(100);
+    expect(scroller().scrollTop).toBeGreaterThan(0);
+    expectInView(150);
+  });
+
+  it("in the section outlives a checkout that changes no filter", async () => {
+    const { client } = await scrolledDown(150);
+    hold();
+    pickInSection("wf-7");
+    await checkout(client, "dev");
+    await release();
+    await drawn(100);
+    await ticks();
+    expectTop();
+    expect(writes).toEqual([0]);
   });
 
   it("in the section is over once text was typed, even if it is deleted again", async () => {
@@ -823,6 +855,50 @@ describe("This branch before the current branch is read", () => {
     vi.mocked(gitStatus).mockImplementation(() => branch.promise);
   });
 
+  it("text typed meanwhile moves the list at once", async () => {
+    useUiStore.setState({
+      listFilters: {
+        ...st().listFilters,
+        actionsFacets: { branch: { current: true } },
+      },
+    });
+    await scrolledDown(150);
+    type("keep");
+    await drawn(100);
+    // Every run on screen is about to be replaced, so none is a target yet.
+    expectTop();
+    expect(writes).toEqual([0]);
+    await act(async () => branch.resolve(ON_MAIN));
+    await ticks();
+    await drawn(100);
+    expect(scroller().scrollTop).toBeGreaterThan(0);
+    expectInView(150);
+  });
+
+  it("pressed then left, opens at the top on return", async () => {
+    await scrolledDown();
+    setFacets({ branch: { current: true } });
+    await ticks();
+    userScroll(1500);
+    act(() => st().openRepo({ root: B, name: B }));
+    await drawn(60);
+    await act(async () => branch.resolve(ON_MAIN));
+    act(() => st().openRepo({ root: A, name: A }));
+    await drawn(100);
+    await ticks();
+    expectTop();
+  });
+
+  it("pressed and lifted again, keeps the list where it is", async () => {
+    await scrolledDown();
+    setFacets({ branch: { current: true } });
+    await ticks();
+    setFacets({});
+    await ticks();
+    expect(writes).toEqual([]);
+    expect(st().listScroll.actions).toBe(DEEPEST);
+  });
+
   it("moves the list once, when its runs land", async () => {
     await scrolledDown();
     setFacets({ branch: { current: true } });
@@ -837,6 +913,69 @@ describe("This branch before the current branch is read", () => {
     await ticks();
     expectTop();
     expect(writes).toEqual([0]);
+  });
+
+  it("keeps a workflow picked meanwhile at the top, until a checkout", async () => {
+    const { client } = await scrolledDown(150);
+    setFacets({ branch: { current: true } });
+    await ticks();
+    pickInSection("wf-7");
+    await ticks();
+    await act(async () => branch.resolve(ON_MAIN));
+    await drawn(100);
+    await ticks();
+    expectTop();
+    await checkout(client, "dev");
+    await drawn(100);
+    expect(scroller().scrollTop).toBeGreaterThan(0);
+    expectInView(150);
+  });
+
+  describe("whose read failed", () => {
+    beforeEach(() => {
+      vi.mocked(gitStatus).mockRejectedValue({ kind: "git", message: "no" });
+    });
+
+    it("moves nothing when a later read answers", async () => {
+      useUiStore.setState({
+        listFilters: {
+          ...st().listFilters,
+          actionsFacets: { branch: { current: true } },
+        },
+      });
+      const { client } = await scrolledDown();
+      await checkout(client, "main");
+      await drawn(100);
+      await ticks();
+      expect(writes).toEqual([]);
+    });
+
+    it("filters by no branch, so text typed shows the highlighted run", async () => {
+      useUiStore.setState({
+        listFilters: {
+          ...st().listFilters,
+          actionsFacets: { branch: { current: true } },
+        },
+      });
+      await scrolledDown(50);
+      type("keep");
+      await drawn(100);
+      expectInView(50);
+      expect(writes).toHaveLength(1);
+    });
+
+    it("pressed then, moves the list once a later read brings its runs", async () => {
+      const { client } = await scrolledDown(150);
+      setFacets({ branch: { current: true } });
+      await ticks();
+      expect(writes).toEqual([]);
+      expect(st().listScroll.actions).toBe(0);
+      await checkout(client, "main");
+      await drawn(100);
+      await ticks();
+      expect(writes).toHaveLength(1);
+      expectInView(150);
+    });
   });
 
   // The branch read lands while the forge probe is out, so the first rows the return

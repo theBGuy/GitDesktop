@@ -15,8 +15,11 @@ import { type ListScrollKey, type UiState, useUiStore } from "@/lib/stores/ui";
 // pending gets it re-applied when its content grows back.
 
 export interface ListFilterScroll {
-  /** Every filter that narrows the rows, as one comparable string. */
-  key: string;
+  /** Every filter that narrows the rows: one comparable string, or parts. Each choice
+   *  that can be unknown (a saved one still being read, text not asked for yet) is a part
+   *  of its own, null while it is; the rest may share one. A part's first value is
+   *  learned; only another one is a change. */
+  key: string | readonly (string | null)[];
   /** False while rows of another filter are still on screen (placeholder data, a debounce). */
   drawn: boolean;
   /** Brings the highlighted row into view; false when no drawn row is highlighted, or
@@ -74,7 +77,11 @@ const restores = new Map<
 type FilterMark = {
   visit: number;
   repoPath: string;
-  key: string;
+  /** Each part's last known value; null until its first. */
+  known: (string | null)[];
+  /** A part known before isn't now: the user set it and its rows are still to come, so
+   *  no offset is worth a return. */
+  held: boolean;
   owes: "move" | "row" | null;
   /** `performance.now()` of the move; read only while `owes` is "row". */
   movedAt: number;
@@ -127,9 +134,9 @@ function filterOf(tab: ListScrollKey, live: Live): FilterMark | undefined {
     : undefined;
 }
 
-// Every offset is stored through here, but for the top a filter change stores itself.
-// While that filter's move is owed the rows on screen are another filter's, and where
-// they stand means nothing for the ones to come.
+// Every offset is stored through here, but for those `recordFilter` and
+// `noteFilterChange` store. While a filter's move is owed, or a part of it held, the rows
+// on screen are another filter's, and where they stand means nothing for the ones to come.
 function record(
   tab: ListScrollKey,
   repoPath: string,
@@ -141,34 +148,64 @@ function record(
   // Off the top, the user has moved: the late row is no longer theirs to follow. Read
   // here too, since they can be back at the top by the next commit.
   if (f?.owes === "row" && top > ECHO_PX) f.owes = null;
+  if (f?.held) return;
   live.setListScroll(repoPath, tab, top);
 }
 
 // A visit's first key is a baseline, since each repository keeps its own filter; a render
-// behind the store records nothing. A change stores the top at once: leaving before the
-// move is made drops the mark, and a return restores what is stored.
+// behind the store records nothing. A change, or a part held, stores the top at once:
+// leaving before the move is made drops the mark, and a return restores what is stored. A
+// part back at its last value moved nothing, so the list's own offset is stored again.
 function recordFilter(
   tab: ListScrollKey | null,
   repoPath: string | null,
-  key: string,
+  key: ListFilterScroll["key"],
 ): void {
   const live = useUiStore.getState();
   if (tab === null || repoPath === null) return;
   if (live.view !== "repo" || live.repoPath !== repoPath) return;
+  const parts = typeof key === "string" ? [key] : key;
   const f = filterOf(tab, live);
-  if (f === undefined)
+  if (f === undefined) {
     filters.set(tab, {
       visit: live.repoVisit,
       repoPath,
-      key,
+      known: [...parts],
+      held: false,
       owes: null,
       movedAt: 0,
     });
-  else if (f.key !== key) {
-    f.key = key;
-    f.owes = "move";
-    live.setListScroll(repoPath, tab, 0);
+    return;
   }
+  const { known, held: wasHeld } = f;
+  const changed = parts.some(
+    (p, i) => p !== null && known[i] !== null && p !== known[i],
+  );
+  f.held = parts.some((p, i) => p === null && known[i] !== null);
+  f.known = parts.map((p, i) => p ?? known[i]);
+  if (changed) f.owes = "move";
+  if (changed || f.held) {
+    // A restore left pending would scroll the old rows on their next resize.
+    restores.delete(tab);
+    live.setListScroll(repoPath, tab, 0);
+  } else if (wasHeld && f.owes !== "move" && isSettled(tab, live)) {
+    const el = lastEl.get(tab);
+    if (el?.isConnected) live.setListScroll(repoPath, tab, sampled(el));
+  }
+}
+
+/** Notes a filter the user changed for `tab`'s list in `repoPath`, where the key can't
+ *  show it: a choice made while the old one is unread, or while the list isn't mounted.
+ *  The list moves on its next commit, or opens at the top. While another view covers the
+ *  repository there is no mark, so only the stored offset changes. Does nothing for a
+ *  repository that isn't open. */
+export function noteFilterChange(tab: ListScrollKey, repoPath: string): void {
+  const live = useUiStore.getState();
+  if (live.repoPath !== repoPath) return;
+  const f = filterOf(tab, live);
+  if (f !== undefined) f.owes = "move";
+  restores.delete(tab);
+  live.setListScroll(repoPath, tab, 0);
 }
 
 // The element's offset as the store may keep it: WebKit's rubber-band reports a scrollTop
@@ -517,7 +554,7 @@ export function useListScroll(options: ListScrollOptions): {
 export function useListFilterMark(
   tab: ListScrollKey,
   repoPath: string | null,
-  key: string,
+  key: ListFilterScroll["key"],
 ): void {
   // Read only to re-render, as in `useListScroll`: a batched A -> B -> A needs a commit
   // to record the new visit's baseline in.

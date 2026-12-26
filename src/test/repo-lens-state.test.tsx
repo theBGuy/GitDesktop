@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook } from "@testing-library/react";
+import { renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { forgeStatus, gitRemotes } from "@/lib/git/api";
@@ -60,15 +60,25 @@ describe("useLensState", () => {
     const { result } = renderLensState(() => undefined);
     expect(result.current.answered).toBe(false);
     expect(result.current.settled).toBe(false);
-    expect(result.current.storedLensRead).toBe(false);
+    expect(result.current.storedLensPending).toBe(true);
+    expect(result.current.storedLensKnown).toBe(false);
     expect(vi.mocked(loadRepoLens)).toHaveBeenCalled();
+  });
+
+  it("knows no stored lens once its read failed, and waits for it no more", async () => {
+    vi.mocked(loadRepoLens).mockRejectedValueOnce(new Error("unreadable"));
+    const { result } = renderLensState(() => undefined);
+    await waitFor(() => expect(result.current.storedLensPending).toBe(false));
+    expect(result.current.storedLensKnown).toBe(false);
+    expect(result.current.storedLens).toBe("origin");
   });
 
   it("has read the stored lens while the forge status and the remotes are out", () => {
     const { result } = renderLensState((client) => {
       client.setQueryData(lensKey(REPO), "upstream");
     });
-    expect(result.current.storedLensRead).toBe(true);
+    expect(result.current.storedLensPending).toBe(false);
+    expect(result.current.storedLensKnown).toBe(true);
     expect(result.current.storedLens).toBe("upstream");
     expect(result.current.answered).toBe(false);
     expect(result.current.lens).toBe("origin");

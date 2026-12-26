@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodeTodosPanel } from "@/features/code-todos/CodeTodosPanel";
 import { TabPanel } from "@/features/repository/TabPanel";
@@ -174,15 +175,16 @@ function Live() {
     </TabPanel>
   );
 }
-function renderPanel() {
+function renderPanel(strict = false) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  render(
+  const tree = (
     <QueryClientProvider client={client}>
       <Live />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  render(strict ? <StrictMode>{tree}</StrictMode> : tree);
   return client;
 }
 
@@ -535,6 +537,112 @@ describe("a repository's own offset", () => {
     await rest();
     expect(port().scrollTop).toBe(1500);
     expect(st().listScroll["code-todos"]).toBe(1500);
+  });
+
+  /** A visit with `selected`, whose first scan leaves out the todos `gone`. */
+  async function returned(
+    selected: number,
+    gone: number[],
+    strict = false,
+    saved: number | null = 3000,
+  ) {
+    const without = (skip: number[]) => async (repo: string, m: string[]) =>
+      answer(
+        todos(repo).filter((_, i) => !skip.includes(i)),
+        m,
+      );
+    scan = without(gone);
+    useUiStore.setState({
+      selectedTodo: todo(A, selected),
+      listScroll: saved === null ? {} : { "code-todos": saved },
+    });
+    const client = renderPanel(strict);
+    await rowsDrawn();
+    await rest();
+    expect(port().scrollTop).toBe(saved ?? 0);
+    shims.calls.length = 0;
+    return async () => {
+      scan = without([]);
+      await act(() => client.refetchQueries());
+      await rest();
+    };
+  }
+
+  it.each([
+    ["saved", 3000, false],
+    ["saved", 3000, true],
+    ["not saved", null, false],
+    ["not saved", null, true],
+  ])(
+    "%s (%s) leaves the user where they scrolled when a rescan finds the selected todo, strict %s",
+    async (_, saved, strict) => {
+      const rescanAll = await returned(25, [25], strict, saved);
+      userScroll(5000);
+      await rest();
+      shims.calls.length = 0;
+      await rescanAll();
+      await expectUnmoved(5000);
+    },
+  );
+
+  it("is kept when the first scan finds the selected todo", async () => {
+    const rescanAll = await returned(25, []);
+    await expectUnmoved(3000);
+    await rescanAll();
+    await expectUnmoved(3000);
+  });
+
+  it("gives way to a todo selected after a return that found none", async () => {
+    await returned(25, [25]);
+    select(150);
+    await rest();
+    await expectInView(150);
+  });
+
+  it("gives way to unfolding the selected todo's group after a return", async () => {
+    const rescanAll = await returned(99, [99]);
+    await rescanAll();
+    const header = () => screen.getByRole("button", { name: /file09[.]ts/ });
+    // The group's header at the foot of the viewport, its rows past it.
+    const top = 9 * (HEADER + 10 * ROW) + HEADER - VIEWPORT;
+    userScroll(top);
+    await rest();
+    fireEvent.click(header());
+    await rest();
+    fireEvent.click(header());
+    await rest();
+    expect(port().scrollTop).toBe(startOf(99) + ROW - VIEWPORT);
+  });
+
+  it("missing, the selected todo is shown once it is first drawn", async () => {
+    select(150);
+    renderPanel();
+    await rowsDrawn();
+    await expectInView(150);
+  });
+
+  it("missing after a switch, the selected todo is shown once its scan lands", async () => {
+    await scrolledTo(0);
+    let land = () => undefined as undefined;
+    const held = new Promise<void>((resolve) => {
+      land = () => void resolve();
+    });
+    scan = async (repo, markers) => {
+      await held;
+      return answer(todos(repo), markers);
+    };
+    act(() =>
+      useUiStore.setState((s) => ({
+        repoPath: B,
+        repoVisit: s.repoVisit + 1,
+        selectedTodo: todo(B, 150),
+        listScroll: {},
+      })),
+    );
+    expect(screen.queryByRole("listbox")).toBeNull();
+    await act(async () => land());
+    await rowsDrawn(B);
+    await expectInView(150, B);
   });
 
   // Todo 48 sits past the capped end unfiltered, and within it once filtered.

@@ -39,7 +39,7 @@ import { type LocalIssue, listLocalIssues } from "@/lib/issues/local";
 import { jiraIssueList, jiraPermissions } from "@/lib/jira/api";
 import { getJiraLink } from "@/lib/jira/store";
 import type { JiraIssueInfo, JiraPermissions } from "@/lib/jira/types";
-import { applyRepoLens } from "@/lib/repo-lens/queries";
+import { applyRepoLens, lensKey } from "@/lib/repo-lens/queries";
 import { loadRepoLens } from "@/lib/repo-lens/store";
 import type { RepoTabEntry } from "@/lib/repo-tabs/store";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
@@ -85,6 +85,7 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
 vi.mock("@/lib/repo-lens/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/repo-lens/store")>()),
   loadRepoLens: vi.fn(),
+  saveRepoLens: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/conversation-filters/store", async (importOriginal) => ({
   ...(await importOriginal<
@@ -785,6 +786,32 @@ describe("the Jira section of the Issues list", () => {
       await shown(130);
     });
 
+    it("waits for the saved picks and the page they bring", async () => {
+      const read = deferred<ConversationFilterPrefs>();
+      vi.mocked(loadConversationFilterPrefs).mockReturnValue(read.promise);
+      await filtered();
+      expectTop();
+      await act(async () => read.resolve(prefs));
+      await shown(130);
+    });
+
+    it("waits for the stored lens, which may replace the page", async () => {
+      const read = deferred<RemoteLens>();
+      vi.mocked(loadRepoLens).mockReturnValue(read.promise);
+      selectJira(50);
+      renderList();
+      await drawn(260);
+      await ticks();
+      fireEvent.keyDown(scroller(), { key: "k" });
+      type("keep");
+      await drawn(130);
+      await ticks();
+      expectTop();
+      await act(async () => read.resolve("upstream"));
+      await ticks();
+      await shown(130);
+    });
+
     it("waits for the first list read", async () => {
       gate = deferred<void>();
       await filtered();
@@ -1033,6 +1060,178 @@ describe("a return to the Issues list before its filter is known", () => {
     expect(writes).toEqual([1500]);
     expect(st().listScroll.issues).toBe(1500);
   });
+});
+
+describe("a filter in the Issues list while a saved choice is being read", () => {
+  /** 200 local rows, half of them `keep`. */
+  const locals = () =>
+    vi
+      .mocked(listLocalIssues)
+      .mockResolvedValue(
+        Array.from({ length: 200 }, (_, i) =>
+          localIssue(`l${i}`, { title: `${titleOf(i)} local` }),
+        ),
+      );
+  /** Types as the user does: the key press settles the visit. */
+  const typeByKey = (text: string) => {
+    fireEvent.keyDown(scroller(), { key: "k" });
+    type(text);
+  };
+  const lensOut = () => {
+    const read = deferred<RemoteLens>();
+    vi.mocked(loadRepoLens).mockReturnValue(read.promise);
+    return (lens: RemoteLens) => act(async () => read.resolve(lens));
+  };
+  const prefsOut = () => {
+    const read = deferred<ConversationFilterPrefs>();
+    vi.mocked(loadConversationFilterPrefs).mockReturnValue(read.promise);
+    return () => act(async () => read.resolve(prefs));
+  };
+  const lensFails = () =>
+    vi.mocked(loadRepoLens).mockRejectedValue(new Error("unreadable"));
+
+  it.each([
+    ["the stored lens", undefined, lensOut],
+    ["the stored lens", 50, lensOut],
+    ["the saved picks", undefined, prefsOut],
+    ["the saved picks", 50, prefsOut],
+  ])(
+    "%s: text typed moves the list at once, local row %s highlighted",
+    async (_, local, out) => {
+      out();
+      locals();
+      gate = deferred<void>();
+      if (local !== undefined) selectLocal(`l${local}`);
+      renderList();
+      await drawn(200);
+      await ticks();
+      userScroll(DEEPEST);
+      typeByKey("keep");
+      await drawn(100);
+      expect(writes).toHaveLength(1);
+      if (local === undefined) expectTop();
+      else expectInView(`local:l${local}`);
+    },
+  );
+
+  it.each(["origin", "upstream"] as const)(
+    "shows a highlighted remote row once the stored lens lands as %s",
+    async (lens) => {
+      const land = lensOut();
+      await scrolledDown(150);
+      type("keep");
+      await drawn(100);
+      // Its row is there, among rows the lens may be about to replace.
+      expectTop();
+      gate = deferred<void>();
+      await land(lens);
+      await ticks();
+      await act(async () => gate?.resolve());
+      await drawn(100);
+      await ticks();
+      expect(scroller().scrollTop).toBeGreaterThan(0);
+      expectInView("remote:150");
+    },
+  );
+
+  it("shows a highlighted remote row once the saved picks bring its page", async () => {
+    const land = prefsOut();
+    locals();
+    select(150);
+    renderList();
+    await drawn(200);
+    await ticks();
+    userScroll(DEEPEST);
+    typeByKey("keep");
+    await drawn(100);
+    expectTop();
+    await land();
+    await drawn(200);
+    await ticks();
+    expect(scroller().scrollTop).toBeGreaterThan(0);
+    expectInView("remote:150");
+  });
+
+  it("shows a highlighted remote row at once when the lens read failed", async () => {
+    lensFails();
+    await scrolledDown(50);
+    type("keep");
+    await drawn(100);
+    expectInView("remote:50");
+    expect(writes).toHaveLength(1);
+  });
+
+  it("moves nothing when a lens read that failed answers upstream", async () => {
+    lensFails();
+    const { client } = await scrolledDown();
+    userScroll(1500);
+    vi.mocked(loadRepoLens).mockResolvedValue("upstream");
+    await act(() => client.refetchQueries({ queryKey: lensKey(A) }));
+    await waitFor(() =>
+      expect(
+        vi
+          .mocked(forgeIssueListPage)
+          .mock.calls.some((c) => c[3] === "upstream"),
+      ).toBe(true),
+    );
+    await drawn(200);
+    await ticks();
+    expect(writes).toEqual([]);
+    expect(st().listScroll.issues).toBe(1500);
+  });
+
+  it.each([
+    ["pending", () => void lensOut()],
+    ["failed", () => void lensFails()],
+  ])("a lens picked while its read is %s goes to the top", async (_, set) => {
+    set();
+    await scrolledDown();
+    fireEvent.click(await screen.findByRole("button", { name: "Upstream" }));
+    await ticks();
+    await drawn(200);
+    expectTop();
+    expect(writes).toEqual([0]);
+  });
+
+  it("the lens shown picked again moves nothing", async () => {
+    lensFails();
+    await scrolledDown();
+    fireEvent.click(await screen.findByRole("button", { name: "Fork" }));
+    await ticks();
+    expect(writes).toEqual([]);
+    expect(st().listScroll.issues).toBe(DEEPEST);
+  });
+
+  it.each<[string, (client: QueryClient) => Promise<void> | void]>([
+    [
+      "switched here",
+      async () =>
+        void fireEvent.click(
+          await screen.findByRole("button", { name: "Upstream" }),
+        ),
+    ],
+    [
+      "applied by a navigation",
+      (client) =>
+        act(() =>
+          applyRepoLens(client, A, "upstream", {
+            clearSelections: true,
+            persist: false,
+          }),
+        ),
+    ],
+  ])(
+    "a lens %s opens Pull requests at the top after a visit elsewhere",
+    async (_, flip) => {
+      useUiStore.setState({ listScroll: { pulls: 1500 } });
+      const { client } = await scrolledDown();
+      await flip(client);
+      await ticks();
+      act(() => st().openRepo({ root: B, name: B }));
+      act(() => st().openRepo({ root: A, name: A }));
+      expect(st().listScroll.pulls).toBe(0);
+    },
+  );
 });
 
 describe("a return to the Issues list while the forge status settles late", () => {

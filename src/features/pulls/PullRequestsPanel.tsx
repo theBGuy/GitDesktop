@@ -236,7 +236,8 @@ export function PullRequestsPanel({
     lens,
     settled: lensSettled,
     storedLens,
-    storedLensRead,
+    storedLensKnown,
+    storedLensPending,
   } = useLensState(repoPath);
   // When browsing the parent, the section header names the parent slug (whose
   // data this is) — falling back to "Upstream" while the slug loads.
@@ -1184,39 +1185,36 @@ export function PullRequestsPanel({
     groupingRequested &&
     (reviewState.isLoading ||
       (loadMore.growing && !parkedUnlessPermanent(prList)));
-  // A remote row is no target where it is about to move: among another filter's rows, or
-  // ahead of the grouping.
+  // A remote row is no target where it is about to move: among another filter's rows,
+  // ahead of the grouping, or while the stored lens or scope still decides the page.
   const remoteRowMoves =
-    groupsPending || (prList.isPlaceholderData && !loadMore.growing);
-  // Unnamed until the stored lens and the saved prefs are read: either landing late
-  // would read as the user's change and replace the visit's restore with a move. Never
-  // the forge status, which goes pending again on every re-probe after a failure.
-  const scrollFilter =
-    storedLensRead && listFilter.prefsReady
-      ? {
-          // Stored choices only: the forge status gates the effective ones, so one that
-          // settles late would move the list with no action of the user's.
-          key: JSON.stringify([
-            storedLens,
-            stateFilter,
-            filterText.trim().toLowerCase(),
-            listFilter.savedPicksKey,
-            [...listFilter.authorFilter],
-            [...listFilter.labelFilter],
-          ]),
-          // Rows kept while a grown page loads answer this same filter.
-          drawn:
-            remoteCollapsed ||
-            !ghReady ||
-            parkedUnlessPermanent(prList) ||
-            loadMore.growing ||
-            !prList.isPlaceholderData,
-          row:
-            selectedPr?.kind === "remote" && remoteRowMoves
-              ? null
-              : selectedRowKey,
-        }
-      : undefined;
+    groupsPending ||
+    storedLensPending ||
+    !listFilter.scopeReady ||
+    (prList.isPlaceholderData && !loadMore.growing);
+  const scrollFilter = {
+    // Stored choices only: the forge status gates the effective ones, so one that
+    // settles late would move the list with no action of the user's.
+    key: [
+      storedLensKnown ? storedLens : null,
+      listFilter.prefsReady ? listFilter.savedPicksKey : null,
+      JSON.stringify([
+        stateFilter,
+        filterText.trim().toLowerCase(),
+        [...listFilter.authorFilter],
+        [...listFilter.labelFilter],
+      ]),
+    ],
+    // Rows kept while a grown page loads answer this same filter.
+    drawn:
+      remoteCollapsed ||
+      !ghReady ||
+      parkedUnlessPermanent(prList) ||
+      loadMore.growing ||
+      !prList.isPlaceholderData,
+    row:
+      selectedPr?.kind === "remote" && remoteRowMoves ? null : selectedRowKey,
+  };
 
   // One spelling for "this number is the selection", shared by the real rows and
   // the held rows standing in for them — the swap only carries the selection

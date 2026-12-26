@@ -169,7 +169,8 @@ export function IssuesPanel({
     gate: lensGate,
     settled: lensSettled,
     storedLens,
-    storedLensRead,
+    storedLensKnown,
+    storedLensPending,
   } = useLensState(repoPath);
   const setLens = useSetRepoLens(repoPath);
   const upstreamSlug = useRemoteSlug(repoPath, "upstream", lens === "upstream");
@@ -725,41 +726,40 @@ export function IssuesPanel({
     settled: alignScrollSettled,
   });
 
-  // Unnamed until the stored lens and the saved prefs are read: either landing late
-  // would read as the user's change and replace the visit's restore with a move. Never
-  // the forge status, which goes pending again on every re-probe after a failure.
-  const scrollFilter =
-    storedLensRead && listFilter.prefsReady
-      ? {
-          // Stored choices only: the forge status gates the effective ones, so one that
-          // settles late would move the list with no action of the user's.
-          key: JSON.stringify([
-            storedLens,
-            stateFilter,
-            filterText.trim().toLowerCase(),
-            listFilter.savedPicksKey,
-            [...listFilter.authorFilter],
-            [...listFilter.labelFilter],
-          ]),
-          // Rows kept while a grown page loads answer this same filter.
-          drawn:
-            remoteCollapsed ||
-            !ghReady ||
-            parkedUnlessPermanent(issueList) ||
-            loadMore.growing ||
-            !issueList.isPlaceholderData,
-          // No target while about to move: a remote row among another filter's rows, a
-          // Jira row while the remote page above it is still to land.
-          row:
-            (selectedIssue?.kind === "remote" &&
-              issueList.isPlaceholderData &&
-              !loadMore.growing) ||
-            (selectedIssue?.kind === "jira" &&
-              (remoteFirstLoad || (!remoteCollapsed && gh.isPending)))
-              ? null
-              : selectedRowKey,
-        }
-      : undefined;
+  // The stored lens or scope still decides the remote section's page.
+  const remotePageUndecided = storedLensPending || !listFilter.scopeReady;
+  const scrollFilter = {
+    // Stored choices only: the forge status gates the effective ones, so one that
+    // settles late would move the list with no action of the user's.
+    key: [
+      storedLensKnown ? storedLens : null,
+      listFilter.prefsReady ? listFilter.savedPicksKey : null,
+      JSON.stringify([
+        stateFilter,
+        filterText.trim().toLowerCase(),
+        [...listFilter.authorFilter],
+        [...listFilter.labelFilter],
+      ]),
+    ],
+    // Rows kept while a grown page loads answer this same filter.
+    drawn:
+      remoteCollapsed ||
+      !ghReady ||
+      parkedUnlessPermanent(issueList) ||
+      loadMore.growing ||
+      !issueList.isPlaceholderData,
+    // No target while about to move: a remote row among another filter's rows, a
+    // Jira row while the remote page above it is still to land.
+    row:
+      (selectedIssue?.kind === "remote" &&
+        (remotePageUndecided ||
+          (issueList.isPlaceholderData && !loadMore.growing))) ||
+      (selectedIssue?.kind === "jira" &&
+        !remoteCollapsed &&
+        (remotePageUndecided || remoteFirstLoad || gh.isPending))
+        ? null
+        : selectedRowKey,
+  };
 
   const onListKeyDown = listKeyboardNav({
     items: navTargets,

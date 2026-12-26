@@ -88,7 +88,8 @@ beforeEach(() => {
     answered: live.answered,
     waiting: false,
     storedLens: live.stored,
-    storedLensRead: true,
+    storedLensKnown: true,
+    storedLensPending: false,
   }));
   vi.mocked(useUpstreamRemoteGone).mockImplementation(() => live.upstreamGone);
 });

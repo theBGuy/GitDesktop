@@ -274,12 +274,13 @@ export function ActionsPanel({
   const chipRowRef = useRef<HTMLDivElement | null>(null);
   const scrollRoot = useRef<HTMLDivElement | null>(null);
   const runsRef = useRef<HTMLDivElement | null>(null);
-  // The last pick in the Workflows section, while the visit, the stored facets it left
-  // and the text filter it was made under all stand.
+  // The last pick in the Workflows section, while the visit, the stored facets it left,
+  // the text filter and the branch filtered by (`branchPart`) all hold.
   const sectionPick = useRef<{
     visit: string;
     facets: Facets;
     query: string;
+    branch: string | null;
   } | null>(null);
   const rerun = useRerunRun(repoPath);
   const cancel = useCancelRun(repoPath);
@@ -293,6 +294,10 @@ export function ActionsPanel({
   const menuRerun = rerunFamilyState(menuRunWrites);
 
   const filters = toRunFilters(facets, currentBranch);
+  // The branch filtered by, "" for none (a detached HEAD included), or null while This
+  // branch is on with no status read to resolve it, a failed one included.
+  const branchPart =
+    branchPressed && status.data === undefined ? null : (filters.branch ?? "");
   const workflowsShown = provider === "github" && ghReady;
   const glyphsMuted = anyFacetActive(withoutFacet(live, "workflow"));
   // The Workflows glyphs read the facet-free entry. Under a workflow drill-in
@@ -429,7 +434,12 @@ export function ActionsPanel({
     // nothing, so it must not hold a later filter's move at the top.
     const after = stored();
     if (after !== before)
-      sectionPick.current = { visit: visitKey, facets: after, query };
+      sectionPick.current = {
+        visit: visitKey,
+        facets: after,
+        query,
+        branch: branchPart,
+      };
   }
 
   // Awaited continuations, not per-call callbacks: react-query drops those once
@@ -535,41 +545,47 @@ export function ActionsPanel({
   );
   const filtersKey = filtersSignature(filters);
   // This branch before the branch read lands: its filters move when the read
-  // does, which is not the user's change.
-  const branchPending = branchPressed && status.isPending;
+  // does, which is not the user's change. After a failed read the runs stand
+  // unfiltered by branch until a later one answers.
+  const branchPending = branchPart === null && status.isPending;
   // These filters' runs are still to come: any run on screen is the previous filters'.
   const runsComing = ghReady && (runs.isPending || runs.isPlaceholderData);
   // Ahead of `useListScroll`, whose `reveal` reads it. Dropped at the first difference,
-  // so text typed and deleted again doesn't bring the pick back.
+  // so text typed and deleted again doesn't bring the pick back. The branch's first read
+  // is no difference.
   useLayoutEffect(() => {
     const picked = sectionPick.current;
+    if (picked === null) return;
+    picked.branch ??= branchPart;
     if (
-      picked !== null &&
-      (picked.visit !== visitKey ||
-        picked.facets !== facets ||
-        picked.query !== query)
+      picked.visit !== visitKey ||
+      picked.facets !== facets ||
+      picked.query !== query ||
+      (branchPart !== null && picked.branch !== branchPart)
     )
       sectionPick.current = null;
   });
-  const scrollFilter = branchPending
-    ? undefined
-    : {
-        key: JSON.stringify([filtersKey, query]),
-        // A first read holds the move too, so the list moves once, over its own runs. A
-        // parked read holds nothing.
-        drawn: !runsComing || runs.isPaused,
-        reveal: () => {
-          // The section heads this scroller, so showing a run far down would scroll the
-          // pressed workflow from under the pointer, however late the run lands.
-          if (sectionPick.current !== null) return false;
-          // Among another filter's runs it is about to move: no target.
-          if (runsComing || selectedRunId === null) return false;
-          return revealRow(
-            scrollAreaViewport(scrollRoot.current),
-            runsRef.current?.querySelector(`[data-row="${selectedRunId}"]`),
-          );
-        },
-      };
+  const scrollFilter = {
+    key: [
+      branchPart,
+      filtersSignature({ ...filters, branch: undefined }),
+      query,
+    ],
+    // A first read holds the move too, so the list moves once, over its own runs. A
+    // parked read holds nothing.
+    drawn: !runsComing || runs.isPaused,
+    reveal: () => {
+      // The section heads this scroller, so showing a run far down would scroll the
+      // pressed workflow from under the pointer, however late the run lands.
+      if (sectionPick.current !== null) return false;
+      // Among another filter's runs it is about to move: no target.
+      if (branchPending || runsComing || selectedRunId === null) return false;
+      return revealRow(
+        scrollAreaViewport(scrollRoot.current),
+        runsRef.current?.querySelector(`[data-row="${selectedRunId}"]`),
+      );
+    },
+  };
   useListScroll({
     repoPath,
     tab: "actions",

@@ -17,7 +17,9 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __resetListScrollForTests,
+  type ListFilterScroll,
   type ListScrollOptions,
+  noteFilterChange,
   revealRow,
   useListFilterMark,
   useListScroll,
@@ -37,7 +39,7 @@ type HarnessProps = {
   ready?: boolean;
   arrival?: boolean;
   /** Omitted: the commit's options carry no `filter`. */
-  k?: string;
+  k?: ListFilterScroll["key"];
   drawn?: boolean;
   /** Omitted: no drawn row is highlighted. */
   hit?: number;
@@ -857,6 +859,213 @@ describe("an arrival with a filter change", () => {
   });
 });
 
+describe("a filter in parts, null for one that isn't known now", () => {
+  it("restores under a part unknown at first, and learns it without a move", () => {
+    const m = mount({ k: [null, "x"] });
+    expect(m.write.mock.calls).toEqual([[300]]);
+    m.write.mockClear();
+    m.show({ k: ["a", "x"], hit: 140 });
+    expect(m.write).not.toHaveBeenCalled();
+    expect(m.el().scrollTop).toBe(300);
+    expect(st().listScroll.pulls).toBe(300);
+    m.show({ k: ["b", "x"] });
+    expect(m.write.mock.calls).toEqual([[0]]);
+  });
+
+  it("writes nothing on a commit with the same parts", () => {
+    const m = settledAt500({ k: ["a", "x"] });
+    m.show({ k: ["a", "x"], hit: 140 });
+    expect(m.write).not.toHaveBeenCalled();
+    expect(m.el().scrollTop).toBe(500);
+  });
+
+  it("moves for a known part at once, and not again for one learned later", () => {
+    const m = settledAt500({ k: [null, "x"] });
+    m.show({ k: [null, "y"] });
+    expect(m.write.mock.calls).toEqual([[0]]);
+    expect(st().listScroll.pulls).toBe(0);
+    userScroll(m.el(), 90);
+    m.show({ k: ["a", "y"] });
+    expect(m.write).toHaveBeenCalledTimes(1);
+    expect(m.el().scrollTop).toBe(90);
+  });
+
+  it("a change ends a pending restore before its own rows are drawn", () => {
+    const resize = stubResizeObserver();
+    const m = mount({ k: ["a"] }, 100);
+    expect(m.el().scrollTop).toBe(100);
+    m.show({ k: ["b"], drawn: false });
+    m.write.mockClear();
+    m.range.max = 1000;
+    resize(m.getByTestId("content"));
+    resize(m.el());
+    expect(m.write).not.toHaveBeenCalled();
+    expect(m.el().scrollTop).toBe(100);
+  });
+
+  it("held, stores the top and moves nothing, whatever is scrolled meanwhile", () => {
+    const m = settledAt500({ k: ["a", "x"] });
+    m.show({ k: ["a", null], hit: 140 });
+    expect(st().listScroll.pulls).toBe(0);
+    userScroll(m.el(), 620);
+    expect(st().listScroll.pulls).toBe(0);
+    fireEvent.keyDown(m.el(), { key: "k" });
+    expect(st().listScroll.pulls).toBe(0);
+    m.show({ k: ["a", null], hit: 140 });
+    expect(m.write).not.toHaveBeenCalled();
+    expect(m.el().scrollTop).toBe(620);
+    expect(st().listScroll.pulls).toBe(0);
+  });
+
+  it("held, ends a pending restore", () => {
+    const resize = stubResizeObserver();
+    const m = mount({ k: ["a"] }, 100);
+    m.show({ k: [null] });
+    m.write.mockClear();
+    m.range.max = 1000;
+    resize(m.getByTestId("content"));
+    expect(m.write).not.toHaveBeenCalled();
+    expect(st().listScroll.pulls).toBe(0);
+  });
+
+  it("held as the repository view is left, opens at the top", () => {
+    const m = settledAt500({ k: ["a"] });
+    m.show({ k: [null] });
+    userScroll(m.el(), 620);
+    act(() => useUiStore.setState({ view: "settings" }));
+    act(() => useUiStore.setState({ view: "repo" }));
+    m.show({ k: ["b"] });
+    expect(m.write.mock.calls).toEqual([[0]]);
+    expect(m.el().scrollTop).toBe(0);
+  });
+
+  it("released to the same value, stores where the list is and moves nothing", () => {
+    const m = settledAt500({ k: ["a", "x"] });
+    m.show({ k: ["a", null] });
+    userScroll(m.el(), 620);
+    m.show({ k: ["a", "x"], hit: 140 });
+    expect(m.write).not.toHaveBeenCalled();
+    expect(m.el().scrollTop).toBe(620);
+    expect(st().listScroll.pulls).toBe(620);
+    userScroll(m.el(), 700);
+    expect(st().listScroll.pulls).toBe(700);
+  });
+
+  it("released only once every part that was known is", () => {
+    const m = settledAt500({ k: ["a", "x"] });
+    m.show({ k: [null, null] });
+    m.show({ k: ["a", null] });
+    expect(st().listScroll.pulls).toBe(0);
+    m.show({ k: ["a", "x"] });
+    expect(st().listScroll.pulls).toBe(500);
+  });
+
+  it.each([
+    ["to another value", ["b", "x"]],
+    ["with a change of another part", ["a", "y"]],
+  ])("released %s, moves", (_, k) => {
+    const m = settledAt500({ k: ["a", "x"] });
+    m.show({ k: [null, "x"] });
+    m.show({ k });
+    expect(m.write.mock.calls).toEqual([[0]]);
+    expect(st().listScroll.pulls).toBe(0);
+  });
+
+  it("released past the end of its range, stores the end", () => {
+    const m = settledAt500({ k: ["a"] });
+    Object.defineProperty(m.el(), "clientHeight", { value: 600 });
+    Object.defineProperty(m.el(), "scrollHeight", { value: 1600 });
+    m.show({ k: [null] });
+    // As WebKit's rubber-band reports it.
+    m.el().scrollTop = 1040;
+    m.show({ k: ["a"] });
+    expect(st().listScroll.pulls).toBe(1000);
+  });
+
+  it("released with no scroller, keeps the top", () => {
+    const m = settledAt500({ k: ["a"] });
+    m.show({ k: [null], skeleton: true });
+    m.show({ k: ["a"], skeleton: true });
+    expect(st().listScroll.pulls).toBe(0);
+  });
+
+  it("released before the visit settles, stores no offset another list left", () => {
+    const m = mount({ k: ["a"], ready: false });
+    m.el().scrollTop = 777;
+    m.show({ k: [null], ready: false });
+    m.show({ k: ["a"], ready: false });
+    expect(st().listScroll.pulls).toBe(0);
+  });
+
+  it("released over a move still owed, stores the top until it is made", () => {
+    const m = settledAt500({ k: ["a", "x"] });
+    m.show({ k: ["a", "y"], drawn: false });
+    m.show({ k: [null, "y"], drawn: false });
+    m.show({ k: ["a", "y"], drawn: false });
+    expect(st().listScroll.pulls).toBe(0);
+    m.show({ k: ["a", "y"], hit: 140 });
+    expect(m.el().scrollTop).toBe(140);
+    expect(st().listScroll.pulls).toBe(140);
+  });
+
+  it("a user who scrolls off the top while held isn't pulled to a late row", () => {
+    const m = settledAt500({ k: ["a", "x"] });
+    m.show({ k: ["a", "y"] });
+    m.show({ k: [null, "y"] });
+    userScroll(m.el(), 40);
+    userScroll(m.el(), 0);
+    m.show({ k: ["a", "y"], hit: 140 });
+    expect(m.el().scrollTop).toBe(0);
+  });
+});
+
+describe("noteFilterChange", () => {
+  it("moves the list on its next commit, over a part never known", () => {
+    const m = settledAt500({ k: [null, "x"] });
+    act(() => noteFilterChange("pulls", A));
+    expect(st().listScroll.pulls).toBe(0);
+    m.show({ k: ["b", "x"], hit: 140 });
+    expect(m.el().scrollTop).toBe(140);
+  });
+
+  it("stores the top for a list this visit hasn't shown", () => {
+    noteFilterChange("pulls", A);
+    expect(st().listScroll.pulls).toBe(0);
+    const m = mount({ k: ["b"] });
+    expect(m.write.mock.calls).toEqual([[0]]);
+  });
+
+  it("ends a pending restore", () => {
+    const resize = stubResizeObserver();
+    const m = mount({ k: [null] }, 100);
+    noteFilterChange("pulls", A);
+    m.write.mockClear();
+    m.range.max = 1000;
+    resize(m.getByTestId("content"));
+    expect(m.write).not.toHaveBeenCalled();
+  });
+
+  it("from another view, opens the list at the top on the return", () => {
+    const m = settledAt500({ k: ["a"] });
+    act(() => useUiStore.setState({ view: "settings" }));
+    m.show({ k: ["a"], skeleton: true });
+    noteFilterChange("pulls", A);
+    act(() => useUiStore.setState({ view: "repo" }));
+    m.show({ k: ["b"] });
+    expect(m.write.mock.calls).toEqual([[0]]);
+    expect(m.el().scrollTop).toBe(0);
+    expect(st().listScroll.pulls).toBe(0);
+  });
+
+  it("does nothing for a repository that isn't open", () => {
+    const m = settledAt500({ k: ["a"] });
+    noteFilterChange("pulls", B);
+    m.show({ k: ["a"] });
+    expect(m.write).not.toHaveBeenCalled();
+    expect(st().listScroll.pulls).toBe(500);
+  });
+});
+
 describe("commits that carry no filter", () => {
   it("restore as before, and the first that carries one moves nothing", () => {
     const m = mount({});
@@ -885,7 +1094,7 @@ function Marked({
   rows,
   write,
 }: {
-  k: string;
+  k: ListFilterScroll["key"];
   rows: boolean;
   write: (top: number) => void;
 }) {
@@ -897,7 +1106,13 @@ function Marked({
     </>
   );
 }
-function Rows({ k, write }: { k: string; write: (top: number) => void }) {
+function Rows({
+  k,
+  write,
+}: {
+  k: ListFilterScroll["key"];
+  write: (top: number) => void;
+}) {
   useListScroll({
     repoPath: A,
     tab: "pulls",
@@ -936,6 +1151,18 @@ describe("useListFilterMark", () => {
     expect(write.mock.calls).toEqual([[0]]);
   });
 
+  it("keeps a held part's top while no rows are mounted", () => {
+    const { write } = clampedWrite(10_000);
+    const r = render(<Marked k={["all", "a"]} rows write={write} />);
+    userScroll(r.getByTestId("list"), 500);
+    r.rerender(<Marked k={["all", null]} rows={false} write={write} />);
+    expect(st().listScroll.pulls).toBe(0);
+    write.mockClear();
+    r.rerender(<Marked k={["all", "a"]} rows write={write} />);
+    expect(write).not.toHaveBeenCalled();
+    expect(st().listScroll.pulls).toBe(500);
+  });
+
   it("alone moves nothing, but stores the top for the rows to come", () => {
     const { write } = clampedWrite(10_000);
     const r = render(<Marked k="a" rows={false} write={write} />);
@@ -953,8 +1180,6 @@ describe("revealRow", () => {
     const scroller = document.createElement("div");
     const row = document.createElement("div");
     scroller.append(row);
-    document.body.append(scroller);
-    scroller.scrollTop = 1000;
     const writes: number[] = [];
     let at = 1000;
     Object.defineProperty(scroller, "scrollTop", {
