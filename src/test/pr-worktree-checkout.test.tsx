@@ -2618,6 +2618,48 @@ describe("existing-worktree match", () => {
     expect(item).toHaveTextContent(planReason);
   });
 
+  /** Presses the item and returns with the menu still closing, so the caller's
+   *  next render lands inside the wait. */
+  async function pressItem(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(caret());
+    const item = await screen.findByRole("menuitem", {
+      name: /Check out in a worktree/,
+    });
+    await waitFor(() => expect(listUserWorktrees).toHaveBeenCalled());
+    await act(async () => undefined);
+    expect(item).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(item);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  }
+
+  // Control for both: call the pressed render's openPopover after the wait.
+  it("opens nothing when the plan is asked for again while the menu closes", async () => {
+    withTrees("feat/x");
+    const { user, rerender } = setup();
+    await pressItem(user);
+    rerender({
+      planReason: "Checking which branch is checked out…",
+      worktreeBranch: null,
+    });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    // Past the menu's close, where the popover would have opened.
+    await act(() => new Promise((r) => setTimeout(r, 200)));
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("opens on the worktree the plan names once the menu has closed", async () => {
+    withTrees("feat/x", "alice/feat/x");
+    const { user, rerender } = setup();
+    await pressItem(user);
+    rerender({ worktreeBranch: "alice/feat/x" });
+    const open = await screen.findByRole("button", { name: "Open worktree" });
+    expect(
+      screen.getByText("alice/feat/x", { selector: "code" }),
+    ).toBeInTheDocument();
+    await user.click(open);
+    expect(openWorktree).toHaveBeenCalledWith("D:/elsewhere/tree-1");
+  });
+
   it("never presents the user's own worktree on the bare name as the pull request's", async () => {
     withTrees("feat/x");
     const { user } = setup({ worktreeBranch: "alice/feat/x" });

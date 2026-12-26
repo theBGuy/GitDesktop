@@ -94,8 +94,8 @@ async fn ensure_not_publishing_anothers_branch(
     repo: &str,
     args: &PushArgs,
 ) -> Result<(), McpError> {
-    use crate::git::pr_checkout::{qualified_head_ref, same_repository_url, upstream_branch};
-    use crate::git::remote::{git_remote_url, git_remotes, redact_url_userinfo};
+    use crate::git::pr_checkout::{qualified_head_ref, remotes_of_repository, upstream_branch};
+    use crate::git::remote::{git_remotes, redact_url_userinfo};
     if args.remote.is_some() || (args.branch.is_none() && !args.set_upstream) {
         return Ok(());
     }
@@ -122,25 +122,25 @@ async fn ensure_not_publishing_anothers_branch(
     if remotes.iter().any(|r| r == address) {
         return Ok(());
     }
-    let mut same = Vec::new();
-    for name in remotes {
-        let url = git_remote_url(repo.to_string(), name.clone())
-            .await
-            .map_err(app_err)?;
-        if same_repository_url(&url, address, false) {
-            same.push(name);
-        }
-    }
-    if same.iter().any(|name| name == "origin") {
+    let same = remotes_of_repository(repo, address).await;
+    let same = same.map_err(app_err)?;
+    let is_origin = |(name, pushes_there): &(String, bool)| *pushes_there && name == "origin";
+    if same.iter().any(is_origin) {
         return Ok(());
     }
+    // One with a push address somewhere else is named only to say so.
+    let by = same.iter().find(|(_, pushes_there)| *pushes_there);
+    let by = by.or(same.first());
     let shown = redact_url_userinfo(address);
     let merge = upstream_branch(repo, &branch).await.map_err(app_err)?;
-    let message = match (merge.filter(|merge| *merge != branch), same.first()) {
+    let message = match (merge.filter(|merge| *merge != branch), by) {
         // Naming a remote would make a new branch there and leave the tracked one behind.
-        (Some(merge), name) => {
-            // An address with its login masked is no address git can push to.
-            let to = name.or((shown == *address).then_some(&shown));
+        (Some(merge), by) => {
+            let to = match by {
+                Some((name, pushes_there)) => pushes_there.then_some(name),
+                // An address with its login masked is no address git can push to.
+                None => (shown == *address).then_some(&shown),
+            };
             // The names can be a contributor's, and git lets them hold a shell's own signs.
             let plain = [&branch, &merge].iter().all(|name| is_plain_word(name));
             let to = to.filter(|to| plain && is_plain_place(to));
@@ -151,11 +151,14 @@ async fn ensure_not_publishing_anothers_branch(
                 _ => ".".to_string(),
             };
             format!(
-                "{branch} tracks {merge} at {shown}, so nothing was pushed to origin. This tool pushes a branch under its own name only. To update {merge}, use GitDesktop's Push{command}"
+                "{branch} tracks {merge} at {shown}, so nothing was pushed to origin. This tool pushes a branch under its own name only. GitDesktop's Push can update {merge} while a pull request from it is open{command}"
             )
         }
-        (None, Some(name)) => format!(
+        (None, Some((name, true))) => format!(
             "{branch} tracks {shown}, so nothing was pushed to origin. Pass branch: \"{branch}\" and remote: \"{name}\" to push it there."
+        ),
+        (None, Some((name, false))) => format!(
+            "{branch} tracks {shown}, so nothing was pushed to origin. The remote {name} fetches from there but has a push address somewhere else. Pass branch and remote to choose where it goes."
         ),
         (None, None) => format!(
             "{branch} tracks {shown}, which isn't one of this repository's remotes, so nothing was pushed. Pass branch and remote to choose where it goes."
@@ -479,13 +482,15 @@ struct RenameBranchArgs {
 struct PushArgs {
     /// Publish under the branch's own name and track that (`-u`): the current branch
     /// goes to origin; a named branch to `remote`, else its live upstream's remote,
-    /// else origin. Use it for a first push, or to retrack a branch whose upstream has
-    /// a different name. Defaults to false.
+    /// else origin, but one that tracks another repository's address is refused without
+    /// `remote`. Use it for a first push, or to retrack a branch whose upstream has a
+    /// different name. Defaults to false.
     #[serde(default)]
     set_upstream: bool,
     /// Local branch to push instead of the current one (pushed by name — no
     /// checkout, no working-tree changes; an untracked branch is published with
-    /// `-u`, to `remote` or else origin). Defaults to the current branch.
+    /// `-u`, to `remote` or else origin; one that tracks another repository's address is
+    /// refused without `remote`). Defaults to the current branch.
     branch: Option<String>,
     /// Remote to push to; defaults to the branch's own upstream remote (origin when
     /// it has none, or its upstream is gone). Requires branch.
@@ -3188,7 +3193,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(
                 err.message,
-                format!("alice/feat tracks feat at {fork}, so nothing was pushed to origin. This tool pushes a branch under its own name only. To update feat, use GitDesktop's Push, or run: git push {to} {full}")
+                format!("alice/feat tracks feat at {fork}, so nothing was pushed to origin. This tool pushes a branch under its own name only. GitDesktop's Push can update feat while a pull request from it is open, or run: git push {to} {full}")
             );
             git(&work, &["commit", "-qm", "more", "--allow-empty"]).await;
             assert_eq!(run_printed(&work, &err.message).await, 0);
@@ -3224,7 +3229,10 @@ mod tests {
         // A name a shell would act on goes into no command, and a ref that is no
         // branch can't be pushed to.
         for (tracked, end) in [
-            ("refs/heads/a;b$(c)", "use GitDesktop's Push."),
+            (
+                "refs/heads/a;b$(c)",
+                "GitDesktop's Push can update a;b$(c) while a pull request from it is open.",
+            ),
             ("refs/pull/7/head", "remote: \"alice\" to push it there."),
         ] {
             git(&work, &["config", merge, tracked]).await;
@@ -3250,9 +3258,93 @@ mod tests {
             let err = push_as(&work, Some("alice/feat"), None, false).await;
             assert_eq!(
                 err.unwrap_err().message,
-                format!("alice/feat tracks feat at {shown}, so nothing was pushed to origin. This tool pushes a branch under its own name only. To update feat, use GitDesktop's Push.")
+                format!("alice/feat tracks feat at {shown}, so nothing was pushed to origin. This tool pushes a branch under its own name only. GitDesktop's Push can update feat while a pull request from it is open.")
             );
         }
+    }
+
+    /// A remote that fetches from the branch's repository is a way there only when every push to
+    /// it lands there: no refusal points an agent at one whose pushes go elsewhere too.
+    #[tokio::test]
+    async fn a_remote_is_named_only_when_it_pushes_to_the_branchs_repository() {
+        for elsewhere in ["alone", "beside the fork"] {
+            let (dir, [work, origin, fork]) = fork_branch_repo().await;
+            let fork = fork.replace('\\', "/");
+            let root = dir.path().to_string_lossy().into_owned();
+            git(&root, &["init", "-q", "--bare", "-b", "main", "third.git"]).await;
+            let third = dir.path().join("third.git").to_string_lossy().into_owned();
+            git(&work, &["remote", "add", "alice", &fork]).await;
+            git(&work, &["config", "remote.alice.pushurl", &third]).await;
+            if elsewhere == "beside the fork" {
+                let add = ["config", "--add", "remote.alice.pushurl", &fork];
+                git(&work, &add).await;
+            }
+            git(&work, &["config", "branch.feat.remote", &fork]).await;
+            git(&work, &["config", "branch.feat.merge", "refs/heads/feat"]).await;
+            let refused = async || {
+                let got = push_as(&work, Some("feat"), None, false).await;
+                got.unwrap_err().message
+            };
+            assert_eq!(
+                refused().await,
+                format!("feat tracks {fork}, so nothing was pushed to origin. The remote alice fetches from there but has a push address somewhere else. Pass branch and remote to choose where it goes."),
+                "{elsewhere}"
+            );
+            git(&work, &["config", "branch.feat.merge", "refs/heads/topic"]).await;
+            assert_eq!(
+                refused().await,
+                format!("feat tracks topic at {fork}, so nothing was pushed to origin. This tool pushes a branch under its own name only. GitDesktop's Push can update topic while a pull request from it is open."),
+                "{elsewhere}"
+            );
+
+            // A second remote that pushes there is the one to name, though it lists later.
+            git(&work, &["remote", "add", "bob", &fork]).await;
+            let text = refused().await;
+            assert!(text.contains("git push bob refs/heads/feat:"), "{text}");
+            assert_eq!(run_printed(&work, &text).await, 0, "{text}");
+            assert_eq!(heads_of(&fork).await, "refs/heads/topic", "{elsewhere}");
+            git(&work, &["config", "branch.feat.merge", "refs/heads/feat"]).await;
+            let text = refused().await;
+            let end = "Pass branch: \"feat\" and remote: \"bob\" to push it there.";
+            assert!(text.ends_with(end), "{text}");
+            assert_eq!(heads_of(&origin).await + &heads_of(&third).await, "");
+        }
+
+        // A push over the user's own ssh name for the host goes there, one to another forge not.
+        let https = "https://github.com/alice/r.git";
+        for (pushes, end) in [
+            (
+                "git@github.com-work:alice/r.git",
+                "Pass branch: \"feat\" and remote: \"alice\" to push it there.",
+            ),
+            (
+                "git@gitlab.com:alice/r.git",
+                "Pass branch and remote to choose where it goes.",
+            ),
+        ] {
+            let (_dir, [work, ..]) = fork_branch_repo().await;
+            git(&work, &["remote", "add", "alice", https]).await;
+            git(&work, &["config", "remote.alice.pushurl", pushes]).await;
+            git(&work, &["config", "branch.feat.remote", https]).await;
+            git(&work, &["config", "branch.feat.merge", "refs/heads/feat"]).await;
+            let err = push_as(&work, Some("feat"), None, false).await.unwrap_err();
+            assert!(err.message.ends_with(end), "{pushes}: {}", err.message);
+        }
+
+        // The same holds for an origin that only fetches from there.
+        let (_dir, [work, origin, fork]) = fork_branch_repo().await;
+        git(&work, &["config", "branch.feat.remote", &origin]).await;
+        git(&work, &["config", "branch.feat.merge", "refs/heads/feat"]).await;
+        git(&work, &["config", "remote.origin.pushurl", &fork]).await;
+        let err = push_as(&work, Some("feat"), None, false).await.unwrap_err();
+        let said = "The remote origin fetches from there but has a push address somewhere else.";
+        assert!(err.message.contains(said), "{}", err.message);
+        assert_eq!(heads_of(&origin).await + &heads_of(&fork).await, "");
+        git(&work, &["config", "--unset", "remote.origin.pushurl"]).await;
+        push_as(&work, Some("feat"), None, false)
+            .await
+            .expect("origin is the branch's repository");
+        assert_eq!(heads_of(&origin).await, "refs/heads/feat");
     }
 
     /// Each reason a branch may still go to `origin` without naming a remote. The check alone,
@@ -3281,6 +3373,14 @@ mod tests {
             (
                 "origin's own address, spelled for ssh",
                 &[["branch.feat.remote", "git@host.invalid:base/repo"]],
+                false,
+            ),
+            (
+                "origin's own address, which it pushes to over an ssh alias",
+                &[
+                    ["branch.feat.remote", "https://host.invalid/base/repo.git"],
+                    ["remote.origin.pushurl", "git@work.invalid:base/repo.git"],
+                ],
                 false,
             ),
             (

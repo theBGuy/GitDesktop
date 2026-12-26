@@ -6894,7 +6894,7 @@ where
     let Some(fork) = fork else {
         return Ok(Default::default());
     };
-    let base_url = crate::git::remote::git_remote_url(repo_path.into(), remote.into()).await?;
+    let base_url = crate::git::remote::fresh_remote_url(repo_path, remote, false).await?;
     let url = head_fork_url(&base_url, fork);
     let is_origin = match &url {
         // Only a PR read through upstream can come from the user's own fork.
@@ -6948,7 +6948,7 @@ where
     Fut: std::future::Future<Output = Option<String>>,
 {
     use crate::git::pr_checkout::same_repository_url;
-    let origin = crate::git::remote::git_remote_url(repo_path.into(), "origin".into()).await;
+    let origin = crate::git::remote::fresh_remote_url(repo_path, "origin", false).await;
     let Ok(origin) = origin else {
         return false;
     };
@@ -22637,12 +22637,29 @@ mod checkout_source_tests {
         }
     }
 
+    /// A repository with `remotes` and nothing else.
+    async fn repo_with(remotes: &[(&str, &str)]) -> (tempfile::TempDir, String) {
+        use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+        let dir = tempfile::Builder::new()
+            .prefix("gd-pr-remotes-")
+            .tempdir()
+            .expect("create temp dir");
+        let repo = dir.path().to_string_lossy().into_owned();
+        let init = run_git(Some(&repo), &["init", "-q"], TEST_GIT_HANG_GUARD).await;
+        init.expect("git init");
+        for (name, url) in remotes {
+            let add = ["remote", "add", *name, *url];
+            let added = run_git(Some(&repo), &add, TEST_GIT_HANG_GUARD).await;
+            added.expect("git remote add");
+        }
+        (dir, repo)
+    }
+
     /// gh's whole answer about a fork's PR, narrowed to the fields the plain checkout asks for,
     /// still names the fork's repository and its edit permission. Only through upstream is
     /// `origin` compared with it.
     #[tokio::test]
     async fn the_plain_checkout_asks_for_all_it_reads_of_a_fork() {
-        const REPO: &str = "gd-no-such-repository-for-the-fork";
         let whole = serde_json::json!({
             "headRefName": "feat",
             "isCrossRepository": true,
@@ -22658,15 +22675,16 @@ mod checkout_source_tests {
         let pr = head(&serde_json::Value::from(answer).to_string());
         assert_eq!(pr_local_branch(&pr), "alice/feat");
         let fork = "https://github.com/alice/fork";
+        // Origin is the fork itself, so a compare through either lens would say so.
+        let base = ("upstream", "https://github.com/base/repo");
+        let (_dir, at) = repo_with(&[base, ("origin", fork)]).await;
+        // An address from before a `git remote set-url`, still in the app's own cache.
+        for remote in ["upstream", "origin"] {
+            let old = "https://old.invalid/them/before";
+            crate::git::remote::cache_stale_remote_url(&at, remote, old);
+        }
         for (lens, is_origin) in [("origin", false), ("upstream", true)] {
-            // Origin is the fork itself, so a compare through either lens would say so.
-            for (remote, url) in [
-                ("upstream", "https://github.com/base/repo"),
-                ("origin", fork),
-            ] {
-                crate::git::remote::cache_stale_remote_url(REPO, remote, url);
-            }
-            let repo = gh_head_repo(REPO, &pr.view, Some(lens)).await.unwrap();
+            let repo = gh_head_repo(&at, &pr.view, Some(lens)).await.unwrap();
             assert_eq!(repo.url.as_deref(), Some(fork), "{lens}");
             assert!(repo.maintainers_can_edit, "{lens}");
             assert_eq!(repo.is_origin, is_origin, "{lens}");
@@ -22675,7 +22693,7 @@ mod checkout_source_tests {
         let gone = head(
             r#"{"headRefName":"feat","isCrossRepository":true,"headRepositoryOwner":{"login":"alice"},"headRepository":null}"#,
         );
-        let repo = gh_head_repo(REPO, &gone.view, Some("upstream"))
+        let repo = gh_head_repo(&at, &gone.view, Some("upstream"))
             .await
             .unwrap();
         assert!(repo.url.is_none() && !repo.maintainers_can_edit && !repo.is_origin);
@@ -22704,7 +22722,6 @@ mod checkout_source_tests {
     /// for it now. GitHub is asked only when the URLs differ, and a failed read is a no.
     #[tokio::test]
     async fn the_users_own_fork_is_known_after_a_rename() {
-        const REPO: &str = "gd-no-such-repository-for-the-own-fork";
         let url = "https://github.com/me/renamed";
         for (origin, now, asked, own) in [
             ("https://github.com/Me/Renamed.git", None, false, true),
@@ -22720,9 +22737,9 @@ mod checkout_source_tests {
                 false,
             ),
         ] {
-            crate::git::remote::cache_stale_remote_url(REPO, "origin", origin);
+            let (_dir, repo) = repo_with(&[("origin", origin)]).await;
             let calls = std::cell::RefCell::new(Vec::new());
-            let got = is_origins_repository(REPO, url, |slug| {
+            let got = is_origins_repository(&repo, url, |slug| {
                 calls.borrow_mut().push(slug);
                 std::future::ready(now.map(str::to_string))
             })

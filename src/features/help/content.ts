@@ -2308,8 +2308,9 @@ while the branch has no upstream) offers to send those commits to the fork, as
 *Maintaining a pull request from a fork* below describes. If the fork is one of your
 remotes, **Push** may stop instead and ask you to choose where to push from the Push
 menu. If your Git settings name one remote for every branch's pushes, it may stop and say
-which setting is in the way. This doesn't cover a pull request checked out in a worktree:
-**Push** may refuse there and say why.
+which setting is in the way. This doesn't cover a pull request checked out in a worktree,
+or a fork's pull request opened under **Upstream**: for those, **Push** may refuse and say
+why.
 
 To review a pull request without touching your current branch or uncommitted files,
 open the caret beside **Checkout** and pick **Check out in a worktree…** (or run
@@ -2906,15 +2907,15 @@ PR's branch name), or when GitDesktop couldn't check that. For a fork's pull
 request on GitHub and Bitbucket, the one it uses is usually \`owner/branch\`. When
 the fork's owner can't be read, which is every fork on GitLab, a branch with the
 plain name counts unless it tracks that name on \`origin\`. Under **Upstream** it
-counts there too, since \`origin\` can be the fork itself. On GitLab, a branch
-**Checkout** named after the fork's project counts as another branch. In the
-**Files** tab, the same threads are anchored **under their exact line** in the diff (both
-unified and split), so you read each comment next to the code it's about; outdated or
-unanchored threads stay in the Conversation tab instead. From either place you can
-**reply** in-thread, **resolve / unresolve** (where the provider allows it), **edit or
-delete your own** thread comments, **quote** a
-comment into the main composer, and **copy** the whole thread — path, line range, the
-diff excerpt, and every reply — as Markdown.
+counts there too, since \`origin\` can be the fork itself. On Bitbucket no branch counts
+once the source repository is gone. On GitLab, a branch **Checkout** named after the
+fork's project counts as another branch. In the **Files** tab, the same threads are
+anchored **under their exact line** in the diff (both unified and split), so you read
+each comment next to the code it's about; outdated or unanchored threads stay in the
+Conversation tab instead. From either place you can **reply** in-thread, **resolve /
+unresolve** (where the provider allows it), **edit or delete your own** thread comments,
+**quote** a comment into the main composer, and **copy** the whole thread — path, line
+range, the diff excerpt, and every reply — as Markdown.
 
 ## Compose your own review
 

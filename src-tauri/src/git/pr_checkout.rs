@@ -6,7 +6,7 @@ use crate::error::{AppError, AppResult};
 use crate::forge::model::Provider;
 use crate::git::branches::{
     branch_tip_sha, current_branch_name, eq_ignoring_case, refs_can_alias, run_minting_write_held,
-    stored_branch_spelling, validate_ref_name,
+    stored_branch_names, stored_branch_spelling, validate_ref_name,
 };
 use crate::git::ignored_guard::{
     check_failed, fast_forward_relation, finalize_refusal, ignored_files_in_the_way,
@@ -260,10 +260,92 @@ enum Whose {
     Unknown,
 }
 
-/// One reading of the config listing and the remotes' names.
+/// A configured remote, its addresses as git uses them: every rewrite in the config applied.
+#[derive(Debug, PartialEq)]
+struct Remote {
+    name: String,
+    /// The fetch address; None for a remote without one.
+    fetch: Option<String>,
+    /// Every push address: git pushes to all of them.
+    pushes: Vec<String>,
+}
+
+impl Remote {
+    /// Where it fetches from. git takes the name of a remote without an address for one.
+    fn address(&self) -> &str {
+        self.fetch.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// Every configured remote. Asked of git each time, since a stale address would prove a
+/// branch the PR's, and in one listing, since `get-url --push` prints only the first of
+/// several push addresses.
+async fn read_remotes(repo_path: &str) -> AppResult<Vec<Remote>> {
+    let out = run_git(Some(repo_path), &["remote", "-v"], DEFAULT_TIMEOUT).await?;
+    parse_remotes(&out.stdout_lossy())
+}
+
+/// The remotes of a `git remote -v` listing: a name, a tab, an address and its kind, which
+/// ends the line but for a partial clone's filter. Without an address nothing follows the
+/// tab, and an address can hold the kinds' own words. Any other line is an error.
+fn parse_remotes(text: &str) -> AppResult<Vec<Remote>> {
+    // Without the line itself: an address can hold a password.
+    let unread = || {
+        let what = "Couldn't read this repository's remotes from git's list of them.";
+        AppError::Command(what.to_string())
+    };
+    let filtered = |rest: &str| {
+        let (address, _) = rest.strip_suffix(']')?.rsplit_once(" (fetch) [")?;
+        Some(address.to_string())
+    };
+    let mut remotes: Vec<Remote> = Vec::new();
+    for line in text.lines() {
+        let (name, rest) = line.split_once('\t').ok_or_else(unread)?;
+        if remotes.last().is_none_or(|last| last.name != name) {
+            remotes.push(Remote {
+                name: name.to_string(),
+                fetch: None,
+                pushes: Vec::new(),
+            });
+        }
+        // git lists a remote's lines together.
+        let Some(remote) = remotes.last_mut() else {
+            return Err(unread());
+        };
+        if let Some(address) = rest.strip_suffix(" (push)") {
+            remote.pushes.push(address.to_string());
+        } else if let Some(address) = rest.strip_suffix(" (fetch)") {
+            remote.fetch = Some(address.to_string());
+        } else if let Some(address) = filtered(rest) {
+            remote.fetch = Some(address);
+        } else if !rest.is_empty() {
+            return Err(unread());
+        }
+    }
+    Ok(remotes)
+}
+
+/// The names of the remotes that fetch from the repository at `address`, each with whether
+/// every push to it goes there too, over an ssh alias of the host as well: on a remote that
+/// fetches from there, such a push address is the user's own name for the same place.
+pub(crate) async fn remotes_of_repository(
+    repo_path: &str,
+    address: &str,
+) -> AppResult<Vec<(String, bool)>> {
+    let mut remotes = read_remotes(repo_path).await?;
+    remotes.retain(|remote| same_repository_url(remote.address(), address, false));
+    let named = remotes.into_iter().map(|remote| {
+        let is_there = |at: &String| same_repository_url(at, address, true);
+        let pushes_there = remote.pushes.iter().all(is_there);
+        (remote.name, pushes_there)
+    });
+    Ok(named.collect())
+}
+
+/// One reading of the config listing and the remotes.
 struct Tracking {
     config: Vec<(String, String)>,
-    remotes: Vec<String>,
+    remotes: Vec<Remote>,
 }
 
 impl Tracking {
@@ -273,7 +355,7 @@ impl Tracking {
         let out = run_git(Some(repo_path), &list, DEFAULT_TIMEOUT).await?;
         Ok(Self {
             config: parse_config_listing(&out.stdout_lossy()),
-            remotes: crate::git::remote::git_remotes(repo_path.to_string()).await?,
+            remotes: read_remotes(repo_path).await?,
         })
     }
 
@@ -289,17 +371,20 @@ impl Tracking {
         set.map(|(_, v)| v.as_str())
     }
 
-    /// The branch name of every `branch.<name>.` key, in config order. It ends at the key's
-    /// last dot, since a branch name can hold dots of its own.
+    /// The branch name of every key that says where a branch belongs, in config order; any
+    /// other key can be left over from a branch that is gone. The name ends at the key's last
+    /// dot, since it can hold dots of its own.
     fn configured(&self) -> impl Iterator<Item = &str> {
         let keys = self.config.iter().map(|(key, _)| key.as_str());
-        keys.filter_map(|key| Some(key.strip_prefix("branch.")?.rsplit_once('.')?.0))
+        let named = keys.filter_map(|key| key.strip_prefix("branch.")?.rsplit_once('.'));
+        named
+            .filter(|(_, key)| ["remote", "merge", "pushremote"].contains(key))
+            .map(|(name, _)| name)
     }
 
-    /// The spelling the branch that `asked` reaches goes by where refs can alias; git lists it
-    /// as `listed`. One with config wins over HEAD's, since `git switch` writes HEAD as it was
-    /// typed and a branch read by a spelling without config seems to track nothing. That can be
-    /// neither of the two: a folder of another spelling renames the listed branch alone.
+    /// The spelling that the branch `asked` reaches, listed as `listed`, has its config under:
+    /// the first with a whole upstream, then with any key of [`Tracking::configured`], else
+    /// HEAD's, as it was typed. A folder of another case can make it neither of the two.
     fn spelling<'a>(
         &'a self,
         asked: &'a str,
@@ -308,9 +393,13 @@ impl Tracking {
     ) -> &'a str {
         let is_set = |name: &&str| self.configured().any(|set| set == *name);
         let same = |name: &&str| eq_ignoring_case(name, asked);
-        let by_config = [asked, listed].into_iter().find(is_set);
-        by_config
-            .or_else(|| self.configured().find(same))
+        let by_config = || {
+            let named = [asked, listed].into_iter().filter(is_set);
+            named.chain(self.configured().filter(same))
+        };
+        by_config()
+            .find(|name| self.upstream(name).is_some())
+            .or_else(|| by_config().next())
             .or(current.filter(same))
             .unwrap_or(listed)
     }
@@ -323,32 +412,35 @@ impl Tracking {
         (!remote.is_empty() && !merge.is_empty()).then_some((remote, merge))
     }
 
+    fn remote(&self, name: &str) -> Option<&Remote> {
+        self.remotes.iter().find(|remote| remote.name == name)
+    }
+
     /// The URL behind a `branch.<b>.remote` value, which is a remote's name or a URL.
-    async fn url_of(&self, repo_path: &str, value: &str) -> AppResult<String> {
-        if !self.remotes.iter().any(|r| r == value) {
-            return Ok(value.to_string());
-        }
-        crate::git::remote::git_remote_url(repo_path.to_string(), value.to_string()).await
+    fn url_of<'a>(&'a self, value: &'a str) -> &'a str {
+        self.remote(value).map_or(value, Remote::address)
     }
 
-    /// The push address of the remote `value` where that is another repository than it
-    /// fetches from, as git answers: a `pushurl` and a `pushInsteadOf` both redirect a push,
-    /// and either can only spell the same repository for ssh. None for a URL.
-    async fn pushes_elsewhere(&self, repo_path: &str, value: &str) -> AppResult<Option<String>> {
-        if !self.remotes.iter().any(|r| r == value) {
-            return Ok(None);
+    /// Where a push to `value`, a remote's name or a URL, goes: `value` itself unless the
+    /// remote pushes to another repository than it fetches from, by a `pushurl` or a
+    /// `pushInsteadOf`. None where its push addresses are of several repositories.
+    fn push_place<'a>(&'a self, value: &'a str) -> Option<&'a str> {
+        let Some(remote) = self.remote(value) else {
+            return Some(value);
+        };
+        let pushes = &remote.pushes;
+        let is_own = |at: &String| same_repository_url(remote.address(), at, true);
+        if pushes.iter().all(is_own) {
+            return Some(value);
         }
-        let fetches = self.url_of(repo_path, value).await?;
-        let (repo, name) = (repo_path.to_string(), value.to_string());
-        let pushes = crate::git::remote::git_remote_push_url(repo, name).await?;
-        Ok((!same_repository_url(&fetches, &pushes, true)).then_some(pushes))
+        let is_all = |a: &String| pushes.iter().all(|b| same_repository_url(a, b, true));
+        let is_mixed = pushes.iter().any(is_own) || !pushes.iter().all(is_all);
+        pushes.first().filter(|_| !is_mixed).map(String::as_str)
     }
 
-    /// Where a push to `value`, a remote's name or a URL, goes; `value` itself unless that is
-    /// elsewhere, since a remote can be known by its name.
-    async fn push_place(&self, repo_path: &str, value: &str) -> AppResult<String> {
-        let elsewhere = self.pushes_elsewhere(repo_path, value).await?;
-        Ok(elsewhere.unwrap_or_else(|| value.to_string()))
+    /// [`Tracking::push_place`] where that isn't `value` itself.
+    fn pushes_elsewhere<'a>(&'a self, value: &'a str) -> Option<&'a str> {
+        self.push_place(value).filter(|place| *place != value)
     }
 
     /// Whether `branch.<name>.pushRemote` only repeats the URL in `.remote`, as gh writes
@@ -360,7 +452,7 @@ impl Tracking {
         self.push_default().is_none()
             && push.len() == 1
             && self.of_branch(name, "remote").last() == push.first()
-            && !self.remotes.iter().any(|r| r == push[0])
+            && self.remote(push[0]).is_none()
     }
 }
 
@@ -400,6 +492,8 @@ struct Candidate {
     open: bool,
     /// None when no branch has the name.
     whose: Option<Whose>,
+    /// What the branch is only another name for ([`stands_for`]).
+    stands_for: Option<String>,
     /// HEAD's branch before its first commit: no ref has the name, yet it is taken.
     unborn: bool,
     /// [`Wanted::tracks_known`], read for `<owner>/<head>` alone.
@@ -419,13 +513,21 @@ struct Candidates {
     prefixed: Option<Candidate>,
 }
 
-/// Every local branch's name. A failed listing is an error, never "no branches".
-async fn local_branches(repo_path: &str) -> AppResult<Vec<String>> {
-    let list = ["for-each-ref", "--format=%(refname)", "refs/heads/"];
-    let out = run_git(Some(repo_path), &list, DEFAULT_TIMEOUT).await?;
-    let listed = out.stdout_lossy();
-    let names = listed.lines().filter_map(|l| l.strip_prefix("refs/heads/"));
-    Ok(names.map(str::to_string).collect())
+/// The branch, or other ref, that `name` is only another name for: a symbolic ref, through
+/// which an update moves or makes that one. git lists no branch for one whose target is
+/// missing. A name no branch can have stands for nothing.
+async fn stands_for(repo_path: &str, name: &str) -> AppResult<Option<String>> {
+    let Ok(full) = qualified_head_ref(name) else {
+        return Ok(None);
+    };
+    let read = ["symbolic-ref", "-q", full.as_str()];
+    let out = run_git_raw(Some(repo_path), &read, DEFAULT_TIMEOUT).await?;
+    if out.code == 1 {
+        return Ok(None);
+    }
+    let target = git_verdict(out)?.stdout_lossy().trim().to_string();
+    let branch = target.strip_prefix("refs/heads/");
+    Ok(Some(branch.unwrap_or(&target).to_string()))
 }
 
 /// Whether git can't keep a new branch `name` beside `head`: a ref is a path, so no branch
@@ -482,53 +584,45 @@ struct Wanted<'a> {
 
 impl Wanted<'_> {
     /// Whether `value`, a remote's name or a URL, is the PR's base repository.
-    async fn is_base(&self, t: &Tracking, value: &str) -> AppResult<bool> {
-        self.is_remotes(t, value, base_remote(self.src)).await
+    fn is_base(&self, t: &Tracking, value: &str) -> bool {
+        self.is_remotes(t, value, base_remote(self.src))
     }
 
     /// Whether `value`, a remote's name or a URL, is the repository of the remote `name`.
-    async fn is_remotes(&self, t: &Tracking, value: &str, name: &str) -> AppResult<bool> {
-        if value == name {
-            return Ok(true);
-        }
-        let theirs = t.url_of(self.repo_path, value).await?;
-        let named = t.url_of(self.repo_path, name).await?;
-        Ok(same_repository_url(&theirs, &named, false))
+    fn is_remotes(&self, t: &Tracking, value: &str, name: &str) -> bool {
+        value == name || same_repository_url(t.url_of(value), t.url_of(name), false)
     }
 
     /// Whether `c`, not proven the PR's, tracks a branch of `origin` or of the PR's base
     /// repository: the user's next push would take the PR's commits there.
-    async fn tracks_known(&self, t: &Tracking, c: &Candidate) -> AppResult<bool> {
+    fn tracks_known(&self, t: &Tracking, c: &Candidate) -> bool {
         if matches!(c.whose, None | Some(Whose::ThisPrs)) {
-            return Ok(false);
+            return false;
         }
         let upstream = t.upstream(&c.settings);
         let Some((remote, _)) = upstream.filter(|(_, merge)| merge_branch(merge).is_some()) else {
-            return Ok(false);
+            return false;
         };
-        Ok(self.is_remotes(t, remote, "origin").await? || self.is_base(t, remote).await?)
+        self.is_remotes(t, remote, "origin") || self.is_base(t, remote)
     }
 
     /// Whether `value`, a remote's name or a URL, is the repository the PR's head is in.
     /// A fork nothing names matches none.
-    async fn is_heads(&self, t: &Tracking, value: &str) -> AppResult<bool> {
+    fn is_heads(&self, t: &Tracking, value: &str) -> bool {
         if !self.src.fork {
-            return self.is_base(t, value).await;
+            return self.is_base(t, value);
         }
         if self.head.is_origin && value == "origin" {
-            return Ok(true);
+            return true;
         }
         let Some(url) = &self.head.url else {
-            return Ok(false);
+            return false;
         };
-        let theirs = t.url_of(self.repo_path, value).await?;
-        if self.head.is_origin {
-            let origin = t.url_of(self.repo_path, "origin").await?;
-            if same_repository_url(&theirs, &origin, true) {
-                return Ok(true);
-            }
+        let theirs = t.url_of(value);
+        if self.head.is_origin && same_repository_url(theirs, t.url_of("origin"), true) {
+            return true;
         }
-        Ok(same_repository_url(&theirs, url, true))
+        same_repository_url(theirs, url, true)
     }
 
     /// Whose the existing branch `name` is, first match first. Where the user pushes it
@@ -536,46 +630,44 @@ impl Wanted<'_> {
     /// the PR's head is somebody else's; the rest proves nothing. With no push remote set,
     /// the branch's own remote counts only where it pushes to another repository. That and
     /// `remote.pushDefault` are every branch's, so they make none upstream's own PR's.
-    async fn whose(&self, t: &Tracking, name: &str) -> AppResult<Whose> {
+    fn whose(&self, t: &Tracking, name: &str) -> Whose {
         if name == self.src.head {
-            let repo = self.repo_path;
             let own_push = t.of_branch(name, "pushremote").pop();
             let place = match (own_push, t.push_default()) {
-                (Some(push), _) => Some(t.push_place(repo, push).await?),
+                (Some(push), _) => t.push_place(push),
                 (None, _) if is_upstreams_own(self.src) => None,
-                (None, Some(default)) => Some(t.push_place(repo, default).await?),
+                (None, Some(default)) => t.push_place(default),
                 (None, None) => match t.of_branch(name, "remote").pop() {
-                    Some(remote) => t.pushes_elsewhere(repo, remote).await?,
+                    Some(remote) => t.pushes_elsewhere(remote),
                     None => None,
                 },
             };
-            if let Some(place) = place {
-                if self.is_heads(t, &place).await? {
-                    return Ok(Whose::ThisPrs);
-                }
+            if place.is_some_and(|place| self.is_heads(t, place)) {
+                return Whose::ThisPrs;
             }
         }
         let Some((remote, merge)) = t.upstream(name) else {
-            return Ok(Whose::Unknown);
+            return Whose::Unknown;
         };
-        if own_pr_ref(self.src).as_deref() == Some(merge) && self.is_base(t, remote).await? {
-            return Ok(Whose::ThisPrs);
+        if own_pr_ref(self.src).as_deref() == Some(merge) && self.is_base(t, remote) {
+            return Whose::ThisPrs;
         }
         if merge.starts_with("refs/pull/") || merge.starts_with("refs/merge-requests/") {
-            return Ok(Whose::Anothers);
+            return Whose::Anothers;
         }
         let branch = merge_branch(merge);
-        if branch == Some(self.src.head.as_str()) && self.is_heads(t, remote).await? {
-            return Ok(Whose::ThisPrs);
+        if branch == Some(self.src.head.as_str()) && self.is_heads(t, remote) {
+            return Whose::ThisPrs;
         }
-        Ok(if branch == Some(name) {
+        if branch == Some(name) {
             Whose::Anothers
         } else {
             Whose::Unknown
-        })
+        }
     }
 
-    /// The local branch `asked` reaches.
+    /// The local branch `asked` reaches. One that is only another name for a ref is never the
+    /// PR's, whatever its own config says.
     async fn candidate(
         &self,
         t: &Tracking,
@@ -596,11 +688,17 @@ impl Wanted<'_> {
             // is in the way of a new one, not this one.
             let unborn = on.filter(|name| !is_listed(name));
             let name = unborn.unwrap_or(&asked).to_string();
+            let stands_for = match unborn {
+                Some(_) => None,
+                None => stands_for(self.repo_path, &name).await?,
+            };
+            let anothers = stands_for.as_ref().map(|_| Whose::Anothers);
             return Ok(Candidate {
                 settings: name.clone(),
                 name,
                 open: unborn.is_some(),
-                whose: unborn.map(|_| Whose::Unknown),
+                whose: unborn.map(|_| Whose::Unknown).or(anothers),
+                stands_for,
                 unborn: unborn.is_some(),
                 tracks_known: false,
             });
@@ -613,9 +711,16 @@ impl Wanted<'_> {
         let reads = settings == asked
             || is_listed(settings)
             || branch_tip_sha(self.repo_path, settings).await?.is_some();
+        let name = if reads { settings } else { listed.as_str() };
+        let stands_for = stands_for(self.repo_path, name).await?;
+        let whose = match stands_for {
+            Some(_) => Whose::Anothers,
+            None => self.whose(t, settings),
+        };
         Ok(Candidate {
-            whose: Some(self.whose(t, settings).await?),
-            name: if reads { settings } else { listed.as_str() }.to_string(),
+            whose: Some(whose),
+            stands_for,
+            name: name.to_string(),
             settings: settings.to_string(),
             open: on.is_some(),
             unborn: false,
@@ -625,7 +730,7 @@ impl Wanted<'_> {
 
     async fn candidates(&self) -> AppResult<Candidates> {
         let tracking = Tracking::read(self.repo_path).await?;
-        let heads = local_branches(self.repo_path).await?;
+        let heads = stored_branch_names(self.repo_path).await?;
         let current = current_branch_name(self.repo_path).await?;
         let head = self.src.head.as_str();
         let owner = self.src.owner.as_deref();
@@ -643,7 +748,7 @@ impl Wanted<'_> {
         let prefixed = match prefixed {
             Some(name) => {
                 let mut found = read(name).await?;
-                found.tracks_known = self.tracks_known(&tracking, &found).await?;
+                found.tracks_known = self.tracks_known(&tracking, &found);
                 Some(found)
             }
             None => None,
@@ -665,7 +770,7 @@ impl Wanted<'_> {
         let what = match t.upstream(&c.settings) {
             Some((remote, merge)) => {
                 let branch = merge_branch(merge).unwrap_or(merge.trim_start_matches("refs/"));
-                let place = if t.remotes.iter().any(|r| r == remote) {
+                let place = if t.remote(remote).is_some() {
                     format!("{remote}/{branch}")
                 } else {
                     format!("{branch} at {}", redact_url_userinfo(remote))
@@ -721,13 +826,17 @@ impl Wanted<'_> {
                 || (is_upstreams_own(src)
                     && on_bare.is_none()
                     && on_prefixed != Some(Whose::ThisPrs)));
-        let taken = match &c.prefixed {
-            _ if takes_bare => &c.bare,
-            None => return Err(self.refusal(t, &c.bare, false)),
-            Some(p) if prefixed_is_undecided => return Err(self.refusal(t, p, true)),
-            Some(p) => p,
-        };
+        let prefixed = c.prefixed.as_ref().filter(|_| !takes_bare);
+        let taken = prefixed.unwrap_or(&c.bare);
         let name = taken.name.as_str();
+        if let Some(target) = &taken.stands_for {
+            return Err(AppError::InvalidArgument(format!(
+                "Your branch {name} is another name for {target}, so this would change {target}. Remove that name, then check out again. Nothing was checked out."
+            )));
+        }
+        if !takes_bare && (prefixed.is_none() || prefixed_is_undecided) {
+            return Err(self.refusal(t, taken, prefixed.is_some()));
+        }
         if taken.unborn {
             return Err(AppError::InvalidArgument(format!(
                 "Your branch {name} has no commits yet, so it isn't this {}'s branch. Rename yours, then check out again. Nothing was checked out.",
@@ -759,32 +868,21 @@ impl Wanted<'_> {
     /// The configured remote a GitHub fork's head branch can be tracked through: one on the
     /// fork's own host before one that only passes as an ssh alias of it, which a mirror
     /// under the same path does too.
-    async fn head_remote(&self) -> AppResult<Option<String>> {
+    fn head_remote<'t>(&self, t: &'t Tracking) -> Option<&'t str> {
         if !(self.src.fork && matches!(self.src.source_ref, SourceRef::PullHead(_))) {
-            return Ok(None);
+            return None;
         }
         if self.head.is_origin {
-            return Ok(Some("origin".to_string()));
+            return Some("origin");
         }
-        let Some(url) = &self.head.url else {
-            return Ok(None);
-        };
-        let repo = self.repo_path.to_string();
-        let mut remotes = Vec::new();
-        for name in crate::git::remote::git_remotes(repo.clone()).await? {
-            if validate_ref_name(&name).is_err() {
-                continue;
-            }
-            let theirs = crate::git::remote::git_remote_url(repo.clone(), name.clone()).await;
-            remotes.extend(theirs.ok().map(|theirs| (name, theirs)));
-        }
+        let url = self.head.url.as_deref()?;
+        let usable = |remote: &&Remote| validate_ref_name(&remote.name).is_ok();
         let found = |host_aliases| {
-            let is_forks = |theirs: &str| same_repository_url(theirs, url, host_aliases);
-            remotes.iter().find(|(_, theirs)| is_forks(theirs))
+            let mut remotes = t.remotes.iter().filter(usable);
+            remotes.find(|remote| same_repository_url(remote.address(), url, host_aliases))
         };
-        Ok(found(false)
-            .or_else(|| found(true))
-            .map(|(name, _)| name.clone()))
+        let remote = found(false).or_else(|| found(true))?;
+        Some(remote.name.as_str())
     }
 }
 
@@ -979,8 +1077,9 @@ struct NewUpstream {
     /// A remote's name, or a fork's URL.
     remote: String,
     merge: String,
-    /// Also written as `pushRemote`: a configured `remote.pushDefault` would otherwise
-    /// send a plain push of a fork's branch there.
+    /// Also written as `pushRemote`: without it a `remote.pushDefault` would take a plain
+    /// push of a fork's branch, and the app's Push could send one that tracks a URL to
+    /// `origin`, as [`LocalBranch::repeats_push_url`] says.
     push: bool,
 }
 
@@ -1025,10 +1124,11 @@ fn plain_upstream(
         }
         _ => (base_remote(src), own_pr_ref(src)),
     };
+    let is_url = head.url.as_deref() == Some(remote);
     Ok(merge.map(|merge| NewUpstream {
         remote: remote.to_string(),
         merge,
-        push: has_push_default,
+        push: has_push_default || (is_url && base_remote(src) != "origin"),
     }))
 }
 
@@ -1120,11 +1220,11 @@ pub(crate) async fn plain_checkout_core(
         head,
     };
     refuse_unusable_name(&src.head)?;
-    let early = wanted.resolve().await?.name;
+    let read = wanted.candidates().await?;
+    let early = wanted.choose(&read, true)?.name;
     refuse_unusable_name(&early)?;
     crate::git::update_marker::refuse_if_branch_updating(state, repo_path, &early).await?;
-    let head_remote = wanted.head_remote().await?;
-    let head_remote = head_remote.as_deref();
+    let head_remote = wanted.head_remote(&read.tracking);
     // The open checkout can itself be a linked worktree, so it takes the same hold and
     // `.git` checks as a target worktree; on a main checkout `.git` is a directory and
     // the check passes. Resolved at entry, while the checkout is still linked.
@@ -1175,16 +1275,30 @@ pub(crate) async fn plain_checkout_core(
             |out, _| async move { Ok(out) },
         );
         let out = created.await?;
-        // A failing post-checkout hook fails a switch that has landed: that branch is
-        // tracked like any other, or a later push could go to `remote.pushDefault`.
-        if out.code != 0 && !is_made(repo_path, &local, &pr_tip).await {
-            return git_verdict(out).map(|_| local);
+        // git can fail with the branch made: a post-checkout hook fails, or somebody holds
+        // `HEAD.lock`. It is tracked like any other, or a later push could go to
+        // `remote.pushDefault`. One that "already exists" was made by somebody else just now.
+        if out.code != 0 {
+            let at = branch_tip_sha(repo_path, &local).await;
+            let is_theirs = out.code == 128 && out.stderr.contains("already exists");
+            if is_theirs || !matches!(at, Ok(Some(at)) if at == pr_tip) {
+                return git_verdict(out).map(|_| local);
+            }
         }
         track_new_branch(repo_path, &local, upstream).await?;
+        let gits = match out.code {
+            0 => String::new(),
+            _ => format!("\n{}", out.full_failure_text()),
+        };
+        // A hook can switch away again, whatever it exits with, or HEAD never got there.
+        if let Some(now) = moved_off(repo_path, &local).await? {
+            return Err(AppError::Command(format!(
+                "Created {local}, but the checkout is on {now}.{gits}"
+            )));
+        }
         if out.code != 0 {
             return Err(AppError::Command(format!(
-                "{local} was checked out, but git reported a problem.\n{}",
-                out.full_failure_text()
+                "{local} was checked out, but git reported a problem.{gits}"
             )));
         }
         return Ok(local);
@@ -1214,8 +1328,8 @@ pub(crate) async fn plain_checkout_core(
         match moved_off(repo_path, &local).await {
             Ok(None) => {}
             Ok(Some(now)) => {
-                return Err(after_switch(&format!(
-                    "The checkout then moved to {now}, so nothing was updated."
+                return Err(AppError::Command(format!(
+                    "Switched to {local}, but the checkout then moved to {now}, so nothing was updated."
                 )))
             }
             Err(e) => return Err(after_switch(&e)),
@@ -1275,27 +1389,12 @@ pub(crate) async fn plain_checkout_core(
     git_verdict(out).map(|_| local)
 }
 
-/// Whether a `git switch -c` that exited non-zero still left HEAD on the new branch `local`
-/// at `tip`. A failed read is a no: git's own error is the answer then.
-async fn is_made(repo_path: &str, local: &str, tip: &str) -> bool {
-    matches!(moved_off(repo_path, local).await, Ok(None))
-        && matches!(branch_tip_sha(repo_path, local).await, Ok(Some(at)) if at == tip)
-}
-
-/// Where HEAD is after a switch to `local`, in words, when it isn't there. A symbolic ref
-/// among the branches, an old name kept for a renamed one, reads as the branch it names.
+/// Where HEAD is after a switch to `local`, in words, when it isn't there.
 async fn moved_off(repo_path: &str, local: &str) -> AppResult<Option<String>> {
-    let Some(now) = current_branch_name(repo_path).await? else {
-        return Ok(Some("a commit without a branch".to_string()));
-    };
-    if now == local {
-        return Ok(None);
-    }
-    let full = qualified_head_ref(local)?;
-    let read = ["symbolic-ref", "-q", full.as_str()];
-    let names = run_git_raw(Some(repo_path), &read, DEFAULT_TIMEOUT).await?;
-    let is_same = names.code == 0 && names.stdout_lossy().trim() == qualified_head_ref(&now)?;
-    Ok((!is_same).then_some(now))
+    Ok(match current_branch_name(repo_path).await? {
+        None => Some("a commit without a branch".to_string()),
+        now => now.filter(|now| now != local),
+    })
 }
 
 /// A checkout's refusal once it has switched to `local`, so "unchanged" no longer holds.
@@ -1682,7 +1781,15 @@ pub(crate) async fn worktree_checkout_core(
         refuse_unlinked(&top, &top).await?;
         track_new_branch(repo_path, &local, same_repo_upstream(src, tracked)?).await?;
     }
-    let entry = SyncEntry::Switched(request_noun(forge));
+    let noun = request_noun(forge);
+    // A post-checkout hook can switch away again: that branch is never fast-forwarded.
+    let now = moved_off(wt, &local).await;
+    if let Some(now) = now.map_err(|e| after_switch_error(&local, noun, &e))? {
+        return Err(AppError::Command(format!(
+            "Switched the worktree to {local}, but it then moved to {now}, so nothing was updated."
+        )));
+    }
+    let entry = SyncEntry::Switched(noun);
     sync_held(repo_path, path, wt, &local, &pr_tip, entry).await
 }
 
@@ -1750,17 +1857,16 @@ pub struct PrCheckoutPlan {
     /// HEAD's branch, one without commits included; None when detached.
     pub current: Option<String>,
     /// The branch the plain checkout would land on; None when it would refuse, and for a
-    /// fork whose owner the page doesn't know.
+    /// head whose owner the page doesn't know, but for one in the same GitLab project.
     pub lands_on: Option<String>,
     /// `current` is `lands_on`: a checkout would leave the user where they are.
     pub checked_out: bool,
     /// `current` is the bare head or `<owner>/<head>`, whoever's it is, in any letter case
     /// where refs can alias.
     pub current_is_named_like_it: bool,
-    /// The branch the worktree checkout would use. It takes a fork's `<owner>/<head>`
-    /// whatever that tracks, so this can name one where `lands_on` is None. It is None for a
-    /// name git or the app can't use, for a fork whose owner the page doesn't know, and where
-    /// upstream's own PR has no branch to take.
+    /// The branch the worktree checkout would use, a fork's `<owner>/<head>` whatever that
+    /// tracks. None for a name git or the app can't use, for want of an owner as `lands_on`
+    /// is, and where upstream's own PR has no branch to take.
     pub worktree_branch: Option<String>,
 }
 
@@ -1835,7 +1941,11 @@ pub async fn pr_checkout_plan(
             worktree_branch,
         }
     };
-    let owner_unknown = src.fork && owner.is_none();
+    // Bitbucket reports a deleted fork's PR as the same repository's, without an owner; GitLab
+    // never names one.
+    let told = head.head_repository_owner.as_deref();
+    let is_told = told.is_some_and(|owner| !owner.trim().is_empty());
+    let owner_unknown = (src.fork && owner.is_none()) || (!is_told && forge != "GitLab");
     let bad_prefix = prefixed
         .as_deref()
         .is_some_and(|p| validate_branch(p).is_err());
@@ -6043,13 +6153,14 @@ mod tests {
             assert_eq!(upstream_of(&fx.clone, "feat").await[2], fx.fork);
         }
 
-        /// What a new branch of a GitHub fork's PR tracks, without and with a
-        /// `remote.pushDefault` that would take its pushes.
+        /// What a new branch of a GitHub fork's PR tracks through either lens, without and with
+        /// a `remote.pushDefault` that would take its pushes. Through `upstream` one that
+        /// tracks an address keeps it for pushes too.
         #[tokio::test]
         async fn a_forks_new_branch_tracks_the_head_or_the_prs_own_ref() {
             const HEAD: &str = "refs/heads/feat";
             const OWN_REF: &str = "refs/pull/7/head";
-            for push_default in [false, true] {
+            for (up, push_default) in [(false, false), (false, true), (true, false), (true, true)] {
                 for (row, edit, merge) in [
                     ("a remote", true, HEAD),
                     ("a remote without the head", true, OWN_REF),
@@ -6058,8 +6169,16 @@ mod tests {
                     ("no remote, no edits", false, OWN_REF),
                     ("no repository", true, OWN_REF),
                 ] {
-                    let label = format!("{row}, remote.pushDefault: {push_default}");
+                    let label = format!("{row}, upstream: {up}, pushDefault: {push_default}");
                     let fx = forge_fixture("wb-new").await;
+                    let (src, base) = if up {
+                        run(&fx.clone, &["remote", "rename", "origin", "upstream"]).await;
+                        let mine = "https://host.invalid/me/repo.git";
+                        run(&fx.clone, &["remote", "add", "origin", mine]).await;
+                        (upstream_pr(true, Some("alice")), "upstream")
+                    } else {
+                        (alices(), "origin")
+                    };
                     if row.starts_with("a remote no ref") {
                         set(&fx.clone, "remote.a[b.url", &fx.fork).await;
                     } else if row.starts_with("a remote") {
@@ -6076,14 +6195,19 @@ mod tests {
                         maintainers_can_edit: edit,
                         ..HeadRepo::default()
                     };
-                    let got = go(&fx, "GitHub", &alices(), &head).await;
+                    let got = go(&fx, "GitHub", &src, &head).await;
                     landed(&fx, got, "alice/feat", &label).await;
                     let remote = match (row, merge) {
                         ("a remote", _) => "alice",
                         (_, HEAD) => fx.fork.as_str(),
-                        _ => "origin",
+                        _ => base,
                     };
-                    let push = if push_default { remote } else { "-" };
+                    let by_address = up && remote == fx.fork;
+                    let push = if push_default || by_address {
+                        remote
+                    } else {
+                        "-"
+                    };
                     assert_eq!(
                         upstream_of(&fx.clone, "alice/feat").await,
                         [remote, merge, push],
@@ -6475,6 +6599,113 @@ mod tests {
                     row: "origin's pushes redirected to the fork",
                     branches: &[("feat", "remote=origin merge=refs/heads/main")],
                     then: &["config url.ALICE.pushInsteadOf ssh://git@github.com/base/repo.git"],
+                    ..GITHUB
+                },
+                State {
+                    row: "origin pushes to two addresses of the fork",
+                    branches: &[("feat", "remote=origin merge=refs/heads/main")],
+                    then: &[
+                        "remote set-url --add --push origin ALICE",
+                        "remote set-url --add --push origin git@github.com:alice/repo.git",
+                    ],
+                    ..GITHUB
+                },
+                State {
+                    row: "origin pushes to the fork and to itself",
+                    branches: &[("feat", "remote=origin merge=refs/heads/main")],
+                    then: &[
+                        "remote set-url --add --push origin ALICE",
+                        "remote set-url --add --push origin ssh://git@github.com/base/repo.git",
+                    ],
+                    lands: prefixed,
+                    ..GITHUB
+                },
+                State {
+                    row: "origin pushes to the fork and to a third repository",
+                    branches: &[("feat", "remote=origin merge=refs/heads/main")],
+                    then: &[
+                        "remote set-url --add --push origin ALICE",
+                        "remote set-url --add --push origin ssh://git@github.com/carol/repo.git",
+                    ],
+                    lands: prefixed,
+                    ..GITHUB
+                },
+                State {
+                    row: "feat is another name for main, though its config is gh's",
+                    then: &[
+                        "symbolic-ref refs/heads/feat refs/heads/main",
+                        "config branch.feat.remote ALICE",
+                        "config branch.feat.merge refs/heads/feat",
+                    ],
+                    lands: prefixed,
+                    ..GITHUB
+                },
+                State {
+                    row: "alice/feat is another name for main",
+                    then: &["symbolic-ref refs/heads/alice/feat refs/heads/main"],
+                    lands: None,
+                    ..GITHUB
+                },
+                State {
+                    row: "alice/feat is another name for main, beside gh's",
+                    branches: &[("feat", OLD_URL)],
+                    then: &["symbolic-ref refs/heads/alice/feat refs/heads/main"],
+                    ..GITHUB
+                },
+                State {
+                    row: "GitLab, feat is another name for main",
+                    host: "gitlab.com",
+                    fork: None,
+                    then: &["symbolic-ref refs/heads/feat refs/heads/main"],
+                    lands: None,
+                    ..GITHUB
+                },
+                State {
+                    row: "upstream's own, feat is another name for main",
+                    then: &["symbolic-ref refs/heads/feat refs/heads/main"],
+                    lands: Some("base/feat"),
+                    ..UPSTREAM
+                },
+                State {
+                    row: "feat is another name for a missing branch",
+                    then: &["symbolic-ref refs/heads/feat refs/heads/gone"],
+                    lands: prefixed,
+                    ..GITHUB
+                },
+                State {
+                    row: "alice/feat is another name for a missing branch",
+                    then: &["symbolic-ref refs/heads/alice/feat refs/heads/gone"],
+                    lands: None,
+                    ..GITHUB
+                },
+                State {
+                    row: "upstream's own, feat is another name for a missing branch",
+                    then: &["symbolic-ref refs/heads/feat refs/heads/gone"],
+                    lands: Some("base/feat"),
+                    ..UPSTREAM
+                },
+                State {
+                    row: "the user's own in another case, beside a leftover push remote",
+                    branches: &[("Alice/feat", "remote=origin merge=refs/heads/Alice/feat")],
+                    then: &["config branch.alice/feat.pushRemote origin"],
+                    folds: Some("alice/feat"),
+                    lands: None,
+                    ..GITHUB
+                },
+                State {
+                    row: "the user's own in another case, beside a leftover setting",
+                    branches: &[("Alice/feat", "remote=origin merge=refs/heads/Alice/feat")],
+                    then: &["config branch.alice/feat.rebase true"],
+                    folds: Some("alice/feat"),
+                    lands: None,
+                    ..GITHUB
+                },
+                State {
+                    row: "the user's own in another case, packed, beside a leftover setting",
+                    branches: &[("Alice/feat", "remote=origin merge=refs/heads/Alice/feat")],
+                    then: &["config branch.alice/feat.rebase true", "pack-refs --all"],
+                    folds: Some("alice/feat"),
+                    lands: None,
                     ..GITHUB
                 },
                 State {
@@ -6878,6 +7109,8 @@ mod tests {
                 assert_eq!(before.checked_out, s.lands == Some(open.as_str()), "{row}");
                 assert_eq!(before.current.as_deref(), Some(open.as_str()), "{row}");
                 let refs = every_ref(&fx.clone).await;
+                let main = rev(&fx.clone, "refs/heads/main").await;
+                let had = stored_branch_names(&fx.clone).await.unwrap();
                 let got = go(&fx, forge, &src, &head).await;
                 let Some(lands) = s.lands else {
                     let err = got.unwrap_err().to_string();
@@ -6887,10 +7120,19 @@ mod tests {
                     continue;
                 };
                 landed(&fx, got, lands, row).await;
+                if lands != "main" {
+                    assert_eq!(rev(&fx.clone, "refs/heads/main").await, main, "{row}");
+                }
                 let is_landed = |name: &str| match s.folds {
                     Some(_) => eq_ignoring_case(name, lands),
                     None => name == lands,
                 };
+                for name in stored_branch_names(&fx.clone).await.unwrap() {
+                    assert!(
+                        had.contains(&name) || is_landed(&name),
+                        "{row}: made {name}"
+                    );
+                }
                 for (name, _) in s.branches.iter().filter(|(name, _)| !is_landed(name)) {
                     let kept = rev(&fx.clone, &qualified_head_ref(name).unwrap()).await;
                     assert_eq!(
@@ -6943,6 +7185,39 @@ mod tests {
                     ..want
                 };
                 assert_eq!(plan(&fx, None, head).await.unwrap(), want, "{host}");
+            }
+        }
+
+        /// Bitbucket sends a deleted fork's PR as the same repository's, and only without an
+        /// owner. GitLab names no owner for any head, so its bare name stands without one.
+        #[tokio::test]
+        async fn a_head_in_the_same_repository_needs_an_owner_but_on_gitlab() {
+            for (host, owner, named) in [
+                ("bitbucket.org", None, false),
+                ("bitbucket.org", Some(" "), false),
+                ("bitbucket.org", Some("base"), true),
+                ("github.com", None, false),
+                ("github.com", Some("base"), true),
+                ("gitlab.com", None, true),
+            ] {
+                let fx = forge_fixture("wb-plan-no-owner").await;
+                hosted(&fx, host, None).await;
+                branch_with(&fx.clone, "feat", &tracks("origin", "refs/heads/feat")).await;
+                run(&fx.clone, &["switch", "-q", "feat"]).await;
+                let head = PlanHead {
+                    head_repository_owner: owner.map(str::to_string),
+                    ..page(&gh("feat", false, true, None))
+                };
+                let feat = named.then(|| "feat".to_string());
+                let want = PrCheckoutPlan {
+                    current: Some("feat".into()),
+                    lands_on: feat.clone(),
+                    checked_out: named,
+                    current_is_named_like_it: true,
+                    worktree_branch: feat,
+                };
+                let got = plan(&fx, None, head).await.unwrap();
+                assert_eq!(got, want, "{host} {owner:?}");
             }
         }
 
@@ -7061,11 +7336,14 @@ mod tests {
             assert!(!spawned.is_empty());
             let reads = [
                 "remote",
+                "remote -v",
                 "remote get-url ",
                 "config -z --list",
                 "for-each-ref ",
                 "show-ref --verify ",
                 "symbolic-ref -q HEAD",
+                "symbolic-ref -q refs/heads/feat",
+                "symbolic-ref -q refs/heads/base/feat",
             ];
             let others: Vec<_> = spawned
                 .iter()
@@ -7390,7 +7668,7 @@ mod tests {
                     head: &head,
                 };
                 let t = Tracking::read(&fx.clone).await.unwrap();
-                assert_eq!(wanted.whose(&t, "feat").await.unwrap(), want, "{row}");
+                assert_eq!(wanted.whose(&t, "feat"), want, "{row}");
             }
         }
 
@@ -7452,7 +7730,7 @@ mod tests {
                     head: &head,
                 };
                 let t = Tracking::read(&fx.clone).await.unwrap();
-                assert_eq!(wanted.whose(&t, "feat").await.unwrap(), want, "{row}");
+                assert_eq!(wanted.whose(&t, "feat"), want, "{row}");
             }
         }
 
@@ -7482,8 +7760,8 @@ mod tests {
                     src: &src,
                     head: &head,
                 };
-                let got = wanted.head_remote().await.unwrap();
-                assert_eq!(got.as_deref(), want, "{remotes:?}");
+                let t = Tracking::read(&fx.clone).await.unwrap();
+                assert_eq!(wanted.head_remote(&t), want, "{remotes:?}");
             }
         }
 
@@ -7559,9 +7837,9 @@ mod tests {
             }
         }
 
-        /// The spelling with config wins, the asked one first and one that is neither asked for
-        /// nor listed last; without any, the one HEAD has. Another branch's keys say nothing, a
-        /// dotted name's included.
+        /// The spelling with a whole upstream wins, then one with any key that says where it
+        /// belongs, the asked one first and one that is neither asked for nor listed last; else
+        /// the one HEAD has. Another branch's keys say nothing, a dotted name's included.
         #[test]
         fn a_branch_goes_by_the_spelling_with_config_then_by_heads() {
             let (asked, listed) = ("feature/foo", "Feature/foo");
@@ -7569,8 +7847,55 @@ mod tests {
                 (None, &["core.bare"][..], listed),
                 (Some(asked), &["core.bare"], asked),
                 (Some(listed), &["core.bare"], listed),
-                (None, &["branch.feature/foo.rebase"], asked),
-                (Some(listed), &["branch.feature/foo.rebase"], asked),
+                (None, &["branch.feature/foo.remote"], asked),
+                (Some(listed), &["branch.feature/foo.pushremote"], asked),
+                // A key that says nothing of where the branch belongs can be a leftover.
+                (None, &["branch.feature/foo.rebase"], listed),
+                (Some(asked), &["branch.Feature/foo.rebase"], asked),
+                (
+                    None,
+                    &["branch.feature/foo.rebase", "branch.Feature/foo.merge"],
+                    listed,
+                ),
+                (
+                    None,
+                    &["branch.feature/foo.rebase", "branch.FEATURE/foo.merge"],
+                    "FEATURE/foo",
+                ),
+                // A whole upstream goes before part of one, or a push remote, of any spelling.
+                (
+                    Some(asked),
+                    &[
+                        "branch.feature/foo.pushremote",
+                        "branch.Feature/foo.remote",
+                        "branch.Feature/foo.merge",
+                    ],
+                    listed,
+                ),
+                (
+                    None,
+                    &[
+                        "branch.feature/foo.merge",
+                        "branch.Feature/foo.remote",
+                        "branch.Feature/foo.merge",
+                    ],
+                    listed,
+                ),
+                (
+                    None,
+                    &[
+                        "branch.feature/foo.pushremote",
+                        "branch.Feature/foo.merge",
+                        "branch.FEATURE/foo.remote",
+                        "branch.FEATURE/foo.merge",
+                    ],
+                    "FEATURE/foo",
+                ),
+                (
+                    None,
+                    &["branch.Feature/foo.merge", "branch.feature/foo.pushremote"],
+                    asked,
+                ),
                 (None, &["branch.Feature/foo.merge"], listed),
                 (Some(asked), &["branch.Feature/foo.merge"], listed),
                 (
@@ -7795,22 +8120,222 @@ mod tests {
                 assert_eq!(heads(&fx.clone).await, before, "{row}: {err}");
                 assert_eq!(
                     err.to_string(),
-                    format!("Switched to feat, but couldn't fast-forward it to the pull request.\nThe checkout then moved to {now}, so nothing was updated."),
+                    format!("Switched to feat, but the checkout then moved to {now}, so nothing was updated."),
                     "{row}"
                 );
                 let main = rev(&fx.clone, "refs/heads/main").await;
                 assert_eq!(rev(&fx.clone, "HEAD").await, main, "{row}");
             }
+        }
 
-            // HEAD reads as the branch that an old name stands for: nothing moved away.
-            let fx = forge_fixture("wb-old-name").await;
-            branch_with(&fx.clone, "renamed", &[]).await;
-            let stands_for = ["symbolic-ref", "refs/heads/feat", "refs/heads/renamed"];
-            run(&fx.clone, &stands_for).await;
-            let src = gl("feat", false, None);
-            let got = go(&fx, "GitLab", &src, &HeadRepo::default()).await;
-            assert_eq!(got.unwrap(), "feat");
-            assert_eq!(rev(&fx.clone, "refs/heads/renamed").await, fx.tip);
+        /// A hook that switches away from the branch the checkout just made: the user is told
+        /// where they are, and the branch still tracks what a later push needs.
+        #[tokio::test]
+        async fn a_hook_that_leaves_a_new_branch_is_said_whatever_it_exits_with() {
+            for (code, away, now) in [
+                (0, "main", "main"),
+                (0, "--detach main", "a commit without a branch"),
+                (1, "main", "main"),
+            ] {
+                let row = format!("exit {code}, {away}");
+                let fx = forge_fixture("wb-hook-left").await;
+                let hook = std::path::Path::new(&fx.clone).join(".git/hooks/post-checkout");
+                std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+                let body = format!(
+                    "#!/bin/sh\nif [ \"$(git symbolic-ref -q --short HEAD)\" = alice/feat ]; then git switch -q {away}; echo no install >&2; exit {code}; fi\nexit 0\n"
+                );
+                crate::test_exec::write_executable(&hook, &body);
+                let main = rev(&fx.clone, "refs/heads/main").await;
+                let head = HeadRepo {
+                    maintainers_can_edit: true,
+                    ..fork_at(&fx.fork)
+                };
+                let err = go(&fx, "GitHub", &alices(), &head).await.unwrap_err();
+                let text = err.to_string();
+                let (first, gits) = text.split_once('\n').unwrap_or((&text, ""));
+                let want = format!("Created alice/feat, but the checkout is on {now}.");
+                assert_eq!(first, want, "{row}: {text}");
+                assert_eq!(gits.contains("no install"), code != 0, "{row}: {text}");
+                assert_eq!(gits.is_empty(), code == 0, "{row}: {text}");
+                assert_eq!(rev(&fx.clone, "HEAD").await, main, "{row}");
+                assert_eq!(rev(&fx.clone, "refs/heads/main").await, main, "{row}");
+                let made = rev(&fx.clone, "refs/heads/alice/feat").await;
+                assert_eq!(made, fx.tip, "{row}");
+                assert_eq!(
+                    upstream_of(&fx.clone, "alice/feat").await,
+                    [&fx.fork, "refs/heads/feat", "-"],
+                    "{row}"
+                );
+            }
+        }
+
+        /// git makes the branch before it moves HEAD, so a `HEAD.lock` somebody holds leaves the
+        /// branch behind: it is the checkout's own, and tracks what a later push needs.
+        #[tokio::test]
+        async fn a_new_branch_head_cant_move_to_is_tracked_and_said() {
+            let fx = forge_fixture("wb-head-lock").await;
+            let lock = std::path::Path::new(&fx.clone).join(".git/HEAD.lock");
+            let log = {
+                let lock = lock.clone();
+                std::sync::Arc::new(move |args: &[&str]| {
+                    if let ["switch", "-c", ..] = args {
+                        std::fs::write(&lock, "").unwrap();
+                    }
+                })
+            };
+            let head = HeadRepo {
+                maintainers_can_edit: true,
+                ..fork_at(&fx.fork)
+            };
+            let src = alices();
+            let checkout = go(&fx, "GitHub", &src, &head);
+            let got = crate::git::runner::GIT_SPAWN_LOG.scope(log, checkout).await;
+            std::fs::remove_file(&lock).unwrap();
+            let text = got.unwrap_err().to_string();
+            let (first, gits) = text.split_once('\n').unwrap_or((&text, ""));
+            assert_eq!(
+                first, "Created alice/feat, but the checkout is on main.",
+                "{text}"
+            );
+            assert!(gits.contains("HEAD.lock"), "{text}");
+            assert_eq!(on_branch(&fx.clone).await, "main");
+            assert_eq!(rev(&fx.clone, "refs/heads/alice/feat").await, fx.tip);
+            assert_eq!(
+                upstream_of(&fx.clone, "alice/feat").await,
+                [&fx.fork, "refs/heads/feat", "-"]
+            );
+            let got = go(&fx, "GitHub", &src, &head).await;
+            landed(&fx, got, "alice/feat", "again").await;
+        }
+
+        /// A hook that switches a linked worktree back to its own branch: that one is never
+        /// fast-forwarded to the PR, and a branch the checkout made is tracked all the same.
+        #[tokio::test]
+        async fn a_hook_that_switches_a_worktree_back_stops_the_fast_forward() {
+            for is_new in [true, false] {
+                let row = if is_new { "new" } else { "existing" };
+                let fx = forge_fixture("wb-hook-wt").await;
+                let main = rev(&fx.clone, "refs/heads/main").await;
+                if !is_new {
+                    branch_with(&fx.clone, "feat", &tracks("origin", "refs/heads/feat")).await;
+                }
+                let path = beside(&fx, "wt");
+                let add = ["worktree", "add", "-q", "-b", "topic", &path, "main"];
+                run(&fx.clone, &add).await;
+                let hook = std::path::Path::new(&fx.clone).join(".git/hooks/post-checkout");
+                std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+                let body = "#!/bin/sh\nif [ \"$(git symbolic-ref -q --short HEAD)\" = feat ]; then git switch -q topic; fi\nexit 0\n";
+                crate::test_exec::write_executable(&hook, body);
+                let got = wt(&fx, "GitLab", &gl("feat", false, None), &path, None).await;
+                assert_eq!(
+                    got.unwrap_err().to_string(),
+                    "Switched the worktree to feat, but it then moved to topic, so nothing was updated.",
+                    "{row}"
+                );
+                assert_eq!(on_branch(&path).await, "topic", "{row}");
+                assert_eq!(rev(&fx.clone, "refs/heads/topic").await, main, "{row}");
+                let feat = if is_new { &fx.tip } else { &main };
+                assert_eq!(rev(&fx.clone, "refs/heads/feat").await, *feat, "{row}");
+                assert_eq!(
+                    upstream_of(&fx.clone, "feat").await,
+                    ["origin", "refs/heads/feat", "-"],
+                    "{row}"
+                );
+            }
+        }
+
+        /// A branch somebody makes as the checkout is about to is not the checkout's own, even
+        /// at the PR's commit: git refuses, and that branch gets no settings.
+        #[tokio::test]
+        async fn a_branch_made_just_before_the_checkouts_own_is_not_configured() {
+            let fx = forge_fixture("wb-just-made").await;
+            let file = std::path::Path::new(&fx.clone).join(".git/refs/heads/alice/feat");
+            let log = std::sync::Arc::new(move |args: &[&str]| {
+                if let ["switch", "-c", _, tip] = args {
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(&file, format!("{tip}\n")).unwrap();
+                }
+            });
+            let (src, head) = (alices(), fork_at(&fx.fork));
+            let checkout = go(&fx, "GitHub", &src, &head);
+            let got = crate::git::runner::GIT_SPAWN_LOG.scope(log, checkout).await;
+            git_refusal(got.unwrap_err(), "already exists");
+            assert_eq!(on_branch(&fx.clone).await, "main");
+            assert_eq!(rev(&fx.clone, "refs/heads/alice/feat").await, fx.tip);
+            assert_eq!(upstream_of(&fx.clone, "alice/feat").await, ["-", "-", "-"]);
+        }
+
+        /// The branch a symbolic one stands for never moves, and the refusal names both.
+        #[tokio::test]
+        async fn a_branch_that_is_another_name_for_one_is_refused_before_any_write() {
+            for (row, forge, src, name, to, target) in [
+                (
+                    "a merge request's only name",
+                    "GitLab",
+                    gl("feat", false, None),
+                    "feat",
+                    "refs/heads/main",
+                    "main",
+                ),
+                (
+                    "a fork's own name",
+                    "GitHub",
+                    alices(),
+                    "alice/feat",
+                    "refs/heads/main",
+                    "main",
+                ),
+                (
+                    "an ownerless fork's",
+                    "GitHub",
+                    gh("feat", true, false, None),
+                    "feat",
+                    "refs/heads/main",
+                    "main",
+                ),
+                (
+                    "a merge request's only name, for a missing branch",
+                    "GitLab",
+                    gl("feat", false, None),
+                    "feat",
+                    "refs/heads/gone",
+                    "gone",
+                ),
+                (
+                    "a fork's own name, for a missing branch",
+                    "GitHub",
+                    alices(),
+                    "alice/feat",
+                    "refs/heads/gone",
+                    "gone",
+                ),
+                (
+                    "for a tag",
+                    "GitHub",
+                    alices(),
+                    "alice/feat",
+                    "refs/tags/v1",
+                    "refs/tags/v1",
+                ),
+            ] {
+                let fx = forge_fixture("wb-symbolic").await;
+                run(&fx.clone, &["tag", "v1"]).await;
+                let full = qualified_head_ref(name).unwrap();
+                run(&fx.clone, &["symbolic-ref", &full, to]).await;
+                // Its config says that it is this PR's.
+                for (key, value) in tracks(&fx.fork, "refs/heads/feat") {
+                    set(&fx.clone, &format!("branch.{name}.{key}"), value).await;
+                }
+                let before = every_ref(&fx.clone).await;
+                let err = go(&fx, forge, &src, &fork_at(&fx.fork)).await.unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    format!("invalid argument: Your branch {name} is another name for {target}, so this would change {target}. Remove that name, then check out again. Nothing was checked out."),
+                    "{row}"
+                );
+                assert_eq!(every_ref(&fx.clone).await, before, "{row}");
+                assert_eq!(on_branch(&fx.clone).await, "main", "{row}");
+            }
         }
 
         /// git fails a switch whose post-checkout hook fails, though it has landed.
@@ -7862,22 +8387,13 @@ mod tests {
             let tail = "alice/feat was checked out without upstream tracking — set the upstream on alice/feat to finish.";
             assert!(err.ends_with(tail), "{err}");
 
-            // A hook that also leaves the new branch, or moves it, keeps git's own error.
-            for leaves in ["git switch -q main", "git reset -q --hard main"] {
-                let body = format!(
-                    "#!/bin/sh\nif [ \"$(git symbolic-ref -q --short HEAD)\" = alice/feat ]; then {leaves}; fi\nexit 1\n"
-                );
-                let fx = hooked("wb-hook-leaves", &body).await;
-                let err = go(&fx, "GitHub", &alices(), &editable(&fx))
-                    .await
-                    .unwrap_err();
-                assert!(matches!(err, AppError::Git { .. }), "{leaves}: {err:?}");
-                assert_eq!(
-                    upstream_of(&fx.clone, "alice/feat").await,
-                    ["-", "-", "-"],
-                    "{leaves}"
-                );
-            }
+            // A hook that also moves the new branch keeps git's own error.
+            let moves = "#!/bin/sh\nif [ \"$(git symbolic-ref -q --short HEAD)\" = alice/feat ]; then git reset -q --hard main; fi\nexit 1\n";
+            let fx = hooked("wb-hook-moves", moves).await;
+            let got = go(&fx, "GitHub", &alices(), &editable(&fx)).await;
+            let err = got.unwrap_err();
+            assert!(matches!(err, AppError::Git { .. }), "{err:?}");
+            assert_eq!(upstream_of(&fx.clone, "alice/feat").await, ["-", "-", "-"]);
 
             let fx = hooked("wb-hook-old", FAILS).await;
             branch_with(&fx.clone, "feat", &tracks(&fx.fork, "refs/heads/feat")).await;
@@ -8371,9 +8887,13 @@ mod tests {
                     unknown,
                 ),
             ];
+            let mut t = Tracking {
+                config: vec![],
+                remotes: read_remotes(repo).await.unwrap(),
+            };
             let mut wrong = Vec::new();
             for (src, head, name, keys, want) in rows {
-                let config = keys
+                t.config = keys
                     .split_whitespace()
                     .map(|pair| pair.split_once('=').unwrap())
                     .map(|(key, value)| match key {
@@ -8381,17 +8901,13 @@ mod tests {
                         _ => (format!("branch.{name}.{key}"), value.to_string()),
                     })
                     .collect();
-                let t = Tracking {
-                    config,
-                    remotes: ["origin", "fork", "mirror"].map(String::from).to_vec(),
-                };
                 let wanted = Wanted {
                     repo_path: repo,
                     noun: "pull request",
                     src,
                     head,
                 };
-                let got = wanted.whose(&t, name).await.unwrap();
+                let got = wanted.whose(&t, name);
                 if got != *want {
                     wrong.push(format!("{name} [{keys}]: {got:?}, not {want:?}"));
                 }
@@ -8501,34 +9017,205 @@ mod tests {
             }
         }
 
+        /// The remote `name` at `url`, which it pushes to as well.
+        fn at(name: &str, url: &str) -> Remote {
+            Remote {
+                name: name.into(),
+                fetch: Some(url.into()),
+                pushes: vec![url.into()],
+            }
+        }
+
         /// An `origin` with upstream's path on an ssh alias proves nothing for upstream's own
         /// PR, whose compare takes no alias.
-        #[tokio::test]
-        async fn an_ssh_origin_with_upstreams_path_is_not_upstream() {
-            const REPO: &str = "gd-no-such-repository-for-the-ssh-origin";
+        #[test]
+        fn an_ssh_origin_with_upstreams_path_is_not_upstream() {
             let src = upstream_pr(false, Some("base"));
             let head = HeadRepo::default();
             let wanted = Wanted {
-                repo_path: REPO,
+                repo_path: "",
                 noun: "pull request",
                 src: &src,
                 head: &head,
-            };
-            let t = Tracking {
-                config: vec![
-                    ("branch.feat.remote".into(), "origin".into()),
-                    ("branch.feat.merge".into(), "refs/heads/feat".into()),
-                ],
-                remotes: vec!["origin".into(), "upstream".into()],
             };
             for (origin, want) in [
                 ("git@github.com-work:base/repo.git", Whose::Anothers),
                 (LENS, Whose::ThisPrs),
             ] {
-                crate::git::remote::cache_stale_remote_url(REPO, "origin", origin);
-                let upstream = "https://github.com/base/repo";
-                crate::git::remote::cache_stale_remote_url(REPO, "upstream", upstream);
-                assert_eq!(wanted.whose(&t, "feat").await.unwrap(), want, "{origin}");
+                let t = Tracking {
+                    config: vec![
+                        ("branch.feat.remote".into(), "origin".into()),
+                        ("branch.feat.merge".into(), "refs/heads/feat".into()),
+                    ],
+                    remotes: vec![
+                        at("origin", origin),
+                        at("upstream", "https://github.com/base/repo"),
+                    ],
+                };
+                assert_eq!(wanted.whose(&t, "feat"), want, "{origin}");
+            }
+        }
+
+        /// git's own listing: several push addresses, a partial clone, an address with the
+        /// kinds' words in it, and remotes without one.
+        #[test]
+        fn a_listing_of_remotes_is_read_whole_or_refused() {
+            let listing = "alice\thttps://github.com/alice/r.git (fetch)
+alice\thttps://github.com/me/r.git (push)
+alice\tgit@github.com:alice/r.git (push)
+nourl\t
+part\thttps://p.invalid/x.git (fetch) [blob:none]
+part\thttps://p.invalid/x.git (push)
+ponly\t
+ponly\thttps://p.invalid/y.git (push)
+sp\tC:/a b/c (fetch) [x] (fetch)
+sp\tC:/a b/c (push) x.git (push)
+";
+            let remote = |name: &str, fetch: Option<&str>, pushes: &[&str]| Remote {
+                name: name.into(),
+                fetch: fetch.map(str::to_string),
+                pushes: pushes.iter().map(|at| at.to_string()).collect(),
+            };
+            let part = "https://p.invalid/x.git";
+            let want = [
+                remote(
+                    "alice",
+                    Some("https://github.com/alice/r.git"),
+                    &["https://github.com/me/r.git", "git@github.com:alice/r.git"],
+                ),
+                remote("nourl", None, &[]),
+                remote("part", Some(part), &[part]),
+                remote("ponly", None, &["https://p.invalid/y.git"]),
+                remote(
+                    "sp",
+                    Some("C:/a b/c (fetch) [x]"),
+                    &["C:/a b/c (push) x.git"],
+                ),
+            ];
+            let got = parse_remotes(listing).unwrap();
+            assert_eq!(got, want);
+            assert_eq!(got[1].address(), "nourl");
+            assert_eq!(parse_remotes("").unwrap(), []);
+            for line in [
+                "https://u:secret@h.invalid/r (fetch)",
+                "alice\thttps://u:secret@h.invalid/r",
+                "alice\thttps://u:secret@h.invalid/r (pull)",
+                "alice\thttps://u:secret@h.invalid/r (push) [blob:none]",
+            ] {
+                let err = parse_remotes(&format!("{listing}{line}\n")).unwrap_err();
+                assert!(!err.to_string().contains("secret"), "{err}");
+            }
+        }
+
+        /// A remote's pushes name a place only where all of them go to one repository.
+        #[test]
+        fn a_push_of_several_addresses_names_one_repository_or_nothing() {
+            let base = "https://github.com/base/r";
+            let alice = "https://github.com/alice/r";
+            for (pushes, want) in [
+                (&[][..], Some("fork")),
+                (&[base], Some("fork")),
+                (&["git@github.com:base/r.git", base], Some("fork")),
+                (&[alice], Some(alice)),
+                (&[alice, "git@github.com:alice/r.git"], Some(alice)),
+                (&[alice, base], None),
+                (&[base, alice], None),
+                (&[alice, "https://github.com/carol/r"], None),
+                // The first can be either host's alias, but the second is another forge.
+                (&["git@work:base/r", "https://gitlab.com/base/r"], None),
+            ] {
+                let mut remote = at("fork", base);
+                remote.pushes = pushes.iter().map(|at| at.to_string()).collect();
+                let t = Tracking {
+                    config: vec![],
+                    remotes: vec![remote],
+                };
+                assert_eq!(t.push_place("fork"), want, "{pushes:?}");
+                let elsewhere = want.filter(|place| *place != "fork");
+                assert_eq!(t.pushes_elsewhere("fork"), elsewhere, "{pushes:?}");
+                assert_eq!(t.push_place(alice), Some(alice));
+                assert_eq!(t.pushes_elsewhere(alice), None);
+            }
+        }
+
+        /// The parser's lines are what this git prints.
+        #[tokio::test]
+        async fn remotes_are_read_with_every_push_address_and_rewrite() {
+            let fx = forge_fixture("wb-remotes").await;
+            run(&fx.clone, &["remote", "remove", "origin"]).await;
+            for (key, value) in [
+                ("remote.alice.url", "https://h.invalid/alice/r.git"),
+                ("remote.alice.pushurl", "ssh://h.invalid/a b (push) c"),
+                ("remote.alice.pushurl", "https://h.invalid/me/r.git"),
+                ("remote.nourl.prune", "true"),
+                ("remote.part.url", "short:alice/r"),
+                ("remote.part.partialclonefilter", "blob:none"),
+                ("url.https://h.invalid/.insteadOf", "short:"),
+                ("url.git@h.invalid:.pushInsteadOf", "short:"),
+            ] {
+                run(&fx.clone, &["config", "--add", key, value]).await;
+            }
+            let mut got = read_remotes(&fx.clone).await.unwrap();
+            // git doesn't say in which order it lists one remote's push addresses.
+            got[0].pushes.sort_unstable();
+            let remote = |name: &str, fetch: Option<&str>, pushes: &[&str]| Remote {
+                name: name.into(),
+                fetch: fetch.map(str::to_string),
+                pushes: pushes.iter().map(|at| at.to_string()).collect(),
+            };
+            let alice = "https://h.invalid/alice/r.git";
+            let want = [
+                remote(
+                    "alice",
+                    Some(alice),
+                    &["https://h.invalid/me/r.git", "ssh://h.invalid/a b (push) c"],
+                ),
+                remote("nourl", None, &[]),
+                remote(
+                    "part",
+                    Some("https://h.invalid/alice/r"),
+                    &["git@h.invalid:alice/r"],
+                ),
+            ];
+            assert_eq!(got, want);
+            let shown = ["remote", "get-url", "nourl"];
+            assert_eq!(run(&fx.clone, &shown).await.trim(), got[1].address());
+        }
+
+        /// The addresses are read anew: neither the plan nor the checkout acts on one that the
+        /// app's own cache still holds from before a `git remote set-url`.
+        #[tokio::test]
+        async fn an_address_changed_since_the_last_plan_is_followed() {
+            const HOST: &str = "github.com";
+            for (row, lens, owner, remote, was, lands) in [
+                ("the fork's", None, "alice", "alice", "alice", "alice/feat"),
+                ("own", Some("upstream"), "me", "origin", "me", "me/feat"),
+            ] {
+                let fx = forge_fixture("wb-moved-url").await;
+                hosted(&fx, HOST, lens).await;
+                let was = address(HOST, was);
+                if remote == "alice" {
+                    run(&fx.clone, &["remote", "add", remote, &was]).await;
+                }
+                branch_with(&fx.clone, "feat", &tracks(remote, "refs/heads/feat")).await;
+                let before = kept(&fx.clone, "feat").await;
+                let from = FetchFrom::Remote(base_of(lens));
+                let ours = SourceRef::PullHead(7);
+                let src = source("feat", true, false, Some(owner), from, ours);
+                let got = plan(&fx, lens, page(&src)).await.unwrap();
+                assert_eq!(got.lands_on.as_deref(), Some("feat"), "{row}");
+
+                let now = address(HOST, "carol");
+                run(&fx.clone, &["remote", "set-url", remote, &now]).await;
+                crate::git::remote::cache_stale_remote_url(&fx.clone, remote, &was);
+                let got = plan(&fx, lens, page(&src)).await.unwrap();
+                assert_eq!(got.lands_on.as_deref(), Some(lands), "{row}");
+                let slug = format!("{owner}/repo");
+                let unnamed = |_| std::future::ready(None);
+                let head = fork_repo(&fx.clone, Some(&slug), base_of(lens), unnamed).await;
+                let got = go(&fx, "GitHub", &src, &head.unwrap()).await;
+                landed(&fx, got, lands, row).await;
+                assert_eq!(kept(&fx.clone, "feat").await, before, "{row}");
             }
         }
 

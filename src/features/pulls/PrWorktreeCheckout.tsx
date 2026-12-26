@@ -454,6 +454,8 @@ export function PrWorktreeCheckout({
     setPopoverOpen(true);
   }
 
+  const latestOpenPopover = useLatestRef(openPopover);
+
   useImperativeHandle(ref, () => ({
     openFromPalette: () => openPopover("palette"),
   }));
@@ -465,7 +467,9 @@ export function PrWorktreeCheckout({
     // return would steal the folder field's initial focus.
     await menuClose.waitClosed();
     if (!stillOn(at)) return;
-    openPopover("menu");
+    // The latest render's: the plan can move during the wait, and the popover
+    // latches the worktree it opens with.
+    latestOpenPopover.current("menu");
   }
 
   async function browse() {
