@@ -8,6 +8,7 @@ import { useRepoIdentity } from "@/lib/git/queries";
 import { peekRepoIdentity } from "@/lib/git/repo-identity";
 import { useMutation } from "@/lib/started-mutation";
 import { toastComposedError } from "@/lib/toast";
+import { isUnread, rereadWhileUnread } from "@/lib/unread-store";
 import {
   type CommitOptionName,
   type CommitOptions,
@@ -32,10 +33,11 @@ const PENDING: CommitOptionsRead = { status: "pending", options: null };
 const FAILED: CommitOptionsRead = { status: "failed", options: null };
 
 /** A repository's remembered options. `failed` means there are no values to show:
- *  an identity that can't be resolved, or a store no read has got through. A failed
- *  re-read keeps the last known values, or a passing error would turn a sign-off
- *  off with nothing pressed. `retry` reads again after either failure and does
- *  nothing otherwise. */
+ *  an identity that can't be resolved, or a store no read has got through. The store is
+ *  read again by itself until it answers and stays `failed` meanwhile, since `pending`
+ *  would hold Commit for each try. A failed re-read keeps the last known values, or a
+ *  passing error would turn a sign-off off with nothing pressed. `retry` reads again at
+ *  once after either failure and does nothing otherwise. */
 export function useCommitOptions(repo: string): {
   read: CommitOptionsRead;
   retry: () => void;
@@ -49,18 +51,20 @@ export function useCommitOptions(repo: string): {
     staleTime: Number.POSITIVE_INFINITY,
     // Local read: "online" mode would park it offline and hold Commit with it.
     networkMode: "always",
+    ...rereadWhileUnread,
   });
   const read = ((): CommitOptionsRead => {
     switch (true) {
       case identity.data === undefined:
         return identity.isError ? FAILED : PENDING;
       case options.data === undefined:
-        return options.isError ? FAILED : PENDING;
+        return isUnread(options) ? FAILED : PENDING;
       default:
         return { status: "ready", options: options.data };
     }
   })();
   const retry = () => {
+    // Over older data `isError` stays through a re-read; without any, `failed` does.
     if (read.status !== "failed" && !options.isError) return;
     void (identity.data === undefined ? identity : options).refetch();
   };
@@ -89,8 +93,8 @@ const unsettled = new Map<string, Unsettled>();
 /** The window-focus sweep's re-read: another window may have saved an option. The
  *  values on screen stand until it answers. Two records are left out: one with an
  *  unsettled save, which a read landing before the write would show turned back
- *  (its last settle reads anyway), and one with no values yet, which would go back
- *  to pending and hold Commit. */
+ *  (its last settle reads anyway), and one with no values yet, whose first read runs
+ *  or which is read again by itself. */
 export function refreshCommitOptionsOnFocus(queryClient: QueryClient): void {
   void queryClient.invalidateQueries({
     queryKey: [OPTIONS_ROOT],

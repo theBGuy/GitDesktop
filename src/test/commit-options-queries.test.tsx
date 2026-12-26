@@ -199,6 +199,111 @@ describe("useCommitOptions", () => {
   });
 });
 
+describe("a store that can't be read", () => {
+  const REREAD_MS = 5_000;
+  const tick = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  const statuses: string[] = [];
+  const reads = () => vi.mocked(loadCommitOptions).mock.calls.length;
+  /** Reads that take a while, so that a render during one is seen. */
+  const slowly = (answer: () => CommitOptions) =>
+    vi.mocked(loadCommitOptions).mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 200));
+      return answer();
+    });
+  const unreadable = (): never => {
+    throw new Error("unreadable");
+  };
+  /** Runs two re-reads' time in small steps, noting every status shown. */
+  async function throughRereads(result: ReturnType<typeof mount>) {
+    statuses.length = 0;
+    for (let ms = 0; ms < 2 * REREAD_MS + 1_000; ms += 50) {
+      await tick(50);
+      statuses.push(result.current.main.read.status);
+    }
+  }
+
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  it("stays failed while it is read again, then is ready by itself", async () => {
+    slowly(unreadable);
+    const result = mount();
+    await tick(150);
+    expect(result.current.main.read.status).toBe("pending");
+    await tick(100);
+    expect(result.current.main.read.status).toBe("failed");
+    const before = reads();
+    await throughRereads(result);
+    expect(reads()).toBeGreaterThan(before + 1);
+    expect(new Set(statuses)).toEqual(new Set(["failed"]));
+    disk = { signoff: true, pushAfterCommit: false };
+    slowly(() => disk);
+    await tick(REREAD_MS + 500);
+    expect(result.current.main.read).toEqual({
+      status: "ready",
+      options: disk,
+    });
+    const settled = reads();
+    await tick(3 * REREAD_MS);
+    expect(reads()).toBe(settled);
+  });
+
+  /** The first read's values on screen, and the store unreadable since. */
+  async function failedOverOlder() {
+    disk = { signoff: true, pushAfterCommit: false };
+    const result = mount();
+    await tick(10);
+    expect(result.current.main.read.status).toBe("ready");
+    slowly(unreadable);
+    act(() => refreshCommitOptionsOnFocus(client));
+    await tick(250);
+    return result;
+  }
+
+  it("keeps older values, and shows newer ones by itself once it reads", async () => {
+    const older = { signoff: true, pushAfterCommit: false };
+    const result = await failedOverOlder();
+    const before = reads();
+    await throughRereads(result);
+    expect(reads()).toBeGreaterThan(before + 1);
+    expect(new Set(statuses)).toEqual(new Set(["ready"]));
+    expect(result.current.main.read.options).toEqual(older);
+    disk = { signoff: true, pushAfterCommit: true };
+    slowly(() => disk);
+    await tick(REREAD_MS + 500);
+    expect(result.current.main.read.options).toEqual(disk);
+  });
+
+  it.each([
+    ["between two re-reads", 0, 0],
+    ["while one runs", REREAD_MS, 1],
+  ])(
+    "isn't read again over a toggle still being saved: made %s",
+    async (_name, wait, running) => {
+      const result = await failedOverOlder();
+      await tick(wait);
+      expect(client.isFetching({ queryKey: ["commit-options"] })).toBe(running);
+      const before = reads();
+      // Disk, as a read would show it before the save lands.
+      slowly(() => disk);
+      act(() => {
+        void result.current.saveMain.mutateAsync({
+          repo: MAIN,
+          name: "signoff",
+          value: false,
+        });
+      });
+      await tick(3 * REREAD_MS);
+      expect(reads()).toBe(before);
+      expect(result.current.main.read.options?.signoff).toBe(false);
+      act(() => saves[0].ok());
+      await tick(500);
+      expect(reads()).toBe(before + 1);
+      expect(result.current.main.read.options?.signoff).toBe(false);
+    },
+  );
+});
+
 describe("the window-focus re-read", () => {
   const save = (
     result: Awaited<ReturnType<typeof mountReady>>,

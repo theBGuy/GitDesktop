@@ -586,6 +586,8 @@ const liveDraft = (s: UiState): CommitDraft => ({
   skipHooks: s.commitSkipHooks,
 });
 
+const hasText = (text: string) => text.trim().length > 0;
+
 /** An older draft (a failed commit's, a renamed branch's or a saved one) together with
  *  what was written since: the older message leads and the newer text goes under it, so
  *  neither is lost. The amend target stays the older draft's. */
@@ -594,7 +596,6 @@ function mergeFailedDraft(
   newer: CommitDraft,
 ): CommitDraft {
   if (isEmptyDraft(newer)) return failed;
-  const hasText = (text: string) => text.trim().length > 0;
   // Editing AI text by hand never clears the flag, so one AI part marks the whole.
   const hasAiText = (d: CommitDraft) =>
     d.aiGenerated && (hasText(d.title) || hasText(d.body));
@@ -618,6 +619,29 @@ function mergeFailedDraft(
     ],
     aiGenerated: hasAiText(failed) || hasAiText(newer),
     skipHooks: failed.skipHooks || newer.skipHooks,
+  };
+}
+
+/** `met` without what `early` holds as well, once `early` was joined under `saved`.
+ *  {@link mergeFailedDraft} writes what both hold only once, so {@link writtenSince}
+ *  would count it as `met`'s. Text goes from `met` too where `saved` has none: what the
+ *  join shows there is all `early`'s. */
+function metWithoutEarly(
+  met: CommitDraft,
+  saved: CommitDraft,
+  early: CommitDraft,
+): CommitDraft {
+  const left = (field: "title" | "body") =>
+    !hasText(saved[field]) || saved[field].trim() === early[field].trim()
+      ? ""
+      : met[field];
+  const entered = new Set(early.coAuthors.map((a) => a.email.toLowerCase()));
+  return {
+    ...met,
+    title: left("title"),
+    body: left("body"),
+    coAuthors: met.coAuthors.filter((a) => !entered.has(a.email.toLowerCase())),
+    skipHooks: met.skipHooks && !early.skipHooks,
   };
 }
 
@@ -839,8 +863,9 @@ export interface UiState {
    *  a genuine branch switch or a repo switch clears the whole record. */
   draftKeyRemaps: Record<string, string>;
   /** By a running rename's new key: what was saved there when the fields were first
-   *  pointed at it (null = nothing), or "moved" once the old name's draft went over
-   *  early. No switch clears it, since the rename can settle after one. */
+   *  pointed at it (null = nothing), less what the user had entered before the branch
+   *  was read, or "moved" once the old name's draft went over early. No switch clears
+   *  it, since the rename can settle after one. */
   draftsMetByRename: Record<string, CommitDraft | null | "moved">;
   /** The commits still running, or failed with the message not back yet, by the id
    *  {@link UiState.filePendingCommit} gave. A branch rename moves their keys; no
@@ -1254,9 +1279,9 @@ export interface UiState {
   loadCommitDraft: (key: string) => void;
   /** Sets {@link UiState.draftOnDetachedHead} for `repoPath`, the open repository. */
   noteDetachedHead: (repoPath: string) => void;
-  /** Records in {@link UiState.draftsMetByRename} what `key` holds. The first record
-   *  stands until the rename settles, so coming back to the branch can't pass typed text
-   *  off as the draft that was there. */
+  /** Records in {@link UiState.draftsMetByRename} what `key` holds. A later call doesn't
+   *  replace the first record, so coming back to the branch can't pass typed text off as
+   *  the draft that was there. */
   noteDraftMetByRename: (key: string) => void;
   /** Moves the draft while the rename still runs, and marks it so the settle's own
    *  {@link UiState.migrateCommitDraft} moves nothing: the old name can be a new branch
@@ -2925,10 +2950,23 @@ export const useUiStore = create<UiState>()((set, get) => {
           if (!carries) return saved ?? EMPTY_COMMIT_DRAFT;
           return saved ? mergeFailedDraft(saved, live) : live;
         })();
+        const met = s.draftsMetByRename[key];
         return {
           activeDraftKey: key,
           draftOnDetachedHead: false,
           ...(carries ? { commitDrafts: { ...s.commitDrafts, [key]: d } } : {}),
+          ...(carries && met && met !== "moved"
+            ? {
+                draftsMetByRename: {
+                  ...s.draftsMetByRename,
+                  [key]: metWithoutEarly(
+                    met,
+                    saved ?? EMPTY_COMMIT_DRAFT,
+                    live,
+                  ),
+                },
+              }
+            : {}),
           // A real switch retires the rename record: the generation it was kept
           // for is bound to the key we're leaving. A pending commit outlives the
           // switch, so its key is kept apart, in `pendingCommits`.

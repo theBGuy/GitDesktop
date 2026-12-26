@@ -625,20 +625,146 @@ describe("restoreCommitDraft", () => {
     });
 
     describe("with text typed before the new name was read", () => {
-      /** The repository opened again during the rename, a title and a body typed at
-       *  once, and only then the status under the new name. */
-      const typeEarly = (gone: Partial<CommitDraft> = {}) => {
+      const EARLY = { title: "Early", body: "Typed at once" };
+      /** The repository opened again during the rename, `early` entered at once, and
+       *  only then the status under the new name. */
+      const reopen = (early: Partial<CommitDraft>) => {
+        openRepo(REPO_B);
+        openRepo(REPO);
+        write(early);
+        store().noteDraftMetByRename(RENAMED);
+        store().loadCommitDraft(RENAMED);
+      };
+      const typeEarly = (
+        gone: Partial<CommitDraft> = {},
+        early: Partial<CommitDraft> = EARLY,
+      ) => {
         store().loadCommitDraft(RENAMED);
         write({ ...GONE, aiGenerated: false, skipHooks: true, ...gone });
         store().loadCommitDraft(MAIN);
         write(FAILED);
-        openRepo(REPO_B);
-        openRepo(REPO);
-        write({ title: "Early", body: "Typed at once" });
-        store().noteDraftMetByRename(RENAMED);
-        store().loadCommitDraft(RENAMED);
+        reopen(early);
       };
       const settle = () => store().migrateCommitDraft(REPO, "main", "renamed");
+
+      describe.each<[string, Partial<CommitDraft>, Partial<CommitDraft>]>([
+        [
+          "title",
+          { title: GONE.title },
+          { body: `Handles tabs.\n\n${GONE.title}` },
+        ],
+        [
+          "body",
+          { body: `${GONE.body}\n` },
+          { body: `Handles tabs.\n\n${GONE.body}` },
+        ],
+        [
+          "co-author",
+          { coAuthors: [{ name: "eve", email: "EVE@x.dev" }] },
+          { coAuthors: [ada, eve] },
+        ],
+        ["skip-hooks flag", { skipHooks: true }, { skipHooks: true }],
+      ])("the gone draft's own %s", (_name, early, want) => {
+        it("stays the user's once the rename succeeds", () => {
+          typeEarly({}, early);
+          settle();
+          expect(live()).toEqual({ ...FAILED, ...want });
+          expect(store().commitDrafts).toEqual({ [RENAMED]: live() });
+        });
+
+        it("changes nothing when the rename is refused", () => {
+          typeEarly({}, early);
+          store().forgetDraftMetByRename(REPO, "renamed");
+          expect(live()).toEqual({
+            ...GONE,
+            aiGenerated: false,
+            skipHooks: true,
+          });
+          expect(store().commitDrafts[MAIN]).toEqual(FAILED);
+        });
+      });
+
+      it("the gone draft's own body leads a title typed with it", () => {
+        typeEarly({}, { title: "Early", body: GONE.body });
+        settle();
+        expect(live().body).toBe("Handles tabs.\n\nGone body\n\nEarly");
+      });
+
+      it.each<[string, Partial<CommitDraft>, () => void]>([
+        ["title", { title: GONE.title }, () => store().setCommitTitle("")],
+        [
+          "co-author",
+          { coAuthors: [eve] },
+          () => store().setCommitCoAuthors([]),
+        ],
+        [
+          "skip-hooks flag",
+          { skipHooks: true },
+          () => store().setCommitSkipHooks(false),
+        ],
+      ])(
+        "the gone draft's own %s goes once taken back",
+        (_name, early, undo) => {
+          typeEarly({}, early);
+          undo();
+          settle();
+          expect(live()).toEqual(FAILED);
+        },
+      );
+
+      it("the gone draft's own title stays the user's under its amend, which goes", () => {
+        typeEarly({ amendingHash: "2222222" }, {});
+        useUiStore.setState((s) => ({
+          commitDrafts: {
+            ...s.commitDrafts,
+            [RENAMED]: { ...GONE, ...AMEND, amendingBranch: "renamed" },
+          },
+          draftsMetByRename: {},
+        }));
+        reopen({ title: GONE.title });
+        settle();
+        expect(live()).toEqual({
+          ...FAILED,
+          body: `Handles tabs.\n\n${GONE.title}`,
+          aiGenerated: true,
+        });
+      });
+
+      describe("the repository opened twice during the rename", () => {
+        it("keeps what each opening entered", () => {
+          typeEarly({}, { title: "Early", coAuthors: [eve] });
+          reopen({ title: GONE.title, skipHooks: true });
+          settle();
+          expect(live()).toEqual({
+            ...FAILED,
+            body: `Handles tabs.\n\n${GONE.title}\n\nEarly`,
+            coAuthors: [ada, eve],
+            skipHooks: true,
+          });
+        });
+
+        it.each<[string, Partial<CommitDraft>]>([
+          ["title", { title: GONE.title }],
+          ["body", { body: GONE.body }],
+        ])("keeps the gone %s entered after it was cleared", (field, early) => {
+          typeEarly({}, {});
+          if (field === "title") store().setCommitTitle("");
+          else store().setCommitBody("");
+          reopen(early);
+          settle();
+          expect(live()).toEqual({
+            ...FAILED,
+            body: `Handles tabs.\n\n${early.title ?? early.body}`,
+          });
+        });
+
+        it("doesn't take the gone body for the user's when it is entered again under it", () => {
+          typeEarly({}, { title: "Early" });
+          reopen({ body: GONE.body });
+          settle();
+          expect(live().body).toBe("Handles tabs.\n\nEarly\n\nGone body");
+        });
+      });
 
       it.each([
         ["", {}],

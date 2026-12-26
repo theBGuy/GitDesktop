@@ -25,6 +25,7 @@ vi.mock("@/lib/plugin-store", () => {
       h.data.set(key, structuredClone(value));
     },
     delete: async (key: string) => h.data.delete(key),
+    clear: async () => h.data.clear(),
     save: async () => {
       if (h.failSave) throw new Error("disk full");
     },
@@ -168,9 +169,25 @@ describe("the remembered commit options", () => {
       signoff: false,
       pushAfterCommit: false,
     });
+    expect(h.data.size).toBe(2);
     await saveCommitOption(MAIN, "signoff", true);
-    expect(h.data.get(ID)).toEqual({ signoff: true, pushAfterCommit: false });
-    expect(h.data.get(`${OTHER}/.git`)).toEqual(theirs);
+    expect([...h.data]).toEqual([
+      [ID, { signoff: true, pushAfterCommit: false }],
+    ]);
+  });
+
+  it("puts memory back when the save after a deleted file fails", async () => {
+    const before: [string, unknown][] = [
+      [ID, { signoff: true, pushAfterCommit: true }],
+      [`${OTHER}/.git`, { signoff: true, pushAfterCommit: false }],
+    ];
+    for (const [key, value] of before) h.data.set(key, value);
+    h.file = "missing";
+    h.failSave = true;
+    await expect(saveCommitOption(MAIN, "signoff", false)).rejects.toThrow(
+      "disk full",
+    );
+    expect([...h.data]).toEqual(before);
   });
 
   it("keeps what memory holds over an emptied file", async () => {

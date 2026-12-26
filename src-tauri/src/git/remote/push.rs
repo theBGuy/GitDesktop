@@ -1255,8 +1255,15 @@ async fn git_push_with_policy(
                 return Err(AppError::Git { code, stderr });
             }
             let retry = without_force_if_includes(&argv);
-            run_git_mutating_with_creds_checked(state, repo, &cred, &retry, timeout, recheck)
-                .await?;
+            let again =
+                run_git_mutating_with_creds_checked(state, repo, &cred, &retry, timeout, recheck)
+                    .await;
+            let rejected = GitOutput {
+                stdout: Vec::new(),
+                stderr,
+                code,
+            };
+            retry_answer(rejected, again)?.exit_verdict()?;
             Ok(PushGuard::LeaseOnlyNoReflog)
         }
         // The create-only lease refuses only a destination that exists at another commit.
@@ -5291,9 +5298,15 @@ mod tests {
     }
 
     /// The no-local-reflog degrade retry is a second spawn, so it re-checks the pins: HEAD
-    /// moved on the hook's SECOND firing refuses it and nothing lands.
+    /// moved on the hook's SECOND firing refuses it and nothing lands. With a second push
+    /// address that has the commit already, the first attempt's report comes back instead.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_degrade_retry_rechecks_the_pins() {
+        refused_degrade_retry(false).await;
+        refused_degrade_retry(true).await;
+    }
+
+    async fn refused_degrade_retry(taken: bool) {
         let (_guard, base, origin_s, url) = seeded_origin("degrade-recheck").await;
         let base_s = base.to_string_lossy().into_owned();
         run(
@@ -5321,6 +5334,13 @@ mod tests {
         .await;
         let amended = tip_of(&clone_s, "refs/heads/main").await.unwrap();
         let published = tip_of(&origin_s, "refs/heads/main").await;
+        if taken {
+            let other = add_fork(&base, &clone_s).await;
+            run(&clone_s, &["push", "-q", "fork", "main"]).await;
+            for at in [&origin_s, &other] {
+                run(&clone_s, &["config", "--add", "remote.origin.pushurl", at]).await;
+            }
+        }
         let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hook: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new({
             let (fired, clone_s) = (std::sync::Arc::clone(&fired), clone_s.clone());
@@ -5348,10 +5368,15 @@ mod tests {
             2,
             "{result:?}"
         );
-        assert!(
-            matches!(&result, Err(AppError::PushHeadMoved { .. })),
-            "{result:?}"
-        );
+        match &result {
+            Err(AppError::Git { stderr, .. }) if taken => assert!(
+                stderr.contains(super::IF_INCLUDES_REJECTION)
+                    && super::reports_a_taken_address(stderr),
+                "{stderr}"
+            ),
+            Err(AppError::PushHeadMoved { .. }) if !taken => {}
+            other => panic!("taken={taken}: {other:?}"),
+        }
         assert_eq!(tip_of(&origin_s, "refs/heads/main").await, published);
     }
 

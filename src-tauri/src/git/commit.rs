@@ -883,7 +883,7 @@ pub(crate) async fn git_commit_core(
 /// A plain commit that timed out after it provably landed is a success ([`or_landed`]);
 /// a timed-out amend never claims that. A plain commit that a hook took back, leaving the
 /// branch at the old HEAD or under it, is an error ([`kept_commit`]); one that a hook
-/// replaced succeeds with `unconfirmed` ([`holds_made_commit`]).
+/// replaced on that branch succeeds with `unconfirmed` ([`holds_made_commit`]).
 #[allow(clippy::too_many_arguments)] // the commit inputs, the amend pins and the flags
 pub(crate) async fn git_commit_core_expecting(
     state: &AppState,
@@ -983,11 +983,13 @@ pub(crate) async fn git_commit_core_expecting(
             // An error here is returned after the pick-close below: git made the commit.
             let hash = match (landed, &landing) {
                 (Some(hash), _) => Ok(hash),
-                (None, Some(landing)) => kept_commit(&repo_path, landing).await,
+                (None, Some(landing)) => kept_commit(&repo_path, landing, &commit).await,
                 (None, None) => head_hash(&repo_path).await,
             };
             let unconfirmed = match &hash {
-                Ok(tip) if !amend => !holds_made_commit(&repo_path, &commit, tip).await,
+                Ok(tip) if !amend => {
+                    holds_made_commit(&repo_path, &commit, tip).await != Some(true)
+                }
                 _ => false,
             };
             (hash, None, unconfirmed)
@@ -1079,7 +1081,13 @@ async fn head_tip(repo_path: &str) -> AppResult<(String, Vec<String>)> {
 /// ancestor of it: a hook moved or undid the commit. An ancestor check that can't answer counts
 /// as kept, and the old HEAD among the tip's parents settles it with no second git process.
 /// When the branch isn't there, because a hook renamed or deleted it, HEAD is judged instead.
-async fn kept_commit(repo_path: &str, landing: &ExpectedLanding<'_>) -> AppResult<String> {
+/// When it is at or under the old HEAD, a HEAD made on the old one still answers, unless
+/// `commit`, git's report, names a commit that HEAD doesn't hold ([`holds_made_commit`]).
+async fn kept_commit(
+    repo_path: &str,
+    landing: &ExpectedLanding<'_>,
+    commit: &GitOutput,
+) -> AppResult<String> {
     let branch = landing.branch.as_deref();
     // A name that isn't UTF-8 was decoded lossily and can spell another branch.
     let read = match branch.filter(|full| !full.contains(char::REPLACEMENT_CHARACTER)) {
@@ -1102,10 +1110,13 @@ async fn kept_commit(repo_path: &str, landing: &ExpectedLanding<'_>) -> AppResul
         return Ok(tip);
     }
     // A `pre-commit` hook that switches branches has git commit onto the new one, so the old
-    // branch never moved and nothing was taken back.
+    // branch never moved and nothing was taken back. A commit that was there before can have
+    // the old HEAD as its parent too, so the report has a say.
     if !on_head {
         if let Ok((head, parents)) = head_tip(repo_path).await {
-            if parents.contains(&landing.head) {
+            if parents.contains(&landing.head)
+                && holds_made_commit(repo_path, commit, &head).await != Some(false)
+            {
                 return Ok(head);
             }
         }
@@ -1120,28 +1131,25 @@ async fn kept_commit(repo_path: &str, landing: &ExpectedLanding<'_>) -> AppResul
 /// stored history. git names that commit in its report whatever a hook did next, so an
 /// ordinary commit is proven with no git process. A rewrite never counts: git hands the
 /// commit's author and date to its hooks, so nothing tells an amend from a hook's own commit.
-/// Anything unread is no proof, and a commit recognised after a timeout has no report.
-async fn holds_made_commit(repo_path: &str, commit: &GitOutput, tip: &str) -> bool {
+/// `None` when it can't be read: no report line (a commit recognised after a timeout has
+/// none), an id that isn't one object's, or a failed ancestor check.
+async fn holds_made_commit(repo_path: &str, commit: &GitOutput, tip: &str) -> Option<bool> {
     let report = commit.stdout_lossy();
-    let Some(printed) = printed_commit(&report) else {
-        return false;
-    };
+    let printed = printed_commit(&report)?;
     if tip.starts_with(printed) {
-        return true;
+        return Some(true);
     }
     // Lists objects alone: `rev-parse <id>` prefers a branch or tag of that name.
     let named = format!("--disambiguate={printed}");
-    let Ok(out) = run_git(Some(repo_path), &["rev-parse", &named], DEFAULT_TIMEOUT).await else {
-        return false;
-    };
-    let text = out.stdout_lossy();
+    let out = run_git(Some(repo_path), &["rev-parse", &named], DEFAULT_TIMEOUT).await;
+    let text = out.ok()?.stdout_lossy();
     let mut ids = text.lines();
     let (Some(made), None) = (ids.next(), ids.next()) else {
-        return false;
+        return None;
     };
     crate::git::branches::is_strict_ancestor(repo_path, made, tip)
         .await
-        .unwrap_or(false)
+        .ok()
 }
 
 /// The commit id in `git commit`'s report line, `[<branch> <id>] <subject>`: the hex word
@@ -5795,16 +5803,50 @@ mod tests {
         assert_not_kept(result, NOT_ON_MAIN);
     }
 
+    /// A hook takes the commit back and checks out a branch whose own commit, there before, is
+    /// a child of the same one: it isn't the new commit. In UTF-16 the report's id can't be
+    /// read, and an unread one proves no loss, so HEAD answers, unconfirmed.
+    #[tokio::test]
+    async fn an_older_commit_is_not_taken_for_the_new_one() {
+        for (encoding, read) in [("UTF-8", true), ("UTF-16", false)] {
+            let (dir, repo) = amend_fixture("gd-older-", &["-b", "main"]).await;
+            let start = raw_commit(&dir, &repo, "b.txt", "B").await;
+            run(&repo, &["checkout", "-q", "-b", "other"]).await;
+            let older = raw_commit(&dir, &repo, "d.txt", "D").await;
+            run(&repo, &["checkout", "-q", "main"]).await;
+            run(&repo, &["config", "i18n.logOutputEncoding", encoding]).await;
+            write_hook(
+                &dir,
+                "post-commit",
+                "set -e\ngit reset -q --hard HEAD~1\ngit checkout -q other",
+            );
+            stage(&dir, &repo, "c.txt").await;
+            let state = AppState::default();
+            let result = git_commit_core(&state, repo.clone(), "C".to_string(), None, false).await;
+            assert_eq!(oid_of(&repo, "refs/heads/main").await, start);
+            assert_eq!(oid_of(&repo, "refs/heads/other").await, older);
+            let on = run(&repo, &["branch", "--show-current"]).await;
+            assert_eq!(on.trim(), "other");
+            if read {
+                assert_not_kept(result.map(|made| made.hash), NOT_ON_MAIN);
+            } else {
+                let made = result.unwrap();
+                assert_eq!((made.hash, made.unconfirmed), (older, true));
+            }
+        }
+    }
+
     /// The branch a `pre-commit` hook switches to is the one git commits onto.
     #[tokio::test]
     async fn a_commit_a_hook_moved_to_a_new_branch_is_kept() {
         let script = "git switch -q -c side";
         let (_dir, repo, result, start) =
-            hooked_commit("gd-moved-", false, "pre-commit", script).await;
+            hooked_result("gd-moved-", false, "pre-commit", script).await;
         let made = oid_of(&repo, "refs/heads/side").await;
         assert_ne!(made, start);
         assert_eq!(oid_of(&repo, "refs/heads/main").await, start);
-        assert_eq!(result.unwrap(), made);
+        let result = result.unwrap();
+        assert_eq!((result.hash, result.unconfirmed), (made, false));
     }
 
     /// A renamed or deleted branch can't be read, so HEAD answers when it has the commit.

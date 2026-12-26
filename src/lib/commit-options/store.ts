@@ -103,6 +103,8 @@ export function saveCommitOption(
     await withAppStoreLock(STORE_FILE, async () => {
       const file = await reloadToleratingEmptyStore(store);
       return writeWithRollback(store, async () => {
+        // The save writes all of memory, and every repository's options went with the file.
+        if (file === "missing") await store.clear();
         const saved = await savedOptions(file, repo, id);
         await store.set(id, { ...saved, [name]: value });
         await store.delete(repo);
