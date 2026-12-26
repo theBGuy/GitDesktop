@@ -10,19 +10,21 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ComparePanel } from "@/features/compare/ComparePanel";
 import { AppCreateHotkeys } from "@/features/repository/AppCreateHotkeys";
 import { TabPanel } from "@/features/repository/TabPanel";
 import {
   forgeStatus,
   gitBranches,
+  gitCheckoutCommit,
   gitCompareBranches,
   gitCreateBranch,
   gitDefaultBranch,
   gitFetchRemote,
   gitRemoteBranches,
   gitRemotes,
+  gitRevert,
   gitStatus,
   gitTag,
 } from "@/lib/git/api";
@@ -37,6 +39,7 @@ import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import type { ActionId } from "@/lib/hotkeys/registry";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 
 // The dialog's own props are what these tests pin, so a stub reports them.
@@ -89,6 +92,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitFetchRemote: vi.fn(async () => undefined),
   gitCreateBranch: vi.fn(async () => undefined),
   gitTag: vi.fn(async () => undefined),
+  gitCheckoutCommit: vi.fn(async () => undefined),
+  gitRevert: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/repo-lens/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/repo-lens/store")>()),
@@ -853,6 +858,72 @@ describe("Compare create-ref dialogs when a create settles", () => {
       expect(screen.queryByRole("dialog", { name: title })).toBeNull();
     },
   );
+
+  // Control: drop the away part of either line; red: its row.
+  it.each(CREATE_REFS)(
+    "%s names the repository when it settles after a switch",
+    async (item, title, field, submit, command, toastLine) => {
+      const { settle } = await submitHeld(item, title, field, submit, command);
+      act(() => useUiStore.setState({ repoPath: "C:/other" }));
+      await act(async () => settle());
+      await waitFor(() =>
+        expect(vi.mocked(toast.success).mock.calls).toEqual([
+          [`${toastLine} first in repo`],
+        ]),
+      );
+    },
+  );
+
+  // Control: pass an empty away; red: the away row.
+  it.each([
+    [
+      "home",
+      "Checkout commit",
+      gitCheckoutCommit,
+      "Checked out bbbbbbb — HEAD is detached",
+    ],
+    [
+      "away",
+      "Checkout commit",
+      gitCheckoutCommit,
+      "Checked out bbbbbbb in repo — HEAD is detached",
+    ],
+    ["home", "Revert changes in commit", gitRevert, "Reverted bbbbbbb"],
+    ["away", "Revert changes in commit", gitRevert, "Reverted bbbbbbb in repo"],
+  ])("with the user %s, %s says so", async (where, item, command, line) => {
+    const settle = holdNext(command);
+    renderPanel();
+    fireEvent.contextMenu(await aheadRow(COMMIT.hash));
+    fireEvent.click(await screen.findByRole("menuitem", { name: item }));
+    await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() => expect(command).toHaveBeenCalledTimes(1));
+    if (where === "away")
+      act(() => useUiStore.setState({ repoPath: "C:/other" }));
+    await act(async () => settle());
+    await waitFor(() =>
+      expect(vi.mocked(toast.success).mock.calls).toEqual([[line]]),
+    );
+  });
+
+  // Control: say it after the catch without returning; red.
+  it("a revert that fails names nothing reverted", async () => {
+    const error = vi.spyOn(toast, "error");
+    onTestFinished(() => error.mockRestore());
+    vi.mocked(gitRevert).mockRejectedValueOnce({
+      kind: "git",
+      message: "boom",
+    });
+    renderPanel();
+    fireEvent.contextMenu(await aheadRow(COMMIT.hash));
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Revert changes in commit" }),
+    );
+    await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() => expect(error).toHaveBeenCalledTimes(1));
+    expect(toast.success).not.toHaveBeenCalled();
+  });
 
   // Submits "first" on the first commit, cancels, reopens on `reopenOn` and
   // types "second" before the held create settles.

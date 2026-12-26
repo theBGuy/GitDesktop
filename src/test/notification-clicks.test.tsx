@@ -175,7 +175,11 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
   );
   const { useUiStore: store } = await import("@/lib/stores/ui");
   const claims = createOpenClaims(() => store.getState().interactionEpoch);
-  return { claimRepoOpen: claims.claim, repoOpenWatermark: claims.watermark };
+  return {
+    claimRepoOpen: claims.claim,
+    repoOpenWatermark: claims.watermark,
+    reserveRepoOpenOrder: claims.reserveOrder,
+  };
 });
 
 const REPO = "C:/repos/alpha";
@@ -300,7 +304,7 @@ const navCalls = () =>
 const plainArgs = (arg: unknown) =>
   Object.fromEntries(
     Object.entries(arg as Record<string, unknown>).filter(
-      ([k, v]) => typeof v !== "function" && k !== "departure",
+      ([k, v]) => typeof v !== "function" && k !== "departure" && k !== "place",
     ),
   );
 
@@ -2394,6 +2398,27 @@ describe("AI features hidden while a click waits", () => {
     expect(refusedByHiddenAi(client, click)).toBe(true);
     expect(info.mock.calls).toEqual(AI_HIDDEN);
   });
+
+  it.each<[string, unknown, boolean]>([
+    ["an AI target", { type: "agent" }, true],
+    ["a run", { type: "run", runId: 3 }, false],
+    ["a type this build doesn't know", { type: "later" }, false],
+    ["a type every object inherits", { type: "constructor" }, false],
+    ["a type that is no string", { type: 7 }, false],
+    ["a null target", null, false],
+  ])(
+    "under another kind, %s (%j) is refused: %s",
+    async (_n, target, hidden) => {
+      await mount();
+      await emit(AGENT);
+      const click = os.sent[0].extra?.click;
+      if (!click) throw new Error("no click was sent");
+      hideAi();
+      const stored = { ...click, kind: "ci-run", target } as NotificationClick;
+      expect(refusedByHiddenAi(client, stored)).toBe(hidden);
+      expect(info.mock.calls).toEqual(hidden ? AI_HIDDEN : []);
+    },
+  );
 });
 
 describe("a click with nothing to open leaves an earlier click's jump alone", () => {

@@ -297,7 +297,8 @@ undo) share their wording through `src/features/history/commit-confirms.ts`: a
 new route to one of those ops imports the existing prompt, never re-spells it.
 Staging-over-conflict-markers prompts likewise live in
 `src/features/repository/conflict-confirms.ts`: the generic stage gate and
-Mark resolved both build theirs there.
+Mark resolved both build theirs there, and so does Continue's question before
+it skips a cherry-pick.
 A prompt asked from a closing Menu/Popover/ContextMenu item awaits
 `useCloseSettled`'s `waitClosed()`
 (`src/features/repository/publish-confirm.tsx`, its `onOpenChangeComplete`
@@ -597,6 +598,9 @@ chords).
 - Caught errors surface via `toastError` (`src/lib/toast.ts`), or `errorMessage`
   (`src/lib/tauri/invoke.ts`) where a toast is wrong (a terminal buffer) — never
   `String(e)`: `invoke` rejects a PLAIN AppError, stringified "[object Object]".
+  A run the user may have left behind in another repository fails through
+  `toastErrorFrom` (`src/lib/origin-toast.ts`), which names that repository; its
+  success line appends `landedIn(repo).away`.
 - External links open through `openExternalUrl`
   (`src/lib/open-external-url.ts`), never the opener plugin directly. A link
   that can't be opened raises the shared failure toast (`toastOpenLinkFailed`
@@ -1629,9 +1633,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   caller whose own awaits precede the navigator call claims (`claimRepoOpen`)
   before them and checks that claim before calling, so a newer click retires
   an older held landing and a newer open retires the click (My work's
-  `openItem`, `cloneForReview` and `openClonedPr`, the board's `openInClone`,
-  `openNotification` and `openTaskRun` in
-  `src/features/activity/open-notification.ts`). A bell row and an OS
+  `openItem`, `cloneForReview` and `openClonedPr`, the board's `openInClone`).
+  `openNotification` and `openTaskRun`
+  (`src/features/activity/open-notification.ts`) reserve ONE place instead
+  (`reserveRepoOpenOrder`; an OS click's is reserved when the click is
+  reported), claim it at their start and hand it to the navigator as `place`,
+  whose landing claims that same place (`claimWarmRepoShell(root, place)`), so
+  an open requested after the click retires it; a stored automation result
+  opens no repository and claims nothing. A navigator called without a `place`
+  claims a fresh one. A bell row and an OS
   notification click both go through `openNotification`, so a new notification
   target is routed there once. A click that left the process (our Windows
   sender, `src/lib/notifications/os-clicks.ts`) is read through `readOsClick`
@@ -1639,6 +1649,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   repository list or in a tab, or a worktree of one, spelled as the app or Git
   lists it; a new `NotificationTarget` type or field joins `TARGET_READERS`
   there, and a new producer the rows in `src/test/os-click-reader.test.ts`.
+  Requests from outside (an OS click, a terminal command) are ordered by the
+  moment the user made them, not by which take answers first:
+  `src/lib/outside-order.ts` keeps the newest one noted, only a request that
+  can open a repository or the Clone dialog is noted, each hook waits for the
+  other's takes before it lands, and an overtaken request lands nothing and
+  says nothing, except a terminal command whose click then opened nothing: it
+  lands on that click's moment and place, up to 15 s after it was typed. So an
+  exit of `openNotification` that says why it opens nothing goes through its
+  `ended`; a dialog's refusal doesn't. `take_launch_request` hands over `askedAt` and
+  `os_notification_take_clicks` `clickedAt`, both in milliseconds; a click the
+  notification plugin reports has only its callback's `Date.now()`. A new kind
+  of request from outside notes itself there with its backend's moment.
   Beside the claim, the caller
   captures the departing tab (`captureDeparture`, `src/lib/repo-tabs/store.ts`)
   and passes it as the navigator's `departure`, so the landing re-points only
@@ -1660,15 +1682,28 @@ one grep away on the named symbol. Grows via Conventions-sync.
   popup element (null once the run no longer owns it), so a newer open, or any
   other dialog open when it requests the switch, one stacked over its own
   included, keeps the screen and the result is recorded with a toast that
-  offers Open. Both of these claim the place they reserved at the request,
-  never a fresh one, which would outrank every open requested meanwhile.
+  offers Open. A terminal's request, a finished dialog, a notification click
+  (bell row or OS) and a task row all claim the place they reserved at the
+  request, never a fresh one, which would outrank every open requested
+  meanwhile.
 - **Repository tabs** — the kept list lives in `src/lib/repo-tabs/store.ts`
   (`repo-tabs.json`): one ordered list keyed by repository identity, each
-  entry naming the main checkout. Every mutation is a pure change, applied to
+  entry naming the main checkout or, where none is known (a bare repository, or
+  a separate Git folder asked from a linked worktree: the list's main row is
+  then bare or equals the identity), the checkout it was made from.
+  `git_worktree_list_user`'s `isMain` row names the main CHECKOUT where one is
+  known, a submodule's included, while `list_worktree_records` keeps git's own
+  rows. `healRepoTab`, called on every landing by `repo-tabs/subscribe.ts`,
+  corrects a saved entry that names its Git folder, a main row that is no
+  checkout, a linked worktree while the main checkout is known, or a folder
+  that is gone (asked of the folder itself, since the list can leave out a
+  main checkout), in place and through its own change
+  (`healTab`, list.ts), never through `retargetRepoTab`, which is announced as
+  a re-point. Every mutation is a pure change, applied to
   the in-memory view at once and again to the disk list re-read under
   `withAppStoreLock` + `writeWithRollback`; nothing saves the view. The one
   insert is `addRepoTab`, which returns a tab of the same identity unchanged
-  and heals a tab at the same main folder to the new identity in place
+  and heals a tab at the same folder to the new identity in place
   (`insertOrHeal`, list.ts). The one re-point is `retargetRepoTab`, reached
   only through a plan's `land`, and a relocate re-homes a tab through
   `rehomeRepoTabs` (repo-data-migration.ts), not `IDENTITY_STORES`, since an
@@ -1691,7 +1726,7 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `<Activity>`): the first `HIDDEN_TAB_WATCH_CAP` non-current tabs in strip
   order, through `useLatchedWatchedTabs` given the store's own array (it
   compares tab objects by reference). A tab's watch folder is its reopen
-  hint held to the tab's identity, else its main folder; both are re-checked
+  hint held to the tab's identity, else the entry's own folder; both are re-checked
   every `WATCH_IDENTITY_RECHECK_MS` whether the page is hidden or not; while
   re-checks fail, the last confirmed answer holds until the first re-check
   after the identity read's grace (two memo windows) runs out. Marks
@@ -1756,9 +1791,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   leave the tree clean. Git decides for a registered worktree (an unreadable
   list counts as one); for a path git doesn't list, or lists only as
   prunable, `remove_worktree`'s fallback deletes the folder itself
-  once git refuses. A forced removal always releases first, but the
-  dialog offers one only for the refusals its classifier reads (dirty,
-  locked), and git's submodule refusal is not among them. Every release
+  once git refuses. A forced removal always releases first, except a
+  submodule with a worktree listed inside its folder, which
+  `worktreeInsideRefusal` answers forced or not. The worktree dialog offers
+  Force only for the refusals its classifier reads (dirty, locked), and
+  git's submodule refusal is not among them. Every release
   first awaits the close of the terminals a previous page load left
   running (`closeLeftoverTerminals`, a success-only latch): while it fails, no
   start and no folder write runs. A task run's stop has one owner, `stopRun`
@@ -2258,10 +2295,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   builds). Deletion pushes and cancel are reasoned exclusions. Some arms also
   hand it `prChecksRecheck` (`queries/pr-actions.ts`), so the PR's checks
   rollup and the list's CI badges are re-read with the run lists. Create, the
-  merge-resolve push (`useMergeRemotePr`), update-branch (on accept and on the
-  head move), reopen and merge name their PR; the finish-resolve push
-  (`useFinishRemotePrResolve`) covers every PR in its lens. A plain push,
-  re-run, re-run job, play job and approve name no PR and cover both lenses.
+  two resolve pushes (`useMergeRemotePr`, `useFinishRemotePrResolve`),
+  update-branch (on accept and on the head move), reopen and merge name their
+  PR. A plain push, re-run, re-run job, play job and approve name no PR and
+  cover both lenses.
   A remote rename hands none: the name it pushes has no PR yet.
   Merge hands them because a Bitbucket fast-forward puts the PR's head sha on
   the base, and Bitbucket's checks read that sha's statuses; for any other
@@ -3542,18 +3579,21 @@ one grep away on the named symbol. Grows via Conventions-sync.
   their gates and commit and again immediately before the branch moves, and
   both of those gate the move: `LostOrUnknown` stops with the branch unmoved,
   and so does `Closed` unless the branch already holds the commit, when the
-  finish carries on as landed. The merge finish renews once more before it
-  removes its worktree and does not act on the answer (the base already
-  moved). The update finish settles done first and removes its worktree
-  with no renewal. The merge abort renews before its removal and that
-  renewal gates it: `LostOrUnknown` releases the claim and refuses with
-  nothing removed, and `Closed` goes on unclaimed. The update discard, the
-  abandoned-entry sweep and a merge finish or abort that holds no claim
-  close through the conditional close (`oplog::close_unfinished` /
-  `finish_if_unfinished`), which refuses over a live claim. The claim is a
-  lease (`FINISH_CLAIM_TTL`, 120 s): a liveness bound, not mutual exclusion.
-  While holders keep running, two windows or processes never both move a
-  branch for one entry, and a crashed holder blocks for at most the limit.
+  finish carries on as landed. Both finishes also renew the claim (at once,
+  then every 40 s, `holding_claim`) while their commit runs and while they look
+  for unsaved work, so neither a slow hook nor a slow filter lapses it; those
+  answers gate nothing. The merge finish renews once more before it removes its
+  worktree and does not act on the answer (the base already moved). The update
+  finish settles done first and removes its worktree with no renewal. The merge
+  abort renews before its removal and that renewal gates it: `LostOrUnknown`
+  releases the claim and refuses with nothing removed, and `Closed` goes on
+  unclaimed. The update discard, the abandoned-entry sweep and a merge finish
+  or abort that holds no claim close through the conditional close
+  (`oplog::close_unfinished` / `finish_if_unfinished`), which refuses over a
+  live claim. The claim is a lease (`FINISH_CLAIM_TTL`, 120 s): a liveness
+  bound, not mutual exclusion. While holders keep running, two windows or
+  processes never both move a branch for one entry, and a crashed holder
+  blocks for at most the limit.
   It does not cover a holder stopped for longer than the limit that then
   resumes (process suspension), a wall-clock jump, or a journal lock that
   could not be acquired (`store_lock` fails open). A merge finish that holds
@@ -3570,6 +3610,29 @@ one grep away on the named symbol. Grows via Conventions-sync.
   provably holds the commit: the update discard's landed-under-claim done
   write, and a finish's (merge or update) done write when its settle fails.
   `reconcile` closes only `pending` entries and reads no claim.
+- **A hosted pull request's resolve worktree is held in process:** its finish
+  and its discard have no journal entry to claim, and every checkout of the
+  repository finds the same worktree. Both take `AppState::hold_resolve` (keyed
+  by the worktree in any spelling, released on drop) before they touch it; a new
+  command that commits a resolution in one or discards one takes it too. The
+  merge that makes the worktree and the sweep of leftover ones take none: neither
+  can lose resolved work, only an automatic merge the user retries. The view's
+  own hold (`finish-resolve`) is keyed by checkout path, so it can't see another
+  checkout's finish.
+- **A run that can make a commit waits for the user's hooks:** every such
+  `git commit`, `cherry-pick` and `revert` run takes `WORKTREE_OP_TIMEOUT`.
+  `cherry-pick --skip` is one, since it replays the rest of its sequence, and
+  so is an amend under `--no-verify` or `core.hooksPath`, which can still run a
+  hook. The commit after an agent session's turn (`live/checkpoint.rs`) isn't:
+  it runs with every hook off, on `DEFAULT_TIMEOUT`.
+  `every_commit_run_takes_the_worktree_budget` (git/ops.rs) pins each run. A
+  timed-out one is reported as landed only through `or_landed`
+  (git/commit.rs), which needs proof that HEAD is that run's commit, or, for a
+  local pull request's Rebase and merge, through `settle_timed_out_replay`
+  (git/ops.rs), which matches each new commit to its pick, in order, by author
+  and author date, and past the first pick needs `CHERRY_PICK_HEAD` to name the
+  last one, since a hook's own commit can pass for a pick; any doubt stays the
+  timeout.
 - **Test code runs git on `TEST_GIT_HANG_GUARD`** (`git/runner.rs`, test
   builds only): fixture helpers and direct calls to the plain spawn runners
   (`PLAIN_GIT_RUNNERS` in check L's script) in tests pass it, never

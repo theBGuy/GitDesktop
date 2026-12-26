@@ -195,6 +195,24 @@ test("a rollback verdict on line one stays the summary", () => {
   assert.equal(presentError(gitError(message)).summary, verdict);
 });
 
+test("a rollback that saved edits says where they are in the summary", () => {
+  const verdict =
+    "The cherry-pick was rolled back — main is unchanged. Changes that weren't committed are in Stashes.";
+  const text = [
+    verdict,
+    "Pick 1a2b3c4 failed, usually a conflict; nothing from this batch was kept.",
+    // A subject another summary would answer for.
+    "error: could not apply 1a2b3c4... fix: Filename too long",
+    "hint: Resolve all conflicts manually, mark them as resolved with",
+    "CONFLICT (content): Merge conflict in a.txt",
+  ].join("\n");
+  for (const error of [{ kind: "command", message: text }, gitError(text)]) {
+    const p = presentError(error);
+    assert.equal(p.summary, verdict, error.kind);
+    assert.ok(p.fullText.includes("CONFLICT (content)"), error.kind);
+  }
+});
+
 // Transfer-report shapes measured on git 2.51.1.windows.1 with piped stderr, the
 // Rust runner's own context. Remote paths shortened; the column padding is git's.
 const LOCAL_ORIGIN = "C:/temp/w/origin";
@@ -1932,6 +1950,91 @@ test("git's Preparing worktree progress line never headlines the failure", () =>
     assert.match(p.fullText, /already used by worktree/);
     assert.equal(p.long, true);
   }
+});
+
+test("a git status report headlines its closing line", () => {
+  const CLEAN = "nothing to commit, working tree clean";
+  const UNTRACKED =
+    'nothing added to commit but untracked files present (use "git add" to track)';
+  const UNSTAGED =
+    'no changes added to commit (use "git add" and/or "git commit -a")';
+  // Measured on git 2.51.1: `git revert` of a change already undone, and `git commit`
+  // with nothing staged.
+  for (const [name, closing, ...above] of [
+    ["clean", CLEAN, "On branch main", ""],
+    ["detached at", CLEAN, "HEAD detached at 1a2b3c4"],
+    ["detached from", CLEAN, "HEAD detached from refs/heads/main"],
+    [
+      "ahead",
+      CLEAN,
+      "On branch main",
+      "Your branch is ahead of 'origin/main' by 1 commit.",
+      '  (use "git push" to publish your local commits)',
+      "",
+    ],
+    [
+      "aheadBehind off",
+      CLEAN,
+      "On branch main",
+      "Your branch and 'origin/main' refer to different commits.",
+      '  (use "git status --ahead-behind" for details)',
+      "",
+    ],
+    [
+      "untracked files",
+      UNTRACKED,
+      "On branch main",
+      "",
+      "Untracked files:",
+      '  (use "git add <file>..." to include in what will be committed)',
+      "\tnothing to commit.txt",
+      "",
+    ],
+    [
+      "unstaged changes",
+      UNSTAGED,
+      "On branch main",
+      "",
+      "Changes not staged for commit:",
+      '  (use "git add <file>..." to update what will be committed)',
+      "\tmodified:   z",
+      "",
+    ],
+    [
+      "hints off",
+      "no changes added to commit",
+      "On branch main",
+      "Changes not staged for commit:",
+      "\tmodified:   z",
+      "",
+    ],
+  ])
+    for (const eol of ["\n", "\r\n"]) {
+      const p = presentError(gitError([...above, closing].join(eol)));
+      assert.equal(p.summary, closing, name);
+      assert.ok(p.fullText.startsWith(above[0]), name);
+    }
+});
+
+test("a git status report without its closing line, or below other text, changes nothing", () => {
+  const STAGED =
+    "On branch main\n\nChanges to be committed:\n\tnew file:   q\n";
+  const CLEAN = "On branch main\nnothing to commit, working tree clean";
+  for (const [message, summary] of [
+    ["On branch main", "On branch main"],
+    ["HEAD detached at 1a2b3c4", "HEAD detached at 1a2b3c4"],
+    [STAGED, "On branch main"],
+    [`hint: a hint\n${STAGED}`, "On branch main"],
+    // A hook's own words lead, above the report git or the hook prints.
+    [`lint failed: z.ts\n${CLEAN}`, "lint failed: z.ts"],
+    [`hook says no\n${STAGED}`, "hook says no"],
+    // The same words opening a longer sentence are the reason.
+    [
+      "On branch main the hook refused this commit.\nnothing to commit",
+      "On branch main the hook refused this commit.",
+    ],
+  ])
+    assert.equal(presentError(gitError(message)).summary, summary, message);
 });
 
 test("a one-line failure and a lone progress line keep their headline", () => {

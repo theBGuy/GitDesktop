@@ -115,6 +115,7 @@ import {
   refuseWhileOffline,
   useOfflineHold,
 } from "@/lib/offline-writes";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useListFilter } from "@/lib/stores/list-filters";
 import {
@@ -122,12 +123,16 @@ import {
   useListFilterMark,
   useListScroll,
 } from "@/lib/stores/list-scroll";
-import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
+import {
+  landedIn,
+  originNoteFor,
+  refuseIfSwitched,
+} from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { isAppError } from "@/lib/tauri/invoke";
-import { toastError, toastErrorWithNote } from "@/lib/toast";
+import { toastErrorWithNote } from "@/lib/toast";
 import { useDebouncedValue } from "@/lib/use-debounced-value";
 import {
   ARIA_DISABLED_CLASS,
@@ -213,7 +218,7 @@ import {
 } from "./history-search";
 import { type PickOntoHold, pickOntoHold } from "./pick-onto-hold";
 import { SquashDialog } from "./RewriteDialogs";
-import { useAmendWithConfirm } from "./useAmendCommit";
+import { refuseWhileCommitRuns, useAmendWithConfirm } from "./useAmendCommit";
 
 const FILTER_PLACEHOLDER = "Filter loaded commits, or search all history";
 
@@ -735,7 +740,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     searchActive ? debouncedQuery : "",
   );
 
-  const onError = (e: unknown) => toastError(e);
+  const onError = (e: unknown) => toastErrorFrom(repoPath, e);
 
   const currentBranch = status.data?.branch?.name ?? null;
   // Agent-session branches (`gd/session/*`) are app-internal — never offer them
@@ -772,7 +777,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           checkout: true,
           startPoint: branchHash,
         });
-        toast.success(`Created branch ${name}`);
+        toast.success(`Created branch ${name}${landedIn(repoPath).away}`);
         if (branchSessionRef.current === session) {
           branchSessionRef.current = null;
           setBranchHash(null);
@@ -791,7 +796,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       const session = tagSessionRef.current;
       try {
         await createTag.mutateAsync({ name, hash: tagHash });
-        toast.success(`Created tag ${name}`);
+        toast.success(`Created tag ${name}${landedIn(repoPath).away}`);
         if (tagSessionRef.current === session) {
           tagSessionRef.current = null;
           setTagHash(null);
@@ -847,7 +852,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       onError(e);
       return;
     }
-    toast.success(checkoutCommitSuccessToast(hash));
+    toast.success(checkoutCommitSuccessToast(hash, landedIn(checkoutIn).away));
   }
 
   // A merge commit routes to the mainline-parent dialog instead of the confirm.
@@ -863,7 +868,12 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       toast.info(PROMOTION_BLOCKS_CHECKOUT);
       return;
     }
-    void revertCommit.mutateAsync({ hash }).catch(onError);
+    void revertCommit
+      .mutateAsync({ hash })
+      .then(() =>
+        toast.success(`Reverted ${hash.slice(0, 7)}${landedIn(revertIn).away}`),
+      )
+      .catch(onError);
   }
 
   // `alreadyApplied` is the one thing the two menus word differently.
@@ -893,9 +903,11 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       return;
     }
     if (applied) {
-      toast.success(`Cherry-picked ${hash.slice(0, 7)}`);
+      toast.success(
+        `Cherry-picked ${hash.slice(0, 7)}${landedIn(pickIn).away}`,
+      );
     } else {
-      toast.info(alreadyApplied);
+      toast.info(alreadyApplied, { description: originNoteFor(pickIn) });
     }
   }
 
@@ -1268,8 +1280,9 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       toast.info(UNDO_DETACHED_ROOT);
       return;
     }
-    // Before the first prompt, so a running push refuses before any question;
-    // checked again after the last await below.
+    // Before the first prompt, so a running commit or push refuses before any
+    // question; checked again after the last await below.
+    if (refuseWhileCommitRuns(queryClient, repoPath)) return;
     if (
       refuseWhilePinnedBranchPushes(queryClient, repoPath, headBranchPin(head))
     )
@@ -1325,8 +1338,9 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           return;
         }
       }
-      // After the last await on both paths: a push of this branch began while
-      // a prompt or the message read was pending.
+      // After the last await on both paths: a commit, or a push of this branch,
+      // began while a prompt or the message read was pending.
+      if (refuseWhileCommitRuns(queryClient, repoPath)) return;
       if (
         refuseWhilePinnedBranchPushes(
           queryClient,
@@ -1370,7 +1384,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       setAnchorHash((a) => (a === undone ? null : a));
     }
     toast.success(
-      `Undid ${lastCommit.hash.slice(0, 7)} — changes are staged again`,
+      `Undid ${lastCommit.hash.slice(0, 7)}${landedIn(undoIn).away} — changes are staged again`,
     );
   }
 

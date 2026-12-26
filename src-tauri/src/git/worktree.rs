@@ -15,6 +15,7 @@ use crate::git::branches::{
     delete_branch_ref_at, direct_tracking_target, full_object_id, restore_upstream, RefDeleteAt,
     TrackedBy, UPSTREAM_WRITE_FAILED,
 };
+use crate::git::commit::{or_landed, ExpectedLanding, LandedAs};
 use crate::git::runner::{
     acquire_repo_lock, acquire_repo_lock_unbounded, config_lock_busy, is_config_lock_contention,
     run_git, run_git_raw, run_git_raw_env, run_git_raw_input, run_git_worktree_admin,
@@ -52,7 +53,9 @@ pub struct UserWorktree {
     pub branch: String,
     /// The worktree's HEAD commit sha (full).
     pub head: String,
-    /// The repo's main worktree (git always lists it first); undeletable.
+    /// The repo's main worktree (git always lists it first); undeletable. Its `path` names
+    /// the main checkout also where git lists the git folder instead (a submodule, a
+    /// separate git folder), and stays the git folder when no main checkout is known.
     pub is_main: bool,
     /// Detached HEAD — no branch checked out.
     pub is_detached: bool,
@@ -482,7 +485,14 @@ async fn list_user_worktrees_impl(
     if prune {
         prune_worktrees_if_free(state, repo_path).await;
     }
-    let raw = list_worktree_records(repo_path).await?;
+    let mut raw = list_worktree_records(repo_path).await?;
+    if let Some(main) = raw.first_mut() {
+        if !main.bare && holds_no_git_entry(&main.path) {
+            if let Some(checkout) = main_checkout(repo_path, &main.path).await {
+                main.path = checkout;
+            }
+        }
+    }
 
     let user = raw
         .into_iter()
@@ -506,6 +516,38 @@ async fn list_user_worktrees_impl(
         })
         .collect();
     Ok(user)
+}
+
+/// Whether `folder` provably has no `.git`. Any other answer about it, an unreadable one
+/// included, is no proof.
+fn holds_no_git_entry(folder: &str) -> bool {
+    std::fs::symlink_metadata(Path::new(folder).join(".git"))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The main checkout of the repository in `git_folder`, as git spells it: the one the folder
+/// itself names (a submodule), else the one at `repo_path`, since a separate git folder names
+/// none. It counts only when its OWN git dir is `git_folder`: a wrong `core.worktree` can name
+/// any folder, a linked worktree of the same repository included. A failed run names none.
+async fn main_checkout(repo_path: &str, git_folder: &str) -> Option<String> {
+    for asked in [git_folder, repo_path] {
+        let top = ["rev-parse", "--show-toplevel"];
+        let Ok(top) = run_git(Some(asked), &top, DEFAULT_TIMEOUT).await else {
+            continue;
+        };
+        let top = stdout_path(&top.stdout_lossy()).to_string();
+        if !Path::new(&top).is_dir() {
+            continue;
+        }
+        let own = ["rev-parse", "--absolute-git-dir"];
+        let Ok(own) = run_git(Some(&top), &own, DEFAULT_TIMEOUT).await else {
+            continue;
+        };
+        if same_checkout(stdout_path(&own.stdout_lossy()), git_folder) {
+            return Some(top);
+        }
+    }
+    None
 }
 
 /// Creates a **user** worktree at `path`. With `new_branch`, branches `branch` off
@@ -1876,12 +1918,18 @@ pub(crate) async fn worktree_squash(
         // Raw: a commit that refuses writes its whole report to stdout and leaves stderr empty
         // (measured, git 2.51.1).
         let commit = ["commit", "-m", message];
-        let commit = run_git_raw(Some(worktree_path), &commit, DEFAULT_TIMEOUT).await?;
+        let landing = ExpectedLanding::before(worktree_path, LandedAs::Message(message)).await;
+        let run = run_git_raw(Some(worktree_path), &commit, WORKTREE_OP_TIMEOUT).await;
+        let (commit, landed) = or_landed(run, worktree_path, landing.as_ref()).await?;
         if commit.code != 0 {
             return Err(AppError::Git {
                 code: commit.code,
                 stderr: commit.full_failure_text(),
             });
+        }
+        // No read may fail after the proof: the way back would undo a commit that landed.
+        if let Some(landed) = landed {
+            return Ok(landed);
         }
         let made = run_git(Some(worktree_path), &head_args, DEFAULT_TIMEOUT).await?;
         Ok(made.stdout_lossy().trim().to_string())
@@ -2486,9 +2534,15 @@ pub(crate) async fn ensure_gitdesktop_excluded(repo_path: &str) -> AppResult<boo
 pub(crate) async fn exclude_if_inside_gitdesktop(repo_path: &str, resolved_target: &str) {
     let result = async {
         let common = git_common_dir(repo_path).await?;
-        let anchored = main_root_from_common_dir(&common)
-            .is_some_and(|m| is_inside_gitdesktop_worktrees(&m, resolved_target))
-            || is_inside_gitdesktop_worktrees(repo_path, resolved_target);
+        let holds_target = |root: &str| is_inside_gitdesktop_worktrees(root, resolved_target);
+        let anchored = holds_target(repo_path)
+            || match main_root_from_common_dir(&common) {
+                Some(main) => holds_target(&main),
+                // The common dir's place says nothing about the main checkout's.
+                None => main_checkout(repo_path, &common)
+                    .await
+                    .is_some_and(|main| holds_target(&main)),
+            };
         if anchored {
             append_exclude(&common).await?;
         }
@@ -5518,6 +5572,252 @@ detached
         );
     }
 
+    /// The passive user list, asked from `repo`.
+    async fn user_list(repo: &str) -> Vec<UserWorktree> {
+        list_user_worktrees_impl(&AppState::default(), repo, &Default::default(), None, false)
+            .await
+            .expect("the list answers")
+    }
+
+    /// The list's one main row, which comes first.
+    async fn main_row(repo: &str) -> UserWorktree {
+        let mut list = user_list(repo).await;
+        assert_eq!(list.iter().filter(|w| w.is_main).count(), 1, "{list:?}");
+        assert!(list[0].is_main, "{list:?}");
+        list.remove(0)
+    }
+
+    /// Each git argv `fut` spawned, joined by spaces, beside its output.
+    async fn spawned_by<F: Future>(fut: F) -> (F::Output, Vec<String>) {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            sink.lock().unwrap().push(args.join(" "));
+        });
+        let out = crate::git::runner::GIT_SPAWN_LOG.scope(hook, fut).await;
+        let log = log.lock().unwrap().clone();
+        (out, log)
+    }
+
+    struct Submodule {
+        _base: tempfile::TempDir,
+        superproject: String,
+        /// `<superproject>/libs/kolbot`, on branch `own` with a commit of its own.
+        folder: String,
+        /// `<superproject>/.git/modules/libs/kolbot`.
+        git_folder: String,
+        /// A linked worktree of the submodule, on branch `topic`.
+        linked: String,
+        /// The unrelated checkout the submodule was cloned from.
+        source: String,
+    }
+
+    async fn setup_submodule(marker: &str) -> Submodule {
+        let (base, superproject) = setup_repo(marker).await;
+        let beside = |name: &str| base.path().join(name).to_string_lossy().into_owned();
+        let inside = |parts: &[&str]| {
+            let root = std::path::PathBuf::from(&superproject);
+            let path = parts.iter().fold(root, |path, part| path.join(part));
+            path.to_string_lossy().into_owned()
+        };
+        let (source, linked) = (beside("source"), beside("linked"));
+        run(&superproject, &["clone", "-q", &superproject, &source]).await;
+        let add = ["submodule", "add", "-q", &source, "libs/kolbot"];
+        run(&superproject, &add).await;
+        run(&superproject, &["commit", "-qm", "add the submodule"]).await;
+
+        let folder = inside(&["libs", "kolbot"]);
+        run(&folder, &["config", "user.email", "t@t.local"]).await;
+        run(&folder, &["config", "user.name", "T"]).await;
+        run(&folder, &["switch", "-q", "-c", "own"]).await;
+        run(&folder, &["commit", "-q", "--allow-empty", "-m", "own"]).await;
+        let add = ["worktree", "add", "-q", "-b", "topic", &linked, "HEAD~1"];
+        run(&folder, &add).await;
+        Submodule {
+            git_folder: inside(&[".git", "modules", "libs", "kolbot"]),
+            _base: base,
+            folder,
+            linked,
+            source,
+            superproject,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_main_row_of_a_submodule_names_its_checkout() {
+        let sub = setup_submodule("list-submodule").await;
+        let head = run(&sub.folder, &["rev-parse", "HEAD"]).await;
+        for asked in [&sub.folder, &sub.linked, &sub.git_folder] {
+            let main = main_row(asked).await;
+            assert_eq!(
+                canonical_wt_path(&main.path),
+                canonical_wt_path(&sub.folder),
+                "asked from {asked}"
+            );
+            assert!(main.last_activity_ms.is_some(), "asked from {asked}");
+            assert_eq!((&*main.branch, &*main.head), ("own", head.trim()));
+            #[cfg(windows)]
+            assert!(!main.path.contains('\\'), "git's spelling: {}", main.path);
+        }
+        let rows: Vec<(String, bool)> = user_list(&sub.linked)
+            .await
+            .iter()
+            .map(|w| (canonical_wt_path(&w.path), w.is_main))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (canonical_wt_path(&sub.folder), true),
+                (canonical_wt_path(&sub.linked), false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_main_row_of_a_moved_submodule_names_its_new_folder() {
+        let sub = setup_submodule("list-moved").await;
+        run(&sub.superproject, &["mv", "libs/kolbot", "libs/moved"]).await;
+        let moved = Path::new(&sub.superproject).join("libs").join("moved");
+        let moved = moved.to_string_lossy().into_owned();
+        for asked in [&moved, &sub.linked] {
+            assert_eq!(
+                canonical_wt_path(&main_row(asked).await.path),
+                canonical_wt_path(&moved),
+                "asked from {asked}"
+            );
+        }
+    }
+
+    /// Only the checkout itself leads to a separate git folder, never the folder back to it.
+    #[tokio::test]
+    async fn the_main_row_beside_a_separate_git_folder_names_the_checkout_only_from_there() {
+        let (base, repo) = setup_repo("list-separate").await;
+        let beside = |name: &str| base.path().join(name).to_string_lossy().into_owned();
+        let (apart, git_folder, linked) = (beside("apart"), beside("apart.git"), beside("linked"));
+        let at = format!("--separate-git-dir={git_folder}");
+        run(&repo, &["clone", "-q", &at, &repo, &apart]).await;
+        let add = ["worktree", "add", "-q", "-b", "topic", &linked, "HEAD"];
+        run(&apart, &add).await;
+
+        assert_eq!(
+            canonical_wt_path(&main_row(&apart).await.path),
+            canonical_wt_path(&apart)
+        );
+        let unknown = main_row(&linked).await.path;
+        assert_eq!(canonical_wt_path(&unknown), canonical_wt_path(&git_folder));
+        assert_eq!(unknown, git_common_dir(&linked).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_main_row_of_a_bare_repository_stays_and_costs_no_extra_run() {
+        let (base, repo) = setup_repo("list-bare").await;
+        let beside = |name: &str| base.path().join(name).to_string_lossy().into_owned();
+        let (bare, linked) = (beside("bare.git"), beside("linked"));
+        run(&repo, &["clone", "-q", "--bare", &repo, &bare]).await;
+        let add = ["worktree", "add", "-q", "-b", "topic", &linked, "HEAD"];
+        run(&bare, &add).await;
+        for asked in [&bare, &linked] {
+            let (main, spawned) = spawned_by(main_row(asked)).await;
+            assert_eq!(canonical_wt_path(&main.path), canonical_wt_path(&bare));
+            assert_eq!(main.path, git_common_dir(asked).await.unwrap());
+            let extra = spawned.iter().filter(|argv| argv.contains("rev-parse"));
+            assert_eq!(extra.count(), 0, "asked from {asked}: {spawned:?}");
+        }
+    }
+
+    /// Asked from the linked worktree, where git itself ignores `core.worktree`.
+    #[tokio::test]
+    async fn a_wrong_core_worktree_never_names_the_main_row() {
+        let sub = setup_submodule("list-wrong").await;
+        let missing = Path::new(&sub.superproject).join("missing");
+        let config = Path::new(&sub.git_folder).join("config");
+        let config = config.to_string_lossy();
+        let mut shown = Vec::new();
+        for (what, wrong) in [
+            ("a missing folder", &*missing.to_string_lossy()),
+            ("another repository", &sub.source),
+            ("the linked worktree", &sub.linked),
+        ] {
+            let set = ["config", "--file", &config, "core.worktree", wrong];
+            run(&sub.superproject, &set).await;
+            let main = main_row(&sub.linked).await;
+            shown.push((what, canonical_wt_path(&main.path)));
+        }
+        let stays = canonical_wt_path(&sub.git_folder);
+        assert_eq!(
+            shown,
+            [
+                ("a missing folder", stays.clone()),
+                ("another repository", stays.clone()),
+                ("the linked worktree", stays),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_user_list_of_a_normal_repository_costs_only_the_listing() {
+        let listing = TEST_Z_LISTING_ARGV[..2].join(" ");
+        let (base, repo) = setup_repo("list-cost").await;
+        let linked = base.path().join("linked").to_string_lossy().into_owned();
+        let add = ["worktree", "add", "-q", "-b", "topic", &linked, "HEAD"];
+        run(&repo, &add).await;
+        for asked in [&repo, &linked] {
+            let (main, spawned) = spawned_by(main_row(asked)).await;
+            assert_eq!(canonical_wt_path(&main.path), canonical_wt_path(&repo));
+            assert!(!spawned.is_empty(), "asked from {asked}");
+            assert!(
+                spawned.iter().all(|argv| argv.starts_with(&listing)),
+                "asked from {asked}: {spawned:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worktree_inside_a_submodules_main_checkout_is_excluded_from_every_checkout() {
+        let sub = setup_submodule("exclude-submodule").await;
+        let file = Path::new(&sub.git_folder).join("info").join("exclude");
+        let lines = || {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            let ours = text.lines().filter(|l| *l == GITDESKTOP_WORKTREES_EXCLUDE);
+            ours.count()
+        };
+        let main = main_row(&sub.linked).await.path;
+        let outside = format!("{main}/elsewhere/topic");
+        exclude_if_inside_gitdesktop(&sub.linked, &outside).await;
+        assert_eq!(lines(), 0, "a target elsewhere");
+        let target = format!("{main}/.gitdesktop/worktrees/topic");
+        for time in ["first", "second"] {
+            exclude_if_inside_gitdesktop(&sub.linked, &target).await;
+            assert_eq!(lines(), 1, "the {time} time");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_exclude_asks_for_the_main_checkout_only_where_it_is_unknown() {
+        let (base, repo) = setup_repo("exclude-cost").await;
+        let beside = |name: &str| base.path().join(name).to_string_lossy().into_owned();
+        let (linked, elsewhere) = (beside("linked"), beside("elsewhere"));
+        let add = ["worktree", "add", "-q", "-b", "topic", &linked, "HEAD"];
+        run(&repo, &add).await;
+        let sub = setup_submodule("exclude-cost-submodule").await;
+        let within = |root: &str| format!("{root}/.gitdesktop/worktrees/topic");
+        for (asked, target, asks) in [
+            (&repo, &elsewhere, false),
+            (&linked, &elsewhere, false),
+            (&linked, &within(&repo), false),
+            (&sub.folder, &within(&sub.folder), false),
+            (&sub.linked, &elsewhere, true),
+        ] {
+            let (_, spawned) = spawned_by(exclude_if_inside_gitdesktop(asked, target)).await;
+            assert!(!spawned.is_empty(), "{target} from {asked}");
+            assert_eq!(
+                spawned.iter().any(|argv| argv.contains("--show-toplevel")),
+                asks,
+                "{target} from {asked}: {spawned:?}"
+            );
+        }
+    }
+
     /// The branch delete is now gated on the tip, not on a whole-repo hold: an
     /// unmoved branch goes, one that gained a commit since stays.
     #[tokio::test]
@@ -8267,6 +8567,44 @@ detached
         assert_eq!(log, "all\n");
         let again = worktree_squash(&state, &wt, None, tip.trim(), "all").await;
         assert_eq!(again.unwrap(), None, "nothing to squash");
+    }
+
+    /// A squash whose commit timed out: done when that commit provably landed, else back at
+    /// the turns, one that landed under another message included.
+    #[tokio::test]
+    async fn a_stopped_squash_is_done_only_when_its_commit_landed() {
+        use crate::git::runner::{expire_before_spawn, expire_in_hook, GIT_RUN_EXPIRY};
+        for case in ["landed", "reworded", "never ran"] {
+            let (dir, repo, wt, [from, head]) = two_turns("squash-stopped").await;
+            if case == "reworded" {
+                let hook = Path::new(&repo).join(".git/hooks/prepare-commit-msg");
+                std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+                crate::test_exec::write_executable(&hook, "#!/bin/sh\necho other > \"$1\"\n");
+            }
+            let (expiry, _hold) = if case == "never ran" {
+                (expire_before_spawn(&["commit"]), None)
+            } else {
+                let (expiry, hold) = expire_in_hook(&wt, "post-commit", &["commit"]).await;
+                (expiry, Some(hold))
+            };
+            let state = AppState::default();
+            let squash = worktree_squash(&state, &wt, Some("linked-b"), &from, "all\n\nmore");
+            let result = GIT_RUN_EXPIRY.scope(expiry, squash).await;
+            let tip = run(&wt, &["rev-parse", "linked-b"]).await;
+            if case == "landed" {
+                assert_eq!(result.unwrap().as_deref(), Some(tip.trim()));
+                let past = format!("{from}..linked-b");
+                assert_eq!(run(&wt, &["log", "--format=%s", &past]).await, "all\n");
+            } else {
+                assert!(
+                    matches!(result, Err(AppError::Timeout(600))),
+                    "{case}: {result:?}"
+                );
+                assert_eq!(tip.trim(), head, "{case}");
+            }
+            assert_eq!(run(&wt, &["status", "--porcelain"]).await, "", "{case}");
+            crate::proc_tree::test_support::remove_when_free(dir);
+        }
     }
 
     #[tokio::test]

@@ -947,6 +947,106 @@ describe("ResolveConflictsView, merge mode (parity)", () => {
     });
   });
 
+  describe("once the user left the repository", () => {
+    const AWAY = "In repo";
+    const refused = new Error("refused");
+    const unwritten = new Error("store locked");
+
+    /** Presses `button` on the paused merge, leaves, then settles its command. */
+    async function settleAway<T>(
+      button: "Finish merge" | "Abort",
+      command: { mockReturnValue: (p: Promise<T>) => unknown },
+      settle: (run: ReturnType<typeof deferred<T>>) => void,
+    ) {
+      const user = userEvent.setup();
+      useConfirm.setState({ ask: vi.fn(async () => true) });
+      const run = deferred<T>();
+      command.mockReturnValue(run.promise);
+      renderEditor({
+        mode: "merge",
+        pr: makePr({ pendingUpdate: undefined, pendingMerge: MERGE }),
+      });
+      const done = "All conflicts resolved — Finish to complete the merge.";
+      await waitFor(() => expect(screen.getAllByText(done)).toHaveLength(2));
+      await user.click(screen.getByRole("button", { name: button }));
+      await waitFor(() => expect(command).toHaveBeenCalledTimes(1));
+      act(() => useUiStore.setState({ repoPath: "C:/other" }));
+      await act(async () => settle(run));
+      await act(async () => new Promise((r) => setTimeout(r, 20)));
+    }
+
+    /** Every toast raised, whichever way, as [text or error, its second argument]. */
+    const raised = () =>
+      [toast, toast.success, toastError, toastErrorWithNote].flatMap(
+        (spy) => vi.mocked(spy).mock.calls as unknown[][],
+      );
+
+    type Finished = Awaited<ReturnType<typeof gitFinishLocalPrMerge>>;
+    it.each<[string, Finished | Error, boolean, unknown[]]>([
+      ["landed", MERGED_ANSWER, true, ["Merged feat into main in repo"]],
+      [
+        "landed without its record",
+        MERGED_ANSWER,
+        false,
+        [unwritten, `${AWAY} · ${MERGE_LANDED_UNRECORDED_NOTE}`],
+      ],
+      [
+        "paused again",
+        REPAUSED_ANSWER,
+        true,
+        ["More conflicts to resolve in repo"],
+      ],
+      ["failed", refused, true, [refused, AWAY]],
+    ])("a finish that %s names it", async (_name, answer, writes, want) => {
+      if (!writes) vi.mocked(updateLocalPr).mockRejectedValue(unwritten);
+      await settleAway(
+        "Finish merge",
+        vi.mocked(gitFinishLocalPrMerge),
+        (run) =>
+          answer instanceof Error ? run.reject(answer) : run.resolve(answer),
+      );
+      expect(raised()).toEqual([want]);
+    });
+
+    type Aborted = Awaited<ReturnType<typeof gitAbortLocalPrMerge>>;
+    it.each<[string, Aborted | Error, boolean, unknown[]]>([
+      [
+        "discarded the merge",
+        { removed: true, closed: true },
+        true,
+        ["Merge discarded in repo"],
+      ],
+      [
+        "found its entry closed",
+        { removed: true, closed: false },
+        true,
+        [
+          "Merge discarded in repo",
+          { description: MERGE_ENTRY_ALREADY_CLOSED },
+        ],
+      ],
+      [
+        "kept the worktree",
+        { removed: false, closed: false },
+        true,
+        [expect.objectContaining({ message: MERGE_ABORT_KEPT }), AWAY],
+      ],
+      [
+        "couldn't write the record",
+        { removed: true, closed: true },
+        false,
+        [unwritten, `${AWAY} · ${MERGE_DISCARDED_UNRECORDED_NOTE}`],
+      ],
+      ["failed", refused, true, [refused, AWAY]],
+    ])("an abort that %s names it", async (_name, answer, writes, want) => {
+      if (!writes) vi.mocked(updateLocalPr).mockRejectedValue(unwritten);
+      await settleAway("Abort", vi.mocked(gitAbortLocalPrMerge), (run) =>
+        answer instanceof Error ? run.reject(answer) : run.resolve(answer),
+      );
+      expect(raised()).toEqual([want]);
+    });
+  });
+
   it("an errored status read shows no unreadable line in merge mode", async () => {
     vi.mocked(gitStatus).mockRejectedValue(new Error("gone"));
     renderEditor({

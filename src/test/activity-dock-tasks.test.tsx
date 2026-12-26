@@ -81,9 +81,10 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
     "@/features/repository/open-claims"
   );
   const { useUiStore: store } = await import("@/lib/stores/ui");
+  const claims = createOpenClaims(() => store.getState().interactionEpoch);
   return {
-    claimRepoOpen: createOpenClaims(() => store.getState().interactionEpoch)
-      .claim,
+    claimRepoOpen: claims.claim,
+    reserveRepoOpenOrder: claims.reserveOrder,
   };
 });
 // The real task store runs; no process function may reach the PTY commands.

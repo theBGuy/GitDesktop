@@ -102,9 +102,12 @@ PATH, the setting says so: add \`export PATH="$HOME/.local/bin:$PATH"\` to your 
 profile (\`~/.zshrc\` on a Mac), then open a new terminal.
 
 If GitDesktop is already running, its window takes the request. If a dialog is open
-there, a message asks you to close it and run the command again. The Linux .deb and .rpm
-packages already include the command. *Set up the terminal command* in the command
-palette goes straight to the setting.
+there, a message asks you to close it and run the command again. If you also click a
+notification that takes you to a repository around the same time, whichever you did last
+decides what opens. If the notification's repository can't be opened, a command run in
+the last 15 seconds still goes ahead. The Linux .deb and .rpm packages already include
+the command. *Set up the terminal command* in the command palette goes straight to the
+setting.
 
 GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
 another repository in the meantime, or another dialog is open, you stay there, and a
@@ -232,8 +235,9 @@ issues hidden), apart from the **Mine** rows and the **Needs review** grouping e
 repository remembers (see *GitHub PRs*). Your tabs and their order are kept across
 restarts, and after a restart each repository tab opens its repository on the first
 of your three sidebar tabs (see *Finding your way around*), in the checkout it last
-used, its lists back at the top and on those starting filters. At launch nothing opens
-until you pick a tab.
+used, its lists back at the top and on those starting filters. The tab of a bare
+repository, or of one with a separate Git folder, always opens the folder it's named
+after. At launch nothing opens until you pick a tab.
 
 **What a tab you aren't on shows.** A tab you aren't on keeps watching its repository, in
 the checkout it would open in. A number shows how many files have changed there (staged,
@@ -258,8 +262,9 @@ repository, and a task running there keeps going. Close the one you're on while 
 remain and it stays at the end of the strip with **Keep**, so one click undoes it; close
 your last tab and the strip goes away, with the repository still open. **Remove…** on a
 repository's menu in the switcher or the welcome list closes its tab too when that row is
-the repository's main folder; a worktree's row, or the **Remove** on a missing folder's
-notice, leaves the tab. Drag a tab to reorder. When there are more
+the folder the tab is named after: the repository's main folder or, for a bare
+repository, one of its worktrees. Another worktree's row, or the **Remove** on a missing
+folder's notice, leaves the tab. Drag a tab to reorder. When there are more
 tabs than fit, the last ones fold into a **more** menu that counts them; the tab you're on,
 the **Keep** slot and **+** always stay in view. A tab whose folder has gone missing shows
 a warning, and stays until you close it.
@@ -383,6 +388,10 @@ what's inside.
   repository only after you confirm. A submodule with local changes, or one at a
   different commit than this repository records, asks a second time before that state is
   discarded, and so does one git can't read, since its local changes can't be checked.
+  While a worktree is inside the submodule's folder, which is where the submodule's own
+  new ones go by default, Remove stops and names the worktree to remove first. For a
+  submodule whose folder is a linked Git worktree, a worktree of a submodule nested in it
+  can stop Remove too, wherever it is.
 
 Updating fetches over the network; adding, removing, editing, and choosing a commit stage
 their change for you to commit. When you clone a repository, the **Clone submodules** checkbox initializes
@@ -1060,17 +1069,18 @@ Write a **summary** (there's a 72-character budget indicator) and an optional
   nothing. Undoing a branch's *first* commit also asks — it has no parent to fall
   back to, so the branch ref goes with it. If another Git process commits or switches
   branches after History last showed it, or while the undo runs, Undo stops without
-  undoing anything and says so. While a merge, cherry-pick or revert is in progress,
-  Undo is held: its menu item says to finish or abort that first, and the shortcut and
-  command palette say the same before any other prompt. With unresolved conflicts and
-  no operation in progress, Undo is held the same way until they are resolved. Undo is
-  offered only while the latest commit is unpushed: on a branch with an upstream,
-  while the branch is ahead of it; on a branch with no upstream whose latest commit a
-  remote branch already has, its menu item says the commit is already pushed. While
-  History is still checking which commits are pushed, the menu item waits and says so,
-  and the shortcut says to try again in a moment. Undo checks the remotes once more just
-  before it runs, so a commit you pushed from a terminal a moment earlier stays where it
-  is and Undo says it's already pushed. If the repository's state can't be
+  undoing anything and says so. While a commit from the commit box is still running in
+  this repository, Undo asks you to try again when it finishes. While a merge, cherry-pick
+  or revert is in progress, Undo is held: its menu item says to finish or abort that
+  first, and the shortcut and command palette say the same before any other prompt. With
+  unresolved conflicts and no operation in progress, Undo is held the same way until they
+  are resolved. Undo is offered only while the latest commit is unpushed: on a branch with
+  an upstream, while the branch is ahead of it; on a branch with no upstream whose latest
+  commit a remote branch already has, its menu item says the commit is already pushed.
+  While History is still checking which commits are pushed, the menu item waits and says
+  so, and the shortcut says to try again in a moment. Undo checks the remotes once more
+  just before it runs, so a commit you pushed from a terminal a moment earlier stays where
+  it is and Undo says it's already pushed. If the repository's state can't be
   read, Undo stops without undoing anything and says so. On a detached first commit,
   or when the latest commit's parent was never fetched (the oldest commit of a shallow
   clone), there is nothing to undo onto, and Undo says so instead. Fetching more
@@ -1138,11 +1148,12 @@ loaded list.
 
 - **Amend** the most recent commit (reword, or fold in staged changes). If the commit
   box already holds a title or description other than that commit's message, Amend
-  asks before replacing it, and Cancel does nothing. When the branch's upstream already
-  has the commit, Amend asks first, because the branch will then need a force push. On a
-  branch with no upstream, it asks when a remote branch already has the commit, and says
-  so when it couldn't check. **Don't show again** in that prompt turns it off for both
-  cases. The amend stays tied to where you
+  asks before replacing it, and Cancel does nothing. While a commit from the
+  commit box is still running in this repository, Amend asks you to try again when it
+  finishes. When the branch's upstream already has the commit, Amend asks first, because
+  the branch will then need a force push. On a branch with no upstream, it asks when a
+  remote branch already has the commit, and says so when it couldn't check. **Don't show
+  again** in that prompt turns it off for both cases. The amend stays tied to where you
   started it: that commit, on that branch or on a detached HEAD. If a new commit
   lands, or HEAD detaches from that branch or reattaches from a detached
   start, the commit box holds the amend and says why until HEAD is back where you
@@ -1182,9 +1193,10 @@ loaded list.
   copy lands), or **Cherry-pick to branch…** to copy
   it (or a multi-selection) onto another branch and switch to it. A single commit that
   conflicts pauses on the destination branch so you can resolve it and continue; a
-  multi-commit batch rolls back automatically on any failure. A multi-commit
-  cherry-pick that includes a merge is disabled — select the merge on its own to
-  choose its mainline.
+  multi-commit batch rolls back automatically on any failure. Unstaged changes that Git
+  shows in tracked files at that point go to **Stashes** before the rollback; if it
+  can't finish, the error says what to do. A multi-commit cherry-pick that includes a
+  merge is disabled — select the merge on its own to choose its mainline.
 - **Reset** the current branch to a commit — a **mixed reset**, so the changes from later
   commits return to your working tree as uncommitted changes. If HEAD moves while the
   dialog is open, or another Git process commits or switches branches before the reset
@@ -1221,8 +1233,8 @@ loaded list.
   asks once before going ahead. Rewritten commits you leave alone keep their author
   date, and Git stamps their committer date with the time of the rewrite. On a row set
   to **edit**, its dates are applied after the pause and replace any set by hand during
-  it. A rewrite that changes only dates runs no Git hooks at all, so every commit it
-  touches, the ones above a dated commit included, keeps its message. Once the plan also
+  it. A rewrite that changes only dates skips the scripts in your hooks folder, so they
+  can't change a message, not even of the commits above a dated one. Once the plan also
   rewords, squashes, reorders, drops or edits, Git runs its pick hooks on each commit it
   has to move, and a failing hook stops the rewrite; a row that changes only its dates
   still keeps its message, a row set to **edit** keeps what its pause leaves, a hook's
@@ -2128,10 +2140,12 @@ file that is itself a symbolic link skips the per-region accepts{{ai}} and
 **Resolve with AI**{{/ai}}; its whole-file accepts replace or remove the link, not what it
 points to. A file under a linked folder, or a Windows folder link, refuses them too. Files
 mark themselves resolved as you go — the \`!\` badge clears — and the finish control stays
-disabled, saying so, until every conflict is resolved. When one side of a conflict removed
-a file, the editor names the removal instead of showing regions, and the same whole-file
-accept actions choose between keeping the file and taking the deletion; when you've edited
-the surviving file yourself, **Mark resolved** keeps that edit. A file you resolved outside
+disabled, saying so, until every conflict is resolved. When nothing is staged but some
+files have uncommitted changes, **Continue cherry-pick** asks before it skips the
+commit, so you can go back and stage them. When one side of a conflict removed a file,
+the editor names the removal instead of showing regions, and the same whole-file accept
+actions choose between keeping the file and taking the deletion; when you've edited the
+surviving file yourself, **Mark resolved** keeps that edit. A file you resolved outside
 GitDesktop (its conflict markers gone, but Git still listing it as conflicted) offers
 **Mark resolved** too, staging it exactly as it is on disk, and so does one you emptied,
 deleted while both sides still have a version of it, or left with markers the editor can't
@@ -2645,9 +2659,12 @@ configured, and every proposal is yours to review before it lands.{{/ai}} Once e
 conflict is resolved, **Finish & push** commits the merge and pushes it to the pull
 request's **head branch**, so the pull request itself picks the resolution up. That push is
 **never forced**: if the head moved while you were working, it's refused and your
-resolution is kept rather than overwritten. **Discard** deletes the hidden worktree and
-touches nothing else. Leave a resolution unfinished and it's offered back the next time
-you open that pull request from any checkout of the repository, as **Continue resolving**.
+resolution is kept rather than overwritten. If a file in the hidden worktree has changes
+that aren't staged, such as an edit you made in your own editor after resolving it, the
+finish stops and names the file and the folder, so you can stage or undo it first.
+**Discard** deletes the hidden worktree and touches nothing else. Leave a resolution
+unfinished and it's offered back the next time you open that pull request from any
+checkout of the repository, as **Continue resolving**.
 A local PR resolves its conflicts the same way, finishing with **Finish update** and
 pushing nothing (see *Local PRs*).
 
@@ -3262,7 +3279,8 @@ your branch and working tree are left untouched, so you don't need a clean tree 
 you're merging into the branch you're currently on). The PR view opens a **resolve
 surface** with the conflicted files and the in-app conflict editor (see *Syncing &
 conflicts*); once every conflict is resolved, **Finish merge** commits and marks the PR
-merged, or **Abort** throws the merge away.
+merged, or **Abort** throws the merge away. **Finish merge** and **Finish update** both
+stop when that worktree has changes that aren't staged, and name the files and the folder.
 
 **Managing the record** lives on the PR's list row, not the footer (which approves,
 merges, closes or publishes the PR): **{{Secondaryclick}}** a local PR to
@@ -5127,6 +5145,9 @@ can't change to Antigravity.
   the state of a pull request on its branch.
 - If a session's worktree was deleted outside GitDesktop, **Changes** says so and offers
   **Resume** too.
+- If a session's folder is only partly there, **Resume** makes it complete again. When
+  that would delete edits, or ignored files you could miss, it names them and stops. Move
+  them somewhere else, then resume again.
 
 Discard and Delete ask first. A session shows its **cost** where the agent reports one:
 Codex, Copilot and Antigravity don't.
@@ -5931,8 +5952,9 @@ Sections:
   Windows, clicks work from the pop-up and from Action Center, even after you quit
   GitDesktop: the click starts the app, then opens the right place. A Windows click opens
   a repository only if it's open or in your repository list, or is a worktree of one that
-  is; otherwise the app comes forward and says why. Clicking the entry in the
-  bell has no such limit. On macOS and Linux, clicks work until you quit GitDesktop, and
+  is{{ai}}, or if the click is about an agent session that works there{{/ai}}; otherwise
+  the app comes forward and says why. Clicking the entry in the bell has no such limit.
+  On macOS and Linux, clicks work until you quit GitDesktop, and
   on macOS that includes entries in Notification Center. On those two, for a notification
   from before you quit, open its entry from the bell, if its source also lands there. On
   Linux with Wayland, the desktop may leave the window behind the others, with the right

@@ -586,7 +586,7 @@ test("overlapping owed filters invalidate a matched query ONCE", (t) => {
     );
     return invalidate(filters, options);
   };
-  // The finish-resolve shape over the lens, plus another arm's exact key in it:
+  // The shape of an arm that can't name its PR, plus another arm's exact key in it:
   // two calls on one active query would cancel the first call's refetch.
   recheckRunsAfterPush(c.qc, "C:/push-i", [
     { queryKey: ["repo", "C:/push-i", "pr", "origin"], numberedChild: true },

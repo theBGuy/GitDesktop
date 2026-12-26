@@ -44,9 +44,9 @@ const LAUNCHER_DIR_ENV: &str = "GD_MCP_LAUNCHER_DIR";
 /// Launcher filename inside the bin dir — a distinct name so the NSIS
 /// updater's `KillProcess "gitdesktop.exe"` (bare-filename match) can't reap it.
 #[cfg(windows)]
-const LAUNCHER_FILE: &str = "gitdesktop-mcp.exe";
+pub(crate) const LAUNCHER_FILE: &str = "gitdesktop-mcp.exe";
 #[cfg(not(windows))]
-const LAUNCHER_FILE: &str = "gitdesktop-mcp";
+pub(crate) const LAUNCHER_FILE: &str = "gitdesktop-mcp";
 
 /// Records the identity of the source exe that produced the current managed
 /// copy. Its presence at version N is the proof the copy completed — a crash

@@ -13,7 +13,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { toast } from "sonner";
 import {
   afterEach,
@@ -68,9 +68,11 @@ import type {
   RepoStatus,
 } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
+import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import { type LocalPr, listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 import { invoke } from "@/lib/tauri/invoke";
 import { stubCanvas } from "./canvas-stub";
@@ -84,6 +86,8 @@ import { holdExitAnimations } from "./hold-exit-animations";
 const seen = vi.hoisted(() => ({
   surfaceProps: [] as Record<string, unknown>[],
   findOptions: [] as Record<string, unknown>[],
+  /** Draws the real conflict takeover instead of nothing. */
+  realTakeover: false,
 }));
 
 // The local Files diff draws nothing; the stub records what BranchDiffView
@@ -221,12 +225,18 @@ vi.mock("@/lib/jira/store", async (importOriginal) => ({
 vi.mock("@/lib/use-container-width", () => ({
   useContainerWidth: () => [() => undefined, 900],
 }));
-vi.mock("@/features/pulls/ResolveRemotePrView", async (importOriginal) => ({
-  ...(await importOriginal<
-    typeof import("@/features/pulls/ResolveRemotePrView")
-  >()),
-  ResolveRemotePrView: () => null,
-}));
+vi.mock("@/features/pulls/ResolveRemotePrView", async (importOriginal) => {
+  const real =
+    await importOriginal<
+      typeof import("@/features/pulls/ResolveRemotePrView")
+    >();
+  const { ResolveRemotePrView } = real;
+  return {
+    ...real,
+    ResolveRemotePrView: (props: ComponentProps<typeof ResolveRemotePrView>) =>
+      seen.realTakeover ? <ResolveRemotePrView {...props} /> : null,
+  };
+});
 // Plugin-store reads bypass the rejecting transport, so each is mocked here.
 vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
@@ -473,20 +483,25 @@ const scrollTo = (el: HTMLElement, top: number) =>
     configurable: true,
   });
 
-function remoteView(c: QueryClient, number: number, shown = true): ReactNode {
+function remoteView(
+  c: QueryClient,
+  number: number,
+  shown = true,
+  repo = REPO,
+): ReactNode {
   return (
     <QueryClientProvider client={c}>
       <TabPanel active={shown}>
-        <RemotePrView repoPath={REPO} number={number} />
+        <RemotePrView repoPath={repo} number={number} />
       </TabPanel>
     </QueryClientProvider>
   );
 }
 
-function selectRemote(number: number) {
+function selectRemote(number: number, repo = REPO) {
   act(() =>
     useUiStore.setState({
-      repoPath: REPO,
+      repoPath: repo,
       repoTab: "pulls",
       selectedPr: { kind: "remote", id: String(number) },
     }),
@@ -2379,6 +2394,134 @@ describe("a pull request header with an unbroken branch name", () => {
       ).not.toHaveAttribute("title");
   }, 30_000);
 
+  // Control: the takeover's `onDone` back to `setResolve(null)`; red: the second
+  // request's takeover closes with the first one's finish.
+  it("a finish that settles late closes only its own request's resolution", async () => {
+    vi.mocked(gitFindRemotePrResolve).mockImplementation(
+      async (_repo, number) => ({
+        worktreePath: `C:/wt-${number}`,
+        worktreeId: `wt-${number}`,
+      }),
+    );
+    const rejecting = vi.mocked(invoke).getMockImplementation();
+    seen.realTakeover = true;
+    onTestFinished(() => {
+      seen.realTakeover = false;
+      vi.mocked(invoke).mockImplementation(rejecting as typeof invoke);
+    });
+    let shown = 7;
+    const finishes = new Map<unknown, () => void>();
+    vi.mocked(invoke).mockImplementation((async (
+      cmd: string,
+      args?: Record<string, unknown>,
+    ) => {
+      if (cmd === "git_merge_remote_pr")
+        return {
+          status: "conflicts",
+          worktreePath: `C:/wt-${shown}`,
+          worktreeId: `wt-${shown}`,
+          conflicts: ["src/a.ts"],
+        };
+      if (cmd === "git_finish_remote_pr_resolve")
+        return new Promise<{ status: string }>((resolve) => {
+          finishes.set(args?.worktreePath, () => resolve({ status: "pushed" }));
+        });
+      throw new Error(`unanswered read: ${cmd}`);
+    }) as typeof invoke);
+    const user = userEvent.setup();
+    const c = client();
+    const openAndFinish = async () => {
+      await user.click(
+        await screen.findByRole(
+          "button",
+          { name: "Continue resolving" },
+          { timeout: 10_000 },
+        ),
+      );
+      const finish = await screen.findByRole("button", {
+        name: "Finish & push",
+      });
+      await waitFor(() =>
+        expect(finish).not.toHaveAttribute("aria-disabled", "true"),
+      );
+      await user.click(finish);
+      await waitFor(() => expect(finishes.has(`C:/wt-${shown}`)).toBe(true));
+    };
+    const settle = (number: number) =>
+      act(async () => finishes.get(`C:/wt-${number}`)?.());
+    const takeover = () =>
+      screen.queryByRole("button", { name: /Finish & push/ });
+
+    selectRemote(7);
+    const { rerender } = render(remoteView(c, 7));
+    await openAndFinish();
+    shown = 8;
+    selectRemote(8);
+    rerender(remoteView(c, 8));
+    await waitFor(() => expect(takeover()).toBeNull());
+    await openAndFinish();
+    await settle(7);
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(takeover()).toBeInTheDocument();
+    await settle(8);
+    await waitFor(() => expect(takeover()).toBeNull());
+  }, 30_000);
+
+  it.each([
+    [
+      "Discard",
+      "git_abort_remote_pr_resolve",
+      (repo: string) => `Resolution discarded in ${repo}`,
+    ],
+    [
+      "Continue resolving",
+      "git_merge_remote_pr",
+      (repo: string) =>
+        `No conflicts after all — merged main into #7 in ${repo} and pushed`,
+    ],
+  ] as const)(
+    "names the repository when %s settles after a switch",
+    async (button, command, line) => {
+      vi.mocked(gitFindRemotePrResolve).mockResolvedValue({
+        worktreePath: "C:/wt",
+        worktreeId: "wt",
+      });
+      const rejecting = vi.mocked(invoke).getMockImplementation();
+      const realAsk = useConfirm.getState().ask;
+      const success = vi.spyOn(toast, "success");
+      onTestFinished(() => {
+        vi.mocked(invoke).mockImplementation(rejecting as typeof invoke);
+        useConfirm.setState({ ask: realAsk });
+        success.mockRestore();
+      });
+      useConfirm.setState({ ask: async () => true });
+      let settle: (() => void) | undefined;
+      vi.mocked(invoke).mockImplementation(((cmd: string) =>
+        cmd === command
+          ? new Promise<{ status: string }>((resolve) => {
+              settle = () => resolve({ status: "pushed" });
+            })
+          : Promise.reject(
+              new Error(`unanswered read: ${cmd}`),
+            )) as typeof invoke);
+      selectRemote(7);
+      render(remoteView(client(), 7));
+      await userEvent.click(
+        await screen.findByRole(
+          "button",
+          { name: button },
+          { timeout: 10_000 },
+        ),
+      );
+      await waitFor(() => expect(settle).toBeDefined());
+      act(() => useUiStore.setState({ repoPath: "C:/other" }));
+      await act(async () => settle?.());
+      const name = REPO.split("/").at(-1) ?? "";
+      await waitFor(() => expect(success).toHaveBeenCalledWith(line(name)));
+    },
+    30_000,
+  );
+
   it("wraps both names in the loaded local header", async () => {
     vi.mocked(listLocalPrs).mockResolvedValue([
       { ...localPr("a"), head: SOURCE, base: TARGET },
@@ -2414,5 +2557,433 @@ describe("a pull request header with an unbroken branch name", () => {
     const next = await localHeader("b");
     for (const name of [SOURCE, TARGET])
       expect(within(next).getByText(`${name}-2`)).not.toHaveAttribute("title");
+  }, 30_000);
+});
+
+// Each pull request's paused resolution sits in its own worktree, and the commands
+// that start, finish and discard one stay under the test's hand.
+describe("a running Finish & push", () => {
+  const OTHER = "C:/other";
+  const HELD = "Finishing the resolution…";
+  type Settle = (error?: unknown) => Promise<void>;
+
+  function setup() {
+    vi.mocked(gitFindRemotePrResolve).mockImplementation(
+      async (repo, number) => ({
+        worktreePath: `${repo}/wt-${number}`,
+        worktreeId: `wt-${number}`,
+      }),
+    );
+    const rejecting = vi.mocked(invoke).getMockImplementation();
+    const realAsk = useConfirm.getState().ask;
+    const success = vi.spyOn(toast, "success");
+    const info = vi.spyOn(toast, "info");
+    seen.realTakeover = true;
+    onTestFinished(() => {
+      seen.realTakeover = false;
+      vi.mocked(invoke).mockImplementation(rejecting as typeof invoke);
+      useConfirm.setState({ ask: realAsk });
+      success.mockRestore();
+      info.mockRestore();
+    });
+    const ask = vi.fn(async () => true);
+    useConfirm.setState({ ask });
+    const finishes: { path: unknown; settle: Settle }[] = [];
+    let minted = (path: string) => path;
+    let discards = new Promise<void>(() => undefined);
+    const calls = (cmd: string) =>
+      vi.mocked(invoke).mock.calls.filter(([name]) => name === cmd).length;
+    vi.mocked(invoke).mockImplementation(((
+      cmd: string,
+      args: Record<string, unknown> = {},
+    ) => {
+      switch (cmd) {
+        case "git_merge_remote_pr":
+          return Promise.resolve({
+            status: "conflicts",
+            worktreePath: minted(`${args.repoPath}/wt-${args.number}`),
+            worktreeId: `wt-${args.number}`,
+            conflicts: ["src/a.ts"],
+          });
+        case "git_finish_remote_pr_resolve":
+          return new Promise<{ status: string }>((resolve, reject) => {
+            finishes.push({
+              path: args.worktreePath,
+              settle: (error) =>
+                act(async () =>
+                  error === undefined
+                    ? resolve({ status: "pushed" })
+                    : reject(error),
+                ),
+            });
+          });
+        case "git_abort_remote_pr_resolve":
+          return discards;
+        default:
+          return Promise.reject(new Error(`unanswered read: ${cmd}`));
+      }
+    }) as typeof invoke);
+    const c = client();
+    selectRemote(7);
+    const view = render(remoteView(c, 7));
+    const inView = within(view.container);
+    const button = (name: string | RegExp) =>
+      inView.findByRole("button", { name }, { timeout: 10_000 });
+    const user = userEvent.setup();
+    return {
+      c,
+      user,
+      ask,
+      info,
+      success,
+      finishes,
+      calls,
+      inView,
+      button,
+      show: (number: number, repo = REPO) => {
+        selectRemote(number, repo);
+        view.rerender(remoteView(c, number, true, repo));
+      },
+      /** From here on a start answers in the spelling Windows mints. */
+      mintBackslashed: () => {
+        minted = (path) => path.replaceAll("/", "\\").replace("wt-", "WT-");
+      },
+      /** From here on a discard succeeds at once. */
+      landDiscards: () => {
+        discards = Promise.resolve();
+      },
+      /** From here on a discard fails at once. */
+      refuseDiscards: () => {
+        discards = Promise.reject({ kind: "git", message: "in use" });
+        discards.catch(() => undefined);
+      },
+      openAndFinish: async () => {
+        await user.click(await button("Continue resolving"));
+        const finish = await button("Finish & push");
+        await waitFor(() =>
+          expect(finish).not.toHaveAttribute("aria-disabled", "true"),
+        );
+        await user.click(finish);
+        await waitFor(() => expect(finishes).toHaveLength(1));
+      },
+      /** Waits until the banner's two buttons are both held, or both free. */
+      banner: (held: boolean) =>
+        waitFor(
+          () => {
+            for (const name of ["Discard", "Continue resolving"]) {
+              const el = inView.getByRole("button", { name });
+              if (held) {
+                expect(el).toHaveAttribute("aria-disabled", "true");
+                expect(el).toHaveAccessibleDescription(HELD);
+              } else {
+                expect(el).not.toHaveAttribute("aria-disabled", "true");
+              }
+            }
+          },
+          { timeout: 10_000 },
+        ),
+    };
+  }
+
+  // Controls: drop the finish's key; red: every hold. Drop the banner's, the
+  // reason's or the hotkey's term, each alone; red: the line that names it.
+  it("holds its own request there and back, and no other's", async () => {
+    const t = setup();
+    await t.openAndFinish();
+    t.show(8);
+    await remoteHeader(8);
+    await t.banner(false);
+    t.show(7);
+    await remoteHeader(7);
+    await t.banner(true);
+    const started = t.calls("git_merge_remote_pr");
+    act(() => {
+      expect(dispatchAction("pr-resolve-conflicts")).toBe(false);
+    });
+    await t.user.click(await t.button("Continue resolving"));
+    await t.user.click(await t.button("Discard"));
+    expect(t.calls("git_merge_remote_pr")).toBe(started);
+    expect(t.ask).not.toHaveBeenCalled();
+
+    // The same number in another repository is another pull request.
+    t.show(7, OTHER);
+    await t.banner(false);
+    t.show(7);
+    await t.banner(true);
+
+    // The settle's own re-read stays out, so only the finish can say the worktree
+    // is gone. Control: drop the finish's cache write; red: the banner's buttons.
+    vi.mocked(gitFindRemotePrResolve).mockReturnValue(
+      new Promise(() => undefined),
+    );
+    await t.finishes[0].settle();
+    await waitFor(() =>
+      expect(t.success.mock.calls).toEqual([
+        ["Conflicts resolved — pushed feat"],
+      ]),
+    );
+    expect(t.inView.queryByRole("button", { name: "Discard" })).toBeNull();
+    expect(
+      t.inView.queryByRole("button", { name: "Continue resolving" }),
+    ).toBeNull();
+  }, 30_000);
+
+  it("frees the banner again when it fails", async () => {
+    const t = setup();
+    await t.openAndFinish();
+    t.show(8);
+    await remoteHeader(8);
+    t.show(7);
+    await remoteHeader(7);
+    await t.banner(true);
+    await t.finishes[0].settle({ kind: "git", message: "hook failed" });
+    await t.banner(false);
+    act(() => {
+      expect(dispatchAction("pr-resolve-conflicts")).toBe(true);
+    });
+    expect(await t.button("Finish & push")).toBeInTheDocument();
+  }, 30_000);
+
+  /** The view of `number` beside the first, opened while it is the selected one:
+   *  its reads run only then. */
+  async function second(c: QueryClient, number: number) {
+    act(() => selectRemote(number));
+    const { container } = render(remoteView(c, number));
+    const inView = within(container);
+    const button = (name: string | RegExp) =>
+      inView.findByRole("button", { name }, { timeout: 10_000 });
+    await button("Continue resolving");
+    return button;
+  }
+
+  // Controls: read `finish.isPending` again; red: the second takeover. Match every
+  // worktree; red: #8's.
+  it("holds every takeover over its worktree, and none over another", async () => {
+    const t = setup();
+    const twin = await second(t.c, 7);
+    await t.user.click(await twin("Continue resolving"));
+    await twin("Finish & push");
+    const other = await second(t.c, 8);
+    await t.user.click(await other("Continue resolving"));
+    await other("Finish & push");
+    act(() => selectRemote(7));
+    await t.openAndFinish();
+    await waitFor(async () => {
+      const held = await twin("Finish & push");
+      expect(held).toHaveAttribute("aria-disabled", "true");
+      expect(held.querySelector("svg")).not.toBeNull();
+    });
+    expect(await twin("Discard")).toHaveAttribute("aria-disabled", "true");
+    for (const name of ["Finish & push", "Discard"])
+      expect(await other(name)).not.toHaveAttribute("aria-disabled", "true");
+  }, 30_000);
+
+  // A natively disabled button loses focus in a browser, though not in jsdom, so the
+  // held state is what counts here. Controls: drop either button's reason; red.
+  it("keeps the pressed Finish focusable through a refusal, both buttons saying why", async () => {
+    const t = setup();
+    await t.user.click(await t.button("Continue resolving"));
+    const finish = await t.button("Finish & push");
+    await waitFor(() =>
+      expect(finish).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    act(() => finish.focus());
+    await t.user.keyboard("{Enter}");
+    await waitFor(() => expect(t.finishes).toHaveLength(1));
+    for (const name of ["Finish & push", "Discard"]) {
+      const held = await t.button(name);
+      expect(held).toHaveAttribute("aria-disabled", "true");
+      expect(held).not.toHaveAttribute("disabled");
+      expect(held).toHaveAccessibleDescription(ACT_PENDING_REASON);
+    }
+    expect(finish).toHaveFocus();
+    await t.finishes[0].settle({ kind: "git", message: "hook failed" });
+    await waitFor(() =>
+      expect(finish).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(finish).toHaveFocus();
+  }, 30_000);
+
+  // The settle's re-read stays out, so only the discard can say the worktree is gone.
+  // Controls: drop the discard's cache write, compare the raw paths, or clear every
+  // lookup; red: landed. Clear before the command answers; red: refused.
+  it.each(["landed", "refused"])(
+    "a discard that %s speaks for its own worktree's lookup alone",
+    async (how) => {
+      const t = setup();
+      t.mintBackslashed();
+      const offer8 = await second(t.c, 8);
+      act(() => selectRemote(7));
+      await t.user.click(await t.button("Continue resolving"));
+      await t.button("Finish & push");
+      const lookup = (number: number) =>
+        t.c
+          .getQueryCache()
+          .findAll({
+            predicate: (q) =>
+              q.queryKey.at(-1) === "resolve-worktree" &&
+              q.queryKey.includes(number),
+          })
+          .map((q) => q.state.data);
+      const [eight] = lookup(8);
+      expect(eight).toMatchObject({ worktreePath: "C:/repo/wt-8" });
+      vi.mocked(gitFindRemotePrResolve).mockReturnValue(
+        new Promise(() => undefined),
+      );
+      if (how === "landed") t.landDiscards();
+      else t.refuseDiscards();
+      await t.user.click(await t.button("Discard"));
+      if (how === "landed") {
+        await waitFor(() =>
+          expect(t.success.mock.calls).toEqual([["Resolution discarded"]]),
+        );
+        expect(t.inView.queryByRole("button", { name: "Discard" })).toBeNull();
+        expect(
+          t.inView.queryByRole("button", { name: "Continue resolving" }),
+        ).toBeNull();
+        expect(lookup(7)).toEqual([null]);
+      } else {
+        await waitFor(() =>
+          expect(t.calls("git_abort_remote_pr_resolve")).toBe(1),
+        );
+        const discard = await t.button("Discard");
+        await waitFor(() =>
+          expect(discard).not.toHaveAttribute("aria-disabled", "true"),
+        );
+        expect(lookup(7)).toEqual([
+          { worktreePath: "C:/repo/wt-7", worktreeId: "wt-7" },
+        ]);
+        // Two views show #8 by then, so its header is read inside this one.
+        for (const number of [8, 7]) {
+          t.show(number);
+          await t.inView.findByRole(
+            "heading",
+            { name: new RegExp(`Merge request ${number}`) },
+            { timeout: 10_000 },
+          );
+        }
+        await t.banner(false);
+      }
+      expect(lookup(8)[0]).toBe(eight);
+      expect(await offer8("Continue resolving")).toBeInTheDocument();
+    },
+    30_000,
+  );
+
+  // The other view's render predates the finish, so only a live read refuses.
+  // Controls: drop each live read alone; red: the line that names it.
+  it("refuses presses made before the other view could render the hold", async () => {
+    const t = setup();
+    const banner = await second(t.c, 7);
+    const resolveAgain = await banner("Continue resolving");
+    const discard = await banner("Discard");
+    await t.user.click(await t.button("Continue resolving"));
+    const finish = await t.button("Finish & push");
+    await waitFor(() =>
+      expect(finish).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    const takeoverDiscard = await t.button("Discard");
+    const started = t.calls("git_merge_remote_pr");
+    await act(async () => {
+      finish.click();
+      finish.click();
+      resolveAgain.click();
+      discard.click();
+      takeoverDiscard.click();
+    });
+    expect(t.finishes).toHaveLength(1);
+    expect(t.calls("git_merge_remote_pr")).toBe(started);
+    expect(t.ask).not.toHaveBeenCalled();
+    expect(t.info.mock.calls).toEqual([
+      ["The resolution is being finished, so nothing was discarded."],
+      ["The resolution is being finished, so nothing was discarded."],
+    ]);
+  }, 30_000);
+
+  // Controls: drop the check after the question in either handler; red: its row.
+  it.each(["the banner", "the takeover"])(
+    "refuses a Discard asked from %s once it started under the question",
+    async (from) => {
+      const t = setup();
+      let answer!: (ok: boolean) => void;
+      t.ask.mockImplementation(
+        () => new Promise((resolve) => (answer = resolve)),
+      );
+      if (from === "the takeover")
+        await t.user.click(await t.button("Continue resolving"));
+      await t.user.click(await t.button("Discard"));
+      expect(t.ask).toHaveBeenCalledTimes(1);
+      if (from === "the banner") await t.openAndFinish();
+      else {
+        await t.user.click(await t.button("Finish & push"));
+        await waitFor(() => expect(t.finishes).toHaveLength(1));
+      }
+      await act(async () => answer(true));
+      expect(t.info.mock.calls).toEqual([
+        ["The resolution is being finished, so nothing was discarded."],
+      ]);
+      expect(t.calls("git_abort_remote_pr_resolve")).toBe(0);
+    },
+    30_000,
+  );
+
+  // A fresh start answers with the minted path, the lookup with git's listing. Control:
+  // compare the raw paths; red.
+  it("reads one worktree under both spellings of its path", async () => {
+    const t = setup();
+    t.mintBackslashed();
+    const banner = await second(t.c, 7);
+    let answer!: (ok: boolean) => void;
+    t.ask.mockImplementation(
+      () => new Promise((resolve) => (answer = resolve)),
+    );
+    await t.user.click(await banner("Discard"));
+    await t.openAndFinish();
+    expect(t.finishes[0].path).toBe("C:\\repo\\WT-7");
+    await act(async () => answer(true));
+    expect(t.info.mock.calls).toEqual([
+      ["The resolution is being finished, so nothing was discarded."],
+    ]);
+    expect(t.calls("git_abort_remote_pr_resolve")).toBe(0);
+  }, 30_000);
+
+  // Control: compare the raw paths in the leave; red.
+  it("a discard asked under one spelling leaves the takeover opened under the other", async () => {
+    const t = setup();
+    t.mintBackslashed();
+    let answer!: (ok: boolean) => void;
+    t.ask.mockImplementation(
+      () => new Promise((resolve) => (answer = resolve)),
+    );
+    await t.user.click(await t.button("Discard"));
+    await t.user.click(await t.button("Continue resolving"));
+    await t.button("Finish & push");
+    t.landDiscards();
+    await act(async () => answer(true));
+    await waitFor(() =>
+      expect(
+        t.inView.queryByRole("button", { name: "Finish & push" }),
+      ).toBeNull(),
+    );
+  }, 30_000);
+
+  it("a running discard refuses a second one", async () => {
+    const t = setup();
+    const discard = await t.button("Discard");
+    const answers: ((ok: boolean) => void)[] = [];
+    t.ask.mockImplementation(
+      () => new Promise((resolve) => answers.push(resolve)),
+    );
+    await act(async () => {
+      discard.click();
+      discard.click();
+    });
+    await act(async () => {
+      for (const answer of answers) answer(true);
+    });
+    expect(t.calls("git_abort_remote_pr_resolve")).toBe(1);
+    expect(t.info.mock.calls).toEqual([
+      ["The resolution is already being discarded."],
+    ]);
   }, 30_000);
 });

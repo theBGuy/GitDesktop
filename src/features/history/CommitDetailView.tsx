@@ -127,13 +127,17 @@ import {
 } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/handler-registry";
 import { useAvailableActions, useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useConfirm } from "@/lib/stores/confirm";
-import { refuseIfSwitched } from "@/lib/stores/notifications";
+import {
+  landedIn,
+  originNoteFor,
+  refuseIfSwitched,
+} from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { parseableDate } from "@/lib/time";
-import { toastError } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn, PLACEHOLDER_FADE } from "@/lib/utils";
 import {
@@ -534,7 +538,7 @@ export function CommitDetailView({
     landOnActions.current = null;
     landFocus(node);
   };
-  const onError = (e: unknown) => toastError(e);
+  const onError = (e: unknown) => toastErrorFrom(repoPath, e);
 
   function openEditDates() {
     if (datesHeld) return;
@@ -783,7 +787,7 @@ export function CommitDetailView({
       onError(e);
       return;
     }
-    toast.success(checkoutCommitSuccessToast(hash));
+    toast.success(checkoutCommitSuccessToast(hash, landedIn(checkoutIn).away));
   }
 
   // This view's commit carries no merge flag, so the parents are read on demand:
@@ -818,7 +822,12 @@ export function CommitDetailView({
       toast.info(PROMOTION_BLOCKS_CHECKOUT);
       return;
     }
-    void revertCommit.mutateAsync({ hash }).catch(onError);
+    void revertCommit
+      .mutateAsync({ hash })
+      .then(() =>
+        toast.success(`Reverted ${hash.slice(0, 7)}${landedIn(revertIn).away}`),
+      )
+      .catch(onError);
   }
 
   async function doCherryPick() {
@@ -840,9 +849,13 @@ export function CommitDetailView({
       return;
     }
     if (applied) {
-      toast.success(`Cherry-picked ${hash.slice(0, 7)}`);
+      toast.success(
+        `Cherry-picked ${hash.slice(0, 7)}${landedIn(pickIn).away}`,
+      );
     } else {
-      toast.info(CHERRY_PICK_ALREADY_APPLIED);
+      toast.info(CHERRY_PICK_ALREADY_APPLIED, {
+        description: originNoteFor(pickIn),
+      });
     }
   }
 

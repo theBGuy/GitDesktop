@@ -136,15 +136,31 @@ async fn a_removal_that_was_cut_off_is_finished_by_keep() {
     }
 }
 
+/// The ignored file stays. Where git no longer lists the worktree, the resume refuses and names it.
 #[tokio::test]
 async fn a_removal_that_was_cut_off_is_undone_by_resume() {
     let rig = ignoring().await;
     for left in LEFT {
         let (id, folder) = half_removed(&rig, left).await;
-        rig.manager.resume(&id).await.unwrap();
         let at = |name: &str| Path::new(&folder.path).join(name);
-        assert!(at("b.txt").exists() && at(".git").exists(), "{left:?}");
-        assert!(!at("ignored.log").exists(), "{left:?}: the rest was kept");
+        if let Left::NotListed = left {
+            let refused = why(rig.manager.resume(&id).await);
+            assert!(
+                refused.ends_with("then try again.\nignored.log"),
+                "{refused}"
+            );
+            assert!(at("b.txt").exists() && at("ignored.log").exists());
+            let record = rig.logged(&id).record;
+            assert!(record.removing_since.is_some());
+            assert_eq!(record.removing_by, Some(RemovingBy::Keep));
+            std::fs::rename(at("ignored.log"), rig.root.path().join("moved.log")).unwrap();
+        }
+        rig.manager.resume(&id).await.unwrap();
+        for file in [".git", ".gitignore", "a.txt", "b.txt"] {
+            assert!(at(file).exists(), "{left:?}: {file}");
+        }
+        let is_there = at("ignored.log").exists();
+        assert_eq!(is_there, !matches!(left, Left::NotListed), "{left:?}");
         assert_eq!(git(&folder.path, &["status", "--porcelain"]).await, "");
         assert_eq!(rig.logged(&id).record.removing_since, None, "{left:?}");
         assert_eq!(rig.send(&id, "Go on").await.unwrap(), Sent::Started);

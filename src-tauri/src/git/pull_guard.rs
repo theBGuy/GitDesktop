@@ -5697,9 +5697,8 @@ mod tests {
         git(&clone, &["add", "a.txt"]).await;
 
         let state = AppState::default();
-        assert!(crate::git::ops::op_continue(&state, &clone, "rebase")
-            .await
-            .expect("the resolved rebase continues to completion"));
+        let done = crate::git::ops::op_continue(&state, &clone, "rebase", None).await;
+        assert_eq!(done.unwrap(), crate::git::ops::OpContinueOutcome::Completed);
         assert!(!crate::git::ops::op_state(&clone).await.unwrap().rebasing);
         assert_eq!(drop_entry(&clone).await.status, "done");
     }

@@ -419,6 +419,9 @@ impl<H: Host> Actor<H> {
                 Some(RemovingBy::Resume) => {
                     "Resume stopped half way. Choose Resume again to finish."
                 }
+                Some(RemovingBy::HalfGone) => {
+                    "This session's folder is only partly there. Choose Resume to restore it."
+                }
                 _ => "Keep stopped half way. Choose Keep again to finish.",
             });
         }

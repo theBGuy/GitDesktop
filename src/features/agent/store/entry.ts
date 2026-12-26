@@ -21,7 +21,7 @@ import type { DraftContext, DraftSeed, StartChoices } from "./types";
 
 type Landing = Pick<
   Parameters<UiState["openAgentTab"]>[0],
-  "carryHistory" | "stillValid" | "departure" | "onApplied"
+  "carryHistory" | "stillValid" | "departure" | "place" | "onApplied"
 >;
 
 /** False = the caller's `stillValid` refused it at once. */

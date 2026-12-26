@@ -239,7 +239,7 @@ describe("the header", () => {
       { Open: null, Discard: ELSEWHERE, Keep: ELSEWHERE },
     ],
     ["a kept one", {}, { kept: true }, { Delete: null, "Create PR": null }],
-    ...(["keep", "discard", "resume", undefined] as const).map(
+    ...(["keep", "discard", "resume", "halfGone", undefined] as const).map(
       (removingBy): Row => [
         `one whose folder is only partly there (${removingBy})`,
         {},
@@ -288,6 +288,24 @@ describe("the header", () => {
       else expect(button).toHaveAccessibleDescription(reason);
     }
   });
+
+  it.each([
+    ["resume", "Resume"],
+    ["halfGone", "Resume"],
+    ["keep", "Keep"],
+    [undefined, "Keep"],
+  ] as const)(
+    "leads out of a folder that is only partly there (%s) by %s",
+    (removingBy, main) => {
+      put("s", {}, { removingSince: NOW, removingBy, changes: undefined });
+      draw();
+      for (const name of ["Resume", "Keep"]) {
+        const button = header().getByRole("button", { name });
+        if (name === main) expect(button).toHaveClass("bg-primary");
+        else expect(button).not.toHaveClass("bg-primary");
+      }
+    },
+  );
 
   it("offers one plain Keep where the folder is only partly there", () => {
     const commit = { type: "commit" as const, hash: "b" };

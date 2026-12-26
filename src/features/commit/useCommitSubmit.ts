@@ -11,53 +11,68 @@ import {
 import { headBranchPin } from "@/lib/git/api";
 import { coAuthorTrailers } from "@/lib/git/co-authors";
 import {
+  commitRunningNow,
   pendingRemoteRenamesNow,
   refuseWhilePinnedBranchPushes,
   repoKeys,
   useCommit,
+  useCommitRunning,
   useRepoStatus,
 } from "@/lib/git/queries";
 import type { AmendRace, ChangeKind, FileEntry } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useAiConfigured, useAiEnabled } from "@/lib/settings/queries";
-import { commitDraftKey, useUiStore } from "@/lib/stores/ui";
-import { toastError } from "@/lib/toast";
+import { landedIn, originNoteFor } from "@/lib/stores/notifications";
+import { commitDraftKey, isEmptyDraft, useUiStore } from "@/lib/stores/ui";
 import { useGenerateCommitMessage } from "./useGenerateCommitMessage";
 
 /** Points the live commit fields at `branchName`'s saved draft. While a remote
  *  rename of the shown branch runs, the status poll reports HEAD under the new
- *  name before the rename settles: the old name's draft moves with it then (the
- *  settle's own move finds nothing left to carry), unless a draft is saved under
- *  the new name, which stays until the settle (the act can still fail). Exported
- *  for the rename tests. */
+ *  name before the rename settles: the old name's draft moves with it then, once
+ *  (the settle's own move does nothing after that), unless a draft is saved under
+ *  the new name, which stays until the settle (the act can still fail). What the
+ *  new name held is recorded then, so the settle can tell text typed since from it.
+ *  Exported for the rename tests. */
 export function useBranchCommitDraft(
   repoPath: string,
   branchName: string | null,
 ) {
   const queryClient = useQueryClient();
   const loadCommitDraft = useUiStore((s) => s.loadCommitDraft);
-  const migrateCommitDraft = useUiStore((s) => s.migrateCommitDraft);
+  const migrateCommitDraftEarly = useUiStore((s) => s.migrateCommitDraftEarly);
+  const noteDraftMetByRename = useUiStore((s) => s.noteDraftMetByRename);
   useEffect(() => {
     if (!branchName) return;
     // Read at run time: the other commit surface may have moved it already.
     const { activeDraftKey: active, commitDrafts } = useUiStore.getState();
     const newKey = commitDraftKey(repoPath, branchName);
-    const renaming = pendingRemoteRenamesNow(queryClient, repoPath).find(
-      (p) => {
-        const oldKey = commitDraftKey(repoPath, p.oldName);
-        return (
-          p.newName === branchName &&
-          commitDrafts[newKey] === undefined &&
-          // The fields show the old name's draft, or another key's (a
-          // repository round trip) while the old name's draft is saved.
-          (active === oldKey ||
-            (active !== newKey && commitDrafts[oldKey] !== undefined))
-        );
-      },
+    const renames = pendingRemoteRenamesNow(queryClient, repoPath).filter(
+      (p) => p.newName === branchName,
     );
-    if (renaming) migrateCommitDraft(repoPath, renaming.oldName, branchName);
+    const renaming = renames.find((p) => {
+      const oldKey = commitDraftKey(repoPath, p.oldName);
+      return (
+        commitDrafts[newKey] === undefined &&
+        // The fields show the old name's draft, or another key's (a
+        // repository round trip) while the old name's draft is saved.
+        (active === oldKey ||
+          (active !== newKey && commitDrafts[oldKey] !== undefined))
+      );
+    });
+    if (renaming)
+      migrateCommitDraftEarly(repoPath, renaming.oldName, branchName);
+    else if (renames.length > 0 && active !== newKey)
+      noteDraftMetByRename(newKey);
     loadCommitDraft(newKey);
-  }, [repoPath, branchName, queryClient, loadCommitDraft, migrateCommitDraft]);
+  }, [
+    repoPath,
+    branchName,
+    queryClient,
+    loadCommitDraft,
+    migrateCommitDraftEarly,
+    noteDraftMetByRename,
+  ]);
 }
 
 /** Why an amend holds, for the surfaces' banner: the commit moved, then the branch;
@@ -82,6 +97,38 @@ function racedAmendMessage(
     return `Another Git process committed first, so the amend rewrote ${raced.rewrote.slice(0, 7)} instead of ${expectedHead.slice(0, 7)}. The original ${raced.rewrote.slice(0, 7)} is in the reflog.`;
   }
   return "Another Git process committed first, so the amend rewrote a different commit than the one shown. The original is in the reflog.";
+}
+
+/** Whether the commit dialog is still the opening a commit was pressed in, with
+ *  nothing in it now: a commit that lands may close only that one. */
+function dialogStillEmpty(session: number): boolean {
+  const s = useUiStore.getState();
+  return (
+    s.commitDialogSession === session &&
+    !s.generating &&
+    isEmptyDraft({
+      title: s.commitTitle,
+      body: s.commitBody,
+      coAuthors: s.commitCoAuthors,
+      aiGenerated: s.commitAiGenerated,
+      amendingHash: s.amendingHash,
+      amendingBranch: s.amendingBranch,
+    })
+  );
+}
+
+/** Whether the running generation writes the draft pending commit `id` was pressed
+ *  under. Repositories with no named branch loaded share the null key, so there the
+ *  one on screen decides. */
+function generationWritesDraftOf(id: number): boolean {
+  const s = useUiStore.getState();
+  const pending = s.pendingCommits[id];
+  return (
+    s.generating &&
+    pending !== undefined &&
+    pending.key === s.generatingDraftKey &&
+    (pending.key !== null || pending.repoPath === s.repoPath)
+  );
 }
 
 /**
@@ -116,13 +163,15 @@ export function useCommitSubmit(
     /** The dialog's instance: its open-state registrations live in its content
      *  (a page-level entry is inert under the dialog's own modal). */
     inDialog?: boolean;
-    /** Runs when a commit lands — the dialog closes itself on it. */
+    /** Runs when a commit lands, unless the dialog was reopened since the press or
+     *  holds a new message: the dialog closes itself on it. */
     onCommitted?: () => void;
   } = {},
 ) {
   const queryClient = useQueryClient();
   const status = useRepoStatus(repoPath);
   const commit = useCommit(repoPath);
+  const committing = useCommitRunning(repoPath);
   const title = useUiStore((s) => s.commitTitle);
   const body = useUiStore((s) => s.commitBody);
   const amendingHash = useUiStore((s) => s.amendingHash);
@@ -133,6 +182,8 @@ export function useCommitSubmit(
   const setCoAuthors = useUiStore((s) => s.setCommitCoAuthors);
   const clearCommitDraft = useUiStore((s) => s.clearCommitDraft);
   const clearAmending = useUiStore((s) => s.clearAmending);
+  const filePendingCommit = useUiStore((s) => s.filePendingCommit);
+  const dropPendingCommit = useUiStore((s) => s.dropPendingCommit);
   const restoreCommitDraft = useUiStore((s) => s.restoreCommitDraft);
   const activeDraftKey = useUiStore((s) => s.activeDraftKey);
   const commitAiGenerated = useUiStore((s) => s.commitAiGenerated);
@@ -196,16 +247,19 @@ export function useCommitSubmit(
   const canCommit =
     title.trim().length > 0 &&
     (stagedCount > 0 || amending) &&
-    !commit.isPending &&
+    !committing &&
     !locked &&
     !amendHeld &&
     !rulesSettling;
   const canGenerate = aiEnabled && aiConfigured && stagedCount > 0;
-  // Why Commit is refused, most-blocking first: the still-unread rules, then a
-  // branch rule or a moved amend target nothing the user types can lift, then
-  // the missing title, then the empty stage.
+  // Why Commit is refused, most-blocking first: a commit still running, whose
+  // press also emptied the title, then the still-unread rules, then a branch rule
+  // or a moved amend target nothing the user types can lift, then the missing
+  // title, then the empty stage.
   const commitDisabledReason = ((): string | null => {
     switch (true) {
+      case committing:
+        return "A commit is running";
       case rulesSettling:
         return "Checking branch protection rules…";
       case locked:
@@ -258,6 +312,8 @@ export function useCommitSubmit(
   // <Activity>-hidden tab), and react-query drops per-call callbacks once the
   // observer has no listeners.
   async function doCommit() {
+    // The other surface's press can be newer than the render behind this one.
+    if (commitRunningNow(queryClient, repoPath)) return;
     // Belt for a gate that flipped under an open surface: `canCommit` disables
     // the button and hotkey, but between the render that enabled them and the
     // press the rules can settle to "locked", or a status read can move HEAD
@@ -293,6 +349,8 @@ export function useCommitSubmit(
     // Desktop feel) instead of snapping empty once the commit resolves. Also
     // flips canCommit false, which blocks an accidental double-submit.
     clearCommitDraft();
+    const pending = filePendingCommit(repoPath, draftKey);
+    const dialogSession = useUiStore.getState().commitDialogSession;
     try {
       const result = await commit.mutateAsync({
         title: commitTitle,
@@ -305,7 +363,8 @@ export function useCommitSubmit(
       });
       // First, so the pop-out closes the instant the commit lands rather
       // than behind the reporting work below.
-      onCommitted?.();
+      if (dialogStillEmpty(dialogSession)) onCommitted?.();
+      dropPendingCommit(pending);
       if (!wasAmending) {
         track({
           name: "commit_created",
@@ -319,10 +378,12 @@ export function useCommitSubmit(
       // A raced amend still landed, so it closes and clears like any other; only the
       // report differs, a warning since the commit itself succeeded.
       if (result.raced) {
-        toast.warning(racedAmendMessage(result.raced, expectedHead));
+        toast.warning(racedAmendMessage(result.raced, expectedHead), {
+          description: originNoteFor(repoPath),
+        });
       } else {
         toast.success(
-          `${wasAmending ? "Amended" : "Committed"} ${result.hash.slice(0, 7)}`,
+          `${wasAmending ? "Amended" : "Committed"} ${result.hash.slice(0, 7)}${landedIn(repoPath).away}`,
         );
       }
       // Amending rewrites an existing commit; only new commits fire
@@ -339,11 +400,21 @@ export function useCommitSubmit(
     } catch (e) {
       // The commit failed — put the message back so it isn't lost (restores
       // amending mode too).
-      restoreCommitDraft(
-        { ...snapshot, amendingHash, amendingBranch },
-        draftKey,
-      );
-      toastError(e);
+      const restore = () =>
+        restoreCommitDraft(
+          { ...snapshot, amendingHash, amendingBranch },
+          pending,
+        );
+      // Each chunk of a generation replaces its draft's whole message, so the
+      // restore waits for a run on this draft to end.
+      if (generationWritesDraftOf(pending)) {
+        const unsubscribe = useUiStore.subscribe((s) => {
+          if (s.generating) return;
+          unsubscribe();
+          restore();
+        });
+      } else restore();
+      toastErrorFrom(repoPath, e);
       // A failed commit doesn't refresh status, so a moved HEAD would otherwise
       // stay unheld until the next poll.
       void queryClient.invalidateQueries({
@@ -376,7 +447,7 @@ export function useCommitSubmit(
     commitDisabledReason,
     /** "Commit (3) to main" / "Amend last commit" — one label for both surfaces. */
     commitLabel,
-    committing: commit.isPending,
+    committing,
     aiEnabled,
     aiConfigured,
     generate,

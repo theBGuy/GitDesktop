@@ -1,20 +1,29 @@
 import { withAppStoreLock } from "@/lib/app-store-lock";
+import { validateRepo } from "@/lib/git/api";
 import { normPath } from "@/lib/git/path";
-import { peekRepoIdentity, repoIdentityStrict } from "@/lib/git/repo-identity";
+import {
+  peekRepoIdentity,
+  repoIdentityStrict,
+  repoIdentityUnmemoized,
+} from "@/lib/git/repo-identity";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
+import { isBareMainRow } from "@/lib/git/worktree-default-path";
 import {
   memoizedStoreLoader,
   reloadToleratingEmptyStore,
 } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
+import { isAppError } from "@/lib/tauri/invoke";
 import {
   carryCells,
   closeOtherTabs,
   closeTab,
   closeTabAt,
   folderName,
+  healTab,
   insertOrHeal,
   moveTab,
+  namesGitFolder,
   parseTabs,
   type RepoTabEntry,
   rehomeTabs,
@@ -346,6 +355,12 @@ async function strictIdentityOf(path: string): Promise<string> {
 const entryWorktrees = (path: string) =>
   listUserWorktrees(path, { prune: false });
 
+/** Whether git's main row names no checkout: it is the Git folder itself, or bare. Git
+ *  lists a bare repository in a folder named `.git` at that folder's parent, so the
+ *  path alone can't tell. Such a row can't be opened. */
+const noMainCheckout = (main: UserWorktree, identity: string) =>
+  normPath(main.path) === normPath(identity) || isBareMainRow(main);
+
 function entryFrom(
   repo: { path: string; name: string },
   identity: string,
@@ -353,8 +368,16 @@ function entryFrom(
 ): RepoTabEntry {
   const main = worktrees.find((w) => w.isMain);
   if (!main) throw new Error(`Couldn't find the main folder of ${repo.name}.`);
+  const at = normPath(main.path);
+  const asked = normPath(repo.path);
+  // With no main checkout the asked one stands in, but only while the list names it:
+  // the list leaves out an agent session's worktree, whose folder gets deleted, and a
+  // tab left on the main row is one healRepoTab can still correct.
+  const standsIn =
+    noMainCheckout(main, identity) &&
+    worktrees.some((w) => normPath(w.path) === asked);
   // The caller's spelling for a main checkout, the spelling recents rows use.
-  return normPath(main.path) === normPath(repo.path)
+  return at === asked || standsIn
     ? { identity, path: repo.path, name: repo.name }
     : {
         identity,
@@ -364,7 +387,7 @@ function entryFrom(
 }
 
 /** Rejects, changing nothing, when identity cannot be resolved (an IPC failure, or the
- *  resolver answering the raw path) or the main checkout cannot be determined. A
+ *  resolver answering the raw path) or its worktree list has no main row. A
  *  repository that already has a tab returns that tab unchanged. A new tab goes at the
  *  end, and the promise resolves once it is saved. */
 export async function addRepoTab(repo: {
@@ -402,6 +425,61 @@ export async function resolveTabEntry(repo: {
     entryWorktrees(repo.path),
   ]);
   return entryFrom(named, identity, worktrees);
+}
+
+/** Whether `tab`'s folder is no longer a checkout of its repository: missing, inside
+ *  another root, or another repository's now. False when git couldn't tell (another
+ *  error kind, or the resolver answering the raw path); rejects when the identity can't
+ *  be read. */
+async function folderGone(tab: RepoTabEntry): Promise<boolean> {
+  const at = normPath(tab.path);
+  try {
+    const { root } = await validateRepo(tab.path);
+    if (normPath(root) !== at) return true;
+  } catch (error) {
+    return isAppError(error) && error.kind === "notARepo";
+  }
+  const identity = normPath(await repoIdentityUnmemoized(tab.path));
+  return identity !== at && identity !== normPath(tab.identity);
+}
+
+/** Corrects, in place, a saved tab at the wrong folder, once a checkout of its
+ *  repository is on screen: its Git folder, git's main row while that is no checkout, a
+ *  linked worktree while the main checkout is known, or a folder that is gone. The list
+ *  can't tell a folder is gone, since asked from a linked worktree it leaves out a
+ *  separate Git folder's main checkout, so a folder it doesn't name is asked about
+ *  itself; that also keeps such a tab from moving back off its main checkout. So is a
+ *  locked worktree, which the list names even once its folder is gone. Reads no identity
+ *  while no tab is listed, and the worktree list only for a landing outside the tab's own
+ *  folder. Never rejects. */
+export async function healRepoTab(repo: {
+  path: string;
+  name: string;
+}): Promise<void> {
+  try {
+    await loadRepoTabs();
+    if (snapshot.length === 0) return;
+    const identity = await strictIdentityOf(repo.path);
+    const tab = tabWithIdentity(snapshot, identity);
+    if (!tab) return;
+    const folder = normPath(tab.path);
+    if (folder === normPath(repo.path)) return;
+    const worktrees = await entryWorktrees(repo.path);
+    const main = worktrees.find((w) => w.isMain);
+    if (!main) return;
+    const listed = worktrees.find((w) => normPath(w.path) === folder);
+    const atMainRow = normPath(main.path) === folder;
+    const noMain = noMainCheckout(main, identity);
+    if (!namesGitFolder(tab) && !(atMainRow && noMain)) {
+      const keeps = listed
+        ? atMainRow || (noMain && !(listed.isLocked && (await folderGone(tab))))
+        : !(await folderGone(tab));
+      if (keeps) return;
+    }
+    mutateVoid(healTab(entryFrom(repo, identity, worktrees), tab.path));
+  } catch {
+    // The user asked for nothing, and the next landing tries again.
+  }
 }
 
 const retargetListeners = new Set<
@@ -683,7 +761,7 @@ export async function rehomeRepoTabs(
 ): Promise<void> {
   try {
     // Read before the lock, whose hold must stay short.
-    const moved = await mainCheckoutOf(newPath);
+    const moved = await mainCheckoutOf(newPath, newKey);
     // A key equal to the path is the resolver's no-identity fallback, never a
     // tab identity: the tab keeps its own until an add heals it.
     await mutate(
@@ -697,16 +775,22 @@ export async function rehomeRepoTabs(
   }
 }
 
-/** The relocated repository's main folder, or `newPath` itself when the list
- *  can't name another one (the relocate may have picked a linked worktree). */
+/** The relocated repository's main folder (the relocate may have picked a linked
+ *  worktree), or `newPath` itself when the list names no other main checkout. */
 async function mainCheckoutOf(
   newPath: string,
+  newKey: string,
 ): Promise<{ path: string; name: string }> {
   let path = newPath;
   try {
     const worktrees = await listUserWorktrees(newPath, { prune: false });
     const main = worktrees.find((w) => w.isMain);
-    if (main && normPath(main.path) !== normPath(newPath)) path = main.path;
+    if (
+      main &&
+      normPath(main.path) !== normPath(newPath) &&
+      !noMainCheckout(main, newKey)
+    )
+      path = main.path;
   } catch {
     // The folder the relocate picked stands in.
   }

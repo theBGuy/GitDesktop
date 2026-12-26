@@ -17,6 +17,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import { BranchSwitcher } from "@/features/repository/BranchSwitcher";
@@ -971,3 +972,60 @@ describe("the delete toast's Restore", () => {
     expect(gitCreateBranch).not.toHaveBeenCalled();
   });
 });
+
+// Controls: report each through the switcher's plain onError, or its note without the
+// repository; red: that route's away row.
+describe.each(["home", "away"])(
+  "a checkout failure with the user %s",
+  (where) => {
+    const boom = { kind: "git", message: "boom" };
+    it.each([
+      ["a branch pick", undefined, "In keep"],
+      ["Bring changes", undefined, "In keep"],
+      ["a delete's switch", undefined, "In keep"],
+      [
+        "a delete after its switch",
+        "Switched to main; feat was kept.",
+        "In keep · Switched to main; feat was kept.",
+      ],
+    ])("%s", async (route, home, away) => {
+      const error = vi.spyOn(toast, "error");
+      onTestFinished(() => error.mockRestore());
+      const held = deferred<never>();
+      const command =
+        route === "a delete after its switch"
+          ? vi.mocked(gitDeleteBranch)
+          : vi.mocked(gitCheckoutBranch);
+      command.mockReturnValue(held.promise);
+      reads.head = headOn("feat");
+      reads.branches = [
+        trackedRow("feat", { isCurrent: true }),
+        trackedRow("main"),
+      ];
+      if (route === "Bring changes")
+        vi.mocked(gitStatus).mockImplementation(async () => ({
+          branch: reads.head,
+          entries: [{ path: "a.ts", staged: null, unstaged: "modified" }],
+        }));
+      const { user, switchTo } = renderSwitcher();
+      if (route.startsWith("a delete"))
+        await pressDelete(user, await openDeleteConfirm(user, "feat", "feat"));
+      else {
+        await user.click(await screen.findByRole("button", { name: /^feat/ }));
+        await screen.findByPlaceholderText("Filter branches");
+        await user.click(await rowButton("main"));
+        if (route === "Bring changes")
+          await user.click(
+            await screen.findByRole("button", { name: "Bring changes" }),
+          );
+      }
+      await waitFor(() => expect(command).toHaveBeenCalled());
+      if (where === "away") switchTo(OTHER_REPO);
+      await act(async () => held.reject(boom));
+      await waitFor(() => expect(error).toHaveBeenCalledTimes(1));
+      expect(error.mock.calls[0][1]?.description).toBe(
+        where === "home" ? home : away,
+      );
+    });
+  },
+);

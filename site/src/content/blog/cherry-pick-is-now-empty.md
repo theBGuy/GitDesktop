@@ -232,11 +232,11 @@ the **Cherry-pick to branch** dialog, already-present commits are skipped
 one at a time and counted, as in "Copied 2 commits onto release/1.8
 (1 already present)". Neither leaves the pick paused behind it.
 
-An empty pick that comes from resolving a conflict in favor of your own
-side gets its own wording: **Continue cherry-pick** takes the `--skip` there
-too and says "Commit skipped — your resolution left nothing to commit."
-For a pick it started, the app knows which kind of empty pick it has,
-because it knows which button you pressed.
+An empty pick that comes from resolving a conflict in favor of your own side
+gets its own wording: if nothing else is uncommitted, **Continue cherry-pick**
+takes the `--skip` there too and says "Commit skipped — your resolution left
+nothing to commit." For a pick it started, the app knows which kind of empty
+pick it has, because it knows which button you pressed.
 
 When nothing conflicted, an empty pick usually means the change already landed.
 Until you end it, the pause holds the original author for your next commit.

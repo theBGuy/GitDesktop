@@ -1,5 +1,7 @@
 import {
   type MutationCache,
+  type Query,
+  type QueryClient,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
@@ -13,10 +15,17 @@ import {
 } from "@/lib/pulls/local";
 import { errorMessage } from "@/lib/tauri/invoke";
 import * as api from "../api";
+import { normPath } from "../path";
 import type { RemoteLens } from "../types";
 import { useMutationCacheSnapshot, useRepoMutation } from "./internal";
 import { prChecksRecheck } from "./pr-actions";
-import { LOCAL_PR_WRITES_KEY, localPrWriteKey, prWriteKey } from "./pr-writes";
+import {
+  type AbortResolveVars,
+  type FinishResolveVars,
+  LOCAL_PR_WRITES_KEY,
+  localPrWriteKey,
+  prWriteKey,
+} from "./pr-writes";
 import { recheckRunsAfterPush } from "./push-writes";
 import { oplogCheckOptions } from "./stashes";
 
@@ -387,49 +396,95 @@ export function useMergeRemotePr(repo: string, lens: RemoteLens) {
   );
 }
 
+const resolveWorktreeKey = (repo: string, lens: RemoteLens, number: number) =>
+  ["repo", repo, "pr", lens, number, "resolve-worktree"] as const;
+
+/** Records that a pushed finish or a discard deleted `worktreePath`: the banner would
+ *  offer the cached one until the settle's re-read answers. Matched by path, in either
+ *  spelling, since a discard names no PR. */
+function forgetResolveWorktree(
+  queryClient: QueryClient,
+  repo: string,
+  worktreePath: string,
+) {
+  const path = normPath(worktreePath);
+  const filters = {
+    queryKey: ["repo", repo, "pr"],
+    predicate: ({ queryKey, state }: Query) => {
+      if (queryKey.at(-1) !== "resolve-worktree") return false;
+      const found = state.data as api.RemotePrResolveHandle | null | undefined;
+      return !!found && normPath(found.worktreePath) === path;
+    },
+  };
+  void queryClient.cancelQueries(filters);
+  queryClient.setQueriesData(filters, null);
+}
+
 /** Commits a paused remote-PR resolution and pushes the head branch; the run
- *  recheck gates on the outcome like {@link useMergeRemotePr}'s. Neither the
- *  variables nor the outcome name the PR, so the checks re-read covers every PR's
- *  details in the lens (only a PR whose view is on screen refetches now; the rest
- *  re-read when next opened). */
-export function useFinishRemotePrResolve(repo: string, lens: RemoteLens) {
+ *  recheck gates on the outcome like {@link useMergeRemotePr}'s. The commit waits for
+ *  the user's hooks, and the takeover that started it can go meanwhile, so the
+ *  variables name the PR and the worktree for the holds that read the cache. */
+export function useFinishRemotePrResolve(repo: string) {
   const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (args: {
-      head: string;
-      worktreePath: string;
-      worktreeId: string;
-      message?: string;
-    }) =>
+    (args: FinishResolveVars) =>
       api.gitFinishRemotePrResolve(
         repo,
         args.head,
         args.worktreePath,
         args.worktreeId,
         args.message ?? null,
-        lens,
+        args.lens,
       ),
     {
-      onSuccess: (data) => {
-        if (data.status === "pushed")
-          recheckRunsAfterPush(queryClient, repo, prChecksRecheck(repo, lens));
+      identity: prWriteKey("finish-resolve", repo),
+      onSuccess: (data, args) => {
+        if (data.status === "pushed") {
+          recheckRunsAfterPush(
+            queryClient,
+            repo,
+            prChecksRecheck(repo, args.lens, args.number),
+          );
+          forgetResolveWorktree(queryClient, repo, args.worktreePath);
+        }
       },
     },
   );
 }
 
+/** Which of a remote resolution's two ending writes runs in `repo` among those whose
+ *  variables `match`, read live: a press's render, or one from before a question, can
+ *  predate the write. */
+export function remoteResolveRunNow(
+  queryClient: QueryClient,
+  repo: string,
+  match: (vars: AbortResolveVars & Partial<FinishResolveVars>) => boolean,
+): "finish-resolve" | "abort-resolve" | null {
+  for (const kind of ["finish-resolve", "abort-resolve"] as const) {
+    const runs = queryClient
+      .getMutationCache()
+      .findAll({ mutationKey: prWriteKey(kind, repo), status: "pending" });
+    if (runs.some((m) => match(m.state.variables as AbortResolveVars)))
+      return kind;
+  }
+  return null;
+}
+
 /** Discards a paused remote-PR resolution by deleting its worktree. The variables
  *  name no PR, so the view holds this repo-wide. */
 export function useAbortRemotePrResolve(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (args: { worktreePath: string }) =>
+    (args: AbortResolveVars) =>
       api.gitAbortRemotePrResolve(repo, args.worktreePath),
     {
       // Local merge write — never park it offline.
       networkMode: "always",
       identity: prWriteKey("abort-resolve", repo),
+      onSuccess: (_data, args) =>
+        forgetResolveWorktree(queryClient, repo, args.worktreePath),
     },
   );
 }
@@ -444,14 +499,7 @@ export function useFindRemotePrResolve(
   enabled: boolean,
 ) {
   return useQuery({
-    queryKey: [
-      "repo",
-      repo,
-      "pr",
-      lens,
-      number ?? 0,
-      "resolve-worktree",
-    ] as const,
+    queryKey: resolveWorktreeKey(repo, lens, number ?? 0),
     queryFn: () => api.gitFindRemotePrResolve(repo, number ?? 0, lens),
     enabled: enabled && number !== null,
     staleTime: 5_000,

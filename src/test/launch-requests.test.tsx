@@ -38,7 +38,10 @@ const h = vi.hoisted(() => ({
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
-  takeLaunchRequest: () => h.take(),
+  takeLaunchRequest: async () => {
+    const request = await h.take();
+    return request && { askedAt: Date.now(), request };
+  },
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: (name: string, cb: () => void) => h.listen(name, cb),

@@ -288,13 +288,17 @@ pub enum ImportStore {
     Unknown,
 }
 
-/// What the user chose that empties a worktree's folder, or fills it.
+/// Why only a part of a worktree's folder may be there: what the user chose that empties it or
+/// fills it, or that it is half gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RemovingBy {
     Keep,
     Discard,
     Resume,
+    /// The folder is half gone and a Resume completes it, whoever pressed what. Never a build that
+    /// was cut off.
+    HalfGone,
     #[serde(other)]
     Unknown,
 }
@@ -335,11 +339,11 @@ pub struct SessionRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     pub kept: bool,
-    /// When its worktree's folder began to be removed or built again. Until that is done only
-    /// a part of it may be there, and no turn starts.
+    /// When its worktree's folder began to be removed or built again, or was found half gone.
+    /// Until that is over only a part of it may be there, and no turn starts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removing_since: Option<i64>,
-    /// What began it; there exactly while `removing_since` is.
+    /// Why; there exactly while `removing_since` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removing_by: Option<RemovingBy>,
     pub pinned: bool,
@@ -2080,7 +2084,9 @@ mod tests {
             Waiting = "waiting", Failed = "failed",
         }
         ImportStore { Delegate = "delegate", Plan = "plan", Research = "research" }
-        RemovingBy { Keep = "keep", Discard = "discard", Resume = "resume" }
+        RemovingBy {
+            Keep = "keep", Discard = "discard", Resume = "resume", HalfGone = "halfGone",
+        }
         Trigger {
             User = "user", Queue = "queue", Continue = "continue", Goal = "goal",
             Schedule = "schedule", Agent = "agent", Asked = "asked",

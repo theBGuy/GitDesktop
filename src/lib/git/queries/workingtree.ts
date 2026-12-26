@@ -1,11 +1,13 @@
 import {
+  type MutationCache,
+  type MutationKey,
   type QueryClient,
   queryOptions,
   type UseQueryResult,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { usePanelActive } from "@/components/panel-portal";
 import { ignoreLines } from "@/lib/ai/ignore";
 import { appErrorDetail } from "@/lib/error-summary";
@@ -35,7 +37,11 @@ import type {
 } from "../types";
 import { readViewDiff } from "../whitespace-diff";
 import { repoKeys } from "./core";
-import { useRepoMutation, workingTreeKeys } from "./internal";
+import {
+  useMutationCacheSnapshot,
+  useRepoMutation,
+  workingTreeKeys,
+} from "./internal";
 
 /** Prefix of every {@link useAiExcludedView} key for a repo (the global-pattern
  *  axis follows), so a rule edit invalidates the view whatever settings held. */
@@ -154,18 +160,61 @@ export function useOpState(repo: string) {
   return useQuery(opStateOptions(repo));
 }
 
+const repoOpKey = (repo: string) => ["repo-op", repo] as const;
+
+const repoOpFilter = (repo: string) =>
+  ({ mutationKey: repoOpKey(repo), status: "pending" }) as const;
+
+export type RunningRepoOp = "abort" | "continue";
+
+const runningKind = (
+  runs: { options: { mutationKey?: MutationKey } }[],
+): RunningRepoOp | null => {
+  const kind = runs[0]?.options.mutationKey?.[2];
+  return kind === "abort" || kind === "continue" ? kind : null;
+};
+
+/** Whether an Abort or a Continue runs in `repo`. Read from the mutation cache,
+ *  never an observer: that one goes idle once the user leaves the repository,
+ *  and coming back must find the buttons held. */
+export function useRepoOpRunning(repo: string): RunningRepoOp | null {
+  const select = useCallback(
+    (cache: MutationCache) => runningKind(cache.findAll(repoOpFilter(repo))),
+    [repo],
+  );
+  return useMutationCacheSnapshot(select, null);
+}
+
+/** {@link useRepoOpRunning} at a press, whose handler can come from an older
+ *  render. */
+export function repoOpRunningNow(
+  queryClient: QueryClient,
+  repo: string,
+): RunningRepoOp | null {
+  return runningKind(
+    queryClient.getMutationCache().findAll(repoOpFilter(repo)),
+  );
+}
+
 export function useOpAbort(repo: string) {
   return useRepoMutation(repo, (op: RepoOp) => api.gitOpAbort(repo, op), {
+    identity: [...repoOpKey(repo), "abort"],
     // Local git write — never park it offline.
     networkMode: "always",
   });
 }
 
 export function useOpContinue(repo: string) {
-  return useRepoMutation(repo, (op: RepoOp) => api.gitOpContinue(repo, op), {
-    // Local git write — never park it offline.
-    networkMode: "always",
-  });
+  return useRepoMutation(
+    repo,
+    (args: { op: RepoOp; skipPick?: string }) =>
+      api.gitOpContinue(repo, args.op, args.skipPick),
+    {
+      identity: [...repoOpKey(repo), "continue"],
+      // Local git write — never park it offline.
+      networkMode: "always",
+    },
+  );
 }
 
 /** How often an open conflict file re-reads from disk while its panel shows. */
@@ -695,6 +744,22 @@ export function useUnstage(repo: string) {
   );
 }
 
+const commitKey = (repo: string) => ["commit", repo] as const;
+
+/** Whether a commit runs in `repo`. Read from the mutation cache, never an
+ *  observer: the commit box and the commit dialog each hold their own, and a
+ *  press in one must hold the other. */
+export function useCommitRunning(repo: string): boolean {
+  const select = useCallback(
+    (cache: MutationCache) =>
+      cache.findAll({ mutationKey: commitKey(repo), status: "pending" })
+        .length > 0,
+    [repo],
+  );
+  return useMutationCacheSnapshot(select, false);
+}
+
+/** Filed per repository, for {@link useCommitRunning}. */
 export function useCommit(repo: string) {
   // Awaited: only the working tree, so the emptied changes list, cleared draft,
   // and toast land together without waiting on forge queries; history and branch
@@ -717,12 +782,26 @@ export function useCommit(repo: string) {
         args.expectedBranch,
       ),
     {
+      identity: commitKey(repo),
       invalidate: workingTreeKeys(repo),
       invalidateAfter: commitAftermathKeys(repo),
       refetchBeforeSuccess: true,
       // Local commit write — never park it offline.
       networkMode: "always",
     },
+  );
+}
+
+/** {@link useCommitRunning} at a press, whose handler can come from an older
+ *  render. */
+export function commitRunningNow(
+  queryClient: QueryClient,
+  repo: string,
+): boolean {
+  return (
+    queryClient
+      .getMutationCache()
+      .findAll({ mutationKey: commitKey(repo), status: "pending" }).length > 0
   );
 }
 

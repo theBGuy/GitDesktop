@@ -19,7 +19,11 @@ import {
   type NotificationClick,
   useNotifications,
 } from "@/lib/stores/notifications";
-import { useUiStore } from "@/lib/stores/ui";
+import {
+  type OpenPlace,
+  registerRepoShellWarmup,
+  useUiStore,
+} from "@/lib/stores/ui";
 import { emit, fake, settle } from "./fixtures/agent/store-harness";
 import {
   asking,
@@ -58,7 +62,8 @@ vi.mock("@/lib/notifications/os-clicks", async (importOriginal) => ({
     os.sent.push({ title, extra: { click } });
     return true;
   },
-  takeOsClicks: async () => os.waiting.splice(0),
+  takeOsClicks: async () =>
+    os.waiting.splice(0).map((click) => ({ at: Date.now(), click })),
   onOsClickWaiting: async (cb: () => void) => {
     os.tell = cb;
     return () => undefined;
@@ -113,7 +118,11 @@ vi.mock("@/features/repository/useOpenRepoByPath", async () => {
   );
   const { useUiStore: store } = await import("@/lib/stores/ui");
   const claims = createOpenClaims(() => store.getState().interactionEpoch);
-  return { claimRepoOpen: claims.claim, repoOpenWatermark: claims.watermark };
+  return {
+    claimRepoOpen: claims.claim,
+    repoOpenWatermark: claims.watermark,
+    reserveRepoOpenOrder: claims.reserveOrder,
+  };
 });
 
 let client: QueryClient;
@@ -237,6 +246,22 @@ it.each([
     expect(unread()).toBe(0);
   },
 );
+
+it("holds another repository's landing on the click's own place", async () => {
+  const warm = vi.fn((_root: string, _place?: OpenPlace) => ({
+    settled: Promise.resolve(),
+    stillCurrent: () => true,
+  }));
+  const unregister = registerRepoShellWarmup(warm);
+  await start();
+  await asks("b", OTHER_REPO);
+  await tap();
+  unregister();
+  expect(warm).toHaveBeenCalledTimes(1);
+  const [root, place] = warm.mock.calls[0];
+  expect(root).toBe(OTHER_REPO);
+  expect(place?.claim()?.()).toBe(true);
+});
 
 it("opens an agent that another one asked beside that one's session", async () => {
   await start();
