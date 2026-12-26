@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL_X_HIDDEN } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { LoadFailed } from "@/components/load-failed";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -12,6 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import {
   useAutomations,
   useSaveRepoAutomations,
@@ -29,6 +31,7 @@ import { presentError } from "@/lib/error-summary";
 import { useRepoIdentity } from "@/lib/git/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastComposedError } from "@/lib/toast";
+import { isUnread } from "@/lib/unread-store";
 import { cn } from "@/lib/utils";
 import {
   type CellPatch,
@@ -98,6 +101,8 @@ export function RepoAutomationsDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const automations = useAutomations();
+  const unread = isUnread(automations);
+  const { hostRef, retryRef } = useRetryFocusRescue(open && unread);
   const save = useSaveRepoAutomations(repoPath);
 
   // Look up this repo's overrides by its worktree-stable identity (so a worktree
@@ -240,8 +245,21 @@ export function RepoAutomationsDialog({
             override it for this repository only.
           </DialogDescription>
         </DialogHeader>
-        <div className={cn(DIALOG_SCROLL_X_HIDDEN, "min-h-0 flex-1 space-y-3")}>
-          {automations.isPending ? (
+        <div
+          ref={hostRef}
+          tabIndex={-1}
+          className={cn(
+            DIALOG_SCROLL_X_HIDDEN,
+            "min-h-0 flex-1 space-y-3 outline-none",
+          )}
+        >
+          {unread ? (
+            <LoadFailed
+              message="Couldn't load repository automations."
+              onRetry={() => void automations.refetch()}
+              retryRef={retryRef}
+            />
+          ) : automations.isPending ? (
             <Skeleton className="h-40 w-full" />
           ) : (
             <>
@@ -275,7 +293,7 @@ export function RepoAutomationsDialog({
               switch (true) {
                 case save.isPending:
                   return "Saving…";
-                case !automations.data && automations.isError:
+                case unread:
                   return "Couldn't load repository automations";
                 case !automations.data:
                   return "Loading repository automations…";

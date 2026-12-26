@@ -28,6 +28,7 @@ import {
 import { DetailTitleRow } from "@/components/detail-title-row";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ForgeUserAvatar } from "@/components/forge-user-avatar";
+import { LoadFailed } from "@/components/load-failed";
 import { Markdown } from "@/components/markdown/markdown";
 import type { MarkdownEditorHandle } from "@/components/markdown-editor";
 import { usePanelPortalContainer } from "@/components/panel-portal";
@@ -136,6 +137,7 @@ import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { toastError } from "@/lib/toast";
+import { isUnread } from "@/lib/unread-store";
 import { useDebouncedValue } from "@/lib/use-debounced-value";
 import { useKeyedEntityState } from "@/lib/use-keyed-entity-state";
 import { cn, PLACEHOLDER_FADE } from "@/lib/utils";
@@ -2001,12 +2003,26 @@ export function JiraIssueView({
     </div>
   );
 
+  // Without a link the issue's read waits, so an unreadable one stands in the skeleton's
+  // place, also while it is read again.
+  if (pane === "skeleton" && isUnread(link)) {
+    return shell(
+      <div className="p-4">
+        <LoadFailed
+          message="Couldn't load this repository's Jira link."
+          onRetry={() => void link.refetch()}
+        />
+      </div>,
+    );
+  }
+
   // The link resolved to nothing (unlinked, or unlinked while this view was
   // open): the issue query is disabled, so it would otherwise sit on a pending
   // skeleton forever. Teach + offer a way back rather than stranding it. Wait for
   // the link query itself to settle first so we don't flash this during load.
+  // In the shell, whose `data-focus-rescue` catches the focus of a Retry above.
   if (!link.isPending && !link.data) {
-    return (
+    return shell(
       <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
         <p className="max-w-sm text-xs text-muted-foreground">
           This repository is no longer linked to a Jira project.
@@ -2014,7 +2030,7 @@ export function JiraIssueView({
         <Button variant="outline" size="sm" onClick={() => selectIssue(null)}>
           Back to issues
         </Button>
-      </div>
+      </div>,
     );
   }
 

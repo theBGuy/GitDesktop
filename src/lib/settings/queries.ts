@@ -28,23 +28,30 @@ import {
 } from "./api";
 import { settingsSeedCallbacks } from "./heal";
 import type { RepoKeys } from "./mcp";
-import { isStandIn } from "./stand-in";
+import { isStandIn, isUncheckedSettings } from "./stand-in";
+import { settingsDoubt } from "./trust";
 
 export const settingsKeys = {
   settings: ["settings"] as const,
   secret: (provider: AiProviderId) => ["secret-present", provider] as const,
 };
 
-/** How often a file that couldn't be read is looked at again. */
+/** How often settings in doubt are read again. Each read looks at the file, so one that was
+ *  put back, or answered in another window, ends the doubt here too. */
 export const STAND_IN_REREAD_MS = 3000;
 
-/** react-query's own sharing copies string keys only, so it would drop a stand-in's mark, or
- *  keep it on read settings that equal the defaults. */
+const MARKS = [isStandIn, isUncheckedSettings];
+
+/** react-query's own sharing copies string keys only, so it would drop a stand-in's mark or
+ *  the "unchecked" stamp, or keep either on settings that equal the marked ones. */
 function shareSettings(before: unknown, next: unknown) {
   const shared = replaceEqualDeep(before, next);
-  const [was, is] = [before, next].map((one) => isStandIn(one as AppSettings));
-  if (shared === before) return was === is ? before : next;
-  return is ? next : shared;
+  const [was, is] = [before, next].map((one) =>
+    MARKS.map((has) => has(one as AppSettings)),
+  );
+  if (shared === before)
+    return was.every((has, i) => has === is[i]) ? before : next;
+  return is.includes(true) ? next : shared;
 }
 
 /** Every read of the settings: the options of the last one count for all. */
@@ -63,7 +70,7 @@ export function useSettings() {
   return useQuery({
     ...settingsOptions,
     refetchInterval: ({ state }) =>
-      isStandIn(state.data) ? STAND_IN_REREAD_MS : false,
+      settingsDoubt(state.data) ? STAND_IN_REREAD_MS : false,
     refetchIntervalInBackground: true,
   });
 }
@@ -102,11 +109,11 @@ export function useAiEnabled(): boolean {
 /** Whether a link preview may contact the linked site. Reads false until the
  *  store answers — the opposite of {@link useAiEnabled}'s optimism, because
  *  guessing wrong here would reach a third-party host the user opted out of;
- *  the query resolves once per session and the card re-renders with the real
- *  value. */
+ *  the card re-renders with the real value. Settings in doubt read false too. */
 export function useFetchLinkPreviews(): boolean {
-  const settings = useSettings();
-  return settings.data?.fetchLinkPreviews ?? false;
+  const { data: settings } = useSettings();
+  if (!settings || settingsDoubt(settings)) return false;
+  return settings.fetchLinkPreviews;
 }
 
 /**

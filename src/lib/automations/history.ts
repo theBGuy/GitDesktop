@@ -317,7 +317,7 @@ function invalidateHistoryQueries(): void {
  * One repo's history, newest first, with the global pause/resume markers merged in.
  * Reads through the write queue after a fresh reload — `getStore()` memoizes the
  * first `load()`, so a row another instance wrote since then is absent from the
- * cached snapshot. Never rejects: an unreadable store reads as empty.
+ * cached snapshot. Rejects while the store can't be read.
  */
 export async function listAutomationHistory(
   repoPath: string,
@@ -327,7 +327,7 @@ export async function listAutomationHistory(
     const repoRows = await readMerged(repoPath);
     const markers = await readByKey(GLOBAL_MARKERS_KEY);
     return [...repoRows, ...markers];
-  }).catch((): AutomationHistoryEntry[] => []);
+  });
   return sortNewestFirst(all);
 }
 

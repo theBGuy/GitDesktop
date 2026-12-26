@@ -26,6 +26,7 @@ import { OpenRepoLensKeeper } from "@/features/repository/OpenRepoLensKeeper";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import { usePickAndOpenRepo } from "@/features/repository/useOpenRepoByPath";
 import { GITHUB_LINKS_STATUS_KEY } from "@/features/settings/GitHubLinksRow";
+import { SettingsResetNotice } from "@/features/settings/SettingsResetNotice";
 import { SettingsScreen } from "@/features/settings/SettingsScreen";
 import {
   CommandPalette,
@@ -43,7 +44,7 @@ import { CreateRepoDialog } from "@/features/welcome/CreateRepoDialog";
 import { GitMissingScreen } from "@/features/welcome/GitMissingScreen";
 import { useRepoDrop } from "@/features/welcome/useRepoDrop";
 import { WelcomeScreen } from "@/features/welcome/WelcomeScreen";
-import { syncAnalytics, track } from "@/lib/analytics";
+import { initAnalytics, syncAnalytics, track } from "@/lib/analytics";
 import { useBackgroundPrSync } from "@/lib/automations/useBackgroundPrSync";
 import { useFocusRescue } from "@/lib/focus-rescue";
 import {
@@ -74,6 +75,7 @@ import {
   useSidebarTabs,
   useToggleSidebarTabPosition,
 } from "@/lib/settings/sidebar-tabs";
+import { settingsDoubt } from "@/lib/settings/trust";
 import { hiddenSidebarTabs } from "@/lib/sidebar-tabs";
 import { useUiStore } from "@/lib/stores/ui";
 import { COLD_INSTANCE_ID, COLD_START } from "@/lib/test-mode";
@@ -146,6 +148,7 @@ function App() {
   useEffect(() => {
     if (
       !settings.data ||
+      settingsDoubt(settings.data) ||
       noticeShown.current ||
       settings.data.seenAnalyticsNotice ||
       COLD_START
@@ -176,18 +179,22 @@ function App() {
     });
   }, [settings.data, saveSettings]);
 
-  // Reconcile analytics (events) + replay (opt-in) when either setting changes
-  // at runtime. main.tsx already initialized with the persisted values, so skip
-  // the first run to avoid a double-init, then reconcile on later changes.
+  // Reconcile analytics (events) + replay (opt-in) with the settings. The first run
+  // starts it too: main.tsx leaves it off when its own read was in doubt, and starts at
+  // the same time share one. In doubt it stays off, or goes off, until the doubt ends.
   const analyticsSynced = useRef(false);
   useEffect(() => {
     if (!settings.data) return;
     const { analyticsEnabled, recordReplay } = settings.data;
-    if (!analyticsSynced.current) {
-      analyticsSynced.current = true;
-      return;
-    }
-    syncAnalytics(analyticsEnabled, recordReplay).catch(() => {
+    const isFirst = !analyticsSynced.current;
+    analyticsSynced.current = true;
+    const synced = settingsDoubt(settings.data)
+      ? syncAnalytics(false, false)
+      : (isFirst ? initAnalytics : syncAnalytics)(
+          analyticsEnabled,
+          recordReplay,
+        );
+    synced.catch(() => {
       // Best-effort — analytics failures never surface to the user.
     });
   }, [settings.data]);
@@ -461,6 +468,7 @@ function App() {
       <ReconnectDialog />
       <UpdateChecker />
       <WhatsNew />
+      <SettingsResetNotice />
       <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
       <CommandPalette
         open={paletteOpen}

@@ -29,6 +29,7 @@ use crate::live::contract::{
 };
 use crate::live::driver::{DriverEvent, DriverKind, Launch, ResolvedMcp, TurnSettings};
 use crate::live::fake::{self, Call, Script, HANG_GUARD};
+use crate::live::mcp_resolve;
 use crate::live::prompts::Role;
 use crate::state::AppState;
 
@@ -50,6 +51,8 @@ struct World {
     preview_error: Option<String>,
     continues: bool,
     hides_ai: bool,
+    /// Read like the app reads it, in place of `hides_ai`.
+    settings_file: Option<PathBuf>,
     lets_ask: bool,
     /// The agent whose CLI doesn't start.
     broken: Option<Agent>,
@@ -137,6 +140,7 @@ impl TestHost {
                 preview_error: None,
                 continues: true,
                 hides_ai: false,
+                settings_file: None,
                 lets_ask: true,
                 broken: None,
                 mcp: Vec::new(),
@@ -261,6 +265,9 @@ impl Host for TestHost {
         });
         if let Some(gate) = gate {
             gate.acquire().await.unwrap().forget();
+        }
+        if let Some(file) = self.world(|world| world.settings_file.clone()) {
+            return host::ai_is_shown(mcp_resolve::settings_at(&file).await);
         }
         match self.world(|world| world.hides_ai) {
             true => Err(AppError::Command("AI is hidden".into())),
@@ -406,6 +413,13 @@ impl Outside for TestHost {
 
     async fn continues_after_restart(&self) -> bool {
         self.world(|world| world.continues)
+    }
+
+    async fn starts_schedules(&self) -> bool {
+        match self.world(|world| world.settings_file.clone()) {
+            Some(file) => host::schedules_may_start(mcp_resolve::chosen_at(&file).await),
+            None => self.shows_ai().await.is_ok(),
+        }
     }
 
     async fn lets_agents_ask(&self) -> bool {

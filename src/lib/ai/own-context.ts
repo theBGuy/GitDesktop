@@ -8,6 +8,7 @@ import { GD_COMMENT_ANCHOR } from "./comment-branding";
 import {
   digestKey,
   getDigest,
+  type OwnCommentsDigest,
   recordDigestFailure,
   saveDigest,
 } from "./own-digest-store";
@@ -426,8 +427,15 @@ export async function resolveOwnCommentsContext(
         model: attemptedModel,
       });
     };
+    let cached: OwnCommentsDigest | undefined;
     try {
-      const cached = await getDigest(repoPath, lens, kind, ref);
+      cached = await getDigest(repoPath, lens, kind, ref);
+    } catch {
+      // Not a failed distill, so nothing is remembered. Nor distilled: the ledger, or the
+      // failure that says not to pay again, may be in the file.
+      return { ownItems, ...incomplete };
+    }
+    try {
       if (cached?.fingerprint === fingerprint && cached.ledger.trim()) {
         return {
           ownItems: [capLedger(cached.ledger, budget)],
@@ -473,9 +481,6 @@ export async function resolveOwnCommentsContext(
       // it is remembered the same way rather than retried every re-review.
       rememberFailure().catch(() => undefined);
     } catch {
-      // (A digest READ failure lands here too and would record a spurious miss, but
-      // the same broken store almost certainly rejects this write as well, so the
-      // record doesn't persist and the next review retries.)
       rememberFailure().catch(() => undefined);
       // Fall through to the raw recency-first blocks below.
     }

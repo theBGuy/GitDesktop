@@ -145,6 +145,12 @@ export const ACTIONS = [
     category: "Application",
     defaultBinding: null,
   },
+  {
+    id: "keep-default-settings",
+    label: "Keep defaults after a settings reset",
+    category: "Application",
+    defaultBinding: null,
+  },
 
   // Navigation
   {

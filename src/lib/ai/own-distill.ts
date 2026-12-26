@@ -1,4 +1,5 @@
 import { loadSettings } from "@/lib/settings/api";
+import { refuseInDoubt } from "@/lib/settings/trust";
 import { createAiClient } from "./client";
 import { createRunCleaner, foldersKnown } from "./own-folders";
 import { isCliProvider } from "./providers";
@@ -135,6 +136,7 @@ export async function distillOwnComments(input: {
   onModel?: (model: string) => void;
 }): Promise<string | null> {
   const settings = await loadSettings();
+  refuseInDoubt(settings);
   input.onModel?.(settings.ai.model);
   const [client] = await Promise.all([
     createAiClient(settings.ai),

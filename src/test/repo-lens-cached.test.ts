@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgeStatus, gitRemotes } from "@/lib/git/api";
 import {
   forgeStatusOptions,
@@ -24,6 +24,7 @@ import {
   useUpstreamRemoteGone,
 } from "@/lib/repo-lens/queries";
 import { loadRepoLens } from "@/lib/repo-lens/store";
+import { __resetListScrollForTests } from "@/lib/stores/list-scroll";
 import { useUiStore } from "@/lib/stores/ui";
 
 // The hook's three reads refetch past their staleTime; a fetch that never
@@ -404,6 +405,69 @@ describe("a lens write over the stored lens still being read", () => {
     await answer("upstream");
     expect(client.getQueryData(lensKey(REPO))).toBe("origin");
     expect(view.result.current).toMatchObject({ data: "origin", error: null });
+  });
+});
+
+describe("the conversation lists' offsets under an applied lens", () => {
+  const SAVED = { pulls: 1500, issues: 900, history: 700 };
+  const apply = (raw: RemoteLens | undefined, lens: RemoteLens, repo = REPO) =>
+    applyRepoLens(seeded({ raw }), repo, lens, {
+      clearSelections: false,
+      persist: false,
+    });
+  const saved = () => useUiStore.getState().listScroll;
+  beforeEach(() => {
+    __resetListScrollForTests();
+    useUiStore.setState(useUiStore.getInitialState(), true);
+    useUiStore.setState({ view: "repo", repoPath: REPO, listScroll: SAVED });
+  });
+  afterEach(() => {
+    useUiStore.setState(useUiStore.getInitialState(), true);
+    __resetListScrollForTests();
+  });
+
+  it.each<[string, RemoteLens | undefined, RemoteLens]>([
+    ["upstream over origin", "origin", "upstream"],
+    ["origin over upstream", "upstream", "origin"],
+    ["upstream over a lens not read yet", undefined, "upstream"],
+  ])("are the top for %s", (_, raw, lens) => {
+    apply(raw, lens);
+    expect(saved()).toEqual({ pulls: 0, issues: 0, history: 700 });
+  });
+
+  it("are the top for a lens applied while Settings is open", () => {
+    useUiStore.setState({ view: "settings" });
+    apply("origin", "upstream");
+    expect(saved()).toEqual({ pulls: 0, issues: 0, history: 700 });
+  });
+
+  it.each<[string, RemoteLens | undefined, RemoteLens]>([
+    ["the lens shown", "upstream", "upstream"],
+    ["origin, shown until the lens is read", undefined, "origin"],
+  ])("stay for %s", (_, raw, lens) => {
+    apply(raw, lens);
+    expect(saved()).toBe(SAVED);
+  });
+
+  it("are the top once a cached upstream is cleared", () => {
+    clearRepoLensCache(seeded({ raw: "upstream" }), REPO);
+    expect(saved()).toEqual({ pulls: 0, issues: 0, history: 700 });
+  });
+
+  it.each<RemoteLens | undefined>(["origin", undefined])(
+    "stay when a cached %s is cleared",
+    (raw) => {
+      clearRepoLensCache(seeded({ raw }), REPO);
+      expect(saved()).toBe(SAVED);
+    },
+  );
+
+  it("stay for a repository that isn't open", () => {
+    applyRepoLens(seeded({ raw: "origin" }), "C:/repos/other", "upstream", {
+      clearSelections: false,
+      persist: false,
+    });
+    expect(saved()).toBe(SAVED);
   });
 });
 

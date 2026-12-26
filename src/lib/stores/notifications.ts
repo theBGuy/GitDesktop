@@ -291,11 +291,12 @@ const useNotifStore = create<NotifState>()((set, get) => ({
 }));
 
 /** Read the persisted inbox and merge it under whatever has been pushed already.
- *  REJECTS when the file can't be read, leaving `hydrated` false — {@link persist}
- *  writes the WHOLE list, so hydrating as empty on a failed read would let the next
- *  push persist a near-empty inbox over history this process never read. An absent
- *  file is not a failure: the plugin's `load()` tolerates it and `get` answers
- *  undefined, which reads as an empty (but successful) hydrate. */
+ *  REJECTS when the file can't be read, because the store's open does,
+ *  leaving `hydrated` false — {@link persist} writes the WHOLE list, so hydrating as
+ *  empty on a failed read would let the next push persist a near-empty inbox over
+ *  history this process never read. An absent file is not a failure: `get` answers
+ *  undefined, which reads as an empty (but successful) hydrate, and so does a damaged
+ *  one, which the open has moved aside. */
 let hydrating: Promise<void> | null = null;
 function hydrateFromDisk(): Promise<void> {
   if (useNotifStore.getState().hydrated) return Promise.resolve();

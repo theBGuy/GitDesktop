@@ -8,6 +8,7 @@ import { anyAutomationEnabled } from "@/lib/automations/types";
 import { withForm } from "@/lib/form";
 import { openExternalUrl } from "@/lib/open-external-url";
 import type { AUTO_FETCH_INTERVALS } from "@/lib/settings/api";
+import { toastError } from "@/lib/toast";
 import { GitHubLinksRow } from "./GitHubLinksRow";
 import { settingsFormOpts } from "./settings-form";
 
@@ -236,7 +237,12 @@ export const GeneralSection = withForm({
             variant="outline"
             size="xs"
             onClick={async () => {
-              await resetAnalyticsId();
+              try {
+                await resetAnalyticsId();
+              } catch (e) {
+                toastError(e);
+                return;
+              }
               toast.success("Analytics identity reset", {
                 description:
                   "Future events use a new anonymous id, unlinkable from past ones.",

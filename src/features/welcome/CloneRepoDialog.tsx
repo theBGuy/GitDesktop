@@ -68,6 +68,7 @@ import {
   useDisabledReason,
 } from "@/lib/use-disabled-reason";
 import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
+import { useFilterScroll } from "@/lib/use-filter-scroll";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useRetained } from "@/lib/use-retained";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
@@ -344,13 +345,13 @@ export function CloneRepoDialog({
   const values = useSelector(form.store, (s) => s.values);
   const cloning = createHold.running;
 
+  const q = filter.trim().toLowerCase();
   // Group by owner and flatten to rows for the virtualizer, sharing Explore's
   // ordering so the two surfaces list the same repos in the same order. Each group
   // keeps the API's order.
   const rows = useMemo<Row[]>(() => {
     const data = repos.data;
     if (!data) return [];
-    const q = filter.trim().toLowerCase();
     const matched = data.repos.filter(
       (r) =>
         !q ||
@@ -365,7 +366,7 @@ export function CloneRepoDialog({
       { kind: "header", owner },
       ...list.map((repo) => ({ kind: "repo" as const, repo })),
     ]);
-  }, [repos.data, filter]);
+  }, [repos.data, q]);
 
   // Just the repo rows in display order, for arrow-key navigation.
   const repoRows = useMemo(
@@ -537,6 +538,7 @@ export function CloneRepoDialog({
                   provider={provider}
                   repos={repos}
                   rows={rows}
+                  filter={q}
                   selected={selected}
                   onSelect={setSelected}
                   onUseUrl={() => setTab("url")}
@@ -645,6 +647,7 @@ function RepoBrowser({
   provider,
   repos,
   rows,
+  filter,
   selected,
   onSelect,
   onUseUrl,
@@ -652,6 +655,8 @@ function RepoBrowser({
   provider: ForgeProvider;
   repos: ReturnType<typeof useForgeRepos>;
   rows: Row[];
+  /** The text `rows` is narrowed by. */
+  filter: string;
   selected: ForgeRepo | null;
   onSelect: (repo: ForgeRepo) => void;
   onUseUrl: () => void;
@@ -682,16 +687,28 @@ function RepoBrowser({
     overscan: 12,
   });
 
-  // Keep the keyboard-selected repo scrolled into view.
   const selectedKey = selected?.fullName;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll when the selection or list changes
+  /** False when no drawn row is the selected one. */
+  function showSelectedRow() {
+    const idx = selectedKey
+      ? rows.findIndex(
+          (r) => r.kind === "repo" && r.repo.fullName === selectedKey,
+        )
+      : -1;
+    if (idx < 0) return false;
+    virtualizer.scrollToIndex(idx, { align: "auto" });
+    return true;
+  }
+
+  // Keep the keyboard-selected repo scrolled into view. Not keyed on `rows`: a refetch
+  // would pull a user who scrolled away back to the selection.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll when the selection changes
   useEffect(() => {
-    if (!selectedKey) return;
-    const idx = rows.findIndex(
-      (r) => r.kind === "repo" && r.repo.fullName === selectedKey,
-    );
-    if (idx >= 0) virtualizer.scrollToIndex(idx, { align: "auto" });
-  }, [selectedKey, rows]);
+    showSelectedRow();
+  }, [selectedKey]);
+  useFilterScroll(filter, () => {
+    if (!showSelectedRow()) virtualizer.scrollToOffset(0);
+  });
 
   if (repos.isPending) {
     return (

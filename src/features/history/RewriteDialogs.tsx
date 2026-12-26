@@ -41,6 +41,7 @@ import type { RepoStatus, RewriteStep } from "@/lib/git/types";
 import { useGenerateChord } from "@/lib/hotkeys/useGenerateChord";
 import { loadSettings } from "@/lib/settings/api";
 import { useAiEnabled } from "@/lib/settings/queries";
+import { refuseInDoubt } from "@/lib/settings/trust";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { toastError } from "@/lib/toast";
@@ -144,10 +145,11 @@ export function useGenerateSquashMessage(
       useUiStore.getState().repoPath !== repoPath;
     try {
       const settings = await loadSettings();
+      refuseInDoubt(settings);
       // Only the diff depends on the ignore patterns — chain those two and let
       // the batch run them alongside the commits and instructions reads.
       const [diff, commits, repoInstructions] = await Promise.all([
-        aiExcludePatterns(repoPath, settings.aiIgnorePatterns).then((exclude) =>
+        aiExcludePatterns(repoPath, settings).then((exclude) =>
           // Both ends come from the log as commit ids (or `<id>^`), never names.
           gitBranchDiff(
             repoPath,

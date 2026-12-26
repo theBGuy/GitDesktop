@@ -303,6 +303,7 @@ describe("settings that a crash left empty", () => {
     const { user } = await drawComposer();
     act(() => useSettingsFile.setState({ isKnown: false }));
     type();
+    disk.memory = {};
     putSettings("{");
     await press(user, "Start");
     expect(begun()).toEqual([]);

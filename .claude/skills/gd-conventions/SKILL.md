@@ -1563,6 +1563,32 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `returning()` lives in the same component, after the hook call; a
   ScrollArea's scroller is read through `scrollAreaViewport`. A new sidebar
   list takes a row in `scripts/list-scroll-roster.test.mjs`.
+  A sidebar list with a filter passes `filter` and never scrolls itself on a
+  filter change (Changes does, always to the top). A change within a visit shows
+  the highlighted row, else the top; a visit's first key is a baseline, so a
+  repository switch still restores. From the top, a highlighted row landing
+  within ten seconds (`LATE_ROW_MS`) is shown, unless the user pressed in the
+  sidebar outside its tab list (any button or plain key but Tab), moved focus
+  into the list or scrolled; none ends a move owed. `key` comes from the stored
+  choices (Actions' This branch: the resolved name), never the forge status: one
+  string, or parts, one to each choice that can be unknown; the rest may share. A
+  part not known now (a choice being read, text not asked yet) is null: its first
+  value moves nothing; a known one gone null stores the top till it's back. Every
+  lens change calls `noteFilterChange`, by `noteLensFlip`. `drawn` is false only
+  while another filter's rows are on screen (not a growing Load more page's, nor
+  a parked read's); History also until both Search all reads settle, Actions and
+  Code TODOs over loading rows. `reveal` answers false while the row is about to
+  move: among another filter's rows, ahead of its grouping, a remote row before
+  the stored lens and scope are read, a Jira row under a remote page still to
+  land, a run before This branch's first status read, and under Actions' section
+  pick. A move owed stores the top alone; a hidden tab's change counts on its
+  next show. A virtualized list reveals through its virtualizer, others through
+  `revealRow`. If its hook host unmounts when nothing matches (History), a parent
+  that stays calls `useListFilterMark`. The roster requires `filter`, or an
+  `UNFILTERED` reason. A filtered list with no saved offset (dialogs, My work,
+  Dependencies) calls `useFilterScroll` below its `useVirtualizer`, keyed on what
+  the user set, never what the loaded rows leave of it, except Repository files'
+  rule filter (a reload with fewer rules clears it).
   `<RepositoryView>` is one instance across tabs, so a panel `useState` for
   such state leaks into every tab. A panel tells repository visits apart
   through `UiState.repoVisit`, which every `crossRepoReset` advances, read
@@ -2649,6 +2675,23 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (`src/lib/plugin-store.ts`), never a hand-rolled `??= load(storeName(…))` or a
   bare `store.reload()`: the former memoizes a REJECTED load (store dead until
   restart), the latter swallows an unreadable file and saves the cache over it.
+  The `hand-rolled-store-open` guard allowlists the relocate migration alone.
+  The plugin drops the error of its own first load, so the opener re-reads a
+  store whose memory is empty after it, once more after a pause, and tells its
+  `onOpen` hook how the file was; a store that still can't be read is closed and
+  its open rejects, so the next call reads the file again. For a store the opener
+  opened, the tolerant reload hands a damaged or missing file (for
+  `settings.json` a zero-byte one too) to the `app_store_set_aside` command,
+  which moves a damaged one to `<name>.damaged`, writes in its place what memory
+  holds (for `settings.json` the mark of a loss, when that is nothing), and
+  rejects for a missing one that is only out of reach (a dead link, a drive
+  that is away: the plugin reports both as missing). When the step saved
+  the values in memory again, nothing is re-read, since that could drop what a
+  writer has staged; otherwise the reload reads once more and goes by what the
+  file holds. It saves nothing itself, takes no lock, and so changes the file
+  from readers too. It rejects, without a second read, when the step fails.
+  For a store it did not open, it tolerates a missing or zero-byte file and
+  rejects for a damaged one.
   The `raw-store-reload` guard allowlists two files. `writeWithRollback`'s own
   `reload({ ignoreDefaults: true })` (below): the tolerant reload treats a
   missing or empty file as success without touching memory, so the failed
@@ -2702,6 +2745,20 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `useThemeFollowsSettings` applies every later change the cache shows (a
   re-read, another window's included). `scripts/settings-cache-writers.test.mjs`
   pins where that cache entry is written.
+- **Settings in doubt** — whether settings are the user's is asked through
+  `settingsDoubt` / `refuseInDoubt` (`src/lib/settings/trust.ts`), of the object
+  the values came from, never through `isUnchecked`, which drives the notice,
+  tells a Settings save whether to answer it, and sends `loadSettings` through
+  the writers' queue to read the file again. So code inside a settings write
+  calls `readSettings` (private to `settings/api.ts`), never `loadSettings`,
+  which would wait for the write it is in. An AI request asks the object its
+  provider came from, before a key is read (the `ungated-ai-request` check is
+  the ratchet), and `aiExcludePatterns` takes the whole settings object. A new
+  surface whose default is less careful than what a user may have chosen gates
+  on it too, and an automation poller gates before it marks a head as fired.
+  `keepSettings` is called only by the notice (`SettingsResetNotice`) and by
+  the Settings form when the notice was due at the press, each reading the
+  settings again after it.
 - **Per-record repo scope** — a record offered per-repo-or-globally carries a
   `scope` string: the `"global"` sentinel (also the absent-value default) or
   an identity key. Reads match BOTH key forms (raw + identity, most-preferred
@@ -2731,6 +2788,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   flag: `memoizedStoreLoader` retries after a transient failure, so a store
   marked ready on an empty read will write that empty snapshot over data it
   never read (re-attempting on the write path is what makes it self-heal).
+  Every store's open rejects while its file can't be read, which is what makes a
+  `hydrate` over its `getStore()` reject. A query over a store spreads
+  `rereadWhileUnread` (`src/lib/unread-store.ts`), since an always-mounted
+  reader never remounts, and its consumers ask `isUnread` / `isFirstRead` (same
+  file), never `isError` / `isPending`: those flip with every re-read. A form or
+  list over it shows `LoadFailed` (`src/components/load-failed.tsx`) in place of
+  its controls while unread. `repo-lens` alone answers a default (its reason is
+  at `loadRepoLens`). `useDeletedBranches` alone doesn't spread it: it runs only
+  while Recover lost work is open, which has a failed arm of its own.
   The flag alone suffices only where the state provably cannot change before
   the read lands — `agentNumber`, whose `ensure` won't mint while it's false.
 - **Ref names vs short refs** — HEAD's branch comes from
@@ -2937,10 +3003,21 @@ one grep away on the named symbol. Grows via Conventions-sync.
   list and the committed-work lookup (`resolveCommittedNameSource`) itself, the
   linked-issue hooks through `pinCandidates()`, called in the press handler so
   a reseed that lands before the run's first read cannot mix two cycles.
+- **Pending review comments** — an action on all of them goes by the store,
+  never by the list on screen (`src/lib/pulls/review-drafts.ts`). That list is
+  cached per checkout while the comments are stored per repository, so a save
+  from another checkout leaves it old. The submit shortcut posts a line comment
+  in public only after `surelyNoDrafts`, a submit posts only when `storedDrafts`
+  holds just the comments shown, and a clear names the ones its prompt counted.
+  Nothing new is stored under the checkout folder itself: when git finds no
+  repository there, reads and writes reject.
 - **In-diff editor keep** — an editor that can open in a diff row (the line
   composer, and in an anchor row a comment edit, a thread Reply or a pending
   draft's edit) keeps its text through `useKeptDraft`
-  (`src/features/diff/editor-keep.tsx`). A rebuild of the rows restores it on
+  (`src/features/diff/editor-keep.tsx`). What it has to remember about that
+  text (`ReviewComposer`: this comment was meant for the review) goes into the
+  draft's `notes`, never into state of its own, which a rebuild of the rows
+  drops while the text comes back. A rebuild of the rows restores it on
   the same line number (an insert above it holds) when that line and its two
   neighbours still read the same: a provable file edge (before line 1, or past
   the end of a whole-file build) reads as a sentinel no line's text equals, so
@@ -3380,6 +3457,20 @@ one grep away on the named symbol. Grows via Conventions-sync.
   crash (v0.12.1 About page). (guard: `system_health_future_stays_small`,
   src-tauri/src/health.rs — per-command by choice; a new command joining
   capture-buffer futures adds its own.)
+- **The store plugin is registered only through `app_data_stores::register`**
+  (`src-tauri/src/app_data_stores.rs`), which puts our quit guard ahead of it:
+  the plugin saves every open store as the app exits, over whatever another
+  process wrote, so the guard closes them first and saves only a store whose
+  file is empty or damaged while its memory holds values. A change set in
+  memory whose save hasn't run at the quit is lost. A damaged store file is
+  moved to `<name>.damaged` and replaced in one step, by the guard or by the
+  `app_store_set_aside` command; the page never saves after it. Both run under
+  one mutex, so code under it never waits for the main thread. While
+  settings.json holds `"unchecked": true`, its defaults are nobody's choice: a
+  Rust reader that decides what an MCP recipe may show AI, or what agents may
+  start by themselves, refuses or reads the switch as off, whatever is stored.
+  Agent sessions the user starts go on. A test in that module pins the
+  registration.
 - **Untrusted JSON** (CLI output, forge APIs): TS derivers `typeof`/shape-guard
   each field with `try/catch` per item; Rust uses tolerant serde (`Option<T>`,
   null-tolerant defaults) over strict shapes. Grammar-validate command/URL
@@ -3570,11 +3661,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `review_notes.rs` its `notes_lock()` mutex — with the atomic whole-file
   replace underneath both (torn-file safety, not lost-update safety). The GUI's
   review-notes reads, writes and relocation all route through the locked
-  `review_notes_*` Tauri commands, so the plugin store, which saves every store
-  it has open at exit, holds no copy to write back (cold-start test mode is the
-  one exception: it aliases the store file and has no second writer). A NEW
-  store module with more than one process writing adopts `store_lock` — don't
-  assume last-writer-wins is acceptable.
+  `review_notes_*` Tauri commands, so the plugin store holds no copy that a later
+  save could write back (cold-start test mode is the one exception: it aliases
+  the store file and has no second writer). A NEW store module with more than
+  one process writing adopts `store_lock` — don't assume last-writer-wins is
+  acceptable.
 - **A journal entry a record names is finished through a claim:** a finish
   or merge abort of an entry whose handles left its start (a local PR's
   paused merge or branch update) takes `oplog::claim_finish` before it

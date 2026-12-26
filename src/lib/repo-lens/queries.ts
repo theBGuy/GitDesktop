@@ -13,6 +13,7 @@ import {
   useRemoteUrl,
 } from "@/lib/git/queries";
 import type { ForgeStatus, RemoteLens } from "@/lib/git/types";
+import { noteFilterChange } from "@/lib/stores/list-scroll";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastErrorWithNote } from "@/lib/toast";
@@ -205,10 +206,14 @@ function cachedLensInputs(queryClient: QueryClient, repo: string) {
  *  `answered` (no input pending) holds through a refetch of an input that already has
  *  data, so a consumer that can take a cached lens the refetch may still move doesn't
  *  wait on each new observer's refetch; a failed read counts as answered, unlike
- *  {@link cachedLensInputsComplete}, which needs data in every cache. `waiting` is the
+ *  {@link cachedLensInputsComplete}, which needs data in every cache. It drops again when
+ *  a forge status that failed with no data is re-probed. `waiting` is the
  *  window before the forge's FIRST answer on a repo with an upstream remote; never
  *  `!settled`, which flips on every background refetch. `storedLens` is the cached
- *  choice, ungated: what a supported fork settles on. */
+ *  choice, ungated: what a supported fork settles on, and "origin" until it is read.
+ *  `storedLensKnown` says it has been, `storedLensPending` that its first read is still
+ *  out; both are false once that read failed. They wait on neither the forge nor the
+ *  remotes. */
 export function useLensState(repo: string): {
   gate: boolean;
   lens: RemoteLens;
@@ -216,6 +221,8 @@ export function useLensState(repo: string): {
   answered: boolean;
   waiting: boolean;
   storedLens: RemoteLens;
+  storedLensKnown: boolean;
+  storedLensPending: boolean;
 } {
   const forge = useForgeStatus(repo);
   const remotes = useRemotes(repo);
@@ -230,6 +237,8 @@ export function useLensState(repo: string): {
     waiting:
       !gate && forgeAwaitingFirstAnswer(forge) && offersUpstream(remotes.data),
     storedLens: raw.data ?? "origin",
+    storedLensKnown: raw.data !== undefined,
+    storedLensPending: raw.isPending,
   };
 }
 
@@ -253,6 +262,20 @@ export function useRepoLens(repo: string): RemoteLens {
  *  call; the promise only reports the read's settle, so it isn't awaited. */
 function cancelLensRead(queryClient: QueryClient, repo: string): void {
   void queryClient.cancelQueries({ queryKey: lensKey(repo), exact: true });
+}
+
+/** Tells both conversation lists of the open repository of a `lens` about to be cached that
+ *  differs from the one shown ("origin" until one is read), since a list that isn't
+ *  mounted, or hasn't read the old choice, can't see the change itself. */
+function noteLensFlip(
+  queryClient: QueryClient,
+  repo: string,
+  lens: RemoteLens,
+): void {
+  const shown = queryClient.getQueryData<RemoteLens>(lensKey(repo));
+  if (lens === (shown ?? "origin")) return;
+  noteFilterChange("pulls", repo);
+  noteFilterChange("issues", repo);
 }
 
 /**
@@ -318,6 +341,7 @@ export function applyRepoLens(
   }
   cancelLensRead(queryClient, repo);
   const current = queryClient.getQueryData<RemoteLens>(lensKey(repo));
+  noteLensFlip(queryClient, repo, lens);
   queryClient.setQueryData(lensKey(repo), lens);
   if (!clearSelections || current === lens) return;
   // A remote number selected under the old lens would resolve against the
@@ -366,6 +390,7 @@ export function clearRepoLensCache(
   repo: string,
 ): void {
   cancelLensRead(queryClient, repo);
+  noteLensFlip(queryClient, repo, "origin");
   queryClient.setQueryData<RemoteLens>(lensKey(repo), "origin");
 }
 

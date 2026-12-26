@@ -179,6 +179,10 @@ impl Outside for LiveHost {
         settings.is_ok_and(|settings| is_on(settings.get("agentContinueAfterRestart")))
     }
 
+    async fn starts_schedules(&self) -> bool {
+        schedules_may_start(mcp_resolve::read_chosen_settings().await)
+    }
+
     async fn lets_agents_ask(&self) -> bool {
         let settings = mcp_resolve::read_settings().await;
         settings.is_ok_and(|settings| mcp_resolve::lets_agents_ask(&settings))
@@ -272,6 +276,14 @@ pub(super) fn ai_is_shown(
         },
     };
     Err(AppError::Command(why.into()))
+}
+
+/// `None` = the settings are lost.
+pub(super) fn schedules_may_start(
+    settings: Result<Option<serde_json::Map<String, serde_json::Value>>, mcp_resolve::Unreadable>,
+) -> bool {
+    let settings = settings.transpose();
+    settings.is_some_and(|settings| ai_is_shown(settings).is_ok())
 }
 
 /// The plan or report of a finished turn. An answer at plan access is a plan only when it has a
