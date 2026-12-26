@@ -337,6 +337,18 @@ export function useRemoteListFilter(opts: {
      *  The palette/hotkey gate for every persisted filter action ANDs this in:
      *  an action that can't act is not offered. */
     prefsReady,
+    /** The saved picks that narrow this list, as one comparable string. Read before any
+     *  capability gate: the forge status settles those with no action of the user's.
+     *  Grouping narrows nothing, so it isn't among them. */
+    savedPicksKey: JSON.stringify(
+      isPulls
+        ? [
+            prefs.pulls.assignedToMe,
+            prefs.pulls.reviewRequestedMe,
+            prefs.pulls.teams,
+          ]
+        : [prefs.issues.assignedToMe],
+    ),
     /** Non-null while the stored prefs are still being read — the reason the filter
      *  surfaces hold. They must not merely swallow the click: a control that looks
      *  live and does nothing reads as a broken filter, and this window re-opens on

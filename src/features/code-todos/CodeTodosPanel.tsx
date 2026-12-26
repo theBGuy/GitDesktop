@@ -168,6 +168,17 @@ export function CodeTodosPanel({
     getItemKey,
     overscan: 16,
   });
+  // Collapsed groups are no filter, so a collapse never moves the list. `reveal` goes
+  // through the virtualizer, since the highlighted row may have no DOM node.
+  const filterScroll = {
+    key: JSON.stringify([needle, markers]),
+    drawn: scan.data !== undefined,
+    reveal: () => {
+      if (activeFlatIndex < 0) return false;
+      virtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });
+      return true;
+    },
+  };
   // The scroller exists only with rows, so they are drawn whenever it is found.
   const scroll = useListScroll({
     repoPath,
@@ -175,6 +186,7 @@ export function CodeTodosPanel({
     scroller: () => scrollEl,
     ready: true,
     scrollTo: (top) => virtualizer.scrollToOffset(top),
+    filter: filterScroll,
   });
   useLayoutEffect(() => {
     scrollRef.current = scroll;
@@ -214,15 +226,16 @@ export function CodeTodosPanel({
       }),
   });
 
-  // Keep the active row scrolled into view as the selection moves — its DOM node
-  // may not be mounted under virtualization, so scroll by index. A return keeps
-  // its restored offset.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on active change
+  // Keeps the active row in view as the selection moves; a return keeps its restored
+  // offset. Keyed on the row and whether it is drawn, never its index: a rescan that
+  // shifts it must not pull back a user who scrolled away.
+  const activeDrawn = activeFlatIndex >= 0;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: virtualizer + scroll are read live; scroll on active change
   useEffect(() => {
     if (scroll.returning()) return;
-    if (activeFlatIndex >= 0)
+    if (activeDrawn)
       virtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });
-  }, [activeFlatIndex]);
+  }, [activeKey, activeDrawn]);
 
   function toggleMarker(marker: string) {
     toggleListFilterValue(repoPath, "todoMarkersOff", marker);

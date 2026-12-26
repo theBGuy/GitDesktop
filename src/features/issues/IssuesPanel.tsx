@@ -164,7 +164,13 @@ export function IssuesPanel({
   // The origin|upstream lens (GitHub forks only) scopes ONLY the remote section
   // below — local + Jira issues are lens-independent. It decides which repo feeds
   // `remotes`, not how rows are partitioned.
-  const { lens, gate: lensGate, settled: lensSettled } = useLensState(repoPath);
+  const {
+    lens,
+    gate: lensGate,
+    settled: lensSettled,
+    answered: lensAnswered,
+    storedLens,
+  } = useLensState(repoPath);
   const setLens = useSetRepoLens(repoPath);
   const upstreamSlug = useRemoteSlug(repoPath, "upstream", lens === "upstream");
   const providerName = hostName ?? UNKNOWN_HOST;
@@ -719,6 +725,39 @@ export function IssuesPanel({
     settled: alignScrollSettled,
   });
 
+  // Unnamed until the lens and the saved prefs are known: either landing late would
+  // read as the user's change and replace the visit's restore with a move. `answered`,
+  // since `settled` drops on every background refetch.
+  const scrollFilter =
+    lensAnswered && listFilter.prefsReady
+      ? {
+          // Stored choices only: the forge status gates the effective ones, so one that
+          // settles late would move the list with no action of the user's.
+          key: JSON.stringify([
+            storedLens,
+            stateFilter,
+            filterText.trim().toLowerCase(),
+            listFilter.savedPicksKey,
+            [...listFilter.authorFilter],
+            [...listFilter.labelFilter],
+          ]),
+          // Rows kept while a grown page loads answer this same filter.
+          drawn:
+            remoteCollapsed ||
+            !ghReady ||
+            parkedUnlessPermanent(issueList) ||
+            loadMore.growing ||
+            !issueList.isPlaceholderData,
+          // Jira is a separate host drawn last, so its read never holds the move.
+          more:
+            (!remoteCollapsed &&
+              ghReady &&
+              (issueList.isPending || issueList.isPlaceholderData)) ||
+            (link !== null && jiraIssues.isPending),
+          row: selectedRowKey,
+        }
+      : undefined;
+
   const onListKeyDown = listKeyboardNav({
     items: navTargets,
     activeIndex: navTargets.findIndex(
@@ -777,6 +816,7 @@ export function IssuesPanel({
         repoPath={repoPath}
         detailKey={detailKey}
         scrollArrival={owedScroll.arrival}
+        scrollFilter={scrollFilter}
         feature="issues"
         remoteLabel={remoteLabel}
         stateFilter={stateFilter}

@@ -23,7 +23,12 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { useFindFromFilter } from "@/features/find/use-find-scope";
 import { ForgeNotReady } from "@/features/repository/ForgeNotReady";
 import { focusIsLost } from "@/lib/focus-lost";
-import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
+import {
+  type ListFilterScroll,
+  revealRow,
+  scrollAreaViewport,
+  useListScroll,
+} from "@/lib/stores/list-scroll";
 import type { ListScrollKey } from "@/lib/stores/ui";
 import { cn } from "@/lib/utils";
 import { ListCapNote, LoadMoreRow } from "./LoadMoreRow";
@@ -487,6 +492,19 @@ export function ConversationListPanel<
    *  at the top, a settled one stays where it is), and the align scrolls to
    *  its row when the list draws it. */
   scrollArrival?: boolean;
+  /** The feature panel's filter for the list's scroll; omitted while the panel
+   *  cannot name it yet. */
+  scrollFilter?: {
+    /** Every control that narrows the rows, as one comparable string. */
+    key: string;
+    /** False while rows of another filter are still on screen. */
+    drawn: boolean;
+    /** Rows for `key` may still arrive. */
+    more: boolean;
+    /** `data-row` of the highlighted row (`local:<id>`, `remote:<number>`,
+     *  `jira:<key>`), or null. */
+    row: string | null;
+  };
   /** The forge probe answered, so its not-ready arm is a settled answer; a
    *  failed probe lands on the same arm and is not. */
   remoteProbeAnswered?: boolean;
@@ -563,6 +581,7 @@ export function ConversationListPanel<
     detailKey,
     scrollTab,
     scrollArrival,
+    scrollFilter,
     remoteProbeAnswered,
     remoteErrorSettled,
   } = props;
@@ -774,6 +793,21 @@ export function ConversationListPanel<
       fetching: jira.fetching,
     });
   const scrollRoot = useRef<HTMLDivElement | null>(null);
+  const filterScroll: ListFilterScroll | undefined = scrollFilter && {
+    key: scrollFilter.key,
+    drawn: scrollFilter.drawn,
+    more: scrollFilter.more,
+    reveal: () => {
+      const viewport = scrollAreaViewport(scrollRoot.current);
+      if (scrollFilter.row === null || viewport === null) return false;
+      // A pinned strip can share its row's key and renders before the list row, so
+      // the last match is the one to reveal.
+      const rows = viewport.querySelectorAll(
+        `[data-row="${CSS.escape(scrollFilter.row)}"]`,
+      );
+      return revealRow(viewport, rows[rows.length - 1]);
+    },
+  };
   useListScroll({
     repoPath,
     tab: scrollTab ?? null,
@@ -791,6 +825,7 @@ export function ConversationListPanel<
         jiraState === "error" ||
         SCROLL_SETTLED.has(jiraState)),
     arrival: scrollArrival,
+    filter: filterScroll,
   });
   const jiraNotice = listNotice({
     noun: "Jira issues",

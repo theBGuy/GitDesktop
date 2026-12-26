@@ -55,7 +55,7 @@ import {
   writeAccessReason,
 } from "@/lib/git/queries";
 import { savedProvider, shownProvider } from "@/lib/git/types";
-import type { CiRunPage, WorkflowRun } from "@/lib/github/actions";
+import type { CiRunPage, Workflow, WorkflowRun } from "@/lib/github/actions";
 import {
   useCancelRun,
   useRerunRun,
@@ -68,7 +68,11 @@ import { pendingItemReason } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
 import { useSettings } from "@/lib/settings/queries";
 import { useListFilter } from "@/lib/stores/list-filters";
-import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
+import {
+  revealRow,
+  scrollAreaViewport,
+  useListScroll,
+} from "@/lib/stores/list-scroll";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
@@ -269,6 +273,14 @@ export function ActionsPanel({
   const funnelRef = useRef<HTMLButtonElement | null>(null);
   const chipRowRef = useRef<HTMLDivElement | null>(null);
   const scrollRoot = useRef<HTMLDivElement | null>(null);
+  const runsRef = useRef<HTMLDivElement | null>(null);
+  // The last pick in the Workflows section, until its move is made: the stored facets it
+  // left, and the text filter it was made under.
+  const sectionPick = useRef<{
+    visit: string;
+    facets: Facets;
+    query: string;
+  } | null>(null);
   const rerun = useRerunRun(repoPath);
   const cancel = useCancelRun(repoPath);
   // The menu's holds read every surface's writes to the run, matched by the
@@ -325,6 +337,7 @@ export function ActionsPanel({
   // button is mounted.
   const moreRescue = useRetryFocusRescue(runs.hasNextPage && !runs.isPaused);
   const queryClient = useQueryClient();
+  const visitKey = useRepoVisitKey(repoPath);
   const selectedRunId = useUiStore((s) => s.selectedRunId);
   const selectRun = useUiStore((s) => s.selectRun);
 
@@ -402,6 +415,21 @@ export function ActionsPanel({
 
   function clearFacets() {
     updateFacets(() => EMPTY_FACETS, "funnel");
+  }
+
+  function pickInSection(workflow: Workflow | null) {
+    const stored = () => useUiStore.getState().listFilters.actionsFacets;
+    const before = stored();
+    updateFacets((f) =>
+      workflow
+        ? withFacet(f, "workflow", { id: workflow.id, name: workflow.name })
+        : withoutFacet(f, "workflow"),
+    );
+    // An equal write keeps the stored object. A pick that changes nothing moves
+    // nothing, so a later filter's move would spend it.
+    const after = stored();
+    if (after !== before)
+      sectionPick.current = { visit: visitKey, facets: after, query };
   }
 
   // Awaited continuations, not per-call callbacks: react-query drops those once
@@ -505,6 +533,39 @@ export function ActionsPanel({
   const clearRescue = useRetryFocusRescue(
     listArm === "no-facet-match" || failedFiltered,
   );
+  const filtersKey = filtersSignature(filters);
+  // This branch before the branch read lands: its filters move when the read
+  // does, which is not the user's change.
+  const branchPending = branchPressed && status.isPending;
+  const scrollFilter = branchPending
+    ? undefined
+    : {
+        key: JSON.stringify([filtersKey, query]),
+        // A first read holds the move too: with no `more`, `reveal` runs once per
+        // move, which spending a section pick rests on. A parked read holds nothing.
+        drawn:
+          !ghReady ||
+          runs.isPaused ||
+          (!runs.isPending && !runs.isPlaceholderData),
+        reveal: () => {
+          const picked = sectionPick.current;
+          sectionPick.current = null;
+          // The section heads this scroller, so showing a run far down would scroll the
+          // pressed workflow from under the pointer. A filter changed since has no such
+          // press.
+          if (
+            picked?.visit === visitKey &&
+            picked.facets === facets &&
+            picked.query === query
+          )
+            return false;
+          if (selectedRunId === null) return false;
+          return revealRow(
+            scrollAreaViewport(scrollRoot.current),
+            runsRef.current?.querySelector(`[data-row="${selectedRunId}"]`),
+          );
+        },
+      };
   useListScroll({
     repoPath,
     tab: "actions",
@@ -514,17 +575,11 @@ export function ActionsPanel({
     ready:
       (SCROLL_SETTLED_ARMS.has(listArm) && !runs.isPlaceholderData) ||
       (listArm === "not-ready" && forge.data !== undefined),
+    filter: scrollFilter,
   });
 
-  // A facet change scrolls the list to the top and arms one announcement for
-  // when its read settles. A new repository visit (useRepoVisitKey, which moves
-  // even for a return a hidden panel never rendered) arms nothing, whatever
-  // facets it lands. An effect, since it scrolls a node and arms a ref.
-  const filtersKey = filtersSignature(filters);
-  const visitKey = useRepoVisitKey(repoPath);
-  // This branch before the branch read lands: its filters move when the read
-  // does, which is not the user's change.
-  const branchPending = branchPressed && status.isPending;
+  // A facet change arms one announcement for when its read settles. A new
+  // repository visit (useRepoVisitKey) arms nothing, whatever facets it lands.
   const lastFilters = useRef({
     visit: visitKey,
     key: filtersKey,
@@ -547,8 +602,6 @@ export function ActionsPanel({
       announceArm.current = null;
       return;
     }
-    const viewport = scrollAreaViewport(scrollRoot.current);
-    if (viewport) viewport.scrollTop = 0;
     announceArm.current = { repo: repoPath, key: filtersKey };
   }, [visitKey, repoPath, filtersKey, branchPending]);
   const settled = runs.isSuccess && !runs.isPlaceholderData;
@@ -980,13 +1033,7 @@ export function ActionsPanel({
             showAll={workflowsShowAll}
             onShowAll={() => setWorkflowsShowAll(true)}
             selectedId={facets.workflow?.id}
-            onSelect={(w) =>
-              updateFacets((f) =>
-                w
-                  ? withFacet(f, "workflow", { id: w.id, name: w.name })
-                  : withoutFacet(f, "workflow"),
-              )
-            }
+            onSelect={pickInSection}
             latestRuns={
               baseLoaded ? (baseRuns.data?.pages[0]?.runs ?? []) : undefined
             }
@@ -1003,7 +1050,7 @@ export function ActionsPanel({
           onRetry={notice ? noticeRetry[notice.cause] : undefined}
           className="pt-2"
         />
-        <div aria-busy={runs.isPlaceholderData}>
+        <div ref={runsRef} aria-busy={runs.isPlaceholderData}>
           {list}
           {/* Outside the arms above so a filtered-to-nothing list can still be
               deepened: paging is what brings older matches within reach. Parked,

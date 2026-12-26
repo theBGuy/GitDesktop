@@ -232,7 +232,12 @@ export function PullRequestsPanel({
   // decides which repo the remote PR list + every PR read/write below target.
   // One call for both: each input behind the lens is async, so a fork's lens starts out
   // provisionally "origin", and the value and its settledness must come from one read.
-  const { lens, settled: lensSettled } = useLensState(repoPath);
+  const {
+    lens,
+    settled: lensSettled,
+    answered: lensAnswered,
+    storedLens,
+  } = useLensState(repoPath);
   // When browsing the parent, the section header names the parent slug (whose
   // data this is) — falling back to "Upstream" while the slug loads.
   const upstreamSlug = useRemoteSlug(repoPath, "upstream", lens === "upstream");
@@ -1173,6 +1178,37 @@ export function PullRequestsPanel({
     settled: alignScrollSettled,
   });
 
+  // Unnamed until the lens and the saved prefs are known: either landing late would
+  // read as the user's change and replace the visit's restore with a move. `answered`,
+  // since `settled` drops on every background refetch.
+  const scrollFilter =
+    lensAnswered && listFilter.prefsReady
+      ? {
+          // Stored choices only: the forge status gates the effective ones, so one that
+          // settles late would move the list with no action of the user's.
+          key: JSON.stringify([
+            storedLens,
+            stateFilter,
+            filterText.trim().toLowerCase(),
+            listFilter.savedPicksKey,
+            [...listFilter.authorFilter],
+            [...listFilter.labelFilter],
+          ]),
+          // Rows kept while a grown page loads answer this same filter.
+          drawn:
+            remoteCollapsed ||
+            !ghReady ||
+            parkedUnlessPermanent(prList) ||
+            loadMore.growing ||
+            !prList.isPlaceholderData,
+          more:
+            !remoteCollapsed &&
+            ghReady &&
+            (prList.isPending || prList.isPlaceholderData),
+          row: selectedRowKey,
+        }
+      : undefined;
+
   // One spelling for "this number is the selection", shared by the real rows and
   // the held rows standing in for them — the swap only carries the selection
   // across because both answer the same question.
@@ -1242,6 +1278,7 @@ export function PullRequestsPanel({
         detailKey={detailKey}
         scrollTab="pulls"
         scrollArrival={owedScroll.arrival}
+        scrollFilter={scrollFilter}
         feature={remoteNoun}
         remoteLabel={remoteLabel}
         stateFilter={stateFilter}

@@ -147,6 +147,7 @@ import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
 } from "@/lib/use-disabled-reason";
+import { useFilterScroll } from "@/lib/use-filter-scroll";
 import { cn } from "@/lib/utils";
 import {
   filterMyWork,
@@ -1611,6 +1612,12 @@ export function MyWorkScreen() {
         allSettled={enabledLegs.every(settledNow) && !rowsJoining}
         items={items}
         visible={visible}
+        filter={JSON.stringify([
+          tab,
+          query.toLowerCase(),
+          effectiveSources,
+          effectiveReview,
+        ])}
         reviewPickHeld={reviewPickHeld}
         activeIndex={activeIndex}
         recents={recents}
@@ -1682,6 +1689,7 @@ function MyWorkBody({
   allSettled,
   items,
   visible,
+  filter,
   reviewPickHeld,
   activeIndex,
   recents,
@@ -1709,6 +1717,8 @@ function MyWorkBody({
   allSettled: boolean;
   items: MyWorkItem[];
   visible: MyWorkItem[];
+  /** Everything `visible` is narrowed by, as one string. */
+  filter: string;
   /** A review pick matched nothing yet while a running review read could
    *  still supply a match, so no filtered-empty claim may render. */
   reviewPickHeld: boolean;
@@ -1807,6 +1817,7 @@ function MyWorkBody({
     <>
       <MyWorkList
         items={visible}
+        filter={filter}
         activeIndex={activeIndex}
         recents={recents}
         recentsLoaded={recentsLoaded}
@@ -1826,6 +1837,7 @@ function MyWorkBody({
  *  (capture phase records the row before the menu opens). */
 function MyWorkList({
   items,
+  filter,
   activeIndex,
   recents,
   recentsLoaded,
@@ -1837,6 +1849,8 @@ function MyWorkList({
   upstreamOf,
 }: {
   items: MyWorkItem[];
+  /** Everything `items` is narrowed by, as one string. */
+  filter: string;
   activeIndex: number;
   recents: readonly RecentRepo[];
   recentsLoaded: boolean;
@@ -1909,6 +1923,11 @@ function MyWorkList({
       virtualizer.scrollToIndex(activeIndex, { align: "auto" });
     }
   }, [activeItemUrl]);
+  useFilterScroll(filter, () => {
+    if (activeIndex >= 0)
+      virtualizer.scrollToIndex(activeIndex, { align: "auto" });
+    else virtualizer.scrollToOffset(0);
+  });
 
   // A right-click on blank space hits no row — suppress the menu rather than
   // show an empty popup.

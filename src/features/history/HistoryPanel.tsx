@@ -117,7 +117,11 @@ import {
 } from "@/lib/offline-writes";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useListFilter } from "@/lib/stores/list-filters";
-import { echoingScrollToFn, useListScroll } from "@/lib/stores/list-scroll";
+import {
+  echoingScrollToFn,
+  useListFilterMark,
+  useListScroll,
+} from "@/lib/stores/list-scroll";
 import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
@@ -1438,6 +1442,15 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       (search.data === undefined && !grepFailed) ||
       (shaEligible && shaLookup.isFetching) ||
       shaPending);
+  // Search all's rows follow the debounced query, not the box, and are its own once
+  // both arms answered or died: the SHA arm's hits lead, so grep rows move under them.
+  const filterKey = JSON.stringify(
+    searchActive ? ["all", debouncedQuery] : ["loaded", query],
+  );
+  const filterDrawn =
+    !searchActive || ((search.data !== undefined || grepFailed) && !shaPending);
+  // CommitList, which hosts the scroll hook, unmounts whenever nothing matches.
+  useListFilterMark("history", repoPath, filterKey);
   // The empty state gives way to the off-branch notice once settled.
   const searchEmptyShown =
     searchShown &&
@@ -1828,6 +1841,8 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       commits={visibleCommits}
       selected={selected}
       selectedCommitHash={selectedCommitHash}
+      filterKey={filterKey}
+      filterDrawn={filterDrawn}
       unpushedCommits={markCommits}
       unpushedCount={markCount}
       upstream={markUpstream}
@@ -2679,6 +2694,8 @@ function CommitList({
   commits,
   selected,
   selectedCommitHash,
+  filterKey,
+  filterDrawn,
   unpushedCommits,
   unpushedCount,
   upstream,
@@ -2690,6 +2707,9 @@ function CommitList({
   commits: CommitSummary[];
   selected: Set<string>;
   selectedCommitHash: string | null;
+  filterKey: string;
+  /** False while `commits` still lacks rows of `filterKey`. */
+  filterDrawn: boolean;
   /** The gated unpushed view's HEAD-order commits; the top `unpushedCount`
    *  are marked "not pushed". */
   unpushedCommits: CommitSummary[];
@@ -2724,6 +2744,17 @@ function CommitList({
       s.pendingCommitReveal !== null &&
       s.pendingCommitReveal === selectedCommitHash,
   );
+  // `reveal` goes through the virtualizer, since the row may have no DOM node.
+  const filterScroll = {
+    key: filterKey,
+    drawn: filterDrawn,
+    reveal: () => {
+      const index = commits.findIndex((c) => c.hash === selectedCommitHash);
+      if (index < 0) return false;
+      virtualizer.scrollToIndex(index, { align: "auto" });
+      return true;
+    },
+  };
   // Mounted only with commits, so the rows are drawn whenever it runs.
   const scroll = useListScroll({
     repoPath,
@@ -2732,6 +2763,7 @@ function CommitList({
     ready: true,
     arrival: revealArmed,
     scrollTo: (top) => virtualizer.scrollToOffset(top),
+    filter: filterScroll,
   });
   useLayoutEffect(() => {
     scrollRef.current = scroll;
