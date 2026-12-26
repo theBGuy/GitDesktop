@@ -44,6 +44,25 @@ export function fittingFor(
   ).findLast((one) => offered.includes(one));
 }
 
+/** What the agent can do with this model. A name counts as it is written, and blank is the
+ *  agent's own choice. KEEP IN SYNC with `model_takes_auto` in `live/claude/protocol.rs`. */
+export function forModel(
+  capabilities: Capabilities,
+  model: string,
+): Capabilities {
+  const { autoModels, permissions, notes } = capabilities;
+  if (!autoModels || autoModels.includes(model.trim() || "default"))
+    return capabilities;
+  return {
+    ...capabilities,
+    permissions: permissions.filter((one) => one !== "auto"),
+    notes: [
+      ...notes.filter(({ feature }) => feature !== "auto"),
+      { feature: "auto", text: "This model can't run at Auto." },
+    ],
+  };
+}
+
 /** The permission that makes sense only for the work it was picked for. */
 export const isLoosest = (permission: Permission | undefined) =>
   permission === "full";
@@ -90,8 +109,8 @@ export function applyPicks(
   return staysTimed ? next : stricter(next);
 }
 
-const quoted = (permission: Permission) =>
-  `“${PERMISSION_LABEL[permission].long}”`;
+export const quoted = (permission: Permission) =>
+  `“${PERMISSION_LABEL[permission]}”`;
 
 /** An offer without anything as strict as what is wanted. */
 export interface Looser {
@@ -320,15 +339,17 @@ export type NoteFeature =
 
 /** The notes that no control and no permission on offer shows. An agent can write one
  *  under any name, and some say that commands run unasked, so none is left out.
- *  `showsTools` = the tools' control is on the page, with their note. */
+ *  `showsTools` = the tools' control is on the page, with their note. A look at the models
+ *  that still runs is no news: its answer is there within seconds. */
 export function otherNotes(
   capabilities: Capabilities | undefined,
   showsTools = false,
 ): string[] {
-  const { notes = [], permissions = [] } = capabilities ?? {};
+  const { notes = [], permissions = [], autoPending } = capabilities ?? {};
   const shown: readonly string[] = [
     ...CONTROL_FEATURES,
     ...permissions,
+    ...(autoPending ? ["auto"] : []),
     ...(showsTools ? ["mcp"] : []),
   ];
   return eachOnce(

@@ -340,7 +340,7 @@ impl OneShot {
         if !picked.is_empty() && !self.0.told_mcp {
             let text = match takes_mcp {
                 false => Some(no_mcp(self.0.agent)),
-                // At full access nothing asks anyway.
+                // At Never asks nothing asks anyway.
                 true => read_only.then(|| mcp_runs_unasked(self.0.agent)),
             };
             if let Some(text) = text {
@@ -1153,7 +1153,7 @@ fn own_rules(
         (Agent::Codex, Access::Edit) => "Codex rules and hooks can let a command run without asking and outside the sandbox.",
         (Agent::Codex, _) => "Codex rules can let a command run without asking and outside the sandbox. Codex can read files outside this repository.",
         (Agent::Antigravity, Access::Research | Access::Plan) => "Antigravity can read files outside this repository.",
-        // Full access is all it has for edits, and that asks nothing anyway.
+        // Never asks is all it has for edits.
         (Agent::Opencode, Access::Research | Access::Plan) => "opencode plugins or settings of yours or of this repository can let some actions run without asking.",
         _ => return None,
     };
@@ -1166,8 +1166,8 @@ fn how_it_runs(agent: Agent, container: bool, edits: bool, windows: bool) -> Str
     let name = name_of(agent);
     match (edits, agent, container) {
         (false, ..) => format!("{name} can't ask here, so a step this session doesn't allow is refused."),
-        (true, Agent::Codex, false) if windows => "Codex can't ask here. Its sandbox blocks changes outside the folder. Commands are told to stay offline, but on Windows some may go online anyway. Going online on purpose needs Full access, which Codex has only in a live session.".into(),
-        (true, Agent::Codex, false) => "Codex can't ask here. Its sandbox blocks changes outside the folder and keeps commands offline. Going online needs Full access, which Codex has only in a live session.".into(),
+        (true, Agent::Codex, false) if windows => "Codex can't ask here. Its sandbox blocks changes outside the folder. Commands are told to stay offline, but on Windows some may go online anyway. Going online on purpose needs “Never asks”, which Codex has only in a live session.".into(),
+        (true, Agent::Codex, false) => "Codex can't ask here. Its sandbox blocks changes outside the folder and keeps commands offline. Going online needs “Never asks”, which Codex has only in a live session.".into(),
         (true, ..) => {
             format!("{name} can't ask here, so it runs every command and edit without asking.")
         }
@@ -1217,7 +1217,7 @@ pub(crate) fn capabilities(
     if !offered.contains(&Permission::Full) {
         notes.push((
             "full",
-            format!("{name} stays in its sandbox here, so Full access needs a live session."),
+            format!("{name} stays in its sandbox here, so “Never asks” needs a live session."),
         ));
     }
     let new_conversation =
@@ -1289,6 +1289,8 @@ pub(crate) fn capabilities(
         questions: QuestionSupport::None,
         decline_feedback: false,
         permissions: offered,
+        auto_models: None,
+        auto_pending: false,
         permission_live: false,
         model_live: false,
         access_live: false,

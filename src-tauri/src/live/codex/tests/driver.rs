@@ -17,15 +17,19 @@ use crate::live::places::{guarded_and_there, Kept};
 use crate::live::process::ExitInfo;
 use crate::proc_tree::test_support::HANG_GUARD;
 
-/// The lines a scripted app-server prints.
-struct Script(mpsc::UnboundedReceiver<String>);
+/// What a scripted app-server prints, and how its end is told.
+struct Script {
+    lines: mpsc::UnboundedReceiver<String>,
+    at_once: Arc<Mutex<Option<bool>>>,
+}
 
 impl Incoming for Script {
     async fn next(&mut self) -> Option<String> {
-        self.0.recv().await
+        self.lines.recv().await
     }
 
-    async fn exit(self) -> ExitInfo {
+    async fn exit(self, at_once: bool) -> ExitInfo {
+        *self.at_once.lock().unwrap() = Some(at_once);
         ExitInfo {
             code: Some(3),
             stderr_tail: format!("sh-hush {} the end hush-hush", "x".repeat(2000)),
@@ -38,6 +42,8 @@ struct Server {
     lines: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
     sent: Arc<Mutex<Vec<Value>>>,
     events: mpsc::Receiver<DriverEvent>,
+    /// Whether its end gave it no time, once it was ended.
+    at_once: Arc<Mutex<Option<bool>>>,
 }
 
 impl Server {
@@ -128,11 +134,19 @@ fn usual(message: &Value, turns: usize) -> Vec<Value> {
         ),
         "thread/start" => result(
             message,
-            json!({ "thread": { "id": "thread-1", "historyMode": "paginated" }, "model": "a-model" }),
+            json!({
+                "thread": { "id": "thread-1", "historyMode": "paginated" }, "model": "a-model",
+                "approvalsReviewer": params["approvalsReviewer"],
+                "approvalPolicy": params["approvalPolicy"],
+            }),
         ),
         "thread/resume" => result(
             message,
-            json!({ "thread": { "id": params["threadId"], "historyMode": "paginated" } }),
+            json!({
+                "thread": { "id": params["threadId"], "historyMode": "paginated" },
+                "approvalsReviewer": params["approvalsReviewer"],
+                "approvalPolicy": params["approvalPolicy"],
+            }),
         ),
         "thread/fork" => result(message, json!({ "thread": { "id": "fork-1" } })),
         "turn/start" => {
@@ -161,6 +175,11 @@ fn scripted(
         lines: Arc::new(Mutex::new(Some(lines))),
         sent: Arc::default(),
         events,
+        at_once: Arc::default(),
+    };
+    let script = Script {
+        lines: script,
+        at_once: server.at_once.clone(),
     };
     let (lines, sent) = (server.lines.clone(), server.sent.clone());
     tokio::spawn(async move {
@@ -179,7 +198,7 @@ fn scripted(
             }
         }
     });
-    (Script(script), out, server, sink)
+    (script, out, server, sink)
 }
 
 fn open_request(settings: TurnSettings) -> OpenRequest {
@@ -434,7 +453,7 @@ async fn a_container_and_a_refused_permission_start_nothing() {
     let (_, capabilities) = Codex::open(request, sink.clone()).await.unwrap();
     assert!(!capabilities.live);
 
-    let request = open_request(turn_settings(Access::Edit, Permission::Auto));
+    let request = open_request(turn_settings(Access::Edit, Permission::Unknown));
     let error = Codex::open(request, sink).await.err().unwrap();
     assert!(matches!(
         error,
@@ -570,6 +589,388 @@ async fn a_turn_that_edits_freely_keeps_the_guarded_places() {
         Value::Null,
         "it writes nothing at all"
     );
+    assert_eq!(config.get("default_permissions"), None);
+}
+
+/// Codex refuses every turn of a thread whose config has profiles and no default.
+#[tokio::test]
+async fn every_thread_that_names_the_profile_names_a_default_too() {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::create_dir(folder.path().join(".husky")).unwrap();
+    let bare = tempfile::tempdir().unwrap();
+    for permission in [Permission::EditFreely, Permission::Auto] {
+        for (at, default) in [(&folder, json!(":read-only")), (&bare, Value::Null)] {
+            let settings = TurnSettings {
+                cwd: at.path().into(),
+                kept: guarded_and_there(at.path()).await,
+                ..turn_settings(Access::Edit, permission)
+            };
+            let (mut codex, server) = open(settings.clone(), |_| None).await;
+            codex.fork(None).await.unwrap();
+            codex.start_turn(prompt(settings.clone())).await.unwrap();
+            let turn = server.asked("turn/start").remove(0);
+            let sandbox = turn.get("sandboxPolicy").is_some();
+            assert_eq!(turn["permissions"].is_null(), default.is_null());
+            assert_eq!(sandbox, default.is_null(), "never both");
+            let (opened, resumed) = try_open(resuming(settings), |_| None).await;
+            opened.unwrap();
+            for (server, method) in [
+                (&server, "thread/start"),
+                (&server, "thread/fork"),
+                (&resumed, "thread/resume"),
+            ] {
+                let config = &server.asked(method)[0]["config"];
+                assert_eq!(config["default_permissions"], default, "{method}");
+                assert_eq!(
+                    config["permissions"].is_null(),
+                    default.is_null(),
+                    "{method}"
+                );
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------- who answers
+
+fn at(permission: Permission) -> TurnSettings {
+    turn_settings(Access::Edit, permission)
+}
+
+const NO_REVIEWER: &str = "Codex didn't put its own reviewer in charge, so this session can't run at “Auto”. Pick another permission.";
+const REVIEWER_ANSWERS: &str = "Codex's settings on this computer let its reviewer answer for you, so GitDesktop can't hold to this permission. Pick another one.";
+const OTHER_POLICY: &str = "Codex's settings on this computer don't allow this permission, so GitDesktop can't hold to it. Pick another one.";
+
+fn is_not_offered(error: AppError, sentence: &str) {
+    let AppError::AgentSession { code, message } = error else {
+        panic!("{error}");
+    };
+    assert_eq!(code, AgentSessionRefusal::PermissionNotOffered);
+    assert_eq!(message, sentence);
+}
+
+/// Auto is what Accept edits sends, with Codex's reviewer in the user's place.
+#[tokio::test]
+async fn at_auto_only_who_answers_differs() {
+    let mut sent = Vec::new();
+    for permission in [Permission::EditFreely, Permission::Auto] {
+        let (mut codex, server) = open(at(permission), |_| None).await;
+        codex.start_turn(prompt(at(permission))).await.unwrap();
+        codex.fork(None).await.unwrap();
+        let (opened, resumed) = try_open(resuming(at(permission)), |_| None).await;
+        opened.unwrap();
+        sent.push([
+            server.asked("thread/start").remove(0),
+            resumed.asked("thread/resume").remove(0),
+            server.asked("turn/start").remove(0),
+            server.asked("thread/fork").remove(0),
+        ]);
+    }
+    let [freely, auto] = &sent[..] else {
+        panic!("two levels");
+    };
+    for (freely, auto) in freely.iter().zip(auto).take(3) {
+        assert_eq!(freely["approvalsReviewer"], "user");
+        let mut expected = freely.clone();
+        expected["approvalsReviewer"] = json!("auto_review");
+        assert_eq!(*auto, expected);
+        assert_eq!(auto["approvalPolicy"], "on-request");
+    }
+    // A copy runs nothing, so nobody is asked in it.
+    assert_eq!(auto[3], freely[3]);
+    assert_eq!(auto[3]["approvalPolicy"], "never");
+    assert_eq!(auto[3]["approvalsReviewer"], "user");
+}
+
+#[tokio::test]
+async fn a_thread_opened_under_another_reviewer_fails_the_open() {
+    let named = |name: Value| {
+        move |message: &Value| {
+            let id = match message["method"].as_str() {
+                Some("thread/start") => "thread-1",
+                Some("thread/resume") => "old-1",
+                _ => return None,
+            };
+            let mut reply = json!({ "thread": { "id": id, "historyMode": "paginated" } });
+            if !name.is_null() {
+                reply["approvalsReviewer"] = name.clone();
+            }
+            Some(result(message, reply))
+        }
+    };
+    for (permission, name, sentence) in [
+        (Permission::Auto, json!("auto_review"), None),
+        (Permission::Auto, json!("user"), Some(NO_REVIEWER)),
+        (Permission::Auto, Value::Null, Some(NO_REVIEWER)),
+        (
+            Permission::AskAll,
+            json!("auto_review"),
+            Some(REVIEWER_ANSWERS),
+        ),
+        (
+            Permission::EditFreely,
+            json!("auto_review"),
+            Some(REVIEWER_ANSWERS),
+        ),
+        (Permission::EditFreely, Value::Null, None),
+        (Permission::Full, json!("auto_review"), None),
+    ] {
+        for request in [open_request(at(permission)), resuming(at(permission))] {
+            let (opened, mut server) = try_open(request, named(name.clone())).await;
+            assert_eq!(opened.is_err(), sentence.is_some(), "{permission:?} {name}");
+            if let (Err(error), Some(sentence)) = (opened, sentence) {
+                is_not_offered(error, sentence);
+                assert_eq!(server.next().await, None, "and no exit");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_thread_opened_with_another_approval_policy_fails_the_open() {
+    let answer = |message: &Value| {
+        let opens = message["method"] == "thread/start" || message["method"] == "thread/resume";
+        let mut lines = usual(message, 0);
+        opens.then(|| {
+            lines[0]["result"]["approvalPolicy"] = json!("on-request");
+            lines
+        })
+    };
+    for request in [
+        open_request(at(Permission::AskAll)),
+        resuming(at(Permission::AskAll)),
+    ] {
+        let (opened, mut server) = try_open(request, answer).await;
+        is_not_offered(opened.err().unwrap(), OTHER_POLICY);
+        assert_eq!(server.next().await, None, "and no exit");
+    }
+}
+
+/// The close after it goes by what the connection knows.
+#[tokio::test]
+async fn a_thread_opened_under_another_reviewer_is_marked_for_the_close() {
+    let auto = at(Permission::Auto);
+    for resumes in [false, true] {
+        let mut opens = 0;
+        let second_is_wrong = move |message: &Value| {
+            let method = message["method"].as_str().unwrap_or_default();
+            opens += usize::from(matches!(method, "thread/start" | "thread/resume"));
+            let wrong = opens == 2 && method.starts_with("thread/");
+            let thread = json!({ "id": "thread-1", "historyMode": "paginated" });
+            let reply = json!({ "thread": thread, "approvalsReviewer": "user" });
+            wrong.then(|| result(message, reply))
+        };
+        let (mut codex, _server) = open(auto.clone(), second_is_wrong).await;
+        let live = codex.0.as_mut().unwrap();
+        assert_eq!(live.client.contradiction(), None);
+        let error = match resumes {
+            true => live.resume("thread-1", &auto).await.err(),
+            false => live.new_thread(&auto).await.err(),
+        };
+        is_not_offered(error.unwrap(), NO_REVIEWER);
+        assert!(live.client.contradiction().is_some(), "resumes: {resumes}");
+    }
+}
+
+/// The settings of `thread` as Codex reports them, with a policy that is right at every level.
+fn reviewed_by(thread: &str, reviewer: &str) -> Value {
+    json!({ "threadId": thread, "threadSettings": {
+        "approvalPolicy": "untrusted", "approvalsReviewer": reviewer,
+    } })
+}
+
+/// The same for our thread, with the right reviewer and another policy.
+fn asking_by(permission: Permission, approval: &str) -> Value {
+    let mut settings = reviewed_by("thread-1", codex_reviewer(permission));
+    settings["threadSettings"]["approvalPolicy"] = json!(approval);
+    settings
+}
+
+const SETTINGS: &str = "thread/settings/updated";
+
+#[tokio::test]
+async fn another_policy_ends_the_running_turn_and_then_the_connection() {
+    let review = ours(json!({
+        "reviewId": "r", "review": { "status": "inProgress" },
+        "action": { "type": "command", "command": "npm i" },
+    }));
+    let child = json!({ "id": "child-1", "parentThreadId": "thread-1" });
+    for (permission, method, params, sentence, before) in [
+        (
+            Permission::Auto,
+            SETTINGS,
+            reviewed_by("thread-1", "user"),
+            NO_REVIEWER,
+            0,
+        ),
+        (
+            Permission::Auto,
+            SETTINGS,
+            reviewed_by("child-1", "user"),
+            NO_REVIEWER,
+            0,
+        ),
+        (
+            Permission::AskAll,
+            SETTINGS,
+            reviewed_by("thread-1", "auto_review"),
+            REVIEWER_ANSWERS,
+            0,
+        ),
+        (
+            Permission::EditFreely,
+            SETTINGS,
+            reviewed_by("child-1", "auto_review"),
+            REVIEWER_ANSWERS,
+            0,
+        ),
+        (
+            Permission::AskAll,
+            SETTINGS,
+            asking_by(Permission::AskAll, "on-request"),
+            OTHER_POLICY,
+            0,
+        ),
+        (
+            Permission::Auto,
+            SETTINGS,
+            asking_by(Permission::Auto, "never"),
+            OTHER_POLICY,
+            0,
+        ),
+        (
+            Permission::AskAll,
+            "item/autoApprovalReview/started",
+            review.clone(),
+            REVIEWER_ANSWERS,
+            1,
+        ),
+        (
+            Permission::EditFreely,
+            "item/autoApprovalReview/completed",
+            review,
+            REVIEWER_ANSWERS,
+            1,
+        ),
+    ] {
+        let (mut codex, mut server) = open(at(permission), |_| None).await;
+        codex.start_turn(prompt(at(permission))).await.unwrap();
+        server.say("thread/started", json!({ "thread": child }));
+        server.so_far().await;
+        // What agrees, or is about a thread of nobody's, ends nothing.
+        let right = codex_reviewer(permission);
+        for (thread, reviewer) in [("thread-1", right), ("child-1", right), ("stranger", "who")] {
+            server.say(SETTINGS, reviewed_by(thread, reviewer));
+        }
+        assert_eq!(server.so_far().await, NOTHING);
+
+        server.say(method, params);
+        // It would tell of a turn that runs on.
+        server.say(
+            "item/started",
+            ours(json!({ "item": {
+            "type": "commandExecution", "id": "later", "command": "x", "status": "inProgress",
+        } })),
+        );
+        let seen = server.until("exited").await;
+        let kinds: Vec<&str> = seen.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        let mut expected = vec!["item"; before];
+        expected.extend(["turnDone", "exited"]);
+        assert_eq!(kinds, expected, "{permission:?} {method}");
+        assert_eq!(seen[before]["outcome"], "failed");
+        assert_eq!(seen[before]["error"], sentence);
+        if before == 1 {
+            assert_eq!(seen[0]["item"]["type"], "note");
+        }
+        ended_at_once(&server, seen.last().unwrap(), sentence);
+        let late = codex.start_turn(prompt(at(permission))).await;
+        is_not_offered(late.unwrap_err(), sentence);
+        codex.close().await;
+        assert_eq!(server.next().await, None);
+    }
+}
+
+/// `exited` has the reason, for a turn that is still open for the engine.
+fn ended_at_once(server: &Server, exited: &Value, reason: &str) {
+    assert_eq!(exited["stderrTail"], reason);
+    assert_eq!(*server.at_once.lock().unwrap(), Some(true));
+}
+
+fn codex_reviewer(permission: Permission) -> &'static str {
+    match permission {
+        Permission::Auto => "auto_review",
+        _ => "user",
+    }
+}
+
+#[tokio::test]
+async fn another_reviewer_before_the_turns_answer_fails_the_start_with_the_reason() {
+    let review = ours(json!({ "reviewId": "r", "review": {}, "action": {} }));
+    for (permission, method, params, sentence, notes) in [
+        (
+            Permission::Auto,
+            SETTINGS,
+            reviewed_by("thread-1", "user"),
+            NO_REVIEWER,
+            0,
+        ),
+        (
+            Permission::AskAll,
+            SETTINGS,
+            reviewed_by("thread-1", "auto_review"),
+            REVIEWER_ANSWERS,
+            0,
+        ),
+        (
+            Permission::AskAll,
+            "item/autoApprovalReview/started",
+            review,
+            REVIEWER_ANSWERS,
+            1,
+        ),
+    ] {
+        let instead = move |message: &Value| {
+            let told = json!({ "method": method, "params": params });
+            (message["method"] == "turn/start").then(|| vec![told])
+        };
+        let (mut codex, mut server) = open(at(permission), instead).await;
+        let started = codex.start_turn(prompt(at(permission)));
+        let started = tokio::time::timeout(HANG_GUARD, started).await;
+        is_not_offered(started.expect("at once").unwrap_err(), sentence);
+        let seen = server.until("exited").await;
+        assert_eq!(seen.len(), notes + 1, "{seen:?}");
+        ended_at_once(&server, seen.last().unwrap(), sentence);
+    }
+}
+
+#[tokio::test]
+async fn another_reviewer_with_no_turn_ends_only_the_connection() {
+    let (codex, mut server) = open(at(Permission::Auto), |_| None).await;
+    server.say(SETTINGS, reviewed_by("thread-1", "user"));
+    let seen = server.until("exited").await;
+    assert_eq!(seen.len(), 1);
+    ended_at_once(&server, &seen[0], NO_REVIEWER);
+    codex.close().await;
+}
+
+/// Nobody is asked at Never asks, so a reviewer can only make it stricter.
+#[tokio::test]
+async fn a_review_where_nobody_is_asked_is_only_told() {
+    let (mut codex, mut server) = open(at(Permission::Full), |_| None).await;
+    codex
+        .start_turn(prompt(at(Permission::Full)))
+        .await
+        .unwrap();
+    server.so_far().await;
+    let mut settings = reviewed_by("thread-1", "auto_review");
+    settings["threadSettings"]["approvalPolicy"] = json!("never");
+    server.say(SETTINGS, settings);
+    let review = ours(json!({ "reviewId": "r", "review": {}, "action": {} }));
+    server.say("item/autoApprovalReview/started", review);
+    let seen = server.so_far().await;
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0]["item"]["code"], "reviewing");
+    codex.interrupt().await.unwrap();
 }
 
 #[tokio::test]
@@ -589,9 +990,14 @@ async fn an_open_says_what_it_couldnt_look_for() {
         };
         let (opened, _server) = try_open(open_request(settings), |_| None).await;
         let (codex, capabilities) = opened.unwrap();
-        let mut notes = capabilities.notes.iter();
-        let told = notes.find(|note| [hooks, all].contains(&note.text.as_str()));
-        assert_eq!(told.map(|note| note.text.as_str()), said);
+        let notes = capabilities.notes.iter();
+        let told = notes.filter(|note| [hooks, all].contains(&note.text.as_str()));
+        let told: Vec<_> = told
+            .map(|note| (note.feature.as_str(), note.text.as_str()))
+            .collect();
+        let levels = ["editFreely", "auto"].into_iter();
+        let expected: Vec<_> = levels.filter_map(|level| Some((level, said?))).collect();
+        assert_eq!(told, expected);
         codex.close().await;
     }
 }
@@ -889,6 +1295,39 @@ async fn a_stop_is_sent_and_not_waited_for() {
     ));
 }
 
+/// Codex can end the review before it answers the stop.
+#[tokio::test]
+async fn a_review_that_a_stop_cancels_is_no_news() {
+    let review = |status: &str| {
+        ours(json!({
+            "reviewId": "r", "review": { "status": status },
+            "action": { "type": "command", "command": "npm i" },
+        }))
+    };
+    let params = review("aborted");
+    let aborted = json!({ "method": "item/autoApprovalReview/completed", "params": params });
+    let end = json!({ "method": "turn/completed", "params": ended("turn-1", "interrupted") });
+    let cancels = move |message: &Value| {
+        let stop = message["method"] == "turn/interrupt";
+        stop.then(|| {
+            let mut lines = vec![aborted.clone()];
+            lines.extend(result(message, json!({})));
+            lines.push(end.clone());
+            lines
+        })
+    };
+    let auto = at(Permission::Auto);
+    let (mut codex, mut server) = open(auto.clone(), cancels).await;
+    codex.start_turn(prompt(auto)).await.unwrap();
+    server.say("item/autoApprovalReview/started", review("inProgress"));
+    let asked = server.until("item").await.pop().unwrap();
+    assert_eq!(asked["item"]["code"], "reviewing");
+    codex.interrupt().await.unwrap();
+    let seen = server.until("turnDone").await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0]["outcome"], "stopped");
+}
+
 #[tokio::test]
 async fn when_a_change_of_settings_applies() {
     let mut start = editing();
@@ -918,6 +1357,8 @@ async fn when_a_change_of_settings_applies() {
             (with(Access::Research, Permission::Full), Applied::Reopen),
             (token, Applied::Reopen),
             (none, Applied::Reopen),
+            // Only the reply that opens a thread says who answers before a turn runs.
+            (with(Access::Edit, Permission::Auto), Applied::Reopen),
         ]
     };
     for (n, (next, applied)) in cases(Applied::Now).into_iter().enumerate() {
@@ -928,7 +1369,7 @@ async fn when_a_change_of_settings_applies() {
         }
     }
     for refused in [
-        with(Access::Edit, Permission::Auto),
+        with(Access::Edit, Permission::Unknown),
         with(Access::Unknown, Permission::Full),
     ] {
         assert!(codex.configure(&refused).await.is_err());
@@ -936,6 +1377,22 @@ async fn when_a_change_of_settings_applies() {
     codex.start_turn(prompt(start.clone())).await.unwrap();
     for (n, (next, applied)) in cases(Applied::NextTurn).into_iter().enumerate() {
         assert_eq!(codex.configure(&next).await.unwrap(), applied, "{n}");
+    }
+
+    let auto = with(Access::Edit, Permission::Auto);
+    let (mut codex, _server) = open(auto.clone(), |_| None).await;
+    for running in [false, true] {
+        if running {
+            codex.start_turn(prompt(auto.clone())).await.unwrap();
+        }
+        for permission in [Permission::AskAll, Permission::EditFreely, Permission::Full] {
+            let next = with(Access::Edit, permission);
+            assert_eq!(codex.configure(&next).await.unwrap(), Applied::Reopen);
+            assert!(codex.start_turn(prompt(next)).await.is_err());
+        }
+        let same = codex.configure(&auto).await.unwrap();
+        assert_eq!(same == Applied::NextTurn, running);
+        assert_ne!(same, Applied::Reopen);
     }
 }
 
@@ -1260,6 +1717,7 @@ async fn an_exit_ends_every_wait_and_is_reported_last_and_once() {
         of_kind(&seen, "turnDone").is_empty(),
         "the engine ends the turn"
     );
+    assert_eq!(*server.at_once.lock().unwrap(), Some(false));
     assert!(codex.interrupt().await.is_err());
     codex.close().await;
     assert_eq!(server.next().await, None);
@@ -1378,11 +1836,11 @@ async fn an_open_says_what_lets_commands_run_unasked() {
     let inline = json!({ "hooks": { "PermissionRequest": [{}] } });
     for (file, config, layers, notes) in [
         ("notes.md", json!({}), json!([]), 0),
-        ("notes.md", inline, json!([]), 2),
-        ("hooks.json", json!({}), json!([]), 2),
-        ("rules/default.rules", json!({}), json!([]), 4),
+        ("notes.md", inline, json!([]), 3),
+        ("hooks.json", json!({}), json!([]), 3),
+        ("rules/default.rules", json!({}), json!([]), 5),
         // Nobody could look, so all of it may be there.
-        ("notes.md", json!({}), Value::Null, 4),
+        ("notes.md", json!({}), Value::Null, 5),
     ] {
         std::fs::write(home.path().join(file), "").unwrap();
         let path = home.path().to_path_buf();
@@ -1552,5 +2010,40 @@ async fn a_close_ends_a_command_codex_left_running() {
     let after = after.expect("the events end");
     assert!(after.is_none(), "and no exit is reported");
     drop(holder);
+    remove_when_free(dir);
+}
+
+/// The wrong reviewer could still allow something in the time an exit gets otherwise.
+#[tokio::test]
+async fn a_close_after_another_reviewer_gives_the_process_no_time() {
+    use crate::proc_tree::test_support::remove_when_free;
+    let dir = tempfile::Builder::new()
+        .prefix("gd-live-codex-")
+        .tempdir()
+        .unwrap();
+    let mut request = open_request(editing());
+    request.launch = real_launch(dir.path(), "exit 0".into());
+    let (sink, mut events) = DriverSink::channel();
+    let opened = tokio::time::timeout(HANG_GUARD, Codex::open(request, sink)).await;
+    let (mut codex, _) = opened.expect("open returns").unwrap();
+    codex.start_turn(prompt(editing())).await.unwrap();
+    // All it prints is read by then, so no closed pipe ends it.
+    for kind in ["nativeTurn", "nativeId"] {
+        let event = tokio::time::timeout(HANG_GUARD, events.recv()).await;
+        let event = event.expect("an event").expect("the events end too early");
+        assert_eq!(wire(&event)["kind"], kind);
+    }
+    let live = codex.0.as_ref().unwrap();
+    // Held on to, so that only the close can end it.
+    let process = live.process.clone().unwrap();
+    let other = json!({ "method": SETTINGS, "params": reviewed_by("thread-1", "auto_review") });
+    // Not as a line: the reader would end the process itself.
+    live.client.with(|mapper| mapper.handle(other)).await;
+    assert!(live.client.contradiction().is_some());
+
+    // It is looked at once, and doesn't get to wait.
+    let _ = tokio::time::timeout(Duration::ZERO, codex.close()).await;
+    let exit = process.handle().wait(HANG_GUARD).await;
+    assert!(exit.is_some(), "it still runs");
     remove_when_free(dir);
 }

@@ -14,6 +14,7 @@ use super::super::proposed::{self, OnDisk};
 use super::super::redact::{redact, Part, Secrets};
 use super::super::shown::to_one_file;
 use super::settings::Servers;
+use super::shell_line::without_shell;
 
 /// `Item::Tool`, as a type of its own so its fields can be filled in one at a time.
 #[derive(Clone)]
@@ -37,6 +38,9 @@ pub(super) struct ToolItem {
     pub parent_id: Option<String>,
     /// It runs as a terminal, which can outlive its turn.
     pub command: bool,
+    /// The command without its shell, where `target` can be only what it reads or searches for.
+    /// Not for an approval, which has to show exactly what runs.
+    pub command_line: Option<String>,
 }
 
 impl ToolItem {
@@ -149,12 +153,15 @@ pub(super) fn tool(
         ended_at: item["completedAtMs"].as_i64(),
         parent_id: None,
         command: false,
+        command_line: None,
     };
     let kind = item["type"].as_str().unwrap_or_default();
     match kind {
         "commandExecution" => {
             tool.command = true;
+            tool.command_line = command_line(item);
             (tool.tool, tool.title, tool.target) = command(item);
+            tool.target = tool.target.or_else(|| tool.command_line.clone());
             tool.exit_code = item["exitCode"].as_i64();
             tool.output = done
                 .then(|| text(&item["aggregatedOutput"]))
@@ -244,7 +251,7 @@ fn parts(content: &Value) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
 
-/// What a command does, from Codex's own reading of it.
+/// What a command does, from Codex's own reading of it. No target = the row shows the command.
 fn command(item: &Value) -> (ToolKind, String, Option<String>) {
     let actions: Vec<&Value> = item["commandActions"]
         .as_array()
@@ -256,14 +263,6 @@ fn command(item: &Value) -> (ToolKind, String, Option<String>) {
         let words: Vec<&str> = actions.iter().filter_map(|a| a[key].as_str()).collect();
         (!words.is_empty()).then(|| words.join(", "))
     };
-    let whole = || item["command"].as_str().map(str::to_string);
-    let inner = || {
-        let commands: Vec<&str> = actions
-            .iter()
-            .filter_map(|a| a["command"].as_str())
-            .collect();
-        (!commands.is_empty()).then(|| commands.join("; "))
-    };
     let (kind, title, target) = if all("read") {
         (ToolKind::Read, "Read", list("path"))
     } else if all("search") {
@@ -273,7 +272,17 @@ fn command(item: &Value) -> (ToolKind, String, Option<String>) {
     } else {
         (ToolKind::Run, "Run a command", None)
     };
-    (kind, title.into(), target.or_else(inner).or_else(whole))
+    (kind, title.into(), target)
+}
+
+/// Codex takes the shell off `commandActions` too, but outside its sandbox only once the command
+/// has ended.
+fn command_line(item: &Value) -> Option<String> {
+    let actions = item["commandActions"].as_array().into_iter().flatten();
+    let inner = actions.filter_map(|a| a["command"].as_str());
+    let inner: Vec<String> = inner.map(without_shell).collect();
+    let inner = (!inner.is_empty()).then(|| inner.join("; "));
+    inner.or_else(|| item["command"].as_str().map(without_shell))
 }
 
 /// What one entry of a `fileChange` item does to which files. `None` for a kind of change this

@@ -17,9 +17,11 @@ import type { ComposerSession } from "./session";
 import {
   answerNotes,
   fittingFor,
+  forModel,
   type Looser,
   looserText,
   moveLossOf,
+  notesFor,
 } from "./start-choices";
 import { hasReadyPlan } from "./state";
 
@@ -55,10 +57,11 @@ export interface Level {
   /** What the box takes files for: the agent that runs the next message, and the one that
    *  can be steered now. */
   attachesFor: Capabilities | undefined;
-  /** The permission a move runs at, with what the agent says about its asking there; null while the
-   *  agent hasn't said, or when the user has to pick one. */
-  move: { permission: Permission; notes: string[] } | null;
-  /** What a move to Edit does to the session's permission. */
+  /** The permission a move runs at, with what the agent says about its asking there, and
+   *  whether it can ask at all; null while the agent hasn't said, or when the user has to pick
+   *  one. */
+  move: { permission: Permission; notes: string[]; approvals: boolean } | null;
+  /** What a move to Edit does to the session's permission, and what the agent says about that. */
   loss: string | null;
   /** At Edit the agent offers nothing as strict as the session's permission. */
   looser: Looser | null;
@@ -108,7 +111,12 @@ export function useLevel(
   const atEdit = useCapabilities(
     ((wantsFolder || planIsReady) && ask("edit")) || null,
   );
-  const capabilities = isOutdated ? here.data : session?.capabilities;
+  const withModel = (said: Capabilities | undefined) =>
+    said && forModel(said, record?.model ?? "");
+  const capabilities = withModel(
+    isOutdated ? here.data : session?.capabilities,
+  );
+  const editing = withModel(atEdit.data);
   const steered =
     session?.capabilities.steer &&
     ["starting", "running", "waiting"].includes(session.phase)
@@ -132,7 +140,7 @@ export function useLevel(
   // The move goes at a permission the agent offers at Edit, and that one is shown before.
   const own = record?.permission ?? "unknown";
   const wanted = picked?.permission ?? own;
-  const offered = atEdit.data?.permissions;
+  const offered = editing?.permissions;
   const fits = fittingFor(wanted, offered);
   const looser: Looser | null =
     offered && fits === undefined ? { agent, wanted, offered } : null;
@@ -152,17 +160,26 @@ export function useLevel(
       from: branch ?? "HEAD",
     },
     permission: wantsFolder ? (fits ?? null) : own,
-    capabilities: wantsFolder ? atEdit.data : capabilities,
+    capabilities: wantsFolder ? editing : capabilities,
     attachesFor: wantsFolder
-      ? atEdit.data
+      ? editing
       : isOutdated
         ? eitherTakes(capabilities, steered)
         : capabilities,
     move:
-      atEdit.data && fits
-        ? { permission: fits, notes: answerNotes(atEdit.data, fits) }
+      editing && fits
+        ? {
+            permission: fits,
+            notes: answerNotes(editing, fits),
+            approvals: editing.approvals,
+          }
         : null,
-    loss: fits && fits !== wanted ? moveLossOf(agent, wanted, fits) : null,
+    loss:
+      fits && fits !== wanted
+        ? [moveLossOf(agent, wanted, fits), ...notesFor(editing, wanted)].join(
+            " ",
+          )
+        : null,
     looser,
     movesAt: fits === own ? undefined : fits,
     asking: shown?.isPending ? checking : null,
@@ -177,8 +194,7 @@ export function useLevel(
         ? holdOf(null, session?.capabilities, last?.agent)
         : holdOf(isOutdated ? here : null, capabilities))(attachments),
     moveHold: (attachments) =>
-      holdOf(atEdit, atEdit.data)(attachments) ??
-      (looser && looserText(looser)),
+      holdOf(atEdit, editing)(attachments) ?? (looser && looserText(looser)),
     pickedHold: wantsFolder
       ? `Edit is picked for your next message. Send that first, or pick ${now} again.`
       : null,

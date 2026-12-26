@@ -34,6 +34,7 @@ import {
   applyPicks,
   DEFAULT_PERMISSION,
   fittingFor,
+  forModel,
   type Looser,
   looserText,
   MAX_ARMS,
@@ -96,6 +97,7 @@ export function useStart(repoPath: string): Start {
     settled ? { agent, isolation: main.isolation, access } : null,
   );
   const arms = useArmCapabilities(settled ? compareWith : [], main.isolation);
+  const capabilities = asked.data && forModel(asked.data, main.model);
   // A session that only reads keeps it for later: what the agent offers then counts then.
   const wanted = picked.permission ?? DEFAULT_PERMISSION;
   const edits = access === "edit";
@@ -108,15 +110,16 @@ export function useStart(repoPath: string): Start {
       ? { agent: who, wanted: level, offered }
       : null;
   const permission =
-    (edits && fittingFor(wanted, asked.data?.permissions)) || wanted;
-  const looser = looserFor(agent, wanted, asked.data?.permissions);
+    (edits && fittingFor(wanted, capabilities?.permissions)) || wanted;
+  const looser = looserFor(agent, wanted, capabilities?.permissions);
   const armStates = compareWith.map((arm, index) => {
-    const capabilities = arms[index]?.data;
+    const said = arms[index]?.data;
+    const own = said && forModel(said, arm.model);
     const level = arm.permission ?? permission;
     return {
-      capabilities,
-      permission: fittingFor(level, capabilities?.permissions) ?? level,
-      looser: looserFor(arm.agent, level, capabilities?.permissions),
+      capabilities: own,
+      permission: fittingFor(level, own?.permissions) ?? level,
+      looser: looserFor(arm.agent, level, own?.permissions),
     };
   });
   const tooLoose = [looser, ...armStates.map((arm) => arm.looser)].find(
@@ -198,7 +201,7 @@ export function useStart(repoPath: string): Start {
       setDraft(key, (now) => ({
         start: applyPicks(now.start, patch),
       })),
-    capabilities: asked.data,
+    capabilities,
     looser,
     arms: armStates,
     pickedArms: compareWith,

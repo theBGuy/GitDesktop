@@ -1350,8 +1350,8 @@ export const AiProviderSection = withForm({
             <p id={askHelpId} className="text-xs text-muted-foreground">
               An agent can ask another one you have installed for a second
               opinion. The other one reads files, and its provider sees what it
-              reads. You allow each start, except in a session that decides when
-              to ask or never asks.
+              reads. You allow each start, except in a session at Auto or Never
+              asks.
             </p>
           </div>
           <div className="space-y-2">

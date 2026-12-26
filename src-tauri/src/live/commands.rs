@@ -260,7 +260,7 @@ pub async fn agent_sessions_capabilities(
     isolation: Isolation,
     access: Access,
 ) -> AppResult<Capabilities> {
-    Box::pin(super::launch::preview(agent, isolation, access)).await
+    Box::pin(super::launch::preview_for_page(agent, isolation, access)).await
 }
 
 /// Before an update replaces the app. `agent_sessions_reopen` takes it back.

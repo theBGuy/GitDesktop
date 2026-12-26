@@ -8,6 +8,7 @@ import type {
   SessionRecord,
 } from "@/features/agent/contract";
 import { AGENT_LABEL } from "@/features/agent/words/copy";
+import { checkoutLines, permissionHelp } from "@/features/agent/words/timeline";
 import type { AgentKind } from "@/lib/ai/agent";
 import { presentError } from "@/lib/error-summary";
 import { AgentNote } from "./AgentNote";
@@ -17,11 +18,13 @@ import { say } from "./pending";
 import {
   eachOnce,
   fittingFor,
+  forModel,
   looserText,
   lossOf,
   notesFor,
   otherNotes,
   pickText,
+  quoted,
   runsAtText,
 } from "./start-choices";
 
@@ -45,11 +48,14 @@ export function useAgentCheck({
   verb,
   unchanged,
   shown,
+  modelFor,
   refusal = () => null,
   mayGo = () => () => true,
   onGo,
 }: {
-  record: Pick<SessionRecord, "id" | "isolation" | "permission"> | undefined;
+  record:
+    | Pick<SessionRecord, "id" | "isolation" | "permission" | "workspace">
+    | undefined;
   /** On the button that goes on with it. */
   verb: (name: string) => string;
   /** What didn't happen, after "so". */
@@ -58,6 +64,8 @@ export function useAgentCheck({
    *  agent that would run at another one, or has something to say about its own, then asks
    *  for a press too. */
   shown?: Permission | null;
+  /** The model it would go on with, read once it answered. Blank = its own choice. */
+  modelFor: (agent: Agent) => string;
   /** Why the agent can't take over at all. */
   refusal?: (capabilities: Capabilities, agent: Agent) => string | null;
   /** Asked at the press: answers whether what was pressed still stands once the agent
@@ -73,9 +81,9 @@ export function useAgentCheck({
   const asked = useRef<{ agent: AgentKind } | null>(null);
   const isClosed = useRef(false);
   // The answer can take seconds, and by then what it is about has changed.
-  const latest = useRef({ record, shown, refusal, onGo });
+  const latest = useRef({ record, shown, modelFor, refusal, onGo });
   useEffect(() => {
-    latest.current = { record, shown, refusal, onGo };
+    latest.current = { record, shown, modelFor, refusal, onGo };
   });
 
   async function pick(agent: AgentKind) {
@@ -97,19 +105,32 @@ export function useAgentCheck({
     /** The line for a reader who left before the answer came. */
     let missed: string;
     try {
-      const capabilities = await queryClient.fetchQuery(
+      const said = await queryClient.fetchQuery(
         capabilitiesOptions(agent, record.isolation, "edit"),
       );
       if (asked.current !== attempt) return;
+      const capabilities = forModel(said, latest.current.modelFor(agent));
       const { permissions } = capabilities;
-      const from = latest.current.record?.permission ?? record.permission;
+      const { permission: from, workspace } = latest.current.record ?? record;
       const fits = fittingFor(from, permissions);
       const text = latest.current.refusal(capabilities, agent);
       const starts = shown !== undefined;
       const others = starts ? otherNotes(capabilities) : [];
+      /** What the level means with this agent: the page still shows the other one's line. */
+      const meaning = (one: Permission) =>
+        permissionHelp(one, {
+          isolation: record.isolation,
+          agent,
+          workspace: workspace.mode,
+          approvals: capabilities.approvals,
+        });
       const unread =
         starts && fits === from
-          ? [...notesFor(capabilities, fits), ...others]
+          ? [
+              ...checkoutLines(agent, fits, workspace.mode),
+              ...notesFor(capabilities, fits),
+              ...others,
+            ]
           : [];
       const isNamed = !starts || latest.current.shown === from;
       if (text !== null) {
@@ -126,13 +147,29 @@ export function useAgentCheck({
           if (isLooser)
             return [
               looserText({ agent, wanted: from, offered: permissions }),
+              ...(starts
+                ? permissions.map((one) =>
+                    permissions.length > 1
+                      ? `${quoted(one)}: ${meaning(one)}`
+                      : meaning(one),
+                  )
+                : []),
               ...notesFor(capabilities, ...permissions),
               ...others,
             ];
           if (fits === from)
-            return starts ? [runsAtText(agent, fits), ...unread] : [];
+            return starts
+              ? [
+                  runsAtText(agent, fits),
+                  meaning(fits),
+                  ...notesFor(capabilities, fits),
+                  ...others,
+                ]
+              : [];
           return [
             lossOf(agent, from, fits),
+            ...notesFor(capabilities, from),
+            ...(starts ? [meaning(fits)] : []),
             ...notesFor(capabilities, fits),
             ...others,
           ];

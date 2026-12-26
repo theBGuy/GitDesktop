@@ -568,7 +568,7 @@ async fn a_level_the_agent_no_longer_has_starts_nothing() {
     });
     look_at(&rig, NINE).await;
     let why = kept(&rig, &id)["last"]["why"].clone();
-    assert!(why.as_str().unwrap().contains("edits freely"), "{why}");
+    assert!(why.as_str().unwrap().contains("at “Accept edits”"), "{why}");
     assert!(runs(&rig).is_empty());
     assert!(!rig.root.path().join("worktrees").exists());
 }
@@ -583,7 +583,7 @@ async fn a_schedule_that_couldnt_start_isnt_made() {
     let gone = refused(json!({ "repoPath": rig.root.path().join("gone") })).await;
     assert!(gone.contains("no longer exists"), "{gone}");
     let level = refused(json!({ "permission": "auto" })).await;
-    assert!(level.contains("decides by itself"), "{level}");
+    assert!(level.contains("at “Auto”"), "{level}");
     let here = refused(json!({ "workspace": { "mode": "checkout" } })).await;
     assert!(here.contains("current checkout"), "{here}");
     assert!(!file_of(&rig).exists());

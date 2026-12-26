@@ -20,7 +20,7 @@ import { hasChordModifier } from "@/lib/hotkeys/binding";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { EffortPick } from "./AgentModel";
 import { AgentNote } from "./AgentNote";
-import { LooserLine } from "./Permission";
+import { detailOf, LooserLine } from "./Permission";
 import { AGENTS, eachOnce, otherNotes, startNotes } from "./start-choices";
 import { armHold, type Start } from "./use-start";
 
@@ -79,7 +79,7 @@ export function CompareArms({
   showsTools: boolean;
 }) {
   const { choices, pick, count, pickedArms } = start;
-  const { agent, model, effort, permission, isolation } = choices;
+  const { agent, model, effort, permission, isolation, workspace } = choices;
   const others = choices.compareWith ?? [];
   const arms = [{ agent, model, effort, permission }, ...others];
   const estimate = useEstimate(
@@ -130,6 +130,20 @@ export function CompareArms({
           // The main choice has the note of its level, and its question, under the form.
           const own = index > 0 ? start.arms[index - 1] : undefined;
           const looser = own?.looser;
+          // The line under the form is about the main choice's agent and level. While that one
+          // has a question there is none, and an arm of the same agent then has either the same
+          // question or another level.
+          const isSaidBelow =
+            arm.agent === agent && arm.permission === permission;
+          const detail =
+            own && !looser && arm.permission && !isSaidBelow
+              ? detailOf(arm.permission, {
+                  isolation,
+                  agent: arm.agent,
+                  workspace: workspace.mode,
+                  approvals: own.capabilities?.approvals ?? true,
+                })
+              : undefined;
           const notes = eachOnce([
             ...(own && !looser && arm.permission
               ? startNotes(own.capabilities, arm.permission)
@@ -177,7 +191,7 @@ export function CompareArms({
               />
               {arm.permission && !looser && arm.permission !== permission ? (
                 <span className="text-[11px] text-muted-foreground">
-                  {PERMISSION_LABEL[arm.permission].long}
+                  {PERMISSION_LABEL[arm.permission]}
                 </span>
               ) : null}
               <DisabledReasonButton
@@ -198,6 +212,11 @@ export function CompareArms({
                     onPick={(next) => change(index, { permission: next })}
                   />
                 </div>
+              ) : null}
+              {detail ? (
+                <p className="basis-full pl-8 text-[11px] text-pretty text-muted-foreground">
+                  {detail}
+                </p>
               ) : null}
               {notes.map((note) => (
                 <AgentNote

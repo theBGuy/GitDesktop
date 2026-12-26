@@ -828,6 +828,13 @@ export interface Capabilities {
   declineFeedback: boolean;
   /** What this CLI can truly hold to; the picker offers only these. */
   permissions: Permission[];
+  /**
+   * The model names `auto` is for, "default" for the agent's own choice. Absent = every
+   * model, where `permissions` lists `auto`.
+   */
+  autoModels?: string[];
+  /** The agent is still being asked which models `auto` is for, so ask again. */
+  autoPending?: boolean;
   permissionLive: boolean;
   modelLive: boolean;
   accessLive: boolean;

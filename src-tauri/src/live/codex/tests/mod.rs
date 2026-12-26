@@ -4,7 +4,9 @@
 mod driver;
 mod mapping;
 mod requests;
+mod reviews;
 mod settings;
+mod shell_line;
 
 use std::path::PathBuf;
 

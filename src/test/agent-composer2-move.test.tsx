@@ -145,9 +145,7 @@ describe("“Start editing”", () => {
   it("goes at the nearest stricter permission, and says so before", async () => {
     agentsSay(able({ permissions: ["askAll", "full"] }));
     const { user } = await drawComposer([planSession("a")]);
-    expect(
-      screen.getByText(/goes on at the stricter “Asks before every change”/),
-    ).toBeVisible();
+    expect(screen.getByText(/goes on at the stricter “Manual”/)).toBeVisible();
     await press(user, "Start editing");
     expect(writes()).toEqual(["configureSession"]);
     expect(sent("configureSession")).toEqual([["a", { permission: "askAll" }]]);
@@ -204,7 +202,7 @@ describe("the permission a plan is edited at", () => {
     expect(writes()).toEqual([]);
     expect(
       within(bar()).getByText(
-        "With Codex, this session edits at “Asks to go further”.",
+        "With Codex, this session edits at “Accept edits”.",
       ),
     ).toBeVisible();
     expect(within(bar()).getByText(NOTES[1].text)).toBeVisible();
@@ -217,7 +215,7 @@ describe("the permission a plan is edited at", () => {
   it("of another agent is named when the bar shows a stricter one", async () => {
     agentsSay(able({ permissions: ["askAll"] }));
     const { user } = await drawComposer([planSession("a")]);
-    expect(bar()).toHaveTextContent("Permission: Asks before every change.");
+    expect(bar()).toHaveTextContent("Permission: Manual.");
     agentsSay(able());
     await pickIn(user, "Use another agent", "Codex");
     expect(writes()).toEqual([]);
@@ -236,7 +234,7 @@ describe("the permission a plan is edited at", () => {
     });
     await answer("agentCapabilities", able({ permissions: ["auto"] }));
     expect(
-      within(bar()).getByText(/nothing as strict as “Asks before every/),
+      within(bar()).getByText(/nothing as strict as “Manual”/),
     ).toBeVisible();
     expect(writes()).toEqual([]);
   });
@@ -320,7 +318,9 @@ describe("“Use another agent”", () => {
     const { user } = await drawComposer([planSession("a")]);
     agentsSay({ ...NO_IMAGES, permissions: ["full"] });
     await pickCodex(user);
-    expect(screen.getByText(/nothing as strict as “Asks to go/)).toBeVisible();
+    expect(
+      screen.getByText(/nothing as strict as “Accept edits”/),
+    ).toBeVisible();
     expect(writes()).toEqual([]);
     setDraft("a", { attachments: [IMAGE] });
     await press(user, "Start editing with Codex and send. Use “Never asks”");
@@ -456,8 +456,8 @@ describe("a level that is picked", () => {
     const { user } = await drawComposer([planSession("a")]);
     await user.type(box(), "Do it");
     await pickEdit(user);
-    expect(button("Permission: Asks always")).toBeVisible();
-    expect(screen.getByText(/at the stricter “Asks before/)).toBeVisible();
+    expect(button("Permission: Manual")).toBeVisible();
+    expect(screen.getByText(/at the stricter “Manual”/)).toBeVisible();
     await press(user, "Start editing and send");
     expect(sent("configureSession")).toEqual([["a", { permission: "askAll" }]]);
   });
@@ -474,7 +474,7 @@ describe("a level that is picked", () => {
       }
       const start = "Start editing and send";
       expect(button(start)).toHaveAccessibleDescription(
-        /^Claude offers nothing as strict as “Asks to go further” here/,
+        /^Claude offers nothing as strict as “Accept edits” here/,
       );
       await press(user, start);
       if (from === "the box") await user.type(box(), "{Enter}");

@@ -4963,22 +4963,34 @@ per-repo image this repo's container sessions then run in.
 
 A CLI that is too old for a live session, or doesn't start one, can also run one turn at
 a time on this computer, with much the same limits. Codex stays in its sandbox there:
-the one permission on offer is **Asks to go further**, but it can't ask, so its commands
-are told to stay offline. On Windows some may go online anyway. The page says so, and
-updating the CLI gives you the rest.
+the one permission on offer is **Accept edits**, but it can't ask. It changes files that
+can start programs, such as hooks in \`.husky\`, without asking, and its commands are told
+to stay offline. On Windows some may go online anyway. The page says so, and updating the
+CLI gives you the rest.
 
 ## What it may do without asking
 
 **Permission** applies at Edit and can be changed in the middle of a session:
 
-- **Asks before every change** asks before each edit and command. Some agents let simple
-  commands that only read run without it.
-- **Asks to go further**, the default, changes files in its folder freely and asks
-  before commands and anything beyond. Codex runs commands inside its sandbox and asks
-  when one has to leave it. Files that can start programs, such as Git hooks and the
-  agents' own settings, still ask.
-- **Decides when to ask** leaves that to the agent. Claude offers it in an open session,
-  with the models that have it.
+- **Manual** asks before each edit and command. Claude and Codex let simple commands that
+  only read run without it.
+- **Accept edits**, the default, changes files in its folder freely and asks before
+  commands and anything beyond. Claude also runs common file commands there, such as
+  \`mkdir\`, \`mv\` and \`rm\`. Codex runs commands inside its sandbox and asks when one
+  has to leave it. Edits to files that can start programs, such as Git hooks and the
+  agents' own settings, still ask, but commands can change some of them without asking.
+  Codex asks only for those that were there when it started, and in your current checkout
+  only for those in \`.git\`, \`.codex\` and \`.agents\`. The end of the turn names the ones
+  that changed, except those you allowed, or says that GitDesktop couldn't check them.
+- **Auto** lets the agent judge in your place. Claude offers it with the models that have
+  it. It edits files in its folder freely, checks riskier steps itself and can still ask.
+  Codex does what it does at **Accept edits**, and where it would ask you, its own
+  reviewer answers instead. A request too long for the reviewer still comes to you. The
+  conversation shows what the reviewer allowed or refused, and why. Your own settings for
+  the agent count too, and GitDesktop adds no question about files that can start
+  programs, such as Git hooks and the agents' own settings. The end of the turn names the
+  ones that changed, except those you allowed. With Codex, a change into or out of Auto
+  counts from the next turn. With Claude, a change to Auto can too, and the page says so.
 - **Never asks** lets it reach everything on this computer. In a container it is held to
   the container.
 
@@ -5071,7 +5083,7 @@ report what its subagents do. Claude starts them only at Edit.
 installed for a second opinion. The other one reads files, changes nothing and answers in
 the same turn; it is stopped when that turn ends, and its provider sees what it reads.
 With Codex, rules you have set can still let a command run. You allow each start on a
-card, once or for the session, except at **Decides when to ask** and **Never asks**.
+card, once or for the session, except at **Auto** and **Never asks**.
 
 - A session can have two such questions open at once and four in a turn, with four at
   once in the whole app. Each has 15 minutes.

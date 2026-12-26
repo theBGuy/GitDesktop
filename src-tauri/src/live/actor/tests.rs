@@ -1388,7 +1388,7 @@ async fn a_cli_that_isnt_live_gets_the_one_shot_runner() {
     rig.send("go").await;
     let (outcome, error) = rig.page.ended(1).await;
     assert_eq!(outcome, Outcome::Failed);
-    assert!(error.unwrap().contains("can't hold to"));
+    assert!(error.unwrap().contains("at “Accept edits”"));
     assert!(!rig.script.names().contains(&"startTurn"));
 }
 

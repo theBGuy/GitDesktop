@@ -1,5 +1,6 @@
 //! What GitDesktop tells Claude Code: launch flags, messages and settings changes. Pure.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use base64::Engine as _;
@@ -37,7 +38,7 @@ pub fn supports_live(version: &str) -> bool {
 }
 
 /// The leading `major.minor.patch` of `2.1.354 (Claude Code)` or `3.0.0-beta.1`.
-fn version_of(text: &str) -> Option<(u32, u32, u32)> {
+pub fn version_of(text: &str) -> Option<(u32, u32, u32)> {
     let mut parts = text.trim().splitn(3, '.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
@@ -52,16 +53,6 @@ fn unknown_setting(what: &str) -> AppError {
     AppError::InvalidArgument(format!(
         "this version of GitDesktop doesn't know that {what}"
     ))
-}
-
-pub fn permission_name(permission: Permission) -> &'static str {
-    match permission {
-        Permission::AskAll => "Ask for everything",
-        Permission::EditFreely => "Edit freely",
-        Permission::Auto => "Auto",
-        Permission::Full => "Full access",
-        Permission::Unknown => "Unknown",
-    }
 }
 
 /// Research and plan are held by their tool list, and in this mode the servers' tools ask.
@@ -80,7 +71,7 @@ pub fn permission_mode(access: Access, permission: Permission) -> AppResult<&'st
     }
 }
 
-/// The files Claude asks about although a session edits freely: those that make programs run.
+/// The files Claude asks about although a session accepts edits: those that make programs run.
 /// It has such a list of its own, which knows Claude's files and git's and no other agent's.
 /// A rule holds for the tools that edit; what a command writes is up to Claude's own check.
 pub fn ask_rules(hooks: &Hooks) -> Vec<String> {
@@ -99,9 +90,11 @@ pub fn ask_rules(hooks: &Hooks) -> Vec<String> {
     rules
 }
 
-/// Whether `ask_rules` are in force: they would ask at full access too.
+/// Whether `ask_rules` are in force. A rule asks at every level, so at Auto it would take the
+/// place of Claude's own check and the user's settings, and at Never asks it would ask.
 pub fn is_guarded(settings: &TurnSettings) -> bool {
-    settings.access == Access::Edit && settings.permission != Permission::Full
+    let guarded = [Permission::AskAll, Permission::EditFreely];
+    settings.access == Access::Edit && guarded.contains(&settings.permission)
 }
 
 fn asking(rules: &[String]) -> Value {
@@ -205,6 +198,20 @@ pub fn launch_args(
             args.push("--fork-session".into());
         }
     }
+    Ok(args)
+}
+
+/// The flags of a process that is only asked what it can do. It reads the user's own settings
+/// and none of a repository's, and keeps no conversation. With `disableAllHooks` it ran none of
+/// the user's hooks, `SessionStart` and `SessionEnd` included (measured on 2.1.354).
+pub fn question_args(settings: &TurnSettings) -> AppResult<Vec<String>> {
+    let mut args = launch_args(settings, Start::New, None, &[])?;
+    let no_hooks = json!({ "disableAllHooks": true }).to_string();
+    args.extend([
+        "--no-session-persistence".into(),
+        "--settings".into(),
+        no_hooks,
+    ]);
     Ok(args)
 }
 
@@ -336,12 +343,30 @@ impl Step {
     }
 }
 
+/// What a process has from its start until its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Started {
+    /// It runs at Never asks, or may return there.
+    pub full: bool,
+    /// Its command line holds `ask_rules`. No message takes those back.
+    pub rules: bool,
+}
+
+impl Started {
+    pub fn with(settings: &TurnSettings) -> Self {
+        Self {
+            full: settings.access == Access::Edit && settings.permission == Permission::Full,
+            rules: is_guarded(settings),
+        }
+    }
+}
+
 /// How to get a running process from `applied` to `next`; `None` = only a new connection
 /// can. Nothing is sent then, so a half-applied set can't exist.
 pub fn changes(
     applied: &TurnSettings,
     next: &TurnSettings,
-    started_full: bool,
+    started: Started,
     ask: &[String],
 ) -> AppResult<Option<Vec<Step>>> {
     let mode = permission_mode(next.access, next.permission)?;
@@ -351,7 +376,11 @@ pub fn changes(
     }
     let held = permission_mode(applied.access, applied.permission)?;
     // The CLI refuses this mode on a process that wasn't started in it.
-    if mode != held && next.permission == Permission::Full && !started_full {
+    if mode != held && next.permission == Permission::Full && !started.full {
+        return Ok(None);
+    }
+    let guards = (is_guarded(applied), is_guarded(next));
+    if started.rules && !guards.1 {
         return Ok(None);
     }
     let mut steps = Vec::new();
@@ -362,17 +391,16 @@ pub fn changes(
     if applied.effort.trim() != next.effort.trim() {
         steps.push(Step::Effort(next.effort.clone()));
     }
-    // A process that wasn't started in full access has its rules since then, and never gets
-    // there. The rules are in force before the mode that needs them, and until after it.
-    let guards = (is_guarded(applied), is_guarded(next));
-    if started_full && guards == (false, true) {
+    // The rules are in force before the mode that needs them, and until after it. A process
+    // started with them never leaves the levels they are for, so it gets neither message.
+    if guards == (false, true) {
         steps.push(Step::AskAbout(ask.to_vec()));
     }
     // A model switch can move a session out of auto mode by itself.
     if mode != held || (model_changes && mode == "auto") {
         steps.push(Step::Permission(next.permission, mode));
     }
-    if started_full && guards == (true, false) {
+    if guards == (true, false) {
         steps.push(Step::AskAbout(Vec::new()));
     }
     Ok(Some(steps))
@@ -380,21 +408,33 @@ pub fn changes(
 
 // ----------------------------------------------------------------- models
 
-/// Whether the chosen model runs in auto mode, from the `models` list of the `initialize`
-/// reply. A model the list doesn't name can't be promised it.
+/// The names auto mode is for, from the `models` list of the `initialize` reply. A name counts
+/// as its first entry says.
+pub fn auto_models(models: &Value) -> Vec<String> {
+    let entries = models.as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    let mut auto = Vec::new();
+    for entry in entries {
+        let takes = entry.get("supportsAutoMode").and_then(Value::as_bool) == Some(true);
+        for key in ["value", "resolvedModel"] {
+            let name = entry.get(key).and_then(Value::as_str);
+            let Some(name) = name.filter(|name| seen.insert(*name)) else {
+                continue;
+            };
+            if takes {
+                auto.push(name.to_string());
+            }
+        }
+    }
+    auto
+}
+
+/// Whether the chosen model runs in auto mode. A model the list doesn't name can't be promised
+/// it. KEEP IN SYNC with `forModel` in the page's `composer/start-choices.ts`.
 pub fn model_takes_auto(models: &Value, model: &str) -> bool {
     let wanted = match model.trim() {
         "" => "default",
         model => model,
     };
-    let entries = models.as_array().map(Vec::as_slice).unwrap_or_default();
-    entries
-        .iter()
-        .find(|entry| {
-            ["value", "resolvedModel"]
-                .iter()
-                .any(|key| entry.get(key).and_then(Value::as_str) == Some(wanted))
-        })
-        .and_then(|entry| entry.get("supportsAutoMode")?.as_bool())
-        .unwrap_or(false)
+    auto_models(models).iter().any(|name| name == wanted)
 }

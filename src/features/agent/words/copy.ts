@@ -33,16 +33,14 @@ export const ACCESS_LABEL: Record<Access, string> = {
   unknown: "Read only",
 };
 
-/** `short` is for a crowded row of pickers. */
-export const PERMISSION_LABEL: Record<
-  Permission,
-  { long: string; short: string }
-> = {
-  askAll: { long: "Asks before every change", short: "Asks always" },
-  editFreely: { long: "Asks to go further", short: "Asks" },
-  auto: { long: "Decides when to ask", short: "Auto" },
-  full: { long: "Never asks", short: "Never asks" },
-  unknown: { long: "Permission unknown", short: "Unknown" },
+/** KEEP IN SYNC with `Permission::name` in the engine's `contract.rs`;
+ *  `permission-names.json` in its fixtures holds both to it. */
+export const PERMISSION_LABEL: Record<Permission, string> = {
+  askAll: "Manual",
+  editFreely: "Accept edits",
+  auto: "Auto",
+  full: "Never asks",
+  unknown: "Permission unknown",
 };
 
 export const RESEARCH_STYLE_LABEL: Record<ResearchStyle, string> = {

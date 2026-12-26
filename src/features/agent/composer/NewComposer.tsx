@@ -57,6 +57,7 @@ import { endCorrected, inPlace, PLACE_LOST } from "./place";
 import { ScheduleList } from "./ScheduleList";
 import { SendButton } from "./SendButton";
 import {
+  DEFAULT_PERMISSION,
   eachOnce,
   notesFor,
   type StartPull,
@@ -245,6 +246,12 @@ export function NewComposer({
   const newest = draft.unsent?.at(-1);
 
   const edits = access === "edit";
+  const wanted = draft.start?.permission ?? DEFAULT_PERMISSION;
+  /** What stands under the form about the level shown, and about the one it stands in for. */
+  const levelNotes = [
+    ...(wanted === permission ? [] : notesFor(capabilities, wanted)),
+    ...startNotes(capabilities, permission),
+  ];
   /** The notes about servers say nothing to somebody without one. */
   const showsTools = tools.servers.length > 0;
   const toolsNote = capabilities && !capabilities.mcp;
@@ -395,11 +402,13 @@ export function NewComposer({
           <PermissionPick
             agent={agent}
             isolation={isolation}
+            workspace={workspace.mode}
             edits={edits}
             value={setup.looser ? null : permission}
             capabilities={capabilities}
             showsTools={showsTools}
             held={asking ?? failed?.text}
+            picksAgain
             onPick={(next) => pick({ permission: next })}
           />
           {toolsNote ? null : (
@@ -425,7 +434,14 @@ export function NewComposer({
             <PickLine>
               {when && edits && permission === "full"
                 ? neverAsksHelp(isolation)
-                : choicesHelp(access, workspace.mode, permission, isolation)}
+                : choicesHelp(
+                    access,
+                    workspace.mode,
+                    permission,
+                    isolation,
+                    agent,
+                    capabilities?.approvals,
+                  )}
             </PickLine>
           )}
           {when && edits && permission !== "full" ? (
@@ -436,9 +452,7 @@ export function NewComposer({
             <PickLine strong>{formHold}</PickLine>
           ) : null}
           {eachOnce([
-            ...(edits && !setup.looser
-              ? startNotes(capabilities, permission)
-              : []),
+            ...(edits && !setup.looser ? levelNotes : []),
             ...(showsTools ? notesFor(capabilities, "mcp") : []),
           ]).map((note) => (
             <PickLine key={note}>{note}</PickLine>

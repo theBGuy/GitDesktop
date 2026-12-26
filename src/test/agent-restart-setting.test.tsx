@@ -73,7 +73,7 @@ it("Let agents ask other agents is on with nothing stored, and saves", async () 
   await waitFor(() => expect(loadSettings).toHaveBeenCalled());
   expect(toggle).toBeChecked();
   expect(toggle).toHaveAccessibleDescription(
-    "An agent can ask another one you have installed for a second opinion. The other one reads files, and its provider sees what it reads. You allow each start, except in a session that decides when to ask or never asks.",
+    "An agent can ask another one you have installed for a second opinion. The other one reads files, and its provider sees what it reads. You allow each start, except in a session at Auto or Never asks.",
   );
   await user.click(toggle);
   await user.click(screen.getByRole("button", { name: "Save changes" }));
