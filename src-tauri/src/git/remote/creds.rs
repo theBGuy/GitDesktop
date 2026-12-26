@@ -59,29 +59,42 @@ fn is_auth_class_failure(stderr: &str) -> bool {
 /// is perfectly valid.
 ///
 /// The retry is safe because HTTPS auth happens at ref negotiation BEFORE any
-/// server-side ref update: a failed-auth push mutated nothing on the remote, so it
-/// can't double-apply. Only a non-zero git exit is classified; spawn failures and
-/// timeouts return as-is with no retry.
+/// server-side ref update: a failed-auth push mutated nothing at that address. Another
+/// push address may have taken it by then, and a second push finds it up to date there.
+/// Only a non-zero git exit is classified; spawn failures and timeouts return as-is with
+/// no retry.
 pub(crate) async fn run_git_with_creds_once(
     repo_path: &str,
     cred: &[String],
     sub: &[&str],
     timeout: Duration,
 ) -> AppResult<GitOutput> {
-    run_git_with_creds_rechecked(repo_path, cred, sub, timeout, None).await
+    run_git_with_creds_rechecked(repo_path, cred, sub, timeout, None, None).await
+}
+
+/// What a retry returns when its recheck refuses it: `failed`, the attempt it would repeat,
+/// if a push address took that one, since the refusal says nothing was pushed.
+fn refused_retry(failed: Option<GitOutput>, refusal: AppError) -> AppResult<GitOutput> {
+    failed
+        .filter(|out| reports_a_taken_address(&out.stderr))
+        .ok_or(refusal)
 }
 
 /// [`run_git_with_creds_once`], running `recheck` right before each of its spawns, the
-/// ambient retry included: that retry is a second push of the same argv.
+/// ambient retry included: that retry is a second push of the same argv. `failed` is the
+/// attempt this run repeats, for [`refused_retry`].
 async fn run_git_with_creds_rechecked(
     repo_path: &str,
     cred: &[String],
     sub: &[&str],
     timeout: Duration,
     recheck: Option<SpawnRecheck<'_>>,
+    failed: Option<GitOutput>,
 ) -> AppResult<GitOutput> {
     if let Some(recheck) = recheck {
-        recheck.run(repo_path).await?;
+        if let Err(refusal) = recheck.run(repo_path).await {
+            return refused_retry(failed, refusal);
+        }
     }
     let args = with_credentials(cred, sub);
     let out = run_git_raw(
@@ -94,7 +107,9 @@ async fn run_git_with_creds_rechecked(
     // Injected credentials present but rejected → one-shot ambient retry.
     if !cred.is_empty() && out.code != 0 && is_auth_class_failure(&out.stderr) {
         if let Some(recheck) = recheck {
-            recheck.run(repo_path).await?;
+            if let Err(refusal) = recheck.run(repo_path).await {
+                return refused_retry(Some(out), refusal);
+            }
         }
         return run_git_raw(Some(repo_path), sub, timeout).await;
     }
@@ -165,14 +180,15 @@ pub(super) async fn run_git_mutating_with_creds_checked(
     )
     .await?;
 
-    let spawn = || run_git_with_creds_rechecked(repo_path, cred, sub, timeout, recheck);
+    let spawn =
+        |failed| run_git_with_creds_rechecked(repo_path, cred, sub, timeout, recheck, failed);
     // index.lock contention from an external tool (editor, other client) is
     // transient — retry once. Expressed here rather than via `run_git_mutating`
     // because the injection half must stay lock-free.
-    let mut out = spawn().await?;
+    let mut out = spawn(None).await?;
     if out.code != 0 && out.stderr.contains("index.lock") {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        out = spawn().await?;
+        out = spawn(Some(out)).await?;
     }
     drop(guard);
     if out.code != 0 {
@@ -413,9 +429,15 @@ mod tests {
         let published = tip(origin.clone()).await;
         let argv = ["push", "origin", "feat/x"];
         let recheck = Some(super::SpawnRecheck::named("feat/x"));
-        let result =
-            super::run_git_with_creds_rechecked(&work, &marking, &argv, NETWORK_TIMEOUT, recheck)
-                .await;
+        let result = super::run_git_with_creds_rechecked(
+            &work,
+            &marking,
+            &argv,
+            NETWORK_TIMEOUT,
+            recheck,
+            None,
+        )
+        .await;
         assert_kept_local(
             result.map(|out| out.code),
             "feat/x",
@@ -426,10 +448,16 @@ mod tests {
         crate::git::branches::set_branch_keep_local_core(&work, "feat/x", false)
             .await
             .unwrap();
-        let out =
-            super::run_git_with_creds_rechecked(&work, &rejecting, &argv, NETWORK_TIMEOUT, recheck)
-                .await
-                .unwrap();
+        let out = super::run_git_with_creds_rechecked(
+            &work,
+            &rejecting,
+            &argv,
+            NETWORK_TIMEOUT,
+            recheck,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.code, 0, "ambient retry: {}", out.full_failure_text());
         assert_eq!(tip(origin.clone()).await, tip(work.clone()).await);
     }
@@ -1899,9 +1927,15 @@ mod tests {
             force: false,
             lease: None,
         });
-        let result =
-            super::run_git_with_creds_rechecked(&work, &moving, &argv, NETWORK_TIMEOUT, recheck)
-                .await;
+        let result = super::run_git_with_creds_rechecked(
+            &work,
+            &moving,
+            &argv,
+            NETWORK_TIMEOUT,
+            recheck,
+            None,
+        )
+        .await;
         assert!(
             matches!(&result, Err(AppError::PushHeadMoved { expected }) if expected == "feat/x"),
             "{:?}",
@@ -1911,10 +1945,16 @@ mod tests {
 
         run(&work, &["symbolic-ref", "HEAD", "refs/heads/feat/x"]).await;
         let recheck = Some(super::SpawnRecheck::named("feat/x"));
-        let out =
-            super::run_git_with_creds_rechecked(&work, &moving, &argv, NETWORK_TIMEOUT, recheck)
-                .await
-                .unwrap();
+        let out = super::run_git_with_creds_rechecked(
+            &work,
+            &moving,
+            &argv,
+            NETWORK_TIMEOUT,
+            recheck,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             out.code,
             0,
@@ -1922,5 +1962,83 @@ mod tests {
             out.full_failure_text()
         );
         assert_eq!(feat_x_tip(&origin).await, feat_x_tip(&work).await);
+    }
+
+    /// A retry refused because HEAD moved answers with the failed attempt when one of two push
+    /// addresses took it, and with the refusal when none did, on both retry routes. A
+    /// pre-push hook lets the first address through and fails the other.
+    #[tokio::test]
+    async fn a_refused_retry_keeps_the_report_of_an_address_that_took_it() {
+        let mut wrong = Vec::new();
+        for (text, taken) in [
+            ("fatal: Authentication failed for other", true),
+            ("fatal: Unable to create index.lock: File exists.", true),
+            ("fatal: Authentication failed for other", false),
+            ("fatal: Unable to create index.lock: File exists.", false),
+        ] {
+            let row = format!("{text}, taken={taken}");
+            let (_guard, work, origin) = keep_local_origin("refused-retry").await;
+            let base = std::path::Path::new(&work).parent().unwrap();
+            let base_s = base.to_string_lossy();
+            run(
+                &base_s,
+                &["init", "-q", "--bare", "-b", "main", "other.git"],
+            )
+            .await;
+            let other = base.join("other.git").to_string_lossy().replace('\\', "/");
+            for url in [&origin, &other] {
+                run(&work, &["config", "--add", "remote.origin.pushurl", url]).await;
+            }
+            run(&work, &["branch", "elsewhere"]).await;
+            let hooks = base.join("hooks");
+            std::fs::create_dir_all(&hooks).unwrap();
+            let pass = if taken {
+                "case $2 in */origin.git) exit 0;; esac\n"
+            } else {
+                ""
+            };
+            crate::test_exec::write_executable(
+                &hooks.join("pre-push"),
+                &format!("#!/bin/sh\n{pass}git symbolic-ref HEAD refs/heads/elsewhere\necho '{text}' >&2\nexit 1\n"),
+            );
+            let cred = vec![format!(
+                "core.hooksPath={}",
+                hooks.to_string_lossy().replace('\\', "/")
+            )];
+            let published = feat_x_tip(&origin).await;
+            let pinned = pins("feat/x", None);
+            let recheck = Some(super::SpawnRecheck {
+                route: super::RecheckRoute::Named("feat/x"),
+                pins: Some(&pinned),
+                force: false,
+                lease: None,
+            });
+            let state = AppState::default();
+            let argv = ["push", "origin", "refs/heads/feat/x:refs/heads/feat/x"];
+            let result = super::run_git_mutating_with_creds_checked(
+                &state,
+                &work,
+                &cred,
+                &argv,
+                NETWORK_TIMEOUT,
+                recheck,
+            )
+            .await;
+            let tip = if taken {
+                feat_x_tip(&work).await
+            } else {
+                published
+            };
+            assert_eq!(feat_x_tip(&origin).await, tip, "{row}");
+            let refs = run(&other, &["for-each-ref"]).await;
+            assert_eq!(refs, "", "{row}");
+            match result {
+                Err(AppError::Git { stderr, .. })
+                    if taken && stderr.contains(text) && stderr.contains("To ") => {}
+                Err(AppError::PushHeadMoved { .. }) if !taken => {}
+                other => wrong.push(format!("{row}: {:?}", other.map(|out| out.code))),
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
     }
 }

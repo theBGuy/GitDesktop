@@ -1320,6 +1320,20 @@ fn reports_up_to_date(stderr: &str) -> bool {
     stderr.lines().any(|l| l.trim() == "Everything up-to-date")
 }
 
+/// Whether git's push report says a push URL has what was sent to it: a `To` line whose
+/// next line is a ref's result that isn't a refusal, or one already up to date.
+/// KEEP IN STEP: `addressAnswers` in src/features/commit/push-after-commit.ts.
+pub(super) fn reports_a_taken_address(stderr: &str) -> bool {
+    let lines = stderr.lines();
+    let mut results = lines.clone().zip(lines.skip(1));
+    results.any(|(to, result)| {
+        to.starts_with("To ")
+            && result
+                .rsplit_once(" -> ")
+                .is_some_and(|(status, _)| !status.contains("! ["))
+    }) || reports_up_to_date(stderr)
+}
+
 /// Whether git's push report refuses a ref for a stale lease: a line whose status start
 /// ([`rejection_status_line`]) is `! [rejected]` and whose end is `(stale info)` (`<src>
 /// -> <dest>` and `(delete) -> <dest>` alike). Server text arrives behind `remote:`, so it
@@ -6681,6 +6695,30 @@ mod tests {
         run(&work, &["commit", "-qm", "f2", "--allow-empty"]).await;
         let published = tip_of(&origin, "refs/heads/feat").await.unwrap();
         (guard, base, work, origin, published)
+    }
+
+    #[test]
+    fn a_taken_address_is_read_off_the_ref_line_under_its_to_line() {
+        for (report, taken) in [
+            ("To /a\n   1..2  feat -> feat\nerror: failed", true),
+            ("To /a\n * [new branch]      feat -> feat", true),
+            (
+                "To /a\n ! [rejected]        feat -> feat (stale info)",
+                false,
+            ),
+            ("To /a\n ! [rejected] f -> f\nTo /b\n   1..2  f -> f", true),
+            (
+                "fatal: Authentication failed\nEverything up-to-date\n",
+                true,
+            ),
+            ("remote: To /a\nremote:    1..2  f -> f", false),
+            ("remote: Everything up-to-date", false),
+            ("To /a\nerror: failed to push some refs", false),
+            ("   1..2  feat -> feat", false),
+            ("", false),
+        ] {
+            assert_eq!(super::reports_a_taken_address(report), taken, "{report:?}");
+        }
     }
 
     /// The update-only push of `branch` onto origin's `dest`.

@@ -881,9 +881,9 @@ pub(crate) async fn git_commit_core(
 /// that runs the user's hooks), so a separate process can still move HEAD in the
 /// milliseconds before the spawn: such an amend still lands, reported in `raced`.
 /// A plain commit that timed out after it provably landed is a success ([`or_landed`]);
-/// a timed-out amend never claims that. A plain commit that git made and that isn't on its
-/// branch afterwards is an error ([`kept_commit`]), and one whose answer may be another
-/// commit says so in `unconfirmed` ([`holds_made_commit`]).
+/// a timed-out amend never claims that. A plain commit that a hook took back, leaving the
+/// branch at the old HEAD or under it, is an error ([`kept_commit`]); one that a hook
+/// replaced succeeds with `unconfirmed` ([`holds_made_commit`]).
 #[allow(clippy::too_many_arguments)] // the commit inputs, the amend pins and the flags
 pub(crate) async fn git_commit_core_expecting(
     state: &AppState,

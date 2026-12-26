@@ -632,7 +632,21 @@ function writtenSince(
   const amends =
     now.amendingHash !== null && now.amendingHash !== met.amendingHash;
   const title = amends || now.title !== met.title ? now.title : "";
-  const body = amends || now.body !== met.body ? now.body : "";
+  // Text joined under `met`'s body, as mergeFailedDraft does with what was typed before
+  // the branch was read, counts without the body above it, which is `met`'s.
+  const above = `${met.body.trimEnd()}\n\n`;
+  const body = ((): string => {
+    switch (true) {
+      case amends:
+        return now.body;
+      case now.body === met.body:
+        return "";
+      case above.trim() !== "" && now.body.startsWith(above):
+        return now.body.slice(above.length);
+      default:
+        return now.body;
+    }
+  })();
   const there = new Set(met.coAuthors.map((a) => a.email.toLowerCase()));
   const written: CommitDraft = {
     title,

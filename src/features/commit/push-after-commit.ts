@@ -220,6 +220,7 @@ const gitText = (e: AppError) =>
 // and `Everything up-to-date` for an address that holds the commit already, and it
 // goes on after a refusal (measured on git 2.51.1). A hook can print a line like
 // either, so the arrow only drops most of them.
+// KEEP IN STEP: `reports_a_taken_address` in src-tauri/src/git/remote/push.rs.
 function addressAnswers(e: unknown): { taken: boolean; refused: number } {
   const text = isAppError(e) ? gitText(e) : "";
   const results = Array.from(

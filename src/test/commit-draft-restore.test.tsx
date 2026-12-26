@@ -624,6 +624,63 @@ describe("restoreCommitDraft", () => {
       expect(store().commitDrafts[RENAMED]).toEqual(alone ? live() : undefined);
     });
 
+    describe("with text typed before the new name was read", () => {
+      /** The repository opened again during the rename, a title and a body typed at
+       *  once, and only then the status under the new name. */
+      const typeEarly = (gone: Partial<CommitDraft> = {}) => {
+        store().loadCommitDraft(RENAMED);
+        write({ ...GONE, aiGenerated: false, skipHooks: true, ...gone });
+        store().loadCommitDraft(MAIN);
+        write(FAILED);
+        openRepo(REPO_B);
+        openRepo(REPO);
+        write({ title: "Early", body: "Typed at once" });
+        store().noteDraftMetByRename(RENAMED);
+        store().loadCommitDraft(RENAMED);
+      };
+      const settle = () => store().migrateCommitDraft(REPO, "main", "renamed");
+
+      it.each([
+        ["", {}],
+        [", whose body ended in a blank line", { body: "Gone body\n\n" }],
+        [", which had no body", { body: "" }],
+      ])("the gone draft goes%s", (_name, gone) => {
+        typeEarly(gone);
+        settle();
+        expect(live()).toEqual({
+          ...FAILED,
+          body: "Handles tabs.\n\nEarly\n\nTyped at once",
+        });
+        expect(store().commitDrafts).toEqual({ [RENAMED]: live() });
+      });
+
+      it("the gone draft stays above it when the rename is refused", () => {
+        typeEarly();
+        store().forgetDraftMetByRename(REPO, "renamed");
+        expect(live()).toEqual({
+          ...GONE,
+          aiGenerated: false,
+          skipHooks: true,
+          body: "Gone body\n\nEarly\n\nTyped at once",
+        });
+        expect(store().commitDrafts).toEqual({
+          [MAIN]: FAILED,
+          [RENAMED]: live(),
+        });
+      });
+
+      it.each([
+        ["edited inside", "Gone nobody\n\nEarly"],
+        ["continued with no blank line", "Gone body too\n\nEarly"],
+        ["continued on the next line", "Gone body\nEarly"],
+      ])("the gone body counts whole once %s", (_name, body) => {
+        typeEarly();
+        write({ body });
+        settle();
+        expect(live()).toEqual({ ...FAILED, body: `Handles tabs.\n\n${body}` });
+      });
+    });
+
     it("under a message that failed before the settle", () => {
       const settle = meetGone();
       const fail = pressed(MAIN);
