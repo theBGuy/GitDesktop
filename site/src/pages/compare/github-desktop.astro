@@ -214,7 +214,10 @@ const groups: Group[] = [
       {
         label: "Push right after a commit",
         them: { state: "yes", note: "a checkbox in the commit options" },
-        gd: { state: "no", note: "commit first, then press Push" },
+        gd: {
+          state: "yes",
+          note: "an option per repository, for branches you've already published",
+        },
       },
       {
         label: "See which repositories have changes or commits to sync",
@@ -356,7 +359,7 @@ const groups: Group[] = [
         },
         gd: {
           state: "yes",
-          note: "view / edit / disable, templates, husky, pre-commit & lefthook aware",
+          note: "view / edit / disable, skip commit hooks once, templates, husky, pre-commit & lefthook aware",
         },
       },
       {
@@ -547,8 +550,8 @@ const faqs = [
           <span>
             <span class="text-ink">Small daily conveniences.</span> In GitHub
             Desktop you can search the code in a diff, read several commits as
-            one diff, push as you commit, and open a repository from a button on
-            github.com. GitDesktop does none of those today.
+            one diff, and open a repository from a button on github.com.
+            GitDesktop does none of those today.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">

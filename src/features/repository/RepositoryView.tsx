@@ -341,9 +341,11 @@ export function RepositoryView() {
       : deferredRunRepo === repoPath
         ? deferredRunId
         : null;
-  // A return to this repository is a new visit: the run detail starts over
-  // without a hold, as on a switch.
-  const runVisitKey = useRepoVisitKey(repoPath ?? "");
+  // A return to this repository is a new visit: the run detail starts over without
+  // a hold, as on a switch. The commit box and dialog too: the push after a commit
+  // goes to the repository its surface last committed a render for, and a hidden or
+  // unmounted one stops updating that.
+  const visitKey = useRepoVisitKey(repoPath ?? "");
   const status = useRepoStatus(repoPath ?? "");
   const alias = useRepoAlias(repoPath);
   // The write-capable agent is an AI feature — hide its tab when AI is hidden.
@@ -916,7 +918,7 @@ export function RepositoryView() {
             )}
             <TabPanel active={changesActive}>
               <ChangesPanel repoPath={repoPath} active={changesActive} />
-              <CommitBox repoPath={repoPath} />
+              <CommitBox key={visitKey} repoPath={repoPath} />
             </TabPanel>
             <TabPanel active={sidebarTabActive("history")}>
               <HistoryPanel repoPath={repoPath} />
@@ -1112,7 +1114,7 @@ export function RepositoryView() {
           <TabPanel active={repoTab === "actions"}>
             {runId !== null ? (
               <RunSlots
-                key={runVisitKey}
+                key={visitKey}
                 runId={runId}
                 liveRunId={selectedRunId}
                 visible={repoTab === "actions"}
@@ -1245,7 +1247,7 @@ export function RepositoryView() {
       {/* Hoisted: the commit path that outlives the inline box. A collapsed
           sidebar hides the aside's panels, so CommitBox's <Activity> tears down
           its effects and its `commit` hotkey with them. */}
-      <CommitDialog repoPath={repoPath} />
+      <CommitDialog key={visitKey} repoPath={repoPath} />
       {/* Palette "Run a task…" picker + the shared run-confirmation dialog.
           Hoisted here so both are reachable from any tab. */}
       <RunTaskPicker

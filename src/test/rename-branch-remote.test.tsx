@@ -3021,6 +3021,7 @@ describe("the outcome", () => {
           aiGenerated: false,
           amendingHash: null,
           amendingBranch: null,
+          skipHooks: false,
         },
         id,
       );

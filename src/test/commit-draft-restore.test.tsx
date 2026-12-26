@@ -47,6 +47,20 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitCommit: vi.fn(),
 }));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: async (repo: string) => `${repo}/.git`,
+}));
+vi.mock("@/lib/commit-options/queries", () => ({
+  useCommitOptions: () => ({
+    read: {
+      status: "ready",
+      options: { signoff: false, pushAfterCommit: false },
+    },
+    retry: () => undefined,
+  }),
+  useSaveCommitOption: () => ({ mutateAsync: vi.fn() }),
+}));
 vi.mock("@/lib/branch-rules/queries", () => ({
   useEffectiveBranchRules: () => ({}),
   useEffectiveBranchRulesSettling: () => rules.settling,
@@ -108,6 +122,7 @@ const FAILED: CommitDraft = {
   aiGenerated: false,
   amendingHash: null,
   amendingBranch: null,
+  skipHooks: false,
 };
 
 /** The live fields in a draft's shape. */
@@ -120,6 +135,7 @@ function live(): CommitDraft {
     aiGenerated: s.commitAiGenerated,
     amendingHash: s.amendingHash,
     amendingBranch: s.amendingBranch,
+    skipHooks: s.commitSkipHooks,
   };
 }
 
@@ -130,6 +146,7 @@ function write(newer: Partial<CommitDraft>) {
   if (newer.body !== undefined) s.setCommitBody(newer.body);
   if (newer.coAuthors) s.setCommitCoAuthors(newer.coAuthors);
   if (newer.aiGenerated) s.setCommitAiGenerated(true);
+  if (newer.skipHooks) s.setCommitSkipHooks(true);
 }
 
 /** A commit pressed under `key` in `repo`; call the result to let it fail. */
@@ -213,6 +230,17 @@ const RULE: {
     newer: { title: "", aiGenerated: true, coAuthors: [bob] },
     want: { coAuthors: [ada, bob] },
   },
+  {
+    name: "the failed commit's skip-hooks flag stays on over newer text",
+    failed: { skipHooks: true },
+    newer: { title: "Next" },
+    want: { skipHooks: true, body: "Handles tabs.\n\nNext" },
+  },
+  {
+    name: "a skip-hooks flag ticked with newer text joins the failed draft",
+    newer: { title: "Next", skipHooks: true },
+    want: { skipHooks: true, body: "Handles tabs.\n\nNext" },
+  },
 ];
 
 describe("restoreCommitDraft", () => {
@@ -261,6 +289,16 @@ describe("restoreCommitDraft", () => {
     pressed(null)(FAILED);
     expect(live()).toEqual({ ...FAILED, body: "Handles tabs.\n\nNext" });
     expect(store().commitDrafts).toEqual({});
+  });
+
+  it("takes the live skip-hooks flag when the draft has no branch to key by", () => {
+    write({ title: "Next", skipHooks: true });
+    pressed(null)(FAILED);
+    expect(live()).toEqual({
+      ...FAILED,
+      body: "Handles tabs.\n\nNext",
+      skipHooks: true,
+    });
   });
 
   it("leaves another repository's detached draft alone", () => {
@@ -491,6 +529,7 @@ describe("restoreCommitDraft", () => {
       aiGenerated: true,
       amendingHash: null,
       amendingBranch: null,
+      skipHooks: false,
     };
     const BLANK: CommitDraft = {
       title: "",
@@ -499,12 +538,13 @@ describe("restoreCommitDraft", () => {
       aiGenerated: false,
       amendingHash: null,
       amendingBranch: null,
+      skipHooks: false,
     };
     /** Shows the gone branch's draft under the new name, `old` waiting under the old
      *  one; returns the settle. */
-    const meetGone = (old?: CommitDraft) => {
+    const meetGone = (old?: CommitDraft, gone: Partial<CommitDraft> = {}) => {
       store().loadCommitDraft(RENAMED);
-      write(GONE);
+      write({ ...GONE, ...gone });
       store().loadCommitDraft(MAIN);
       if (old) write(old);
       store().noteDraftMetByRename(RENAMED);
@@ -514,6 +554,7 @@ describe("restoreCommitDraft", () => {
 
     it.each<{
       name: string;
+      gone?: Partial<CommitDraft>;
       edit: () => void;
       under: Partial<CommitDraft>;
       alone: Partial<CommitDraft> | null;
@@ -549,24 +590,221 @@ describe("restoreCommitDraft", () => {
         alone: { title: "Mine", aiGenerated: true },
       },
       {
+        name: "a ticked skip-hooks flag",
+        edit: () => write({ skipHooks: true }),
+        under: { skipHooks: true },
+        alone: { skipHooks: true },
+      },
+      {
+        name: "a replaced title, without the gone draft's skip-hooks flag",
+        gone: { skipHooks: true },
+        edit: () => write({ title: "Mine" }),
+        under: { body: "Handles tabs.\n\nMine", aiGenerated: true },
+        alone: { title: "Mine", aiGenerated: true },
+      },
+      {
         name: "no edit at all",
         edit: () => undefined,
         under: {},
         alone: null,
       },
-    ])("$name", ({ edit, under, alone }) => {
-      const settle = meetGone(FAILED);
+    ])("$name", ({ gone, edit, under, alone }) => {
+      const settle = meetGone(FAILED, gone);
       edit();
       settle();
       expect(live()).toEqual({ ...FAILED, ...under });
       expect(store().commitDrafts[RENAMED]).toEqual(live());
 
+      store().clearCommitDraft();
       useUiStore.setState({ commitDrafts: {}, activeDraftKey: null });
-      const settleAlone = meetGone();
+      const settleAlone = meetGone(undefined, gone);
       edit();
       settleAlone();
       expect(live()).toEqual({ ...BLANK, ...alone });
       expect(store().commitDrafts[RENAMED]).toEqual(alone ? live() : undefined);
+    });
+
+    describe("with text typed before the new name was read", () => {
+      const EARLY = { title: "Early", body: "Typed at once" };
+      /** The repository opened again during the rename, `early` entered at once, and
+       *  only then the status under the new name. */
+      const reopen = (early: Partial<CommitDraft>) => {
+        openRepo(REPO_B);
+        openRepo(REPO);
+        write(early);
+        store().noteDraftMetByRename(RENAMED);
+        store().loadCommitDraft(RENAMED);
+      };
+      const typeEarly = (
+        gone: Partial<CommitDraft> = {},
+        early: Partial<CommitDraft> = EARLY,
+      ) => {
+        store().loadCommitDraft(RENAMED);
+        write({ ...GONE, aiGenerated: false, skipHooks: true, ...gone });
+        store().loadCommitDraft(MAIN);
+        write(FAILED);
+        reopen(early);
+      };
+      const settle = () => store().migrateCommitDraft(REPO, "main", "renamed");
+
+      describe.each<[string, Partial<CommitDraft>, Partial<CommitDraft>]>([
+        [
+          "title",
+          { title: GONE.title },
+          { body: `Handles tabs.\n\n${GONE.title}` },
+        ],
+        [
+          "body",
+          { body: `${GONE.body}\n` },
+          { body: `Handles tabs.\n\n${GONE.body}` },
+        ],
+        [
+          "co-author",
+          { coAuthors: [{ name: "eve", email: "EVE@x.dev" }] },
+          { coAuthors: [ada, eve] },
+        ],
+        ["skip-hooks flag", { skipHooks: true }, { skipHooks: true }],
+      ])("the gone draft's own %s", (_name, early, want) => {
+        it("stays the user's once the rename succeeds", () => {
+          typeEarly({}, early);
+          settle();
+          expect(live()).toEqual({ ...FAILED, ...want });
+          expect(store().commitDrafts).toEqual({ [RENAMED]: live() });
+        });
+
+        it("changes nothing when the rename is refused", () => {
+          typeEarly({}, early);
+          store().forgetDraftMetByRename(REPO, "renamed");
+          expect(live()).toEqual({
+            ...GONE,
+            aiGenerated: false,
+            skipHooks: true,
+          });
+          expect(store().commitDrafts[MAIN]).toEqual(FAILED);
+        });
+      });
+
+      it("the gone draft's own body leads a title typed with it", () => {
+        typeEarly({}, { title: "Early", body: GONE.body });
+        settle();
+        expect(live().body).toBe("Handles tabs.\n\nGone body\n\nEarly");
+      });
+
+      it.each<[string, Partial<CommitDraft>, () => void]>([
+        ["title", { title: GONE.title }, () => store().setCommitTitle("")],
+        [
+          "co-author",
+          { coAuthors: [eve] },
+          () => store().setCommitCoAuthors([]),
+        ],
+        [
+          "skip-hooks flag",
+          { skipHooks: true },
+          () => store().setCommitSkipHooks(false),
+        ],
+      ])(
+        "the gone draft's own %s goes once taken back",
+        (_name, early, undo) => {
+          typeEarly({}, early);
+          undo();
+          settle();
+          expect(live()).toEqual(FAILED);
+        },
+      );
+
+      it("the gone draft's own title stays the user's under its amend, which goes", () => {
+        typeEarly({ amendingHash: "2222222" }, {});
+        useUiStore.setState((s) => ({
+          commitDrafts: {
+            ...s.commitDrafts,
+            [RENAMED]: { ...GONE, ...AMEND, amendingBranch: "renamed" },
+          },
+          draftsMetByRename: {},
+        }));
+        reopen({ title: GONE.title });
+        settle();
+        expect(live()).toEqual({
+          ...FAILED,
+          body: `Handles tabs.\n\n${GONE.title}`,
+          aiGenerated: true,
+        });
+      });
+
+      describe("the repository opened twice during the rename", () => {
+        it("keeps what each opening entered", () => {
+          typeEarly({}, { title: "Early", coAuthors: [eve] });
+          reopen({ title: GONE.title, skipHooks: true });
+          settle();
+          expect(live()).toEqual({
+            ...FAILED,
+            body: `Handles tabs.\n\n${GONE.title}\n\nEarly`,
+            coAuthors: [ada, eve],
+            skipHooks: true,
+          });
+        });
+
+        it.each<[string, Partial<CommitDraft>]>([
+          ["title", { title: GONE.title }],
+          ["body", { body: GONE.body }],
+        ])("keeps the gone %s entered after it was cleared", (field, early) => {
+          typeEarly({}, {});
+          if (field === "title") store().setCommitTitle("");
+          else store().setCommitBody("");
+          reopen(early);
+          settle();
+          expect(live()).toEqual({
+            ...FAILED,
+            body: `Handles tabs.\n\n${early.title ?? early.body}`,
+          });
+        });
+
+        it("doesn't take the gone body for the user's when it is entered again under it", () => {
+          typeEarly({}, { title: "Early" });
+          reopen({ body: GONE.body });
+          settle();
+          expect(live().body).toBe("Handles tabs.\n\nEarly\n\nGone body");
+        });
+      });
+
+      it.each([
+        ["", {}],
+        [", whose body ended in a blank line", { body: "Gone body\n\n" }],
+        [", which had no body", { body: "" }],
+      ])("the gone draft goes%s", (_name, gone) => {
+        typeEarly(gone);
+        settle();
+        expect(live()).toEqual({
+          ...FAILED,
+          body: "Handles tabs.\n\nEarly\n\nTyped at once",
+        });
+        expect(store().commitDrafts).toEqual({ [RENAMED]: live() });
+      });
+
+      it("the gone draft stays above it when the rename is refused", () => {
+        typeEarly();
+        store().forgetDraftMetByRename(REPO, "renamed");
+        expect(live()).toEqual({
+          ...GONE,
+          aiGenerated: false,
+          skipHooks: true,
+          body: "Gone body\n\nEarly\n\nTyped at once",
+        });
+        expect(store().commitDrafts).toEqual({
+          [MAIN]: FAILED,
+          [RENAMED]: live(),
+        });
+      });
+
+      it.each([
+        ["edited inside", "Gone nobody\n\nEarly"],
+        ["continued with no blank line", "Gone body too\n\nEarly"],
+        ["continued on the next line", "Gone body\nEarly"],
+      ])("the gone body counts whole once %s", (_name, body) => {
+        typeEarly();
+        write({ body });
+        settle();
+        expect(live()).toEqual({ ...FAILED, body: `Handles tabs.\n\n${body}` });
+      });
     });
 
     it("under a message that failed before the settle", () => {
@@ -808,7 +1046,7 @@ describe("a commit that fails after the user typed on", () => {
     const success = vi.spyOn(toast, "success");
     const { land } = await startCommit();
     if (where === "away") goToB();
-    await land({ hash: "2222222", raced: null });
+    await land({ hash: "2222222", unconfirmed: false, raced: null });
     expect(success.mock.calls).toEqual([[line]]);
     success.mockRestore();
   });
@@ -824,6 +1062,7 @@ describe("a commit that fails after the user typed on", () => {
       if (where === "away") goToB();
       await land({
         hash: "2222222",
+        unconfirmed: false,
         raced: { branch: "other", detached: false, rewrote: null },
       });
       expect(warning.mock.calls).toEqual([
@@ -890,7 +1129,11 @@ describe("the hold while a commit runs", () => {
       () =>
         new Promise((resolve) => {
           landings.push(() =>
-            resolve({ hash: "2222222", raced: null } as unknown as Landed),
+            resolve({
+              hash: "2222222",
+              unconfirmed: false,
+              raced: null,
+            } as unknown as Landed),
           );
         }),
     );
@@ -1006,7 +1249,8 @@ describe("the dialog a commit was pressed in", () => {
     vi.mocked(gitCommit).mockImplementation(
       () =>
         new Promise((resolve, reject) => {
-          land = () => resolve({ hash: "2222222", raced: null });
+          land = () =>
+            resolve({ hash: "2222222", unconfirmed: false, raced: null });
           fail = reject;
         }),
     );
@@ -1058,6 +1302,8 @@ describe("the dialog a commit was pressed in", () => {
     ["a title", () => store().setCommitTitle("Next")],
     ["a description", () => store().setCommitBody("More notes")],
     ["co-authors", () => store().setCommitCoAuthors([bob])],
+    // Through the store: the options menu is held while a commit runs.
+    ["a skip-hooks flag", () => store().setCommitSkipHooks(true)],
     ["a running generation", () => store().setGenerating(true)],
   ])("stays open over %s started since the press", async (_name, start) => {
     const { land } = await pressInDialog();

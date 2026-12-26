@@ -779,7 +779,10 @@ impl GitDesktopMcp {
                        Such an amend still lands, and `raced.rewrote` names the commit it \
                        replaced instead (null when the reflog can't tell). The report is \
                        best-effort: part of it reads HEAD's reflog, which a commit hook that \
-                       itself commits can mislead. Requires --allow-git-write.",
+                       itself commits can mislead. `hash` is the branch's (or HEAD's) tip once the \
+                       hooks have run, and `unconfirmed` is true when a new commit couldn't be \
+                       found in that tip's history, for example because a hook amended it. \
+                       Requires --allow-git-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn commit(
@@ -813,6 +816,7 @@ impl GitDesktopMcp {
             args.amend,
             expected_head,
             crate::git::commit::ExpectedRef::Any,
+            crate::git::commit::CommitFlags::default(),
         )
         .await
         .map_err(app_err)?;
@@ -2520,7 +2524,7 @@ mod tests {
         let head = git(&repo, &["rev-parse", "HEAD"]).await;
         assert_eq!(
             json,
-            serde_json::json!({ "hash": head.trim(), "raced": null })
+            serde_json::json!({ "hash": head.trim(), "raced": null, "unconfirmed": false })
         );
     }
 

@@ -1385,7 +1385,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   dismissal sits above it. The local submit matchers apply the exact-chord
   rule. Older handlers predate it and still break it (text-field Enter
   submits that act with Ctrl or Alt held, the mention list's Enter arm, the
-  Escape handlers of full-screen surfaces, the shortcut recorder).
+  Escape handlers of full-screen surfaces, the shortcut recorder). The image
+  view switcher takes its bare and Shift+arrows even when one is bound to an
+  enabled action, on purpose: Settings refuses to record those keys, and
+  yielding a bound arrow would leave the press doing nothing in a dialog, where
+  app shortcuts are inert.
 - **Back/Forward history** — the recorder (the ui store subscriber at the
   end of `src/lib/stores/ui.ts`, whose rules are `recordNavigation` in
   `src/lib/stores/nav-history.ts`) observes committed location changes,
@@ -2513,11 +2517,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   record the repo when it starts (a dialog: when it opens) and refuse through
   `refuseIfSwitched` (`@/lib/stores/notifications`, beside `landedIn`) at the
   point the write would start, passing its outcome and, once the prompt is gone,
-  a `when` lead (the reference is `doResetToUpstream` in SyncControls.tsx). Copy
-  that can't take that shape (a partial-state error, or a "Didn't <verb> …" line
-  kept in step with a twin) reads `landedIn` once and builds its message from
-  that one result's `live` and `away` (`closed` picks "you closed the
-  repository" over "you switched repositories"; the publish twins don't yet).
+  a `when` lead (the reference is `doResetToUpstream` in SyncControls.tsx). The
+  exception: a host keyed on `useRepoVisitKey` has one repository for its whole
+  life, so its late write may go out for that repository, naming it through
+  `landedIn` (`pushLanded` in useCommitSubmit.ts). Copy that can't take that
+  shape (a partial-state error, or a "Didn't <verb> …" line kept in step with a
+  twin) reads `landedIn` once and builds its message from that one result's
+  `live` and `away` (`closed` picks "you closed the repository" over "you
+  switched repositories"; the publish twins don't yet).
   The shared confirm store covers the prompt window once the switch applies (a
   repo-scoped `ask` resolves `false` on a switch), so a per-site stamp is for
   writes started after a NON-confirm await, or after further awaits that follow
@@ -2595,11 +2602,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   rename (`RemoteRenameVars`) as TWO states, the old name and the new, marked
   `renaming`: the row carries either one while it runs. A new write that sends
   a branch, or holds the repository's network lock for as long, joins the
-  family instead of growing a hold of its own. The one route the family leaves
-  open is the rename dialog on a branch whose own remote rename runs in this
-  checkout, which shows the running state. Both halves carry the exception:
-  the render-time hold (`renameHoldOf`, `BranchSwitcher.tsx`) and the
-  fire-time refusal (`refuseWhileBranchPushes`' `exceptOwnRename`).
+  family instead of growing a hold of its own. A push the user asked for ahead of
+  time, with no press to answer (`pushLanded`, the push after a commit), waits
+  its turn through `branchPushesSettled` (`queries/sync.ts`) and still asks the
+  refusals right before it sends; every other route refuses while a push runs.
+  The one route the family leaves open is the rename dialog on a branch whose
+  own remote rename runs in this checkout, which shows the running state. Both
+  halves carry the exception: the render-time hold (`renameHoldOf`,
+  `BranchSwitcher.tsx`) and the fire-time refusal (`refuseWhileBranchPushes`'
+  `exceptOwnRename`).
 - **Record-scoped pending** — a detail view or strip that one mounted instance
   reuses across records (the roster is the guard's `MEMBERS` list, below; a new
   reused view joins it in the same change) never reads a mutation observer's

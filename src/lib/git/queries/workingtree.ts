@@ -746,6 +746,17 @@ export function useUnstage(repo: string) {
 
 const commitKey = (repo: string) => ["commit", repo] as const;
 
+/** A commit's variables, as {@link amendRunningNow} reads them back. */
+interface CommitVars {
+  title: string;
+  body?: string;
+  amend?: boolean;
+  expectedHead?: string | null;
+  expectedBranch?: string | null;
+  noVerify?: boolean;
+  signoff?: boolean;
+}
+
 /** Whether a commit runs in `repo`. Read from the mutation cache, never an
  *  observer: the commit box and the commit dialog each hold their own, and a
  *  press in one must hold the other. */
@@ -766,13 +777,7 @@ export function useCommit(repo: string) {
   // counters refresh behind the toast (commitAftermathKeys).
   return useRepoMutation(
     repo,
-    (args: {
-      title: string;
-      body?: string;
-      amend?: boolean;
-      expectedHead?: string | null;
-      expectedBranch?: string | null;
-    }) =>
+    (args: CommitVars) =>
       api.gitCommit(
         repo,
         args.title,
@@ -780,6 +785,7 @@ export function useCommit(repo: string) {
         args.amend ?? false,
         args.expectedHead,
         args.expectedBranch,
+        { noVerify: args.noVerify, signoff: args.signoff },
       ),
     {
       identity: commitKey(repo),
@@ -803,6 +809,31 @@ export function commitRunningNow(
       .getMutationCache()
       .findAll({ mutationKey: commitKey(repo), status: "pending" }).length > 0
   );
+}
+
+/** Re-reads, unawaited, what a landed commit does. {@link useCommit} refreshes only on
+ *  success, yet git can have made a commit that failed after it, or a hook moved refs. */
+export function refreshAfterFailedCommit(
+  queryClient: QueryClient,
+  repo: string,
+): void {
+  for (const queryKey of [
+    ...workingTreeKeys(repo),
+    ...commitAftermathKeys(repo),
+  ])
+    void queryClient.invalidateQueries({ queryKey });
+}
+
+/** Whether the commit running in `repo` is an amend, which rewrites the commit HEAD
+ *  is on; an ordinary one only adds to it. */
+export function amendRunningNow(
+  queryClient: QueryClient,
+  repo: string,
+): boolean {
+  return queryClient
+    .getMutationCache()
+    .findAll({ mutationKey: commitKey(repo), status: "pending" })
+    .some((m) => (m.state.variables as CommitVars | undefined)?.amend === true);
 }
 
 export function useAppendToGitignore(repo: string) {

@@ -299,7 +299,7 @@ const REFSPEC_ALLOWLIST = [
     file: "git/remote/push.rs",
     fn: "pinned_lease_arg",
     rationale:
-      "the pinned lease's chokepoint; its dest is git's own %(push) destination for the pinned branch, re-validated with validate_ref_name in tracking_degrade_preread, and its sha is git's rev-parse output",
+      "the pinned lease's chokepoint, for two callers: the degrade retry's dest is git's own %(push) destination for the pinned branch, re-validated with validate_ref_name in tracking_degrade_preread; the update-only push's is the caller's remote branch, validated with validate_ref_name in git_push_with_policy. Either sha comes from ref_commit, git's rev-parse output",
   },
   {
     file: "git/remote/publish.rs",
@@ -3729,13 +3729,14 @@ const TEST_RUNNER_FIX =
   "DEFAULT_TIMEOUT — pass crate::git::runner::TEST_GIT_HANG_GUARD (test " +
   "builds only); a runner's spawn budget in a test is a hang guard";
 // Every `fn run_git*` declared outside test modules anywhere under
-// src-tauri/src (git/runner.rs and git/remote/creds.rs today), private ones
-// included, is in exactly one list: the runner arm matches a callee by its
-// last path segment in every file, so the pin test reads every file through
-// gitRunnerDeclarations. The runner arm guards the PLAIN spawn runners, which
-// only spawn git on the caller's budget. The wrappers take a lock, retry, or
-// inject credentials and retry: a test calling one is testing product code,
-// so its DEFAULT_TIMEOUT stays the product's budget and is not a site.
+// src-tauri/src (git/runner.rs, git/remote/creds.rs and
+// git/branches/remote_branch.rs today), private ones included, is in exactly
+// one list: the runner arm matches a callee by its last path segment in every
+// file, so the pin test reads every file through gitRunnerDeclarations. The
+// runner arm guards the PLAIN spawn runners, which only spawn git on the
+// caller's budget. The wrappers take a lock, retry, inject credentials and
+// retry, or set the budget themselves: a test calling one is testing product
+// code, so its DEFAULT_TIMEOUT stays the product's budget and is not a site.
 export const PLAIN_GIT_RUNNERS = new Set([
   "run_git",
   "run_git_raw",
@@ -3751,6 +3752,7 @@ export const UNGUARDED_GIT_RUNNERS = new Set([
   "run_git_mutating_raw",
   "run_git_mutating_input",
   "run_git_raw_index_retry",
+  "run_git_as_stored",
   "run_git_config_write",
   "run_git_config_write_held",
   "run_git_mutating_config_write",

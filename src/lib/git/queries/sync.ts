@@ -806,7 +806,7 @@ export function useSetSubmoduleBranch(repo: string) {
  *  repository identity once resolved, so a sibling worktree's
  *  {@link refuseWhileBranchPushes} sees the push. `source` and `startedOn` stay on
  *  the client; the push's own arguments, its HEAD pins (`expectedBranch`,
- *  `expectedHead`) and `creates` are forwarded. */
+ *  `expectedHead`), `creates` and `updateOnly` are forwarded. */
 export function usePush(repo: string) {
   const queryClient = useQueryClient();
   const identity = useRepoIdentity(repo).data;
@@ -824,6 +824,7 @@ export function usePush(repo: string) {
           expectedBranch: args.expectedBranch,
           expectedHead: args.expectedHead,
           creates: args.creates,
+          updateOnly: args.updateOnly,
         },
       ),
     {
@@ -916,13 +917,15 @@ function isBranchPushActive(queryClient: QueryClient, repo: string): boolean {
 }
 
 /** The fire-time refusal every network-lock route shares: true (and says why)
- *  while `repo` has a push in flight, which the route would queue behind. */
+ *  while `repo` has a push in flight, which the route would queue behind.
+ *  `message` overrides the toast. */
 export function refuseWhilePushRuns(
   queryClient: QueryClient,
   repo: string,
+  message = BRANCH_PUSH_ACTIVE_MESSAGE,
 ): boolean {
   if (!isBranchPushActive(queryClient, repo)) return false;
-  toast.info(BRANCH_PUSH_ACTIVE_MESSAGE);
+  toast.info(message);
   return true;
 }
 
@@ -941,6 +944,55 @@ function withLearnedIdentities(
     return learned === undefined
       ? e
       : { ...e, key: branchPushKey(path, learned) };
+  });
+}
+
+/** Event-time twin of {@link usePendingBranchPushes} with `foreign`: this
+ *  checkout's pushes, and another worktree's of the same repository. */
+function branchPushesNow(
+  queryClient: QueryClient,
+  repo: string,
+): BranchPushState[] {
+  return pendingBranchPushesFor(
+    withLearnedIdentities(
+      pendingMutationEntries(
+        queryClient
+          .getMutationCache()
+          .findAll({ mutationKey: BRANCH_PUSH_KEY, status: "pending" }),
+      ),
+    ),
+    repo,
+    peekRepoIdentity(repo),
+  );
+}
+
+/** Whether a push that {@link refuseWhilePushRuns} or {@link refuseWhileBranchPushes}
+ *  would refuse a push of `branch` for is running. One parked offline sends nothing
+ *  yet, so it doesn't count. */
+export function branchPushRunningNow(
+  queryClient: QueryClient,
+  repo: string,
+  branch: string,
+): boolean {
+  return branchPushesNow(queryClient, repo).some(
+    (p) => !p.paused && (!p.foreign || pushesBranch([p], branch, branch)),
+  );
+}
+
+/** Resolves once {@link branchPushRunningNow} answers false; never rejects. */
+export function branchPushesSettled(
+  queryClient: QueryClient,
+  repo: string,
+  branch: string,
+): Promise<void> {
+  const held = () => branchPushRunningNow(queryClient, repo, branch);
+  if (!held()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const unsubscribe = queryClient.getMutationCache().subscribe(() => {
+      if (held()) return;
+      unsubscribe();
+      resolve();
+    });
   });
 }
 
@@ -967,18 +1019,7 @@ export function refuseWhileBranchPushes(
     exceptOwnRename?: boolean;
   } = {},
 ): boolean {
-  const pushes = pendingBranchPushesFor(
-    withLearnedIdentities(
-      pendingMutationEntries(
-        queryClient
-          .getMutationCache()
-          .findAll({ mutationKey: BRANCH_PUSH_KEY, status: "pending" }),
-      ),
-    ),
-    repo,
-    peekRepoIdentity(repo),
-  );
-  const holding = pushes.filter(
+  const holding = branchPushesNow(queryClient, repo).filter(
     (p) =>
       !(opts.exceptOwnRename === true && p.renaming && !p.foreign) &&
       pushesBranch([p], branch, currentName),
@@ -1009,12 +1050,30 @@ export function refuseWhilePinnedBranchPushes(
   return refuseWhileBranchPushes(queryClient, repo, pin, pin);
 }
 
+const undoCommitKey = (repo: string) => ["undo-commit", repo] as const;
+
+/** Whether an undo of the latest commit runs in `repo`. It has checked that the commit
+ *  is on no remote, so a push must not send it meanwhile. */
+export function undoRunningNow(
+  queryClient: QueryClient,
+  repo: string,
+): boolean {
+  return (
+    queryClient
+      .getMutationCache()
+      .findAll({ mutationKey: undoCommitKey(repo), status: "pending" }).length >
+    0
+  );
+}
+
+/** Filed per repository, for {@link undoRunningNow}. */
 export function useUndoCommit(repo: string) {
   return useRepoMutation(
     repo,
     (args: { expectedHead: string; expectedBranch: string }) =>
       api.gitUndoCommit(repo, args.expectedHead, args.expectedBranch),
     {
+      identity: undoCommitKey(repo),
       // Local history write — never park it offline.
       networkMode: "always",
     },

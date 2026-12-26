@@ -50,12 +50,17 @@ export interface PushVars {
    *  backend refuses before every spawn when it moved. Absent = not pinned. */
   expectedBranch?: string;
   /** Forwarded: the commit id HEAD must still be at (a force push's confirmed
-   *  tip); needs `expectedBranch`. */
+   *  tip, or the commit a push after commit follows); needs `expectedBranch`. */
   expectedHead?: string;
   /** Forwarded: the starter's pre-push check found the branch absent on the
    *  remote, so this push creates it there (the row reads "Publishing") and the
    *  backend refuses it if the destination appeared at another commit. */
   creates?: boolean;
+  /** Forwarded: the push may only update a destination that still sits at its
+   *  tracking ref; one deleted or moved on the remote is refused, never created
+   *  or overwritten. Needs `branch`, `remote` and `remoteBranch`; excludes
+   *  `force`, `setUpstream` and `creates`. */
+  updateOnly?: boolean;
 }
 
 /** A remote rename's variables (useRenameBranchOnRemote's args type). Filed

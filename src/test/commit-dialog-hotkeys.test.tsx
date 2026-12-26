@@ -29,7 +29,11 @@ import { unmockedCommands } from "./setup";
 // stubbed at their hook seams. jsdom is not macOS: mod is Ctrl.
 const REPO = "C:/repo";
 const commitWrite = vi.hoisted(() =>
-  vi.fn(async () => ({ hash: "abcdef1234567", raced: null })),
+  vi.fn(async () => ({
+    hash: "abcdef1234567",
+    unconfirmed: false,
+    raced: null,
+  })),
 );
 const generate = vi.hoisted(() => vi.fn());
 let sidebarCollapsed = false;
@@ -45,6 +49,20 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
   useCommit: () => ({ mutateAsync: commitWrite, isPending: false }),
   useWorkingLineStats: () => ({ data: undefined }),
   refuseWhilePinnedBranchPushes: () => false,
+}));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: async (repo: string) => `${repo}/.git`,
+}));
+vi.mock("@/lib/commit-options/queries", () => ({
+  useCommitOptions: () => ({
+    read: {
+      status: "ready",
+      options: { signoff: false, pushAfterCommit: false },
+    },
+    retry: () => undefined,
+  }),
+  useSaveCommitOption: () => ({ mutateAsync: vi.fn() }),
 }));
 vi.mock("@/lib/branch-rules/queries", () => ({
   useEffectiveBranchRules: () => ({}),

@@ -19,7 +19,7 @@ import {
   sameSidebarTabs,
   shownSidebarTabs,
 } from "@/lib/sidebar-tabs";
-import { retargetAmendPin } from "@/lib/stores/draft-pin";
+import { draftKeyBranch, retargetAmendPin } from "@/lib/stores/draft-pin";
 import {
   type AnchorReader,
   armAnchorReader,
@@ -439,6 +439,9 @@ export interface CommitDraft {
    *  Null when not amending, or when status was unread then and the oid pin
    *  stands alone. */
   amendingBranch: string | null;
+  /** Skip the pre-commit and commit-msg hooks for this draft's commit only: it
+   *  leaves with the message when the commit lands. */
+  skipHooks: boolean;
 }
 
 const EMPTY_COMMIT_DRAFT: CommitDraft = {
@@ -448,6 +451,7 @@ const EMPTY_COMMIT_DRAFT: CommitDraft = {
   aiGenerated: false,
   amendingHash: null,
   amendingBranch: null,
+  skipHooks: false,
 };
 
 /** The part of a repository change a tabbed repository keeps as its place
@@ -503,7 +507,9 @@ const TRANSIENT_RESET: Partial<UiState> = {
   commitAiGenerated: false,
   amendingHash: null,
   amendingBranch: null,
+  commitSkipHooks: false,
   activeDraftKey: null,
+  draftOnDetachedHead: false,
   draftKeyRemaps: {},
   boardReturn: null,
 };
@@ -554,7 +560,8 @@ export function isEmptyDraft(d: CommitDraft): boolean {
     !d.body &&
     d.coAuthors.length === 0 &&
     d.amendingHash === null &&
-    !d.aiGenerated
+    !d.aiGenerated &&
+    !d.skipHooks
   );
 }
 
@@ -568,15 +575,27 @@ interface PendingCommit {
 }
 let lastPendingCommit = 0;
 
-/** An older draft (a failed commit's, or a renamed branch's) together with what was
- *  written in its place since: the older message leads and the newer text goes under
- *  it, so neither is lost. The amend target stays the older draft's. */
+/** The commit fields as shown, in a draft's form. */
+const liveDraft = (s: UiState): CommitDraft => ({
+  title: s.commitTitle,
+  body: s.commitBody,
+  coAuthors: s.commitCoAuthors,
+  aiGenerated: s.commitAiGenerated,
+  amendingHash: s.amendingHash,
+  amendingBranch: s.amendingBranch,
+  skipHooks: s.commitSkipHooks,
+});
+
+const hasText = (text: string) => text.trim().length > 0;
+
+/** An older draft (a failed commit's, a renamed branch's or a saved one) together with
+ *  what was written since: the older message leads and the newer text goes under it, so
+ *  neither is lost. The amend target stays the older draft's. */
 function mergeFailedDraft(
   failed: CommitDraft,
   newer: CommitDraft,
 ): CommitDraft {
   if (isEmptyDraft(newer)) return failed;
-  const hasText = (text: string) => text.trim().length > 0;
   // Editing AI text by hand never clears the flag, so one AI part marks the whole.
   const hasAiText = (d: CommitDraft) =>
     d.aiGenerated && (hasText(d.title) || hasText(d.body));
@@ -599,6 +618,30 @@ function mergeFailedDraft(
       ...newer.coAuthors.filter((a) => !credited.has(a.email.toLowerCase())),
     ],
     aiGenerated: hasAiText(failed) || hasAiText(newer),
+    skipHooks: failed.skipHooks || newer.skipHooks,
+  };
+}
+
+/** `met` without what `early` holds as well, once `early` was joined under `saved`.
+ *  {@link mergeFailedDraft} writes what both hold only once, so {@link writtenSince}
+ *  would count it as `met`'s. Text goes from `met` too where `saved` has none: what the
+ *  join shows there is all `early`'s. */
+function metWithoutEarly(
+  met: CommitDraft,
+  saved: CommitDraft,
+  early: CommitDraft,
+): CommitDraft {
+  const left = (field: "title" | "body") =>
+    !hasText(saved[field]) || saved[field].trim() === early[field].trim()
+      ? ""
+      : met[field];
+  const entered = new Set(early.coAuthors.map((a) => a.email.toLowerCase()));
+  return {
+    ...met,
+    title: left("title"),
+    body: left("body"),
+    coAuthors: met.coAuthors.filter((a) => !entered.has(a.email.toLowerCase())),
+    skipHooks: met.skipHooks && !early.skipHooks,
   };
 }
 
@@ -613,7 +656,21 @@ function writtenSince(
   const amends =
     now.amendingHash !== null && now.amendingHash !== met.amendingHash;
   const title = amends || now.title !== met.title ? now.title : "";
-  const body = amends || now.body !== met.body ? now.body : "";
+  // Text joined under `met`'s body, as mergeFailedDraft does with what was typed before
+  // the branch was read, counts without the body above it, which is `met`'s.
+  const above = `${met.body.trimEnd()}\n\n`;
+  const body = ((): string => {
+    switch (true) {
+      case amends:
+        return now.body;
+      case now.body === met.body:
+        return "";
+      case above.trim() !== "" && now.body.startsWith(above):
+        return now.body.slice(above.length);
+      default:
+        return now.body;
+    }
+  })();
   const there = new Set(met.coAuthors.map((a) => a.email.toLowerCase()));
   const written: CommitDraft = {
     title,
@@ -622,6 +679,7 @@ function writtenSince(
     aiGenerated: now.aiGenerated && `${title}${body}`.trim().length > 0,
     amendingHash: amends ? now.amendingHash : null,
     amendingBranch: amends ? now.amendingBranch : null,
+    skipHooks: now.skipHooks && !met.skipHooks,
   };
   return isEmptyDraft(written) ? undefined : written;
 }
@@ -790,17 +848,24 @@ export interface UiState {
   amendingHash: string | null;
   /** The live mirror of {@link CommitDraft.amendingBranch}. */
   amendingBranch: string | null;
+  /** The live mirror of {@link CommitDraft.skipHooks}. */
+  commitSkipHooks: boolean;
   /** Saved commit drafts keyed by repo+branch; survives repo/branch switches.
    *  The live commit fields above mirror the entry for `activeDraftKey`. */
   commitDrafts: Record<string, CommitDraft>;
   activeDraftKey: string | null;
+  /** While `activeDraftKey` is null: the status confirmed a detached HEAD, so the
+   *  fields weren't written for a branch still unread. In the store because the box and
+   *  the dialog both load drafts, and the one that does needn't have seen it. */
+  draftOnDetachedHead: boolean;
   /** Draft keys a branch rename moved: captured key -> where that draft lives now.
    *  Lets a generation started before the rename recognise its own draft after it;
    *  a genuine branch switch or a repo switch clears the whole record. */
   draftKeyRemaps: Record<string, string>;
   /** By a running rename's new key: what was saved there when the fields were first
-   *  pointed at it (null = nothing), or "moved" once the old name's draft went over
-   *  early. No switch clears it, since the rename can settle after one. */
+   *  pointed at it (null = nothing), less what the user had entered before the branch
+   *  was read, or "moved" once the old name's draft went over early. No switch clears
+   *  it, since the rename can settle after one. */
   draftsMetByRename: Record<string, CommitDraft | null | "moved">;
   /** The commits still running, or failed with the message not back yet, by the id
    *  {@link UiState.filePendingCommit} gave. A branch rename moves their keys; no
@@ -1179,6 +1244,7 @@ export interface UiState {
   setCommitTitle: (title: string) => void;
   setCommitBody: (body: string) => void;
   setCommitCoAuthors: (coAuthors: CommitAuthor[]) => void;
+  setCommitSkipHooks: (on: boolean) => void;
   clearCommitDraft: () => void;
   /** Files a commit at its press, with the draft key it leaves empty; returns the id
    *  that {@link UiState.dropPendingCommit} (it landed) or
@@ -1207,11 +1273,15 @@ export interface UiState {
     body: string,
   ) => void;
   /** Point the live commit fields at `key`'s saved draft (load on repo/branch
-   *  switch). The previous draft is already mirrored in `commitDrafts`. */
+   *  switch). Text written before any branch of that repository was loaded goes with
+   *  them, below a saved message; its skip-hooks flag does too, unless HEAD was
+   *  detached, since the flag was set for a commit there. */
   loadCommitDraft: (key: string) => void;
-  /** Records in {@link UiState.draftsMetByRename} what `key` holds. The first record
-   *  stands until the rename settles, so coming back to the branch can't pass typed text
-   *  off as the draft that was there. */
+  /** Sets {@link UiState.draftOnDetachedHead} for `repoPath`, the open repository. */
+  noteDetachedHead: (repoPath: string) => void;
+  /** Records in {@link UiState.draftsMetByRename} what `key` holds. A later call doesn't
+   *  replace the first record, so coming back to the branch can't pass typed text off as
+   *  the draft that was there. */
   noteDraftMetByRename: (key: string) => void;
   /** Moves the draft while the rename still runs, and marks it so the settle's own
    *  {@link UiState.migrateCommitDraft} moves nothing: the old name can be a new branch
@@ -1395,6 +1465,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     commitAiGenerated: boolean;
     amendingHash: string | null;
     amendingBranch: string | null;
+    commitSkipHooks: boolean;
   }>;
   // Mirror the live commit-draft fields into commitDrafts[activeDraftKey] on
   // every edit so a draft survives repo/branch switches; empty drafts are
@@ -1410,6 +1481,7 @@ export const useUiStore = create<UiState>()((set, get) => {
       commitAiGenerated: s.commitAiGenerated,
       amendingHash: s.amendingHash,
       amendingBranch: s.amendingBranch,
+      commitSkipHooks: s.commitSkipHooks,
       ...patch,
     };
     const result: Partial<UiState> = { ...patch };
@@ -1421,6 +1493,7 @@ export const useUiStore = create<UiState>()((set, get) => {
         aiGenerated: next.commitAiGenerated,
         amendingHash: next.amendingHash,
         amendingBranch: next.amendingBranch,
+        skipHooks: next.commitSkipHooks,
       };
       const drafts = { ...s.commitDrafts };
       if (isEmptyDraft(draft)) delete drafts[s.activeDraftKey];
@@ -1954,8 +2027,10 @@ export const useUiStore = create<UiState>()((set, get) => {
     commitAiGenerated: false,
     amendingHash: null,
     amendingBranch: null,
+    commitSkipHooks: false,
     commitDrafts: {},
     activeDraftKey: null,
+    draftOnDetachedHead: false,
     draftKeyRemaps: {},
     draftsMetByRename: {},
     pendingCommits: {},
@@ -2745,6 +2820,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     setCommitBody: (body) => setDraftFields({ commitBody: body }),
     setCommitCoAuthors: (coAuthors) =>
       setDraftFields({ commitCoAuthors: coAuthors }),
+    setCommitSkipHooks: (on) => setDraftFields({ commitSkipHooks: on }),
     clearCommitDraft: () =>
       set((s) => {
         const drafts = { ...s.commitDrafts };
@@ -2756,6 +2832,7 @@ export const useUiStore = create<UiState>()((set, get) => {
           commitAiGenerated: false,
           amendingHash: null,
           amendingBranch: null,
+          commitSkipHooks: false,
           commitDrafts: drafts,
         };
       }),
@@ -2805,16 +2882,7 @@ export const useUiStore = create<UiState>()((set, get) => {
         // Read from the draft's own slot, since another branch may own the live
         // fields; a draft with no key has no slot and lives only in them.
         const newer: CommitDraft | undefined =
-          target !== null
-            ? s.commitDrafts[target]
-            : {
-                title: s.commitTitle,
-                body: s.commitBody,
-                coAuthors: s.commitCoAuthors,
-                aiGenerated: s.commitAiGenerated,
-                amendingHash: s.amendingHash,
-                amendingBranch: s.amendingBranch,
-              };
+          target !== null ? s.commitDrafts[target] : liveDraft(s);
         const restored = newer ? mergeFailedDraft(failed, newer) : failed;
         // Put the message back into the draft it belonged to.
         if (target) {
@@ -2838,6 +2906,7 @@ export const useUiStore = create<UiState>()((set, get) => {
           result.commitAiGenerated = restored.aiGenerated;
           result.amendingHash = restored.amendingHash;
           result.amendingBranch = restored.amendingBranch;
+          result.commitSkipHooks = restored.skipHooks;
         }
         return result;
       }),
@@ -2862,12 +2931,42 @@ export const useUiStore = create<UiState>()((set, get) => {
       })),
     loadCommitDraft: (key) =>
       set((s) => {
-        // The outgoing draft is already mirrored in commitDrafts, so just point
-        // the live fields at the requested key's draft (or a blank one).
         if (key === s.activeDraftKey) return {};
-        const d = s.commitDrafts[key] ?? EMPTY_COMMIT_DRAFT;
+        const saved = s.commitDrafts[key];
+        // Only a draft with a key is mirrored in commitDrafts. One written before this
+        // repository's branch was known has none, so it goes along to `key`; an amend's
+        // message doesn't, since it belongs to the commit it rewrites.
+        const written = liveDraft(s);
+        const live = s.draftOnDetachedHead
+          ? { ...written, skipHooks: false }
+          : written;
+        const carries =
+          s.activeDraftKey === null &&
+          s.repoPath !== null &&
+          draftKeyBranch(s.repoPath, key) !== null &&
+          live.amendingHash === null &&
+          !isEmptyDraft(live);
+        const d = ((): CommitDraft => {
+          if (!carries) return saved ?? EMPTY_COMMIT_DRAFT;
+          return saved ? mergeFailedDraft(saved, live) : live;
+        })();
+        const met = s.draftsMetByRename[key];
         return {
           activeDraftKey: key,
+          draftOnDetachedHead: false,
+          ...(carries ? { commitDrafts: { ...s.commitDrafts, [key]: d } } : {}),
+          ...(carries && met && met !== "moved"
+            ? {
+                draftsMetByRename: {
+                  ...s.draftsMetByRename,
+                  [key]: metWithoutEarly(
+                    met,
+                    saved ?? EMPTY_COMMIT_DRAFT,
+                    live,
+                  ),
+                },
+              }
+            : {}),
           // A real switch retires the rename record: the generation it was kept
           // for is bound to the key we're leaving. A pending commit outlives the
           // switch, so its key is kept apart, in `pendingCommits`.
@@ -2878,8 +2977,15 @@ export const useUiStore = create<UiState>()((set, get) => {
           commitAiGenerated: d.aiGenerated,
           amendingHash: d.amendingHash,
           amendingBranch: d.amendingBranch,
+          commitSkipHooks: d.skipHooks,
         };
       }),
+    noteDetachedHead: (repoPath) =>
+      set((s) =>
+        s.activeDraftKey === null && s.repoPath === repoPath
+          ? { draftOnDetachedHead: true }
+          : {},
+      ),
     noteDraftMetByRename: (key) =>
       set((s) =>
         key in s.draftsMetByRename
@@ -2984,6 +3090,7 @@ export const useUiStore = create<UiState>()((set, get) => {
           result.commitAiGenerated = shown.aiGenerated;
           result.amendingHash = shown.amendingHash;
           result.amendingBranch = shown.amendingBranch;
+          result.commitSkipHooks = shown.skipHooks;
         }
         return result;
       }),

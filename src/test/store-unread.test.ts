@@ -180,6 +180,13 @@ const STORES: Record<string, Row> = {
       (await import("@/lib/branch-rules/store")).loadBranchRules(REPO),
     answer: { promotionBranches: ["staging"] },
   },
+  "src/lib/commit-options/store.ts": {
+    file: "commit-options.json",
+    stored: { [ID]: { signoff: true, pushAfterCommit: false } },
+    read: async () =>
+      (await import("@/lib/commit-options/store")).loadCommitOptions(REPO),
+    answer: { signoff: true, pushAfterCommit: false },
+  },
   "src/lib/conversation-filters/store.ts": {
     file: "conversation-filters.json",
     stored: { [ID]: { issues: { assignedToMe: true } } },
