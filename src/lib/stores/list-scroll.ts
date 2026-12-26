@@ -19,10 +19,10 @@ export interface ListFilterScroll {
   key: string;
   /** False while rows of another filter are still on screen (placeholder data, a debounce). */
   drawn: boolean;
-  /** Rows for `key` may still arrive. A highlighted row that lands later is then brought
-   *  into view, as long as the list is still at the top. Default false. */
-  more?: boolean;
-  /** Brings the highlighted row into view; false when no drawn row is highlighted. */
+  /** Brings the highlighted row into view; false when no drawn row is highlighted, or
+   *  while that row is about to move. After a change it is asked again on every commit
+   *  until it answers true, the user acts on the sidebar, moves focus into the list or
+   *  leaves the top, or `LATE_ROW_MS` have passed. */
   reveal: () => boolean;
 }
 
@@ -67,17 +67,24 @@ const restores = new Map<
 >();
 
 // The filter each tab's rows were last committed under in a visit, and what a change of it
-// still owes: the move itself, or (moved to the top, rows still arriving) the highlighted
-// row. Module state, since the hook's host can unmount while nothing matches.
+// still owes: the move itself, or (at the top, no highlighted row to show) that row,
+// should it land before the user acts, moves focus into the list or leaves the top, and
+// within `LATE_ROW_MS` of `movedAt`. Module state, since the hook's host can unmount
+// while nothing matches.
 type FilterMark = {
   visit: number;
   repoPath: string;
   key: string;
   owes: "move" | "row" | null;
+  /** `performance.now()` of the move; read only while `owes` is "row". */
+  movedAt: number;
 };
 const filters = new Map<ListScrollKey, FilterMark>();
 
 const ECHO_PX = 1;
+// Until then the user still waits for the list, so a row that lands is followed. Later
+// they are reading it, and a refresh that makes the highlighted row match moves nothing.
+const LATE_ROW_MS = 10_000;
 
 // No `wheel`: touchpad inertia from the previous visit would settle the new one on the
 // shared nodes.
@@ -129,7 +136,11 @@ function record(
   live: UiState,
   top: number,
 ): void {
-  if (filterOf(tab, live)?.owes === "move") return;
+  const f = filterOf(tab, live);
+  if (f?.owes === "move") return;
+  // Off the top, the user has moved: the late row is no longer theirs to follow. Read
+  // here too, since they can be back at the top by the next commit.
+  if (f?.owes === "row" && top > ECHO_PX) f.owes = null;
   live.setListScroll(repoPath, tab, top);
 }
 
@@ -146,7 +157,13 @@ function recordFilter(
   if (live.view !== "repo" || live.repoPath !== repoPath) return;
   const f = filterOf(tab, live);
   if (f === undefined)
-    filters.set(tab, { visit: live.repoVisit, repoPath, key, owes: null });
+    filters.set(tab, {
+      visit: live.repoVisit,
+      repoPath,
+      key,
+      owes: null,
+      movedAt: 0,
+    });
   else if (f.key !== key) {
     f.key = key;
     f.owes = "move";
@@ -179,13 +196,13 @@ function reapply(
   return r.target !== null;
 }
 
+/** Whether an event is on the sidebar's own tab list, which is no part of the list. */
+const onTabList = (e: Event) =>
+  e.target instanceof Element &&
+  e.target.closest("[data-repo-sidebar-tabs]") !== null;
+
 /** Whether a gesture event is the user touching the list. */
 function isListGesture(e: Event): boolean {
-  if (
-    e.target instanceof Element &&
-    e.target.closest("[data-repo-sidebar-tabs]")
-  )
-    return false;
   if (e instanceof KeyboardEvent)
     return !hasChordModifier(e) && !NON_GESTURE_KEYS.has(e.key);
   // A non-numeric button counts as primary.
@@ -225,9 +242,17 @@ function listen(
   // A gesture before the pass hands the visit to the user: no restore follows. One while
   // a restore is pending ends it where the list is.
   const onGesture = (e: Event) => {
-    if (!isListGesture(e)) return;
+    if (onTabList(e)) return;
     const at = liveRepo();
     if (at === null) return;
+    const touches = isListGesture(e);
+    // The list never moves under a user at work in it, so a late row is no longer
+    // followed after a press with any button: a secondary one can select a row. A move
+    // still owed stays, since its rows are not on screen yet.
+    const f = filterOf(tab, at.live);
+    if (f?.owes === "row" && (touches || e.type === "pointerdown"))
+      f.owes = null;
+    if (!touches) return;
     if (isSettled(tab, at.live)) {
       if (restoreOf(tab, at.live)?.target == null) return;
       restores.delete(tab);
@@ -236,6 +261,13 @@ function listen(
       marks.set(tab, { visit: at.live.repoVisit, repoPath: at.repoPath });
     }
     record(tab, at.repoPath, at.live, sampled(el));
+  };
+  // A late row would scroll the focused one out of view. Focus ends nothing else, since
+  // the app moves it too.
+  const onFocusIn = () => {
+    const at = liveRepo();
+    const f = at === null ? undefined : filterOf(tab, at.live);
+    if (f?.owes === "row") f.owes = null;
   };
   // Gestures listen on the whole sidebar (minus its tab list), else on the ScrollArea
   // root, whose scrollbars are siblings of the viewport.
@@ -247,10 +279,12 @@ function listen(
   // without capture, a virtualizer's included, so the user's move is recorded (and a
   // pending restore ended) before any of them can re-apply or move the list.
   el.addEventListener("scroll", onScroll, { capture: true, passive: true });
+  el.addEventListener("focusin", onFocusIn);
   for (const type of GESTURES)
     gestureTarget.addEventListener(type, onGesture, { passive: true });
   return () => {
     el.removeEventListener("scroll", onScroll, { capture: true });
+    el.removeEventListener("focusin", onFocusIn);
     for (const type of GESTURES)
       gestureTarget.removeEventListener(type, onGesture);
   };
@@ -352,18 +386,23 @@ export function useListScroll(options: ListScrollOptions): {
       // which a write of 0 updates only through the later scroll event.
       const revealed = filter.reveal();
       if (!revealed) write.current(0);
-      owed.owes = !revealed && filter.more ? "row" : null;
+      owed.owes = revealed ? null : "row";
+      owed.movedAt = performance.now();
       record(tab, repoPath, live, sampled(el));
       return;
     }
     if (isSettled(tab, live)) {
       if (filter && owed?.owes === "row") {
-        // Off the top, the user has moved: the late row is no longer theirs to follow.
-        if (sampled(el) > ECHO_PX) owed.owes = null;
+        // As in `record`, for a move whose scroll event is still to come.
+        if (
+          sampled(el) > ECHO_PX ||
+          performance.now() - owed.movedAt > LATE_ROW_MS
+        )
+          owed.owes = null;
         else if (filter.reveal()) {
           owed.owes = null;
           record(tab, repoPath, live, sampled(el));
-        } else if (!filter.more) owed.owes = null;
+        }
       }
       if (restoreOf(tab, live)?.target == null) {
         unobserve();

@@ -110,7 +110,6 @@ const stored = () => useUiStore.getState().listScroll.pulls;
 const filterOf = (over: Partial<ScrollFilter> = {}): ScrollFilter => ({
   key: "a",
   drawn: true,
-  more: false,
   row: null,
   ...over,
 });
@@ -217,7 +216,7 @@ describe("ConversationListPanel's scrollFilter", () => {
 
   it("holds the move while another filter's rows are drawn", () => {
     const show = scrolledTo1500();
-    show({ scrollFilter: filterOf({ key: "b", drawn: false, more: true }) });
+    show({ scrollFilter: filterOf({ key: "b", drawn: false }) });
     expect(viewport().scrollTop).toBe(1500);
     show({ scrollFilter: filterOf({ key: "b" }) });
     expect(viewport().scrollTop).toBe(0);
@@ -225,10 +224,10 @@ describe("ConversationListPanel's scrollFilter", () => {
 
   it("follows a highlighted row that lands later", () => {
     const show = scrolledTo1500();
-    const b = filterOf({ key: "b", more: true, row: "remote:50" });
+    const b = filterOf({ key: "b", row: "remote:50" });
     show({ scrollFilter: b, listPending: true, visibleRemote: [] });
     expect(viewport().scrollTop).toBe(0);
-    show({ scrollFilter: { ...b, more: false } });
+    show({ scrollFilter: b });
     expect(viewport().scrollTop).toBe(50 * ROW_PX - BOX_PX);
   });
 

@@ -382,6 +382,81 @@ describe("with the filter unchanged", () => {
     },
   );
 
+  /** A rescan that finds every todo but the ones listed. */
+  async function rescan(client: QueryClient, ...gone: number[]) {
+    scan = async (repo, markers) =>
+      answer(
+        todos(repo).filter((_, i) => !gone.includes(i)),
+        markers,
+      );
+    await act(() => client.refetchQueries());
+    await rest();
+  }
+
+  it("a rescan that finds the selected todo again moves nothing", async () => {
+    const client = await scrolledTo(5000, 25);
+    await rescan(client, 25);
+    await rescan(client);
+    await expectUnmoved(5000);
+  });
+
+  it("the same moves nothing under a filter typed before", async () => {
+    const client = await scrolledTo(0, 25);
+    await rescan(client, 25);
+    type("file");
+    await rest();
+    fireEvent.pointerDown(port());
+    userScroll(3000);
+    shims.calls.length = 0;
+    await rescan(client);
+    await expectUnmoved(3000);
+  });
+
+  it("the same moves nothing when it left while its group was collapsed", async () => {
+    const client = await scrolledTo(0, 25);
+    const header = () => screen.getByRole("button", { name: /file02[.]ts/ });
+    fireEvent.click(header());
+    await rescan(client, 25);
+    fireEvent.click(header());
+    await rest();
+    userScroll(5000);
+    shims.calls.length = 0;
+    await rescan(client);
+    await expectUnmoved(5000);
+  });
+
+  it("expanding its group brings it into view after rescans under the fold", async () => {
+    const client = await scrolledTo(0, 39);
+    const top = 3 * (HEADER + 10 * ROW) + HEADER - VIEWPORT;
+    userScroll(top);
+    const header = () => screen.getByRole("button", { name: /file03[.]ts/ });
+    fireEvent.click(header());
+    await rescan(client, 39);
+    await rescan(client);
+    expect(port().scrollTop).toBe(top);
+    fireEvent.click(header());
+    await rest();
+    expect(port().scrollTop).toBe(startOf(39) + ROW - VIEWPORT);
+  });
+
+  it.each([
+    ["one in the list", 150],
+    ["one no longer found", 199],
+  ])(
+    "selecting a todo again after %s brings it into view",
+    async (_, other) => {
+      const client = await scrolledTo(0, 25);
+      await rescan(client, 199);
+      select(other);
+      await rest();
+      userScroll(5000);
+      await rest();
+      select(25);
+      await rest();
+      expect(port().scrollTop).toBe(startOf(25));
+    },
+  );
+
   it.each([undefined, 150])(
     "collapsing a group above moves nothing, selected %s",
     async (selected) => {

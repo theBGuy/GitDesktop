@@ -120,12 +120,22 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+/** A read that fails when the test says so. */
+function failing<T>() {
+  let fail!: (error: unknown) => void;
+  const promise = new Promise<T>((_, rej) => {
+    fail = rej;
+  });
+  return { promise, fail };
+}
 /** Holds every remote list read while set. */
 let gate: ReturnType<typeof deferred<void>> | null = null;
 /** A refresh puts this many rows ahead of the first ones. */
 let added = 0;
 /** Whether a page stops at the depth the list asked for. */
 let paged = false;
+/** The row every remote list read leaves out. */
+let without: number | null = null;
 let prefs: ConversationFilterPrefs = DEFAULT_CONVERSATION_FILTER_PREFS;
 let settings = DEFAULT_SETTINGS;
 
@@ -352,7 +362,11 @@ function renderList() {
   function Live() {
     const repo = useUiStore((s) => s.repoPath) ?? "";
     const shown = useUiStore((s) => s.view === "repo");
-    return shown ? <PullRequestsPanel repoPath={repo} /> : null;
+    return shown ? (
+      <div data-repo-sidebar="">
+        <PullRequestsPanel repoPath={repo} />
+      </div>
+    ) : null;
   }
   // createElement, since the lone-activity-boundary guard targets JSX tab panels.
   const tree = (mode: "visible" | "hidden") => (
@@ -399,6 +413,7 @@ beforeEach(() => {
   gate = null;
   added = 0;
   paged = false;
+  without = null;
   writes = [];
   prefs = DEFAULT_CONVERSATION_FILTER_PREFS;
   settings = DEFAULT_SETTINGS;
@@ -434,7 +449,7 @@ beforeEach(() => {
     const numbers = [
       ...Array.from({ length: added }, (_, i) => 1002 + 2 * i),
       ...Array.from({ length: count }, (_, i) => i + 1),
-    ];
+    ].filter((n) => n !== without);
     if (paged) numbers.length = Math.min(numbers.length, limit ?? count);
     return {
       rows: numbers.map((n) => remotePr(n, open ? "OPEN" : "MERGED")),
@@ -649,6 +664,48 @@ describe("a state tab picked in the Pull requests list", () => {
     await drawn(200);
     expectTop();
   });
+
+  it("goes to the top offline, not to the highlighted row among the old rows", async () => {
+    await scrolledDown(150);
+    act(() => onlineManager.setOnline(false));
+    await run("pr-state-merged");
+    await ticks();
+    await drawn(200);
+    expectTop();
+    await act(async () => onlineManager.setOnline(true));
+    await drawn(MERGED_ROWS);
+    await ticks();
+    expectInView("remote:150");
+  });
+
+  it("stays at the top once back online when the new rows lack the highlighted one", async () => {
+    await scrolledDown(150);
+    act(() => onlineManager.setOnline(false));
+    await run("pr-state-merged");
+    await ticks();
+    expectTop();
+    without = 150;
+    await act(async () => onlineManager.setOnline(true));
+    await drawn(MERGED_ROWS - 1);
+    await ticks();
+    expectTop();
+  });
+
+  it("shows a highlighted local pull request offline, over the old remote rows", async () => {
+    vi.mocked(listLocalPrs).mockResolvedValue(
+      Array.from({ length: 40 }, (_, i) =>
+        localPr(`l${i}`, { status: "merged" }),
+      ),
+    );
+    selectLocal("l39");
+    await scrolledDown();
+    act(() => onlineManager.setOnline(false));
+    await run("pr-state-merged");
+    await drawn(240);
+    await ticks();
+    expect(scroller().scrollTop).toBeGreaterThan(0);
+    expectInView("local:l39");
+  });
 });
 
 describe("the other filters of the Pull requests list", () => {
@@ -772,6 +829,22 @@ describe("the other filters of the Pull requests list", () => {
     expectTop();
   });
 
+  it("text typed while Load more runs shows a highlighted row that is listed at once", async () => {
+    paged = true;
+    select(80);
+    renderList();
+    await drawn(100);
+    await ticks();
+    userScroll(0);
+    gate = deferred<void>();
+    fireEvent.click(screen.getByRole("button", { name: /Load 100 more/ }));
+    await ticks();
+    type("keep");
+    await drawn(50);
+    expect(writes).toEqual([40 * ROW_PX - BOX_PX]);
+    expectInView("remote:80");
+  });
+
   it("an author picked while Load more runs still waits for its own rows", async () => {
     paged = true;
     renderList();
@@ -886,6 +959,194 @@ describe("a highlighted pull request in a folded part of the list", () => {
   });
 });
 
+it("a press that unfolds the group holding the highlighted row moves nothing", async () => {
+  prefs = { ...prefs, pulls: { ...prefs.pulls, groupByReview: true } };
+  select(150);
+  renderList();
+  await drawn(200);
+  const group = await screen.findByRole("button", { name: /^Not reviewed/ });
+  fireEvent.click(group);
+  await drawn(0);
+  type("keep");
+  await ticks();
+  expectTop();
+  writes = [];
+  await userEvent.setup().click(group);
+  await drawn(100);
+  await ticks();
+  expect(writes).toEqual([]);
+  expectTop();
+});
+
+describe("a filter change under Group by review", () => {
+  type ReviewState = Awaited<ReturnType<typeof forgePrReviewState>>;
+  // Rows 1 to 100 are reviewed and draw last, so row 10 moves from the top of the flat
+  // list to far down the grouped one.
+  const answer: ReviewState = {
+    entries: Object.fromEntries(
+      Array.from({ length: 100 }, (_, i) => [
+        1 + i,
+        {
+          lastReviewedAt: "2026-01-02T00:00:00Z",
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+      ]),
+    ),
+    truncated: false,
+  };
+  const grouped = () =>
+    waitFor(() => screen.getByRole("button", { name: /^Not reviewed/ }));
+  const flat = () =>
+    waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: /^Not reviewed/ }),
+      ).toBeNull(),
+    );
+  const pickAuthor = () =>
+    act(() => st().toggleListFilterValue(A, "prAuthors", "ann", true));
+  /** Row n highlighted in the grouped list, and the next map in hand. */
+  async function groupedDown(n: number) {
+    prefs = { ...prefs, pulls: { ...prefs.pulls, groupByReview: true } };
+    vi.mocked(forgePrReviewState).mockResolvedValue(answer);
+    const r = await scrolledDown(n);
+    await grouped();
+    const map = deferred<ReviewState>();
+    vi.mocked(forgePrReviewState).mockReturnValue(map.promise);
+    return { ...r, map };
+  }
+
+  it("goes to the top with its page, then shows the row once the groups are drawn", async () => {
+    const { map } = await groupedDown(10);
+    userScroll(1000);
+    added = 2;
+    await pickAuthor();
+    await drawn(202);
+    await flat();
+    await ticks();
+    expect(writes).toEqual([0]);
+    expectTop();
+    await act(async () => map.resolve(answer));
+    await grouped();
+    expect(scroller().scrollTop).toBeGreaterThan(1000);
+    expectInView("remote:10");
+  });
+
+  it("does the same after a wait offline", async () => {
+    const { map } = await groupedDown(10);
+    userScroll(DEEPEST);
+    act(() => onlineManager.setOnline(false));
+    await pickAuthor();
+    await ticks();
+    expectTop();
+    added = 2;
+    await act(async () => onlineManager.setOnline(true));
+    await drawn(202);
+    await ticks();
+    expectTop();
+    await act(async () => map.resolve(answer));
+    await grouped();
+    expectInView("remote:10");
+    expect(scroller().scrollTop).toBeGreaterThan(1000);
+  });
+
+  it("shows the row in the flat list when the map fails", async () => {
+    await groupedDown(150);
+    userScroll(0);
+    const map = failing<ReviewState>();
+    vi.mocked(forgePrReviewState).mockReturnValue(map.promise);
+    added = 2;
+    await pickAuthor();
+    await drawn(202);
+    await ticks();
+    expectTop();
+    await act(async () => map.fail({ kind: "network", message: "offline" }));
+    await ticks();
+    await flat();
+    expectInView("remote:150");
+  });
+
+  it("shows the row in the flat list when the map is parked offline", async () => {
+    await groupedDown(150);
+    userScroll(0);
+    // The page lands offline: only its map is parked.
+    gate = deferred<void>();
+    await pickAuthor();
+    await ticks();
+    act(() => onlineManager.setOnline(false));
+    await act(async () => gate?.resolve());
+    await screen.findByText(/offline/i);
+    await ticks();
+    await flat();
+    expectInView("remote:150");
+  });
+
+  it("shows the row in the commit that filters a grouped list by text", async () => {
+    await groupedDown(10);
+    type("keep");
+    await drawn(100);
+    expectInView("remote:10");
+    expect(writes).toHaveLength(1);
+    expect(writes).not.toContain(0);
+  });
+
+  it("leaves a user who scrolled before the map landed, back at the top included", async () => {
+    const { map } = await groupedDown(10);
+    userScroll(1000);
+    added = 2;
+    await pickAuthor();
+    await drawn(202);
+    await ticks();
+    userScroll(500);
+    userScroll(0);
+    await act(async () => map.resolve(answer));
+    await grouped();
+    await ticks();
+    expect(writes).toEqual([]);
+    expectTop();
+  });
+
+  it("shows the row in the flat list when Load more is parked offline", async () => {
+    paged = true;
+    prefs = { ...prefs, pulls: { ...prefs.pulls, groupByReview: true } };
+    vi.mocked(forgePrReviewState).mockResolvedValue(answer);
+    select(80);
+    renderList();
+    await drawn(100);
+    await ticks();
+    userScroll(0);
+    act(() => onlineManager.setOnline(false));
+    fireEvent.click(screen.getByRole("button", { name: /Load 100 more/ }));
+    await ticks();
+    type("keep");
+    await drawn(50);
+    await flat();
+    expect(writes).toEqual([40 * ROW_PX - BOX_PX]);
+    expectInView("remote:80");
+  });
+
+  it("shows the row once the groups of a page Load more was growing are drawn", async () => {
+    paged = true;
+    prefs = { ...prefs, pulls: { ...prefs.pulls, groupByReview: true } };
+    vi.mocked(forgePrReviewState).mockResolvedValue(answer);
+    select(10);
+    renderList();
+    await drawn(100);
+    await ticks();
+    userScroll(1000);
+    gate = deferred<void>();
+    fireEvent.click(screen.getByRole("button", { name: /Load 100 more/ }));
+    await ticks();
+    type("keep");
+    await drawn(50);
+    expectTop();
+    await act(async () => gate?.resolve());
+    await drawn(100);
+    await grouped();
+    expect(scroller().scrollTop).toBeGreaterThan(1000);
+    expectInView("remote:10");
+  });
+});
+
 describe("a return to the Pull requests list before its filter is known", () => {
   it("restores the offset, and a stored upstream choice that lands moves nothing", async () => {
     const lens = deferred<RemoteLens>();
@@ -977,6 +1238,247 @@ describe("a return to the Pull requests list while the forge status settles late
       for (const child of scroller().children) resize(child);
       expect(scroller().scrollTop).toBe(1500);
       expect(writes.filter((top) => top !== 1500)).toEqual([]);
+      expect(st().listScroll.pulls).toBe(1500);
+    },
+  );
+});
+
+describe("a filter in the Pull requests list while the forge status has no answer", () => {
+  /** 200 local rows, half of them `keep`, which show before the forge answers. */
+  const locals = () =>
+    vi
+      .mocked(listLocalPrs)
+      .mockResolvedValue(
+        Array.from({ length: 200 }, (_, i) =>
+          localPr(`l${i}`, { title: `${titleOf(i)} local` }),
+        ),
+      );
+  /** Types as the user does: the key press settles the visit. */
+  const typeByKey = (text: string) => {
+    fireEvent.keyDown(scroller(), { key: "k" });
+    type(text);
+  };
+
+  it("goes to the top while the first probe is out", async () => {
+    locals();
+    vi.mocked(forgeStatus).mockReturnValue(new Promise(() => undefined));
+    renderList();
+    await drawn(200);
+    await ticks();
+    userScroll(DEEPEST);
+    typeByKey("keep");
+    await drawn(100);
+    expectTop();
+  });
+
+  it("stays where the user scrolled when a second probe fails", async () => {
+    locals();
+    vi.mocked(forgeStatus).mockRejectedValue({
+      kind: "network",
+      message: "offline",
+    });
+    const { client } = renderList();
+    await drawn(200);
+    await ticks();
+    const probe = failing<ForgeStatus>();
+    vi.mocked(forgeStatus).mockReturnValue(probe.promise);
+    void act(
+      () =>
+        void client.refetchQueries({ queryKey: ["repo", A, "forge-status"] }),
+    );
+    await ticks();
+    typeByKey("keep");
+    await drawn(100);
+    userScroll(1200);
+    await act(async () => probe.fail({ kind: "network", message: "offline" }));
+    await ticks();
+    expect(writes).toEqual([]);
+    expect(scroller().scrollTop).toBe(1200);
+    expect(st().listScroll.pulls).toBe(1200);
+  });
+
+  it("shows a highlighted remote row that lands once the probe answers", async () => {
+    locals();
+    const probe = deferred<ForgeStatus>();
+    vi.mocked(forgeStatus).mockReturnValue(probe.promise);
+    gate = deferred<void>();
+    select(150);
+    renderList();
+    await drawn(200);
+    await ticks();
+    userScroll(DEEPEST);
+    typeByKey("keep");
+    await drawn(100);
+    expect(writes).toEqual([0]);
+    await act(async () => probe.resolve(STATUS));
+    await ticks();
+    expectTop();
+    await act(async () => gate?.resolve());
+    await drawn(200);
+    expectInView("remote:150");
+  });
+
+  it("shows a highlighted remote row that a later probe brings after one failed", async () => {
+    locals();
+    vi.mocked(forgeStatus).mockRejectedValue({
+      kind: "network",
+      message: "offline",
+    });
+    select(150);
+    const { client } = renderList();
+    await drawn(200);
+    await ticks();
+    userScroll(DEEPEST);
+    typeByKey("keep");
+    await drawn(100);
+    expectTop();
+    vi.mocked(forgeStatus).mockResolvedValue(STATUS);
+    await act(() =>
+      client.refetchQueries({ queryKey: ["repo", A, "forge-status"] }),
+    );
+    await drawn(200);
+    await ticks();
+    expectInView("remote:150");
+    expect(scroller().scrollTop).toBeGreaterThan(0);
+  });
+
+  it("stays on the row Tab went to when a highlighted one lands later", async () => {
+    locals();
+    const probe = deferred<ForgeStatus>();
+    vi.mocked(forgeStatus).mockReturnValue(probe.promise);
+    select(150);
+    renderList();
+    await drawn(200);
+    await ticks();
+    const user = userEvent.setup();
+    await user.type(screen.getByPlaceholderText(/^Search by title/), "keep");
+    await drawn(100);
+    expectTop();
+    writes = [];
+    for (let i = 0; i < 20; i++) {
+      if (document.activeElement?.matches("[data-row]")) break;
+      await user.tab();
+    }
+    expect(document.activeElement).toBe(rowsIn(scroller())[0]);
+    await act(async () => probe.resolve(STATUS));
+    await drawn(200);
+    await ticks();
+    expect(writes).toEqual([]);
+    expectTop();
+  });
+
+  /** The state tab picked with its first page failed, and the list at the top. */
+  async function pageFailed(rows = MERGED_ROWS) {
+    const r = await scrolledDown(150);
+    const real = vi.mocked(forgePrListPage).getMockImplementation();
+    vi.mocked(forgePrListPage).mockRejectedValue({
+      kind: "network",
+      message: "offline",
+    });
+    await run("pr-state-merged");
+    await ticks();
+    expect(rowsIn(scroller())).toEqual([]);
+    expectTop();
+    writes = [];
+    if (real) vi.mocked(forgePrListPage).mockImplementation(real);
+    return {
+      /** The read the app makes by itself. */
+      reread: async () => {
+        await act(() =>
+          r.client.refetchQueries({ queryKey: ["repo", A], type: "active" }),
+        );
+        await drawn(rows);
+        await ticks();
+      },
+    };
+  }
+
+  it("shows the highlighted row once a page that failed is read again", async () => {
+    const { reread } = await pageFailed();
+    await reread();
+    expectInView("remote:150");
+    expect(writes).toHaveLength(1);
+  });
+
+  it("stays at the top when the user pressed in the list meanwhile", async () => {
+    const { reread } = await pageFailed();
+    await userEvent.setup().click(scroller());
+    await reread();
+    expect(writes).toEqual([]);
+    expectTop();
+  });
+
+  it("follows the late row of text typed key by key", async () => {
+    const { reread } = await pageFailed(MERGED_ROWS / 2);
+    await userEvent
+      .setup()
+      .type(screen.getByPlaceholderText(/^Search by title/), "keep");
+    await reread();
+    expectInView("remote:150");
+    expect(scroller().scrollTop).toBeGreaterThan(0);
+  });
+
+  it("follows the late row of a state tab pressed", async () => {
+    const probe = deferred<ForgeStatus>();
+    vi.mocked(forgeStatus).mockReturnValue(probe.promise);
+    select(150);
+    renderList();
+    await ticks();
+    await userEvent
+      .setup()
+      .click(screen.getByRole("button", { name: "Merged" }));
+    await ticks();
+    expectTop();
+    await act(async () => probe.resolve(STATUS));
+    await drawn(MERGED_ROWS);
+    await ticks();
+    expectInView("remote:150");
+    expect(scroller().scrollTop).toBeGreaterThan(0);
+  });
+
+  it("shows the highlighted row of a state tab picked before the probe answered", async () => {
+    const probe = deferred<ForgeStatus>();
+    vi.mocked(forgeStatus).mockReturnValue(probe.promise);
+    select(150);
+    renderList();
+    await ticks();
+    fireEvent.keyDown(scroller(), { key: "ArrowDown" });
+    await run("pr-state-merged");
+    await act(async () => probe.resolve(STATUS));
+    await drawn(MERGED_ROWS);
+    await ticks();
+    expectInView("remote:150");
+  });
+
+  it.each(["answers late", "fails, then answers"])(
+    "restores a return's offset when the probe %s",
+    async (how) => {
+      locals();
+      const probe = failing<ForgeStatus>();
+      const answer = deferred<ForgeStatus>();
+      const fails = how !== "answers late";
+      vi.mocked(forgeStatus).mockReturnValue(
+        fails ? probe.promise : answer.promise,
+      );
+      useUiStore.setState({ listScroll: { pulls: 1500 } });
+      const { client } = renderList();
+      await drawn(200);
+      await ticks();
+      expect(st().listScroll.pulls).toBe(1500);
+      if (fails) {
+        await act(async () =>
+          probe.fail({ kind: "network", message: "offline" }),
+        );
+        await ticks();
+        expect(st().listScroll.pulls).toBe(1500);
+        vi.mocked(forgeStatus).mockResolvedValue(STATUS);
+        await act(() =>
+          client.refetchQueries({ queryKey: ["repo", A, "forge-status"] }),
+        );
+      } else await act(async () => answer.resolve(STATUS));
+      await drawn(400);
+      await ticks();
+      expect(writes).toEqual([1500]);
       expect(st().listScroll.pulls).toBe(1500);
     },
   );

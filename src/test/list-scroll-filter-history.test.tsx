@@ -7,7 +7,10 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { EditDatesDialog } from "@/features/history/EditDatesDialog";
 import { HistoryPanel } from "@/features/history/HistoryPanel";
 import { TabPanel } from "@/features/repository/TabPanel";
 import {
@@ -36,6 +39,14 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitStatus: vi.fn(),
   gitOpState: vi.fn(),
   gitFindCommitsByPrefix: vi.fn(),
+}));
+// The props the panel gives its Edit dates dialog, in place of the dialog.
+let dates: ComponentProps<typeof EditDatesDialog> | null = null;
+vi.mock("@/features/history/EditDatesDialog", () => ({
+  EditDatesDialog: (props: ComponentProps<typeof EditDatesDialog>) => {
+    dates = props;
+    return null;
+  },
 }));
 // Both folders have a tab, so the store's own landings save and restore their places.
 vi.mock("@/lib/repo-tabs/store", async (importOriginal) => {
@@ -286,6 +297,20 @@ const press = (name: RegExp) =>
   fireEvent.click(screen.getByRole("button", { name }));
 const searchAll = () => press(/^Search all history/);
 const select = (hash: string) => act(() => st().selectCommit(hash));
+function clickRow(hash: string) {
+  const el = row(hash);
+  if (!el) throw new Error(`${hash} is not drawn`);
+  fireEvent.click(el);
+}
+/** Adds a commit to the picked ones, or drops it: a click with Ctrl held. */
+async function addPick(hash: string) {
+  const el = row(hash);
+  if (!el) throw new Error(`${hash} is not drawn`);
+  const user = userEvent.setup();
+  await user.keyboard("{Control>}");
+  await user.click(el);
+  await user.keyboard("{/Control}");
+}
 const seed = (listFilters: Partial<ListFilters>, offset: number) =>
   useUiStore.setState((s) => ({
     listFilters: { ...s.listFilters, ...listFilters },
@@ -346,6 +371,38 @@ describe("filtering the loaded commits", () => {
     expect(port().scrollTop).toBe(footOf(75));
   });
 
+  it("keeps the one highlighted commit in view after another was picked and dropped", async () => {
+    await scrolledTo(300);
+    clickRow(hashOf(10));
+    await addPick(hashOf(12));
+    await addPick(hashOf(12));
+    // The diff still shows the dropped commit.
+    expect(st().selectedCommitHash).toBe(hashOf(12));
+    expect(row(hashOf(10))).toHaveClass("bg-accent");
+    expect(row(hashOf(12))).not.toHaveClass("bg-accent");
+    await rest();
+    userScroll(6000);
+    await rest();
+    type("keep");
+    await rest();
+    // Of the filtered rows, commit 10 is the 6th and commit 12 the 7th.
+    expectAt(5 * ROW);
+    expect(row(hashOf(10))).toHaveClass("bg-accent");
+  });
+
+  it("shows a picked commit the filter keeps when it hides the last one picked", async () => {
+    await scrolledTo(300);
+    clickRow(hashOf(10));
+    await addPick(hashOf(13));
+    await rest();
+    userScroll(6000);
+    await rest();
+    type("keep");
+    await rest();
+    expectAt(5 * ROW);
+    expect(row(hashOf(10))).toHaveClass("bg-accent");
+  });
+
   it("shows the top when it hides the selected commit", async () => {
     await scrolledTo(6000, hashOf(151));
     type("keep");
@@ -376,6 +433,105 @@ describe("filtering the loaded commits", () => {
     await expectUnmoved(1000);
     type("KEEP ");
     await expectUnmoved(1000);
+  });
+});
+
+describe("a commit set from outside the panel", () => {
+  const highlighted = (i: number) =>
+    row(hashOf(i))?.classList.contains("bg-accent");
+  const open = (i: number) => act(() => st().openCommit(hashOf(i)));
+
+  it("is highlighted in place of a commit clicked before, and a filter goes to it", async () => {
+    await scrolledTo(300);
+    clickRow(hashOf(10));
+    open(150);
+    await rest();
+    expect(highlighted(150)).toBe(true);
+    userScroll(300);
+    await rest();
+    expect(highlighted(10)).toBe(false);
+    type("keep");
+    await expectInView(hashOf(150));
+    expect(port().scrollTop).toBe(footOf(75));
+  });
+
+  it("is highlighted when it was picked and dropped before", async () => {
+    await scrolledTo(300);
+    clickRow(hashOf(10));
+    await addPick(hashOf(12));
+    await addPick(hashOf(12));
+    expect(highlighted(12)).toBe(false);
+    open(12);
+    await rest();
+    expect(highlighted(12)).toBe(true);
+    expect(highlighted(10)).toBe(false);
+  });
+
+  it("keeps the picks that hold it", async () => {
+    await scrolledTo(300);
+    clickRow(hashOf(10));
+    await addPick(hashOf(12));
+    open(10);
+    await rest();
+    expect([highlighted(10), highlighted(12)]).toEqual([true, true]);
+  });
+
+  it("isn't what a commit dropped from the picks is: the others stay", async () => {
+    await scrolledTo(300);
+    clickRow(hashOf(10));
+    await addPick(hashOf(12));
+    await addPick(hashOf(14));
+    await addPick(hashOf(12));
+    expect(st().selectedCommitHash).toBe(hashOf(12));
+    expect([10, 12, 14].map(highlighted)).toEqual([true, false, true]);
+  });
+
+  it("is the one Back and Forward land on", async () => {
+    await scrolledTo(300);
+    clickRow(hashOf(10));
+    open(14);
+    await rest();
+    clickRow(hashOf(16));
+    act(() => st().goBack());
+    await rest();
+    expect(st().selectedCommitHash).toBe(hashOf(10));
+    expect([10, 14, 16].map(highlighted)).toEqual([true, false, false]);
+    act(() => st().goForward());
+    await rest();
+    expect(st().selectedCommitHash).toBe(hashOf(16));
+    expect([10, 14, 16].map(highlighted)).toEqual([false, false, true]);
+  });
+});
+
+describe("a rewrite that moves the selected commit to a new id", () => {
+  const NEW = fullHash("d00d");
+  /** Rewrites commit `i` as Edit dates in the panel does, then reads the log again. */
+  async function rewrite(client: QueryClient, i: number) {
+    log = (repo) =>
+      history(repo).map((c, at) => (at === i ? { ...c, hash: NEW } : c));
+    act(() => {
+      st().landSelectedCommit(NEW);
+      dates?.onDatesChanged?.(hashOf(i), NEW, true);
+    });
+    await act(() => client.refetchQueries());
+    await rest();
+  }
+
+  it("keeps the row highlighted", async () => {
+    const client = await scrolledTo(300);
+    clickRow(hashOf(10));
+    await rewrite(client, 10);
+    expect(row(NEW)).toHaveClass("bg-accent");
+  });
+
+  it("leaves another commit's highlight where it is", async () => {
+    const client = await scrolledTo(300);
+    clickRow(hashOf(10));
+    await addPick(hashOf(12));
+    await addPick(hashOf(12));
+    await rewrite(client, 12);
+    expect(row(hashOf(10))).toHaveClass("bg-accent");
+    expect(row(NEW)).not.toHaveClass("bg-accent");
   });
 });
 

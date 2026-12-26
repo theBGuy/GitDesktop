@@ -2310,13 +2310,6 @@ export function FindingsPanel({
   const scrollFilter = {
     key: query,
     drawn: true,
-    // Not `scrollReady`: one section on its error arm keeps that false for good. A
-    // disabled read is pending too, but idle.
-    more:
-      forge.isPending ||
-      [alerts, codeScanning, secrets, advisories, gl, bb].some(
-        (read) => read.isPending && read.fetchStatus !== "idle",
-      ),
     reveal: () => {
       const viewport = scrollAreaViewport(scrollRoot.current);
       if (selectedRowId === null) return false;

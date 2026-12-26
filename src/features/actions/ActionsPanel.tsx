@@ -274,8 +274,8 @@ export function ActionsPanel({
   const chipRowRef = useRef<HTMLDivElement | null>(null);
   const scrollRoot = useRef<HTMLDivElement | null>(null);
   const runsRef = useRef<HTMLDivElement | null>(null);
-  // The last pick in the Workflows section, until its move is made: the stored facets it
-  // left, and the text filter it was made under.
+  // The last pick in the Workflows section, while the visit, the stored facets it left
+  // and the text filter it was made under all stand.
   const sectionPick = useRef<{
     visit: string;
     facets: Facets;
@@ -426,7 +426,7 @@ export function ActionsPanel({
         : withoutFacet(f, "workflow"),
     );
     // An equal write keeps the stored object. A pick that changes nothing moves
-    // nothing, so a later filter's move would spend it.
+    // nothing, so it must not hold a later filter's move at the top.
     const after = stored();
     if (after !== before)
       sectionPick.current = { visit: visitKey, facets: after, query };
@@ -537,29 +537,33 @@ export function ActionsPanel({
   // This branch before the branch read lands: its filters move when the read
   // does, which is not the user's change.
   const branchPending = branchPressed && status.isPending;
+  // These filters' runs are still to come: any run on screen is the previous filters'.
+  const runsComing = ghReady && (runs.isPending || runs.isPlaceholderData);
+  // Ahead of `useListScroll`, whose `reveal` reads it. Dropped at the first difference,
+  // so text typed and deleted again doesn't bring the pick back.
+  useLayoutEffect(() => {
+    const picked = sectionPick.current;
+    if (
+      picked !== null &&
+      (picked.visit !== visitKey ||
+        picked.facets !== facets ||
+        picked.query !== query)
+    )
+      sectionPick.current = null;
+  });
   const scrollFilter = branchPending
     ? undefined
     : {
         key: JSON.stringify([filtersKey, query]),
-        // A first read holds the move too: with no `more`, `reveal` runs once per
-        // move, which spending a section pick rests on. A parked read holds nothing.
-        drawn:
-          !ghReady ||
-          runs.isPaused ||
-          (!runs.isPending && !runs.isPlaceholderData),
+        // A first read holds the move too, so the list moves once, over its own runs. A
+        // parked read holds nothing.
+        drawn: !runsComing || runs.isPaused,
         reveal: () => {
-          const picked = sectionPick.current;
-          sectionPick.current = null;
           // The section heads this scroller, so showing a run far down would scroll the
-          // pressed workflow from under the pointer. A filter changed since has no such
-          // press.
-          if (
-            picked?.visit === visitKey &&
-            picked.facets === facets &&
-            picked.query === query
-          )
-            return false;
-          if (selectedRunId === null) return false;
+          // pressed workflow from under the pointer, however late the run lands.
+          if (sectionPick.current !== null) return false;
+          // Among another filter's runs it is about to move: no target.
+          if (runsComing || selectedRunId === null) return false;
           return revealRow(
             scrollAreaViewport(scrollRoot.current),
             runsRef.current?.querySelector(`[data-row="${selectedRunId}"]`),

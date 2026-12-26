@@ -71,6 +71,8 @@ const st = () => useUiStore.getState();
 
 /** A refresh puts this many new even runs ahead of the first ones. */
 let added = 0;
+/** A refresh finds this run renamed to `keep`. */
+let renamed: number | null = null;
 /** Whether another page follows the first. */
 let hasMore = false;
 
@@ -104,7 +106,7 @@ const run = (n: number) =>
   ({
     id: n,
     number: n,
-    displayTitle: `${n % 2 === 0 ? "keep" : "drop"}-${n}`,
+    displayTitle: `${n % 2 === 0 || n === renamed ? "keep" : "drop"}-${n}`,
     status: "completed",
     conclusion: "success",
     workflowName: "CI",
@@ -300,7 +302,11 @@ function renderList() {
   });
   function Live() {
     const repo = useUiStore((s) => s.repoPath) ?? "";
-    return <ActionsPanel repoPath={repo} active />;
+    return (
+      <div data-repo-sidebar="">
+        <ActionsPanel repoPath={repo} active />
+      </div>
+    );
   }
   // createElement, since the lone-activity-boundary guard targets JSX tab panels.
   const tree = (mode: "visible" | "hidden") => (
@@ -334,6 +340,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   __resetListScrollForTests();
   added = 0;
+  renamed = null;
   hasMore = false;
   gate = null;
   writes = [];
@@ -354,6 +361,13 @@ beforeEach(() => {
         return pageOf(a.repoPath, a.page, a.filters ?? {});
       case "gh_workflow_list":
         return [workflow(7, "CI"), workflow(8, "Lint")];
+      // What the arm of a failed forge probe asks.
+      case "path_is_dir":
+        return true;
+      case "git_remotes":
+        return ["origin"];
+      case "forge_session_health":
+        return null;
       default:
         unmockedCommands.push(cmd);
         throw new Error(`unmocked command: ${cmd}`);
@@ -417,6 +431,50 @@ describe("a text change in the Actions list", () => {
     await release();
     await drawn(200);
     expect(writes).toEqual([0]);
+  });
+});
+
+describe("the Actions list at the top of a filter that hides the highlighted run", () => {
+  it("moves nothing for a right-click on a run its end cuts off", async () => {
+    await scrolledDown(151);
+    type("keep");
+    await drawn(100);
+    expectTop();
+    writes = [];
+    const cut = rowsIn(scroller()).find((el) => {
+      const { top, bottom } = el.getBoundingClientRect();
+      return top < BOX_TOP + BOX_PX && bottom > BOX_TOP + BOX_PX;
+    });
+    if (!cut) throw new Error("no run is cut off");
+    await userEvent.setup().pointer({ keys: "[MouseRight]", target: cut });
+    await ticks();
+    expect(String(st().selectedRunId)).toBe(cut.getAttribute("data-row"));
+    expect(writes).toEqual([]);
+    expectTop();
+  });
+
+  it.each([
+    [9_000, "shows it", true],
+    [11_000, "moves nothing", false],
+  ])("%i ms later, when a refresh makes it match, %s", async (ms, _, shown) => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const { client } = await scrolledDown(151);
+      type("keep");
+      await drawn(100);
+      expectTop();
+      writes = [];
+      renamed = 151;
+      vi.advanceTimersByTime(ms);
+      await act(() => client.invalidateQueries({ queryKey: ["repo", A] }));
+      await drawn(101);
+      await ticks();
+      if (shown) expectInView(151);
+      else expectTop();
+      expect(writes).toHaveLength(shown ? 1 : 0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -513,6 +571,24 @@ describe("a facet change in the Actions list", () => {
     expectTop();
   });
 
+  // `failure` keeps the even runs: 150 lands with them, 151 doesn't.
+  it.each([
+    ["shows the highlighted run", 150],
+    ["stays at the top without the highlighted run", 151],
+  ])("goes to the top offline, then once back online %s", async (_, n) => {
+    await scrolledDown(n);
+    act(() => onlineManager.setOnline(false));
+    setFacets({ status: "failure" });
+    await ticks();
+    await drawn(200);
+    expectTop();
+    await act(async () => onlineManager.setOnline(true));
+    await drawn(100);
+    await ticks();
+    if (n === 150) expectInView(n);
+    else expectTop();
+  });
+
   it("ends a restore still pending when the filters are cleared", async () => {
     const resize = stubResizeObserver();
     useUiStore.setState({
@@ -539,7 +615,110 @@ describe("a facet change in the Actions list", () => {
   });
 });
 
+describe("text typed in the Actions list before the forge answered", () => {
+  const typeByKey = (text: string) => {
+    fireEvent.keyDown(scroller(), { key: "k" });
+    type(text);
+  };
+
+  it("shows the highlighted run once the first probe answers", async () => {
+    const probe = deferred<ForgeStatus>();
+    vi.mocked(forgeStatus).mockReturnValue(probe.promise);
+    select(150);
+    renderList();
+    await ticks();
+    typeByKey("keep");
+    await ticks();
+    expectTop();
+    await act(async () => probe.resolve(STATUS));
+    await drawn(100);
+    await ticks();
+    expect(scroller().scrollTop).toBeGreaterThan(0);
+    expectInView(150);
+  });
+
+  it("shows the highlighted run once a later probe answers after one failed", async () => {
+    vi.mocked(forgeStatus).mockRejectedValue({
+      kind: "network",
+      message: "offline",
+    });
+    select(150);
+    const { client } = renderList();
+    await ticks();
+    typeByKey("keep");
+    await ticks();
+    expectTop();
+    vi.mocked(forgeStatus).mockResolvedValue(STATUS);
+    await act(() =>
+      client.refetchQueries({ queryKey: ["repo", A, "forge-status"] }),
+    );
+    await drawn(100);
+    await ticks();
+    expect(scroller().scrollTop).toBeGreaterThan(0);
+    expectInView(150);
+  });
+});
+
 describe("a workflow picked for the Actions list", () => {
+  it("in the section stays at the top however often its runs change", async () => {
+    const { client } = await scrolledDown(150);
+    const row = scroller().querySelector('[data-row="wf-7"]');
+    if (!row) throw new Error("no workflow row");
+    await userEvent.setup().click(row);
+    await drawn(100);
+    expectTop();
+    for (const n of [5, 10, 15]) {
+      added = n;
+      await act(() => client.invalidateQueries({ queryKey: ["repo", A] }));
+      await drawn(100 + n);
+    }
+    expect(writes).toEqual([0]);
+    expectTop();
+  });
+
+  // The panel is hidden over the other repository, and the return restores this one's own
+  // facets and text, so only the visit tells that the press is long past.
+  it("in the section is over after a visit to another repository", async () => {
+    setFacets({ branch: { current: true } });
+    select(150);
+    const { client, hide, show } = renderList();
+    await allDrawn(100);
+    pickInSection("wf-7");
+    await ticks();
+    expectTop();
+    hide();
+    act(() => st().openRepo({ root: B, name: B }));
+    act(() => st().openRepo({ root: A, name: A }));
+    show();
+    await drawn(100);
+    await ticks();
+    expectTop();
+    // A checkout changes what This branch filters by, with the same facets stored.
+    vi.mocked(gitStatus).mockResolvedValue({
+      branch: { name: "dev" },
+      entries: [],
+    } as unknown as RepoStatus);
+    await act(() =>
+      client.invalidateQueries({ queryKey: ["repo", A, "status"] }),
+    );
+    await ticks();
+    await drawn(100);
+    expect(scroller().scrollTop).toBeGreaterThan(0);
+    expectInView(150);
+  });
+
+  it("in the section is over once text was typed, even if it is deleted again", async () => {
+    await scrolledDown(150);
+    hold();
+    pickInSection("wf-7");
+    type("x");
+    type("");
+    await release();
+    await drawn(100);
+    await ticks();
+    expectInView(150);
+  });
+
   it("in the Workflows section goes to the top once its runs land", async () => {
     await scrolledDown(150);
     hold();
@@ -551,7 +730,26 @@ describe("a workflow picked for the Actions list", () => {
     expectTop();
     expect(writes).toEqual([0]);
 
-    // The pick is spent: the next filter follows the rule for every other one.
+    // The pick is over: the next filter follows the rule for every other one.
+    type("kee");
+    expectInView(150);
+  });
+
+  it("in the section offline stays at the top once its runs land", async () => {
+    await scrolledDown(150);
+    act(() => onlineManager.setOnline(false));
+    pickInSection("wf-7");
+    await ticks();
+    await drawn(200);
+    expectTop();
+    writes = [];
+    await act(async () => onlineManager.setOnline(true));
+    await drawn(100);
+    await ticks();
+    expect(writes).toEqual([]);
+    expectTop();
+
+    // The pick is over: the next filter follows the rule for every other one.
     type("kee");
     expectInView(150);
   });

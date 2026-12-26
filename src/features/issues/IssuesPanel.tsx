@@ -168,8 +168,8 @@ export function IssuesPanel({
     lens,
     gate: lensGate,
     settled: lensSettled,
-    answered: lensAnswered,
     storedLens,
+    storedLensRead,
   } = useLensState(repoPath);
   const setLens = useSetRepoLens(repoPath);
   const upstreamSlug = useRemoteSlug(repoPath, "upstream", lens === "upstream");
@@ -725,11 +725,11 @@ export function IssuesPanel({
     settled: alignScrollSettled,
   });
 
-  // Unnamed until the lens and the saved prefs are known: either landing late would
-  // read as the user's change and replace the visit's restore with a move. `answered`,
-  // since `settled` drops on every background refetch.
+  // Unnamed until the stored lens and the saved prefs are read: either landing late
+  // would read as the user's change and replace the visit's restore with a move. Never
+  // the forge status, which goes pending again on every re-probe after a failure.
   const scrollFilter =
-    lensAnswered && listFilter.prefsReady
+    storedLensRead && listFilter.prefsReady
       ? {
           // Stored choices only: the forge status gates the effective ones, so one that
           // settles late would move the list with no action of the user's.
@@ -748,13 +748,16 @@ export function IssuesPanel({
             parkedUnlessPermanent(issueList) ||
             loadMore.growing ||
             !issueList.isPlaceholderData,
-          // Jira is a separate host drawn last, so its read never holds the move.
-          more:
-            (!remoteCollapsed &&
-              ghReady &&
-              (issueList.isPending || issueList.isPlaceholderData)) ||
-            (link !== null && jiraIssues.isPending),
-          row: selectedRowKey,
+          // No target while about to move: a remote row among another filter's rows, a
+          // Jira row while the remote page above it is still to land.
+          row:
+            (selectedIssue?.kind === "remote" &&
+              issueList.isPlaceholderData &&
+              !loadMore.growing) ||
+            (selectedIssue?.kind === "jira" &&
+              (remoteFirstLoad || (!remoteCollapsed && gh.isPending)))
+              ? null
+              : selectedRowKey,
         }
       : undefined;
 

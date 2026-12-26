@@ -717,6 +717,23 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     setMenuTarget(null);
   });
 
+  // The picks yield to a commit set from outside (Blame, Back, Forward), or the diff
+  // would show one commit and the list highlight another. `followed` is the store's
+  // commit as the panel last knew it: a handler that picks around its own sets it.
+  const [followed, setFollowed] = useState(selectedCommitHash);
+  const openedHash = useUiStore((s) => s.pendingCommitReveal);
+  if (followed !== selectedCommitHash) setFollowed(selectedCommitHash);
+  if (
+    // An explicit open counts for the commit the store already held, too.
+    (followed !== selectedCommitHash || openedHash !== null) &&
+    selectedCommitHash !== null &&
+    !selected.has(selectedCommitHash) &&
+    (selected.size > 0 || anchorHash !== null)
+  ) {
+    setSelected(new Set());
+    setAnchorHash(null);
+  }
+
   const searchActive = searchMode && filterText.trim().length > 0;
   // The commit detail's Edit dates holds on what this panel offers: no single
   // commit while several are selected or Search all history is searching, with
@@ -1730,6 +1747,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       }
       setSelected(next);
       setAnchorHash(hash);
+      setFollowed(hash);
     } else {
       setSelected(new Set([hash]));
       setAnchorHash(hash);
@@ -2586,6 +2604,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
             return next;
           });
           setAnchorHash((a) => (a === oldHash ? null : a));
+          setFollowed(useUiStore.getState().selectedCommitHash);
         }}
       />
 
@@ -2758,12 +2777,20 @@ function CommitList({
       s.pendingCommitReveal !== null &&
       s.pendingCommitReveal === selectedCommitHash,
   );
-  // `reveal` goes through the virtualizer, since the row may have no DOM node.
+  // The picked commits, or the store's commit while none is picked.
+  const isHighlighted = (hash: string) =>
+    selected.size === 0 ? hash === selectedCommitHash : selected.has(hash);
+  // `reveal` goes through the virtualizer, since the row may have no DOM node. The
+  // store's commit leads: it is the one the diff shows.
   const filterScroll = {
     key: filterKey,
     drawn: filterDrawn,
     reveal: () => {
-      const index = commits.findIndex((c) => c.hash === selectedCommitHash);
+      const shown = commits.findIndex(
+        (c) => c.hash === selectedCommitHash && isHighlighted(c.hash),
+      );
+      const index =
+        shown >= 0 ? shown : commits.findIndex((c) => isHighlighted(c.hash));
       if (index < 0) return false;
       virtualizer.scrollToIndex(index, { align: "auto" });
       return true;
@@ -2846,8 +2873,7 @@ function CommitList({
             data-hash={commit.hash}
             className={cn(
               "absolute top-0 left-0 flex w-full items-start gap-2 border-b px-3 py-2 text-left",
-              selected.has(commit.hash) ||
-                (selected.size === 0 && selectedCommitHash === commit.hash)
+              isHighlighted(commit.hash)
                 ? "bg-accent text-accent-foreground"
                 : "hover:bg-muted/60",
             )}

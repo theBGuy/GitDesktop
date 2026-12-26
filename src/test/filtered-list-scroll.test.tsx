@@ -24,6 +24,7 @@ import {
   readRepoAiIgnore,
 } from "@/lib/git/api";
 import type { DependencyPackage, ForgeRepo, MyWorkItem } from "@/lib/git/types";
+import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
@@ -551,6 +552,79 @@ describe("My work's other filters", () => {
     await press(control());
     expect(scroller().scrollTop).toBe(0);
     expect(inView(0)).toBe(true);
+  });
+});
+
+describe("My work's source chips", () => {
+  const forges = () => within(screen.getByRole("group", { name: "Forges" }));
+  const github = () => forges().getByRole("button", { name: /^GitHub/ });
+  const EVEN = labels().filter((i) => i % 2 === 0);
+  /** 200 GitHub rows and one GitLab row. */
+  async function drawMixed() {
+    rowHeight = 33;
+    h.work = [...EVEN, 1].map(work);
+    const again = await draw(newClient(), () => <MyWorkScreen />);
+    return async (rows: number[]) => {
+      h.work = rows.map(work);
+      again();
+      await settle();
+    };
+  }
+
+  it("move nothing when a refresh drops the other source's last row", async () => {
+    const refresh = await drawMixed();
+    await press(github());
+    await scrollDeep();
+    await refresh(EVEN);
+    // The chips went with the second source.
+    expect(screen.queryByRole("group", { name: "Forges" })).toBeNull();
+    expect(writes).toEqual([]);
+    expect(scroller().scrollTop).toBe(DEEP);
+  });
+
+  it("move the list on a second press after a refresh released the first", async () => {
+    const refresh = await drawMixed();
+    await press(github());
+    await refresh(EVEN);
+    await refresh([...EVEN, 1]);
+    expect(github()).toHaveAttribute("aria-pressed", "false");
+    await scrollDeep();
+    await press(github());
+    expect(scroller().scrollTop).toBe(0);
+    expect(inView(0)).toBe(true);
+  });
+
+  it("move the list when Clear filters releases them", async () => {
+    await drawMixed();
+    await press(github());
+    await scrollDeep();
+    act(() => {
+      expect(dispatchAction("my-work-clear-filters")).toBe(true);
+    });
+    await settle();
+    expect(github()).toHaveAttribute("aria-pressed", "false");
+    expect(scroller().scrollTop).toBe(0);
+  });
+
+  it("leave the list alone when a refresh drops the last pull request under a review pick", async () => {
+    rowHeight = 33;
+    const issues = labels().map((i) => ({ ...work(i), isPullRequest: false }));
+    const pull = { ...work(0), url: "https://github.com/acme/app/9999" };
+    h.work = [...issues, pull];
+    const again = await draw(newClient(), () => <MyWorkScreen />);
+    await press(
+      within(screen.getByRole("tablist", { name: "Review" })).getByRole("tab", {
+        name: /^To review/,
+      }),
+    );
+    await press(screen.getByRole("tab", { name: /^Issues/ }));
+    await scrollDeep();
+    h.work = issues;
+    again();
+    await settle();
+    expect(screen.queryByRole("tablist", { name: "Review" })).toBeNull();
+    expect(writes).toEqual([]);
+    expect(scroller().scrollTop).toBe(DEEP);
   });
 });
 

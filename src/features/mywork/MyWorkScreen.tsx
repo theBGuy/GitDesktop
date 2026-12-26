@@ -694,6 +694,9 @@ export function MyWorkScreen() {
   // The forge pick (source keys) and the review pick. Component state, so both
   // reset each time My work opens.
   const [sourcePick, setSourcePick] = useState<string[]>([]);
+  // Counts the user's own source picks, which move the list; a release by the rows
+  // doesn't, and no value tells a source pressed again from one never released.
+  const [sourcePresses, setSourcePresses] = useState(0);
   const [reviewPick, setReviewPick] = useState<MyWorkReviewPick>("any");
   // The pull request whose "Clone to review" dialog is open, or null. The last
   // one offered is kept so the dialog's copy holds through its exit animation.
@@ -956,11 +959,16 @@ export function MyWorkScreen() {
     if (sourcePickDropped) releaseDroppedSources();
   }, [sourcePickDropped]);
 
+  function pickSources(next: string[]) {
+    setSourcePick(next);
+    setSourcePresses((n) => n + 1);
+  }
+
   // Clears what the filtered-empty line names; the kind tab is the slice, not a
   // filter, so it stays, and a pick that isn't in effect (held on Issues, or
   // with no pull request listed) waits for the rows it applies to.
   function clearFilters() {
-    setSourcePick([]);
+    pickSources([]);
     if (reviewInEffect) setReviewPick("any");
     setFilter("");
   }
@@ -1505,7 +1513,7 @@ export function MyWorkScreen() {
               multiple
               spacing={1}
               value={effectiveSources}
-              onValueChange={(next) => setSourcePick(next as string[])}
+              onValueChange={(next) => pickSources(next as string[])}
               className="flex-wrap"
               {...focusMark(chipsFocusRef)}
             >
@@ -1615,8 +1623,8 @@ export function MyWorkScreen() {
         filter={JSON.stringify([
           tab,
           query.toLowerCase(),
-          effectiveSources,
-          effectiveReview,
+          sourcePresses,
+          reviewPick,
         ])}
         reviewPickHeld={reviewPickHeld}
         activeIndex={activeIndex}
@@ -1717,7 +1725,8 @@ function MyWorkBody({
   allSettled: boolean;
   items: MyWorkItem[];
   visible: MyWorkItem[];
-  /** Everything `visible` is narrowed by, as one string. */
+  /** Every filter the user set, as one string. A refresh that changes what applies
+   *  leaves it alone. */
   filter: string;
   /** A review pick matched nothing yet while a running review read could
    *  still supply a match, so no filtered-empty claim may render. */
@@ -1849,7 +1858,7 @@ function MyWorkList({
   upstreamOf,
 }: {
   items: MyWorkItem[];
-  /** Everything `items` is narrowed by, as one string. */
+  /** Every filter the user set, as one string. */
   filter: string;
   activeIndex: number;
   recents: readonly RecentRepo[];

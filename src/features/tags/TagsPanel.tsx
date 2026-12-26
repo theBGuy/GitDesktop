@@ -160,12 +160,6 @@ export function TagsPanel({ repoPath }: { repoPath: string }) {
   const scrollFilter = {
     key: query,
     drawn: true,
-    // Draft releases are rows too, and can land after the tags, once the forge status
-    // enables their read. A disabled read is pending as well, but idle.
-    more:
-      gh.isPending ||
-      tagList.isPending ||
-      (releaseList.isPending && releaseList.fetchStatus !== "idle"),
     reveal: () => {
       const viewport = scrollAreaViewport(scrollRoot.current);
       if (selectedTag === null) return false;

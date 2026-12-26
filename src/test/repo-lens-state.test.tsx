@@ -60,6 +60,17 @@ describe("useLensState", () => {
     const { result } = renderLensState(() => undefined);
     expect(result.current.answered).toBe(false);
     expect(result.current.settled).toBe(false);
+    expect(result.current.storedLensRead).toBe(false);
     expect(vi.mocked(loadRepoLens)).toHaveBeenCalled();
+  });
+
+  it("has read the stored lens while the forge status and the remotes are out", () => {
+    const { result } = renderLensState((client) => {
+      client.setQueryData(lensKey(REPO), "upstream");
+    });
+    expect(result.current.storedLensRead).toBe(true);
+    expect(result.current.storedLens).toBe("upstream");
+    expect(result.current.answered).toBe(false);
+    expect(result.current.lens).toBe("origin");
   });
 });

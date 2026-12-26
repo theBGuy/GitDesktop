@@ -605,14 +605,32 @@ describe("a category picked in the Discussions list", () => {
   });
 });
 
-it("a text filter in the Discussions list moves it while a bigger page loads", async () => {
-  // The first page fills its limit of 100, so Load more shows.
-  vi.mocked(ghDiscussionList).mockImplementation(
-    async (_repo, _category, limit) => {
+/** The first page fills its limit of 100, so Load more shows. */
+const pageDiscussions = () =>
+  vi
+    .mocked(ghDiscussionList)
+    .mockImplementation(async (_repo, _category, limit) => {
       await gate?.promise;
       return numbersOf(A).slice(0, limit).map(discussion);
-    },
-  );
+    });
+
+it("a text filter in the Discussions list shows a highlighted row that is listed while a bigger page loads", async () => {
+  pageDiscussions();
+  DISCUSSIONS.select(80);
+  renderList(DISCUSSIONS);
+  await drawn(100);
+  userScroll(0);
+  gate = deferred<void>();
+  fireEvent.click(screen.getByText("Load 100 more"));
+  await ticks();
+  type(DISCUSSIONS, "keep");
+  await drawn(50);
+  expect(writes).toEqual([40 * ROW_PX - BOX_PX]);
+  expectInView(DISCUSSIONS, 80);
+});
+
+it("a text filter in the Discussions list moves it while a bigger page loads", async () => {
+  pageDiscussions();
   renderList(DISCUSSIONS);
   await drawn(100);
   userScroll(100 * ROW_PX - BOX_PX);
@@ -727,6 +745,37 @@ describe("the stored category of the Discussions list", () => {
     onlineManager.setOnline(false);
     act(() => st().patchListFilters(A, { discussionsCategory: "ideas" }));
     await drawn(200);
+    expectTop(DISCUSSIONS);
+  });
+
+  it("goes to the top offline, then shows the highlighted row once its rows land", async () => {
+    await scrolledDown(DISCUSSIONS, 150);
+    act(() => onlineManager.setOnline(false));
+    act(() => st().patchListFilters(A, { discussionsCategory: "ideas" }));
+    await ticks();
+    await drawn(200);
+    expectTop(DISCUSSIONS);
+    added = 5;
+    await act(async () => onlineManager.setOnline(true));
+    await drawn(205);
+    await ticks();
+    expectInView(DISCUSSIONS, 150);
+  });
+
+  it("stays at the top once back online when its rows lack the highlighted one", async () => {
+    await scrolledDown(DISCUSSIONS, 150);
+    act(() => onlineManager.setOnline(false));
+    act(() => st().patchListFilters(A, { discussionsCategory: "ideas" }));
+    await ticks();
+    expectTop(DISCUSSIONS);
+    vi.mocked(ghDiscussionList).mockResolvedValue(
+      numbersOf(A)
+        .filter((n) => n !== 150)
+        .map(discussion),
+    );
+    await act(async () => onlineManager.setOnline(true));
+    await drawn(199);
+    await ticks();
     expectTop(DISCUSSIONS);
   });
 

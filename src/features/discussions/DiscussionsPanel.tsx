@@ -373,14 +373,11 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
       list.isPaused ||
       loadMore.growing ||
       !list.isPlaceholderData,
-    // Each read enables the next, so one still out may yet bring rows.
-    more:
-      gh.isPending ||
-      (ghReady && supportsDiscussions && meta.isPending) ||
-      (listEnabled && (list.isPending || list.isPlaceholderData)),
     reveal: () => {
       const viewport = scrollAreaViewport(scrollRoot.current);
       if (selectedDiscussion === null) return false;
+      // Among another category's rows it is about to move: no target.
+      if (list.isPlaceholderData && !loadMore.growing) return false;
       return revealRow(
         viewport,
         viewport?.querySelector(`[data-row="${selectedDiscussion.number}"]`),

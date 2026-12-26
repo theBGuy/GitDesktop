@@ -499,10 +499,8 @@ export function ConversationListPanel<
     key: string;
     /** False while rows of another filter are still on screen. */
     drawn: boolean;
-    /** Rows for `key` may still arrive. */
-    more: boolean;
     /** `data-row` of the highlighted row (`local:<id>`, `remote:<number>`,
-     *  `jira:<key>`), or null. */
+     *  `jira:<key>`), drawn or not; null while it is about to move, or with none. */
     row: string | null;
   };
   /** The forge probe answered, so its not-ready arm is a settled answer; a
@@ -796,7 +794,6 @@ export function ConversationListPanel<
   const filterScroll: ListFilterScroll | undefined = scrollFilter && {
     key: scrollFilter.key,
     drawn: scrollFilter.drawn,
-    more: scrollFilter.more,
     reveal: () => {
       const viewport = scrollAreaViewport(scrollRoot.current);
       if (scrollFilter.row === null || viewport === null) return false;

@@ -235,8 +235,8 @@ export function PullRequestsPanel({
   const {
     lens,
     settled: lensSettled,
-    answered: lensAnswered,
     storedLens,
+    storedLensRead,
   } = useLensState(repoPath);
   // When browsing the parent, the section header names the parent slug (whose
   // data this is) — falling back to "Upstream" while the slug loads.
@@ -1178,11 +1178,21 @@ export function PullRequestsPanel({
     settled: alignScrollSettled,
   });
 
-  // Unnamed until the lens and the saved prefs are known: either landing late would
-  // read as the user's change and replace the visit's restore with a move. `answered`,
-  // since `settled` drops on every background refetch.
+  // The review map's first read, or the grown page it waits for, is still under way, so
+  // the flat rows are about to regroup. A failed, short or parked map leaves them flat.
+  const groupsPending =
+    groupingRequested &&
+    (reviewState.isLoading ||
+      (loadMore.growing && !parkedUnlessPermanent(prList)));
+  // A remote row is no target where it is about to move: among another filter's rows, or
+  // ahead of the grouping.
+  const remoteRowMoves =
+    groupsPending || (prList.isPlaceholderData && !loadMore.growing);
+  // Unnamed until the stored lens and the saved prefs are read: either landing late
+  // would read as the user's change and replace the visit's restore with a move. Never
+  // the forge status, which goes pending again on every re-probe after a failure.
   const scrollFilter =
-    lensAnswered && listFilter.prefsReady
+    storedLensRead && listFilter.prefsReady
       ? {
           // Stored choices only: the forge status gates the effective ones, so one that
           // settles late would move the list with no action of the user's.
@@ -1201,11 +1211,10 @@ export function PullRequestsPanel({
             parkedUnlessPermanent(prList) ||
             loadMore.growing ||
             !prList.isPlaceholderData,
-          more:
-            !remoteCollapsed &&
-            ghReady &&
-            (prList.isPending || prList.isPlaceholderData),
-          row: selectedRowKey,
+          row:
+            selectedPr?.kind === "remote" && remoteRowMoves
+              ? null
+              : selectedRowKey,
         }
       : undefined;
 

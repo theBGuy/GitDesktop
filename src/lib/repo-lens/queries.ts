@@ -205,10 +205,12 @@ function cachedLensInputs(queryClient: QueryClient, repo: string) {
  *  `answered` (no input pending) holds through a refetch of an input that already has
  *  data, so a consumer that can take a cached lens the refetch may still move doesn't
  *  wait on each new observer's refetch; a failed read counts as answered, unlike
- *  {@link cachedLensInputsComplete}, which needs data in every cache. `waiting` is the
+ *  {@link cachedLensInputsComplete}, which needs data in every cache. It drops again when
+ *  a forge status that failed with no data is re-probed. `waiting` is the
  *  window before the forge's FIRST answer on a repo with an upstream remote; never
  *  `!settled`, which flips on every background refetch. `storedLens` is the cached
- *  choice, ungated: what a supported fork settles on. */
+ *  choice, ungated: what a supported fork settles on. `storedLensRead` says that choice
+ *  has been read (or its read failed); it waits on neither the forge nor the remotes. */
 export function useLensState(repo: string): {
   gate: boolean;
   lens: RemoteLens;
@@ -216,6 +218,7 @@ export function useLensState(repo: string): {
   answered: boolean;
   waiting: boolean;
   storedLens: RemoteLens;
+  storedLensRead: boolean;
 } {
   const forge = useForgeStatus(repo);
   const remotes = useRemotes(repo);
@@ -230,6 +233,7 @@ export function useLensState(repo: string): {
     waiting:
       !gate && forgeAwaitingFirstAnswer(forge) && offersUpstream(remotes.data),
     storedLens: raw.data ?? "origin",
+    storedLensRead: !raw.isPending,
   };
 }
 

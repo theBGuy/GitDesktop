@@ -1,5 +1,7 @@
-- **Filtering a long list shows its first matches**, however far down you had scrolled,
-  and keeps the highlighted row in view when it still matches. This covers
-  **History**, **Pull requests**, **Issues**, **Discussions**, **Actions**, **Findings**,
-  **Tags** and **Code TODOs** in the sidebar, and also **My work**, **Repository files**,
-  **Dependencies**, **Blame a file** and **Clone a repository**.
+- **Filtering a long list shows its first matches**, however far down you had
+  scrolled, and, where a row is highlighted, keeps it in view when it still matches.
+  This covers **History**, **Pull requests**, **Issues**, **Discussions**, **Actions**,
+  **Findings**, **Tags** and **Code TODOs** in the sidebar, and also **My work**,
+  **Repository files**, **Dependencies**, **Blame a file** and **Clone a repository**.
+  **Repository files**, **Blame a file**, **Clone a repository** and **Code TODOs** also
+  stay where you scrolled when their list reloads.

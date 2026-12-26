@@ -226,15 +226,22 @@ export function CodeTodosPanel({
       }),
   });
 
-  // Keeps the active row in view as the selection moves; a return keeps its restored
-  // offset. Keyed on the row and whether it is drawn, never its index: a rescan that
-  // shifts it must not pull back a user who scrolled away.
+  // Brings the active row into view once per selection, when first drawn, and once per
+  // unfold of its group (`toggleGroup`); a return keeps its restored offset. Never for a
+  // rescan that shifts the row or draws it again: the user may have scrolled away.
   const activeDrawn = activeFlatIndex >= 0;
+  const shown = useRef<{ key: string | null; done: boolean }>({
+    key: null,
+    done: false,
+  });
   // biome-ignore lint/correctness/useExhaustiveDependencies: virtualizer + scroll are read live; scroll on active change
   useEffect(() => {
+    if (shown.current.key !== activeKey)
+      shown.current = { key: activeKey, done: false };
+    if (!activeDrawn || shown.current.done) return;
+    shown.current.done = true;
     if (scroll.returning()) return;
-    if (activeDrawn)
-      virtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });
+    virtualizer.scrollToIndex(activeFlatIndex, { align: "auto" });
   }, [activeKey, activeDrawn]);
 
   function toggleMarker(marker: string) {
@@ -242,6 +249,12 @@ export function CodeTodosPanel({
   }
 
   function toggleGroup(path: string) {
+    // Only for a row this unfold draws, never one a later rescan brings back.
+    if (
+      collapsed.has(path) &&
+      visibleItems.some((it) => it.path === path && itemKey(it) === activeKey)
+    )
+      shown.current.done = false;
     setCollapsed((prev) => {
       const next = new Set(prev);
       if (next.has(path)) next.delete(path);

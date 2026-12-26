@@ -158,7 +158,6 @@ export function AgentSidebar({ repoPath }: { repoPath: string }) {
     key: text,
     // The title matches are this text's rows, so nothing waits for the conversations.
     drawn: true,
-    more: search.state === "searching" || listState === "loading",
     reveal: () =>
       revealRow(
         listRef.current,

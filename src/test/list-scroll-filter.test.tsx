@@ -1,5 +1,19 @@
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
-import { Activity, createElement, useEffect, useRef } from "react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import {
+  Activity,
+  createElement,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __resetListScrollForTests,
@@ -25,7 +39,6 @@ type HarnessProps = {
   /** Omitted: the commit's options carry no `filter`. */
   k?: string;
   drawn?: boolean;
-  more?: boolean;
   /** Omitted: no drawn row is highlighted. */
   hit?: number;
   /** Draws a skeleton, with no scroller. */
@@ -52,7 +65,6 @@ function Harness({
   arrival,
   k,
   drawn = true,
-  more,
   hit,
   skeleton,
   write,
@@ -69,7 +81,7 @@ function Harness({
     filter:
       k === undefined
         ? undefined
-        : { key: k, drawn, more, reveal: () => revealAt(hit) },
+        : { key: k, drawn, reveal: () => revealAt(hit) },
   });
   useEffect(() => {
     log?.push(scroll.returning());
@@ -77,7 +89,9 @@ function Harness({
   if (skeleton) return <p>Loading</p>;
   return (
     <div ref={ref} data-testid="list">
-      <div data-testid="content" />
+      <div data-testid="content">
+        <button type="button">Row</button>
+      </div>
     </div>
   );
 }
@@ -249,62 +263,316 @@ describe("a hidden tab", () => {
   });
 });
 
-describe("rows that may still arrive", () => {
-  it("brings a highlighted row that lands later into view, once", () => {
+describe("a highlighted row that lands after the move", () => {
+  it("is brought into view, once", () => {
     const m = settledAt500();
-    m.show({ k: "b", more: true });
+    m.show({ k: "b" });
     expect(m.el().scrollTop).toBe(0);
-    m.show({ k: "b", more: true });
-    m.show({ k: "b", more: true, hit: 140 });
+    m.show({ k: "b" });
+    m.show({ k: "b", hit: 140 });
     expect(m.el().scrollTop).toBe(140);
     expect(st().listScroll.pulls).toBe(140);
-    m.show({ k: "b", more: true, hit: 260 });
+    m.show({ k: "b", hit: 260 });
     expect(m.el().scrollTop).toBe(140);
     // Only the change itself wrote the top.
     expect(m.write.mock.calls).toEqual([[0]]);
   });
 
-  it("reveals a row drawn in the commit that ends the wait", () => {
+  it.each([
+    ["a touch", (el: HTMLElement) => fireEvent.touchStart(el)],
+    ["a press", (el: HTMLElement) => fireEvent.pointerDown(el)],
+    [
+      "a press of the secondary button",
+      (el: HTMLElement) => fireEvent.pointerDown(el, { button: 2 }),
+    ],
+    [
+      "the Menu key",
+      (el: HTMLElement) => fireEvent.keyDown(el, { key: "ContextMenu" }),
+    ],
+    [
+      "Shift+F10",
+      (el: HTMLElement) =>
+        fireEvent.keyDown(el, { key: "F10", shiftKey: true }),
+    ],
+    ["a key", (el: HTMLElement) => fireEvent.keyDown(el, { key: "k" })],
+  ])("moves nothing after %s", (_, gesture) => {
     const m = settledAt500();
-    m.show({ k: "b", more: true });
-    m.show({ k: "b", more: false, hit: 140 });
-    expect(m.el().scrollTop).toBe(140);
+    m.show({ k: "b" });
+    gesture(m.el());
+    m.show({ k: "b", hit: 140 });
+    expect(m.el().scrollTop).toBe(0);
   });
 
-  it("gives up once the wait ends without the row", () => {
+  it.each([
+    ["the wheel", (el: HTMLElement) => fireEvent.wheel(el)],
+    ["Tab", (el: HTMLElement) => fireEvent.keyDown(el, { key: "Tab" })],
+    [
+      "a chord",
+      (el: HTMLElement) => fireEvent.keyDown(el, { key: "k", altKey: true }),
+    ],
+  ])("is still followed after %s", (_, press) => {
     const m = settledAt500();
-    m.show({ k: "b", more: true });
-    m.show({ k: "b", more: false });
-    m.show({ k: "b", more: true, hit: 140 });
-    expect(m.el().scrollTop).toBe(0);
+    m.show({ k: "b" });
+    press(m.el());
+    m.show({ k: "b", hit: 140 });
+    expect(m.el().scrollTop).toBe(140);
   });
 
   it("leaves a user who scrolled off the top alone, back at the top included", () => {
     const m = settledAt500();
-    m.show({ k: "b", more: true });
+    m.show({ k: "b" });
     userScroll(m.el(), 40);
-    m.show({ k: "b", more: true, hit: 140 });
+    m.show({ k: "b", hit: 140 });
     expect(m.el().scrollTop).toBe(40);
     userScroll(m.el(), 0);
-    m.show({ k: "b", more: true, hit: 140 });
+    m.show({ k: "b", hit: 140 });
     expect(m.el().scrollTop).toBe(0);
   });
 
-  it("waits for no row when none may arrive", () => {
+  it("leaves a user alone whose scroll event is still to come", () => {
     const m = settledAt500();
-    m.show({ k: "b", more: false });
-    m.show({ k: "b", more: true, hit: 140 });
+    m.show({ k: "b" });
+    m.el().scrollTop = 40;
+    m.show({ k: "b", hit: 140 });
+    expect(m.el().scrollTop).toBe(40);
+  });
+
+  it("leaves a user who scrolled off the top and back between two commits alone", () => {
+    const m = settledAt500();
+    m.show({ k: "b" });
+    userScroll(m.el(), 500);
+    userScroll(m.el(), 0);
+    m.show({ k: "b", hit: 140 });
     expect(m.el().scrollTop).toBe(0);
   });
 
-  it("moves nothing for rows landing under a filter that never changed", () => {
+  it("is still followed after the scroll event of its own move", () => {
+    const m = settledAt500();
+    m.show({ k: "b" });
+    fireEvent.scroll(m.el());
+    m.show({ k: "b", hit: 140 });
+    expect(m.el().scrollTop).toBe(140);
+  });
+
+  it("moves nothing under a filter that never changed", () => {
     land(A, 2);
-    const m = mount({ k: "a", more: true });
+    const m = mount({ k: "a" });
     m.write.mockClear();
-    m.show({ k: "a", more: true, hit: 140 });
     m.show({ k: "a", hit: 140 });
     expect(m.el().scrollTop).toBe(0);
     expect(m.write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["pressed a key", (el: HTMLElement) => fireEvent.keyDown(el, { key: "k" })],
+    [
+      "pressed the secondary button",
+      (el: HTMLElement) => fireEvent.pointerDown(el, { button: 2 }),
+    ],
+  ])("still makes a move owed when the user %s", (_, gesture) => {
+    const m = settledAt500();
+    m.show({ k: "b", drawn: false });
+    gesture(m.el());
+    m.show({ k: "b", hit: 140 });
+    expect(m.el().scrollTop).toBe(140);
+  });
+
+  it("a press of the secondary button leaves a pending restore to finish", () => {
+    const resize = stubResizeObserver();
+    const m = mount({ k: "a" }, 100);
+    expect(m.el().scrollTop).toBe(100);
+    fireEvent.pointerDown(m.el(), { button: 2 });
+    m.range.max = 1000;
+    resize(m.getByTestId("content"));
+    expect(m.el().scrollTop).toBe(300);
+  });
+});
+
+describe("focus that moves into the list", () => {
+  const focusRow = () =>
+    act(() => screen.getByRole("button", { name: "Row" }).focus());
+
+  it("ends the wait for a row that lands later", () => {
+    const m = settledAt500();
+    m.show({ k: "b" });
+    focusRow();
+    m.show({ k: "b", hit: 140 });
+    expect(m.el().scrollTop).toBe(0);
+  });
+
+  it("leaves a pending restore to finish", () => {
+    const resize = stubResizeObserver();
+    const m = mount({ k: "a" }, 100);
+    expect(m.el().scrollTop).toBe(100);
+    focusRow();
+    m.range.max = 1000;
+    resize(m.getByTestId("content"));
+    expect(m.el().scrollTop).toBe(300);
+  });
+
+  it("settles no visit", () => {
+    const m = mount({ k: "a", ready: false });
+    focusRow();
+    m.show({ k: "a" });
+    expect(m.el().scrollTop).toBe(300);
+  });
+
+  it("leaves a move owed", () => {
+    const m = settledAt500();
+    m.show({ k: "b", drawn: false });
+    focusRow();
+    m.show({ k: "b", hit: 140 });
+    expect(m.el().scrollTop).toBe(140);
+  });
+});
+
+describe("how long a highlighted row is waited for", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    // Off 0, where a move not yet timed would read as one made now.
+    vi.advanceTimersByTime(1_000);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("is brought into view 9 seconds after the move", () => {
+    const m = settledAt500();
+    // Counted from the move, not from the change that waited for its rows.
+    m.show({ k: "b", drawn: false });
+    vi.advanceTimersByTime(5_000);
+    m.show({ k: "b" });
+    vi.advanceTimersByTime(9_000);
+    m.show({ k: "b", hit: 140 });
+    expect(m.el().scrollTop).toBe(140);
+  });
+
+  it("moves nothing 11 seconds after it, nor on later commits", () => {
+    const m = settledAt500();
+    m.show({ k: "b" });
+    vi.advanceTimersByTime(11_000);
+    m.show({ k: "b", hit: 140 });
+    m.show({ k: "b", hit: 140 });
+    expect(m.el().scrollTop).toBe(0);
+    expect(m.write.mock.calls).toEqual([[0]]);
+  });
+
+  it("starts anew with the next change", () => {
+    const m = settledAt500();
+    m.show({ k: "b" });
+    vi.advanceTimersByTime(11_000);
+    m.show({ k: "b" });
+    m.show({ k: "c" });
+    expect(m.write.mock.calls).toEqual([[0], [0]]);
+    vi.advanceTimersByTime(9_000);
+    m.show({ k: "c", hit: 140 });
+    expect(m.el().scrollTop).toBe(140);
+  });
+});
+
+// A gesture ends what an earlier change owes, never what its own change does: the hook's
+// listeners must all have run by the time the change commits.
+describe("the event order of a filter the user changes", () => {
+  /** The list in its sidebar, under a filter box, a filter button and the tab strip. */
+  function Sidebar({ hit, log }: { hit?: number; log: string[] }) {
+    const [k, setK] = useState("");
+    useLayoutEffect(() => {
+      log.push(`commit ${k}`);
+    }, [k, log]);
+    return (
+      <div data-repo-sidebar="">
+        <div data-repo-sidebar-tabs="">
+          <button type="button">Tags</button>
+        </div>
+        <input
+          aria-label="Filter"
+          value={k}
+          onChange={(e) => setK(e.target.value)}
+        />
+        <button type="button" onClick={() => setK("closed")}>
+          Closed
+        </button>
+        <Harness k={k} hit={hit} />
+      </div>
+    );
+  }
+  function open() {
+    const log: string[] = [];
+    const r = render(<Sidebar log={log} />);
+    const side = r.container.querySelector("[data-repo-sidebar]");
+    for (const type of ["pointerdown", "keydown", "input", "click", "keyup"])
+      side?.addEventListener(type, () => log.push(type));
+    log.length = 0;
+    return {
+      log,
+      user: userEvent.setup(),
+      land: () => r.rerender(<Sidebar log={log} hit={140} />),
+      box: r.getByLabelText("Filter"),
+      closed: r.getByRole("button", { name: "Closed" }),
+      tags: r.getByRole("button", { name: "Tags" }),
+    };
+  }
+
+  it("follows the late row of the last letter typed", async () => {
+    const { log, user, box, land: rowLands } = open();
+    await user.click(box);
+    log.length = 0;
+    await user.keyboard("ab");
+    expect(log).toEqual(
+      ["a", "ab"].flatMap((k) => ["keydown", "input", `commit ${k}`, "keyup"]),
+    );
+    expect(list()?.scrollTop).toBe(0);
+    rowLands();
+    expect(list()?.scrollTop).toBe(140);
+  });
+
+  it("follows the late row of a filter button pressed", async () => {
+    const { log, user, box, closed, land: rowLands } = open();
+    // An earlier change's debt, which the press ends.
+    await user.type(box, "a");
+    log.length = 0;
+    await user.click(closed);
+    expect(log).toEqual(["pointerdown", "click", "commit closed"]);
+    expect(list()?.scrollTop).toBe(0);
+    rowLands();
+    expect(list()?.scrollTop).toBe(140);
+  });
+
+  it("follows it while Tab passes the controls above the list, and not into it", async () => {
+    const first = open();
+    await first.user.type(first.box, "a");
+    await first.user.tab();
+    expect(first.closed).toHaveFocus();
+    first.land();
+    expect(list()?.scrollTop).toBe(140);
+    cleanup();
+    __resetListScrollForTests();
+    land(A, 2);
+
+    const second = open();
+    await second.user.type(second.box, "a");
+    await second.user.tab();
+    await second.user.tab();
+    expect(screen.getByRole("button", { name: "Row" })).toHaveFocus();
+    second.land();
+    expect(list()?.scrollTop).toBe(0);
+  });
+
+  it("follows it past a press on the tab strip, and not past one on the box", async () => {
+    const first = open();
+    await first.user.type(first.box, "a");
+    await first.user.click(first.tags);
+    first.land();
+    expect(list()?.scrollTop).toBe(140);
+    cleanup();
+    __resetListScrollForTests();
+    land(A, 2);
+
+    const second = open();
+    await second.user.type(second.box, "a");
+    await second.user.click(second.box);
+    second.land();
+    expect(list()?.scrollTop).toBe(0);
   });
 });
 
