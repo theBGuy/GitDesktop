@@ -614,7 +614,9 @@ fn linked_admin_dir(folder: &Path) -> std::io::Result<Option<PathBuf>> {
 /// The first worktree that a repository stored below `data` keeps the record of, wherever it
 /// lies: a `worktrees/<id>` whose `gitdir` names a `.git` file that leads back to that entry,
 /// or a locked one whose folder isn't there now, a record git keeps on purpose. A stale record
-/// is none. No link is entered. Err when a read fails other than as [`nowhere`].
+/// is none. No link below `data` is entered. `data` itself may be one and is read through: a
+/// worktree can name its record by its path through that link, and breaks when the link goes
+/// (measured, git 2.47.3). Err when a read fails other than as [`nowhere`].
 fn recorded_worktree(data: &Path) -> std::io::Result<Option<PathBuf>> {
     let mut pending = vec![data.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -731,10 +733,10 @@ fn unchecked_worktrees(why: &str) -> AppError {
 /// The first linked worktree strictly below `folder`, any repository's: a directory whose
 /// `.git` is a file that [`names_admin_dir`]. Read from the folder, since git's records name
 /// the old place once a parent folder is renamed or the submodule moved, and a prune drops
-/// them. Neither a link (`folder` included) nor a `.git` directory is entered: git deletes a
-/// symlink without what it names, but git for Windows empties a junction's target (measured,
-/// 2.51.1), which this doesn't cover. What vanishes meanwhile is passed over; Err when a
-/// directory can't be listed or a `.git` file can't be read.
+/// them. Neither a link (`folder` included) nor a `.git` directory is entered: Remove deletes
+/// a link without what it names, a junction too (`crate::git::junctions`). What vanishes
+/// meanwhile is passed over; Err when a directory can't be listed or a `.git` file can't be
+/// read.
 fn worktree_inside(folder: &Path) -> std::io::Result<Option<PathBuf>> {
     match std::fs::symlink_metadata(folder) {
         Ok(meta) if meta.is_dir() => {}
@@ -8405,7 +8407,8 @@ mod tests {
     /// the submodule's module dir, whose files and record stay; a stale record, with nothing or
     /// an ordinary folder at its place; a nested submodule named `worktrees/x`, whose `.git`
     /// file names a whole repository.
-    /// NC: drop the `commondir` half → "named worktrees/x".
+    /// NC: count every place in a `worktrees` folder, without `is_admin_dir` →
+    /// "named worktrees/x".
     #[tokio::test]
     async fn remove_goes_on_without_a_worktree_inside() {
         for force in [false, true] {
@@ -8455,7 +8458,6 @@ mod tests {
     }
 
     /// A symlink in the folder that leads to a worktree elsewhere goes; the worktree survives.
-    /// Not so a junction on Windows, whose target git empties (measured, git 2.51.1).
     /// NC: follow links → "a link".
     #[cfg(unix)]
     #[tokio::test]
