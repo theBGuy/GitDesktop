@@ -2575,14 +2575,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   store whose memory is empty after it, once more after a pause, and tells its
   `onOpen` hook how the file was; a store that still can't be read is closed and
   its open rejects, so the next call reads the file again. For a store the opener
-  opened, the tolerant reload hands a damaged file (for
-  `settings.json` a zero-byte or missing one too) to the `app_store_set_aside`
-  command, which moves it to `<name>.damaged` and writes what replaces it. When
-  the step saved the values in memory again, nothing is re-read, since that
-  could drop what a writer has staged; otherwise the reload reads once more and
-  goes by what the file holds. It saves nothing itself, takes no lock, and so
-  changes the file from readers too. It rejects as before, without a second
-  read, when the step fails, and for a store it did not open.
+  opened, the tolerant reload hands a damaged file (for `settings.json` a
+  zero-byte or missing one too) to the `app_store_set_aside` command, which
+  moves it to `<name>.damaged` and writes what replaces it. When the step saved
+  the values in memory again, nothing is re-read, since that could drop what a
+  writer has staged; otherwise the reload reads once more and goes by what the
+  file holds. It saves nothing itself, takes no lock, and so changes the file
+  from readers too. It rejects as before, without a second read, when the step
+  fails, and for a store it did not open.
   The `raw-store-reload` guard allowlists two files. `writeWithRollback`'s own
   `reload({ ignoreDefaults: true })` (below): the tolerant reload treats a
   missing or empty file as success without touching memory, so the failed
@@ -2682,9 +2682,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   reader never remounts, and its consumers ask `isUnread` / `isFirstRead` (same
   file), never `isError` / `isPending`: those flip with every re-read. A form or
   list over it shows `LoadFailed` (`src/components/load-failed.tsx`) in place of
-  its controls while unread. `repo-lens` alone answers a default (its reason is at
-  `loadRepoLens`). `useDeletedBranches` alone doesn't spread it: it runs only while
-  Recover lost work is open, which has a failed arm of its own.
+  its controls while unread. `repo-lens` alone answers a default (its reason is
+  at `loadRepoLens`). `useDeletedBranches` alone doesn't spread it: it runs only
+  while Recover lost work is open, which has a failed arm of its own.
   The flag alone suffices only where the state provably cannot change before
   the read lands — `agentNumber`, whose `ensure` won't mint while it's false.
 - **Ref names vs short refs** — HEAD's branch comes from

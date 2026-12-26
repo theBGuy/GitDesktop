@@ -39,10 +39,13 @@ interface Step {
   onStart: (() => void) | null;
   /** Runs once the damaged file has been moved. */
   onMoved: (() => void) | null;
+  /** Runs once a save of the step's has failed. */
+  onSaveFailed: (() => void) | null;
   /** What the moved file turns out to hold: another process's finished save, which can't get
    *  its name back. */
   movedText: string | null;
-  /** A moved file can't go back either after the save that should replace it failed. */
+  /** A moved file can't go back either after the save that should replace it failed. Nor can
+   *  it over a file that is held by then. */
   isMoveBackFailing: boolean;
   /** The kept files, by path, the newest last. */
   kept: Record<string, string>;
@@ -53,6 +56,7 @@ const idleStep = (): Step => ({
   isFailing: false,
   onStart: null,
   onMoved: null,
+  onSaveFailed: null,
   movedText: null,
   isMoveBackFailing: false,
   kept: {},
@@ -146,12 +150,13 @@ const newestKept = (name: string) =>
   Object.keys(step.kept)
     .filter((path) => path.startsWith(keptName(name)) && step.kept[path])
     .at(-1);
-const stepError = (cause: unknown) => ({
+const stepError = (name: string, cause: unknown) => ({
   kind: "command",
-  message: `Couldn't set aside the file: ${cause}`,
+  message: `Couldn't set aside ${name}: ${cause}`,
 });
 const DENIED = "Access is denied. (os error 5)";
-export const STEP_FAILED = stepError(DENIED);
+/** What the step rejects with for the settings while it is failing. */
+export const STEP_FAILED = stepError("settings.json", DENIED);
 
 /** `act` in src-tauri/src/app_data_stores.rs, case by case. */
 function act(name: string, one: Disk, markUnchecked: boolean) {
@@ -164,13 +169,14 @@ function act(name: string, one: Disk, markUnchecked: boolean) {
     keptAt = (!hadValues && markUnchecked && newestKept(name)) || null;
     if (keptAt === null) return null;
   }
-  const { text, memory } = { text: one.text, memory: { ...one.memory } };
+  const memory = { ...one.memory };
   if (state === "damaged") {
     keptAt = moveAside(name, one);
     step.kept[keptAt] = step.movedText ?? step.kept[keptAt];
     step.onMoved?.();
     // A newer file is there, or nothing is to be written.
-    if (one.text !== null || !isWritten) return { keptAt, restored: false };
+    if (one.text !== null || !isWritten)
+      return { keptAt, restored: false, failure: null };
   }
   if (!hadValues) {
     one.memory.unchecked = true;
@@ -180,18 +186,34 @@ function act(name: string, one: Disk, markUnchecked: boolean) {
   try {
     save(one);
   } catch (e) {
-    if (state === "damaged" && keptAt && step.isMoveBackFailing)
-      throw stepError(
-        `${e}. The damaged file is now ${keptAt}, because it couldn't be moved back: ${DENIED}`,
+    step.onSaveFailed?.();
+    // Another process saved it.
+    const isWhole = !one.isLocked && stateOf(one) === "read";
+    const blocked =
+      (one.isLocked && LOCKED) || (step.isMoveBackFailing && DENIED);
+    const isStuck = state === "damaged" && !isWhole && blocked;
+    // With no file there, the memory keeps the mark.
+    if (isStuck || (state === "missing" && !isWhole)) one.text ||= null;
+    else one.memory = memory;
+    if (isStuck) {
+      const { message } = stepError(
+        name,
+        `${e}. The damaged file is now ${keptAt}, because it couldn't be moved back: ${blocked}`,
       );
-    // A missing file has no way back, so its memory keeps the mark.
-    if (state === "missing") throw stepError(e);
-    one.text = keptAt ? step.kept[keptAt] : text;
-    if (keptAt) delete step.kept[keptAt];
-    one.memory = memory;
-    throw stepError(e);
+      return { keptAt, restored: false, failure: message };
+    }
+    if (state === "damaged" && isWhole)
+      return { keptAt, restored: false, failure: null };
+    if (state === "damaged" && keptAt) {
+      one.text = step.kept[keptAt];
+      delete step.kept[keptAt];
+    }
+    if (state === "empty" && !one.isLocked && stateOf(one) === "damaged")
+      one.text = "";
+    throw stepError(name, e);
   }
-  return { keptAt, restored: hadValues && step.movedText === null };
+  const restored = hadValues && step.movedText === null;
+  return { keptAt, restored, failure: null };
 }
 
 /** What the app does as it exits: the guard closes every store, and writes one whose file is
@@ -237,7 +259,8 @@ async function setAside(args: { store: string; markUnchecked: boolean }) {
   step.calls.push(args);
   step.onStart?.();
   const one = fileOf(args.store);
-  if (step.isFailing || !one?.isOpen || one.isLocked) throw STEP_FAILED;
+  if (step.isFailing || !one?.isOpen || one.isLocked)
+    throw stepError(args.store, DENIED);
   return act(args.store, one, args.markUnchecked);
 }
 

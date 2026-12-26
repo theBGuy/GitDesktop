@@ -205,16 +205,30 @@ export function LocalIssueView({
   }, [columnIdentity, jumpRef]);
 
   if (!issue) {
-    if (issues.data !== undefined)
-      return <DiffPlaceholder message="This local issue no longer exists" />;
-    if (!isUnread(issues)) return <DiffPlaceholder message="Loading…" />;
-    // The same element as the loaded view's root, so it catches Retry's focus.
+    // The same element as the loaded view's root, so it catches the focus of a Retry
+    // whatever that finds.
     return (
-      <div tabIndex={-1} data-focus-rescue="" className="p-4 outline-none">
-        <LoadFailed
-          message="Couldn't load your local issues."
-          onRetry={() => void issues.refetch()}
-        />
+      <div
+        tabIndex={-1}
+        data-focus-rescue=""
+        className="flex h-full flex-col outline-none"
+      >
+        {isUnread(issues) ? (
+          <div className="p-4">
+            <LoadFailed
+              message="Couldn't load your local issues."
+              onRetry={() => void issues.refetch()}
+            />
+          </div>
+        ) : (
+          <DiffPlaceholder
+            message={
+              issues.data === undefined
+                ? "Loading…"
+                : "This local issue no longer exists"
+            }
+          />
+        )}
       </div>
     );
   }

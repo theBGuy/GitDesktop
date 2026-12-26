@@ -950,18 +950,30 @@ export function LocalPrView({
   }, [canLinkIssues]);
 
   if (!pr) {
-    if (prs.data !== undefined)
-      return (
-        <DiffPlaceholder message="This local pull request no longer exists" />
-      );
-    if (!isUnread(prs)) return <DiffPlaceholder message="Loading…" />;
-    // The same element as the loaded view's root, so it catches Retry's focus.
+    // The same element as the loaded view's root, so it catches the focus of a Retry
+    // whatever that finds.
     return (
-      <div tabIndex={-1} data-focus-rescue="" className="p-4 outline-none">
-        <LoadFailed
-          message="Couldn't load your local pull requests."
-          onRetry={() => void prs.refetch()}
-        />
+      <div
+        tabIndex={-1}
+        data-focus-rescue=""
+        className="flex h-full flex-col outline-none"
+      >
+        {isUnread(prs) ? (
+          <div className="p-4">
+            <LoadFailed
+              message="Couldn't load your local pull requests."
+              onRetry={() => void prs.refetch()}
+            />
+          </div>
+        ) : (
+          <DiffPlaceholder
+            message={
+              prs.data === undefined
+                ? "Loading…"
+                : "This local pull request no longer exists"
+            }
+          />
+        )}
       </div>
     );
   }

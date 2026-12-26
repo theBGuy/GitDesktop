@@ -81,7 +81,7 @@ let leave = () => undefined as void;
 
 /** One window of the app: the notice, the toasts and the Settings screen, laid out as in
  *  main.tsx, where the error screen replaces the app but not the toasts. */
-async function launch() {
+async function launch(isStrict = false) {
   vi.resetModules();
   const { SettingsResetNotice } = await import(
     "@/features/settings/SettingsResetNotice"
@@ -94,6 +94,10 @@ async function launch() {
   const api = await import("@/lib/settings/api");
   const { settingsDoubt } = await import("@/lib/settings/trust");
   const { useSettingsFile } = await import("@/lib/settings/file-state");
+  const { dispatchShortcut } = await import("@/lib/hotkeys/dispatch-shortcut");
+  const { getAvailableSnapshot } = await import(
+    "@/lib/hotkeys/handler-registry"
+  );
   useUiStore.setState({ view: "welcome" });
   const recent: { add?: ReturnType<typeof queries.useAddRecentRepo> } = {};
   let crash = () => undefined as void;
@@ -115,6 +119,7 @@ async function launch() {
       </ErrorBoundary>
       <Toaster closeButton />
     </QueryClientProvider>,
+    { reactStrictMode: isStrict },
   );
   leave = unmount;
   const cached = () => client.getQueryData<AppSettings>(["settings"]);
@@ -125,6 +130,9 @@ async function launch() {
     api,
     recent,
     settingsDoubt,
+    /** What the palette does with a row that was picked, and whether it lists it. */
+    keepFromPalette: () => dispatchShortcut("keep-default-settings"),
+    isInPalette: () => getAvailableSnapshot().has("keep-default-settings"),
     user: userEvent.setup(),
     cached,
     doubt: () => settingsDoubt(cached()),
@@ -157,6 +165,11 @@ const notice = async () => {
   return notices()[0];
 };
 const gone = () => waitFor(() => expect(notices()).toHaveLength(0));
+/** One notice is there after `ms`, and sonner isn't taking it down. */
+const oneStays = async (ms: number) => {
+  await elapse(ms);
+  await waitFor(() => expect(removals()).toEqual(["false"]));
+};
 const press = async (user: ReturnType<typeof userEvent.setup>, name: string) =>
   user.click(within(await notice()).getByRole("button", { name }));
 /** Whether sonner is taking each notice down. Its element stays 200 ms longer. */
@@ -265,8 +278,7 @@ describe("the notice", () => {
     // At once, while sonner still removes the first one.
     await goTo("welcome");
     await goTo("settings");
-    await wait(700);
-    expect(notices()).toHaveLength(1);
+    await oneStays(700);
     await press(user, "Close toast");
     await gone();
     await goTo("welcome");
@@ -298,8 +310,7 @@ describe("the notice", () => {
         write();
         await screen.findByText(NOT_MARKED);
       } else await goTo("settings");
-      await elapse(1200);
-      expect(removals()).toEqual(["false"]);
+      await oneStays(1200);
     },
   );
 
@@ -314,8 +325,7 @@ describe("the notice", () => {
     fireEvent.click(close);
     await goTo("welcome");
     await goTo("settings");
-    await elapse(700);
-    expect(removals()).toEqual(["false"]);
+    await oneStays(700);
   });
 
   it("comes with a loss right after an answer, and stays one", async () => {
@@ -331,11 +341,9 @@ describe("the notice", () => {
     disk.memory = {};
     putSettings("[");
     await reread();
-    await elapse(1200);
-    expect(removals()).toEqual(["false"]);
+    await oneStays(1200);
     await goTo("settings");
-    await elapse(100);
-    expect(removals()).toEqual(["false"]);
+    await oneStays(100);
   });
 
   it("closes no other toast when the answer comes while it goes", async () => {
@@ -346,6 +354,7 @@ describe("the notice", () => {
     put({});
     await act(async () => void (await api.readAgentIsolation()));
     await waitFor(() => expect(doubt()).toBeNull());
+    await gone();
     await elapse(700);
     expect(toasts().map((one) => one.textContent)).toEqual(["Another one"]);
   });
@@ -363,12 +372,10 @@ describe("the notice", () => {
       await breakDown();
       expect(notices()).toHaveLength(when === "is up" ? 1 : 0);
       await user.click(screen.getByRole("button", { name: "Try again" }));
-      await elapse(700);
-      expect(removals()).toEqual(["false"]);
+      await oneStays(700);
       put({});
       await act(async () => void (await api.readAgentIsolation()));
-      await elapse(700);
-      expect(notices()).toHaveLength(0);
+      await gone();
     },
   );
 
@@ -380,8 +387,7 @@ describe("the notice", () => {
     await press(user, "Keep defaults");
     await waitFor(() => expect(doubt()).toBeNull());
     await user.click(screen.getByRole("button", { name: "Try again" }));
-    await elapse(700);
-    expect(notices()).toHaveLength(0);
+    await gone();
     expect(keeps()).toHaveLength(1);
   });
 
@@ -420,6 +426,37 @@ describe("the notice", () => {
     await press(user, "Keep defaults");
     await gone();
     await waitFor(() => expect(doubt()).toBeNull());
+  });
+
+  it("has its answer in the palette for as long as it is owed, and gives it once", async () => {
+    put({}, { unchecked: true });
+    const { user, doubt, openForm, keepFromPalette, isInPalette } =
+      await launch();
+    // Closed, it still leaves the palette's way out, also over unsaved changes in Settings.
+    await press(user, "Close toast");
+    await gone();
+    const box = await openForm();
+    await user.click(box);
+    expect(isInPalette()).toBe(true);
+    act(() => {
+      expect(keepFromPalette()).toBe(true);
+      keepFromPalette();
+    });
+    await waitFor(() => expect(doubt()).toBeNull());
+    await gone();
+    expect(keeps()).toHaveLength(1);
+    expect(isInPalette()).toBe(false);
+    expect(keepFromPalette()).toBe(false);
+    expect(box).toBeChecked();
+    expect(screen.getByText("You have unsaved changes")).toBeInTheDocument();
+  });
+
+  it("isn't in the palette for settings that are the user's", async () => {
+    put({});
+    const { isInPalette, keepFromPalette } = await launch();
+    expect(isInPalette()).toBe(false);
+    expect(keepFromPalette()).toBe(false);
+    expect(keeps()).toEqual([]);
   });
 
   it("goes with another window's answer", async () => {
@@ -534,8 +571,7 @@ describe("a saved Settings form", () => {
     disk.isFreeForWrites = true;
     fireEvent.click(save());
     await screen.findByText("Settings saved");
-    await wait(600);
-    expect(notices()).toHaveLength(1);
+    await oneStays(600);
     expect(doubt()).toBe("unchecked");
     expect(keeps()).toEqual([]);
     expect(onDisk()).toMatchObject({ unchecked: true, keptAt: KEPT });
@@ -579,6 +615,8 @@ describe("a saved Settings form", () => {
         "Your settings were saved. Choose Keep defaults to try again.",
       );
       await elapse(700);
+      // A notice that was closed is out of the way by then.
+      await waitFor(() => expect(toasts()).toHaveLength(2));
       watch.disconnect();
       expect([...seen].join()).not.toContain("Settings saved");
       const fromFront = toasts().sort(
@@ -601,6 +639,126 @@ describe("a saved Settings form", () => {
       await gone();
     },
   );
+
+  it.each([
+    ["before", false],
+    ["before", true],
+    ["during", false],
+    ["during", true],
+  ] as const)(
+    "tells an answer that failed %s the error screen once, in StrictMode: %s",
+    async (when, isStrict) => {
+      put({}, { unchecked: true });
+      const { user, openForm, breakDown } = await launch(isStrict);
+      const again = async () => {
+        await user.click(screen.getByRole("button", { name: "Try again" }));
+        await elapse(700);
+      };
+      await user.click(await openForm());
+      failSaves("keep");
+      let write = () => undefined as void;
+      disk.wait = new Promise<void>((resolve) => {
+        write = resolve;
+      });
+      fireEvent.click(save());
+      if (when === "during") await breakDown();
+      disk.wait = null;
+      write();
+      if (when === "during") {
+        await waitFor(() => expect(saved().createPrsAsDraft).toBe(true));
+        await elapse(700);
+        expect(screen.queryByText(NOT_MARKED)).toBeNull();
+        await again();
+      }
+      await screen.findByText(NOT_MARKED);
+      await waitFor(() => expect(toasts()).toHaveLength(2));
+      const fromFront = toasts().sort(
+        (a, b) => Number(a.dataset.index) - Number(b.dataset.index),
+      );
+      expect(fromFront[0]).toHaveTextContent(
+        "Couldn't mark your settings as checked: ",
+      );
+      expect(fromFront[1]).toHaveTextContent(TITLE);
+      await user.click(
+        within(fromFront[0]).getByRole("button", { name: "Close toast" }),
+      );
+      await waitFor(() => expect(screen.queryByText(NOT_MARKED)).toBeNull());
+      await breakDown();
+      await again();
+      expect(screen.queryByText(NOT_MARKED)).toBeNull();
+      await oneStays(0);
+    },
+  );
+
+  it("tells no failure that the notice's own button made good on the error screen", async () => {
+    put({}, { unchecked: true });
+    const { user, doubt, openForm, breakDown } = await launch();
+    await user.click(await openForm());
+    failSaves("keep");
+    let write = () => undefined as void;
+    disk.wait = new Promise<void>((resolve) => {
+      write = resolve;
+    });
+    fireEvent.click(save());
+    await breakDown();
+    disk.wait = null;
+    write();
+    await waitFor(() => expect(saved().createPrsAsDraft).toBe(true));
+    await elapse(300);
+    failSaves("none");
+    await press(user, "Keep defaults");
+    await waitFor(() => expect(doubt()).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    await elapse(700);
+    expect(screen.queryByText(NOT_MARKED)).toBeNull();
+    await gone();
+  });
+
+  it.each([
+    "its button",
+    "its button on the error screen",
+    "the palette",
+    "another save",
+    "another window",
+  ])("takes every error of an owed answer along with %s", async (how) => {
+    put({}, { unchecked: true });
+    const { user, api, doubt, openForm, breakDown, keepFromPalette } =
+      await launch();
+    const box = await openForm();
+    await user.click(box);
+    failSaves("keep");
+    await user.click(save());
+    await screen.findByText(NOT_MARKED);
+    await isClean();
+    await press(user, "Keep defaults");
+    await waitFor(() =>
+      expect(screen.getAllByText(NOT_MARKED)).toHaveLength(2),
+    );
+    // Only the form saved something.
+    expect(screen.getAllByText(/^Your settings were saved/)).toHaveLength(1);
+    toast("Another one", { duration: Number.POSITIVE_INFINITY });
+    failSaves("none");
+    if (how === "another save") {
+      await user.click(box);
+      await user.click(save());
+    } else if (how === "the palette") act(() => void keepFromPalette());
+    else if (how === "another window") {
+      put({});
+      await act(async () => void (await api.readAgentIsolation()));
+    } else {
+      if (how !== "its button") await breakDown();
+      // The fourth toast from the front, which sonner lets no pointer reach.
+      fireEvent.click(
+        within(await notice()).getByRole("button", { name: "Keep defaults" }),
+      );
+    }
+    // By themselves they go after eight seconds.
+    await waitFor(() => expect(screen.queryByText(NOT_MARKED)).toBeNull(), {
+      timeout: 4000,
+    });
+    await waitFor(() => expect(doubt()).toBeNull());
+    expect(screen.getByText("Another one")).toBeInTheDocument();
+  });
 
   it("names no button when another window took the mark away before the answer failed", async () => {
     put({}, { unchecked: true });

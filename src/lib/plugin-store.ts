@@ -1,5 +1,5 @@
 import { load, type Store } from "@tauri-apps/plugin-store";
-import { invoke } from "@/lib/tauri/invoke";
+import { type AppError, invoke } from "@/lib/tauri/invoke";
 import { storeName } from "@/lib/test-mode";
 
 // The two mechanics every `@tauri-apps/plugin-store`-backed app-data store shares:
@@ -259,50 +259,75 @@ async function reread(store: Store): Promise<StoreFile> {
     if (nothing !== null && !marksLoss) return nothing;
     if (opened === undefined || (nothing === null && !isDamagedStore(e)))
       throw e;
-    return setAside(store, opened.name, marksLoss, nothing ? null : { e });
+    return setAside(store, opened.name, marksLoss, { nothing, error: e });
   }
+}
+
+/** What the Rust step answers; null when it had nothing to do. */
+interface SetAside {
+  keptAt: string | null;
+  restored: boolean;
+  /** Why the save failed and the damaged file couldn't go back either: it is only at `keptAt`
+   *  now. Null otherwise. */
+  failure: string | null;
+}
+
+/** The re-read before the step: what it found of a file without bytes, null for a damaged one. */
+interface Seen {
+  nothing: "missing" | "empty" | null;
+  error: unknown;
+}
+
+/** What a caller hears of a step that failed: for a damaged file the re-read's own error, since
+ *  the relocate migration goes by it. */
+function stepFailed(cause: unknown, seen: Seen): unknown {
+  if (seen.nothing !== null) return cause;
+  console.warn("[store] couldn't set a damaged file aside", cause);
+  return seen.error;
 }
 
 /** Hands a damaged, empty or missing file to the Rust step, then goes by what it answers. After
  *  an error the file isn't read again: another instance may be between its move and its save,
- *  and "missing" would read as a first run. `damage` is null for a file without bytes. */
+ *  and "missing" would read as a first run. */
 async function setAside(
   store: Store,
   name: string,
   marksLoss: boolean,
-  damage: { e: unknown } | null,
+  seen: Seen,
 ): Promise<StoreFile> {
-  const step = await invoke<{
-    keptAt: string | null;
-    restored: boolean;
-  } | null>("app_store_set_aside", {
+  const step = await invoke<SetAside | null>("app_store_set_aside", {
     store: name,
     markUnchecked: marksLoss,
   }).catch((e: unknown) => {
-    if (damage === null) throw e;
-    // It can name the only place where the file is now.
-    console.warn("[store] couldn't set a damaged file aside", e);
-    throw damage.e;
+    throw stepFailed(e, seen);
   });
   if (step === null) {
     // It is whole, or missing with no loss behind it. Read in either case, since another
     // instance can have finished it only after our read. Anything else now is a writer in
-    // mid-save.
+    // mid-save; where a loss is marked, so is a file that is gone only now.
     try {
       await store.reload({ ignoreDefaults: true });
       return "read";
     } catch (e) {
       const nothing = nothingToPreserve(e);
-      if (nothing === null || (nothing === "empty" && marksLoss)) throw e;
+      const isFirstRun = nothing === "missing" && seen.nothing === "missing";
+      if (nothing === null || (marksLoss && !isFirstRun)) throw e;
       return nothing;
     }
   }
   if (step.keptAt === null) keptCopies.delete(name);
   else {
     keptCopies.set(name, step.keptAt);
-    // A lost file of a store that marks it is its owner's to tell.
-    if (step.restored || !marksLoss) noticeKeptCopy(store, step.restored);
+    // A lost file of a store that marks it is its owner's to tell. After a failure no answer
+    // gets to that owner.
+    if (step.restored || !marksLoss || step.failure !== null)
+      noticeKeptCopy(store, step.restored);
   }
+  if (step.failure !== null)
+    throw stepFailed(
+      { kind: "command", message: step.failure } satisfies AppError,
+      seen,
+    );
   // No re-read: memory and file are the same, and it could drop what a writer beside this
   // one has just staged.
   if (step.restored) return "rewritten";
@@ -311,7 +336,9 @@ async function setAside(
   try {
     await store.reload({ ignoreDefaults: true });
   } catch (e) {
-    if (nothingToPreserve(e) !== "missing") throw e;
+    // The step marks no file that another instance wrote. With that one gone, memory can hold
+    // defaults that nothing calls lost; the next read finds the kept copy and has them marked.
+    if (marksLoss || nothingToPreserve(e) !== "missing") throw e;
   }
   return "set-aside";
 }

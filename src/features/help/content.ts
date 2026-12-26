@@ -5550,7 +5550,9 @@ configuration, one line per moment, then lists every recorded decision, newest f
   arrow keys walk the whole list.
 - **Pausing is logged.** With an automation enabled, turning **Hide AI features** on
   records *Automations paused*, and turning it off records *Automations resumed*, so a
-  quiet stretch in the log carries its own reason.
+  quiet stretch in the log carries its own reason. While GitDesktop runs on its defaults
+  after your settings were lost, automations stay paused and a line at the top of the log
+  says so.
 
 The command palette ({{kbd:command-palette}}) can also run your enabled automations
 against the pull request you currently have open, without waiting for the next trigger.
@@ -5868,10 +5870,11 @@ lands; if the save fails, Settings stays open with your changes. Edits wait behi
 you typed, and a failed save says so and keeps the bar up until one succeeds.
 
 If the settings file is empty or damaged when GitDesktop starts, GitDesktop uses its
-defaults and says so in a notice. Until you press **Keep defaults** there or save Settings,
-usage data and link previews are paused{{ai}}, and so are automations, agent schedules and
-every AI feature except agent sessions. You can still start agent sessions yourself. Until
-then they don't continue by themselves after a restart or ask other agents{{/ai}}.
+defaults and says so in a notice. Until you press **Keep defaults** there, choose
+**Keep defaults after a settings reset** in the command palette or save Settings, usage data
+and link previews are paused{{ai}}, and so are automations, agent schedules and AI features.
+Agent sessions you start and the AI setup in Settings still work, but until then sessions
+don't continue by themselves after a restart or ask other agents{{/ai}}.
 
 Sections:
 

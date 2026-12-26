@@ -449,6 +449,44 @@ it("a Jira issue doesn't say that its repository is no longer linked", async () 
   expect(screen.getByText(unlinked)).toBeInTheDocument();
 });
 
+it.each([
+  ["no link", "{}", "Retry"],
+  ["the link", null, "Retry"],
+  ["no link", "{}", "Elsewhere"],
+])(
+  "Retry of a Jira issue's link that finds %s leaves the focus in the pane (%s, on %s)",
+  async (_, text, held) => {
+    const link = { siteHost: "a.b", projectKey: "P", projectName: "Shop" };
+    const file = putFile(
+      "jira-links.json",
+      text ?? JSON.stringify({ [ID]: link }),
+    );
+    file.isLocked = true;
+    render(
+      <>
+        <button type="button">Elsewhere</button>
+        <JiraIssueView repoPath={REPO} issueKey="P-1" />
+      </>,
+      { wrapper: inClient(newClient()) },
+    );
+    renderHook(() => useFocusRescue());
+    await tick(1_000);
+    const retry = screen.getByRole("button", { name: "Retry" });
+    const pane = retry.closest("[data-focus-rescue]");
+    const start = screen.getByRole("button", { name: held });
+    start.focus();
+    file.isLocked = false;
+    await act(async () => retry.click());
+    await tick(500);
+    expect(retry).not.toBeInTheDocument();
+    if (text)
+      expect(pane).toContainElement(
+        screen.getByRole("button", { name: "Back to issues" }),
+      );
+    expect(held === "Retry" ? pane : start).toHaveFocus();
+  },
+);
+
 it("a hidden tab reads nothing again, and reads when it shows", async () => {
   const file = putFile("scripts.json", JSON.stringify({ config: on }));
   file.isLocked = true;
@@ -652,6 +690,56 @@ it("a review isn't sent while its pending comments are unread, and then goes wit
   );
 });
 
+it("a list that was read once reads again by itself after a failed re-read, and only then", async () => {
+  const file = putFile("pr-review-drafts.json", JSON.stringify(DRAFTS));
+  // An open store answers from memory, so the plugin's answer is what fails.
+  let reads = 0;
+  let isFailing = false;
+  file.onGet = async () => {
+    reads++;
+    if (isFailing) throw "the store can't answer";
+  };
+  const client = newClient();
+  render(
+    <SubmitReviewDialog
+      repoPath={REPO}
+      number={7}
+      open
+      onOpenChange={close}
+      caps={{ canApprove: true, canRequestChanges: true }}
+      remoteLabel="GitHub"
+      prNoun="pull request"
+      lens="origin"
+    />,
+    { wrapper: inClient(client) },
+  );
+  await tick(1_000);
+  const submit = () => screen.getByRole("button", { name: "Submit review" });
+  const neverPolls = async () => {
+    const before = reads;
+    await throughRereads(() => undefined);
+    expect(reads).toBe(before);
+    expect(submit()).not.toHaveAttribute("aria-disabled", "true");
+  };
+  await neverPolls();
+  isFailing = true;
+  await act(() =>
+    client.invalidateQueries({
+      predicate: ({ queryKey }) => queryKey.includes("review-drafts"),
+    }),
+  );
+  await tick(100);
+  const failed = reads;
+  await throughRereads(() =>
+    expect(submit()).toHaveAttribute("aria-disabled", "true"),
+  );
+  // Eleven seconds hold two of them.
+  expect(reads).toBeGreaterThanOrEqual(failed + 2);
+  isFailing = false;
+  await tick(REREAD_MS + 100);
+  await neverPolls();
+});
+
 it("the pending-review bar says that it couldn't read, and shows the review then", async () => {
   const file = putFile("pr-review-drafts.json", JSON.stringify(DRAFTS));
   file.isLocked = true;
@@ -733,6 +821,59 @@ it.each([
     expect(at("view").getAllByText(record.title)[0]).toBeInTheDocument();
     expect(retry).not.toBeInTheDocument();
     expect(document.activeElement).toHaveAttribute("data-focus-rescue");
+  },
+);
+
+it.each(
+  [
+    {
+      name: "pull request",
+      file: "local-prs.json",
+      record: LOCAL_PR,
+      view: <LocalPrView repoPath={REPO} id="p1" />,
+    },
+    {
+      name: "issue",
+      file: "local-issues.json",
+      record: LOCAL_ISSUE,
+      view: <LocalIssueView repoPath={REPO} id="i1" />,
+    },
+  ].flatMap((row) =>
+    [true, false].flatMap((isFound) =>
+      ["Retry", "Elsewhere"].map((held) => ({ ...row, isFound, held })),
+    ),
+  ),
+)(
+  "Retry of a local $name, found: $isFound, leaves the focus in the pane or $held",
+  async ({ name, file: store, record, view, isFound, held }) => {
+    const file = putFile(
+      store,
+      JSON.stringify({ [ID]: isFound ? [record] : [] }),
+    );
+    file.isLocked = true;
+    render(
+      <>
+        <button type="button">Elsewhere</button>
+        <section aria-label="view">{view}</section>
+      </>,
+      { wrapper: inClient(newClient()) },
+    );
+    renderHook(() => useFocusRescue());
+    await tick(1_000);
+    const retry = screen.getByRole("button", { name: "Retry" });
+    const start = screen.getByRole("button", { name: held });
+    start.focus();
+    file.isLocked = false;
+    await act(async () => retry.click());
+    await tick(500);
+    expect(retry).not.toBeInTheDocument();
+    const shown = isFound
+      ? screen.getAllByText(record.title)[0]
+      : screen.getByText(`This local ${name} no longer exists`);
+    const pane = screen.getByRole("region", { name: "view" }).firstElementChild;
+    expect(pane).toHaveAttribute("data-focus-rescue");
+    expect(pane).toContainElement(shown);
+    expect(held === "Retry" ? pane : start).toHaveFocus();
   },
 );
 

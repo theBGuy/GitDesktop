@@ -16,7 +16,8 @@
 //!   the damaged file through all five tries (the file then stays where it is), when another
 //!   process writes a new file right after the move, and when their save fails. They are also lost
 //!   after an earlier step whose save and way back both failed, unless a later save works or the
-//!   failed one left a cut-off file: a missing one is not written by the guard.
+//!   failed one left a cut-off file: one that is missing or can't be read is not written by the
+//!   guard.
 //! - Bytes that were read here are overwritten only once they are kept elsewhere. Bytes another
 //!   process writes at the same moment can be replaced: between the claim of the store's name and
 //!   the save or the rename onto it, right before a failed save is undone, and in a zero-byte file
@@ -312,20 +313,39 @@ pub struct SetAside {
     kept_at: Option<String>,
     /// The values in memory were saved again, and the kept bytes were damaged.
     restored: bool,
+    /// Why the save failed and the damaged file couldn't be moved back either: it is only at
+    /// `kept_at` now. Data and not an error, so that the page can tell the user where.
+    failure: Option<String>,
 }
 
 impl SetAside {
     fn new(kept: Option<&Path>, restored: bool) -> Self {
         let kept_at = kept.map(|kept| kept.to_string_lossy().into_owned());
-        Self { kept_at, restored }
+        Self {
+            kept_at,
+            restored,
+            failure: None,
+        }
+    }
+}
+
+/// Says in either kind of failure which store it was.
+fn named(store: &str, answer: Result<Option<SetAside>, String>) -> AppResult<Option<SetAside>> {
+    let named = |cause| format!("Couldn't set aside {store}: {cause}");
+    match answer {
+        Ok(Some(aside)) => Ok(Some(SetAside {
+            failure: aside.failure.map(named),
+            ..aside
+        })),
+        other => other.map_err(|cause| AppError::Command(named(cause))),
     }
 }
 
 /// Moves a damaged file of the open store `store` aside and writes what replaces it: the values
 /// in memory, or with `mark_unchecked` the mark that there were none. It writes that mark also for
 /// a file that is missing beside a kept one. `None` = nothing done, the file is whole or was never
-/// there. After an error the page must not take a missing file for a
-/// first run: another process may be between its own move and its save.
+/// there. After an error or a `failure` the page must not take a missing file
+/// for a first run: another process may be between its own move and its save.
 #[tauri::command]
 pub async fn app_store_set_aside(
     app: AppHandle,
@@ -334,10 +354,10 @@ pub async fn app_store_set_aside(
 ) -> AppResult<Option<SetAside>> {
     crate::store_lock_commands::validate_store_name(&store)?;
     store_lock::locked_store_task(move || {
-        tauri_plugin_store::resolve_store_path(&app, &store)
+        let answer = tauri_plugin_store::resolve_store_path(&app, &store)
             .map_err(|_| "there is no app data folder".to_owned())
-            .and_then(|path| step(&Disk, &path, || app.get_store(&store), mark_unchecked))
-            .map_err(|cause| AppError::Command(format!("Couldn't set aside {store}: {cause}")))
+            .and_then(|path| step(&Disk, &path, || app.get_store(&store), mark_unchecked));
+        named(&store, answer)
     })
     .await
 }
@@ -417,21 +437,31 @@ fn act(
         None => Ok(()),
     };
     let before = (!has_values).then(|| mark(store, kept.as_deref()));
-    let Err(mut cause) = claimed.and_then(|()| store.save()) else {
+    let Err(cause) = claimed.and_then(|()| store.save()) else {
         return Ok(Some(SetAside::new(kept.as_deref(), restored)));
     };
+    let mut aside = None;
     let has_file = match &kept {
         None => {
             empty_again(files, path);
             true
         }
         Some(kept) if was_moved => match move_back(files, path, kept) {
-            Ok(()) => true,
+            Ok(true) => true,
+            // As after a claim that finds a newer file.
+            Ok(false) => {
+                aside = Some(SetAside::new(Some(kept), false));
+                true
+            }
             Err(e) => {
-                let kept = kept.display();
-                cause = format!(
-                    "{cause}. The damaged file is now {kept}, because it couldn't be moved back: {e}"
+                let at = kept.display();
+                let failure = format!(
+                    "{cause}. The damaged file is now {at}, because it couldn't be moved back: {e}"
                 );
+                aside = Some(SetAside {
+                    failure: Some(failure),
+                    ..SetAside::new(Some(kept), false)
+                });
                 false
             }
         },
@@ -450,7 +480,7 @@ fn act(
         // the user's own.
         remove_if_empty(path);
     }
-    Err(cause)
+    aside.map_or(Err(cause), |aside| Ok(Some(aside)))
 }
 
 enum Moved {
@@ -574,11 +604,14 @@ fn claim(path: &Path, kept: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Undoes the move after a failed save. Ok also when another process saved a whole file
-/// meanwhile: then both stay.
-fn move_back(files: &impl Files, path: &Path, kept: &Path) -> Result<(), String> {
-    let back = |_: &StoreFile| files.rename(kept, path).map_err(|e| e.to_string());
-    try_unless_whole(files, path, settled(files, path), back).map(|_| ())
+/// Undoes the move after a failed save. `false` = another process saved a whole file meanwhile:
+/// then both stay. Nobody knows what an unreadable file holds, so it is never replaced.
+fn move_back(files: &impl Files, path: &Path, kept: &Path) -> Result<bool, String> {
+    let back = |file: &StoreFile| match file {
+        StoreFile::Unreadable(e) => Err(e.to_string()),
+        _ => files.rename(kept, path).map_err(|e| e.to_string()),
+    };
+    try_unless_whole(files, path, settled(files, path), back)
 }
 
 /// Removes what a failed save left in a file that was empty.
@@ -749,10 +782,23 @@ fn repair<O: OpenStores>(
         if at_exit(&file, has_values(store)) == AtExit::Close {
             continue;
         }
-        if let Err(cause) = act(files, path, store, file, false) {
-            let name = path.file_name().unwrap_or_default().display();
-            log(format!("couldn't repair {name} at exit: {cause}"));
-        }
+        let name = path.file_name().unwrap_or_default().display();
+        log(match act(files, path, store, file, false) {
+            Err(cause)
+            | Ok(Some(SetAside {
+                failure: Some(cause),
+                ..
+            })) => format!("couldn't repair {name} at exit: {cause}"),
+            // Their save can be under either name.
+            Ok(Some(SetAside {
+                kept_at: Some(kept),
+                restored: false,
+                ..
+            })) => format!(
+                "another program was saving {name} at exit. The file that was there is now {kept}"
+            ),
+            Ok(_) => continue,
+        });
     }
 }
 
@@ -1001,6 +1047,17 @@ mod tests {
         Ok(Some(SetAside::new(Some(kept), restored)))
     }
 
+    /// Why a save and its undo both failed, from an answer that names `kept`.
+    #[track_caller]
+    fn failure_of(answer: Result<Option<SetAside>, String>, kept: &Path) -> String {
+        let mut answer = answer.unwrap().unwrap();
+        let failure = answer.failure.take().unwrap();
+        assert!(failure.starts_with("the disk is full. "), "{failure}");
+        assert!(failure.contains(kept.to_str().unwrap()), "{failure}");
+        assert_eq!(Ok(Some(answer)), aside(kept, false));
+        failure
+    }
+
     #[track_caller]
     fn step_of(
         files: &Steered,
@@ -1009,7 +1066,11 @@ mod tests {
     ) -> Result<Option<SetAside>, String> {
         let find = || Some(store.clone());
         let answer = step(files, &store.path, find, mark_unchecked);
-        if let Err(cause) = &answer {
+        let failure = match &answer {
+            Ok(aside) => aside.as_ref().and_then(|aside| aside.failure.as_ref()),
+            Err(cause) => Some(cause),
+        };
+        if let Some(cause) = failure {
             assert!(!cause.contains(MARKER), "{cause}");
         }
         answer
@@ -1673,11 +1734,18 @@ mod tests {
     fn a_failed_save_leaves_another_programs_file() {
         let beside_kept: &[(&str, &str)] = &[(NAME, WHOLE), (KEPT, DAMAGED)];
         for (bytes, left) in [(DAMAGED, beside_kept), ("", &beside_kept[..1])] {
-            let (folder, path) = Folder::with(NAME, bytes);
-            let store = failing(&path, json!({}), Fails::BesideAWholeFile);
-            step_of(&Steered::default(), &store, true).unwrap_err();
-            assert_eq!(store.memory(), json!({}));
-            folder.holds(left);
+            for memory in [json!({}), json!({ "a": 1 })] {
+                let (folder, path) = Folder::with(NAME, bytes);
+                let store = failing(&path, memory.clone(), Fails::BesideAWholeFile);
+                let answer = step_of(&Steered::default(), &store, true);
+                let wanted = match bytes {
+                    "" => Err("the disk is full".into()),
+                    _ => aside(&folder.path(KEPT), false),
+                };
+                assert_eq!(answer, wanted);
+                assert_eq!(store.memory(), memory);
+                folder.holds(left);
+            }
         }
     }
 
@@ -1690,7 +1758,8 @@ mod tests {
             in_pause: Some((6, Box::new(|| std::fs::write(&path, WHOLE).unwrap()))),
             ..Default::default()
         };
-        step_of(&files, &store, true).unwrap_err();
+        let answer = step_of(&files, &store, true);
+        assert_eq!(answer, aside(&folder.path(KEPT), false));
         assert_eq!(files.pauses.get(), 6);
         assert_eq!(store.memory(), json!({}));
         folder.holds(&[(NAME, WHOLE), (KEPT, DAMAGED)]);
@@ -1722,7 +1791,8 @@ mod tests {
             in_pause: Some((9, Box::new(|| std::fs::write(&path, WHOLE).unwrap()))),
             ..Default::default()
         };
-        step_of(&files, &store, true).unwrap_err();
+        let answer = step_of(&files, &store, true);
+        assert_eq!(answer, aside(&folder.path(KEPT), false));
         assert_eq!(files.renames.get(), 2);
         assert_eq!(store.memory(), json!({}));
         folder.holds(&[(NAME, WHOLE), (KEPT, DAMAGED)]);
@@ -1738,15 +1808,76 @@ mod tests {
                 refused_renames: 2..usize::MAX,
                 ..Default::default()
             };
-            let cause = step_of(&files, &store, true).unwrap_err();
             let kept = folder.path(KEPT);
-            assert!(cause.starts_with("the disk is full. "), "{cause}");
-            assert!(cause.contains(kept.to_str().unwrap()), "{cause}");
+            let failure = failure_of(step_of(&files, &store, true), &kept);
+            assert!(failure.ends_with(": no such rename"), "{failure}");
             assert_eq!(files.renames.get(), 6);
             let marked = json!({ "unchecked": true, "keptAt": kept.to_str().unwrap() });
             let has_values = memory != json!({});
             assert_eq!(store.memory(), if has_values { memory } else { marked });
             folder.holds(&[(KEPT, DAMAGED)]);
+        }
+    }
+
+    /// The way back's reads of the store file, by number: five to settle it, then one before each
+    /// further try. Six came before the move.
+    const WAY_BACK: Range<usize> = 7..16;
+
+    /// Nobody knows what it holds, so the damaged bytes stay where they are.
+    #[test]
+    fn a_failed_save_never_replaces_a_file_that_cannot_be_read() {
+        for memory in [json!({}), json!({ "a": 1 })] {
+            for fails in [Fails::BesideAWholeFile, Fails::LeavesItCutOff] {
+                let (folder, path) = Folder::with(NAME, DAMAGED);
+                folder.write(KEPT, "the first");
+                let store = failing(&path, memory.clone(), fails);
+                let files = Steered {
+                    refused_reads: (NAME, WAY_BACK.start..usize::MAX),
+                    ..Default::default()
+                };
+                let second = "settings.json.damaged-2";
+                let kept = folder.path(second);
+                let failure = failure_of(step_of(&files, &store, true), &kept);
+                assert!(failure.ends_with(": no such read"), "{failure}");
+                assert_eq!(files.reads_of(&path), WAY_BACK.end - 1);
+                assert_eq!(files.renames.get(), 1);
+                let marked = json!({ "unchecked": true, "keptAt": kept.to_str().unwrap() });
+                let has_values = memory != json!({});
+                let left = if has_values { &memory } else { &marked };
+                assert_eq!(&store.memory(), left);
+                let text = saved(left);
+                let theirs = match fails {
+                    Fails::BesideAWholeFile => WHOLE,
+                    _ => &text[..text.len() - 1],
+                };
+                folder.holds(&[(NAME, theirs), (KEPT, "the first"), (second, DAMAGED)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_can_be_read_before_the_last_try_back_is_replaced_unless_whole() {
+        let replaced: &[(&str, &str)] = &[(NAME, DAMAGED)];
+        let both: &[(&str, &str)] = &[(NAME, WHOLE), (KEPT, DAMAGED)];
+        for (fails, left) in [
+            (Fails::LeavesItCutOff, replaced),
+            (Fails::BesideAWholeFile, both),
+        ] {
+            let (folder, path) = Folder::with(NAME, DAMAGED);
+            let store = failing(&path, json!({}), fails);
+            let files = Steered {
+                refused_reads: (NAME, WAY_BACK.start..WAY_BACK.end - 1),
+                ..Default::default()
+            };
+            let answer = step_of(&files, &store, true);
+            let wanted = match fails {
+                Fails::BesideAWholeFile => aside(&folder.path(KEPT), false),
+                _ => Err("the disk is full".into()),
+            };
+            assert_eq!(answer, wanted);
+            assert_eq!(files.reads_of(&path), WAY_BACK.end - 1);
+            assert_eq!(store.memory(), json!({}));
+            folder.holds(left);
         }
     }
 
@@ -1772,16 +1903,36 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_crosses_to_the_page_as_its_two_fields() {
-        let answer = SetAside::new(Some(Path::new("x.json.damaged")), false);
+    fn an_answer_crosses_to_the_page_as_its_three_fields() {
+        let failed = SetAside {
+            failure: Some("no".into()),
+            ..SetAside::new(Some(Path::new("x.json.damaged")), false)
+        };
         assert_eq!(
-            serde_json::to_value(answer).unwrap(),
-            json!({ "keptAt": "x.json.damaged", "restored": false })
+            serde_json::to_value(failed).unwrap(),
+            json!({ "keptAt": "x.json.damaged", "restored": false, "failure": "no" })
         );
         assert_eq!(
             serde_json::to_value(SetAside::new(None, true)).unwrap(),
-            json!({ "keptAt": null, "restored": true })
+            json!({ "keptAt": null, "restored": true, "failure": null })
         );
+    }
+
+    #[test]
+    fn both_kinds_of_failure_say_which_store_it_was() {
+        let kept = Path::new("a.json.damaged");
+        let failed = |failure: &str| {
+            Ok(Some(SetAside {
+                failure: Some(failure.into()),
+                ..SetAside::new(Some(kept), false)
+            }))
+        };
+        let named = |answer| named("a.json", answer).map_err(|e| e.to_string());
+        let told = "Couldn't set aside a.json: no";
+        assert_eq!(named(failed("no")), failed(told));
+        assert_eq!(named(Err("no".into())), Err(told.into()));
+        assert_eq!(named(aside(kept, true)), aside(kept, true));
+        assert_eq!(named(Ok(None)), Ok(None));
     }
 
     // ------------------------------------- another process's save in between
@@ -2144,6 +2295,46 @@ mod tests {
             assert_eq!(app.quit(&files), [""; 0]);
             assert_eq!(files.pauses.get(), 8);
             folder.holds(&[(NAME, &saved(&memory)), (KEPT, DAMAGED)]);
+        }
+    }
+
+    #[test]
+    fn a_quit_that_can_neither_save_nor_undo_logs_the_cause_and_the_kept_file() {
+        let (folder, _) = Folder::with(NAME, DAMAGED);
+        let app = FakeApp::new(&folder);
+        app.open_one(NAME, json!({ "a": 1 }), Some(Fails::LeavesTheFile));
+        let files = Steered {
+            refused_renames: 2..usize::MAX,
+            ..Default::default()
+        };
+        let line = format!(
+            "couldn't repair settings.json at exit: the disk is full. The damaged file is now \
+             {}, because it couldn't be moved back: no such rename",
+            folder.path(KEPT).display()
+        );
+        assert_eq!(app.quit(&files), [line]);
+        folder.holds(&[(KEPT, DAMAGED)]);
+    }
+
+    /// Right after the move, or while our own save failed.
+    #[test]
+    fn a_quit_beside_another_programs_save_logs_the_kept_file_and_closes() {
+        for fails in [None, Some(Fails::BesideAWholeFile)] {
+            let (folder, path) = Folder::with(NAME, DAMAGED);
+            let app = FakeApp::new(&folder);
+            app.open_one(NAME, json!({ "a": 1 }), fails);
+            let write = || std::fs::write(&path, WHOLE).unwrap();
+            let files = Steered {
+                after_rename: fails.is_none().then(|| Box::new(write) as Hook),
+                ..Default::default()
+            };
+            let line = format!(
+                "another program was saving settings.json at exit. The file that was there is now {}",
+                folder.path(KEPT).display()
+            );
+            assert_eq!(app.quit(&files), [line]);
+            assert_eq!(app.still_open().len(), 0);
+            folder.holds(&[(NAME, WHOLE), (KEPT, DAMAGED)]);
         }
     }
 

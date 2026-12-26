@@ -2020,8 +2020,9 @@ export function JiraIssueView({
   // open): the issue query is disabled, so it would otherwise sit on a pending
   // skeleton forever. Teach + offer a way back rather than stranding it. Wait for
   // the link query itself to settle first so we don't flash this during load.
+  // In the shell, whose `data-focus-rescue` catches the focus of a Retry above.
   if (!link.isPending && !link.data) {
-    return (
+    return shell(
       <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
         <p className="max-w-sm text-xs text-muted-foreground">
           This repository is no longer linked to a Jira project.
@@ -2029,7 +2030,7 @@ export function JiraIssueView({
         <Button variant="outline" size="sm" onClick={() => selectIssue(null)}>
           Back to issues
         </Button>
-      </div>
+      </div>,
     );
   }
 

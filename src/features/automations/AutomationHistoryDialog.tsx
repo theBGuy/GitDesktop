@@ -58,7 +58,7 @@ import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { PR_SIGIL } from "@/lib/pulls/pr-state";
 import { applyRepoLens } from "@/lib/repo-lens/queries";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
-import { settingsDoubt } from "@/lib/settings/trust";
+import { type SettingsDoubt, settingsDoubt } from "@/lib/settings/trust";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { useReviewTasks } from "@/lib/stores/reviews";
 import { useUiStore } from "@/lib/stores/ui";
@@ -406,6 +406,12 @@ function Banner({ tone, children }: { tone: BannerTone; children: ReactNode }) {
   );
 }
 
+/** Why no automation runs while the settings may not be the user's. */
+const PAUSED_IN_DOUBT: Record<SettingsDoubt, string> = {
+  unchecked: "Automations are paused until you've checked your settings.",
+  unreadable: "Automations are paused until GitDesktop can read settings.json.",
+};
+
 /**
  * What this repository's automations ran, skipped, and why — the durable
  * decision log, read-only. Mounted once at the app root and opened by store
@@ -479,6 +485,7 @@ function AutomationHistoryBody({
   onClose: () => void;
 }) {
   const aiEnabled = useAiEnabled();
+  const doubt = settingsDoubt(useSettings().data);
   const queryClient = useQueryClient();
   const reviewTasks = useReviewTasks();
   const openPr = useUiStore((s) => s.openPr);
@@ -652,6 +659,9 @@ function AutomationHistoryBody({
         <Banner tone="info">
           Automations are paused while AI features are hidden.
         </Banner>
+      )}
+      {aiEnabled && doubt && (
+        <Banner tone="info">{PAUSED_IN_DOUBT[doubt]}</Banner>
       )}
       {/* The effective config IS the answer to "why did nothing run for that
           event" — stated once here rather than repeated on every absent row. */}

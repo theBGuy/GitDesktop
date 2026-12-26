@@ -151,6 +151,53 @@ describe("a damaged file", () => {
     expect(await next.readAgentIsolation()).toBeNull();
   });
 
+  it.each([false, true])(
+    "is lost when another window's newer file is gone again: held after that: %s",
+    async (isHeld) => {
+      putSettings("{");
+      step.onMoved = () => {
+        putSettings(container);
+        queueMicrotask(() => {
+          disk.text = null;
+          disk.isLocked = isHeld;
+        });
+      };
+      const app = await launch();
+      const settings = await app.loadSettings();
+      expect(app.isStandIn(settings)).toBe(isHeld);
+      expect(app.isUncheckedSettings(settings)).toBe(!isHeld);
+      disk.isLocked = false;
+      expect(app.isUncheckedSettings(await app.loadSettings())).toBe(true);
+      expect(await app.readAgentIsolation()).toBeNull();
+      expect(app.file()).toMatchObject({ isLost: true, keptAt: KEPT });
+      expect(onDisk()).toEqual({ unchecked: true, keptAt: KEPT });
+    },
+  );
+
+  it.each([
+    ["damaged", "{"],
+    ["empty", ""],
+  ])(
+    "is lost when it was %s, then whole, and then moved by another window",
+    async (_, text) => {
+      putSettings(text);
+      step.onStart = () => {
+        step.onStart = null;
+        putSettings(container);
+        // The other window is between its own move and its save.
+        queueMicrotask(() => {
+          step.kept[KEPT] = disk.text ?? "";
+          disk.text = null;
+        });
+      };
+      const app = await launch();
+      expect(app.isUncheckedSettings(await app.loadSettings())).toBe(true);
+      expect(await app.readAgentIsolation()).toBeNull();
+      expect(app.file()).toMatchObject({ isLost: true, keptAt: KEPT });
+      expect(onDisk()).toEqual({ unchecked: true, keptAt: KEPT });
+    },
+  );
+
   it("asks once: an answer counts while the file is still like that", async () => {
     putSettings("{");
     const { readAgentIsolation, setLost } = await launch();
@@ -303,7 +350,7 @@ describe("a loss that the page hasn't noted, or whose question was answered", ()
 
 describe.each([
   ["damaged", "{", "Failed to deserialize store."],
-  ["empty", "", "Couldn't set aside the file"],
+  ["empty", "", "Couldn't set aside settings.json"],
 ])("a file that is %s and can't be replaced", (_, text, cause) => {
   it("is only unreadable at the first look, until it can be read", async () => {
     putSettings(text);

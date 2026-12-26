@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { maybeFireSync } from "@/lib/automations/sync";
 import { gitBranchTips } from "@/lib/git/api";
 import { branchTipPairs, tipInPairs } from "@/lib/git/branch-tip-pairs";
@@ -33,9 +33,16 @@ export function useWatchPrHeads(repoPath: string) {
     () => [...new Set(openPrs.map((p) => p.head))].sort(),
     [openPrs],
   );
+  // A new turn at each mount and each change of what is watched, a return to it included. In
+  // the tips' key it keeps out what was read or asked before: a head may have moved since. A
+  // cache time of 0 wouldn't, since a poll still under way is joined again.
+  const watched = JSON.stringify([automationsOn, repoPath, headBranches]);
+  const newTurn = () => ({ watched, id: crypto.randomUUID() });
+  const [turn, setTurn] = useState(newTurn);
+  if (turn.watched !== watched) setTurn(newTurn());
 
   const tips = useQuery({
-    queryKey: ["branch-tips", repoPath, headBranches],
+    queryKey: ["branch-tips", repoPath, headBranches, turn.id],
     queryFn: () => gitBranchTips(repoPath, headBranches).then(branchTipPairs),
     enabled: Boolean(repoPath) && headBranches.length > 0 && automationsOn,
     refetchInterval: 10_000,

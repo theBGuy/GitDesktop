@@ -356,7 +356,8 @@ export function deliveryOutcome(
 
 /** What a {@link run} pass did, so a re-run can tell outcomes apart:
  *  - `matched`: rules that exist AND apply (past the `only` + branch gates). 0 = the rule
- *    no longer applies, or automations are paused (Hide AI, or cold start without opt-in).
+ *    no longer applies, automations are paused (Hide AI, or cold start without opt-in), or
+ *    nothing was looked at (`doubt`, `rulesUnread`).
  *  - `attempted`: runs actually started. `matched > 0 && attempted === 0` means a claim or
  *    an already-covered head blocked it — retryable.
  *  - `outcomes`: every decision the pass made, in the order it made them. */

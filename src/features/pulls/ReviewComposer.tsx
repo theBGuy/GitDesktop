@@ -308,7 +308,7 @@ export function ReviewComposer({
     const sent = { target, body, landed: false };
     setAdds((all) => [...all, sent]);
     try {
-      setTriedForReview((tried) => [...tried, commentKey]);
+      setTriedForReview((tried) => [...tried, target]);
       await addDraft.mutateAsync({
         id: crypto.randomUUID(),
         path,
@@ -330,17 +330,8 @@ export function ReviewComposer({
   // The comments whose add to the review was tried here: once one failed, the shortcut
   // must not post it in public. By comment, since a host's switch can hand this instance
   // to another one and back.
-  const commentKey = JSON.stringify([
-    repoPath,
-    lens,
-    number,
-    path,
-    side,
-    line,
-    fromLine,
-  ]);
   const [triedForReview, setTriedForReview] = useState<readonly string[]>([]);
-  const reviewFirst = draftCount !== 0 || triedForReview.includes(commentKey);
+  const reviewFirst = draftCount !== 0 || triedForReview.includes(target);
 
   // mod+Enter: add-to-review when a review is already in progress, else the
   // single-comment path (mirrors the primary button's meaning below).

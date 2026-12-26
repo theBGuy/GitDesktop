@@ -4,16 +4,15 @@ import type { Query } from "@tanstack/react-query";
 
 const REREAD_MS = 5_000;
 
-/** Spread into the query's options: it reads again by itself for as long as it failed and
- *  has nothing to show, since an always-mounted reader never remounts. Unfocused too: the
- *  user works in another window. */
+/** Spread into the query's options: it reads again by itself for as long as its last read
+ *  failed, also over older data, since an always-mounted reader never remounts. Unfocused
+ *  too: the user works in another window. */
 export const rereadWhileUnread = {
   refetchInterval: ({
     state,
   }: {
-    state: Pick<Query["state"], "status" | "data">;
-  }): number | false =>
-    state.status === "error" && state.data === undefined ? REREAD_MS : false,
+    state: Pick<Query["state"], "status">;
+  }): number | false => (state.status === "error" ? REREAD_MS : false),
   refetchIntervalInBackground: true,
 };
 

@@ -186,20 +186,164 @@ describe("a re-read", () => {
     expect(texts()[0]).toMatch(/ as a\.json\.damaged\.$/);
   });
 
-  it("says what the step failed with, which can name the kept file", async () => {
-    const { reloadToleratingEmptyStore, file, store } = await opened(null, "{");
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-    file.memory.x = 1;
-    file.isSaveFailing = true;
-    step.isMoveBackFailing = true;
-    await expect(reloadToleratingEmptyStore(store)).rejects.toMatch(DAMAGED);
-    const [, error] = warn.mock.calls[0];
-    expect(error).toMatchObject({
-      message: expect.stringContaining(`The damaged file is now ${KEPT},`),
+  describe("that can neither be saved nor undone", () => {
+    const SETTINGS_KEPT = "C:\\data\\settings.json.damaged";
+    let warn: ReturnType<typeof vi.spyOn>;
+    beforeEach(() => {
+      warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     });
-    expect(warn).toHaveBeenCalledTimes(1);
-    warn.mockRestore();
+    afterEach(() => warn.mockRestore());
+
+    it.each([
+      ["can't be moved", "missing", 1],
+      ["has a held file of another program in its place", "read", 2],
+    ])(
+      "tells where the damaged file is, which %s, and fails as before",
+      async (_, next, x) => {
+        const { reloadToleratingEmptyStore, keptCopyOf, file, store } =
+          await opened('{"x":1}', "{");
+        file.isSaveFailing = true;
+        const theirs = next === "read" ? '{"x":2}' : null;
+        step.isMoveBackFailing = theirs === null;
+        step.onSaveFailed = () => {
+          file.text = theirs;
+          file.isLocked = theirs !== null;
+        };
+        const damage = new Error(`${DAMAGED} key must be a string`);
+        vi.spyOn(store, "reload").mockRejectedValueOnce(damage);
+        await expect(reloadToleratingEmptyStore(store)).rejects.toBe(damage);
+        expect(keptCopyOf(store)).toBe(KEPT);
+        expect(step.kept).toEqual({ [KEPT]: "{" });
+        expect(warn).toHaveBeenCalledExactlyOnceWith(
+          expect.any(String),
+          expect.objectContaining({
+            message: expect.stringMatching(
+              /^Couldn't set aside a\.json: .*The damaged file is now /,
+            ),
+          }),
+        );
+        expect(file.text).toBe(theirs);
+        file.isLocked = false;
+        expect(await reloadToleratingEmptyStore(store)).toBe(next);
+        await noticed(1);
+        expect(texts()).toEqual([
+          "GitDesktop couldn't read a.json. It kept that file as a.json.damaged.",
+        ]);
+        expect(await store.get("x")).toBe(x);
+      },
+    );
+
+    it.each([
+      ["values", { settings: { zoom: 1 } }, "missing"],
+      ["none", {}, "set-aside"],
+    ] as const)(
+      "fails with the step's words when only the step saw the damage, with %s in memory",
+      async (_, memory, next) => {
+        putSettings(JSON.stringify(memory));
+        const { openerOf, keptCopyOf, reloadToleratingEmptyStore } =
+          await start();
+        const store = await openerOf("settings.json")();
+        disk.text = "";
+        // An earlier loss.
+        step.kept = { [SETTINGS_KEPT]: "[" };
+        step.onStart = () => {
+          step.onStart = null;
+          disk.text = "{";
+        };
+        disk.isSaveFailing = true;
+        step.isMoveBackFailing = true;
+        const second = `${SETTINGS_KEPT}-2`;
+        await expect(reloadToleratingEmptyStore(store)).rejects.toEqual({
+          kind: "command",
+          message: expect.stringContaining(
+            `The damaged file is now ${second},`,
+          ),
+        });
+        expect(warn).not.toHaveBeenCalled();
+        expect(keptCopyOf(store)).toBe(second);
+        disk.isSaveFailing = false;
+        expect(await reloadToleratingEmptyStore(store)).toBe(next);
+        expect("unchecked" in disk.memory).toBe(next === "set-aside");
+        await noticed(1);
+        expect(texts()).toEqual([
+          "GitDesktop couldn't read settings.json. It kept that file as settings.json.damaged-2.",
+        ]);
+      },
+    );
+
+    it("is told once while the settings open, which then fail", async () => {
+      putSettings("{");
+      disk.isSaveFailing = true;
+      step.isMoveBackFailing = true;
+      const { openerOf } = await start();
+      const getStore = openerOf("settings.json");
+      await expect(getStore()).rejects.toMatchObject({ kind: "command" });
+      expect(step.calls).toHaveLength(2);
+      disk.isSaveFailing = false;
+      await getStore();
+      expect(JSON.parse(disk.text ?? "")).toEqual({
+        unchecked: true,
+        keptAt: SETTINGS_KEPT,
+      });
+      await noticed(1);
+    });
   });
+
+  it.each(["a.json", "settings.json"])(
+    "of a damaged %s names the kept file beside one that was saved while our save failed",
+    async (name) => {
+      const { openerOf, keptCopyOf, reloadToleratingEmptyStore } =
+        await start();
+      const file = name === "a.json" ? putFile(name, null) : disk;
+      file.text = '{"x":1}';
+      const store = await openerOf(name)();
+      file.text = "{";
+      file.isSaveFailing = true;
+      step.onSaveFailed = () => {
+        file.text = '{"x":2}';
+      };
+      expect(await reloadToleratingEmptyStore(store)).toBe("set-aside");
+      expect(await store.get("x")).toBe(2);
+      expect(file.text).toBe('{"x":2}');
+      const keptAt = `C:\\data\\${name}.damaged`;
+      expect(step.kept).toEqual({ [keptAt]: "{" });
+      expect(keptCopyOf(store)).toBe(keptAt);
+      // The settings' own open and writes tell of theirs.
+      if (name === "a.json") await noticed(1);
+      else await quiet();
+      expect(await reloadToleratingEmptyStore(store)).toBe("read");
+    },
+  );
+
+  it.each(["a.json", "settings.json"])(
+    "takes %s for lost when the newer file is gone again, too",
+    async (name) => {
+      const { openerOf, reloadToleratingEmptyStore } = await start();
+      const isSettings = name === "settings.json";
+      const file = isSettings ? disk : putFile(name, null);
+      const store = await openerOf(name)();
+      file.text = "{";
+      step.onMoved = () => {
+        file.text = '{"x":2}';
+        queueMicrotask(() => {
+          file.text = null;
+        });
+      };
+      const read = () => reloadToleratingEmptyStore(store);
+      if (isSettings) {
+        await expect(read()).rejects.toMatch("os error 2");
+        expect(file.memory).toEqual({});
+      }
+      expect(await read()).toBe("set-aside");
+      const keptAt = `C:\\data\\${name}.damaged`;
+      expect(file.memory).toEqual(
+        isSettings ? { unchecked: true, keptAt } : {},
+      );
+      expect(await read()).toBe(isSettings ? "read" : "missing");
+      if (isSettings) await quiet();
+      else await noticed(1);
+    },
+  );
 
   it("leaves everything as it was when the values can't be saved", async () => {
     const { reloadToleratingEmptyStore, keptCopyOf, file, store } =
@@ -315,6 +459,7 @@ describe("a re-read", () => {
     expect(disk.reads).toBe(3);
     expect(step.calls).toHaveLength(1);
     expect(await settings.length()).toBe(0);
+    await quiet();
   });
 
   it("fails for missing settings that the step can't look into", async () => {
