@@ -4,12 +4,15 @@
 // check here runs one. So after a change to it, repeat these in Windows Sandbox,
 // then update the copy (OURS below):
 // - a silent uninstall (`/S /DELETEAPPDATA`)
+// - the same where a data folder is itself a read-only junction
 // - by hand, with "Delete the application data" ticked, and without
 // - an update, which keeps both folders
 // - with the app running: OK, and Cancel, which deletes nothing
 // - with a file in the app data held open by another program
-// Each starts with junctions in both data folders to folders outside, whose
-// files must all be there afterwards.
+// All but the second start with junctions in both data folders to folders
+// outside. The files that a junction leads to must all be there afterwards.
+// Where the app data was to be deleted, the app's registry key and both data
+// folders must be gone, bar a held file and the folders above it.
 // Of the rest of the file only some lines are refused. Two things that stay
 // unseen: a jump past one of our inserts, and an insert between a macro that
 // opens an `${If}` and its end. Tauri's template is not looked at either.
