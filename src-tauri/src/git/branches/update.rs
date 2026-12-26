@@ -1027,12 +1027,7 @@ fn settle_marker(marker: Option<crate::git::update_marker::UpdateMarker>, tmp: &
 /// `worktree remove --force` then `prune`, both best-effort and both lock-free: every
 /// caller already holds the worktree-admin domain.
 async fn remove_tmp_worktree(repo_path: &str, tmp: &str) {
-    let _ = run_git_raw(
-        Some(repo_path),
-        &["worktree", "remove", "--force", tmp],
-        WORKTREE_OP_TIMEOUT,
-    )
-    .await;
+    let _ = crate::git::worktree::force_remove_worktree(repo_path, tmp).await;
     let _ = run_git_raw(Some(repo_path), &["worktree", "prune"], DEFAULT_TIMEOUT).await;
 }
 
@@ -2222,6 +2217,28 @@ mod tests {
             "torn down and unregistered: {list}"
         );
         let _ = repo;
+    }
+
+    /// The teardown takes the whole checkout, and nothing that a junction in it leads to.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_throwaway_worktree_goes_and_its_linked_away_folder_stays() {
+        use crate::git::junctions::test_support::*;
+        git_version().await;
+        let (_guard, repo, repo_s, _main) = diverged_repo("update-linked").await;
+        let base = repo.parent().unwrap();
+        let away = outside(base, "away");
+        for target in [Some(away.as_path()), None] {
+            let tmp = base.join("gd-update-linked");
+            let tmp_s = tmp.to_string_lossy().into_owned();
+            run(&repo_s, &["worktree", "add", "-q", &tmp_s, "feature"]).await;
+            link_ignored(base, &repo, &tmp, target);
+            remove_tmp_worktree(&repo_s, &tmp_s).await;
+            assert!(!is_there(&tmp), "{target:?}: left");
+            let listed = run(&repo_s, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
+            assert_worktree_unregistered(&listed, &repo, "gd-update-linked");
+            assert_whole(&away);
+        }
     }
 
     /// Held elsewhere: the branch is checked out in a second worktree, which is left

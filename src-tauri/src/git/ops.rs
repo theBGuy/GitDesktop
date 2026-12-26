@@ -5672,13 +5672,13 @@ pub(crate) fn identity_worktree_root_dir(identity: &str) -> AppResult<std::path:
 /// `git worktree prune`, both in the MAIN repo, both best-effort (a resolve
 /// worktree is detached and holds no branch, so nothing else needs cleanup).
 async fn remove_resolve_worktree(state: &AppState, repo_path: &str, worktree_path: &str) {
-    let _ = run_git_worktree_admin(
-        state,
-        repo_path,
-        &["worktree", "remove", "--force", worktree_path],
-        WORKTREE_OP_TIMEOUT,
-    )
-    .await;
+    let domain = state.worktree_admin_lock(repo_path).await;
+    let admin = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a worktree operation").await;
+    if admin.is_ok() {
+        let _ = crate::git::worktree::force_remove_worktree(repo_path, worktree_path).await;
+    }
+    // The prune takes the domain itself.
+    drop(admin);
     let _ = run_git_worktree_admin(state, repo_path, &["worktree", "prune"], DEFAULT_TIMEOUT).await;
 }
 
@@ -28913,6 +28913,29 @@ mod tests {
             !std::path::Path::new(&wt_path).exists(),
             "worktree removed after abort"
         );
+    }
+
+    /// The teardown takes the whole checkout, and nothing that a junction in it leads to.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_resolve_worktree_goes_and_its_linked_away_folder_stays() {
+        use crate::git::junctions::test_support::*;
+        git_version().await;
+        let (dir, repo) = setup_repo("resolve-linked").await;
+        let base = tempfile::tempdir().expect("create temp dir");
+        let away = outside(base.path(), "away");
+        let state = AppState::default();
+        for target in [Some(away.as_path()), None] {
+            let wt = base.path().join("gd-resolve-linked");
+            let wt_s = wt.to_string_lossy().into_owned();
+            git(&repo, &["worktree", "add", "-q", "--detach", &wt_s]).await;
+            link_ignored(base.path(), dir.path(), &wt, target);
+            remove_resolve_worktree(&state, &repo, &wt_s).await;
+            assert!(!is_there(&wt), "{target:?}: left");
+            let listed = listed_paths(list_worktree_records(&repo).await.unwrap());
+            assert_eq!(listed.len(), 1, "{listed:?}");
+            assert_whole(&away);
+        }
     }
 
     /// A repo wired to a BARE origin, the way the remote-PR ladder expects one.
