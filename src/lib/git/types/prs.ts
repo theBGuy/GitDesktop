@@ -374,6 +374,34 @@ export interface PrMergeability {
   detail: string | null;
 }
 
+/** What the page knows of a PR's head, as `pr_checkout_plan` takes it; null is not
+ *  known. */
+export interface PrPlanHead {
+  headRefName: string;
+  crossRepository: boolean | null;
+  headRepositoryOwner: string | null;
+  /** {@link PrDetails.headRepository}. */
+  headRepository: string | null;
+  /** `owner/name` as the forge names `origin` now; its URL can hold an older name. */
+  originRepository: string | null;
+}
+
+/** Where Checkout of a PR would land. KEEP IN SYNC with `PrCheckoutPlan` in
+ *  git/pr_checkout.rs. */
+export interface PrCheckoutPlan {
+  /** HEAD's branch; null when detached. */
+  current: string | null;
+  /** The local branch Checkout would land on; null when it would refuse, and for a
+   *  fork whose owner isn't known. */
+  landsOn: string | null;
+  /** Checkout would leave you on `current`. */
+  checkedOut: boolean;
+  /** `current` has one of the two names a checkout of this PR uses. */
+  currentIsNamedLikeIt: boolean;
+  /** The local branch the worktree checkout would use. */
+  worktreeBranch: string | null;
+}
+
 export interface PrDetails {
   /** GraphQL node id, used by the label mutations. */
   id: string;
@@ -507,6 +535,10 @@ export interface PrDetails {
    *  Absent/null = unknown (a deleted fork, a row cached before the field, and
    *  always on GitLab); never read as "same repository". */
   headRepositoryOwner?: string | null;
+  /** `owner/name` as GitHub names the head's repository now, which a branch's
+   *  tracking URL can predate. Absent/null when that repository is gone, in a row
+   *  cached before the field, and always on GitLab and Bitbucket. */
+  headRepository?: string | null;
   /** The conversation is locked: GitHub's `locked`, GitLab's
    *  `discussion_locked`; always false on Bitbucket, which has no lock. Optional
    *  for the same cache reason; only `=== true` renders the badge. */

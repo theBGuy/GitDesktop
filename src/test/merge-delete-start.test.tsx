@@ -134,6 +134,13 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitBranches: vi.fn(async () => []),
   gitDefaultBranch: vi.fn(),
   gitRemotes: vi.fn(async () => ["origin"]),
+  gitPrCheckoutPlan: vi.fn(async () => ({
+    current: "main",
+    landsOn: "feat",
+    checkedOut: false,
+    currentIsNamedLikeIt: false,
+    worktreeBranch: "feat",
+  })),
   gitStatus: vi.fn(async () => ({
     branch: {
       name: "main",

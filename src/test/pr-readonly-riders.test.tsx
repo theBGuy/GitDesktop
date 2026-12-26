@@ -112,6 +112,13 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitBranches: vi.fn(async () => []),
   gitDefaultBranch: vi.fn(async () => "main"),
   gitRemotes: vi.fn(async () => ["origin"]),
+  gitPrCheckoutPlan: vi.fn(async () => ({
+    current: "main",
+    landsOn: "feat",
+    checkedOut: false,
+    currentIsNamedLikeIt: false,
+    worktreeBranch: "feat",
+  })),
   // The resolve worktree holds one conflicted file; every other tree is clean.
   gitStatus: vi.fn(async (repoPath: string) => ({
     branch: {

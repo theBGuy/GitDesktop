@@ -755,7 +755,7 @@ where
 /// `None` so `gh`'s own (Enterprise-aware) detection stays authoritative.
 /// Self-managed GitLab is indistinguishable from GHE by host alone and is resolved
 /// in [`detect_non_github`] via glab's signed-in host list.
-fn provider_for_host(host: &str) -> Option<Provider> {
+pub(crate) fn provider_for_host(host: &str) -> Option<Provider> {
     match host {
         "gitlab.com" => Some(Provider::GitLab),
         "bitbucket.org" => Some(Provider::Bitbucket),
@@ -3813,7 +3813,7 @@ pub async fn forge_detect_fork_pr_for_branch(
 /// Normalize a remote URL to `(host, path)` for identity comparison — the same
 /// fork is reachable as `https://…/o/r`, `https://…/o/r.git`, or a differently-cased
 /// host, and all three name one remote.
-fn remote_identity(url: &str) -> Option<(String, String)> {
+pub(crate) fn remote_identity(url: &str) -> Option<(String, String)> {
     Some((remote_host(url)?, remote_path(url)?))
 }
 
@@ -3824,7 +3824,7 @@ fn remote_identity(url: &str) -> Option<(String, String)> {
 /// Userinfo carries over deliberately, embedded credential included: origin already
 /// stores that secret in the same `.git/config`, and dropping it would break a
 /// token-authed origin's fork remote.
-fn fork_url_from_origin(origin_url: &str, owner: &str, repo: &str) -> Option<String> {
+pub(crate) fn fork_url_from_origin(origin_url: &str, owner: &str, repo: &str) -> Option<String> {
     let trimmed = origin_url.trim();
     let path = remote_path(trimmed)?;
     // `remote_path` trims trailing slashes then a `.git` suffix, so undoing both
@@ -3891,20 +3891,36 @@ pub(crate) async fn forge_ensure_fork_remote_core(
     // The URL isn't configured yet, so pick a free name: the owner, else an
     // `-fork` suffix. Both taken by OTHER URLs means the user has to resolve it —
     // silently retargeting one of theirs would break their remote.
-    let name = if !names.iter().any(|n| n == &owner) {
-        owner.clone()
-    } else {
-        let suffixed = format!("{owner}-fork");
-        if names.iter().any(|n| n == &suffixed) {
+    let suffixed = format!("{owner}-fork");
+    let taken = |name: &str| names.iter().any(|n| n == name);
+    let name = match (taken(&owner), taken(&suffixed)) {
+        (true, true) => {
             return Err(AppError::InvalidArgument(format!(
                 "The remote names '{owner}' and '{suffixed}' are both taken by other URLs — \
                  rename or remove one, then try again."
             )));
         }
-        suffixed
+        (true, false) => suffixed,
+        (false, true) => owner,
+        // A remote named like the folder a local branch lives under can give a tracking ref
+        // that branch's short name, which git then calls ambiguous.
+        (false, false) if has_branch_under(&repo_path, &owner).await? => suffixed,
+        (false, false) => owner,
     };
     crate::git::remote::git_remote_add_core(state, repo_path, name.clone(), fork_url).await?;
     Ok(name)
+}
+
+/// Whether a local branch lives under `<folder>/`, in any letter case: a disk that folds
+/// case reads another case's tracking ref for it too.
+async fn has_branch_under(repo_path: &str, folder: &str) -> AppResult<bool> {
+    let under = format!("{folder}/");
+    let branches = crate::git::branches::stored_branch_names(repo_path).await?;
+    Ok(branches.iter().any(|branch| {
+        branch
+            .get(..under.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(&under))
+    }))
 }
 
 /// A repo's releases (list view), behind the provider abstraction. GitHub delegates
@@ -8425,6 +8441,114 @@ mod tests {
                 expected,
                 "origin {origin}"
             );
+        }
+    }
+
+    /// The name of the remote it adds: the owner's, `-fork` when that is taken or a local
+    /// branch lives under it, and the owner's again when only `-fork` is taken. A remote
+    /// with the fork's URL wins over all of it.
+    #[tokio::test]
+    async fn ensure_fork_remote_keeps_clear_of_a_local_branch_folder() {
+        use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+        const OTHER: &str = "https://github.com/someone/else.git";
+        const FORK: &str = "https://github.com/contrib/proj.git";
+        const BOTH_TAKEN: &str = "The remote names 'contrib' and 'contrib-fork' are both taken \
+            by other URLs — rename or remove one, then try again.";
+        type Case = (
+            &'static str,
+            &'static [&'static str],
+            &'static [(&'static str, &'static str)],
+            Result<&'static str, &'static str>,
+        );
+        let cases: [Case; 9] = [
+            ("free", &["contrib-x/y", "contributor"], &[], Ok("contrib")),
+            ("under", &["contrib/feature"], &[], Ok("contrib-fork")),
+            ("under-case", &["Contrib/feature"], &[], Ok("contrib-fork")),
+            (
+                "owner-taken",
+                &[],
+                &[("contrib", OTHER)],
+                Ok("contrib-fork"),
+            ),
+            ("fork-taken", &[], &[("contrib-fork", OTHER)], Ok("contrib")),
+            (
+                "under-fork-taken",
+                &["contrib/feature"],
+                &[("contrib-fork", OTHER)],
+                Ok("contrib"),
+            ),
+            (
+                "both-taken",
+                &["contrib/feature"],
+                &[("contrib", OTHER), ("contrib-fork", OTHER)],
+                Err(BOTH_TAKEN),
+            ),
+            (
+                "url-is-owner",
+                &["contrib/feature"],
+                &[("contrib", FORK)],
+                Ok("contrib"),
+            ),
+            (
+                "url-is-mine",
+                &["contrib/feature"],
+                &[("contrib", OTHER), ("contrib-fork", OTHER), ("mine", FORK)],
+                Ok("mine"),
+            ),
+        ];
+        let dir = tempfile::Builder::new()
+            .prefix("gd-forge-fork-remote-name-")
+            .tempdir()
+            .expect("create temp dir");
+        let state = crate::state::AppState::default();
+        for (case, branches, remotes, want) in cases {
+            let repo = dir.path().join(case);
+            std::fs::create_dir_all(&repo).unwrap();
+            let repo = repo.to_string_lossy().into_owned();
+            let git = |args: Vec<String>| {
+                let repo = repo.clone();
+                async move {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    run_git(Some(&repo), &args, TEST_GIT_HANG_GUARD)
+                        .await
+                        .unwrap()
+                        .stdout_lossy()
+                }
+            };
+            let words = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+            git(words("init -q")).await;
+            git(words("config user.email t@t.local")).await;
+            git(words("config user.name T")).await;
+            git(words("commit -q --allow-empty -m seed")).await;
+            git(words("remote add origin https://github.com/base/proj.git")).await;
+            for branch in branches {
+                git(words(&format!("branch {branch}"))).await;
+            }
+            for (name, url) in remotes {
+                git(words(&format!("remote add {name} {url}"))).await;
+            }
+            let got = forge_ensure_fork_remote_core(
+                &state,
+                repo.clone(),
+                "contrib".into(),
+                "proj".into(),
+            )
+            .await;
+            match want {
+                Ok(name) => {
+                    assert_eq!(
+                        got.unwrap_or_else(|e| panic!("{case}: {e}")),
+                        name,
+                        "{case}"
+                    );
+                    let url = git(words(&format!("remote get-url {name}"))).await;
+                    assert_eq!(url.trim(), FORK, "{case}");
+                }
+                Err(text) => assert!(
+                    matches!(&got, Err(AppError::InvalidArgument(m)) if m == text),
+                    "{case}: {got:?}"
+                ),
+            }
         }
     }
 

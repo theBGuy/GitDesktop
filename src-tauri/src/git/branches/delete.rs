@@ -172,8 +172,8 @@ pub(crate) enum RefDeleteAt {
 /// `branch.<name>` section. The caller holds ADMIN, which excludes the app's PR checkout
 /// switches; the guards run under the config-write mutex its other plain switches hold,
 /// before the delete, where a hit or a failed read refuses, and after it, where either
-/// puts the ref back at `tip`. Out of reach: gh's `pr checkout`, the MCP server, a second
-/// instance and a terminal. A failed put-back keeps the section for the next commit of a
+/// puts the ref back at `tip`. Out of reach: gh's `pr checkout --worktree`, the MCP server, a
+/// second instance and a terminal. A failed put-back keeps the section for the next commit of a
 /// checkout left unborn on the exact name: the put-back runs only on a failed read or the
 /// name in use: claimed, checked out, under an operation, or a checkout's HEAD moved off `tip`.
 pub(crate) async fn delete_branch_ref_at(

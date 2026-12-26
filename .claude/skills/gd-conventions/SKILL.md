@@ -1875,8 +1875,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   wraps its rows in `FileRowActions`
   (`src/features/history/FileRowActions.tsx`). Its **In your working tree**
   group shows only with both props: `workingTree`, true only while the diff
-  belongs to the branch checked out here (for a pull request `prIsCheckedOut` in
-  `src/lib/git/checkout-route.ts`, never a bare name compare: the user's own
+  belongs to the branch checked out here (for a pull request the `checkedOut`
+  that `usePrCheckoutPlan` answers, never a bare name compare: the user's own
   branch can share a fork head's name), and `rowsOf`, the name of the diff
   the rows list, undefined while they are still another's (a placeholder). A
   commit and a comparison leave `blameRev` undefined then too; a pull request
@@ -3488,6 +3488,17 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `HANG_GUARD`, `started_within`, `remove_when_free`): they observe the
   holder start and die and never sleep for either, and a survivor is proven
   by `confirm_alive`, never by a bare `alive()`.
+- **Whose a local branch is, by what it tracks:** a PR checkout picks its
+  local branch through `Wanted::choose` (git/pr_checkout.rs), never by the
+  head's name. A branch of that name can be the user's own, and moving it puts
+  somebody else's commits behind their next push. The page never decides this
+  itself, since the status shows nothing for a URL upstream: it asks
+  `pr_checkout_plan`, which runs the same rule, through `usePrCheckoutPlan`
+  (queries/pr-actions.ts), and "Checked out" means that Checkout would leave
+  you where you are. One check stays in TypeScript, for Apply on a fork with
+  no known owner (`whoseForOwnerlessFork`, `src/lib/git/checkout-route.ts`).
+  The worktree checkout takes only the half for upstream's own PRs
+  (`upstreams_own_branch`).
 - **User input → git refspecs/argv** routes through the existing chokepoints:
   `validate_ref_name` (git/branches/names.rs), `validate_tag_name` (git/ops.rs),
   pushes via `build_push_args` (git/remote/push.rs) — never construct an inline

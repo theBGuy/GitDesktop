@@ -172,8 +172,9 @@ import {
 } from "@/lib/git/api";
 import { displayLogin } from "@/lib/git/bot-login";
 import {
-  checkedOutNames,
-  prIsCheckedOut,
+  CHECKING_BRANCH_REASON,
+  checkoutPlanRead,
+  planIsFor,
   suggestionBranchHold,
 } from "@/lib/git/checkout-route";
 import {
@@ -199,6 +200,7 @@ import {
   pendingWriteMatching,
   pendingWriteOfKind,
   prApprovalsOptions,
+  prCheckoutPlanOptions,
   prChecksRecheck,
   prDetailsOptions,
   prDiffOptions,
@@ -241,6 +243,7 @@ import {
   usePendingThreadWrites,
   usePrApprovals,
   usePrBaseDivergence,
+  usePrCheckoutPlan,
   usePrContentRevs,
   usePrDetails,
   usePrDiff,
@@ -320,7 +323,7 @@ import {
   useReviewDrafts,
 } from "@/lib/pulls/review-drafts";
 import { remoteStateMatches } from "@/lib/remote-state-filter";
-import { useRemoteSlug, useRepoLens } from "@/lib/repo-lens/queries";
+import { useRepoLens } from "@/lib/repo-lens/queries";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
@@ -382,10 +385,10 @@ import { PrTasksChip, PrTasksSection } from "./PrTasksSection";
 import {
   CHECKOUT_SPLIT_CLASS,
   checkoutRunningReason,
+  checkoutTargetName,
   HeldCheckoutCaret,
   PrWorktreeCheckout,
   type PrWorktreeCheckoutHandle,
-  plainCheckoutTarget,
 } from "./PrWorktreeCheckout";
 import { resolvePrForgeInputs } from "./pr-generate-inputs";
 import { prSectionAnswered } from "./pr-section-answered";
@@ -1273,7 +1276,24 @@ export function RemotePrView({
   const comment = useCommentPr(repoPath, lens);
   const checkout = useCheckoutPr(repoPath);
   const repoStatus = useRepoStatus(repoPath);
-  const originSlug = useRemoteSlug(repoPath, "origin", lens === "upstream");
+  // Of the painted PR, open or not: a merged one's file menus and Apply go by it too.
+  // Who owns origin decides only for upstream's PRs, a lens the forge status has to
+  // answer first: named under origin too, its late answer would ask a second time.
+  const planTarget =
+    details.data !== undefined
+      ? {
+          number: details.data.number,
+          lens,
+          headRefName: details.data.headRefName,
+          crossRepository: details.data.crossRepository ?? null,
+          headRepositoryOwner: details.data.headRepositoryOwner ?? null,
+          headRepository: details.data.headRepository ?? null,
+          originRepository:
+            lens === "origin" ? null : (forge.data?.repo ?? null),
+        }
+      : null;
+  const checkoutPlan = usePrCheckoutPlan(repoPath, planTarget, repoStatus);
+  const landing = checkoutPlan.state === "answered" ? checkoutPlan.plan : null;
   const applySuggestion = useApplySuggestion(repoPath);
   const mergePr = useMergePr(repoPath);
   const closePr = useClosePr(repoPath);
@@ -4020,7 +4040,8 @@ export function RemotePrView({
       !detailsStale &&
       loadedViewPainted &&
       pr?.state === "OPEN" &&
-      canCheckout,
+      canCheckout &&
+      checkoutPlan.state !== "pending",
   );
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const reopenButtonRef = useRef<HTMLButtonElement>(null);
@@ -4047,10 +4068,10 @@ export function RemotePrView({
           <>
             {rowOpen && canCheckout && (
               <span className={CHECKOUT_SPLIT_CLASS}>
-                {/* The row carries no head owner, so only a known non-fork
-                    may claim the chip here; the loaded header decides forks. */}
-                {row?.crossRepository === false &&
-                repoStatus.data?.branch?.name === row.headRefName ? (
+                {/* A plan is this PR's only once its own details are in. */}
+                {landing?.checkedOut &&
+                !detailsPlaceholder &&
+                paintedKey === liveKey ? (
                   <span className="inline-flex h-6 shrink-0 items-center gap-1 border border-border bg-background pr-2 pl-1.5 text-xs font-medium whitespace-nowrap text-muted-foreground">
                     <CheckCircleIcon className="size-3" aria-hidden />
                     Checked out
@@ -4546,10 +4567,10 @@ export function RemotePrView({
     }
   }
 
-  async function checkoutHead(target: string) {
+  async function checkoutHead() {
     // Any checkout in flight refuses another, whichever PR it is for: both write
-    // the one working tree. Through a switch the head named here is the rendered
-    // PR's while the checkout addresses `number`.
+    // the one working tree. Through a switch the rendered PR isn't the one
+    // `number` addresses.
     if (runningCheckout || detailsStale) return;
     // Read at fire time: the promote's claim never re-renders anything.
     if (promotionBlocksCheckout(repoPath)) {
@@ -4558,8 +4579,8 @@ export function RemotePrView({
     }
     if (refuseWhileOffline()) return;
     try {
-      await checkout.mutateAsync({ number, lens, provider });
-      toast.success(`Checked out ${target}${landedIn(repoPath).away}`);
+      const landed = await checkout.mutateAsync({ number, lens });
+      toast.success(`Checked out ${landed}${landedIn(repoPath).away}`);
     } catch (e) {
       toastErrorFrom(repoPath, e);
     }
@@ -4803,41 +4824,46 @@ export function RemotePrView({
   // Every field prefixes its key: duplicate keys in one children array make React
   // drop the earlier duplicates' unmount, leaking stale rows.
   const metaCells: ReactNode[] = [];
-  const prFacts = {
-    provider,
-    lens,
-    headRefName: pr.headRefName,
-    // gh keys on the PR repository's default branch; `useDefaultBranch` reads
-    // origin's, so another lens, or a read not yet resolved, stays unknown — the
-    // chip then under-claims rather than match against the wrong branch.
-    defaultBranchName:
-      (lens === "origin" ? defaultBranch.data : undefined) ?? null,
-    crossRepository: pr.crossRepository,
-    headRepositoryOwner: pr.headRepositoryOwner,
-    // The status names origin as the forge does now; its URL can hold the owner's
-    // name from before a rename.
-    originOwner: (forge.data?.repo ?? originSlug)?.split("/")[0] ?? null,
-  };
-  const checkoutTarget = plainCheckoutTarget(prFacts, pr.number, prNoun);
-  // For the file menus' working-tree items. The header's chip goes by
-  // `checkedOutNames` alone: on a branch of the user's own under one of those
-  // names, its Checkout could fast-forward that branch onto the fork's commits.
-  const prCheckedOut = prIsCheckedOut(prFacts, repoStatus.data?.branch);
+  const checkoutTarget = checkoutTargetName(
+    landing?.landsOn ?? null,
+    pr.number,
+    prNoun,
+  );
+  const prCheckedOut = landing?.checkedOut === true;
+  const planReason =
+    checkoutPlan.state === "pending" ? CHECKING_BRANCH_REASON : undefined;
   // The per-suggestion Apply, shared by the Conversation thread block and the
   // Files-tab anchors. `stageWhenClean` stages a clean file, like GitHub's
   // "Commit suggestion".
-  const suggestionHold = (branch: RepoStatus["branch"] | undefined) =>
-    suggestionBranchHold(prFacts, branch, {
-      noun: prNoun,
-      worktreeOffered: canCheckout && isOpen,
-    });
+  const suggestionHold = (
+    branch: RepoStatus["branch"] | undefined,
+    plan: typeof checkoutPlan,
+  ) =>
+    suggestionBranchHold(
+      {
+        headRefName: pr.headRefName,
+        crossRepository: pr.crossRepository,
+        headRepositoryOwner: pr.headRepositoryOwner,
+        lens,
+      },
+      branch,
+      plan,
+      { noun: prNoun, checkoutOffered: canCheckout && isOpen },
+    );
   const suggestionApply: SuggestionApply = {
-    branchHold: suggestionHold(repoStatus.data?.branch),
+    branchHold: suggestionHold(repoStatus.data?.branch, checkoutPlan),
     onApply: async (a) => {
-      // The hold on screen is as old as the last status poll. The factory's
+      // The hold on screen is as old as the last status poll. The factories'
       // queryFn straight, never fetchQuery: that joins a poll begun before the
       // press, and answers the cached status when its read is cancelled.
-      const status = await repoStatusOptions(repoPath).queryFn();
+      const [status, plan] = await Promise.all([
+        repoStatusOptions(repoPath).queryFn(),
+        planTarget
+          ? prCheckoutPlanOptions(repoPath, planTarget, undefined)
+              .queryFn()
+              .catch(() => undefined)
+          : undefined,
+      ]);
       if (
         refuseIfSwitched(
           repoPath,
@@ -4846,12 +4872,19 @@ export function RemotePrView({
         )
       )
         return null;
-      const hold = suggestionHold(status.branch);
+      // The two reads can fall on either side of a switch.
+      const hold =
+        plan && !planIsFor(plan, status.branch)
+          ? "The checked-out branch just changed. Press Apply again."
+          : suggestionHold(
+              status.branch,
+              checkoutPlanRead(plan, plan === undefined, status.branch),
+            );
       const expectedBranch = status.branch.name;
       if (hold !== null || !expectedBranch) {
+        // The plan's key is under the status's, so both are read again.
         void queryClient.invalidateQueries({
           queryKey: repoKeys.status(repoPath),
-          exact: true,
         });
         throw new Error(hold ?? `Check out the ${prNoun} to apply.`);
       }
@@ -5051,19 +5084,16 @@ export function RemotePrView({
               number={number}
               lens={lens}
               prNumber={pr.number}
-              headRefName={pr.headRefName}
+              worktreeBranch={landing?.worktreeBranch ?? null}
               provider={provider}
-              crossRepository={pr.crossRepository}
-              headRepositoryOwner={pr.headRepositoryOwner}
               prNoun={prNoun}
               staleReason={staleReason}
+              planReason={planReason}
               runningReason={checkoutRunning}
               pending={checkoutPending}
               detailsStale={detailsStale}
             >
-              {checkedOutNames(prFacts).has(
-                repoStatus.data?.branch?.name ?? "",
-              ) ? (
+              {prCheckedOut ? (
                 // A status, not an action — no button role and no tab stop.
                 // role="img" prunes the icon AND the wording, so the label
                 // states the whole thing on its own. The caret stays beside it.
@@ -5083,10 +5113,13 @@ export function RemotePrView({
                   disabled={
                     runningCheckout !== undefined ||
                     detailsPlaceholder ||
-                    !!offlineHold
+                    !!offlineHold ||
+                    planReason !== undefined
                   }
-                  reason={checkoutRunning ?? staleReason ?? offlineHold}
-                  onClick={() => void checkoutHead(checkoutTarget)}
+                  reason={
+                    checkoutRunning ?? staleReason ?? offlineHold ?? planReason
+                  }
+                  onClick={() => void checkoutHead()}
                   title={`Check out ${checkoutTarget} locally`}
                 >
                   {checkoutPending ? (

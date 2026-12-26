@@ -50,11 +50,6 @@ import {
   isWorktreeDiverged,
   type WorktreeDiverged,
 } from "@/lib/git/api";
-import {
-  type PrBranchFacts,
-  plainCheckoutBranch,
-  prLocalBranch,
-} from "@/lib/git/checkout-route";
 import { normPath } from "@/lib/git/path";
 import {
   ghAccountsOptions,
@@ -148,16 +143,14 @@ const PR_SHORT: Record<PrNoun, string> = {
   "merge request": "MR",
 };
 
-/** What the plain checkout's title and toast name: its branch when the route
- *  makes it known, else the PR by number, never a guessed branch. */
-export function plainCheckoutTarget(
-  pr: PrBranchFacts,
+/** What a checkout's copy names: the branch the plan says it uses, else the PR by
+ *  number, never a guessed branch. */
+export function checkoutTargetName(
+  branch: string | null,
   number: number,
   noun: PrNoun,
 ): string {
-  return (
-    plainCheckoutBranch(pr) ?? `${PR_SHORT[noun]} ${prRefForNoun(noun, number)}`
-  );
+  return branch ?? `${PR_SHORT[noun]} ${prRefForNoun(noun, number)}`;
 }
 
 /** Base UI activates on keydown without a repeat or modifier check, so a key
@@ -281,12 +274,11 @@ export function PrWorktreeCheckout({
   number,
   lens,
   prNumber,
-  headRefName,
+  worktreeBranch,
   provider,
-  crossRepository,
-  headRepositoryOwner,
   prNoun,
   staleReason,
+  planReason,
   runningReason,
   pending,
   detailsStale,
@@ -299,14 +291,17 @@ export function PrWorktreeCheckout({
   lens: RemoteLens;
   /** The rendered PR, which copy names; it lags `number` through a switch. */
   prNumber: number;
-  headRefName: string;
+  /** The branch the checkout plan names for the PR's worktree; null when it names
+   *  none, or couldn't be read. */
+  worktreeBranch: string | null;
   /** The forge-status probe's answer; undefined while it is pending or failed. */
   provider: ForgeProvider | null | undefined;
-  crossRepository: boolean | null | undefined;
-  headRepositoryOwner: string | null | undefined;
   prNoun: PrNoun;
   /** Set while the rendered details are another PR's placeholder. */
   staleReason: string | undefined;
+  /** Set until the checkout plan answers or fails: the popover latches the PR's
+   *  worktree as it opens, so one opened earlier would miss it. */
+  planReason: string | undefined;
   /** {@link checkoutRunningReason}: set while any checkout runs. */
   runningReason: string | undefined;
   /** This PR's own checkout is the one running. */
@@ -448,27 +443,18 @@ export function PrWorktreeCheckout({
   }
 
   function openPopover(from: "menu" | "palette") {
-    if (detailsStale) return;
+    if (detailsStale || planReason !== undefined) return;
     warmGhVersion();
     pinRef.current = { repoPath, number, lens, provider };
     dismissedFor.current = null;
     // `data` only: a pending or failed read opens the create form, never a
-    // claim.
-    setExisting(
-      branchRow(
-        rows,
-        prLocalBranch({
-          provider,
-          headRefName,
-          crossRepository,
-          headRepositoryOwner,
-        }),
-        repoPath,
-      ),
-    );
+    // claim, and so does a failed plan.
+    setExisting(branchRow(rows, worktreeBranch, repoPath));
     setRoute(from);
     setPopoverOpen(true);
   }
+
+  const latestOpenPopover = useLatestRef(openPopover);
 
   useImperativeHandle(ref, () => ({
     openFromPalette: () => openPopover("palette"),
@@ -481,7 +467,9 @@ export function PrWorktreeCheckout({
     // return would steal the folder field's initial focus.
     await menuClose.waitClosed();
     if (!stillOn(at)) return;
-    openPopover("menu");
+    // The latest render's: the plan can move during the wait, and the popover
+    // latches the worktree it opens with.
+    latestOpenPopover.current("menu");
   }
 
   async function browse() {
@@ -553,7 +541,7 @@ export function PrWorktreeCheckout({
     if (!p || !target || refusedAtFire()) return;
     // Decided once, before any await: a forced retry must reach the engine
     // whose refusal measured `expectedHead`.
-    const route = resolveCheckoutRoute(queryClient, "worktree", p.provider);
+    const route = resolveCheckoutRoute(queryClient, p.provider);
     const token = {};
     flight.current = token;
     dismissedFor.current = null;
@@ -693,6 +681,8 @@ export function PrWorktreeCheckout({
     void run(existing.path, "update");
   }
 
+  const caretReason = staleReason ?? planReason;
+  const itemReason = runningReason ?? planReason;
   const removingReason = removing
     ? "This worktree is being removed."
     : undefined;
@@ -716,8 +706,8 @@ export function PrWorktreeCheckout({
               <DisabledReasonButton
                 variant="outline"
                 size="icon-xs"
-                disabled={staleReason !== undefined}
-                reason={staleReason}
+                disabled={caretReason !== undefined}
+                reason={caretReason}
                 aria-label={checkoutOptionsLabel(prNumber, prNoun)}
                 wrapperClassName="-ml-px"
               />
@@ -727,7 +717,7 @@ export function PrWorktreeCheckout({
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="min-w-56">
             <DropdownMenuItem
-              disabled={runningReason !== undefined}
+              disabled={itemReason !== undefined}
               onClick={() => void openFromMenu()}
               onKeyDown={ignoreHeldActivation}
               className={`flex-col items-start gap-0.5 ${MENU_HELD_ROW_CLASS}`}
@@ -736,10 +726,10 @@ export function PrWorktreeCheckout({
                 <TreeStructureIcon className="size-4" aria-hidden />
                 Check out in a worktree…
               </span>
-              {runningReason !== undefined && (
+              {itemReason !== undefined && (
                 <span className="pl-6 text-[11px] text-muted-foreground">
                   {" "}
-                  {runningReason}
+                  {itemReason}
                 </span>
               )}
             </DropdownMenuItem>
@@ -869,7 +859,8 @@ export function PrWorktreeCheckout({
                     setPathEdited(true);
                   }}
                   onBrowse={() => void browse()}
-                  headRefName={headRefName}
+                  branch={worktreeBranch}
+                  unnamed={checkoutTargetName(null, prNumber, prNoun)}
                   reason={
                     staleReason ??
                     runningReason ??
@@ -899,7 +890,8 @@ function CreateForm({
   value,
   onEdit,
   onBrowse,
-  headRefName,
+  branch,
+  unnamed,
   reason,
   pending,
   onSubmit,
@@ -912,7 +904,9 @@ function CreateForm({
   value: string;
   onEdit: (value: string) => void;
   onBrowse: () => void;
-  headRefName: string;
+  branch: string | null;
+  /** What the checkout is called while its branch isn't known. */
+  unnamed: string;
   reason: string | undefined;
   pending: boolean;
   onSubmit: () => void;
@@ -961,9 +955,11 @@ function CreateForm({
       </div>
       <p className="text-[11px] text-muted-foreground">
         Checks out{" "}
-        <code className="font-mono break-all text-foreground">
-          {headRefName}
-        </code>{" "}
+        {branch === null ? (
+          unnamed
+        ) : (
+          <code className="font-mono break-all text-foreground">{branch}</code>
+        )}{" "}
         in its own folder — your current branch and files stay put.
       </p>
       <div className="mt-1 flex justify-end gap-2">
