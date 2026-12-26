@@ -1,5 +1,10 @@
 import { invoke } from "@/lib/tauri/invoke";
-import type { OpLogEntry, RepoOp, RepoOpState } from "../types";
+import type {
+  OpContinueOutcome,
+  OpLogEntry,
+  RepoOp,
+  RepoOpState,
+} from "../types";
 
 /** Full operation journal, newest-first (pure read). */
 export const gitOplogList = (repoPath: string) =>
@@ -20,10 +25,15 @@ export const gitOpState = (repoPath: string) =>
 export const gitOpAbort = (repoPath: string, op: RepoOp) =>
   invoke<void>("git_op_abort", { repoPath, op });
 
-/** Resolves true when the operation completed normally, false when the pending
- *  cherry-pick was skipped because the resolution left nothing to commit. The
- *  flag speaks for that pick alone: it fully describes a single-commit
- *  cherry-pick, while a longer sequence may still have applied its remaining
- *  picks. */
-export const gitOpContinue = (repoPath: string, op: RepoOp) =>
-  invoke<boolean>("git_op_continue", { repoPath, op });
+/** `skipPick` is the user's yes to skipping exactly that pick, an id an `askToSkip`
+ *  answer named. */
+export const gitOpContinue = (
+  repoPath: string,
+  op: RepoOp,
+  skipPick?: string,
+) =>
+  invoke<OpContinueOutcome>("git_op_continue", {
+    repoPath,
+    op,
+    skipPick: skipPick ?? null,
+  });

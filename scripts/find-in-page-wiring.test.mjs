@@ -19,7 +19,8 @@
 // every importer of either hook.
 // SCOPE_OPTIONS pins the options a host passes that keep find off a pane with
 // no prose to search (`watchProse`) and off a Raw diff's filter chord
-// (`filterChord`).
+// (`filterChord`), and the one that lands a close in a text box
+// (`landOnMatch`).
 //
 // The guards job runs this file with no node_modules: there every test skips,
 // and frontend.yml's installed step, which sets GD_EXPECT_DEPS, is its
@@ -417,12 +418,12 @@ test("each reading-pane host wires its pane, search root and bar in JSX", {
   skip,
 }, () => {
   const hosts = roster("PANE_HOSTS");
-  assert.equal(hosts.length, 16);
+  assert.equal(hosts.length, 18);
   const counts = hosts.map((file) => [
     file,
     pinPaneHost(readSource(file), file),
   ]);
-  assert.equal(counts.length, 16, "hosts visited");
+  assert.equal(counts.length, 18, "hosts visited");
   for (const [file, n] of counts) assert.ok(n > 0, `${file}: no pane element`);
   assert.equal(Object.fromEntries(counts)[FINDING], 5);
 });
@@ -845,7 +846,8 @@ test("an unparsable source, or a roster that isn't a string array, fails", {
   assert.deepEqual(roster("X", 'const X = ["a", "b"];'), ["a", "b"]);
 });
 
-/** The options a host's useFindScope call must pass, by their source text. */
+/** The options a host's useFindScope call must pass, by their source text, the
+ *  call's last one first: the controls below then name the option they changed. */
 const SCOPE_OPTIONS = {
   "src/features/diff/DiffSurface.tsx": {
     watchProse: "true",
@@ -856,6 +858,14 @@ const SCOPE_OPTIONS = {
     filterChord: "previewOn",
   },
   "src/features/pulls/PrReviewPanel.tsx": { watchProse: "true" },
+  "src/features/pulls/MergePrDialog.tsx": {
+    landOnMatch: "landOnTextareaMatch",
+    watchProse: "true",
+  },
+  "src/features/tags/ReleaseNotesPane.tsx": {
+    landOnMatch: "landOnTextareaMatch",
+    watchProse: "true",
+  },
 };
 
 /** A property's key as the object gets it: an identifier, string or numeric
@@ -908,14 +918,14 @@ function pinScopeOptions(text, file, expected) {
   }
 }
 
-test("the diff and review hosts pass their prose watch and filter chord", {
+test("each listed host passes its pinned options", {
   skip,
 }, () => {
   for (const [file, expected] of Object.entries(SCOPE_OPTIONS))
     pinScopeOptions(readSource(file), file, expected);
 });
 
-test("control: a host without its prose watch or filter chord fails", {
+test("control: a host without one of its pinned options fails", {
   skip,
 }, () => {
   for (const [file, expected] of Object.entries(SCOPE_OPTIONS)) {

@@ -1,4 +1,8 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useCallback, useState } from "react";
 import { toast } from "sonner";
 import { isForcePushBlocked } from "@/lib/branch-rules/match";
@@ -7,7 +11,11 @@ import {
   useEffectiveBranchRulesSettling,
 } from "@/lib/branch-rules/queries";
 import { gitCommitDetails, headBranchPin } from "@/lib/git/api";
-import { repoStatusOptions, repoStatusPoll } from "@/lib/git/queries";
+import {
+  commitRunningNow,
+  repoStatusOptions,
+  repoStatusPoll,
+} from "@/lib/git/queries";
 import type { RepoStatus } from "@/lib/git/types";
 import { useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -25,13 +33,36 @@ import { useHeadPublishedElsewhere } from "./use-head-published";
  *  force-pushes), a remote branch other than an upstream, or an unread check. */
 export type AmendConfirmVariant = "upstream" | "elsewhere" | "unchecked";
 
+/** Whether a commit in `repoPath` refuses an amend or undo, said in a toast: a running
+ *  one is about to move HEAD, and a failed one's message, back or still waiting for a
+ *  generation to end, would meet the message they put in the box. */
+export function refuseWhileCommitRuns(
+  queryClient: QueryClient,
+  repoPath: string,
+): boolean {
+  if (commitRunningNow(queryClient, repoPath)) {
+    toast.error("A commit is still running — try again when it finishes.");
+    return true;
+  }
+  const waiting = Object.values(useUiStore.getState().pendingCommits).some(
+    (p) => p.repoPath === repoPath,
+  );
+  if (waiting) {
+    toast.error(
+      "A failed commit's message is waiting for Generate to finish. Try again after that.",
+    );
+  }
+  return waiting;
+}
+
 /**
  * Loads a commit's message into the commit box and switches to the Changes
  * tab in amend mode. Shared by the history context menu and the commit
  * detail actions menu. Throws on lookup failure; callers surface the error.
  * Resolves whether the amend landed: false when the user moved on (another
  * navigation or repo) while the commit loaded, which is silent, or declined to
- * replace a typed message in the commit box.
+ * replace a typed message in the commit box, or when a commit refuses it
+ * ({@link refuseWhileCommitRuns}).
  */
 export function useAmendCommit(repoPath: string) {
   const queryClient = useQueryClient();
@@ -72,6 +103,8 @@ export function useAmendCommit(repoPath: string) {
         if (!(await ask(replacesMessageConfirm("amend", hash)))) return false;
         if (moved()) return false;
       }
+      // Below both awaits: a commit can start during either.
+      if (refuseWhileCommitRuns(queryClient, repoPath)) return false;
       landAmend(hash, branch, details.subject, details.body);
       return true;
     },
@@ -164,6 +197,7 @@ export function useForcePushGate(repoPath: string) {
  * with that dialog at the call site.
  */
 export function useAmendWithConfirm(repoPath: string) {
+  const queryClient = useQueryClient();
   const gate = useForcePushGate(repoPath);
   const publishedElsewhere = useHeadPublishedElsewhere(repoPath);
   const settings = useSettings();
@@ -204,6 +238,7 @@ export function useAmendWithConfirm(repoPath: string) {
   }
 
   function requestAmend(hash: string) {
+    if (refuseWhileCommitRuns(queryClient, repoPath)) return;
     if (forcePushRefused()) return;
     if (variant !== null && (settings.data?.confirmAmendForcePush ?? true)) {
       setPending({ hash, variant });
@@ -220,6 +255,7 @@ export function useAmendWithConfirm(repoPath: string) {
   async function confirmAmend(): Promise<boolean> {
     const hash = pending?.hash ?? null;
     setPending(null);
+    if (refuseWhileCommitRuns(queryClient, repoPath)) return false;
     // The gate can flip under an open dialog: the rules may have settled to
     // blocked, or may still be settling. Every read it takes is pre-await.
     if (forcePushRefused()) return false;

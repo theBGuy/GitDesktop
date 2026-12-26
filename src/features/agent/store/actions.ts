@@ -1250,7 +1250,8 @@ const resumable = (id: string): SessionSummary | null => {
 };
 
 /** Builds the folder of a session again that is kept, or whose folder is gone or only partly
- *  there. What is left of that one is deleted first. */
+ *  there. Git completes what is left of that one, or it is deleted first when nobody could miss
+ *  anything in it. Where neither works the resume refuses. */
 export const resume = (id: string) =>
   whileBusy(id, "resume", async () => {
     const summary = resumable(id);

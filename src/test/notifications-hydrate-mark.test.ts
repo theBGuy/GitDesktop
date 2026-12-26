@@ -80,9 +80,7 @@ describe("a read mark made before the inbox is read from disk", () => {
     inbox.load([stored("a")]);
     await flush();
     expect(inbox.marks()).toEqual([["a", false]]);
-    // The load's own write alone.
-    expect(h.written).toHaveLength(1);
-    expect(lastWritten()).toEqual([["a", false]]);
+    expect(h.written).toEqual([]);
   });
 
   it("raises nothing when the read fails; no later read has to know the mark", async () => {

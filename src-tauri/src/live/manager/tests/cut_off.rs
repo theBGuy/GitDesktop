@@ -387,6 +387,7 @@ async fn a_refusal_says_what_stopped_half_way() {
         ("keep", "Keep stopped half way. Choose Keep again to finish."),
         ("discard", "Discard stopped half way. Keep saves the committed work on the branch and deletes the rest."),
         ("resume", "Resume stopped half way. Choose Resume again to finish."),
+        ("halfGone", "This session's folder is only partly there. Choose Resume to restore it."),
     ];
     for (by, _) in said {
         let mark = json!({ "removingSince": 1, "removingBy": by });

@@ -30,11 +30,11 @@ import {
   useOpState,
 } from "@/lib/git/queries";
 import type { CommitDate, RepoStatus } from "@/lib/git/types";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useConfirm } from "@/lib/stores/confirm";
-import { refuseIfSwitched } from "@/lib/stores/notifications";
+import { landedIn, refuseIfSwitched } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
-import { toastError } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { useRetained } from "@/lib/use-retained";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
@@ -407,11 +407,11 @@ function EditDatesForm({
       });
     } catch (e) {
       // The dialog stays open with what was typed.
-      toastError(e);
+      toastErrorFrom(t.repo, e);
       return;
     }
     toast.success(
-      `Dates changed — ${oldHash.slice(0, 7)} is now ${newHash.slice(0, 7)}`,
+      `Dates changed${landedIn(t.repo).away} — ${oldHash.slice(0, 7)} is now ${newHash.slice(0, 7)}`,
     );
     const live = useUiStore.getState();
     if (live.repoPath !== t.repo) return;

@@ -451,7 +451,11 @@ describe("RemotePrView after a queued merge", () => {
     await waitFor(() => expect(invoke).toHaveBeenCalled());
     if (remote === "changed") act(() => beginRemoteWrite(client, REPO)());
     await act(async () => run.resolve(QUEUED));
-    await waitFor(() => expect(toast.success).toHaveBeenCalledWith(WARNING));
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenCalledWith(WARNING, {
+        description: undefined,
+      }),
+    );
     const recordedBeforeSettle = queuedHere();
     act(() => settleWrite());
     await settle();

@@ -1556,6 +1556,68 @@ pub struct RelatedIssue {
     /// "OPEN" or "CLOSED".
     pub state: String,
     pub url: String,
+    /// `""` for an issue of the viewed repository (a guarantee, never an unknown),
+    /// else the issue's own `owner/name`, to be treated as another repository's:
+    /// the number alone addresses nothing.
+    #[serde(
+        rename(deserialize = "repository"),
+        deserialize_with = "name_with_owner"
+    )]
+    pub repo: String,
+}
+
+/// Reads a node's `repository{ nameWithOwner }`, which the schema never leaves null.
+fn name_with_owner<'de, D: serde::Deserializer<'de>>(repository: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Repository {
+        name_with_owner: String,
+    }
+    Repository::deserialize(repository).map(|r| r.name_with_owner)
+}
+
+/// The viewed repository's name as the same answer spells it. The remote's slug can't
+/// stand in: a renamed repository still answers under its old one.
+fn viewed_repo(answer: &serde_json::Value) -> Option<&str> {
+    answer
+        .pointer("/data/repository/nameWithOwner")
+        .and_then(serde_json::Value::as_str)
+}
+
+/// `""` when `node` names the viewed repository, else `node`. An answer that doesn't
+/// name the viewed repository proves no match, so the node keeps its own name.
+fn repo_unless_viewed(viewed: Option<&str>, node: String) -> String {
+    match viewed {
+        Some(viewed) if viewed.eq_ignore_ascii_case(&node) => String::new(),
+        _ => node,
+    }
+}
+
+/// The items of the connection at `pointer`, empty when the issue has none. The schema's
+/// list items are nullable, so a null one is skipped.
+fn connection_nodes<T: serde::de::DeserializeOwned>(
+    issue: Option<&serde_json::Value>,
+    pointer: &str,
+) -> Result<Vec<T>, serde_json::Error> {
+    let nodes: Option<Vec<Option<T>>> = issue
+        .and_then(|i| i.pointer(pointer))
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?;
+    Ok(nodes.unwrap_or_default().into_iter().flatten().collect())
+}
+
+/// [`connection_nodes`] for issues, each `repo` settled against the viewed repository.
+fn related_issues(
+    viewed: Option<&str>,
+    issue: Option<&serde_json::Value>,
+    pointer: &str,
+) -> Result<Vec<RelatedIssue>, serde_json::Error> {
+    let mut issues: Vec<RelatedIssue> = connection_nodes(issue, pointer)?;
+    for item in &mut issues {
+        item.repo = repo_unless_viewed(viewed, std::mem::take(&mut item.repo));
+    }
+    Ok(issues)
 }
 
 /// An issue's parent and its sub-issues, with the completion summary.
@@ -1568,7 +1630,7 @@ pub struct IssueRelations {
     pub total: u64,
 }
 
-const RELATIONS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ issue(number:$number){ parent { id number title state url } subIssuesSummary { total completed } subIssues(first:100){ nodes { id number title state url } } } } }";
+const RELATIONS_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ nameWithOwner issue(number:$number){ parent { id number title state url repository{ nameWithOwner } } subIssuesSummary { total completed } subIssues(first:100){ nodes { id number title state url repository{ nameWithOwner } } } } } }";
 
 /// Reads an issue's parent + sub-issues (GraphQL — sub-issues aren't in the
 /// `gh issue view` CLI JSON). Kept separate from `gh_issue_view` so it loads in
@@ -1603,11 +1665,17 @@ pub async fn gh_issue_relations(
             format!("could not parse relations: {e}"),
         )
     })?;
-    let issue = value.pointer("/data/repository/issue");
+    parse_relations(&value)
+}
+
+/// The relations in a [`RELATIONS_QUERY`] answer.
+fn parse_relations(answer: &serde_json::Value) -> AppResult<IssueRelations> {
+    let viewed = viewed_repo(answer);
+    let issue = answer.pointer("/data/repository/issue");
 
     // `parent` is nullable; only deserialize when present (see graphql nullable
     // rules) and propagate a real parse error instead of swallowing it.
-    let parent = issue
+    let mut parent = issue
         .and_then(|i| i.get("parent"))
         .filter(|p| !p.is_null())
         .cloned()
@@ -1619,13 +1687,11 @@ pub async fn gh_issue_relations(
                 format!("could not parse parent issue: {e}"),
             )
         })?;
-    let sub_issues: Vec<RelatedIssue> = issue
-        .and_then(|i| i.pointer("/subIssues/nodes"))
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| gh_unreadable("the sub-issues", format!("could not parse sub-issues: {e}")))?
-        .unwrap_or_default();
+    if let Some(parent) = &mut parent {
+        parent.repo = repo_unless_viewed(viewed, std::mem::take(&mut parent.repo));
+    }
+    let sub_issues = related_issues(viewed, issue, "/subIssues/nodes")
+        .map_err(|e| gh_unreadable("the sub-issues", format!("could not parse sub-issues: {e}")))?;
     let total = issue
         .and_then(|i| i.pointer("/subIssuesSummary/total"))
         .and_then(serde_json::Value::as_u64)
@@ -1723,7 +1789,7 @@ pub struct IssueDependencies {
     pub blocking: Vec<RelatedIssue>,
 }
 
-const DEPENDENCIES_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ issue(number:$number){ blockedBy(first:50){ nodes{ id number title state url } } blocking(first:50){ nodes{ id number title state url } } } } }";
+const DEPENDENCIES_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ nameWithOwner issue(number:$number){ blockedBy(first:50){ nodes{ id number title state url repository{ nameWithOwner } } } blocking(first:50){ nodes{ id number title state url repository{ nameWithOwner } } } } } }";
 
 /// Reads an issue's blocked-by / blocking dependencies (GraphQL — not in the
 /// `gh issue view` CLI JSON). Loads in parallel with the conversation.
@@ -1757,20 +1823,20 @@ pub async fn gh_issue_dependencies(
             format!("could not parse dependencies: {e}"),
         )
     })?;
-    let issue = value.pointer("/data/repository/issue");
-    let parse = |key: &str| -> AppResult<Vec<RelatedIssue>> {
-        Ok(issue
-            .and_then(|i| i.pointer(&format!("/{key}/nodes")))
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|e| {
-                gh_unreadable(
-                    "the issue's dependencies",
-                    format!("could not parse {key}: {e}"),
-                )
-            })?
-            .unwrap_or_default())
+    parse_dependencies(&value)
+}
+
+/// The dependencies in a [`DEPENDENCIES_QUERY`] answer.
+fn parse_dependencies(answer: &serde_json::Value) -> AppResult<IssueDependencies> {
+    let viewed = viewed_repo(answer);
+    let issue = answer.pointer("/data/repository/issue");
+    let parse = |key: &str| {
+        related_issues(viewed, issue, &format!("/{key}/nodes")).map_err(|e| {
+            gh_unreadable(
+                "the issue's dependencies",
+                format!("could not parse {key}: {e}"),
+            )
+        })
     };
     Ok(IssueDependencies {
         blocked_by: parse("blockedBy")?,
@@ -1778,14 +1844,48 @@ pub async fn gh_issue_dependencies(
     })
 }
 
-/// Adds or removes a blocked-by / blocking dependency on an issue by the target
-/// issue's number. `relation` is "blocked_by" or "blocking".
+/// The value a dependency flag takes for issue `target`: its number, which gh reads in
+/// the `--repo` repository, or `target_url`, which gh reads in the URL's own. gh splits
+/// the value on commas, which nothing accepted here can hold (host charset, slug, number).
+fn dependency_ref(target: u64, target_url: Option<&str>) -> AppResult<String> {
+    let Some(raw) = target_url else {
+        return Ok(target.to_string());
+    };
+    tauri::Url::parse(raw)
+        .ok()
+        .filter(|url| {
+            url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.host_str().is_some_and(|host| {
+                    host.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                })
+                && url
+                    .path()
+                    .strip_prefix('/')
+                    .and_then(|path| path.strip_suffix(&format!("/issues/{target}")))
+                    .is_some_and(crate::github::valid_github_slug)
+        })
+        // The parsed spelling, since gh must read the same path that was checked.
+        .map(String::from)
+        .ok_or_else(|| {
+            AppError::InvalidArgument(format!("not the web address of issue #{target}: {raw}"))
+        })
+}
+
+/// Adds or removes a blocked-by / blocking dependency on an issue. `relation` is
+/// "blocked_by" or "blocking". `target_url` is set only when `target` is an issue of
+/// another repository, which its number alone can't address.
 #[tauri::command]
 pub async fn gh_issue_set_dependency(
     repo_path: String,
     number: u64,
     relation: String,
     target: u64,
+    target_url: Option<String>,
     add: bool,
     lens: Option<String>,
 ) -> AppResult<()> {
@@ -1801,7 +1901,7 @@ pub async fn gh_issue_set_dependency(
         }
     };
     let n = number.to_string();
-    let t = target.to_string();
+    let t = dependency_ref(target, target_url.as_deref())?;
     let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
     run_gh(
         Some(&repo_path),
@@ -1822,6 +1922,25 @@ pub struct LinkedPr {
     /// "OPEN", "CLOSED", or "MERGED".
     pub state: String,
     pub url: String,
+    /// Same contract as [`RelatedIssue::repo`].
+    #[serde(
+        rename(deserialize = "repository"),
+        deserialize_with = "name_with_owner"
+    )]
+    pub repo: String,
+}
+
+/// A branch linked to an issue.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedBranch {
+    pub name: String,
+    /// Same contract as [`RelatedIssue::repo`].
+    #[serde(
+        rename(deserialize = "repository"),
+        deserialize_with = "name_with_owner"
+    )]
+    pub repo: String,
 }
 
 const ISSUE_TIMELINE_QUERY: &str = r#"query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ issue(number:$number){ timelineItems(last:100, itemTypes:[LABELED_EVENT, UNLABELED_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT, CROSS_REFERENCED_EVENT, CONNECTED_EVENT, DISCONNECTED_EVENT, MILESTONED_EVENT, DEMILESTONED_EVENT, CLOSED_EVENT, REOPENED_EVENT, RENAMED_TITLE_EVENT, PINNED_EVENT, UNPINNED_EVENT, LOCKED_EVENT, UNLOCKED_EVENT, MARKED_AS_DUPLICATE_EVENT, TRANSFERRED_EVENT]){ nodes{ __typename ... on LabeledEvent{ actor{login avatarUrl(size: 48) __typename} createdAt label{name color} } ... on UnlabeledEvent{ actor{login avatarUrl(size: 48) __typename} createdAt label{name color} } ... on AssignedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt assignee{ __typename ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Organization{login} } } ... on UnassignedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt assignee{ __typename ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Organization{login} } } ... on CrossReferencedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt willCloseTarget source{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } } ... on ConnectedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt source{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } subject{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } } ... on DisconnectedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt source{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } subject{ __typename ... on Issue{number title url repository{nameWithOwner}} ... on PullRequest{number title url repository{nameWithOwner}} } } ... on MilestonedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt milestoneTitle } ... on DemilestonedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt milestoneTitle } ... on ClosedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt stateReason } ... on ReopenedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on RenamedTitleEvent{ actor{login avatarUrl(size: 48) __typename} createdAt previousTitle currentTitle } ... on PinnedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on UnpinnedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on LockedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt lockReason } ... on UnlockedEvent{ actor{login avatarUrl(size: 48) __typename} createdAt } ... on MarkedAsDuplicateEvent{ actor{login avatarUrl(size: 48) __typename} createdAt canonical{ __typename ... on Issue{number url repository{nameWithOwner}} ... on PullRequest{number url repository{nameWithOwner}} } } ... on TransferredEvent{ actor{login avatarUrl(size: 48) __typename} createdAt fromRepository{nameWithOwner} } } } } } }"#;
@@ -1881,10 +2000,10 @@ pub async fn gh_issue_timeline(
 #[serde(rename_all = "camelCase")]
 pub struct IssueDevelopment {
     pub prs: Vec<LinkedPr>,
-    pub branches: Vec<String>,
+    pub branches: Vec<LinkedBranch>,
 }
 
-const DEVELOPMENT_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ issue(number:$number){ closedByPullRequestsReferences(first:20,includeClosedPrs:true){ nodes{ number title url state } } linkedBranches(first:20){ nodes{ ref{ name } } } } } }";
+const DEVELOPMENT_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ nameWithOwner issue(number:$number){ closedByPullRequestsReferences(first:20,includeClosedPrs:true){ nodes{ number title url state repository{ nameWithOwner } } } linkedBranches(first:20){ nodes{ ref{ name repository{ nameWithOwner } } } } } } }";
 
 /// Reads an issue's linked/closing PRs + linked branches (GitHub's "Development"
 /// section). GraphQL-only; loads in parallel with the conversation.
@@ -1918,32 +2037,42 @@ pub async fn gh_issue_development(
             format!("could not parse development: {e}"),
         )
     })?;
-    let issue = value.pointer("/data/repository/issue");
-    let prs: Vec<LinkedPr> = issue
-        .and_then(|i| i.pointer("/closedByPullRequestsReferences/nodes"))
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
+    parse_development(&value)
+}
+
+/// The links in a [`DEVELOPMENT_QUERY`] answer.
+fn parse_development(answer: &serde_json::Value) -> AppResult<IssueDevelopment> {
+    let viewed = viewed_repo(answer);
+    let issue = answer.pointer("/data/repository/issue");
+    let mut prs = connection_nodes::<LinkedPr>(issue, "/closedByPullRequestsReferences/nodes")
         .map_err(|e| {
             gh_unreadable(
                 "the linked pull requests",
                 format!("could not parse linked PRs: {e}"),
             )
+        })?;
+    for pr in &mut prs {
+        pr.repo = repo_unless_viewed(viewed, std::mem::take(&mut pr.repo));
+    }
+
+    #[derive(Deserialize)]
+    struct Link {
+        /// Null when the link has no branch to show, which is skipped.
+        r#ref: Option<LinkedBranch>,
+    }
+    let mut branches: Vec<LinkedBranch> = connection_nodes::<Link>(issue, "/linkedBranches/nodes")
+        .map_err(|e| {
+            gh_unreadable(
+                "the linked branches",
+                format!("could not parse linked branches: {e}"),
+            )
         })?
-        .unwrap_or_default();
-    let branches = issue
-        .and_then(|i| i.pointer("/linkedBranches/nodes"))
-        .and_then(|n| n.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|n| {
-                    n.pointer("/ref/name")
-                        .and_then(|x| x.as_str())
-                        .map(String::from)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+        .into_iter()
+        .filter_map(|link| link.r#ref)
+        .collect();
+    for branch in &mut branches {
+        branch.repo = repo_unless_viewed(viewed, std::mem::take(&mut branch.repo));
+    }
     Ok(IssueDevelopment { prs, branches })
 }
 
@@ -2082,8 +2211,9 @@ pub fn read_issue_templates(repo_path: String) -> AppResult<Vec<String>> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{
-        empty_filtered_issues, is_issues_disabled, issue_set_type_args, map_gh_too_old,
-        ISSUE_TIMELINE_QUERY,
+        dependency_ref, empty_filtered_issues, is_issues_disabled, issue_set_type_args,
+        map_gh_too_old, parse_dependencies, parse_development, parse_relations, DEPENDENCIES_QUERY,
+        DEVELOPMENT_QUERY, ISSUE_TIMELINE_QUERY, RELATIONS_QUERY,
     };
     use crate::error::AppError;
     use crate::forge::CloseReason;
@@ -4390,6 +4520,306 @@ pub(crate) mod tests {
                 ISSUE_TIMELINE_QUERY.contains(item_type),
                 "itemTypes missing {item_type}"
             );
+        }
+    }
+
+    const VIEWED: &str = "octo/app";
+
+    /// An issue or pull request node, always number 7, so only `repo` tells two apart.
+    fn node(repo: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": format!("id-{repo}"), "number": 7, "title": "T", "state": "OPEN",
+            "url": format!("https://github.com/{repo}/issues/7"),
+            "repository": { "nameWithOwner": repo },
+        })
+    }
+
+    /// `node` as a linked branch; a null one stays null.
+    fn branch_link(node: &serde_json::Value) -> serde_json::Value {
+        if node.is_null() {
+            return serde_json::Value::Null;
+        }
+        let mut branch = serde_json::json!({ "name": "fix" });
+        if let Some(repository) = node.get("repository") {
+            branch["repository"] = repository.clone();
+        }
+        serde_json::json!({ "ref": branch })
+    }
+
+    fn answer(viewed: Option<&str>, issue: serde_json::Value) -> serde_json::Value {
+        let mut repository = serde_json::json!({ "issue": issue });
+        if let Some(viewed) = viewed {
+            repository["nameWithOwner"] = viewed.into();
+        }
+        serde_json::json!({ "data": { "repository": repository } })
+    }
+
+    /// Each related list's `repo` values when every list holds `nodes`, by list name.
+    fn listed_repos(
+        viewed: Option<&str>,
+        nodes: &[serde_json::Value],
+    ) -> Vec<(&'static str, Vec<String>)> {
+        let list = serde_json::json!({ "nodes": nodes });
+        let links: Vec<_> = nodes.iter().map(branch_link).collect();
+        let answer = answer(
+            viewed,
+            serde_json::json!({
+                "subIssues": list, "blockedBy": list, "blocking": list,
+                "closedByPullRequestsReferences": list,
+                "linkedBranches": { "nodes": links },
+            }),
+        );
+        let issues = |rows: Vec<super::RelatedIssue>| rows.into_iter().map(|r| r.repo).collect();
+        let subs = parse_relations(&answer).unwrap().sub_issues;
+        let deps = parse_dependencies(&answer).unwrap();
+        let development = parse_development(&answer).unwrap();
+        vec![
+            ("subIssues", issues(subs)),
+            ("blockedBy", issues(deps.blocked_by)),
+            ("blocking", issues(deps.blocking)),
+            (
+                "closedByPullRequestsReferences",
+                development.prs.into_iter().map(|p| p.repo).collect(),
+            ),
+            (
+                "linkedBranches",
+                development.branches.into_iter().map(|b| b.repo).collect(),
+            ),
+        ]
+    }
+
+    fn parent_repo(viewed: Option<&str>, parent: serde_json::Value) -> Option<String> {
+        parse_relations(&answer(viewed, serde_json::json!({ "parent": parent })))
+            .unwrap()
+            .parent
+            .map(|p| p.repo)
+    }
+
+    #[test]
+    fn same_numbered_list_items_name_the_other_repository() {
+        let lists = listed_repos(Some(VIEWED), &[node(VIEWED), node("octo/lib")]);
+        for (list, repos) in lists {
+            assert_eq!(repos, ["", "octo/lib"], "{list}");
+        }
+    }
+
+    #[test]
+    fn same_numbered_parent_names_the_other_repository() {
+        assert_eq!(parent_repo(Some(VIEWED), node(VIEWED)).as_deref(), Some(""));
+        assert_eq!(
+            parent_repo(Some(VIEWED), node("octo/lib")).as_deref(),
+            Some("octo/lib")
+        );
+    }
+
+    #[test]
+    fn related_repos_compare_ignoring_letter_case() {
+        for (list, repos) in listed_repos(Some("Octo/App"), &[node(VIEWED)]) {
+            assert_eq!(repos, [""], "{list}");
+        }
+        assert_eq!(
+            parent_repo(Some("Octo/App"), node(VIEWED)).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn an_answer_without_the_viewed_name_keeps_every_repository() {
+        for (list, repos) in listed_repos(None, &[node(VIEWED), node("octo/lib")]) {
+            assert_eq!(repos, [VIEWED, "octo/lib"], "{list}");
+        }
+        assert_eq!(parent_repo(None, node(VIEWED)).as_deref(), Some(VIEWED));
+    }
+
+    #[test]
+    fn blocked_by_and_blocking_each_read_their_own_list() {
+        let deps = parse_dependencies(&answer(
+            Some(VIEWED),
+            serde_json::json!({
+                "blockedBy": { "nodes": [node("octo/blocker")] },
+                "blocking": { "nodes": [node("octo/blocked")] },
+            }),
+        ))
+        .unwrap();
+        let ids =
+            |rows: Vec<super::RelatedIssue>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(deps.blocked_by), ["id-octo/blocker"]);
+        assert_eq!(ids(deps.blocking), ["id-octo/blocked"]);
+    }
+
+    #[test]
+    fn a_null_list_item_is_skipped_beside_a_real_one() {
+        let lists = listed_repos(Some(VIEWED), &[serde_json::Value::Null, node("octo/lib")]);
+        for (list, repos) in lists {
+            assert_eq!(repos, ["octo/lib"], "{list}");
+        }
+    }
+
+    #[test]
+    fn a_link_without_its_branch_is_skipped_beside_a_real_one() {
+        let links = [
+            serde_json::json!({ "ref": null }),
+            branch_link(&node("octo/lib")),
+        ];
+        let development = parse_development(&answer(
+            Some(VIEWED),
+            serde_json::json!({ "linkedBranches": { "nodes": links } }),
+        ))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&development.branches).unwrap(),
+            serde_json::json!([{ "name": "fix", "repo": "octo/lib" }])
+        );
+    }
+
+    #[test]
+    fn a_null_parent_and_an_absent_issue_read_as_empty() {
+        assert_eq!(parent_repo(Some(VIEWED), serde_json::Value::Null), None);
+
+        let absent = answer(Some(VIEWED), serde_json::Value::Null);
+        let relations = parse_relations(&absent).unwrap();
+        assert!(relations.parent.is_none() && relations.sub_issues.is_empty());
+        assert_eq!((relations.completed, relations.total), (0, 0));
+        let deps = parse_dependencies(&absent).unwrap();
+        assert!(deps.blocked_by.is_empty() && deps.blocking.is_empty());
+        let development = parse_development(&absent).unwrap();
+        assert!(development.prs.is_empty() && development.branches.is_empty());
+    }
+
+    #[test]
+    fn a_related_item_without_its_repository_fails_the_read() {
+        // It must never read as the viewed repository's.
+        let mut bare = node(VIEWED);
+        bare.as_object_mut().unwrap().remove("repository");
+        let list = serde_json::json!({ "nodes": [bare] });
+        let links = serde_json::json!({ "nodes": [branch_link(&bare)] });
+        let holding = |key: &str, value: &serde_json::Value| {
+            answer(Some(VIEWED), serde_json::json!({ key: value }))
+        };
+        for (error, detail) in [
+            (
+                parse_relations(&holding("parent", &bare)).err(),
+                "could not parse parent issue: ",
+            ),
+            (
+                parse_relations(&holding("subIssues", &list)).err(),
+                "could not parse sub-issues: ",
+            ),
+            (
+                parse_dependencies(&holding("blocking", &list)).err(),
+                "could not parse blocking: ",
+            ),
+            (
+                parse_development(&holding("closedByPullRequestsReferences", &list)).err(),
+                "could not parse linked PRs: ",
+            ),
+            (
+                parse_development(&holding("linkedBranches", &links)).err(),
+                "could not parse linked branches: ",
+            ),
+        ] {
+            let error = error.expect(detail).to_string();
+            assert!(error.contains(detail), "{error}");
+        }
+    }
+
+    #[test]
+    fn related_items_serialize_their_repo_as_a_string() {
+        let list = serde_json::json!({ "nodes": [node("octo/lib")] });
+        let answer = answer(
+            Some(VIEWED),
+            serde_json::json!({ "subIssues": list, "closedByPullRequestsReferences": list }),
+        );
+        let relations = parse_relations(&answer).unwrap();
+        assert_eq!(
+            serde_json::to_value(&relations.sub_issues[0]).unwrap(),
+            serde_json::json!({
+                "id": "id-octo/lib", "number": 7, "title": "T", "state": "OPEN",
+                "url": "https://github.com/octo/lib/issues/7", "repo": "octo/lib",
+            })
+        );
+        let development = parse_development(&answer).unwrap();
+        assert_eq!(
+            serde_json::to_value(&development.prs[0]).unwrap(),
+            serde_json::json!({
+                "number": 7, "title": "T", "state": "OPEN",
+                "url": "https://github.com/octo/lib/issues/7", "repo": "octo/lib",
+            })
+        );
+    }
+
+    #[test]
+    fn related_queries_select_each_repository() {
+        for (query, lists) in [
+            (RELATIONS_QUERY, &["parent{", "subIssues("][..]),
+            (DEPENDENCIES_QUERY, &["blockedBy(", "blocking("][..]),
+            (
+                DEVELOPMENT_QUERY,
+                &["closedByPullRequestsReferences(", "linkedBranches("][..],
+            ),
+        ] {
+            let query: String = query.split_whitespace().collect();
+            assert!(
+                query.contains("repository(owner:$owner,name:$name){nameWithOwner"),
+                "{query}"
+            );
+            let selected = query.matches("repository{nameWithOwner}").count();
+            assert_eq!(selected, lists.len(), "{query}");
+            for list in lists {
+                // The first closing brace after a list's name ends its node's repository.
+                let (_, rest) = query.split_once(list).expect(list);
+                let fields = rest.split('}').next().unwrap();
+                assert!(fields.ends_with("repository{nameWithOwner"), "{list}");
+            }
+        }
+    }
+
+    #[test]
+    fn dependency_ref_takes_a_number_or_the_issues_own_url() {
+        assert_eq!(dependency_ref(5, None).unwrap(), "5");
+        for (url, want) in [
+            (
+                "https://github.com/octo/lib/issues/5",
+                "https://github.com/octo/lib/issues/5",
+            ),
+            (
+                "https://ghe.example-corp.com/octo/lib/issues/5",
+                "https://ghe.example-corp.com/octo/lib/issues/5",
+            ),
+            // gh's own parser keeps dot segments, so it gets the path that was checked.
+            (
+                "https://github.com/x/../octo/lib/issues/5",
+                "https://github.com/octo/lib/issues/5",
+            ),
+        ] {
+            assert_eq!(dependency_ref(5, Some(url)).unwrap(), want);
+        }
+        for url in [
+            "",
+            "5",
+            "https://github.com/octo/lib/issues/6",
+            "https://github.com/octo/lib/issues/15",
+            "https://github.com/octo/lib/issues/05",
+            "https://github.com/octo/lib/pull/5",
+            "http://github.com/octo/lib/issues/5",
+            "https://user@github.com/octo/lib/issues/5",
+            "https://user:pw@github.com/octo/lib/issues/5",
+            "https://github.com/octo/lib/issues/5?a=b",
+            "https://github.com/octo/lib/issues/5?",
+            "https://github.com/octo/lib/issues/5#issuecomment-1",
+            "https://github.com/octo/lib/issues/5/",
+            "https://github.com/octo/lib/extra/issues/5",
+            "https://github.com/lib/issues/5",
+            "https://github.com/-octo/lib/issues/5",
+            "https://github.com/octo/lib,6/issues/5",
+            "https://github.com/octo/lib/issues/5,6",
+            "https://git,hub.com/octo/lib/issues/5",
+        ] {
+            let refused = matches!(
+                dependency_ref(5, Some(url)),
+                Err(AppError::InvalidArgument(_))
+            );
+            assert!(refused, "{url:?} should be refused");
         }
     }
 }

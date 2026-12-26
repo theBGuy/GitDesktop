@@ -842,6 +842,10 @@ describe("each state", () => {
       { removingBy: "resume", phase: "committing" },
       "This session's folder is being built again.",
     ],
+    [
+      { removingBy: "halfGone", phase: "committing" },
+      "This session's folder is being worked on.",
+    ],
   ])("a folder that is only partly there: %o", async (change, why) => {
     put(session("s", [T1], { removingSince: 1, ...change }));
     draw("s");

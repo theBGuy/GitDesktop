@@ -21,6 +21,7 @@ import type {
   MentionSource,
   MentionTrigger,
 } from "@/features/conversations/useMentionCandidates";
+import { FIND_MIRROR_ATTR } from "@/features/find/find-dom";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { eventToBinding, isImeKeydown } from "@/lib/hotkeys/binding";
 import { type PrNoun, prPill } from "@/lib/pulls/pr-state";
@@ -256,6 +257,10 @@ export function useMentionAutocomplete({
         rePlace(ta);
         return;
       }
+      // The find mirror behind the textarea scrolls with it, whichever of the
+      // two moved first, and the textarea's own scroll event re-places the box.
+      const behind = ta?.previousElementSibling;
+      if (behind?.hasAttribute(FIND_MIRROR_ATTR) && e.target === behind) return;
       setToken(null);
     };
     const onResize = () => setToken(null);

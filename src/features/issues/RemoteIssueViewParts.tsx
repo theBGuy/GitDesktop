@@ -20,6 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { LabelsPopover } from "@/features/conversations/LabelsPopover";
 import { ProjectFieldValues } from "@/features/conversations/ProjectFieldValues";
 import { ProjectsPopover } from "@/features/conversations/ProjectsPopover";
@@ -74,6 +75,10 @@ import {
   PendingWriteNote,
   RelatedRow,
   rowPending,
+  SectionReadLine,
+  sectionReadFailed,
+  sectionReadReason,
+  viewedRepoNumbers,
 } from "./IssueRelations";
 
 /** What a control held through an issue switch says: the issue on screen is
@@ -120,7 +125,9 @@ export function IssueRail({
     // Stacked below the thread once RemoteIssueView's pane drops under 672px,
     // where it keeps its own scroller, capped at a share of the detail column,
     // which scrolls as one; the thread's own floor is what keeps it readable.
-    <aside className="w-64 shrink-0 space-y-4 overflow-y-auto border-l p-4 @max-2xl/issue-detail:max-h-[45%] @max-2xl/issue-detail:w-full @max-2xl/issue-detail:border-t @max-2xl/issue-detail:border-l-0">
+    // `relative`: hidden screen-reader copies inside scroll with the sidebar
+    // instead of growing the detail column.
+    <aside className="relative w-64 shrink-0 space-y-4 overflow-y-auto border-l p-4 @max-2xl/issue-detail:max-h-[45%] @max-2xl/issue-detail:w-full @max-2xl/issue-detail:border-t @max-2xl/issue-detail:border-l-0">
       {rows.map((row) => {
         if (!row.when) return null;
         const key = held ? `${row.key}:held` : row.key;
@@ -505,6 +512,7 @@ export function IssueSidebar({
         <IssueLinksSection
           repoPath={repoPath}
           number={number}
+          url={issue.url}
           editable={issue.state === "OPEN"}
           lens={lens}
           disabledReason={pickerDisabledReason}
@@ -676,7 +684,9 @@ export function TimeTrackingControls({
   disabledReason,
   pendingReason,
 }: {
-  stats: GitLabTimeStats | undefined;
+  /** A loaded answer: over a missing one, an entry could replace an estimate the
+   *  user was never shown. */
+  stats: GitLabTimeStats;
   editable: boolean;
   pending: boolean;
   /** Words `pending` (saving, or parked offline) for the group's hint and a
@@ -694,10 +704,10 @@ export function TimeTrackingControls({
    *  above them is a read and stays live. */
   disabledReason?: string;
 }) {
-  const estimate = stats?.timeEstimate ?? 0;
-  const spent = stats?.totalTimeSpent ?? 0;
-  const humanEstimate = stats?.humanTimeEstimate ?? "";
-  const humanSpent = stats?.humanTotalTimeSpent ?? "";
+  const estimate = stats.timeEstimate;
+  const spent = stats.totalTimeSpent;
+  const humanEstimate = stats.humanTimeEstimate;
+  const humanSpent = stats.humanTotalTimeSpent;
   const hasAny = estimate > 0 || spent > 0;
   // Progress + overage (only meaningful when both sides exist).
   const pct =
@@ -867,12 +877,20 @@ function IssueTimeTrackingSection({
       ? { paused: timePending.every((p) => p.paused) }
       : undefined,
   );
+  const { hostRef, retryRef } = useRetryFocusRescue(sectionReadFailed(stats));
 
   return (
-    <div className="space-y-1.5">
+    <div ref={hostRef} tabIndex={-1} className="space-y-1.5 outline-none">
       <p className="text-xs font-medium text-muted-foreground">Time tracking</p>
-      {stats.isPending ? (
-        <p className="text-[11px] text-muted-foreground">Loading…</p>
+      {stats.data === undefined ? (
+        <>
+          <PendingWriteNote reason={pendingReason} />
+          <SectionReadLine
+            query={stats}
+            noun="time tracking"
+            retryRef={retryRef}
+          />
+        </>
       ) : (
         <TimeTrackingControls
           stats={stats.data}
@@ -895,12 +913,15 @@ function IssueTimeTrackingSection({
 function IssueLinksSection({
   repoPath,
   number,
+  url,
   editable,
   lens,
   disabledReason,
 }: {
   repoPath: string;
   number: number;
+  /** The issue's own web address: it vouches for the links to other projects. */
+  url: string;
   editable: boolean;
   /** The parent issue's lens (GitLab-only section, so always "origin"). */
   lens: RemoteLens;
@@ -930,11 +951,17 @@ function IssueLinksSection({
       ),
       "Removing this link…",
     );
-  // A second link while one is pending could name the same issue twice.
-  const addReason = disabledReason ?? linkReason;
+  const loaded = links.data !== undefined;
+  // A second link while one is pending could name the same issue twice, and the
+  // picker excludes the loaded links, so Add waits for both.
+  const addReason =
+    disabledReason ??
+    linkReason ??
+    (loaded ? undefined : sectionReadReason(links, "related issues"));
+  const { hostRef, retryRef } = useRetryFocusRescue(sectionReadFailed(links));
 
   const data = links.data ?? [];
-  const exclude = new Set<number>([number, ...data.map((l) => l.number)]);
+  const exclude = new Set<number>([number, ...viewedRepoNumbers(data)]);
 
   function open(n: number) {
     markLinkHop();
@@ -953,7 +980,7 @@ function IssueLinksSection({
   }
 
   return (
-    <div className="space-y-1.5">
+    <div ref={hostRef} tabIndex={-1} className="space-y-1.5 outline-none">
       <div className="flex items-center gap-2">
         <span className="text-xs font-medium text-muted-foreground">
           Related issues
@@ -978,7 +1005,9 @@ function IssueLinksSection({
       {data.map((l) => (
         <RelatedRow
           key={l.linkId}
+          repoPath={repoPath}
           issue={toRelated(l)}
+          viewedUrl={url}
           onOpen={open}
           removeDisabledReason={disabledReason}
           pending={unlinking(l.linkId)}
@@ -987,8 +1016,12 @@ function IssueLinksSection({
       ))}
       <PendingWriteNote reason={linkReason} />
 
-      {links.isPending ? (
-        <p className="text-[11px] text-muted-foreground">Loading…</p>
+      {!loaded ? (
+        <SectionReadLine
+          query={links}
+          noun="related issues"
+          retryRef={retryRef}
+        />
       ) : (
         data.length === 0 &&
         !adding && (
@@ -1028,6 +1061,7 @@ function toRelated(l: GitLabLinkedIssue) {
     title: l.title,
     state: l.state,
     url: l.webUrl,
+    repo: l.repo,
   };
 }
 

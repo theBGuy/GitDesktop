@@ -325,12 +325,14 @@ export const ghIssueCreateLinkedBranch = (
     lens,
   });
 
-/** Adds/removes a blocked-by or blocking dependency by target issue number. */
+/** Adds/removes a blocked-by or blocking dependency. `target` is an issue number of
+ *  the lens's repository, unless `targetUrl` names an issue of another one. */
 export const ghIssueSetDependency = (
   repoPath: string,
   number: number,
   relation: IssueRelation,
   target: number,
+  targetUrl: string | null,
   add: boolean,
   lens: RemoteLens,
 ) =>
@@ -339,6 +341,7 @@ export const ghIssueSetDependency = (
     number,
     relation,
     target,
+    targetUrl,
     add,
     lens,
   });

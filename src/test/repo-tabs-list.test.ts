@@ -5,8 +5,10 @@ import {
   closeTab,
   closeTabAt,
   folderName,
+  healTab,
   insertOrHeal,
   moveTab,
+  namesGitFolder,
   parseTabs,
   type RepoTabEntry,
   retargetTab,
@@ -244,6 +246,66 @@ describe("retargetTab", () => {
   it("re-points the only tab of a one-tab list", () => {
     const list = [tab(1)];
     expect(retargetTab(tab(1).identity, target)(list)).toEqual([target]);
+  });
+});
+
+describe("healTab", () => {
+  const GIT = "C:/repos/proj/.bare";
+  const inGit: RepoTabEntry = {
+    identity: GIT,
+    path: "c:\\Repos\\Proj\\.bare",
+    name: ".bare",
+  };
+  const healed: RepoTabEntry = {
+    identity: "C:\\REPOS\\proj\\.bare",
+    path: "C:/repos/proj/main",
+    name: "main",
+  };
+
+  it("tells a tab at its Git folder from one at a checkout", () => {
+    expect(namesGitFolder(inGit)).toBe(true);
+    expect(namesGitFolder(healed)).toBe(false);
+    expect(namesGitFolder(tab(1))).toBe(false);
+  });
+
+  it("replaces the path and name in place, keeping the stored identity's spelling", () => {
+    const tabs = [tab(0), inGit, tab(2)];
+    expect(healTab(healed, GIT)(tabs)).toEqual([
+      tab(0),
+      { identity: GIT, path: healed.path, name: "main" },
+      tab(2),
+    ]);
+    expect(tabs[1]).toBe(inGit);
+  });
+
+  it("replaces a folder that isn't the identity when that is the one judged", () => {
+    const parent = { ...inGit, path: "C:\\repos\\proj", name: "proj" };
+    expect(healTab(healed, "c:/repos/proj")([tab(0), parent])).toEqual([
+      tab(0),
+      { identity: GIT, path: healed.path, name: "main" },
+    ]);
+  });
+
+  it.each<[string, RepoTabEntry[], RepoTabEntry]>([
+    ["no tab has the identity", [tab(0), tab(1)], healed],
+    ["the list is empty", [], healed],
+    [
+      "the tab has another folder than the one judged",
+      [tab(0), { ...healed, path: "C:/repos/proj/feat", name: "feat" }],
+      healed,
+    ],
+    [
+      "the entry names the Git folder too",
+      [tab(0), inGit],
+      { ...healed, path: GIT },
+    ],
+    [
+      "another tab has the folder",
+      [inGit, { ...tab(1), path: "c:\\repos\\PROJ\\main" }],
+      healed,
+    ],
+  ])("returns the same list when %s", (_n, tabs, entry) => {
+    expect(healTab(entry, GIT)(tabs)).toBe(tabs);
   });
 });
 

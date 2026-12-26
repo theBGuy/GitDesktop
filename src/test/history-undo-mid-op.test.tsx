@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
@@ -26,11 +27,17 @@ import {
 import { HistoryPanel } from "@/features/history/HistoryPanel";
 import {
   gitAmendCommitDates,
+  gitCheckoutCommit,
+  gitCherryPick,
+  gitCommit,
   gitCommitDetails,
   gitCommitFiles,
+  gitCreateBranch,
   gitLog,
   gitOpState,
+  gitRevert,
   gitStatus,
+  gitTag,
   gitUndoCommit,
   gitUnpushedCount,
   gitUnpushedMessages,
@@ -39,6 +46,7 @@ import {
 import {
   BRANCH_PUSH_ACTIVE_MESSAGE,
   repoKeys,
+  useCommit,
   usePush,
 } from "@/lib/git/queries";
 import type { BranchHead, CommitSummary, RepoOpState } from "@/lib/git/types";
@@ -46,6 +54,7 @@ import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
+import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
@@ -55,9 +64,15 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitAmendCommitDates: vi.fn(),
+  gitCheckoutCommit: vi.fn(),
+  gitCherryPick: vi.fn(),
+  gitCreateBranch: vi.fn(),
+  gitTag: vi.fn(),
+  gitCommit: vi.fn(),
   gitLog: vi.fn(),
   gitStatus: vi.fn(),
   gitOpState: vi.fn(),
+  gitRevert: vi.fn(),
   gitCommitDetails: vi.fn(),
   gitCommitFiles: vi.fn(),
   gitUndoCommit: vi.fn(),
@@ -326,6 +341,211 @@ describe("Undo while a push runs", () => {
     dispatchAction("undo-commit");
     await waitFor(() => expect(gitUndoCommit).toHaveBeenCalled());
     expect(toast.info).not.toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE);
+  });
+});
+
+describe("a menu run that settles after the user left the repository", () => {
+  /** Confirms `name` on the parent commit and leaves; the callbacks settle it. */
+  async function leaveMidRun(name: string) {
+    let land!: (applied: boolean) => void;
+    let fail!: (e: unknown) => void;
+    const run = vi.fn(
+      () =>
+        new Promise<boolean>((resolve, reject) => {
+          land = resolve;
+          fail = reject;
+        }),
+    );
+    vi.mocked(gitCherryPick).mockImplementation(run);
+    vi.mocked(gitRevert).mockImplementation(async () => void (await run()));
+    const container = await renderPanel({});
+    fireEvent.contextMenu(
+      container.querySelector(`[data-hash="${HASH_PARENT}"]`) as HTMLElement,
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name }));
+    await waitFor(() => expect(useConfirm.getState().request).not.toBeNull());
+    act(() => useConfirm.getState().answer(true));
+    await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    act(() => useUiStore.setState({ repoPath: "/other" }));
+    return {
+      land: (applied: boolean) => act(async () => land(applied)),
+      fail: (e: unknown) => act(async () => fail(e)),
+    };
+  }
+
+  // Control: drop the away part of a row's line; red: its away case.
+  describe.each([
+    ["home", ""],
+    ["away", " in repo"],
+  ])("with the user %s", (where, away) => {
+    const parent = HASH_PARENT.slice(0, 7);
+    it.each([
+      [
+        "Create branch from commit…",
+        gitCreateBranch,
+        `Created branch topic${away}`,
+      ],
+      ["Create tag…", gitTag, `Created tag topic${away}`],
+      [
+        "Checkout commit",
+        gitCheckoutCommit,
+        `Checked out ${parent}${away} — HEAD is detached`,
+      ],
+      ["Revert changes in commit", gitRevert, `Reverted ${parent}${away}`],
+      [
+        "undo",
+        gitUndoCommit,
+        `Undid ${HASH_HEAD.slice(0, 7)}${away} — changes are staged again`,
+      ],
+    ])("%s says so", async (item, command, line) => {
+      let land!: () => void;
+      vi.mocked(command as typeof gitUndoCommit).mockImplementation(
+        () => new Promise<void>((resolve) => (land = resolve)),
+      );
+      const container = await renderPanel({});
+      if (item === "undo") dispatchAction("undo-commit");
+      else {
+        fireEvent.contextMenu(
+          container.querySelector(
+            `[data-hash="${HASH_PARENT}"]`,
+          ) as HTMLElement,
+        );
+        fireEvent.click(await screen.findByRole("menuitem", { name: item }));
+        if (/^(Checkout|Revert)/.test(item)) {
+          await waitFor(() =>
+            expect(useConfirm.getState().request).not.toBeNull(),
+          );
+          act(() => useConfirm.getState().answer(true));
+        } else {
+          const dialog = await screen.findByRole("dialog");
+          await userEvent.type(within(dialog).getByRole("textbox"), "topic");
+          await userEvent.click(
+            within(dialog).getByRole("button", { name: /^Create/ }),
+          );
+        }
+      }
+      await waitFor(() => expect(command).toHaveBeenCalledTimes(1));
+      if (where === "away")
+        act(() => useUiStore.setState({ repoPath: "/other" }));
+      await act(async () => land());
+      await waitFor(() =>
+        expect(vi.mocked(toast.success).mock.calls).toEqual([[line]]),
+      );
+    });
+  });
+
+  it("names it on a pick that landed", async () => {
+    const { land } = await leaveMidRun("Cherry-pick commit");
+    await land(true);
+    expect(vi.mocked(toast.success).mock.calls).toEqual([
+      [`Cherry-picked ${HASH_PARENT.slice(0, 7)} in repo`],
+    ]);
+  });
+
+  it("notes it on a pick with nothing to apply", async () => {
+    const { land } = await leaveMidRun("Cherry-pick commit");
+    await land(false);
+    expect(vi.mocked(toast.info).mock.calls).toEqual([
+      [expect.any(String), { description: "In repo" }],
+    ]);
+  });
+
+  it("notes it on a revert that failed", async () => {
+    const { fail } = await leaveMidRun("Revert changes in commit");
+    await fail({ kind: "git", message: "boom" });
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.objectContaining({ description: "In repo" }),
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+});
+
+describe("Undo while a commit runs", () => {
+  const RUNNING = "A commit is still running — try again when it finishes.";
+
+  function CommitHarness({ repo }: { repo: string }) {
+    const commit = useCommit(repo);
+    return (
+      <button
+        type="button"
+        onClick={() => void commit.mutateAsync({ title: "Next" })}
+      >
+        start commit
+      </button>
+    );
+  }
+
+  /** The panel beside a commit in `repo`; `land` lets the started one land. */
+  async function renderWithCommit(repo: string) {
+    let resolve!: () => void;
+    vi.mocked(gitCommit).mockImplementation(
+      () =>
+        new Promise((done) => {
+          resolve = () => done({ hash: HASH_HEAD, raced: null });
+        }),
+    );
+    await renderPanel({});
+    render(
+      <QueryClientProvider client={client}>
+        <CommitHarness repo={repo} />
+      </QueryClientProvider>,
+    );
+    const running = () =>
+      client.getMutationCache().findAll({ status: "pending" }).length;
+    return {
+      start: async () => {
+        await userEvent.click(
+          screen.getByRole("button", { name: "start commit" }),
+        );
+        await waitFor(() => expect(running()).toBe(1));
+      },
+      land: async () => {
+        await act(async () => resolve());
+        await waitFor(() => expect(running()).toBe(0));
+      },
+    };
+  }
+
+  it("refuses before the message read, and is free once the commit settles", async () => {
+    const { start, land } = await renderWithCommit(REPO);
+    await start();
+    dispatchAction("undo-commit");
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(RUNNING));
+    expect(gitCommitDetails).not.toHaveBeenCalled();
+    expect(gitUndoCommit).not.toHaveBeenCalled();
+    await land();
+    dispatchAction("undo-commit");
+    await waitFor(() => expect(gitUndoCommit).toHaveBeenCalledTimes(1));
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses when the commit started during the message read", async () => {
+    const { start } = await renderWithCommit(REPO);
+    const details = await gitCommitDetails(REPO, HASH_HEAD);
+    vi.mocked(gitCommitDetails).mockClear();
+    let answer!: () => void;
+    vi.mocked(gitCommitDetails).mockImplementation(
+      () =>
+        new Promise((done) => {
+          answer = () => done(details);
+        }),
+    );
+    dispatchAction("undo-commit");
+    await waitFor(() => expect(gitCommitDetails).toHaveBeenCalled());
+    await start();
+    expect(toast.error).not.toHaveBeenCalled();
+    await act(async () => answer());
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(RUNNING));
+    expect(gitUndoCommit).not.toHaveBeenCalled();
+  });
+
+  it("isn't held by another repository's commit", async () => {
+    const { start } = await renderWithCommit("/other");
+    await start();
+    dispatchAction("undo-commit");
+    await waitFor(() => expect(gitUndoCommit).toHaveBeenCalledTimes(1));
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });
 

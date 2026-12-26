@@ -330,6 +330,20 @@
   text-decoration-thickness: 2px;
 }
 
+/* In a textarea's mirror the textarea draws the words on top, so the marks draw
+   none, and the current fill is a tint the textarea's own text stays legible
+   on. The rules name the `pre` that holds the text: the two above match it
+   directly, and a rule on its parent would only inherit and lose. */
+[data-find-mirror] pre::highlight(gd-find) {
+  color: transparent;
+}
+
+[data-find-mirror] pre::highlight(gd-find-current) {
+  background-color: color-mix(in oklab, var(--primary) 35%, var(--popover));
+  color: transparent;
+  text-decoration-color: var(--primary);
+}
+
 /* The staging view measures its hunk overlay and publishes the room it takes
    (`--gd-hunk-reserve`, on `[data-staging-diff]`); read-only diffs render no
    buttons there and reserve nothing. */

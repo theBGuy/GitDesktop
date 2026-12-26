@@ -76,6 +76,7 @@ import {
 } from "@/lib/git/worktree-default-path";
 import { hasChordModifier } from "@/lib/hotkeys/binding";
 import { refuseWhileOffline, useOfflineHold } from "@/lib/offline-writes";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { type PrNoun, prRefForNoun } from "@/lib/pulls/pr-state";
 import { useConfirm } from "@/lib/stores/confirm";
 import { landedIn } from "@/lib/stores/notifications";
@@ -230,12 +231,12 @@ type SuccessKind = "create" | "update" | "current" | "reset";
 
 const SUCCESS_COPY: Record<
   SuccessKind,
-  (ref: string, short: string) => string
+  (ref: string, short: string, away: string) => string
 > = {
-  create: (ref) => `Checked out ${ref} in a worktree`,
-  update: (_ref, short) => `Worktree updated to the ${short}`,
-  current: () => "Worktree already up to date.",
-  reset: (_ref, short) => `Worktree reset to the ${short}`,
+  create: (ref, _short, away) => `Checked out ${ref}${away} in a worktree`,
+  update: (_ref, short, away) => `Worktree updated to the ${short}${away}`,
+  current: (_ref, _short, away) => `Worktree already up to date${away}.`,
+  reset: (_ref, short, away) => `Worktree reset to the ${short}${away}`,
 };
 
 const DISCARD_LABEL: Record<"listed" | "more", (n: number) => string> = {
@@ -588,14 +589,15 @@ export function PrWorktreeCheckout({
           )
             outcome = "current";
           const ref = prRefForNoun(prNoun, p.number);
-          toast.success(SUCCESS_COPY[outcome](ref, PR_SHORT[prNoun]), {
+          const { away } = landedIn(p.repoPath);
+          toast.success(SUCCESS_COPY[outcome](ref, PR_SHORT[prNoun], away), {
             action: openWorktreeAction(openablePath(written, target)),
           });
           if (ownsPopover(p)) setPopoverOpen(false);
           return;
         } catch (e) {
           if (!isWorktreeDiverged(e)) {
-            toastError(e);
+            toastErrorFrom(p.repoPath, e);
             return;
           }
           if (!(await askReset(p, e))) return;

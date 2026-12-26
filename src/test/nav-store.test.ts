@@ -61,6 +61,7 @@ import {
   DEFAULT_LIST_FILTERS,
   type FindingsLimits,
   type ListFilters,
+  type OpenPlace,
   type RepoTab,
   registerRepoShellWarmup,
   type UiState,
@@ -3128,6 +3129,62 @@ describe("held carried landings", () => {
     st().openRun({ repoPath: "C:/repos/gamma", repoName: "gamma", runId: 1 });
     await settle();
     expect(segmentTabs()).toEqual([["C:/repos/gamma", null, ["actions"]]]);
+  });
+});
+
+describe("a held navigator claims its caller's place", () => {
+  let live = true;
+  let unregister: () => void = () => undefined;
+  const provider = vi.fn((_root: string, _place?: OpenPlace) => ({
+    settled: Promise.resolve(),
+    stillCurrent: () => live,
+  }));
+  const place: OpenPlace = { claim: () => () => true };
+  const at = { repoPath: OTHER, repoName: "beta" };
+  beforeEach(() => {
+    live = true;
+    provider.mockClear();
+    unregister = registerRepoShellWarmup(provider);
+    enterRepo();
+  });
+  afterEach(() => unregister());
+
+  const navigators: [string, (own: { place?: OpenPlace }) => void][] = [
+    [
+      "openPr",
+      (own) =>
+        st().openPr({ ...at, kind: "remote", ref: "1", section: null, ...own }),
+    ],
+    ["openIssue", (own) => st().openIssue({ ...at, number: 1, ...own })],
+    ["openRun", (own) => st().openRun({ ...at, runId: 1, ...own })],
+    ["openAgentTab", (own) => st().openAgentTab({ ...at, ...own })],
+    ["openRepoView", (own) => st().openRepoView({ ...at, ...own })],
+  ];
+
+  it.each(navigators)("%s", async (_name, open) => {
+    open({ place });
+    expect(provider).toHaveBeenCalledTimes(1);
+    expect(provider.mock.calls[0]).toEqual([OTHER, place]);
+    expect(provider.mock.calls[0][1]).toBe(place);
+    await flush();
+    expect(st().repoPath).toBe(OTHER);
+  });
+
+  it.each(navigators)(
+    "%s, landing nothing once it is lost",
+    async (_name, open) => {
+      live = false;
+      open({ place });
+      await flush();
+      expect(st().repoPath).toBe(REPO);
+    },
+  );
+
+  it.each(navigators)("%s, or a fresh one without it", async (_name, open) => {
+    open({});
+    expect(provider.mock.calls).toEqual([[OTHER]]);
+    await flush();
+    expect(st().repoPath).toBe(OTHER);
   });
 });
 

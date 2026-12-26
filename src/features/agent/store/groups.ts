@@ -469,8 +469,8 @@ export function heldFor(
   return found ? sessionLabel(found) : null;
 }
 
-/** What last began to empty the session's folder or to fill it again, and isn't done: only a
- *  part of it may be there. Null = nothing. */
+/** Why only a part of the session's folder may be there: what began to empty it or to fill it
+ *  again and isn't done, or that it is half gone. Null = nothing says that. */
 export function cutOffBy({
   kept,
   removingSince,
@@ -506,6 +506,10 @@ export function cutOffOf(
     isRunning: pressed !== null || summary.phase !== "idle",
   };
 }
+
+/** Whether the folder waits for a Resume, which then leads the buttons in Keep's place. */
+export const needsResume = (cutOff: CutOff | null): boolean =>
+  cutOff?.by === "resume" || cutOff?.by === "halfGone";
 
 /** Whether the session's folder can be built again now. `isGone` = it was found missing. */
 export const canResume = (summary: SessionSummary, isGone: boolean): boolean =>

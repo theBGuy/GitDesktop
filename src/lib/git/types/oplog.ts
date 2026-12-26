@@ -13,6 +13,19 @@ export interface RepoOpState {
 
 export type RepoOp = "merge" | "rebase" | "cherry-pick" | "revert";
 
+/** What Continue did. `completed`: the operation went on or ended. `skipped`: the pick
+ *  had nothing to commit and was skipped. `askToSkip`: found before anything ran, so
+ *  nothing changed; `pick` is the full id of the pick a yes would skip, `paths` the files
+ *  with unstaged or untracked work, from the repository's top, empty when they couldn't
+ *  be read. `nothingStaged`: found after Git ran; the pick it stopped on is still
+ *  paused, and the next Continue asks about it or skips it. `skipped` and
+ *  `nothingStaged` speak for one pick: a longer sequence may have committed others. */
+export type OpContinueOutcome =
+  | { kind: "completed" }
+  | { kind: "skipped" }
+  | { kind: "askToSkip"; pick: string; paths: string[] }
+  | { kind: "nothingStaged" };
+
 /**
  * One journaled entry from GitDesktop's operation log (`oplog.rs`) — a risky compound
  * git op plus the state it started from, so an interrupted op can be traced or

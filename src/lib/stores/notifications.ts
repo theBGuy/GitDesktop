@@ -322,17 +322,35 @@ function hydrateFromDisk(): Promise<void> {
   return hydrating;
 }
 
+// One write at a time: two in flight can reach the disk in either order, so an older
+// inbox could be the one kept. Changes made during a write share the next one, which
+// reads the list at its turn. `persist` swallows its own failure, so the loop always
+// goes on, and `writing` clears in the same step that found nothing owed, so no change
+// lands between the two.
+let writing = false;
+let owed = false;
+async function persistLatest(): Promise<void> {
+  owed = true;
+  if (writing) return;
+  writing = true;
+  while (owed) {
+    owed = false;
+    await persist(useNotifStore.getState().items);
+  }
+  writing = false;
+}
+
 // Persist on every change; autoSave debounces the disk write. `hydrateFromDisk()` is
 // the gate rather than the `hydrated` flag: it no-ops once hydrated, and otherwise
-// re-attempts the read the module-load call may have lost to a transient failure (the
-// store loader retries on the next call). Only a resolved hydrate reaches `persist`,
-// so the written list always holds the disk history plus whatever was pushed since; a
-// still-failing read writes nothing and leaves the file intact for the next push.
+// re-attempts the read the module-load call may have lost to a transient failure, so a
+// still-failing read writes nothing and leaves the file intact for the next push. A read
+// that nothing was pushed ahead of isn't written back: the plugin answers it from
+// memory, which can be older than a file another process has written since.
 useNotifStore.subscribe((state, prev) => {
   if (state.items === prev.items) return;
+  if (state.hydrated && !prev.hydrated && prev.items.length === 0) return;
   void hydrateFromDisk()
-    // Read AFTER the merge, never the `state` this callback closed over.
-    .then(() => persist(useNotifStore.getState().items))
+    .then(persistLatest)
     .catch(() => undefined);
 });
 

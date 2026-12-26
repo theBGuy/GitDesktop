@@ -109,16 +109,6 @@ export const ALLOWLIST = [
     ["targetDetails", "useIssueDetails", ["isPaused"], QUERY],
     ["details", "useIssueDetails", ["isPending", "isPaused"], QUERY],
   ]),
-  ...entries(
-    "src/features/issues/RemoteIssueViewParts.tsx",
-    "IssueTimeTrackingSection",
-    [["stats", "useGlIssueTimeStats", ["isPending"], QUERY]],
-  ),
-  ...entries(
-    "src/features/issues/RemoteIssueViewParts.tsx",
-    "IssueLinksSection",
-    [["links", "useGlIssueLinks", ["isPending"], QUERY]],
-  ),
   ...entries("src/features/issues/JiraIssueView.tsx", "StatusMenu", [
     ["transitions", "useJiraTransitions", ["isPaused"], QUERY],
   ]),
@@ -233,10 +223,6 @@ export const ALLOWLIST = [
     "CherryPickOntoDialog",
     [["cherryPickOnto", "useCherryPickOnto", ["isPending"], WORKING_TREE]],
   ),
-  ...entries("src/features/history/HistoryDialogs.tsx", "MergeParentDialog", [
-    ["revertCommit", "useRevertCommit", ["isPending"], WORKING_TREE],
-    ["cherryPick", "useCherryPick", ["isPending"], WORKING_TREE],
-  ]),
 ];
 
 const PENDING_PROPS = new Set(["isPending", "isPaused"]);

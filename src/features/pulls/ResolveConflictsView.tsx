@@ -47,6 +47,7 @@ import {
 import type { FileEntry, RepoStatus } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
+import { noteWithOrigin, toastErrorFrom } from "@/lib/origin-toast";
 import {
   type LocalPr,
   openPendingUpdate,
@@ -59,7 +60,7 @@ import { useConflictResolve } from "@/lib/stores/conflict-resolve";
 import { landedIn } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
-import { toastError, toastErrorWithNote } from "@/lib/toast";
+import { toastErrorWithNote } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 
 const baseName = (path: string) => path.split("/").pop() || path;
@@ -421,16 +422,19 @@ export function ResolveConflictsView({
         if (outcome.recordFailure !== null)
           toastErrorWithNote(
             outcome.recordFailure.error,
-            MERGE_LANDED_UNRECORDED_NOTE,
+            noteWithOrigin(repoPath, MERGE_LANDED_UNRECORDED_NOTE),
           );
-        else toast.success(`Merged ${pr.head} into ${pr.base}`);
+        else
+          toast.success(
+            `Merged ${pr.head} into ${pr.base}${landedIn(repoPath).away}`,
+          );
         return;
       }
       // A multi-step rebase re-paused on the next commit's conflicts, still
       // in the same worktree, which the live worktree status already drives.
-      toast("More conflicts to resolve");
+      toast(`More conflicts to resolve${landedIn(repoPath).away}`);
     } catch (e) {
-      toastError(e);
+      toastErrorFrom(repoPath, e);
     }
   }
 
@@ -478,26 +482,30 @@ export function ResolveConflictsView({
       });
       // A worktree the abort left in place still backs the record, so it stays.
       if (!aborted.removed) {
-        toastError(new Error(MERGE_ABORT_KEPT));
+        toastErrorFrom(repoPath, new Error(MERGE_ABORT_KEPT));
         return;
       }
       // The note keeps an already-closed entry's line, as the success toast does.
       if (aborted.recordFailure !== null) {
         toastErrorWithNote(
           aborted.recordFailure.error,
-          aborted.closed
-            ? MERGE_DISCARDED_UNRECORDED_NOTE
-            : `${MERGE_DISCARDED_UNRECORDED_NOTE} ${MERGE_ENTRY_ALREADY_CLOSED}`,
+          noteWithOrigin(
+            repoPath,
+            aborted.closed
+              ? MERGE_DISCARDED_UNRECORDED_NOTE
+              : `${MERGE_DISCARDED_UNRECORDED_NOTE} ${MERGE_ENTRY_ALREADY_CLOSED}`,
+          ),
         );
         return;
       }
-      if (aborted.closed) toast.success("Merge discarded");
+      const discarded = `Merge discarded${landedIn(repoPath).away}`;
+      if (aborted.closed) toast.success(discarded);
       else
-        toast.success("Merge discarded", {
+        toast.success(discarded, {
           description: MERGE_ENTRY_ALREADY_CLOSED,
         });
     } catch (e) {
-      toastError(e);
+      toastErrorFrom(repoPath, e);
     }
   }
 

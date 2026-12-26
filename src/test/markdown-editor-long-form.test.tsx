@@ -8,11 +8,13 @@ import {
   scrollTopShowingCaret,
 } from "@/components/long-form-size";
 import { MarkdownEditor } from "@/components/markdown-editor";
+import { Textarea } from "@/components/ui/textarea";
 import type { EditorExpand } from "@/components/use-expandable-editor";
 import {
   EditTitleBodyDialog,
   useEditTitleBody,
 } from "@/features/conversations/EditTitleBodyDialog";
+import { FIND_MIRROR_ATTR } from "@/features/find/find-dom";
 import type { DraftAttachmentsHandle } from "@/lib/attachments/use-draft-attachments";
 import { useAppForm } from "@/lib/form";
 import { getCaretCoordinates } from "@/lib/textarea-caret";
@@ -39,7 +41,9 @@ function Editor({
   /** Replaces the draft from outside, as a generated draft landing does. */
   value?: string;
   longForm?: boolean;
+  fill?: boolean;
   fit?: boolean;
+  searchable?: boolean;
   textareaClassName?: string;
   attachments?: DraftAttachmentsHandle;
 }) {
@@ -192,6 +196,83 @@ describe("long-form description editors size to the window", () => {
     expect(chips.className).toBe("flex flex-wrap gap-1.5");
     expect(statusLine()?.className).toBe("flex items-start gap-1.5 text-xs");
   });
+});
+
+/** What each layout's caller gets: the root's class and the input's own, which
+ *  the vendored Textarea merges with its base. */
+const LAYOUTS = [
+  {
+    name: "fill",
+    props: { fill: true, textareaClassName: "min-h-32 font-mono" },
+    root: "flex flex-1 flex-col gap-1.5",
+    input: "min-h-24 flex-1 min-h-32 font-mono",
+    wrapper: ["min-h-24", "flex-1"],
+  },
+  {
+    name: "fit",
+    props: { fit: true, longForm: true },
+    root: "contents",
+    input: `${LONG_FORM_CAP} min-h-24 resize-y font-mono shrink`,
+    wrapper: ["min-h-24", "shrink"],
+  },
+  {
+    name: "flow",
+    props: { textareaClassName: COMPOSER_CLASS },
+    root: "space-y-1.5",
+    input: COMPOSER_CLASS,
+    wrapper: [],
+  },
+];
+
+describe("a searchable editor", () => {
+  const merged = (className: string) => {
+    const { container, unmount } = render(<Textarea className={className} />);
+    const out = container.querySelector("textarea")?.className;
+    unmount();
+    return out;
+  };
+
+  it.each(LAYOUTS)(
+    "is opt-in: any other keeps its bare input ($name)",
+    async ({ props, root, input }) => {
+      const shown = merged(input);
+      const concealed = merged(`${input} hidden`);
+      const { container } = render(<Editor {...props} />);
+      const box = textarea();
+      const parent = container.firstElementChild;
+      expect(box.parentElement).toBe(parent);
+      expect(parent?.className).toBe(root);
+      expect([...(parent?.children ?? [])].map((el) => el.localName)).toEqual([
+        "div",
+        "div",
+        "textarea",
+      ]);
+      expect(box.className).toBe(shown);
+      expect(container.querySelector(`[${FIND_MIRROR_ATTR}]`)).toBeNull();
+      await previewPane();
+      expect(box).toBeInTheDocument();
+      expect(box.className).toBe(concealed);
+    },
+  );
+
+  it.each(LAYOUTS)(
+    "keeps its input across Preview, in a wrapper sized for the column ($name)",
+    async ({ props, root, wrapper }) => {
+      const { container } = render(<Editor {...props} searchable />);
+      const box = textarea();
+      const around = box.parentElement;
+      expect(around?.parentElement?.className).toBe(root);
+      expect(box.previousElementSibling).toHaveAttribute(FIND_MIRROR_ATTR);
+      expect(around).toHaveClass("relative", "flex", "flex-col", ...wrapper);
+      expect(around).not.toHaveAttribute("hidden");
+      await previewPane();
+      expect(around).toHaveAttribute("hidden");
+      await userEvent.click(screen.getByRole("button", { name: "Write" }));
+      expect(textarea()).toBe(box);
+      expect(around).not.toHaveAttribute("hidden");
+      expect(container.querySelectorAll("textarea")).toHaveLength(1);
+    },
+  );
 });
 
 /** A bound long-form MarkdownField labelled "Description". */
