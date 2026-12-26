@@ -482,7 +482,8 @@ describe("Undo while a commit runs", () => {
     vi.mocked(gitCommit).mockImplementation(
       () =>
         new Promise((done) => {
-          resolve = () => done({ hash: HASH_HEAD, raced: null });
+          resolve = () =>
+            done({ hash: HASH_HEAD, unconfirmed: false, raced: null });
         }),
     );
     await renderPanel({});

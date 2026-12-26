@@ -74,6 +74,7 @@ const ROUTES = {
   "features/tags/TagDetailView.tsx": ["useDeleteTagOnOrigin", "usePushTag"],
   "features/history/HistoryPanel.tsx": ["usePushTag"],
   "features/history/HistoryDialogs.tsx": ["useDeleteTagOnOrigin"],
+  "features/commit/useCommitSubmit.ts": ["usePush"],
 };
 
 /** Files that name a roster hook but carry no publish refusal, with why. */
@@ -295,6 +296,27 @@ const HANDLERS = [
     name: "run",
     refusals: 1,
     needs: ["remote && refuseWhilePublishing("],
+  },
+  {
+    file: "features/commit/useCommitSubmit.ts",
+    name: "pushLanded",
+    refusals: 1,
+    // The option is the last thing read, from disk and then from a save under way; the
+    // four refusals the sync bar's push makes too come after it.
+    order: [
+      "await branchPushesSettled(",
+      "await readPushFacts(",
+      "await loadCommitOptions(",
+      "commitOptionOwed(",
+      "amendRunningNow(",
+      "undoRunningNow(",
+      "branchPushRunningNow(",
+      "refuseWhileOffline(",
+      "refuseWhilePushRuns(",
+      "refuseWhilePublishing(",
+      "refuseWhileBranchPushes(",
+      "push.mutateAsync(",
+    ],
   },
   {
     file: `${R}PublishDialog.tsx`,

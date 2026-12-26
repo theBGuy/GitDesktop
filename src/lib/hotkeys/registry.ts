@@ -1079,6 +1079,24 @@ export const ACTIONS = [
     defaultBinding: null,
   },
   {
+    id: "toggle-commit-skip-hooks",
+    label: "Skip hooks for the next commit",
+    category: "Changes",
+    defaultBinding: null,
+  },
+  {
+    id: "toggle-commit-signoff",
+    label: "Add Signed-off-by to commits",
+    category: "Changes",
+    defaultBinding: null,
+  },
+  {
+    id: "toggle-push-after-commit",
+    label: "Push after commit",
+    category: "Changes",
+    defaultBinding: null,
+  },
+  {
     id: "generate-commit-message",
     // The id is persisted in user rebindings, so it keeps its commit-box origin;
     // the chord now drives whatever Generate surface is on screen.
