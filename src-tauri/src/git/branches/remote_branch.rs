@@ -545,7 +545,7 @@ pub(crate) async fn remote_rename_check(
 /// A raw git run over the commits as stored: replace refs off and `GIT_GRAFT_FILE` at a path
 /// under a regular file, which cannot exist, so a local graft or replacement never proves a
 /// containment.
-pub(crate) async fn run_git_as_stored(repo_path: &str, args: &[&str]) -> AppResult<GitOutput> {
+async fn run_git_as_stored(repo_path: &str, args: &[&str]) -> AppResult<GitOutput> {
     let exe = std::env::current_exe()
         .map_err(|e| AppError::Command(format!("couldn't resolve the app's path: {e}")))?;
     let no_grafts = exe.join("no-grafts");

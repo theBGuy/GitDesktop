@@ -1078,9 +1078,11 @@ Write a **summary** (there's a 72-character budget indicator) and an optional
   tracks. Whatever the reason, the option's label gives it in parentheses. Switching to
   another repository while the commit's hooks still run doesn't stop the push. If a push
   is still running when your commit lands, the new push waits for it, then goes out too.
-  If a push it starts is stopped or fails, your commit stays and a message says why. To
-  send it yourself, start with **Fetch** in the commit's repository: **Pull** and
-  **Push** beside it then show what comes next, such as commits to pull first.
+  If one of your Git hooks replaces the commit once it's made, for example by amending
+  it, the push is skipped and a message says so. If a push it starts is stopped or fails,
+  your commit stays and a message says why. To send it yourself, start with **Fetch** in
+  the commit's repository: **Pull** and **Push** beside it then show what comes next,
+  such as commits to pull first.
 - **Pop the box out** into a dialog with room to write and your staged files listed
   beside it: use the commit box's **Open commit dialog** button, or the same command
   in the palette (palette-only by default — bind a key in Settings). That list is

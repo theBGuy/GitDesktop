@@ -1,4 +1,5 @@
 use super::*;
+use crate::git::status::PushAddresses;
 
 /// `expected_branch` / `expected_head` pin the push to the branch it was pressed on (the
 /// short name, or `HEAD` for a detached HEAD) and the tip its confirm showed or its commit
@@ -294,9 +295,10 @@ pub(super) async fn git_push_core(
 }
 
 /// The push that can only move a branch forward where `remote` still has it, and only while
-/// that is where the branch's own push goes ([`refuse_moved_destination`]): it never creates
-/// one and never drops a commit. `branch`, `remote` and `remote_branch` are required; force,
-/// `set_upstream` and `creates` are refused, never ignored.
+/// that is where the branch's own push goes, at the addresses `remote` had when this push
+/// began ([`refuse_moved_destination`]): it never creates one and never drops a commit.
+/// `branch`, `remote` and `remote_branch` are required; force, `set_upstream` and `creates`
+/// are refused, never ignored.
 #[allow(clippy::too_many_arguments)] // the push inputs plus the GUI's pins
 async fn git_push_update_only_core(
     state: &AppState,
@@ -384,11 +386,14 @@ async fn update_only_tips(
 /// Refuses an update-only push unless the upstream of `branch` and the place its bare push
 /// lands are both `dest` on `remote` now. Through the status read's own derivation: the app
 /// starts this push on that read's word, so a second one could refuse what it promised.
+/// `remote` must also keep `addresses`, which the credentials were chosen for: under the
+/// same names and commits git would send to whatever it points at now.
 async fn refuse_moved_destination(
     repo_path: &str,
     branch: &str,
     remote: &str,
     dest: &str,
+    addresses: &PushAddresses,
 ) -> AppResult<()> {
     let head = crate::git::status::branch_push_facts(repo_path, branch).await?;
     let asked = (Some(remote), Some(dest));
@@ -398,7 +403,10 @@ async fn refuse_moved_destination(
     );
     let push = (head.push_remote.as_deref(), head.push_branch.as_deref());
     if upstream == asked && push == asked {
-        return Ok(());
+        let config = crate::git::status::push_config_strict(repo_path).await?;
+        if config.push_addresses(remote) == *addresses {
+            return Ok(());
+        }
     }
     Err(AppError::Git {
         code: 1,
@@ -691,7 +699,7 @@ pub(super) struct SpawnRecheck<'a> {
 /// `Head` re-runs every HEAD read; `Named` is an argv pinned to a branch, remote and
 /// destination, so it re-runs only the branch's publishing refusal (the remote's mirror
 /// flag is read once, early). `UpdateOnly` is such an argv that may also go only where the
-/// branch's own push goes ([`refuse_moved_destination`]).
+/// branch's own push goes, at the addresses read early ([`refuse_moved_destination`]).
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RecheckRoute<'a> {
     Head(HeadRoute),
@@ -700,6 +708,7 @@ pub(super) enum RecheckRoute<'a> {
         branch: &'a str,
         remote: &'a str,
         dest: &'a str,
+        addresses: &'a PushAddresses,
     },
 }
 
@@ -727,9 +736,11 @@ impl<'a> SpawnRecheck<'a> {
                 branch,
                 remote,
                 dest,
+                addresses,
             } => {
                 refuse_publishing_branch(repo_path, branch).await?;
-                Box::pin(refuse_moved_destination(repo_path, branch, remote, dest)).await?;
+                let moved = refuse_moved_destination(repo_path, branch, remote, dest, addresses);
+                Box::pin(moved).await?;
             }
         }
         #[cfg(test)]
@@ -968,6 +979,8 @@ async fn git_push_with_policy(
     // `(branch, remote, dest)` when the argv carries the create-only lease, so its
     // `(stale info)` refusal can be named.
     let mut create_lease: Option<(String, String, String)> = None;
+    // Where an update-only push goes, read before its credentials are chosen.
+    let mut addresses: Option<PushAddresses> = None;
     // Owned Strings: a named-branch push interpolates the branch into a refspec,
     // which can't borrow from a temporary.
     let args: Vec<String> = match &branch {
@@ -1135,7 +1148,10 @@ async fn git_push_with_policy(
             };
             let mut args = route.argv(force, lease);
             if update_only {
-                Box::pin(refuse_moved_destination(&repo_path, b, &target, dest)).await?;
+                let now = config.push_addresses(&target);
+                let moved = refuse_moved_destination(&repo_path, b, &target, dest, &now);
+                Box::pin(moved).await?;
+                addresses = Some(now);
                 // The proven commit, never the branch name: a branch rewritten before the
                 // spawn would otherwise go out under a lease that lets it drop commits. Peeled,
                 // since a push takes a branch or tag named like a bare id over the commit
@@ -1188,11 +1204,13 @@ async fn git_push_with_policy(
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     // Only an argv naming no branch resolves HEAD at spawn; a pinned one re-reads its mark.
     let named = branch.as_deref().or(head_branch.as_deref());
-    let route = match (named, remote.as_deref(), remote_branch.as_deref()) {
-        (Some(branch), Some(remote), Some(dest)) if update_only => RecheckRoute::UpdateOnly {
+    let destination = (remote.as_deref(), remote_branch.as_deref());
+    let route = match (named, destination, &addresses) {
+        (Some(branch), (Some(remote), Some(dest)), Some(addresses)) => RecheckRoute::UpdateOnly {
             branch,
             remote,
             dest,
+            addresses,
         },
         (Some(pinned), ..) => RecheckRoute::Named(pinned),
         (None, ..) if set_upstream => RecheckRoute::Head(HeadRoute::Publish),
@@ -6935,6 +6953,65 @@ mod tests {
                 tip_of(at, "refs/heads/feat").await.as_ref(),
                 Some(&published)
             );
+        }
+    }
+
+    /// The remote's address changed while the push waits for the network lock, to a repository
+    /// whose branch has the same tip: every name and commit still matches, and it is refused.
+    #[tokio::test]
+    async fn an_update_only_push_rechecks_its_addresses_at_spawn() {
+        let mut moved = Vec::new();
+        for change in ["pushurl", "second pushurl", "url", "pushInsteadOf"] {
+            let (_guard, base, work, origin, published) = update_only_fixture("uo-address").await;
+            let fork = fork_with_feat(&base, &work).await;
+            if change == "second pushurl" {
+                run(&work, &["config", "remote.origin.pushurl", &origin]).await;
+            }
+            let hook: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new({
+                let (work, fork, base) = (work.clone(), fork.clone(), base.clone());
+                move || {
+                    let url = |name: &str| {
+                        let at = base.join(name).to_string_lossy().replace('\\', "/");
+                        format!("file://{at}")
+                    };
+                    let rewrite = format!("url.{}.pushInsteadOf", url("fork.git"));
+                    let from = url("origin.git");
+                    let args = match change {
+                        "pushurl" => ["config", "remote.origin.pushurl", &fork].to_vec(),
+                        "url" => ["config", "remote.origin.url", &fork].to_vec(),
+                        "pushInsteadOf" => ["config", &rewrite, &from].to_vec(),
+                        _ => ["config", "--add", "remote.origin.pushurl", &fork].to_vec(),
+                    };
+                    git_sync(&work, &args);
+                }
+            });
+            let push = update_only(&work, "feat", "feat", None);
+            let result = NETWORK_LOCK_WAIT_HOOK.scope(hook, push).await;
+            for (name, at) in [("origin", &origin), ("fork", &fork)] {
+                if tip_of(at, "refs/heads/feat").await.as_ref() != Some(&published) {
+                    moved.push(format!("{change}: {name}"));
+                }
+            }
+            match result {
+                Err(AppError::Git { stderr, .. }) if stderr == ELSEWHERE_FEAT => {}
+                other => moved.push(format!("{change}: {other:?}")),
+            }
+        }
+        assert_eq!(moved, Vec::<String>::new());
+    }
+
+    /// Two push addresses that stay as they were both get the commit.
+    #[tokio::test]
+    async fn an_update_only_push_goes_to_every_unchanged_address() {
+        let (_guard, base, work, origin, _) = update_only_fixture("uo-two-addresses").await;
+        let fork = fork_with_feat(&base, &work).await;
+        for url in [&origin, &fork] {
+            run(&work, &["config", "--add", "remote.origin.pushurl", url]).await;
+        }
+        update_only(&work, "feat", "feat", None).await.unwrap();
+        let tip = tip_of(&work, "refs/heads/feat").await;
+        for at in [&origin, &fork] {
+            assert_eq!(tip_of(at, "refs/heads/feat").await, tip);
         }
     }
 

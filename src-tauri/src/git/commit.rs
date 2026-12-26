@@ -804,7 +804,7 @@ async fn signoff_needed(repo_path: &str, title: &str, body: Option<&str>) -> boo
     };
     let line = format!("Signed-off-by: {who}>");
     let holds_line = |text: &str| text.lines().any(|l| l.trim_end() == line);
-    // Without the line anywhere no git process is spent.
+    // The trailers aren't asked for when the exact line is absent.
     if !holds_line(title) && !body.is_some_and(holds_line) {
         return true;
     }
@@ -987,9 +987,7 @@ pub(crate) async fn git_commit_core_expecting(
                 (None, None) => head_hash(&repo_path).await,
             };
             let unconfirmed = match &hash {
-                Ok(tip) if !amend => {
-                    !holds_made_commit(&repo_path, &commit, landing.as_ref(), tip).await
-                }
+                Ok(tip) if !amend => !holds_made_commit(&repo_path, &commit, tip).await,
                 _ => false,
             };
             (hash, None, unconfirmed)
@@ -1118,20 +1116,12 @@ async fn kept_commit(repo_path: &str, landing: &ExpectedLanding<'_>) -> AppResul
     })
 }
 
-/// The most commits [`holds_made_commit`] looks through, newest first.
-const MADE_SEARCH_CAP: usize = 1000;
-
-/// Whether `tip`, the answer to a plain commit, is proven to be the commit git made or to
-/// contain it. git names that commit in its report whatever a hook did next, so an ordinary
-/// commit is proven with no git process. Else the commits added since the old HEAD must hold
-/// it or a rewrite of it ([`AddedCommit::rewrites`]). Anything unread is no proof; a commit
-/// recognised after a timeout has no report.
-async fn holds_made_commit(
-    repo_path: &str,
-    commit: &GitOutput,
-    landing: Option<&ExpectedLanding<'_>>,
-    tip: &str,
-) -> bool {
+/// Whether `tip`, the answer to a plain commit, is the commit git made or has it in its
+/// stored history. git names that commit in its report whatever a hook did next, so an
+/// ordinary commit is proven with no git process. A rewrite never counts: git hands the
+/// commit's author and date to its hooks, so nothing tells an amend from a hook's own commit.
+/// Anything unread is no proof, and a commit recognised after a timeout has no report.
+async fn holds_made_commit(repo_path: &str, commit: &GitOutput, tip: &str) -> bool {
     let report = commit.stdout_lossy();
     let Some(printed) = printed_commit(&report) else {
         return false;
@@ -1139,19 +1129,26 @@ async fn holds_made_commit(
     if tip.starts_with(printed) {
         return true;
     }
-    match landing {
-        Some(landing) => added_since(repo_path, &landing.head, tip, printed)
-            .await
-            .unwrap_or(false),
-        None => false,
-    }
+    // Lists objects alone: `rev-parse <id>` prefers a branch or tag of that name.
+    let named = format!("--disambiguate={printed}");
+    let Ok(out) = run_git(Some(repo_path), &["rev-parse", &named], DEFAULT_TIMEOUT).await else {
+        return false;
+    };
+    let text = out.stdout_lossy();
+    let mut ids = text.lines();
+    let (Some(made), None) = (ids.next(), ids.next()) else {
+        return false;
+    };
+    crate::git::branches::is_strict_ancestor(repo_path, made, tip)
+        .await
+        .unwrap_or(false)
 }
 
 /// The commit id in `git commit`'s report line, `[<branch> <id>] <subject>`: the hex word
-/// ahead of a `] `. A branch name holds no space, but it can end in `]`. The first line that
-/// parses, since a signing program can print ahead of it; git indents the file list below.
+/// ahead of a `] `. A branch name holds no space, but it can end in `]`. The last line that
+/// parses: a signing program's output comes ahead of it, and git indents every line below.
 fn printed_commit(report: &str) -> Option<&str> {
-    report.lines().find_map(|line| {
+    report.lines().rev().find_map(|line| {
         let line = line.strip_prefix('[')?;
         line.match_indices("] ").find_map(|(end, _)| {
             let (_, id) = line[..end].rsplit_once(' ')?;
@@ -1159,87 +1156,6 @@ fn printed_commit(report: &str) -> Option<&str> {
             (hex && (4..=64).contains(&id.len())).then_some(id)
         })
     })
-}
-
-/// Whether the commits of `tip` that `old` lacks hold the one `printed` abbreviates, or a
-/// rewrite of it; `None` when a read fails.
-async fn added_since(repo_path: &str, old: &str, tip: &str, printed: &str) -> Option<bool> {
-    // Lists objects alone: `rev-parse <id>` prefers a branch or tag of that name.
-    let named = format!("--disambiguate={printed}");
-    let out = run_git(Some(repo_path), &["rev-parse", &named], DEFAULT_TIMEOUT)
-        .await
-        .ok()?;
-    let text = out.stdout_lossy();
-    let mut ids = text.lines();
-    let (Some(made), None) = (ids.next(), ids.next()) else {
-        return None;
-    };
-    let added = commit_facts(repo_path, MADE_SEARCH_CAP, &[tip, &format!("^{old}")]).await?;
-    if added.iter().any(|commit| commit.id == made.as_bytes()) {
-        return Some(true);
-    }
-    let own = commit_facts(repo_path, 1, &[made]).await?;
-    let made = own.first()?;
-    Some(added.iter().any(|commit| commit.rewrites(made)))
-}
-
-/// One commit as [`added_since`] compares it, in bytes: a lossy decode makes names equal that
-/// aren't.
-struct AddedCommit {
-    id: Vec<u8>,
-    parents: Vec<u8>,
-    tree: Vec<u8>,
-    /// Name, email and date.
-    author: [Vec<u8>; 3],
-    subject: Vec<u8>,
-}
-
-impl AddedCommit {
-    /// Whether this is `made` amended or rebased. Author and date alone prove nothing: git
-    /// exports the commit's own to its hooks, so every commit a hook makes inherits them. An
-    /// amend keeps the parents, a rebase the subject, and an amend that corrects the author or
-    /// date keeps the parents, the tree and the subject.
-    fn rewrites(&self, made: &Self) -> bool {
-        let same_parents = self.parents == made.parents;
-        let same_subject = self.subject == made.subject;
-        if self.author == made.author {
-            same_parents || same_subject
-        } else {
-            same_parents && same_subject && self.tree == made.tree
-        }
-    }
-}
-
-/// Up to `cap` commits of `revs` as stored, since a push sends those and not a local
-/// replacement; `None` when git can't list them. Not `log`, as [`head_tip`] says.
-async fn commit_facts(repo_path: &str, cap: usize, revs: &[&str]) -> Option<Vec<AddedCommit>> {
-    let cap = format!("--max-count={cap}");
-    let mut args = vec![
-        "rev-list",
-        &cap,
-        "--encoding=UTF-8",
-        "--date=raw",
-        "--format=%H%x00%P%x00%T%x00%an%x00%ae%x00%ad%x00%s",
-    ];
-    args.extend_from_slice(revs);
-    args.push("--");
-    let out = crate::git::branches::run_git_as_stored(repo_path, &args)
-        .await
-        .ok()
-        .filter(|out| out.code == 0)?;
-    // git keeps NUL and newline out of names and subjects. `rev-list` puts a `commit <id>`
-    // line, which holds no NUL, ahead of each.
-    let commits = out.stdout.split(|b| *b == b'\n').filter_map(|line| {
-        let mut fields = line.split(|b| *b == 0).map(<[u8]>::to_vec);
-        Some(AddedCommit {
-            id: fields.next()?,
-            parents: fields.next()?,
-            tree: fields.next()?,
-            author: [fields.next()?, fields.next()?, fields.next()?],
-            subject: fields.next()?,
-        })
-    });
-    Some(commits.collect())
 }
 
 /// What a pinned amend rewrote instead of `expected` on the pinned ref, `None` when it
@@ -5596,29 +5512,86 @@ mod tests {
         (dir, repo, result, start)
     }
 
-    /// In a `post-commit` hook: `$1`, a child of the old HEAD by the same author, which is what
-    /// a branch reset to a sibling holds. It sets a date because git hands the commit's own
-    /// author and date to its hooks.
-    const SIBLING: &str = "sibling() { GIT_AUTHOR_DATE='2001-01-01T00:00:00Z' git commit-tree HEAD~1^{tree} -p HEAD~1 -m \"$1\"; }";
+    /// In a `post-commit` hook: `$1`, a child of the old HEAD with its tree, by the author and
+    /// date of the commit git made, which git hands to its hooks.
+    const SIBLING: &str = "sibling() { git commit-tree HEAD~1^{tree} -p HEAD~1 -m \"$1\"; }";
 
-    /// A branch that a hook reset to somebody else's child of the old HEAD: the answer is that
-    /// commit, and says it isn't proven, also while a ref is named like the id git printed or
-    /// when it happens to hold the same tree.
+    /// A branch that a hook reset to another commit: the answer is that commit, and says it
+    /// isn't proven, whatever the two share: author and date, subject, parent, tree, or a ref
+    /// named like the id git printed. Under `set -e` a step that fails skips the reset, so the
+    /// made commit stays and the row is red.
     #[tokio::test]
     async fn a_sibling_in_the_commits_place_is_unconfirmed() {
         let same_tree = "export GIT_AUTHOR_NAME=E GIT_AUTHOR_EMAIL=e@e.local GIT_AUTHOR_DATE=2001-01-01T00:00:00Z\nq=$(git commit-tree HEAD^{tree} -p HEAD~1 -m Q)";
-        for named in ["", "git branch $made $q", "git tag $made $q", same_tree] {
+        let mut proven = Vec::new();
+        for (step, subject, parent) in [
+            ("", "Q", ""),
+            ("git branch $made $q", "Q", ""),
+            ("git tag $made $q", "Q", ""),
+            (same_tree, "Q", ""),
+            ("q=$(sibling C)", "C", ""),
+            ("q=$(git commit-tree HEAD^{tree} -p HEAD~2 -m C)", "C", "~1"),
+        ] {
             let script = format!(
-                "{SIBLING}\nmade=$(git rev-parse --short HEAD)\nq=$(sibling Q)\n{named}\ngit reset -q --hard $q"
+                "set -e\n{SIBLING}\nmade=$(git rev-parse --short HEAD)\nq=$(sibling Q)\n{step}\ngit reset -q --hard $q"
             );
             let (_dir, repo, result, start) =
                 hooked_result("gd-sibling-", false, "post-commit", &script).await;
             let made = result.unwrap();
-            assert_eq!(head_subject(&repo).await, "Q");
-            assert_eq!(oid_of(&repo, "HEAD~1").await, start);
-            assert_eq!(made.hash, head(&repo).await);
-            assert!(made.unconfirmed, "{named:?}");
+            assert_eq!(head_subject(&repo).await, subject, "{step}");
+            let under = oid_of(&repo, &format!("{start}{parent}")).await;
+            assert_eq!(oid_of(&repo, "HEAD~1").await, under, "{step}");
+            assert_eq!(made.hash, head(&repo).await, "{step}");
+            if !made.unconfirmed {
+                proven.push(step);
+            }
         }
+        assert_eq!(proven, Vec::<&str>::new());
+    }
+
+    /// A hook's amend or rebase of the commit is unconfirmed, whatever it kept, and the answer
+    /// is still the tip.
+    #[tokio::test]
+    async fn a_commit_a_hook_rewrote_is_unconfirmed() {
+        let mut proven = Vec::new();
+        for (step, subject) in [
+            ("git commit -q --amend -m amended", "amended"),
+            (
+                "echo more > more.txt\ngit add more.txt\ngit commit -q --amend -m formatted",
+                "formatted",
+            ),
+            (
+                "echo more > more.txt\ngit add more.txt\ngit commit -q --amend --no-edit",
+                "C",
+            ),
+            (
+                "git commit -q --amend --no-edit --author='E <e@e.local>'",
+                "C",
+            ),
+            (
+                "git commit -q --amend --no-edit --date=2002-02-02T00:00:00Z",
+                "C",
+            ),
+            (
+                "base=$(sibling base)\ngit rebase -q --onto $base HEAD~1",
+                "C",
+            ),
+        ] {
+            let script = format!(
+                "[ -e .git/made ] && exit 0\nset -e\ngit rev-parse HEAD > .git/made\n{SIBLING}\n{step}"
+            );
+            let (dir, repo, result, _) =
+                hooked_result("gd-rewritten-", false, "post-commit", &script).await;
+            let made = result.unwrap();
+            let first = std::fs::read_to_string(dir.path().join(".git/made")).unwrap();
+            assert_ne!(first.trim(), made.hash, "the hook did its part: {step}");
+            assert_eq!(head_subject(&repo).await, subject, "{step}");
+            assert_eq!(made.hash, head(&repo).await, "{step}");
+            if !made.unconfirmed {
+                proven.push(step);
+            }
+        }
+        assert_eq!(proven, Vec::<&str>::new());
     }
 
     /// A local replacement that puts the made commit under the sibling proves nothing: a push
@@ -5653,59 +5626,26 @@ mod tests {
         assert!(made.unconfirmed);
     }
 
-    /// The commit stays proven under a hook's commits on top, its amend with another subject,
-    /// author or date and its rebase, detached, on branches whose names hold `]`, and with full
-    /// ids printed.
+    /// The commit stays proven with no hook, under a hook's commits on top, detached, on a
+    /// renamed branch and one whose name holds `]`, and with full ids printed.
     #[tokio::test]
     async fn a_commit_the_answer_holds_is_confirmed() {
-        let once = "[ -e .git/made ] && exit 0\ngit rev-parse HEAD > .git/made";
-        let rows = [
-            (false, "exit 0".to_string(), "C"),
-            (true, "exit 0".to_string(), "C"),
-            (
-                false,
-                format!("{once}\ngit commit -q --allow-empty -m one\ngit commit -q --allow-empty -m two"),
-                "two",
-            ),
-            (false, format!("{once}\ngit commit -q --amend -m amended"), "amended"),
-            (
-                false,
-                format!("{once}\necho more > more.txt\ngit add more.txt\ngit commit -q --amend -m formatted"),
-                "formatted",
-            ),
-            (
-                false,
-                format!("{once}\ngit commit -q --amend --no-edit --author='E <e@e.local>'"),
-                "C",
-            ),
-            (
-                false,
-                format!("{once}\ngit commit -q --amend --no-edit --date=2002-02-02T00:00:00Z"),
-                "C",
-            ),
-            (
-                false,
-                format!("{once}\n{SIBLING}\ngit rebase -q --onto $(sibling base) HEAD~1"),
-                "C",
-            ),
-            (false, "git branch -m main renamed".to_string(), "C"),
-        ];
-        let mut unproven = Vec::new();
-        for (detached, script, subject) in rows {
-            let (dir, repo, result, _) =
-                hooked_result("gd-confirmed-", detached, "post-commit", &script).await;
+        let on_top = "[ -e .git/ran ] && exit 0\n: > .git/ran\ngit commit -q --allow-empty -m one\ngit commit -q --allow-empty -m two";
+        for (detached, script, subject, branch) in [
+            (false, "exit 0", "C", "main"),
+            (true, "exit 0", "C", ""),
+            (false, on_top, "two", "main"),
+            (false, "git branch -m main renamed", "C", "renamed"),
+        ] {
+            let (_dir, repo, result, _) =
+                hooked_result("gd-confirmed-", detached, "post-commit", script).await;
             let made = result.unwrap();
-            if script.starts_with(once) {
-                let first = std::fs::read_to_string(dir.path().join(".git/made")).unwrap();
-                assert_ne!(first.trim(), made.hash, "the hook did its part: {script}");
-            }
             assert_eq!(head_subject(&repo).await, subject, "{script}");
+            let on = run(&repo, &["branch", "--show-current"]).await;
+            assert_eq!(on.trim(), branch, "{script}");
             assert_eq!(made.hash, head(&repo).await, "{script}");
-            if made.unconfirmed {
-                unproven.push(script);
-            }
+            assert!(!made.unconfirmed, "{script}");
         }
-        assert_eq!(unproven, Vec::<String>::new());
 
         let (dir, repo) = amend_fixture("gd-confirmed-", &["-b", "main"]).await;
         let state = AppState::default();
@@ -5736,6 +5676,7 @@ mod tests {
     fn printed_commit_reads_the_id_git_reports() {
         let full = "a942240f".repeat(5);
         let full_line = format!("[main {full}] mine");
+        let mut wrong = Vec::new();
         for (report, id) in [
             ("[main 17e53e7] mine\n 1 file changed\n", Some("17e53e7")),
             ("[detached HEAD 876fe38] mine", Some("876fe38")),
@@ -5753,14 +5694,26 @@ mod tests {
             ("main 17e53e7] mine", None),
             ("hint\n[main 17e53e7] mine", Some("17e53e7")),
             (
+                "[agent 4A5B6C7D] signing\n[main 17e53e7] mine\n 1 file changed\n",
+                Some("17e53e7"),
+            ),
+            (
+                "[main 876fe38] signing\n[main 17e53e7] mine\n 1 file changed\n",
+                Some("17e53e7"),
+            ),
+            (
                 "[main 17e53e7] mine\n create mode 100644 [x 1234567] y\n [x 1234567] y\n",
                 Some("17e53e7"),
             ),
             ("hint\n [x 1234567] y", None),
             ("", None),
         ] {
-            assert_eq!(printed_commit(report), id, "{report:?}");
+            let read = printed_commit(report);
+            if read != id {
+                wrong.push((report, read));
+            }
         }
+        assert_eq!(wrong, []);
     }
 
     /// A tag spelled like the branch's full name never answers for a branch that is gone.

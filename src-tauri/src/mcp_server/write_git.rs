@@ -780,9 +780,9 @@ impl GitDesktopMcp {
                        replaced instead (null when the reflog can't tell). The report is \
                        best-effort: part of it reads HEAD's reflog, which a commit hook that \
                        itself commits can mislead. `hash` is the branch's (or HEAD's) tip once the \
-                       hooks have run, and `unconfirmed` is true when a new commit, or a hook's \
-                       rewrite of it, couldn't be found in that tip's history. Requires \
-                       --allow-git-write.",
+                       hooks have run, and `unconfirmed` is true when a new commit couldn't be \
+                       found in that tip's history, for example because a hook amended it. \
+                       Requires --allow-git-write.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn commit(

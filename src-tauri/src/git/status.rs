@@ -260,6 +260,27 @@ fn remote_is_mirror(config: &[ConfigEntry], remote: &str) -> bool {
         .is_some_and(|(_, v)| git_config_bool(v.as_deref()) != Some(false))
 }
 
+/// The config entries that decide where a push to one remote goes, in config order, kept to
+/// be compared alone: an address can carry a password, so `Debug` shows none. An entry that
+/// decoded lossily equals nothing, itself included: two addresses that differ only in bytes
+/// that aren't UTF-8 read the same.
+pub(crate) struct PushAddresses(Vec<ConfigEntry>);
+
+impl PartialEq for PushAddresses {
+    fn eq(&self, other: &Self) -> bool {
+        let lossy = |text: &str| text.contains(char::REPLACEMENT_CHARACTER);
+        let unproven =
+            |(key, value): &ConfigEntry| lossy(key) || value.as_deref().is_some_and(lossy);
+        self.0 == other.0 && !self.0.iter().any(unproven)
+    }
+}
+
+impl std::fmt::Debug for PushAddresses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PushAddresses({} entries)", self.0.len())
+    }
+}
+
 /// The parsed `git config -z --list` one push decision reads, so a single listing serves
 /// every check of that decision.
 pub(crate) struct PushConfig(Vec<ConfigEntry>);
@@ -342,6 +363,20 @@ impl PushConfig {
             .map(|(_, v)| v.as_deref().unwrap_or(""))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// `remote`'s own `url` and `pushurl` entries and every `url.<base>` rewrite, which can
+    /// apply to any address. Keys too, since a rewrite's base is in its key.
+    pub(crate) fn push_addresses(&self, remote: &str) -> PushAddresses {
+        let own = ["url", "pushurl"].map(|var| format!("remote.{remote}.{var}"));
+        let rewrites = |key: &str| {
+            key.strip_prefix("url.")
+                .and_then(|rest| rest.rsplit_once('.'))
+                .is_some_and(|(_, var)| matches!(var, "insteadof" | "pushinsteadof"))
+        };
+        let entries = self.0.iter();
+        let deciding = entries.filter(|(key, _)| own.contains(key) || rewrites(key));
+        PushAddresses(deciding.cloned().collect())
     }
 
     /// `branch.<b>.remote`, the last value set; None when unset.
@@ -1824,6 +1859,63 @@ mod tests {
             PushConfig::from_listing("").other_fetch_entries("origin"),
             ""
         );
+    }
+
+    /// Exactly the entries that decide the push address, in order and with their keys, and a
+    /// `Debug` form without any address.
+    #[test]
+    fn push_addresses_are_the_remotes_urls_and_every_rewrite() {
+        let on = |text: &str| PushConfig::from_listing(text).push_addresses("up.stream");
+        let kept = concat!(
+            "remote.up.stream.url\nhttps://u:secret@h/a.git\0",
+            "REMOTE.up.stream.PushURL\n/srv/b.git\0",
+            "url.https://h.example/.insteadOf\ngh:\0",
+            "url.ssh://h.example/.pushInsteadOf\nhttps://h/\0",
+        );
+        let other = concat!(
+            "remote.up.stream.fetch\n+refs/heads/*:refs/remotes/up.stream/*\0",
+            "remote.Up.stream.url\n/srv/c.git\0",
+            "remote.up.url\n/srv/d.git\0",
+            "url.insteadOf\nx\0",
+            "url.https://h/.other\nx\0",
+        );
+        assert_eq!(on(kept).0.len(), 4);
+        assert_eq!(on(&format!("{other}{kept}{other}")), on(kept));
+        assert_eq!(on(other), on(""));
+        for (from, to) in [
+            ("/srv/b.git", "/srv/e.git"),
+            ("url.ssh://h.example/", "url.ssh://H.example/"),
+            ("remote.up.stream.url", "remote.up.stream.pushurl"),
+            ("\ngh:", ""),
+        ] {
+            assert_ne!(on(&kept.replacen(from, to, 1)), on(kept), "{from}");
+        }
+        assert_eq!(format!("{:?}", on(kept)), "PushAddresses(4 entries)");
+    }
+
+    /// An address that decoded lossily is never proven unchanged, in a value or in a rewrite's
+    /// key; another remote's doesn't count.
+    #[test]
+    fn a_lossily_decoded_push_address_equals_nothing() {
+        let on = |entry: &[u8]| {
+            let text = String::from_utf8_lossy(entry);
+            PushConfig::from_listing(&text).push_addresses("origin")
+        };
+        for (one, two) in [
+            (
+                &b"remote.origin.url\n/srv/\xe9.git\0"[..],
+                &b"remote.origin.url\n/srv/\xe8.git\0"[..],
+            ),
+            (
+                b"url./srv/\xe9/.pushInsteadOf\ngh:\0",
+                b"url./srv/\xe8/.pushInsteadOf\ngh:\0",
+            ),
+        ] {
+            assert_eq!(on(one).0, on(two).0, "fixture: they read the same");
+            assert_ne!(on(one), on(two));
+        }
+        let other = on(b"remote.fork.url\n/srv/\xe9.git\0remote.origin.url\n/srv/a.git\0");
+        assert_eq!(other, on(b"remote.origin.url\n/srv/a.git\0"));
     }
 
     /// A bare push's remote is None only when the winning value is empty.

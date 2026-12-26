@@ -284,14 +284,15 @@ const TRANSIENT_KEYS = [
   "amendingHash",
   "amendingBranch",
   "commitSkipHooks",
+  "draftOnDetachedHead",
   "activeDraftKey",
   "draftKeyRemaps",
   "boardReturn",
 ] as const;
 
 describe("AC2: the reset is closed and classed", () => {
-  it("an untabbed open resets exactly the 34 fields beside the landing's own", () => {
-    expect(PLACE_KEYS.length + TRANSIENT_KEYS.length).toBe(34);
+  it("an untabbed open resets exactly the 35 fields beside the landing's own", () => {
+    expect(PLACE_KEYS.length + TRANSIENT_KEYS.length).toBe(35);
     expect(
       PLACE_KEYS.filter((k) =>
         (TRANSIENT_KEYS as readonly string[]).includes(k),
@@ -852,6 +853,7 @@ describe("AC3b: openRepo on the open tabbed repository", () => {
     amendingHash: "h1",
     amendingBranch: "main",
     commitSkipHooks: true,
+    draftOnDetachedHead: true,
     activeDraftKey: "k1",
     draftKeyRemaps: { a: "b" },
     pendingPrSection: "files",
@@ -879,6 +881,7 @@ describe("AC3b: openRepo on the open tabbed repository", () => {
     "amendingHash",
     "amendingBranch",
     "commitSkipHooks",
+    "draftOnDetachedHead",
     "activeDraftKey",
     "draftKeyRemaps",
   ] as const;

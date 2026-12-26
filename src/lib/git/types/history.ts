@@ -62,7 +62,8 @@ export interface AmendRace {
 
 export interface CommitResult {
   hash: string;
-  /** The commit at `hash` couldn't be proven the one made here, so it isn't pushed. */
+  /** The commit git made couldn't be found at `hash` or under it, as after a hook
+   *  that amended it, so nothing is pushed. */
   unconfirmed: boolean;
   raced: AmendRace | null;
 }
