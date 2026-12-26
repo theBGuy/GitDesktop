@@ -50,7 +50,7 @@ import { useUiStore } from "@/lib/stores/ui";
 import { invoke } from "@/lib/tauri/invoke";
 import { stubCanvas } from "./canvas-stub";
 
-// The pending-review drafts the view reads; none unless a test seeds them.
+// The pending-review drafts the view reads; not read yet unless a test seeds them.
 const seeded = vi.hoisted(() => ({ drafts: undefined as unknown }));
 vi.mock("@/lib/pulls/review-drafts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/review-drafts")>()),
@@ -1553,6 +1553,27 @@ describe("Pull request Files tab: what the setting leaves alone", () => {
 });
 
 describe("Pull request Files tab: the real review composer over a -w view", () => {
+  beforeEach(() => {
+    seeded.drafts = [];
+  });
+
+  it("the composer keeps to the review until the pending comments are read", async () => {
+    seeded.drafts = undefined;
+    composer.real = true;
+    lists[7] = ["dup.txt"];
+    const user = userEvent.setup();
+    mount();
+    await openFilesTab(user);
+    await waitFor(() => expect(newLine(23)).not.toBeNull(), {
+      timeout: 10_000,
+    });
+    openComposerAt(23);
+    await screen.findByRole("button", { name: "Add to review" });
+    expect(
+      screen.getByRole("button", { name: "Add single comment" }),
+    ).not.toHaveAttribute("title");
+  }, 30_000);
+
   it("AC-C4: a line only the -w text draws holds the composer with the off-patch line reason", async () => {
     composer.real = true;
     lists[7] = ["dup.txt"];

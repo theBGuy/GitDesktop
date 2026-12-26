@@ -10,6 +10,7 @@ import {
 import { useMyTeams } from "@/lib/git/queries";
 import type { RemoteLens, RemoteListFilter, TeamRef } from "@/lib/git/types";
 import { type ListFilterKey, useUiStore } from "@/lib/stores/ui";
+import { isUnread } from "@/lib/unread-store";
 import type { ConversationFeature } from "./useCollapsedSections";
 
 /** The toolbar's one-click scopes. "needs-review" is the PR panel's only — it adds
@@ -21,6 +22,10 @@ export type ConversationPreset = "all" | "mine" | "needs-review";
  *  from yet and a click would do nothing. One sentence for all three surfaces —
  *  the segments, the popover trigger, and the palette actions. */
 const PREFS_LOADING_REASON = "Loading saved filters";
+
+/** The same hold while the stored prefs couldn't be read. They are tried again by
+ *  themselves, so it ends without the user. */
+const PREFS_UNREAD_REASON = "Couldn't load saved filters";
 
 /** The store keys each list's author and label picks live under. */
 const PICK_KEYS = {
@@ -113,6 +118,7 @@ export function useRemoteListFilter(opts: {
   // Every persisted control is inert until this is true (see writePrefs), so the
   // surfaces that drive them hold with the reason rather than swallowing clicks.
   const prefsReady = prefsQuery.data !== undefined;
+  const prefsUnread = isUnread(prefsQuery);
 
   // Author/label choices are deliberately not persisted — they name people and
   // labels this page happened to load — and they live in the repository tab's place,
@@ -323,26 +329,29 @@ export function useRemoteListFilter(opts: {
      * `filter` is the saved scope, not a stand-in for one: the prefs have been read
      * AND any saved team choice has been validated (or, for good, cannot be). List
      * queries AND this into their `enabled`, so a repo with a stored filter fetches
-     * ONCE, under the scope the user saved, instead of flashing a different one.
+     * ONCE, under the scope the user saved, instead of flashing a different one. Prefs
+     * that couldn't be read are the exception: the list runs unfiltered until they are.
      *
-     * It cannot wedge closed. The prefs loader catches its own failures and resolves
-     * to the defaults, and its cache key falls back to the raw checkout path once the
+     * It cannot wedge closed. The prefs read settles, and its failure opens this too;
+     * its cache key falls back to the raw checkout path once the
      * repo's identity lookup fails for good, so the read runs on either outcome;
      * `useMyTeams` carries `retry: false`, so it always reaches success or error; and
      * the team leg only applies where teams can be chosen at all, which the issue
      * panel never does.
      */
-    scopeReady: prefsReady && teamScopeSettled,
+    scopeReady: (prefsReady || prefsUnread) && teamScopeSettled,
     /** The stored prefs are in hand, so a write has something to compose from.
      *  The palette/hotkey gate for every persisted filter action ANDs this in:
      *  an action that can't act is not offered. */
     prefsReady,
-    /** Non-null while the stored prefs are still being read — the reason the filter
-     *  surfaces hold. They must not merely swallow the click: a control that looks
-     *  live and does nothing reads as a broken filter, and this window re-opens on
-     *  every repo switch. Null once the prefs are in hand, however the read
-     *  ended — the loader resolves to the defaults on failure, so it always lands. */
-    prefsReason: prefsReady ? null : PREFS_LOADING_REASON,
+    /** Non-null while the stored prefs aren't in hand, still being read or unreadable —
+     *  the reason the filter surfaces hold. They must not merely swallow the click: a
+     *  control that looks live and does nothing reads as a broken filter, and this
+     *  window re-opens on every repo switch. */
+    prefsReason: (() => {
+      if (prefsReady) return null;
+      return prefsUnread ? PREFS_UNREAD_REASON : PREFS_LOADING_REASON;
+    })(),
     /** A saved team axis that will NOT be in the running filter, because it could not
      *  be validated (the query errored, or the token lacks the scope to read
      *  membership) — the list is showing a different scope than the saved one and must

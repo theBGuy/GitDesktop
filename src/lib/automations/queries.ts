@@ -5,6 +5,7 @@ import {
 } from "@tanstack/react-query";
 import { repoIdentityQueryOptions } from "@/lib/git/repo-identity-query";
 import { useMutation } from "@/lib/started-mutation";
+import { rereadWhileUnread } from "@/lib/unread-store";
 import { loadAutomations, saveAutomations, saveRepoAutomations } from "./store";
 import type { AutomationsConfigV2, RepoOverride } from "./types";
 
@@ -19,6 +20,7 @@ export function useAutomations() {
     // Local plugin-store read: the default online mode PARKS it while the OS
     // reports no connection, and every automations surface wedges.
     networkMode: "always",
+    ...rereadWhileUnread,
   });
 }
 

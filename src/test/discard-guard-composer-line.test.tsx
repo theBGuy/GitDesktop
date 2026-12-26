@@ -36,6 +36,7 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
 }));
 vi.mock("@/lib/pulls/review-drafts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/review-drafts")>()),
+  surelyNoDrafts: async () => true,
   useAddReviewDraft: () => ({ mutateAsync: writes.draft }),
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({

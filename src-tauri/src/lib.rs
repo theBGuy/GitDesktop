@@ -1,6 +1,7 @@
 mod agent;
 mod agent_sandbox;
 mod agy;
+mod app_data_stores;
 mod app_menu;
 mod app_store;
 mod attachments;
@@ -107,12 +108,12 @@ pub fn run() {
         Some(id) => window_state.with_filename(instance_id::window_state_file(&id)),
         None => window_state,
     };
+    let builder = app_data_stores::register(builder);
     builder
         .plugin(nav_guard::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_store::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         // Remembers the window's position, size, and maximized state across
@@ -392,6 +393,7 @@ pub fn run() {
             review_notes::review_notes_relocate,
             store_lock_commands::app_store_lock_acquire,
             store_lock_commands::app_store_lock_release,
+            app_data_stores::app_store_set_aside,
             automation_claims::claim_automation_run,
             automation_claims::release_automation_claim,
             automation_claims::touch_automation_claim,

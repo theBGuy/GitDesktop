@@ -1591,6 +1591,9 @@ export function RemotePrView({
   // would offer (and act on) a PR the user never opened.
   const draftCount = drafts.data?.length ?? 0;
   const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
+  // After a failed re-read `draftCount` is a guess: no discard is offered on it, nor does
+  // a prompt that names it stay open.
+  if (drafts.isError && discardConfirmOpen) setDiscardConfirmOpen(false);
   useHotkeyAction(
     "submit-review",
     () => setSubmitOpen(true),
@@ -1603,7 +1606,7 @@ export function RemotePrView({
   useHotkeyAction(
     "discard-pending-review",
     () => setDiscardConfirmOpen(true),
-    isSelectedPr && draftCount > 0 && !detailsStale,
+    isSelectedPr && draftCount > 0 && !drafts.isError && !detailsStale,
   );
   // The shared Ready / Convert-to-draft pair: visible when a wired provider
   // (GitLab/Bitbucket) flags `mrDraftToggle`, or on GitHub via `canWrite` (its
@@ -4292,7 +4295,7 @@ export function RemotePrView({
               ),
             )
             .then(prDiffText),
-          aiExcludePatterns(repoPath, settings.aiIgnorePatterns),
+          aiExcludePatterns(repoPath, settings),
         ]);
         // The rows the review panel builds, read from the diff just awaited.
         const files = forgeFileRows(
@@ -4391,7 +4394,7 @@ export function RemotePrView({
               fromLine={fromLine}
               provider={providerKey}
               fileSection={fileSections.get(effectivePath) ?? ""}
-              draftCount={draftCount}
+              draftCount={drafts.data?.length}
               canCreateThread={canCreateThread}
               lens={lens}
               onClose={onClose}
@@ -4647,7 +4650,11 @@ export function RemotePrView({
     // drafts of the PR that replaced the one it counted.
     if (!discardConfirmOpen || detailsStale) return;
     try {
-      await clearDrafts.mutateAsync({ number: shownNumber });
+      await clearDrafts.mutateAsync({
+        number: shownNumber,
+        // The comments this render's prompt counted.
+        shown: drafts.data ?? [],
+      });
       if (startedFor === entityKeyRef.current) setDiscardConfirmOpen(false);
     } catch {
       // `useClearReviewDrafts` toasts its own failure here (no `silent` opt-out),

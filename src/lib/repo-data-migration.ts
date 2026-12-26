@@ -1,7 +1,11 @@
 import { load } from "@tauri-apps/plugin-store";
 import { withAppStoreLock } from "@/lib/app-store-lock";
 import { peekRepoIdentity, repoIdentity } from "@/lib/git/repo-identity";
-import { storeLoadOptions } from "@/lib/plugin-store";
+import {
+  isDamagedStore,
+  nothingToPreserve,
+  storeLoadOptions,
+} from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { norm } from "@/lib/repo-key";
 import {
@@ -61,7 +65,7 @@ import { COLD_START, storeName } from "@/lib/test-mode";
 // Accepted residuals: this runs outside the feature modules' in-process write queues
 // (each file's section holds the cross-instance store lock, so only same-process
 // peers can interleave between its reload() and save()); and a store that throws
-// mid-migration orphans its old-key data permanently — nothing retries on reopen,
+// twice orphans its old-key data permanently — nothing retries on reopen,
 // and the stores' own later folds and moves only re-home the CURRENT checkout's
 // raw-path key, never the departed `<oldPath>/.git` key.
 
@@ -223,6 +227,42 @@ function combine(
   return newVal !== undefined ? newVal : oldVals[0];
 }
 
+/** Longer than the pause a store's opener makes before its last read of a held file. */
+const SECOND_TRY_MS = 300;
+
+type Migration = () => Promise<void>;
+
+/** Runs one store's migration. One that fails goes to `failed` for a second round, unless
+ *  its file is missing, empty or damaged: that can be another instance in mid-save, but
+ *  opening the repository doesn't wait on the chance. */
+async function attempt(migrate: Migration, failed: Migration[]): Promise<void> {
+  try {
+    await migrate();
+  } catch (e) {
+    if (nothingToPreserve(e) === null && !isDamagedStore(e))
+      failed.push(migrate);
+  }
+}
+
+/** The second round, after one pause for all: opening the repository waits for it. The
+ *  plugin shares one store per file, so an opener that can't read it closes ours too; this
+ *  try loads it afresh. Each try reads the disk first, so a half-done one is no matter. */
+async function attemptAgain(failed: Migration[]): Promise<void> {
+  if (failed.length === 0) return;
+  await new Promise((resolve) => setTimeout(resolve, SECOND_TRY_MS));
+  for (const migrate of failed) {
+    try {
+      await migrate();
+    } catch (error) {
+      // Best-effort: its records stay under the old key, and the rest still migrate.
+      console.warn(
+        "[repo-data-migration] couldn't move a store's records",
+        error,
+      );
+    }
+  }
+}
+
 /** Migrate one identity-keyed store (optionally nested inside a config object). */
 async function migrateIdentityStore(
   desc: IdentityStore,
@@ -321,6 +361,7 @@ export async function migrateRepoData(
   newPath: string,
 ): Promise<void> {
   try {
+    const failed: Migration[] = [];
     // A fallback (raw-path) new key still proceeds. Stores that fold legacy keys
     // re-home it onto the true identity later; deleted-branches and commit-options
     // read a raw key beside the identity key and move it on their next write.
@@ -332,14 +373,9 @@ export async function migrateRepoData(
     // resolve fails or answers raw.
     const known = peekRepoIdentity(newPath);
     const notesKey = known !== undefined && known !== newPath ? known : null;
-    for (const desc of IDENTITY_STORES) {
-      try {
-        await migrateIdentityStore(desc, oldPath, newKey);
-      } catch {
-        // Unreadable/corrupt store — skip it, migrate the rest.
-      }
-    }
-    try {
+    for (const desc of IDENTITY_STORES)
+      await attempt(() => migrateIdentityStore(desc, oldPath, newKey), failed);
+    await attempt(async () => {
       if (COLD_START)
         await migrateIdentityStore(
           { file: "review-notes.json", merge: "inner-key" },
@@ -352,28 +388,15 @@ export async function migrateRepoData(
           newPath,
           newKey: notesKey,
         });
-    } catch (error) {
-      // Best-effort: a failed relocation (an unreadable or malformed store, an
-      // identity lookup with no key to fall back on, an IO error) leaves the
-      // notes under the old key, and the remaining stores still migrate.
-      console.warn(
-        "[repo-data-migration] couldn't relocate reviewer notes",
-        error,
+    }, failed);
+    for (const { file, key } of RAW_PATH_STORES)
+      await attempt(
+        () => migrateRawPathStore(file, key, oldPath, newPath),
+        failed,
       );
-    }
-    for (const { file, key } of RAW_PATH_STORES) {
-      try {
-        await migrateRawPathStore(file, key, oldPath, newPath);
-      } catch {
-        // Unreadable/corrupt store — skip it, migrate the rest.
-      }
-    }
-    try {
-      // Task scopes are identity keys, so they re-home onto newKey, not newPath.
-      await rehomeTaskScopes(oldPath, newKey);
-    } catch {
-      // Unreadable/corrupt store — skip it, migrate the rest.
-    }
+    // Task scopes are identity keys, so they re-home onto newKey, not newPath.
+    await attempt(() => rehomeTaskScopes(oldPath, newKey), failed);
+    await attemptAgain(failed);
     try {
       // Bounded only while the tab list is unread and empty, since its launch read
       // may be pending; the re-home then lands on the disk list later by itself.
