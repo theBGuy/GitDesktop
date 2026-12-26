@@ -8,6 +8,7 @@ import { anyAutomationEnabled } from "@/lib/automations/types";
 import { withForm } from "@/lib/form";
 import { openExternalUrl } from "@/lib/open-external-url";
 import type { AUTO_FETCH_INTERVALS } from "@/lib/settings/api";
+import { GitHubLinksRow } from "./GitHubLinksRow";
 import { settingsFormOpts } from "./settings-form";
 
 /** Record-typed against AUTO_FETCH_INTERVALS, which `loadSettings` also heals
@@ -245,6 +246,7 @@ export const GeneralSection = withForm({
             Reset analytics identity
           </Button>
         </div>
+        <GitHubLinksRow />
       </section>
     );
   },

@@ -130,6 +130,16 @@ function expectOpens(info: RepoInfo) {
   expect(h.openRecorded.mock.calls.map(([opened]) => opened)).toEqual([info]);
   expect(h.openRecorded.mock.calls[0]?.[1]?.()).toBe(true);
 }
+/** Only a link adds a note: the tabs follow the header, and the dialog's own text is its
+ *  whole description. */
+function expectNoLinkNote() {
+  const popup = screen.getByRole("dialog");
+  const header = popup.querySelector('[data-slot="dialog-header"]');
+  expect(header?.nextElementSibling).toHaveAttribute("data-slot", "tabs");
+  const about = popup.querySelector('[data-slot="dialog-description"]');
+  expect(about?.id).toMatch(/^base-ui-/);
+  expect(popup).toHaveAttribute("aria-describedby", about?.id);
+}
 const filter = () =>
   screen.queryByRole("combobox", { name: "Filter your repositories" });
 const tabSelected = (name: string) =>
@@ -189,6 +199,7 @@ describe("a prefilled opening", () => {
     expect(address()).toHaveAccessibleDescription(HINT);
     expect(h.cloneRepo).not.toHaveBeenCalled();
     expect(h.forgeClone).not.toHaveBeenCalled();
+    expectNoLinkNote();
   });
 
   it.each([
@@ -291,6 +302,7 @@ describe("an opening made by hand", () => {
     view.rerender(tree(true, null));
     await flush();
     await waitFor(() => expect(filter()).toHaveFocus());
+    expectNoLinkNote();
   });
 });
 

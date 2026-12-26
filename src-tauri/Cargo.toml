@@ -96,8 +96,9 @@ tauri-plugin-updater = "2"
 winreg = "0.56"
 # Broadcasting WM_SETTINGCHANGE so a freshly-added PATH entry reaches new terminals
 # without a logout (path_launcher.rs), expanding the registry's PATH values, job objects
-# so an abandoned child takes its whole process tree with it (proc_tree.rs), and the
-# terminal launcher's handle flags and foreground right (terminal_launcher.rs).
+# so an abandoned child takes its whole process tree with it (proc_tree.rs), the terminal
+# launcher's handle flags and foreground right (terminal_launcher.rs), and asking the shell
+# who opens a kind of link (github_links.rs).
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Security",
@@ -107,6 +108,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_Environment",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
+  "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
 # Toasts whose clicks reach us from Action Center need our own COM activator
@@ -124,12 +126,18 @@ windows-core = "0.62"
 # the other platforms keep the web API.
 tauri-plugin-clipboard-manager = "2"
 
-# macOS-only, for the version floors alone: tauri-plugin-notification's own range still
-# allows a notify-rust that reports no click for a notification without buttons, and a
-# mac-notification-sys that polls the main thread once per notification.
+# macOS-only. The first two are for the version floors alone: tauri-plugin-notification's
+# own range still allows a notify-rust that reports no click for a notification without
+# buttons, and a mac-notification-sys that polls the main thread once per notification.
 [target.'cfg(target_os = "macos")'.dependencies]
 notify-rust = "4.19"
 mac-notification-sys = "0.6.16"
+# Asking macOS who opens a kind of link, and becoming the default for it (github_links.rs).
+# All four are already in tauri's tree.
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace", "block2"] }
 
 # Linux-only, both already in tauri's tree: raising the window with an X11 server time,
 # which tao's own focus call doesn't pass (tray.rs `present_window`).

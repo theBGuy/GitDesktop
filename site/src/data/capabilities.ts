@@ -644,6 +644,12 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      'GitHub links — the "Open with GitHub Desktop" button on github.com opens the repository, pull request, branch or file in GitDesktop, once you turn that on in Settings; nothing is cloned and no branch is switched until you press a button',
+    ai: false,
+  },
+  {
+    group: "Repository & workspace",
+    label:
       "Repository tabs — keep the repositories you work in as tabs above every screen, switch with a click or a shortcut, and open a My work row, board card, task run or notification in its repository's tab; while the app stays open, each tab comes back to where you left it, its lists' filters, searches and scroll positions included, and the first eight tabs you aren't on show how many files changed there and a dot for new notifications or finished tasks",
   },
   {

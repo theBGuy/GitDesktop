@@ -3,13 +3,15 @@
 //! takes it. `launch_args` decides what the words mean.
 
 use std::ffi::{OsStr, OsString};
+use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager};
 
+use crate::github_link::{self, LinkRequest, Refusal};
 use crate::launch_args::{self, Launch, Parsed, Resolved, Unusable};
 
 /// Tells the frontend that a request is waiting. It carries nothing: whoever takes the
@@ -36,6 +38,20 @@ pub(crate) enum LaunchRequest {
     Invalid {
         message: String,
     },
+    /// A github.com link, checked part by part.
+    Link(LinkRequest),
+    LinkRefused {
+        reason: Refusal,
+    },
+}
+
+/// What waits in the slot. A link stays the text it came as until it is taken, and as a type
+/// of its own that text can't reach the frontend unread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pending {
+    Ready(LaunchRequest),
+    /// A link's address, or `None` for a launch that held no usable one.
+    Link(Option<String>),
 }
 
 /// A moment `launch_args::now` read, as the frontend gets it. A JSON number can't hold the
@@ -55,16 +71,18 @@ pub(crate) struct TakenLaunch {
 
 /// The request in `args` (without the program's name), if they ask for anything, with
 /// the moment it was asked for: when it was typed, or `arrived` where nobody handed that
-/// over. An unknown option asks for nothing: nobody may have typed it.
+/// over. An unknown option asks for nothing: nobody may have typed it. A link that can't be
+/// used still asks, so that the user hears about it.
 fn request_from(
     args: &[OsString],
     caller_dir: Option<&Path>,
     arrived: u64,
-) -> Option<(u64, LaunchRequest)> {
+) -> Option<(u64, Pending)> {
     let parsed = launch_args::parse(args);
     let resolved = match &parsed.launch {
         Launch::Open { .. } | Launch::Clone { .. } => launch_args::resolve(&parsed, caller_dir),
         Launch::Unusable(Unusable::Usage(message)) => Err(message.clone()),
+        Launch::Link { address } => return Some((arrived, Pending::Link(address.clone()))),
         Launch::Unusable(Unusable::UnknownOption(_))
         | Launch::Mcp
         | Launch::Start
@@ -82,7 +100,7 @@ fn request_from(
         },
         Err(message) => LaunchRequest::Invalid { message },
     };
-    Some((parsed.asked_at.unwrap_or(arrived), request))
+    Some((parsed.asked_at.unwrap_or(arrived), Pending::Ready(request)))
 }
 
 /// The one pending request. The command typed last wins, since the processes that carry
@@ -99,7 +117,7 @@ struct Held {
     /// When the newest stored request was asked for. Outlives a take, so an older launch
     /// doesn't land after a newer one while the clock holds.
     newest: u64,
-    request: Option<LaunchRequest>,
+    request: Option<Pending>,
 }
 
 impl LaunchSlot {
@@ -150,7 +168,7 @@ impl LaunchSlot {
 
     /// Whether `request` is now the pending one; one asked for before the newest stored
     /// is ignored.
-    fn store(&self, asked_at: u64, request: LaunchRequest, clock: impl FnOnce() -> u64) -> bool {
+    fn store(&self, asked_at: u64, request: Pending, clock: impl FnOnce() -> u64) -> bool {
         let mut held = self.held();
         // Read under the lock: a reading older than what another thread has just stored
         // would make that one look ahead of the clock.
@@ -166,18 +184,53 @@ impl LaunchSlot {
         true
     }
 
-    fn take(&self) -> Option<TakenLaunch> {
+    /// Empties the slot. The moment is the one the request was asked for, as `now` reads it.
+    fn take(&self) -> Option<(u64, Pending)> {
         let mut held = self.held();
-        let asked_at = in_milliseconds(held.newest);
         let request = held.request.take()?;
-        Some(TakenLaunch { asked_at, request })
+        Some((held.newest, request))
     }
 }
 
-/// Reads AND clears the pending request.
+/// Takes the pending request and reads it if it is a link; `on` and `signed_in` are
+/// `github_link::answer`'s. The slot is free again before anything is awaited, so a request
+/// that arrives meanwhile is kept, with its own moment.
+async fn taken<F, Fut>(
+    slot: &LaunchSlot,
+    on: impl FnOnce() -> bool,
+    signed_in: F,
+) -> Option<TakenLaunch>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Option<String>>,
+{
+    let (asked_at, pending) = slot.take()?;
+    let request = match pending {
+        Pending::Ready(request) => request,
+        Pending::Link(address) => {
+            match github_link::answer(address.as_deref(), on, signed_in).await {
+                Ok(link) => LaunchRequest::Link(link),
+                Err(reason) => LaunchRequest::LinkRefused { reason },
+            }
+        }
+    };
+    Some(TakenLaunch {
+        asked_at: in_milliseconds(asked_at),
+        request,
+    })
+}
+
+/// Reads AND clears the pending request. A link to an enterprise host waits for gh here.
 #[tauri::command]
-pub(crate) fn take_launch_request(slot: State<'_, LaunchSlot>) -> Option<TakenLaunch> {
-    slot.take()
+pub(crate) async fn take_launch_request(app: AppHandle) -> Option<TakenLaunch> {
+    let slot = app.state::<LaunchSlot>();
+    // Boxed: it holds a gh probe, and a command's future is built on the UI thread's stack.
+    Box::pin(taken(
+        &slot,
+        || crate::github_links::is_on(&app),
+        |url| async move { crate::github::runner::gh_host_for_url(&url).await },
+    ))
+    .await
 }
 
 /// The single-instance callback: a second start hands its arguments and folder to this
@@ -198,6 +251,36 @@ pub(crate) fn hand_off(app: &AppHandle, argv: Vec<String>, cwd: String) {
         #[cfg(windows)]
         crate::terminal_command::refresh_if_present(&app);
     });
+}
+
+/// The links macOS hands over, to a running app or ahead of a cold start's `setup`, where
+/// the window and the page may not be there yet: the page asks for a request once it is up.
+/// It runs on the UI thread, so it only stores.
+#[cfg(target_os = "macos")]
+pub(crate) fn open_links(app: &AppHandle, urls: &[tauri::Url]) {
+    let arrived = launch_args::now();
+    crate::tray::show_main_window(app);
+    if receive_links(&app.state::<LaunchSlot>(), urls, arrived, launch_args::now) {
+        let _ = app.emit(LAUNCH_EVENT, ());
+    }
+}
+
+/// Stores each link in `urls` in turn, so the last one wins; false when none was stored. An
+/// address of another kind asks for nothing.
+#[cfg(any(target_os = "macos", test))]
+fn receive_links(
+    slot: &LaunchSlot,
+    urls: &[tauri::Url],
+    arrived: u64,
+    clock: impl Fn() -> u64,
+) -> bool {
+    let mut stored = false;
+    for url in urls {
+        if launch_args::is_link(url.as_str().as_ref()) {
+            stored |= slot.store(arrived, Pending::Link(Some(url.to_string())), &clock);
+        }
+    }
+    stored
 }
 
 /// Stores the request a second start forwarded; false when it asked for nothing (a
@@ -272,6 +355,9 @@ fn first_step(
         }
         Launch::Unusable(unusable @ Unusable::Usage(_)) => mistake(unusable),
         Launch::Unusable(unusable) if on_terminal => mistake(unusable),
+        // Nobody typed a link, even where the system hands this terminal on: the app
+        // answers it, a refused one too.
+        Launch::Link { .. } => FirstStep::Continue,
         // Finder, launchd or a desktop entry added the option: start normally.
         Launch::Unusable(_) | Launch::Mcp | Launch::Start | Launch::Help | Launch::Version => {
             FirstStep::Continue
@@ -316,7 +402,7 @@ pub fn answer_terminal(parsed: &Parsed) -> Option<i32> {
         FirstStep::Detach(_) => None,
         FirstStep::Continue => {
             #[cfg(target_os = "macos")]
-            if parsed.launch == Launch::Start {
+            if matches!(parsed.launch, Launch::Start | Launch::Link { .. }) {
                 run_the_real_binary();
             }
             None
@@ -712,7 +798,8 @@ fn run_the_real_binary() {
 mod tests {
     use super::*;
     use crate::source_scan::{
-        first_failing, flips, fn_text, open_text, prepended, respell_first_callee, spliced, Scan,
+        first_failing, flips, fn_text, open_text, prepended, respell_first_callee, spliced, Kind,
+        Scan,
     };
 
     fn args(words: &[&str]) -> Vec<OsString> {
@@ -734,8 +821,37 @@ mod tests {
         LaunchRequest::Open { path: path.into() }
     }
 
+    fn pending(path: &str) -> Pending {
+        Pending::Ready(open(path))
+    }
+
+    fn nobody_asks(url: String) -> std::future::Ready<Option<String>> {
+        panic!("gh was asked about {url}")
+    }
+
+    /// What the frontend gets while links are on.
+    fn take(slot: &LaunchSlot) -> Option<TakenLaunch> {
+        tauri::async_runtime::block_on(taken(slot, || true, nobody_asks))
+    }
+
     fn taken_from(slot: &LaunchSlot) -> Option<LaunchRequest> {
-        slot.take().map(|taken| taken.request)
+        take(slot).map(|taken| taken.request)
+    }
+
+    fn linked(name: &str) -> LinkRequest {
+        LinkRequest {
+            host: "github.com".into(),
+            owner: "o".into(),
+            name: name.into(),
+            url: format!("https://github.com/o/{name}"),
+            pr: None,
+            branch: None,
+            filepath: None,
+        }
+    }
+
+    fn address(name: &str) -> String {
+        format!("x-github-client://openRepo/https://github.com/o/{name}")
     }
 
     #[test]
@@ -758,20 +874,57 @@ mod tests {
             }),
             serde_json::json!({ "kind": "invalid", "message": "no" })
         );
+        assert_eq!(
+            wire(LaunchRequest::Link(linked("r"))),
+            serde_json::json!({
+                "kind": "link",
+                "host": "github.com",
+                "owner": "o",
+                "name": "r",
+                "url": "https://github.com/o/r",
+                "pr": null,
+                "branch": null,
+                "filepath": null,
+            })
+        );
+        assert_eq!(
+            wire(LaunchRequest::Link(LinkRequest {
+                pr: Some(u32::MAX),
+                branch: Some("main".into()),
+                filepath: Some("a/b".into()),
+                ..linked("r")
+            })),
+            serde_json::json!({
+                "kind": "link",
+                "host": "github.com",
+                "owner": "o",
+                "name": "r",
+                "url": "https://github.com/o/r",
+                "pr": 4_294_967_295_u32,
+                "branch": "main",
+                "filepath": "a/b",
+            })
+        );
+        for (reason, word) in [(Refusal::Off, "off"), (Refusal::Unsupported, "unsupported")] {
+            assert_eq!(
+                wire(LaunchRequest::LinkRefused { reason }),
+                serde_json::json!({ "kind": "linkRefused", "reason": word })
+            );
+        }
     }
 
     #[test]
     fn a_taken_launch_has_exactly_the_wire_keys() {
         const ASKED: u64 = 1_700_000_000_123_456_789;
         let slot = LaunchSlot::default();
-        let wire = |slot: &LaunchSlot| serde_json::to_value(slot.take()).unwrap();
+        let wire = |slot: &LaunchSlot| serde_json::to_value(take(slot)).unwrap();
         assert_eq!(wire(&slot), serde_json::Value::Null, "nothing is pending");
 
         let request = LaunchRequest::Clone {
             source: "o/r".into(),
             parent_dir: "/a".into(),
         };
-        assert!(slot.store(ASKED, request, || ASKED + 1));
+        assert!(slot.store(ASKED, Pending::Ready(request), || ASKED + 1));
         let taken = wire(&slot);
         assert_eq!(
             taken,
@@ -791,7 +944,7 @@ mod tests {
     fn a_taken_launch_carries_the_moment_it_was_asked_for() {
         const MS: u64 = 1_000_000;
         let slot = LaunchSlot::default();
-        let store = |asked_at, path: &str| slot.store(asked_at * MS, open(path), || 100 * MS);
+        let store = |asked_at, path: &str| slot.store(asked_at * MS, pending(path), || 100 * MS);
         let taken = |asked_at, path: &str| {
             Some(TakenLaunch {
                 asked_at,
@@ -800,14 +953,14 @@ mod tests {
         };
         assert!(store(10, "first"));
         assert!(store(20, "newer"));
-        assert_eq!(slot.take(), taken(20, "newer"), "the newer one's");
+        assert_eq!(take(&slot), taken(20, "newer"), "the newer one's");
 
         assert!(store(30, "kept"));
         assert!(!store(25, "older"));
-        assert_eq!(slot.take(), taken(30, "kept"), "not the refused one's");
+        assert_eq!(take(&slot), taken(30, "kept"), "not the refused one's");
 
         assert!(store(500, "ahead"));
-        assert_eq!(slot.take(), taken(100, "ahead"), "the clock's");
+        assert_eq!(take(&slot), taken(100, "ahead"), "the clock's");
     }
 
     #[test]
@@ -847,7 +1000,10 @@ mod tests {
         let request = |words: &[&str]| {
             request_from(&args(words), Some(dir.path()), 7).map(|(asked_at, request)| {
                 assert_eq!(asked_at, 7, "{words:?}");
-                request
+                match request {
+                    Pending::Ready(request) => request,
+                    Pending::Link(_) => panic!("{words:?} is no link"),
+                }
             })
         };
         assert_eq!(request(&["lib"]), Some(open(&text(dir.path().join("lib")))));
@@ -881,7 +1037,7 @@ mod tests {
     #[test]
     fn the_command_typed_last_wins_in_whatever_order_they_arrive() {
         let slot = LaunchSlot::default();
-        let store = |asked_at, path: &str| slot.store(asked_at, open(path), || 100);
+        let store = |asked_at, path: &str| slot.store(asked_at, pending(path), || 100);
         assert_eq!(taken_from(&slot), None);
 
         assert!(store(20, "newer"));
@@ -946,31 +1102,34 @@ mod tests {
         const HOUR: u64 = 3_600_000_000_000;
         // Typed with the clock an hour ahead, and corrected before it arrived.
         let slot = LaunchSlot::default();
-        assert!(slot.store(HOUR + 10, open("ahead"), || 10));
-        assert!(slot.store(20, open("next"), || 21));
+        assert!(slot.store(HOUR + 10, pending("ahead"), || 10));
+        assert!(slot.store(20, pending("next"), || 21));
         assert_eq!(taken_from(&slot), Some(open("next")));
 
         // It counts as typed when it arrived, so an older one stays too late.
         let slot = LaunchSlot::default();
-        assert!(slot.store(HOUR + 10, open("ahead"), || 10));
-        assert!(!slot.store(5, open("older"), || 11), "typed before it");
+        assert!(slot.store(HOUR + 10, pending("ahead"), || 10));
+        assert!(!slot.store(5, pending("older"), || 11), "typed before it");
         // Nor does its own moment come back once the clock gets there.
         assert!(
-            slot.store(HOUR + 5, open("hour later"), || HOUR + 11),
+            slot.store(HOUR + 5, pending("hour later"), || HOUR + 11),
             "typed an hour later"
         );
         assert_eq!(taken_from(&slot), Some(open("hour later")));
 
         // The clock was set back an hour after a command landed.
         let slot = LaunchSlot::default();
-        assert!(slot.store(HOUR, open("before"), || HOUR));
-        assert!(slot.store(5, open("after"), || 6), "typed after the change");
-        assert!(!slot.store(4, open("older"), || 7), "ordered again");
+        assert!(slot.store(HOUR, pending("before"), || HOUR));
+        assert!(
+            slot.store(5, pending("after"), || 6),
+            "typed after the change"
+        );
+        assert!(!slot.store(4, pending("older"), || 7), "ordered again");
         assert_eq!(taken_from(&slot), Some(open("after")));
 
         // A clock read before the lock could be older than what is stored by then.
         let slot = LaunchSlot::default();
-        slot.store(5, open("any"), || {
+        slot.store(5, pending("any"), || {
             assert!(slot.held.try_lock().is_err(), "read under the lock");
             6
         });
@@ -984,6 +1143,7 @@ mod tests {
             // Its next statement is the window call.
             (this, "hand_off", "let arrived = launch_args::now();"),
             (this, "for_this_start", "let arrived = launch_args::now();"),
+            (this, "open_links", "let arrived = launch_args::now();"),
             (
                 this,
                 "answer_terminal",
@@ -1053,7 +1213,7 @@ mod tests {
         let dir = temp();
         let cwd = text(dir.path());
         let slot = LaunchSlot::default();
-        assert!(slot.store(1, open("pending"), || 1));
+        assert!(slot.store(1, pending("pending"), || 1));
         let forward = |words: &[&str], cwd: &str| {
             let argv = [&["gitdesktop"], words].concat();
             let argv = argv.into_iter().map(str::to_owned).collect();
@@ -1075,6 +1235,362 @@ mod tests {
                 message: "Couldn't tell which folder to start from. Give the full path.".into()
             })
         );
+    }
+
+    #[test]
+    fn a_refused_link_is_still_a_request() {
+        let usable = address("r");
+        for (words, held) in [
+            (&["--open-link"][..], None),
+            (&["--open-link", &usable, "--help"], None),
+            (&["mcp", &usable], None),
+            (&["--open-link", "mcp"], Some("mcp")),
+            (&["--open-link", &usable], Some(usable.as_str())),
+        ] {
+            let link = Pending::Link(held.map(str::to_owned));
+            // No folder is needed, and none is asked for.
+            assert_eq!(
+                request_from(&args(words), None, 7),
+                Some((7, link)),
+                "{words:?}"
+            );
+
+            let slot = LaunchSlot::default();
+            let argv = [&["gitdesktop"], words].concat();
+            let argv = argv.into_iter().map(str::to_owned).collect();
+            assert!(receive(&slot, argv, "", 7, || 8), "{words:?}");
+            let want = if held == Some(&usable) {
+                LaunchRequest::Link(linked("r"))
+            } else {
+                LaunchRequest::LinkRefused {
+                    reason: Refusal::Unsupported,
+                }
+            };
+            assert_eq!(taken_from(&slot), Some(want), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn links_and_commands_are_ordered_by_when_they_were_asked_for() {
+        const HOUR: u64 = 3_600_000_000_000;
+        let link = |name: &str| Pending::Link(Some(address(name)));
+        let read = |name: &str| Some(LaunchRequest::Link(linked(name)));
+        let slot = LaunchSlot::default();
+        let send = |words: &[&str], arrived| slot.accept(&args(words), None, arrived, || 100);
+
+        assert!(slot.store(20, pending("typed"), || 100));
+        assert!(!send(&[&address("older")], 10), "a link before a command");
+        assert_eq!(taken_from(&slot), Some(open("typed")));
+        assert!(
+            !send(&["--open-link", &address("older")], 10),
+            "or after it is taken"
+        );
+        assert!(!send(&["--open-link"], 10), "or refused");
+        assert_eq!(taken_from(&slot), None);
+
+        assert!(send(&["--open-link", &address("newer")], 30));
+        assert!(!slot.store(25, pending("older"), || 100), "the reverse");
+        assert_eq!(taken_from(&slot), read("newer"));
+        assert!(!slot.store(25, pending("older"), || 100));
+
+        assert!(slot.store(40, pending("one"), || 100));
+        assert!(slot.store(40, link("other"), || 100), "at the same moment");
+        assert!(
+            slot.store(40, pending("last"), || 100),
+            "at the same moment"
+        );
+        assert_eq!(taken_from(&slot), Some(open("last")));
+
+        // A link that came while the clock was an hour ahead.
+        let slot = LaunchSlot::default();
+        assert!(slot.store(HOUR, link("ahead"), || HOUR));
+        assert!(slot.store(5, pending("after"), || 6));
+        assert_eq!(taken_from(&slot), Some(open("after")));
+    }
+
+    #[test]
+    fn a_link_is_read_with_the_slot_free_and_keeps_its_own_moment() {
+        const MS: u64 = 1_000_000;
+        let slot = LaunchSlot::default();
+        let enterprise = address("r").replace("github.com", "ghe.example");
+        assert!(slot.store(10 * MS, Pending::Link(Some(enterprise)), || 100 * MS));
+        let signed_in = |_| {
+            assert!(slot.store(20 * MS, pending("typed"), || 100 * MS));
+            std::future::ready(Some("ghe.example".to_owned()))
+        };
+        let got = tauri::async_runtime::block_on(taken(&slot, || true, signed_in)).unwrap();
+        assert_eq!(got.asked_at, 10);
+        assert!(
+            matches!(&got.request, LaunchRequest::Link(link) if link.host == "ghe.example"),
+            "{got:?}"
+        );
+        assert_eq!(
+            take(&slot),
+            Some(TakenLaunch {
+                asked_at: 20,
+                request: open("typed"),
+            })
+        );
+    }
+
+    #[test]
+    fn a_link_is_refused_while_links_are_off_and_a_command_is_not() {
+        let off = |slot: &LaunchSlot| {
+            let taken = tauri::async_runtime::block_on(taken(slot, || false, nobody_asks));
+            taken.map(|taken| taken.request)
+        };
+        let slot = LaunchSlot::default();
+        for held in [Some(address("r")), Some("mcp".into()), None] {
+            assert!(slot.store(1, Pending::Link(held), || 1));
+            assert_eq!(
+                off(&slot),
+                Some(LaunchRequest::LinkRefused {
+                    reason: Refusal::Off
+                })
+            );
+        }
+        assert!(slot.store(1, pending("typed"), || 1));
+        assert_eq!(off(&slot), Some(open("typed")));
+    }
+
+    /// The command needs a live app, and gh.
+    #[test]
+    fn a_taken_link_asks_the_record_and_gh() {
+        let source = include_str!("launch.rs");
+        let scan = Scan::of_fn("launch.rs", source, "take_launch_request");
+        let check = |scan: &Scan| {
+            let taken = scan.calls("taken").expect_one();
+            let is = |arg: usize, code: &str| taken.arg(arg).is_some_and(|arg| arg.is(code));
+            first_failing(&[
+                (
+                    is(1, "|| crate::github_links::is_on(&app)"),
+                    "asks whether links are on",
+                ),
+                (
+                    is(
+                        2,
+                        "|url| async move { crate::github::runner::gh_host_for_url(&url).await }",
+                    ),
+                    "asks gh for the host",
+                ),
+                (
+                    taken
+                        .parent()
+                        .is_some_and(|boxed| boxed.is_named("Box::pin")),
+                    "keeps its future small",
+                ),
+            ])
+        };
+        assert_eq!(check(&scan), Ok(()));
+        let body = open_text(&scan);
+        let taken = scan.calls("taken").expect_one();
+        for (at, with, clause) in [
+            (
+                scan.calls("is_on").expect_one().at(),
+                "true",
+                "asks whether links are on",
+            ),
+            (
+                taken.arg(2).unwrap().at(),
+                "|_| async { Some(String::new()) }",
+                "asks gh for the host",
+            ),
+            (
+                scan.calls("Box::pin").expect_one().at(),
+                taken.src(),
+                "keeps its future small",
+            ),
+        ] {
+            flips(&check, &scan, &spliced(&body, at, with), with, clause);
+        }
+    }
+
+    #[test]
+    fn only_a_links_scheme_counts_among_a_macs_addresses() {
+        let urls = |all: &[&str]| -> Vec<tauri::Url> {
+            all.iter().map(|url| url.parse().unwrap()).collect()
+        };
+        let slot = LaunchSlot::default();
+        assert!(slot.store(1, pending("typed"), || 1));
+        let receive = |all: &[&str], arrived| receive_links(&slot, &urls(all), arrived, || 100);
+        for other in [
+            &[][..],
+            &["file:///Users/a/repo"],
+            &["https://github.com/o/r", "mailto:a@b"],
+        ] {
+            assert!(!receive(other, 5), "{other:?}");
+        }
+        assert_eq!(taken_from(&slot), Some(open("typed")), "still there");
+
+        let (first, last) = (address("first"), address("last"));
+        let mixed = [first.as_str(), &last, "file:///Users/a/repo"];
+        assert!(receive(&mixed, 10));
+        assert_eq!(
+            take(&slot),
+            Some(TakenLaunch {
+                asked_at: 0,
+                request: LaunchRequest::Link(linked("last")),
+            }),
+            "the last one wins"
+        );
+
+        assert!(receive(&["X-GitHub-Client://nothing"], 20));
+        assert_eq!(
+            taken_from(&slot),
+            Some(LaunchRequest::LinkRefused {
+                reason: Refusal::Unsupported
+            })
+        );
+        assert!(!receive(&[&first], 15), "older than what was taken");
+    }
+
+    /// Only a Mac compiles the call.
+    #[test]
+    fn a_mac_hands_its_links_to_the_slot() {
+        let run = Scan::of_fn("lib.rs", include_str!("lib.rs"), "run");
+        let check = |scan: &Scan| {
+            let calls = scan.calls("launch::open_links");
+            let call = calls.first();
+            let taken = scan.nodes().kind(Kind::If).filter(|branch| {
+                branch
+                    .cond()
+                    .is_some_and(|cond| cond.is("let tauri::RunEvent::Opened { urls } = event"))
+                    && !calls.within(branch).is_empty()
+            });
+            first_failing(&[
+                (calls.len() == 1, "hands them over once"),
+                (
+                    call.is_some_and(|call| call.args_are(&["app", "&urls"])),
+                    "all of them",
+                ),
+                (taken.len() == 1, "when the system opens them"),
+            ])
+        };
+        assert_eq!(check(&run), Ok(()));
+        let body = open_text(&run);
+        let call = run.calls("launch::open_links").expect_one();
+        flips(
+            &check,
+            &run,
+            &spliced(&body, call.at(), "drop(urls)"),
+            "without the call",
+            "hands them over once",
+        );
+        let urls = call.arg(1).unwrap().at();
+        flips(
+            &check,
+            &run,
+            &spliced(&body, urls, "&[]"),
+            "with none of them",
+            "all of them",
+        );
+
+        let links = Scan::of_fn("launch.rs", include_str!("launch.rs"), "open_links");
+        let check = |scan: &Scan| {
+            let window = scan.stmts().iter().nth(1);
+            let receive = scan.calls("receive_links").expect_one();
+            first_failing(&[
+                (
+                    window.is_some_and(|stmt| stmt.is("crate::tray::show_main_window(app);")),
+                    "shows the window next",
+                ),
+                (
+                    receive.arg(2).is_some_and(|arg| arg.is("arrived"))
+                        && receive.arg(3).is_some_and(|arg| arg.is("launch_args::now")),
+                    "stores them by that moment and the live clock",
+                ),
+                (
+                    scan.ordered(&[&scan.calls("receive_links"), &scan.methods("emit")]),
+                    "then tells the page",
+                ),
+            ])
+        };
+        assert_eq!(check(&links), Ok(()));
+        let body = open_text(&links);
+        let window = links.stmts().iter().nth(1).unwrap().at();
+        flips(
+            &check,
+            &links,
+            &spliced(&body, window, ""),
+            "with the window left alone",
+            "shows the window next",
+        );
+        let moment = links.calls("receive_links").expect_one().arg(2).unwrap();
+        flips(
+            &check,
+            &links,
+            &spliced(&body, moment.at(), "launch_args::now()"),
+            "with the clock read late",
+            "stores them by that moment and the live clock",
+        );
+        let emit = links.methods("emit").expect_one();
+        flips(
+            &check,
+            &links,
+            &spliced(&body, emit.at(), "Ok::<(), ()>(())"),
+            "without the event",
+            "then tells the page",
+        );
+    }
+
+    /// That server reads the arguments itself, so `parse` alone doesn't keep a link from it.
+    #[test]
+    fn no_link_starts_the_agents_server() {
+        let main = Scan::of_fn("main.rs", include_str!("main.rs"), "main");
+        let gate = "!matches!(parsed.launch, Launch::Link { .. })";
+        let check = |scan: &Scan| {
+            let starts = scan.calls("gitdesktop_lib::run_agents_server");
+            let gated = scan.nodes().kind(Kind::If).filter(|branch| {
+                branch.cond().is_some_and(|cond| {
+                    cond.is(&format!("{gate} && gitdesktop_lib::is_helper_start(&args)"))
+                }) && !starts.within(branch).is_empty()
+            });
+            first_failing(&[
+                (starts.len() == 1, "starts it in one place"),
+                (gated.len() == 1, "never for a link"),
+            ])
+        };
+        assert_eq!(check(&main), Ok(()));
+        let body = open_text(&main);
+        let at = body.find(gate).unwrap();
+        flips(
+            &check,
+            &main,
+            &spliced(&body, at..at + gate.len(), "true"),
+            "without the gate",
+            "never for a link",
+        );
+    }
+
+    #[test]
+    fn a_link_never_answers_the_terminal() {
+        let usable = address("r");
+        for words in [
+            &["--open-link"][..],
+            &["--open-link", &usable],
+            &[&usable],
+            &["--open-link", &usable, "--help"],
+            &["clone", &usable],
+            &["--from-terminal", "/a", "1", "open", "--", &usable],
+        ] {
+            for windows in [true, false] {
+                for on_terminal in [true, false] {
+                    for on_desktop in [true, false] {
+                        assert_eq!(
+                            first_step(
+                                &launch_args::parse(&args(words)),
+                                windows,
+                                on_terminal,
+                                on_desktop,
+                                || panic!("the terminal's folder was asked for")
+                            ),
+                            FirstStep::Continue,
+                            "{words:?} {windows} {on_terminal} {on_desktop}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

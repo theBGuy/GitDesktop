@@ -1,14 +1,17 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useEffectEvent, useRef } from "react";
 import { toast } from "sonner";
 import {
   type RepoOpenPlace,
   reserveRepoOpenOrder,
+  useOpenRecordedRepo,
   useOpenRepoByPath,
 } from "@/features/repository/useOpenRepoByPath";
 import type { ClonePrefill } from "@/features/welcome/CloneRepoDialog";
 import { announceApp } from "@/lib/app-announce";
 import {
+  type LinkRequest,
   type PendingLaunch,
   takeLaunchRequest,
   validateRepo,
@@ -22,7 +25,11 @@ import {
   type SpentClick,
   setAside,
 } from "@/lib/outside-order";
+import { captureDeparture } from "@/lib/repo-tabs/store";
 import { useUiStore } from "@/lib/stores/ui";
+import { type LinkLandingDeps, landLink } from "./link-landing";
+import { showLinkBlock, showLinkRefused } from "./link-notices";
+import { linkBlock } from "./link-question";
 
 const DIALOG_OPEN_REFUSAL =
   "Close the open dialog, then run the command again.";
@@ -68,9 +75,12 @@ function take(announced: boolean) {
       if (pending !== null) {
         const replaced = waiting;
         waiting = { ...pending, typedAt: pending.askedAt, place };
-        // An invalid command opens nothing, so it outranks no click, but it replaces an
-        // older command still waiting.
-        if (pending.request.kind !== "invalid") {
+        // An invalid command and a refused link open nothing, so they outrank no click,
+        // but they replace an older command still waiting.
+        if (
+          pending.request.kind !== "invalid" &&
+          pending.request.kind !== "linkRefused"
+        ) {
           current = waiting;
           waiting.askedAt = noteOutsideRequest(pending.askedAt);
         } else if (current === replaced) current = null;
@@ -107,16 +117,17 @@ function claimWaiting(): Waiting | null {
 const epochNow = () => useUiStore.getState().interactionEpoch;
 
 /** Whether no later choice made inside the app outranks a valid request. A newer open
- *  always does. A navigation does since its `epoch`, and before it has one only for an
- *  open that `waited` for the app, an older request's landing included: once the app is
- *  ready, an earlier hand-off's landing navigates while a later one is taken. */
+ *  always does. A navigation does since its `epoch`, and before it has one only for a
+ *  request that can switch the repository (an open, a link) and `waited` for the app, an
+ *  older request's landing included: once the app is ready, an earlier hand-off's landing
+ *  navigates while a later one is taken. */
 function isStanding(
   { request, place, epoch }: Waiting,
   waited: boolean,
 ): boolean {
   if (!place.stands()) return false;
   if (epoch !== undefined) return epoch === epochNow();
-  return !waited || request.kind !== "open" || place.unmoved();
+  return !waited || request.kind === "clone" || place.unmoved();
 }
 
 /** Ends a command for good, unless a newer one took its place. */
@@ -179,16 +190,13 @@ async function handOn(command: Waiting, { at, place, epoch }: SpentClick) {
   for (const land of landings) land();
 }
 
-/** Opens the folder unless a newer open, a navigation or a newer request from outside
- *  the app retires it (silently, so those are asked first), or a dialog is open when
- *  it requests the switch: one can open while the folder validates and warms up, and
- *  the switch would close it or change the repository under it. */
-async function openFromTerminal(
-  openByPath: ReturnType<typeof useOpenRepoByPath>,
-  path: string,
-  command: Waiting,
-) {
-  let refused = false;
+/** Claims a command's place as its open starts. `stillCurrent` fails once a newer open, a
+ *  navigation or a newer request from outside the app retires it (silently, so those are
+ *  asked first), or while `blockedBy` answers, which `refused` then says: a dialog can open
+ *  during the open's own waits, and the switch would close it or change the repository
+ *  under it. */
+function claimLanding<Block>(command: Waiting, blockedBy: () => Block | null) {
+  let refused: Block | null = null;
   command.epoch = epochNow();
   command.started = true;
   const stillCurrent = command.place.claim(() => {
@@ -197,20 +205,53 @@ async function openFromTerminal(
       yieldTo(command, by);
       return false;
     }
-    refused = anyOpenModal();
-    return !refused;
+    refused = blockedBy();
+    return refused === null;
   });
+  return { stillCurrent, refused: () => refused };
+}
+
+async function openFromTerminal(
+  openByPath: ReturnType<typeof useOpenRepoByPath>,
+  path: string,
+  command: Waiting,
+) {
+  const { stillCurrent, refused } = claimLanding(command, () =>
+    anyOpenModal() ? DIALOG_OPEN_REFUSAL : null,
+  );
   if (stillCurrent !== null)
     await openByPath(path, "terminal", stillCurrent, {
       onApplied: (opened) => announceApp(`Opened ${opened.name}.`),
     });
   forget(command);
-  if (refused) toast.info(DIALOG_OPEN_REFUSAL);
+  const refusal = refused();
+  if (refusal !== null) toast.info(refusal);
+}
+
+async function openFromLink(
+  link: LinkRequest,
+  command: Waiting,
+  deps: Pick<LinkLandingDeps, "queryClient" | "openRecorded" | "onClone">,
+) {
+  const { stillCurrent, refused } = claimLanding(command, linkBlock);
+  const departure = captureDeparture(useUiStore.getState().repoPath);
+  try {
+    if (stillCurrent !== null)
+      await landLink(link, {
+        ...deps,
+        place: command.place,
+        departure,
+        stillCurrent,
+        refused,
+      });
+  } finally {
+    forget(command);
+  }
 }
 
 /**
- * Lands what a terminal asked for (`gitdesktop open`, `gitdesktop clone`), from
- * a first launch or handed over by a second one. A request waits until `ready`,
+ * Lands what a terminal asked for (`gitdesktop open`, `gitdesktop clone`) or a link
+ * names, from a first launch or handed over by a second one. A request waits until `ready`,
  * for the listener's registration and until no take is in flight; meanwhile a
  * newer one replaces it and a newer choice of the user's drops it. It lands on the
  * place it got when it was handed over, so a choice made while it was taken still
@@ -226,7 +267,9 @@ export function useLaunchRequests({
   ready: boolean;
   onClone: (prefill: ClonePrefill) => void;
 }) {
+  const queryClient = useQueryClient();
   const openByPath = useOpenRepoByPath();
+  const openRecorded = useOpenRecordedRepo();
   const caughtUpRef = useRef(false);
   const subscribedRef = useRef<Promise<void>>(Promise.resolve());
 
@@ -239,6 +282,10 @@ export function useLaunchRequests({
       toast.error(request.message);
       return;
     }
+    if (request.kind === "linkRefused") {
+      showLinkRefused(request.reason);
+      return;
+    }
     if (!isStanding(next, waited)) return;
     if (next.handedOn && !isInTime(next)) {
       forget(next);
@@ -249,9 +296,16 @@ export function useLaunchRequests({
       yieldTo(next, by);
       return;
     }
-    // The command comes from outside the webview's modal overlay, so an open
+    // The request comes from outside the webview's modal overlay, so an open
     // dialog refuses it here, as the native menu's Open Recent does.
-    if (anyOpenModal()) {
+    if (request.kind === "link") {
+      const block = linkBlock();
+      if (block !== null) {
+        forget(next);
+        showLinkBlock(block);
+        return;
+      }
+    } else if (anyOpenModal()) {
       forget(next);
       toast.info(DIALOG_OPEN_REFUSAL);
       return;
@@ -266,6 +320,13 @@ export function useLaunchRequests({
         place.claim();
         forget(next);
         onClone({ source: request.source, parentDir: request.parentDir });
+        return;
+      case "link":
+        void openFromLink(request, next, {
+          queryClient,
+          openRecorded,
+          onClone,
+        });
         return;
       default:
         request satisfies never;

@@ -131,12 +131,14 @@ async function lensHolds(reads: LensReads, deadline: number): Promise<boolean> {
 }
 
 export interface ClickOpenOptions
-  extends Omit<LocalLandingOptions, "deadline" | "onProven" | "onLandingPath"> {
+  extends Omit<LocalLandingOptions, "deadline" | "onLandingPath"> {
   /** The open's kind came from a cached cannot-land verdict: re-read it first. */
   recheck: boolean;
   /** The path the caller will navigate to for a landing at `path`: the lens is
    *  keyed on the store's own spelling of the open checkout. */
   navPath: (path: string) => string;
+  /** What the whole open may spend; `LOCAL_LANDING_BUDGET_MS` when unset. */
+  budgetMs?: number;
 }
 
 /**
@@ -153,7 +155,7 @@ export async function resolveAtClick(
   candidates: readonly LocalMatch[],
   opts: ClickOpenOptions,
 ): Promise<LocalLanding> {
-  const deadline = Date.now() + LOCAL_LANDING_BUDGET_MS;
+  const deadline = Date.now() + (opts.budgetMs ?? LOCAL_LANDING_BUDGET_MS);
   const { superseded } = opts;
   const started = new Map<string, LensReads>();
   const readLens = (path: string): LensReads => {
@@ -191,10 +193,12 @@ export async function resolveAtClick(
   const proof: { match: LocalMatch | null } = { match: null };
   const landing = await resolveLocalLanding(target, order, {
     preferWorktree: opts.preferWorktree,
+    openPath: opts.openPath,
     superseded,
     deadline,
     onProven: (match) => {
       proof.match = match;
+      opts.onProven?.(match);
     },
     onLandingPath: (path) => {
       if (proof.match?.side === "upstream") readLens(path);

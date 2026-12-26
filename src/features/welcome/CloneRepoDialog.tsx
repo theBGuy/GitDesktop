@@ -11,12 +11,14 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useId,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { InfoNote } from "@/components/info-note";
 import { PathText } from "@/components/path-text";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -34,13 +36,25 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { groupByOwnerNamespace } from "@/features/explore/explore-utils";
 import {
+  isStrayOutsidePress,
+  useEarlyPress,
+} from "@/features/launch/early-press";
+import { useLinkedCloneOpener } from "@/features/launch/useLinkedCloneOpener";
+import { useCloseSettled } from "@/features/repository/publish-confirm";
+import {
   openFinishedRepo,
   reserveRepoOpenOrder,
   useOpenRecordedRepo,
 } from "@/features/repository/useOpenRepoByPath";
+import { clipTitleFromText } from "@/lib/clip-title";
 import { presentError } from "@/lib/error-summary";
 import { useAppForm } from "@/lib/form";
-import { cloneRepo, forgeClone, validateRepo } from "@/lib/git/api";
+import {
+  cloneRepo,
+  forgeClone,
+  type LinkRequest,
+  validateRepo,
+} from "@/lib/git/api";
 import { useForgeRepos } from "@/lib/git/queries";
 import type { ForgeProvider, ForgeRepo } from "@/lib/git/types";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
@@ -55,6 +69,7 @@ import {
 } from "@/lib/use-disabled-reason";
 import { useDraftCreateHold } from "@/lib/use-draft-create-hold";
 import { useLatestRef } from "@/lib/use-latest-ref";
+import { useRetained } from "@/lib/use-retained";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 import { nameFromUrl, parentDir } from "./clone-utils";
@@ -77,7 +92,110 @@ const repoOptionId = (fullName: string) =>
 
 /** What an opening from outside the app fills in; nothing clones until the user
  *  presses Clone. */
-export type ClonePrefill = { source: string; parentDir: string };
+export type ClonePrefill = {
+  source: string;
+  /** Null for the dialog's own default folder. */
+  parentDir: string | null;
+  /** The link that filled it in; absent for a terminal's command. */
+  link?: LinkRequest;
+};
+
+/** The link a press on Clone follows: the one that filled the dialog in, while the address
+ *  it filled in is still what would be cloned. Any other text can name another repository. */
+function linkToFollow(
+  prefill: ClonePrefill | null,
+  tab: CloneTab,
+  url: string,
+): LinkRequest | null {
+  const isAsFilledIn = tab === "url" && url.trim() === prefill?.source;
+  return isAsFilledIn ? (prefill?.link ?? null) : null;
+}
+
+/** Folders that build tools read for every project beside them: Node, and Gradle before 7,
+ *  which looks for its settings in `master`. */
+const READ_BY_NEIGHBOURS = ["node_modules", "master"];
+/** Whether `name` is such a folder, as Cargo's `.cargo` is too: a clone there could run its
+ *  own code in those projects. Windows drops the dots at the end of a folder's name. */
+const isReadByNeighbours = (name: string) =>
+  name.startsWith(".") ||
+  READ_BY_NEIGHBOURS.includes(name.toLowerCase().replace(/[.]+$/, ""));
+
+/** What the clone leads to. The names a link sends are a stranger's text and could go on as
+ *  this sentence, so they stand under it instead. */
+function linkNote(
+  { pr, branch, filepath }: LinkRequest,
+  isFollowed: boolean,
+): string {
+  const steps =
+    pr !== null
+      ? [`opens pull request #${pr}`]
+      : [
+          ...(branch === null
+            ? []
+            : ["asks before it switches to this branch"]),
+          ...(filepath === null ? [] : ["looks for this file"]),
+        ];
+  if (steps.length === 0) return "A link filled this in.";
+  return isFollowed
+    ? `A link filled this in. After the clone, GitDesktop ${steps.join(", then ")}.`
+    : "You changed what the link filled in, so GitDesktop only clones.";
+}
+
+function LinkNote({
+  id,
+  link,
+  isFollowed,
+}: {
+  id: string;
+  link: LinkRequest;
+  isFollowed: boolean;
+}) {
+  const { pr, name, branch, filepath } = link;
+  const hasNames =
+    isFollowed && pr === null && (branch !== null || filepath !== null);
+  return (
+    <div
+      id={id}
+      role="status"
+      className="space-y-1 bg-info/10 px-2.5 py-2 text-xs leading-snug"
+    >
+      <InfoNote className="items-start border-b-0 bg-transparent p-0 text-xs text-foreground [&>svg]:mt-px [&>svg]:text-info">
+        {linkNote(link, isFollowed)}
+      </InfoNote>
+      {hasNames ? (
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-0.5 pl-5.5">
+          {branch === null ? null : (
+            <>
+              <dt className="text-muted-foreground">Branch</dt>
+              <dd className="flex font-mono">
+                <span className="truncate" onMouseEnter={clipTitleFromText}>
+                  {branch}
+                </span>
+              </dd>
+            </>
+          )}
+          {filepath === null ? null : (
+            <>
+              <dt className="text-muted-foreground">File</dt>
+              <dd className="flex font-mono">
+                <PathText path={filepath} />
+              </dd>
+            </>
+          )}
+        </dl>
+      ) : null}
+      {isFollowed && isReadByNeighbours(name) ? (
+        <p
+          className="line-clamp-3 pl-5.5 wrap-anywhere"
+          onMouseEnter={clipTitleFromText}
+        >
+          Some tools use a folder named like {name} for every project beside it,
+          so choose where this one goes.
+        </p>
+      ) : null}
+    </div>
+  );
+}
 
 export function CloneRepoDialog({
   open,
@@ -90,9 +208,20 @@ export function CloneRepoDialog({
   prefill: ClonePrefill | null;
 }) {
   const openRecorded = useOpenRecordedRepo();
+  const openLinked = useLinkedCloneOpener();
   const settings = useSettings();
   const popupRef = useRef<HTMLDivElement>(null);
   const openRef = useLatestRef(open);
+  const { onOpenChangeComplete, waitClosed } = useCloseSettled(open);
+  const descriptionId = useId();
+  const noteId = useId();
+  const isEarly = useEarlyPress(open && prefill?.link !== undefined);
+  /** What the last press on Clone follows, for the opening it was made in: the fields can
+   *  still be edited while it runs. */
+  const [pressed, setPressed] = useState<{
+    prefill: ClonePrefill;
+    link: LinkRequest | null;
+  } | null>(null);
 
   // Tab, selection, and filter are UI state; the URL and local path are form
   // fields so submission and its spinner come from the form.
@@ -125,7 +254,11 @@ export function CloneRepoDialog({
         tab === "url" ? value.url.trim() : (selected?.cloneUrl ?? "");
       if (!cloneUrl || !dest) return;
       const place = reserveRepoOpenOrder();
+      const link = linkToFollow(prefill, tab, value.url);
+      if (prefill?.link) setPressed({ prefill, link });
       const run = createHold.begin();
+      const ownDialog = () =>
+        openRef.current && createHold.holds(run.gen) ? popupRef.current : null;
       try {
         // GitHub + URL clone via plain git (gh's credential helper covers private
         // GitHub repos); GitLab routes through glab so its token authenticates a
@@ -149,20 +282,20 @@ export function CloneRepoDialog({
                 value.recurseSubmodules,
               );
         const info = await validateRepo(clonedPath);
-        await openFinishedRepo(openRecorded, info, {
-          verb: "Cloned",
-          place,
-          ownDialog: () =>
-            openRef.current && createHold.holds(run.gen)
-              ? popupRef.current
-              : null,
-        });
+        await openFinishedRepo(
+          link === null
+            ? openRecorded
+            : openLinked(link, place, ownDialog, waitClosed),
+          info,
+          { verb: "Cloned", place, ownDialog },
+        );
         // Closes even when a newer request superseded the switch: the clone
         // landed either way. Only its own dialog, though: one opened since keeps
         // its text, and one just asked for hasn't been seeded yet.
         if (openRef.current && createHold.holds(run.gen)) onOpenChange(false);
       } catch (e) {
         toastError(e);
+        setPressed((p) => (p?.prefill === prefill ? null : p));
       } finally {
         run.end();
       }
@@ -178,13 +311,17 @@ export function CloneRepoDialog({
     return recent ? parentDir(recent) : "";
   });
   const seedOnOpen = useEffectEvent(() => {
+    const link = prefill?.link;
     createHold.nextDraft();
     setSelected(null);
     setFilter("");
     form.reset(
       {
         url: prefill?.source ?? "",
-        destination: prefill?.parentDir ?? defaultPath(),
+        destination:
+          link !== undefined && isReadByNeighbours(link.name)
+            ? ""
+            : (prefill?.parentDir ?? defaultPath()),
         recurseSubmodules: false,
       },
       { keepDefaultValues: true },
@@ -245,6 +382,13 @@ export function CloneRepoDialog({
 
   const finalName =
     tab === "url" ? nameFromUrl(values.url) : (selected?.name ?? "");
+  // Kept while the dialog fades out, when `prefill` is null already.
+  const filledIn = useRetained(prefill, open);
+  const followed =
+    pressed !== null && pressed.prefill === filledIn
+      ? pressed.link
+      : linkToFollow(filledIn, tab, values.url);
+  const link = filledIn?.link;
   const canClone =
     values.destination.trim().length > 0 &&
     (tab === "url" ? values.url.trim().length > 0 : selected !== null);
@@ -270,7 +414,15 @@ export function CloneRepoDialog({
     });
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(o, details) => {
+        if (prefill?.link && isStrayOutsidePress(details, isEarly))
+          details.cancel();
+        else onOpenChange(o);
+      }}
+      onOpenChangeComplete={onOpenChangeComplete}
+    >
       {/* A prefilled opening can arrive while the user still types in the
           terminal, so its focus rests on the popup, where a stray key neither
           edits the address nor starts the clone. */}
@@ -278,25 +430,36 @@ export function CloneRepoDialog({
         ref={popupRef}
         className="sm:max-w-lg"
         initialFocus={prefill ? () => popupRef.current : undefined}
+        // Never passed as undefined, which would drop the dialog's own description.
+        {...(link === undefined
+          ? null
+          : { "aria-describedby": `${descriptionId} ${noteId}` })}
       >
         <form
           className="space-y-4"
           onKeyDown={ignoreHeldEnter}
           onSubmit={(e) => {
             e.preventDefault();
+            // Fading out after a dismissal, the form still takes presses.
+            if (!open) return;
             // Form-core doesn't refuse a submit while one runs.
-            if (createHold.isRunning()) return;
+            if (createHold.isRunning() || isEarly()) return;
             form.handleSubmit();
           }}
         >
           <DialogHeader>
             <DialogTitle>Clone a repository</DialogTitle>
-            <DialogDescription>
+            <DialogDescription
+              id={link === undefined ? undefined : descriptionId}
+            >
               Pick one of your GitHub, GitLab, or Bitbucket repositories, or
               paste a URL. Clones over HTTPS or SSH using your system git
               credentials.
             </DialogDescription>
           </DialogHeader>
+          {link === undefined ? null : (
+            <LinkNote id={noteId} link={link} isFollowed={followed !== null} />
+          )}
 
           <Tabs value={tab} onValueChange={(v) => setTab(v as CloneTab)}>
             <TabsList className="w-full">

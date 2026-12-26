@@ -1,5 +1,5 @@
 // `takeLaunchRequest`'s shape guard, over a mocked `invoke`: a payload that isn't
-// one of the three shapes beside its moment reads as nothing pending.
+// one of the known shapes beside its moment reads as nothing pending.
 import { beforeEach, expect, it, vi } from "vitest";
 import { takeLaunchRequest } from "@/lib/git/api";
 
@@ -84,4 +84,67 @@ it("takes the epoch itself as a moment", async () => {
     askedAt: 0,
     request: OPEN,
   });
+});
+
+const LINK = {
+  kind: "link",
+  host: "github.com",
+  owner: "acme",
+  name: "widgets",
+  url: "https://github.com/acme/widgets",
+  pr: null,
+  branch: null,
+  filepath: null,
+};
+it.each([
+  ["a repository alone", LINK],
+  ["a pull request", { ...LINK, pr: 12 }],
+  [
+    "a branch and a file",
+    { ...LINK, branch: "feat/café", filepath: "docs/my notes.md" },
+  ],
+  ["links turned off", { kind: "linkRefused", reason: "off" }],
+  ["an unsupported link", { kind: "linkRefused", reason: "unsupported" }],
+])("passes a link through as received: %s", async (_name, raw) => {
+  const pending = { askedAt: 5, request: raw };
+  h.invoke.mockReturnValue(pending);
+  await expect(takeLaunchRequest()).resolves.toEqual(pending);
+});
+
+it.each<[string, Record<string, unknown>]>([
+  ["host: 7", { host: 7 }],
+  ["an empty host", { host: "" }],
+  ["owner: null", { owner: null }],
+  ["an empty owner", { owner: "" }],
+  ["name: {}", { name: {} }],
+  ["an empty name", { name: "" }],
+  ["url: undefined", { url: undefined }],
+  ["an empty url", { url: "" }],
+  ['pr: "12"', { pr: "12" }],
+  ["pr: 0", { pr: 0 }],
+  ["pr: -1", { pr: -1 }],
+  ["pr: 1.5", { pr: 1.5 }],
+  ["a pr past the safe integers", { pr: 2 ** 53 }],
+  ["pr: undefined", { pr: undefined }],
+  ["branch: 7", { branch: 7 }],
+  ["an empty branch", { branch: "" }],
+  ["branch: undefined", { branch: undefined }],
+  ["filepath: []", { filepath: [] }],
+  ["an empty filepath", { filepath: "" }],
+  ["filepath: undefined", { filepath: undefined }],
+])("reads a link with %s as nothing pending", async (_name, over) => {
+  h.invoke.mockReturnValue({ askedAt: 1, request: { ...LINK, ...over } });
+  await expect(takeLaunchRequest()).resolves.toBeNull();
+});
+
+it.each([
+  ["an unknown reason", "signedOut"],
+  ["no reason", undefined],
+  ["a non-string reason", 1],
+])("reads a refused link with %s as nothing pending", async (_name, reason) => {
+  h.invoke.mockReturnValue({
+    askedAt: 1,
+    request: { kind: "linkRefused", reason },
+  });
+  await expect(takeLaunchRequest()).resolves.toBeNull();
 });
