@@ -639,6 +639,7 @@ fn at(permission: Permission) -> TurnSettings {
 
 const NO_REVIEWER: &str = "Codex didn't put its own reviewer in charge, so this session can't run at “Auto”. Pick another permission.";
 const REVIEWER_ANSWERS: &str = "Codex's settings on this computer let its reviewer answer for you, so GitDesktop can't hold to this permission. Pick another one.";
+const READS_ONLY: &str = "Codex's settings on this computer change what a session that only reads may do, so Codex can't run it here.";
 const OTHER_POLICY: &str = "Codex's settings on this computer don't allow this permission, so GitDesktop can't hold to it. Pick another one.";
 
 fn is_not_offered(error: AppError, sentence: &str) {
@@ -736,13 +737,17 @@ async fn a_thread_opened_with_another_approval_policy_fails_the_open() {
             lines
         })
     };
-    for request in [
-        open_request(at(Permission::AskAll)),
-        resuming(at(Permission::AskAll)),
+    let reads = |access| turn_settings(access, Permission::AskAll);
+    for (settings, sentence) in [
+        (at(Permission::AskAll), OTHER_POLICY),
+        (reads(Access::Plan), READS_ONLY),
+        (reads(Access::Research), READS_ONLY),
     ] {
-        let (opened, mut server) = try_open(request, answer).await;
-        is_not_offered(opened.err().unwrap(), OTHER_POLICY);
-        assert_eq!(server.next().await, None, "and no exit");
+        for request in [open_request(settings.clone()), resuming(settings)] {
+            let (opened, mut server) = try_open(request, answer).await;
+            is_not_offered(opened.err().unwrap(), sentence);
+            assert_eq!(server.next().await, None, "and no exit");
+        }
     }
 }
 
@@ -951,6 +956,187 @@ async fn another_reviewer_with_no_turn_ends_only_the_connection() {
     assert_eq!(seen.len(), 1);
     ended_at_once(&server, &seen[0], NO_REVIEWER);
     codex.close().await;
+}
+
+/// The engine may be busy, and what Codex does meanwhile is done by the rejected policy.
+#[tokio::test]
+async fn another_policy_ends_the_process_while_its_last_events_wait() {
+    let (script, out, mut server, sink) = scripted(|_| None);
+    let request = open_request(at(Permission::AskAll));
+    let opened = Codex::connect(request, sink.clone(), script, out, None).await;
+    let (mut codex, _) = opened.unwrap();
+    codex
+        .start_turn(prompt(at(Permission::AskAll)))
+        .await
+        .unwrap();
+    server.so_far().await;
+    let mut waiting = 0;
+    while server.events.capacity() > 0 {
+        let text = String::new();
+        let code = "filler".into();
+        sink.send(DriverEvent::Note { code, text }).await;
+        waiting += 1;
+    }
+
+    server.say(SETTINGS, asking_by(Permission::AskAll, "never"));
+    let is_gone = async {
+        while server.at_once.lock().unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    };
+    let gone = tokio::time::timeout(HANG_GUARD, is_gone).await;
+    gone.expect("it still runs while its events wait");
+    assert_eq!(server.events.capacity(), 0);
+    let seen = server.until("exited").await;
+    assert_eq!(seen.len(), waiting + 2);
+    assert_eq!(seen[waiting]["error"], OTHER_POLICY);
+    ended_at_once(&server, seen.last().unwrap(), OTHER_POLICY);
+}
+
+/// Its process is gone only when the test says so.
+struct SlowToEnd {
+    script: Script,
+    may_end: Arc<tokio::sync::Notify>,
+}
+
+impl Incoming for SlowToEnd {
+    async fn next(&mut self) -> Option<String> {
+        self.script.next().await
+    }
+
+    async fn exit(self, at_once: bool) -> ExitInfo {
+        let ended = self.script.exit(at_once).await;
+        self.may_end.notified().await;
+        ended
+    }
+}
+
+#[tokio::test]
+async fn nothing_overtakes_the_events_that_wait_for_the_process_to_end() {
+    let (script, out, mut server, sink) = scripted(|_| Some(Vec::new()));
+    let mut mapper = conversation();
+    mapper.sent = Some(super::super::settings::policy(&at(Permission::AskAll)).unwrap());
+    mapper.accepted("turn-1");
+    mapper.take();
+    let client = Client::new(mapper, out, sink);
+    client.start_reporting();
+    assert!(client.opened());
+    let may_end = Arc::new(tokio::sync::Notify::new());
+    let incoming = SlowToEnd {
+        script,
+        may_end: may_end.clone(),
+    };
+    let reader = tokio::spawn(super::super::transport::read(incoming, client.clone()));
+    server.say(SETTINGS, asking_by(Permission::AskAll, "never"));
+    let is_ending = async {
+        while server.at_once.lock().unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    };
+    let ending = tokio::time::timeout(HANG_GUARD, is_ending).await;
+    ending.expect("the process is ended");
+    let later = client.with(|mapper| mapper.say("later", "Later.".into()));
+    let mut later = std::pin::pin!(later);
+    // It gets as far as it can.
+    let waits = tokio::time::timeout(SOON, &mut later).await;
+    assert!(waits.is_err(), "it waits for its turn");
+    may_end.notify_one();
+    later.await;
+    reader.await.unwrap();
+    assert_eq!(server.next().await.unwrap()["kind"], "turnDone");
+}
+
+/// The engine takes its turn for over with the answer, and Codex works on until its process is
+/// gone.
+#[tokio::test]
+async fn a_start_that_waits_hears_of_another_policy_after_the_process_has_ended() {
+    let silent = |message: &Value| (message["method"] == "turn/start").then(Vec::new);
+    let (script, out, mut server, sink) = scripted(silent);
+    let may_end = Arc::new(tokio::sync::Notify::new());
+    let incoming = SlowToEnd {
+        script,
+        may_end: may_end.clone(),
+    };
+    let request = open_request(at(Permission::AskAll));
+    let opened = Codex::connect(request, sink, incoming, out, None).await;
+    let (mut codex, _) = opened.unwrap();
+    let client = codex.0.as_ref().unwrap().client.clone();
+    let mut start = std::pin::pin!(codex.start_turn(prompt(at(Permission::AskAll))));
+    let is_ending = async {
+        while server.asked("turn/start").is_empty() {
+            tokio::time::sleep(SOON).await;
+        }
+        server.say(SETTINGS, asking_by(Permission::AskAll, "never"));
+        while server.at_once.lock().unwrap().is_none() {
+            tokio::time::sleep(SOON).await;
+        }
+        // Whoever waits could have heard of it by now.
+        tokio::time::sleep(SOON).await;
+    };
+    tokio::select! {
+        biased;
+        early = &mut start => panic!("its process still runs: {early:?}"),
+        ending = tokio::time::timeout(HANG_GUARD, is_ending) => ending.expect("it is ended"),
+    }
+    // A new call has nothing to wait for.
+    let new = client.call("x", json!({}), HANG_GUARD, Means::Nothing);
+    let new = tokio::time::timeout(HANG_GUARD / 2, new).await;
+    let new = new.expect("at once").unwrap_err();
+    is_not_offered(new.into_app_error("do it"), OTHER_POLICY);
+
+    may_end.notify_one();
+    let started = tokio::time::timeout(HANG_GUARD, start).await;
+    is_not_offered(started.expect("it is gone").unwrap_err(), OTHER_POLICY);
+    let seen = server.until("exited").await;
+    ended_at_once(&server, seen.last().unwrap(), OTHER_POLICY);
+}
+
+/// The reader ends the connection a moment after the conversation has recorded why.
+#[tokio::test]
+async fn a_recorded_contradiction_already_refuses_a_call() {
+    let (client, _reader, _server) = unanswered();
+    let contradiction = super::super::settings::Contradiction::OtherPolicy;
+    client
+        .with(|mapper| mapper.contradicted(contradiction))
+        .await;
+    assert!(!client.is_ended());
+    let refused = client.call("x", json!({}), SOON, Means::Nothing).await;
+    assert_eq!(refused, Err(CallError::Contradicted(contradiction)));
+}
+
+/// Its own limit holds, however long the process takes to end.
+#[tokio::test]
+async fn a_call_waits_no_longer_for_a_process_that_is_being_ended() {
+    let (script, out, server, sink) = scripted(|_| Some(Vec::new()));
+    let mut mapper = conversation();
+    mapper.sent = Some(super::super::settings::policy(&at(Permission::AskAll)).unwrap());
+    let client = Client::new(mapper, out, sink);
+    client.start_reporting();
+    assert!(client.opened());
+    let incoming = SlowToEnd {
+        script,
+        may_end: Arc::default(),
+    };
+    let _reader = tokio::spawn(super::super::transport::read(incoming, client.clone()));
+    let call = |method: &'static str, means| {
+        let client = client.clone();
+        async move {
+            let limit = Duration::from_secs(1);
+            client.call(method, json!({}), limit, means).await
+        }
+    };
+    let ended = async {
+        let calls =
+            async { tokio::join!(call("turn/start", Means::Turn), call("x", Means::Nothing)) };
+        let says = async { server.say(SETTINGS, asking_by(Permission::AskAll, "never")) };
+        tokio::join!(calls, says).0
+    };
+    let ended = tokio::time::timeout(HANG_GUARD, ended).await;
+    let (turn, other) = ended.expect("their limit is over");
+    for error in [turn.unwrap_err(), other.unwrap_err()] {
+        is_not_offered(error.into_app_error("do it"), OTHER_POLICY);
+    }
+    assert_eq!(*server.at_once.lock().unwrap(), Some(true));
 }
 
 /// Nobody is asked at Never asks, so a reviewer can only make it stricter.
@@ -1393,6 +1579,51 @@ async fn when_a_change_of_settings_applies() {
         let same = codex.configure(&auto).await.unwrap();
         assert_eq!(same == Applied::NextTurn, running);
         assert_ne!(same, Applied::Reopen);
+    }
+}
+
+/// Codex leaves a subagent the policy it was started with, also when it gets work again after it
+/// was done. Only the connection's end takes that away.
+#[tokio::test]
+async fn a_stricter_level_waits_for_no_subagent() {
+    let (full, asks) = (Permission::Full, Permission::AskAll);
+    let (now, next, reopen) = (Applied::Now, Applied::NextTurn, Applied::Reopen);
+    let (none, runs, done) = (None, Some(true), Some(false));
+    // The subagent, if there is one, and what the change answers in the turn, and once it is
+    // over. Within the turn one can still start, so the stricter level is asked for again.
+    for (from, to, subagent, during, after) in [
+        (full, asks, runs, reopen, reopen),
+        (full, Permission::EditFreely, runs, reopen, reopen),
+        (Permission::EditFreely, asks, runs, reopen, reopen),
+        (full, asks, done, reopen, reopen),
+        (full, asks, none, reopen, now),
+        (asks, full, runs, next, now),
+        (asks, full, done, next, now),
+        (asks, asks, runs, next, now),
+    ] {
+        let case = format!("{from:?} to {to:?}, runs {subagent:?}");
+        let (mut codex, mut server) = open(at(from), |_| None).await;
+        codex.start_turn(prompt(at(from))).await.unwrap();
+        if subagent.is_some() {
+            let child = json!({ "id": "child-1", "parentThreadId": "thread-1" });
+            server.say("thread/started", json!({ "thread": child }));
+        }
+        if subagent == done {
+            let turn = json!({ "id": "child-turn", "status": "completed" });
+            let done = json!({ "threadId": "child-1", "turn": turn });
+            server.say("turn/completed", done);
+        }
+        server.so_far().await;
+        let answer = codex.configure(&at(to)).await.unwrap();
+        assert_eq!(answer, during, "{case}");
+        server.say("turn/completed", ended("turn-1", "completed"));
+        server.so_far().await;
+        let answer = codex.configure(&at(to)).await.unwrap();
+        assert_eq!(answer, after, "{case}");
+        let started = codex.start_turn(prompt(at(to))).await;
+        assert_eq!(started.is_err(), after == reopen, "{case}");
+        let turns = server.asked("turn/start").len();
+        assert_eq!(turns, if after == reopen { 1 } else { 2 }, "{case}");
     }
 }
 

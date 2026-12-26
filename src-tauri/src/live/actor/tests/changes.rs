@@ -16,6 +16,15 @@ fn result(now: &[&str], next_turn: &[&str]) -> ConfigureResult {
     ConfigureResult {
         now: names(now),
         next_turn: names(next_turn),
+        unsure: false,
+    }
+}
+
+/// While nobody can say what settings the connection has.
+fn unsure(told: ConfigureResult) -> ConfigureResult {
+    ConfigureResult {
+        unsure: true,
+        ..told
     }
 }
 
@@ -209,7 +218,11 @@ async fn a_live_change_the_driver_cant_make_waits_for_the_next_turn() {
             rig.script.fail("configure", "busy");
         }
         let told = rig.configure(json!({ "permission": "askAll" })).await;
-        assert_eq!(told.unwrap(), result(&[], &["permission"]));
+        let expected = ConfigureResult {
+            unsure: fails,
+            ..result(&[], &["permission"])
+        };
+        assert_eq!(told.unwrap(), expected);
         rig.script.mend("configure");
         assert_eq!(rig.look().await.phase, Phase::Running);
         rig.finish(1).await;
@@ -217,11 +230,439 @@ async fn a_live_change_the_driver_cant_make_waits_for_the_next_turn() {
             // The driver may have taken it all the same, so going back is said too.
             let back = json!({ "permission": "editFreely" });
             let told = rig.configure(back).await.unwrap();
-            assert_eq!(told, result(&[], &["permission"]));
+            assert_eq!(told, result(&["permission"], &[]));
         }
         rig.started("on").await;
         assert_eq!(rig.script.names()[3..], *calls);
     }
+}
+
+fn to(level: &str) -> Value {
+    json!({ "permission": level })
+}
+
+/// What the driver took for the next turn isn't what the running one has, however often the user
+/// picks it.
+#[tokio::test]
+async fn a_level_that_waits_isnt_told_as_in_force() {
+    let now = result(&["permission"], &[]);
+    let later = result(&[], &["permission"]);
+    for ends_first in [false, true] {
+        let rig = Rig::new(EDIT).await;
+        let mut can = fake::capabilities();
+        can.permissions.push(Permission::Auto);
+        rig.script.set_capabilities([can]);
+        rig.started("go").await;
+        assert_eq!(rig.configure(to("full")).await.unwrap(), now);
+        // The driver has it already and isn't asked.
+        rig.script.set_applied(Applied::Reopen);
+        assert_eq!(rig.configure(to("full")).await.unwrap(), now);
+        rig.script.set_applied(Applied::NextTurn);
+        assert_eq!(rig.configure(to("askAll")).await.unwrap(), later);
+        rig.script.set_applied(Applied::Reopen);
+        assert_eq!(rig.configure(to("auto")).await.unwrap(), later);
+        rig.configured(3).await;
+        if ends_first {
+            rig.finish(1).await;
+        }
+        let expected = if ends_first { &now } else { &later };
+        assert_eq!(rig.configure(to("askAll")).await.unwrap(), *expected);
+        if !ends_first {
+            rig.finish(1).await;
+        }
+
+        // A turn of the CLI's own doesn't bring it.
+        rig.emit(cli_turn(None)).await;
+        rig.page.phase(Phase::Running).await;
+        assert_eq!(rig.configure(to("askAll")).await.unwrap(), later);
+        rig.finish(2).await;
+        // Ours does.
+        rig.started("on").await;
+        assert_eq!(rig.configure(to("askAll")).await.unwrap(), now);
+        let asked = rig.script.names().into_iter();
+        let asked = asked.filter(|name| *name == "configure").count();
+        assert_eq!(asked, 3, "nothing new for the driver to hear");
+    }
+}
+
+/// The CLI's own turn began before ours, whose settings only ours has.
+#[tokio::test]
+async fn a_level_waits_with_the_turn_that_brings_it() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    rig.script.set_applied(Applied::NextTurn);
+    rig.configure(to("askAll")).await.unwrap();
+    rig.finish(1).await;
+    rig.started("on").await;
+    rig.emit(cli_turn(None)).await;
+    rig.look().await;
+    let told = rig.configure(to("askAll")).await.unwrap();
+    assert_eq!(told, result(&[], &["permission"]));
+    rig.emit(turn_done(Outcome::Done)).await;
+    rig.page.ended(2).await;
+    assert_eq!(rig.look().await.phase, Phase::Running);
+    let told = rig.configure(to("askAll")).await.unwrap();
+    assert_eq!(told, result(&["permission"], &[]));
+}
+
+/// Nobody knows what is in force, the old level included.
+#[tokio::test]
+async fn a_change_taken_in_part_is_told_as_nothing_in_force() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    rig.script.set_applied(Applied::InPart);
+    let later = unsure(result(&[], &["permission"]));
+    assert_eq!(rig.configure(to("full")).await.unwrap(), later);
+    assert_eq!(rig.configure(to("editFreely")).await.unwrap(), later);
+    rig.look().await;
+    assert_eq!(rig.script.names()[2..], ["configure"; 2]);
+    rig.finish(1).await;
+    rig.started("on").await;
+    let calls = ["configure", "close", "open", "startTurn"];
+    assert_eq!(rig.script.names()[4..], calls);
+}
+
+/// What went wrong was one pick. The next is made on what the driver had before it, and what the
+/// driver says of it counts.
+#[tokio::test]
+async fn a_pick_after_one_that_went_wrong_reaches_the_driver() {
+    let now = result(&["permission"], &[]);
+    let later = result(&[], &["permission"]);
+    let seen = |settings: &TurnSettings| (settings.model.clone(), settings.permission);
+    for (fails, answer, told) in [
+        (true, Applied::Now, &now),
+        (false, Applied::Now, &now),
+        (true, Applied::NextTurn, &later),
+        (false, Applied::NextTurn, &later),
+    ] {
+        let rig = Rig::new(EDIT).await;
+        rig.started("go").await;
+        rig.script.set_applied(Applied::InPart);
+        if fails {
+            rig.script.fail("configure", "no such model");
+        }
+        let typo = rig.configure(json!({ "model": "typo" })).await.unwrap();
+        assert_eq!(typo, unsure(result(&[], &["model"])));
+        rig.script.mend("configure");
+        // The level it had isn't known to be there any more, and a refusal doesn't change that.
+        rig.script.set_applied(Applied::Reopen);
+        for times in [2, 3] {
+            let told = rig.configure(to("editFreely")).await.unwrap();
+            assert_eq!(told, unsure(later.clone()));
+            let had = ("m".to_string(), Permission::EditFreely);
+            assert_eq!(seen(&rig.configured(times).await), had);
+        }
+        rig.script.set_applied(answer);
+        assert_eq!(rig.configure(to("askAll")).await.unwrap(), *told);
+        let picked = ("m".to_string(), Permission::AskAll);
+        assert_eq!(seen(&rig.configured(4).await), picked);
+        // Known again.
+        assert_eq!(rig.configure(to("askAll")).await.unwrap(), *told);
+        rig.finish(1).await;
+        rig.started("on").await;
+        let next = ("typo".to_string(), Permission::AskAll);
+        assert_eq!(seen(&rig.configured(5).await), next);
+        let calls = ["configure"; 5].into_iter().chain(["startTurn"]);
+        assert_eq!(rig.script.names()[2..], calls.collect::<Vec<_>>());
+    }
+}
+
+/// The page keeps "from the next turn" then, also when the user goes back to what the turn had.
+#[tokio::test]
+async fn an_answer_says_when_nobody_knows_what_runs() {
+    for fails in [true, false] {
+        let rig = Rig::new(EDIT).await;
+        rig.started("go").await;
+        let servers = json!({ "mcpServers": ["linear"] });
+        let later = result(&[], &["mcpServers"]);
+        assert_eq!(rig.configure(servers.clone()).await.unwrap(), later);
+        rig.script.set_applied(Applied::InPart);
+        if fails {
+            rig.script.fail("configure", "no answer");
+        }
+        let told = rig.configure(to("full")).await.unwrap();
+        assert_eq!(told, unsure(result(&[], &["permission"])));
+        // Nothing of these is the driver's to answer.
+        let told = rig.configure(servers.clone()).await.unwrap();
+        assert_eq!(told, unsure(later.clone()));
+        let told = rig.configure(json!({ "agent": "codex" })).await.unwrap();
+        assert_eq!(told, unsure(result(&[], &["agent"])));
+        rig.configure(json!({ "agent": "claude" })).await.unwrap();
+
+        rig.script.mend("configure");
+        rig.script.set_applied(Applied::Now);
+        let told = rig.configure(to("full")).await.unwrap();
+        assert_eq!(told, result(&["permission"], &[]));
+        assert_eq!(rig.configure(servers.clone()).await.unwrap(), later);
+
+        // The CLI can begin a turn by itself, so it is said at rest too.
+        rig.script.fail("configure", "no answer");
+        let told = rig.configure(to("askAll")).await.unwrap();
+        assert!(told.unsure);
+        rig.finish(1).await;
+        let told = rig.configure(to("askAll")).await.unwrap();
+        assert_eq!(told, unsure(result(&[], &["permission"])));
+        assert_eq!(rig.configure(servers).await.unwrap(), unsure(later));
+    }
+}
+
+/// The last turn had the level that the user goes back to, and a turn that the CLI begins next
+/// may have the other one.
+#[tokio::test]
+async fn a_change_at_rest_without_an_answer_is_told_as_one() {
+    let later = unsure(result(&[], &["permission"]));
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    rig.finish(1).await;
+    rig.script.fail("configure", "no answer");
+    assert_eq!(rig.configure(to("full")).await.unwrap(), later);
+    rig.script.mend("configure");
+    for applied in [Applied::Reopen, Applied::InPart] {
+        rig.script.set_applied(applied);
+        assert_eq!(rig.configure(to("editFreely")).await.unwrap(), later);
+    }
+    rig.emit(cli_turn(None)).await;
+    rig.page.phase(Phase::Running).await;
+    assert_eq!(rig.configure(to("editFreely")).await.unwrap(), later);
+    rig.finish(2).await;
+
+    rig.script.set_applied(Applied::Now);
+    let told = rig.configure(to("editFreely")).await.unwrap();
+    assert_eq!(told, result(&["permission"], &[]));
+
+    // Whatever it says of the next message's settings, that one goes out once.
+    rig.script.set_applied(Applied::InPart);
+    assert_eq!(rig.configure(to("full")).await.unwrap(), later);
+    let so_far = rig.script.names().len();
+    rig.started("on").await;
+    let calls = ["configure", "close", "open", "startTurn"];
+    assert_eq!(rig.script.names()[so_far..], calls);
+    let told = rig.configure(to("full")).await.unwrap();
+    assert_eq!(told, result(&["permission"], &[]));
+}
+
+/// The driver may have taken the stricter level all the same, and what is known is the looser
+/// one: another model must not bring that back.
+#[tokio::test]
+async fn a_model_never_undoes_a_level_that_isnt_known() {
+    let model = |name: &str| json!({ "model": name });
+    let now = result(&["model"], &[]);
+    let later = unsure(result(&[], &["model"]));
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    // After a model that went wrong, the right one is sent.
+    rig.script.fail("configure", "no such model");
+    assert_eq!(rig.configure(model("typo")).await.unwrap(), later);
+    rig.script.mend("configure");
+    assert_eq!(rig.configure(model("m2")).await.unwrap(), now);
+
+    rig.script.fail("configure", "no answer");
+    rig.configure(to("askAll")).await.unwrap();
+    rig.script.mend("configure");
+    for name in ["m3", "m4"] {
+        assert_eq!(rig.configure(model(name)).await.unwrap(), later);
+    }
+    rig.look().await;
+    assert_eq!(rig.script.names()[2..], ["configure"; 3]);
+    let told = rig.configure(to("askAll")).await.unwrap();
+    assert_eq!(told, result(&["permission"], &[]));
+    assert_eq!(rig.configure(model("m5")).await.unwrap(), now);
+    let settings = rig.configured(5).await;
+    let has = (&*settings.model, settings.permission);
+    assert_eq!(has, ("m5", Permission::AskAll));
+}
+
+/// The record has the level that didn't get through.
+#[tokio::test]
+async fn a_turn_of_the_clis_own_is_shown_at_the_last_known_level() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    rig.script.fail("configure", "busy");
+    rig.configure(to("askAll")).await.unwrap();
+    rig.finish(1).await;
+    rig.emit(cli_turn(None)).await;
+    rig.look().await;
+    let logged = rig.logged();
+    assert_eq!(logged.record.permission, Permission::AskAll);
+    let turn = logged.turns.last().unwrap();
+    assert_eq!(turn.permission, Permission::EditFreely);
+}
+
+/// The driver takes no turn on this connection any more, so each one has to ask for its
+/// settings, which gets it a new one.
+#[tokio::test]
+async fn a_turn_after_a_refused_start_says_its_settings_again() {
+    for is_withdrawn in [false, true] {
+        let rig = Rig::new(EDIT).await;
+        rig.started("one").await;
+        rig.finish(1).await;
+        rig.script.set_applied(Applied::Reopen);
+        rig.script.fail("startTurn", "a new connection, please");
+        rig.script.hold("startTurn");
+        rig.send_and_forget("two");
+        rig.script.called("startTurn", 2).await;
+        if is_withdrawn {
+            rig.emit(cli_turn(None)).await;
+            rig.page.phase(Phase::Running).await;
+            rig.look().await;
+        }
+        rig.script.hold("configure");
+        rig.script.release("startTurn");
+        if is_withdrawn {
+            rig.look().await;
+            rig.emit(turn_done(Outcome::Done)).await;
+        } else {
+            assert_eq!(rig.page.ended(2).await.0, Outcome::Failed);
+            rig.page.phase(Phase::Idle).await;
+            rig.send_and_forget("three");
+        }
+        rig.configured(1).await;
+        rig.script.mend("startTurn");
+        rig.script.release("configure");
+        rig.script.called("startTurn", 3).await;
+        let calls = ["configure", "close", "open", "startTurn"];
+        assert_eq!(rig.script.names()[3..], calls, "{is_withdrawn}");
+    }
+}
+
+/// The message is sent while a change is on its way and another one waits behind it. Whatever
+/// becomes of the first, the turn never starts on a guess.
+#[tokio::test]
+async fn a_start_never_overtakes_a_change() {
+    let now = result(&["permission"], &[]);
+    let later = result(&[], &["permission"]);
+    let nobody_knows = unsure(later.clone());
+    let reopened = ["close", "open", "startTurn"];
+    let (full, freely) = (Permission::Full, Permission::EditFreely);
+    // What becomes of the first; what a driver like Claude's says after that; what the two picks
+    // are told; the levels it is asked for.
+    for (first, then, told, asked) in [
+        (
+            None,
+            Applied::Reopen,
+            [&nobody_knows, &nobody_knows],
+            &[full, freely, freely][..],
+        ),
+        (
+            Some(Applied::InPart),
+            Applied::Reopen,
+            [&nobody_knows, &nobody_knows],
+            &[full, freely, freely],
+        ),
+        (
+            Some(Applied::Reopen),
+            Applied::Now,
+            [&later, &now],
+            &[full, freely],
+        ),
+        (
+            Some(Applied::Now),
+            Applied::Now,
+            [&now, &now],
+            &[full, freely, freely],
+        ),
+    ] {
+        let rig = Rig::new(EDIT).await;
+        rig.started("one").await;
+        rig.finish(1).await;
+        rig.script.hold("configure");
+        let pick = |level: &str| {
+            let handle = rig.handle.clone();
+            let patch = serde_json::from_value(to(level)).unwrap();
+            tokio::spawn(async move { handle.configure(patch).await.unwrap() })
+        };
+        let picks = [pick("full"), pick("editFreely")];
+        let logged = |event: &SessionEvent| match event {
+            SessionEvent::SessionPatched { patch } => patch.permission,
+            _ => None,
+        };
+        rig.page.see("both picks", 2, logged).await;
+        assert_eq!(rig.configured(1).await.permission, full);
+        rig.send_and_forget("two");
+        // Prepared, so it is on its way to the driver.
+        let before = |event: &SessionEvent| match event {
+            SessionEvent::TurnPatched { before, .. } => before.clone(),
+            _ => None,
+        };
+        rig.page.see("its turn", 2, before).await;
+        // One after the message is for the turn after it.
+        assert_eq!(rig.configure(to("askAll")).await.unwrap(), later);
+        assert_eq!(rig.script.names()[2..], ["configure"], "{first:?}");
+        match first {
+            Some(applied) => rig.script.set_applied(applied),
+            None => rig.script.fail("configure", "no answer"),
+        }
+        rig.script.release("configure");
+        for (at, level) in asked.iter().enumerate().skip(1) {
+            assert_eq!(rig.configured(at + 1).await.permission, *level, "{first:?}");
+            assert_eq!(rig.script.names().len(), 3 + at, "{first:?}");
+            rig.script.mend("configure");
+            rig.script.set_applied(then);
+            rig.script.release("configure");
+        }
+        rig.asked(2).await;
+        rig.look().await;
+        for (pick, told) in picks.into_iter().zip(told) {
+            assert_eq!(pick.await.unwrap(), *told, "{first:?}");
+        }
+        let starts = match then {
+            Applied::Reopen => &reopened[..],
+            _ => &reopened[2..],
+        };
+        assert_eq!(rig.script.names()[2 + asked.len()..], *starts, "{first:?}");
+        assert_eq!(rig.logged().turns[1].permission, freely);
+        assert!(rig.logged().queue.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_turn_never_starts_on_a_change_taken_in_part() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    rig.finish(1).await;
+    rig.host.world(|world| world.mcp = vec![linear()]);
+    rig.script.set_applied(Applied::InPart);
+    rig.started("on").await;
+    let calls = ["configure", "close", "open", "startTurn"];
+    assert_eq!(rig.script.names()[2..], calls);
+
+    // The CLI's own turn took its place, and goes on as it is.
+    rig.finish(2).await;
+    rig.host.world(|world| world.mcp = Vec::new());
+    rig.script.hold("configure");
+    rig.send_and_forget("more");
+    rig.configured(2).await;
+    rig.emit(cli_turn(None)).await;
+    rig.look().await;
+    // Once for the turn's, and once for the pick, which is sent although nothing changes.
+    rig.script.release("configure");
+    rig.script.release("configure");
+    let told = rig.configure(to("editFreely")).await.unwrap();
+    assert_eq!(told, unsure(result(&[], &["permission"])));
+}
+
+/// Also when the turn wants what the driver had before it: a part of the change may be there.
+#[tokio::test]
+async fn a_turn_after_a_failed_change_says_its_settings_again() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    rig.finish(1).await;
+    rig.host.world(|world| world.mcp = vec![linear()]);
+    rig.script.fail("configure", "no answer");
+    rig.send_and_forget("on");
+    assert_eq!(rig.page.ended(2).await.0, Outcome::Failed);
+    rig.page.phase(Phase::Idle).await;
+    rig.host.world(|world| world.mcp = Vec::new());
+    rig.script.mend("configure");
+    rig.started("more").await;
+    let calls = ["configure", "configure", "startTurn"];
+    assert_eq!(rig.script.names()[2..], calls);
+}
+
+fn linear() -> ResolvedMcp {
+    let server = json!({ "id": "linear", "name": "Linear", "transport": "stdio", "command": "c",
+        "args": [], "env": [], "url": "", "headers": [] });
+    ResolvedMcp(serde_json::from_value(server).unwrap())
 }
 
 /// What is set while another agent is picked is for the next turn, and so is what comes with

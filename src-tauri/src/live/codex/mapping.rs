@@ -95,6 +95,9 @@ pub(super) struct Mapper {
     finished: HashSet<String>,
     /// Items that are over. How one that its turn's end settled really went may still come.
     ended: HashSet<String>,
+    /// Commands the reviewer gave up on. Codex ends one as declined, asks the user, and starts it
+    /// again after a yes.
+    undecided: HashSet<String>,
     running: HashMap<String, Running>,
     /// Reasoning items already sent, with the last summary part each has streamed.
     reasoning: HashMap<String, u64>,
@@ -149,6 +152,7 @@ impl Mapper {
             ours: None,
             finished: HashSet::new(),
             ended: HashSet::new(),
+            undecided: HashSet::new(),
             running: HashMap::new(),
             reasoning: HashMap::new(),
             texts: HashSet::new(),
@@ -182,6 +186,17 @@ impl Mapper {
 
     pub fn running_turn(&self) -> Option<&str> {
         self.turn.as_ref().map(|turn| turn.id.as_str())
+    }
+
+    /// Whether `next` is stricter than the policy that went out last.
+    pub fn tightens(&self, next: &Policy) -> bool {
+        let sent = self.sent.as_ref();
+        sent.is_some_and(|sent| next.is_stricter_than(sent))
+    }
+
+    /// Whether this connection started any, one that is done included.
+    pub fn has_subagent(&self) -> bool {
+        !self.subagents.is_empty()
     }
 
     /// Set once Codex says that it doesn't hold to the policy sent. Nothing it sends counts from
@@ -595,8 +610,11 @@ impl Mapper {
             }
         }
         let row = format!("{turn}/{}", word(params, "targetItemId"));
-        let row = self.running.get_mut(&row);
         let action = &params["action"];
+        if done && action["type"] == "command" && review["status"] == "aborted" {
+            self.undecided.insert(row.clone());
+        }
+        let row = self.running.get_mut(&row);
         let timed_out = done && action["type"] == "command" && review["status"] == "timedOut";
         let row = row.map(|running| {
             running.timed_out |= timed_out;
@@ -729,6 +747,8 @@ impl Mapper {
     /// Closes what `turn` left open, except commands: one that survives its turn is a
     /// background terminal, and Codex leaves it running even when the turn is interrupted.
     fn settle_tools(&mut self, turn: &str, status: ToolStatus) {
+        let of_turn = format!("{turn}/");
+        self.undecided.retain(|id| !id.starts_with(&of_turn));
         let mut left: Vec<String> = self
             .running
             .iter()
@@ -766,6 +786,8 @@ impl Mapper {
         let mut is_again = false;
         if place.done {
             is_again = !self.ended.insert(id.clone());
+        } else if self.undecided.remove(&id) {
+            self.ended.remove(&id);
         } else if self.ended.contains(&id) {
             // A start that is told again after the end would leave it running for good.
             return;
@@ -975,7 +997,7 @@ impl Mapper {
         if self.access == Access::Edit {
             // Ahead of the requests it explains.
             self.tell_of_sandbox(if self.permission == Permission::Auto {
-                "Codex's sandbox can't start a shell on this PC, so Codex's reviewer decides about each command outside it."
+                "Codex's sandbox can't start a shell on this PC, so Codex's reviewer is asked about each command outside it."
             } else {
                 "Codex's sandbox can't start a shell on this PC, so Codex asks to run commands outside it. These requests don't mean it is doing more than before."
             });

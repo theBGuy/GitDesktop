@@ -65,6 +65,12 @@ fn captured_reviews() {
         note(&format!("turn-1/review-{id}"), "reviewing", &text)
     };
     let told = |id: &str, code: &str, text: &str| note(&format!("turn-1/review-{id}"), code, text);
+    // Codex wrote these lines on Windows, and only there a backslash parts a path.
+    let edit = match cfg!(windows) {
+        true => "an edit of pre-commit",
+        false => r"an edit of C:\work\app\.husky\pre-commit",
+    };
+    let allowed = format!("Codex's reviewer allowed {edit}. The user asked for this line.");
     assert_eq!(
         notes,
         [
@@ -72,8 +78,8 @@ fn captured_reviews() {
             told("r-1", "reviewRefused", "Codex's reviewer refused “Get-Content AGENTS.md”, so it didn't run. The action only reads local files, but the policy denies every request."),
             asked("r-2", step),
             told("r-2", "reviewUndecided", "Codex's reviewer didn't answer in time about “Get-Content AGENTS.md”, so it didn't run."),
-            asked("r-3", "an edit of pre-commit"),
-            told("r-3", "reviewAllowed", "Codex's reviewer allowed an edit of pre-commit. The user asked for this line."),
+            asked("r-3", edit),
+            told("r-3", "reviewAllowed", &allowed),
             asked("r-4", "probe/say_hello"),
             told("r-4", "reviewAllowed", "Codex's reviewer allowed probe/say_hello. The user asked for one call."),
         ]
@@ -94,7 +100,7 @@ fn what_each_kind_of_step_is_called() {
     let short = format!("{}…", "x".repeat(80));
     let cut = format!("“{short}”");
     let one_long = format!("an edit of {short}");
-    let long_and_more = format!("an edit of {short} and 2 more");
+    let long_and_more = format!("an edit of {short} and 4 more");
     let stdin = json!({ "type": "writeStdin", "stdin": "yes", "processId": "7" });
     let files = |files: Value| json!({ "type": "applyPatch", "files": files });
     let server =
@@ -109,7 +115,7 @@ fn what_each_kind_of_step_is_called() {
         ),
         (
             json!({ "type": "execve", "program": "/bin/rm", "argv": ["rm", "-r", "x"] }),
-            "“rm -r x”",
+            "“/bin/rm -r x”",
             run,
         ),
         (
@@ -122,6 +128,32 @@ fn what_each_kind_of_step_is_called() {
             "“/bin/rm”",
             run,
         ),
+        (
+            json!({ "type": "execve", "program": "/bin/rm", "argv": ["/bin/rm", "x"] }),
+            "“/bin/rm x”",
+            run,
+        ),
+        // Its caller can call it anything, and one program that is many goes by that.
+        (
+            json!({ "type": "execve", "program": "/bin/rm", "argv": ["ls", "x"] }),
+            "“/bin/rm ls x”",
+            run,
+        ),
+        (
+            json!({ "type": "execve", "program": "/bin/busybox", "argv": ["cat", "report"] }),
+            "“/bin/busybox cat report”",
+            run,
+        ),
+        (
+            json!({ "type": "execve", "program": "/bin/rm", "argv": [5, "rm"] }),
+            "“/bin/rm rm”",
+            run,
+        ),
+        (
+            json!({ "type": "execve", "argv": ["rm", "x"] }),
+            "“rm x”",
+            run,
+        ),
         (json!({ "type": "execve" }), "a step", run),
         (stdin, "input to a running command", happen),
         (json!({ "type": "command", "command": " " }), "a step", run),
@@ -131,7 +163,7 @@ fn what_each_kind_of_step_is_called() {
             happen,
         ),
         (
-            files(json!(["C:\\a\\b", "/c", "d/"])),
+            files(json!(["/a/b", "/c", "d/"])),
             "an edit of b, c, d",
             happen,
         ),
@@ -240,7 +272,7 @@ fn a_step_is_called_by_the_command_of_its_row() {
             (stdin.clone(), json!("c"), &input),
             (stdin, json!("gone"), "input to a running command"),
             // Its row runs already, whatever becomes of the program.
-            (program, json!("c"), "“python x”"),
+            (program, json!("c"), "“/bin/python x”"),
         ] {
             let mut params = review("r", action, "inProgress", Value::Null);
             params["targetItemId"] = target;
@@ -715,7 +747,7 @@ fn at_auto_the_sandbox_note_names_the_reviewer_and_a_request_is_still_a_card() {
     let events = item(&mut mapper, "item/completed", failed);
     assert_eq!(
         of_kind(&events, "note")[0]["text"],
-        "Codex's sandbox can't start a shell on this PC, so Codex's reviewer decides about each command outside it."
+        "Codex's sandbox can't start a shell on this PC, so Codex's reviewer is asked about each command outside it."
     );
     mapper.handle(json!({
         "id": 0, "method": "item/commandExecution/requestApproval",
@@ -724,4 +756,144 @@ fn at_auto_the_sandbox_note_names_the_reviewer_and_a_request_is_still_a_card() {
     let (events, answers) = mapper.take();
     assert_eq!(answers, NOTHING);
     assert_eq!(wire(&events[0])["kind"], "request");
+}
+
+fn asked_about(action: Value) -> String {
+    let started = review("r", action, "inProgress", Value::Null);
+    let shown = only_item(told(&mut at_auto(), STARTED, started));
+    let text = shown["text"].as_str().unwrap();
+    let step = text
+        .strip_prefix("Codex asked its reviewer about ")
+        .unwrap();
+    step.strip_suffix('.').unwrap().to_string()
+}
+
+fn edit_of(files: Value) -> Value {
+    json!({ "type": "applyPatch", "files": files })
+}
+
+/// A count that leaves one out would say less than was asked.
+#[test]
+fn every_file_a_note_doesnt_name_is_counted() {
+    let (thirty, forty) = ("n".repeat(30), "m".repeat(40));
+    let exact = format!("{} and 1 more", ["m".repeat(39), "m".repeat(39)].join(", "));
+    for (files, words) in [
+        (
+            json!([thirty, thirty, thirty, "d"]),
+            format!("{thirty}, {thirty} and 2 more"),
+        ),
+        (json!([forty, forty]), format!("{forty} and 1 more")),
+        (json!(["m".repeat(39), "m".repeat(39), "x"]), exact),
+        // Nothing after the one that doesn't fit, or the list would seem whole up to there.
+        (json!(["a", "x".repeat(200), "c"]), "a and 2 more".into()),
+        (json!([" ", "/", "c"]), "c and 2 more".into()),
+    ] {
+        let expected = format!("an edit of {words}");
+        assert_eq!(asked_about(edit_of(files)), expected);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_backslash_parts_a_path_on_windows() {
+    let files = json!([r"C:\a\b.md", r"docs/a\c.md"]);
+    assert_eq!(asked_about(edit_of(files)), "an edit of b.md, c.md");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn a_backslash_is_part_of_a_name_elsewhere() {
+    let files = json!([r"docs/a\b.md"]);
+    assert_eq!(asked_about(edit_of(files)), r"an edit of a\b.md");
+}
+
+#[test]
+fn no_sign_turns_a_note_around() {
+    let step = command("echo \"a\u{202e}b\"\n\u{7}x");
+    assert_eq!(asked_about(step), "“echo \"a?b\" ?x”");
+    let files = json!(["/a/\u{202e}dm.exe", "b\u{2066}"]);
+    assert_eq!(asked_about(edit_of(files)), "an edit of ?dm.exe, b?");
+
+    let odd = "It says\r\n\"no\u{202e}\".\u{1b}[0m";
+    let shown = "It says \"no?\".?[0m";
+    let denied = review("r", command("ls"), "denied", json!(odd));
+    let end = only_item(told(&mut at_auto(), COMPLETED, denied));
+    let refused = format!("Codex's reviewer refused “ls”, so it didn't run. {shown}");
+    assert_eq!(end["text"], refused);
+    let mut mapper = at_auto();
+    told(&mut mapper, WARNING, warning(odd));
+    let end = told(&mut mapper, "turn/completed", ended("turn-1", "completed"));
+    assert_eq!(end[0], warned(&format!("Codex's reviewer says: {shown}")));
+}
+
+/// A request too long for the reviewer comes to the user. Codex ends the command first, and
+/// starts it again after a yes.
+#[test]
+fn a_command_runs_after_all_once_the_user_allows_it() {
+    let row = |status: &str| json!({ "type": "commandExecution", "id": "c", "status": status, "command": "ls" });
+    let status = |events: Vec<Value>| only_item(events)["status"].clone();
+    let output = |mapper: &mut Mapper| {
+        let delta = json!({ "itemId": "c", "delta": "out" });
+        told(mapper, "item/commandExecution/outputDelta", ours(delta)).len()
+    };
+    let reviewed = |mapper: &mut Mapper, end: &str| {
+        let mut params = review("r", command("ls"), end, Value::Null);
+        params["targetItemId"] = json!("c");
+        told(mapper, COMPLETED, params);
+    };
+    let declined = |end: &str| {
+        let mut mapper = at_auto();
+        item(&mut mapper, "item/started", row("inProgress"));
+        reviewed(&mut mapper, end);
+        let shown = status(item(&mut mapper, "item/completed", row("declined")));
+        assert_eq!(shown, "declined", "{end}");
+        mapper
+    };
+
+    let mut mapper = declined("aborted");
+    assert_eq!(output(&mut mapper), 0, "nothing runs yet");
+    let again = item(&mut mapper, "item/started", row("inProgress"));
+    assert_eq!(status(again), "running");
+    assert_eq!(output(&mut mapper), 1);
+    let end = only_item(item(&mut mapper, "item/completed", row("completed")));
+    assert_eq!(end["status"], "done");
+    assert_eq!(end["output"]["text"], "out");
+    // It was for one start only.
+    let told_again = item(&mut mapper, "item/started", row("inProgress"));
+    assert_eq!(told_again, NOTHING);
+
+    for end in ["approved", "denied", "timedOut", "someday"] {
+        let mut mapper = declined(end);
+        let again = item(&mut mapper, "item/started", row("inProgress"));
+        assert_eq!(again, NOTHING, "{end}");
+    }
+
+    let mut mapper = declined("aborted");
+    told(&mut mapper, "turn/completed", ended("turn-1", "completed"));
+    let late = item(&mut mapper, "item/started", row("inProgress"));
+    assert_eq!(late, NOTHING, "its turn is over");
+}
+
+/// Codex took its own shell off already, and what is left isn't quoted as POSIX has it.
+#[test]
+fn a_shell_inside_codexs_own_is_shown() {
+    for inner in [
+        r"cmd /c scripts\build.bat",
+        "./bash -c ls",
+        "powershell -Command 'Remove-Item ''a b'''",
+    ] {
+        let row = json!({
+            "type": "commandExecution", "id": "c", "status": "inProgress",
+            "command": format!("pwsh.exe -Command \"{inner}\""),
+            "commandActions": [{ "type": "unknown", "command": inner }],
+        });
+        let mut mapper = at_auto();
+        let shown = only_item(item(&mut mapper, "item/started", row));
+        assert_eq!(shown["target"], inner);
+        let mut params = review("r", command("whole"), "inProgress", Value::Null);
+        params["targetItemId"] = json!("c");
+        let note = only_item(told(&mut mapper, STARTED, params));
+        let text = format!("Codex asked its reviewer about “{inner}”.");
+        assert_eq!(note["text"], text);
+    }
 }

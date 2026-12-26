@@ -376,6 +376,7 @@ impl TaskBoard {
 /// The session's side of an approval.
 pub struct Setting<'a> {
     pub cwd: &'a str,
+    /// Edits in an added folder run without a question.
     pub accepts_edits: bool,
     /// Where the paths of `paths_to_place` lead. `None` = nobody looked, as in a container.
     pub places: Option<&'a Places>,

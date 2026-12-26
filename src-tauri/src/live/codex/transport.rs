@@ -128,7 +128,7 @@ struct State {
 pub(super) struct Client {
     state: Mutex<State>,
     /// Held from a change until its events are out, so two tasks can't report them in
-    /// another order than they happened.
+    /// another order than they happened. That includes the end of a process that comes first.
     reporting: tokio::sync::Mutex<()>,
     out: mpsc::UnboundedSender<String>,
     sink: DriverSink,
@@ -183,6 +183,8 @@ impl Client {
                 // The reader took the answer just now, and may have acted on it.
                 reply.await.unwrap_or(Err(CallError::Ended))
             }
+            // Codex is being ended, which can take longer than this call may.
+            Err(_) if self.is_ended() => Err(CallError::Ended),
             Err(_) if means == Means::Turn => match self.with(Mapper::unanswered).await {
                 Some(turn) => Ok(json!({ "turn": { "id": turn } })),
                 None => {
@@ -215,7 +217,8 @@ impl Client {
         reply: Option<oneshot::Sender<Result<Value, CallError>>>,
     ) -> Option<u64> {
         let mut state = self.state();
-        if state.ended {
+        // The reader records a contradiction a moment before it refuses calls.
+        if state.ended || state.mapper.contradiction().is_some() {
             return None;
         }
         state.last_id += 1;
@@ -300,7 +303,7 @@ impl Client {
             let ((), events) = self.apply(|mapper| mapper.handle(message));
             if self.contradiction().is_some() {
                 // Ahead of its events: whoever hears that the turn is over can start no other here.
-                self.end();
+                self.refuse_calls();
             }
             return events;
         }
@@ -351,6 +354,11 @@ impl Client {
         self.given_up.notify_one();
     }
 
+    /// Every new call fails. Those that wait for a reply go on waiting until `end`.
+    fn refuse_calls(&self) {
+        self.state().ended = true;
+    }
+
     /// Nothing more will be read: whoever waits for a reply is told.
     fn end(&self) {
         let mut state = self.state();
@@ -363,6 +371,7 @@ impl Client {
 ///
 /// It may wait for the sink: the engine drains that while it waits for the driver.
 pub(super) async fn read(mut incoming: impl Incoming, client: Arc<Client>) {
+    let mut last = None;
     loop {
         let line = tokio::select! {
             biased;
@@ -376,17 +385,31 @@ pub(super) async fn read(mut incoming: impl Incoming, client: Arc<Client>) {
             let holds = all_on_disk_in_time(folder, paths).await;
             client.state().mapper.found(request, holds);
         }
-        let _reporting = client.reporting.lock().await;
+        let reporting = client.reporting.lock().await;
         let events = client.take_in(&line);
+        if client.contradiction().is_some() {
+            // The sink may be full, and Codex mustn't run on by another policy until it isn't.
+            last = Some((reporting, events));
+            break;
+        }
         client.deliver(events).await;
         if client.is_ended() {
             break;
         }
     }
-    client.end();
+    match last {
+        // The engine takes a turn for over once its start has failed, and until its process has
+        // ended Codex can still work in this one.
+        Some(_) => client.refuse_calls(),
+        None => client.end(),
+    }
     // What Codex lets through by another policy mustn't run on.
     let contradiction = client.contradiction();
     let exit = incoming.exit(contradiction.is_some()).await;
+    client.end();
+    if let Some((_reporting, events)) = last {
+        client.deliver(events).await;
+    }
     let reports = client.state().stage == Stage::Open;
     if reports {
         client

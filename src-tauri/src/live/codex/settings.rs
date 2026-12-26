@@ -347,6 +347,8 @@ pub(super) enum Contradiction {
     ReviewerAnswers,
     /// It asks by another approval policy.
     OtherPolicy,
+    /// Either of the two in a session that only reads, where nobody picks a permission.
+    ReadsOnly,
 }
 
 /// Codex's approval policies, from the strictest on.
@@ -358,6 +360,7 @@ impl Contradiction {
             Self::NoReviewer => "Codex didn't put its own reviewer in charge, so this session can't run at “Auto”. Pick another permission.",
             Self::ReviewerAnswers => "Codex's settings on this computer let its reviewer answer for you, so GitDesktop can't hold to this permission. Pick another one.",
             Self::OtherPolicy => "Codex's settings on this computer don't allow this permission, so GitDesktop can't hold to it. Pick another one.",
+            Self::ReadsOnly => "Codex's settings on this computer change what a session that only reads may do, so Codex can't run it here.",
         }
     }
 }
@@ -377,19 +380,42 @@ impl Policy {
         self.approval == "never"
     }
 
+    /// Whether this policy holds back more than `last`. Codex leaves a subagent the policy it was
+    /// started with, so a stricter one reaches it only by ending it.
+    pub fn is_stricter_than(&self, last: &Self) -> bool {
+        let place = |policy: &Self| POLICIES.iter().position(|known| policy.approval == *known);
+        let asks_more = match (place(self), place(last)) {
+            (Some(now), Some(before)) => now < before,
+            // Nobody can tell, so it counts as one.
+            _ => self.approval != last.approval,
+        };
+        let is_open = |policy: &Self| policy.sandbox["type"] == "dangerFullAccess";
+        asks_more || is_open(last) && !is_open(self)
+    }
+
+    /// `found`, or what stands for it in a session that only reads.
+    fn against(&self, found: Contradiction) -> Contradiction {
+        match self.sandbox["type"] == "readOnly" {
+            true => Contradiction::ReadsOnly,
+            false => found,
+        }
+    }
+
     /// `reply` = what opened the thread.
     pub fn check_opened(&self, reply: &Value) -> Result<(), Contradiction> {
         let named = &reply["approvalsReviewer"];
         match self.reviewer {
             REVIEWER if named != REVIEWER => return Err(Contradiction::NoReviewer),
             USER if !self.asks_nobody() && !named.is_null() && named != USER => {
-                return Err(Contradiction::ReviewerAnswers)
+                return Err(self.against(Contradiction::ReviewerAnswers))
             }
             _ => {}
         }
         // Codex would take no turn at this level then, also where its own policy is stricter.
         match (self.approval.as_str(), reply["approvalPolicy"].as_str()) {
-            (Some(sent), Some(opened)) if sent != opened => Err(Contradiction::OtherPolicy),
+            (Some(sent), Some(opened)) if sent != opened => {
+                Err(self.against(Contradiction::OtherPolicy))
+            }
             _ => Ok(()),
         }
     }
@@ -405,12 +431,14 @@ impl Policy {
         if !named.is_null() && named != self.reviewer {
             return Err(match self.reviewer {
                 REVIEWER => Contradiction::NoReviewer,
-                _ => Contradiction::ReviewerAnswers,
+                _ => self.against(Contradiction::ReviewerAnswers),
             });
         }
         let place = |policy: &Value| POLICIES.iter().position(|known| policy == known);
         match (place(&self.approval), place(approval)) {
-            (Some(sent), Some(now)) if is_ours && now > sent => Err(Contradiction::OtherPolicy),
+            (Some(sent), Some(now)) if is_ours && now > sent => {
+                Err(self.against(Contradiction::OtherPolicy))
+            }
             _ => Ok(()),
         }
     }
@@ -418,7 +446,7 @@ impl Policy {
     /// The reviewer was asked about something.
     pub fn check_review(&self) -> Result<(), Contradiction> {
         match self.reviewer {
-            USER if !self.asks_nobody() => Err(Contradiction::ReviewerAnswers),
+            USER if !self.asks_nobody() => Err(self.against(Contradiction::ReviewerAnswers)),
             _ => Ok(()),
         }
     }

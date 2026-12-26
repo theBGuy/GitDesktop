@@ -724,10 +724,18 @@ fn unquoted(folder: &str) -> String {
 }
 
 /// `…\Microsoft\WindowsApps` or `…\Program Files\WindowsApps`, in any letter case, or a folder
-/// below one: a shell from the Store puts its own there first.
+/// below one: a shell from the Store puts its own there first. Read as Windows does: a repeated
+/// separator and a `.` say nothing, and a `..` takes the part before it away.
 fn is_store_folder(folder: &str) -> bool {
     let folder = unquoted(folder);
-    let parts: Vec<&str> = folder.split(['\\', '/']).collect();
+    let mut parts: Vec<&str> = Vec::new();
+    for part in folder.split(['\\', '/']) {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()),
+            part => parts.push(part),
+        }
+    }
     parts.windows(2).any(|two| {
         two[1].eq_ignore_ascii_case("WindowsApps")
             && ["Microsoft", "Program Files"]
@@ -1028,8 +1036,9 @@ pub(crate) async fn preview(
     preview_for(Asker::Engine, agent, isolation, access).await
 }
 
-/// The same for the page, which offers nothing that isn't known yet. Ask only once it is on
-/// screen.
+/// The same for the page, which offers nothing that isn't known yet in a new session and for a
+/// move to Edit. A session without a connection has `preview`'s answer. Ask only once the page is
+/// on screen.
 pub(crate) async fn preview_for_page(
     agent: Agent,
     isolation: Isolation,

@@ -1,6 +1,6 @@
 // What a permission is called, and that the line under it is about the agent it is for.
 import "./fixtures/agent/composer-mocks";
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { checkoutHold } from "@/features/agent/composer/isolation";
@@ -15,6 +15,7 @@ import {
   draftOf,
   drawComposer,
   flush,
+  happens,
   NEW,
   pickIn,
   press,
@@ -256,11 +257,52 @@ describe("Edit picked for the next message of a plan", () => {
   });
 });
 
+describe("a session that goes on with Codex in the current checkout", () => {
+  const drawn = async (
+    agent: Agent,
+    before: Agent,
+    workspace: Workspace = CHECKOUT,
+  ) => {
+    await drawComposer([
+      session("a", {
+        record: { agent, workspace },
+        turns: [turn("t1", { agent: before })],
+      }),
+    ]);
+    return screen.queryByText(IN_CHECKOUT);
+  };
+
+  it("says what Codex changes there, until its first turn", async () => {
+    expect(await drawn("codex", "claude")).toBeVisible();
+    await happens("a", {
+      kind: "turnStarted",
+      turn: turn("t2", { agent: "codex" }),
+    });
+    expect(screen.queryByText(IN_CHECKOUT)).toBeNull();
+  });
+
+  it("says nothing with the other agent, or in a worktree", async () => {
+    expect(await drawn("claude", "codex")).toBeNull();
+    cleanup();
+    expect(await drawn("codex", "claude", worktree("a"))).toBeNull();
+  });
+});
+
 describe("a plan handed to Codex, which starts at the press", () => {
+  const READS = "Codex can read files outside this repository.";
+  /** Codex says this about the two levels that only read, whatever else it says. */
+  const notes = ["research", "plan"].map((feature) => ({
+    feature,
+    text: READS,
+  }));
   async function handOver(record: object, permissions?: Permission[]) {
     const { user } = await drawComposer([planSession("a", { record })]);
-    if (permissions) fake.answers.agentCapabilities = able({ permissions });
+    fake.answers.agentCapabilities = able({
+      notes,
+      ...(permissions && { permissions }),
+    });
     await pickIn(user, "Use another agent", "Codex");
+    expect(within(bar()).queryByText(READS)).toBeNull();
     return user;
   }
   const line = () => within(bar()).queryByText(`${CODEX} ${IN_CHECKOUT}`);
@@ -273,8 +315,16 @@ describe("a plan handed to Codex, which starts at the press", () => {
     expect(writes()).toEqual(["startEditingSession"]);
   });
 
-  it("starts at once in the session's own worktree", async () => {
-    await handOver({ workspace: worktree("a") });
+  it("asks first in the session's own worktree too, where Claude's line is another one", async () => {
+    const user = await handOver({ workspace: worktree("a") });
+    expect(writes()).toEqual([]);
+    expect(within(bar()).getByText(CODEX)).toBeVisible();
+    await press(user, "Start editing with Codex");
+    expect(writes()).toEqual(["startEditingSession"]);
+  });
+
+  it("starts at once where nothing asks with either", async () => {
+    await handOver({ workspace: worktree("a"), permission: "full" });
     expect(writes()).toEqual(["startEditingSession"]);
   });
 
@@ -319,6 +369,34 @@ describe("a plan handed to Codex, which starts at the press", () => {
     ])
       expect(within(bar()).getAllByText(text)).toHaveLength(1);
     expect(within(bar()).queryByText(IN_CHECKOUT)).toBeNull();
+  });
+});
+
+describe("a plan of opencode's, handed on at Accept edits", () => {
+  const OTHERS =
+    "Edits files in its folder freely. Asks before commands and anything beyond.";
+  async function handOver(to: string) {
+    const { user } = await drawComposer([
+      planSession("a", { record: { agent: "opencode" } }),
+    ]);
+    expect(
+      within(bar()).getByText(`Permission: Accept edits. ${OTHERS}`),
+    ).toBeVisible();
+    await pickIn(user, "Use another agent", to);
+    return user;
+  }
+
+  it("asks first with Claude, which runs more there", async () => {
+    const user = await handOver("Claude");
+    expect(writes()).toEqual([]);
+    expect(within(bar()).getByText(CLAUDE)).toBeVisible();
+    await press(user, "Start editing with Claude");
+    expect(writes()).toEqual(["startEditingSession"]);
+  });
+
+  it("starts at once with one that has the same line", async () => {
+    await handOver("Copilot");
+    expect(writes()).toEqual(["startEditingSession"]);
   });
 });
 
@@ -424,8 +502,8 @@ describe("the other lines", () => {
   });
 });
 
-describe("a session at Auto whose model can't run at it", () => {
-  const CANT = "This model can't run at Auto.";
+describe("a session at Auto whose model doesn't have it", () => {
+  const CANT = "Auto isn't offered for this model.";
   const offer = able({
     permissions: ["askAll", "editFreely", "auto", "full"],
     autoModels: ["default"],
@@ -460,7 +538,9 @@ describe("a session at Auto whose model can't run at it", () => {
 });
 
 describe("another agent for a session at Auto", () => {
-  const CANT = "This model can't run at Auto.";
+  const CANT = "Auto isn't offered for this model.";
+  const GOES_ON =
+    "With Claude, this session goes on at the stricter “Accept edits”.";
   const codex = { agent: "codex", permission: "auto" } as const;
   const offer = able({
     permissions: ["askAll", "editFreely", "auto", "full"],
@@ -489,8 +569,9 @@ describe("another agent for a session at Auto", () => {
   it("asks first where the model it had here doesn't", async () => {
     await toClaude("haiku");
     expect(sent("configureSession")).toEqual([]);
-    expect(screen.getByText(/^Claude doesn't offer “Auto”/)).toBeVisible();
-    expect(screen.getByText(CANT)).toBeVisible();
+    expect(screen.getAllByText(new RegExp(CANT))).toHaveLength(1);
+    expect(screen.getByText(`${CANT} ${GOES_ON}`)).toBeVisible();
+    expect(screen.queryByText(/doesn't offer/)).toBeNull();
   });
 
   it("asks the same before it edits a plan with it", async () => {
@@ -507,7 +588,8 @@ describe("another agent for a session at Auto", () => {
     ]);
     await pickIn(user, "Use another agent", "Claude");
     expect(writes()).toEqual([]);
-    expect(within(bar()).getByText(CANT)).toBeVisible();
+    expect(within(bar()).getAllByText(new RegExp(CANT))).toHaveLength(1);
+    expect(within(bar()).getByText(`${CANT} ${GOES_ON}`)).toBeVisible();
     await press(user, "Start editing with Claude");
     expect(sent("configureSession")[0]).toEqual([
       "a",
@@ -552,15 +634,14 @@ describe("“Accept edits” pressed while it stands in for “Auto”", () => {
 });
 
 describe("why a move to Edit leaves Auto", () => {
-  const LOSS =
-    "At Edit, Claude doesn't offer “Auto”. This session goes on at the stricter “Accept edits”.";
+  const LOSS = "At Edit, this session goes on at the stricter “Accept edits”.";
   const without = (text: string, autoPending = false) =>
     able({
       permissions: ["askAll", "editFreely", "full"],
       notes: [{ feature: "auto", text }],
       autoPending,
     });
-  const CANT = "This model can't run at Auto.";
+  const CANT = "Auto isn't offered for this model.";
   const CHECKING = "Claude is still being asked.";
   const UNREAD = "Claude couldn't be asked.";
 
@@ -574,15 +655,71 @@ describe("why a move to Edit leaves Auto", () => {
         autoModels: ["default"],
       }),
     ],
-  ])("is said behind it: %s", async (why, said) => {
+  ])("is said before it: %s", async (why, said) => {
     fake.answers.agentCapabilities = said;
     await drawComposer([
       planSession("a", { record: { permission: "auto", model: "haiku" } }),
     ]);
-    expect(within(bar()).getByText(`${LOSS} ${why}`)).toBeVisible();
+    expect(within(bar()).getByText(`${why} ${LOSS}`)).toBeVisible();
     setDraft("a", { start: { access: "edit" } });
     await act(flush);
-    expect(screen.getByText(`${LOSS} ${why}`)).toBeVisible();
+    expect(screen.getByText(`${why} ${LOSS}`)).toBeVisible();
+  });
+});
+
+describe("the reason for a level that falls by itself", () => {
+  const CANT = "Auto isn't offered for this model.";
+  const offer = able({
+    permissions: ["askAll", "editFreely", "auto", "full"],
+    autoModels: ["default"],
+    notes: [{ feature: "editFreely", text: "Not quite." }],
+  });
+  const auto = { record: { permission: "auto", model: "" } } as const;
+  /** The live region that `text` came into, which has nothing else in it. */
+  function saidIn(regions: HTMLElement[], text: string) {
+    const [region] = regions.filter((one) => one.textContent === text);
+    expect(region).toBeInTheDocument();
+    expect(region).toBeVisible();
+  }
+  const empty = () =>
+    screen.getAllByRole("status").filter((one) => one.textContent === "");
+  const loseAuto = () =>
+    happens("a", { kind: "sessionPatched", patch: { model: "haiku" } });
+
+  beforeEach(() => {
+    fake.answers.agentCapabilities = offer;
+  });
+
+  it("is read out in the form", async () => {
+    await form("claude");
+    setDraft(NEW, { start: { permission: "auto" } });
+    await act(flush);
+    const regions = empty();
+    setDraft(NEW, { start: { permission: "auto", model: "haiku" } });
+    await act(flush);
+    saidIn(regions, CANT);
+  });
+
+  it("is read out on the plan's bar", async () => {
+    await drawComposer([planSession("a", auto)]);
+    const regions = empty();
+    await loseAuto();
+    saidIn(
+      regions,
+      `${CANT} At Edit, this session goes on at the stricter “Accept edits”.`,
+    );
+  });
+
+  it("is read out under a session's box", async () => {
+    await drawComposer([planSession("a", auto)]);
+    setDraft("a", { start: { access: "edit" } });
+    await act(flush);
+    const regions = empty();
+    await loseAuto();
+    saidIn(
+      regions,
+      `${CANT} At Edit, this session goes on at the stricter “Accept edits”.`,
+    );
   });
 });
 
@@ -642,7 +779,7 @@ describe("a look at Claude's models", () => {
 });
 
 describe("the form at a stricter level than the one picked", () => {
-  const CANT = "This model can't run at Auto.";
+  const CANT = "Auto isn't offered for this model.";
   const CHECKING = "Claude is still being asked.";
   const UNREAD = "Claude couldn't be asked.";
   const LEVELS: Permission[] = ["askAll", "editFreely", "auto", "full"];

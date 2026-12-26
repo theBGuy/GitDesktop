@@ -176,9 +176,7 @@ export function useLevel(
         : null,
     loss:
       fits && fits !== wanted
-        ? [moveLossOf(agent, wanted, fits), ...notesFor(editing, wanted)].join(
-            " ",
-          )
+        ? moveLossOf(agent, wanted, fits, notesFor(editing, wanted))
         : null,
     looser,
     movesAt: fits === own ? undefined : fits,

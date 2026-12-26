@@ -673,7 +673,11 @@ impl<H: Host> Actor<H> {
             return Ok(());
         };
         if self.connected() {
-            if self.applied.as_ref() == Some(&ready.settings) {
+            // A change on its way can still leave the driver with other settings, or unsure. Behind
+            // it these are asked for, and nothing comes between their answer and the start.
+            let is_quiet = self.call.is_none() && self.asks.is_empty();
+            let mut applied = self.applied.iter();
+            if is_quiet && applied.any(|applied| applied.is_surely(&ready.settings)) {
                 return self.start();
             }
             self.asks.push_back(Ask::Configure {

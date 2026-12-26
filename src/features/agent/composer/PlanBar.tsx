@@ -85,6 +85,7 @@ export function PlanBar({
   hold,
   otherHold,
   placeHold,
+  loss,
   note,
   sends,
   onStart,
@@ -106,7 +107,9 @@ export function PlanBar({
   otherHold: string | null;
   /** Why it can't edit in that place yet. */
   placeHold: (workspace: NewWorkspace) => string | null;
-  /** What changes for the session when it edits. */
+  /** The stricter permission it edits at, and why. */
+  loss: string | null;
+  /** What has to be picked before it can edit. */
   note: ReactNode;
   /** The box holds a message, which goes out with it. */
   sends: boolean;
@@ -137,6 +140,16 @@ export function PlanBar({
   })();
   const [showsPlaces, setShowsPlaces] = useState(false);
   const canContain = useCanContain(agent, onHost && showsPlaces) && onHost;
+  /** What the bar says about the permission, and what another agent's line is held against. */
+  const line =
+    move === null
+      ? undefined
+      : detailOf(move.permission, {
+          isolation,
+          agent,
+          workspace: own.mode,
+          approvals: move.approvals,
+        });
   const draftAt = () => useAgentStore.getState().drafts[id];
   const other = useAgentCheck({
     record,
@@ -145,7 +158,7 @@ export function PlanBar({
         ? `Start editing with ${name} and send`
         : `Start editing with ${name}`,
     unchanged: "nothing was sent",
-    shown: move?.permission ?? null,
+    shown: move && { permission: move.permission, line },
     // Once the session has moved, it gets the model this agent last had here.
     modelFor: (one) => {
       const session = useAgentStore.getState().open[id];
@@ -207,15 +220,16 @@ export function PlanBar({
           )}
           {move ? (
             <p className="mt-1 text-[11px] text-pretty">
-              Permission: {PERMISSION_LABEL[move.permission]}.{" "}
-              {detailOf(move.permission, {
-                isolation,
-                agent,
-                workspace: own.mode,
-                approvals: move.approvals,
-              })}
+              Permission: {PERMISSION_LABEL[move.permission]}. {line}
             </p>
           ) : null}
+          {/* There from the start, so that a screen reader says what comes into it. */}
+          <div
+            role="status"
+            className="mt-1 text-[11px] text-pretty empty:mt-0"
+          >
+            {loss}
+          </div>
           {note ? (
             <div className="mt-1 text-[11px] text-pretty">{note}</div>
           ) : null}

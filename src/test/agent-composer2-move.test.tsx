@@ -4,7 +4,7 @@ import { act, fireEvent, screen, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { lastUsed } from "@/features/agent/composer/state";
-import type { Capabilities } from "@/features/agent/contract";
+import type { Capabilities, Permission } from "@/features/agent/contract";
 import { useAgentStore } from "@/features/agent/store";
 import {
   answer,
@@ -294,8 +294,12 @@ describe("“Use another agent”", () => {
     pickIn(user, "Use another agent", "Codex");
   const moves = () => sent("startEditingSession").map(([, , who]) => who);
 
+  /** Claude and Codex ask for the same there. */
+  const manual = () =>
+    planSession("a", { record: { permission: "askAll" as const } });
+
   it("goes on at once when nothing is lost", async () => {
-    const { user } = await drawComposer([planSession("a")]);
+    const { user } = await drawComposer([manual()]);
     agentsSay(null);
     await pickCodex(user);
     expect(screen.getByText("Checking what Codex can do here.")).toBeVisible();
@@ -356,8 +360,150 @@ describe("“Use another agent”", () => {
     });
   });
 
-  it("asks again when something was typed while the agent was asked", async () => {
+  it.each<[string, Permission, RegExp]>([
+    ["looser", "full", /^With Codex, this session edits at “Never asks”/],
+    ["stricter", "askAll", /^With Codex, this session edits at “Manual”/],
+  ])(
+    "asks again when the session got %s under the question",
+    async (_, permission, said) => {
+      const { user } = await drawComposer([planSession("a")]);
+      await pickCodex(user);
+      expect(screen.getByText(/edits at “Accept edits”/)).toBeVisible();
+      await happens("a", { kind: "sessionPatched", patch: { permission } });
+      await press(user, "Start editing with Codex");
+      expect(writes()).toEqual([]);
+      expect(screen.getByText(said)).toBeVisible();
+      expect(screen.queryByText(/edits at “Accept edits”/)).toBeNull();
+      await press(user, "Start editing with Codex");
+      expect(writes()).toEqual(["startEditingSession"]);
+    },
+  );
+
+  describe("the focus", () => {
+    const region = () =>
+      screen
+        .getByText(/this session edits at|can't read/)
+        .closest("[role=status]");
+    const pressByKey = async (user: UserEvent, name: string) => {
+      act(() => button(name).focus());
+      await user.keyboard("{Enter}");
+      await act(flush);
+    };
+
+    it("stays with the question when a press brings another one", async () => {
+      const { user } = await drawComposer([planSession("a")]);
+      await pickCodex(user);
+      await happens("a", {
+        kind: "sessionPatched",
+        patch: { permission: "askAll" },
+      });
+      await pressByKey(user, "Start editing with Codex");
+      expect(screen.getByText(/edits at “Manual”/)).toBeVisible();
+      expect(region()).toHaveFocus();
+      await user.tab();
+      expect(button("Start editing with Codex")).toHaveFocus();
+      await user.keyboard("{Enter}");
+      await act(flush);
+      expect(writes()).toEqual(["startEditingSession"]);
+    });
+
+    it("stays there when a press ends in a refusal, before what follows", async () => {
+      const { user } = await drawComposer([planSession("a")]);
+      agentsSay({ ...NO_IMAGES, permissions: ["full"] });
+      await pickIn(user, "Use another agent", "Copilot");
+      setDraft("a", { attachments: [IMAGE] });
+      await pressByKey(
+        user,
+        "Start editing with Copilot and send. Use “Never asks”",
+      );
+      expect(screen.getByText("Copilot can't read images here.")).toBeVisible();
+      expect(region()).toHaveFocus();
+      await user.tab();
+      expect(document.body).not.toHaveFocus();
+      expect(
+        region()?.compareDocumentPosition(document.activeElement as Node),
+      ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    });
+
+    it.each<[string, () => Promise<unknown>]>([
+      [
+        "a comment that isn't added yet",
+        async () => {
+          expect(notice()).toMatch(/isn't added yet/);
+          expect(writes()).toEqual([]);
+        },
+      ],
+      ["a move that is refused", () => refuse("startEditingSession")],
+    ])("stays on the bar when the start ends with %s", async (what, ends) => {
+      const { user } = await drawComposer([planSession("a")]);
+      await pickCodex(user);
+      setDraft("a", {
+        text: "See this",
+        ...(what.startsWith("a comment") && {
+          unfinished: [
+            { path: "a.ts", side: "new", line: 3, excerpt: "x", text: "Half" },
+          ],
+        }),
+      });
+      await pressByKey(user, "Start editing with Codex and send");
+      await ends();
+      const bar = screen.getByRole("group", { name: "The plan is ready" });
+      expect(noButton(/^Start editing with Codex/)).toBe(true);
+      expect(within(bar).getAllByRole("status").at(-1)).toHaveFocus();
+      // It stands behind the bar's buttons and before the box.
+      await user.tab();
+      expect(box()).toHaveFocus();
+      await user.tab({ shift: true });
+      expect(within(bar).getAllByRole("button").at(-1)).toHaveFocus();
+    });
+
+    it("stays in the agent's box when its question goes", async () => {
+      const { user } = await drawComposer([
+        session("a", { record: { permission: "auto" } }),
+      ]);
+      agentsSay(able({ permissions: ["askAll"] }));
+      await user.click(button(/^Agent and model/));
+      await user.click(await screen.findByRole("combobox", { name: "Agent" }));
+      await user.click(await screen.findByRole("option", { name: "Codex" }));
+      await act(flush);
+      await pressByKey(user, "Switch to Codex");
+      expect(writes()).toEqual(["configureSession"]);
+      await refuse("configureSession");
+      const dialog = screen.getByRole("dialog");
+      expect(within(dialog).getByRole("status")).toHaveFocus();
+    });
+
+    it("goes to the message box after a start that worked", async () => {
+      const { user } = await drawComposer([planSession("a")]);
+      await pickCodex(user);
+      await pressByKey(user, "Start editing with Codex");
+      await answer("startEditingSession");
+      expect(texts()).toEqual(["Go ahead with the plan."]);
+      expect(box()).toHaveFocus();
+    });
+
+    it("isn't taken by a pick, nor by an answer that comes later", async () => {
+      const { user } = await drawComposer([planSession("a")]);
+      agentsSay(null);
+      await pickCodex(user);
+      expect(button("Use another agent")).toHaveFocus();
+      act(() => box().focus());
+      await answer("agentCapabilities", able());
+      expect(region()).toBeVisible();
+      expect(box()).toHaveFocus();
+    });
+  });
+
+  it("goes on at the first press when the session kept its level", async () => {
     const { user } = await drawComposer([planSession("a")]);
+    await pickCodex(user);
+    await happens("a", { kind: "sessionPatched", patch: { model: "opus" } });
+    await press(user, "Start editing with Codex");
+    expect(writes()).toEqual(["startEditingSession"]);
+  });
+
+  it("asks again when something was typed while the agent was asked", async () => {
+    const { user } = await drawComposer([manual()]);
     agentsSay(null);
     await pickCodex(user);
     await user.type(box(), "Only the");
@@ -370,7 +516,7 @@ describe("“Use another agent”", () => {
   });
 
   it("starts nothing once the user went elsewhere", async () => {
-    const { user } = await drawComposer([planSession("a"), session("b")]);
+    const { user } = await drawComposer([manual(), session("b")]);
     agentsSay(null);
     await pickCodex(user);
     await show(session("b"));
@@ -378,6 +524,69 @@ describe("“Use another agent”", () => {
     expect(writes()).toEqual([]);
     await show(planSession("a"));
     expect(notice()).toMatch(/^Codex didn't start editing/);
+  });
+});
+
+describe("a change to Claude while its models are still read", () => {
+  const LEVELS: Permission[] = ["askAll", "editFreely", "auto", "full"];
+  const STILL = able({
+    notes: [{ feature: "auto", text: "Still checking." }],
+    autoPending: true,
+  });
+  const CHECKING = "Checking what Claude can do here.";
+  const asks = () =>
+    fake.log.filter((name) => name === "agentCapabilities").length;
+  async function toClaude(permission: Permission) {
+    // The form asks its own agent, and what Claude said there would still count.
+    const { user } = await drawComposer(
+      [
+        planSession("a", { record: { agent: "codex", permission } }),
+        session("b"),
+      ],
+      { settings: { defaultAgent: "codex" } },
+    );
+    agentsSay(null);
+    await pickIn(user, "Use another agent", "Claude");
+    return asks();
+  }
+
+  it("waits for the last answer at Auto", async () => {
+    const before = await toClaude("auto");
+    await answer("agentCapabilities", STILL);
+    await answer("agentCapabilities", STILL);
+    expect(asks()).toBe(before + 2);
+    expect(screen.getByText(CHECKING)).toBeVisible();
+    expect(noButton("Start editing with Claude")).toBe(true);
+    await answer(
+      "agentCapabilities",
+      able({ permissions: LEVELS, autoModels: ["default"] }),
+    );
+    expect(screen.queryByText(CHECKING)).toBeNull();
+    expect(
+      screen.getByText("With Claude, this session edits at “Auto”."),
+    ).toBeVisible();
+  });
+
+  it("ends when the user leaves", async () => {
+    const before = await toClaude("auto");
+    await answer("agentCapabilities", STILL);
+    await show(session("b"));
+    await answer("agentCapabilities", STILL);
+    expect(asks()).toBe(before + 1);
+    expect(writes()).toEqual([]);
+    await show(planSession("a"));
+    // The bar's own line, and not the check's too.
+    expect(screen.getByText(/^Claude didn't start editing/)).toBeVisible();
+    expect(notice()).not.toMatch(/Nothing changed yet/);
+  });
+
+  it("waits for no other level", async () => {
+    const before = await toClaude("editFreely");
+    await answer("agentCapabilities", STILL);
+    expect(asks()).toBe(before);
+    expect(
+      screen.getByText("With Claude, this session edits at “Accept edits”."),
+    ).toBeVisible();
   });
 });
 
@@ -629,6 +838,75 @@ describe("two agents picked one after the other", () => {
       await flush();
     });
     expect(sent("configureSession")).toEqual([["a", { agent: "copilot" }]]);
+  });
+
+  describe("Claude, in a session at Auto, while its models are read", () => {
+    const STILL = able({
+      notes: [{ feature: "auto", text: "Still checking." }],
+      autoPending: true,
+    });
+    const AUTO = able({
+      permissions: ["askAll", "editFreely", "auto", "full"],
+      autoModels: ["default"],
+    });
+    const LINE =
+      "Nothing changed yet, so the agent wasn't changed. Still checking. With Claude, this session goes on at the stricter “Accept edits”.";
+    const own = () =>
+      session("a", {
+        record: { agent: "codex", permission: "auto" },
+        turns: [turn("t1", { agent: "codex" })],
+      });
+    const pickClaude = async (user: UserEvent) => {
+      await user.click(button(/^Agent and model/));
+      await pickAgent(user, /Claude/);
+    };
+    /** Its first answer came, and the next one is waited for. */
+    async function waits() {
+      const { user } = await drawComposer([own(), session("b")], {
+        settings: { defaultAgent: "codex" },
+      });
+      agentsSay(null);
+      await pickClaude(user);
+      await answer("agentCapabilities", STILL);
+      expect(screen.getByText(/^Checking what Claude/)).toBeVisible();
+      return user;
+    }
+    /** The answer that is still under way has Auto, and a new pick takes it. */
+    async function takesAnother(user: UserEvent) {
+      await answer("agentCapabilities", AUTO);
+      expect(writes()).toEqual([]);
+      expect(notice()).toBe(LINE);
+      await pickClaude(user);
+      expect(sent("configureSession")).toEqual([["a", { agent: "claude" }]]);
+    }
+
+    it("isn't taken once the user went to another session", async () => {
+      const user = await waits();
+      await show(session("b"));
+      expect(notice()).toBe("");
+      await show(own());
+      expect(notice()).toBe(LINE);
+      await takesAnother(user);
+    });
+
+    it("is taken where the first answer has Auto, its box closed or not", async () => {
+      const { user } = await drawComposer([own()], {
+        settings: { defaultAgent: "codex" },
+      });
+      agentsSay(null);
+      await pickClaude(user);
+      await user.keyboard("{Escape}");
+      await answer("agentCapabilities", AUTO);
+      expect(sent("configureSession")).toEqual([["a", { agent: "claude" }]]);
+    });
+
+    it("isn't taken once its box was closed", async () => {
+      const user = await waits();
+      await user.keyboard("{Escape}");
+      await act(flush);
+      expect(notice()).toBe(LINE);
+      await takesAnother(user);
+    });
   });
 
   it("says that nothing changed when nobody waited for the question", async () => {

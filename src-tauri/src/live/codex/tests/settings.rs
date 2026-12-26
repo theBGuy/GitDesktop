@@ -147,6 +147,7 @@ fn a_reviewer_nobody_asked_for_is_a_contradiction() {
 #[test]
 fn an_approval_policy_nobody_sent_is_a_contradiction() {
     let other = Err(Contradiction::OtherPolicy);
+    let reads = Err(Contradiction::ReadsOnly);
     let (strict, middle, loose) = ("untrusted", "on-request", "never");
     let mut tools = turn_settings(Access::Plan, Permission::AskAll);
     tools.mcp = vec![server("linear", "hush-hush")];
@@ -172,7 +173,7 @@ fn an_approval_policy_nobody_sent_is_a_contradiction() {
         (edit(Permission::Full), [other, other, Ok(())], [Ok(()); 3]),
         (
             turn_settings(Access::Plan, Permission::AskAll),
-            [other, other, Ok(())],
+            [reads, reads, Ok(())],
             [Ok(()); 3],
         ),
         // Codex has a form of its own for these.
@@ -197,10 +198,10 @@ fn an_approval_policy_nobody_sent_is_a_contradiction() {
         }
         let unknown = says(&json!("someday"));
         assert_eq!(sent.check_settings(&unknown, true), Ok(()));
-        let opened = if sent.approval.is_string() {
-            other
-        } else {
-            Ok(())
+        let opened = match (sent.approval.is_string(), settings.access) {
+            (false, _) => Ok(()),
+            (true, Access::Plan) => reads,
+            (true, _) => other,
         };
         assert_eq!(sent.check_opened(&unknown), opened);
     }
@@ -522,4 +523,53 @@ fn what_can_run_a_command_unasked_is_said_at_each_level() {
             .collect();
         assert_eq!(said, expected);
     }
+}
+
+/// Nobody picks a permission there, so no sentence may ask for another one.
+#[test]
+fn a_session_that_only_reads_has_a_contradiction_of_its_own() {
+    let reads = Err(Contradiction::ReadsOnly);
+    for access in [Access::Plan, Access::Research] {
+        let mut tools = turn_settings(access, Permission::Full);
+        tools.mcp = vec![server("linear", "hush-hush")];
+        let sent = policy(&tools).unwrap();
+        let named = json!({ "approvalsReviewer": "auto_review" });
+        assert_eq!(sent.check_opened(&named), reads);
+        for is_ours in [true, false] {
+            assert_eq!(sent.check_settings(&named, is_ours), reads);
+        }
+        assert_eq!(sent.check_review(), reads);
+    }
+    assert!(!Contradiction::ReadsOnly.sentence().contains("ick another"));
+}
+
+#[test]
+fn which_policy_is_stricter() {
+    let edit = |permission| policy(&turn_settings(Access::Edit, permission)).unwrap();
+    // From the strictest on; Auto differs only in who answers.
+    let levels = [
+        (0, edit(Permission::AskAll)),
+        (1, edit(Permission::EditFreely)),
+        (1, edit(Permission::Auto)),
+        (2, edit(Permission::Full)),
+    ];
+    for (now, next) in &levels {
+        for (before, last) in &levels {
+            assert_eq!(next.is_stricter_than(last), now < before, "{now} {before}");
+        }
+    }
+    let full = edit(Permission::Full);
+    let sandboxed = Policy {
+        sandbox: edit(Permission::AskAll).sandbox,
+        ..full.clone()
+    };
+    assert!(sandboxed.is_stricter_than(&full));
+    assert!(!full.is_stricter_than(&sandboxed));
+    // A form this can't place counts as stricter, unless nothing changed.
+    let unknown = Policy {
+        approval: json!("someday"),
+        ..full.clone()
+    };
+    assert!(unknown.is_stricter_than(&full));
+    assert!(!unknown.is_stricter_than(&unknown));
 }

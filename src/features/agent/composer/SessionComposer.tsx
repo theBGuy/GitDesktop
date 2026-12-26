@@ -125,19 +125,18 @@ const NEEDS_WORDS = {
     "An answer needs words. What you attached stays here for your next message.",
 } as const;
 
-const turnOf = (session: ComposerSession | undefined) => session?.turns.at(-1);
-
-/** Sends a change of the session's settings, and keeps which ones wait for the next
- *  turn until that turn starts. */
+/** Sends a change of the session's settings, and keeps which ones wait until a
+ *  turn that has them starts. */
 function useConfigure(sessionId: string, session: ComposerSession | undefined) {
-  const running = turnOf(session);
-  const waits = useNextTurn(sessionId, running?.id);
+  const waits = useNextTurn(sessionId, session);
   return {
     waits: (...fields: (keyof ConfigurePatch)[]) =>
       fields.some((one) => waits.includes(one)),
     change: async (patch: ConfigurePatch) => {
       const result = await configure(sessionId, patch);
-      if (result) noteNextTurn(sessionId, running, patch, result);
+      // A turn can have started while the answer was on its way.
+      const now = useAgentStore.getState().open[sessionId] ?? session;
+      if (result && now) noteNextTurn(sessionId, now, patch, result);
     },
   };
 }
@@ -730,15 +729,14 @@ export function SessionComposer({
           hold={moveHere}
           otherHold={moveHold}
           placeHold={placeHold}
+          loss={at.looser ? null : at.loss}
           note={
             at.looser ? (
               <LooserLine
                 looser={at.looser}
                 onPick={(next) => pick({ permission: next })}
               />
-            ) : (
-              at.loss
-            )
+            ) : null
           }
           sends={view.orphaned ? hasContent({ ...draft, text: "" }) : !isEmpty}
           onStart={(to) =>
@@ -928,12 +926,22 @@ export function SessionComposer({
         />
       ) : null}
       {session ? <Notes texts={missingHere(view.name, session)} /> : null}
+      {/* There from the start, so that a screen reader says what comes into it. Empty it only
+          takes the gap above it back. */}
+      <div role="status" className="empty:-mt-2">
+        {wantsFolder && at.loss && !isLocked ? (
+          <Notes texts={[at.loss]} />
+        ) : null}
+      </div>
       {record && level === "edit" && !isLocked ? (
         <Notes
           texts={[
-            ...(wantsFolder && at.loss ? [at.loss] : []),
-            ...(wantsFolder && at.permission
-              ? checkoutLines(record.agent, at.permission, workspace.mode)
+            ...((wantsFolder || isSwitched) && at.permission
+              ? checkoutLines(
+                  record.agent,
+                  at.permission,
+                  (wantsFolder ? workspace : record.workspace).mode,
+                )
               : []),
             ...(at.permission ? notesFor(at.capabilities, at.permission) : []),
           ]}

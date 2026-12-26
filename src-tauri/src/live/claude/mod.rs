@@ -75,9 +75,12 @@ struct Live {
     started: Started,
     /// What it asks about at Manual and Accept edits, as found when it opened.
     ask: Vec<String>,
-    /// Whether it asks about those now. `None` when a message about it, or about the permission,
-    /// went unanswered.
+    /// Whether it asks about those now. `None` when a message about it went unanswered.
     asks: Option<bool>,
+    /// There once a message about the model, the effort or the permission went unanswered, or
+    /// was answered with another mode: the process may differ from `settings` until it ends. It
+    /// holds the permissions the process may have in place of the one there.
+    doubt: Option<Vec<Permission>>,
     /// The `models` list of the `initialize` reply.
     models: Value,
     /// Instructions Claude still has to get: too long for the command line, or lost with a
@@ -86,6 +89,26 @@ struct Live {
     last_instructions: Option<String>,
     /// The last message that carried instructions, and which.
     carrier: Option<(String, Vec<String>)>,
+}
+
+/// Why a change of settings stopped on its way.
+enum Stuck {
+    /// The message about our rules was refused or got no answer.
+    Rules(AppError),
+    Other(AppError),
+}
+
+impl From<AppError> for Stuck {
+    fn from(error: AppError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<Stuck> for AppError {
+    fn from(stuck: Stuck) -> Self {
+        let (Stuck::Rules(error) | Stuck::Other(error)) = stuck;
+        error
+    }
 }
 
 enum Begun {
@@ -281,6 +304,27 @@ fn not_held(permission: Permission) -> AppError {
     }
 }
 
+/// How much a permission lets through without a question.
+fn looseness(permission: Permission) -> u8 {
+    match permission {
+        Permission::AskAll => 0,
+        Permission::EditFreely => 1,
+        Permission::Auto => 2,
+        Permission::Full | Permission::Unknown => 3,
+    }
+}
+
+/// The permission of a mode the CLI named. One this build doesn't know may let everything
+/// through.
+fn permission_of(mode: Option<&str>) -> Permission {
+    let known = [Permission::AskAll, Permission::EditFreely, Permission::Auto];
+    let is_its = |permission: &Permission| {
+        let its = protocol::permission_mode(Access::Edit, *permission);
+        its.is_ok_and(|its| same_mode(mode, its))
+    };
+    known.into_iter().find(is_its).unwrap_or(Permission::Full)
+}
+
 /// Starts a process and waits until it has said what it is.
 async fn begin(
     launch: &Launch,
@@ -305,7 +349,7 @@ async fn begin(
     let Some(version) = version.filter(|version| supports_live(version)) else {
         return Ok(Begun::NotLive(TOO_OLD));
     };
-    auto::correct_auto(version, &reply["models"]);
+    auto::add_auto(version, &reply["models"]);
     let mode = protocol::permission_mode(settings.access, settings.permission)?;
     let holds = same_mode(tools::str_of(&reply, "current_permission_mode"), mode)
         && !lacks_auto(&reply["models"], settings);
@@ -313,11 +357,7 @@ async fn begin(
         wire.close().await;
         return Err(not_held(settings.permission));
     }
-    {
-        let mut mapper = wire.mapper();
-        mapper.mode_applied(mode);
-        mapper.set_accepts_edits(mode == "acceptEdits");
-    }
+    wire.mapper().mode_applied(mode);
     Ok(Begun::Live(wire, reply["models"].clone()))
 }
 
@@ -480,6 +520,7 @@ impl Claude {
             started: Started::with(&settings),
             ask,
             asks: Some(protocol::is_guarded(&settings)),
+            doubt: None,
             settings,
             models,
             pending_instructions,
@@ -585,6 +626,7 @@ impl Claude {
         let old = std::mem::replace(&mut live.wire, wire);
         live.started = Started::with(&live.settings);
         live.asks = Some(protocol::is_guarded(&live.settings));
+        live.doubt = None;
         old.close().await;
         let news = DriverEvent::NativeId { id, replaces: true };
         live.sink.send(news).await;
@@ -613,8 +655,11 @@ impl Live {
         } = input;
         // Before anything is sent: a refused turn changes nothing.
         self.wire.mapper().check_idle()?;
-        let Some(steps) = protocol::changes(&self.settings, &settings, self.started, &self.ask)?
-        else {
+        let steps = match self.is_known() {
+            true => protocol::changes(&self.settings, &settings, self.started, &self.ask)?,
+            false => None,
+        };
+        let Some(steps) = steps else {
             return Err(AppError::Command(
                 "These settings need a new connection to Claude Code.".into(),
             ));
@@ -705,42 +750,177 @@ impl Live {
         if lacks_auto(&self.models, next) {
             return Err(not_held(next.permission));
         }
-        if !self.asks_as_it_should() {
-            return Ok(Applied::Reopen);
+        if !self.is_known() {
+            return Ok(self.tighten(next, limit).await);
         }
         let changes = protocol::changes(&self.settings, next, self.started, &self.ask)?;
         let Some(steps) = changes else {
             return Ok(Applied::Reopen);
         };
+        let before = self.settings.clone();
         match self.apply(steps, next, limit).await {
             Ok(()) => Ok(Applied::Now),
-            // It took the permission and still asks as before, which a new process doesn't.
-            Err(_) if self.settings.permission == next.permission && !self.asks_as_it_should() => {
-                Ok(Applied::Reopen)
+            // A new process has the right rules from its command line.
+            Err(Stuck::Rules(_)) => {
+                self.put_permission_back(&before, limit).await;
+                let is_as_before = self.settings == before && self.is_known();
+                Ok(match is_as_before {
+                    true => Applied::Reopen,
+                    false => Applied::InPart,
+                })
             }
-            Err(error) => Err(error),
+            Err(Stuck::Other(error)) => Err(error),
         }
     }
 
-    /// Whether the rules in force are those of the permission in force. After a message without
-    /// an answer that isn't known, whatever the process was started with: it may have taken
-    /// the permission.
+    /// For a process that may differ from `settings`. The next message gets a new one. A turn that
+    /// runs, or that Claude begins by itself, has this one, so a permission that makes it stricter
+    /// still goes out, all of it: `settings` don't say what the process lacks.
+    async fn tighten(&mut self, next: &TurnSettings, limit: Duration) -> Applied {
+        let mode = protocol::permission_mode(next.access, next.permission);
+        let (Ok(mode), true) = (mode, self.can_tighten(next)) else {
+            return Applied::Reopen;
+        };
+        self.doubt.get_or_insert_default();
+        // As in `changes`: rules come before the mode that needs them, and go after it.
+        let rules = self.rules_of(next);
+        let comes = !rules.is_empty();
+        if comes && self.ask_about(rules, limit).await.is_err() {
+            return Applied::InPart;
+        }
+        let is_set = self.set_mode(next.permission, mode, limit).await.is_ok();
+        if is_set && !comes {
+            let _ = self.ask_about(Vec::new(), limit).await;
+        }
+        Applied::InPart
+    }
+
+    /// Whether `next` can't make the process looser: it is stricter than the loosest permission
+    /// the process may have, or the only one it may have. As the loosest of several it could undo
+    /// a stricter one that was taken.
+    fn can_tighten(&self, next: &TurnSettings) -> bool {
+        let now = &self.settings;
+        let is_same_process =
+            now.access == next.access && now.cwd == next.cwd && now.mcp == next.mcp;
+        let is_guarded = protocol::is_guarded(next);
+        // Those on the command line can't be taken back.
+        let takes = next.access == Access::Edit && (is_guarded || !self.started.rules);
+        if !is_same_process || !takes {
+            return false;
+        }
+        let mut may_have = self.doubt.iter().flatten().chain([&now.permission]);
+        let is_looser = |one: &Permission| looseness(*one) > looseness(next.permission);
+        may_have.clone().any(is_looser) || is_guarded && may_have.all(|one| *one == next.permission)
+    }
+
+    /// Whether the process has `settings`, and the rules that go with them.
+    fn is_known(&self) -> bool {
+        self.doubt.is_none() && self.asks_as_it_should()
+    }
+
+    /// Whether the rules in force are those of the permission in `settings`. After a message
+    /// about them without an answer that isn't known.
     fn asks_as_it_should(&self) -> bool {
         self.asks == Some(protocol::is_guarded(&self.settings))
+    }
+
+    /// The rules of `settings`; none where it has none.
+    fn rules_of(&self, settings: &TurnSettings) -> Vec<String> {
+        match protocol::is_guarded(settings) {
+            true => self.ask.clone(),
+            false => Vec::new(),
+        }
+    }
+
+    async fn ask_about(&mut self, rules: Vec<String>, limit: Duration) -> Result<(), Unanswered> {
+        let asks = !rules.is_empty();
+        let request = Step::AskAbout(rules).request();
+        let answer = self.wire.control(request, limit).await;
+        match &answer {
+            Ok(_) => self.asks = Some(asks),
+            Err(Unanswered::Refused(_)) => {}
+            Err(Unanswered::Lost | Unanswered::TimedOut) => self.asks = None,
+        }
+        answer.map(drop)
+    }
+
+    /// Another mode in the answer counts as a refusal, but the process may be in it.
+    async fn set_mode(
+        &mut self,
+        permission: Permission,
+        mode: &'static str,
+        limit: Duration,
+    ) -> Result<(), Unanswered> {
+        let request = Step::Permission(permission, mode).request();
+        let stood = self.wire.mapper().mode_sent(mode);
+        let answer = self.wire.control(request, limit).await;
+        match answer {
+            Ok(a) if same_mode(tools::str_of(&a, "mode"), mode) => {
+                self.settings.permission = permission;
+                self.wire.mapper().mode_applied(mode);
+                // The process takes one message after the other, so no earlier one counts.
+                if let Some(others) = &mut self.doubt {
+                    others.clear();
+                }
+                Ok(())
+            }
+            Ok(a) => {
+                let named = permission_of(tools::str_of(&a, "mode"));
+                if named == Permission::AskAll {
+                    self.wire.mapper().mode_refused(stood);
+                }
+                self.may_be_at(named);
+                Err(Unanswered::Refused(String::new()))
+            }
+            Err(Unanswered::Refused(words)) => {
+                self.wire.mapper().mode_refused(stood);
+                Err(Unanswered::Refused(words))
+            }
+            Err(why @ (Unanswered::Lost | Unanswered::TimedOut)) => {
+                self.may_be_at(permission);
+                Err(why)
+            }
+        }
+    }
+
+    fn may_be_at(&mut self, permission: Permission) {
+        self.doubt.get_or_insert_default().push(permission);
+        if permission != Permission::AskAll {
+            self.wire.mapper().may_accept_edits();
+        }
     }
 
     /// After a refused permission, whose rules went out ahead of it. When this fails too,
     /// `configure` asks for a new process.
     async fn put_rules_back(&mut self, limit: Duration) {
-        if self.asks_as_it_should() {
+        if !self.asks_as_it_should() {
+            let _ = self.ask_about(self.rules_of(&self.settings), limit).await;
+        }
+    }
+
+    /// After a permission that was taken while the rules that go with the old one stayed, or may
+    /// have. They are in force before the mode that needs them, so after a message without an
+    /// answer they go out again first.
+    async fn put_permission_back(&mut self, before: &TurnSettings, limit: Duration) {
+        if self.settings.permission == before.permission {
             return;
         }
-        let wanted = protocol::is_guarded(&self.settings);
-        let rules = if wanted { self.ask.clone() } else { Vec::new() };
-        let request = Step::AskAbout(rules).request();
-        if self.wire.control(request, limit).await.is_ok() {
-            self.asks = Some(wanted);
+        let Ok(mode) = protocol::permission_mode(before.access, before.permission) else {
+            return;
+        };
+        if self.asks.is_none() && self.ask_about(self.rules_of(before), limit).await.is_err() {
+            return;
         }
+        let _ = self.set_mode(before.permission, mode, limit).await;
+    }
+
+    /// What went wrong with a message about the model or the effort. Without an answer the
+    /// process may have taken it all the same.
+    fn failed(&mut self, why: Unanswered, what: &str) -> AppError {
+        if !matches!(why, Unanswered::Refused(_)) {
+            self.doubt.get_or_insert_default();
+        }
+        why.into_error(what)
     }
 
     /// Takes each step in turn, so what a refused one leaves behind is still known.
@@ -749,43 +929,39 @@ impl Live {
         steps: Vec<Step>,
         next: &TurnSettings,
         limit: Duration,
-    ) -> AppResult<()> {
+    ) -> Result<(), Stuck> {
         for step in steps {
-            let answer = self.wire.control(step.request(), limit).await;
-            match step {
+            match &step {
                 Step::Model(model) => {
-                    answer.map_err(|e| e.into_error("Claude Code didn't switch the model"))?;
-                    self.settings.model = model;
+                    let answer = self.wire.control(step.request(), limit).await;
+                    answer.map_err(|e| self.failed(e, "Claude Code didn't switch the model"))?;
+                    self.settings.model.clone_from(model);
                 }
                 Step::Effort(effort) => {
-                    answer.map_err(|e| e.into_error("Claude Code didn't change the effort"))?;
-                    self.settings.effort = effort;
+                    let answer = self.wire.control(step.request(), limit).await;
+                    answer.map_err(|e| self.failed(e, "Claude Code didn't change the effort"))?;
+                    self.settings.effort.clone_from(effort);
                 }
                 Step::Permission(permission, mode) => {
-                    match answer {
-                        Ok(a) if same_mode(tools::str_of(&a, "mode"), mode) => {}
-                        Err(e @ (Unanswered::Lost | Unanswered::TimedOut)) => {
-                            self.asks = None;
-                            return Err(e.into_error("Claude Code didn't change the permission"));
+                    match self.set_mode(*permission, mode, limit).await {
+                        Ok(()) => {}
+                        Err(Unanswered::Refused(_)) => {
+                            // In a mode nobody asked for, the rules may be all that still asks.
+                            if self.doubt.is_none() {
+                                self.put_rules_back(limit).await;
+                            }
+                            return Err(not_held(*permission).into());
                         }
-                        _ => {
-                            self.put_rules_back(limit).await;
-                            return Err(not_held(permission));
+                        Err(e @ (Unanswered::Lost | Unanswered::TimedOut)) => {
+                            let failed = "Claude Code didn't change the permission";
+                            return Err(e.into_error(failed).into());
                         }
                     }
-                    self.settings.permission = permission;
-                    let mut mapper = self.wire.mapper();
-                    mapper.mode_applied(mode);
-                    mapper.set_accepts_edits(mode == "acceptEdits");
                 }
                 Step::AskAbout(rules) => {
-                    match &answer {
-                        Ok(_) => self.asks = Some(!rules.is_empty()),
-                        Err(Unanswered::Refused(_)) => {}
-                        Err(_) => self.asks = None,
-                    }
                     let failed = "Claude Code didn't change what it asks about";
-                    answer.map_err(|e| e.into_error(failed))?;
+                    let answer = self.ask_about(rules.clone(), limit).await;
+                    answer.map_err(|e| Stuck::Rules(e.into_error(failed)))?;
                 }
             }
         }

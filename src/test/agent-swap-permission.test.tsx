@@ -140,8 +140,8 @@ describe.each(ENTRIES)("%s", (_name, enter) => {
   );
 });
 
-describe("a model that can't run at Auto", () => {
-  const CANT = "This model can't run at Auto.";
+describe("a model that Auto isn't offered for", () => {
+  const CANT = "Auto isn't offered for this model.";
   const offer = able({
     permissions: LEVELS,
     autoModels: ["default", "claude-opus-5-6"],

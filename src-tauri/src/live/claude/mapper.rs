@@ -156,7 +156,7 @@ pub struct Mapper {
     places: Option<Places>,
     turn: Turn,
     turns: u64,
-    /// What the turn's `can_use_tool` answers and labels depend on.
+    /// Edits in an added folder run without a question, or may: at every mode but `default`.
     accepts_edits: bool,
 
     known_id: Option<String>,
@@ -278,10 +278,6 @@ impl Mapper {
         self.start_failure.as_ref()
     }
 
-    pub fn set_accepts_edits(&mut self, accepts: bool) {
-        self.accepts_edits = accepts;
-    }
-
     /// Whether the newest mode the CLI reported is another one than `mode`.
     pub fn mode_drifted(&self, mode: &str) -> bool {
         self.reported_mode.is_some() && !same_mode(self.reported_mode.as_deref(), mode)
@@ -289,6 +285,25 @@ impl Mapper {
 
     pub fn mode_applied(&mut self, mode: &str) {
         self.reported_mode = Some(mode.to_string());
+        self.accepts_edits = mode != "default";
+    }
+
+    /// The process may be in another mode than `default`, and nobody knows whether it is.
+    pub fn may_accept_edits(&mut self) {
+        self.accepts_edits = true;
+    }
+
+    /// Comes before the message that asks for `mode`: Claude can be in it, and ask, before its
+    /// answer is read. Returns what stood there, for `mode_refused`.
+    pub fn mode_sent(&mut self, mode: &str) -> bool {
+        let stood = self.accepts_edits;
+        self.accepts_edits |= mode != "default";
+        stood
+    }
+
+    /// Not simply `false`: an earlier message without an answer may have set it.
+    pub fn mode_refused(&mut self, stood: bool) {
+        self.accepts_edits = stood;
     }
 
     /// The message's own frames can arrive before its write returns, so this comes first.

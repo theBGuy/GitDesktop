@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 
+use super::super::names::plain;
 use super::super::redact::{redact, Part, Secrets};
 use super::approvals::cut;
 use super::settings::Servers;
@@ -28,7 +29,7 @@ pub(super) fn step(
     secrets: &Secrets,
 ) -> Step {
     let kind = action["type"].as_str().unwrap_or_default();
-    let brief = |text: &str| short(&redact(secrets, text, Part::Whole));
+    let brief = |text: &str| shown(text, STEP, secrets);
     let quoted = |text: &str| (!text.trim().is_empty()).then(|| format!("“{}”", brief(text)));
     let words = match kind {
         "command" => match row {
@@ -57,41 +58,62 @@ pub(super) fn step(
     }
 }
 
-/// `text` on one line, as far as a note shows it.
-fn short(text: &str) -> String {
+/// The first characters of `text`, on one line and with nothing that turns a sentence around. A
+/// command keeps its double quotes, which `plain` would take.
+fn shown(text: &str, most: usize, secrets: &Secrets) -> String {
+    let text = redact(secrets, text, Part::Whole);
     let words: Vec<&str> = text.split_whitespace().collect();
-    cut(&words.join(" "), STEP)
+    let line = words.join(" ");
+    let parts: Vec<String> = line.split('"').map(plain).collect();
+    cut(&parts.join("\""), most)
 }
 
 fn filled(value: &Value) -> Option<&str> {
     value.as_str().filter(|text| !text.trim().is_empty())
 }
 
+/// The caller chooses the first word of `argv`. It can name another program than the one that
+/// starts, or say what a program that is many does, so it goes only where it repeats the program.
 fn program(action: &Value) -> Option<String> {
+    let program = filled(&action["program"]);
+    let file = program.and_then(|program| program.rsplit(std::path::is_separator).next());
+    let first = action["argv"][0].as_str();
+    let is_repeated = first.is_some() && (first == file || first == program);
     let argv = action["argv"].as_array().into_iter().flatten();
-    let argv: Vec<&str> = argv.filter_map(Value::as_str).collect();
-    Some(argv.join(" "))
-        .filter(|argv| !argv.trim().is_empty())
-        .or_else(|| filled(&action["program"]).map(str::to_string))
+    let argv = argv.skip(usize::from(is_repeated));
+    let words = program.into_iter().chain(argv.filter_map(Value::as_str));
+    let words: Vec<&str> = words.collect();
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
-/// The files by name. Those that don't fit are counted, after the cut: a note never says less
-/// than was asked.
+/// The files by name: whole names while they fit, and always the first, cut if it must be. Every
+/// other file is counted.
 fn files(files: &Value, secrets: &Secrets) -> Option<String> {
     let all = files.as_array()?;
     // Hidden in the whole path: a secret can hold a `/`, and its end alone isn't found.
     let paths = all.iter().filter_map(filled);
     let paths = paths.map(|path| redact(secrets, path, Part::Whole));
     let names = paths.filter_map(|path| {
-        let name = path.rsplit(['/', '\\']).find(|name| !name.is_empty())?;
-        Some(name.to_string())
+        // Elsewhere than on Windows a name can hold a backslash.
+        let mut names = path.rsplit(std::path::is_separator);
+        let name = names.find(|name| !name.is_empty())?;
+        Some(shown(name, STEP, secrets)).filter(|name| !name.is_empty())
     });
-    let names: Vec<String> = names.take(FILES).collect();
-    let more = match all.len() - names.len() {
-        0 => String::new(),
-        more => format!(" and {more} more"),
-    };
-    (!names.is_empty()).then(|| format!("{}{more}", short(&names.join(", "))))
+    let mut names = names.take(FILES);
+    let mut listed = names.next()?;
+    let mut more = all.len() - 1;
+    for name in names {
+        let longer = format!("{listed}, {name}");
+        if longer.chars().count() > STEP {
+            break;
+        }
+        listed = longer;
+        more -= 1;
+    }
+    Some(match more {
+        0 => listed,
+        more => format!("{listed} and {more} more"),
+    })
 }
 
 pub(super) fn reason(review: &Value) -> Option<&str> {
@@ -152,13 +174,12 @@ pub(super) fn note(
         ),
     };
     let text = match why {
-        Some(why) => format!("{text} {}", redact(secrets, why, Part::First(REASON))),
+        Some(why) => format!("{text} {}", shown(why, REASON, secrets)),
         None => text,
     };
     (code, text)
 }
 
 pub(super) fn warning(text: &str, secrets: &Secrets) -> String {
-    let text = redact(secrets, text, Part::First(REASON));
-    format!("Codex's reviewer says: {text}")
+    format!("Codex's reviewer says: {}", shown(text, REASON, secrets))
 }

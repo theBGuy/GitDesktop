@@ -32,8 +32,8 @@ const FAMILIES: [Family; 3] = [
     },
 ];
 
-/// The script of a `line` that only hands one to a shell. Any other line comes back as it is: a
-/// note may be long, and never leaves out something that runs.
+/// The script of a `line` that only hands one to a shell. A line this doesn't understand keeps
+/// its shell: a guess could leave out a part of it.
 pub(super) fn without_shell(line: &str) -> String {
     script(line).unwrap_or_else(|| line.to_string())
 }

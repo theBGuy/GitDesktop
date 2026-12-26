@@ -1668,6 +1668,10 @@ pub struct ConfigurePatch {
 pub struct ConfigureResult {
     pub now: Vec<String>,
     pub next_turn: Vec<String>,
+    /// Set while nobody can say what settings the connection has: a change or a start failed, or
+    /// a change was taken only in part.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2624,7 +2628,10 @@ mod tests {
         with_goal["goal"] = json!(true);
         round_trips::<NewSession>(&with_goal);
         round_trips::<NewSchedule>(&json!({ "input": new_session(), "when": whens()[0] }));
-        round_trips::<ConfigureResult>(&json!({ "now": ["title"], "nextTurn": ["mcpServers"] }));
+        let mut told = json!({ "now": ["title"], "nextTurn": ["mcpServers"] });
+        round_trips::<ConfigureResult>(&told);
+        told["unsure"] = json!(true);
+        round_trips::<ConfigureResult>(&told);
         round_trips::<ForkInput>(&json!({
             "id": "s", "turnId": "t", "as": "side", "access": "plan",
             "workspace": { "mode": "share" }, "prompt": prompt(), "draftId": "d",

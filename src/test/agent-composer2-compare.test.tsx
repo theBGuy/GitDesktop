@@ -144,6 +144,58 @@ describe("several agents for one task", () => {
     expect(within(arms()[0]).queryByText("Some may go online.")).toBeNull();
   });
 
+  it("says once why the main choice isn't at the level picked", async () => {
+    const CANT = "Auto isn't offered for this model.";
+    fake.answers.agentCapabilities = able({
+      permissions: ["askAll", "editFreely", "auto", "full"],
+      autoModels: ["default"],
+    });
+    await compare();
+    setDraft(NEW, ({ start }) => ({
+      start: { ...start, permission: "auto", model: "haiku" },
+    }));
+    await act(flush);
+    expect(screen.getAllByText(CANT)).toHaveLength(1);
+    expect(within(arms()[0]).queryByText(CANT)).toBeNull();
+  });
+
+  it.each([true, false])(
+    "says why an arm isn't at the main choice's level, asked still: %s",
+    async (autoPending) => {
+      const WHY = "About Auto.";
+      const OTHER = "The first one is slow.";
+      delete fake.answers.agentCapabilities;
+      const { user } = await drawComposer([], {
+        settings: { defaultAgent: "codex" },
+      });
+      await answer(
+        "agentCapabilities",
+        able({ permissions: ["askAll", "editFreely", "auto", "full"] }),
+      );
+      setDraft(NEW, { start: { permission: "auto" } });
+      await press(user, TURN_ON);
+      expect(arms()[1]).toHaveAccessibleName("Agent 2: Claude");
+      const said = within(arms()[1]).getByRole("status");
+      expect(said).toBeEmptyDOMElement();
+      expect(said).toHaveClass("empty:-ms-1.5", "empty:basis-0", "empty:pl-0");
+      await answer(
+        "agentCapabilities",
+        able({
+          notes: [
+            { feature: "auto", text: WHY },
+            { feature: "firstCommand", text: OTHER },
+          ],
+          autoPending,
+        }),
+      );
+      expect(said).toHaveTextContent(new RegExp(`^${WHY}$`));
+      expect(within(arms()[1]).getByText(OTHER)).toBeVisible();
+      expect(within(arms()[1]).getByText("Accept edits")).toBeVisible();
+      expect(screen.getAllByText(WHY)).toHaveLength(1);
+      expect(within(arms()[1]).getByText(WHY)).toBeVisible();
+    },
+  );
+
   it("lists what each agent says about nothing on the page", async () => {
     delete fake.answers.agentCapabilities;
     const drawn = await drawComposer();

@@ -600,6 +600,12 @@ fn codex_leaves_the_store_folder_out_only_when_its_shell_comes_from_there() {
     for below in [
         r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe",
         r"C:\program files\windowsapps\Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe\",
+        r"C:\Program Files\\WindowsApps\PowerShell",
+        r"C:\Program Files/.\WindowsApps\PowerShell",
+        r"C:\Program Files\PowerShell\..\WindowsApps\PowerShell",
+        r"C:\Program Files\PowerShell/7\..\.\..//WindowsApps",
+        r"C:\Program Files\WindowsApps\PowerShell\..",
+        r"C:\..\Program Files\WindowsApps",
     ] {
         let from_store = path(&[below, STORE, real]);
         let holds = [below, STORE, real];
@@ -610,6 +616,10 @@ fn codex_leaves_the_store_folder_out_only_when_its_shell_comes_from_there() {
         r"C:\Tools\WindowsApps\PowerShell",
         r"C:\Program Files\WindowsApps-old\PowerShell",
         r"C:\Program Files\My WindowsApps",
+        r"C:\Program Files\WindowsApps\..\PowerShell\7",
+        r"C:\Program Files\WindowsApps\PowerShell\..\..\7",
+        r"C:\Program Files\..\WindowsApps",
+        r"C:\Program Files\WindowsApps\..",
     ] {
         assert_eq!(short(lookalike, &[lookalike]), None, "{lookalike}");
     }

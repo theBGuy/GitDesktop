@@ -276,13 +276,19 @@ fn command(item: &Value) -> (ToolKind, String, Option<String>) {
 }
 
 /// Codex takes the shell off `commandActions` too, but outside its sandbox only once the command
-/// has ended.
+/// has ended. Until then an action is the whole line; any other text has lost its shell already,
+/// and one that is left runs inside it.
 fn command_line(item: &Value) -> Option<String> {
     let actions = item["commandActions"].as_array().into_iter().flatten();
     let inner = actions.filter_map(|a| a["command"].as_str());
-    let inner: Vec<String> = inner.map(without_shell).collect();
+    let whole = item["command"].as_str();
+    let inner = inner.map(|action| match Some(action) == whole {
+        true => without_shell(action),
+        false => action.to_string(),
+    });
+    let inner: Vec<String> = inner.collect();
     let inner = (!inner.is_empty()).then(|| inner.join("; "));
-    inner.or_else(|| item["command"].as_str().map(without_shell))
+    inner.or_else(|| whole.map(without_shell))
 }
 
 /// What one entry of a `fileChange` item does to which files. `None` for a kind of change this

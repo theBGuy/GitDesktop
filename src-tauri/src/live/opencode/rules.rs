@@ -43,8 +43,9 @@ const CELLS: [(&[&str], [Option<Effect>; 4]); 6] = [
 impl Level {
     pub(super) fn of(access: Access, permission: Permission) -> AppResult<Self> {
         Ok(match (access, permission) {
-            // Read before the access level: no level makes up for a permission nobody knows.
-            (_, Permission::Unknown | Permission::Auto) | (Access::Unknown, _) => {
+            // No access level makes up for a permission nobody knows. Auto is refused at Edit
+            // only: elsewhere it changes nothing, and the page shows no permission to change.
+            (Access::Unknown, _) | (_, Permission::Unknown) | (Access::Edit, Permission::Auto) => {
                 return Err(AppError::AgentSession {
                     code: AgentSessionRefusal::PermissionNotOffered,
                     message: "opencode can't run with this permission. Pick another one.".into(),

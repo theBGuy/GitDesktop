@@ -1,5 +1,8 @@
 //! Which models of an installed Claude Code run in auto mode, asked before a session is open.
-//! An answer only says what to offer: each open decides for its own model.
+//! That look only says what to offer: each open decides for its own model. An open connection
+//! reads its repository's own settings too, which can shorten its list or name another
+//! provider's models, and that says nothing of any other repository. So its names are offered
+//! beside the look's, and alone only where no look runs and none has answered.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -33,6 +36,8 @@ enum Look {
 
 /// By version, since an update can bring auto mode to more models.
 static LOOKS: Mutex<BTreeMap<Numbers, Look>> = Mutex::new(BTreeMap::new());
+/// The names that open connections gave, by version too. None is taken away while the app runs.
+static NAMED: Mutex<BTreeMap<Numbers, Vec<String>>> = Mutex::new(BTreeMap::new());
 /// Tells whoever waits that a look is over.
 static NEWS: Notify = Notify::const_new();
 
@@ -60,8 +65,9 @@ fn look_at(numbers: Numbers, now: Instant) -> Option<Look> {
 /// Who wants to know. They differ only in what no answer comes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asker {
-    /// Its gates run for sessions already at Auto, and refusing those would claim something
-    /// nobody has read. The open still refuses.
+    /// Its gates run for sessions already at Auto, and when one without a connection picks it.
+    /// Refusing would claim something nobody has read, and the open still refuses. For such a
+    /// session this is also the answer the page shows.
     Engine,
     Page,
 }
@@ -89,12 +95,18 @@ impl Auto {
         }
     }
 
+    /// While a look runs the page goes on asking, whatever a connection has named: the look can
+    /// bring more. With no look and no answer those names are enough for the page to offer, and
+    /// not enough for the engine to refuse by.
     pub fn known_to(asker: Asker, version: &str) -> Self {
-        let look = version_of(version).and_then(|numbers| look_at(numbers, Instant::now()));
+        let numbers = version_of(version);
+        let look = numbers.and_then(|numbers| look_at(numbers, Instant::now()));
+        let named = numbers.map(named).unwrap_or_default();
         match (look, asker) {
-            (Some(Look::Answered(models)), _) => Self::For(models),
+            (Some(Look::Answered(models)), _) => Self::For(joined(models, named)),
             (_, Asker::Engine) => Self::Unasked,
             (Some(Look::Running), Asker::Page) => Self::Asking,
+            (_, Asker::Page) if !named.is_empty() => Self::For(named),
             (_, Asker::Page) => Self::Unread,
         }
     }
@@ -105,19 +117,36 @@ pub fn asks_about_auto(version: &str, access: Access) -> bool {
     access == Access::Edit && supports_live(version)
 }
 
-/// Whether asking again would bring nothing new: there is an answer, or a failure just now.
+/// Whether a look would bring nothing new: there was one, or a failure just now.
 pub fn knows_auto(version: &str) -> bool {
     let look = version_of(version).and_then(|numbers| look_at(numbers, Instant::now()));
     matches!(look, Some(Look::Answered(_) | Look::Failed(_)))
 }
 
-/// What an open connection was told counts more than any look before it.
-pub fn correct_auto(version: &str, models: &Value) {
+/// Adds what an open connection was told. A look is still to be taken after it, and whoever
+/// waits for one goes on waiting.
+pub fn add_auto(version: &str, models: &Value) {
     let (Some(numbers), Auto::For(models)) = (version_of(version), Auto::of(models)) else {
         return;
     };
-    looks().insert(numbers, Look::Answered(models));
-    NEWS.notify_waiters();
+    let mut named = NAMED.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = named.entry(numbers).or_default();
+    *known = joined(std::mem::take(known), models);
+}
+
+fn named(numbers: Numbers) -> Vec<String> {
+    let named = NAMED.lock().unwrap_or_else(PoisonError::into_inner);
+    named.get(&numbers).cloned().unwrap_or_default()
+}
+
+/// New names go behind the known ones.
+fn joined(mut known: Vec<String>, more: Vec<String>) -> Vec<String> {
+    for name in more {
+        if !known.contains(&name) {
+            known.push(name);
+        }
+    }
+    known
 }
 
 /// For a look that couldn't even start.
@@ -140,18 +169,14 @@ impl Running {
         looks.insert(numbers, Look::Running);
         Some(Self(numbers))
     }
-
-    fn end(&self, look: Look) {
-        // A connection may have answered meanwhile.
-        if let Some(running @ Look::Running) = looks().get_mut(&self.0) {
-            *running = look;
-        }
-    }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        self.end(Look::Failed(Instant::now()));
+        // Otherwise it has its answer.
+        if let Some(look @ Look::Running) = looks().get_mut(&self.0) {
+            *look = Look::Failed(Instant::now());
+        }
         NEWS.notify_waiters();
     }
 }
@@ -227,7 +252,7 @@ async fn look(launch: &Launch, running: Running, limit: Duration) {
     let request = json!({ "subtype": "initialize" });
     let reply = wire.control(request, limit).await.unwrap_or_default();
     if let Auto::For(models) = Auto::of(&reply["models"]) {
-        running.end(Look::Answered(models));
+        looks().insert(running.0, Look::Answered(models));
     }
     drop(running);
     wire.close().await;

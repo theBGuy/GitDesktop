@@ -98,6 +98,8 @@ pub enum Applied {
     NextTurn,
     /// Only on a new connection.
     Reopen,
+    /// Only on a new connection, and a part of it may be in force already.
+    InPart,
 }
 
 /// What a driver reports. Exactly one `TurnDone` per turn, whether GitDesktop or the CLI
@@ -411,6 +413,7 @@ mod tests {
             (Applied::Now, "now"),
             (Applied::NextTurn, "nextTurn"),
             (Applied::Reopen, "reopen"),
+            (Applied::InPart, "inPart"),
         ] {
             assert_eq!(serde_json::to_value(value).unwrap(), json!(literal));
             assert_eq!(

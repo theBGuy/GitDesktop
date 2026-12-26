@@ -2,7 +2,7 @@ import { PlusIcon, XIcon } from "@phosphor-icons/react";
 import { type KeyboardEvent, useRef, useState } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
-import type { Agent } from "@/features/agent/contract";
+import type { Agent, Permission } from "@/features/agent/contract";
 import {
   AgentPicker,
   ModelPicker,
@@ -21,7 +21,13 @@ import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { EffortPick } from "./AgentModel";
 import { AgentNote } from "./AgentNote";
 import { detailOf, LooserLine } from "./Permission";
-import { AGENTS, eachOnce, otherNotes, startNotes } from "./start-choices";
+import {
+  AGENTS,
+  eachOnce,
+  notesFor,
+  otherNotes,
+  startNotes,
+} from "./start-choices";
 import { armHold, type Start } from "./use-start";
 
 /** Another agent than the ones there, while there is one: the same one twice mostly
@@ -71,10 +77,13 @@ function useEstimate(repoPath: string, agents: Agent[]): string | null {
 export function CompareArms({
   repoPath,
   start,
+  wanted,
   showsTools,
 }: {
   repoPath: string;
   start: Start;
+  /** The permission that is picked, which the main choice's can stand in for. */
+  wanted: Permission;
   /** The main choice's tools have a control below, with the note about them. */
   showsTools: boolean;
 }) {
@@ -144,14 +153,29 @@ export function CompareArms({
                   approvals: own.capabilities?.approvals ?? true,
                 })
               : undefined;
-          const notes = eachOnce([
-            ...(own && !looser && arm.permission
-              ? startNotes(own.capabilities, arm.permission)
-              : []),
-            ...(own
-              ? otherNotes(own.capabilities)
-              : otherNotes(start.capabilities, showsTools)),
-          ]);
+          const saidInForm = start.looser
+            ? []
+            : notesFor(start.capabilities, wanted);
+          /** The one this arm's stands in for, where it isn't its own. */
+          const asked = pickedArms[index - 1]?.permission ?? permission;
+          const lossNotes =
+            own &&
+            !looser &&
+            arm.permission &&
+            asked &&
+            asked !== arm.permission
+              ? notesFor(own.capabilities, asked)
+              : [];
+          const notes = own
+            ? eachOnce([
+                ...(!looser && arm.permission
+                  ? startNotes(own.capabilities, arm.permission)
+                  : []),
+                ...otherNotes(own.capabilities),
+              ]).filter((one) => !lossNotes.includes(one))
+            : otherNotes(start.capabilities, showsTools).filter(
+                (one) => !saidInForm.includes(one),
+              );
           return (
             <li
               key={index}
@@ -217,6 +241,24 @@ export function CompareArms({
                 <p className="basis-full pl-8 text-[11px] text-pretty text-muted-foreground">
                   {detail}
                 </p>
+              ) : null}
+              {/* There from the start, so that a screen reader says what comes into it. Empty
+                  it takes the gap beside it back, and wraps to no line of its own. */}
+              {index > 0 ? (
+                <div
+                  role="status"
+                  aria-atomic={false}
+                  className="flex basis-full flex-col gap-1.5 pl-8 empty:-ms-1.5 empty:basis-0 empty:pl-0"
+                >
+                  {lossNotes.map((note) => (
+                    <AgentNote
+                      key={note}
+                      agent={arm.agent}
+                      text={note}
+                      className="text-muted-foreground"
+                    />
+                  ))}
+                </div>
               ) : null}
               {notes.map((note) => (
                 <AgentNote

@@ -645,6 +645,9 @@ export type QueueOp =
 export interface ConfigureResult {
   now: string[];
   nextTurn: string[];
+  /** A change failed or was taken only in part, so nobody can say what the agent runs with,
+   *  between two turns too. Absent = no. */
+  unsure?: boolean;
 }
 
 export type SummaryEvent =

@@ -58,7 +58,7 @@ export function forModel(
     permissions: permissions.filter((one) => one !== "auto"),
     notes: [
       ...notes.filter(({ feature }) => feature !== "auto"),
-      { feature: "auto", text: "This model can't run at Auto." },
+      { feature: "auto", text: "Auto isn't offered for this model." },
     ],
   };
 }
@@ -125,21 +125,29 @@ export const looserText = ({ agent, wanted }: Looser): string =>
 export const pickText = (permission: Permission): string =>
   `Use ${quoted(permission)}`;
 
-/** What the move to Edit does to the session's permission, with the agent it has. */
+/** What the move to Edit does to the session's permission, with the agent it has. `reasons` =
+ *  what the agent says about the one that is lost: it can be that nobody knows yet whether it
+ *  is on offer, so nothing is claimed beside them. */
 export const moveLossOf = (
   agent: Agent,
   from: Permission,
   to: Permission,
+  reasons: string[],
 ): string =>
-  `At Edit, ${AGENT_LABEL[agent]} doesn't offer ${quoted(from)}. This session goes on at the stricter ${quoted(to)}.`;
+  reasons.length > 0
+    ? `${reasons.join(" ")} At Edit, this session goes on at the stricter ${quoted(to)}.`
+    : `At Edit, ${AGENT_LABEL[agent]} doesn't offer ${quoted(from)}. This session goes on at the stricter ${quoted(to)}.`;
 
 /** The same for a change to another agent. */
 export const lossOf = (
   agent: Agent,
   from: Permission,
   to: Permission,
+  reasons: string[],
 ): string =>
-  `${AGENT_LABEL[agent]} doesn't offer ${quoted(from)}. With it, this session goes on at the stricter ${quoted(to)}.`;
+  reasons.length > 0
+    ? `${reasons.join(" ")} With ${AGENT_LABEL[agent]}, this session goes on at the stricter ${quoted(to)}.`
+    : `${AGENT_LABEL[agent]} doesn't offer ${quoted(from)}. With it, this session goes on at the stricter ${quoted(to)}.`;
 
 /** What another agent starts to edit at, where that isn't on the page yet. */
 export const runsAtText = (agent: Agent, permission: Permission): string =>
@@ -358,6 +366,14 @@ export function otherNotes(
       .map(({ text }) => text),
   );
 }
+
+/** Without what the agent says about Research and Plan, which a start at Edit isn't. */
+export const aboutEditing = (capabilities: Capabilities): Capabilities => ({
+  ...capabilities,
+  notes: capabilities.notes.filter(
+    ({ feature }) => feature !== "research" && feature !== "plan",
+  ),
+});
 
 /** What changes no answer the user gives while the agent edits: what it reports, what it can't
  *  go back to, its other levels. The agent's own notes beside the box say it. */

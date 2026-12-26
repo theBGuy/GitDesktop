@@ -159,40 +159,91 @@ async fn a_failed_look_is_remembered_for_a_minute() {
     assert!(knows_auto("2.9.7"));
 }
 
-#[tokio::test]
-async fn a_connection_corrects_the_record() {
-    let version = "2.9.8";
-    auto_unread(version);
-    let own = |name: &str| json!([{ "value": name, "supportsAutoMode": true }]);
-    correct_auto(version, &Value::Null);
-    assert_eq!(told(version)[0], Auto::Unread, "no list says nothing");
-    correct_auto(version, &own("a"));
-    assert_eq!(told(version)[0], Auto::For(vec!["a".into()]));
-    correct_auto(version, &json!([]));
-    assert_eq!(told(version)[1], Auto::For(Vec::new()), "none has it");
-    auto_unread(version);
-    assert_eq!(
-        told(version)[1],
-        Auto::For(Vec::new()),
-        "a failure is no answer"
-    );
+fn list(names: &[&str]) -> Value {
+    let entry = |name: &&str| json!({ "value": name, "supportsAutoMode": true });
+    Value::from_iter(names.iter().map(entry))
+}
 
-    // It counts more than a look that began before it, and ends the wait for that one.
+fn of(names: &[&str]) -> Auto {
+    Auto::For(names.iter().map(|name| name.to_string()).collect())
+}
+
+/// What connections name is offered by the page alone where no look runs, until one has answered.
+#[tokio::test]
+async fn a_connections_list_is_no_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    let launch = |kind: &str| look_launch(kind, folder.path());
+
+    // First a connection, one without any model for Auto included, and then a look.
+    let version = "2.9.8";
+    add_auto(version, &Value::Null);
+    add_auto(version, &list(&[]));
+    assert_eq!(
+        told(version),
+        [Auto::Unread, Auto::Unasked],
+        "it named none"
+    );
+    add_auto(version, &list(&["b"]));
+    assert_eq!(told(version), [of(&["b"]), Auto::Unasked]);
+    assert!(!knows_auto(version), "a look still follows");
+    learn_auto(launch("cli"), version, HANG_GUARD, ()).await;
+    assert_eq!(asked(folder.path()).len(), 1);
+    let both = of(&["default", "b"]);
+    assert_eq!(told(version), [both.clone(), both]);
+    assert!(knows_auto(version));
+
+    // A look that failed, with and without a connection's names.
+    let version = "2.9.21";
+    learn_auto(launch("flag"), version, HANG_GUARD, ()).await;
+    assert_eq!(told(version), [Auto::Unread, Auto::Unasked]);
+    add_auto(version, &list(&["b"]));
+    assert_eq!(told(version), [of(&["b"]), Auto::Unasked]);
+    assert!(knows_auto(version), "a failure just now");
+    let Some(Look::Failed(at)) = look_at((2, 9, 21), Instant::now()) else {
+        panic!("still a failure")
+    };
+    let over = at + FAILURE_KEPT;
+    assert!(Running::begin((2, 9, 21), over).is_some(), "asked again");
+}
+
+#[tokio::test]
+async fn names_add_up() {
+    let version = "2.9.22";
+    let known = |names: &[&str]| assert_eq!(told(version)[0], of(names));
+    add_auto(version, &list(&["b", "a"]));
+    known(&["b", "a"]);
+    // A repository whose settings allow fewer, or that has another provider.
+    for fewer in [&[][..], &["a"]] {
+        add_auto(version, &list(fewer));
+        known(&["b", "a"]);
+    }
+    add_auto(version, &list(&["c", "a", "aa"]));
+    known(&["b", "a", "c", "aa"]);
+    auto_unread(version);
+    known(&["b", "a", "c", "aa"]);
+
+    // While a look runs, which goes on, and so does whoever waits for it.
     let folder = tempfile::tempdir().unwrap();
     let version = "2.9.9";
-    let (ended, keep) = (Arc::new(Mutex::new(None)), folder.path().to_path_buf());
-    let keep = Kept(keep, ended.clone());
-    learn_auto(
-        look_launch("slow", folder.path()),
-        version,
-        Duration::ZERO,
-        keep,
-    )
-    .await;
-    let waits = learn_auto(look_launch("slow", folder.path()), version, HANG_GUARD, ());
-    let corrects = async { correct_auto(version, &own("b")) };
-    tokio::join!(waits, corrects);
+    let launch = || look_launch("slow", folder.path());
+    learn_auto(launch(), version, Duration::ZERO, ()).await;
+    assert_eq!(told(version), [Auto::Asking, Auto::Unasked]);
+    let waits = learn_auto(launch(), version, HANG_GUARD, ());
+    let mut waits = std::pin::pin!(waits);
+    let soon = tokio::time::timeout(Duration::from_millis(50), &mut waits).await;
+    assert!(soon.is_err());
+    add_auto(version, &list(&["b"]));
+    assert_eq!(
+        told(version),
+        [Auto::Asking, Auto::Unasked],
+        "the look can bring more"
+    );
+    assert!(!knows_auto(version));
+    let soon = tokio::time::timeout(Duration::from_millis(50), &mut waits).await;
+    assert!(soon.is_err(), "it isn't what they wait for");
     std::fs::write(folder.path().join("go"), "").unwrap();
-    until("the look ends", || ended.lock().unwrap().is_some()).await;
-    assert_eq!(told(version)[0], Auto::For(vec!["b".into()]));
+    waits.await;
+    let both = of(&["default", "b"]);
+    assert_eq!(told(version), [both.clone(), both]);
+    assert_eq!(asked(folder.path()).len(), 1);
 }

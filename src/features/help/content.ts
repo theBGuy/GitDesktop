@@ -4898,8 +4898,8 @@ container, as a new session**, which opens the box for a new session with the pl
 **Use another agent** hands the plan to a different one.
 
 The level is in a menu under the message box of a session, so you can go from research
-to a plan to edits, or back, at any time. When the running turn can't take a change, the
-page says **from the next turn** beside it.
+to a plan to edits, or back, at any time. When a change has to wait, the page says **from
+the next turn** beside it.
 
 Research and Plan are held to reading by the agent's own rules. Codex and Antigravity
 can also read files outside the repository at these levels, and settings, rules, hooks
@@ -4922,8 +4922,8 @@ At Edit you choose the place:
   at a time can edit in a checkout.
 
 **Where it runs** is **This computer** or **Container**. On this computer, Codex works
-inside its own sandbox; the other agents' commands can reach outside the session's
-folder once they are allowed to run.
+inside its own sandbox, except at **Never asks**; the other agents' commands can reach
+outside the session's folder once they are allowed to run.
 
 **In a container.** With Docker or Podman, a session on any agent but Antigravity can
 edit inside a container that confines it and its commands. It needs a new worktree, not
@@ -4980,23 +4980,27 @@ CLI gives you the rest.
   has to leave it. Edits to files that can start programs, such as Git hooks and the
   agents' own settings, still ask, but commands can change some of them without asking.
   Codex asks only for those that were there when it started, and in your current checkout
-  only for those in \`.git\`, \`.codex\` and \`.agents\`. The end of the turn names the ones
-  that changed, except those you allowed, or says that GitDesktop couldn't check them.
+  only for those in \`.git\`, \`.codex\` and \`.agents\`. The end of the turn names the
+  ones that changed, except those you allowed, or says that GitDesktop couldn't check
+  them.
 - **Auto** lets the agent judge in your place. Claude offers it with the models that have
   it. It edits files in its folder freely, checks riskier steps itself and can still ask.
   Codex does what it does at **Accept edits**, and where it would ask you, its own
   reviewer answers instead. A request too long for the reviewer still comes to you. The
   conversation shows what the reviewer allowed or refused, and why. Your own settings for
-  the agent count too, and GitDesktop adds no question about files that can start
-  programs, such as Git hooks and the agents' own settings. The end of the turn names the
-  ones that changed, except those you allowed. With Codex, a change into or out of Auto
-  counts from the next turn. With Claude, a change to Auto can too, and the page says so.
+  the agent count too. With Claude, GitDesktop adds no question of its own about files
+  that can start programs, such as Git hooks and the agents' own settings. With Codex, its
+  reviewer answers about those it would ask you about at **Accept edits**. The end of the
+  turn names the ones that changed, except those you allowed, or says that GitDesktop
+  couldn't check them. With Codex, a change into or out of Auto counts from the next turn.
+  With Claude, a change to Auto can too, and the page says so.
 - **Never asks** lets it reach everything on this computer. In a container it is held to
   the container.
 
-What an agent can't hold to is said under the level, and GitDesktop never moves a
-session to a looser level by itself. The settings, rules and hooks from *Research, Plan
-and Edit* count here too.
+What an agent can't hold to is said in the same menu, under the level or, when it holds
+for several, under **About** and the agent's name, and GitDesktop never moves a session to
+a looser level by itself. The settings, rules and hooks from *Research, Plan and Edit*
+count here too.
 
 ## Answer the agent
 
