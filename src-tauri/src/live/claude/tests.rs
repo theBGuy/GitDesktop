@@ -18,10 +18,11 @@ use super::super::driver::{
 };
 use super::super::proposed::OnDisk;
 use super::super::redact::Secrets;
+use super::auto::Auto;
 use super::mapper::{native, reset_words_at, Mapped, Mapper, Setup};
 use super::process::Unanswered;
-use super::protocol::{self, changes, launch_args, supports_live, Start, Step};
-use super::{own_rules, preview, tools};
+use super::protocol::{self, changes, launch_args, supports_live, Start, Started, Step};
+use super::{own_rules, preview, tools, Asker};
 use crate::error::{AgentSessionRefusal, AppError};
 use crate::proc_tree::test_support::HANG_GUARD;
 
@@ -3519,8 +3520,10 @@ fn a_session_that_edits_is_told_which_files_to_ask_about() {
             let args = launch_args(&settings, Start::Resume("s1"), None, &ask).unwrap();
             let at = args.iter().position(|arg| arg == "--settings");
             let given = at.map(|at| serde_json::from_str::<Value>(&args[at + 1]).unwrap());
-            // At full access a rule would ask all the same.
-            let guards = access == Access::Edit && permission != Permission::Full;
+            // At Never asks a rule would ask all the same, and at Auto ahead of Claude's own
+            // check.
+            let levels = [Permission::AskAll, Permission::EditFreely];
+            let guards = access == Access::Edit && levels.contains(&permission);
             assert_eq!(
                 given,
                 guards.then(|| wanted.clone()),
@@ -3530,32 +3533,73 @@ fn a_session_that_edits_is_told_which_files_to_ask_about() {
     }
 }
 
-/// Rules given at the start hold for good, so a process that may go to full access gets them
-/// by a message.
+/// Rules given at the start hold for good, so a process started with them only moves between
+/// the levels they are for. Every other one gets them by a message.
 #[test]
-fn a_process_started_in_full_access_gets_its_rules_with_the_permission() {
+fn each_start_reaches_the_levels_it_can() {
     use Permission::{AskAll, Auto, EditFreely, Full};
     let ask = ["Edit(**/.husky)".to_string()];
-    let steps = |from, to, started_full| -> Vec<String> {
-        let (from, to) = (settings(Access::Edit, from), settings(Access::Edit, to));
-        let steps = changes(&from, &to, started_full, &ask).unwrap().unwrap();
+    let steps = |started, from, to| -> Option<Vec<String>> {
+        let at = |permission| settings(Access::Edit, permission);
+        let started = Started::with(&at(started));
+        let steps = changes(&at(from), &at(to), started, &ask).unwrap()?;
         let told = |step: &Step| match step {
             Step::AskAbout(rules) => format!("{} rules", rules.len()),
             Step::Permission(_, mode) => mode.to_string(),
             other => format!("{other:?}"),
         };
-        steps.iter().map(told).collect()
+        Some(steps.iter().map(told).collect())
     };
-    for (next, mode) in [
-        (AskAll, "default"),
-        (EditFreely, "acceptEdits"),
-        (Auto, "auto"),
-    ] {
-        assert_eq!(steps(Full, next, true), ["1 rules", mode]);
-        assert_eq!(steps(next, Full, true), ["bypassPermissions", "0 rules"]);
+    let between = [
+        (AskAll, EditFreely, "acceptEdits"),
+        (EditFreely, AskAll, "default"),
+    ];
+    for started in PERMISSIONS {
+        for (from, to, mode) in between {
+            assert_eq!(
+                steps(started, from, to),
+                Some(vec![mode.into()]),
+                "{started:?}"
+            );
+        }
     }
-    assert_eq!(steps(EditFreely, AskAll, true), ["default"]);
-    assert_eq!(steps(EditFreely, AskAll, false), ["default"], "it has them");
+    for started in [AskAll, EditFreely] {
+        for from in [AskAll, EditFreely] {
+            for to in [Auto, Full] {
+                assert_eq!(
+                    steps(started, from, to),
+                    None,
+                    "{started:?} {from:?} {to:?}"
+                );
+            }
+        }
+    }
+    for started in [Auto, Full] {
+        for (from, mode) in [(Auto, "auto"), (Full, "bypassPermissions")] {
+            if (started, from) == (Auto, Full) {
+                continue;
+            }
+            for (to, strict) in [(AskAll, "default"), (EditFreely, "acceptEdits")] {
+                let there = vec!["1 rules".to_string(), strict.into()];
+                assert_eq!(
+                    steps(started, from, to),
+                    Some(there),
+                    "{started:?} {from:?}"
+                );
+                let back = vec![mode.to_string(), "0 rules".into()];
+                assert_eq!(steps(started, to, from), Some(back), "{started:?} {to:?}");
+            }
+        }
+        for from in [AskAll, EditFreely, Auto] {
+            let is_offered = steps(started, from, Full).is_some();
+            assert_eq!(is_offered, started == Full, "{started:?} {from:?}");
+        }
+    }
+    assert_eq!(steps(Full, Full, Auto), Some(vec!["auto".into()]));
+    assert_eq!(
+        steps(Full, Auto, Full),
+        Some(vec!["bypassPermissions".into()])
+    );
     let sent = Step::AskAbout(ask.to_vec()).request();
     let settings = json!({ "permissions": { "ask": ask } });
     assert_eq!(
@@ -3678,7 +3722,7 @@ fn instructions_stay_off_a_command_line_that_cant_hold_them() {
 
 #[test]
 fn a_cli_of_unknown_version_promises_nothing() {
-    assert!(!preview(Agent::Claude, None, Access::Edit).live);
+    assert!(!preview(Agent::Claude, None, Access::Edit, Asker::Engine).live);
 }
 
 #[test]
@@ -3696,7 +3740,7 @@ fn versions_compare_by_number() {
     ] {
         assert_eq!(supports_live(version), live, "{version}");
         assert_eq!(
-            preview(Agent::Claude, Some(version), Access::Edit).live,
+            preview(Agent::Claude, Some(version), Access::Edit, Asker::Page).live,
             live,
             "{version}"
         );
@@ -3779,13 +3823,14 @@ async fn a_file_that_cant_be_read_stops_the_message() {
 fn a_change_reaches_a_running_process_where_it_can() {
     use Permission::{AskAll, Auto, EditFreely, Full};
     let from = settings(Access::Edit, EditFreely);
+    let started = Started::with(&from);
     let to = |change: fn(&mut TurnSettings)| {
         let mut next = from.clone();
         change(&mut next);
         next
     };
     let steps = |next: &TurnSettings| {
-        let steps = changes(&from, next, false, &[]).unwrap()?;
+        let steps = changes(&from, next, started, &[]).unwrap()?;
         Some(steps.iter().map(Step::request).collect::<Vec<_>>())
     };
     assert_eq!(steps(&from), Some(Vec::new()));
@@ -3794,6 +3839,7 @@ fn a_change_reaches_a_running_process_where_it_can() {
         to(|s| s.cwd = "/other".into()),
         to(|s| s.mcp = vec![server("linear")]),
         to(|s| s.permission = Full),
+        to(|s| s.permission = Auto),
         // A live change beside one that isn't sends nothing.
         to(|s| (s.model, s.access) = ("opus".into(), Access::Plan)),
     ] {
@@ -3804,10 +3850,6 @@ fn a_change_reaches_a_running_process_where_it_can() {
     assert_eq!(
         steps(&to(|s| s.permission = AskAll)),
         Some(vec![mode("default")])
-    );
-    assert_eq!(
-        steps(&to(|s| s.permission = Auto)),
-        Some(vec![mode("auto")])
     );
     assert_eq!(
         steps(&to(|s| s.model = "opus".into())),
@@ -3824,28 +3866,31 @@ fn a_change_reaches_a_running_process_where_it_can() {
         effort: "high".into(),
         ..from.clone()
     };
-    let back = changes(&named, &from, false, &[]).unwrap().unwrap();
+    let back = changes(&named, &from, started, &[]).unwrap().unwrap();
     let back: Vec<_> = back.iter().map(Step::request).collect();
     assert_eq!(back, [model("default"), effort(Value::Null)]);
 
-    // A process that was started in full access may go back to it.
+    // A process that was started at Never asks may go back to it.
     let full = settings(Access::Edit, Full);
-    assert_eq!(changes(&from, &full, true, &[]).unwrap().unwrap().len(), 2);
+    let back = changes(&from, &full, Started::with(&full), &[]).unwrap();
+    assert_eq!(back.unwrap().len(), 2);
     // A model switch can end auto mode, so it is set again.
     let auto = settings(Access::Edit, Auto);
     let next = TurnSettings {
         model: "opus".into(),
         ..auto.clone()
     };
-    assert_eq!(changes(&auto, &next, false, &[]).unwrap().unwrap().len(), 2);
+    let again = changes(&auto, &next, Started::with(&auto), &[]).unwrap();
+    assert_eq!(again.unwrap().len(), 2);
     // At plan access every permission is the same mode.
     let plan = settings(Access::Plan, AskAll);
     let next = settings(Access::Plan, Full);
-    assert_eq!(changes(&plan, &next, false, &[]).unwrap(), Some(Vec::new()));
+    let none = changes(&plan, &next, Started::with(&plan), &[]).unwrap();
+    assert_eq!(none, Some(Vec::new()));
     assert!(changes(
         &from,
         &settings(Access::Edit, Permission::Unknown),
-        false,
+        started,
         &[]
     )
     .is_err());
@@ -3880,20 +3925,84 @@ fn auto_is_offered_only_for_a_model_that_has_it() {
         ["", "default", "claude-opus-5-6", "haiku", "old", "unlisted"].map(takes),
         [true, true, true, false, false, false]
     );
-    assert!(!protocol::model_takes_auto(&Value::Null, ""));
-    let offered = |auto: Option<bool>| super::capabilities(Access::Edit, true, auto, false, false);
-    let has_auto = |auto| offered(auto).permissions.contains(&Permission::Auto);
+    assert!(takes(" claude-opus-5-6 "), "typed with spaces");
     assert_eq!(
-        [None, Some(false), Some(true)].map(has_auto),
-        [false, false, true]
+        protocol::auto_models(&models),
+        ["default", "claude-opus-5-6"]
     );
+    // A name under two entries counts as the first one says, for the list too.
+    let twice = json!([
+        { "value": "default", "resolvedModel": "a", "supportsAutoMode": false },
+        { "value": "a", "resolvedModel": "b", "supportsAutoMode": true },
+    ]);
+    assert_eq!(protocol::auto_models(&twice), ["b"]);
+    assert!(!protocol::model_takes_auto(&twice, "a"));
+    for none in [Value::Null, json!([])] {
+        assert_eq!(protocol::auto_models(&none), [] as [String; 0]);
+        assert!(!protocol::model_takes_auto(&none, ""));
+    }
+}
+
+#[test]
+fn what_is_known_about_auto_is_said_beside_the_levels() {
+    use Permission::{AskAll, Auto as AtAuto, EditFreely, Full};
+    let (three, four) = (
+        [AskAll, EditFreely, Full],
+        [AskAll, EditFreely, AtAuto, Full],
+    );
+    let name = || vec!["default".to_string()];
+    for (auto, permissions, models, pending, note) in [
+        (Auto::For(name()), &four[..], Some(name()), false, None),
+        (
+            Auto::For(Vec::new()),
+            &three[..],
+            None,
+            false,
+            Some("None of this Claude Code's models can run at Auto."),
+        ),
+        (
+            Auto::Unasked,
+            &four[..],
+            None,
+            false,
+            Some("GitDesktop doesn't know yet whether Claude can run at Auto here."),
+        ),
+        (
+            Auto::Asking,
+            &three[..],
+            None,
+            true,
+            Some("GitDesktop is still checking whether Claude can run at Auto here."),
+        ),
+        (
+            Auto::Unread,
+            &three[..],
+            None,
+            false,
+            Some("GitDesktop couldn't check whether Claude can run at Auto here."),
+        ),
+        (Auto::Moot, &three[..], None, false, None),
+    ] {
+        let can = super::capabilities(Access::Edit, true, auto.clone(), false, false);
+        assert_eq!(can.permissions, permissions, "{auto:?}");
+        assert_eq!(
+            (can.auto_models, can.auto_pending),
+            (models, pending),
+            "{auto:?}"
+        );
+        let told = can.notes.iter().find(|note| note.feature == "auto");
+        assert_eq!(told.map(|note| note.text.as_str()), note, "{auto:?}");
+    }
+    assert_eq!(Auto::of(&Value::Null), Auto::Unread, "no list is no answer");
+    assert_eq!(Auto::of(&json!([])), Auto::For(Vec::new()));
 }
 
 #[test]
 fn every_missing_feature_has_its_sentence() {
     for access in ACCESSES {
         for on_host in [true, false] {
-            let capabilities = super::capabilities(access, on_host, Some(false), true, true);
+            let capabilities =
+                super::capabilities(access, on_host, Auto::For(Vec::new()), true, true);
             let told = |feature: &str| {
                 capabilities
                     .notes
@@ -4088,7 +4197,8 @@ fn only_the_top_of_a_skill_counts() {
 fn own_rules_are_noted_where_a_command_could_skip_the_question() {
     let words = "Your Claude settings, rules or hooks can let some actions run without asking.";
     let noted = |access: Access, auto: bool, own_rules: bool| -> Vec<String> {
-        let capabilities = super::capabilities(access, true, Some(auto), own_rules, false);
+        let models = auto.then(|| "default".to_string()).into_iter().collect();
+        let capabilities = super::capabilities(access, true, Auto::For(models), own_rules, false);
         let notes = capabilities.notes.into_iter();
         let notes = notes.filter(|note| note.text == words);
         notes.map(|note| note.feature).collect()
@@ -4171,6 +4281,10 @@ fn handed_out_ids_come_back_with_or_without_their_turn() {
 const FAKE: &str = "GD_TEST_CLAUDE_FAKE";
 /// The file the stand-in's background command printed to, and the one it asks to read.
 const OUTPUT: &str = "GD_TEST_CLAUDE_OUTPUT";
+/// The version it names.
+const VERSION: &str = "GD_TEST_CLAUDE_VERSION";
+/// The folder where it leaves word of being asked and of its end, and waits for `go`.
+const LOOK: &str = "GD_TEST_CLAUDE_LOOK";
 
 /// A stand-in for the CLI: this binary, run again with Claude's flags behind a `--`. It
 /// answers every message with what it was given: its flags, the control requests it heard,
@@ -4209,6 +4323,7 @@ fn fake_cli() {
         }
         _ => {}
     }
+    let look = std::env::var_os(LOOK).map(PathBuf::from);
     let copying = args.iter().any(|arg| arg == "--fork-session");
     let id = match resumed.filter(|_| !copying) {
         Some(id) => id,
@@ -4306,23 +4421,39 @@ fn fake_cli() {
             );
         };
         heard.push(request.clone());
+        if let Some(look) = &look {
+            let told = json!({ "args": args, "cwd": std::env::current_dir().unwrap() });
+            let asked = look.join(format!("asked-{}", std::process::id()));
+            std::fs::write(asked, told.to_string()).unwrap();
+            while kind == "slow" && !look.join("go").exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         match request["subtype"].as_str().unwrap() {
             "initialize" if kind == "silent" => {}
             "initialize" if kind == "refuses" => refuse("Unsupported control request"),
             "initialize" => reply(json!({
-                "claude_code_version": if kind == "old" { "2.1.295" } else { "2.1.354" },
+                "claude_code_version": match kind.as_str() {
+                    "old" => "2.1.295".to_string(),
+                    _ => std::env::var(VERSION).unwrap_or("2.1.354".into()),
+                },
                 "current_permission_mode": match kind.as_str() {
                     "stubborn" => Some("default".to_string()),
                     _ => value("--permission-mode"),
                 },
-                "models": [{ "value": "default", "supportsAutoMode": true },
-                    { "value": "small", "supportsAutoMode": false }],
+                "models": match kind.as_str() {
+                    "unlisted" => Value::Null,
+                    _ => json!([{ "value": "default", "supportsAutoMode": true },
+                        { "value": "small", "supportsAutoMode": false }]),
+                },
             })),
             "set_model" if request["model"] == "none" => refuse("Model 'none' not found"),
+            "set_permission_mode" if kind == "mute" && request["mode"] == "acceptEdits" => {}
             "set_permission_mode"
-                if ["no-auto", "stuck"].contains(&kind.as_str()) && request["mode"] == "auto" =>
+                if ["no-edits", "stuck"].contains(&kind.as_str())
+                    && request["mode"] == "acceptEdits" =>
             {
-                refuse("Auto mode is unavailable")
+                refuse("This mode is unavailable")
             }
             "apply_flag_settings"
                 if kind == "stuck" && request["settings"]["permissions"]["ask"] == json!([]) =>
@@ -4346,6 +4477,20 @@ fn fake_cli() {
             _ => reply(json!({})),
         }
     }
+    if let Some(look) = look {
+        // Long enough to tell its input's end from its own.
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(look.join("ended"), "").unwrap();
+    }
+}
+
+/// Starts the stand-in as a look at the models would, with `folder` as its `LOOK`.
+pub(in crate::live) fn look_launch(kind: &str, folder: &Path) -> Launch {
+    let request = fake_request(kind, &fake_settings(Permission::AskAll), None);
+    let mut launch = request.launch;
+    let folder = folder.to_string_lossy().into_owned();
+    launch.env.push((LOOK.into(), folder));
+    launch
 }
 
 struct Fake {
@@ -4579,10 +4724,7 @@ async fn a_start_the_user_has_to_settle_is_an_error() {
         "Claude Code didn't start: This session was started with another account"
     );
     let error = open("stubborn", Permission::EditFreely).await;
-    assert!(
-        error.to_string().contains("the Edit freely permission"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("at “Accept edits”"), "{error}");
     let AppError::AgentSession { code, .. } = error else {
         panic!("{error:?}")
     };
@@ -4596,10 +4738,10 @@ async fn settings_reach_the_running_process() {
     next.model = "small".into();
     next.effort = "high".into();
     assert_eq!(fake.claude.configure(&next).await.unwrap(), Applied::Now);
-    let DriverEvent::Capabilities { capabilities } = fake.next().await else {
-        panic!("the small model has no auto")
-    };
-    assert!(!capabilities.permissions.contains(&Permission::Auto));
+    // What it can do is said once, for all its models.
+    assert!(fake.events.try_recv().is_err());
+    let models = fake.capabilities.auto_models.as_deref().unwrap();
+    assert_eq!(models, ["default"]);
 
     let auto = TurnSettings {
         permission: Permission::Auto,
@@ -4651,7 +4793,7 @@ async fn a_permission_the_cli_answers_differently_stops_the_turn() {
     let mut fake = Fake::open("loose", Permission::EditFreely, None).await;
     fake.settings.permission = Permission::AskAll;
     let error = fake.turn("Hello", None).await.unwrap_err();
-    assert!(error.to_string().contains("Ask for everything"), "{error}");
+    assert!(error.to_string().contains("at “Manual”"), "{error}");
 }
 
 /// The rules go out ahead of the permission they are for, so a refusal leaves them there.
@@ -4661,10 +4803,10 @@ async fn a_refused_permission_takes_its_rules_back() {
         permission,
         ..settings.clone()
     };
-    let mut fake = Fake::open("no-auto", Permission::Full, None).await;
-    let auto = with(&fake.settings, Permission::Auto);
-    let refused = fake.claude.configure(&auto).await.unwrap_err();
-    let words = "Claude Code can't run this session with the Auto permission.";
+    let mut fake = Fake::open("no-edits", Permission::Full, None).await;
+    let freely = with(&fake.settings, Permission::EditFreely);
+    let refused = fake.claude.configure(&freely).await.unwrap_err();
+    let words = "Claude Code can't run this session at “Accept edits”.";
     assert_eq!(refused.to_string(), words);
     let full = fake.settings.clone();
     assert_eq!(fake.claude.configure(&full).await.unwrap(), Applied::Now);
@@ -4680,13 +4822,13 @@ async fn a_refused_permission_takes_its_rules_back() {
             _ => heard["mode"].as_str().unwrap().to_string(),
         })
         .collect();
-    assert_eq!(heard, ["rules", "auto", "no rules"]);
+    assert_eq!(heard, ["rules", "acceptEdits", "no rules"]);
 
     // One that keeps them all the same is replaced, whatever is wanted next.
-    for next in [Permission::Full, Permission::Auto] {
+    for next in [Permission::Full, Permission::EditFreely] {
         let mut stuck = Fake::open("stuck", Permission::Full, None).await;
-        let auto = with(&stuck.settings, Permission::Auto);
-        let refused = stuck.claude.configure(&auto).await.unwrap_err();
+        let freely = with(&stuck.settings, Permission::EditFreely);
+        let refused = stuck.claude.configure(&freely).await.unwrap_err();
         assert_eq!(refused.to_string(), words);
         let next = with(&stuck.settings, next);
         assert_eq!(
@@ -4695,8 +4837,8 @@ async fn a_refused_permission_takes_its_rules_back() {
         );
     }
     let mut stuck = Fake::open("stuck", Permission::Full, None).await;
-    let freely = with(&stuck.settings, Permission::EditFreely);
-    let configured = stuck.claude.configure(&freely).await;
+    let manual = with(&stuck.settings, Permission::AskAll);
+    let configured = stuck.claude.configure(&manual).await;
     assert_eq!(configured.unwrap(), Applied::Now);
     let full = stuck.settings.clone();
     let configured = stuck.claude.configure(&full).await;
@@ -4705,6 +4847,102 @@ async fn a_refused_permission_takes_its_rules_back() {
         Applied::Reopen,
         "full, and still asking"
     );
+}
+
+/// The process may have taken it all the same, so the page's level needs a new one.
+#[tokio::test]
+async fn a_permission_without_an_answer_is_not_forgotten() {
+    let mut fake = Fake::open("mute", Permission::AskAll, None).await;
+    let manual = fake.settings.clone();
+    let freely = TurnSettings {
+        permission: Permission::EditFreely,
+        ..manual.clone()
+    };
+    let Connection::Claude(claude) = &mut fake.claude else {
+        panic!("it is Claude's")
+    };
+    let live = claude.live().unwrap();
+    let limit = Duration::from_millis(300);
+    let error = live.configure(&freely, limit).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Claude Code didn't change the permission: Claude Code didn't answer."
+    );
+    let back = live.configure(&manual, HANG_GUARD).await.unwrap();
+    assert_eq!(back, Applied::Reopen);
+}
+
+/// A level that never had our rules gets them by a message, and they go again with it.
+#[tokio::test]
+async fn auto_is_reached_without_our_rules() {
+    let at = |fake: &Fake, permission| TurnSettings {
+        permission,
+        ..fake.settings.clone()
+    };
+    let mut fake = Fake::open("cli", Permission::EditFreely, None).await;
+    let auto = at(&fake, Permission::Auto);
+    let configured = fake.claude.configure(&auto).await.unwrap();
+    assert_eq!(configured, Applied::Reopen, "it was started with them");
+
+    let mut fake = Fake::open("cli", Permission::Auto, None).await;
+    for next in [Permission::EditFreely, Permission::Auto] {
+        let next = at(&fake, next);
+        assert_eq!(fake.claude.configure(&next).await.unwrap(), Applied::Now);
+    }
+    let given = fake.ask("Hello").await;
+    let args = given["args"].as_array().unwrap();
+    assert!(!args.contains(&json!("--settings")), "{args:?}");
+    let heard = given["heard"].as_array().unwrap().iter().skip(1);
+    let heard: Vec<_> = heard
+        .map(|heard| match &heard["settings"]["permissions"]["ask"] {
+            Value::Array(rules) => (!rules.is_empty()).to_string(),
+            _ => heard["mode"].as_str().unwrap().to_string(),
+        })
+        .collect();
+    assert_eq!(heard, ["true", "acceptEdits", "auto", "false"]);
+
+    // A copy starts at the level in force, so it is bound as a new process is.
+    let mut fake = Fake::open("cli", Permission::Auto, Some("s1")).await;
+    let freely = at(&fake, Permission::EditFreely);
+    fake.claude.configure(&freely).await.unwrap();
+    assert!(fake.claude.rewind(Some("m3")).await.unwrap());
+    let auto = at(&fake, Permission::Auto);
+    let configured = fake.claude.configure(&auto).await.unwrap();
+    assert_eq!(configured, Applied::Reopen);
+}
+
+#[tokio::test]
+async fn an_open_at_auto_needs_a_model_that_has_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let open = |model: &str| {
+        let settings = TurnSettings {
+            model: model.into(),
+            ..fake_settings(Permission::Auto)
+        };
+        let mut request = fake_request("cli", &settings, None);
+        request.launch = Launch {
+            cwd: settings.cwd,
+            ..look_launch("cli", folder.path())
+        };
+        request.launch.env.push((VERSION.into(), "2.9.20".into()));
+        Connection::open(request, DriverSink::channel().0)
+    };
+    let error = open("small").await.err().expect("it has no Auto");
+    assert_eq!(
+        error.to_string(),
+        "Claude Code can't run this session at “Auto”."
+    );
+    let AppError::AgentSession { code, .. } = error else {
+        panic!("{error:?}")
+    };
+    assert_eq!(code, AgentSessionRefusal::PermissionNotOffered);
+    assert!(folder.path().join("ended").exists(), "its process is gone");
+    // What it said still counts for every other model.
+    let known = Auto::known_to(Asker::Page, "2.9.20");
+    assert_eq!(known, Auto::For(vec!["default".into()]));
+    assert!(open("unlisted").await.is_err());
+    let (_, capabilities) = open("").await.unwrap();
+    assert!(capabilities.permissions.contains(&Permission::Auto));
 }
 
 #[tokio::test]
@@ -4731,25 +4969,14 @@ async fn a_session_that_edits_opens_with_the_rules_of_its_folder() {
         assert!(rules.contains(&json!("Edit(**/.husky/**)")), "{rules:?}");
         assert_eq!(rules.contains(&json!(EVERY_FILE)), broken, "{rules:?}");
 
-        let levels = |capabilities: &super::Capabilities| -> Vec<String> {
-            let notes = capabilities.notes.iter().filter(|note| note.text == told);
-            notes.map(|note| note.feature.clone()).collect()
-        };
-        let all: &[&str] = if broken { &["editFreely", "auto"] } else { &[] };
-        assert_eq!(levels(&fake.capabilities), all);
-        // Another model makes a new list of what it can do.
-        let small = TurnSettings {
-            model: "small".into(),
-            ..settings
-        };
-        fake.claude.configure(&small).await.unwrap();
-        let mut events = std::iter::from_fn(|| fake.events.try_recv().ok());
-        let now = events.find_map(|event| match event {
-            DriverEvent::Capabilities { capabilities } => Some(capabilities),
-            _ => None,
-        });
-        let without_auto = &all[..all.len().min(1)];
-        assert_eq!(levels(&now.expect("a new list")), without_auto);
+        // Not at Auto, where these rules aren't.
+        let notes = fake.capabilities.notes.iter();
+        let levels: Vec<_> = notes
+            .filter(|note| note.text == told)
+            .map(|note| note.feature.as_str())
+            .collect();
+        let expected: &[&str] = if broken { &["editFreely"] } else { &[] };
+        assert_eq!(levels, expected);
     }
 }
 
@@ -5092,17 +5319,7 @@ async fn a_session_says_when_own_rules_can_skip_a_question() {
         let mut notes = fake.capabilities.notes.iter();
         notes.any(|note| ["askAll", "plan"].contains(&note.feature.as_str()))
     };
-    let mut fake = open(Access::Edit, "user").await;
-    assert!(noted(&fake));
-    // A change of model says all of it again.
-    let mut next = fake.settings.clone();
-    next.model = "small".into();
-    fake.claude.configure(&next).await.unwrap();
-    let DriverEvent::Capabilities { capabilities } = fake.next().await else {
-        panic!("the small model has no auto")
-    };
-    fake.capabilities = capabilities;
-    assert!(noted(&fake));
+    assert!(noted(&open(Access::Edit, "user").await));
     assert!(!noted(&open(Access::Edit, "nobody").await));
     assert!(noted(&open(Access::Plan, "user").await));
     assert!(!noted(&open(Access::Plan, "nobody").await));

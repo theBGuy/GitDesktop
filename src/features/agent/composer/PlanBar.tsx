@@ -20,6 +20,7 @@ import {
   newestCommitOf,
   PERMISSION_LABEL,
 } from "@/features/agent/words/copy";
+import { checkoutWarning } from "@/features/agent/words/timeline";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { useSettings } from "@/lib/settings/queries";
 import { useAgentCheck } from "./AgentCheck";
@@ -29,38 +30,43 @@ import { useCanContain } from "./isolation";
 import { detailOf } from "./Permission";
 import { say } from "./pending";
 import { AGENTS } from "./start-choices";
+import { lastUsed } from "./state";
 import type { Level } from "./use-level";
 import type { MoveTo } from "./use-send";
 
 const BRANCHES_HOLD = "Your branches are still loading.";
 
-/** One place to edit in, with the reason under its name while it is held. */
+/** One place to edit in. Under its name stands the reason while it is held, else what to know
+ *  before it is picked. */
 function PlaceItem({
   name,
   hold = null,
+  warning = null,
   onPick,
 }: {
   name: string;
   hold?: string | null;
+  warning?: string | null;
   onPick: () => void;
 }) {
-  const whyId = useId();
+  const lineId = useId();
+  const line = hold ?? warning;
   return (
     <DropdownMenuItem
       aria-label={name}
-      aria-describedby={hold ? whyId : undefined}
+      aria-describedby={line ? lineId : undefined}
       disabled={hold !== null}
       className={MENU_HELD_ROW_CLASS}
       onClick={onPick}
     >
       <span className="flex min-w-0 flex-col gap-0.5">
         {name}
-        {hold ? (
+        {line ? (
           <span
-            id={whyId}
+            id={lineId}
             className="text-[11px] leading-4 text-pretty opacity-80"
           >
-            {hold}
+            {line}
           </span>
         ) : null}
       </span>
@@ -140,6 +146,11 @@ export function PlanBar({
         : `Start editing with ${name}`,
     unchanged: "nothing was sent",
     shown: move?.permission ?? null,
+    // Once the session has moved, it gets the model this agent last had here.
+    modelFor: (one) => {
+      const session = useAgentStore.getState().open[id];
+      return (session && lastUsed(session, one)?.model) ?? "";
+    },
     refusal: (capabilities, one) =>
       attachedHold(draftAt()?.attachments ?? [], capabilities, one),
     // What was typed since isn't what the press was about.
@@ -196,8 +207,13 @@ export function PlanBar({
           )}
           {move ? (
             <p className="mt-1 text-[11px] text-pretty">
-              Permission: {PERMISSION_LABEL[move.permission].long}.{" "}
-              {detailOf(move.permission, isolation)}
+              Permission: {PERMISSION_LABEL[move.permission]}.{" "}
+              {detailOf(move.permission, {
+                isolation,
+                agent,
+                workspace: own.mode,
+                approvals: move.approvals,
+              })}
             </p>
           ) : null}
           {note ? (
@@ -271,6 +287,7 @@ export function PlanBar({
                 <PlaceItem
                   name="In my current checkout"
                   hold={placeHold({ mode: "checkout" })}
+                  warning={move && checkoutWarning(agent, move.permission)}
                   onPick={() => go({ mode: "checkout" })}
                 />
                 {canContain ? (

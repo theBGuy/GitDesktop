@@ -29,7 +29,7 @@ const ITEM_TYPES: [&str; 19] = [
 ];
 
 /// The methods of its `ServerNotification` that do something here.
-const ACTING: [&str; 17] = [
+const ACTING: [&str; 21] = [
     "turn/started",
     "turn/completed",
     "item/started",
@@ -47,10 +47,14 @@ const ACTING: [&str; 17] = [
     "model/rerouted",
     "mcpServer/startupStatus/updated",
     "warning",
+    "thread/settings/updated",
+    "item/autoApprovalReview/started",
+    "item/autoApprovalReview/completed",
+    "guardianWarning",
 ];
 
 /// The rest of them. A method in neither list is new, and needs a decision.
-const IGNORED: [&str; 73] = [
+const IGNORED: [&str; 69] = [
     "thread/status/changed",
     "thread/readState/changed",
     "thread/archived",
@@ -70,13 +74,10 @@ const IGNORED: [&str; 73] = [
     "thread/project/updated",
     "thread/environment/connected",
     "thread/environment/disconnected",
-    "thread/settings/updated",
     "thread/sample/textDelta",
     "hook/started",
     "hook/completed",
     "turn/diff/updated",
-    "item/autoApprovalReview/started",
-    "item/autoApprovalReview/completed",
     "autoApprovalReview/strictReviewRequired",
     "rawResponseItem/completed",
     "rawResponse/completed",
@@ -105,7 +106,6 @@ const IGNORED: [&str; 73] = [
     "modelProvider/authRecoveryCompleted",
     "turn/moderationMetadata",
     "model/safetyBuffering/updated",
-    "guardianWarning",
     "deprecationNotice",
     "configWarning",
     "fuzzyFileSearch/sessionUpdated",

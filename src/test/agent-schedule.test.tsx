@@ -521,7 +521,10 @@ describe("the form", () => {
   });
 
   describe("“Never asks”", () => {
-    const [NEVER, ASKS] = ["Permission: Never asks", "Permission: Asks to go"];
+    const [NEVER, ASKS] = [
+      "Permission: Never asks",
+      "Permission: Accept edits",
+    ];
     it.each<[Permission, boolean]>([
       ["full", false],
       ["askAll", true],
@@ -542,7 +545,7 @@ describe("the form", () => {
       fill("Time", "10:00");
       expect(button(NEVER)).toBeVisible();
       await pickWhen(user, "Now");
-      expect(button(new RegExp(`^${ASKS}`))).toBeVisible();
+      expect(button(ASKS)).toBeVisible();
     });
 
     it("isn't left for the next session once the schedule is made", async () => {

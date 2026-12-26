@@ -1132,7 +1132,7 @@ export const capabilities: Capability[] = [
     group: "AI · agents & sessions",
     ai: true,
     label:
-      "Four permission levels, from asking before every change to never asking (which ones depends on the agent)",
+      "Four permission levels: Manual, Accept edits, Auto and Never asks (which ones depends on the agent)",
   },
   {
     group: "AI · agents & sessions",

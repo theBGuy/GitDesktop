@@ -43,8 +43,10 @@ import {
 } from "@/features/agent/words/time";
 import {
   choicesHelp,
+  isWarning,
   toolWords,
   turnFooter,
+  turnSaid,
 } from "@/features/agent/words/timeline";
 import {
   asking,
@@ -662,6 +664,31 @@ describe("other words", () => {
     expect(turnFooter({ access: "edit" })).toBe("");
   });
 
+  it("warns of a step Codex's reviewer kept from running, and of no other", () => {
+    const codes = [
+      "reviewing",
+      "reviewAllowed",
+      "reviewRefused",
+      "reviewUndecided",
+      "reviewWarning",
+    ];
+    expect(codes.filter(isWarning)).toEqual([
+      "reviewRefused",
+      "reviewUndecided",
+    ]);
+    const items = codes.flatMap((code) =>
+      ["a", "b"].map((id) => ({
+        type: "note" as const,
+        id: `${code}-${id}`,
+        code,
+        text: "Long.",
+      })),
+    );
+    expect(turnSaid({ access: "edit", outcome: "done", items })).toBe(
+      "Done. Codex's reviewer refused a step. Codex's reviewer didn't decide about a step.",
+    );
+  });
+
   it("promises nothing about files or branches where nothing is asked", () => {
     for (const workspace of ["worktree", "checkout", "none"] as const)
       expect(choicesHelp("edit", workspace, "full")).toBe(
@@ -671,7 +698,7 @@ describe("other words", () => {
 
   it("says what the picks mean, in the approved words", () => {
     expect(choicesHelp("edit", "worktree", "editFreely")).toBe(
-      "Edit works on its own branch, so your files stay as they are. It changes files there freely and asks before it goes further.",
+      "Edit works on its own branch, so your files stay as they are. Edits files in its folder freely. Asks before commands and anything beyond.",
     );
   });
 });

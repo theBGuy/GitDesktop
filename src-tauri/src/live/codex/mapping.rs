@@ -1,7 +1,7 @@
 //! One message from Codex to the events it means. Pure: it holds what the conversation is
 //! doing and never waits, reads or writes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -17,7 +17,8 @@ use super::super::redact::{redact, Part, Secrets};
 use super::approvals::{self, cut, message_question, Around, Open, Refusal, Verdict};
 use super::items::{self, ToolItem};
 use super::meter::Meter;
-use super::settings::Servers;
+use super::reviews;
+use super::settings::{Contradiction, Policy, Servers};
 use crate::error::AppResult;
 
 /// How much of one command's output is kept: its start and its end.
@@ -53,6 +54,8 @@ struct Running {
     item: ToolItem,
     /// Output the command has streamed so far.
     output: ToolOutput,
+    /// Its review got no answer in time, so it doesn't run.
+    timed_out: bool,
 }
 
 struct Subagent {
@@ -105,6 +108,11 @@ pub(super) struct Mapper {
     pub folder: String,
     access: Access,
     permission: Permission,
+    /// The policy that went out last.
+    pub sent: Option<Policy>,
+    contradiction: Option<Contradiction>,
+    /// What Codex said of a review just before its end repeats it, by thread; "" is ours.
+    warnings: BTreeMap<String, String>,
     sandbox_broken: bool,
     /// The user knows about the sandbox.
     told_of_sandbox: bool,
@@ -151,6 +159,9 @@ impl Mapper {
             folder: String::new(),
             access,
             permission,
+            sent: None,
+            contradiction: None,
+            warnings: BTreeMap::new(),
             sandbox_broken: false,
             told_of_sandbox: false,
             said: HashSet::new(),
@@ -171,6 +182,17 @@ impl Mapper {
 
     pub fn running_turn(&self) -> Option<&str> {
         self.turn.as_ref().map(|turn| turn.id.as_str())
+    }
+
+    /// Set once Codex says that it doesn't hold to the policy sent. Nothing it sends counts from
+    /// then on.
+    pub fn contradiction(&self) -> Option<Contradiction> {
+        self.contradiction
+    }
+
+    /// The reply that opened the thread says so.
+    pub fn contradicted(&mut self, contradiction: Contradiction) {
+        self.contradiction = Some(contradiction);
     }
 
     /// Call before `turn/start` is sent, then `accepted` or `refused` once it is answered, or
@@ -295,17 +317,47 @@ impl Mapper {
     /// Takes a notification or a server request. A reply to one of our own requests is the
     /// transport's.
     pub fn handle(&mut self, message: Value) {
-        if self.starting && self.is_for_an_unknown_turn(&message) {
+        if self.contradiction.is_some() {
+            return;
+        }
+        if let Err(contradiction) = self.check_policy(&message) {
+            // Also ahead of the answer to `turn/start`: the turn may run already.
+            self.apply(&message);
+            self.contradiction = Some(contradiction);
+            let error = json!({ "message": contradiction.sentence() });
+            self.finish(&json!({ "status": "failed", "error": error }));
+        } else if self.starting && self.is_for_an_unknown_turn(&message) {
             self.held.push(message);
         } else {
             self.apply(&message);
         }
     }
 
+    fn check_policy(&self, message: &Value) -> Result<(), Contradiction> {
+        let params = &message["params"];
+        let Some(sent) = self.sent.as_ref().filter(|_| message.get("id").is_none()) else {
+            return Ok(());
+        };
+        let owner = self.owner(params);
+        if owner == Owner::Other {
+            return Ok(());
+        }
+        match message["method"].as_str() {
+            Some("thread/settings/updated") => {
+                sent.check_settings(&params["threadSettings"], owner == Owner::Ours)
+            }
+            Some(REVIEW_STARTED | REVIEW_COMPLETED) => sent.check_review(),
+            _ => Ok(()),
+        }
+    }
+
     fn is_for_an_unknown_turn(&self, message: &Value) -> bool {
         let params = &message["params"];
         let Some(turn) = turn_of(params) else {
-            return false;
+            // It names no turn, and stays ahead of the review it is about.
+            return message["method"] == REVIEW_WARNING
+                && !self.held.is_empty()
+                && self.owner(params) == Owner::Ours;
         };
         self.owner(params) == Owner::Ours
             && self.running_turn() != Some(turn)
@@ -368,6 +420,7 @@ impl Mapper {
             // It ends no turn of ours, and it is the only sign that a subagent nobody waits
             // for is done.
             ("turn/completed", _) => {
+                self.put_out_warning(thread);
                 self.finished.insert(turn.to_string());
                 self.settle_tools(turn, ToolStatus::Stopped);
                 self.requests_gone(turn);
@@ -388,6 +441,9 @@ impl Mapper {
             }
             ("item/commandExecution/outputDelta", _) => self.output(params, turn),
             ("item/fileChange/patchUpdated", _) => self.patch(params, turn),
+            (REVIEW_STARTED, _) => self.review(params, false),
+            (REVIEW_COMPLETED, _) => self.review(params, true),
+            (REVIEW_WARNING, _) => self.review_warning(params),
             (_, Owner::Child) => {}
             ("item/agentMessage/delta", _) => {
                 let id = format!("{turn}/{}", word(params, "itemId"));
@@ -475,6 +531,100 @@ impl Mapper {
         }
     }
 
+    // ------------------------------------------------------------- reviews
+
+    /// The thread of `params` as `warnings` names it.
+    fn reviewed_thread<'a>(&self, params: &'a Value) -> &'a str {
+        match self.owner(params) {
+            Owner::Ours => "",
+            _ => word(params, "threadId"),
+        }
+    }
+
+    /// Codex says it just before the end of the review it is about, which then repeats it. What
+    /// no review repeats is news.
+    fn review_warning(&mut self, params: &Value) {
+        let thread = self.reviewed_thread(params);
+        self.put_out_warning(thread);
+        let text = word(params, "message");
+        if text.trim().is_empty() {
+            return;
+        }
+        let runs = match self.subagents.get(thread) {
+            Some(subagent) => {
+                let turn = subagent.turn.as_ref();
+                turn.is_some_and(|turn| !self.finished.contains(turn))
+            }
+            None => self.turn.is_some(),
+        };
+        self.warnings.insert(thread.to_string(), text.to_string());
+        if !runs {
+            self.put_out_warning(thread);
+        }
+    }
+
+    fn put_out_warning(&mut self, thread: &str) {
+        if let Some(text) = self.warnings.remove(thread) {
+            self.say("reviewWarning", reviews::warning(&text, &self.secrets));
+        }
+    }
+
+    fn review(&mut self, params: &Value, done: bool) {
+        let turn = self.asking_turn(params);
+        let id = word(params, "reviewId");
+        // With its turn over, it would go under the next one.
+        if id.is_empty() || self.finished.contains(&turn) {
+            return;
+        }
+        let review = &params["review"];
+        // Codex cancels it with the turn, so nobody failed to decide. A held warning still goes
+        // out at the turn's end.
+        if done && review["status"] == "aborted" && self.user_stopped(params, &turn) {
+            return;
+        }
+        let thread = self.reviewed_thread(params);
+        let warning = match done {
+            true => self.warnings.remove(thread),
+            false => None,
+        };
+        let is_known = reviews::is_known_end(review);
+        if let Some(warning) = warning.as_ref().filter(|_| is_known) {
+            let reason = reviews::reason(review);
+            if !reason.is_some_and(|reason| warning.contains(reason)) {
+                self.say("reviewWarning", reviews::warning(warning, &self.secrets));
+            }
+        }
+        let row = format!("{turn}/{}", word(params, "targetItemId"));
+        let row = self.running.get_mut(&row);
+        let action = &params["action"];
+        let timed_out = done && action["type"] == "command" && review["status"] == "timedOut";
+        let row = row.map(|running| {
+            running.timed_out |= timed_out;
+            running.item.command_line.as_deref().unwrap_or_default()
+        });
+        let step = reviews::step(action, row, &self.servers, &self.secrets);
+        let (code, text) = reviews::note(review, done, &step, warning.as_deref(), &self.secrets);
+        // An item of its own id, so that the end takes the place of the start.
+        self.events.push(DriverEvent::Item {
+            item: Item::Note {
+                id: format!("{turn}/review-{id}"),
+                code: code.into(),
+                text,
+            },
+        });
+    }
+
+    /// Whether the user stopped `turn`, which `params` is about.
+    fn user_stopped(&self, params: &Value, turn: &str) -> bool {
+        match self.owner(params) {
+            Owner::Ours => {
+                let running = self.turn.as_ref();
+                running.is_some_and(|running| running.interrupted && running.id == turn)
+            }
+            _ => self.stopped,
+        }
+    }
+
     // ------------------------------------------------------------- turns
 
     fn turn_started(&mut self, turn: &str) {
@@ -520,6 +670,10 @@ impl Mapper {
     /// how it ended.
     fn finish(&mut self, ended: &Value) {
         let Some(turn) = self.turn.take() else { return };
+        // A subagent's too: what comes after the turn's end is shown nowhere.
+        for thread in self.warnings.keys().cloned().collect::<Vec<_>>() {
+            self.put_out_warning(&thread);
+        }
         self.finished.insert(turn.id.clone());
         let failure = failure(&ended["error"]).or(turn.error);
         let (outcome, error) = match ended["status"].as_str() {
@@ -778,6 +932,7 @@ impl Mapper {
                         text: String::new(),
                         dropped_bytes: 0,
                     },
+                    timed_out: false,
                 },
             );
         } else {
@@ -786,6 +941,12 @@ impl Mapper {
                 .turn
                 .as_ref()
                 .is_some_and(|turn| turn.interrupted && turn.id == place.turn);
+            // Codex says that it failed, which reads as if it had run.
+            let never_ran = running.as_ref().is_some_and(|running| running.timed_out)
+                && !self.finished.contains(place.turn);
+            if never_ran && tool.status == ToolStatus::Failed {
+                tool.status = ToolStatus::Declined;
+            }
             // Codex declines what waits for an answer when the turn is interrupted; the user
             // didn't.
             if stopping && tool.status == ToolStatus::Declined {
@@ -813,7 +974,11 @@ impl Mapper {
         self.sandbox_broken = true;
         if self.access == Access::Edit {
             // Ahead of the requests it explains.
-            self.tell_of_sandbox("Codex's sandbox can't start a shell on this PC, so Codex asks to run commands outside it. These requests don't mean it is doing more than before.");
+            self.tell_of_sandbox(if self.permission == Permission::Auto {
+                "Codex's sandbox can't start a shell on this PC, so Codex's reviewer decides about each command outside it."
+            } else {
+                "Codex's sandbox can't start a shell on this PC, so Codex asks to run commands outside it. These requests don't mean it is doing more than before."
+            });
         } else if let Some(turn) = &mut self.turn {
             // Another shell may still work, so the turn's end decides.
             turn.lacked_shell = true;
@@ -1076,6 +1241,10 @@ impl Mapper {
         }
     }
 }
+
+const REVIEW_STARTED: &str = "item/autoApprovalReview/started";
+const REVIEW_COMPLETED: &str = "item/autoApprovalReview/completed";
+const REVIEW_WARNING: &str = "guardianWarning";
 
 /// Where an item belongs.
 struct Place<'a> {

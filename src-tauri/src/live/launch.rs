@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::Deserialize;
 use tauri::{AppHandle, Manager};
 
+use super::claude::Asker;
 use super::contract::{Access, Agent, Capabilities, Conversation, Isolation, SessionRecord};
 use super::driver::{DriverKind, Launch, ResolvedMcp, TurnSettings};
 use super::{acp, claude, codex, one_shot, opencode};
@@ -722,16 +723,17 @@ fn unquoted(folder: &str) -> String {
     folder.replace('"', "")
 }
 
-/// `…\Microsoft\WindowsApps`, in any letter case.
+/// `…\Microsoft\WindowsApps` or `…\Program Files\WindowsApps`, in any letter case, or a folder
+/// below one: a shell from the Store puts its own there first.
 fn is_store_folder(folder: &str) -> bool {
     let folder = unquoted(folder);
-    let mut parts = folder.trim_end_matches(['\\', '/']).rsplit(['\\', '/']);
-    parts
-        .next()
-        .is_some_and(|name| name.eq_ignore_ascii_case("WindowsApps"))
-        && parts
-            .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case("Microsoft"))
+    let parts: Vec<&str> = folder.split(['\\', '/']).collect();
+    parts.windows(2).any(|two| {
+        two[1].eq_ignore_ascii_case("WindowsApps")
+            && ["Microsoft", "Program Files"]
+                .iter()
+                .any(|parent| two[0].eq_ignore_ascii_case(parent))
+    })
 }
 
 /// The longest setting a `.cmd` shim is given: `cmd.exe` ends a line at 8,191 characters and
@@ -1016,9 +1018,28 @@ async fn ask_version(kind: AgentKind, program: &Path) -> AppResult<String> {
     }
 }
 
-/// What the agent could do in such a session. It may start `<cli> --version`, so ask only once
-/// the page that shows it is on screen.
+/// What the agent could do in such a session, for the engine. It may start `<cli> --version`,
+/// and Claude once more for its models.
 pub(crate) async fn preview(
+    agent: Agent,
+    isolation: Isolation,
+    access: Access,
+) -> AppResult<Capabilities> {
+    preview_for(Asker::Engine, agent, isolation, access).await
+}
+
+/// The same for the page, which offers nothing that isn't known yet. Ask only once it is on
+/// screen.
+pub(crate) async fn preview_for_page(
+    agent: Agent,
+    isolation: Isolation,
+    access: Access,
+) -> AppResult<Capabilities> {
+    preview_for(Asker::Page, agent, isolation, access).await
+}
+
+async fn preview_for(
+    asker: Asker,
     agent: Agent,
     isolation: Isolation,
     access: Access,
@@ -1026,20 +1047,95 @@ pub(crate) async fn preview(
     let driver = driver_for(agent, isolation, access, false)?;
     let container = isolation == Isolation::Container;
     if container {
-        return Ok(abilities(driver, agent, container, access, None));
+        return Ok(abilities(driver, agent, container, access, None, asker));
     }
     let kind = kind_of(agent)?;
     let program = program_of(kind).await?;
     if driver == DriverKind::OneShot {
-        return Ok(abilities(driver, agent, container, access, None));
+        return Ok(abilities(driver, agent, container, access, None, asker));
     }
     let version = VERSIONS
         .read(kind, &program, Instant::now, || ask_version(kind, &program))
         .await?;
-    Ok(abilities(driver, agent, container, access, Some(&version)))
+    if needs_look(driver, &version, access) {
+        ask_about_auto(
+            plain(program, Path::new("")),
+            look_root(),
+            &version,
+            LOOK_WAIT,
+        )
+        .await;
+    }
+    Ok(abilities(
+        driver,
+        agent,
+        container,
+        access,
+        Some(&version),
+        asker,
+    ))
 }
 
-/// The same from what is already known. It starts nothing; `None` = ask `preview`.
+/// How long an answer waits for the look at Claude's models.
+const LOOK_WAIT: Duration = Duration::from_secs(3);
+
+fn needs_look(driver: DriverKind, version: &str, access: Access) -> bool {
+    driver == DriverKind::Claude
+        && claude::asks_about_auto(version, access)
+        && !claude::knows_auto(version)
+}
+
+fn look_root() -> Option<PathBuf> {
+    let data = dirs::data_local_dir()?;
+    Some(
+        data.join(crate::local_prs::APP_IDENTIFIER)
+            .join("claude-ask"),
+    )
+}
+
+const LOOK_PREFIX: &str = "ask-";
+/// No look takes this long, so an older folder is of an app that was killed meanwhile.
+const LOOK_LEFT: Duration = Duration::from_secs(600);
+
+/// Takes away the folders that no look will. `remove_dir` takes only empty ones and follows no
+/// link.
+fn sweep_looks(root: &Path) {
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let is_look = entry.file_name().to_string_lossy().starts_with(LOOK_PREFIX);
+        let age = entry
+            .metadata()
+            .and_then(|found| found.modified())
+            .ok()
+            .and_then(|at| at.elapsed().ok());
+        if is_look && age.is_some_and(|age| age > LOOK_LEFT) {
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
+}
+
+/// The look starts in an empty folder below `root`, for the reason `opencode_start` has one.
+/// The folder goes with the process. While another look of this version runs, this waits for
+/// that one and makes none.
+async fn ask_about_auto(launch: Launch, root: Option<PathBuf>, version: &str, wait: Duration) {
+    if claude::await_auto(version, wait).await {
+        return;
+    }
+    let folder = root.and_then(|root| {
+        std::fs::create_dir_all(&root).ok()?;
+        sweep_looks(&root);
+        crate::agent_sandbox::private_temp_dir_in(&root, LOOK_PREFIX).ok()
+    });
+    let Some(folder) = folder else {
+        return claude::auto_unread(version);
+    };
+    let launch = Launch {
+        cwd: folder.path().to_path_buf(),
+        ..launch
+    };
+    claude::learn_auto(launch, version, wait, folder).await;
+}
+
+/// The engine's preview from what is already known. It starts nothing; `None` = ask `preview`.
 pub(crate) fn known(agent: Agent, isolation: Isolation, access: Access) -> Option<Capabilities> {
     known_from(&VERSIONS, agent, isolation, access)
 }
@@ -1052,11 +1148,12 @@ fn known_from(
 ) -> Option<Capabilities> {
     let driver = driver_for(agent, isolation, access, false).ok()?;
     let container = isolation == Isolation::Container;
+    let from = |version| abilities(driver, agent, container, access, version, Asker::Engine);
     if driver == DriverKind::OneShot {
-        return Some(abilities(driver, agent, container, access, None));
+        return Some(from(None));
     }
     let version = versions.known(kind_of(agent).ok()?)?;
-    Some(abilities(driver, agent, container, access, Some(&version)))
+    (!needs_look(driver, &version, access)).then(|| from(Some(&version)))
 }
 
 fn abilities(
@@ -1065,8 +1162,9 @@ fn abilities(
     container: bool,
     access: Access,
     version: Option<&str>,
+    asker: Asker,
 ) -> Capabilities {
-    match module_preview(driver, agent, version, access) {
+    match module_preview(driver, agent, version, access, asker) {
         Some(live) if live.live => live,
         other => one_shot::capabilities(agent, container, access, other.and_then(why_not_live)),
     }
@@ -1077,10 +1175,11 @@ fn module_preview(
     agent: Agent,
     version: Option<&str>,
     access: Access,
+    asker: Asker,
 ) -> Option<Capabilities> {
     match driver {
         DriverKind::Codex => Some(codex::preview(agent, version, access)),
-        DriverKind::Claude => Some(claude::preview(agent, version, access)),
+        DriverKind::Claude => Some(claude::preview(agent, version, access, asker)),
         DriverKind::Opencode => Some(opencode::preview(agent, version, access)),
         DriverKind::Acp => Some(acp::preview(agent, version, access)),
         DriverKind::OneShot => None,
@@ -1120,7 +1219,7 @@ fn one_shot_abilities_from(
         return one_shot::capabilities(agent, container, access, None);
     }
     let too_old = version.and_then(|version| {
-        let preview = module_preview(live, agent, Some(version), access)?;
+        let preview = module_preview(live, agent, Some(version), access, Asker::Engine)?;
         (!preview.live).then(|| why_not_live(preview))?
     });
     let why = too_old.unwrap_or_else(|| {

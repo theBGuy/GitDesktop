@@ -4,12 +4,17 @@ import type {
   Capabilities,
   Isolation,
   Permission,
+  WorkspaceMode,
 } from "@/features/agent/contract";
 import { AGENT_LABEL, PERMISSION_LABEL } from "@/features/agent/words/copy";
-import { choicesHelp } from "@/features/agent/words/timeline";
+import {
+  type PermissionPlace,
+  permissionHelp,
+} from "@/features/agent/words/timeline";
 import { noteRead, useNotesRead } from "./notes-read";
 import { type PickAbout, PickMenu } from "./PickMenu";
 import {
+  eachOnce,
   type Looser,
   looserText,
   notesFor,
@@ -18,30 +23,42 @@ import {
 } from "./start-choices";
 import { LineButton, PickLine } from "./Workspace";
 
-/** What a permission means, unless its name says all of it already. */
+/** What a permission means for this agent, unless its name says all of it already: "Never
+ *  asks" in a place this version doesn't know. */
 export function detailOf(
   permission: Permission,
-  isolation: Isolation,
+  place: PermissionPlace,
 ): string | undefined {
-  const detail = choicesHelp("edit", "none", permission, isolation);
-  const name = PERMISSION_LABEL[permission].long.toLowerCase();
+  const detail = permissionHelp(permission, place);
+  const name = PERMISSION_LABEL[permission].toLowerCase();
   return detail === `It ${name}.` ? undefined : detail;
 }
 
-/** The agent's notes with no other place, marked until each of them was looked at once. */
+/** The notes that more than one level on offer has. */
+function sharedNotes(capabilities: Capabilities | undefined): string[] {
+  const all = (capabilities?.permissions ?? []).flatMap((one) =>
+    notesFor(capabilities, one),
+  );
+  return eachOnce(all.filter((one, at) => all.indexOf(one) !== at));
+}
+
+/** The agent's notes with no other place, marked until each of them was looked at once, and
+ *  the `shared` ones. Those are no news: the page shows them with the level in force. */
 function useAbout(
   agent: Agent,
   capabilities: Capabilities | undefined,
   showsTools: boolean,
+  shared: string[],
 ): PickAbout | null {
   const read = useNotesRead(agent);
-  const texts = otherNotes(capabilities, showsTools);
+  const others = otherNotes(capabilities, showsTools);
+  const texts = eachOnce([...others, ...shared]);
   if (texts.length === 0) return null;
   return {
     title: `About ${AGENT_LABEL[agent]} here`,
     texts,
-    isNew: texts.some((one) => !read.includes(one)),
-    onRead: () => noteRead(agent, texts),
+    isNew: others.some((one) => !read.includes(one)),
+    onRead: () => noteRead(agent, others),
   };
 }
 
@@ -50,17 +67,21 @@ function useAbout(
 export function PermissionPick({
   agent,
   isolation,
+  workspace,
   edits,
   value,
   capabilities,
   showsTools = false,
   compact = false,
   held,
+  picksAgain,
   onPick,
 }: {
   agent: Agent;
   /** Where it runs, which decides what "Never asks" can reach. */
   isolation: Isolation;
+  /** What it edits in, which decides what stays guarded. */
+  workspace: WorkspaceMode;
   edits: boolean;
   /** Null = the user has to pick one. */
   value: Permission | null;
@@ -70,9 +91,12 @@ export function PermissionPick({
   showsTools?: boolean;
   compact?: boolean;
   held?: string | null;
+  /** For a pick that waits: what it shows can stand in for a looser one that is still picked. */
+  picksAgain?: boolean;
   onPick: (permission: Permission) => void;
 }) {
-  const about = useAbout(agent, capabilities, showsTools);
+  const shared = edits ? sharedNotes(capabilities) : [];
+  const about = useAbout(agent, capabilities, showsTools, shared);
   if (!edits)
     return about ? (
       <PickMenu
@@ -88,20 +112,29 @@ export function PermissionPick({
   return (
     <PickMenu<Permission>
       name="Permission"
-      text={
-        value === null
-          ? "Pick a permission"
-          : PERMISSION_LABEL[value][compact ? "short" : "long"]
-      }
+      text={(() => {
+        if (value === null) return "Pick a permission";
+        return compact && value === "unknown"
+          ? "Unknown"
+          : PERMISSION_LABEL[value];
+      })()}
       icon={ShieldCheckIcon}
       value={value}
       held={held}
+      picksAgain={picksAgain}
       about={about}
       options={(capabilities?.permissions ?? []).map((one) => ({
         value: one,
-        label: PERMISSION_LABEL[one].long,
-        detail: detailOf(one, isolation),
-        notes: notesFor(capabilities, one),
+        label: PERMISSION_LABEL[one],
+        detail: detailOf(one, {
+          isolation,
+          agent,
+          workspace,
+          approvals: capabilities?.approvals ?? true,
+        }),
+        notes: notesFor(capabilities, one).filter(
+          (note) => !shared.includes(note),
+        ),
       }))}
       onPick={onPick}
     />

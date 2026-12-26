@@ -132,7 +132,7 @@ export function scheduleMeta(
     AGENT_LABEL[input.agent],
     ACCESS_LABEL[input.access],
     input.access === "edit" && input.permission === "full"
-      ? PERMISSION_LABEL.full.long
+      ? PERMISSION_LABEL.full
       : "",
     next,
   ]

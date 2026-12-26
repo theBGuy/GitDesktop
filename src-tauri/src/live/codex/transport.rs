@@ -14,6 +14,7 @@ use super::super::process::{ExitInfo, LineProcess, Lines, ProcessHandle};
 use super::super::proposed::all_on_disk_in_time;
 use super::super::redact::{redact, Part};
 use super::mapping::Mapper;
+use super::settings::Contradiction;
 use crate::error::AppError;
 
 /// How long a process may take to exit once its input or output has ended.
@@ -22,8 +23,9 @@ pub(super) const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Where the app-server's lines come from.
 pub(super) trait Incoming: Send + 'static {
     fn next(&mut self) -> impl Future<Output = Option<String>> + Send;
-    /// Called once the lines have ended; returns when the process is gone.
-    fn exit(self) -> impl Future<Output = ExitInfo> + Send;
+    /// Called once nothing more is read; returns when the process is gone. `at_once` leaves it
+    /// no time to finish what it does.
+    fn exit(self, at_once: bool) -> impl Future<Output = ExitInfo> + Send;
 }
 
 pub(super) struct ProcessLines {
@@ -38,9 +40,9 @@ impl Incoming for ProcessLines {
         self.lines.next().await
     }
 
-    async fn exit(self) -> ExitInfo {
+    async fn exit(self, at_once: bool) -> ExitInfo {
         self.handle.close_stdin();
-        if self.handle.wait(EXIT_GRACE).await.is_none() {
+        if at_once || self.handle.wait(EXIT_GRACE).await.is_none() {
             if let Some(process) = self.process.upgrade() {
                 process.kill().await;
             }
@@ -72,6 +74,8 @@ pub(super) enum CallError {
     TimedOut,
     /// The process or the connection is gone.
     Ended,
+    /// GitDesktop ended it, because Codex doesn't hold to the policy sent.
+    Contradicted(Contradiction),
 }
 
 impl CallError {
@@ -81,6 +85,7 @@ impl CallError {
             Self::Refused { message } => format!("Codex couldn't {doing}: {message}"),
             Self::TimedOut => format!("Codex couldn't {doing}: it didn't answer in time."),
             Self::Ended => format!("Codex couldn't {doing}: its process has ended."),
+            Self::Contradicted(contradiction) => return contradiction.into(),
         })
     }
 }
@@ -170,7 +175,7 @@ impl Client {
         let (sender, mut reply) = oneshot::channel();
         let id = self
             .request(method, params, means, Some(sender))
-            .ok_or(CallError::Ended)?;
+            .ok_or_else(|| self.ended())?;
         let result = match tokio::time::timeout(limit, &mut reply).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(CallError::Ended),
@@ -192,6 +197,7 @@ impl Client {
             CallError::Refused { message } => CallError::Refused {
                 message: self.redact(&message),
             },
+            CallError::Ended => self.ended(),
             other => other,
         })
     }
@@ -256,6 +262,16 @@ impl Client {
         self.state().ended
     }
 
+    pub fn contradiction(&self) -> Option<Contradiction> {
+        self.read(Mapper::contradiction)
+    }
+
+    /// Why every call fails once the connection has ended.
+    pub fn ended(&self) -> CallError {
+        let contradiction = self.contradiction();
+        contradiction.map_or(CallError::Ended, CallError::Contradicted)
+    }
+
     /// The version can do live sessions: events count from here on.
     pub fn start_reporting(&self) {
         self.state().stage = Stage::Opening;
@@ -281,7 +297,12 @@ impl Client {
             return Vec::new();
         };
         if message.get("method").is_some() {
-            return self.apply(|mapper| mapper.handle(message)).1;
+            let ((), events) = self.apply(|mapper| mapper.handle(message));
+            if self.contradiction().is_some() {
+                // Ahead of its events: whoever hears that the turn is over can start no other here.
+                self.end();
+            }
+            return events;
         }
         let pending = message["id"]
             .as_u64()
@@ -358,17 +379,27 @@ pub(super) async fn read(mut incoming: impl Incoming, client: Arc<Client>) {
         let _reporting = client.reporting.lock().await;
         let events = client.take_in(&line);
         client.deliver(events).await;
+        if client.is_ended() {
+            break;
+        }
     }
     client.end();
-    let exit = incoming.exit().await;
+    // What Codex lets through by another policy mustn't run on.
+    let contradiction = client.contradiction();
+    let exit = incoming.exit(contradiction.is_some()).await;
     let reports = client.state().stage == Stage::Open;
     if reports {
         client
             .sink
             .send(DriverEvent::Exited {
                 code: exit.code,
-                stderr_tail: client
-                    .read(|mapper| redact(&mapper.secrets, &exit.stderr_tail, Part::Tail)),
+                // A turn that is still open for the engine ends with this text.
+                stderr_tail: match contradiction {
+                    Some(contradiction) => contradiction.sentence().into(),
+                    None => {
+                        client.read(|mapper| redact(&mapper.secrets, &exit.stderr_tail, Part::Tail))
+                    }
+                },
             })
             .await;
     }

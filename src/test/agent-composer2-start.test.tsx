@@ -1,5 +1,5 @@
 import "./fixtures/agent/composer-mocks";
-import { act, screen, within } from "@testing-library/react";
+import { act, cleanup, screen, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NewSession, Permission } from "@/features/agent/contract";
@@ -130,8 +130,8 @@ describe("what a new session starts with", () => {
   });
 
   it.each<[Permission | undefined, Permission[], RegExp]>([
-    [undefined, ["full"], /nothing as strict as “Asks to go further”/],
-    ["askAll", ["editFreely", "full"], /as strict as “Asks before every/],
+    [undefined, ["full"], /nothing as strict as “Accept edits”/],
+    ["askAll", ["editFreely", "full"], /as strict as “Manual”/],
   ])(
     "with %s wanted and only %j on offer it waits for a pick",
     async (wanted, permissions, why) => {
@@ -315,7 +315,7 @@ describe("what the agent can't do", () => {
     await user.click(button(/^Permission/));
     const rows = await screen.findAllByRole("menuitemradio");
     expect(rows.map((one) => one.textContent)).toEqual([
-      "Asks before every change",
+      "ManualAsks before each edit and command, except simple commands that only read.",
       "Never asksIt can reach everything on this computer and never asks.",
     ]);
   });
@@ -349,7 +349,7 @@ describe("what the agent can't do", () => {
     expect(screen.getByText(SLOW)).toBeVisible();
     for (const [name, says] of [
       [/^Never asks/, false],
-      [/^Asks before every/, true],
+      [/^Manual/, true],
     ] as const) {
       await user.click(button(/^Permission/));
       await user.click(await screen.findByRole("menuitemradio", { name }));
@@ -537,12 +537,25 @@ describe("changing a session", () => {
 
   it("the permission", async () => {
     const { user } = await drawComposer([busy()]);
-    await pickIn(user, "Permission: Asks", /Never asks/);
+    await pickIn(user, "Permission: Accept edits", /Never asks/);
     expect(await changed(["permission"])).toEqual([
       "a",
       { permission: "full" },
     ]);
     expect(screen.getByText(MARK)).toBeVisible();
+  });
+
+  it("still waits when the session is opened again, until its next turn", async () => {
+    const { user } = await drawComposer([busy(), session("b")]);
+    await pickIn(user, "Permission: Accept edits", /Never asks/);
+    await changed(["permission"]);
+    await show(session("b"));
+    expect(screen.queryByText(MARK)).toBeNull();
+    cleanup();
+    await drawComposer([busy()]);
+    expect(screen.getByText(MARK)).toBeVisible();
+    await happens("a", { kind: "turnStarted", turn: running("t2") });
+    expect(screen.queryByText(MARK)).toBeNull();
   });
 
   it("the agent", async () => {
@@ -553,8 +566,8 @@ describe("changing a session", () => {
   });
 
   it.each<[Permission[], Permission, RegExp]>([
-    [["askAll", "full"], "askAll", /goes on at the stricter “Asks before/],
-    [["askAll", "editFreely"], "editFreely", /the stricter “Asks to go/],
+    [["askAll", "full"], "askAll", /goes on at the stricter “Manual”/],
+    [["askAll", "editFreely"], "editFreely", /the stricter “Accept edits”/],
   ])(
     "the agent, when it offers %j: says so first and takes %s along",
     async (permissions, permission, said) => {
@@ -584,7 +597,7 @@ describe("changing a session", () => {
     expect(screen.getByText(/It runs at a looser level only if/)).toBeVisible();
     expect(noButton("Switch to Codex")).toBe(true);
     expect(sent("configureSession")).toEqual([]);
-    await press(user, "Switch to Codex. Use “Asks to go further”");
+    await press(user, "Switch to Codex. Use “Accept edits”");
     expect(await changed(["agent"])).toEqual([
       "a",
       { agent: "codex", permission: "editFreely" },
@@ -692,7 +705,7 @@ describe("changing a session", () => {
 
   it("loses the mark once the next turn starts", async () => {
     const { user } = await drawComposer([busy()]);
-    await pickIn(user, "Permission: Asks", /Never asks/);
+    await pickIn(user, "Permission: Accept edits", /Never asks/);
     await changed(["permission"]);
     await happens("a", { kind: "turnStarted", turn: running("t2") });
     expect(screen.queryByText(MARK)).toBeNull();

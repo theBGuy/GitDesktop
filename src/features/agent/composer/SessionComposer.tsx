@@ -41,6 +41,7 @@ import {
 } from "@/features/agent/words/goal";
 import { cutOffText } from "@/features/agent/words/status";
 import {
+  checkoutLines,
   END_HOLD_REASON,
   PAUSED_REASON,
   QUEUE_STOPPING,
@@ -60,6 +61,7 @@ import { Meaning } from "./Meaning";
 import { MessageBox } from "./MessageBox";
 import { ContextMeter } from "./Meter";
 import { type ReferenceKind, useComposerMentions } from "./mention-source";
+import { noteNextTurn, useNextTurn } from "./next-turn";
 import { usePlaceHold } from "./no-commit";
 import { LooserLine, PermissionPick } from "./Permission";
 import { PlanBar } from "./PlanBar";
@@ -128,30 +130,14 @@ const turnOf = (session: ComposerSession | undefined) => session?.turns.at(-1);
 /** Sends a change of the session's settings, and keeps which ones wait for the next
  *  turn until that turn starts. */
 function useConfigure(sessionId: string, session: ComposerSession | undefined) {
-  const [waiting, setWaiting] = useState<{
-    fields: string[];
-    turn: string | undefined;
-  }>({ fields: [], turn: undefined });
-  const running: Record<string, unknown> = { ...turnOf(session) };
-  const turn = turnOf(session)?.id;
-  const waits = waiting.turn === turn ? waiting.fields : [];
+  const running = turnOf(session);
+  const waits = useNextTurn(sessionId, running?.id);
   return {
     waits: (...fields: (keyof ConfigurePatch)[]) =>
       fields.some((one) => waits.includes(one)),
     change: async (patch: ConfigurePatch) => {
       const result = await configure(sessionId, patch);
-      if (!result) return;
-      const changed: Record<string, unknown> = { ...patch };
-      setWaiting((before) => ({
-        turn,
-        fields: [
-          ...(before.turn === turn ? before.fields : []).filter(
-            (one) => !(one in changed),
-          ),
-          // What the running turn has already waits for nothing.
-          ...result.nextTurn.filter((one) => changed[one] !== running[one]),
-        ],
-      }));
+      if (result) noteNextTurn(sessionId, running, patch, result);
     },
   };
 }
@@ -225,6 +211,7 @@ export function SessionComposer({
     record,
     verb: (name) => `Switch to ${name}`,
     unchanged: "the agent wasn't changed",
+    modelFor: (next) => (session && lastUsed(session, next)?.model) ?? "",
     refusal: (capabilities, next) =>
       queuedHold(session?.queue ?? [], capabilities, next),
     onGo: (next, permission) => {
@@ -892,11 +879,13 @@ export function SessionComposer({
               <PermissionPick
                 agent={record.agent}
                 isolation={record.isolation}
+                workspace={(wantsFolder ? at : record).workspace.mode}
                 edits={level === "edit"}
                 value={at.permission}
                 capabilities={at.capabilities}
                 compact
                 held={movingHold ?? at.asking ?? at.failed?.text}
+                picksAgain={wantsFolder}
                 onPick={(next) =>
                   wantsFolder
                     ? pick({ permission: next })
@@ -943,6 +932,9 @@ export function SessionComposer({
         <Notes
           texts={[
             ...(wantsFolder && at.loss ? [at.loss] : []),
+            ...(wantsFolder && at.permission
+              ? checkoutLines(record.agent, at.permission, workspace.mode)
+              : []),
             ...(at.permission ? notesFor(at.capabilities, at.permission) : []),
           ]}
         />

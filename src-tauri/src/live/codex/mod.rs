@@ -4,7 +4,9 @@ mod approvals;
 mod items;
 mod mapping;
 mod meter;
+mod reviews;
 mod settings;
+mod shell_line;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -57,6 +59,9 @@ struct Live {
     /// What this connection was opened with; a different set needs a new one.
     servers: Vec<ResolvedMcp>,
     access: Access,
+    /// Who answers for the user here. The reply that opens the thread is the only one that names
+    /// it before a turn runs, so another one needs a new connection.
+    reviewer: &'static str,
     /// Part of the thread's config, which no turn can change.
     kept: Kept,
     bypasses: Bypasses,
@@ -120,7 +125,10 @@ impl Codex {
         process: Option<Arc<LineProcess>>,
     ) -> AppResult<(Self, Capabilities)> {
         let settings = &request.settings;
+        let policy = settings::policy(settings)?;
+        let reviewer = policy.reviewer;
         let mut mapper = Mapper::new(settings.access, settings.permission);
+        mapper.sent = Some(policy);
         mapper.secrets = Secrets::of(Some(&request.launch), &settings.mcp);
         let client = Client::new(mapper, out, sink.clone());
         let mut live = Live {
@@ -131,6 +139,7 @@ impl Codex {
             user: UserConfig::default(),
             servers: settings.mcp.clone(),
             access: settings.access,
+            reviewer,
             kept: Kept::of(settings),
             bypasses: Bypasses::default(),
             opening: Some(request.instructions.clone()).filter(|text| !text.trim().is_empty()),
@@ -157,9 +166,13 @@ impl Codex {
     }
 
     fn live(&mut self) -> AppResult<&mut Live> {
+        let contradiction = self.0.as_ref().and_then(|live| live.client.contradiction());
         match &mut self.0 {
             Some(live) if !live.client.is_ended() => Ok(live),
-            _ => Err(AppError::Command("Codex isn't running.".into())),
+            _ => Err(contradiction.map_or_else(
+                || AppError::Command("Codex isn't running.".into()),
+                AppError::from,
+            )),
         }
     }
 
@@ -210,8 +223,9 @@ impl Codex {
 
     pub async fn configure(&mut self, next: &TurnSettings) -> AppResult<Applied> {
         let live = self.live()?;
-        settings::policy(next)?;
-        Ok(if live.kept.is_outdated(next) || live.needs_reopen(next) {
+        let policy = settings::policy(next)?;
+        let reopens = live.kept.is_outdated(next) || live.needs_reopen(next, &policy);
+        Ok(if reopens {
             Applied::Reopen
         } else if live.client.read(|mapper| mapper.running_turn().is_some()) {
             Applied::NextTurn
@@ -267,7 +281,9 @@ impl Live {
             .map_err(|error| {
                 let (how, note) = match error {
                     CallError::TimedOut => (NotReady::TimedOut, settings::too_slow()),
-                    CallError::Ended => (NotReady::Ended, settings::too_old(None)),
+                    CallError::Ended | CallError::Contradicted(_) => {
+                        (NotReady::Ended, settings::too_old(None))
+                    }
                     CallError::Refused { .. } => (NotReady::Refused, settings::too_old(None)),
                 };
                 match cant_take_over(request.agent, &request.settings, how) {
@@ -329,7 +345,11 @@ impl Live {
         if self.client.opened() {
             Ok(())
         } else {
-            Err(CallError::Ended.into_app_error("open the session").into())
+            Err(self
+                .client
+                .ended()
+                .into_app_error("open the session")
+                .into())
         }
     }
 
@@ -337,14 +357,15 @@ impl Live {
     /// one goes out with each turn: Codex writes a folder it opens with write access into the
     /// user's config as trusted, and then runs that folder's own config and hooks.
     fn thread_params(&self, settings: &TurnSettings) -> AppResult<Value> {
-        let Policy { approval, .. } = settings::policy(settings)?;
+        let Policy {
+            approval, reviewer, ..
+        } = settings::policy(settings)?;
         let config = self.thread_config();
         let mut params = json!({
             "cwd": settings.cwd,
             "sandbox": "read-only",
             "approvalPolicy": approval,
-            // Unset, Codex may let a model answer what the user is asked.
-            "approvalsReviewer": "user",
+            "approvalsReviewer": reviewer,
             "config": config,
         });
         if !settings.model.trim().is_empty() {
@@ -369,8 +390,20 @@ impl Live {
             .call("thread/start", params, THREAD_LIMIT, Means::Thread)
             .await
             .map_err(|e| e.into_app_error("start a conversation"))?;
+        self.check_opened(settings, &reply).await?;
         self.thread = thread(&reply)?;
         Ok(())
+    }
+
+    /// Fails the open when Codex doesn't hold to the policy sent. The close then gives Codex no
+    /// time: a resumed thread may go on by itself.
+    async fn check_opened(&self, settings: &TurnSettings, reply: &Value) -> AppResult<()> {
+        let checked = settings::policy(settings)?.check_opened(reply);
+        if let Err(contradiction) = checked {
+            let record = |mapper: &mut Mapper| mapper.contradicted(contradiction);
+            self.client.with(record).await;
+        }
+        Ok(checked?)
     }
 
     /// False when Codex no longer has the conversation. Any other failure is an error, and
@@ -389,6 +422,7 @@ impl Live {
             .await;
         match reply {
             Ok(reply) => {
+                self.check_opened(settings, &reply).await?;
                 self.thread = thread(&reply)?;
                 Ok(true)
             }
@@ -401,8 +435,8 @@ impl Live {
     }
 
     /// The servers, web search and hooks are the thread's config, which no turn can change.
-    fn needs_reopen(&self, next: &TurnSettings) -> bool {
-        self.servers != next.mcp || self.access != next.access
+    fn needs_reopen(&self, next: &TurnSettings, policy: &Policy) -> bool {
+        self.servers != next.mcp || self.access != next.access || self.reviewer != policy.reviewer
     }
 
     fn running_turn(&self) -> AppResult<String> {
@@ -414,7 +448,7 @@ impl Live {
     async fn start_turn(&mut self, input: TurnInput) -> AppResult<()> {
         let settings = &input.settings;
         let policy = settings::policy(settings)?;
-        if self.needs_reopen(settings) {
+        if self.needs_reopen(settings, &policy) {
             return Err(AppError::InvalidArgument(
                 "these settings need a new connection to Codex".into(),
             ));
@@ -430,10 +464,11 @@ impl Live {
             &input.attachments,
         )
         .await?;
-        let params = self.turn_params(&input, policy, parts);
+        let params = self.turn_params(&input, policy.clone(), parts);
         self.client
             .with(|mapper| {
                 mapper.folder = settings.cwd.to_string_lossy().into_owned();
+                mapper.sent = Some(policy);
                 mapper.starting(settings.access, settings.permission);
             })
             .await;
@@ -471,7 +506,7 @@ impl Live {
             "input": parts,
             "cwd": settings.cwd,
             "approvalPolicy": policy.approval,
-            "approvalsReviewer": "user",
+            "approvalsReviewer": policy.reviewer,
             "summary": "auto",
             "model": model,
             "effort": effort,
@@ -656,7 +691,9 @@ impl Live {
         if let Some(process) = &self.process {
             let handle = process.handle();
             handle.close_stdin();
-            if handle.wait(EXIT_GRACE).await.is_none() {
+            // What Codex lets through by another policy mustn't run on.
+            let at_once = self.client.contradiction().is_some();
+            if at_once || handle.wait(EXIT_GRACE).await.is_none() {
                 process.kill().await;
             }
         }

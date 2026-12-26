@@ -78,6 +78,8 @@ pub(super) fn not_live(why: CapabilityNote) -> Capabilities {
         questions: QuestionSupport::None,
         decline_feedback: false,
         permissions: Vec::new(),
+        auto_models: None,
+        auto_pending: false,
         permission_live: false,
         model_live: false,
         access_live: false,
@@ -145,23 +147,19 @@ fn holds_rules(folder: &Path) -> bool {
 }
 
 /// What Codex may change unasked because a look for it got no answer.
-pub(super) fn unseen(kept: &places::Kept) -> Option<CapabilityNote> {
+pub(super) fn unseen(kept: &places::Kept) -> Vec<CapabilityNote> {
     let text = match kept.is_unseen {
         true => "GitDesktop couldn't check this folder's settings files in time, so Codex can change them without asking.",
         false => "Git couldn't say where this repository's hooks are, so Codex can change them without asking.",
     };
-    kept.is_unsure.then(|| note("editFreely", text))
+    let levels = ["editFreely", "auto"].into_iter();
+    let notes = levels.filter(|_| kept.is_unsure);
+    notes.map(|level| note(level, text)).collect()
 }
 
 /// `rewind` is false for a conversation in Codex's older history format.
 pub(super) fn live(rewind: bool, windows: bool, bypasses: Bypasses) -> Capabilities {
-    let mut notes = vec![
-        note(
-            "auto",
-            "Codex's automatic approval isn't available in GitDesktop yet.",
-        ),
-        note("stopItem", CANT_STOP_ONE),
-    ];
+    let mut notes = vec![note("stopItem", CANT_STOP_ONE)];
     if !rewind {
         notes.push(note(
             "rewind",
@@ -170,7 +168,7 @@ pub(super) fn live(rewind: bool, windows: bool, bypasses: Bypasses) -> Capabilit
     }
     if windows {
         // Measured: under the unelevated sandbox `node` got online with the network off.
-        for feature in ["editFreely", "askAll"] {
+        for feature in ["editFreely", "auto", "askAll"] {
             notes.push(note(
                 feature,
                 "On Windows, Codex can't keep every command offline, so some may go online without asking.",
@@ -187,13 +185,14 @@ pub(super) fn live(rewind: bool, windows: bool, bypasses: Bypasses) -> Capabilit
         let text = "Codex can read files outside this repository.";
         notes.push(note(feature, text));
     }
-    // Rules can't be switched off, and hooks stay on where the session may edit. Full access
+    // Rules can't be switched off, and hooks stay on where the session may edit. Never asks
     // promises nothing either could break.
     for (feature, edits) in [
         ("research", false),
         ("plan", false),
         ("askAll", true),
         ("editFreely", true),
+        ("auto", true),
     ] {
         let what = match (bypasses.rules, bypasses.hooks && edits) {
             (true, true) => "rules and hooks",
@@ -214,7 +213,14 @@ pub(super) fn live(rewind: bool, windows: bool, bypasses: Bypasses) -> Capabilit
         approvals: true,
         questions: QuestionSupport::Polling,
         decline_feedback: true,
-        permissions: vec![Permission::AskAll, Permission::EditFreely, Permission::Full],
+        permissions: vec![
+            Permission::AskAll,
+            Permission::EditFreely,
+            Permission::Auto,
+            Permission::Full,
+        ],
+        auto_models: None,
+        auto_pending: false,
         permission_live: true,
         model_live: true,
         access_live: true,
@@ -265,7 +271,7 @@ pub(super) fn preview(version: Option<&str>) -> Capabilities {
     }
 }
 
-/// The profile of a turn at "edit freely", by the name the thread's config gives it.
+/// The profile of a turn that edits its folder unasked, by the name the thread's config gives it.
 const PROFILE: &str = "gitdesktop";
 /// What Codex's own `:workspace` keeps read-only.
 const KEPT_BY_CODEX: [&str; 3] = [".git", ".codex", ".agents"];
@@ -275,8 +281,13 @@ const KEPT_BY_CODEX: [&str; 3] = [".git", ".codex", ".agents"];
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Kept(Vec<String>);
 
-fn edits_freely(settings: &TurnSettings) -> bool {
-    (settings.access, settings.permission) == (Access::Edit, Permission::EditFreely)
+/// Whether a turn writes in its folder with nobody asked first, not even Codex's reviewer.
+fn edits_unasked(settings: &TurnSettings) -> bool {
+    let unasked = matches!(
+        settings.permission,
+        Permission::EditFreely | Permission::Auto
+    );
+    settings.access == Access::Edit && unasked
 }
 
 impl Kept {
@@ -292,7 +303,7 @@ impl Kept {
     /// keeps none of them.
     pub fn is_outdated(&self, next: &TurnSettings) -> bool {
         let is_known = !next.kept.is_unsure && *self != Self::of(next);
-        edits_freely(next) && (is_known || !self.are_there(next))
+        edits_unasked(next) && (is_known || !self.are_there(next))
     }
 
     fn are_there(&self, settings: &TurnSettings) -> bool {
@@ -310,7 +321,7 @@ impl Kept {
     /// The name of the profile, for a turn that has one. Without it the turn's own sandbox
     /// counts: a place that went away since the thread opened would come back as a folder.
     pub fn profile_for(&self, settings: &TurnSettings) -> Option<&'static str> {
-        (edits_freely(settings) && !self.0.is_empty() && self.are_there(settings))
+        (edits_unasked(settings) && !self.0.is_empty() && self.are_there(settings))
             .then_some(PROFILE)
     }
 }
@@ -319,7 +330,98 @@ impl Kept {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Policy {
     pub approval: Value,
+    /// Who answers what Codex asks. Always sent: unset, Codex may let a model answer.
+    pub reviewer: &'static str,
     pub sandbox: Value,
+}
+
+const USER: &str = "user";
+/// Codex's own reviewer. Codex reads an older spelling too, and never writes it.
+const REVIEWER: &str = "auto_review";
+
+/// Codex doesn't hold to what GitDesktop sent about who is asked, and when.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Contradiction {
+    NoReviewer,
+    /// It would answer in the user's place at a level that says they are asked.
+    ReviewerAnswers,
+    /// It asks by another approval policy.
+    OtherPolicy,
+}
+
+/// Codex's approval policies, from the strictest on.
+const POLICIES: [&str; 3] = ["untrusted", "on-request", "never"];
+
+impl Contradiction {
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Self::NoReviewer => "Codex didn't put its own reviewer in charge, so this session can't run at “Auto”. Pick another permission.",
+            Self::ReviewerAnswers => "Codex's settings on this computer let its reviewer answer for you, so GitDesktop can't hold to this permission. Pick another one.",
+            Self::OtherPolicy => "Codex's settings on this computer don't allow this permission, so GitDesktop can't hold to it. Pick another one.",
+        }
+    }
+}
+
+impl From<Contradiction> for AppError {
+    fn from(contradiction: Contradiction) -> Self {
+        Self::AgentSession {
+            code: AgentSessionRefusal::PermissionNotOffered,
+            message: contradiction.sentence().into(),
+        }
+    }
+}
+
+impl Policy {
+    /// Whether nobody is asked at all, so that a reviewer can only make it stricter.
+    fn asks_nobody(&self) -> bool {
+        self.approval == "never"
+    }
+
+    /// `reply` = what opened the thread.
+    pub fn check_opened(&self, reply: &Value) -> Result<(), Contradiction> {
+        let named = &reply["approvalsReviewer"];
+        match self.reviewer {
+            REVIEWER if named != REVIEWER => return Err(Contradiction::NoReviewer),
+            USER if !self.asks_nobody() && !named.is_null() && named != USER => {
+                return Err(Contradiction::ReviewerAnswers)
+            }
+            _ => {}
+        }
+        // Codex would take no turn at this level then, also where its own policy is stricter.
+        match (self.approval.as_str(), reply["approvalPolicy"].as_str()) {
+            (Some(sent), Some(opened)) if sent != opened => Err(Contradiction::OtherPolicy),
+            _ => Ok(()),
+        }
+    }
+
+    /// `now` = the settings Codex says a thread of the session has, ours or a subagent's.
+    pub fn check_settings(&self, now: &Value, is_ours: bool) -> Result<(), Contradiction> {
+        let approval = &now["approvalPolicy"];
+        // Where nobody was to be asked, or in a subagent, a reviewer can only make it stricter.
+        if approval == "never" && (!is_ours || self.asks_nobody()) {
+            return Ok(());
+        }
+        let named = &now["approvalsReviewer"];
+        if !named.is_null() && named != self.reviewer {
+            return Err(match self.reviewer {
+                REVIEWER => Contradiction::NoReviewer,
+                _ => Contradiction::ReviewerAnswers,
+            });
+        }
+        let place = |policy: &Value| POLICIES.iter().position(|known| policy == known);
+        match (place(&self.approval), place(approval)) {
+            (Some(sent), Some(now)) if is_ours && now > sent => Err(Contradiction::OtherPolicy),
+            _ => Ok(()),
+        }
+    }
+
+    /// The reviewer was asked about something.
+    pub fn check_review(&self) -> Result<(), Contradiction> {
+        match self.reviewer {
+            USER if !self.asks_nobody() => Err(Contradiction::ReviewerAnswers),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Refuses what Codex can't hold to, and anything this build can't read.
@@ -334,7 +436,7 @@ pub(super) fn policy(settings: &TurnSettings) -> AppResult<Policy> {
         })
     };
     let (approval, sandbox) = match (settings.access, settings.permission) {
-        (Access::Unknown, _) | (_, Permission::Unknown) | (Access::Edit, Permission::Auto) => {
+        (Access::Unknown, _) | (_, Permission::Unknown) => {
             return Err(AppError::AgentSession {
                 code: AgentSessionRefusal::PermissionNotOffered,
                 message: "Codex can't run with this permission. Pick another one.".into(),
@@ -356,10 +458,21 @@ pub(super) fn policy(settings: &TurnSettings) -> AppResult<Policy> {
             json!({ "type": "readOnly", "networkAccess": false }),
         ),
         (Access::Edit, Permission::AskAll) => (json!("untrusted"), workspace()),
-        (Access::Edit, Permission::EditFreely) => (json!("on-request"), workspace()),
+        // At Auto only who answers differs.
+        (Access::Edit, Permission::EditFreely | Permission::Auto) => {
+            (json!("on-request"), workspace())
+        }
         (Access::Edit, Permission::Full) => (json!("never"), json!({ "type": "dangerFullAccess" })),
     };
-    Ok(Policy { approval, sandbox })
+    let reviewer = match (settings.access, settings.permission) {
+        (Access::Edit, Permission::Auto) => REVIEWER,
+        _ => USER,
+    };
+    Ok(Policy {
+        approval,
+        reviewer,
+        sandbox,
+    })
 }
 
 /// GitDesktop's effort level as Codex spells it; `None` = its own default.
@@ -415,7 +528,7 @@ pub(super) fn servers(picked: &[ResolvedMcp], configured: &[String]) -> AppResul
                 "command": spec.command,
                 "args": spec.args,
                 "env": env,
-                // Unset, a tool that calls itself read-only runs without asking. Full access
+                // Unset, a tool that calls itself read-only runs without asking. Never asks
                 // runs every tool all the same.
                 "default_tools_approval_mode": "prompt",
             }),
@@ -460,6 +573,10 @@ impl Servers {
         }
         if !kept.0.is_empty() {
             config["permissions"] = json!({ PROFILE: kept.profile() });
+            // Without a default, Codex refuses the profiles and every turn fails (measured on
+            // 0.177.4). Read-only like the thread: one that writes could make Codex trust the
+            // folder, and each turn names its own.
+            config["default_permissions"] = json!(":read-only");
         }
         config
     }
