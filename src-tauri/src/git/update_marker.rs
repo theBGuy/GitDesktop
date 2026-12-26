@@ -36,7 +36,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::git::runner::{run_git_raw, try_acquire_repo_lock, DEFAULT_TIMEOUT};
+use crate::git::runner::try_acquire_repo_lock;
 use crate::state::AppState;
 
 /// The basename prefix every update mint carries (`branches/update.rs::update_worktree_path`).
@@ -814,7 +814,7 @@ async fn remove_update_leftover(repo_path: &str, root: &Path, stem: &str) -> boo
     }
     // Whatever the delete above did: a registration whose checkout is already gone (a
     // partial forced remove, a hand-deleted directory) clears only here.
-    let _ = run_git_raw(Some(repo_path), &["worktree", "prune"], DEFAULT_TIMEOUT).await;
+    let _ = crate::git::worktree::prune_worktrees(repo_path).await;
     if dir.exists() || still_registered(repo_path, &dir).await {
         return false;
     }
@@ -930,7 +930,7 @@ fn stem_age(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+    use crate::git::runner::{run_git, run_git_raw, TEST_GIT_HANG_GUARD};
 
     fn temp_root(tag: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::Builder::new()

@@ -6,6 +6,7 @@ use crate::git::diff::{
     parse_numstat_z, truncate_at_char_boundary, with_ignore_whitespace, PathDiff, VIEWER_MAX_BYTES,
 };
 use crate::git::history::{parse_commit_log, validate_hash, LOG_FORMAT};
+use crate::git::junctions::Removal;
 use crate::git::runner::{
     acquire_repo_lock, run_git, run_git_input, run_git_raw, run_git_raw_env, run_git_raw_input_env,
     try_acquire_repo_lock, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT,
@@ -1652,8 +1653,8 @@ async fn is_persistent_review_path(repo_path: &str, path: &str) -> bool {
 }
 
 /// Re-points an existing persistent review worktree at `sha`. `false` when it is
-/// absent, is no longer a worktree, the forcing checkout failed, or the tree
-/// could not be cleaned — the caller then rebuilds it.
+/// absent, is no longer a worktree, holds a junction that leads out of it, the forcing
+/// checkout failed, or the tree could not be cleaned — the caller then rebuilds it.
 ///
 /// The checkout runs UNCONDITIONALLY, even when HEAD already names `sha`: only a
 /// forcing checkout restores a tracked file a previous run left modified, and a
@@ -1661,12 +1662,17 @@ async fn is_persistent_review_path(repo_path: &str, path: &str) -> bool {
 /// near-free checkout. `checkout --detach`, never `reset --hard`: a reset would move
 /// a branch if HEAD ever ended up attached here, while a detaching checkout cannot
 /// move a ref.
-async fn reuse_persistent_review_worktree(path_str: &str, sha: &str) -> bool {
+async fn reuse_persistent_review_worktree(repo_path: &str, path_str: &str, sha: &str) -> bool {
     if !std::path::Path::new(path_str).exists() {
         return false;
     }
     let git_dir = run_git_raw(Some(path_str), &["rev-parse", "--git-dir"], DEFAULT_TIMEOUT).await;
     if !matches!(&git_dir, Ok(out) if out.code == 0) {
+        return false;
+    }
+    // The checkout would delete through such a junction (measured, 2.51.1 and 2.56.0).
+    let looked = Removal::of_worktree(repo_path, path_str).await;
+    if !looked.is_ok_and(|found| !found.has_links()) {
         return false;
     }
     // Same budget as the `add` — a big tree is the same order of work.
@@ -1700,7 +1706,7 @@ async fn reuse_persistent_review_worktree(path_str: &str, sha: &str) -> bool {
 async fn demolish_persistent_review_worktree(repo_path: &str, path: &std::path::Path) {
     let path_str = path.to_string_lossy().into_owned();
     let _ = crate::git::worktree::force_remove_worktree(repo_path, &path_str).await;
-    let _ = run_git_raw(Some(repo_path), &["worktree", "prune"], DEFAULT_TIMEOUT).await;
+    let _ = crate::git::worktree::prune_worktrees(repo_path).await;
     if path.exists() && is_persistent_review_path(repo_path, &path_str).await {
         // Blocking I/O over a whole checkout, kept off the async workers.
         let _ = tokio::fs::remove_dir_all(path).await;
@@ -1722,7 +1728,7 @@ async fn prepare_persistent_review_worktree(
     sha: &str,
 ) -> bool {
     let path_str = path.to_string_lossy().into_owned();
-    if reuse_persistent_review_worktree(&path_str, sha).await {
+    if reuse_persistent_review_worktree(repo_path, &path_str, sha).await {
         return true;
     }
     let domain = state.worktree_admin_lock(repo_path).await;
@@ -1942,7 +1948,7 @@ async fn git_remove_worktree_core(
     // only EMPTY dirs, prune only absent ones), and an OS-temp worktree passes every
     // session filter, so it would render as one of the user's own worktrees forever.
     let _ = crate::git::worktree::force_remove_worktree(&repo_path, &worktree_path).await;
-    let _ = run_git_raw(Some(&repo_path), &["worktree", "prune"], DEFAULT_TIMEOUT).await;
+    let _ = crate::git::worktree::prune_worktrees(&repo_path).await;
     drop(admin);
     // On Windows git's own recursive delete can lose a handle race (antivirus/indexer)
     // and leave a husk that would leak in %TEMP% forever, so finish it here with a
@@ -3571,6 +3577,56 @@ mod tests {
         git_remove_worktree_core(&state, repo, second)
             .await
             .unwrap();
+    }
+
+    /// The next commit has a file where a strayed agent run left a folder with a junction in it,
+    /// so a checkout would have to delete that folder.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_review_worktree_with_a_junction_is_rebuilt_without_what_it_leads_to() {
+        use crate::git::junctions::test_support::*;
+
+        git_version().await;
+        let (base, repo, sha1, _) = seed_review_repo("review-junction").await;
+        run(&repo, &["checkout", "-q", "feature"]).await;
+        std::fs::write(std::path::Path::new(&repo).join("build"), "a file\n").unwrap();
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "build"]).await;
+        let theirs = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        run(&repo, &["checkout", "-q", "-"]).await;
+        let away = outside(base.path(), "away");
+
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let review = async |sha: &str| {
+            let made = git_review_worktree_core(&state, repo.clone(), sha.to_string());
+            let (made, adds) = spawns_with(&["worktree", "add"], || (), made).await;
+            let made = made.unwrap().expect("a review worktree");
+            let head = run(&made, &["rev-parse", "HEAD"]).await;
+            assert_eq!(head.trim(), sha);
+            let gone = git_remove_worktree_core(&state, repo.clone(), made.clone());
+            gone.await.unwrap();
+            (made, adds.len())
+        };
+
+        let (first, adds) = review(&sha1).await;
+        assert_eq!(adds, 1);
+        let build = std::path::Path::new(&first).join("build");
+        std::fs::create_dir(&build).unwrap();
+        assert_eq!(review(&sha1).await, (first.clone(), 0), "used again");
+        assert!(!build.exists(), "cleaned");
+
+        std::fs::create_dir(&build).unwrap();
+        link_inside(base.path(), &build.join("away"), &away);
+        let again = review(&theirs).await;
+        assert_whole(&away);
+        assert_eq!(again, (first.clone(), 1), "rebuilt");
+        assert!(build.is_file());
+        assert_eq!(review(&sha1).await, (first, 0), "used again");
     }
 
     /// Releasing the persistent worktree leaves the checkout AND its registration on

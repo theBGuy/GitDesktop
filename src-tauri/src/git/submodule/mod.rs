@@ -15,9 +15,9 @@ use crate::git::conflict::{
 use crate::git::junctions::{leads_to_a_clone, Removal};
 use crate::git::runner::{
     acquire_repo_lock, config_lock_busy, holder_label, is_config_lock_contention, run_git,
-    run_git_config_write, run_git_config_write_held, run_git_raw, run_git_raw_index_retry,
-    run_git_raw_input, with_config_write_lock, GitOutput, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT,
-    NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    run_git_config_write, run_git_config_write_held, run_git_raw, run_git_raw_env,
+    run_git_raw_index_retry, run_git_raw_input, with_config_write_lock, GitOutput, DEFAULT_TIMEOUT,
+    LOCK_WAIT_TIMEOUT, NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
 use crate::git::types::{
     CommitSummary, Submodule, SubmoduleChanges, SubmoduleCheckout, SubmoduleCommit,
@@ -544,7 +544,7 @@ mod child_repo {
             };
             // Without its admin dir git refuses the path, and the folder isn't git's to delete.
             let was_there = !admin_gone(&self.git_dir);
-            let removal = Removal::of_worktree(listed).await?;
+            let removal = Removal::of_worktree_in(&linked.common, listed).await?;
             // Asked from the folder: with the module repo as cwd, git dies while that repo's
             // `core.worktree` names a folder that is gone.
             let ask = || check_removal(listed, listed);
@@ -3537,6 +3537,29 @@ mod tests {
                 f.assert_removed(force).await;
                 assert_whole(&f.away);
             }
+        }
+
+        /// Its data is in the module repository, and git deletes that too.
+        #[tokio::test]
+        async fn what_gits_own_data_links_to_stays() {
+            for force in [false, true] {
+                let f = Fixture::new("").await;
+                let admin = Path::new(&f.admin);
+                link_inside(f.dir.path(), &admin.join("lfs"), &f.away);
+                link_inside(f.dir.path(), &admin.join("inside"), &admin.join("logs"));
+                f.assert_removed(force).await;
+                assert!(!is_there(admin));
+                assert_whole(&f.away);
+            }
+
+            let f = Fixture::new("").await;
+            let link = Path::new(&f.admin).join("lfs");
+            let data = link_inside(f.dir.path(), &link, &f.away);
+            std::fs::write(f.folder.join("new.txt"), "new").unwrap();
+            f.assert_refused("contains modified or untracked files")
+                .await;
+            assert_linked(&link, &data);
+            assert_whole(&f.away);
         }
 
         #[tokio::test]

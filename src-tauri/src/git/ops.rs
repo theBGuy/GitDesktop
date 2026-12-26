@@ -13,9 +13,9 @@ use crate::git::history::validate_hash;
 use crate::git::ignored_guard::{self, ignored_files_in_the_way};
 use crate::git::runner::{
     acquire_repo_lock, holder_label, run_git, run_git_mutating, run_git_mutating_raw, run_git_raw,
-    run_git_raw_env, run_git_raw_index_retry, run_git_raw_input, run_git_worktree_admin,
-    subcommand_of, with_config_write_lock, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT,
-    NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    run_git_raw_env, run_git_raw_index_retry, run_git_raw_input, subcommand_of,
+    with_config_write_lock, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT, NETWORK_LOCK_WAIT_TIMEOUT,
+    NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
 use crate::git::types::{
     CommitDate, FileDiff, RebaseStop, RepoOpState, RewriteStep, StashEntry, TagInfo,
@@ -5679,7 +5679,7 @@ async fn remove_resolve_worktree(state: &AppState, repo_path: &str, worktree_pat
     }
     // The prune takes the domain itself.
     drop(admin);
-    let _ = run_git_worktree_admin(state, repo_path, &["worktree", "prune"], DEFAULT_TIMEOUT).await;
+    let _ = crate::git::worktree::prune_worktrees_locked(state, repo_path).await;
 }
 
 /// The listed worktrees' paths, in list order.
@@ -9005,8 +9005,7 @@ pub(crate) async fn cleanup_orphaned_resolve_worktrees(
         remove_resolve_worktree(state, repo_path, &path).await;
     }
     if left {
-        let prune = ["worktree", "prune"];
-        let _ = run_git_worktree_admin(state, repo_path, &prune, DEFAULT_TIMEOUT).await;
+        let _ = crate::git::worktree::prune_worktrees_locked(state, repo_path).await;
     }
 
     // Remote-PR resolves take no keep-set: WORTHLESSNESS is the protection, and it
@@ -28936,6 +28935,31 @@ mod tests {
             assert_eq!(listed.len(), 1, "{listed:?}");
             assert_whole(&away);
         }
+    }
+
+    /// The sweep prunes when a listed resolve folder is gone, and what a junction in git's data
+    /// for it leads to stays.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stale_resolve_entry_goes_and_what_it_links_to_stays() {
+        use crate::git::junctions::test_support::*;
+        git_version().await;
+        let (dir, repo) = setup_repo("resolve-stale").await;
+        let away = outside(dir.path(), "away");
+        let root_holder = tempfile::tempdir().expect("create temp dir");
+        let (wt_base, root) = resolve_roots(&root_holder, &repo);
+        let gone = root.join("gd-resolve-0123456789ab");
+        let gone_s = gone.to_string_lossy().into_owned();
+        git(&repo, &["worktree", "add", "-q", "--detach", &gone_s]).await;
+        let entry = dir.path().join(".git/worktrees/gd-resolve-0123456789ab");
+        link_inside(dir.path(), &entry.join("lfs"), &away);
+        std::fs::remove_dir_all(&gone).unwrap();
+        let state = AppState::default();
+        cleanup_orphaned_resolve_worktrees(&state, &repo, &[], &wt_base)
+            .await
+            .unwrap();
+        assert!(!is_there(&entry));
+        assert_whole(&away);
     }
 
     /// A repo wired to a BARE origin, the way the remote-PR ladder expects one.

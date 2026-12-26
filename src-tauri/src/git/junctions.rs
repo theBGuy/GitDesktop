@@ -4,7 +4,12 @@
 //! exits 0 and leaves the folder on disk (measured, 2.51.1, 2.53.0 and 2.56.0). So each junction
 //! that leads out of the folder becomes an ordinary folder, in place, while git runs, and what is
 //! still there afterwards becomes the same junction again, byte for byte. Symbolic links stay as
-//! they are: every version removes one as a link.
+//! they are: inside a folder that it deletes, every version removes one as a link.
+//!
+//! The same goes for git's own data of a worktree, the folder in `<common>/worktrees` whose
+//! `gitdir` record names it, but there for every junction, one that leads inside too. Before a
+//! prune, [`crate::git::worktree::prune_worktrees`] deletes the links in the entries that git is
+//! about to delete, for good: nothing of an entry is left to put one back into.
 //!
 //! Not covered:
 //! - An app that quits or is ended meanwhile leaves folders in place of links. The note in each
@@ -12,18 +17,31 @@
 //! - Two removals at once under different locks, one folder inside the other (a worktree inside
 //!   another one, a submodule in a worktree that is being removed), and two processes at the same
 //!   folder: one can put back, or miss, a link that the other one cleared.
-//! - A junction made after the walk.
+//! - A junction made after the walk, and a worktree whose folder goes, or whose lock is taken off,
+//!   between the dry run of a prune and the prune.
+//! - A folder that nothing can be read of when it is looked at, as on a drive that isn't ready, and
+//!   that is there again when git runs.
 //! - For a worktree, the moment between a [`Check::Refuses`] and git's own check: git then runs
 //!   with every link in place, and deletes through them if its reason went away meanwhile.
 //! - A junction ABOVE the folder: git deletes the real folder behind it.
-//! - A worktree folder that is itself a junction: git up to 2.53 empties what it leads to.
+//! - A worktree folder that is itself a link: git empties what a symbolic link leads to, and up to
+//!   2.53 what a junction leads to (measured, 2.51.1 and 2.56.0).
+//! - Git's data for a worktree when that folder is itself a link: a removal needs what is behind
+//!   it, and git empties that or leaves it all. A prune takes the link alone. When
+//!   `<common>/worktrees` is a link, git can delete it and lose sight of the other worktrees.
+//! - A link in a stale entry that can't be deleted: git then prunes none of the stale entries, and
+//!   the links that were deleted before it stay deleted.
+//! - Git's own `gc`, which by default prunes the entries of worktrees that have been gone for three
+//!   months.
 //! - A tree that reads dirty, or can't be read, once a link is a folder, as over tracked files or a
 //!   filter program below it: git needs a force then, and a change made between our last check and
 //!   its delete is lost.
+//! - A submodule's folder with a junction in it that deinit stopped in for another reason: what it
+//!   left there is deleted all the same.
 //! - A link that can't be put back stays a folder with the note, and the error says where it led.
-//!   An unforced removal of a submodule ends with that error once git was asked, and one of a
-//!   worktree with tracked files below such a link is refused. On a network share a link can never
-//!   be put back ("Access is denied").
+//!   The removal of a submodule ends with that error when git was only asked, and an unforced one
+//!   of a worktree with tracked files below such a link is refused. On a network share a link can
+//!   never be put back ("Access is denied").
 
 /// What git's own check says of an unforced `worktree remove`, asked before anything was touched.
 /// After [`Self::Refuses`] git runs as it is, not in [`Removal::run`]: without a link its only
@@ -38,7 +56,7 @@ pub(crate) enum Check {
 #[cfg(not(windows))]
 pub(crate) use elsewhere::{leads_to_a_clone, Removal};
 #[cfg(windows)]
-pub(crate) use on_windows::{leads_to_a_clone, Removal};
+pub(crate) use on_windows::{delete_links_of_entries, leads_to_a_clone, Removal};
 
 /// Git deletes a link as a link here, so there is nothing to look for and nothing to do.
 #[cfg(not(windows))]
@@ -57,7 +75,11 @@ mod elsewhere {
     pub(crate) struct Removal;
 
     impl Removal {
-        pub(crate) async fn of_worktree(_folder: &str) -> AppResult<Self> {
+        pub(crate) async fn of_worktree(_repo_path: &str, _folder: &str) -> AppResult<Self> {
+            Ok(Self)
+        }
+
+        pub(crate) async fn of_worktree_in(_common: &str, _folder: &str) -> AppResult<Self> {
             Ok(Self)
         }
 
@@ -115,10 +137,11 @@ mod on_windows {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::ERROR_NOT_A_REPARSE_POINT;
+    use windows_sys::Win32::Foundation::{ERROR_CANT_ACCESS_FILE, ERROR_NOT_A_REPARSE_POINT};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_WRITE_ATTRIBUTES, MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+        MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
     };
     use windows_sys::Win32::System::Ioctl::{
         FSCTL_DELETE_REPARSE_POINT, FSCTL_GET_REPARSE_POINT, FSCTL_SET_REPARSE_POINT,
@@ -126,8 +149,8 @@ mod on_windows {
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
     use crate::error::{AppError, AppResult};
-    use crate::git::runner::{run_git_raw, GitOutput, WORKTREE_OP_TIMEOUT};
-    use crate::git::worktree::strip_verbatim;
+    use crate::git::runner::{ending_with_its_tree, run_git_raw, GitOutput, WORKTREE_OP_TIMEOUT};
+    use crate::git::worktree::{recorded_path, spelled_out, strip_verbatim};
 
     /// winnt.h's `IO_REPARSE_TAG_MOUNT_POINT`: a junction, or a volume mounted on a folder.
     const JUNCTION_TAG: [u8; 4] = 0xA000_0003_u32.to_le_bytes();
@@ -144,8 +167,10 @@ mod on_windows {
         /// The folder as the caller spelled it, for messages.
         folder: String,
         /// The same in its verbatim form, never resolved: what a link leads to isn't ours to
-        /// delete. Empty when there is nothing here that this can answer for.
+        /// delete.
         given: PathBuf,
+        /// Of `given`, by [`id_of`].
+        id: Option<(u32, u64)>,
         /// Where the walk began.
         root: PathBuf,
         /// To clear.
@@ -158,15 +183,25 @@ mod on_windows {
 
     impl Removal {
         /// A folder that is itself a link is walked where it leads, since git deletes there, and
-        /// is never cleared: the `.git` that git needs is behind it.
-        pub(crate) async fn of_worktree(folder: &str) -> AppResult<Self> {
-            Self::look(folder, false).await
+        /// is never cleared: the `.git` that git needs is behind it. `repo_path` is where git
+        /// will run. In no repository git refuses by itself, so there is no data to look at.
+        pub(crate) async fn of_worktree(repo_path: &str, folder: &str) -> AppResult<Self> {
+            let common = match common_dir(repo_path).await {
+                Err(AppError::Git { .. }) => None,
+                common => Some(common?),
+            };
+            Self::look(folder, Some(repo_path), common).await
+        }
+
+        /// [`Self::of_worktree`] for a caller who knows the repository's common folder.
+        pub(crate) async fn of_worktree_in(common: &str, folder: &str) -> AppResult<Self> {
+            Self::look(folder, Some(common), Some(PathBuf::from(common))).await
         }
 
         /// A folder that is itself a junction is the one link to clear, and nothing below it is
         /// walked. Git refuses a submodule whose folder is a symbolic link.
         pub(crate) async fn of_submodule(folder: &str) -> AppResult<Self> {
-            Self::look(folder, true).await
+            Self::look(folder, None, None).await
         }
 
         /// [`Self::of_submodule`] once more, when it met a junction: that one can have gone since.
@@ -177,22 +212,51 @@ mod on_windows {
             }
         }
 
-        async fn look(folder: &str, may_be_link: bool) -> AppResult<Self> {
-            // A relative path names a folder under the app's own, never the one git deletes.
-            let Some(given) = as_given(Path::new(folder)) else {
-                return Ok(Self::default());
+        async fn look(
+            folder: &str,
+            base: Option<&str>,
+            common: Option<PathBuf>,
+        ) -> AppResult<Self> {
+            let (named, base) = (folder.to_string(), base.map(PathBuf::from));
+            let looking = tokio::task::spawn_blocking(move || {
+                Self::look_on(&REAL, &named, base.as_deref(), common.as_deref())
+            });
+            looked(folder, looking.await)?
+        }
+
+        /// `base` is where git runs, for a worktree. Git for Windows lists one that WSL made as
+        /// `/mnt/c/x`, with no drive, and looks for it on the drive of that place. Any other path
+        /// that isn't whole would name a folder under the app's own, never the one git deletes.
+        pub(super) fn look_on(
+            disk: &Disk,
+            folder: &str,
+            base: Option<&Path>,
+            common: Option<&Path>,
+        ) -> AppResult<Self> {
+            let at = match base {
+                Some(base) if has_no_drive(folder) => base.join(folder),
+                _ => PathBuf::from(folder),
+            };
+            let Some(given) = as_given(&at) else {
+                return Err(AppError::Command(format!(
+                    "Can't remove {folder}: that isn't a full path, so GitDesktop couldn't look \
+                     for links in it."
+                )));
             };
             let start = Self {
                 folder: folder.to_string(),
+                id: id_of(&given),
                 given,
                 ..Self::default()
             };
-            let looking =
-                tokio::task::spawn_blocking(move || match may_be_link && is_link(&start.given) {
-                    true => start.at_the_link(),
-                    false => start.walk(),
-                });
-            looked(folder, looking.await)
+            let found = match base.is_none() && is_link(&start.given) {
+                true => start.at_the_link(),
+                false => start.walk(disk, &at)?,
+            };
+            match (base, common) {
+                (Some(base), Some(common)) => found.with_gits_data(disk, common, base, &at),
+                _ => Ok(found),
+            }
         }
 
         fn at_the_link(mut self) -> Self {
@@ -204,35 +268,32 @@ mod on_windows {
             self
         }
 
-        /// Follows no link. A folder that can't be listed is passed over: git can't list it
-        /// either.
-        fn walk(mut self) -> Self {
-            // As git takes it first, which drops a dot at the end of a name.
-            let resolved = std::fs::canonicalize(&self.folder)
-                .or_else(|_| std::fs::canonicalize(&self.given))
-                .ok();
-            self.root = resolved.clone().unwrap_or_else(|| self.given.clone());
-            let mut junctions = Vec::new();
-            let mut walked = HashSet::new();
-            let mut folders = vec![self.root.clone()];
-            while let Some(folder) = folders.pop() {
-                if walked.contains(&folder) {
-                    continue;
-                }
-                for entry in listed_patiently(|| list(&folder)) {
-                    match entry.file_type() {
-                        Ok(kind) if kind.is_symlink_dir() => {
-                            let link = entry.path();
-                            if is_junction(&link) {
-                                junctions.push(link);
-                            }
-                        }
-                        Ok(kind) if kind.is_dir() => folders.push(entry.path()),
-                        _ => {}
-                    }
-                }
-                walked.insert(folder);
+        /// Of the folder `at`. One that nothing can be read of is nothing to walk: git takes such
+        /// a worktree as missing and deletes only its own data, as on a drive that isn't ready.
+        fn walk(mut self, disk: &Disk, at: &Path) -> AppResult<Self> {
+            let find = || {
+                // As git takes it first, which drops a dot at the end of a name.
+                let resolved = std::fs::canonicalize(at)
+                    .or_else(|_| std::fs::canonicalize(&self.given))
+                    .ok();
+                let root = resolved.clone().unwrap_or_else(|| self.given.clone());
+                let there = (disk.is_there)(&root);
+                (resolved, root, there)
+            };
+            let mut found = find();
+            if matches!(&found.2, Err(e) if e.kind() != io::ErrorKind::NotFound) {
+                (disk.wait)(WAITS_MS[0]);
+                found = find();
             }
+            let (resolved, root, there) = found;
+            self.root = root;
+            if there.is_err() {
+                return Ok(self);
+            }
+            let Below {
+                mut junctions,
+                walked,
+            } = below(disk, &self.root).map_err(|(at, e)| self.cant_walk(&at, &e))?;
             self.met = !junctions.is_empty();
             // Inside = it ends in a folder this walk was in. Resolved, a volume that is mounted
             // on a folder here has that folder's own path, so a path below the root proves
@@ -243,7 +304,48 @@ mod on_windows {
             };
             junctions.retain(|link| !is_inside(link));
             self.links = junctions;
-            self
+            Ok(self)
+        }
+
+        /// Begins as [`Self::cant_clear`] does. A part of the removal can be over by now.
+        fn cant_walk(&self, at: &Path, e: &io::Error) -> AppError {
+            let folder = &self.folder;
+            let place = match at.strip_prefix(&self.root) {
+                Ok(inside) if inside != Path::new("") => format!("{} in it", inside.display()),
+                _ => "it".to_string(),
+            };
+            AppError::Command(format!(
+                "Can't remove {folder}: GitDesktop couldn't look through {place} for links ({e})."
+            ))
+        }
+
+        /// Adds every junction in git's own data for the worktree, found by git's records and
+        /// never by the checkout's `.git`, which an agent can write. `met` stays about the
+        /// checkout.
+        fn with_gits_data(
+            mut self,
+            disk: &Disk,
+            common: &Path,
+            base: &Path,
+            at: &Path,
+        ) -> AppResult<Self> {
+            let folder = &self.folder;
+            let failed = |(at, e): (PathBuf, io::Error)| {
+                let at = strip_verbatim(&at.to_string_lossy());
+                AppError::Command(format!(
+                    "Can't remove {folder}: GitDesktop couldn't look for links in Git's own data \
+                     for the worktree, at {at} ({e})."
+                ))
+            };
+            let there = spelled_out(&at.to_string_lossy());
+            let mut links = Vec::new();
+            for entry in entries_in(disk, common).map_err(failed)? {
+                if is_entry_of(&entry, base, &there) {
+                    links.extend(below(disk, &entry).map_err(failed)?.junctions);
+                }
+            }
+            self.links.extend(links);
+            Ok(self)
         }
 
         pub(crate) fn has_links(&self) -> bool {
@@ -281,12 +383,17 @@ mod on_windows {
             let links = self.links.iter().filter(|link| !self.is_in_git_dir(link));
             let links = links.cloned().collect();
             let (answer, failed) = self.without(links, is_forced, false, git).await?;
-            match answer {
-                // The folder is still there to be read, without that link.
-                Ok(out) if out.code == 0 && !failed.is_empty() => {
-                    Err(AppError::Command(failed.join("\n")))
+            // The folder is still there, to be read or deleted next, without that link. So what
+            // git said is no answer to go on with, and its kind isn't given either.
+            match told_with(answer, &failed) {
+                Ok(out) if !failed.is_empty() => {
+                    let said = match out.code {
+                        0 => format!("{}\n{}", failed.join("\n"), out.stderr),
+                        _ => out.stderr,
+                    };
+                    Err(AppError::Command(said.trim_end().to_string()))
                 }
-                answer => told_with(answer, &failed),
+                answer => answer,
             }
         }
 
@@ -318,7 +425,7 @@ mod on_windows {
             let mut cleared = clearing
                 .await
                 .map_err(|e| AppError::Command(format!("Taking links out failed: {e}")))??;
-            let answer = git.await;
+            let answer = ending_with_its_tree(git).await;
             let is_done = ends_link && answer.as_ref().is_ok_and(|out| out.code == 0);
             let ending = tokio::task::spawn_blocking(move || match is_done {
                 true => cleared.let_go(),
@@ -363,17 +470,22 @@ mod on_windows {
         }
 
         /// The folder is still there although git deleted it, for a junction in it. Never when
-        /// the folder is a link, and never without a junction: git left it for another reason.
+        /// the folder is a link, never without a junction, since git left it for another reason
+        /// then, and never when it isn't known to be the same one: a program can make it again.
         pub(crate) fn is_left(&self) -> bool {
-            self.met && is_real_folder(&self.given)
+            self.met && is_real_folder(&self.given) && is_same(&self.given, self.id)
         }
 
-        /// Deletes what [`Self::is_left`] found, each link in it as a link.
+        /// Deletes what [`Self::is_left`] found, each link in it as a link. A caller runs git in
+        /// between, so another folder can be in its place by now: that one stays, and is no rest.
         pub(crate) async fn delete_rest(&self) -> io::Result<()> {
-            let given = self.given.clone();
+            let (given, id) = (self.given.clone(), self.id);
             let deleting = tokio::task::spawn_blocking(move || {
                 if is_link(&given) {
                     return Err(io::Error::other("a link is in its place now"));
+                }
+                if !is_same(&given, id) {
+                    return Ok(());
                 }
                 match std::fs::remove_dir_all(&given) {
                     Err(e) if !is_gone(&given) => Err(e),
@@ -403,10 +515,15 @@ mod on_windows {
             let target = target.unwrap_or("another folder");
             let what = match self.is_link {
                 true => format!("it is a link to {target}"),
-                false => {
-                    let link = link.strip_prefix(&self.root).unwrap_or(link).display();
-                    format!("{link} in it is a link to {target}")
-                }
+                false => match link.strip_prefix(&self.root) {
+                    Ok(inside) if inside != link => {
+                        format!("{} in it is a link to {target}", inside.display())
+                    }
+                    _ => {
+                        let link = strip_verbatim(&link.to_string_lossy());
+                        format!("{link}, in Git's own data for the worktree, is a link to {target}")
+                    }
+                },
             };
             format!(
                 "Can't remove {folder}: {what}, and GitDesktop couldn't take that link out first \
@@ -424,8 +541,172 @@ mod on_windows {
         ended.map_err(|e| AppError::Command(format!("Looking for links in {folder} failed: {e}")))
     }
 
-    /// What `folder` holds, and what stopped the listing, if anything did.
-    fn list(folder: &Path) -> (Vec<DirEntry>, Option<io::Error>) {
+    /// Git's common folder, of the repository that git finds at `repo_path`. Asked without
+    /// `--path-format`, which a git before 2.31 prints back as a line of its own.
+    async fn common_dir(repo_path: &str) -> AppResult<PathBuf> {
+        let args = ["rev-parse", "--git-common-dir"];
+        let asked = Box::pin(run_git_raw(Some(repo_path), &args, WORKTREE_OP_TIMEOUT)).await?;
+        let said = asked.exit_verdict()?.stdout_lossy();
+        Ok(Path::new(repo_path).join(said.trim_end_matches(['\r', '\n'])))
+    }
+
+    /// The entries in the common folder's `worktrees`, git's data for one linked worktree each.
+    /// None when there is no such folder. A failure comes with its place.
+    fn entries_in(disk: &Disk, common: &Path) -> Result<Vec<PathBuf>, (PathBuf, io::Error)> {
+        // Resolved, since a record can be relative to it. Not every drive can resolve a path.
+        let common = std::fs::canonicalize(common).unwrap_or_else(|_| common.to_path_buf());
+        let worktrees = common.join("worktrees");
+        match listed_patiently(disk.wait, || (disk.list)(&worktrees)) {
+            (_, Some(e)) => Err((worktrees, e)),
+            (held, None) => {
+                let mut entries: Vec<_> = held.iter().map(DirEntry::path).collect();
+                entries.sort();
+                entries.dedup();
+                Ok(entries)
+            }
+        }
+    }
+
+    /// Whether `entry`'s record names the worktree `there`, a [`spelled_out`] path. The folder can
+    /// be gone, so a relative record is spelled out as well, never looked up. One without a drive
+    /// is on that of `base`, as in [`Removal::look_on`]. A record that can't be read is in doubt this
+    /// worktree's: the links in there come back in any case.
+    fn is_entry_of(entry: &Path, base: &Path, there: &str) -> bool {
+        let recorded = match recorded_path(entry) {
+            Ok(Some(recorded)) => recorded,
+            Ok(None) => return false,
+            Err(_) => {
+                return std::fs::metadata(entry.join("gitdir")).map_or_else(
+                    |e| e.kind() != io::ErrorKind::NotFound,
+                    |there| there.is_file(),
+                );
+            }
+        };
+        let from = match has_no_drive(&recorded) {
+            true => base,
+            false => entry,
+        };
+        // A verbatim path would keep each `..` as a name.
+        let from = PathBuf::from(strip_verbatim(&from.to_string_lossy()));
+        spelled_out(&from.join(recorded).to_string_lossy()) == there
+    }
+
+    /// Deletes the links in the entries `ids` of `<common>/worktrees`, those that git is about to
+    /// prune, and never what one leads to. Of an entry that is itself a link it deletes that link.
+    pub(crate) async fn delete_links_of_entries(
+        repo_path: &str,
+        ids: Vec<String>,
+    ) -> AppResult<()> {
+        let common = common_dir(repo_path).await?;
+        let deleting = tokio::task::spawn_blocking(move || {
+            for entry in entries_in(&REAL, &common).map_err(cant_look)? {
+                let name = entry.file_name().unwrap_or_default().to_string_lossy();
+                if !ids.iter().any(|id| *id == name) {
+                    continue;
+                }
+                let kind = entry.symlink_metadata().map(|there| there.file_type());
+                let links = match kind.is_ok_and(|kind| kind.is_symlink_dir()) {
+                    true => vec![entry],
+                    false => below(&REAL, &entry).map_err(cant_look)?.junctions,
+                };
+                for link in links {
+                    patiently(|| delete_link(&link)).map_err(|e| {
+                        let link = strip_verbatim(&link.to_string_lossy());
+                        AppError::Command(format!(
+                            "Can't prune worktrees: {link} is a link, and GitDesktop couldn't \
+                             delete it first ({e}). Git pruned nothing. Delete the link itself, \
+                             not what it leads to, then try again."
+                        ))
+                    })?;
+                }
+            }
+            Ok(())
+        });
+        looked("Git's own data for the worktrees", deleting.await)?
+    }
+
+    fn cant_look((at, e): (PathBuf, io::Error)) -> AppError {
+        let at = strip_verbatim(&at.to_string_lossy());
+        AppError::Command(format!(
+            "Can't prune worktrees: GitDesktop couldn't look for links in {at} ({e}). Git pruned \
+             nothing."
+        ))
+    }
+
+    /// Deletes the link at `link`, a read-only one too. One that is gone is done.
+    fn delete_link(link: &Path) -> io::Result<()> {
+        let there = match link.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            there => there?,
+        };
+        if there.permissions().readonly() {
+            let access = FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES;
+            set_read_only(&open_itself(link, access)?, false)?;
+        }
+        // Fails over a folder that holds something, should one have taken the link's place.
+        std::fs::remove_dir(link)
+    }
+
+    /// What a listing gave, and what stopped it, if anything did.
+    type Listed<T> = (Vec<T>, Option<io::Error>);
+
+    /// How a look reads the disk, and how it waits, in milliseconds.
+    pub(super) struct Disk<'a> {
+        pub(super) is_there: &'a dyn Fn(&Path) -> io::Result<()>,
+        pub(super) list: &'a dyn Fn(&Path) -> Listed<DirEntry>,
+        pub(super) wait: &'a dyn Fn(u64),
+    }
+
+    pub(super) const REAL: Disk = Disk {
+        is_there: &|at| at.symlink_metadata().map(drop),
+        list: &list,
+        wait: &|ms| std::thread::sleep(Duration::from_millis(ms)),
+    };
+
+    /// Another program can hold something for a moment, and so can a git that was killed.
+    const WAITS_MS: [u64; 3] = [50, 150, 400];
+
+    /// What [`below`] found.
+    struct Below {
+        junctions: Vec<PathBuf>,
+        /// Each folder that was looked at.
+        walked: HashSet<PathBuf>,
+    }
+
+    /// Each junction in `root` and in the folders below it. Follows no link but `root` itself.
+    /// The first folder whose listing fails for good ends it: a junction in there would be missed.
+    fn below(disk: &Disk, root: &Path) -> Result<Below, (PathBuf, io::Error)> {
+        let mut found = Below {
+            junctions: Vec::new(),
+            walked: HashSet::new(),
+        };
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            if found.walked.contains(&folder) {
+                continue;
+            }
+            let (held, failed) = listed_patiently(disk.wait, || (disk.list)(&folder));
+            if let Some(e) = failed {
+                return Err((folder, e));
+            }
+            for entry in held {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_symlink_dir() => {
+                        let link = entry.path();
+                        if is_junction(&link) {
+                            found.junctions.push(link);
+                        }
+                    }
+                    Ok(kind) if kind.is_dir() => folders.push(entry.path()),
+                    _ => {}
+                }
+            }
+            found.walked.insert(folder);
+        }
+        Ok(found)
+    }
+
+    fn list(folder: &Path) -> Listed<DirEntry> {
         let mut held = Vec::new();
         let entries = match std::fs::read_dir(folder) {
             Ok(entries) => entries,
@@ -440,18 +721,36 @@ mod on_windows {
         (held, None)
     }
 
-    /// Lists once more after a failure that another try can get past, before what is missing is
-    /// passed over. The second listing can end sooner, so what either saw counts, some of it twice.
+    /// Lists again after a failure that another try can get past, and gives the failure that is
+    /// left. A later listing can end sooner, so what any of them saw counts, some of it twice. A
+    /// folder that is gone, or that this user may not list, or that no driver here can open, is no
+    /// failure: git can't list it either. The last two get their second try at once, since a tree
+    /// can hold many of them.
     pub(super) fn listed_patiently<T>(
-        mut list: impl FnMut() -> (Vec<T>, Option<io::Error>),
-    ) -> Vec<T> {
-        use io::ErrorKind::{NotFound, PermissionDenied};
-        match list() {
-            (mut held, Some(e)) if !matches!(e.kind(), NotFound | PermissionDenied) => {
-                held.extend(list().0);
-                held
+        wait: impl Fn(u64),
+        mut list: impl FnMut() -> Listed<T>,
+    ) -> Listed<T> {
+        use io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+        let is_denied = |e: &io::Error| {
+            e.kind() == PermissionDenied || e.raw_os_error() == Some(ERROR_CANT_ACCESS_FILE as i32)
+        };
+        let (mut waits, mut was_denied) = (WAITS_MS.into_iter(), false);
+        let mut held = Vec::new();
+        loop {
+            let (more, failed) = list();
+            held.extend(more);
+            let Some(e) = failed else {
+                return (held, None);
+            };
+            match e.kind() {
+                NotFound | NotADirectory => return (held, None),
+                _ if is_denied(&e) && was_denied => return (held, None),
+                _ if is_denied(&e) => was_denied = true,
+                _ => match waits.next() {
+                    Some(ms) => wait(ms),
+                    None => return (held, Some(e)),
+                },
             }
-            (held, _) => held,
         }
     }
 
@@ -610,13 +909,12 @@ mod on_windows {
         }
     }
 
-    /// A git that was killed can hold a handle for a moment longer.
     fn patiently(attempt: impl Fn() -> io::Result<()>) -> io::Result<()> {
-        for wait_ms in [50, 150, 400] {
+        for ms in WAITS_MS {
             if attempt().is_ok() {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(wait_ms));
+            (REAL.wait)(ms);
         }
         attempt()
     }
@@ -625,6 +923,12 @@ mod on_windows {
     /// a link leads to, and with each `..` taken from the spelling alone, as Windows does.
     fn as_given(folder: &Path) -> Option<PathBuf> {
         Some(crate::fsops::verbatim_path(folder)?.components().collect())
+    }
+
+    /// Whether `folder` begins at the root of a drive that it doesn't name.
+    fn has_no_drive(folder: &str) -> bool {
+        let is_slash = |at| matches!(folder.as_bytes().get(at), Some(b'/' | b'\\'));
+        is_slash(0) && !is_slash(1)
     }
 
     /// Whether `folder`, a submodule's, is a junction to a folder with a `.git` directory. Git
@@ -649,6 +953,23 @@ mod on_windows {
     fn is_gone(path: &Path) -> bool {
         let there = path.symlink_metadata();
         there.is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    }
+
+    /// The volume's serial number and the file index of the folder or link at `path`, which another
+    /// one in its place doesn't have. Turning a link into a folder in place keeps them.
+    fn id_of(path: &Path) -> Option<(u32, u64)> {
+        // With no more access than this it can be opened while a program shares it with nobody.
+        let there = open_itself(path, FILE_READ_ATTRIBUTES).ok()?;
+        let mut told = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `there` keeps the handle open for the whole call, which writes to `told` alone.
+        let is_told = unsafe { GetFileInformationByHandle(there.as_raw_handle(), &mut told) };
+        let index = u64::from(told.nFileIndexHigh) << 32 | u64::from(told.nFileIndexLow);
+        (is_told != 0).then_some((told.dwVolumeSerialNumber, index))
+    }
+
+    /// Whether what is at `path` is still what `id` was read of. In doubt it isn't.
+    fn is_same(path: &Path, id: Option<(u32, u64)>) -> bool {
+        id.is_some() && id_of(path) == id
     }
 
     /// Whether the link at `path` is a junction. In doubt it is.
@@ -924,7 +1245,8 @@ mod linked_away {
         assert!(!leads_to_a_clone(&folder.join("away")));
         let folder = folder.to_string_lossy();
         for removal in [
-            Removal::of_worktree(&folder).await.unwrap(),
+            Removal::of_worktree(&folder, &folder).await.unwrap(),
+            Removal::of_worktree_in(&folder, &folder).await.unwrap(),
             Removal::of_submodule(&folder).await.unwrap(),
         ] {
             assert!(!removal.has_links() && !removal.is_left());
@@ -938,7 +1260,7 @@ mod linked_away {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use super::on_windows::{data_of, listed_patiently, looked, ClearedLink};
+    use super::on_windows::{data_of, listed_patiently, looked, ClearedLink, Disk, REAL};
     use super::test_support::*;
     use super::{leads_to_a_clone, Removal};
     use crate::error::{AppError, AppResult};
@@ -960,7 +1282,9 @@ mod linked_away {
                 .unwrap();
             let folder = base.path().join("wt");
             std::fs::create_dir(&folder).unwrap();
-            let away = outside(base.path(), "away");
+            // As a junction to it says it: the temp folder can be spelled with an 8.3 name.
+            let away = outside(base.path(), "away").canonicalize().unwrap();
+            let away = PathBuf::from(strip_verbatim(&away.to_string_lossy()));
             Self { base, folder, away }
         }
 
@@ -972,9 +1296,13 @@ mod linked_away {
         }
 
         async fn removal(&self) -> Removal {
-            Removal::of_worktree(&self.folder.to_string_lossy())
-                .await
-                .unwrap()
+            self.removal_of(&self.folder.to_string_lossy()).await
+        }
+
+        /// Of any spelling of the folder. The common folder has no `worktrees`.
+        async fn removal_of(&self, folder: &str) -> Removal {
+            let common = self.base.path().to_string_lossy();
+            Removal::of_worktree_in(&common, folder).await.unwrap()
         }
     }
 
@@ -1065,7 +1393,7 @@ mod linked_away {
 
         let plain = folder.to_string_lossy().into_owned();
         let expected = ["chain", "nowhere", "out", "parent"];
-        let dotted = Removal::of_worktree(&format!("{plain}.")).await.unwrap();
+        let dotted = f.removal_of(&format!("{plain}.")).await;
         assert_eq!(names(&dotted), expected);
         assert!(!dotted.is_left(), "that is another name");
         let spellings = [
@@ -1077,7 +1405,7 @@ mod linked_away {
             plain,
         ];
         for spelled in spellings {
-            let removal = Removal::of_worktree(&spelled).await.unwrap();
+            let removal = f.removal_of(&spelled).await;
             assert_eq!(names(&removal), expected, "{spelled}");
             assert!(removal.is_left());
         }
@@ -1090,15 +1418,265 @@ mod linked_away {
         std::fs::create_dir(f.folder.join("in")).unwrap();
         let gone = f.base.path().join("gone").to_string_lossy().into_owned();
         let plain = f.folder.to_string_lossy().into_owned();
-        for folder in [gone.as_str(), plain.as_str(), "src", ""] {
+        for folder in [gone.as_str(), plain.as_str()] {
             for removal in [
-                Removal::of_worktree(folder).await.unwrap(),
+                f.removal_of(folder).await,
                 Removal::of_submodule(folder).await.unwrap(),
             ] {
                 assert!(!removal.met && !removal.has_links(), "{folder}");
                 assert!(!removal.is_left(), "{folder}");
             }
         }
+        // No answer for these: they name a folder under the app's own, or none.
+        let common = f.base.path().to_string_lossy();
+        for folder in ["src", "", "C:x", r"\\.\C:\x"] {
+            for looked in [
+                Removal::of_worktree_in(&common, folder).await,
+                Removal::of_submodule(folder).await,
+            ] {
+                let said = looked.err().expect(folder).to_string();
+                let lead = format!("Can't remove {folder}: that isn't a full path");
+                assert!(said.starts_with(&lead), "{said}");
+            }
+        }
+    }
+
+    /// Git for Windows lists such a path for a worktree that WSL made, and looks for it on the
+    /// drive that the repository is on.
+    #[tokio::test]
+    async fn a_worktree_without_a_drive_is_on_that_of_the_repository() {
+        let f = Fixture::new();
+        f.link("away", &f.away);
+        let common = f.base.path().join("repo");
+        let entry = common.join("worktrees/wt");
+        std::fs::create_dir_all(&entry).unwrap();
+        link_inside(f.base.path(), &entry.join("of-git"), &f.away);
+        let common = common.to_string_lossy();
+        let whole = f.folder.to_string_lossy().into_owned();
+        assert_eq!(whole.as_bytes()[1], b':', "{whole}");
+        let no_such = |letter: &char| !Path::new(&format!("{letter}:/")).exists();
+        let other = ('D'..='Z').find(no_such).expect("a free drive letter");
+        for folder in [whole[2..].to_string(), whole[2..].replace('\\', "/")] {
+            std::fs::write(entry.join("gitdir"), format!("{folder}/.git\n")).unwrap();
+            let removal = Removal::of_worktree_in(&common, &folder).await.unwrap();
+            assert_eq!(names(&removal), ["away", "of-git"], "{folder}");
+            assert!(removal.is_left());
+            let elsewhere = format!("{other}:/repo");
+            let removal = Removal::of_worktree_in(&elsewhere, &folder).await.unwrap();
+            assert!(!removal.met && !removal.has_links(), "{folder}");
+            // Git's data can be on another drive than the place that git runs in.
+            let (base, common) = (Path::new(&elsewhere), Path::new(&*common));
+            let removal = Removal::look_on(&REAL, &folder, Some(base), Some(common)).unwrap();
+            assert_eq!(names(&removal), ["of-git"], "{folder}");
+            assert!(Removal::of_submodule(&folder).await.is_err(), "{folder}");
+        }
+    }
+
+    /// Its links can be the worktree's, and they come back whosever they are.
+    #[tokio::test]
+    async fn a_record_that_cant_be_read_counts_as_the_worktrees() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = Fixture::new();
+        let common = f.base.path().join("repo");
+        let entry = |id: &str| {
+            let entry = common.join("worktrees").join(id);
+            std::fs::create_dir_all(&entry).unwrap();
+            let link = entry.join(format!("of-{id}"));
+            let data = link_inside(f.base.path(), &link, &f.away);
+            (entry.join("gitdir"), link, data)
+        };
+        let folder = f.folder.to_string_lossy().into_owned();
+        std::fs::write(entry("ours").0, format!("{folder}/.git\n")).unwrap();
+        let (record, link, data) = entry("held");
+        std::fs::write(&record, "C:/another/wt/.git\n").unwrap();
+        std::fs::create_dir(entry("folder").0).unwrap();
+        std::fs::write(entry("empty").0, "").unwrap();
+        entry("missing");
+        let look = || look_failing(&folder, &common, |_, _| None);
+        assert_eq!(names(&look().0.unwrap()), ["of-ours"]);
+
+        let mut alone = std::fs::OpenOptions::new();
+        let held = alone.read(true).share_mode(0).open(&record).unwrap();
+        let (looked, waits) = look();
+        drop(held);
+        let removal = looked.unwrap();
+        assert_eq!(names(&removal), ["of-held", "of-ours"]);
+        assert_eq!(waits, Vec::<u64>::new());
+        let run = removal.run(true, async {
+            assert!(link.symlink_metadata().unwrap().is_dir());
+            answer(0, "")
+        });
+        run.await.unwrap();
+        assert_linked(&link, &data);
+        assert_whole(&f.away);
+    }
+
+    /// What a failure does to a look at the real folder, and how long that waits. `fails` is asked
+    /// for each place, `true` for whether it is there and `false` for what it holds.
+    fn look_failing(
+        folder: &str,
+        common: &Path,
+        fails: impl Fn(&Path, bool) -> Option<i32>,
+    ) -> (AppResult<Removal>, Vec<u64>) {
+        use std::io::Error;
+        let waits = std::cell::RefCell::new(Vec::new());
+        let disk = Disk {
+            is_there: &|at| match fails(at, true) {
+                Some(code) => Err(Error::from_raw_os_error(code)),
+                None => (REAL.is_there)(at),
+            },
+            list: &|at| match fails(at, false) {
+                Some(code) => (Vec::new(), Some(Error::from_raw_os_error(code))),
+                None => (REAL.list)(at),
+            },
+            wait: &|ms| waits.borrow_mut().push(ms),
+        };
+        let looked = Removal::look_on(&disk, folder, Some(common), Some(common));
+        (looked, waits.into_inner())
+    }
+
+    const NOT_READY: i32 = 21;
+    const HELD: i32 = 32;
+
+    /// A junction in there would be missed, and git would delete through it.
+    #[test]
+    fn a_folder_that_cant_be_listed_ends_the_look() {
+        let f = Fixture::new();
+        f.link("in/deep/away", &f.away);
+        let spelled = f.folder.to_string_lossy().replace('\\', "/");
+        let root = f.folder.canonicalize().unwrap();
+        for (inside, place) in [("in/deep", r"in\deep in it"), ("", "it")] {
+            let failing: PathBuf = root.join(inside).components().collect();
+            for code in [NOT_READY, HELD] {
+                for times in [2, 3, 4] {
+                    let tried = std::cell::Cell::new(0);
+                    let fails = |at: &Path, is_there: bool| {
+                        if is_there || at != failing {
+                            return None;
+                        }
+                        tried.set(tried.get() + 1);
+                        (tried.get() <= times).then_some(code)
+                    };
+                    let (looked, waits) = look_failing(&spelled, f.base.path(), fails);
+                    assert_eq!(waits, [50, 150, 400][..times.min(3)], "{place} {code}");
+                    if times < 4 {
+                        assert_eq!(names(&looked.unwrap()), ["away"], "{place} {code}");
+                        continue;
+                    }
+                    let why = std::io::Error::from_raw_os_error(code);
+                    let expected = format!(
+                        "Can't remove {spelled}: GitDesktop couldn't look through {place} for \
+                         links ({why})."
+                    );
+                    assert_eq!(looked.err().expect(place).to_string(), expected);
+                }
+            }
+        }
+    }
+
+    /// Git takes such a worktree as missing and deletes its own data for it, so a locked one on a
+    /// drive that isn't ready can still be removed.
+    #[test]
+    fn a_worktree_that_nothing_can_be_read_of_has_no_links_but_gits() {
+        const DENIED: i32 = 5;
+        const NO_SUCH_PATH: i32 = 3;
+        let f = Fixture::new();
+        f.link("away", &f.away);
+        let common = f.base.path().join("repo");
+        let entry = common.join("worktrees/wt");
+        std::fs::create_dir_all(&entry).unwrap();
+        link_inside(f.base.path(), &entry.join("of-git"), &f.away);
+        let folder = f.folder.to_string_lossy().into_owned();
+        std::fs::write(entry.join("gitdir"), format!("{folder}/.git\n")).unwrap();
+        for (code, times, links, waited) in [
+            (NOT_READY, 2, vec!["of-git"], vec![50]),
+            (HELD, 2, vec!["of-git"], vec![50]),
+            (DENIED, 2, vec!["of-git"], vec![50]),
+            (NOT_READY, 1, vec!["away", "of-git"], vec![50]),
+            (NO_SUCH_PATH, 1, vec!["of-git"], vec![]),
+        ] {
+            let tried = std::cell::Cell::new(0);
+            let fails = |_: &Path, is_there: bool| {
+                tried.set(tried.get() + usize::from(is_there));
+                (is_there && tried.get() <= times).then_some(code)
+            };
+            let (looked, waits) = look_failing(&folder, &common, fails);
+            let removal = looked.unwrap_or_else(|e| panic!("{code} {times}: {e}"));
+            assert_eq!(names(&removal), links, "{code} {times}");
+            assert_eq!(waits, waited, "{code} {times}");
+            assert_eq!(removal.met, removal.links.len() == 2, "{code} {times}");
+        }
+    }
+
+    /// A program can delete the folder and make it again while git runs.
+    #[tokio::test]
+    async fn a_folder_that_was_made_again_isnt_left() {
+        let f = Fixture::new();
+        f.link("away", &f.away);
+        let removal = f.removal().await;
+        assert!(removal.is_left());
+        removal.run(true, async { answer(1, "") }).await.unwrap();
+        assert!(removal.is_left(), "the link went and came back in place");
+        std::fs::remove_dir_all(&f.folder).unwrap();
+        assert!(!removal.is_left());
+        let (link, data) = f.link("away", &f.away);
+        std::fs::write(f.folder.join("new.txt"), "mine").unwrap();
+        assert!(!removal.is_left(), "that is another folder");
+        removal
+            .delete_rest()
+            .await
+            .expect("nothing of ours is left");
+        assert_eq!(std::fs::read(f.folder.join("new.txt")).unwrap(), b"mine");
+        assert_linked(&link, &data);
+        assert!(f.removal().await.is_left());
+        assert_whole(&f.away);
+    }
+
+    /// Git's records decide which data is the worktree's, whatever spelling they have and whether
+    /// or not the folder is there.
+    #[tokio::test]
+    async fn every_link_in_gits_own_data_for_the_worktree_counts() {
+        let f = Fixture::new();
+        let common = f.base.path().join("repo/.git");
+        let entry = |id: &str, record: &str| {
+            let entry = common.join("worktrees").join(id);
+            std::fs::create_dir_all(entry.join("logs")).unwrap();
+            std::fs::write(entry.join("gitdir"), record).unwrap();
+            let (inside, deep) = (format!("{id}-inside"), format!("lfs/{id}-out"));
+            link_inside(f.base.path(), &entry.join(inside), &entry.join("logs"));
+            std::fs::create_dir(entry.join("lfs")).unwrap();
+            link_inside(f.base.path(), &entry.join(deep), &f.away);
+        };
+        let plain = f.folder.to_string_lossy().into_owned();
+        let slashes = plain.replace('\\', "/");
+        entry("absolute", &format!("{slashes}/.git\n"));
+        entry("shouted", &format!("{}/.git \r\n", slashes.to_uppercase()));
+        entry("relative", "../../../../wt/.git\n");
+        entry("sibling", &format!("{slashes}-2/.git\n"));
+        entry("other", "../../../../away/.git\n");
+        entry("blank", "\n");
+        std::fs::create_dir(common.join("worktrees/bare")).unwrap();
+        std::fs::write(common.join("worktrees/file"), "").unwrap();
+
+        let ours = ["absolute", "relative", "shouted"];
+        let expected: Vec<_> = ours
+            .iter()
+            .flat_map(|id| [format!("{id}-inside"), format!("{id}-out")])
+            .collect();
+        let common = common.to_string_lossy().into_owned();
+        for is_gone in [false, true] {
+            if is_gone {
+                std::fs::remove_dir(&f.folder).unwrap();
+            }
+            for spelled in [plain.clone(), slashes.clone(), format!("{plain}\\")] {
+                let removal = Removal::of_worktree_in(&common, &spelled).await.unwrap();
+                assert_eq!(names(&removal), expected, "{spelled} {is_gone}");
+                assert!(removal.has_links());
+                assert!(!removal.met && !removal.is_left(), "the checkout has none");
+            }
+        }
+        let of_submodule = Removal::of_submodule(&plain).await.unwrap();
+        assert!(!of_submodule.has_links());
     }
 
     /// Git removes a symbolic link as a link on every version.
@@ -1404,17 +1982,27 @@ mod linked_away {
         run.run(false, async { answer(0, "") }).await.unwrap();
         assert_linked(&link, &data);
 
-        let removal = f.removal().await;
-        let asked = removal.ask(true, async {
-            std::fs::write(link.join("new.txt"), "new").unwrap();
-            answer(0, "fine")
-        });
-        let said = asked
-            .await
-            .err()
-            .expect("that link is a folder")
-            .to_string();
-        assert!(said.contains("couldn't turn it back into a link"), "{said}");
+        for (code, stderr, told) in [
+            (0, "fine\n", Some("fine")),
+            (0, "", None),
+            (1, "error: no\n", Some("error: no")),
+            (128, "", Some("git exited with code 128")),
+        ] {
+            let removal = f.removal().await;
+            let asked = removal.ask(true, async {
+                std::fs::write(link.join("new.txt"), "new").unwrap();
+                answer(code, stderr)
+            });
+            let Err(AppError::Command(said)) = asked.await else {
+                panic!("{code}: that link is a folder");
+            };
+            let mut lines = said.split('\n');
+            let ours = lines.next().unwrap();
+            assert!(ours.contains("couldn't turn it back into a link"), "{said}");
+            assert_eq!((lines.next(), lines.next()), (told, None), "{code}");
+            std::fs::remove_dir_all(&link).unwrap();
+            f.link("sub", &f.away);
+        }
         assert_whole(&f.away);
     }
 
@@ -1462,28 +2050,46 @@ mod linked_away {
     }
 
     #[test]
-    fn a_folder_is_listed_once_more_before_it_is_passed_over() {
-        use std::io::ErrorKind::{NotFound, Other, PermissionDenied};
+    fn a_folder_is_listed_again_before_it_is_passed_over() {
+        use std::io::Error;
+        const GONE: i32 = 3;
+        const DENIED: i32 = 5;
+        const NO_FOLDER: i32 = 267;
+        // Its reparse tag is one that no driver here knows.
+        const NO_DRIVER: i32 = 1920;
         let whole = (vec!["a", "b", "c"], None);
-        let sooner = (vec!["a"], Some(Other));
-        for (kind, second, tries, held) in [
-            (Some(Other), &whole, 2, vec!["a", "b", "c"]),
-            (Some(Other), &sooner, 2, vec!["a", "b"]),
-            (Some(NotFound), &whole, 1, vec!["a", "b"]),
-            (Some(PermissionDenied), &whole, 1, vec!["a", "b"]),
-            (None, &whole, 1, vec!["a", "b"]),
+        let sooner = (vec!["a"], Some(HELD));
+        let gone = (vec![], Some(GONE));
+        let denied = (vec![], Some(DENIED));
+        let no_driver = (vec![], Some(NO_DRIVER));
+        for (first, then, waited, held, left) in [
+            (Some(HELD), &whole, &[50][..], "abc", None),
+            (Some(HELD), &sooner, &[50, 150, 400], "ab", Some(HELD)),
+            (Some(HELD), &gone, &[50], "ab", None),
+            (Some(HELD), &denied, &[50], "ab", None),
+            (Some(DENIED), &whole, &[], "abc", None),
+            (Some(DENIED), &denied, &[], "ab", None),
+            (Some(DENIED), &sooner, &[50, 150, 400], "ab", Some(HELD)),
+            (Some(NO_DRIVER), &no_driver, &[], "ab", None),
+            (Some(GONE), &whole, &[], "ab", None),
+            (Some(NO_FOLDER), &whole, &[], "ab", None),
+            (None, &whole, &[], "ab", None),
         ] {
-            let mut tried = 0;
-            let mut listed = listed_patiently(|| {
-                tried += 1;
-                match tried {
-                    1 => (vec!["a", "b"], kind.map(Into::into)),
-                    _ => (second.0.clone(), second.1.map(Into::into)),
-                }
-            });
+            let waits = std::cell::RefCell::new(Vec::new());
+            let mut is_first = true;
+            let (mut listed, failed) = listed_patiently(
+                |ms| waits.borrow_mut().push(ms),
+                || match std::mem::take(&mut is_first) {
+                    true => (vec!["a", "b"], first.map(Error::from_raw_os_error)),
+                    false => (then.0.clone(), then.1.map(Error::from_raw_os_error)),
+                },
+            );
             listed.sort();
             listed.dedup();
-            assert_eq!((tried, listed), (tries, held), "{kind:?} {second:?}");
+            let left_now = failed.and_then(|e| e.raw_os_error());
+            assert_eq!(listed.concat(), held, "{first:?} {then:?}");
+            assert_eq!(waits.into_inner(), waited, "{first:?} {then:?}");
+            assert_eq!(left_now, left, "{first:?} {then:?}");
         }
     }
 
@@ -1542,7 +2148,7 @@ mod linked_away {
         let data = link_inside(f.base.path(), &spot, &f.folder);
         let plain = spot.to_string_lossy().into_owned();
         for spelled in [format!("{plain}/"), plain] {
-            let removal = Removal::of_worktree(&spelled).await.unwrap();
+            let removal = f.removal_of(&spelled).await;
             assert_eq!(names(&removal), ["out"]);
             let run = removal.run(true, async {
                 assert_linked(&spot, &data);
@@ -1611,25 +2217,38 @@ mod scan {
         ("git/worktree.rs", "take_folder_back"),
     ];
 
-    /// Takes the side of a conflict that deleted a file. A submodule is refused before it.
-    const ONE_FILE: (&str, &str) = ("git/conflict.rs", "git_checkout_conflict_side_core");
+    /// Those that need no [`super::Removal`], each for the one word beside it.
+    const EXCEPT: [(&str, &str, &str); 3] = [
+        // Takes the side of a conflict that deleted a file. A submodule is refused before it.
+        ("git/conflict.rs", "git_checkout_conflict_side_core", "rm"),
+        // Deletes the links in the entries that git names, for good, before git prunes.
+        ("git/worktree.rs", "prune_worktrees", "prune"),
+        // Git deletes a junction here as a link (measured, 2.51.1 and 2.56.0).
+        (
+            "git/compare.rs",
+            "reuse_persistent_review_worktree",
+            "clean",
+        ),
+    ];
 
     fn listed() -> Vec<(&'static str, &'static str)> {
-        [&GUARDED[..], &[ONE_FILE]].concat()
+        let excepted = EXCEPT.iter().map(|(file, name, _)| (*file, *name));
+        GUARDED.into_iter().chain(excepted).collect()
     }
 
     /// What the fns of `files`, (path under src, text), do wrong, and how those that delete a
     /// folder differ from the two lists above. A deletion is an array or `vec!` that holds
-    /// `"worktree"` and then `"remove"`, or `"submodule"` and then `"deinit"`, or under `git/`
-    /// one that opens with `"rm"`, global options aside, without `"--cached"` or `"-n"`. Its fn
-    /// looks for links with `Removal::of_…`, and calls `run` on what that gave, as often as it
-    /// holds one. A call that absorbs, `"submodule"` and then `"absorbgitdirs"` or a dry run of
-    /// `"rm"`, needs an `ask` in its fn.
-    /// Out of its sight: words built at run time, with `String::from` too, or pushed one by one,
-    /// an argv in a const, one in a macro other than `vec!`, one with a word it can't read ahead
-    /// of `"rm"`, a test-only file that isn't called `tests` (its calls count as the app's), and
-    /// which git run is handed to `run` or `ask`: `Check::Refuses` needs a bare one beside the
-    /// guarded one, and so does `"rm"` with a `"--cached"` pushed onto it.
+    /// `"worktree"` and then `"remove"`, `"prune"` or a forced `"add"`, or `"submodule"` or its
+    /// helper and then `"deinit"`, or under `git/` one that opens with `"clean"`, or with `"rm"`
+    /// without `"--cached"`, global options aside. A dry run is none. Its fn looks for links with
+    /// `Removal::of_…`, and calls `run` on what that gave, as often as it holds one. A call that
+    /// absorbs, `"absorbgitdirs"` in place of `"deinit"` or a dry run of `"rm"`, needs an `ask` in
+    /// its fn.
+    /// Out of its sight: words built at run time, with `String::from` too, or pushed or put in one
+    /// by one, an argv in a const, one in a macro other than `vec!`, one with a word it can't read
+    /// ahead of `"rm"` or `"clean"`, a test-only file that isn't called `tests` (its calls count
+    /// as the app's), and which git run is handed to `run` or `ask`: `Check::Refuses` needs a
+    /// bare one beside the guarded one, and so does `"rm"` with a `"--cached"` pushed onto it.
     fn violations(files: &[(String, String)]) -> Vec<String> {
         let listed = listed();
         let (mut wrong, mut seen) = (Vec::new(), Vec::new());
@@ -1637,11 +2256,16 @@ mod scan {
             // Reading every file as nodes takes too long.
             let words = [
                 r#""remove""#,
+                r#""prune""#,
                 r#""deinit""#,
                 r#""rm""#,
+                r#""clean""#,
                 r#""absorbgitdirs""#,
             ];
-            if !words.iter().any(|word| text.contains(word)) {
+            let adds = [r#""worktree""#, r#""add""#];
+            if !words.iter().any(|word| text.contains(word))
+                && !adds.iter().all(|word| text.contains(word))
+            {
                 continue;
             }
             let tests = test_code(file, text);
@@ -1651,20 +2275,16 @@ mod scan {
                     continue;
                 }
                 let scan = Scan::of_item(&item.name, &indexed, item);
-                let count = |what| {
-                    scan.lits()
-                        .filter(|lit| does(file, lit) == Some(what))
-                        .len()
-                };
-                let (absorbs, asks) = (count(Does::Absorb), scan.methods("ask").len());
+                let which = |what| scan.lits().filter(|lit| does(file, lit) == Some(what));
+                let (absorbs, asks) = (which(Does::Absorb).len(), scan.methods("ask").len());
                 if asks < absorbs {
                     wrong.push(format!(
                         "{file} {}: absorbs {absorbs}x, asks {asks}x",
                         item.name
                     ));
                 }
-                let deletions = count(Does::Delete);
-                if deletions == 0 {
+                let mut deletions = which(Does::Delete);
+                if deletions.is_empty() {
                     continue;
                 }
                 let site = (file.clone(), item.name.clone());
@@ -1672,9 +2292,12 @@ mod scan {
                     wrong.push(format!("{file} {}: two fns of that name", item.name));
                 }
                 let (looks, runs) = guards(&scan);
-                let is_one_file = is(&site, &ONE_FILE);
+                for (_, _, word) in EXCEPT.iter().filter(|row| is(&site, &(row.0, row.1))) {
+                    deletions = deletions.filter(|lit| lit.value() != Some(*word));
+                }
+                let deletions = deletions.len();
                 seen.push(site);
-                if !is_one_file && (looks < deletions || runs < deletions) {
+                if looks < deletions || runs < deletions {
                     wrong.push(format!(
                         "{file} {}: deletes {deletions}x, looks for links {looks}x, guards {runs}x",
                         item.name
@@ -1707,32 +2330,38 @@ mod scan {
 
     /// What the argv around `lit` does, when `lit` is the word that says so.
     fn does(file: &str, lit: &Node) -> Option<Does> {
-        let (verb, what) = match lit.value()? {
-            "remove" => (Some("worktree"), Does::Delete),
-            "deinit" => (Some("submodule"), Does::Delete),
-            "absorbgitdirs" => (Some("submodule"), Does::Absorb),
-            "rm" if file.starts_with("git/") => (None, Does::Delete),
+        let (word, submodule) = (lit.value()?, &["submodule", "submodule--helper"][..]);
+        let (verbs, what) = match word {
+            "remove" | "prune" | "add" => (Some(&["worktree"][..]), Does::Delete),
+            "deinit" => (Some(submodule), Does::Delete),
+            "absorbgitdirs" => (Some(submodule), Does::Absorb),
+            "rm" | "clean" if file.starts_with("git/") => (None, Does::Delete),
             _ => return None,
         };
         let owned = lit.parent().filter(|up| {
             up.kind() == Kind::MethodCall && matches!(up.name(), "to_string" | "to_owned" | "into")
         });
-        let word = owned.unwrap_or(*lit);
-        let argv = match word.parent() {
+        let at = owned.unwrap_or(*lit);
+        let argv = match at.parent() {
             Some(up) if up.kind() == Kind::Array => up.elems(),
             Some(up) if up.kind() == Kind::Macro && up.is_named("vec") => up.args(),
             _ => return None,
         };
-        let ahead: Vec<_> = argv.before(&word).iter().map(|word| said(&word)).collect();
+        let ahead: Vec<_> = argv.before(&at).iter().map(|word| said(&word)).collect();
         let holds = |option| argv.iter().any(|word| said(&word) == Some(option));
-        match verb {
-            Some(_) => ahead.contains(&verb).then_some(what),
+        let is_dry = holds("-n") || holds("--dry-run");
+        match verbs {
+            _ if is_dry && matches!(word, "prune" | "clean") => None,
+            _ if word == "add" && !holds("--force") && !holds("-f") => None,
+            Some(verbs) => {
+                let mut ahead = ahead.iter().flatten();
+                ahead.any(|word| verbs.contains(word)).then_some(what)
+            }
             None => {
                 let is_option = |at: usize| {
                     ahead[at].is_some_and(|word| word.starts_with('-'))
                         || at > 0 && matches!(ahead[at - 1], Some("-C" | "-c"))
                 };
-                let is_dry = holds("-n") || holds("--dry-run");
                 let is_it = (0..ahead.len()).all(is_option) && !holds("--cached");
                 is_it.then_some(if is_dry { Does::Absorb } else { what })
             }
@@ -1850,9 +2479,9 @@ mod scan {
             with(worktree, "removal.run(true, git)", "git"),
             ["git/worktree.rs force_remove_worktree: deletes 1x, looks for links 1x, guards 0x"]
         );
-        let chained = "Removal::of_worktree(folder).await?.run(true, git)";
+        let look = "Removal::of_worktree(repo, folder)";
         assert_eq!(
-            with(worktree, chained, "git"),
+            with(worktree, look, "look(repo, folder)"),
             ["git/worktree.rs take_folder_back: deletes 1x, looks for links 0x, guards 0x"]
         );
         // One of the two in that fn, on another value that has a `run`.
@@ -1880,30 +2509,51 @@ mod scan {
             ["git/submodule/manage.rs rm_dry_run: absorbs 1x, asks 0x"]
         );
 
-        let first = "\nfn spelled_out(";
+        let first = "\npub(crate) fn spelled_out(";
         let more = |code: &str| with(worktree, first, &format!("\n{code}\n{first}"));
         for argv in [
             r#"&["worktree", "remove", path]"#,
+            r#"&["worktree", "prune"]"#,
             r#"&["-C", path, "worktree", "remove", "--force", path]"#,
             r#"&["submodule", "deinit", "--", path]"#,
             r#"&["rm", "-f", "--", path]"#,
             r#"&["-c", path, "rm", path]"#,
+            r#"&["worktree", "add", "--force", path]"#,
+            r#"&["worktree", "add", "-f", path]"#,
+            r#"&["submodule--helper", "deinit", "--", path]"#,
+            r#"&["clean", "-ffdx", "-q"]"#,
             r#"&vec!["worktree".to_string(), "remove".to_string(), path.to_string()]"#,
         ] {
-            assert_eq!(
-                more(&format!(
-                    "async fn bare(path: &str) {{ run_git(None, {argv}, T).await; }}"
-                )),
-                [
-                    "git/worktree.rs bare: deletes 1x, looks for links 0x, guards 0x",
-                    "git/worktree.rs bare: not listed",
-                ],
-                "{argv}"
-            );
+            let bare = format!("async fn bare(path: &str) {{ run_git(None, {argv}, T).await; }}");
+            let mut alone = violations(&[("git/alone.rs".to_string(), bare.clone())]);
+            alone.retain(|said| !said.ends_with("listed, not found"));
+            for (file, named) in [(worktree, more(&bare)), ("git/alone.rs", alone)] {
+                let expected = [
+                    format!("{file} bare: deletes 1x, looks for links 0x, guards 0x"),
+                    format!("{file} bare: not listed"),
+                ];
+                assert_eq!(named, expected, "{argv}");
+            }
         }
+        // It is excepted for its `clean` alone.
+        let cleans = r#"&["clean", "-ffdx", "-q"]"#;
+        assert_eq!(
+            with(
+                "git/compare.rs",
+                cleans,
+                r#"&["worktree", "remove", path_str]"#
+            ),
+            [
+                "git/compare.rs reuse_persistent_review_worktree: deletes 1x, looks for links \
+                 1x, guards 0x"
+            ]
+        );
         for code in [
             r#"fn f(p: &str) { run(&["rm", "--cached", p]); run(&["rm", "-n", "--cached", p]); }"#,
-            r#"fn f(p: &str) { run(&["remote", "remove", p]); }"#,
+            r#"fn f(p: &str) { run(&["remote", "remove", p]); run(&["remote", "prune", p]); }"#,
+            r#"fn f() { run(&["worktree", "prune", "-n"]); run(&["worktree", "prune", "--dry-run"]); }"#,
+            r#"fn f(p: &str) { run(&["worktree", "add", p]); run(&["remote", "add", "-f", p]); }"#,
+            r#"fn f() { run(&["clean", "-n", "-d"]); run(&["status", "clean"]); }"#,
             r#"#[cfg(all(test, windows))] mod m { fn f() { run(&["worktree", "remove"]); } }"#,
             r#"#[cfg(test)] fn f(p: &str) { run(&["submodule", "deinit", p]); }"#,
         ] {
@@ -1912,6 +2562,7 @@ mod scan {
         for argv in [
             r#"["rm", "--dry-run", p]"#,
             r#"["submodule", "absorbgitdirs"]"#,
+            r#"["submodule--helper", "absorbgitdirs"]"#,
         ] {
             assert_eq!(
                 more(&format!("fn f(p: &str) {{ run(&{argv}); }}")),
@@ -1931,7 +2582,10 @@ mod scan {
             .map(|(file, name)| format!("{file} {name}: listed, not found"))
             .collect();
         assert_eq!(violations(&[]), missing);
-        let empty = GUARDED.map(|(file, _)| (file.to_string(), String::new()));
+        let empty: Vec<_> = listed()
+            .iter()
+            .map(|(file, _)| (file.to_string(), String::new()))
+            .collect();
         assert_eq!(violations(&empty), missing);
     }
 

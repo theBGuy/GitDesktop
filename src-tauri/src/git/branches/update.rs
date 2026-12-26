@@ -1028,7 +1028,7 @@ fn settle_marker(marker: Option<crate::git::update_marker::UpdateMarker>, tmp: &
 /// caller already holds the worktree-admin domain.
 async fn remove_tmp_worktree(repo_path: &str, tmp: &str) {
     let _ = crate::git::worktree::force_remove_worktree(repo_path, tmp).await;
-    let _ = run_git_raw(Some(repo_path), &["worktree", "prune"], DEFAULT_TIMEOUT).await;
+    let _ = crate::git::worktree::prune_worktrees(repo_path).await;
 }
 
 /// Under a fresh working-tree hold: confirm the branch still stands where it was
