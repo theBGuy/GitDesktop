@@ -111,7 +111,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 # Toasts whose clicks reach us from Action Center need our own COM activator
 # (notification_clicks/windows.rs); `#[implement]` expands to `windows_core` paths.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
   "Data_Xml_Dom",
   "Foundation",
   "UI_Notifications",
