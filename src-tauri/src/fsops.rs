@@ -93,6 +93,167 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
+/// Waits before each new try of a file operation another program briefly blocks, and the
+/// errors that say so (access denied, sharing violation): git for Windows' own figures
+/// (compat/mingw.c `retry_ask_yes_no`, `is_file_in_use_error`).
+#[cfg(windows)]
+const HELD_OPEN_WAITS_MS: [u64; 5] = [0, 1, 10, 20, 40];
+#[cfg(windows)]
+const HELD_OPEN_ERRORS: [i32; 2] = [5, 32];
+
+/// Runs `op`, and on Windows again while another program has the file open; the last try's
+/// error is the result. The waits hold no thread.
+pub(crate) async fn while_held_open<T, F>(mut op: impl FnMut() -> F) -> std::io::Result<T>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    #[cfg(windows)]
+    for wait in HELD_OPEN_WAITS_MS {
+        match op().await {
+            Err(e)
+                if e.raw_os_error()
+                    .is_some_and(|code| HELD_OPEN_ERRORS.contains(&code)) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            }
+            done => return done,
+        }
+    }
+    op().await
+}
+
+/// Writes `body` to `path` as a new file only its owner can read (Windows: whoever the folder
+/// lets in), then moves it over whatever has that name: a link there is replaced, never
+/// followed. A folder there is removed first, once the new file is whole.
+pub(crate) async fn write_owner_only(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = new_owner_only(&path.with_file_name(temp_name(&name, "tmp")), body)?;
+    if stands_as_a_folder(path)? {
+        while_held_open(|| remove_off_thread(path)).await?;
+    }
+    let moved = while_held_open(|| std::future::ready(std::fs::rename(&temp, path))).await;
+    match moved {
+        // Windows also answers so for a file marked read-only, which no wait helps.
+        Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            remove_off_thread(path).await.map_err(|_| e)?;
+            std::fs::rename(&temp, path)
+        }
+        other => other,
+    }
+}
+
+/// A new owner-only file holding `body`, removed when the returned guard drops while the file
+/// still has this name.
+fn new_owner_only(path: &Path, body: &[u8]) -> std::io::Result<tempfile::TempPath> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    let temp = tempfile::TempPath::try_from_path(path)?;
+    // The handle closes before the guard drops: Windows removes no file that is open here.
+    let written = file.write_all(body);
+    drop(file);
+    written.map(|()| temp)
+}
+
+/// Whether `path` is what no rename replaces: a folder, and on Windows a link to one.
+fn stands_as_a_folder(path: &Path) -> std::io::Result<bool> {
+    let kind = match path.symlink_metadata() {
+        Ok(there) => there.file_type(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    #[cfg(windows)]
+    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind) {
+        return Ok(true);
+    }
+    Ok(kind.is_dir())
+}
+
+/// [`remove_entry`] on a blocking thread, since a folder can hold a lot. Nothing there is no
+/// error.
+pub(crate) async fn remove_off_thread(path: &Path) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    let removed = tokio::task::spawn_blocking(move || remove_entry(&path)).await;
+    match removed.map_err(std::io::Error::other)? {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Removes a file, a link as a link, or a folder without following a link in it. On unix a
+/// folder closed to its owner gets its owner's rights back, by its path, so nothing may be
+/// running in it.
+pub(crate) fn remove_entry(path: &Path) -> std::io::Result<()> {
+    let there = path.symlink_metadata()?;
+    if there.is_dir() {
+        let removed = std::fs::remove_dir_all(path);
+        #[cfg(unix)]
+        if matches!(&removed, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+            own_all_again(path);
+            return std::fs::remove_dir_all(path);
+        }
+        return removed;
+    }
+    let Err(refused) = std::fs::remove_file(path) else {
+        return Ok(());
+    };
+    // Windows removes a link to a folder only as a folder, and can keep a file marked
+    // read-only. The mark comes off a plain file alone: on a link it would change the target.
+    #[cfg(windows)]
+    {
+        if !there.is_file() {
+            return std::fs::remove_dir(path).map_err(|_| refused);
+        }
+        let mut rights = there.permissions();
+        if rights.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            rights.set_readonly(false);
+            std::fs::set_permissions(path, rights)?;
+            return std::fs::remove_file(path);
+        }
+    }
+    Err(refused)
+}
+
+/// [`own_again`] for `folder` and every real folder below it, each before it is listed. A list
+/// instead of recursion, since an agent chooses the depth.
+#[cfg(unix)]
+fn own_all_again(folder: &Path) {
+    let mut to_visit = vec![folder.to_path_buf()];
+    while let Some(folder) = to_visit.pop() {
+        own_again(&folder);
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            // The entry's own type: a link to a folder is not one.
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                to_visit.push(entry.path());
+            }
+        }
+    }
+}
+
+/// Gives this user's own folder its owner's rights back. Nothing on Windows, and nothing for
+/// a link: a change of rights would reach its target.
+pub(crate) fn own_again(folder: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        const OWNER: u32 = 0o700;
+        let Some(there) = folder.symlink_metadata().ok().filter(|m| m.is_dir()) else {
+            return;
+        };
+        let mode = there.permissions().mode();
+        if mode & OWNER != OWNER {
+            let rights = std::fs::Permissions::from_mode(mode | OWNER);
+            let _ = std::fs::set_permissions(folder, rights);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = folder;
+}
+
 /// True when `name`'s stem (everything before the first dot) is a reserved DOS
 /// device name. Windows resolves such a path component to the DEVICE in
 /// whatever directory it sits, extension or not, so `nul.txt` and `src/nul`
@@ -1731,6 +1892,147 @@ mod tests {
             .filter(|name| is_temp_name(name, "x.json", "tmp"))
             .collect();
         assert!(taken.is_empty(), "{taken:#?}");
+    }
+
+    fn names_in(folder: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(folder).unwrap();
+        let mut names: Vec<_> = entries
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn an_owner_only_file_replaces_an_older_wider_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("mcp.json");
+        std::fs::write(&file, "an older and longer body").expect("older file");
+        write_owner_only(&file, b"new").await.expect("written");
+        assert_eq!(std::fs::read_to_string(&file).expect("read back"), "new");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(names_in(dir.path()), ["mcp.json"]);
+    }
+
+    /// The name fits its folder and the longer one of its temporary file doesn't, so the new
+    /// file can't be made on any system.
+    #[tokio::test]
+    async fn an_owner_only_write_that_cannot_begin_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "n".repeat(230);
+        let at = dir.path().join(&name);
+        std::fs::write(&at, "old").unwrap();
+        assert!(write_owner_only(&at, b"new").await.is_err());
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), "old");
+        assert_eq!(names_in(dir.path()), [name.as_str()]);
+
+        std::fs::remove_file(&at).unwrap();
+        std::fs::create_dir(&at).unwrap();
+        std::fs::write(at.join("inside"), "old").unwrap();
+        assert!(write_owner_only(&at, b"new").await.is_err());
+        assert_eq!(std::fs::read_to_string(at.join("inside")).unwrap(), "old");
+        assert_eq!(names_in(dir.path()), [name.as_str()]);
+    }
+
+    /// Runs `while_held_open` over an operation that answers `answer(call)`, counted from 1.
+    async fn tried(
+        answer: impl Fn(usize) -> std::io::Result<()>,
+    ) -> (std::io::Result<()>, usize, std::time::Duration) {
+        let calls = std::cell::Cell::new(0);
+        let start = std::time::Instant::now();
+        let out = while_held_open(|| {
+            calls.set(calls.get() + 1);
+            std::future::ready(answer(calls.get()))
+        })
+        .await;
+        (out, calls.get(), start.elapsed())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_file_held_open_is_tried_five_more_times_on_windows() {
+        let raw = std::io::Error::from_raw_os_error;
+        for code in [5, 32] {
+            let (out, calls, _) = tried(|n| if n <= 2 { Err(raw(code)) } else { Ok(()) }).await;
+            assert!(out.is_ok(), "{out:?}");
+            assert_eq!(calls, 3, "{code}");
+            let (out, calls, took) = tried(|_| Err(raw(code))).await;
+            assert_eq!(out.unwrap_err().raw_os_error(), Some(code));
+            assert_eq!(calls, 6, "{code}");
+            assert!(took >= std::time::Duration::from_millis(71), "{took:?}");
+        }
+        let (out, calls, _) = tried(|_| Err(raw(2))).await;
+        assert_eq!(out.unwrap_err().raw_os_error(), Some(2));
+        assert_eq!(calls, 1, "another error ends it");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_file_operation_is_tried_once_off_windows() {
+        let (out, calls, _) = tried(|_| Err(std::io::Error::from_raw_os_error(5))).await;
+        assert_eq!(out.unwrap_err().raw_os_error(), Some(5));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn remove_entry_takes_a_link_as_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "kept").unwrap();
+        let (link, folder) = (dir.path().join("link"), dir.path().join("folder"));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("file"), "").unwrap();
+        for at in [&link, &folder.join("inner")] {
+            #[cfg(windows)]
+            crate::test_junction::make_junction(at, &outside);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&outside, at).unwrap();
+        }
+        remove_entry(&link).unwrap();
+        remove_entry(&folder).unwrap();
+        assert_eq!(names_in(dir.path()), ["outside"]);
+        assert_eq!(names_in(&outside), ["kept"]);
+        let gone = remove_entry(&link).unwrap_err();
+        assert_eq!(gone.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn remove_entry_takes_a_file_marked_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let mut rights = std::fs::metadata(&file).unwrap().permissions();
+        rights.set_readonly(true);
+        std::fs::set_permissions(&file, rights).unwrap();
+        remove_entry(&file).unwrap();
+        assert!(names_in(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn own_again_adds_the_owners_rights_to_a_folder_and_never_through_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        const CLOSED: u32 = 0o055;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(&folder, &link).unwrap();
+        let mode = || std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(CLOSED)).unwrap();
+        own_again(&link);
+        assert_eq!(mode(), CLOSED);
+        own_again(&folder);
+        assert_eq!(mode(), 0o755);
     }
 
     #[test]
