@@ -14,6 +14,21 @@ import { type ListScrollKey, type UiState, useUiStore } from "@/lib/stores/ui";
 // scroller starts where the DOM puts it, and a retained scroller whose restore is still
 // pending gets it re-applied when its content grows back.
 
+export interface ListFilterScroll {
+  /** Every filter that narrows the rows: one comparable string, or parts. Each choice
+   *  that can be unknown (a saved one still being read, text not asked for yet) is a part
+   *  of its own, null while it is; the rest may share one. A part's first value is
+   *  learned; only another one is a change. */
+  key: string | readonly (string | null)[];
+  /** False while rows of another filter are still on screen (placeholder data, a debounce). */
+  drawn: boolean;
+  /** Brings the highlighted row into view; false when no drawn row is highlighted, or
+   *  while that row is about to move. After a change it is asked again on every commit
+   *  until it answers true, the user acts on the sidebar, moves focus into the list or
+   *  leaves the top, or `LATE_ROW_MS` have passed. */
+  reveal: () => boolean;
+}
+
 export interface ListScrollOptions {
   /** The panel's repository; null makes the hook inert. */
   repoPath: string | null;
@@ -29,6 +44,9 @@ export interface ListScrollOptions {
   arrival?: boolean;
   /** Writes an offset; default `el.scrollTop = top`. A virtualized list passes its virtualizer's scrollToOffset. */
   scrollTo?: (top: number) => void;
+  /** Omitted on a list with no filter. A change within a visit moves the list once its
+   *  rows are drawn: to the highlighted row, else to the top. */
+  filter?: ListFilterScroll;
 }
 
 type Live = Pick<UiState, "repoPath" | "repoVisit">;
@@ -51,7 +69,29 @@ const restores = new Map<
   { visit: number; repoPath: string; seen: number; target: number | null }
 >();
 
+// The filter each tab's rows were last committed under in a visit, and what a change of it
+// still owes: the move itself, or (at the top, no highlighted row to show) that row,
+// should it land before the user acts, moves focus into the list or leaves the top, and
+// within `LATE_ROW_MS` of `movedAt`. Module state, since the hook's host can unmount
+// while nothing matches.
+type FilterMark = {
+  visit: number;
+  repoPath: string;
+  /** Each part's last known value; null until its first. */
+  known: (string | null)[];
+  /** A part known before isn't now: the user set it and its rows are still to come, so
+   *  no offset is worth a return. */
+  held: boolean;
+  owes: "move" | "row" | null;
+  /** `performance.now()` of the move; read only while `owes` is "row". */
+  movedAt: number;
+};
+const filters = new Map<ListScrollKey, FilterMark>();
+
 const ECHO_PX = 1;
+// Until then the user still waits for the list, so a row that lands is followed. Later
+// they are reading it, and a refresh that makes the highlighted row match moves nothing.
+const LATE_ROW_MS = 10_000;
 
 // No `wheel`: touchpad inertia from the previous visit would settle the new one on the
 // shared nodes.
@@ -85,6 +125,89 @@ function restoreOf(tab: ListScrollKey, live: Live) {
     : undefined;
 }
 
+function filterOf(tab: ListScrollKey, live: Live): FilterMark | undefined {
+  const f = filters.get(tab);
+  return f !== undefined &&
+    f.visit === live.repoVisit &&
+    f.repoPath === live.repoPath
+    ? f
+    : undefined;
+}
+
+// Every offset is stored through here, but for those `recordFilter` and
+// `noteFilterChange` store. While a filter's move is owed, or a part of it held, the rows
+// on screen are another filter's, and where they stand means nothing for the ones to come.
+function record(
+  tab: ListScrollKey,
+  repoPath: string,
+  live: UiState,
+  top: number,
+): void {
+  const f = filterOf(tab, live);
+  if (f?.owes === "move") return;
+  // Off the top, the user has moved: the late row is no longer theirs to follow. Read
+  // here too, since they can be back at the top by the next commit.
+  if (f?.owes === "row" && top > ECHO_PX) f.owes = null;
+  if (f?.held) return;
+  live.setListScroll(repoPath, tab, top);
+}
+
+// A visit's first key is a baseline, since each repository keeps its own filter; a render
+// behind the store records nothing. A change, or a part held, stores the top at once:
+// leaving before the move is made drops the mark, and a return restores what is stored. A
+// part back at its last value moved nothing, so the list's own offset is stored again.
+function recordFilter(
+  tab: ListScrollKey | null,
+  repoPath: string | null,
+  key: ListFilterScroll["key"],
+): void {
+  const live = useUiStore.getState();
+  if (tab === null || repoPath === null) return;
+  if (live.view !== "repo" || live.repoPath !== repoPath) return;
+  const parts = typeof key === "string" ? [key] : key;
+  const f = filterOf(tab, live);
+  if (f === undefined) {
+    filters.set(tab, {
+      visit: live.repoVisit,
+      repoPath,
+      known: [...parts],
+      held: false,
+      owes: null,
+      movedAt: 0,
+    });
+    return;
+  }
+  const { known, held: wasHeld } = f;
+  const changed = parts.some(
+    (p, i) => p !== null && known[i] !== null && p !== known[i],
+  );
+  f.held = parts.some((p, i) => p === null && known[i] !== null);
+  f.known = parts.map((p, i) => p ?? known[i]);
+  if (changed) f.owes = "move";
+  if (changed || f.held) {
+    // A restore left pending would scroll the old rows on their next resize.
+    restores.delete(tab);
+    live.setListScroll(repoPath, tab, 0);
+  } else if (wasHeld && f.owes !== "move" && isSettled(tab, live)) {
+    const el = lastEl.get(tab);
+    if (el?.isConnected) live.setListScroll(repoPath, tab, sampled(el));
+  }
+}
+
+/** Notes a filter the user changed for `tab`'s list in `repoPath`, where the key can't
+ *  show it: a choice made while the old one is unread, or while the list isn't mounted.
+ *  The list moves on its next commit, or opens at the top. While another view covers the
+ *  repository there is no mark, so only the stored offset changes. Does nothing for a
+ *  repository that isn't open. */
+export function noteFilterChange(tab: ListScrollKey, repoPath: string): void {
+  const live = useUiStore.getState();
+  if (live.repoPath !== repoPath) return;
+  const f = filterOf(tab, live);
+  if (f !== undefined) f.owes = "move";
+  restores.delete(tab);
+  live.setListScroll(repoPath, tab, 0);
+}
+
 // The element's offset as the store may keep it: WebKit's rubber-band reports a scrollTop
 // past either end, and a saved overshoot would land a later return past the content. A
 // box with no measurable range (not laid out) keeps its reading. Never applied to a
@@ -110,13 +233,13 @@ function reapply(
   return r.target !== null;
 }
 
+/** Whether an event is on the sidebar's own tab list, which is no part of the list. */
+const onTabList = (e: Event) =>
+  e.target instanceof Element &&
+  e.target.closest("[data-repo-sidebar-tabs]") !== null;
+
 /** Whether a gesture event is the user touching the list. */
 function isListGesture(e: Event): boolean {
-  if (
-    e.target instanceof Element &&
-    e.target.closest("[data-repo-sidebar-tabs]")
-  )
-    return false;
   if (e instanceof KeyboardEvent)
     return !hasChordModifier(e) && !NON_GESTURE_KEYS.has(e.key);
   // A non-numeric button counts as primary.
@@ -151,14 +274,22 @@ function listen(
       restores.delete(tab);
       retire();
     }
-    at.live.setListScroll(at.repoPath, tab, top);
+    record(tab, at.repoPath, at.live, top);
   };
   // A gesture before the pass hands the visit to the user: no restore follows. One while
   // a restore is pending ends it where the list is.
   const onGesture = (e: Event) => {
-    if (!isListGesture(e)) return;
+    if (onTabList(e)) return;
     const at = liveRepo();
     if (at === null) return;
+    const touches = isListGesture(e);
+    // The list never moves under a user at work in it, so a late row is no longer
+    // followed after a press with any button: a secondary one can select a row. A move
+    // still owed stays, since its rows are not on screen yet.
+    const f = filterOf(tab, at.live);
+    if (f?.owes === "row" && (touches || e.type === "pointerdown"))
+      f.owes = null;
+    if (!touches) return;
     if (isSettled(tab, at.live)) {
       if (restoreOf(tab, at.live)?.target == null) return;
       restores.delete(tab);
@@ -166,7 +297,14 @@ function listen(
     } else {
       marks.set(tab, { visit: at.live.repoVisit, repoPath: at.repoPath });
     }
-    at.live.setListScroll(at.repoPath, tab, sampled(el));
+    record(tab, at.repoPath, at.live, sampled(el));
+  };
+  // A late row would scroll the focused one out of view. Focus ends nothing else, since
+  // the app moves it too.
+  const onFocusIn = () => {
+    const at = liveRepo();
+    const f = at === null ? undefined : filterOf(tab, at.live);
+    if (f?.owes === "row") f.owes = null;
   };
   // Gestures listen on the whole sidebar (minus its tab list), else on the ScrollArea
   // root, whose scrollbars are siblings of the viewport.
@@ -178,10 +316,12 @@ function listen(
   // without capture, a virtualizer's included, so the user's move is recorded (and a
   // pending restore ended) before any of them can re-apply or move the list.
   el.addEventListener("scroll", onScroll, { capture: true, passive: true });
+  el.addEventListener("focusin", onFocusIn);
   for (const type of GESTURES)
     gestureTarget.addEventListener(type, onGesture, { passive: true });
   return () => {
     el.removeEventListener("scroll", onScroll, { capture: true });
+    el.removeEventListener("focusin", onFocusIn);
     for (const type of GESTURES)
       gestureTarget.removeEventListener(type, onGesture);
   };
@@ -227,8 +367,10 @@ export function useListScroll(options: ListScrollOptions): {
   // <Activity> show, which replays layout effects whatever their deps.
   useLayoutEffect(() => {
     returning.current = false;
-    const { repoPath, tab, ready, arrival, scrollTo } = options;
+    const { repoPath, tab, ready, arrival, scrollTo, filter } = options;
     committed.current = repoPath;
+    // Ahead of the missing-scroller return: a filter typed over a skeleton owes its move.
+    if (filter) recordFilter(tab, repoPath, filter.key);
     const found = options.scroller();
     const el = found?.isConnected ? found : null;
     if (el === null || tab === null || repoPath === null) {
@@ -258,7 +400,7 @@ export function useListScroll(options: ListScrollOptions): {
         live.repoPath === repoPath &&
         isSettled(tab, live)
       )
-        live.setListScroll(repoPath, tab, sampled(el));
+        record(tab, repoPath, live, sampled(el));
     }
     // The render is behind the store: nothing is written for a repository or a view
     // the store has left.
@@ -266,7 +408,39 @@ export function useListScroll(options: ListScrollOptions): {
       unobserve();
       return;
     }
+    const owed = filter && filterOf(tab, live);
+    if (
+      filter?.drawn &&
+      owed?.owes === "move" &&
+      (ready || arrival || isSettled(tab, live))
+    ) {
+      // A write of 0 on a list already there fires no scroll event, so a pending restore
+      // is ended here. An unsettled visit settles by the move, never its stored offset.
+      restores.delete(tab);
+      unobserve();
+      marks.set(tab, { visit: live.repoVisit, repoPath });
+      // Reveal first: a virtualizer measures the nearest edge from its stored offset,
+      // which a write of 0 updates only through the later scroll event.
+      const revealed = filter.reveal();
+      if (!revealed) write.current(0);
+      owed.owes = revealed ? null : "row";
+      owed.movedAt = performance.now();
+      record(tab, repoPath, live, sampled(el));
+      return;
+    }
     if (isSettled(tab, live)) {
+      if (filter && owed?.owes === "row") {
+        // As in `record`, for a move whose scroll event is still to come.
+        if (
+          sampled(el) > ECHO_PX ||
+          performance.now() - owed.movedAt > LATE_ROW_MS
+        )
+          owed.owes = null;
+        else if (filter.reveal()) {
+          owed.owes = null;
+          record(tab, repoPath, live, sampled(el));
+        }
+      }
       if (restoreOf(tab, live)?.target == null) {
         unobserve();
         return;
@@ -276,7 +450,7 @@ export function useListScroll(options: ListScrollOptions): {
       if (arrival) {
         restores.delete(tab);
         unobserve();
-        live.setListScroll(repoPath, tab, sampled(el));
+        record(tab, repoPath, live, sampled(el));
         return;
       }
       // Only an attach (an <Activity> show, a host remount) re-applies here; an ordinary
@@ -298,7 +472,7 @@ export function useListScroll(options: ListScrollOptions): {
       write.current(top);
       const seen = el.scrollTop;
       marks.set(tab, { visit: live.repoVisit, repoPath });
-      live.setListScroll(repoPath, tab, top);
+      record(tab, repoPath, live, top);
       const short = keep && seen < top - ECHO_PX;
       restores.set(tab, {
         visit: live.repoVisit,
@@ -308,6 +482,10 @@ export function useListScroll(options: ListScrollOptions): {
       });
       if (short) watch(el, tab);
     };
+    // Another filter's rows are on screen: a restore waits for this one's. An arrival that
+    // owes no move settles, or a restore after it would pull the list off the opened row.
+    if (filter && ready && !filter.drawn && (!arrival || owed?.owes === "move"))
+      return;
     if (arrival) {
       settle(0, false);
       return;
@@ -371,6 +549,21 @@ export function useListScroll(options: ListScrollOptions): {
   };
 }
 
+/** Keeps a list's filter on record while its rows, and the `useListScroll` call with
+ *  them, are unmounted. */
+export function useListFilterMark(
+  tab: ListScrollKey,
+  repoPath: string | null,
+  key: ListFilterScroll["key"],
+): void {
+  // Read only to re-render, as in `useListScroll`: a batched A -> B -> A needs a commit
+  // to record the new visit's baseline in.
+  useUiStore((s) => s.repoVisit);
+  useLayoutEffect(() => {
+    recordFilter(tab, repoPath, key);
+  });
+}
+
 /** A virtualizer's `scrollToFn` for a list that adopts the hook: a row measured above
  *  the offset moves it by the size difference, and that write is the restore's own echo,
  *  not the user's scroll. `hookRef` holds the hook's return, set after the hook call. */
@@ -396,11 +589,27 @@ export function scrollAreaViewport(root: Element | null): HTMLElement | null {
   );
 }
 
-/** Test-only: forgets every tab's mark, `lastEl` and `restores` entry. */
+/** Brings `row` into view inside `scroller` (nearest edge) and moves nothing else; false
+ *  when there is no row. Never `scrollIntoView`, which also scrolls ancestors. */
+export function revealRow(
+  scroller: HTMLElement | null,
+  row: Element | null | undefined,
+): boolean {
+  if (!scroller || !row) return false;
+  const box = scroller.getBoundingClientRect();
+  const at = row.getBoundingClientRect();
+  if (at.top < box.top || (at.bottom > box.bottom && at.height > box.height))
+    scroller.scrollTop += at.top - box.top;
+  else if (at.bottom > box.bottom) scroller.scrollTop += at.bottom - box.bottom;
+  return true;
+}
+
+/** Test-only: forgets every tab's mark, `lastEl`, `restores` and `filters` entry. */
 export function __resetListScrollForTests(): void {
   marks.clear();
   lastEl.clear();
   restores.clear();
+  filters.clear();
 }
 
 // A mark never outlives a stay in the repository view: leaving it unmounts every list,
@@ -410,6 +619,7 @@ const unsubscribe = useUiStore.subscribe((s, prev) => {
   marks.clear();
   lastEl.clear();
   restores.clear();
+  filters.clear();
 });
 
 // A dev re-execution of this module would otherwise stack a second listener.

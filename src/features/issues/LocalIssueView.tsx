@@ -16,6 +16,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { keepFocusInView } from "@/components/confirm-swap-focus";
 import { DetailTitleRow } from "@/components/detail-title-row";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { LoadFailed } from "@/components/load-failed";
 import { Markdown } from "@/components/markdown/markdown";
 import { usePanelPortalContainer } from "@/components/panel-portal";
 import { RelativeTime } from "@/components/relative-time";
@@ -79,6 +80,7 @@ import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
+import { isUnread } from "@/lib/unread-store";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
 import { PromoteLocalIssueDialog } from "./PromoteLocalIssueDialog";
@@ -203,7 +205,32 @@ export function LocalIssueView({
   }, [columnIdentity, jumpRef]);
 
   if (!issue) {
-    return <DiffPlaceholder message="This local issue no longer exists" />;
+    // The same element as the loaded view's root, so it catches the focus of a Retry
+    // whatever that finds.
+    return (
+      <div
+        tabIndex={-1}
+        data-focus-rescue=""
+        className="flex h-full flex-col outline-none"
+      >
+        {isUnread(issues) ? (
+          <div className="p-4">
+            <LoadFailed
+              message="Couldn't load your local issues."
+              onRetry={() => void issues.refetch()}
+            />
+          </div>
+        ) : (
+          <DiffPlaceholder
+            message={
+              issues.data === undefined
+                ? "Loading…"
+                : "This local issue no longer exists"
+            }
+          />
+        )}
+      </div>
+    );
   }
 
   const isOpen = issue.status === "open";

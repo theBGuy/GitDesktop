@@ -30,6 +30,7 @@ import {
 import { presentError } from "@/lib/error-summary";
 import { useTrackedFiles } from "@/lib/git/queries";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
+import { useFilterScroll } from "@/lib/use-filter-scroll";
 import { cn } from "@/lib/utils";
 
 /**
@@ -234,6 +235,7 @@ export function BlameFilePickerDialog({
           ) : (
             <FileList
               paths={filtered}
+              filter={q}
               activePath={activePath}
               onPick={pick}
               onKeyDown={onListKeyDown}
@@ -252,11 +254,14 @@ export function BlameFilePickerDialog({
  */
 function FileList({
   paths,
+  filter,
   activePath,
   onPick,
   onKeyDown,
 }: {
   paths: string[];
+  /** The text `paths` is narrowed by. */
+  filter: string;
   activePath: string | null;
   onPick: (path: string) => void;
   onKeyDown: (e: KeyboardEvent) => void;
@@ -269,13 +274,23 @@ function FileList({
     overscan: 12,
   });
 
-  // Keep the keyboard-focused row scrolled into view (it may not be mounted yet).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on active/list change
+  /** False when no drawn row is highlighted. */
+  function showActiveRow() {
+    const idx = activePath ? paths.indexOf(activePath) : -1;
+    if (idx < 0) return false;
+    virtualizer.scrollToIndex(idx, { align: "auto" });
+    return true;
+  }
+
+  // Keep the keyboard-focused row scrolled into view (it may not be mounted yet). Not
+  // keyed on `paths`: a refetch would pull a user who scrolled away back to the row.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll when the row changes
   useEffect(() => {
-    if (!activePath) return;
-    const idx = paths.indexOf(activePath);
-    if (idx >= 0) virtualizer.scrollToIndex(idx, { align: "auto" });
-  }, [activePath, paths]);
+    showActiveRow();
+  }, [activePath]);
+  useFilterScroll(filter, () => {
+    if (!showActiveRow()) virtualizer.scrollToOffset(0);
+  });
 
   return (
     <div

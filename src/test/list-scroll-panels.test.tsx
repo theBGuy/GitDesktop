@@ -527,8 +527,9 @@ describe("the Actions list keeps its scroll per tab", () => {
   });
 
   // A placeholder is another facet's rows of the same repository, so the return
-  // holds its probe while the facet changes over A's cached runs.
-  it("no restore while placeholder rows show, then one once A's answer lands", async () => {
+  // holds its probe while the facet changes over A's cached runs. That change is the
+  // user's filter: it settles the visit in place of the stored offset.
+  it("a facet changed before the restore moves nothing over placeholder rows, then goes to the top", async () => {
     const client = renderActions();
     const probe = deferred<ForgeStatus>();
     const { atB } = await scrollAwayAndBack("actions", rowsOf, () => {
@@ -548,15 +549,16 @@ describe("the Actions list keeps its scroll per tab", () => {
         implemented: { ci: true } as ForgeImplemented,
       }),
     );
-    // A's facet-free rows, as the facet's placeholder: no restore lands on them.
+    // A's facet-free rows, as the facet's placeholder: the list stays where it is.
     await screen.findByText(`${A} run 1`);
     await ticks();
     expect(atB.isConnected).toBe(true);
-    expect(atB.scrollTop).not.toBe(300);
+    expect(atB.scrollTop).toBe(20);
+    expect(st().listScroll.actions).toBe(0);
 
     await act(async () => facetPage.resolve(page(A)));
-    await waitFor(() => expect(atB.scrollTop).toBe(300));
-    expect(st().listScroll.actions).toBe(300);
+    await waitFor(() => expect(atB.scrollTop).toBe(0));
+    expect(st().listScroll.actions).toBe(0);
   });
 });
 

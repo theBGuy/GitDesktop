@@ -148,6 +148,7 @@ vi.mock("@/lib/repo-tabs/hooks", async (importOriginal) => ({
 vi.mock("@/lib/repo-tabs/subscribe", () => ({}));
 vi.mock("@/lib/last-checkout/subscribe", () => ({}));
 vi.mock("@/lib/analytics", () => ({
+  initAnalytics: vi.fn(async () => undefined),
   syncAnalytics: vi.fn(async () => undefined),
   track: vi.fn(),
 }));

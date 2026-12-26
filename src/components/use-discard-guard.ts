@@ -34,9 +34,10 @@ export const CREATING_DISCARD_BODY =
  *  text and a keyed Edit draft can come back. */
 export const SAVING_DISCARD_BODY =
   "Your changes are already being saved and will be saved anyway.";
-/** A line comment's `sendingBody` while its add to the review runs. */
+/** A line comment's `sendingBody` while it is on its way, to the review or in public.
+ *  It names no place, since which of the two can still be open. */
 export const ADDING_DISCARD_BODY =
-  "It's already being added to your review and will still be added. If that fails, this comment won't come back.";
+  "It's already being added and will still be added. If that fails, this comment won't come back.";
 /** The summary prompt's body, shared with callers that extend that prompt. */
 export const SUMMARY_DISCARD_BODY = "What you've written will be lost.";
 

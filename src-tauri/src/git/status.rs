@@ -42,7 +42,7 @@ pub async fn status_core(repo_path: &str) -> AppResult<RepoStatus> {
     )
     .await?;
     let mut status = parse_status_v2(&out.stdout_lossy());
-    fill_upstream_facts(repo_path, &mut status.branch).await;
+    let _ = fill_upstream_facts(repo_path, &mut status.branch).await;
     Ok(status)
 }
 
@@ -53,34 +53,34 @@ pub async fn git_status(_state: State<'_, AppState>, repo_path: String) -> AppRe
 
 /// Fills the upstream's remote/branch split, the bare push's destination and the
 /// mismatch facts the porcelain's short `branch.upstream` can't carry. Advisory, failing
-/// toward inaction: any failed read leaves its facts None/false. One spawn per upstream
-/// (two on a git without the push atoms); a cross-name upstream, a push remote other
-/// than the upstream's, or a destination other than a live upstream adds one config
-/// listing, and a refused bare push the remote-HEAD probe. Without the atoms the
-/// remote-default compare derives the upstream's tracking ref by name, exact only under
-/// the default fetch refspec.
-async fn fill_upstream_facts(repo_path: &str, head: &mut BranchHead) {
+/// toward inaction: any failed read leaves its facts None/false. A failed tracking or config
+/// read is also the error, which the status read drops; a failed remote-HEAD read isn't.
+/// One spawn per upstream (two on a git without the push atoms); a cross-name upstream, a
+/// push remote other than the upstream's, or a destination other than a live upstream adds
+/// one config listing, and a refused bare push the remote-HEAD probe. Without the atoms
+/// the remote-default compare derives the upstream's tracking ref by name, exact only
+/// under the default fetch refspec.
+async fn fill_upstream_facts(repo_path: &str, head: &mut BranchHead) -> AppResult<()> {
     let (Some(name), Some(_)) = (head.name.clone(), head.upstream.as_ref()) else {
-        return;
+        return Ok(());
     };
     // A for-each-ref pattern globs, so the name is checked first; git's own branch
     // names always pass.
     if validate_ref_name(&name).is_err() {
-        return;
+        return Ok(());
     }
     let refname = format!("refs/heads/{name}");
     // The shared tracking format plus the push-destination atoms, in this one spawn;
     // the shared constant stays as the push path parses it.
-    let Ok(text) =
-        read_refs_with_push_destination(repo_path, &refname, UPSTREAM_TRACKING_FORMAT).await
-    else {
-        return;
-    };
+    let text =
+        read_refs_with_push_destination(repo_path, &refname, UPSTREAM_TRACKING_FORMAT).await?;
     let tracking = parse_upstream_tracking(&text, &refname);
     let (atoms, push_remotename) = tracking_line_push_destination(&text, &refname, &name);
     // A local upstream's remote reads `.`, which the split drops; a named push remote
     // beside it is the same triangular shape as any other.
     let local_upstream = matches!(&tracking, Some((Upstream::Branch(_), r, _)) if r == ".");
+    // The status read's own `upstream_gone` says the same; [`branch_push_facts`] has none.
+    let gone = head.upstream_gone || matches!(&tracking, Some((_, _, true)));
     let split = upstream_split(&name, tracking);
     head.upstream_remote.clone_from(&split.remote);
     head.upstream_branch.clone_from(&split.branch);
@@ -89,27 +89,28 @@ async fn fill_upstream_facts(repo_path: &str, head: &mut BranchHead) {
     // upstream, a push remote of its own) may describe a push git won't make, such as
     // `matching`'s, so the config decides those; the everyday push to its own live
     // upstream reads none.
-    let off_upstream = atoms.0.is_some()
-        && (atoms != (split.remote.clone(), split.branch.clone()) || head.upstream_gone);
+    let off_upstream =
+        atoms.0.is_some() && (atoms != (split.remote.clone(), split.branch.clone()) || gone);
     let remote = match split.remote {
         Some(remote) => remote,
         None if local_upstream => ".".to_string(),
-        None => return,
+        None => return Ok(()),
     };
     // A triangular repo pushes to a remote that isn't the upstream's, even where the
     // atoms resolve nothing (`simple` there).
     let triangular = is_named_remote(&push_remotename) && push_remotename != remote;
     if !split.candidate && !triangular && !off_upstream {
-        return;
+        return Ok(());
     }
-    let config = push_config(repo_path).await;
+    let config = push_config_strict(repo_path).await.map(|c| c.0);
     (head.push_remote, head.push_branch) =
-        configured_destination(config.as_deref(), &name, &remote, atoms);
-    let (true, Some(c), Some(up)) = (split.candidate, config, split.branch) else {
-        return;
+        configured_destination(config.as_deref().ok(), &name, &remote, atoms);
+    let config = config?;
+    let (true, Some(up)) = (split.candidate, split.branch) else {
+        return Ok(());
     };
-    if !bare_push_refused(&c, &name, &remote) {
-        return;
+    if !bare_push_refused(&config, &name, &remote) {
+        return Ok(());
     }
     head.push_name_mismatch = true;
     head.upstream_is_remote_default =
@@ -120,6 +121,30 @@ async fn fill_upstream_facts(repo_path: &str, head: &mut BranchHead) {
             },
             None => None,
         };
+    Ok(())
+}
+
+/// The facts [`fill_upstream_facts`] gives the status read, for local branch `name` now: its
+/// upstream and its bare push's destination. A failed read is its own error.
+pub(crate) async fn branch_push_facts(repo_path: &str, name: &str) -> AppResult<BranchHead> {
+    let mut head = BranchHead {
+        name: Some(name.to_string()),
+        detached: false,
+        oid: None,
+        // Only its presence is read.
+        upstream: Some(String::new()),
+        ahead: 0,
+        behind: 0,
+        upstream_gone: false,
+        upstream_remote: None,
+        upstream_branch: None,
+        push_name_mismatch: false,
+        upstream_is_remote_default: None,
+        push_remote: None,
+        push_branch: None,
+    };
+    fill_upstream_facts(repo_path, &mut head).await?;
+    Ok(head)
 }
 
 /// The upstream's full tracking ref: `%(upstream)`, the last push-destination atom, or
@@ -235,6 +260,27 @@ fn remote_is_mirror(config: &[ConfigEntry], remote: &str) -> bool {
         .is_some_and(|(_, v)| git_config_bool(v.as_deref()) != Some(false))
 }
 
+/// The config entries that decide where a push to one remote goes, in config order, kept to
+/// be compared alone: an address can carry a password, so `Debug` shows none. An entry that
+/// decoded lossily equals nothing, itself included: two addresses that differ only in bytes
+/// that aren't UTF-8 read the same.
+pub(crate) struct PushAddresses(Vec<ConfigEntry>);
+
+impl PartialEq for PushAddresses {
+    fn eq(&self, other: &Self) -> bool {
+        let lossy = |text: &str| text.contains(char::REPLACEMENT_CHARACTER);
+        let unproven =
+            |(key, value): &ConfigEntry| lossy(key) || value.as_deref().is_some_and(lossy);
+        self.0 == other.0 && !self.0.iter().any(unproven)
+    }
+}
+
+impl std::fmt::Debug for PushAddresses {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PushAddresses({} entries)", self.0.len())
+    }
+}
+
 /// The parsed `git config -z --list` one push decision reads, so a single listing serves
 /// every check of that decision.
 pub(crate) struct PushConfig(Vec<ConfigEntry>);
@@ -319,6 +365,20 @@ impl PushConfig {
             .join("\n")
     }
 
+    /// `remote`'s own `url` and `pushurl` entries and every `url.<base>` rewrite, which can
+    /// apply to any address. Keys too, since a rewrite's base is in its key.
+    pub(crate) fn push_addresses(&self, remote: &str) -> PushAddresses {
+        let own = ["url", "pushurl"].map(|var| format!("remote.{remote}.{var}"));
+        let rewrites = |key: &str| {
+            key.strip_prefix("url.")
+                .and_then(|rest| rest.rsplit_once('.'))
+                .is_some_and(|(_, var)| matches!(var, "insteadof" | "pushinsteadof"))
+        };
+        let entries = self.0.iter();
+        let deciding = entries.filter(|(key, _)| own.contains(key) || rewrites(key));
+        PushAddresses(deciding.cloned().collect())
+    }
+
     /// `branch.<b>.remote`, the last value set; None when unset.
     pub(crate) fn branch_remote(&self, branch: &str) -> Option<&str> {
         config_last(&self.0, &format!("branch.{branch}.remote"))
@@ -340,12 +400,6 @@ pub(crate) async fn push_config_strict(repo_path: &str) -> AppResult<PushConfig>
     )
     .await?;
     Ok(PushConfig(parse_config_list(&out.stdout_lossy())))
-}
-
-/// The status read's listing; `None` when it failed, which callers treat as "not
-/// refused" and "no destination claimed".
-async fn push_config(repo_path: &str) -> Option<Vec<ConfigEntry>> {
-    push_config_strict(repo_path).await.ok().map(|c| c.0)
 }
 
 /// git's push remote ahead of the branch's own remote: `branch.<n>.pushRemote`, then
@@ -1805,6 +1859,63 @@ mod tests {
             PushConfig::from_listing("").other_fetch_entries("origin"),
             ""
         );
+    }
+
+    /// Exactly the entries that decide the push address, in order and with their keys, and a
+    /// `Debug` form without any address.
+    #[test]
+    fn push_addresses_are_the_remotes_urls_and_every_rewrite() {
+        let on = |text: &str| PushConfig::from_listing(text).push_addresses("up.stream");
+        let kept = concat!(
+            "remote.up.stream.url\nhttps://u:secret@h/a.git\0",
+            "REMOTE.up.stream.PushURL\n/srv/b.git\0",
+            "url.https://h.example/.insteadOf\ngh:\0",
+            "url.ssh://h.example/.pushInsteadOf\nhttps://h/\0",
+        );
+        let other = concat!(
+            "remote.up.stream.fetch\n+refs/heads/*:refs/remotes/up.stream/*\0",
+            "remote.Up.stream.url\n/srv/c.git\0",
+            "remote.up.url\n/srv/d.git\0",
+            "url.insteadOf\nx\0",
+            "url.https://h/.other\nx\0",
+        );
+        assert_eq!(on(kept).0.len(), 4);
+        assert_eq!(on(&format!("{other}{kept}{other}")), on(kept));
+        assert_eq!(on(other), on(""));
+        for (from, to) in [
+            ("/srv/b.git", "/srv/e.git"),
+            ("url.ssh://h.example/", "url.ssh://H.example/"),
+            ("remote.up.stream.url", "remote.up.stream.pushurl"),
+            ("\ngh:", ""),
+        ] {
+            assert_ne!(on(&kept.replacen(from, to, 1)), on(kept), "{from}");
+        }
+        assert_eq!(format!("{:?}", on(kept)), "PushAddresses(4 entries)");
+    }
+
+    /// An address that decoded lossily is never proven unchanged, in a value or in a rewrite's
+    /// key; another remote's doesn't count.
+    #[test]
+    fn a_lossily_decoded_push_address_equals_nothing() {
+        let on = |entry: &[u8]| {
+            let text = String::from_utf8_lossy(entry);
+            PushConfig::from_listing(&text).push_addresses("origin")
+        };
+        for (one, two) in [
+            (
+                &b"remote.origin.url\n/srv/\xe9.git\0"[..],
+                &b"remote.origin.url\n/srv/\xe8.git\0"[..],
+            ),
+            (
+                b"url./srv/\xe9/.pushInsteadOf\ngh:\0",
+                b"url./srv/\xe8/.pushInsteadOf\ngh:\0",
+            ),
+        ] {
+            assert_eq!(on(one).0, on(two).0, "fixture: they read the same");
+            assert_ne!(on(one), on(two));
+        }
+        let other = on(b"remote.fork.url\n/srv/\xe9.git\0remote.origin.url\n/srv/a.git\0");
+        assert_eq!(other, on(b"remote.origin.url\n/srv/a.git\0"));
     }
 
     /// A bare push's remote is None only when the winning value is empty.

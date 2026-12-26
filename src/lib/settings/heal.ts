@@ -511,7 +511,7 @@ function healEnumerated(settings: AppSettings): AppSettings {
         ? settings.hotkeys
         : {},
     // A corrupt container is passed through, never substituted: every writer in the
-    // serialized RMW chain re-reads through loadSettings, so a stand-in [] would
+    // serialized RMW chain re-reads through this heal, so a stand-in [] would
     // persist on the next unrelated write and destroy whatever definitions the shape
     // held. Untouched, the MCP surfaces degrade exactly as they did before this heal
     // existed and the file stays repairable. null/undefined resets — nothing to lose.

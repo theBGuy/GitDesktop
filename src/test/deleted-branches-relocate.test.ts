@@ -44,6 +44,8 @@ function mockStorePlugin() {
         return null;
       case "plugin:store|delete":
         return data.delete(key);
+      case "plugin:store|length":
+        return data.size;
       case "plugin:store|keys":
         return [...data.keys()];
       case "plugin:store|entries":

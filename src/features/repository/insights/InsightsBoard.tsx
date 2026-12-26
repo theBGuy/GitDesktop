@@ -783,6 +783,8 @@ export function InsightsBoard({
                 )
               ) : (
                 <DependenciesCard
+                  // Its scroller would keep the last repository's offset.
+                  key={visitKey}
                   data={dependencies.data}
                   repoPath={repoPath}
                 />

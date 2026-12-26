@@ -16,6 +16,7 @@ import {
   REPO_SHELL_WARM_STALE_MS,
 } from "@/lib/query-cache-times";
 import { useMutation } from "@/lib/started-mutation";
+import { rereadWhileUnread } from "@/lib/unread-store";
 import {
   jiraAccount,
   jiraCommentDelete,
@@ -151,7 +152,7 @@ export function jiraLinkOptions(repo: string) {
 
 /** This repo's Jira link (or `null` when unlinked). */
 export function useJiraLink(repo: string) {
-  return useQuery(jiraLinkOptions(repo));
+  return useQuery({ ...jiraLinkOptions(repo), ...rereadWhileUnread });
 }
 
 /** Invalidate the link query AND every Jira issue-list/issue-detail query for this repo.

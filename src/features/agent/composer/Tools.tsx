@@ -24,6 +24,7 @@ import {
   mcpServerUsableBy,
 } from "@/lib/settings/mcp";
 import { useRepoKeys, useSettings } from "@/lib/settings/queries";
+import { settingsDoubt } from "@/lib/settings/trust";
 import { useUiStore } from "@/lib/stores/ui";
 import { ARIA_DISABLED_CLASS } from "@/lib/use-disabled-reason";
 import { cn } from "@/lib/utils";
@@ -66,7 +67,8 @@ export function useTools(repoPath: string, agent: Agent, place: Place): Tools {
   const offered = asMcpServerArray(settings.data?.mcpServers).filter(
     (one) => one.id !== AGENTS_ID && isServerAvailable(one, keys),
   );
-  const mayAsk = settings.data?.letAgentsAskAgents === true;
+  const mayAsk =
+    !settingsDoubt(settings.data) && settings.data?.letAgentsAskAgents === true;
   return {
     others: mayAsk && !place.isSide ? { hold: othersHold(agent, place) } : null,
     servers: offered.filter((one) => mcpServerUsableBy(one, agent)),

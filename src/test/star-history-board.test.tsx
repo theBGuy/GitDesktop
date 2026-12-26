@@ -41,6 +41,7 @@ import {
   forgeStarRepo,
   forgeStatus,
   ghCommunityInsights,
+  ghRepoDependencies,
   ghRepoFork,
   ghStarHistoryPage,
   gitCommitActivity,
@@ -273,6 +274,14 @@ function renderBoard(
     },
   };
 }
+
+/** The Dependencies card's scroller. */
+const packagesBox = () => {
+  const el = screen.getByRole("textbox", { name: "Filter dependencies" })
+    .nextElementSibling as HTMLElement | null;
+  if (!el) throw new Error("no Dependencies list");
+  return el;
+};
 
 function card(): HTMLElement {
   const section = screen
@@ -2550,5 +2559,33 @@ describe("Star history card across an away-and-back the board never rendered", (
     expect(after).not.toBeNull();
     expect(after).not.toBe(before);
     expect(before?.isConnected).toBe(false);
+  });
+});
+
+describe("the Dependencies card across repositories", () => {
+  it.each([
+    ["while Insights is shown", false],
+    ["while Insights is hidden", true],
+  ])("opens the other's list at the top, switched %s", async (_, hidden) => {
+    vi.mocked(ghRepoDependencies).mockImplementation(async (path) => ({
+      available: true,
+      total: 1,
+      packages: [
+        { ecosystem: "npm", name: path, version: "1.0.0", direct: true },
+      ],
+    }));
+    const { rerender } = renderBoard();
+    await waitFor(packagesBox);
+    // Both repositories' packages are cached, so no skeleton replaces the card.
+    rerender(OTHER);
+    await waitFor(() => expect(ghRepoDependencies).toHaveBeenCalledWith(OTHER));
+    await waitFor(packagesBox);
+    rerender(REPO);
+    await waitFor(packagesBox);
+    packagesBox().scrollTop = 500;
+    if (hidden) rerender(REPO, true);
+    if (hidden) rerender(OTHER, true);
+    rerender(OTHER);
+    expect(packagesBox().scrollTop).toBe(0);
   });
 });

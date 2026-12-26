@@ -15,6 +15,7 @@ import { initAnalytics, trackCaughtError } from "@/lib/analytics";
 import { calmTransition } from "@/lib/motion";
 import { queryClient } from "@/lib/query-client";
 import { loadSettings } from "@/lib/settings/api";
+import { settingsDoubt } from "@/lib/settings/trust";
 import { commitTheme, initTheme } from "@/lib/theme";
 import { subscribeToastClearance, toastClearance } from "@/lib/toast-clearance";
 import { useIsDark } from "@/lib/use-is-dark";
@@ -38,12 +39,13 @@ initTheme();
 initZoom();
 
 // Boot analytics after settings load — never blocks the render. Session replay
-// stays off unless the user opted in (recordReplay).
+// stays off unless the user opted in (recordReplay). On settings in doubt App starts it
+// once they are the user's.
 loadSettings()
   .then((s) => {
     // Reconcile the flash-mirror against the authoritative persisted value.
     commitTheme(s.theme);
-    initAnalytics(s.analyticsEnabled, s.recordReplay);
+    if (!settingsDoubt(s)) initAnalytics(s.analyticsEnabled, s.recordReplay);
   })
   .catch(() => {
     // Analytics is best-effort — never surface its failures.

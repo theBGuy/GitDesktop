@@ -32,7 +32,9 @@ function serialize<T>(op: () => Promise<T>): Promise<T> {
  *  default that targets the fork itself.
  *
  *  The two failures are answered differently on purpose. An unreadable STORE
- *  defaults, so a corrupt preference file can't keep the panel from rendering. An
+ *  defaults for the session: a rejection would leave the lens unanswered, which sends
+ *  `#N` links to the browser, and a later re-read would flip it to "upstream" under a
+ *  number selected on the fork, showing the parent's item of that number. An
  *  unresolved IDENTITY rejects: the read pins for the session, so a default minted
  *  from a transport failure would outlive the outage and silently revert the user's
  *  choice — the observer must see the failure and retry instead. */

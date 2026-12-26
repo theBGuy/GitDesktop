@@ -364,6 +364,126 @@ async fn nothing_starts_while_ai_is_hidden() {
     assert_eq!(last(&rig, &id), is(NINE, "missed"));
 }
 
+const MARKED: &str = r#"{"settings":{"hideAi":false},"unchecked":true}"#;
+
+/// Puts settings.json and a kept copy beside it as given, for the app to read.
+fn set_settings(rig: &Rig, text: Option<&str>, kept: Option<&str>) {
+    let file = rig.root.path().join("settings.json");
+    for (path, text) in [
+        (&file, text),
+        (&rig.root.path().join("settings.json.damaged"), kept),
+    ] {
+        match text {
+            Some(text) => std::fs::write(path, text).unwrap(),
+            None if path.exists() => std::fs::remove_file(path).unwrap(),
+            None => {}
+        }
+    }
+    rig.host.world(|world| world.settings_file = Some(file));
+}
+
+/// Marked, or missing beside a kept copy: AI reads as shown then, also for who had hidden it.
+#[tokio::test]
+async fn nothing_starts_by_itself_while_the_settings_are_lost() {
+    for (text, copy) in [
+        (Some(MARKED), None),
+        (Some(r#"{"unchecked":true}"#), None),
+        (None, Some("{ cut")),
+    ] {
+        let rig = Rig::plain();
+        let id = scheduled(&rig, plan(), every_day()).await;
+        let before = std::fs::read(file_of(&rig)).unwrap();
+        set_settings(&rig, text, copy);
+        rig.host.shows_ai().await.unwrap();
+        look_at(&rig, NINE).await;
+        assert!(runs(&rig).is_empty(), "{text:?}");
+        assert_eq!(std::fs::read(file_of(&rig)).unwrap(), before, "{text:?}");
+        // The copy stays, and the file is the user's again.
+        set_settings(&rig, Some(r#"{"settings":{}}"#), copy);
+        look_at(&rig, NINE + SECOND).await;
+        assert_eq!(due_of(&runs(&rig)[0]), NINE, "{text:?}");
+        assert_eq!(last(&rig, &id), is(NINE, "started"));
+    }
+}
+
+#[tokio::test]
+async fn a_time_that_passed_while_the_settings_were_lost_is_missed() {
+    let rig = Rig::plain();
+    let id = scheduled(&rig, plan(), every_day()).await;
+    set_settings(&rig, Some(MARKED), None);
+    look_at(&rig, NINE).await;
+    set_settings(&rig, Some("{}"), None);
+    look_at(&rig, NINE + HOUR + SECOND).await;
+    assert!(runs(&rig).is_empty());
+    assert_eq!(last(&rig, &id), is(NINE, "missed"));
+}
+
+#[tokio::test]
+async fn a_run_the_user_asks_for_starts_while_the_settings_are_lost() {
+    for (text, copy) in [(Some(MARKED), None), (None, Some("{ cut"))] {
+        let rig = Rig::plain();
+        let id = scheduled(&rig, plan(), every_day()).await;
+        set_settings(&rig, text, copy);
+        change(&rig, &id, ScheduleOp::RunNow).await.unwrap();
+        assert_eq!(runs(&rig).len(), 1, "{text:?}");
+    }
+}
+
+#[tokio::test]
+async fn which_settings_file_lets_a_schedule_start() {
+    for (text, copy, starts) in [
+        // As on a new install, and beside a name that was reserved and never used.
+        (None, None, true),
+        (None, Some(""), true),
+        (Some("{}"), None, true),
+        (Some(r#"{"unchecked":"true"}"#), None, true),
+        (Some(r#"{"settings":{"hideAi":true}}"#), None, false),
+        (Some("{ cut"), None, false),
+    ] {
+        let rig = Rig::plain();
+        scheduled(&rig, plan(), every_day()).await;
+        set_settings(&rig, text, copy);
+        look_at(&rig, NINE).await;
+        assert_eq!(runs(&rig).len(), usize::from(starts), "{text:?} {copy:?}");
+    }
+}
+
+/// The tests' host answers for itself, so this reads the app's own.
+#[test]
+fn the_app_reads_the_chosen_settings_for_its_schedules() {
+    use crate::source_scan::{first_failing, flips, open_text, Scan};
+    const HOST: &str = "schedules_may_start(mcp_resolve::read_chosen_settings().await)";
+    const READ: &str = "chosen_at(&settings_path()?).await";
+    let host = include_str!("../host.rs");
+    let resolve = include_str!("../../mcp_resolve.rs");
+    for (file, source, name, body, other) in [
+        (
+            "host.rs",
+            host,
+            "starts_schedules",
+            HOST,
+            "ai_is_shown(mcp_resolve::read_settings().await).is_ok()",
+        ),
+        (
+            "mcp_resolve.rs",
+            resolve,
+            "read_chosen_settings",
+            READ,
+            "settings_at(&settings_path()?).await.map(Some)",
+        ),
+    ] {
+        let check = |scan: &Scan| {
+            let stmts = scan.stmts();
+            let is_body = stmts.len() == 1 && stmts.expect_one().is(body);
+            first_failing(&[(is_body, body)])
+        };
+        let scan = Scan::of_fn(file, source, name);
+        assert_eq!(check(&scan), Ok(()));
+        let mutant = open_text(&scan).replace(body, other);
+        flips(&check, &scan, &mutant, "the settings as they are", body);
+    }
+}
+
 /// Hidden, deleted or paused after the look found it due.
 #[tokio::test]
 async fn the_last_word_before_the_claim_counts() {

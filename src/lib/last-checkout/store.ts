@@ -45,9 +45,8 @@ function serialize<T>(op: () => Promise<T>): Promise<T> {
 // reference between writes.
 let snapshot: readonly LastCheckoutEntry[] = [];
 const listeners = new Set<() => void>();
-// Set by the first rebuild, settling readiness for good. The plugin's load
-// answers an unreadable file as an empty store, so that rebuild may hold
-// nothing.
+// Set by the first rebuild, settling readiness for good. A file that can't be
+// read fails the open before it, so a rebuild holds what the store does.
 let loaded = false;
 
 /** Per field: one hand-edited or truncated record never blanks the rest. */

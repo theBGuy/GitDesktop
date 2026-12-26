@@ -3,6 +3,7 @@ import { useMemo } from "react";
 import { repoIdentityQueryOptions } from "@/lib/git/repo-identity-query";
 import { useMutation } from "@/lib/started-mutation";
 import { invoke } from "@/lib/tauri/invoke";
+import { rereadWhileUnread } from "@/lib/unread-store";
 import {
   addTask,
   loadScripts,
@@ -26,6 +27,7 @@ export function useScripts() {
     queryFn: loadScripts,
     staleTime: Number.POSITIVE_INFINITY,
     networkMode: "always",
+    ...rereadWhileUnread,
   });
 }
 

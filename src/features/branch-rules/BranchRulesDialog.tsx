@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { LoadFailed } from "@/components/load-failed";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -16,6 +17,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { githubProtectionsToRules } from "@/lib/branch-rules/github";
 import { matchesGlob } from "@/lib/branch-rules/match";
 import {
@@ -38,6 +40,7 @@ import { shownProviderLabel } from "@/lib/git/types";
 import { PR_NOUN } from "@/lib/pulls/pr-state";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastComposedError, toastError } from "@/lib/toast";
+import { isUnread } from "@/lib/unread-store";
 import { cn } from "@/lib/utils";
 
 export function BranchRulesDialog({
@@ -76,6 +79,8 @@ export function BranchRulesDialog({
   const addPromotionRef = useRef<HTMLButtonElement>(null);
 
   const active = scope === "shared" ? shared : personal;
+  const unread = isUnread(active);
+  const { hostRef, retryRef } = useRetryFocusRescue(open && unread);
   const saving = scope === "shared" ? saveShared : savePersonal;
 
   // Seed the editable draft from the active scope when the dialog opens or the
@@ -294,7 +299,11 @@ export function BranchRulesDialog({
 
         {/* Header and footer stay pinned; the rules (many protections + merge
             toggles) scroll so the dialog can't outgrow the viewport. */}
-        <div className={cn(DIALOG_SCROLL, "min-h-0 flex-1 space-y-4")}>
+        <div
+          ref={hostRef}
+          tabIndex={-1}
+          className={cn(DIALOG_SCROLL, "min-h-0 flex-1 space-y-4 outline-none")}
+        >
           <div className="space-y-1.5">
             <div className="flex gap-1">
               <Button
@@ -328,7 +337,13 @@ export function BranchRulesDialog({
             </p>
           </div>
 
-          {active.isPending ? (
+          {unread ? (
+            <LoadFailed
+              message="Couldn't load branch rules."
+              onRetry={() => void active.refetch()}
+              retryRef={retryRef}
+            />
+          ) : active.isPending ? (
             <Skeleton className="h-24 w-full" />
           ) : (
             <div className="space-y-6">
@@ -620,7 +635,7 @@ export function BranchRulesDialog({
               switch (true) {
                 case saving.isPending:
                   return "Saving…";
-                case !active.data && active.isError:
+                case unread:
                   return "Couldn't load branch rules";
                 case !active.data:
                   return "Loading branch rules…";

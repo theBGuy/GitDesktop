@@ -66,7 +66,7 @@ import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { useMenuKeyFollowUpCanceller } from "@/lib/menu-key-follow-up";
 import { usePrAuditByBranch } from "@/lib/pulls/audit";
 import { useListFilter } from "@/lib/stores/list-filters";
-import { useListScroll } from "@/lib/stores/list-scroll";
+import { revealRow, useListScroll } from "@/lib/stores/list-scroll";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { cn } from "@/lib/utils";
 import { ImportLine } from "./ImportLine";
@@ -152,11 +152,24 @@ export function AgentSidebar({ repoPath }: { repoPath: string }) {
 
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  // Ahead of `useListScroll`: both write the offset, and a filter's move must come last.
+  const heldPlace = useHeldPlace(() => listRef.current, isImporting);
+  const scrollFilter = {
+    key: text,
+    // The title matches are this text's rows, so nothing waits for the conversations.
+    drawn: true,
+    reveal: () =>
+      revealRow(
+        listRef.current,
+        findRow(listRef.current, activeId ?? undefined),
+      ),
+  };
   useListScroll({
     repoPath,
     tab: "agent",
     scroller: () => listRef.current,
     ready: listState === "ready",
+    filter: scrollFilter,
   });
   const { lastId, onFocus, onBlur } = useRowFocus({
     list: () => listRef.current,
@@ -166,7 +179,6 @@ export function AgentSidebar({ repoPath }: { repoPath: string }) {
     fallback: () => searchRef.current,
     onHold: setFocusedId,
   });
-  const heldPlace = useHeldPlace(() => listRef.current, isImporting);
   const findFromFilter = useFindFromFilter();
   const failed = listState === "failed";
   const loadRetry = useRetryFocusRescue(failed);

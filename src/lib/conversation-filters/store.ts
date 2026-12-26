@@ -15,8 +15,8 @@ import { writeWithRollback } from "@/lib/plugin-store-rollback";
 // path-keyed record — an address healed reads would never look under. A raw path git
 // itself answers (non-repo, git unavailable, timeout) IS that session's identity by
 // the resolver's contract, and writes normally. (The store is also new enough to have
-// no legacy path-keyed entries, so no foldIdentityKey fold.) The loader stays
-// swallowing: a defaults read costs one unfiltered session, never a stranded record.
+// no legacy path-keyed entries, so no foldIdentityKey fold.) The loader swallows that
+// failure alone: a defaults read costs one unfiltered session, never a stranded record.
 
 /** What a repo's PR/issue panels filter by, as persisted. `teams` holds
  *  org-qualified slugs ("org/slug"); `groupByReview` is the PR list's review-state
@@ -88,19 +88,15 @@ function serialize<T>(op: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/** Read a repo's persisted filter prefs. Never throws: an unreadable store reads as
- *  the defaults (an unfiltered panel), since a failed preference read must not keep
- *  the list from rendering. */
+/** Read a repo's persisted filter prefs. Rejects while the store can't be read: a toggle
+ *  saves the whole record composed from this answer, so the defaults in its place would
+ *  erase the stored picks. */
 export async function loadConversationFilterPrefs(
   repo: string,
 ): Promise<ConversationFilterPrefs> {
-  try {
-    const store = await getStore();
-    const id = await repoIdentity(repo);
-    return normalizeConversationFilterPrefs(await store.get(id));
-  } catch {
-    return normalizeConversationFilterPrefs(undefined);
-  }
+  const store = await getStore();
+  const id = await repoIdentity(repo);
+  return normalizeConversationFilterPrefs(await store.get(id));
 }
 
 /** Persist a repo's filter prefs under its identity. REJECTS when the identity can't

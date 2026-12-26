@@ -58,6 +58,7 @@ import {
 } from "@/lib/git/conflict-prefilter";
 import { refreshConflictFile, useResolveConflict } from "@/lib/git/queries";
 import { useReviewConfigured, useSettings } from "@/lib/settings/queries";
+import { refuseInDoubt } from "@/lib/settings/trust";
 import {
   useConflictResolve,
   walkGeneration,
@@ -311,7 +312,8 @@ export function ConflictResolveView({
   const markersLeft = phase === "ready" && hasConflictMarkers(proposed);
 
   async function start() {
-    if (!reviewAi || !reviewConfigured) return;
+    const stored = settings.data;
+    if (!stored || !reviewAi || !reviewConfigured) return;
     const gen = ++genRef.current;
     cancel();
     reset();
@@ -326,13 +328,12 @@ export function ConflictResolveView({
 
     let resolved: ConflictSides;
     try {
+      refuseInDoubt(stored);
       // An unreadable repo ignore file must not abort a resolution the global
       // patterns alone can still serve.
-      const exclude = await aiExcludePatterns(
-        repoPath,
-        settings.data?.aiIgnorePatterns ?? "",
-        { tolerateRepoReadError: true },
-      );
+      const exclude = await aiExcludePatterns(repoPath, stored, {
+        tolerateRepoReadError: true,
+      });
       resolved = await conflictSides(repoPath, path, exclude);
     } catch (e) {
       if (gen === genRef.current && !interruptedRef.current) {
@@ -373,7 +374,7 @@ export function ConflictResolveView({
       path,
       sides: resolved,
       repoInstructions,
-      globalInstructions: settings.data?.globalInstructions ?? "",
+      globalInstructions: stored.globalInstructions,
     });
     setPhase("streaming");
     const answer = await run(reviewAi, {

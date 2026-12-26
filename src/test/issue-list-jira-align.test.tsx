@@ -34,7 +34,11 @@ import {
   jiraIssueView,
   jiraPermissions,
 } from "@/lib/jira/api";
-import { jiraIssueDetailOptions, useJiraCreateIssue } from "@/lib/jira/queries";
+import {
+  jiraIssueDetailOptions,
+  jiraLinkOptions,
+  useJiraCreateIssue,
+} from "@/lib/jira/queries";
 import { getJiraLink, type JiraLink } from "@/lib/jira/store";
 import type {
   JiraIssueDetails,
@@ -464,6 +468,23 @@ describe("a Jira issue opened from outside the list", () => {
     expect(jiraIssueView).not.toHaveBeenCalled();
     expect(armed()).toBe(true);
     await act(async () => answerLink(LINK));
+    await waitFor(() => expect(armed()).toBe(false));
+    expect(jiraIssueView).toHaveBeenCalledWith(SITE, "PROJ-7");
+    expect(st().listFilters.issueState).toBe("closed");
+  });
+
+  it("a link that couldn't be read keeps the align armed, and settles it once it is", async () => {
+    answerDetail("done");
+    vi.mocked(getJiraLink).mockRejectedValue(new Error("held"));
+    const client = renderPanel();
+    await ticks();
+    await arm("PROJ-7");
+    await ticks();
+    expect(armed()).toBe(true);
+    vi.mocked(getJiraLink).mockResolvedValue(LINK);
+    await act(() =>
+      client.refetchQueries({ queryKey: jiraLinkOptions(REPO).queryKey }),
+    );
     await waitFor(() => expect(armed()).toBe(false));
     expect(jiraIssueView).toHaveBeenCalledWith(SITE, "PROJ-7");
     expect(st().listFilters.issueState).toBe("closed");

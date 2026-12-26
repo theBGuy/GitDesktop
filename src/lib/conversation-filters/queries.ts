@@ -5,6 +5,7 @@ import { repoIdentity } from "@/lib/git/repo-identity";
 import { useMutation } from "@/lib/started-mutation";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { toastErrorWithNote } from "@/lib/toast";
+import { rereadWhileUnread } from "@/lib/unread-store";
 import {
   type ConversationFilterPrefs,
   loadConversationFilterPrefs,
@@ -54,7 +55,8 @@ const transferredUpgrades = new Set<string>();
 /** A repo's persisted PR/issue filter prefs. The store is the source of truth —
  *  there's no server to go stale against. `data` stays undefined across the
  *  identity-resolution window as well as the disk read, which is what callers'
- *  ready-gates gate on; a failed identity lookup falls the key back to the raw
+ *  ready-gates gate on, and while the store can't be read, which is tried again by
+ *  itself; a failed identity lookup falls the key back to the raw
  *  path, so the read still runs and the gate still opens, and a later mount
  *  upgrades the key once the identity resolves — carrying the raw-path entry's
  *  data forward while a save over it is in flight, so that optimistic patch
@@ -108,6 +110,7 @@ export function useConversationFilterPrefs(repo: string) {
     // Local read: the default "online" mode parks it while the OS reports no
     // connection, which would leave the panels on their unfiltered defaults.
     networkMode: "always",
+    ...rereadWhileUnread,
   });
 }
 
@@ -161,13 +164,12 @@ export function useSaveConversationFilterPrefs(repo: string) {
     // from the variables: the user may have switched away by the time this fires.
     // The note describes the fallback rather than reporting it done: this fires
     // before the settle's re-read, which a concurrent save defers to the LAST
-    // settle. It names both landings because the loader swallows its own failures
-    // into the DEFAULTS, so the fault that rejected the write can leave the list
-    // wider than anything the user saved.
+    // settle. That re-read is served from the store's memory, which a failed write
+    // puts back, so it lands on the saved filters.
     onError: (e, vars) =>
       toastErrorWithNote(
         e,
-        `Your filter choice for ${repoNameFromPath(vars.repo)} wasn't saved. The list falls back to your saved filters — or to the defaults, if those can't be read either.`,
+        `Your filter choice for ${repoNameFromPath(vars.repo)} wasn't saved. The list falls back to your saved filters.`,
       ),
     // Counts against the CONTEXT, never the closure — see onMutate: the context is
     // the identity this save incremented. A decrement landing on any other repo's

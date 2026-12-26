@@ -1,7 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { LoadFailed } from "@/components/load-failed";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { settingsFormOpts } from "@/features/settings/settings-form";
 import { useAutomations, useSaveAutomations } from "@/lib/automations/queries";
 import {
@@ -14,6 +16,7 @@ import { presentError } from "@/lib/error-summary";
 import { withForm } from "@/lib/form";
 import { type ConfirmRequest, useConfirm } from "@/lib/stores/confirm";
 import { toastComposedError } from "@/lib/toast";
+import { isUnread } from "@/lib/unread-store";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import {
   type CellPatch,
@@ -115,6 +118,8 @@ export const AutomationsSection = withForm({
     onRegisterDiscard,
   }) {
     const automations = useAutomations();
+    const unread = isUnread(automations);
+    const { hostRef, retryRef } = useRetryFocusRescue(active && unread);
     const save = useSaveAutomations();
     const [draft, setDraft] = useState<LifecycleDraft>({});
 
@@ -377,7 +382,14 @@ export const AutomationsSection = withForm({
     return (
       <section className="space-y-3">
         <div>
-          <h2 ref={headingRef} tabIndex={-1} className="text-sm font-medium">
+          <h2
+            ref={(node) => {
+              headingRef.current = node;
+              hostRef(node);
+            }}
+            tabIndex={-1}
+            className="text-sm font-medium"
+          >
             Automations
           </h2>
           <p className="mt-1 text-xs text-muted-foreground">
@@ -403,7 +415,15 @@ export const AutomationsSection = withForm({
             Off: automated review runs when a draft is marked ready for review.
           </p>
         </div>
-        {automations.isPending ? (
+        {unread ? (
+          // No editor over rules nobody has read: what is typed there can't be saved, and
+          // the rules replace it once they load.
+          <LoadFailed
+            message="Couldn't load your automations."
+            onRetry={() => void automations.refetch()}
+            retryRef={retryRef}
+          />
+        ) : automations.isPending ? (
           <Skeleton className="h-40 w-full" />
         ) : (
           <>

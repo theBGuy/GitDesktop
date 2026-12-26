@@ -52,7 +52,11 @@ import {
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { useListFilter } from "@/lib/stores/list-filters";
-import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
+import {
+  revealRow,
+  scrollAreaViewport,
+  useListScroll,
+} from "@/lib/stores/list-scroll";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
 import { cn } from "@/lib/utils";
@@ -359,11 +363,33 @@ export function DiscussionsPanel({ repoPath }: { repoPath: string }) {
         })
       : null;
   const scrollRoot = useRef<HTMLDivElement | null>(null);
+  const scrollFilter = {
+    // The stored category: `categoryId` changes by itself when the categories answer.
+    key: JSON.stringify([storedCategoryId, query]),
+    // A parked read lands no rows soon, and a growing page's placeholder rows are this
+    // filter's own, so neither holds the move.
+    drawn:
+      !listEnabled ||
+      list.isPaused ||
+      loadMore.growing ||
+      !list.isPlaceholderData,
+    reveal: () => {
+      const viewport = scrollAreaViewport(scrollRoot.current);
+      if (selectedDiscussion === null) return false;
+      // Among another category's rows it is about to move: no target.
+      if (list.isPlaceholderData && !loadMore.growing) return false;
+      return revealRow(
+        viewport,
+        viewport?.querySelector(`[data-row="${selectedDiscussion.number}"]`),
+      );
+    },
+  };
   useListScroll({
     repoPath,
     tab: "discussions",
     scroller: () => scrollAreaViewport(scrollRoot.current),
     ready: listState !== null && SCROLL_SETTLED.has(listState),
+    filter: scrollFilter,
   });
   // Every Retry here (ForgeNotReady's, the probe's and the list's error card)
   // resets a never-loaded read to pending, swapping its card for skeletons.

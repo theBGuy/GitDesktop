@@ -2,6 +2,7 @@ import { Fragment, type ReactNode, useId, useState } from "react";
 import { toast } from "sonner";
 import { DIALOG_SCROLL_X_HIDDEN } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
+import { LoadFailed } from "@/components/load-failed";
 import { SelectClipText } from "@/components/select-clip-text";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -22,6 +23,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { useRepoIdentity } from "@/lib/git/queries";
 import {
@@ -66,6 +68,7 @@ import {
 } from "@/lib/settings/api";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import { toastError } from "@/lib/toast";
+import { isUnread } from "@/lib/unread-store";
 import { ARIA_DISABLED_CLASS } from "@/lib/use-disabled-reason";
 import { useRetained } from "@/lib/use-retained";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
@@ -328,23 +331,6 @@ function bodyState({
   return "ready";
 }
 
-/** Part of the baseline failed to load. Retry reaches every part: the overrides
- *  and settings files open through the shared memoized loader, which drops its
- *  memo on a rejected load, so a refetch re-opens the file itself, and the
- *  identity query's own refetch re-runs the lookup. */
-function BaselineLoadFailed({ onRetry }: { onRetry: () => void }) {
-  return (
-    <div className="space-y-2">
-      <p className="text-xs text-muted-foreground">
-        Couldn't load your notification settings.
-      </p>
-      <Button variant="outline" size="xs" onClick={onRetry}>
-        Retry
-      </Button>
-    </div>
-  );
-}
-
 /**
  * One repository's notification overrides: per-cell adjustments on top of the
  * global matrix. Edited as a draft behind Cancel / Save changes; a cell edited
@@ -439,10 +425,15 @@ function RepoNotificationsBody({
     // never resolves. So does the identity: it settles on error with no data and
     // `isPending` false, so without it here an editable matrix would open on the
     // raw-path baseline and save the repo's entry under that key.
-    error: overrides.isError || settings.isError || identityQuery.isError,
+    error:
+      overrides.isError ||
+      isUnread(overrides) ||
+      settings.isError ||
+      identityQuery.isError,
     loaded: global !== undefined && saved !== undefined,
     identityPending: identityQuery.isPending,
   });
+  const { hostRef, retryRef } = useRetryFocusRescue(state === "error");
 
   // Render-only: the EMPTY tail feeds the derivations below, which are inert
   // unless `state === "ready"`. The BASELINE `saved` above never falls back.
@@ -583,11 +574,22 @@ function RepoNotificationsBody({
 
   return (
     <>
-      <div className={cn(DIALOG_SCROLL_X_HIDDEN, "min-h-0 flex-1 space-y-3")}>
+      <div
+        ref={hostRef}
+        tabIndex={-1}
+        className={cn(
+          DIALOG_SCROLL_X_HIDDEN,
+          "min-h-0 flex-1 space-y-3 outline-none",
+        )}
+      >
         {/* Retries EVERY part: the arm fires for any one failure, and refetching
-            only some leaves the others' errors in place. */}
+            only some leaves the others' errors in place. The overrides and settings
+            files open through the shared loader, which keeps no failed open, so a
+            refetch opens the file again. */}
         {state === "error" && (
-          <BaselineLoadFailed
+          <LoadFailed
+            message="Couldn't load your notification settings."
+            retryRef={retryRef}
             onRetry={() => {
               overrides.refetch();
               settings.refetch();

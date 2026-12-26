@@ -57,6 +57,7 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
 }));
 vi.mock("@/lib/pulls/review-drafts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/review-drafts")>()),
+  surelyNoDrafts: async () => true,
   useAddReviewDraft: () => ({ mutateAsync: writes.draft }),
   useUpdateReviewDraft: () => ({
     mutateAsync: writes.update,
@@ -141,12 +142,17 @@ const single = () => screen.getByRole("button", { name: "Add single comment" });
 const review = () => screen.getByRole("button", { name: "Start a review" });
 const editor = () => screen.getByRole("textbox");
 
+/** Lets the shortcut's question to the store be answered, and what follows it run. */
+const answered = () =>
+  act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
 /** Types a body and presses mod+Enter in the editor. */
 async function typeAndSubmit() {
   const user = userEvent.setup();
   await user.click(editor());
   await user.keyboard("looks off");
   await user.keyboard("{Control>}{Enter}{/Control}");
+  await answered();
   return user;
 }
 
@@ -280,7 +286,7 @@ describe("review composer while its add runs", () => {
     });
     expect(
       within(prompt).getByText(
-        "It's already being added to your review and will still be added. If that fails, this comment won't come back.",
+        "It's already being added and will still be added. If that fails, this comment won't come back.",
       ),
     ).toBeInTheDocument();
     await user.click(

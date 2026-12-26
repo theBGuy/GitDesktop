@@ -16,6 +16,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import { create } from "zustand";
@@ -252,9 +253,9 @@ async function mountTab() {
   return (shown: boolean) => act(() => result.rerender(view("7", shown)));
 }
 
-async function mountPartial() {
+const PARTIAL = "Check the zebra.";
+function keepPartial() {
   useLive.setState({ phase: "idle", text: "" });
-  const text = "Check the zebra.";
   vi.mocked(getLatestPartialReview).mockResolvedValueOnce({
     schemaVersion: 1,
     id: "partial",
@@ -263,14 +264,17 @@ async function mountPartial() {
     mode: "general",
     model: "model-a",
     title: context.title,
-    text,
+    text: PARTIAL,
     headSha: "abc",
     startedAt: 1_700_000_000_000,
     finishedAt: 1_700_000_001_000,
     phase: "error",
   });
+}
+async function mountPartial() {
+  keepPartial();
   await mount();
-  await screen.findByText(text);
+  await screen.findByText(PARTIAL);
 }
 
 const bar = () => screen.queryByRole("search", { name: "Find in page" });
@@ -332,6 +336,17 @@ describe("find in the pull request review panel", () => {
     expect(screen.getByText(TEXT)).toBeInTheDocument();
     openByAction();
     await waitFor(() => expect(bar()).not.toBeNull());
+  });
+
+  it("shows a kept partial review whose first read failed, without a remount", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => void vi.useRealTimers());
+    vi.mocked(getLatestPartialReview).mockRejectedValueOnce(new Error("held"));
+    keepPartial();
+    await mount();
+    expect(screen.queryByText(PARTIAL)).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(6_000));
+    expect(screen.getByText(PARTIAL)).toBeInTheDocument();
   });
 
   it("counts a match in a kept partial review with no live text", async () => {

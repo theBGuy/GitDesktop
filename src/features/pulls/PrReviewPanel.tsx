@@ -8,7 +8,7 @@ import {
   WarningIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { hashKey, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AnimatePresence, m } from "motion/react";
 import {
   useCallback,
@@ -103,6 +103,7 @@ import {
   reviewText,
 } from "@/lib/pulls/reviews-history";
 import { useSecretPreview, useSettings } from "@/lib/settings/queries";
+import { refuseInDoubt, settingsDoubt } from "@/lib/settings/trust";
 import { useConfirm } from "@/lib/stores/confirm";
 import { scrollAreaViewport } from "@/lib/stores/list-scroll";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
@@ -115,6 +116,8 @@ import {
 } from "@/lib/stores/reviews";
 import { useUiStore } from "@/lib/stores/ui";
 import { formatDuration, validEpochMs } from "@/lib/time";
+import { toastError } from "@/lib/toast";
+import { rereadWhileUnread } from "@/lib/unread-store";
 import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
@@ -253,6 +256,7 @@ export function PrReviewPanel({
     // Local reads (app-data store, CLI probes) must not park on react-query's
     // default "online" mode offline; the same holds for every `networkMode` here.
     networkMode: "always",
+    ...rereadWhileUnread,
   });
   const keptPartial = useMemo(() => {
     const record = partialRun.data;
@@ -342,6 +346,19 @@ export function PrReviewPanel({
   const [reviewOverride, setReviewOverride] = useState<NonNullable<
     typeof globalReviewAi
   > | null>(null);
+  // An override copies the whole provider, so one that began on settings in doubt holds
+  // defaults nobody chose. This keeps the review providers it began on: once the settings
+  // are the user's, it goes if theirs are others, and stays if they kept these.
+  const reviewProviders = [globalReviewAi, securityReviewAi];
+  const [begunInDoubt, setBegunInDoubt] = useState<
+    typeof reviewProviders | null
+  >(null);
+  if (begunInDoubt && settings.data && !settingsDoubt(settings.data)) {
+    setBegunInDoubt(null);
+    // By value and in any key order: the settings were read again.
+    if (hashKey(begunInDoubt) !== hashKey(reviewProviders))
+      setReviewOverride(null);
+  }
   // Remembers the model picked for each provider across in-panel provider
   // switches (like Settings → AI's `modelMemory`), so flipping provider to
   // compare and back doesn't discard a choice. A ref, so it resets on remount
@@ -421,6 +438,8 @@ export function PrReviewPanel({
 
   function updateReview(patch: Partial<NonNullable<typeof reviewAi>>) {
     if (!reviewAi) return;
+    if (!reviewOverride)
+      setBegunInDoubt(settingsDoubt(settings.data) ? reviewProviders : null);
     setReviewOverride({ ...reviewAi, ...patch });
   }
 
@@ -434,7 +453,14 @@ export function PrReviewPanel({
       (mode === "security" && securityReviewAi
         ? securityReviewAi
         : globalReviewAi);
-    if (!effective) return;
+    if (!effective || !settings.data) return;
+    // Asked here, since `startReview` gets the provider alone.
+    try {
+      refuseInDoubt(settings.data);
+    } catch (e) {
+      toastError(e);
+      return;
+    }
     // `ai_review_triggered` is emitted in startReview when the run actually begins
     // (so it counts a drained queued run and skips a dismissed one), not here.
     generate(effective, mode, context, {

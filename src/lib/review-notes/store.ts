@@ -22,8 +22,8 @@ export interface ReviewNote {
 type BranchNotes = Record<string, ReviewNote>;
 
 // Outside cold-start the GUI reads and writes this file only through the locked
-// `review_notes_*` Rust commands and never opens it in the plugin, which saves
-// every store it holds open when the app exits and would write a stale copy back.
+// `review_notes_*` Rust commands and never opens it in the plugin: the MCP server
+// writes it too, so both go through one lock and no copy is held to write back later.
 // Cold-start test mode aliases the FILE (`storeName`) while Rust always addresses
 // the real one, so that mode alone keeps the plugin store, opened here.
 const getStore = memoizedStoreLoader("review-notes.json");

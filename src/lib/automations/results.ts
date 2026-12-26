@@ -168,8 +168,8 @@ export const useAutomationResults = create<AutomationResultsState>()((set) => ({
  * Opens a stored automation result in the viewer dialog — the click-through of an
  * automated commit review's notification, which outlives the session that produced
  * it. Reads the persisted copy when the session list doesn't hold the record, and
- * says so when it's gone (pruned, or cleared with the repo's app data) rather than
- * leaving a dead click.
+ * says so when it's gone (pruned, or cleared with the repo's app data) or can't be
+ * read, rather than leaving a dead click.
  *
  * `repoId` is the repo's identity key when the caller carries one (a notification
  * stamps it at emit time): `repoPath` is a single checkout, so a removed worktree
@@ -195,8 +195,12 @@ export async function openAutomationResult(
   const stored = await serialize(async () => {
     await reloadRaw();
     return readMerged(repoPath, repoId);
-  }).catch((): AutomationRunResult[] => []);
+  }).catch(() => null);
   if (mayShow && !mayShow()) return;
+  if (stored === null) {
+    toast.error("Couldn't load this review result. Try again.");
+    return;
+  }
   const found = stored.find((r) => r.id === id);
   if (!found) {
     toast.info("This review result is no longer available.");

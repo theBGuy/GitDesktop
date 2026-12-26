@@ -5,6 +5,7 @@ import {
 } from "@tanstack/react-query";
 import { REPO_SHELL_GC_TIME } from "@/lib/query-cache-times";
 import { useMutation } from "@/lib/started-mutation";
+import { isFirstRead, rereadWhileUnread } from "@/lib/unread-store";
 import { mergeBranchRules } from "./match";
 import {
   loadBranchRules,
@@ -36,7 +37,7 @@ export function branchRulesOptions(repo: string) {
 
 /** This repo's personal branch rules; the read is {@link branchRulesOptions}. */
 export function useBranchRules(repo: string) {
-  return useQuery(branchRulesOptions(repo));
+  return useQuery({ ...branchRulesOptions(repo), ...rereadWhileUnread });
 }
 
 // Both saves patch their key at mutate time, so a dialog reopened mid-save seeds
@@ -157,11 +158,11 @@ export function useEffectiveBranchRules(repo: string): BranchRulesConfig {
 /**
  * Whether either scope is still on its FIRST read, so the effective rules stand
  * in as empty. An action a rule would have refused must hold on this rather than
- * act on the stand-in. A read that FAILED is not pending: it falls open, since
- * nothing would ever arrive to lift the hold.
+ * act on the stand-in. A read that FAILED falls open, and stays so while it is
+ * read again: nothing says when that ends, and the hold would come and go.
  */
 export function useEffectiveBranchRulesSettling(repo: string): boolean {
   const personal = useBranchRules(repo);
   const shared = useSharedBranchRules(repo);
-  return personal.isPending || shared.isPending;
+  return isFirstRead(personal) || isFirstRead(shared);
 }

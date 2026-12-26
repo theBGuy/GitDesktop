@@ -139,6 +139,12 @@ export const ACTIONS = [
     category: "Application",
     defaultBinding: null,
   },
+  {
+    id: "keep-default-settings",
+    label: "Keep defaults after a settings reset",
+    category: "Application",
+    defaultBinding: null,
+  },
 
   // Navigation
   {
@@ -1070,6 +1076,24 @@ export const ACTIONS = [
     category: "Changes",
     // Palette-only: the dialog is the commit path that exists at every width and
     // collapse state, so it must be reachable without the inline commit box.
+    defaultBinding: null,
+  },
+  {
+    id: "toggle-commit-skip-hooks",
+    label: "Skip hooks for the next commit",
+    category: "Changes",
+    defaultBinding: null,
+  },
+  {
+    id: "toggle-commit-signoff",
+    label: "Add Signed-off-by to commits",
+    category: "Changes",
+    defaultBinding: null,
+  },
+  {
+    id: "toggle-push-after-commit",
+    label: "Push after commit",
+    category: "Changes",
     defaultBinding: null,
   },
   {

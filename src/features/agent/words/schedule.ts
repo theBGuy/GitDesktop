@@ -9,6 +9,7 @@ import type {
   When,
 } from "@/features/agent/contract";
 import type { PickedWhen } from "@/features/agent/store/types";
+import type { SettingsDoubt } from "@/lib/settings/trust";
 import { ACCESS_LABEL, AGENT_LABEL, PERMISSION_LABEL } from "./copy";
 import { momentText, timeOfDay, weekdayName } from "./time";
 import { FULL_HELP } from "./timeline";
@@ -34,6 +35,22 @@ export const neverAsksHelp = (isolation: Isolation): string =>
 
 export const SCHEDULES_UNREADABLE =
   "Your schedules couldn't be read, so none runs.";
+
+/** The engine starts none while the settings may not be the user's. */
+export const SCHEDULES_IN_DOUBT: Record<SettingsDoubt, string> = {
+  unchecked: "Schedules are paused until you've checked your settings.",
+  unreadable: "Schedules are paused until GitDesktop can read settings.json.",
+};
+
+const COUNT_IN_DOUBT: Record<SettingsDoubt, string> = {
+  unchecked: "paused until you've checked your settings",
+  unreadable: "paused until GitDesktop can read settings.json",
+};
+
+/** Whether one has a time to run by itself. A paused one keeps none when a doubt ends, nor
+ *  does one for once whose time was missed, so with only those a doubt stops nothing. */
+export const hasNextTime = (schedules: Schedule[]): boolean =>
+  schedules.some(({ paused, nextAt }) => !paused && nextAt !== undefined);
 
 /** Why nothing can be scheduled as it stands. */
 export const SCHEDULE_HOLD = {
@@ -74,6 +91,7 @@ export const lineOfText = (text: string): string =>
 export const nameOfText = (text: string): string =>
   lineOfText(text).slice(0, NAME_CHARS);
 
+/** Without `at` it promises no time. */
 export const scheduledText = (at: number | undefined, now: number): string =>
   at === undefined
     ? "Scheduled."
@@ -117,14 +135,15 @@ export const overdueSince = (
     : undefined;
 
 /** "Every weekday at 09:00 · Claude · Plan · next Mon 09:00". One for once names its time
- *  only once, and one that never asks says so. */
+ *  only once, and one that never asks says so. A time that has come is no next one, nor is
+ *  any while `isHeld`: no schedule starts then. */
 export function scheduleMeta(
   { when, input, nextAt }: Schedule,
   now: number,
-  isStuck: boolean,
+  isHeld: boolean,
 ): string {
   const next =
-    nextAt !== undefined && when.type !== "once" && !isStuck
+    nextAt !== undefined && nextAt > now && when.type !== "once" && !isHeld
       ? `next ${momentText(nextAt, now)}`
       : "";
   return [
@@ -154,7 +173,7 @@ const RESULT_WORDS: Record<
   // Its session tells the rest.
   started: null,
   missed: (at) =>
-    `Missed ${at}. GitDesktop was closed, the computer was asleep, or three scheduled sessions were working.`,
+    `Missed ${at}. It couldn't start within an hour, for example because GitDesktop was closed, the computer was asleep or all schedules were paused.`,
   busy: (at) =>
     `Skipped ${at}, its last run was still going or waiting for you`,
   waiting: (at) => `Skipped ${at}, 5 of its runs still wait for you`,
@@ -166,26 +185,40 @@ const RESULT_WORDS: Record<
 const lastText = ({ due, result, why }: LastRun, now: number) =>
   RESULT_WORDS[result]?.(momentText(due, now), why);
 
-/** What there is to say about it beside its times. `isStuck` = its next time is overdue,
- *  and not only for a moment. */
+/** How its next time is overdue: "stuck" once it has been so for a while, "held" while no
+ *  schedule starts. */
+export type Overdue = "stuck" | "held";
+
+const OVERDUE_WORDS: Record<Overdue, (at: string) => string> = {
+  stuck: (at) =>
+    `Couldn't start ${at}. GitDesktop couldn't read or write its schedules.`,
+  // Without a cause: GitDesktop can have been closed at that time.
+  held: (at) => `Didn't start ${at}.`,
+};
+
+/** What there is to say about it beside its times. */
 export function scheduleResults(
   { nextAt, paused, last }: Schedule,
   now: number,
-  isStuck: boolean,
+  overdue: Overdue | null,
 ): string[] {
-  if (isStuck && nextAt !== undefined)
-    return [
-      `Couldn't start ${momentText(nextAt, now)}. GitDesktop couldn't read or write its schedules.`,
-    ];
+  if (overdue && nextAt !== undefined)
+    return [OVERDUE_WORDS[overdue](momentText(nextAt, now))];
   return [paused && PAUSE_WORDS[paused], last && lastText(last, now)].flatMap(
     (one) => one || [],
   );
 }
 
 /** "2 scheduled, next Mon 09:00". The paused ones count too: they are in the list it
- *  leads to. */
-export function scheduleCount(schedules: Schedule[], now: number): string {
+ *  leads to. In doubt no time to come is one that starts something. */
+export function scheduleCount(
+  schedules: Schedule[],
+  now: number,
+  doubt: SettingsDoubt | null,
+): string {
   const count = `${schedules.length} scheduled`;
+  if (doubt && hasNextTime(schedules))
+    return `${count}, ${COUNT_IN_DOUBT[doubt]}`;
   const coming = schedules.flatMap(({ nextAt }) =>
     nextAt !== undefined && nextAt > now ? nextAt : [],
   );

@@ -10,8 +10,14 @@
 // found in the source as `maskNonCode` leaves it, so one inside a comment or a
 // string never counts: a sidebar tab whose call or prop was never added, was
 // removed or was commented out fails.
-// Not covered: whether the call's other members (scroller, ready, scrollTo) are
-// right; the panel tests and the hook tests own that.
+// The same call moves the list on a filter change, so it carries a `filter:`
+// member, spelled with the colon, and a prop file passes `scrollFilter=` on the
+// tag with its tab's `scrollTab`. A tab in `UNFILTERED` owes neither; an entry
+// there whose tab left the union or whose call does carry the member fails.
+// Not covered: whether the call's members (scroller, ready, scrollTo, filter) are
+// right, whether the twin's `filter:` reads `scrollFilter`, a filter control added
+// to an `UNFILTERED` tab, and lists outside the sidebar; the panel tests and the
+// hook tests own the members.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -29,6 +35,18 @@ const TAGS = "src/features/tags/TagsPanel.tsx";
 export const EXEMPT = {
   projects:
     "its sidebar panel is static text (RepositoryView.tsx), so there is no list to scroll",
+};
+
+/** Tabs whose `useListScroll(` call takes no `filter:`, and why. */
+export const UNFILTERED = {
+  changes:
+    "ChangesPanel moves its own list, always to the top (its prevFilter effect)",
+  compare:
+    "the branch picker chooses what is compared; nothing narrows the commits listed",
+  insights:
+    "the sidebar shows fixed statistics, with no control that narrows them",
+  tasks:
+    "the Other repositories section only folds; nothing narrows the tasks listed",
 };
 
 /** [tab, file holding the `useListScroll(` call, file passing `scrollTab` when
@@ -76,15 +94,16 @@ function masked(text, file) {
   }
 }
 
-/** The `tab:` value of every `useListScroll(` call in `text`, as written (the
- *  text up to the member's top-level `,` or the object's `}`). Calls and
+/** The `tab:` and `filter:` values of every `useListScroll(` call in `text`, as
+ *  written (the text up to the member's top-level `,` or the object's `}`).
+ *  `filter` is null when absent or `undefined`, "" for the shorthand. Calls and
  *  brackets are found in the masked source, so a call inside a comment or a
  *  string never counts; the value is read from the original at the same
  *  offsets. Throws on a call it cannot read: an argument that is not one object
  *  literal, a bracket that never closes, or no `tab:` member. */
-export function callTabs(text, file) {
+export function scrollCalls(text, file) {
   const code = masked(text, file);
-  const tabs = [];
+  const calls = [];
   for (const m of code.matchAll(/\buseListScroll\(/g)) {
     let i = m.index + m[0].length;
     while (/\s/.test(code[i] ?? "")) i++;
@@ -92,7 +111,7 @@ export function callTabs(text, file) {
       throw new Error(`${file}: a useListScroll( call takes no object literal`);
     const open = i;
     let depth = 0;
-    let value = null;
+    const call = { tab: null, filter: null };
     let member = open + 1;
     for (; i < code.length; i++) {
       const c = code[i];
@@ -101,30 +120,47 @@ export function callTabs(text, file) {
       // A member ends at a top-level `,` or at the object's closing brace.
       const ends = (c === "," && depth === 1) || (c === "}" && depth === 0);
       if (ends) {
-        const key = /^\s*tab\s*:/.exec(code.slice(member, i));
-        if (key)
-          value = text
+        const key = /^\s*(tab|filter)\s*(?::|$)/.exec(code.slice(member, i));
+        if (key) {
+          const value = text
             .slice(member + key[0].length, i)
             .replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, "")
             .trim();
+          call[key[1]] = value === "undefined" ? null : value;
+        }
         member = i + 1;
       }
       if (depth === 0) break;
     }
     if (depth !== 0)
       throw new Error(`${file}: a useListScroll( call never closes`);
-    if (value === null)
+    if (!call.tab)
       throw new Error(`${file}: a useListScroll( call has no tab: member`);
-    tabs.push(value);
+    calls.push(call);
   }
-  return tabs;
+  return calls;
 }
 
-/** The value of every `scrollTab="<key>"` or `scrollTab={"<key>"}` attribute on a
- *  `<ConversationListPanel` opening tag in code (not in a comment or text), read
- *  from the original at the masked match's offsets. Throws on a tag that never
- *  closes. */
-export function propTabs(text, file) {
+export const callTabs = (text, file) =>
+  scrollCalls(text, file).map((c) => c.tab);
+
+/** The matches of `attr` in `span`, a masked opening tag, that are its own: one
+ *  inside another attribute's braces belongs to a nested tag. */
+const ownAttrs = (span, attr) =>
+  [...span.matchAll(attr)].filter((m) => {
+    const before = span.slice(0, m.index);
+    return before.split("{").length === before.split("}").length;
+  });
+
+/** A `scrollFilter` that passes something: not a literal `{undefined}`. */
+const SCROLL_FILTER = /(?<=\s)scrollFilter=(?!\{\s*undefined\s*\})/g;
+
+/** Every `scrollTab="<key>"` or `scrollTab={"<key>"}` attribute a
+ *  `<ConversationListPanel` opening tag in code (not in a comment or text)
+ *  passes itself, as its value, read from the original at the masked match's
+ *  offsets, and whether that tag passes `scrollFilter`. Throws on a tag that
+ *  never closes. */
+export function panelTags(text, file) {
   const code = masked(text, file);
   const out = [];
   for (const tag of code.matchAll(/<ConversationListPanel\b/g)) {
@@ -132,24 +168,38 @@ export function propTabs(text, file) {
     if (end < 0)
       throw new Error(`${file}: a <ConversationListPanel tag never closes`);
     const span = code.slice(tag.index, end);
-    for (const m of span.matchAll(/(?<=\s)scrollTab=(?:\{\s*)?"/g)) {
+    for (const m of ownAttrs(span, /(?<=\s)scrollTab=(?:\{\s*)?"/g)) {
       const at = tag.index + m.index + m[0].length;
       const close = code.indexOf('"', at);
-      if (close >= 0 && close < end) out.push(text.slice(at, close));
+      if (close >= 0 && close < end)
+        out.push({
+          tab: text.slice(at, close),
+          filter: ownAttrs(span, SCROLL_FILTER).length > 0,
+        });
     }
   }
   return out;
 }
 
+export const propTabs = (text, file) => panelTags(text, file).map((t) => t.tab);
+
 /** Every roster problem, given the union's tabs and a file reader that returns
  *  null for a file it cannot read. */
-export function rosterProblems(tabs, roster, readFile) {
+export function rosterProblems(
+  tabs,
+  roster,
+  readFile,
+  unfiltered = UNFILTERED,
+) {
   if (roster.length === 0) return ["the roster is empty"];
   const problems = [];
   const rows = new Map(roster.map((r) => [r[0], r]));
   for (const tab of tabs)
     if (!rows.has(tab) && !Object.hasOwn(EXEMPT, tab))
       problems.push(`dead tab: ${tab} has no roster row`);
+  for (const tab of Object.keys(unfiltered))
+    if (!tabs.includes(tab))
+      problems.push(`stale UNFILTERED entry: ${tab} is not a RepoTab`);
   for (const [tab, file, propFile] of roster) {
     if (!tabs.includes(tab)) {
       problems.push(`stale row: ${tab} is not a RepoTab`);
@@ -160,14 +210,14 @@ export function rosterProblems(tabs, roster, readFile) {
       problems.push(`${tab}: cannot read ${file}`);
       continue;
     }
-    let values;
+    let calls;
     try {
-      values = callTabs(text, file);
+      calls = scrollCalls(text, file);
     } catch (e) {
       problems.push(`${tab}: ${e.message}`);
       continue;
     }
-    if (values.length === 0) {
+    if (calls.length === 0) {
       problems.push(`${tab}: ${file} has no useListScroll( call`);
       continue;
     }
@@ -175,17 +225,35 @@ export function rosterProblems(tabs, roster, readFile) {
       propFile === undefined
         ? [`"${tab}"`]
         : ["scrollTab", "scrollTab ?? null"];
-    if (!values.some((v) => want.includes(v))) {
+    const own = calls.filter((c) => want.includes(c.tab));
+    if (own.length === 0) {
       problems.push(
-        `${tab}: no useListScroll( call in ${file} carries tab: ${want[0]} (found ${values.join(", ")})`,
+        `${tab}: no useListScroll( call in ${file} carries tab: ${want[0]} (found ${calls.map((c) => c.tab).join(", ")})`,
       );
       continue;
     }
+    const owesFilter = !Object.hasOwn(unfiltered, tab);
+    if (owesFilter && own.some((c) => !c.filter))
+      problems.push(
+        `${tab}: the useListScroll( call in ${file} has no filter: member`,
+      );
+    if (!owesFilter && own.some((c) => c.filter !== null))
+      problems.push(
+        `stale UNFILTERED entry: ${tab}'s useListScroll( call in ${file} takes a filter`,
+      );
     if (propFile === undefined) continue;
     const props = readFile(propFile);
-    if (props === null) problems.push(`${tab}: cannot read ${propFile}`);
-    else if (!propTabs(props, propFile).includes(tab))
+    if (props === null) {
+      problems.push(`${tab}: cannot read ${propFile}`);
+      continue;
+    }
+    const tags = panelTags(props, propFile).filter((t) => t.tab === tab);
+    if (tags.length === 0)
       problems.push(`${tab}: ${propFile} passes no scrollTab="${tab}"`);
+    else if (owesFilter && tags.some((t) => !t.filter))
+      problems.push(
+        `${tab}: ${propFile} passes no scrollFilter= with scrollTab="${tab}"`,
+      );
   }
   return problems;
 }
@@ -325,6 +393,23 @@ test("controls: each failure arm names what failed", () => {
     ),
     pullsProblem,
   );
+  // Nested in another attribute of the twin's tag, in either spelling.
+  for (const [tab, , panel] of ROSTER.filter((r) => r[2] !== undefined))
+    for (const value of [`"${tab}"`, `{"${tab}"}`]) {
+      const edited = readRepo(panel).replace(
+        `scrollTab="${tab}"`,
+        `extra={<Other scrollTab=${value} />}`,
+      );
+      assert.ok(edited.includes("extra={<Other"), `the control edits ${panel}`);
+      assert.deepEqual(
+        rosterProblems(
+          tabs,
+          ROSTER,
+          editing(panel, () => edited),
+        ),
+        [`${tab}: ${panel} passes no scrollTab="${tab}"`],
+      );
+    }
   assert.deepEqual(
     rosterProblems(
       tabs,
@@ -372,4 +457,79 @@ test("controls: each failure arm names what failed", () => {
     "a",
     "b-c",
   ]);
+});
+
+test("controls: each filter arm names what failed", () => {
+  const tabs = unionTabs(readRepo(UI));
+  const problems = (file, edit) =>
+    rosterProblems(tabs, ROSTER, (rel) => {
+      const text = readRepo(rel);
+      if (rel !== file) return text;
+      const edited = edit(text);
+      assert.notEqual(edited, text, `the control edits ${file}`);
+      return edited;
+    });
+  const MEMBER = /(useListScroll\(\{[\s\S]*?\n\s+)filter: (\w+),/;
+  const missing = (tab, file) =>
+    `${tab}: the useListScroll( call in ${file} has no filter: member`;
+  // Each filtered list's call without the member; the twin's serves two tabs.
+  const filtered = ROSTER.filter(([tab]) => !Object.hasOwn(UNFILTERED, tab));
+  for (const file of new Set(filtered.map((r) => r[1])))
+    assert.deepEqual(
+      problems(file, (t) => t.replace(MEMBER, "$1filterGone: $2,")),
+      filtered.filter((r) => r[1] === file).map((r) => missing(r[0], file)),
+    );
+  // In a comment, as the shorthand, or a literal undefined: no member.
+  for (const spelling of [
+    "$1// filter: $2,\n",
+    "$1/* filter: $2, */",
+    "$1filter,",
+    "$1filter: undefined,",
+  ])
+    assert.deepEqual(
+      problems(TAGS, (t) => t.replace(MEMBER, spelling)),
+      [missing("tags", TAGS)],
+    );
+  // A `filter:` inside another member's value is not the call's.
+  assert.deepEqual(
+    scrollCalls(
+      'useListScroll({ tab: "a", ready: f({ filter: 1 }), filter: x /* y */ });useListScroll({ tab: "b", ready: f({ filter: 1 }) })',
+      "f",
+    ),
+    [
+      { tab: '"a"', filter: "x" },
+      { tab: '"b"', filter: null },
+    ],
+  );
+  // An UNFILTERED entry whose call takes a filter, in either spelling, or whose
+  // tab the union lost.
+  const COMPARE = "src/features/compare/ComparePanel.tsx";
+  for (const spelling of ["filter: f", "filter"])
+    assert.deepEqual(
+      problems(COMPARE, (t) =>
+        t.replace('tab: "compare",', `tab: "compare",\n    ${spelling},`),
+      ),
+      [
+        `stale UNFILTERED entry: compare's useListScroll( call in ${COMPARE} takes a filter`,
+      ],
+    );
+  assert.deepEqual(
+    rosterProblems(tabs, ROSTER, readRepo, { ...UNFILTERED, gone: "why" }),
+    ["stale UNFILTERED entry: gone is not a RepoTab"],
+  );
+  // A panel whose own tag doesn't pass `scrollFilter`: absent, in a comment, under
+  // another name, on a nested tag, or a literal undefined.
+  const PROP = "scrollFilter={scrollFilter}";
+  for (const [tab, , panel] of ROSTER.filter((r) => r[2] !== undefined))
+    for (const spelling of [
+      "",
+      `/* ${PROP} */`,
+      `data-${PROP}`,
+      `extra={<Other ${PROP} />}`,
+      "scrollFilter={undefined}",
+    ])
+      assert.deepEqual(
+        problems(panel, (t) => t.replace(PROP, spelling)),
+        [`${tab}: ${panel} passes no scrollFilter= with scrollTab="${tab}"`],
+      );
 });

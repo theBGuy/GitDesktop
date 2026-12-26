@@ -76,7 +76,7 @@ pub async fn app_store_lock_release(app: tauri::AppHandle, id: String) -> AppRes
 /// so a webview-supplied value can never steer the lock outside the app-data dir. A
 /// Windows reserved device stem (the whole segment before the first dot) is refused:
 /// its lock path opens the DEVICE, so the exclusive create would exclude nothing.
-fn validate_store_name(store: &str) -> AppResult<()> {
+pub(crate) fn validate_store_name(store: &str) -> AppResult<()> {
     let stem = store
         .split('.')
         .next()

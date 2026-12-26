@@ -1056,6 +1056,33 @@ Write a **summary** (there's a 72-character budget indicator) and an optional
 
 - **Co-authors** — add collaborators; the picker suggests people from the repo's history
   and writes proper \`Co-authored-by:\` trailers.
+- **Commit options** — the arrow at the right end of **Commit**, in the box and in the
+  dialog, opens a menu of three options, each described below. A line above the button
+  sums up what they add to the next commit, such as *Skipping hooks · Signed off · Then
+  push to origin/main*. The command palette ({{kbd:command-palette}}) has the same three,
+  as *Skip hooks for the next commit*, *Add Signed-off-by to commits* and *Push after
+  commit*.
+- **Skip pre-commit and commit-msg hooks** covers one commit: the one you're writing. Git
+  skips those two hooks and still runs any others. The option turns itself off when the
+  commit lands; if the commit fails, it stays on with your message.
+- **Add Signed-off-by** adds a \`Signed-off-by:\` line, with the name and email Git
+  commits as, to every commit you make here, amends included. A message that already
+  ends with your line, alone or among other trailers, doesn't get a second one. It's off
+  until you turn it on, and remembered per repository.
+- **Push after commit** pushes the branch to the remote branch it tracks as soon as the
+  commit lands. It's also off at first and remembered per repository. It only updates a
+  branch that's already on the remote: it never publishes one and never force pushes. It
+  doesn't push after an amend, on a detached HEAD, or while the branch isn't published,
+  is marked **Keep local**{{ai}}, belongs to an agent session{{/ai}} or has commits to
+  pull first. It also holds back when a plain **Push** wouldn't go to the branch yours
+  tracks. Whatever the reason, the option's label gives it in parentheses. Switching to
+  another repository while the commit's hooks still run doesn't stop the push. If a push
+  is still running when your commit lands, the new push waits for it, then goes out too.
+  If one of your Git hooks replaces the commit once it's made, for example by amending
+  it, the push is skipped and a message says so. If a push it starts is stopped or fails,
+  your commit stays and a message says why. To send it yourself, start with **Fetch** in
+  the commit's repository: **Pull** and **Push** beside it then show what comes next,
+  such as commits to pull first.
 - **Pop the box out** into a dialog with room to write and your staged files listed
   beside it: use the commit box's **Open commit dialog** button, or the same command
   in the palette (palette-only by default — bind a key in Settings). That list is
@@ -4865,6 +4892,8 @@ words and choices. Your schedules are listed under the box, where you can **Run 
 
 - They run only while GitDesktop is open, in the tray too. A time that passed more than
   an hour ago is skipped.
+- They start nothing while GitDesktop runs on its defaults after your settings were lost,
+  until you've checked them (see *Settings & updates*). **Run now** still works.
 - A schedule takes words only, works with one agent, starts from a branch rather than a
   pull request, and never edits your current checkout. A goal can't be scheduled.
 - Nobody may be there to answer. When the agent asks, its session waits under **Needs
@@ -5343,8 +5372,10 @@ The server also exposes GitDesktop's own **AI generation recipes** (always on, n
 \`generate_commit_message\`, \`generate_pr_description\`, and \`generate_branch_name\` each hand
 the agent the *same* fully assembled context and prompt the in-app feature builds — the
 staged or branch diff (with the same low-value-file budgeting), recent commit subjects as a
-style reference, your repo and global instructions, and \`.aiignore\` filtering. The tools
-don't call a model; the agent completes the returned prompt with its own inference, so you
+style reference, your repo and global instructions, and \`.aiignore\` filtering. They refuse
+while your settings can't be read, or were lost and not checked yet, so files you keep from
+AI aren't handed over. The tools don't call a model; the agent completes the returned
+prompt with its own inference, so you
 can trigger GitDesktop's generation from any client. The same three recipes are also exposed
 as native **MCP prompts** (\`commit-message\`, \`pr-description\`, \`branch-name\`) — the
 slash-command-like primitive many clients surface — each handing your model the assembled
@@ -5572,7 +5603,9 @@ configuration, one line per moment, then lists every recorded decision, newest f
   arrow keys walk the whole list.
 - **Pausing is logged.** With an automation enabled, turning **Hide AI features** on
   records *Automations paused*, and turning it off records *Automations resumed*, so a
-  quiet stretch in the log carries its own reason.
+  quiet stretch in the log carries its own reason. While GitDesktop runs on its defaults
+  after your settings were lost, automations stay paused and a line at the top of the log
+  says so.
 
 The command palette ({{kbd:command-palette}}) can also run your enabled automations
 against the pull request you currently have open, without waiting for the next trigger.
@@ -5590,7 +5623,9 @@ the small programs Git runs at points like *before commit* or *before push*. Whe
 
 - See every hook with its state (active / disabled / inactive) — the list is
   arrow-navigable — and **edit** it in a built-in editor.
-- **Enable or disable** a hook without deleting it, or delete it outright.
+- **Enable or disable** a hook without deleting it, or delete it outright. To skip the
+  pre-commit and commit-msg hooks for one commit and leave them enabled, use the arrow
+  beside **Commit** (see *Committing*, under *Changes, diffs & commits*).
 - **Templates** give you a one-click starting script for any of the standard hooks
   (pre-commit, commit-msg, pre-push, …). The pre-push **Block pushing WIP commits**
   template stops a push carrying WIP, \`fixup!\` or \`squash!\` commits, checking only the
@@ -5888,6 +5923,13 @@ repository. A move made while a save is still writing waits for it and continues
 lands; if the save fails, Settings stays open with your changes. Edits wait behind a
 **Save changes** / **Discard** bar: **Discard** asks first and counts any secret values
 you typed, and a failed save says so and keeps the bar up until one succeeds.
+
+If the settings file is empty or damaged when GitDesktop starts, GitDesktop uses its
+defaults and says so in a notice. Until you press **Keep defaults** there, choose
+**Keep defaults after a settings reset** in the command palette or save Settings, usage data
+and link previews are paused{{ai}}, and so are automations, agent schedules and AI features.
+Agent sessions you start and the AI setup in Settings still work, but until then sessions
+don't continue by themselves after a restart or ask other agents{{/ai}}.
 
 Sections:
 

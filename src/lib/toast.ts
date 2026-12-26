@@ -57,6 +57,7 @@ export function toastErrorWithNote(e: unknown, note: string) {
  * else it IS the action; the dialog content is `composedErrorPresentation`'s.
  * sonner's cancel slot always dismisses the toast, so `view` also rides into the
  * dialog as its `link` — Details must never cost the user the View route.
+ * Returns the toast's id, for a caller that dismisses it once the failure is made good.
  */
 export function toastComposedError(opts: {
   /** The composed headline (already carries summaries where it wants them). */
@@ -81,13 +82,13 @@ export function toastComposedError(opts: {
   };
   /** Defaults to 8000, matching `showErrorToast`. */
   duration?: number;
-}): void {
+}): string | number {
   const { title, errors, headings, description, view, duration } = opts;
   const link = view && { url: view.url, label: view.label ?? "View" };
   const details = errorToastAction(
     composedErrorPresentation(title, errors, headings, link),
   );
-  toast.error(title, {
+  return toast.error(title, {
     description,
     duration: duration ?? 8000,
     action: view

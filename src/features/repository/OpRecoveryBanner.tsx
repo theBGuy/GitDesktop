@@ -38,11 +38,14 @@ export function OpRecoveryBanner({ repoPath }: { repoPath: string }) {
       .filter((id): id is string => Boolean(id)),
   );
   // A start in flight journals its entry as pending before any record names it, so
-  // its own kind can't be judged interrupted until no start is running.
+  // its own kind can't be judged interrupted until no start is running. Nor can either
+  // kind until the local PRs are read, since Dismiss would end a PR's own entry.
+  const recordsUnknown = localPrs.data === undefined;
   const op = check.data?.find(
     (o) =>
       !guidedOpIds.has(o.id) &&
-      !(updateStarting && o.op === "update_local_pr_head"),
+      !(recordsUnknown && o.op === "merge_local_pr") &&
+      !((recordsUnknown || updateStarting) && o.op === "update_local_pr_head"),
   );
   if (!op) return null;
 

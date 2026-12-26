@@ -447,10 +447,7 @@ export function useGeneratePrDescription(repoPath: string) {
         async (settings, signal, rangeP) => {
           // Read beside the range wait, awaited only once the range stands, so
           // a refused or cancelled run never surfaces its failure.
-          const excludeP = aiExcludePatterns(
-            repoPath,
-            settings.aiIgnorePatterns,
-          );
+          const excludeP = aiExcludePatterns(repoPath, settings);
           void excludeP.catch(() => undefined);
           // The branch diff can't be aborted once started, so a Cancel during
           // the target, range or ignore-file wait must not start it.

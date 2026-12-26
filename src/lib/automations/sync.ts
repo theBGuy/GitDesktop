@@ -23,7 +23,9 @@ interface BlockedMode {
  * Per-`(kind, repo, ref)` EVERY head already fired for, `sameSha`-matched — an
  * eventually-consistent poll can re-serve a PREVIOUS head right after a push, and that
  * stale head must not fire again. Never reclaimed (the dedup must survive a repo view
- * unmounting); bounded by the real pushes per PR this session, and resets on restart.
+ * unmounting), except a head the runner didn't look at, with the settings in doubt or
+ * the rules unreadable;
+ * bounded by the real pushes per PR this session, and resets on restart.
  */
 const firedHeads = new Map<string, string[]>();
 
@@ -68,26 +70,31 @@ export interface SyncCandidate {
 export function maybeFireSync(c: SyncCandidate): void {
   if (!c.currentHeadSha) return;
   const key = `${c.kind}:${c.repoPath}#${c.ref}`;
-  const fired = firedHeads.get(key);
+  const fired = firedHeads.get(key) ?? [];
   // sameSha rather than set membership: the same head arrives short from one
   // provider and full from another, and both must count as already fired.
-  if (fired?.some((sha) => sameSha(sha, c.currentHeadSha))) return;
-  if (fired) fired.push(c.currentHeadSha);
-  else firedHeads.set(key, [c.currentHeadSha]);
-  triggerAutomations({
-    kind: "pr-sync",
-    repoPath: c.repoPath,
-    base: c.base,
-    head: c.head,
-    headSha: c.currentHeadSha,
-    title: c.title,
-    body: c.body,
-    commitSubjects: c.commitSubjects,
-    target:
-      c.kind === "remote"
-        ? { type: "remote", number: Number(c.ref) }
-        : { type: "local", id: c.ref },
-  });
+  if (fired.some((sha) => sameSha(sha, c.currentHeadSha))) return;
+  fired.push(c.currentHeadSha);
+  firedHeads.set(key, fired);
+  triggerAutomations(
+    {
+      kind: "pr-sync",
+      repoPath: c.repoPath,
+      base: c.base,
+      head: c.head,
+      headSha: c.currentHeadSha,
+      title: c.title,
+      body: c.body,
+      commitSubjects: c.commitSubjects,
+      target:
+        c.kind === "remote"
+          ? { type: "remote", number: Number(c.ref) }
+          : { type: "local", id: c.ref },
+    },
+    undefined,
+    // In the list once, since a head that is there never gets this far.
+    () => fired.splice(fired.indexOf(c.currentHeadSha), 1),
+  );
 }
 
 /**
@@ -101,7 +108,8 @@ const CATCH_UP_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
  * Per-`(repoPath, ref, headSha)` catch-up attempts made this session. Marked
  * SYNCHRONOUSLY (before any await) so a poll tick racing an in-flight async
  * eligibility check can't double-enter the same PR. Entries stay even when
- * eligibility later fails; a genuinely missed catch-up retries after a restart.
+ * eligibility later fails; a genuinely missed catch-up retries after a restart. One goes
+ * when the runner looked at nothing: the settings in doubt, or the rules unreadable.
  */
 const catchUpAttempted = new Set<string>();
 
@@ -194,7 +202,8 @@ export function maybeCatchUpMissedOpen(
   if (!pick) return;
 
   // Mark BEFORE any await so a concurrent tick can't also claim this PR.
-  catchUpAttempted.add(`${repoPath}#${pick.ref}@${pick.currentHeadSha}`);
+  const attempt = `${repoPath}#${pick.ref}@${pick.currentHeadSha}`;
+  catchUpAttempted.add(attempt);
 
   void catchUpEligible(repoPath, pick).then(
     ({ eligible: ok, error, blocked }) => {
@@ -225,6 +234,7 @@ export function maybeCatchUpMissedOpen(
           target: { type: "remote", number: Number(pick.ref) },
         },
         "catch-up",
+        () => catchUpAttempted.delete(attempt),
       );
     },
   );

@@ -16,6 +16,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import { ActionsPanel } from "@/features/actions/ActionsPanel";
@@ -29,6 +30,7 @@ import type { RunFilters, WorkflowRun } from "@/lib/github/actions";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { ACTIONS } from "@/lib/hotkeys/registry";
 import { DEFAULT_SETTINGS, loadSettings } from "@/lib/settings/api";
+import { __resetListScrollForTests } from "@/lib/stores/list-scroll";
 import { type ListFilters, useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
@@ -1161,6 +1163,18 @@ describe("the facet announcement", () => {
     expect(lastFilters(REPO)).toEqual({ status: "failure" });
   });
 
+  // The list keeps its scroll in the repository view alone.
+  function inRepoView() {
+    __resetListScrollForTests();
+    useUiStore.setState({ view: "repo", listScroll: {} });
+    onTestFinished(() =>
+      act(() => {
+        const { view, listScroll } = useUiStore.getInitialState();
+        useUiStore.setState({ view, listScroll });
+      }),
+    );
+  }
+
   // jsdom lays nothing out, so a write to the list's scrollTop is recorded
   // rather than read back.
   function watchScroll() {
@@ -1195,7 +1209,8 @@ describe("the facet announcement", () => {
     });
   }
 
-  it("a return the panel never rendered, landing without the facets, neither scrolls nor announces", async () => {
+  it("a return the panel never rendered, landing without the facets, restores the scroll alone and announces nothing", async () => {
+    inRepoView();
     let settle = false;
     fake.read = (_r, f) =>
       "status" in f
@@ -1210,18 +1225,21 @@ describe("the facet announcement", () => {
     await waitFor(() => expect(announcement()).toHaveTextContent("312 runs"));
     const first = announcement().firstElementChild;
     const writes = watchScroll();
+    act(() => useUiStore.setState({ listScroll: { actions: 40 } }));
 
     awayAndBack(useUiStore.getInitialState().listFilters);
     await waitFor(() => expect(lastFilters()).toEqual({}));
+    expect(writes).toEqual([]);
     // The settle and its effects land inside bump's act.
     settle = true;
     bump();
-    expect(writes).toEqual([]);
+    expect(writes).toEqual([40]);
     expect(announcement()).toHaveTextContent("312 runs");
     expect(announcement().firstElementChild).toBe(first);
   });
 
   it("after a return that kept the facets, the user's next facet change still scrolls and announces", async () => {
+    inRepoView();
     const user = userEvent.setup();
     renderPanel();
     await waitFor(() =>

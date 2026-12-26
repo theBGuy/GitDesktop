@@ -11,6 +11,7 @@ import { createAiClient, MissingApiKeyError } from "@/lib/ai/client";
 import { createRunCleaner, foldersKnown } from "@/lib/ai/own-folders";
 import { normPath } from "@/lib/git/path";
 import { loadSettings } from "@/lib/settings/api";
+import { refuseInDoubt } from "@/lib/settings/trust";
 import { repoNameFromPath } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
@@ -70,6 +71,7 @@ export function useAiStream(repoPath: string) {
       setGenerating(true);
       try {
         const settings = await loadSettings();
+        refuseInDoubt(settings);
         const request = await buildRequest(settings, abort.signal);
         if (!request) return null;
         const [client] = await Promise.all([

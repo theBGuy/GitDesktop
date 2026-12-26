@@ -4,6 +4,7 @@ import {
   useQuery,
 } from "@tanstack/react-query";
 import { peekRepoIdentity } from "@/lib/git/repo-identity";
+import { rereadWhileUnread } from "@/lib/unread-store";
 import { deleteReviewNote, getReviewNote } from "./store";
 
 export const reviewNoteKey = (repo: string, branch: string) =>
@@ -27,6 +28,7 @@ export function useReviewNote(repo: string, branch: string | null) {
   return useQuery({
     ...reviewNoteOptions(repo, branch ?? ""),
     enabled: Boolean(branch),
+    ...rereadWhileUnread,
   });
 }
 

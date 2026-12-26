@@ -30,6 +30,7 @@ import type {
 } from "@/features/agent/contract";
 import { AGENTS_ID } from "@/features/agent/contract";
 import { AgentSidebar } from "@/features/agent/list/AgentSidebar";
+import { ScheduleLine } from "@/features/agent/list/ScheduleLine";
 import {
   type DraftPatch,
   type PickedWhen,
@@ -53,6 +54,9 @@ import {
   weekdayName,
 } from "@/features/agent/words/time";
 import { readAgentCommands } from "@/lib/git/api";
+import { type AppSettings, loadSettings } from "@/lib/settings/api";
+import { settingsKeys } from "@/lib/settings/queries";
+import type { SettingsDoubt } from "@/lib/settings/trust";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
 import { composerClient } from "./fixtures/agent/composer-client";
@@ -88,10 +92,15 @@ import {
   summary,
   THIRD_REPO,
 } from "./fixtures/agent/summaries";
+import { DOUBTS, settingsIn } from "./fixtures/settings-doubt";
 import { unmockedCommands } from "./setup";
 
 vi.setConfig({ testTimeout: 30_000 });
 
+vi.mock("@/lib/settings/api", async (original) => {
+  const real = await original<typeof import("@/lib/settings/api")>();
+  return { ...real, loadSettings: vi.fn(real.loadSettings) };
+});
 vi.mock("@/lib/pulls/audit", () => ({ usePrAuditByBranch: () => new Map() }));
 vi.mock("@/features/pulls/useReconcileLocalPrs", () => ({
   useReconcileLocalPrs: () => undefined,
@@ -156,6 +165,8 @@ beforeEach(async () => {
   vi.useFakeTimers({ toFake: ["Date"], now: NOW });
   useConfirm.setState({ request: null });
   await resetComposer();
+  // Back to the real one.
+  vi.mocked(loadSettings).mockReset();
   await list([]);
   vi.mocked(toast.info).mockClear();
   vi.mocked(toast.error).mockClear();
@@ -194,6 +205,11 @@ const why = () => {
   ).textContent;
 };
 const made = () => sent("createSchedule").at(-1)?.[0] as NewSchedule;
+/** The line above the schedules. */
+const ABOVE: Record<SettingsDoubt, string> = {
+  unchecked: "Schedules are paused until you've checked your settings.",
+  unreadable: "Schedules are paused until GitDesktop can read settings.json.",
+};
 
 describe("the words", () => {
   const nine = timeOfDay(540);
@@ -213,6 +229,16 @@ describe("the words", () => {
         : `${words} at ${nine} · Claude · Plan · next ${said(THU)}`,
     );
   });
+
+  it.each([
+    [NOW + 1, true],
+    [NOW, false],
+    [NOW - MINUTE, false],
+  ])("name a next time only while it is to come: %i", (nextAt, isNamed) =>
+    expect(
+      scheduleMeta(schedule("a", { nextAt }), NOW, false).includes("next"),
+    ).toBe(isNamed),
+  );
 
   it("start the week on a Monday", () => {
     const monday = new Date(2026, 2, 9);
@@ -263,7 +289,7 @@ describe("the words", () => {
     [
       ran("missed"),
       [
-        `Missed ${said(WED)}. GitDesktop was closed, the computer was asleep, or three scheduled sessions were working.`,
+        `Missed ${said(WED)}. It couldn't start within an hour, for example because GitDesktop was closed, the computer was asleep or all schedules were paused.`,
       ],
     ],
     [
@@ -286,17 +312,17 @@ describe("the words", () => {
       ],
     ],
   ])("say what became of %j", (change, words) =>
-    expect(scheduleResults(schedule("a", change), NOW, false)).toEqual(words),
+    expect(scheduleResults(schedule("a", change), NOW, null)).toEqual(words),
   );
 
   it("count the paused ones, and name only a time to come", () => {
     const paused = schedule("a", { paused: "user", nextAt: undefined });
-    expect(scheduleCount([paused], NOW)).toBe("1 scheduled");
-    expect(scheduleCount([paused, schedule("b")], NOW)).toBe(
+    expect(scheduleCount([paused], NOW, null)).toBe("1 scheduled");
+    expect(scheduleCount([paused, schedule("b")], NOW, null)).toBe(
       `2 scheduled, next ${said(THU)}`,
     );
     const due = schedule("c", { nextAt: NOW - MINUTE });
-    expect(scheduleCount([due], NOW)).toBe("1 scheduled");
+    expect(scheduleCount([due], NOW, null)).toBe("1 scheduled");
   });
 
   it.each<[Partial<Schedule>, boolean]>([
@@ -457,6 +483,69 @@ describe("the form", () => {
       act(() => say(NEW, "Something else."));
       await list([]);
       expect(notice()).toBe("Something else.");
+    });
+  });
+
+  describe("made while the settings are in doubt", () => {
+    const pressed = async (doubt: SettingsDoubt | null) => {
+      const drawn = await drawComposer([], { settings: settingsIn(doubt) });
+      await drawn.user.type(box(), "Do it");
+      await pickWhen(drawn.user, "Every day");
+      await press(drawn.user, "Schedule");
+      return drawn;
+    };
+    const leave = () => act(() => useUiStore.setState({ repoTab: "changes" }));
+
+    it.each(DOUBTS)("names no start, beside the pause: %s", async (doubt) => {
+      vi.mocked(loadSettings).mockResolvedValue(settingsIn(doubt));
+      await pressed(doubt);
+      await answer("createSchedule", "a");
+      await list([schedule("a")]);
+      expect(notice()).toContain("Scheduled.");
+      expect(notice()).not.toContain("It starts");
+      expect(screen.getByText(ABOVE[doubt])).toBeVisible();
+      expect(toast.info).not.toHaveBeenCalled();
+    });
+
+    it.each(DOUBTS)("says so to a user who left: %s", async (doubt) => {
+      vi.mocked(loadSettings).mockResolvedValue(settingsIn(doubt));
+      await pressed(doubt);
+      leave();
+      await answer("createSchedule", "a");
+      expect(vi.mocked(toast.info).mock.calls).toEqual([
+        [`“Do it”: Scheduled. ${ABOVE[doubt]}`],
+      ]);
+    });
+
+    it("tells it where the user is once the settings are read", async () => {
+      let read = (_: AppSettings) => undefined as void;
+      vi.mocked(loadSettings).mockReturnValue(
+        new Promise((resolve) => {
+          read = resolve;
+        }),
+      );
+      await pressed("unchecked");
+      await answer("createSchedule", "a");
+      // Nothing can be typed that would then get this one's line.
+      expect(box()).toHaveValue("Do it");
+      expect(box()).toHaveAttribute("readonly");
+      leave();
+      await act(async () => {
+        read(settingsIn("unchecked"));
+        await flush();
+      });
+      expect(box()).toHaveValue("");
+      expect(notice()).not.toContain("Scheduled.");
+      expect(toast.info).toHaveBeenCalledOnce();
+    });
+
+    it("counts as made when the settings can't be asked", async () => {
+      vi.mocked(loadSettings).mockRejectedValue(new Error("no store"));
+      await pressed(null);
+      await answer("createSchedule", "a");
+      expect(box()).toHaveValue("");
+      expect(notice()).toContain(`Scheduled. It starts ${said(THU)}.`);
+      expect(toast.error).not.toHaveBeenCalled();
     });
   });
 
@@ -1084,7 +1173,7 @@ describe("the list", () => {
     );
     act(() => void vi.advanceTimersByTime(MINUTE - 1));
     expect(rows()[0]).not.toHaveTextContent(stuck);
-    expect(rows()[0]).toHaveTextContent(`next ${said(WED)}`);
+    expect(rows()[0]).not.toHaveTextContent("next");
     act(() => void vi.advanceTimersByTime(1));
     expect(rows()[0]).toHaveTextContent(stuck);
     expect(rows()[0]).not.toHaveTextContent("next");
@@ -1096,6 +1185,171 @@ describe("the list", () => {
       }),
     );
     expect(rows()[0]).toHaveTextContent(`Missed ${said(WED)}.`);
+  });
+});
+
+describe("while the settings are in doubt", () => {
+  const BELOW: Record<SettingsDoubt, string> = {
+    unchecked: "paused until you've checked your settings",
+    unreadable: "paused until GitDesktop can read settings.json",
+  };
+  const above = () => screen.queryByText(/^Schedules are paused/);
+  const stuck = `Couldn't start ${said(WED)}. GitDesktop couldn't read or write its schedules.`;
+  const words = () => {
+    const [row] = rows();
+    return [row.textContent ?? "", row.getAttribute("aria-label") ?? ""];
+  };
+  const tick = (ms: number) => act(() => void vi.advanceTimersByTime(ms));
+
+  function draw(settings: AppSettings | undefined, schedules: Schedule[]) {
+    vi.useFakeTimers({
+      now: NOW,
+      toFake: ["Date", "setTimeout", "clearTimeout"],
+    });
+    const client = composerClient();
+    const give = (next: AppSettings) => {
+      act(() => void client.setQueryData(settingsKeys.settings, next));
+      // react-query tells its readers in a later task.
+      tick(0);
+    };
+    // Without a reader react-query would share with what is there, and drop the mark.
+    client.removeQueries({ queryKey: settingsKeys.settings });
+    if (settings) client.setQueryData(settingsKeys.settings, settings);
+    render(
+      <QueryClientProvider client={client}>
+        <ScheduleList repoPath={REPO} inputRef={{ current: null }} />
+        <ScheduleLine repoPath={REPO} />
+      </QueryClientProvider>,
+    );
+    const put = (all: Schedule[], unreadable = false) =>
+      act(() => emit({ kind: "schedules", schedules: all, unreadable }));
+    put(schedules);
+    return { give, put };
+  }
+
+  it.each(DOUBTS)("says so at once, and promises no time: %s", (doubt) => {
+    const once = schedule("b", { when: { type: "once", at: THU } });
+    const paused = schedule("c", { paused: "user", nextAt: undefined });
+    const { give } = draw(settingsIn(doubt), [schedule("a"), once, paused]);
+    expect(above()).toHaveTextContent(ABOVE[doubt]);
+    expect(line()).toHaveTextContent(`3 scheduled, ${BELOW[doubt]}`);
+    for (const said of words()) expect(said).not.toContain("next");
+    expect(rows()[1]).toHaveTextContent(`Once, ${said(THU)}`);
+    expect(rows()[2]).toHaveTextContent("Paused");
+    give(settingsIn(null));
+    expect(above()).toBeNull();
+    expect(line()).toHaveTextContent(`3 scheduled, next ${said(THU)}`);
+    for (const said of words()) expect(said).toContain("next");
+  });
+
+  it("says nothing of it while the settings load", () => {
+    draw(undefined, [schedule("a")]);
+    expect(above()).toBeNull();
+    expect(line()).toHaveTextContent(`1 scheduled, next ${said(THU)}`);
+  });
+
+  it.each(DOUBTS)("has no line without a schedule: %s", (doubt) => {
+    draw(settingsIn(doubt), []);
+    expect(above()).toBeNull();
+    expect(line()).toBeNull();
+  });
+
+  it.each(DOUBTS)("lets schedules that can't be read go first: %s", (doubt) => {
+    const { put } = draw(settingsIn(doubt), [schedule("a")]);
+    put([schedule("a")], true);
+    expect(above()).toBeNull();
+    expect(line()).toBeNull();
+    expect(screen.getAllByText(/couldn't be read, so none runs/)).toHaveLength(
+      2,
+    );
+  });
+
+  it.each(DOUBTS)("doesn't blame the schedules for it: %s", (doubt) => {
+    const at = NOW - HOUR - MINUTE;
+    draw(settingsIn(doubt), [schedule("a", { nextAt: at })]);
+    // At once, and the same after the minute that it waits without a doubt.
+    for (const wait of [0, 2 * MINUTE]) {
+      tick(wait);
+      for (const told of words()) {
+        expect(told).toContain(`Didn't start ${said(at)}.`);
+        expect(told).not.toContain("Couldn't start");
+        expect(told).not.toContain("next");
+      }
+    }
+    expect(above()).toHaveTextContent(ABOVE[doubt]);
+  });
+
+  it.each(DOUBTS)("names no cause for a time before it: %s", (doubt) => {
+    // GitDesktop was closed then, and the loss was found as it started.
+    const yesterday = NINE(10);
+    draw(settingsIn(doubt), [schedule("a", { nextAt: yesterday })]);
+    expect(within(rows()[0]).getByText(/^Didn't start/).textContent).toBe(
+      `Didn't start ${said(yesterday)}.`,
+    );
+    expect(rows()[0]).not.toHaveTextContent(/paused|closed|schedules/);
+  });
+
+  it.each(DOUBTS)("speaks only of those that would run: %s", (doubt) => {
+    const paused = schedule("a", { paused: "user", nextAt: undefined });
+    const failed = schedule("b", { paused: "failed", nextAt: undefined });
+    const { put } = draw(settingsIn(doubt), [paused]);
+    expect(above()).toBeNull();
+    expect(line()?.textContent).toBe("1 scheduled");
+    put([paused, failed]);
+    expect(above()).toBeNull();
+    expect(line()?.textContent).toBe("2 scheduled");
+    put([paused, schedule("c")]);
+    expect(above()).toHaveTextContent(ABOVE[doubt]);
+    expect(line()?.textContent).toBe(`2 scheduled, ${BELOW[doubt]}`);
+  });
+
+  it.each(DOUBTS)("doesn't count one that has no time left: %s", (doubt) => {
+    const missed = schedule("a", {
+      when: { type: "once", at: WED },
+      nextAt: undefined,
+      ...ran("missed"),
+    });
+    const { put } = draw(settingsIn(doubt), [missed]);
+    expect(above()).toBeNull();
+    expect(line()?.textContent).toBe("1 scheduled");
+    put([missed, schedule("b")]);
+    expect(above()).toHaveTextContent(ABOVE[doubt]);
+    expect(line()?.textContent).toBe(`2 scheduled, ${BELOW[doubt]}`);
+  });
+
+  it.each(DOUBTS)("gives the engine a minute once it ends: %s", (doubt) => {
+    const late = () => [schedule("a", { nextAt: WED })];
+    const { give, put } = draw(settingsIn(null), late());
+    tick(MINUTE);
+    expect(rows()[0]).toHaveTextContent(stuck);
+    // Shorter than that minute.
+    give(settingsIn(doubt));
+    tick(1000);
+    for (const said of words()) {
+      expect(said).not.toContain("Couldn't start");
+      expect(said).toContain("Didn't start");
+    }
+    give(settingsIn(null));
+    tick(MINUTE / 2);
+    // Neither settings saved meanwhile nor the list anew begin that minute again.
+    give(settingsIn(null, { zoom: 2 }));
+    put(late());
+    tick(MINUTE / 2 - 1);
+    for (const said of words()) expect(said).not.toMatch(/n't start|next/);
+    tick(1);
+    for (const said of words()) expect(said).toContain(stuck.slice(0, 14));
+    expect(rows()[0]).toHaveTextContent(stuck);
+  });
+
+  it("leaves the focus in the list when it begins and ends", () => {
+    const { give } = draw(settingsIn(null), [schedule("a")]);
+    act(() => inRow(0, "Pause").focus());
+    give(settingsIn("unchecked"));
+    expect(above()).not.toBeNull();
+    expect(inRow(0, "Pause")).toHaveFocus();
+    give(settingsIn(null, { zoom: 2 }));
+    expect(above()).toBeNull();
+    expect(inRow(0, "Pause")).toHaveFocus();
   });
 });
 

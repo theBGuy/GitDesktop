@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMutation } from "@/lib/started-mutation";
+import { rereadWhileUnread } from "@/lib/unread-store";
 import {
   createLocalIssue,
   deleteLocalIssue,
@@ -18,6 +19,7 @@ export function useLocalIssues(repo: string) {
     queryFn: () => listLocalIssues(repo),
     // A local app-data read, so it must not park on the default "online" mode.
     networkMode: "always",
+    ...rereadWhileUnread,
   });
 }
 

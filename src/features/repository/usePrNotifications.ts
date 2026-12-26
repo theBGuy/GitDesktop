@@ -22,7 +22,8 @@ import type {
   NotificationSource,
   OutcomeSource,
 } from "@/lib/settings/api";
-import { useAiEnabled, useSettings } from "@/lib/settings/queries";
+import { useSettings } from "@/lib/settings/queries";
+import { settingsDoubt } from "@/lib/settings/trust";
 import {
   type NotificationKind,
   type NotificationTone,
@@ -51,9 +52,13 @@ export function usePrNotifications(repoPath: string): {
   const settings = useSettings();
   const gh = useForgeStatus(repoPath);
   const automations = useAutomations();
-  // Hiding AI features pauses automations, so the automation arms below go inert —
-  // but the poll itself keeps running for the non-AI notifications it also drives.
-  const aiEnabled = useAiEnabled();
+  // Automations pause while AI is hidden and until settings that are the user's have
+  // been read, so the automation arms below go inert: a head they pass on with AI hidden
+  // counts as fired. The poll itself keeps running for the non-AI notifications it also drives.
+  const automationsOn =
+    settings.data !== undefined &&
+    !settings.data.hideAi &&
+    !settingsDoubt(settings.data);
   const prefs = settings.data?.notifications;
   const override = useRepoNotificationOverride(repoPath);
   // The emit gate's own resolution, applied once the override is in hand: it reads
@@ -97,7 +102,7 @@ export function usePrNotifications(repoPath: string): {
   const enabled =
     repoPath !== "" &&
     forgeFeatureReady(gh.data, "pullRequests") &&
-    (anyNotif || ((hasPrSync || hasPrOpen) && aiEnabled));
+    (anyNotif || ((hasPrSync || hasPrOpen) && automationsOn));
 
   const poll = useQuery({
     queryKey: ["repo", repoPath, "pr-poll"] as const,
@@ -185,7 +190,7 @@ export function usePrNotifications(repoPath: string): {
     // head branch isn't local (forks / pushed elsewhere). Gated on hasPrSync so
     // notification-only users get no fan-out. The poll payload has no body/commit
     // subjects; the runner reads the description from the forge at review time.
-    if (hasPrSync && aiEnabled) {
+    if (hasPrSync && automationsOn) {
       for (const pr of snapshot.values()) {
         if (pr.state === "OPEN" && pr.headSha) {
           maybeFireSync({
@@ -207,7 +212,7 @@ export function usePrNotifications(repoPath: string): {
     // from the same open+headSha snapshot plus author/createdAt/isDraft.
     // `maybeCatchUpMissedOpen` owns the recency/ownership/draft/already-reviewed
     // gating and fires at most one per tick.
-    if (hasPrOpen && aiEnabled) {
+    if (hasPrOpen && automationsOn) {
       const candidates = [...snapshot.values()]
         .filter((pr) => pr.state === "OPEN" && pr.headSha)
         .map((pr) => ({

@@ -15,9 +15,12 @@ import type { Schedule, ScheduleOp } from "@/features/agent/contract";
 import {
   nameOfText,
   SCHEDULE_HOLD,
+  SCHEDULES_IN_DOUBT,
   scheduledText,
 } from "@/features/agent/words/schedule";
 import { presentError } from "@/lib/error-summary";
+import { loadSettings } from "@/lib/settings/api";
+import { type SettingsDoubt, settingsDoubt } from "@/lib/settings/trust";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastComposedError, toastError } from "@/lib/toast";
 import { inRepo, isAgentShown } from "./actions";
@@ -112,6 +115,7 @@ export async function schedule(
   };
   const isSeen = () => isAgentShown(repoPath) && get().activeId === null;
   let id = "";
+  let doubt: SettingsDoubt | null = null;
   try {
     await whileWriting(key, "create", async () => {
       id = await createSchedule({
@@ -123,6 +127,8 @@ export async function schedule(
           links: [],
         },
       });
+      // While the box is still held, so that nothing typed meanwhile gets the answer's line.
+      doubt = settingsDoubt(await loadSettings().catch(() => null));
     });
   } catch (error) {
     if (isSeen()) toastError(error);
@@ -149,11 +155,15 @@ export async function schedule(
     };
   });
   // The list, which has it too, can come after the answer.
-  const words = scheduledText(firstRun(when, now), now);
+  const words = scheduledText(doubt ? undefined : firstRun(when, now), now);
   if (isSeen()) {
     say(home(), words);
     scheduled = { key: home(), id, line: words };
-  } else toast.info(`“${nameOfText(text)}”: ${words}`);
+  } else {
+    // Under the form the list says that itself.
+    const paused = doubt ? ` ${SCHEDULES_IN_DOUBT[doubt]}` : "";
+    toast.info(`“${nameOfText(text)}”: ${words}${paused}`);
+  }
   return true;
 }
 

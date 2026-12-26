@@ -1,14 +1,16 @@
 // A pull request's line composer and its dragged range across a tab switch: an
 // add to the review that settles while the tab is hidden, a composer opened,
 // closed and moved after it, a range dragged before and after it, and a new text
-// for the diff that arrives while the tab is hidden. The drafts store is real,
-// over one in-memory file.
+// for the diff that arrives while the tab is hidden. Then where the submit
+// shortcut sends a comment, by what is known of the pending ones. The drafts
+// store is real, over one in-memory file.
 import { multiSelectClassNames } from "@git-diff-view/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
 } from "@testing-library/react";
@@ -27,11 +29,22 @@ import { ADDING_DISCARD_BODY } from "@/components/use-discard-guard";
 import { DIFF_MEGA_LINE_CHARS } from "@/features/diff/cap-diff";
 import { GitDiffView, type LineWidget } from "@/features/diff/DiffSurface";
 import { useDiffRowsHeld } from "@/features/diff/editor-keep";
-import { ReviewComposer } from "@/features/pulls/ReviewComposer";
+import {
+  ADD_PENDING_REASON,
+  ReviewComposer,
+  type ReviewComposerProps,
+} from "@/features/pulls/ReviewComposer";
 import { TabPanel } from "@/features/repository/TabPanel";
-import { forgeStatus } from "@/lib/git/api";
-import type { ForgeStatus } from "@/lib/git/types";
-import { type ReviewDraft, useReviewDrafts } from "@/lib/pulls/review-drafts";
+import { forgePrThreadCreate, forgeStatus } from "@/lib/git/api";
+import type { ForgeStatus, RemoteLens } from "@/lib/git/types";
+import { SUBMIT_HINT } from "@/lib/hotkeys/binding";
+import {
+  addDraft,
+  type ReviewDraft,
+  removeDraft,
+  useAddReviewDraft,
+  useReviewDrafts,
+} from "@/lib/pulls/review-drafts";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
@@ -46,33 +59,77 @@ type Side = "old" | "new";
 type Layout = "unified" | "split";
 
 const file = vi.hoisted(() => ({
+  /** What the plugin has in memory. */
   data: new Map<string, unknown>(),
+  /** What the file holds; null = there is none. */
+  disk: null as Map<string, unknown> | null,
+  isUnreadable: false,
+  /** The folder's repository can't be looked up. */
+  isUnknown: false as false | "fails" | "is no repository",
   /** What the next save waits on; later ones pass. */
   gate: null as Promise<void> | null,
   /** What the next add's sender waits on once it is saved; later ones don't.
    *  Saves run one at a time, so only this has two adds heard out of order. */
   heard: null as Promise<void> | null,
+  /** What every read waits on, for as long as it is set. */
+  read: null as Promise<void> | null,
+  /** What the next read alone waits on, to answer what it found at its start. */
+  slow: null as Promise<void> | null,
 }));
+/** What the open line composer has noted on its text. */
+const kept = vi.hoisted(() => ({ notes: [] as readonly string[] }));
+vi.mock("@/features/diff/editor-keep", async (importOriginal) => {
+  const real =
+    await importOriginal<typeof import("@/features/diff/editor-keep")>();
+  const useKeptDraft: typeof real.useKeptDraft = (id) => {
+    const draft = real.useKeptDraft(id);
+    if (id === real.LINE_COMPOSER_KEEP_ID) kept.notes = draft.notes;
+    return draft;
+  };
+  return { ...real, useKeptDraft };
+});
+/** The key that a repository's checkouts share. */
+const identityOf = vi.hoisted(
+  () => (path: string) => `${path.replace(/-worktree$/, "")}/.git`,
+);
 vi.mock("@/lib/plugin-store", async (importOriginal) => {
+  const readFile = async () => {
+    if (file.isUnreadable) throw new Error("the file is held");
+    if (file.disk === null) throw new Error("no file");
+    file.data = new Map(file.disk);
+  };
   const store = {
-    get: async (key: string) => file.data.get(key),
+    get: async (key: string) => {
+      const { slow } = file;
+      if (slow !== null) {
+        const found = file.data.get(key);
+        file.slow = null;
+        await slow;
+        return found;
+      }
+      await file.read;
+      return file.data.get(key);
+    },
     set: async (key: string, value: unknown) => void file.data.set(key, value),
     delete: async (key: string) => file.data.delete(key),
     entries: async () => [...file.data.entries()],
     clear: async () => file.data.clear(),
-    reload: async () => {
-      throw new Error("no file");
-    },
+    reload: readFile,
     save: async () => {
       const wait = file.gate;
       file.gate = null;
       await wait;
+      file.disk = new Map(file.data);
     },
   };
   return {
     ...(await importOriginal<typeof import("@/lib/plugin-store")>()),
     memoizedStoreLoader: () => async () => store,
-    reloadToleratingEmptyStore: async () => undefined,
+    reloadToleratingEmptyStore: async () => {
+      if (file.disk === null && !file.isUnreadable) return "missing";
+      await readFile();
+      return "read";
+    },
   };
 });
 vi.mock("@/lib/pulls/review-drafts", async (importOriginal) => {
@@ -95,11 +152,20 @@ vi.mock("@/lib/app-store-lock", () => ({
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
-  repoIdentity: async (path: string) => path,
+  // A failed lookup leaves it with the last answer.
+  repoIdentity: async (path: string) =>
+    file.isUnknown === "is no repository" ? path : identityOf(path),
+  repoIdentityStrict: async (path: string) => {
+    if (file.isUnknown === "fails") throw new Error("git didn't answer");
+    return file.isUnknown ? path : identityOf(path);
+  },
+  repoIdentityUnmemoized: async (path: string) =>
+    file.isUnknown ? path : identityOf(path),
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   forgeStatus: vi.fn(),
+  forgePrThreadCreate: vi.fn(async () => undefined),
 }));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -146,6 +212,8 @@ beforeAll(() => {
 });
 
 const REPO = "/repo";
+/** Another checkout of the same repository. */
+const WORKTREE = "/repo-worktree";
 const PATH = "src/range.txt";
 const textOf = (one: string, five = "keep 5") =>
   `${[
@@ -196,9 +264,14 @@ const SETTINGS = { ...DEFAULT_SETTINGS, diffViewMode: "split" as const };
 let client: QueryClient;
 beforeEach(() => {
   vi.clearAllMocks();
-  file.data.clear();
+  file.data = new Map();
+  file.disk = null;
+  file.isUnreadable = false;
+  file.isUnknown = false;
   file.gate = null;
   file.heard = null;
+  file.read = null;
+  file.slow = null;
   watching.clear();
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(settingsKeys.settings, SETTINGS);
@@ -242,6 +315,25 @@ interface Shown {
   layout?: Layout;
   /** False draws a composer whose text no diff row keeps. */
   kept?: boolean;
+  /** The composer goes by the pending comments the store holds, as the pull
+   *  request's view has it; else by one that is always there. */
+  counts?: boolean;
+  /** The checkout the pull request is shown in. */
+  repo?: string;
+}
+
+type UncountedProps = Omit<ReviewComposerProps, "draftCount">;
+
+/** The composer of a review that is always under way. */
+function OngoingComposer(props: UncountedProps) {
+  return <ReviewComposer {...props} draftCount={1} />;
+}
+
+/** The composer over the pull request's own pending comments. */
+function CountingComposer(props: UncountedProps) {
+  const { repoPath, lens, number } = props;
+  const drafts = useReviewDrafts(repoPath, lens, number);
+  return <ReviewComposer {...props} draftCount={drafts.data?.length} />;
 }
 
 function diff({
@@ -250,15 +342,18 @@ function diff({
   scope = "pr-7",
   layout = "unified",
   kept = true,
+  counts = false,
+  repo = REPO,
 }: Omit<Shown, "active">) {
+  const Composer = counts ? CountingComposer : OngoingComposer;
   const lineWidget: LineWidget = {
     enabled: true,
     render: ({ side, line, fromLine, onClose, rowsBehind }) =>
       kept ? (
         <>
           <Hold />
-          <ReviewComposer
-            repoPath={REPO}
+          <Composer
+            repoPath={repo}
             number={number}
             path={PATH}
             side={side}
@@ -266,7 +361,6 @@ function diff({
             fromLine={fromLine}
             provider="github"
             fileSection={text}
-            draftCount={1}
             canCreateThread
             lens="origin"
             onClose={onClose}
@@ -403,10 +497,10 @@ const listed = () =>
   );
 const expectListed = (...drafts: string[]) =>
   waitFor(() => expect(listed()).toEqual(drafts));
-const stored = (number = 7) =>
-  (file.data.get(REPO) as Record<string, ReviewDraft[]> | undefined)?.[
-    `origin#${number}`
-  ] ?? [];
+const stored = (number = 7, repo = REPO) =>
+  (
+    file.data.get(identityOf(repo)) as Record<string, ReviewDraft[]> | undefined
+  )?.[`origin#${number}`] ?? [];
 /** Waits until the diff has decided to hold its rows over a newer text. */
 const expectHeld = () =>
   waitFor(() =>
@@ -2371,5 +2465,630 @@ describe("an open comment's lines", () => {
       range.from === range.to ? undefined : range.from,
       range.to,
     ]);
+  });
+});
+
+describe("where the submit shortcut sends a comment", () => {
+  const counts = { counts: true };
+  const single = () => button("Add single comment");
+  const review = () =>
+    screen.getByRole("button", { name: /^(Start a review|Add to review)$/ });
+  const chord = "{Control>}{Enter}{/Control}";
+  /** The shortcut's hint sits on the button it would press. */
+  const expectHintOn = async (which: "single" | "review") => {
+    const [on, off] = which === "single" ? [single, review] : [review, single];
+    await waitFor(() => expect(on()).toHaveAttribute("title", SUBMIT_HINT));
+    expect(off()).not.toHaveAttribute("title");
+  };
+  const posted = () => vi.mocked(forgePrThreadCreate).mock.calls.length;
+  const settled = () => waitFor(() => expect(client.isFetching()).toBe(0));
+  /** Has every read of the pending comments wait until it is let go. */
+  function holdReads() {
+    let land: () => void = () => undefined;
+    let fail: (e: Error) => void = () => undefined;
+    file.read = new Promise<void>((resolve, reject) => {
+      land = resolve;
+      fail = reject;
+      onTestFinished(() => resolve());
+    });
+    const end = (run: () => void) => async () => {
+      await act(async () => run());
+      await settled();
+    };
+    return {
+      land: end(() => land()),
+      fail: end(() => fail(new Error("held"))),
+    };
+  }
+  const reread = () =>
+    act(async () => {
+      void client.invalidateQueries({
+        predicate: ({ queryKey }) => queryKey.includes("review-drafts"),
+      });
+    });
+  /** Takes every pending comment out of the store, and has it read again. */
+  async function emptyReview() {
+    file.read = null;
+    for (const { id } of stored()) await removeDraft(REPO, "origin", 7, id);
+    await reread();
+    await settled();
+    await expectListed();
+  }
+
+  /** An add of a comment on new line 5 that failed. */
+  async function failedAdd() {
+    const show = await mount(counts);
+    const user = userEvent.setup();
+    await press(5);
+    await user.type(box(), "for the review");
+    let fail: (e: Error) => void = () => undefined;
+    file.gate = new Promise<void>((_, reject) => {
+      fail = reject;
+    });
+    await user.click(review());
+    await waitFor(() => expect(file.gate).toBeNull());
+    await act(async () => fail(new Error("disk full")));
+    await waitFor(() => expect(box()).not.toHaveAttribute("readonly"));
+    await settled();
+    expect(review()).toHaveAccessibleName("Start a review");
+    return { show, user };
+  }
+
+  it.each([
+    ["the rows are drawn again", false],
+    ["its tab was hidden and the rows are drawn again", true],
+  ])(
+    "a comment whose add failed still goes to the review after %s",
+    async (_name, hides) => {
+      const { show, user } = await failedAdd();
+      const before = box();
+      if (hides) {
+        await show({ ...counts, active: false });
+        await show({ ...counts, active: true });
+      }
+      await show({ ...counts, layout: "split" });
+      await waitFor(() => expect(box()).not.toBe(before));
+      expect(box()).toHaveValue("for the review");
+      expect(review()).toHaveAccessibleName("Start a review");
+      await expectHintOn("review");
+      box().focus();
+      await user.keyboard(chord);
+      await expectListed("for the review");
+      expect(posted()).toBe(0);
+    },
+  );
+
+  it("a comment whose add failed twice is noted once, also after the rows are drawn again", async () => {
+    const { show, user } = await failedAdd();
+    expect(kept.notes).toHaveLength(1);
+    let fail: (e: Error) => void = () => undefined;
+    file.gate = new Promise<void>((_, reject) => {
+      fail = reject;
+    });
+    await user.click(review());
+    await waitFor(() => expect(file.gate).toBeNull());
+    await act(async () => fail(new Error("disk full")));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(box()).not.toHaveAttribute("readonly"));
+    await settled();
+    expect(kept.notes).toHaveLength(1);
+    const before = box();
+    await show({ ...counts, layout: "split" });
+    await waitFor(() => expect(box()).not.toBe(before));
+    expect(box()).toHaveValue("for the review");
+    expect(kept.notes).toHaveLength(1);
+    await expectHintOn("review");
+    box().focus();
+    await user.keyboard(chord);
+    await expectListed("for the review");
+    expect(posted()).toBe(0);
+  });
+
+  it("a new comment on the line of a cancelled one posts by itself", async () => {
+    const { user } = await failedAdd();
+    await user.click(button("Cancel"));
+    await answer("Discard comment");
+    await press(5);
+    await expectHintOn("single");
+    await user.type(box(), `by itself${chord}`);
+    await waitFor(() => expect(posted()).toBe(1));
+    expect(stored()).toEqual([]);
+  });
+
+  it("a new comment on the line of one that landed posts by itself once the review is empty", async () => {
+    const { user } = await failedAdd();
+    await user.click(review());
+    await expectComposers();
+    await expectListed("for the review");
+    await emptyReview();
+    await press(5);
+    await expectHintOn("single");
+    await user.type(box(), `by itself${chord}`);
+    await waitFor(() => expect(posted()).toBe(1));
+  });
+
+  /** A first comment on line 5 on its way to the review, over a list read as
+   *  empty, and a second one being written on line 3. */
+  async function secondComment() {
+    await mount(counts);
+    const user = userEvent.setup();
+    await press(5);
+    await user.type(box(), "first");
+    let land: () => void = () => undefined;
+    file.gate = new Promise<void>((resolve) => {
+      land = resolve;
+      onTestFinished(() => resolve());
+    });
+    await user.click(review());
+    await waitFor(() => expect(file.gate).toBeNull());
+    await press(3);
+    await answer("Discard comment");
+    await expectComposers("Line 3");
+    await user.type(box(), "second");
+    return { user, land: () => act(async () => land()) };
+  }
+  /** Presses the shortcut in the open composer. */
+  async function submit(user: ReturnType<typeof userEvent.setup>) {
+    box().focus();
+    await user.keyboard(chord);
+    await flush();
+  }
+  /** The comments went to the review, and nothing was posted. */
+  async function expectReview(...drafts: string[]) {
+    await waitFor(() => expect(stored().map((d) => d.body)).toEqual(drafts));
+    await expectListed(...drafts);
+    expect(posted()).toBe(0);
+  }
+
+  it("while an add is being written, to the review", async () => {
+    const { user, land } = await secondComment();
+    await submit(user);
+    await land();
+    await expectReview("first", "second");
+  });
+
+  it("while the list is read again after an add, to the review", async () => {
+    const { user, land } = await secondComment();
+    const reads = holdReads();
+    // The add reads too, so its save is let go first and the re-read held.
+    await land();
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    expect(client.isFetching()).toBe(1);
+    expect(listed()).toEqual([]);
+    await submit(user);
+    file.read = null;
+    await reads.land();
+    await expectReview("first", "second");
+  });
+
+  it("after that read failed, to the review", async () => {
+    const { user, land } = await secondComment();
+    const reads = holdReads();
+    await land();
+    await waitFor(() => expect(client.isMutating()).toBe(0));
+    await reads.fail();
+    expect(listed()).toEqual([]);
+    file.read = null;
+    await submit(user);
+    await expectReview("first", "second");
+  });
+
+  it("a list that another checkout read as empty is read again after an add", async () => {
+    const there = { ...counts, repo: WORKTREE };
+    const show = await mount(there);
+    const user = userEvent.setup();
+    await press(5);
+    await expectHintOn("single");
+    await user.click(button("Cancel"));
+    await expectComposers();
+    await show(counts);
+    await press(5);
+    await user.type(box(), "first");
+    await user.click(review());
+    await expectComposers();
+    await expectListed("first");
+    const reads = holdReads();
+    await show(there);
+    await press(3);
+    expect(review()).toHaveAccessibleName("Start a review");
+    await reads.land();
+    expect(review()).toHaveAccessibleName("Add to review");
+    await expectHintOn("review");
+    await emptyReview();
+    await expectHintOn("single");
+  });
+
+  it("after a first read that began before the add and found nothing, to the review", async () => {
+    await mount({ ...counts, number: 8 });
+    const user = userEvent.setup();
+    let answer: () => void = () => undefined;
+    file.slow = new Promise<void>((resolve) => {
+      answer = resolve;
+      onTestFinished(() => resolve());
+    });
+    await press(5);
+    await user.type(box(), "first");
+    expect(file.slow).toBeNull();
+    await user.click(review());
+    await expectComposers();
+    expect(stored(8)).toHaveLength(1);
+    await press(3);
+    await act(async () => answer());
+    await settled();
+    await expectHintOn("review");
+    expect(review()).toHaveAccessibleName("Add to review");
+    const read = client.getQueryState([
+      ...["repo", REPO, "pr", "origin", 8],
+      "review-drafts",
+    ]);
+    expect(read).toMatchObject({ status: "success", errorUpdateCount: 0 });
+    await user.type(box(), `second${chord}`);
+    await waitFor(() => expect(stored(8)).toHaveLength(2));
+    expect(posted()).toBe(0);
+  });
+
+  it("a plain read of an empty list changes no label", async () => {
+    await mount(counts);
+    await press(5);
+    await expectHintOn("single");
+    const reads = holdReads();
+    await reread();
+    expect(client.isFetching()).toBe(1);
+    expect(review()).toHaveAccessibleName("Start a review");
+    await reads.land();
+    expect(review()).toHaveAccessibleName("Start a review");
+    await expectHintOn("single");
+  });
+
+  it.each<[string, RemoteLens, number]>([
+    ["another pull request", "origin", 8],
+    ["the same number in the other lens", "upstream", 7],
+  ])("during an add for %s, by itself", async (_name, lens, number) => {
+    await mount(counts);
+    await press(5);
+    await expectHintOn("single");
+    const { result } = renderHook(() => useAddReviewDraft(REPO, lens, number), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    let land: () => void = () => undefined;
+    file.gate = new Promise<void>((resolve) => {
+      land = resolve;
+      onTestFinished(() => resolve());
+    });
+    const sent = result.current.mutateAsync({
+      id: "other",
+      path: PATH,
+      line: 5,
+      side: "new",
+      body: "elsewhere",
+      createdAt: "2026-11-01T10:00:00Z",
+    });
+    await waitFor(() => expect(file.gate).toBeNull());
+    await flush();
+    expect(client.isMutating()).toBe(1);
+    await expectHintOn("single");
+    await userEvent.setup().type(box(), `by itself${chord}`);
+    // The store answers behind every write of the app's.
+    await act(async () => {
+      land();
+      await sent;
+    });
+    await waitFor(() => expect(posted()).toBe(1));
+    expect(stored()).toEqual([]);
+  });
+
+  const elsewhere: ReviewDraft = {
+    id: "other",
+    path: PATH,
+    line: 6,
+    side: "new",
+    body: "elsewhere",
+    createdAt: "2026-11-01T10:00:00Z",
+  };
+  /** A comment written on line 5 over a list that was read as empty. */
+  async function overAnEmptyList() {
+    const show = await mount(counts);
+    const user = userEvent.setup();
+    await press(5);
+    await user.type(box(), "mine");
+    await expectHintOn("single");
+    return { show, user };
+  }
+  /** Has the next save wait until it is let go. */
+  function holdSave() {
+    let land: () => void = () => undefined;
+    let fail: (e: Error) => void = () => undefined;
+    file.gate = new Promise<void>((resolve, reject) => {
+      land = resolve;
+      fail = reject;
+      onTestFinished(() => resolve());
+    });
+    return {
+      land: () => act(async () => land()),
+      fail: () => act(async () => fail(new Error("disk full"))),
+    };
+  }
+
+  it("while an add from another checkout is being written, to the review", async () => {
+    const { user } = await overAnEmptyList();
+    const save = holdSave();
+    const sent = addDraft(WORKTREE, "origin", 7, elsewhere);
+    await waitFor(() => expect(file.gate).toBeNull());
+    await submit(user);
+    await save.land();
+    await sent;
+    await expectReview("elsewhere", "mine");
+    await expectComposers();
+  });
+
+  it("while an add from another checkout has yet to reach the store, to the review", async () => {
+    const { user } = await overAnEmptyList();
+    let answer: () => void = () => undefined;
+    file.slow = new Promise<void>((resolve) => {
+      answer = resolve;
+      onTestFinished(() => resolve());
+    });
+    const sent = addDraft(WORKTREE, "origin", 7, elsewhere);
+    await waitFor(() => expect(file.slow).toBeNull());
+    await submit(user);
+    expect(stored()).toEqual([]);
+    await act(async () => answer());
+    await sent;
+    await expectReview("elsewhere", "mine");
+  });
+
+  it("while the last comment is being deleted, to the review when the deletion fails", async () => {
+    await addDraft(REPO, "origin", 7, elsewhere);
+    const save = holdSave();
+    const gone = removeDraft(REPO, "origin", 7, elsewhere.id).catch(
+      () => "failed",
+    );
+    await waitFor(() => expect(file.gate).toBeNull());
+    const { user } = await overAnEmptyList();
+    await submit(user);
+    await save.fail();
+    expect(await gone).toBe("failed");
+    await expectReview("elsewhere", "mine");
+  });
+
+  it("with a folder whose lookup fails, to the review", async () => {
+    const { user } = await overAnEmptyList();
+    file.isUnknown = "fails";
+    await submit(user);
+    await expectComposers();
+    expect(posted()).toBe(0);
+    expect(stored().map((d) => d.body)).toEqual(["mine"]);
+  });
+
+  it.each([
+    ["a file that can't be read", { isUnreadable: true }],
+    ["a folder that is no repository", { isUnknown: "is no repository" }],
+  ] as const)(
+    "with %s, not in public: the comment stays, meant for the review",
+    async (_name, trouble) => {
+      const { user } = await overAnEmptyList();
+      Object.assign(file, trouble);
+      await submit(user);
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      expect(posted()).toBe(0);
+      expect([...file.data.keys()]).not.toContain(REPO);
+      await waitFor(() => expect(box()).not.toHaveAttribute("readonly"));
+      expect(box()).toHaveValue("mine");
+      await expectHintOn("review");
+      Object.assign(file, { isUnreadable: false, isUnknown: false });
+      await submit(user);
+      await expectReview("mine");
+    },
+  );
+
+  it("with a comment that another process put into the file, to the review", async () => {
+    const { user } = await overAnEmptyList();
+    file.disk = new Map([[identityOf(REPO), { "origin#7": [elsewhere] }]]);
+    await submit(user);
+    await expectReview("elsewhere", "mine");
+  });
+
+  it("over a store that holds none, once by itself, and the composer closes", async () => {
+    const { user } = await overAnEmptyList();
+    const reads = holdReads();
+    await submit(user);
+    expect(box()).toHaveAttribute("readonly");
+    expect(single()).toHaveAccessibleDescription(ADD_PENDING_REASON);
+    expect(review()).toHaveAccessibleDescription(ADD_PENDING_REASON);
+    await submit(user);
+    file.read = null;
+    await reads.land();
+    await expectComposers();
+    expect(posted()).toBe(1);
+    expect(forgePrThreadCreate).toHaveBeenCalledWith(
+      REPO,
+      expect.objectContaining({ number: 7, line: 5, body: "mine" }),
+      "origin",
+    );
+    expect(stored()).toEqual([]);
+  });
+
+  it.each([
+    ["shown", false],
+    ["hidden before the first one comes back", true],
+  ])(
+    "the composer handed to another pull request while the store is asked, %s: nothing is sent, and the text is there on the way back",
+    async (_name, hides) => {
+      const { show, user } = await overAnEmptyList();
+      const reads = holdReads();
+      await submit(user);
+      await show({ ...counts, number: 8 });
+      expect(box()).not.toHaveAttribute("readonly");
+      if (hides) {
+        await show({ ...counts, number: 8, active: false });
+        await show({ ...counts, active: false });
+      }
+      file.read = null;
+      await reads.land();
+      await flush();
+      expect(posted()).toBe(0);
+      await show(counts);
+      expect(box()).toHaveValue("mine");
+      expect(box()).not.toHaveAttribute("readonly");
+      expect([...stored(7), ...stored(8)]).toEqual([]);
+      await submit(user);
+      await waitFor(() => expect(posted()).toBe(1));
+      expect(forgePrThreadCreate).toHaveBeenCalledWith(
+        REPO,
+        expect.objectContaining({ number: 7, body: "mine" }),
+        "origin",
+      );
+    },
+  );
+
+  it.each([
+    ["and back under a hidden tab", true],
+    ["under a hidden tab", false],
+  ])("handed to another repository %s, to neither", async (_name, returns) => {
+    // Without a diff, so every render of the hidden tab reaches the composer.
+    const view = (repoPath: string, active: boolean) => (
+      <QueryClientProvider client={client}>
+        <TabPanel active={active}>
+          <CountingComposer
+            repoPath={repoPath}
+            number={7}
+            path={PATH}
+            side="new"
+            line={5}
+            provider="github"
+            fileSection={TEXT}
+            canCreateThread
+            lens="origin"
+            onClose={() => undefined}
+          />
+        </TabPanel>
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(REPO, true));
+    const show = (repoPath: string, active: boolean) =>
+      act(async () => rerender(view(repoPath, active)));
+    await settled();
+    const user = userEvent.setup();
+    await user.type(box(), "mine");
+    await expectHintOn("single");
+    const reads = holdReads();
+    await submit(user);
+    expect(box()).toHaveAttribute("readonly");
+    if (returns) await show("/other", true);
+    await show("/other", false);
+    if (returns) await show(REPO, false);
+    file.read = null;
+    await reads.land();
+    await flush();
+    expect(posted()).toBe(0);
+    await show(REPO, true);
+    expect(box()).toHaveValue("mine");
+    expect(box()).not.toHaveAttribute("readonly");
+    expect([...stored(), ...stored(7, "/other")]).toEqual([]);
+  });
+
+  /** The shortcut pressed on line 5, and the store held at its question. */
+  async function asked() {
+    const { show, user } = await overAnEmptyList();
+    const reads = holdReads();
+    await submit(user);
+    return {
+      show,
+      user,
+      /** Lets the store answer. */
+      tell: () => {
+        file.read = null;
+        return reads.land();
+      },
+    };
+  }
+  /** The comment on line 5 was posted once, and nothing went to the review. */
+  async function expectPosted() {
+    await waitFor(() => expect(posted()).toBe(1));
+    await flush();
+    expect(forgePrThreadCreate).toHaveBeenCalledExactlyOnceWith(
+      REPO,
+      expect.objectContaining({ number: 7, line: 5, body: "mine" }),
+      "origin",
+    );
+    expect(stored()).toEqual([]);
+  }
+
+  it("under a discard prompt left unanswered, in public, and the prompt names no place", async () => {
+    const { user, tell } = await asked();
+    await user.keyboard("{Escape}");
+    expect(prompts()).toHaveLength(1);
+    expect(prompts()[0]).toHaveTextContent(ADDING_DISCARD_BODY);
+    expect(prompts()[0]).not.toHaveTextContent(/review|public|pull request/i);
+    await tell();
+    await expectPosted();
+  });
+
+  it("discarded on Escape while the store is asked, in public", async () => {
+    const { user, tell } = await asked();
+    await user.keyboard("{Escape}");
+    await answer("Discard comment");
+    await expectComposers();
+    expect(posted()).toBe(0);
+    await tell();
+    await expectPosted();
+  });
+
+  it("discarded on Escape while the store is asked, to the review when the store holds a comment", async () => {
+    const { user, tell } = await asked();
+    await user.keyboard("{Escape}");
+    await answer("Discard comment");
+    await expectComposers();
+    file.data.set(identityOf(REPO), { "origin#7": [elsewhere] });
+    file.disk = new Map(file.data);
+    await tell();
+    await expectReview("elsewhere", "mine");
+  });
+
+  it("under a tab hidden while the store is asked, in public, and the composer is gone once shown", async () => {
+    const { show, tell } = await asked();
+    await show({ ...counts, active: false });
+    await tell();
+    await expectPosted();
+    await show(counts);
+    await expectComposers();
+    await expectPosted();
+  });
+
+  describe("left for another line while the store is asked", () => {
+    async function leave() {
+      const { user, tell } = await asked();
+      await press(3);
+      await answer("Discard comment");
+      await expectComposers("Line 3");
+      await user.type(box(), "next");
+      return tell;
+    }
+    async function expectNextUntouched() {
+      await expectComposers("Line 3");
+      expect(box()).toHaveValue("next");
+      expect(box()).not.toHaveAttribute("readonly");
+      await expectHintOn("single");
+    }
+
+    it("in public, and that line's composer stays with its text", async () => {
+      const tell = await leave();
+      await tell();
+      await expectPosted();
+      await expectNextUntouched();
+    });
+
+    it("a failed post says so once, and changes nothing about that line's composer", async () => {
+      vi.mocked(forgePrThreadCreate).mockRejectedValueOnce(new Error("held"));
+      const tell = await leave();
+      await tell();
+      await waitFor(() => expect(toastError).toHaveBeenCalled());
+      await settled();
+      expect(toastError).toHaveBeenCalledTimes(1);
+      await expectPosted();
+      await expectNextUntouched();
+    });
   });
 });

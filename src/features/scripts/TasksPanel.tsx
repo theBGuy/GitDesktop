@@ -13,6 +13,7 @@ import {
 import { useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
+import { LoadFailed } from "@/components/load-failed";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -22,6 +23,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import { clipTitle } from "@/lib/clip-title";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import {
@@ -47,6 +49,7 @@ import { useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useTaskRunStore } from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
+import { isUnread } from "@/lib/unread-store";
 import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
@@ -95,6 +98,8 @@ function navRowKey(row: NavRow): string {
 
 export function TasksPanel() {
   const scripts = useScripts();
+  const unread = isUnread(scripts);
+  const { hostRef, retryRef } = useRetryFocusRescue(unread);
   const setEnabled = useSetTasksEnabled();
   const addTask = useAddTask();
   const updateTask = useUpdateTask();
@@ -235,7 +240,14 @@ export function TasksPanel() {
   });
 
   return (
-    <div ref={rootRef} className="flex min-h-0 flex-1 flex-col">
+    <div
+      ref={(node) => {
+        rootRef.current = node;
+        hostRef(node);
+      }}
+      tabIndex={-1}
+      className="flex min-h-0 flex-1 flex-col outline-none"
+    >
       <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2">
         <LightningIcon className="size-4 text-muted-foreground" />
         <span className="text-xs font-medium">Tasks</span>
@@ -262,7 +274,15 @@ export function TasksPanel() {
       {/* The identity gate applies only once tasks are enabled: the consent
           screen classifies nothing, so it must not wait on an identity lookup
           that may never settle. */}
-      {scripts.isPending || (enabled && !settled) ? (
+      {unread ? (
+        <div className="p-3">
+          <LoadFailed
+            message="Couldn't load your tasks."
+            onRetry={() => void scripts.refetch()}
+            retryRef={retryRef}
+          />
+        </div>
+      ) : scripts.isPending || (enabled && !settled) ? (
         <div className="space-y-2 p-3">
           <Skeleton className="h-8 w-full" />
           <Skeleton className="h-8 w-full" />

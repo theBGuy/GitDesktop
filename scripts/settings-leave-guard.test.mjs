@@ -436,7 +436,10 @@ function continuationProblems(text) {
   const write = body.indexOf("saveSettings.mutateAsync(");
   if (!take || write === -1 || take.index > write)
     problems.push("the Automations result isn't taken before the write");
-  const arm = /\} else \{\s*toast\.success\("[^"]*"\);/.exec(body);
+  const arm =
+    /\} else \{\s*(?:if \(!isAnswerFailed\) )?toast\.success\("[^"]*"\);/.exec(
+      body,
+    );
   const reads = [...body.matchAll(/\bleaveAfterSave\.current\b(?!\s*=[^=])/g)];
   const live =
     /if \(\s*leaveAfterSave\.current !== null &&\s*\(await automationsLanded\(automationsSaved\)\)\s*\) \{\s*const leave = leaveAfterSave\.current;/.exec(

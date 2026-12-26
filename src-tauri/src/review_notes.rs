@@ -7,8 +7,8 @@
 //! `AppHandle`) calls [`set`] directly, and the GUI reads, writes and relocates through
 //! [`review_notes_get_branch`], [`review_notes_set_branch`]/[`review_notes_delete_branch`] and
 //! [`review_notes_relocate`], so both processes touch it under one [`crate::store_lock`] and
-//! the Tauri Store plugin, which saves every store it has open at exit, holds no copy to write
-//! back. Cold-start test mode is the one exception: it aliases the file and keeps the plugin.
+//! the Tauri Store plugin holds no copy that a later save could write back. Cold-start test
+//! mode is the one exception: it aliases the file and keeps the plugin.
 //! It is a leaner parallel of [`crate::local_issues`] / [`crate::local_prs`] — see
 //! either for the full storage-dir / Value-round-trip contract, which applies
 //! identically here (only the store filename and the record shape differ).

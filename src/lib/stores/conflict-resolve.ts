@@ -14,7 +14,9 @@ import {
   sidesRefusal,
 } from "@/lib/git/conflict-prefilter";
 import { loadSettings } from "@/lib/settings/api";
+import { refuseInDoubt, SettingsDoubtError } from "@/lib/settings/trust";
 import { isAppError } from "@/lib/tauri/invoke";
+import { toastError } from "@/lib/toast";
 import { useUiStore } from "./ui";
 
 /**
@@ -186,20 +188,21 @@ async function singleFileSplit(scope: string, path: string): Promise<Split> {
 }
 
 /** Reads every file's sides in chunks, with the exclude list the walk itself
- *  builds; null once `stale()` says the run was superseded. A failed exclude
- *  read degrades to no patterns, so it can only let files through. */
+ *  builds; null once `stale()` says the run was superseded. Settings in doubt
+ *  reject, since their patterns aren't the user's; any other failed exclude read
+ *  degrades to no patterns, so it can only let files through. */
 async function prefilterSplit(
   scope: string,
   paths: string[],
   stale: () => boolean,
 ): Promise<Split | null> {
-  const exclude = await loadSettings()
-    .then((settings) =>
-      aiExcludePatterns(scope, settings.aiIgnorePatterns, {
+  const settings = await loadSettings().catch(() => null);
+  if (settings) refuseInDoubt(settings);
+  const exclude = settings
+    ? await aiExcludePatterns(scope, settings, {
         tolerateRepoReadError: true,
-      }),
-    )
-    .catch((): string[] => []);
+      }).catch((): string[] => [])
+    : [];
   if (stale()) return null;
   // Index-aligned with `paths`: chunks run in order and append in order.
   const reads: PromiseSettledResult<PrefilterRead>[] = [];
@@ -308,6 +311,9 @@ export const useConflictResolve = create<ConflictResolveState>()(
           walkEpoch++;
           set({ activePath: first, queue: rest, scopePath: scope });
           selectConflicted(first, scope, true);
+        } catch (e) {
+          if (!(e instanceof SettingsDoubtError)) throw e;
+          if (!stale()) toastError(e);
         } finally {
           // A superseding run, a release or a repo switch already owns the flag.
           if (prefilterRun === run) {

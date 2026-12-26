@@ -27,14 +27,18 @@ import {
 } from "@/features/agent/store/schedules";
 import {
   CHANGING_HOLD,
+  hasNextTime,
   lineOfText,
   overdueSince,
+  SCHEDULES_IN_DOUBT,
   SCHEDULES_UNREADABLE,
   scheduleMeta,
   scheduleResults,
 } from "@/features/agent/words/schedule";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { focusIsLost } from "@/lib/focus-lost";
+import { useSettings } from "@/lib/settings/queries";
+import { settingsDoubt } from "@/lib/settings/trust";
 import { useConfirm } from "@/lib/stores/confirm";
 import { cn } from "@/lib/utils";
 import { RowButton, Rows } from "./Rows";
@@ -56,6 +60,7 @@ export function ScheduleList({
 }) {
   const schedules = useSchedules(repoPath);
   const isUnreadable = useAgentStore((s) => s.schedulesUnreadable);
+  const doubt = settingsDoubt(useSettings().data);
   const now = useRelativeNow();
   const listRef = useRef<HTMLElement>(null);
   const ids = schedules.map(({ id }) => id);
@@ -97,6 +102,9 @@ export function ScheduleList({
     >
       {isShown ? <h2 className="text-xs font-medium">Scheduled</h2> : null}
       {isUnreadable ? <PickLine strong>{SCHEDULES_UNREADABLE}</PickLine> : null}
+      {doubt && !isUnreadable && hasNextTime(schedules) ? (
+        <PickLine strong>{SCHEDULES_IN_DOUBT[doubt]}</PickLine>
+      ) : null}
       <Rows
         label="Schedules"
         ids={ids}
@@ -110,6 +118,7 @@ export function ScheduleList({
               key={one.id}
               schedule={one}
               now={now}
+              isHeld={doubt !== null}
               onDelete={() => void remove(one)}
               {...rowOf(one.id)}
             />
@@ -120,9 +129,11 @@ export function ScheduleList({
   );
 }
 
-/** Whether the time that is overdue has been so for a while on this page. */
+/** Whether the time that is overdue has been so for a while on this page. A time that stops
+ *  being overdue starts anew, even when the same one is overdue again. */
 function useIsStuck(overdue: number | undefined): boolean {
   const [stuck, setStuck] = useState<number>();
+  if (overdue === undefined && stuck !== undefined) setStuck(undefined);
   useEffect(() => {
     if (overdue === undefined) return;
     const timer = setTimeout(() => setStuck(overdue), OVERDUE_MS);
@@ -134,21 +145,32 @@ function useIsStuck(overdue: number | undefined): boolean {
 function ScheduleRow({
   schedule,
   now,
+  isHeld,
   onDelete,
   className,
   ...row
 }: {
   schedule: Schedule;
   now: number;
+  /** No schedule starts. The line above the rows says why, once one of them has a time to
+   *  run by itself. */
+  isHeld: boolean;
   onDelete: () => void;
 } & HTMLAttributes<HTMLLIElement>) {
   const isRunning = useWrite(schedule.id) === "runNow";
   const change = useChange(schedule.id);
   const changing = change ? CHANGING_HOLD[change] : null;
-  const isStuck = useIsStuck(overdueSince(schedule, now));
+  const overdue = overdueSince(schedule, now);
+  // Once the hold ends, the engine needs a moment for what it held.
+  const isStuck = useIsStuck(isHeld ? undefined : overdue);
   const line = lineOfText(schedule.input.prompt.text);
-  const meta = scheduleMeta(schedule, now, isStuck);
-  const results = scheduleResults(schedule, now, isStuck);
+  const meta = scheduleMeta(schedule, now, isHeld);
+  const isLate = isHeld && overdue !== undefined;
+  const results = scheduleResults(
+    schedule,
+    now,
+    isLate ? "held" : isStuck ? "stuck" : null,
+  );
   const isStarting = schedule.last?.result === "starting" || isRunning;
   return (
     <li

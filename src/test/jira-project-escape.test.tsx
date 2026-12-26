@@ -9,7 +9,12 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { RepoJiraDialog } from "@/features/issues/RepoJiraDialog";
 import { forgeBbAccount } from "@/lib/git/api";
 import { jiraAccount, jiraProjectSearch } from "@/lib/jira/api";
-import { clearJiraLink, type JiraLink, setJiraLink } from "@/lib/jira/store";
+import {
+  clearJiraLink,
+  getJiraLink,
+  type JiraLink,
+  setJiraLink,
+} from "@/lib/jira/store";
 import type { JiraProject } from "@/lib/jira/types";
 import { unmockedCommands } from "./setup";
 
@@ -24,6 +29,7 @@ vi.mock("@/lib/jira/api", async (importOriginal) => ({
 }));
 vi.mock("@/lib/jira/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/jira/store")>()),
+  getJiraLink: vi.fn(),
   setJiraLink: vi.fn(),
   clearJiraLink: vi.fn(),
 }));
@@ -55,7 +61,6 @@ function Host({ held }: { held: boolean }) {
         onOpenChange(next);
         if (!held) setOpen(next);
       }}
-      existingLink={LINK}
     />
   );
 }
@@ -90,6 +95,7 @@ async function open({ held = false } = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(getJiraLink).mockResolvedValue(LINK);
   vi.mocked(forgeBbAccount).mockResolvedValue(null);
   vi.mocked(jiraAccount).mockResolvedValue({ email: "me@example.com" });
   vi.mocked(jiraProjectSearch).mockResolvedValue(FOUND);

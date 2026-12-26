@@ -2,6 +2,8 @@ import { gitFilterAiIgnored, readRepoAiIgnore } from "@/lib/git/api";
 import { DIFF_SECTION_BOUNDARY, sectionFilePath } from "@/lib/git/diff-split";
 import { trimIgnorePattern } from "@/lib/git/glob";
 import type { PathListingEntry } from "@/lib/git/types";
+import type { AppSettings } from "@/lib/settings/api";
+import { refuseInDoubt } from "@/lib/settings/trust";
 
 /** Lines of a newline-joined ignore-pattern string, dropping blanks + comments. */
 export function ignoreLines(patterns: string): string[] {
@@ -14,7 +16,8 @@ export function ignoreLines(patterns: string): string[] {
 /**
  * The user's AI-ignore patterns for a repo: the repo's own
  * `.gitdesktop/aiignore` entries first, then the global setting's lines
- * (`aiIgnorePatterns`, raw and newline-joined).
+ * (`aiIgnorePatterns`, raw and newline-joined). It takes the whole settings
+ * object and throws while that is in doubt: its patterns are not the user's then.
  *
  * That order is a security invariant, not a preference: `!` un-ignore lines are
  * honored last-match-wins, and the repo file is committed content anyone with
@@ -24,17 +27,18 @@ export function ignoreLines(patterns: string): string[] {
  * Rejects when the repo file can't be read — except under
  * `tolerateRepoReadError`, which the conflict-resolve surface passes so an
  * unreadable repo file can't abort a resolution the global patterns alone can
- * still serve.
+ * still serve. A doubt is never tolerated.
  */
 export async function aiExcludePatterns(
   repoPath: string,
-  aiIgnorePatterns: string,
+  settings: AppSettings,
   opts?: { tolerateRepoReadError?: boolean },
 ): Promise<string[]> {
+  refuseInDoubt(settings);
   const repoIgnore = opts?.tolerateRepoReadError
     ? await readRepoAiIgnore(repoPath).catch(() => [])
     : await readRepoAiIgnore(repoPath);
-  return [...repoIgnore, ...ignoreLines(aiIgnorePatterns)];
+  return [...repoIgnore, ...ignoreLines(settings.aiIgnorePatterns)];
 }
 
 /** U+FFFD, what a lossy UTF-8 decode leaves where the bytes weren't valid. Built

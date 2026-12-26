@@ -1,7 +1,8 @@
 // App's settings palette actions: `cycle-theme` toasts only a theme it
 // actually wrote, and `toggle-sidebar-tab-position` flips the saved position. Also
-// that the app itself starts the agent sessions' watch, and when it lets an OS
-// notification click open something.
+// that the app itself starts the agent sessions' watch, when it lets an OS
+// notification click open something, and the commit options' re-read when the
+// window regains focus.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
@@ -9,28 +10,36 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
 import { watchSessions } from "@/features/agent/api";
 import { useNotificationClicks } from "@/features/notifications/useNotificationClicks";
+import { initAnalytics, syncAnalytics } from "@/lib/analytics";
 import { dispatchAction } from "@/lib/hotkeys/handler-registry";
 import { ACTIONS, resolveDefaultBinding } from "@/lib/hotkeys/registry";
 import {
   type AppSettings,
   DEFAULT_SETTINGS,
+  keepSettings,
   loadSettings,
+  saveSettingsMerged,
   saveSettingsPatch,
 } from "@/lib/settings/api";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useUiStore } from "@/lib/stores/ui";
 import { commitTheme } from "@/lib/theme";
+import { DOUBTS, settingsIn } from "./fixtures/settings-doubt";
 
 vi.mock("@/features/agent/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/agent/api")>()),
   watchSessions: vi.fn(async () => undefined),
 }));
 const startup = vi.hoisted(() => ({ gitFound: true, tabsLoaded: true }));
+const nativeWindow = vi.hoisted(() => ({
+  focusChanged: (_event: { payload: boolean }): void => undefined,
+}));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),
   saveSettingsPatch: vi.fn(),
   saveSettingsMerged: vi.fn(),
+  keepSettings: vi.fn(),
 }));
 vi.mock("@/lib/theme", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/theme")>()),
@@ -49,7 +58,10 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
-    onFocusChanged: async () => () => undefined,
+    onFocusChanged: async (listener: typeof nativeWindow.focusChanged) => {
+      nativeWindow.focusChanged = listener;
+      return () => undefined;
+    },
   }),
 }));
 vi.mock("@/lib/git/queries", async (importOriginal) => ({
@@ -73,6 +85,7 @@ vi.mock("@/features/notifications/useNotificationClicks", () => ({
 vi.mock("@/lib/repo-tabs/subscribe", () => ({}));
 vi.mock("@/lib/last-checkout/subscribe", () => ({}));
 vi.mock("@/lib/analytics", () => ({
+  initAnalytics: vi.fn(async () => undefined),
   syncAnalytics: vi.fn(async () => undefined),
   track: vi.fn(),
 }));
@@ -232,6 +245,16 @@ describe("OS notification clicks", () => {
   });
 });
 
+it("marks the commit options for a re-read when the window regains focus, not when it loses it", async () => {
+  await mountLoaded();
+  const key = ["commit-options", "C:/repos/demo/.git"];
+  client.setQueryData(key, { signoff: false, pushAfterCommit: false });
+  act(() => nativeWindow.focusChanged({ payload: false }));
+  expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+  act(() => nativeWindow.focusChanged({ payload: true }));
+  expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+});
+
 describe("cycle-theme", () => {
   it("toasts the theme it wrote", async () => {
     await mountLoaded();
@@ -314,5 +337,99 @@ describe("toggle-sidebar-tab-position", () => {
     if (action === undefined) throw new Error("no position action");
     for (const mac of [true, false])
       expect(resolveDefaultBinding(action, mac), `mac=${mac}`).toBeNull();
+  });
+});
+
+describe("usage data", () => {
+  const ON = { analyticsEnabled: true, recordReplay: true };
+  const seen = { ...ON, seenAnalyticsNotice: true };
+  /** Each call in its order: the settings each one started or synced with. */
+  const calls = () =>
+    [
+      ...vi.mocked(initAnalytics).mock.calls.map((args, i) => ({
+        at: vi.mocked(initAnalytics).mock.invocationCallOrder[i],
+        call: ["init", ...args],
+      })),
+      ...vi.mocked(syncAnalytics).mock.calls.map((args, i) => ({
+        at: vi.mocked(syncAnalytics).mock.invocationCallOrder[i],
+        call: ["sync", ...args],
+      })),
+    ]
+      .sort((a, b) => a.at - b.at)
+      .map(({ call }) => call);
+  const notices = () =>
+    vi
+      .mocked(toast)
+      .mock.calls.filter(
+        ([title]) => title === "GitDesktop sends anonymous usage data",
+      );
+  const answer = (settings: AppSettings) =>
+    act(async () => {
+      vi.mocked(loadSettings).mockImplementation(async () => settings);
+      await client.refetchQueries({ queryKey: settingsKeys.settings });
+      // react-query tells its observers in a later task.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+  beforeEach(() => {
+    vi.mocked(initAnalytics).mockClear();
+    vi.mocked(syncAnalytics).mockClear();
+    vi.mocked(keepSettings).mockReset();
+    vi.mocked(saveSettingsMerged).mockReset();
+  });
+
+  it("starts once with the user's settings", async () => {
+    vi.mocked(loadSettings).mockResolvedValue(settingsIn(null, seen));
+    await mountLoaded();
+    expect(calls()).toEqual([["init", true, true]]);
+  });
+
+  it.each(DOUBTS)("waits for the end of a doubt: %s", async (doubt) => {
+    vi.mocked(loadSettings).mockResolvedValue(settingsIn(doubt, seen));
+    await mountLoaded();
+    expect(calls()).toEqual([["sync", false, false]]);
+    await answer(settingsIn(null, seen));
+    expect(calls()).toEqual([
+      ["sync", false, false],
+      ["sync", true, true],
+    ]);
+  });
+
+  it.each(DOUBTS)("stops for a doubt that begins later: %s", async (doubt) => {
+    vi.mocked(loadSettings).mockResolvedValue(settingsIn(null, seen));
+    await mountLoaded();
+    await answer(settingsIn(doubt, seen));
+    await answer(settingsIn(null, { ...seen, recordReplay: false }));
+    expect(calls()).toEqual([
+      ["init", true, true],
+      ["sync", false, false],
+      ["sync", true, false],
+    ]);
+  });
+
+  it.each(DOUBTS)("is told about once a doubt has ended: %s", async (doubt) => {
+    const unseen = { ...ON, seenAnalyticsNotice: false };
+    vi.mocked(loadSettings).mockResolvedValue(settingsIn(doubt, unseen));
+    await mountLoaded();
+    expect(notices()).toEqual([]);
+    await answer(settingsIn(null, unseen));
+    expect(notices()).toHaveLength(1);
+    await answer(settingsIn(null, { ...unseen, zoom: 1.5 }));
+    expect(notices()).toHaveLength(1);
+  });
+
+  it("is noted as told without marking the settings as checked", async () => {
+    const unseen = { ...ON, seenAnalyticsNotice: false };
+    vi.mocked(loadSettings).mockResolvedValue(settingsIn(null, unseen));
+    await mountLoaded();
+    const [[, notice]] = notices();
+    // The doubt begins while the notice is up.
+    await answer(settingsIn("unchecked", unseen));
+    vi.mocked(saveSettingsMerged).mockResolvedValue(
+      settingsIn("unchecked", seen),
+    );
+    await act(async () => notice?.onAutoClose?.({} as never));
+    expect(saveSettingsMerged).toHaveBeenCalledOnce();
+    expect(keepSettings).not.toHaveBeenCalled();
   });
 });

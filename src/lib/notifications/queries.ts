@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRepoIdentity } from "@/lib/git/queries";
 import { useMutation } from "@/lib/started-mutation";
+import { rereadWhileUnread } from "@/lib/unread-store";
 import {
   clearNotificationOverride,
   loadNotificationOverrides,
@@ -18,6 +19,7 @@ export function useNotificationOverrides() {
     // Local plugin-store read: the default online mode PARKS it while the OS
     // reports no connection, and every override-gated surface wedges.
     networkMode: "always",
+    ...rereadWhileUnread,
   });
 }
 

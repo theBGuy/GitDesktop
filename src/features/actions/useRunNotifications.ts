@@ -19,6 +19,7 @@ import {
 } from "@/lib/notifications/queries";
 import { useSettings } from "@/lib/settings/queries";
 import { repoNameFromPath } from "@/lib/stores/notifications";
+import { isUnread } from "@/lib/unread-store";
 import {
   acceptsAsPrime,
   notifyPollInterval,
@@ -47,7 +48,7 @@ export function useRunNotifyEnabled(repoPath: string): boolean | undefined {
   const override = useRepoNotificationOverride(repoPath);
   if (
     settings.data === undefined ||
-    (overrides.data === undefined && !overrides.isError) ||
+    (overrides.data === undefined && !isUnread(overrides)) ||
     (identity.data === undefined && !identity.isError)
   )
     return undefined;

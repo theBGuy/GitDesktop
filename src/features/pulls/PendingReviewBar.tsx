@@ -5,6 +5,7 @@ import { hostedImagesFor } from "@/components/markdown/markdown-images";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CommentEditor } from "@/features/conversations/CommentEditor";
+import { DegradedListNotice } from "@/features/conversations/ConversationListPanel";
 import { useEditorCloseLanding } from "@/features/conversations/Thread";
 import { useKeptDraft, useKeptOpen } from "@/features/diff/editor-keep";
 import { useForgeGhHost } from "@/lib/git/host";
@@ -23,6 +24,7 @@ import {
   useReviewDrafts,
   useUpdateReviewDraft,
 } from "@/lib/pulls/review-drafts";
+import { isUnread } from "@/lib/unread-store";
 import { useLatestRef } from "@/lib/use-latest-ref";
 
 /** The anchor label for a draft: "Lines a–b" for a range, "Line b" otherwise. */
@@ -198,7 +200,8 @@ export function DraftCommentCard({
  * "Submit review…" (opens the parent's submit dialog via `onSubmit`) and a
  * destructive-styled "Discard" (confirmed before clearing). Reads its own draft
  * count; self-contained and non-sticky (P5 places it at a stable slot). No layout
- * shift on appearance — it simply renders nothing at zero drafts.
+ * shift on appearance: zero drafts show nothing, and drafts that couldn't be read
+ * say so with a Retry.
  */
 export function PendingReviewBar({
   repoPath,
@@ -223,7 +226,8 @@ export function PendingReviewBar({
       (v: ClearReviewDraftsVars) => v.number === number,
     ) !== undefined;
   const [confirmDiscard, setConfirmDiscard] = useState(false);
-  const count = drafts.data?.length ?? 0;
+  const shown = drafts.data ?? [];
+  const count = shown.length;
   // The PR view swaps pull requests without remounting this bar, so its confirm
   // resets on a switch (a render-time adjustment), and a discard settling after
   // one leaves the next PR's confirm alone.
@@ -234,6 +238,9 @@ export function PendingReviewBar({
     setLastPrKey(prKey);
     setConfirmDiscard(false);
   }
+  // Discard deletes the comments its prompt counts, so it is never offered over a list that
+  // couldn't be read again: that count would be a guess.
+  if (drafts.isError && confirmDiscard) setConfirmDiscard(false);
 
   async function discard() {
     // A press on a confirm still animating out after a switch would clear the
@@ -241,14 +248,23 @@ export function PendingReviewBar({
     if (!confirmDiscard) return;
     const startedFor = prKey;
     try {
-      await clearDrafts.mutateAsync({ number });
+      await clearDrafts.mutateAsync({ number, shown });
       if (startedFor === prKeyRef.current) setConfirmDiscard(false);
     } catch {
       // Awaited with a do-nothing catch: see DraftCommentCard.
     }
   }
 
-  if (count === 0) return null;
+  if (count === 0 || drafts.isError)
+    return (
+      <DegradedListNotice
+        noun="pending comments"
+        degraded={isUnread(drafts) || drafts.isError}
+        message="Couldn't load your pending comments."
+        onRetry={() => void drafts.refetch()}
+        className="border-y bg-muted/40 py-1.5 text-xs"
+      />
+    );
 
   return (
     <div className="flex items-center gap-3 border-y bg-muted/40 px-3 py-1.5 text-xs">

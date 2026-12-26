@@ -67,6 +67,10 @@ pub(crate) trait Outside: Host {
     /// Unreadable settings are a no.
     fn continues_after_restart(&self) -> impl Future<Output = bool> + Send;
 
+    /// Whether what is scheduled may start with nobody there: AI is shown, and the settings are the
+    /// user's. Lost ones say that AI is shown even to who had hidden it. Unreadable ones are a no.
+    fn starts_schedules(&self) -> impl Future<Output = bool> + Send;
+
     /// Whether agents may ask others. Unreadable settings are a no.
     fn lets_agents_ask(&self) -> impl Future<Output = bool> + Send;
 

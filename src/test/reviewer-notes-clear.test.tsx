@@ -2,7 +2,15 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createContext, useContext, useState } from "react";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { pinReviewNotes } from "@/features/pulls/pr-generate-inputs";
 import { ReviewerNotesField } from "@/features/pulls/ReviewerNotesField";
 import { startInputWait } from "@/lib/ai/generate-inputs";
@@ -157,6 +165,18 @@ const notesValue = () => screen.getByTestId("notes-value").textContent;
 
 describe("reviewer notes: an emptied or cleared note stays out", () => {
   // Control: drop the editor's `onInput` ownership mark; first failure A1.
+  it("seeds a deposit whose first read failed, once it can be read", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    onTestFinished(() => void vi.useRealTimers());
+    vi.mocked(getReviewNote).mockRejectedValue(new Error("held"));
+    mount();
+    await act(() => vi.advanceTimersByTimeAsync(6_000));
+    expect(notesValue()).toBe("");
+    vi.mocked(getReviewNote).mockResolvedValue(SEEDED as never);
+    await act(() => vi.advanceTimersByTimeAsync(6_000));
+    expect(notesValue()).toBe("Seeded note");
+  });
+
   it("owns a seeded note the user deletes in the editor", async () => {
     vi.mocked(getReviewNote).mockResolvedValue(SEEDED as never);
     const user = userEvent.setup();

@@ -111,7 +111,11 @@ import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { openExternalUrl } from "@/lib/open-external-url";
 import { useListFilter } from "@/lib/stores/list-filters";
-import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
+import {
+  revealRow,
+  scrollAreaViewport,
+  useListScroll,
+} from "@/lib/stores/list-scroll";
 import {
   type FindingsLimits,
   type SelectedFinding,
@@ -2104,12 +2108,6 @@ export function FindingsPanel({
         ].every(paneSettled);
     }
   })();
-  useListScroll({
-    repoPath,
-    tab: "findings",
-    scroller: () => scrollAreaViewport(scrollRoot.current),
-    ready: scrollReady,
-  });
   const alertsMore = alertsGuard.observe(alerts);
   const codeScanningMore = codeScanningGuard.observe(codeScanning);
   const secretsMore = secretsGuard.observe(secrets);
@@ -2309,6 +2307,25 @@ export function FindingsPanel({
   const selectedRowId = selectedFinding
     ? (navRows.find((r) => sameFinding(r.finding, selectedFinding))?.id ?? null)
     : null;
+  const scrollFilter = {
+    key: query,
+    drawn: true,
+    reveal: () => {
+      const viewport = scrollAreaViewport(scrollRoot.current);
+      if (selectedRowId === null) return false;
+      return revealRow(
+        viewport,
+        viewport?.querySelector(`[data-row="${CSS.escape(selectedRowId)}"]`),
+      );
+    },
+  };
+  useListScroll({
+    repoPath,
+    tab: "findings",
+    scroller: () => scrollAreaViewport(scrollRoot.current),
+    ready: scrollReady,
+    filter: scrollFilter,
+  });
 
   const onListKeyDown = listKeyboardNav({
     items: navRows,

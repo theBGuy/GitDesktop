@@ -62,6 +62,7 @@ import {
   useSettings,
 } from "@/lib/settings/queries";
 import { ignoreToast, toastError, toastErrorWithNote } from "@/lib/toast";
+import { useFilterScroll } from "@/lib/use-filter-scroll";
 import { useRetained } from "@/lib/use-retained";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
@@ -942,6 +943,7 @@ export function RepositoryFilesDialog({
               // the previous tab's measured row heights and scroll offset.
               key={tab}
               paths={filtered}
+              filter={JSON.stringify([q, activeRule])}
               rowInfo={tab === "ai" ? aiRowInfo : ignoredRowInfo}
               rowSuffix={tab === "ai" ? aiRowSuffix : undefined}
               selected={selected}
@@ -1231,6 +1233,7 @@ function RuleRow({
  */
 function FileList({
   paths,
+  filter,
   rowInfo,
   rowSuffix,
   selected,
@@ -1240,6 +1243,8 @@ function FileList({
   onKeyDown,
 }: {
   paths: string[];
+  /** Everything `paths` is narrowed by, as one string. */
+  filter: string;
   rowInfo: (path: string) => ReactNode;
   rowSuffix?: (path: string) => ReactNode;
   selected: Set<string>;
@@ -1267,13 +1272,23 @@ function FileList({
     overscan: 12,
   });
 
-  // Keep the keyboard-focused row scrolled into view (it may not be mounted yet).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll on active/list change
+  /** False when no drawn row is highlighted. */
+  function showActiveRow() {
+    const idx = activePath ? paths.indexOf(activePath) : -1;
+    if (idx < 0) return false;
+    virtualizer.scrollToIndex(idx, { align: "auto" });
+    return true;
+  }
+
+  // Keep the keyboard-focused row scrolled into view (it may not be mounted yet). Not
+  // keyed on `paths`: a refetch would pull a user who scrolled away back to the row.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll when the row changes
   useEffect(() => {
-    if (!activePath) return;
-    const idx = paths.indexOf(activePath);
-    if (idx >= 0) virtualizer.scrollToIndex(idx, { align: "auto" });
-  }, [activePath, paths]);
+    showActiveRow();
+  }, [activePath]);
+  useFilterScroll(filter, () => {
+    if (!showActiveRow()) virtualizer.scrollToOffset(0);
+  });
 
   return (
     <div

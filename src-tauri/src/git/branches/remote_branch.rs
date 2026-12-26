@@ -542,28 +542,35 @@ pub(crate) async fn remote_rename_check(
     Ok(RemoteRenameCheck::Clear { old_tip })
 }
 
-/// `merge-base --is-ancestor` over the commits as stored: replace refs off and
-/// `GIT_GRAFT_FILE` at a path under a regular file, which cannot exist, so a local graft or
-/// replacement never proves a containment. A shallow boundary can only answer false. Exit 0
-/// is true, 1 false, anything else the `Err`.
-pub(crate) async fn is_strict_ancestor(
-    repo_path: &str,
-    ancestor: &str,
-    descendant: &str,
-) -> AppResult<bool> {
+/// A raw git run over the commits as stored: replace refs off and `GIT_GRAFT_FILE` at a path
+/// under a regular file, which cannot exist, so a local graft or replacement never proves a
+/// containment.
+async fn run_git_as_stored(repo_path: &str, args: &[&str]) -> AppResult<GitOutput> {
     let exe = std::env::current_exe()
         .map_err(|e| AppError::Command(format!("couldn't resolve the app's path: {e}")))?;
     let no_grafts = exe.join("no-grafts");
-    let out = crate::git::runner::run_git_raw_env(
+    crate::git::runner::run_git_raw_env(
         Some(repo_path),
-        &["merge-base", "--is-ancestor", ancestor, descendant],
+        args,
         &[
             ("GIT_NO_REPLACE_OBJECTS", "1"),
             ("GIT_GRAFT_FILE", &no_grafts.to_string_lossy()),
         ],
         DEFAULT_TIMEOUT,
     )
-    .await?;
+    .await
+}
+
+/// `merge-base --is-ancestor` through [`run_git_as_stored`]. A commit contains itself: equal
+/// ids answer true. A shallow boundary can only answer false. Exit 0 is true, 1 false,
+/// anything else the `Err`.
+pub(crate) async fn is_strict_ancestor(
+    repo_path: &str,
+    ancestor: &str,
+    descendant: &str,
+) -> AppResult<bool> {
+    let args = ["merge-base", "--is-ancestor", ancestor, descendant];
+    let out = run_git_as_stored(repo_path, &args).await?;
     match out.code {
         0 => Ok(true),
         1 => Ok(false),

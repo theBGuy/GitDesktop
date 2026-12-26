@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   afterAll,
@@ -11,14 +11,16 @@ import {
   vi,
 } from "vitest";
 import { CommitBox } from "@/features/commit/CommitBox";
+import { TabPanel } from "@/features/repository/TabPanel";
 import { formatBinding } from "@/lib/hotkeys/binding";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
-// The commit box's Commit label, titled only while clipped. jsdom lays nothing
-// out, so the clip is stood in for on the label.
+// The commit box's Commit label, titled only while clipped (jsdom lays nothing
+// out, so the clip is stood in for on the label), and where focus goes when a
+// repository switch replaces the box.
 const REPO = "C:/repo";
 const status = vi.hoisted(() => ({
   entries: [{ path: "a.txt", staged: "modified", unstaged: null }],
@@ -39,6 +41,26 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
   useCommitAuthors: () => ({ data: [] }),
   useUserIdentity: () => ({ data: undefined }),
 }));
+// The open options menu reads what a push would follow.
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitRemotes: async () => [],
+  gitBranches: async () => [],
+}));
+vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  repoIdentityStrict: async (repo: string) => `${repo}/.git`,
+}));
+vi.mock("@/lib/commit-options/queries", () => ({
+  useCommitOptions: () => ({
+    read: {
+      status: "ready",
+      options: { signoff: false, pushAfterCommit: false },
+    },
+    retry: () => undefined,
+  }),
+  useSaveCommitOption: () => ({ mutateAsync: vi.fn() }),
+}));
 vi.mock("@/lib/branch-rules/queries", () => ({
   useEffectiveBranchRules: () => ({}),
   useEffectiveBranchRulesSettling: () => false,
@@ -52,9 +74,6 @@ vi.mock("@/features/commit/useGenerateCommitMessage", () => ({
     cancel: () => undefined,
     generating: false,
   }),
-}));
-vi.mock("@/features/commit/CoAuthorPicker", () => ({
-  CoAuthorPicker: () => null,
 }));
 vi.mock("@/lib/automations/runner", () => ({
   triggerAutomations: () => undefined,
@@ -99,6 +118,135 @@ function renderBox() {
     </QueryClientProvider>,
   );
 }
+
+describe("a commit box replaced by a repository switch", () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const box = (visit: string, shown = true) => (
+    <QueryClientProvider client={client}>
+      <button type="button">Elsewhere</button>
+      <TabPanel active={shown}>
+        <CommitBox key={visit} repoPath={`C:/${visit}`} />
+      </TabPanel>
+    </QueryClientProvider>
+  );
+  const title = () => screen.getByPlaceholderText("Commit title");
+  const body = () => screen.getByPlaceholderText("Description (optional)");
+
+  it.each([
+    ["the title", title, title],
+    ["the description", body, body],
+    [
+      "a button, for the title",
+      () => screen.getByRole("button", { name: "Commit options" }),
+      title,
+    ],
+  ])("hands over focus from %s", (_name, from, to) => {
+    const view = render(box("a"));
+    act(() => from().focus());
+    const before = from();
+    expect(before).toHaveFocus();
+    view.rerender(box("b"));
+    expect(before.isConnected).toBe(false);
+    expect(to()).toHaveFocus();
+  });
+
+  type User = ReturnType<typeof userEvent.setup>;
+  /** Opens a popup of the box from the keyboard and waits for focus in it. */
+  async function openPopup(
+    user: User,
+    trigger: string,
+    focused: () => HTMLElement,
+  ) {
+    act(() => screen.getByRole("button", { name: trigger }).focus());
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(focused()).toHaveFocus());
+    return focused();
+  }
+  /** Closes it, and waits until focus is back on its trigger. */
+  async function closePopup(user: User, trigger: string, held: HTMLElement) {
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(held.isConnected).toBe(false));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: trigger })).toHaveFocus(),
+    );
+  }
+  /** Outlasts a popup's own focus return and any frame it queued. */
+  const framesRun = () =>
+    act(() => new Promise<void>((resolve) => setTimeout(resolve, 100)));
+
+  const POPUPS: [string, string, () => HTMLElement][] = [
+    [
+      "options menu",
+      "Commit options",
+      () => screen.getAllByRole("menuitemcheckbox")[0],
+    ],
+    ["co-author picker", "Co-authors", () => screen.getByRole("combobox")],
+  ];
+
+  it.each(POPUPS)(
+    "hands over focus from the open %s, for the title",
+    async (_name, trigger, focused) => {
+      const user = userEvent.setup();
+      const view = render(box("a"));
+      const held = await openPopup(user, trigger, focused);
+      view.rerender(box("b"));
+      expect(held.isConnected).toBe(false);
+      expect(title()).toHaveFocus();
+      await framesRun();
+      expect(title()).toHaveFocus();
+    },
+  );
+
+  it.each(POPUPS)(
+    "takes no focus that left its %s for another control",
+    async (_name, trigger, focused) => {
+      const user = userEvent.setup();
+      const elsewhere = () =>
+        screen.getByRole("button", {
+          name: "Elsewhere",
+        });
+      const view = render(box("a"));
+      await closePopup(user, trigger, await openPopup(user, trigger, focused));
+      await user.click(elsewhere());
+      view.rerender(box("b"));
+      await framesRun();
+      expect(elsewhere()).toHaveFocus();
+    },
+  );
+
+  // Here the new box would take the title, so only the old one's claim decides.
+  it.each(POPUPS)(
+    "claims nothing once focus left its %s for the page",
+    async (_name, trigger, focused) => {
+      const user = userEvent.setup();
+      const view = render(box("a"));
+      await closePopup(user, trigger, await openPopup(user, trigger, focused));
+      act(() => (document.activeElement as HTMLElement).blur());
+      view.rerender(box("b"));
+      await framesRun();
+      expect(document.body).toHaveFocus();
+    },
+  );
+
+  it("takes no focus that was outside it", () => {
+    const view = render(box("a"));
+    act(() => screen.getByRole("button", { name: "Elsewhere" }).focus());
+    view.rerender(box("b"));
+    expect(screen.getByRole("button", { name: "Elsewhere" })).toHaveFocus();
+  });
+
+  it("takes none at a later show after being hidden with focus inside", async () => {
+    const view = render(box("a"));
+    act(() => title().focus());
+    view.rerender(box("a", false));
+    await act(async () => undefined);
+    act(() => (document.activeElement as HTMLElement).blur());
+    view.rerender(box("b"));
+    expect(document.body).toHaveFocus();
+  });
+});
 
 describe("the commit box's Commit label", () => {
   it("is titled with its text only while it is clipped", async () => {

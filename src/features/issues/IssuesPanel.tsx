@@ -12,7 +12,10 @@ import { RelativeTime } from "@/components/relative-time";
 import { Button } from "@/components/ui/button";
 import { SessionExpiryNotice } from "@/features/accounts/SessionExpiryNotice";
 import { ConversationFilterPopover } from "@/features/conversations/ConversationFilterPopover";
-import { ConversationListPanel } from "@/features/conversations/ConversationListPanel";
+import {
+  ConversationListPanel,
+  DegradedListNotice,
+} from "@/features/conversations/ConversationListPanel";
 import { ConversationPresetSwitcher } from "@/features/conversations/ConversationPresetSwitcher";
 import { PAGE_SIZE } from "@/features/conversations/LoadMoreRow";
 import { RepoLensSwitcher } from "@/features/conversations/RepoLensSwitcher";
@@ -89,6 +92,7 @@ import { useListFilter } from "@/lib/stores/list-filters";
 import { type SelectedIssue, useUiStore } from "@/lib/stores/ui";
 import { isAppError } from "@/lib/tauri/invoke";
 import { parseableDate } from "@/lib/time";
+import { isUnread } from "@/lib/unread-store";
 import { cn } from "@/lib/utils";
 import { CreateIssueDialog } from "./CreateIssueDialog";
 import { CreateJiraIssueDialog } from "./CreateJiraIssueDialog";
@@ -164,7 +168,14 @@ export function IssuesPanel({
   // The origin|upstream lens (GitHub forks only) scopes ONLY the remote section
   // below — local + Jira issues are lens-independent. It decides which repo feeds
   // `remotes`, not how rows are partitioned.
-  const { lens, gate: lensGate, settled: lensSettled } = useLensState(repoPath);
+  const {
+    lens,
+    gate: lensGate,
+    settled: lensSettled,
+    storedLens,
+    storedLensKnown,
+    storedLensPending,
+  } = useLensState(repoPath);
   const setLens = useSetRepoLens(repoPath);
   const upstreamSlug = useRemoteSlug(repoPath, "upstream", lens === "upstream");
   const providerName = hostName ?? UNKNOWN_HOST;
@@ -485,7 +496,8 @@ export function IssuesPanel({
   const jiraAnswerKey = jiraAlignRead.data?.key;
   useEffect(() => {
     if (jiraArmedKey === null) return;
-    if (jiraLink.isPending) return;
+    // Pending or unread: which project is linked isn't known, so the align stays armed.
+    if (jiraLink.data === undefined) return;
     if (!jiraListable) {
       disarmAlign();
       return;
@@ -511,7 +523,7 @@ export function IssuesPanel({
     );
   }, [
     jiraArmedKey,
-    jiraLink.isPending,
+    jiraLink.data,
     jiraListable,
     onIssuesTab,
     jiraAlignRead.isSuccess,
@@ -719,6 +731,41 @@ export function IssuesPanel({
     settled: alignScrollSettled,
   });
 
+  // The stored lens or scope still decides the remote section's page.
+  const remotePageUndecided = storedLensPending || !listFilter.scopeReady;
+  const scrollFilter = {
+    // Stored choices only: the forge status gates the effective ones, so one that
+    // settles late would move the list with no action of the user's.
+    key: [
+      storedLensKnown ? storedLens : null,
+      listFilter.prefsReady ? listFilter.savedPicksKey : null,
+      JSON.stringify([
+        stateFilter,
+        filterText.trim().toLowerCase(),
+        [...listFilter.authorFilter],
+        [...listFilter.labelFilter],
+      ]),
+    ],
+    // Rows kept while a grown page loads answer this same filter.
+    drawn:
+      remoteCollapsed ||
+      !ghReady ||
+      parkedUnlessPermanent(issueList) ||
+      loadMore.growing ||
+      !issueList.isPlaceholderData,
+    // No target while about to move: a remote row among another filter's rows, a
+    // Jira row while the remote page above it is still to land.
+    row:
+      (selectedIssue?.kind === "remote" &&
+        (remotePageUndecided ||
+          (issueList.isPlaceholderData && !loadMore.growing))) ||
+      (selectedIssue?.kind === "jira" &&
+        !remoteCollapsed &&
+        (remotePageUndecided || remoteFirstLoad || gh.isPending))
+        ? null
+        : selectedRowKey,
+  };
+
   const onListKeyDown = listKeyboardNav({
     items: navTargets,
     activeIndex: navTargets.findIndex(
@@ -761,13 +808,24 @@ export function IssuesPanel({
   // pointer rather than the ForgeNotReady connection ladder. Non-BB repos never
   // see a Jira CTA here (quiet promotion — dialog via menu/palette).
   const bitbucketNotReadySlot = isBitbucket ? (
-    link ? (
-      <p className="px-3 py-2 text-[11px] text-muted-foreground">
-        Issues for this repository live in Jira, below.
-      </p>
-    ) : (
-      <BitbucketLinkJiraCta onLink={() => setJiraOpen(true)} />
-    )
+    <>
+      <DegradedListNotice
+        noun="this repository's Jira link"
+        degraded={isUnread(jiraLink)}
+        message="Couldn't load this repository's Jira link."
+        onRetry={() => void jiraLink.refetch()}
+        className="py-2"
+      />
+      {link ? (
+        <p className="px-3 py-2 text-[11px] text-muted-foreground">
+          Issues for this repository live in Jira, below.
+        </p>
+      ) : (
+        jiraLink.data === null && (
+          <BitbucketLinkJiraCta onLink={() => setJiraOpen(true)} />
+        )
+      )}
+    </>
   ) : undefined;
 
   return (
@@ -777,6 +835,7 @@ export function IssuesPanel({
         repoPath={repoPath}
         detailKey={detailKey}
         scrollArrival={owedScroll.arrival}
+        scrollFilter={scrollFilter}
         feature="issues"
         remoteLabel={remoteLabel}
         stateFilter={stateFilter}
@@ -860,6 +919,7 @@ export function IssuesPanel({
         filterText={filterText}
         onFilterText={setFilterText}
         onListKeyDown={onListKeyDown}
+        localRead={localIssues}
         stateLocal={stateLocal}
         visibleLocal={visibleLocal}
         localKey={(issue) => issue.id}
@@ -1150,7 +1210,6 @@ export function IssuesPanel({
           repoPath={repoPath}
           open={jiraOpen}
           onOpenChange={setJiraOpen}
-          existingLink={link}
         />
       </ConversationListPanel>
     </div>
