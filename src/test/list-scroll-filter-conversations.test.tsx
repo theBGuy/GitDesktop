@@ -54,6 +54,7 @@ function baseProps(): PanelProps {
     filterText: "",
     onFilterText: noop,
     onListKeyDown: noop,
+    localRead: { data: [], errorUpdateCount: 0, refetch: noop },
     stateLocal: [],
     visibleLocal: [],
     localKey: (l) => l.id,

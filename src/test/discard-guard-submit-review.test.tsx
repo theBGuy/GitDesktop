@@ -65,7 +65,10 @@ const { DRAFTS, NO_DRAFTS, shownDrafts, clearDrafts } = vi.hoisted(() => {
 });
 vi.mock("@/lib/pulls/review-drafts", () => ({
   LOCAL_REVIEW_WRITES_FAMILY: "local-review-write",
+  useWritingReviewDraft: () => false,
   useReviewDrafts: () => ({ data: shownDrafts.list }),
+  storedDrafts: async () => shownDrafts.list,
+  knownStoreKey: (repo: string) => repo,
   useClearReviewDrafts: () => ({
     isPending: false,
     mutateAsync: (v: ClearReviewDraftsVars) => clearDrafts.mutateAsync(v),
@@ -394,7 +397,7 @@ describe("app closes (AC-S3)", () => {
     expect(clearDrafts.mutateAsync).toHaveBeenCalledTimes(1);
     expect(clearDrafts.mutateAsync).toHaveBeenCalledWith({
       number: 7,
-      sent: [{ id: "d1", body: "Rename this." }],
+      shown: [{ id: "d1", body: "Rename this." }],
     });
     await user.click(screen.getByRole("button", { name: "Reopen" }));
     await waitFor(() => expect(dialog()).not.toBeNull());

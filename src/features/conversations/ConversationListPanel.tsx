@@ -30,6 +30,7 @@ import {
   useListScroll,
 } from "@/lib/stores/list-scroll";
 import type { ListScrollKey } from "@/lib/stores/ui";
+import { isUnread } from "@/lib/unread-store";
 import { cn } from "@/lib/utils";
 import { ListCapNote, LoadMoreRow } from "./LoadMoreRow";
 import {
@@ -313,6 +314,13 @@ export function ConversationListPanel<
   // keyboard nav over the whole list
   onListKeyDown: KeyboardEventHandler;
   // local section
+  /** The query behind the local rows. Required so no caller can drop it: without an
+   *  answer the section must not say that there are none. */
+  localRead: {
+    data: unknown;
+    errorUpdateCount: number;
+    refetch: () => unknown;
+  };
   stateLocal: L[];
   visibleLocal: L[];
   localKey: (item: L) => string;
@@ -525,6 +533,7 @@ export function ConversationListPanel<
     filterText,
     onFilterText,
     onListKeyDown,
+    localRead,
     stateLocal,
     visibleLocal,
     localKey,
@@ -1014,16 +1023,27 @@ export function ConversationListPanel<
             label="Local"
             collapsed={localCollapsed}
             onToggle={onToggleLocal}
-            count={visibleLocal.length}
+            count={
+              localRead.data === undefined ? undefined : visibleLocal.length
+            }
             className="pt-2 pb-1"
           />
           {!localCollapsed && (
             <>
-              {visibleLocal.length === 0 ? (
+              <DegradedListNotice
+                noun={`local ${localNoun}`}
+                degraded={isUnread(localRead)}
+                message={`Couldn't load your local ${localNoun}.`}
+                onRetry={() => void localRead.refetch()}
+                className="py-2 text-xs"
+              />
+              {isUnread(localRead) ? null : visibleLocal.length === 0 ? (
                 <p className="px-3 py-2 text-xs text-muted-foreground">
-                  {stateLocal.length > 0
-                    ? `No local ${localNoun} match the filter.`
-                    : `No ${stateWord} local ${localNoun}.`}
+                  {localRead.data === undefined
+                    ? "Loading…"
+                    : stateLocal.length > 0
+                      ? `No local ${localNoun} match the filter.`
+                      : `No ${stateWord} local ${localNoun}.`}
                 </p>
               ) : (
                 visibleLocal.map((item) => {

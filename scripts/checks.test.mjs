@@ -377,6 +377,7 @@ const queriesInternalReexport = scanner("queries-internal-reexport");
 const unpinnedMutationIdentity = scanner("mutation-identity-pinning");
 const rawReactQueryMutation = scanner("raw-react-query-mutation");
 const rawOpenerImport = scanner("raw-opener-import");
+const ungatedAiRequest = scanner("ungated-ai-request");
 
 test("hover-reveal catches every Tailwind spelling of the idiom", () => {
   for (const classes of [
@@ -5905,6 +5906,134 @@ test("raw-opener-import exempts the helper by path, and open-external-url-presen
     () => shape(`${source}\nconst broken = "unterminated;\n`),
     /open-external-url-present: cannot lex/,
   );
+});
+
+test("ungated-ai-request flags every name that opens an AI request", () => {
+  for (const line of [
+    "const client = await createAiClient(settings.ai);",
+    "const client = createCliClient(settings.ai);",
+    "const model = createModel(ai, key);",
+    "const model = await resolveModel(ai);",
+    "await runAgenticStream({ settings: ai });",
+    "await streamAi({ ai });",
+    "const { run } = useAiTextStream();",
+    "await runCliStream({ ai });",
+    "await runAgentReview(opts);",
+    "const result = streamText({ model });",
+    "const result = await generateText({ model });",
+    "const result = streamObject({ model });",
+    "const result = await generateObject({ model });",
+    "const provider = createAnthropic({ apiKey });",
+    "const provider = createOpenAI({ apiKey });",
+    'import { google } from "@ai-sdk/google";',
+    "const provider = createOpenRouter({ apiKey });",
+    'import * as router from "@openrouter/ai-sdk-provider";',
+    "const provider = createOllama({ baseURL });",
+    'import { ollama } from "ollama-ai-provider-v2";',
+    "const agent = new ToolLoopAgent({ model });",
+    'import { embed } from "ai";',
+    'import { type Tool, embedMany as many } from "ai";',
+    'import { rerank } from "ai";',
+    'import { experimental_transcribe as transcribe } from "ai";',
+    'import * as sdk from "ai";',
+    'export * from "ai";',
+    'const { embed } = await import("ai");',
+    "const { embed } = await import(`ai`);",
+    'await invoke("agent_review", { args });',
+    "await callCompletionApi({ api });",
+    "const transport = new DefaultChatTransport({ api });",
+    "const transport = new TextStreamChatTransport({ api });",
+    "const stream = await createAgentUIStream({ agent });",
+    "return createAgentUIStreamResponse({ agent });",
+    "pipeAgentUIStreamToResponse({ agent });",
+    "const registry = createProviderRegistry({ acme });",
+    'import OpenAI from "openai";',
+    'import { zodTextFormat } from "openai/helpers/zod";',
+    'const { default: OpenAI } = await import("openai");',
+    'import Anthropic from "@anthropic-ai/sdk";',
+    "const sdk = await import('@anthropic-ai/sdk');",
+    'const OpenAI = require("openai");',
+    'export { OpenAI } from "openai";',
+    'import "openai/shims/web";',
+  ]) {
+    assert.deepEqual(ungatedAiRequest(`const a = 1;\n${line}\n`), [2], line);
+    assert.deepEqual(
+      ungatedAiRequest(`refuseInDoubt(settings);\n${line}\n`),
+      [],
+      line,
+    );
+    // Neither a call nor a name counts in a comment.
+    assert.deepEqual(
+      ungatedAiRequest(`// refuseInDoubt(settings);\n${line}\n`),
+      [2],
+      line,
+    );
+    assert.deepEqual(ungatedAiRequest(`// ${line}\n/* ${line} */\n`), []);
+    // Nor a call in a string.
+    for (const quote of ['"', "'", "`"])
+      assert.deepEqual(
+        ungatedAiRequest(
+          `const a = ${quote}refuseInDoubt(s)${quote};\n${line}\n`,
+        ),
+        [2],
+        line,
+      );
+  }
+  assert.deepEqual(
+    ungatedAiRequest('import {\n  embed,\n  type Tool,\n} from "ai";\n'),
+    [1],
+  );
+  for (const line of [
+    'import { type Tool, type ToolSet, tool } from "ai";',
+    'import type { LanguageModel } from "ai";',
+    'const actual = await original<typeof import("ai")>();',
+    'import { embed } from "./embed";\nimport { tool } from "ai";',
+    "const embed = rerank(gateway);",
+    'const provider = "openai";',
+    'import { icon } from "./openai";',
+    'import { types } from "openai-types";',
+    'import type OpenAI from "openai";',
+    'export interface A { b: string }\nimport type { ChatModel } from "openai/resources";',
+    'export type { Message } from "@anthropic-ai/sdk";',
+    'const actual = await original<typeof import("openai")>();',
+    'const letters = Array.from("openai");',
+  ])
+    assert.deepEqual(ungatedAiRequest(`${line}\n`), [], line);
+  // A file it can't read is refused, not passed.
+  assert.throws(
+    () => ungatedAiRequest('await streamAi({ ai });\nconst a = "cut\n'),
+    /ungated-ai-request: cannot lex/,
+  );
+  // An import alone is no call.
+  assert.deepEqual(
+    ungatedAiRequest(
+      'import { refuseInDoubt } from "@/lib/settings/trust";\nawait streamAi({ ai });\n',
+    ),
+    [2],
+  );
+});
+
+test("ungated-ai-request turns red on each gated file that loses its call", () => {
+  const check = CHECKS.find((c) => c.name === "ungated-ai-request");
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  for (const file of [
+    "src/features/actions/DebugJobDialog.tsx",
+    "src/features/conversations/useAiStream.ts",
+    "src/features/history/RewriteDialogs.tsx",
+    "src/features/repository/ConflictResolveView.tsx",
+    "src/lib/ai/own-distill.ts",
+    "src/lib/automations/runner.ts",
+    "src/lib/stores/reviews.ts",
+  ]) {
+    const source = readFileSync(join(root, file), "utf8");
+    assert.equal(check.appliesTo(file), true, file);
+    assert.deepEqual(check.scan(view(source), file), [], file);
+    const without = source.replaceAll("refuseInDoubt(", "void (");
+    assert.notEqual(without, source, file);
+    assert.ok(check.scan(view(without), file).length > 0, file);
+  }
+  for (const file of ["src/lib/ai/client.ts", "src/test/x.test.ts"])
+    assert.equal(check.appliesTo(file), false, file);
 });
 
 test("raw-opener-import gives toast.ts no exemption", () => {

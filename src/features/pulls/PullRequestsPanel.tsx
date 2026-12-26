@@ -1397,6 +1397,7 @@ export function PullRequestsPanel({
         filterText={filterText}
         onFilterText={setFilterText}
         onListKeyDown={onListKeyDown}
+        localRead={localPrs}
         stateLocal={stateLocal}
         visibleLocal={visibleLocal}
         localKey={(pr) => pr.id}

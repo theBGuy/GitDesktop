@@ -47,6 +47,7 @@ import {
   reviewRunSeq,
   useReviewRun,
 } from "@/lib/stores/reviews";
+import { DOUBTS, sentence, settingsIn } from "./fixtures/settings-doubt";
 import { unmockedCommands } from "./setup";
 
 type PrKind = "remote" | "local";
@@ -1253,4 +1254,105 @@ describe("the CLI path across in-panel provider switches", () => {
     );
     expect(await screen.findByText(CLAUDE_NOTE)).toBeInTheDocument();
   });
+});
+
+describe("a review on settings that may not be the user's", () => {
+  it.each(DOUBTS)("starts no run: %s", async (doubt) => {
+    vi.mocked(toast.error).mockClear();
+    generate.mockClear();
+    settingsMock.value = settingsIn(doubt);
+    live.setState({ text: "", seq: undefined });
+    const user = renderPanel();
+    await user.click(screen.getByRole("button", { name: /^Review/ }));
+    await user.click(screen.getByRole("button", { name: /Security/ }));
+    expect(vi.mocked(toast.error).mock.calls.map(([text]) => text)).toEqual([
+      sentence(doubt),
+      sentence(doubt),
+    ]);
+    expect(generate).not.toHaveBeenCalled();
+  });
+});
+
+describe("a provider picked for one review while the settings are in doubt", () => {
+  const stored = (model: string) =>
+    settingsIn(null, {
+      reviewAi: { ...DEFAULT_SETTINGS.reviewAi, provider: "ollama", model },
+    });
+  const model = () => screen.getByRole("combobox", { name: "Model" });
+  const sent = () =>
+    generate.mock.calls.map(([ai]) => `${ai.provider}/${ai.model}`);
+  async function review(user: ReturnType<typeof renderPanel>) {
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: /^Review/ }));
+  }
+
+  it.each(DOUBTS)("goes with the doubt: %s", async (doubt) => {
+    generate.mockClear();
+    settingsMock.value = settingsIn(doubt);
+    live.setState({ text: "", seq: undefined });
+    const user = renderPanel();
+    await user.type(model(), "x");
+    expect(screen.getByText(/^Model set for this review only/)).toBeVisible();
+    settingsMock.value = stored("llama3");
+    user.rerenderWith({});
+    expect(screen.queryByText(/^Model set for this review only/)).toBeNull();
+    await review(user);
+    expect(sent()).toEqual(["ollama/llama3"]);
+  });
+
+  it("stays when the user keeps the defaults it began on", async () => {
+    generate.mockClear();
+    settingsMock.value = settingsIn("unchecked");
+    live.setState({ text: "", seq: undefined });
+    const user = renderPanel();
+    await user.type(model(), "x");
+    const picked = (model() as HTMLInputElement).value;
+    // Read again: other objects, the keys in another order, one of them spelled out.
+    const { reviewAi } = DEFAULT_SETTINGS;
+    settingsMock.value = settingsIn(null, {
+      reviewAi: Object.fromEntries(
+        Object.entries(reviewAi).reverse(),
+      ) as typeof reviewAi,
+      securityReviewAi: undefined,
+    });
+    user.rerenderWith({});
+    await review(user);
+    expect(sent()).toEqual([`${reviewAi.provider}/${picked}`]);
+  });
+
+  it.each(DOUBTS)(
+    "gives way to a security provider that was stored: %s",
+    async (doubt) => {
+      generate.mockClear();
+      settingsMock.value = settingsIn(doubt);
+      live.setState({ text: "", seq: undefined });
+      const user = renderPanel();
+      await user.type(model(), "x");
+      settingsMock.value = settingsIn(null, {
+        securityReviewAi: stored("guard").reviewAi,
+      });
+      user.rerenderWith({});
+      await user.keyboard("{Escape}");
+      await user.click(screen.getByRole("button", { name: /Security/ }));
+      expect(sent()).toEqual(["ollama/guard"]);
+    },
+  );
+
+  it.each(DOUBTS)(
+    "stays when it began on the user's own: %s",
+    async (doubt) => {
+      generate.mockClear();
+      settingsMock.value = stored("llama3");
+      live.setState({ text: "", seq: undefined });
+      const user = renderPanel();
+      await user.type(model(), "x");
+      settingsMock.value = settingsIn(doubt);
+      user.rerenderWith({});
+      await user.type(model(), "y");
+      settingsMock.value = stored("llama3");
+      user.rerenderWith({});
+      await review(user);
+      expect(sent()).toEqual(["ollama/llama3xy"]);
+    },
+  );
 });

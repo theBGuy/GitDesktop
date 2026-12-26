@@ -111,10 +111,7 @@ export function useGenerateBranchName(repoPath: string) {
                 opts.committedRev,
                 wait,
               );
-        const exclude = await aiExcludePatterns(
-          repoPath,
-          settings.aiIgnorePatterns,
-        );
+        const exclude = await aiExcludePatterns(repoPath, settings);
 
         // `git diff HEAD` omits untracked files; bring their names in so a
         // branch made of all-new files can still be named.

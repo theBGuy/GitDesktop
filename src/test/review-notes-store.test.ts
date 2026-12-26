@@ -85,6 +85,8 @@ function mockStorePlugin() {
         delete f.memory[key];
         return had;
       }
+      case "plugin:store|length":
+        return Object.keys(f.memory).length;
       case "plugin:store|keys":
         return Object.keys(f.memory);
       case "plugin:store|entries":
@@ -131,6 +133,11 @@ vi.mock("@/lib/repo-tabs/store", () => ({
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 const commands = () => h.invoke.mock.calls.map(([cmd]) => cmd);
+/** The one Rust command in cold-start mode: whether a missing file is really gone. */
+const LOOKED_FOR = [
+  "app_store_set_aside",
+  { store: COLD_FILE, markUnchecked: false },
+];
 const opened = () => h.load.mock.calls.map(([name]) => name);
 
 /** A fresh module graph (empty queue, unopened store) in the given mode. */
@@ -292,15 +299,15 @@ describe("review-notes store in cold-start mode", () => {
 
   // Control: drop the cold delete's reload; first failure A1.
   it.each([
-    ["missing", MISSING],
-    ["zero-byte", ZERO_BYTE],
-  ])("deletes over a tolerated %s file", async (_kind, message) => {
+    ["missing", [MISSING, MISSING], [LOOKED_FOR]],
+    ["zero-byte", [ZERO_BYTE], []],
+  ])("deletes over a tolerated %s file", async (_kind, messages, asked) => {
     file(COLD_FILE).disk = { [ID]: { feat: SEEDED, other: FRESH } };
     const { deleteReviewNote, getReviewNote } = await session(true);
     // Opened and read first, so the delete's own reload is the only one.
     expect(await getReviewNote(WT_A, "feat")).toEqual(SEEDED);
     h.plugin.mockClear();
-    h.state.reloadErrors = [message];
+    h.state.reloadErrors = [...messages];
     await deleteReviewNote(WT_A, "feat");
     const cmds = h.plugin.mock.calls.map(([cmd]) => cmd);
     // A1
@@ -309,7 +316,7 @@ describe("review-notes store in cold-start mode", () => {
       cmds.indexOf("plugin:store|save"),
     );
     expect(h.state.reloadErrors).toEqual([]);
-    expect(h.invoke).not.toHaveBeenCalled();
+    expect(h.invoke.mock.calls).toEqual(asked);
     expect(file(COLD_FILE).disk).toEqual({ [ID]: { other: FRESH } });
     expect(opened()).toEqual([COLD_FILE]);
   });
@@ -337,10 +344,10 @@ describe("review-notes store in cold-start mode", () => {
     expect(await getReviewNote(WT_A, "feat")).toEqual(FRESH);
     h.state.reloadErrors = ["sharing violation"];
     await expect(reloadReviewNotes()).rejects.toThrow("sharing violation");
-    h.state.reloadErrors = [MISSING];
+    h.state.reloadErrors = [MISSING, MISSING];
     await reloadReviewNotes();
     expect(await getReviewNote(WT_A, "feat")).toEqual(FRESH);
-    expect(h.invoke).not.toHaveBeenCalled();
+    expect(h.invoke.mock.calls).toEqual([LOOKED_FOR]);
     expect(opened()).toEqual([COLD_FILE]);
   });
 });
@@ -354,11 +361,12 @@ describe("relocate migration of review notes", () => {
     await migrateRepoData(OLD, WT_A);
     // A1
     expect(opened()).not.toContain(FILE);
-    expect(h.invoke).toHaveBeenCalledExactlyOnceWith("review_notes_relocate", {
-      oldPath: OLD,
-      newPath: WT_A,
-      newKey: ID,
-    });
+    // Both rounds: a file that was held can be read by the second.
+    const ask = [
+      "review_notes_relocate",
+      { oldPath: OLD, newPath: WT_A, newKey: ID },
+    ];
+    expect(h.invoke.mock.calls).toEqual([ask, ask]);
     // A rejected relocate leaves the later stores to migrate.
     expect(file("plans.json").disk).toEqual({
       plans: [{ id: "p1", repoPath: WT_A }],
