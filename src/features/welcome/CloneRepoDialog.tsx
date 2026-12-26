@@ -141,12 +141,17 @@ function linkNote(
     : "You changed what the link filled in, so GitDesktop only clones.";
 }
 
+/** Only the two parts with an id describe the dialog and are read out as they change. They
+ *  are the app's own words but for the repository's name, which can hold no space; the
+ *  branch and the file could pass there for more of them. */
 function LinkNote({
   id,
+  folderId,
   link,
   isFollowed,
 }: {
   id: string;
+  folderId: string;
   link: LinkRequest;
   isFollowed: boolean;
 }) {
@@ -154,16 +159,19 @@ function LinkNote({
   const hasNames =
     isFollowed && pr === null && (branch !== null || filepath !== null);
   return (
-    <div
-      id={id}
-      role="status"
-      className="space-y-1 bg-info/10 px-2.5 py-2 text-xs leading-snug"
-    >
-      <InfoNote className="items-start border-b-0 bg-transparent p-0 text-xs text-foreground [&>svg]:mt-px [&>svg]:text-info">
-        {linkNote(link, isFollowed)}
-      </InfoNote>
+    <div className="bg-info/10 px-2.5 py-2 text-xs leading-snug">
+      <div id={id} role="status">
+        <InfoNote className="items-start border-b-0 bg-transparent p-0 text-xs text-foreground [&>svg]:mt-px [&>svg]:text-info">
+          {linkNote(link, isFollowed)}
+        </InfoNote>
+      </div>
       {hasNames ? (
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-0.5 pl-5.5">
+        <dl
+          // A bare list takes no name.
+          role="group"
+          aria-label="From the link"
+          className="mt-1 grid grid-cols-[auto_minmax(0,1fr)] gap-x-2 gap-y-0.5 pl-5.5"
+        >
           {branch === null ? null : (
             <>
               <dt className="text-muted-foreground">Branch</dt>
@@ -184,15 +192,18 @@ function LinkNote({
           )}
         </dl>
       ) : null}
-      {isFollowed && isReadByNeighbours(name) ? (
-        <p
-          className="line-clamp-3 pl-5.5 wrap-anywhere"
-          onMouseEnter={clipTitleFromText}
-        >
-          Some tools use a folder named like {name} for every project beside it,
-          so choose where this one goes.
-        </p>
-      ) : null}
+      {/* Mounted empty, so a screen reader hears the text come. */}
+      <div id={folderId} role="status">
+        {isFollowed && isReadByNeighbours(name) ? (
+          <p
+            className="mt-1 line-clamp-3 pl-5.5 wrap-anywhere"
+            onMouseEnter={clipTitleFromText}
+          >
+            Some tools use a folder named like {name} for every project beside
+            it, so choose where this one goes.
+          </p>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -215,6 +226,7 @@ export function CloneRepoDialog({
   const { onOpenChangeComplete, waitClosed } = useCloseSettled(open);
   const descriptionId = useId();
   const noteId = useId();
+  const noteFolderId = useId();
   const isEarly = useEarlyPress(open && prefill?.link !== undefined);
   /** What the last press on Clone follows, for the opening it was made in: the fields can
    *  still be edited while it runs. */
@@ -433,7 +445,9 @@ export function CloneRepoDialog({
         // Never passed as undefined, which would drop the dialog's own description.
         {...(link === undefined
           ? null
-          : { "aria-describedby": `${descriptionId} ${noteId}` })}
+          : {
+              "aria-describedby": `${descriptionId} ${noteId} ${noteFolderId}`,
+            })}
       >
         <form
           className="space-y-4"
@@ -458,7 +472,12 @@ export function CloneRepoDialog({
             </DialogDescription>
           </DialogHeader>
           {link === undefined ? null : (
-            <LinkNote id={noteId} link={link} isFollowed={followed !== null} />
+            <LinkNote
+              id={noteId}
+              folderId={noteFolderId}
+              link={link}
+              isFollowed={followed !== null}
+            />
           )}
 
           <Tabs value={tab} onValueChange={(v) => setTab(v as CloneTab)}>

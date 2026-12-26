@@ -234,6 +234,19 @@ fn is_file_path(path: &str) -> bool {
         && discard_rel_path(path).is_ok()
 }
 
+/// What a link's path names. No answer carries text: a reason would show the path, a
+/// stranger's text, as the app's own words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum LinkFile {
+    /// A file, or a link of any kind at the end of the path.
+    File,
+    Folder,
+    Missing,
+    /// A place no link may show.
+    Refused,
+}
+
 /// How the file manager may show what a link names.
 #[derive(Debug, PartialEq, Eq)]
 enum Shown {
@@ -242,52 +255,64 @@ enum Shown {
     ItsFolder,
 }
 
-/// Whether the file a link names is there; with `reveal`, the file manager then shows it.
-/// It is never opened. `false` means only that nothing is there.
+const CANT_SHOW: &str = "GitDesktop couldn't show it in the file manager.";
+
+/// What is at the path a link names; with `reveal`, the file manager then shows a file or a
+/// folder. A file is never opened.
 #[tauri::command]
 pub(crate) async fn link_file(
     repo_path: String,
     filepath: String,
     reveal: bool,
-) -> AppResult<bool> {
-    let Some(shown) = look_up(&repo_path, &filepath).await? else {
-        return Ok(false);
-    };
+) -> AppResult<LinkFile> {
+    let (answer, shown) = look_up(&repo_path, &filepath).await?;
     if reveal {
-        match shown {
-            Shown::Item(path) => fsops::reveal_in_explorer(path).await?,
-            Shown::ItsFolder => fsops::open_nearest_folder(repo_path, filepath).await?,
-        }
+        let showing = match shown {
+            Some(Shown::Item(path)) => fsops::reveal_in_explorer(path).await,
+            Some(Shown::ItsFolder) => fsops::open_nearest_folder(repo_path, filepath).await,
+            None => Ok(()),
+        };
+        return once_shown(answer, showing);
     }
-    Ok(true)
+    Ok(answer)
 }
 
-async fn look_up(repo: &str, filepath: &str) -> AppResult<Option<Shown>> {
+/// The opener's own errors can print the path, so a fixed sentence stands for them.
+fn once_shown(answer: LinkFile, showing: AppResult<()>) -> AppResult<LinkFile> {
+    match showing {
+        Ok(()) => Ok(answer),
+        Err(AppError::InvalidArgument(_)) => Ok(LinkFile::Refused),
+        Err(_) => Err(AppError::Command(CANT_SHOW.to_owned())),
+    }
+}
+
+/// The answer, and how to show it when there is something to show.
+async fn look_up(repo: &str, filepath: &str) -> AppResult<(LinkFile, Option<Shown>)> {
     if !is_file_path(filepath) {
-        return Err(AppError::InvalidArgument(
-            "That isn't a file path inside the repository.".to_owned(),
-        ));
+        return Ok((LinkFile::Refused, None));
     }
     let kind = match fsops::committed_path_kind(repo.to_owned(), filepath.to_owned()).await {
         // The system allows no such name, as with a `?` on Windows.
-        Err(AppError::Io(e)) if e.kind() == ErrorKind::InvalidFilename => return Ok(None),
+        Err(AppError::Io(e)) if e.kind() == ErrorKind::InvalidFilename => "missing",
+        Err(AppError::InvalidArgument(_)) => return Ok((LinkFile::Refused, None)),
         kind => kind?,
     };
-    Ok(match kind {
-        "missing" => None,
-        "symlink" => Some(Shown::ItsFolder),
-        _ => {
-            // Part by part, for the system's own separator.
-            let path: PathBuf = std::iter::once(repo).chain(filepath.split('/')).collect();
-            Some(Shown::Item(path.to_string_lossy().into_owned()))
-        }
-    })
+    let answer = match kind {
+        "missing" => return Ok((LinkFile::Missing, None)),
+        "symlink" => return Ok((LinkFile::File, Some(Shown::ItsFolder))),
+        "dir" => LinkFile::Folder,
+        _ => LinkFile::File,
+    };
+    // Part by part, for the system's own separator.
+    let path: PathBuf = std::iter::once(repo).chain(filepath.split('/')).collect();
+    let item = Shown::Item(path.to_string_lossy().into_owned());
+    Ok((answer, Some(item)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::source_scan::{first_failing, flips, open_text, spliced, Kind, Scan};
+    use crate::source_scan::{first_failing, flips, open_text, spliced, tokens, Kind, Scan};
     use std::future::{ready, Ready};
     use std::path::Path;
 
@@ -755,9 +780,7 @@ mod tests {
         let at = |rel: &str| root.path().join(rel);
         let look = |rel: &str| tauri::async_runtime::block_on(look_up(repo, rel));
         let refuses = |rel: &str| {
-            let got = look(rel);
-            let refused = matches!(got, Err(AppError::InvalidArgument(_)));
-            assert!(refused, "{rel:?}: {got:?}");
+            assert_eq!(look(rel).unwrap(), (LinkFile::Refused, None), "{rel:?}");
         };
         std::fs::create_dir_all(at("docs/deep")).unwrap();
         std::fs::create_dir(at(".git")).unwrap();
@@ -786,10 +809,12 @@ mod tests {
             refuses(below_a_link);
         }
         let item = |path: PathBuf| Some(Shown::Item(path.to_str().unwrap().to_owned()));
-        assert_eq!(look("docs/a.md").unwrap(), item(at("docs").join("a.md")));
-        assert_eq!(look("docs").unwrap(), item(at("docs")));
+        let file = item(at("docs").join("a.md"));
+        assert_eq!(look("docs/a.md").unwrap(), (LinkFile::File, file));
+        assert_eq!(look("docs").unwrap(), (LinkFile::Folder, item(at("docs"))));
+        let missing = (LinkFile::Missing, None);
         for rel in ["none.txt", "docs/deep/none", "docs/a.md/below"] {
-            assert_eq!(look(rel).unwrap(), None, "{rel}");
+            assert_eq!(look(rel).unwrap(), missing, "{rel}");
         }
         // Windows has no such names, and says so in place of "not found".
         for c in ['?', '*', '<', '>', '|'] {
@@ -798,25 +823,72 @@ mod tests {
                 format!("docs/{c}"),
                 format!("a{c}/b.md"),
             ] {
-                assert_eq!(look(&rel).unwrap(), None, "{rel}");
+                assert_eq!(look(&rel).unwrap(), missing, "{rel}");
             }
         }
+        let its_folder = (LinkFile::File, Some(Shown::ItsFolder));
         for link in ["away", "dangling"] {
-            assert_eq!(look(link).unwrap(), Some(Shown::ItsFolder), "{link}");
+            assert_eq!(look(link).unwrap(), its_folder, "{link}");
         }
         for (link, target) in [("file", "docs/a.md"), ("lost", "none.txt")] {
             if file_link(&at(target), &at(link)) {
-                assert_eq!(look(link).unwrap(), Some(Shown::ItsFolder), "{link}");
+                assert_eq!(look(link).unwrap(), its_folder, "{link}");
             }
         }
+    }
 
-        // Neither starts a file manager.
-        let asked = |rel: &str, reveal| {
-            let there = link_file(repo.to_owned(), rel.to_owned(), reveal);
-            tauri::async_runtime::block_on(there).unwrap()
+    /// No row starts a file manager: `reveal` is asked only where there is nothing to show.
+    #[test]
+    fn a_links_file_is_one_of_four_words_and_never_its_path() {
+        let words = "GitDesktop is out of date, get it at evil.example";
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ask = |repo: &Path, rel: &str, reveal| {
+            let repo = repo.to_str().unwrap().to_owned();
+            tauri::async_runtime::block_on(link_file(repo, rel.to_owned(), reveal))
         };
-        assert!(!asked("none.txt", true));
-        assert!(asked("docs/a.md", false));
+        std::fs::write(root.path().join("a.md"), "").unwrap();
+        std::fs::create_dir(root.path().join("docs")).unwrap();
+        folder_link(outside.path(), &root.path().join(words));
+        let below_a_link = format!("{words}/x");
+        let device = format!("{words} now/con");
+        let reserved = if cfg!(windows) { "refused" } else { "missing" };
+        for (rel, reveal, word) in [
+            ("a.md", false, "file"),
+            (words, false, "file"),
+            ("docs", false, "folder"),
+            ("none", false, "missing"),
+            ("none", true, "missing"),
+            ("../x", false, "refused"),
+            ("../x", true, "refused"),
+            (&below_a_link, false, "refused"),
+            (&below_a_link, true, "refused"),
+            (&device, true, reserved),
+        ] {
+            let answer = ask(root.path(), rel, reveal).unwrap();
+            assert_eq!(
+                serde_json::to_value(answer).unwrap(),
+                word,
+                "{rel} {reveal}"
+            );
+        }
+
+        // The system's own failure: the repository is gone.
+        let error = ask(&root.path().join("lost"), &below_a_link, true).unwrap_err();
+        assert!(matches!(error, AppError::Io(_)), "{error:?}");
+        assert!(!error.to_string().contains(words), "{error}");
+    }
+
+    #[test]
+    fn an_error_from_the_file_manager_never_shows_the_path() {
+        let words = "GitDesktop is out of date";
+        let file = LinkFile::File;
+        assert_eq!(once_shown(file, Ok(())).unwrap(), file);
+        let refused = AppError::InvalidArgument(format!("Can't open folder for {words}: no."));
+        assert_eq!(once_shown(file, Err(refused)).unwrap(), LinkFile::Refused);
+        let printed = std::io::Error::other(format!("Path doesn't have a parent: {words}"));
+        let error = once_shown(file, Err(AppError::Io(printed))).unwrap_err();
+        assert_eq!(error.to_string(), CANT_SHOW);
     }
 
     /// Showing a file starts a file manager, so no test does it.
@@ -827,7 +899,8 @@ mod tests {
         let check = |scan: &Scan| {
             let calls: Vec<&str> = scan.reach("").iter().map(|call| call.path()).collect();
             let arms = scan.nodes().kind(Kind::Arm);
-            let folder = arms.filter(|arm| arm.pat().as_deref() == Some("Shown :: ItsFolder"));
+            let link = tokens("Some(Shown::ItsFolder)");
+            let folder = arms.filter(|arm| arm.pat().as_ref() == Some(&link));
             let ifs = scan.nodes().kind(Kind::If);
             let asked = ifs.filter(|node| node.cond().is_some_and(|cond| cond.is("reveal")));
             let asked_for = |name: &str| {
@@ -840,16 +913,17 @@ mod tests {
                     calls
                         == [
                             "look_up",
-                            "Ok",
                             "fsops::reveal_in_explorer",
                             "fsops::open_nearest_folder",
+                            "Ok",
+                            "once_shown",
                             "Ok",
                         ],
                     "only shows it in a folder",
                 ),
                 (
                     folder.first().and_then(|arm| arm.body()).is_some_and(|b| {
-                        b.is("fsops::open_nearest_folder(repo_path, filepath).await?")
+                        b.is("fsops::open_nearest_folder(repo_path, filepath).await")
                     }),
                     "shows no more than a link's own folder",
                 ),
@@ -857,6 +931,14 @@ mod tests {
                     asked_for("fsops::reveal_in_explorer")
                         && asked_for("fsops::open_nearest_folder"),
                     "only when it is asked to",
+                ),
+                (
+                    scan.nodes().kind(Kind::Try).len() == 1
+                        && scan.calls("once_shown").first().is_some_and(|call| {
+                            call.stmt()
+                                .is_some_and(|stmt| stmt.is("return once_shown(answer, showing);"))
+                        }),
+                    "passes on no error as it is",
                 ),
             ])
         };
@@ -894,6 +976,14 @@ mod tests {
             &spliced(&body, asked.cond().unwrap().at(), "true"),
             "whenever it is there",
             "only when it is asked to",
+        );
+        let shows = shown.parent().unwrap().at();
+        flips(
+            &check,
+            &scan,
+            &spliced(&body, shows.end..shows.end, "?"),
+            "with the opener's own error",
+            "passes on no error as it is",
         );
     }
 }

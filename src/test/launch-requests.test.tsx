@@ -1177,10 +1177,12 @@ describe("a link", () => {
   const LINK_REFUSAL = [
     "Close the open dialog, then open the link again.",
     {
-      id: "link-notice",
+      id: expect.stringMatching(/^link-notice-/),
       duration: undefined,
       description: undefined,
       action: undefined,
+      onAutoClose: expect.any(Function),
+      onDismiss: expect.any(Function),
     },
   ];
   const navigate = () => {
@@ -1373,9 +1375,11 @@ describe("a link", () => {
       [
         '"Open with GitHub Desktop" links are turned off in GitDesktop.',
         {
-          id: "link-notice",
+          id: expect.stringMatching(/^link-notice-/),
           duration: 10_000,
           action: { label: "Open Settings", onClick: expect.any(Function) },
+          onAutoClose: expect.any(Function),
+          onDismiss: expect.any(Function),
         },
       ],
     ];
@@ -1419,10 +1423,12 @@ describe("a link", () => {
         [
           "GitDesktop can't open that link. It opens repositories on github.com and on GitHub servers you're signed in to.",
           {
-            id: "link-notice",
+            id: expect.stringMatching(/^link-notice-/),
             duration: 10_000,
             description: undefined,
             action: undefined,
+            onAutoClose: expect.any(Function),
+            onDismiss: expect.any(Function),
           },
         ],
       ]);

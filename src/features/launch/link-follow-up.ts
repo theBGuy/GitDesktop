@@ -1,15 +1,23 @@
 import type { QueryClient } from "@tanstack/react-query";
 import type { RepoOpenPlace } from "@/features/repository/useOpenRepoByPath";
-import { gitStatus, type LinkRequest, linkFile } from "@/lib/git/api";
+import {
+  gitStatus,
+  type LinkedPath,
+  type LinkRequest,
+  linkFile,
+} from "@/lib/git/api";
 import { repoStatusOptions } from "@/lib/git/queries";
 import type { BranchHead, RemoteLens } from "@/lib/git/types";
 import { toastErrorFrom } from "@/lib/origin-toast";
 import { landedIn } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import {
+  type NextNotice,
   showLinkBlock,
   showLinkFileMissing,
+  showLinkFileRefused,
   showLinkFileThere,
+  takeTurn,
 } from "./link-notices";
 import { checkedOut, linkBlock, useLinkQuestion } from "./link-question";
 
@@ -27,6 +35,7 @@ export async function continueLink({
   epoch,
   place,
   dialogClosed,
+  isNewest = () => true,
 }: {
   queryClient: QueryClient;
   link: LinkRequest;
@@ -38,6 +47,9 @@ export async function continueLink({
   place: RepoOpenPlace;
   /** Waits until the dialog the landing came from is gone; absent for one from outside. */
   dialogClosed?: () => Promise<void>;
+  /** The landing's turn (`takeTurn`), which its notices ask; absent after a clone, whose
+   *  end is the newest event there. */
+  isNewest?: () => boolean;
 }): Promise<void> {
   const { branch, filepath, owner, name } = link;
   // The place is asked first: with a newer link on its way, a question asked now would
@@ -77,41 +89,74 @@ export async function continueLink({
           filepath,
           current: checkedOut(head),
         });
-      if (!isAsked) showLinkBlock(block ?? "dialog");
+      if (!isAsked && isNewest()) showLinkBlock(block ?? "dialog");
       return;
     }
   }
-  if (filepath !== null) await showLinkedFile(repoPath, filepath, isStanding);
+  // Asked ahead of the lookup, which takes a turn of its own.
+  if (filepath !== null && isNewest())
+    await showLinkedFile(repoPath, filepath, isStanding);
 }
 
-/** Says whether the file a link names is in the checkout at `repoPath`, with a button that
- *  shows it in its folder. Never opens it. Says nothing once `isWanted` fails. */
+/** Says what the path a link names is in the checkout at `repoPath`, with a button that
+ *  shows it in its folder. Never opens it. Says nothing once `isWanted` fails or a
+ *  newer notice or lookup came: they share one place, which a late answer would take. */
 export async function showLinkedFile(
   repoPath: string,
   filepath: string,
   isWanted: () => boolean = () => landedIn(repoPath).live,
 ): Promise<void> {
+  const isNewest = takeTurn();
+  const maySpeak = () => isNewest() && isWanted();
   try {
-    const isThere = await linkFile(repoPath, filepath, false);
-    if (!isWanted()) return;
-    if (isThere) {
-      showLinkFileThere(filepath, () => revealLinkedFile(repoPath, filepath));
+    const found = await linkFile(repoPath, filepath, false);
+    if (!maySpeak()) return;
+    if (found === "file" || found === "folder") {
+      showLinkFileThere(found, filepath, () =>
+        revealLinkedFile(repoPath, filepath),
+      );
       return;
     }
-    const { branch } = await gitStatus(repoPath);
-    if (isWanted()) showLinkFileMissing(filepath, branch.detached, "");
+    const say = await noticeWithout(repoPath, filepath, found);
+    if (maySpeak()) say();
   } catch (e) {
-    if (isWanted()) toastErrorFrom(repoPath, e);
+    if (maySpeak()) toastErrorFrom(repoPath, e);
   }
 }
 
-/** Its press can come after a switch to another repository, which the answers then name. */
-async function revealLinkedFile(repoPath: string, filepath: string) {
+/** Resolves what says that a path can't be shown. It names the repository once the user
+ *  has left it. */
+async function noticeWithout(
+  repoPath: string,
+  filepath: string,
+  found: Exclude<LinkedPath, "file" | "folder">,
+): Promise<NextNotice> {
+  if (found === "refused")
+    return (turn) =>
+      showLinkFileRefused(filepath, landedIn(repoPath).away, turn);
+  const { branch } = await gitStatus(repoPath);
+  return (turn) =>
+    showLinkFileMissing(
+      filepath,
+      branch.detached,
+      landedIn(repoPath).away,
+      turn,
+    );
+}
+
+/** Resolves the notice that answers the press, or null once the folder is shown or an
+ *  error toast said why not. */
+async function revealLinkedFile(
+  repoPath: string,
+  filepath: string,
+): Promise<NextNotice | null> {
   try {
-    if (await linkFile(repoPath, filepath, true)) return;
-    const { branch } = await gitStatus(repoPath);
-    showLinkFileMissing(filepath, branch.detached, landedIn(repoPath).away);
+    const found = await linkFile(repoPath, filepath, true);
+    return found === "file" || found === "folder"
+      ? null
+      : await noticeWithout(repoPath, filepath, found);
   } catch (e) {
     toastErrorFrom(repoPath, e);
+    return null;
   }
 }

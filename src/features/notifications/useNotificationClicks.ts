@@ -87,21 +87,21 @@ function take(announced: boolean) {
 /** Reads and clears the waiting clicks, oldest first. */
 const claimWaiting = () => waiting.splice(0);
 
-/** Lets a terminal command that this click beat open after all, unless the user has
- *  navigated since the click (`unmoved` false). */
+/** Lets a terminal command or a link that this click beat open after all, unless the user
+ *  has navigated since the click (`unmoved` false). */
 function spend({ at, place }: Waiting, unmoved: boolean) {
   const epoch = useUiStore.getState().interactionEpoch;
   if (unmoved) noteSpentClick({ at, place, epoch });
 }
 
 /** Settles every waiting click that opens nothing, and notes those that open a
- *  repository, so that a terminal command knows which of the two is newer. */
+ *  repository, so that a terminal command or a link knows which of the two is newer. */
 function sortWaiting(queryClient: QueryClient) {
   for (const entry of claimWaiting()) {
     const { click, at, place } = entry;
     const opens = opensSomething(click.target);
     // A newer open of the user's outranks it, silently. Never noted: that would end a
-    // terminal command too, and neither would open.
+    // terminal command or a link too, and neither would open.
     if (opens && !place.stands()) continue;
     // The bell never shows such a row, so only an OS click reaches this, and it
     // goes ahead of the dialog refusal, whose message can point at the bell.

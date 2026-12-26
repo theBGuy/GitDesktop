@@ -100,19 +100,23 @@ const LINKED = "C:/repos/widgets-linked";
 const DIALOG_REFUSAL = [
   "Close the open dialog, then open the link again.",
   {
-    id: "link-notice",
+    id: expect.stringMatching(/^link-notice-/),
     duration: undefined,
     description: undefined,
     action: undefined,
+    onAutoClose: expect.any(Function),
+    onDismiss: expect.any(Function),
   },
 ];
 const UPSTREAM_UNREAD = [
-  "GitDesktop couldn't read acme/widgets through your fork, so pull request #12 wasn't opened. Open the link again to retry.",
+  "GitDesktop couldn't read acme/widgets through your fork, so pull request #12 wasn't opened. Check that you're signed in to GitHub, then open the link again.",
   {
-    id: "link-notice",
+    id: expect.stringMatching(/^link-notice-/),
     duration: 10_000,
     description: undefined,
     action: undefined,
+    onAutoClose: expect.any(Function),
+    onDismiss: expect.any(Function),
   },
 ];
 /** Every command that would change a repository or reach its remote. */
@@ -238,7 +242,7 @@ async function answer(cmd: string, args: Record<string, unknown> = {}) {
     case "git_status":
       return { branch: { name: "feat/a", detached: false }, entries: [] };
     case "link_file":
-      return true;
+      return "file";
     case "git_repo_identity":
       return `${at}/.git`;
     default:
@@ -795,6 +799,207 @@ describe("a landing that waits for the crossfade", () => {
         applied && pr !== null ? "12" : undefined,
       );
       expect(shown()).toStrictEqual(says);
+    },
+  );
+});
+
+describe("a pull request overtaken while it waits for the crossfade", () => {
+  it.each([
+    ["in the repository on screen", WIDGETS],
+    ["in another one", ALPHA],
+  ])("lands nothing, and the newer link does: %s", async (_n, onScreen) => {
+    show(onScreen);
+    await mount();
+    const updates: (() => void)[] = [];
+    Object.defineProperty(document, "startViewTransition", {
+      configurable: true,
+      value: (update: () => void) => {
+        updates.push(update);
+        return {
+          ready: Promise.resolve(),
+          finished: Promise.resolve(),
+          skipTransition: () => undefined,
+        };
+      },
+    });
+    await pressed(link({ pr: 12 }));
+    expect(updates).toHaveLength(1);
+    // Claimed, and still looking for its clone: nothing has moved the epoch.
+    const found = hold(`validate_repo ${WIDGETS}`);
+    const { interactionEpoch } = st();
+    await pressed(link({ pr: 7 }));
+    expect(st().interactionEpoch).toBe(interactionEpoch);
+    act(() => updates[0]());
+    expect(st()).toMatchObject({ repoPath: onScreen, selectedPr: null });
+    expect(applyRepoLens).not.toHaveBeenCalled();
+    expect(spoken()).toEqual([]);
+    await found();
+    act(() => updates[1]());
+    expect(st()).toMatchObject({ repoPath: WIDGETS, selectedPr: { id: "7" } });
+    expect(shown()).toEqual([]);
+  });
+});
+
+it("an overtaken link to the repository on screen brings nothing forward and says nothing", async () => {
+  show(WIDGETS);
+  await mount();
+  act(() => st().openHelp());
+  const updates: (() => void)[] = [];
+  Object.defineProperty(document, "startViewTransition", {
+    configurable: true,
+    value: (update: () => void) => {
+      updates.push(update);
+      return {
+        ready: Promise.resolve(),
+        finished: Promise.resolve(),
+        skipTransition: () => undefined,
+      };
+    },
+  });
+  await pressed();
+  expect(updates).toHaveLength(1);
+  // Claimed, and still looking for its clone: nothing has moved the epoch.
+  const found = hold(`validate_repo ${WIDGETS}`);
+  await pressed();
+  act(() => updates[0]());
+  expect(st().view).toBe("help");
+  expect(spoken()).toEqual([]);
+  await found();
+  act(() => updates[1]());
+  expect(st()).toMatchObject({ view: "repo", repoPath: WIDGETS });
+  expect(spoken()).toEqual([["Opened widgets."]]);
+});
+
+describe("a notice that a link shows late", () => {
+  const OFF = '"Open with GitHub Desktop" links are turned off in GitDesktop.';
+  const [IN_A_DIALOG] = DIALOG_REFUSAL;
+  const FILE = { filepath: "docs/a.md" };
+  const turnedAway = () => pressed({ kind: "linkRefused", reason: "off" });
+  const says = () => shown().map(([text]: unknown[]) => text);
+  const inADialog = () => act(() => void openDialog());
+
+  it("leaves a newer refusal alone: the file of one still being found", async () => {
+    await mount();
+    const found = hold(`validate_repo ${WIDGETS}`);
+    await pressed(link(FILE));
+    await turnedAway();
+    await found();
+    expect(st().repoPath, "it lands all the same").toBe(WIDGETS);
+    expect(says()).toEqual([OFF]);
+  });
+
+  it("leaves a newer refusal alone: the file of one that landed", async () => {
+    await mount();
+    const read = hold(`git_status ${WIDGETS}`);
+    await pressed(link({ ...FILE, branch: "feat/a" }));
+    expect(st().repoPath).toBe(WIDGETS);
+    openDialog();
+    await pressed();
+    expect(says()).toEqual([IN_A_DIALOG]);
+    await read();
+    expect(says()).toEqual([IN_A_DIALOG]);
+  });
+
+  /** What a link waits for, with a dialog that opens meanwhile where one refuses it. */
+  const LATE: {
+    what: string;
+    gate: string;
+    request: LinkRequest;
+    own: unknown;
+    prepare?: () => void;
+    meanwhile: () => void;
+  }[] = [
+    {
+      what: "its refusal by a dialog, while it was looked up",
+      gate: `validate_repo ${WIDGETS}`,
+      request: link(),
+      own: IN_A_DIALOG,
+      meanwhile: inADialog,
+    },
+    {
+      what: "its refusal by a dialog, while its repository warmed up",
+      gate: `warm ${WIDGETS}`,
+      request: link(),
+      own: IN_A_DIALOG,
+      meanwhile: inADialog,
+    },
+    {
+      what: "its question's refusal by a dialog",
+      gate: `git_status ${WIDGETS}`,
+      request: link({ branch: "feat/b" }),
+      own: IN_A_DIALOG,
+      meanwhile: inADialog,
+    },
+    {
+      what: "an upstream it couldn't read",
+      gate: `forge_status ${FORK}`,
+      request: link({ pr: 12 }),
+      own: UPSTREAM_UNREAD[0],
+      prepare: () => {
+        settings.recentRepos = [FORK_ROW];
+        signedIn = false;
+      },
+      meanwhile: () => undefined,
+    },
+  ];
+
+  it.each(LATE)(
+    "leaves a newer refusal alone: $what",
+    async ({ gate, request, prepare, meanwhile }) => {
+      prepare?.();
+      await mount();
+      const answered = hold(gate);
+      await pressed(request);
+      await turnedAway();
+      meanwhile();
+      await answered();
+      expect(says()).toEqual([OFF]);
+    },
+  );
+
+  it.each(LATE)(
+    "comes after an older refusal: $what",
+    async ({ gate, request, own, prepare, meanwhile }) => {
+      prepare?.();
+      await mount();
+      await turnedAway();
+      const answered = hold(gate);
+      await pressed(request);
+      meanwhile();
+      await answered();
+      expect(says()).toEqual([OFF, own]);
+    },
+  );
+
+  it.each([
+    ["a repository", null, true],
+    ["a repository", null, false],
+    ["a pull request", 12, true],
+    ["a pull request", 12, false],
+  ])(
+    "as its switch applies, for %s (%s), only if it is the newest: %s",
+    async (_what, pr, isNewest) => {
+      show(WIDGETS);
+      await mount();
+      const updates: (() => void)[] = [];
+      Object.defineProperty(document, "startViewTransition", {
+        configurable: true,
+        value: (update: () => void) => {
+          updates.push(update);
+          return {
+            ready: Promise.resolve(),
+            finished: Promise.resolve(),
+            skipTransition: () => undefined,
+          };
+        },
+      });
+      if (isNewest) await turnedAway();
+      await pressed(link({ pr }));
+      if (!isNewest) await turnedAway();
+      inADialog();
+      act(() => updates[0]());
+      expect(spoken()).toEqual([]);
+      expect(says()).toEqual(isNewest ? [OFF, IN_A_DIALOG] : [OFF]);
     },
   );
 });

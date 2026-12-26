@@ -112,10 +112,14 @@ function asPendingLaunch(raw: unknown): PendingLaunch | null {
 export const takeLaunchRequest = () =>
   invoke<unknown>("take_launch_request").then(asPendingLaunch);
 
-/** Whether the file a link names is in the checkout; `reveal` also shows it in its
- *  folder. Never opens it. */
+/** What a link's path names in the checkout. `refused`: GitDesktop won't show it, and
+ *  the backend gives no reason. */
+export type LinkedPath = "file" | "folder" | "missing" | "refused";
+
+/** Looks up the path a link names; `reveal` also shows it in its folder. Never opens
+ *  it. */
 export const linkFile = (repoPath: string, filepath: string, reveal: boolean) =>
-  invoke<boolean>("link_file", { repoPath, filepath, reveal });
+  invoke<LinkedPath>("link_file", { repoPath, filepath, reveal });
 
 export const terminalCommandStatus = () =>
   invoke<TerminalCommandStatus>("terminal_command_status");

@@ -2,8 +2,8 @@
 //! start GitDesktop for them, for this user only.
 //!
 //! * **On or off** is a record in the app's data folder, and only while it can be read.
-//! * **Windows**: GitDesktop registers itself beside the other apps that open these links. What
-//!   those apps wrote is never read, changed or removed.
+//! * **Windows**: GitDesktop registers itself beside the other apps that open these links.
+//!   What those apps wrote is never changed or removed.
 //! * **Linux**: GitDesktop becomes the default in the user's `mimeapps.list`, with a desktop
 //!   entry of its own.
 //! * **macOS**: GitDesktop becomes the default app through LaunchServices.
@@ -60,9 +60,13 @@ fn record_dir(
     }
 }
 
-/// Anything but a readable record is off, so a failed read never lets a link in.
 pub(crate) fn is_on(app: &AppHandle) -> bool {
-    record_path(app).is_some_and(|record| can_be_read(&record))
+    is_on_at(record_path(app).as_deref())
+}
+
+/// Anything but a readable record is off, so a failed read never lets a link in.
+fn is_on_at(record: Option<&Path>) -> bool {
+    record.is_some_and(can_be_read)
 }
 
 /// What the file says doesn't matter: a damaged record is still the user's choice.
@@ -531,7 +535,7 @@ fn is_gone(program: &Path) -> bool {
 /// Windows picks between the apps registered for a kind of link. A registered app outranks
 /// the class entry that GitHub Desktop writes at every start, the user's own choice outranks
 /// both, and two registered apps make Windows ask (measured on Windows 10 19041). So
-/// GitDesktop registers itself and leaves the key named after the links alone.
+/// GitDesktop registers itself and leaves another app's key named after the links alone.
 #[cfg(windows)]
 mod platform {
     use super::*;
@@ -543,17 +547,24 @@ mod platform {
         ASSOCSTR_COMMAND, ASSOCSTR_FRIENDLYAPPNAME, ASSOCSTR_PROGID, SHCNE_ASSOCCHANGED,
         SHCNF_FLUSH,
     };
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ};
+    use winreg::enums::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_CREATED_NEW_KEY,
+        REG_SZ,
+    };
     use winreg::types::FromRegValue;
     use winreg::{RegKey, RegValue};
 
     /// The class our links start, and the name of the tree that holds our capabilities. Both
-    /// trees are deleted whole, so this is never a name our installers write.
+    /// trees are deleted whole, so this is never a name our installers write. Windows ignores
+    /// a registered class of 39 characters or more, without an error (measured).
     pub(super) const CLASS: &str = "GitDesktop.GitHubLinks";
     /// Our name among the registered apps, which the user reads in Windows' own windows.
     pub(super) const APP: &str = "GitDesktop";
     pub(super) const SETTINGS_PAGE: &str = "ms-settings:defaultapps?registeredAppUser=GitDesktop";
     pub(super) const REGISTERED_APPS: &str = "RegisteredApplications";
+    /// Our text in the key named after the links, which tells that key from another app's.
+    pub(super) const MARK: &str = "URL:GitHub links (GitDesktop)";
+    pub(super) const URL_PROTOCOL: &str = "URL Protocol";
     const DESCRIPTION: &str = r#"Opens "Open with GitHub Desktop" links in GitDesktop."#;
 
     /// Nothing is ever restored here, so only the file's presence counts.
@@ -581,6 +592,8 @@ mod platform {
     pub(super) struct Shell {
         pub(super) ask: Box<dyn Fn(ASSOCSTR) -> Result<String, HRESULT>>,
         pub(super) tell: Box<dyn Fn()>,
+        /// Whether these links are marked as links for every user of this PC.
+        pub(super) marked_for_all: Box<dyn Fn() -> bool>,
     }
 
     /// Everything a claim works on, passed in so tests use keys and answers of their own.
@@ -621,6 +634,10 @@ mod platform {
         Remove {
             tree: &'a str,
         },
+        /// Makes the key named after the links, unless there is one.
+        Mark,
+        /// Removes that key, unless it holds other keys.
+        Unmark,
     }
 
     /// One text value of our registration.
@@ -777,12 +794,16 @@ mod platform {
             format!(r"Classes\{}", self.class)
         }
 
+        fn scheme_key(&self) -> String {
+            format!(r"Classes\{}", self.scheme)
+        }
+
         pub(super) fn command_key(&self) -> String {
             format!(r"{}\shell\open\command", self.class_tree())
         }
 
         /// Our whole registration in the order it is written. The value that makes Windows
-        /// look at the rest comes last.
+        /// look at the rest comes last. The mark isn't in it: another app may take that over.
         pub(super) fn entries(&self, command: &str) -> Vec<Entry<'_>> {
             let class = self.class_tree();
             let capabilities = format!(r"{}\Capabilities", self.class);
@@ -793,7 +814,7 @@ mod platform {
             };
             vec![
                 entry(&class, "", &self.app),
-                entry(&class, "URL Protocol", ""),
+                entry(&class, URL_PROTOCOL, ""),
                 entry(&self.command_key(), "", command),
                 entry(&capabilities, "ApplicationName", &self.app),
                 entry(&capabilities, "ApplicationDescription", DESCRIPTION),
@@ -810,6 +831,9 @@ mod platform {
         /// back.
         fn register(&self, command: &str) -> AppResult<()> {
             self.unregister()?;
+            if self.lacks_a_mark() {
+                self.change(Change::Mark)?;
+            }
             for Entry { key, name, text } in &self.entries(command) {
                 self.change(Change::Set { key, name, text })?;
             }
@@ -830,7 +854,39 @@ mod platform {
             self.change(Change::Remove { tree: &self.class })?;
             self.change(Change::Remove {
                 tree: &self.class_tree(),
-            })
+            })?;
+            if self.has_our_mark() {
+                self.change(Change::Unmark)?;
+            }
+            Ok(())
+        }
+
+        /// Windows follows no registered app for a kind of link it doesn't know, and a key of
+        /// that name with an empty `URL Protocol` is enough (measured on Windows 10 19041,
+        /// 11 26200, Server 2022 and 2025). A key that is there or can't be read is another app's.
+        fn lacks_a_mark(&self) -> bool {
+            let key = RegKey::predef(HKEY_CURRENT_USER)
+                .open_subkey_with_flags(self.at(&self.scheme_key()), KEY_QUERY_VALUE);
+            let none = key.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            let marked_for_all = |shell: &Shell| (shell.marked_for_all)();
+            none && !self.shell.as_ref().is_some_and(marked_for_all)
+        }
+
+        /// Whether the key named after the links is exactly what [`Change::Mark`] makes. With
+        /// anything more or less in it, or unreadable, it is another app's.
+        fn has_our_mark(&self) -> bool {
+            let key = self.scheme_key();
+            let holds = |name: &str, want: &str| {
+                self.text(&key, name)
+                    .is_ok_and(|text| text.as_deref() == Some(want))
+            };
+            let nothing_else = || {
+                RegKey::predef(HKEY_CURRENT_USER)
+                    .open_subkey_with_flags(self.at(&key), KEY_QUERY_VALUE)
+                    .and_then(|key| key.query_info())
+                    .is_ok_and(|info| (info.sub_keys, info.values) == (0, 2))
+            };
+            holds("", MARK) && holds(URL_PROTOCOL, "") && nothing_else()
         }
 
         /// The program our registration starts, while every part of it reads back.
@@ -908,6 +964,22 @@ mod platform {
                     .open_subkey_with_flags(self.at(key), KEY_SET_VALUE)
                     .and_then(|key| key.delete_value(name)),
                 Change::Remove { tree } => user.delete_subkey_all(self.at(tree)),
+                Change::Mark => {
+                    let key = self.at(&self.scheme_key());
+                    user.create_subkey_with_flags(&key, KEY_SET_VALUE)
+                        .and_then(|(made, how)| {
+                            if how != REG_CREATED_NEW_KEY {
+                                return Ok(());
+                            }
+                            made.set_value(URL_PROTOCOL, &"")
+                                .and_then(|()| made.set_value("", &MARK))
+                                .inspect_err(|_| {
+                                    let _ = user.delete_subkey(&key);
+                                })
+                        })
+                }
+                // Not the whole tree: another app may be writing its own right now.
+                Change::Unmark => user.delete_subkey(self.at(&self.scheme_key())),
             };
             match changed {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(change_failed(&e)),
@@ -1004,8 +1076,15 @@ mod platform {
 
     pub(super) fn real_shell(scheme: &str) -> Shell {
         let scheme = scheme.to_owned();
+        let for_all = format!(r"Software\Classes\{scheme}");
         Shell {
             ask: Box::new(move |what| ask_shell(&scheme, what, 1024)),
+            marked_for_all: Box::new(move || {
+                let mark = RegKey::predef(HKEY_LOCAL_MACHINE)
+                    .open_subkey_with_flags(&for_all, KEY_QUERY_VALUE)
+                    .and_then(|key| key.get_raw_value(URL_PROTOCOL));
+                !mark.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            }),
             tell: Box::new(|| {
                 // SAFETY: this event takes no items, so both pointers may be null.
                 unsafe {
@@ -2227,6 +2306,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn links_are_on_only_with_a_record_that_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join(RECORD_FILE);
+        assert!(!is_on_at(None), "no folder for it");
+        assert!(!is_on_at(Some(&record)), "missing");
+        std::fs::create_dir(&record).unwrap();
+        assert!(!is_on_at(Some(&record)), "a folder");
+        std::fs::remove_dir(&record).unwrap();
+        std::fs::write(&record, "").unwrap();
+        assert!(is_on_at(Some(&record)), "a file");
+    }
+
+    /// The switch itself needs a live app.
+    #[test]
+    fn the_switch_asks_the_record_where_it_belongs() {
+        let scan = Scan::of_fn("github_links.rs", include_str!("github_links.rs"), "is_on");
+        let check = |scan: &Scan| {
+            let stmts = scan.stmts();
+            let asks = stmts
+                .first()
+                .is_some_and(|only| only.is("is_on_at(record_path(app).as_deref())"));
+            first_failing(&[(stmts.len() == 1 && asks, "asks the record")])
+        };
+        assert_eq!(check(&scan), Ok(()));
+        let at = scan.stmts().expect_one().at();
+        for body in [
+            "record_path(app).is_some()",
+            "is_on_at(record_path(app).as_deref()) || cfg!(debug_assertions)",
+            "is_on_at(Some(Path::new(RECORD_FILE)))",
+        ] {
+            let mutant = spliced(&open_text(&scan), at.clone(), body);
+            flips(&check, &scan, &mutant, body, "asks the record");
+        }
+    }
+
     fn message(error: AppError) -> String {
         match error {
             AppError::Command(message) => message,
@@ -2663,8 +2778,11 @@ mod tests {
         let asks = format!("!insertmacro CheckIfAppIsRunning {app} \"${{PRODUCTNAME}}\"");
         let start = format!("ExecWait '{app} {word}'");
         let lines = hook_lines(text, "NSIS_HOOK_PREUNINSTALL");
+        // The hook is shared: past our five lines only another feature's own macro may follow.
+        let is_macro = |line: &&str| line.starts_with("!insertmacro ");
+        let ours_first = lines.get(5..).is_some_and(|rest| rest.iter().all(is_macro));
         first_failing(&[
-            (lines.len() == 5, "before the app is deleted"),
+            (ours_first, "before the app is deleted"),
             (
                 lines.get(2) == Some(&asks.as_str()),
                 "asks about a running app first",
@@ -2741,6 +2859,12 @@ mod tests {
                 "not for an update",
             ),
             (
+                hook,
+                "${EndIf}\n",
+                "${EndIf}\n  Abort\n",
+                "before the app is deleted",
+            ),
+            (
                 fragment,
                 "--give-back-links",
                 "--give-back",
@@ -2772,6 +2896,12 @@ mod tests {
                 "{to}"
             );
         }
+
+        let shared = "${EndIf}\n  !insertmacro ANOTHER_FEATURE\n";
+        assert_eq!(
+            setup_hook(&hook.0.replacen("${EndIf}\n", shared, 1)),
+            Ok(())
+        );
 
         let mut swapped: Vec<&str> = hook.0.lines().collect();
         let asks = |line: &&str| line.contains("CheckIfAppIsRunning");
@@ -3026,8 +3156,8 @@ mod tests {
 mod windows_tests {
     use super::platform::{
         ask_shell, command_for, own_program, program_file, real_shell, root, who, Change, Shell,
-        APP, CANT_HOLD, CLASS, HAS_PERCENT, NAME_IN_USE, NOT_KEPT, NOT_TAKEN, NO_ASSOCIATION,
-        RECORD, REGISTERED_APPS, SETTINGS_PAGE, UNDECIDED,
+        APP, CANT_HOLD, CLASS, HAS_PERCENT, MARK, NAME_IN_USE, NOT_KEPT, NOT_TAKEN, NO_ASSOCIATION,
+        RECORD, REGISTERED_APPS, SETTINGS_PAGE, UNDECIDED, URL_PROTOCOL,
     };
     use super::*;
     use crate::launch_args::LINK_SCHEME;
@@ -3236,16 +3366,23 @@ mod windows_tests {
             let through_doors: usize = doors.iter().map(|door| writes(door, name)).sum();
             assert_eq!(writes(&production, name), through_doors, "{name}");
         }
-        for name in [
-            "set_value",
-            "delete_value",
-            "delete_subkey_all",
-            "atomic_write",
-            "remove_record",
+        for (name, times) in [
+            ("set_value", 3),
+            ("delete_value", 1),
+            ("delete_subkey", 2),
+            ("delete_subkey_all", 1),
+            ("atomic_write", 1),
+            ("remove_record", 1),
         ] {
-            assert_eq!(writes(&door, name), 1, "{name}");
+            assert_eq!(writes(&door, name), times, "{name}");
         }
         assert!(production.idents("windows_sys::Win32::System").is_empty());
+        // The whole PC's keys are only read, and only where the shell is asked too.
+        let machine = |scan: &Scan| scan.paths("HKEY_LOCAL_MACHINE").len();
+        let shell = Scan::of_fn("github_links.rs", &source, "real_shell");
+        assert_eq!((machine(&production), machine(&shell)), (1, 1));
+        let opens = shell.methods("open_subkey_with_flags").expect_one();
+        assert!(opens.args_are(&["&for_all", "KEY_QUERY_VALUE"]));
     }
 
     /// What becomes of a write.
@@ -3285,6 +3422,8 @@ mod windows_tests {
                 Change::Set { key, name, .. } => format!("set {key} [{name}]"),
                 Change::Unset { key, name } => format!("unset {key} [{name}]"),
                 Change::Remove { tree } => format!("remove {tree}"),
+                Change::Mark => "mark".to_owned(),
+                Change::Unmark => "unmark".to_owned(),
             };
             let at = self.seen.borrow().len();
             let fate = (self.fate)(at, &text);
@@ -3420,6 +3559,7 @@ mod windows_tests {
                     answer
                 }),
                 tell: Box::new(move || told.set(told.get() + 1)),
+                marked_for_all: Box::new(|| false),
             }
         };
         let setup = Setup {
@@ -3492,6 +3632,7 @@ mod windows_tests {
             self.dump(CLASS).is_empty()
                 && self.dump(&format!(r"Classes\{CLASS}")).is_empty()
                 && !self.registered_apps().iter().any(|value| value.1 == APP)
+                && self.somebody_elses_entry() != mark()
         }
 
         fn command(&self) -> String {
@@ -3538,6 +3679,20 @@ mod windows_tests {
 
     /// A key below the dumped one, a value's name, its type and its bytes.
     type Value = (String, String, u32, Vec<u8>);
+
+    /// The key named after the links as we make it.
+    fn mark() -> Vec<Value> {
+        let text = |name: &str, text: &str| {
+            let bytes = text.to_reg_value().bytes.into_owned();
+            (String::new(), name.to_owned(), REG_SZ as u32, bytes)
+        };
+        let key = (String::new(), String::new(), u32::MAX, Vec::new());
+        vec![
+            key,
+            text("URL Protocol", ""),
+            text("", "URL:GitHub links (GitDesktop)"),
+        ]
+    }
 
     fn dump(path: &str) -> Vec<Value> {
         fn walk(key: &RegKey, at: &str, into: &mut Vec<Value>) {
@@ -3596,6 +3751,7 @@ mod windows_tests {
                 "unset RegisteredApplications [GitDesktop]",
                 r"remove GitDesktop.GitHubLinks",
                 r"remove Classes\GitDesktop.GitHubLinks",
+                "mark",
                 r"set Classes\GitDesktop.GitHubLinks []",
                 r"set Classes\GitDesktop.GitHubLinks [URL Protocol]",
                 r"set Classes\GitDesktop.GitHubLinks\shell\open\command []",
@@ -3645,6 +3801,189 @@ mod windows_tests {
             all.iter().filter(|value| value.2 != u32::MAX).count()
         };
         assert_eq!((values(class), values("GitDesktop.GitHubLinks")), (3, 3));
+        assert_eq!(place.somebody_elses_entry(), mark());
+    }
+
+    #[test]
+    fn our_class_name_is_below_the_length_windows_ignores() {
+        assert!(CLASS.len() < 39, "{CLASS}");
+    }
+
+    /// What can be in the key named after the links, whether it is exactly our mark, and how
+    /// it got there.
+    type Situation = (&'static str, bool, fn(&Place, &str));
+
+    const SITUATIONS: [Situation; 10] = [
+        ("another app's, with a command", false, |place, key| {
+            place.put_text(key, "", "URL:x-github-client");
+            place.put_text(key, URL_PROTOCOL, "");
+            place.put_text(&format!(r"{key}\shell\open\command"), "", "other.exe");
+        }),
+        ("another app's, without a command", false, |place, key| {
+            place.put_text(key, "", "URL:x-github-client");
+            place.put_text(key, URL_PROTOCOL, "");
+        }),
+        ("an empty key", false, |place, key| {
+            place.key(key);
+        }),
+        ("ours", true, put_mark),
+        ("ours, filled in by another app", false, |place, key| {
+            put_mark(place, key);
+            place.put_text(key, "", "URL:x-github-client");
+            place.put_text(&format!(r"{key}\shell\open\command"), "", "other.exe");
+        }),
+        ("ours with one more value", false, |place, key| {
+            put_mark(place, key);
+            place.put_text(key, "More", "");
+        }),
+        ("ours with a key in it", false, |place, key| {
+            put_mark(place, key);
+            place.key(&format!(r"{key}\shell"));
+        }),
+        ("our text alone", false, |place, key| {
+            place.put_text(key, "", MARK);
+        }),
+        ("our text with a filled value", false, |place, key| {
+            put_mark(place, key);
+            place.put_text(key, URL_PROTOCOL, "x");
+        }),
+        ("ours in another type", false, |place, key| {
+            put_mark(place, key);
+            let bytes = MARK.to_reg_value().bytes.into_owned();
+            place.put(key, "", REG_EXPAND_SZ, bytes);
+        }),
+    ];
+
+    fn put_mark(place: &Place, key: &str) {
+        place.put_text(key, URL_PROTOCOL, "");
+        place.put_text(key, "", MARK);
+    }
+
+    impl Place {
+        /// The writes to the key named after the links since the last question.
+        fn marks(&self) -> Vec<String> {
+            let mut seen = self.setup.watch.seen.take();
+            seen.retain(|write| write.contains("mark") || write.contains(r"Classes\x-github"));
+            seen
+        }
+    }
+
+    #[test]
+    fn turning_on_marks_the_links_only_where_there_is_no_key() {
+        let place = place();
+        place.follows_us();
+        place.setup.turn_on().unwrap();
+        assert_eq!(place.marks(), ["mark"]);
+        assert_eq!(place.somebody_elses_entry(), mark());
+
+        for (what, ours, put) in SITUATIONS {
+            let place = self::place();
+            put(&place, &format!(r"Classes\{LINK_SCHEME}"));
+            let before = place.somebody_elses_entry();
+            place.follows_us();
+            place.setup.turn_on().unwrap();
+            let writes: &[&str] = if ours { &["unmark", "mark"] } else { &[] };
+            assert_eq!(place.marks(), writes, "{what}");
+            assert_eq!(place.somebody_elses_entry(), before, "{what}");
+            assert!(place.setup.is_registered().unwrap(), "{what}");
+        }
+    }
+
+    #[test]
+    fn turning_off_and_giving_back_remove_exactly_our_mark() {
+        type Ends = fn(&Setup);
+        let off: Ends = |setup| drop(turn_off(setup).unwrap());
+        for (end, ends) in [("off", off), ("back", Setup::give_back)] {
+            for (what, ours, put) in SITUATIONS {
+                let place = place().turned_on();
+                let key = format!(r"Classes\{LINK_SCHEME}");
+                place.key(&key).delete_subkey_all("").unwrap();
+                put(&place, &key);
+                let before = place.somebody_elses_entry();
+                ends(&place.setup);
+                let writes: &[&str] = if ours { &["unmark"] } else { &[] };
+                assert_eq!(place.marks(), writes, "{end}: {what}");
+                let left = if ours { Vec::new() } else { before };
+                assert_eq!(place.somebody_elses_entry(), left, "{end}: {what}");
+                assert!(place.has_no_keys_of_ours(), "{end}: {what}");
+            }
+            let place = place().turned_on();
+            let key = format!(r"Classes\{LINK_SCHEME}");
+            place.key("Classes").delete_subkey(LINK_SCHEME).unwrap();
+            ends(&place.setup);
+            assert!(place.marks().is_empty(), "{end}: no key");
+            assert!(place.dump(&key).is_empty(), "{end}: no key");
+        }
+    }
+
+    /// An uninstaller of another app can take the key along; the next press makes it again.
+    #[test]
+    fn a_mark_that_went_doesnt_unmake_the_registration() {
+        let place = place().turned_on();
+        place.key("Classes").delete_subkey(LINK_SCHEME).unwrap();
+        assert!(place.setup.is_registered().unwrap());
+        place.answer([Answers::nobody()]);
+        assert_eq!(
+            status(&place.setup).unwrap(),
+            GithubLinksStatus::unclaimed()
+        );
+        place.setup.refresh();
+        assert!(place.somebody_elses_entry().is_empty(), "only on a press");
+        place.follows_us();
+        place.setup.turn_on().unwrap();
+        assert_eq!(place.somebody_elses_entry(), mark());
+    }
+
+    #[test]
+    fn links_marked_for_the_whole_pc_get_no_mark_of_ours() {
+        let mut place = place();
+        place.follows_us();
+        place.setup.shell.as_mut().unwrap().marked_for_all = Box::new(|| true);
+        place.setup.turn_on().unwrap();
+        assert!(place.marks().is_empty());
+        assert!(place.somebody_elses_entry().is_empty());
+        // Of a user's own key the whole PC's is never asked.
+        let mut place = self::place().with_somebody_elses_entry();
+        place.follows_us();
+        place.setup.shell.as_mut().unwrap().marked_for_all = Box::new(|| panic!("asked"));
+        place.setup.turn_on().unwrap();
+        // A stand-in place has no shell to ask.
+        let mut place = self::place();
+        place.setup.shell = None;
+        place.setup.turn_on().unwrap();
+        assert_eq!(place.somebody_elses_entry(), mark());
+    }
+
+    /// Another app writes between our look at the key and our own write.
+    #[test]
+    fn an_entry_that_comes_at_the_last_moment_stays() {
+        let theirs = |place: &Place, on: &'static str, key: &'static str| {
+            let path = format!(r"{}\Classes\{LINK_SCHEME}{key}", place.setup.root);
+            move |_: usize, text: &str| {
+                if text == on {
+                    let user = RegKey::predef(HKEY_CURRENT_USER);
+                    let (key, _) = user.create_subkey(&path).unwrap();
+                    key.set_value("", &"theirs").unwrap();
+                }
+                Fate::Done
+            }
+        };
+        let mut place = place();
+        place.follows_us();
+        let write = theirs(&place, "mark", "");
+        place.fate(write);
+        place.setup.turn_on().unwrap();
+        let entry = place.somebody_elses_entry();
+        assert_eq!(entry.len(), 2, "the key and their text: {entry:?}");
+
+        let mut place = self::place().turned_on();
+        let write = theirs(&place, "unmark", r"\shell\open\command");
+        place.fate(write);
+        assert_eq!(message(turn_off(&place.setup).unwrap_err()), REFUSED);
+        assert!(place.somebody_elses_entry().len() > mark().len());
+        turn_off(&place.setup).unwrap();
+        assert!(place.somebody_elses_entry().len() > mark().len());
+        assert_eq!(place.record(), None);
     }
 
     #[test]
@@ -3748,7 +4087,7 @@ mod windows_tests {
     }
 
     /// The writes of a press that works, the record's own aside.
-    const WRITES: std::ops::Range<usize> = 1..11;
+    const WRITES: std::ops::Range<usize> = 1..12;
 
     #[test]
     fn a_failed_write_takes_back_what_the_press_did() {
@@ -3769,17 +4108,19 @@ mod windows_tests {
 
     #[test]
     fn a_failed_write_keeps_an_earlier_record_as_it_is() {
-        for at in WRITES {
+        // As long as a first press: no record is written, and our own mark goes first.
+        for at in 0..WRITES.end {
             let mut place = place().turned_on();
             place.write_record("damaged");
-            // An earlier record isn't written again, so the list is one shorter.
-            place.fate(move |now, _| {
-                if now + 1 == at {
-                    Fate::Refused
-                } else {
-                    Fate::Done
-                }
-            });
+            place.fate(
+                move |now, _| {
+                    if now == at {
+                        Fate::Refused
+                    } else {
+                        Fate::Done
+                    }
+                },
+            );
             assert_eq!(message(place.setup.turn_on().unwrap_err()), REFUSED);
             assert!(place.has_no_keys_of_ours(), "{at}");
             assert_eq!(place.record().as_deref(), Some("damaged"), "{at}");
@@ -3788,8 +4129,9 @@ mod windows_tests {
 
     #[test]
     fn a_write_windows_didnt_keep_is_an_error_and_undone() {
-        // Those of the registration itself; there was nothing to remove before it.
-        for at in WRITES.start + 3..WRITES.end {
+        // Those of the registration itself; there was nothing to remove before it, and only
+        // the shell can miss the mark.
+        for at in WRITES.start + 4..WRITES.end {
             let mut place = place();
             place.follows_us();
             place.fate(move |now, _| if now == at { Fate::Lost } else { Fate::Done });
@@ -3983,6 +4325,7 @@ mod windows_tests {
                 "unset RegisteredApplications [GitDesktop]",
                 r"remove GitDesktop.GitHubLinks",
                 r"remove Classes\GitDesktop.GitHubLinks",
+                "unmark",
                 "remove record",
             ]
         );
@@ -4014,7 +4357,7 @@ mod windows_tests {
 
     #[test]
     fn a_turn_off_that_stops_halfway_stays_on_and_finishes_on_the_next_press() {
-        for at in 0..3 {
+        for at in 0..4 {
             let mut place = place().turned_on();
             place.fate(move |now, _| if now == at { Fate::Refused } else { Fate::Done });
             assert_eq!(message(turn_off(&place.setup).unwrap_err()), REFUSED);
@@ -4223,7 +4566,7 @@ mod windows_tests {
 
     #[test]
     fn an_uninstall_that_windows_refuses_ends_all_the_same() {
-        for at in 0..3 {
+        for at in 0..4 {
             let mut place = place().turned_on();
             place.fate(move |now, _| if now == at { Fate::Refused } else { Fate::Done });
             place.setup.give_back();
@@ -4425,6 +4768,8 @@ mod windows_tests {
                 assert_eq!(http(what, 1), http(what, 4096), "a short buffer grows");
             }
             let nobody = format!("x-gitdesktop-test-{}", uuid::Uuid::new_v4().simple());
+            assert!((real_shell("http").marked_for_all)());
+            assert!(!(real_shell(&nobody).marked_for_all)());
             (
                 who(CLASS, |what| http(what, 1024)),
                 who(CLASS, |what| ask_shell(&nobody, what, 1024)),
@@ -4446,9 +4791,13 @@ mod windows_tests {
         fn new() -> Self {
             assert!(on_github(), "never on a person's PC");
             let folder = tempfile::tempdir().unwrap();
-            let name = || format!("GitDesktopTest.{}", uuid::Uuid::new_v4().simple());
-            let scheme = format!("x-gitdesktop-test-{}", uuid::Uuid::new_v4().simple());
-            let (class, second) = (name(), name());
+            // Windows ignores a registered class of 39 characters or more, without an error.
+            let invented = |start: &str| {
+                let name = format!("{start}{}", uuid::Uuid::new_v4().simple());
+                name[..30].to_owned()
+            };
+            let scheme = invented("x-gitdesktop-test-");
+            let (class, second) = (invented("GitDesktopTest."), invented("GitDesktopTest."));
             let program = folder.path().join("gitdesktop.exe");
             for file in ["gitdesktop.exe", "first.exe", "second.exe"] {
                 std::fs::write(folder.path().join(file), "app").unwrap();
@@ -4493,6 +4842,35 @@ mod windows_tests {
 
         fn first_apps_entry(&self) -> Vec<Value> {
             dump(&format!(r"Software\Classes\{}", self.setup.scheme))
+        }
+
+        /// Another app writes its own entry for the links, and what is there then.
+        fn add_first(&self) -> Vec<Value> {
+            let class = format!(r"Classes\{}", self.setup.scheme);
+            self.set(&class, "", "URL:test");
+            self.set(&class, "URL Protocol", "");
+            let command = self.command_of("first.exe");
+            self.set(&format!(r"{class}\shell\open\command"), "", &command);
+            self.tell();
+            self.first_apps_entry()
+        }
+
+        fn turn_on(&self, start: &str) {
+            let turned_on = self.setup.turn_on();
+            let is_on = |status: &GithubLinksStatus| {
+                status.state == LinksState::On && status.warning.is_none()
+            };
+            assert!(
+                turned_on.as_ref().is_ok_and(is_on),
+                "{start}: {turned_on:?}, {}",
+                self.raw()
+            );
+            self.expect(start, |now| matches!(now, Opens::Us { .. }));
+        }
+
+        fn turn_off(&self, start: &str) {
+            let off = turn_off(&self.setup);
+            assert!(off.is_ok(), "{start}: {off:?}, {}", self.raw());
         }
 
         fn add_second(&self) {
@@ -4553,43 +4931,63 @@ mod windows_tests {
         }
     }
 
-    /// The only proof that Windows follows what turning on writes. It writes to the user's
-    /// real keys, so it runs on GitHub's own runner alone.
-    #[test]
-    fn windows_itself_follows_a_registration_and_gives_the_links_back() {
+    /// Whether a test that writes to the user's real keys may run: on GitHub's own runner
+    /// alone.
+    fn may_ask_windows_itself() -> bool {
         match this_runner() {
-            Runner::GitHubs => {}
+            Runner::GitHubs => true,
             Runner::Absent => {
                 println!("skipped: only GitHub's own runner may write to the real registry");
-                return;
+                false
             }
             // Skipped here, the only proof could go missing unseen.
             Runner::Unknown => panic!("GITHUB_ACTIONS is set, but GitHub doesn't host this runner"),
+        }
+    }
+
+    /// Without another app's entry Windows doesn't know the kind of link at all.
+    #[test]
+    fn windows_itself_follows_a_registration_where_no_other_app_has_the_links() {
+        if !may_ask_windows_itself() {
+            return;
+        }
+        let place = OnGithub::new();
+        let is_nobody = |now: &Opens| *now == Opens::Nobody;
+        place.expect("somebody has an invented kind of link", is_nobody);
+        place.turn_on("our registration alone isn't followed");
+        assert_eq!(place.first_apps_entry(), mark());
+        place.turn_off("turning off with nobody else");
+        place.expect("somebody has the links after us", is_nobody);
+        assert!(place.first_apps_entry().is_empty(), "our mark is left");
+
+        place.turn_on("our registration isn't followed the second time");
+        let theirs = place.add_first();
+        assert_eq!(theirs.iter().filter(|value| value.2 != u32::MAX).count(), 3);
+        place.expect("an app that comes later takes the links", |now| {
+            matches!(now, Opens::Us { .. })
+        });
+        place.turn_off("turning off with an app that came later");
+        place.expect("the app that came later didn't get the links", |now| {
+            matches!(now, Opens::Other { .. }) && place.has_first_app()
+        });
+        assert_eq!(place.first_apps_entry(), theirs, "their entry changed");
+    }
+
+    /// The only proof that Windows follows what turning on writes, and gives the links back.
+    #[test]
+    fn windows_itself_follows_a_registration_and_gives_the_links_back() {
+        if !may_ask_windows_itself() {
+            return;
         }
         let place = OnGithub::new();
         let setup = &place.setup;
         let is_us = |now: &Opens| matches!(now, Opens::Us { .. });
         let is_first = |now: &Opens| matches!(now, Opens::Other { .. }) && place.has_first_app();
 
-        let class = format!(r"Classes\{}", setup.scheme);
-        place.set(&class, "", "URL:test");
-        place.set(&class, "URL Protocol", "");
-        let command = place.command_of("first.exe");
-        place.set(&format!(r"{class}\shell\open\command"), "", &command);
-        place.tell();
+        let theirs = place.add_first();
         place.expect("a class entry alone isn't followed", is_first);
-        let theirs = place.first_apps_entry();
 
-        let start = "our registration doesn't outrank a class entry";
-        let turned_on = setup.turn_on();
-        assert!(
-            turned_on
-                .as_ref()
-                .is_ok_and(|status| status.state == LinksState::On && status.warning.is_none()),
-            "{start}: {turned_on:?}, {}",
-            place.raw()
-        );
-        place.expect(start, is_us);
+        place.turn_on("our registration doesn't outrank a class entry");
         let same = |when: &str| {
             let raw = place.raw();
             assert_eq!(
@@ -4614,9 +5012,8 @@ mod windows_tests {
         place.remove(&place.second);
         place.expect("the links didn't come back to us", is_us);
 
-        let off = turn_off(setup);
         let start = "removing ours didn't give the links back";
-        assert!(off.is_ok(), "{start}: {off:?}, {}", place.raw());
+        place.turn_off(start);
         place.expect(start, is_first);
         same("when we turned off");
     }

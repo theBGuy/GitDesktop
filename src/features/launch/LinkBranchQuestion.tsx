@@ -61,7 +61,7 @@ import { cn } from "@/lib/utils";
 import { isStrayOutsidePress, useEarlyPress } from "./early-press";
 import { leaveTextField, selectedSidebarTab } from "./link-focus";
 import { showLinkedFile } from "./link-follow-up";
-import { showLinkDialogRefusal } from "./link-notices";
+import { showLinkDialogRefusal, takeTurn } from "./link-notices";
 import {
   checkedOut,
   isWriting,
@@ -248,13 +248,15 @@ function Asked({
   async function openHolder({ path, isMain }: UserWorktree) {
     // Ended first: this switch is the question's own, not one that cancels it.
     end(question);
+    // The switch applies later, and a newer link can begin to land before it does.
+    const isNewest = takeTurn();
     await openWorktree(path, undefined, {
       onApplied: () => {
         toast.success(rowCheckoutCopy(isMain).opened(path));
         // The question hands focus back as it closes, maybe to a text field.
         void waitClosed().then(leaveTextField);
         const opened = useUiStore.getState().repoPath;
-        if (filepath !== null && opened !== null)
+        if (filepath !== null && opened !== null && isNewest())
           void showLinkedFile(opened, filepath);
       },
     });

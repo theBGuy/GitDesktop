@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { toast } from "sonner";
-import type { LinkRefused } from "@/lib/git/api";
+import { PathText } from "@/components/path-text";
+import type { LinkedPath, LinkRefused } from "@/lib/git/api";
 import { useUiStore } from "@/lib/stores/ui";
 import type { LinkBlock } from "./link-question";
 
@@ -8,37 +9,82 @@ import type { LinkBlock } from "./link-question";
 // plain notice: nothing in it is the user's mistake. A path is that page's text, so it
 // stands in the description alone: inside a sentence it could go on as the app's own words.
 
-/** One id for all of them: a page that sends several links leaves one notice. */
-const NOTICE_ID = "link-notice";
 const NOTICE_MS = 10_000;
+/** The id of the toast on screen, which the next notice takes over, so a page that sends
+ *  several links leaves one notice. Null once that toast begins to close: sonner draws it
+ *  for 200 ms more, and what came under its id would leave with it. The next one then
+ *  stands beside it for as long. */
+let live: string | null = null;
+let toasts = 0;
 
 interface NoticeAction {
   label: string;
   onClick: (event: { preventDefault: () => void }) => void;
 }
 
+/** Shows a notice, on the turn of the one it replaces when that is given: what took a turn
+ *  since then still speaks after it. */
+export type NextNotice = (turn?: number) => void;
+
+/** One count for the notices and for what may end in one later, a link's landing or a file
+ *  lookup: the newest of them all has the last word. */
+let turns = 0;
+/** The turn of the last notice shown. */
 let shown = 0;
+
+/** Takes the turn of a landing or a file lookup as it begins, which leaves the notice on
+ *  screen alone. Returns whether nothing has taken one since: only then may it show one. */
+export function takeTurn(): () => boolean {
+  const mine = ++turns;
+  return () => mine === turns;
+}
 
 /** sonner merges a repeated id into the toast on screen, so every option is always passed:
  *  left out, the path or the button of the notice before would stay under this text.
- *  Returns what takes this notice down, unless a later one replaced it. */
+ *  Returns what ends this notice, by the one given, which gets its turn, or by taking it
+ *  down, unless a later one replaced it. */
 function showNotice(
   text: string,
   {
     description,
     action,
     brief = false,
-  }: { description?: ReactNode; action?: NoticeAction; brief?: boolean } = {},
-): () => void {
-  const mine = ++shown;
+    turn = ++turns,
+  }: {
+    description?: ReactNode;
+    action?: NoticeAction;
+    brief?: boolean;
+    turn?: number;
+  } = {},
+): (next: NextNotice | null) => void {
+  shown = turn;
+  live ??= `link-notice-${++toasts}`;
+  const id = live;
+  // Can be told late, when a newer toast is the live one.
+  const retire = () => {
+    if (live === id) live = null;
+  };
   toast.info(text, {
-    id: NOTICE_ID,
+    id,
     duration: brief ? undefined : NOTICE_MS,
     description,
-    action,
+    action: action && {
+      label: action.label,
+      onClick: (event) => {
+        action.onClick(event);
+        // sonner then closes the toast, and calls neither function below.
+        if (!event.defaultPrevented) retire();
+      },
+    },
+    onAutoClose: retire,
+    onDismiss: retire,
   });
-  return () => {
-    if (mine === shown) toast.dismiss(NOTICE_ID);
+  return (next) => {
+    if (turn !== shown) return;
+    if (next === null) {
+      toast.dismiss(id);
+      retire();
+    } else next(turn);
   };
 }
 
@@ -85,31 +131,26 @@ export function showLinkBlock(block: LinkBlock): void {
   BLOCKED[block]();
 }
 
-const PATH_LIMIT = 160;
-const PATH_HEAD = 60;
-const PATH_TAIL = 90;
+// Positioned, since the toast's scrolling text isn't: it holds the path's hidden copy.
+const linkedPath = (filepath: string) => (
+  <PathText path={filepath} className="relative font-mono text-xs" />
+);
 
-/** `filepath` short enough to show whole: a toast scrolls its text, with nothing to show
- *  that there is more. */
-function shownPath(filepath: string): ReactNode {
-  // Code points: a cut by UTF-16 length could halve a character.
-  const chars = Array.from(filepath);
-  const text =
-    chars.length > PATH_LIMIT
-      ? `${chars.slice(0, PATH_HEAD).join("")}…${chars.slice(-PATH_TAIL).join("")}`
-      : filepath;
-  return <span className="block font-mono text-xs">{text}</span>;
-}
+const THERE: Record<Extract<LinkedPath, "file" | "folder">, string> = {
+  file: "The link points to this file:",
+  folder: "The link points to this folder:",
+};
 
-/** Points to the file a link names. `reveal` shows it in its folder and never rejects; it
- *  may answer with another notice. */
+/** Points to the file or folder a link names. `reveal` shows it in its folder and never
+ *  rejects; it answers the notice to put in this one's place, or null. */
 export function showLinkFileThere(
+  kind: keyof typeof THERE,
   filepath: string,
-  reveal: () => Promise<void>,
+  reveal: () => Promise<NextNotice | null>,
 ): void {
   let isPressed = false;
-  const close = showNotice("The link points to this file:", {
-    description: shownPath(filepath),
+  const end = showNotice(THERE[kind], {
+    description: linkedPath(filepath),
     action: {
       label: "Show in folder",
       onClick: (event) => {
@@ -118,7 +159,7 @@ export function showLinkFileThere(
         event.preventDefault();
         if (isPressed) return;
         isPressed = true;
-        void reveal().then(close);
+        void reveal().then(end);
       },
     },
   });
@@ -130,10 +171,24 @@ export function showLinkFileMissing(
   filepath: string,
   detached: boolean,
   away: string,
+  turn?: number,
 ): void {
   const place = detached ? "commit" : "branch";
   showNotice(`This file isn't in the ${place} you have checked out${away}:`, {
-    description: shownPath(filepath),
+    description: linkedPath(filepath),
+    turn,
+  });
+}
+
+/** Says that GitDesktop won't show the path a link names. `away` as for a missing one. */
+export function showLinkFileRefused(
+  filepath: string,
+  away: string,
+  turn?: number,
+): void {
+  showNotice(`GitDesktop can't show this file${away}:`, {
+    description: linkedPath(filepath),
+    turn,
   });
 }
 
@@ -141,6 +196,6 @@ export function showLinkFileMissing(
  *  couldn't be used, where the number would name the fork's own pull request. */
 export function showLinkUpstreamUnread(repository: string, pr: number): void {
   showNotice(
-    `GitDesktop couldn't read ${repository} through your fork, so pull request #${pr} wasn't opened. Open the link again to retry.`,
+    `GitDesktop couldn't read ${repository} through your fork, so pull request #${pr} wasn't opened. Check that you're signed in to GitHub, then open the link again.`,
   );
 }

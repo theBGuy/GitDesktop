@@ -20,7 +20,7 @@ import { useLinkQuestion } from "@/features/launch/link-question";
 import { useLaunchRequests } from "@/features/launch/useLaunchRequests";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import { announceApp } from "@/lib/app-announce";
-import type { LinkRequest } from "@/lib/git/api";
+import type { LaunchRequest, LinkedPath, LinkRequest } from "@/lib/git/api";
 import { branchesOptions } from "@/lib/git/queries";
 import type { RepoOrigin } from "@/lib/git/types";
 import type { UserWorktree } from "@/lib/git/worktree";
@@ -101,6 +101,8 @@ const NOTHING_IN_WIDGETS =
 const SWITCHING =
   "GitDesktop is switching branches. Open the link again when it's done.";
 const THERE = "The link points to this file:";
+const FOLDER_THERE = "The link points to this folder:";
+const REFUSED = "GitDesktop can't show this file:";
 const MISSING = "This file isn't in the branch you have checked out:";
 const OVERWRITES =
   "error: Your local changes to the following files would be overwritten by checkout:";
@@ -167,7 +169,8 @@ let local: string[];
 let known: string[];
 let onRemote: string[];
 let worktrees: UserWorktree[];
-let files: Set<string>;
+/** What stands at a path here; one that isn't named is missing. */
+let kinds: Map<string, LinkedPath>;
 let outcome: unknown;
 /** What a command throws, and what it waits for first. */
 let failures: Map<string, unknown>;
@@ -181,7 +184,7 @@ let error: ReturnType<typeof vi.spyOn>;
 const onClone = vi.fn();
 
 const releases: (() => void)[] = [];
-/** Makes `cmd` wait; the returned call answers it and everything after. */
+/** Makes `cmd` wait, or its calls for one file; the returned call answers it and everything after. */
 function hold(cmd: string) {
   let open = () => undefined as void;
   gates.set(
@@ -219,12 +222,30 @@ function holdFade() {
   };
 }
 
+/** Keeps the app from giving up on a closing dialog, as it does after 500 ms
+ *  (`CLOSE_SETTLE_BOUND_MS`), however slow the machine. The returned call says that it
+ *  waits. */
+function holdCloseLimit() {
+  const real = globalThis.setTimeout;
+  let isWaiting = false;
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    run: () => void,
+    ms?: number,
+  ) => {
+    if (ms !== 500) return real(run, ms);
+    isWaiting = true;
+    return 0;
+  }) as typeof setTimeout);
+  return () => isWaiting;
+}
+
 async function answer(cmd: string, args: Record<string, unknown> = {}) {
   calls.push([cmd, args]);
   const at = String(args.path ?? args.repoPath ?? "");
   const launch = slot;
   if (cmd === "take_launch_request") slot = null;
   await gates.get(cmd);
+  await gates.get(`${cmd} ${args.filepath}`);
   if (failures.has(cmd)) {
     if (landsAnyway && cmd.startsWith("git_checkout"))
       head = { name: String(args.name), detached: false, oid: OID };
@@ -264,7 +285,7 @@ async function answer(cmd: string, args: Record<string, unknown> = {}) {
     case "git_switch_autostash":
       return outcome;
     case "link_file":
-      return files.has(String(args.filepath));
+      return kinds.get(String(args.filepath)) ?? "missing";
     default:
       throw new Error(`unanswered: ${cmd}`);
   }
@@ -292,12 +313,18 @@ const notices = () =>
     if (options?.description === undefined) return text;
     const path = options.description as ReactElement<Record<string, string>>;
     expect(path.props.className.split(" ")).toContain("font-mono");
-    return [text, path.props.children];
+    return [text, path.props.path];
   });
 const spoken = () => vi.mocked(announceApp).mock.calls.map(([text]) => text);
 
 const question = () => screen.queryByRole("dialog", { name: /^Switch to/ });
 const changes = () => screen.queryByRole("dialog", { name: CHANGES });
+/** Closed, a dialog leaves the page a frame later, which can be long after the press. */
+const gone = (dialog: typeof question) =>
+  waitFor(() => expect(dialog()).toBeNull());
+/** On screen and not on its way out, which a closing dialog still in the page is. */
+const expectOpen = (dialog: typeof question) =>
+  expect(dialog()).toHaveAttribute("data-open");
 const button = (name: string) => screen.getByRole("button", { name });
 const statusLine = () => within(question() as HTMLElement).getByRole("status");
 const pressNow = async (name: string) => {
@@ -360,7 +387,7 @@ async function mount() {
   await flush();
 }
 /** The browser hands `request` over. */
-async function pressed(request: LinkRequest = link()) {
+async function pressed(request: LaunchRequest = link()) {
   slot = { askedAt: Date.now(), request };
   act(() => h.emit?.());
   await flush();
@@ -398,7 +425,7 @@ beforeEach(async () => {
   known = ["origin/main"];
   onRemote = [];
   worktrees = [];
-  files = new Set();
+  kinds = new Map();
   outcome = { kind: "stashedOnly" };
   onClone.mockReset();
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -510,7 +537,7 @@ describe("the question", () => {
     expect(ran("git_status")).toEqual([]);
     act(() => updates[0]());
     await flush();
-    expect(question()).not.toBeNull();
+    expectOpen(question);
   });
 
   it.each<[string, () => void, string[]]>([
@@ -542,13 +569,13 @@ describe("the question", () => {
     await pressed();
     act(() => openDialog(LEAVE_PROMPT_ATTR));
     await read();
-    expect(question()).not.toBeNull();
+    expectOpen(question);
     expect(said(info)).toEqual([]);
   });
 
   it("gives way to the file when the status can't be read", async () => {
     failures.set("git_status", refusal("fatal: unreadable"));
-    files.add("docs/a.md");
+    kinds.set("docs/a.md", "file");
     await mount();
     await pressed(link({ filepath: "docs/a.md" }));
     expect(question()).toBeNull();
@@ -578,7 +605,7 @@ describe("keys meant for the browser", () => {
     for (const key of ["Enter", " ", "Escape"])
       fireEvent.keyDown(focused(), { key, repeat: true });
     await flush();
-    expect(question()).not.toBeNull();
+    expectOpen(question);
     expect(wrote()).toEqual([]);
     expect(ran("git_branches")).toEqual([]);
   });
@@ -611,7 +638,7 @@ describe("keys meant for the browser", () => {
       EARLY,
     ],
   ])("stay on the branch with %s", async (_n, close, after = 0) => {
-    files.add("docs/a.md");
+    kinds.set("docs/a.md", "file");
     await asked({ filepath: "docs/a.md" });
     vi.advanceTimersByTime(after);
     expect(ran("link_file")).toEqual([]);
@@ -642,7 +669,7 @@ describe("a press that comes too soon", () => {
     later(EARLY - 1);
     await pressIt("Switch");
     expect(ran("git_branches")).toEqual([]);
-    expect(question()).not.toBeNull();
+    expectOpen(question);
     // Nothing shows for it either.
     expect(button("Switch")).toBeEnabled();
     expect(button("Switch")).not.toHaveAttribute("aria-disabled");
@@ -662,7 +689,7 @@ describe("a press that comes too soon", () => {
     later(EARLY - 1);
     await pressIt(name);
     expect(wrote()).toEqual([]);
-    expect(changes()).not.toBeNull();
+    expectOpen(changes);
     later(1);
     await pressIt(name);
     expect(ran(cmd)).toHaveLength(1);
@@ -672,17 +699,17 @@ describe("a press that comes too soon", () => {
     entries = [{ path: "new.txt" }];
     await asked();
     await press("Switch");
-    expect(changes()).not.toBeNull();
+    await waitFor(() => expectOpen(changes));
     later(200);
     await pressNow("Bring changes");
     expect(wrote()).toEqual([]);
-    expect(changes()).not.toBeNull();
+    expectOpen(changes);
   });
 
   it("doesn't hold back Cancel", async () => {
     await askedAboutChanges();
     await pressNow("Cancel");
-    expect(changes()).toBeNull();
+    await gone(changes);
   });
 
   it("is timed from the window's first focus, and only from that one", async () => {
@@ -731,15 +758,15 @@ describe("a press that comes too soon", () => {
 });
 
 describe("Switch", () => {
-  const isOver = () => {
-    expect(question()).toBeNull();
+  const isOver = async () => {
+    await gone(question);
     expect(useLinkQuestion.getState().question).toBeNull();
   };
 
   it("checks out a branch that is here", async () => {
     await asked();
     await press("Switch");
-    isOver();
+    await isOver();
     expect(wrote()).toEqual([
       ["git_checkout_branch", { repoPath: WIDGETS, name: "feat/a" }],
     ]);
@@ -751,16 +778,16 @@ describe("Switch", () => {
     await asked();
     head.name = "feat/a";
     await press("Switch");
-    isOver();
+    await isOver();
     expect(wrote()).toEqual([]);
   });
 
   it("opens the checkout that holds the branch, and looks for the file there", async () => {
     worktrees = [tree(WIDGETS, "main", true), tree(LINKED, "feat/a")];
-    files.add("docs/a.md");
+    kinds.set("docs/a.md", "file");
     await asked({ filepath: "docs/a.md" });
     await press("Switch");
-    isOver();
+    await isOver();
     expect(st().repoPath).toBe(LINKED);
     expect(wrote()).toEqual([]);
     expect(said(success)).toEqual(["Opened worktree widgets-linked"]);
@@ -782,7 +809,7 @@ describe("Switch", () => {
     );
     await press("Switch");
     expect(said(info)).toEqual(["This worktree is being removed."]);
-    expect(question()).not.toBeNull();
+    expectOpen(question);
     expect(button("Switch")).toBeEnabled();
     expect(st().repoPath).toBe(WIDGETS);
   });
@@ -804,7 +831,7 @@ describe("Switch", () => {
       onRemote = [`${side}/feat/a`];
       await asked();
       await press("Switch");
-      isOver();
+      await isOver();
       expect(wrote()).toEqual([
         ["git_fetch_remote", { repoPath, remote: side }],
         [
@@ -820,7 +847,7 @@ describe("Switch", () => {
     known = ["origin/feat/a"];
     await asked();
     await press("Switch");
-    isOver();
+    await isOver();
     expect(wrote().map(([cmd]) => cmd)).toEqual(["git_checkout_remote_branch"]);
   });
 
@@ -841,7 +868,7 @@ describe("Switch", () => {
     await fetched();
     expect(statusLine()).toHaveTextContent("Switching…");
     await switched();
-    isOver();
+    await isOver();
     expect(wrote()).toHaveLength(2);
   });
 
@@ -858,7 +885,7 @@ describe("Switch", () => {
     ).toBe(true);
     onRemote = ["origin/feat/a"];
     await press("Switch");
-    isOver();
+    await isOver();
     expect(wrote().map(([cmd]) => cmd)).toEqual([
       "git_fetch_remote",
       "git_fetch_remote",
@@ -878,7 +905,7 @@ describe("Switch", () => {
     expect(statusLine().querySelector("svg")).not.toBeNull();
     failures.clear();
     await press("Switch");
-    isOver();
+    await isOver();
     expect(said(error)).toEqual([]);
   });
 
@@ -896,7 +923,7 @@ describe("Switch", () => {
     expect(head.name).toBe("main");
     failures.clear();
     await press("Switch");
-    isOver();
+    await isOver();
     expect(said(error)).toEqual([]);
   });
 
@@ -972,13 +999,13 @@ describe("closed before it is done", () => {
   ])(
     "shows what a checkout that was running came to, then looks for the file: it %s",
     async (_n, failure, shows, errors) => {
-      files.add("docs/a.md");
+      kinds.set("docs/a.md", "file");
       await asked({ filepath: "docs/a.md" });
       const switched = hold("git_checkout_branch");
       await press("Switch");
       if (failure !== null) failures.set("git_checkout_branch", failure);
       await pressClose();
-      expect(question()).toBeNull();
+      await gone(question);
       expect(ran("link_file")).toEqual([]);
       await switched();
       expect(ran("link_file")).toHaveLength(1);
@@ -1014,7 +1041,7 @@ describe("closed before it is done", () => {
 describe("uncommitted changes", () => {
   it("bring the app's own question, with nothing written yet", async () => {
     await askedAboutChanges({ filepath: "docs/a.md" });
-    expect(question()).toBeNull();
+    await gone(question);
     expect(changes()).toHaveTextContent(
       "Bring your uncommitted changes along to feat/a, or stash them so main stays as you left it.",
     );
@@ -1048,7 +1075,7 @@ describe("uncommitted changes", () => {
     it.each(CHOICES)(
       "Cancel after %s changes nothing, the file included",
       async (name, cmd) => {
-        files.add("docs/a.md");
+        kinds.set("docs/a.md", "file");
         await askedAboutChanges({ filepath: "docs/a.md" });
         holdFade();
         const switched = hold(cmd);
@@ -1078,7 +1105,7 @@ describe("uncommitted changes", () => {
     await askedAboutChanges();
     const switched = hold("git_checkout_branch");
     await press("Bring changes");
-    expect(changes()).toBeNull();
+    await gone(changes);
     expect(question()).toBeNull();
     await switched();
     expect(head.name).toBe("feat/a");
@@ -1088,7 +1115,7 @@ describe("uncommitted changes", () => {
 
   it("are asked about again when git won't bring them, then stashed and put back", async () => {
     outcome = { kind: "reapplied" };
-    files.add("docs/a.md");
+    kinds.set("docs/a.md", "file");
     await askedAboutChanges({ filepath: "docs/a.md" });
     failures.set("git_checkout_branch", refusal(OVERWRITES));
     await press("Bring changes");
@@ -1146,7 +1173,7 @@ describe("uncommitted changes", () => {
   it("stay put on Cancel, which looks for the file", async () => {
     await askedAboutChanges({ filepath: "docs/a.md" });
     await press("Cancel");
-    expect(changes()).toBeNull();
+    await gone(changes);
     expect(wrote()).toEqual([]);
     expect(notices()).toEqual([[MISSING, "docs/a.md"]]);
   });
@@ -1156,7 +1183,7 @@ describe("uncommitted changes", () => {
     h.promoting = true;
     await press("Bring changes");
     await press("Stash and switch");
-    expect(changes()).not.toBeNull();
+    expectOpen(changes);
     expect(wrote()).toEqual([]);
     expect(said(info)).toHaveLength(2);
   });
@@ -1168,7 +1195,7 @@ describe("uncommitted changes", () => {
     expect(wrote()).toEqual([]);
     await press("Stash and switch");
     expect(wrote()).toEqual([]);
-    expect(changes()).not.toBeNull();
+    expectOpen(changes);
     expect(said(info)).toEqual([
       "Finish or stop amending to switch branches",
       "Finish or stop amending to switch branches",
@@ -1199,7 +1226,7 @@ describe("a checkout that landed although git reported an error", () => {
   /** `name` was pressed and its checkout runs; the returned call lets it fail. */
   async function switching({ name, open }: (typeof DIALOGS)[number]) {
     landsAnyway = true;
-    files.add("docs/a.md");
+    kinds.set("docs/a.md", "file");
     await open();
     const cmd = local.includes("feat/a")
       ? "git_checkout_branch"
@@ -1238,8 +1265,8 @@ describe("a checkout that landed although git reported an error", () => {
       }
       const switched = await switching(dialog);
       await switched();
-      expect(question()).toBeNull();
-      expect(changes()).toBeNull();
+      await gone(question);
+      await gone(changes);
       expect(useLinkQuestion.getState().question).toBeNull();
       expectSaid(SAYS);
       expect(notices()).toEqual([[THERE, "docs/a.md"]]);
@@ -1301,7 +1328,7 @@ describe("a checkout that landed although git reported an error", () => {
   });
 
   it("ends the same way when the hook's own git was refused over the changes", async () => {
-    files.add("docs/a.md");
+    kinds.set("docs/a.md", "file");
     await askedAboutChanges(FILE);
     landsAnyway = true;
     failures.set(
@@ -1309,7 +1336,7 @@ describe("a checkout that landed although git reported an error", () => {
       refusal(`Switched to branch 'feat/a'\n${OVERWRITES}`),
     );
     await press("Bring changes");
-    expect(changes()).toBeNull();
+    await gone(changes);
     expect(useLinkQuestion.getState().question).toBeNull();
     expectSaid(SAYS);
     expect(notices()).toEqual([[THERE, "docs/a.md"]]);
@@ -1364,6 +1391,7 @@ describe("a second link", () => {
     const switched = hold("git_checkout_branch");
     await press("Switch");
     await pressClose();
+    await gone(question);
     await second();
     expect(said(info)).toEqual([SWITCHING]);
     expect(question()).toBeNull();
@@ -1442,8 +1470,8 @@ describe("the repository changed", () => {
   it.each(ways)("ends the question: %s", async (_n, change, says) => {
     await asked({ filepath: "docs/a.md" });
     act(change);
+    await gone(question);
     await flush();
-    expect(question()).toBeNull();
     expect(said(info)).toEqual([says]);
     expect(wrote()).toEqual([]);
     expect(ran("link_file")).toEqual([]);
@@ -1452,8 +1480,8 @@ describe("the repository changed", () => {
   it.each(ways)("ends the one about changes: %s", async (_n, change, says) => {
     await askedAboutChanges({ filepath: "docs/a.md" });
     act(change);
+    await gone(changes);
     await flush();
-    expect(changes()).toBeNull();
     expect(said(info)).toEqual([says]);
     expect(wrote()).toEqual([]);
     expect(ran("link_file")).toEqual([]);
@@ -1545,7 +1573,7 @@ describe("the repository changed", () => {
       await press("Bring changes");
       act(away);
       await switched();
-      expect(changes()).toBeNull();
+      await gone(changes);
       expect(said(info)).toEqual(says);
       expect(said(error)).toHaveLength(errors);
       if (errors > 0)
@@ -1576,7 +1604,9 @@ describe("focus after it closed", () => {
     await pressed();
     await waitFor(() => expect(question()).toHaveFocus());
     await press("Stay on main");
-    expect(screen.getByLabelText("everywhere")).toHaveFocus();
+    await waitFor(() =>
+      expect(screen.getByLabelText("everywhere")).toHaveFocus(),
+    );
   });
 
   it("goes to the selected sidebar tab once a worktree with the branch took over", async () => {
@@ -1588,12 +1618,14 @@ describe("focus after it closed", () => {
     await waitFor(() => expect(question()).toHaveFocus());
     // The switch applies while the question still fades out.
     const faded = holdFade();
+    const isWaiting = holdCloseLimit();
     await press("Switch");
     expect(st().repoPath).toBe(LINKED);
+    expect(isWaiting()).toBe(true);
     expect(selectedTab()).not.toHaveFocus();
     await faded();
-    expect(question()).toBeNull();
-    expect(selectedTab()).toHaveFocus();
+    await gone(question);
+    await waitFor(() => expect(selectedTab()).toHaveFocus());
   });
 
   it("goes to the selected sidebar tab from a field of another repository", async () => {
@@ -1602,7 +1634,7 @@ describe("focus after it closed", () => {
     await pressed();
     await waitFor(() => expect(question()).toHaveFocus());
     await press("Stay on main");
-    expect(selectedTab()).toHaveFocus();
+    await waitFor(() => expect(selectedTab()).toHaveFocus());
   });
 
   it("goes to the selected sidebar tab when that is gone", async () => {
@@ -1612,7 +1644,7 @@ describe("focus after it closed", () => {
     await waitFor(() => expect(question()).toHaveFocus());
     expect(screen.queryByLabelText("in alpha")).toBeNull();
     await press("Stay on main");
-    expect(selectedTab()).toHaveFocus();
+    await waitFor(() => expect(selectedTab()).toHaveFocus());
   });
 
   it("goes there when that was hidden since", async () => {
@@ -1624,7 +1656,7 @@ describe("focus after it closed", () => {
     await waitFor(() => expect(question()).toHaveFocus());
     field.style.display = "none";
     await press("Stay on main");
-    expect(selectedTab()).toHaveFocus();
+    await waitFor(() => expect(selectedTab()).toHaveFocus());
   });
 
   it("goes past a sidebar that isn't on screen", async () => {
@@ -1637,13 +1669,13 @@ describe("focus after it closed", () => {
     );
     await asked();
     await press("Stay on main");
-    expect(selectedTab()).toHaveFocus();
+    await waitFor(() => expect(selectedTab()).toHaveFocus());
   });
 
   it("goes there after the changes dialog too", async () => {
     await askedAboutChanges();
     await press("Cancel");
-    expect(selectedTab()).toHaveFocus();
+    await waitFor(() => expect(selectedTab()).toHaveFocus());
   });
 });
 
@@ -1651,62 +1683,184 @@ describe("the file", () => {
   const FILE = "docs/ä b/c.md";
   const fileOnly = () => pressed(link({ branch: null, filepath: FILE }));
 
-  it.each([
-    ["there", true, false, THERE],
-    ["missing", false, false, MISSING],
+  it.each<[string, LinkedPath, boolean, string]>([
+    ["there", "file", false, THERE],
+    ["a folder", "folder", false, FOLDER_THERE],
+    ["refused", "refused", false, REFUSED],
+    ["missing", "missing", false, MISSING],
     [
       "missing on a detached HEAD",
-      false,
+      "missing",
       true,
       "This file isn't in the commit you have checked out:",
     ],
-  ])("is pointed to: %s", async (_n, isThere, detached, says) => {
-    if (isThere) files.add(FILE);
+  ])("is pointed to: %s", async (_n, kind, detached, says) => {
+    kinds.set(FILE, kind);
     head.detached = detached;
     await mount();
     await fileOnly();
     expect(notices()).toEqual([[says, FILE]]);
     expect(info.mock.calls[0][1]).toMatchObject({
-      id: "link-notice",
+      id: expect.stringMatching(/^link-notice-/),
       duration: 10_000,
-      action: isThere ? { label: "Show in folder" } : undefined,
+      action:
+        kind === "file" || kind === "folder"
+          ? { label: "Show in folder" }
+          : undefined,
     });
     expect(ran("link_file")).toEqual([
       ["link_file", { repoPath: WIDGETS, filepath: FILE, reveal: false }],
     ]);
   });
 
-  describe("with a very long path", () => {
-    const HEAD = `${"a".repeat(59)}😀`;
-    const TAIL = `😀${"c".repeat(89)}`;
-    const LONG = `${HEAD}${"b".repeat(50)}${TAIL}`;
-    /** 160 characters, one of them two units long. */
-    const LIMIT = `${"a".repeat(159)}😀`;
+  it("is named whole, however long its path is", async () => {
+    const long = `${"deep/".repeat(60)}😀${"c".repeat(89)}.md`;
+    await mount();
+    await pressed(link({ branch: null, filepath: long }));
+    kinds.set(long, "file");
+    await pressed(link({ branch: null, filepath: long }));
+    expect(notices()).toEqual([
+      [MISSING, long],
+      [THERE, long],
+    ]);
+  });
 
-    it.each([
-      ["shortened", LONG, `${HEAD}…${TAIL}`],
-      ["whole at the limit", LIMIT, LIMIT],
-    ])("names it %s, there or missing", async (_n, filepath, named) => {
-      await mount();
-      await pressed(link({ branch: null, filepath }));
-      files.add(filepath);
-      await pressed(link({ branch: null, filepath }));
-      expect(notices()).toEqual([
-        [MISSING, named],
-        [THERE, named],
-      ]);
-      const { action } = info.mock.calls[1][1] as {
-        action: { onClick: (e: { preventDefault: () => void }) => void };
-      };
-      action.onClick({ preventDefault: () => undefined });
-      await flush();
-      expect(ran("link_file").at(-1)?.[1]).toEqual({
-        repoPath: WIDGETS,
-        filepath,
-        reveal: true,
+  describe("when a newer link's file is looked up", () => {
+    const OLD = "docs/old.md";
+    const NEW = "docs/new.md";
+    /** Each ends its question with a lookup of `OLD`, whose place no newer link's own
+     *  check reads. */
+    const ROUTES: [string, () => Promise<void>][] = [
+      ["after Stay", () => press("Stay on main")],
+      [
+        "after the checkout that holds the branch opened",
+        async () => {
+          worktrees = [tree(WIDGETS, "main", true), tree(LINKED, "feat/a")];
+          await press("Switch");
+          expect(st().repoPath).toBe(LINKED);
+        },
+      ],
+    ];
+    const ANSWERS: [string, () => void][] = [
+      ["is there", () => void kinds.set(OLD, "file")],
+      ["is refused", () => void kinds.set(OLD, "refused")],
+      [
+        "can't be looked up",
+        () => void failures.set("link_file", refusal("no")),
+      ],
+    ];
+
+    it.each(
+      ROUTES.flatMap(([route, end]) =>
+        ANSWERS.map(([what, answers]) => ({ route, end, what, answers })),
+      ),
+    )(
+      "says nothing late of the older one, which $what: $route",
+      async ({ end, answers }) => {
+        kinds.set(NEW, "file");
+        await asked({ filepath: OLD });
+        const older = hold(`link_file ${OLD}`);
+        const newer = hold(`link_file ${NEW}`);
+        await end();
+        await gone(question);
+        await pressed(link({ branch: null, filepath: NEW }));
+        expect(ran("link_file").map(([, args]) => args.filepath)).toEqual([
+          OLD,
+          NEW,
+        ]);
+        await newer();
+        answers();
+        await older();
+        expect(notices()).toEqual([[THERE, NEW]]);
+        expect(said(error)).toEqual([]);
+      },
+    );
+
+    it("says nothing of the older one, whose worktree opens only after the newer one came", async () => {
+      worktrees = [tree(WIDGETS, "main", true), tree(LINKED, "feat/a")];
+      kinds.set(OLD, "file");
+      kinds.set(NEW, "file");
+      await asked({ filepath: OLD });
+      const updates: (() => void)[] = [];
+      Object.defineProperty(document, "startViewTransition", {
+        configurable: true,
+        value: (update: () => void) => {
+          updates.push(update);
+          return {
+            ready: Promise.resolve(),
+            finished: Promise.resolve(),
+            skipTransition: () => undefined,
+          };
+        },
       });
+      await press("Switch");
+      await gone(question);
+      expect(updates).toHaveLength(1);
+      await pressed(link({ branch: null, filepath: NEW }));
+      expect(updates).toHaveLength(2);
+      act(() => updates[0]());
+      await flush();
+      expect(said(success)).toEqual(["Opened worktree widgets-linked"]);
+      expect(ran("link_file")).toEqual([]);
+      act(() => updates[1]());
+      await flush();
+      expect(notices()).toEqual([[THERE, NEW]]);
+    });
+
+    it("says nothing of the older one while it waits, then speaks of the newer", async () => {
+      kinds.set(OLD, "file");
+      kinds.set(NEW, "file");
+      await asked({ filepath: OLD });
+      const older = hold(`link_file ${OLD}`);
+      const newer = hold(`link_file ${NEW}`);
+      await press("Stay on main");
+      await gone(question);
+      await pressed(link({ branch: null, filepath: NEW }));
+      await older();
+      expect(notices()).toEqual([]);
+      await newer();
+      expect(notices()).toEqual([[THERE, NEW]]);
+    });
+
+    it("says nothing late of the older one, once its branch was read", async () => {
+      kinds.set(NEW, "file");
+      await asked({ filepath: OLD });
+      const read = hold("git_status");
+      await press("Stay on main");
+      await gone(question);
+      await pressed(link({ branch: null, filepath: NEW }));
+      await read();
+      expect(notices()).toEqual([[THERE, NEW]]);
     });
   });
+
+  it.each<[string, () => Promise<void>, string]>([
+    [
+      "is turned away",
+      () => pressed({ kind: "linkRefused", reason: "off" }),
+      '"Open with GitHub Desktop" links are turned off in GitDesktop.',
+    ],
+    [
+      "meets an open dialog",
+      () => {
+        openDialog();
+        return pressed();
+      },
+      DIALOG_REFUSAL,
+    ],
+  ])(
+    "isn't spoken of once a newer link %s during its lookup",
+    async (_n, newer, says) => {
+      kinds.set(FILE, "file");
+      await mount();
+      const answered = hold("link_file");
+      await fileOnly();
+      await newer();
+      expect(notices()).toEqual([says]);
+      await answered();
+      expect(notices()).toEqual([says]);
+    },
+  );
 
   it("reports a lookup that failed", async () => {
     failures.set("link_file", refusal("fatal: outside"));
@@ -1724,7 +1878,7 @@ describe("the file", () => {
       () => st().openRepo({ root: ALPHA, name: "alpha" }),
     ],
   ])("isn't spoken of once %s during its lookup", async (_n, meanwhile) => {
-    files.add(FILE);
+    kinds.set(FILE, "file");
     await mount();
     const found = hold("link_file");
     await fileOnly();
@@ -1735,11 +1889,17 @@ describe("the file", () => {
 
   describe("Show in folder", () => {
     const showInFolder = () => screen.findByText("Show in folder");
+    /** Each notice as a screen reader reads it. */
     const onScreen = () =>
       [...document.querySelectorAll("[data-sonner-toast]")].map((el) =>
-        ["[data-title]", "[data-description]"].map(
-          (part) => el.querySelector(part)?.textContent,
-        ),
+        ["[data-title]", "[data-description]"].map((part) => {
+          const read = el.querySelector(part)?.cloneNode(true) as
+            | Element
+            | undefined;
+          for (const hidden of read?.querySelectorAll("[aria-hidden]") ?? [])
+            hidden.remove();
+          return read?.textContent;
+        }),
       );
     /** Past the 200 ms after which sonner drops a pressed notice by its id. */
     const settle = () =>
@@ -1747,7 +1907,7 @@ describe("the file", () => {
         await new Promise((r) => setTimeout(r, 350));
       });
     beforeEach(async () => {
-      files.add(FILE);
+      kinds.set(FILE, "file");
       render(<Toaster />);
       await mount();
       await fileOnly();
@@ -1771,26 +1931,88 @@ describe("the file", () => {
       await waitFor(() => expect(onScreen()).toEqual([]));
     });
 
+    it("has the whole path for a screen reader, cut only for the eye", () => {
+      expect(onScreen()).toEqual([[THERE, FILE]]);
+      const shown = [
+        ...document.querySelectorAll("[data-description] [aria-hidden]"),
+      ].map((el) => el.textContent);
+      expect(shown).toEqual(["docs/ä b", "/c.md"]);
+    });
+
+    it("says when it is refused by then", async () => {
+      kinds.set(FILE, "refused");
+      fireEvent.click(await showInFolder());
+      await settle();
+      expect(onScreen()).toEqual([[REFUSED, FILE]]);
+      expect(screen.queryByText("Show in folder")).toBeNull();
+    });
+
+    it("answers late to no newer link's notice", async () => {
+      kinds.clear();
+      const answered = hold(`link_file ${FILE}`);
+      fireEvent.click(await showInFolder());
+      kinds.set("docs/new", "folder");
+      await pressed(link({ branch: null, filepath: "docs/new" }));
+      await screen.findByText(FOLDER_THERE);
+      await answered();
+      await settle();
+      expect(onScreen()).toEqual([[FOLDER_THERE, "docs/new"]]);
+    });
+
+    it.each<[LinkedPath, string]>([
+      ["missing", MISSING],
+      ["refused", REFUSED],
+    ])(
+      "answers while a newer link's file is looked up, which then has the last word: %s",
+      async (kind, says) => {
+        kinds.set(FILE, kind);
+        kinds.set("docs/new", "folder");
+        const answered = hold("link_file docs/new");
+        await pressed(link({ branch: null, filepath: "docs/new" }));
+        expect(onScreen(), "not taken down").toEqual([[THERE, FILE]]);
+        fireEvent.click(await showInFolder());
+        await settle();
+        expect(onScreen()).toEqual([[says, FILE]]);
+        await answered();
+        await screen.findByText(FOLDER_THERE);
+        expect(onScreen()).toEqual([[FOLDER_THERE, "docs/new"]]);
+      },
+    );
+
+    it("leaves one notice for two refused links", async () => {
+      for (const filepath of [".git/config", ".git/hooks"]) {
+        kinds.set(filepath, "refused");
+        await pressed(link({ branch: null, filepath }));
+      }
+      await screen.findByText(REFUSED);
+      expect(onScreen()).toEqual([[REFUSED, ".git/hooks"]]);
+      expect(screen.queryByText("Show in folder")).toBeNull();
+    });
+
     it("says when it is gone by then, in words that stay", async () => {
-      files.clear();
+      kinds.clear();
       fireEvent.click(await showInFolder());
       await settle();
       expect(onScreen()).toEqual([[MISSING, FILE]]);
       expect(screen.queryByText("Show in folder")).toBeNull();
     });
 
-    it("names its repository once another one is on screen", async () => {
-      files.clear();
-      show(ALPHA);
-      fireEvent.click(await showInFolder());
-      await settle();
-      expect(onScreen()).toEqual([
-        [
-          "This file isn't in the branch you have checked out in widgets:",
-          FILE,
-        ],
-      ]);
-    });
+    it.each<[LinkedPath, string]>([
+      [
+        "missing",
+        "This file isn't in the branch you have checked out in widgets:",
+      ],
+      ["refused", "GitDesktop can't show this file in widgets:"],
+    ])(
+      "names its repository once another one is on screen: %s",
+      async (kind, says) => {
+        kinds.set(FILE, kind);
+        show(ALPHA);
+        fireEvent.click(await showInFolder());
+        await settle();
+        expect(onScreen()).toEqual([[says, FILE]]);
+      },
+    );
 
     it("leaves no path under the next notice", async () => {
       openDialog();

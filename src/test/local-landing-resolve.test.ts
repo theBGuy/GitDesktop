@@ -15,6 +15,13 @@ import {
 } from "@/lib/local-landing/resolve";
 import type { RecentRepo } from "@/lib/settings/api";
 
+const h = vi.hoisted(() => ({ isWindows: true }));
+vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
+  get isWindows() {
+    return h.isWindows;
+  },
+}));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   validateRepo: vi.fn(),
@@ -100,6 +107,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  h.isWindows = true;
 });
 
 interface StartOptions {
@@ -1064,6 +1072,27 @@ describe("resolveLocalLanding: the checkout on screen", () => {
       expect(await settle(REPO, [recent("C:/wt")], { openPath })).toEqual(
         local("C:\\main", "main-validated"),
       );
+    },
+  );
+
+  it.each([
+    ["Windows", true, "C:/Wt"],
+    ["any other system", false, "C:/main"],
+  ])(
+    "a folder that differs from it in letter case alone, on %s",
+    async (_label, isWindows, lands) => {
+      h.isWindows = isWindows;
+      validate.mockImplementation(async (root) => ({
+        root,
+        name: "validated",
+      }));
+      worktrees.mockResolvedValue([
+        tree("C:/main", "master", true),
+        tree("C:/Wt", "wip"),
+      ]);
+      expect(
+        await settle(REPO, [recent("C:/clone")], { openPath: "C:/wt" }),
+      ).toEqual(local(lands, "validated"));
     },
   );
 

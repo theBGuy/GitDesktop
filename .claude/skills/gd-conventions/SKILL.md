@@ -1633,7 +1633,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   other's takes before it lands, and an overtaken request lands nothing and
   says nothing, except a terminal command or a link whose click then opened
   nothing: it lands on that click's moment and place, up to 15 s after it was
-  asked for. So an exit of `openNotification` that says why it opens nothing
+  asked for. The one exception is a link whose view is already opening, or that
+  landed with a question or a file still to come: an overtaking click ends it
+  for good. So an exit of `openNotification` that says why it opens nothing
   goes through its `ended`; a dialog's refusal doesn't. `take_launch_request`
   hands over `askedAt` and
   `os_notification_take_clicks` `clickedAt`, both in milliseconds; a click the
@@ -1669,8 +1671,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   backend looks for one before any other argument (`launch_args.rs`), reads it
   in one place (`github_link.rs`) and hands over checked parts or a refusal,
   and only while the setting's record exists (`github_links::is_on`). The
-  frontend shows what a link names. A link by itself clones, fetches and
-  checks out nothing before a press, and no copy says where one came from
+  frontend shows what a link names. Before a press, a link by itself clones and
+  checks out nothing and starts no fetch (opening a repository can still run
+  the app's own periodic one), and no copy says where one came from
   (`link-notices.tsx` holds the notices; the Clone dialog's note and the
   branch question keep their own lines). A new thing a link may ask for is a
   checked field in `github_link.rs`, never the raw text. In a dialog a link
@@ -1886,7 +1889,7 @@ one grep away on the named symbol. Grows via Conventions-sync.
   reached through a linked folder), and a failed check opens nothing: both
   routes, `runOpenWorkingFile` with `"refuse"` and `revealWorkingPath`, go
   through it. For a folder, such as a submodule, or a link, the group has only
-  **Show in Explorer**; a link's opens the folder it is in (`openNearestFolder`),
+  **Show in Explorer**; a link's shows the folder it is in (`openNearestFolder`),
   since `revealInExplorer` follows links.
   The Changes list keeps `path_kind`, whose failure still opens.
 - **App-level announcements** — a status a screen reader must hear after the

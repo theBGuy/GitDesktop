@@ -15,6 +15,7 @@ import type {
   RepoOrigin,
 } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
+import { sameOpenCheckout } from "@/lib/git/worktree-default-path";
 import { LOCAL_LANDING_BUDGET_MS, withDeadline } from "./deadline";
 import {
   asForgeProvider,
@@ -252,13 +253,15 @@ function homeCheckoutOf(
   repoPath: string,
   openPath: string | null,
 ): string | null {
-  // normPath for comparison only — git spells worktree paths with forward
-  // slashes where validate_repo hands back Windows separators.
+  // A folder that differs only in letter case is another checkout wherever the
+  // file system tells them apart.
   const onScreen =
     openPath === null
       ? undefined
-      : worktrees.find((w) => normPath(w.path) === normPath(openPath));
+      : worktrees.find((w) => sameOpenCheckout(w.path, openPath));
   const home = onScreen ?? worktrees.find((w) => w.isMain);
+  // normPath for comparison only: git spells worktree paths with forward
+  // slashes where validate_repo hands back Windows separators.
   if (!home || normPath(home.path) === normPath(repoPath)) return null;
   return home.path;
 }

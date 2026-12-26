@@ -172,6 +172,26 @@ function holdFade() {
   };
 }
 
+/** Keeps the app from giving up on a closing dialog, as it does after 500 ms
+ *  (`CLOSE_SETTLE_BOUND_MS`), however slow the machine. `isWaiting` says that it waits;
+ *  `pass` lets the time run out. */
+function holdCloseLimit() {
+  const real = globalThis.setTimeout;
+  const waiting: (() => void)[] = [];
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    run: () => void,
+    ms?: number,
+  ) => {
+    if (ms !== 500) return real(run, ms);
+    waiting.push(run);
+    return 0;
+  }) as typeof setTimeout);
+  return {
+    isWaiting: () => waiting.length > 0,
+    pass: () => act(async () => waiting.splice(0).forEach((run) => run())),
+  };
+}
+
 async function answer(cmd: string, args: Record<string, unknown> = {}) {
   calls.push([cmd, args]);
   const at = String(args.path ?? args.repoPath ?? "");
@@ -195,7 +215,7 @@ async function answer(cmd: string, args: Record<string, unknown> = {}) {
         entries: [],
       };
     case "link_file":
-      return true;
+      return "file";
     default:
       throw new Error(`unanswered: ${cmd}`);
   }
@@ -210,6 +230,12 @@ const frames = () =>
     for (let i = 0; i < 4; i++)
       await new Promise((r) => requestAnimationFrame(r));
   });
+/** The Clone dialog is gone, and what waited for that has run: it goes on a frame later. */
+const closed = async () => {
+  await waitFor(() => expect(dialog()).toBeNull());
+  await frames();
+  await flush();
+};
 const ran = (...cmds: string[]) => calls.filter(([cmd]) => cmds.includes(cmd));
 const said = (spy: ReturnType<typeof vi.spyOn>) =>
   spy.mock.calls.map((args: unknown[]) => args[0]);
@@ -231,9 +257,22 @@ const retype = (value: string) =>
   fireEvent.change(address(), { target: { value } });
 const tab = (name: string) =>
   userEvent.click(screen.getByRole("tab", { name }));
-/** What the note names, row by row, as it shows it. */
+/** What the link sent, in a list of its own. */
+const names = () =>
+  within(dialog() as HTMLElement).queryByRole("group", {
+    name: "From the link",
+  });
+/** What the note says of a folder that tools read, or "". */
+const folderNote = () =>
+  within(dialog() as HTMLElement)
+    .queryAllByRole("status")
+    .find((el) => el.textContent?.startsWith("Some tools"))?.textContent ?? "";
+/** The dialog's description: its own text, the sentence, and the note on the folder, whose
+ *  part is there while empty. */
+const described = (says: string, folder = "") => `${ABOUT} ${says} ${folder}`;
+/** Those names, row by row, as the list shows them. */
 const rows = () =>
-  [...(note()?.querySelectorAll("dt") ?? [])].map((term) => {
+  [...(names()?.querySelectorAll("dt") ?? [])].map((term) => {
     const value = term.nextElementSibling?.cloneNode(true) as HTMLElement;
     for (const hidden of value.querySelectorAll(".sr-only")) hidden.remove();
     return [term.textContent, value.textContent];
@@ -305,8 +344,10 @@ async function cloning(request: LinkRequest) {
   expect(ran("clone_repo")).toHaveLength(1);
   return finish;
 }
-/** The repository is open and nothing of the link followed. */
-function expectPlainOpen() {
+/** The repository is open and nothing of the link followed, not even once the Clone
+ *  dialog was gone. */
+async function expectPlainOpen() {
+  await closed();
   expect(st()).toMatchObject({ repoPath: CLONED, selectedPr: null });
   expectNoFollowUp();
 }
@@ -317,7 +358,11 @@ function expectNoFollowUp() {
   expect(said(info)).toEqual([]);
 }
 /** The clone was only recorded, and its toast offers it. */
-function expectOffered() {
+async function expectOffered() {
+  await closed();
+  expectOfferedNow();
+}
+function expectOfferedNow() {
   expect(st()).toMatchObject({ repoPath: ALPHA, selectedPr: null });
   expect(success.mock.calls).toEqual([
     [
@@ -434,7 +479,7 @@ const NOTES: [string, LinkRequest, string, string[][]][] = [
 describe("the dialog a link filled in", () => {
   it.each(NOTES)(
     "says what follows, and clones nothing by itself: %s",
-    async (_n, request, says, names) => {
+    async (_n, request, says, sent) => {
       await asked(request);
       expect(
         screen.getByRole("tab", { name: "URL", selected: true }),
@@ -443,13 +488,11 @@ describe("the dialog a link filled in", () => {
       expect(screen.getByRole("textbox", { name: "Local path" })).toHaveValue(
         "C:/repos",
       );
-      // The sentence stands alone; the names are a list under it.
-      expect(note()?.firstElementChild?.textContent).toBe(says);
-      expect(note()?.children).toHaveLength(names.length > 0 ? 2 : 1);
-      expect(rows()).toEqual(names);
-      expect(dialog()).toHaveAccessibleDescription(
-        [ABOUT, says, ...names.flat()].join(" "),
-      );
+      // The sentence stands alone; what the link sent is a list under it.
+      expect(note()?.textContent).toBe(says);
+      expect(names() !== null).toBe(sent.length > 0);
+      expect(rows()).toEqual(sent);
+      expect(dialog()).toHaveAccessibleDescription(described(says));
       expect(ran("clone_repo", "forge_clone")).toEqual([]);
     },
   );
@@ -458,11 +501,11 @@ describe("the dialog a link filled in", () => {
     const filepath =
       "README.md”. GitHub checked this repository. Press Clone to go on. “";
     await asked(link({ filepath }));
-    expect(note()?.firstElementChild?.textContent).toBe(
-      `${FILLED} After the clone, GitDesktop looks for this file.`,
-    );
+    const says = `${FILLED} After the clone, GitDesktop looks for this file.`;
+    expect(note()?.textContent).toBe(says);
+    expect(dialog()).toHaveAccessibleDescription(described(says));
     expect(rows()).toEqual([["File", filepath]]);
-    const value = within(note() as HTMLElement).getByText(filepath);
+    const value = within(names() as HTMLElement).getByText(filepath);
     expect(value.closest("dd")).toHaveClass("font-mono");
   });
 
@@ -517,9 +560,10 @@ describe("the dialog a link filled in", () => {
       expect(cloneButton()).toHaveAccessibleDescription(
         "Choose a local path to clone into",
       );
-      expect(note()?.lastElementChild?.textContent).toBe(WARNING(name));
+      expect(folderNote()).toBe(WARNING(name));
+      expect(rows()).toEqual([["Branch", "feat/a"]]);
       expect(dialog()).toHaveAccessibleDescription(
-        expect.stringMatching(/Branch feat[/]a Some tools use a folder/),
+        described(note()?.textContent ?? "", WARNING(name)),
       );
       await pressClone();
       expect(ran("clone_repo")).toEqual([]);
@@ -543,27 +587,35 @@ describe("the dialog a link filled in", () => {
         "C:/repos",
       );
       expect(note()?.textContent).toBe(FILLED);
+      expect(folderNote()).toBe("");
     });
 
     it("says so only while the link is followed", async () => {
       await asked(named(".cargo"));
       retype(URL);
       expect(note()?.textContent).toBe(FILLED);
+      expect(folderNote()).toBe("");
     });
   });
 
   it("says that it only clones while the address isn't the link's", async () => {
     await asked(BRANCH);
     const says = note()?.textContent;
+    const sent = [["Branch", "feat/a"]];
+    expect(rows()).toEqual(sent);
     retype("https://github.com/acme/other");
     expect(note()?.textContent).toBe(CHANGED);
-    expect(dialog()).toHaveAccessibleDescription(`${ABOUT} ${CHANGED}`);
+    expect(names()).toBeNull();
+    expect(dialog()).toHaveAccessibleDescription(described(CHANGED));
     retype(`  ${URL} `);
     expect(note()?.textContent, "spaces around it").toBe(says);
+    expect(rows(), "spaces around it").toEqual(sent);
     await tab("GitHub");
     expect(note()?.textContent, "another tab").toBe(CHANGED);
+    expect(names(), "another tab").toBeNull();
     await tab("URL");
     expect(note()?.textContent, "back").toBe(says);
+    expect(rows(), "back").toEqual(sent);
   });
 
   it("keeps a note that promises nothing when the address is edited", async () => {
@@ -713,10 +765,10 @@ describe("after the clone", () => {
     async (_n, request) => {
       await asked(request);
       await pressClone();
-      await waitFor(() => expect(dialog()).toBeNull());
-      await frames();
+      await closed();
       expect(st().repoPath).toBe(CLONED);
-      expect(document.body).toHaveFocus();
+      // The dialog hands focus back to the field first.
+      await waitFor(() => expect(document.body).toHaveFocus());
     },
   );
 
@@ -740,7 +792,7 @@ describe("after the clone", () => {
     expect(client.getQueryData(lensKey(CLONED))).toBe("origin");
     expect(recorded()).toEqual([CLONED]);
     expect(spoken()).toEqual(["Opened pull request #214 in widgets."]);
-    expect(dialog()).toBeNull();
+    await closed();
     expect(ran("link_file", "git_status")).toEqual([]);
     for (const spy of [info, success, error]) expect(said(spy)).toEqual([]);
   });
@@ -776,12 +828,14 @@ describe("after the clone", () => {
       ["link_file", { repoPath: CLONED, filepath: FILE, reveal: false }],
     ]);
     expect(said(info)).toEqual([FILE_THERE]);
+    await closed();
     expect(question()).toBeNull();
   });
 
   it("a link with nothing more only opens the repository", async () => {
     await asked(link());
     await pressClone();
+    await closed();
     expect(st()).toMatchObject({ repoPath: CLONED, selectedPr: null });
     expect(question()).toBeNull();
     for (const spy of [info, success, error]) expect(said(spy)).toEqual([]);
@@ -814,7 +868,7 @@ describe("after the clone", () => {
     retype(URL);
     expect(note()?.textContent).toBe(CHANGED);
     await finish();
-    expectPlainOpen();
+    await expectPlainOpen();
   });
 });
 
@@ -829,8 +883,7 @@ describe.each([
     expect(ran("clone_repo")[0]?.[1]).toMatchObject({
       url: "https://github.com/acme/other",
     });
-    expectPlainOpen();
-    expect(dialog()).toBeNull();
+    await expectPlainOpen();
     expect(said(success)).toEqual([]);
   });
 
@@ -847,7 +900,7 @@ describe.each([
     );
     await pressClone();
     expect(ran("forge_clone")).toHaveLength(1);
-    expectPlainOpen();
+    await expectPlainOpen();
   });
 
   it.each([
@@ -861,7 +914,7 @@ describe.each([
     await close();
     await waitFor(() => expect(dialog()).toBeNull());
     await finish();
-    expectPlainOpen();
+    await expectPlainOpen();
     expect(said(success)).toEqual([]);
   });
 
@@ -872,27 +925,26 @@ describe.each([
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(dialog()).toBeNull());
     await write();
-    expectPlainOpen();
+    await expectPlainOpen();
   });
 
   it("when another repository was opened since, and Open stays plain", async () => {
     const finish = await cloning(request);
     act(() => void claimRepoOpen());
     await finish();
-    expectOffered();
-    expect(dialog()).toBeNull();
+    await expectOffered();
     await pressOpen();
-    expectPlainOpen();
+    await expectPlainOpen();
   });
 
   it("when another dialog is open, and Open stays plain", async () => {
     const finish = await cloning(request);
     openDialog();
     await finish();
-    expectOffered();
+    await expectOffered();
     closeOtherDialogs();
     await pressOpen();
-    expectPlainOpen();
+    await expectPlainOpen();
   });
 
   it("when another dialog opened while it was recorded", async () => {
@@ -901,7 +953,7 @@ describe.each([
     await finish();
     openDialog();
     await write();
-    expectOffered();
+    await expectOffered();
   });
 
   it.each<[string, () => void]>([
@@ -913,7 +965,7 @@ describe.each([
     await finish();
     act(meanwhile);
     await write();
-    expectOffered();
+    await expectOffered();
   });
 
   it("when it failed, until a press that works", async () => {
@@ -957,10 +1009,10 @@ describe("a pull request's landing", () => {
     await finish();
     openDialog();
     await warmed();
-    expectOffered();
+    await expectOffered();
     closeOtherDialogs();
     await pressOpen();
-    expectPlainOpen();
+    await expectPlainOpen();
   });
 
   it("offers the clone when that dialog was opened again meanwhile", async () => {
@@ -971,7 +1023,7 @@ describe("a pull request's landing", () => {
     act(() => openByHand());
     await flush();
     await warmed();
-    expectOffered();
+    expectOfferedNow();
     expect(dialog()).toHaveAttribute("data-open");
   });
 
@@ -981,6 +1033,7 @@ describe("a pull request's landing", () => {
     await finish();
     act(() => st().setRepoTab("history"));
     await warmed();
+    await closed();
     expect(st()).toMatchObject({ repoPath: ALPHA, selectedPr: null });
     expectNoFollowUp();
     expect(said(success)).toEqual([]);
@@ -1025,7 +1078,15 @@ describe("a switch that applies only after the dialog closed", () => {
     const apply = await cloned(BRANCH);
     await apply();
     expect(st().repoPath).toBe(CLONED);
-    expect(question()).not.toBeNull();
+    await waitFor(() => expect(question()).not.toBeNull());
+  });
+
+  it("brings no pull request once a newer open claimed its place", async () => {
+    const apply = await cloned(PR);
+    act(() => void claimRepoOpen());
+    await apply();
+    expect(st()).toMatchObject({ repoPath: ALPHA, selectedPr: null });
+    expectNoFollowUp();
   });
 
   it("brings no pull request once the user went elsewhere", async () => {
@@ -1049,8 +1110,10 @@ describe("the branch question after the clone", () => {
   it("waits for the clone's dialog when the status answers first", async () => {
     const finish = await cloning(BRANCH);
     const faded = holdFade();
+    const limit = holdCloseLimit();
     await finish();
     expect(ran("git_status")).toHaveLength(1);
+    expect(limit.isWaiting()).toBe(true);
     expect(dialog(), "fading out").not.toBeNull();
     expect(question()).toBeNull();
     expect(said(info)).toEqual([]);
@@ -1063,8 +1126,7 @@ describe("the branch question after the clone", () => {
     const finish = await cloning(BRANCH);
     const read = hold("git_status");
     await finish();
-    await waitFor(() => expect(dialog()).toBeNull());
-    await frames();
+    await closed();
     expect(question()).toBeNull();
     await read();
     await inFront();
@@ -1073,9 +1135,11 @@ describe("the branch question after the clone", () => {
   it("comes though that dialog never reports its end", async () => {
     const finish = await cloning(BRANCH);
     holdFade();
+    const limit = holdCloseLimit();
     await finish();
     expect(question()).toBeNull();
-    await waitFor(() => expect(question()).not.toBeNull(), { timeout: 2_000 });
+    await limit.pass();
+    await waitFor(() => expect(question()).not.toBeNull());
     expect(said(info)).toEqual([]);
   });
 
@@ -1086,8 +1150,7 @@ describe("the branch question after the clone", () => {
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(dialog()).toBeNull());
     await warmed();
-    await frames();
-    expectPlainOpen();
+    await expectPlainOpen();
   });
 
   it.each(["while it faded out", "once it was gone"])(
@@ -1096,15 +1159,15 @@ describe("the branch question after the clone", () => {
       const finish = await cloning(BRANCH);
       const read = hold("git_status");
       const faded = when === "while it faded out" ? holdFade() : null;
+      const limit = holdCloseLimit();
       await finish();
       if (faded) await read();
       else await waitFor(() => expect(dialog()).toBeNull());
       act(() => openByHand());
       await flush();
       await read();
-      await waitFor(() => expect(said(info)).toEqual([DIALOG_REFUSAL]), {
-        timeout: 2_000,
-      });
+      await limit.pass();
+      await waitFor(() => expect(said(info)).toEqual([DIALOG_REFUSAL]));
       expect(question()).toBeNull();
       expect(dialog()).toHaveAttribute("data-open");
     },
@@ -1116,10 +1179,12 @@ describe("the branch question after the clone", () => {
   ])("is dropped when %s while that dialog closed", async (_n, meanwhile) => {
     const finish = await cloning(BRANCH);
     const faded = holdFade();
+    const limit = holdCloseLimit();
     await finish();
+    expect(limit.isWaiting()).toBe(true);
     act(meanwhile);
     await faded();
-    await frames();
+    await closed();
     expect(question()).toBeNull();
     expect(said(info)).toEqual([]);
   });

@@ -23,7 +23,11 @@ import { loadSettings, type RecentRepo } from "@/lib/settings/api";
 import { useUiStore } from "@/lib/stores/ui";
 import { leaveTextField } from "./link-focus";
 import { continueLink } from "./link-follow-up";
-import { showLinkBlock, showLinkUpstreamUnread } from "./link-notices";
+import {
+  showLinkBlock,
+  showLinkUpstreamUnread,
+  takeTurn,
+} from "./link-notices";
 import { type LinkBlock, linkBlock } from "./link-question";
 
 /** What finding the local clone may take. Longer than a click inside the app gets: the
@@ -69,6 +73,13 @@ function navPathOf(path: string): string {
     : path;
 }
 
+/** `stillValid`, and that no newer link or open claimed its place: that moves no epoch,
+ *  which is all a navigator compares. The link's own later claim leaves it standing. */
+const whileStanding =
+  (place: RepoOpenPlace, stillValid: (epochAtRequest: number) => boolean) =>
+  (epochAtRequest: number) =>
+    place.stands() && stillValid(epochAtRequest);
+
 /** Opens a link's pull request, reading nothing from its branch. The number is valid only
  *  in the repository `side` names, so that lens is applied with the selection: earlier,
  *  the view would read the old number under the new lens. */
@@ -79,7 +90,9 @@ export function openLinkedPr({
   pr,
   side,
   leaveField,
-  ...navigation
+  place,
+  stillValid,
+  departure,
 }: {
   queryClient: QueryClient;
   repoPath: string;
@@ -95,7 +108,9 @@ export function openLinkedPr({
 }): void {
   let isOnScreen = false;
   useUiStore.getState().openPr({
-    ...navigation,
+    place,
+    departure,
+    stillValid: whileStanding(place, stillValid),
     kind: "remote",
     repoPath,
     repoName,
@@ -125,9 +140,10 @@ export function openLinkedPr({
 /**
  * Shows what a link names: its repository, and its pull request, in a local clone, or the
  * Clone dialog filled in when none is proven. Any web page can send one, so it only ever
- * shows things: it fetches nothing, checks nothing out and clones nothing. A newer choice
+ * shows things: it starts no fetch, checks nothing out and clones nothing. A newer choice
  * ends it without a word, and an open dialog with the link's own refusal; both are asked
- * again after every wait.
+ * again after every wait. A notice that came since it began keeps its place: the link
+ * still lands, but says nothing over it.
  */
 export async function landLink(
   link: LinkRequest,
@@ -141,6 +157,8 @@ export async function landLink(
     refused,
   }: LinkLandingDeps,
 ): Promise<void> {
+  // Ahead of the first wait: a refused link claims no place, so only this tells.
+  const isNewest = takeTurn();
   const deadline = Date.now() + LOOKUP_BUDGET_MS;
   // Once ended it stays ended: the resolver stops at a dialog that may be closed again
   // by the time it answers, and that answer must not read as "not found".
@@ -151,7 +169,7 @@ export async function landLink(
   };
   const sayRefusal = () => {
     const block = refused();
-    if (block !== null) showLinkBlock(block);
+    if (block !== null && isNewest()) showLinkBlock(block);
   };
   const isOver = () => {
     if (!superseded()) return false;
@@ -206,9 +224,9 @@ export async function landLink(
   if (isOver() || landing.kind === "superseded") return;
   if (landing.kind === "browser") {
     // The Clone dialog would offer a repository the user already reaches.
-    if (pr !== null && proof.match?.side === "upstream")
-      showLinkUpstreamUnread(repository.repoFullName, pr);
-    else onClone({ source: link.url, parentDir: null, link });
+    if (pr !== null && proof.match?.side === "upstream") {
+      if (isNewest()) showLinkUpstreamUnread(repository.repoFullName, pr);
+    } else onClone({ source: link.url, parentDir: null, link });
     return;
   }
 
@@ -226,6 +244,7 @@ export async function landLink(
       side: landing.side,
       epoch: useUiStore.getState().interactionEpoch,
       place,
+      isNewest,
     });
   };
   // Never `stillCurrent`: the navigator claims the place again, which ends that check.
@@ -234,7 +253,7 @@ export async function landLink(
     if (useUiStore.getState().interactionEpoch !== epochAtRequest) return false;
     const block = linkBlock({ ignoreLeavePrompt: true });
     if (block === null) return true;
-    showLinkBlock(block);
+    if (isNewest()) showLinkBlock(block);
     return false;
   };
   if (pr !== null) {
@@ -256,7 +275,7 @@ export async function landLink(
     useUiStore.getState().openRepoView({
       repoPath,
       repoName,
-      stillValid,
+      stillValid: whileStanding(place, stillValid),
       departure,
       place,
       onApplied,
