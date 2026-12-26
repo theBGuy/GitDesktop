@@ -10,6 +10,8 @@ interface Disk {
   /** What the file holds; null = there is none. */
   text: string | null;
   isLocked: boolean;
+  /** Its drive is away: the plugin takes the file for missing, the step doesn't. */
+  isAway: boolean;
   /** Whoever holds the file lets go as the next write begins. */
   isFreeForWrites: boolean;
   /** What the plugin keeps of it. */
@@ -18,6 +20,9 @@ interface Disk {
   reads: number;
   /** The plugin has it open. */
   isOpen: boolean;
+  /** Every value that is set is saved at once, as the plugin's autosave does after a pause.
+   *  A test asks for it. */
+  isAutoSaved: boolean;
   /** Holds every re-read until it settles. */
   wait: Promise<unknown> | null;
   /** Holds every save of the plugin's until it settles. */
@@ -69,10 +74,12 @@ const idleStep = (): Step => ({
 const file = (): Disk => ({
   text: null,
   isLocked: false,
+  isAway: false,
   isFreeForWrites: false,
   memory: {},
   reads: 0,
   isOpen: false,
+  isAutoSaved: false,
   wait: null,
   saveWait: null,
   isSaveFailing: false,
@@ -130,6 +137,7 @@ const hasValues = ({ memory }: Disk) =>
   Object.keys(memory).some((key) => key !== "unchecked" && key !== "keptAt");
 const save = (one: Disk) => {
   if (one.isSaveFailing) throw "There is not enough space on the disk.";
+  if (one.isAway) throw MISSING;
   one.text = JSON.stringify(one.memory);
 };
 function stateOf({ text }: Disk) {
@@ -152,9 +160,14 @@ function moveAside(name: string, one: Disk): string {
   return path;
 }
 
+/** What the step puts behind the first kept name for the later ones. */
+const KEPT_NUMBER = /^(-([2-9]|[1-9]\d+))?$/;
+const isKeptName = (name: string, path: string) =>
+  path.startsWith(keptName(name)) &&
+  KEPT_NUMBER.test(path.slice(keptName(name).length));
 const newestKept = (name: string) =>
   Object.keys(step.kept)
-    .filter((path) => path.startsWith(keptName(name)) && step.kept[path])
+    .filter((path) => isKeptName(name, path) && step.kept[path])
     .at(-1);
 const stepError = (name: string, cause: unknown) => ({
   kind: "command",
@@ -230,7 +243,7 @@ export function quit() {
   );
   for (const [name, one] of open) {
     try {
-      if (hasValues(one) && !one.isLocked) act(name, one, false);
+      if (hasValues(one) && !one.isLocked && !one.isAway) act(name, one, false);
     } catch {
       // The guard logs it, and closes the store all the same.
     }
@@ -246,7 +259,7 @@ const broken = (why: string) => `Failed to deserialize store. ${why}`;
 function read(one: Disk): Record<string, unknown> {
   one.reads++;
   if (one.isLocked) throw LOCKED;
-  if (one.text === null) throw MISSING;
+  if (one.text === null || one.isAway) throw MISSING;
   if (one.text === "")
     throw broken("EOF while parsing a value at line 1 column 0");
   try {
@@ -265,9 +278,11 @@ async function setAside(args: { store: string; markUnchecked: boolean }) {
   step.calls.push(args);
   step.onStart?.();
   const one = fileOf(args.store);
-  if (step.isFailing || !one?.isOpen || one.isLocked)
+  if (one?.isAway) throw stepError(args.store, MISSING);
+  // A store that a test gave no file never has one.
+  if (step.isFailing || (one && (!one.isOpen || one.isLocked)))
     throw stepError(args.store, DENIED);
-  return act(args.store, one, args.markUnchecked);
+  return one ? act(args.store, one, args.markUnchecked) : null;
 }
 
 /** The page's `invoke` with the step in it; every other command goes on as before. */
@@ -319,6 +334,7 @@ export const withStoreStep = (
         return Object.entries(structuredClone(one.memory));
       case "plugin:store|set":
         one.memory[key] = structuredClone(value);
+        if (one.isAutoSaved && !one.isLocked && !one.isAway) save(one);
         return;
       case "plugin:store|delete": {
         const had = key in one.memory;

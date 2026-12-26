@@ -4612,7 +4612,11 @@ export function RemotePrView({
     // drafts of the PR that replaced the one it counted.
     if (!discardConfirmOpen || detailsStale) return;
     try {
-      await clearDrafts.mutateAsync({ number: shownNumber });
+      await clearDrafts.mutateAsync({
+        number: shownNumber,
+        // The comments this render's prompt counted.
+        shown: drafts.data ?? [],
+      });
       if (startedFor === entityKeyRef.current) setDiscardConfirmOpen(false);
     } catch {
       // `useClearReviewDrafts` toasts its own failure here (no `silent` opt-out),

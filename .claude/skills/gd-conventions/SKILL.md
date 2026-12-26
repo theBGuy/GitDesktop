@@ -2575,14 +2575,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   store whose memory is empty after it, once more after a pause, and tells its
   `onOpen` hook how the file was; a store that still can't be read is closed and
   its open rejects, so the next call reads the file again. For a store the opener
-  opened, the tolerant reload hands a damaged file (for `settings.json` a
-  zero-byte or missing one too) to the `app_store_set_aside` command, which
-  moves it to `<name>.damaged` and writes what replaces it. When the step saved
+  opened, the tolerant reload hands a damaged or missing file (for
+  `settings.json` a zero-byte one too) to the `app_store_set_aside` command,
+  which moves a damaged one to `<name>.damaged`, writes in its place what memory
+  holds (for `settings.json` the mark of a loss, when that is nothing), and
+  rejects for a missing one that is only out of reach (a dead link, a drive
+  that is away: the plugin reports both as missing). When the step saved
   the values in memory again, nothing is re-read, since that could drop what a
   writer has staged; otherwise the reload reads once more and goes by what the
   file holds. It saves nothing itself, takes no lock, and so changes the file
-  from readers too. It rejects as before, without a second read, when the step
-  fails, and for a store it did not open.
+  from readers too. It rejects, without a second read, when the step fails.
+  For a store it did not open, it tolerates a missing or zero-byte file and
+  rejects for a damaged one.
   The `raw-store-reload` guard allowlists two files. `writeWithRollback`'s own
   `reload({ ignoreDefaults: true })` (below): the tolerant reload treats a
   missing or empty file as success without touching memory, so the failed
@@ -2894,6 +2898,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   list and the committed-work lookup (`resolveCommittedNameSource`) itself, the
   linked-issue hooks through `pinCandidates()`, called in the press handler so
   a reseed that lands before the run's first read cannot mix two cycles.
+- **Pending review comments** — an action on all of them goes by the store,
+  never by the list on screen (`src/lib/pulls/review-drafts.ts`). That list is
+  cached per checkout while the comments are stored per repository, so a save
+  from another checkout leaves it old. The submit shortcut posts a line comment
+  in public only after `surelyNoDrafts`, a submit posts only when `storedDrafts`
+  holds just the comments shown, and a clear names the ones its prompt counted.
+  Nothing new is stored under the checkout folder itself: when git finds no
+  repository there, reads and writes reject.
 - **In-diff editor keep** — an editor that can open in a diff row (the line
   composer, and in an anchor row a comment edit, a thread Reply or a pending
   draft's edit) keeps its text through `useKeptDraft`

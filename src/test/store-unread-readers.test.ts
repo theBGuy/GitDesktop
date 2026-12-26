@@ -264,6 +264,50 @@ it("Re-run and Run now say that the rules couldn't be read", async () => {
   expect(claims()).toBe(0);
 });
 
+it("a choice isn't saved over a file that is out of reach", async () => {
+  const lenses = JSON.stringify({ "C:/repos/other/.git": "upstream" });
+  const file = putFile("repo-lens.json", lenses);
+  const { loadRepoLens, saveRepoLens } = await import("@/lib/repo-lens/store");
+  const fails = async () => {
+    file.isAway = true;
+    await expect(saveRepoLens(REPO, "upstream")).rejects.toMatchObject({
+      kind: "command",
+    });
+    file.isAway = false;
+    expect(file.writes).toEqual([]);
+    expect(file.text).toBe(lenses);
+  };
+  await fails();
+  // And with the store open.
+  expect(await loadRepoLens(REPO)).toBe("origin");
+  await fails();
+  await saveRepoLens(REPO, "upstream");
+  expect(JSON.parse(file.text ?? "")).toEqual({
+    ...JSON.parse(lenses),
+    [ID]: "upstream",
+  });
+});
+
+it("a relocate tries the tasks again when their file was out of reach", async () => {
+  const OLD = "C:/repos/old";
+  const task = { id: "t", interpreter: "bash", scope: `${OLD}/.git` };
+  const file = putFile(
+    "scripts.json",
+    JSON.stringify({ config: { tasks: [task] } }),
+  );
+  file.isAway = true;
+  const { migrateRepoData } = await import("@/lib/repo-data-migration");
+  shareHandles();
+  const moving = migrateRepoData(OLD, REPO);
+  await vi.waitFor(() => expect(file.reads).toBeGreaterThanOrEqual(3));
+  await vi.waitFor(() => expect(file.isOpen).toBe(false));
+  file.isAway = false;
+  await moving;
+  expect(JSON.parse(file.text ?? "").config.tasks).toMatchObject([
+    { id: "t", scope: ID },
+  ]);
+});
+
 it("a relocate moves the records though another open closed its store", async () => {
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
   const OLD = "C:/repos/old";

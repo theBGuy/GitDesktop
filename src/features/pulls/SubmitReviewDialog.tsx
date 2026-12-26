@@ -7,6 +7,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { create } from "zustand";
 import { DIALOG_SCROLL_X_HIDDEN } from "@/components/dialog-scroll";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { LoadFailed } from "@/components/load-failed";
@@ -46,7 +47,10 @@ import {
 import type { PrNoun } from "@/lib/pulls/pr-state";
 import {
   type ClearReviewDraftsVars,
+  knownStoreKey,
   LOCAL_REVIEW_WRITES_FAMILY,
+  type ShownReviewDraft,
+  storedDrafts,
   useClearReviewDrafts,
   useReviewDrafts,
   useWritingReviewDraft,
@@ -102,6 +106,16 @@ function VerdictOption({
  *  the summary. With none, the hook's own one-sentence body is the whole truth. */
 const DISCARD_WITH_DRAFTS_BODY = `${SUMMARY_DISCARD_BODY} Your pending comments stay in the review.`;
 
+const DRAFTS_CHANGED =
+  "Your pending comments have changed. Check them, then submit again.";
+
+const sameDrafts = (
+  shown: readonly ShownReviewDraft[],
+  stored: readonly ShownReviewDraft[],
+) =>
+  shown.length === stored.length &&
+  shown.every((s) => stored.some((d) => d.id === s.id && d.body === s.body));
+
 /** Cancels the prompt `asked` holds, only while it is still the open one: once
  *  answered, the store's live request belongs to whoever asked next. */
 function dropAsked(asked: RefObject<ConfirmRequest | null>) {
@@ -138,15 +152,23 @@ export function useEntityOpenChange(
  */
 const shownInstance = new Map<string, object>();
 
+/** The pull requests with a submit under way, from its question to the end of its post. Every
+ *  other dialog of the same one holds its Submit, in any checkout of the repository: their
+ *  comments are the same ones, and stay stored until the post is through. */
+const useSubmits = create<{ keys: readonly string[] }>(() => ({ keys: [] }));
+const submitKey = (repo: string, lens: RemoteLens, number: number) =>
+  `${knownStoreKey(repo)}#${lens}#${number}`;
+
 /**
  * The submit-a-review dialog: a verdict radio (Comment always; Approve / Request
  * changes disabled-with-reason until the provider allows them), an optional summary
  * (REQUIRED for Request changes), and a submit that posts the pending drafts as
- * one batch review. On success it closes (while it is still the instance shown for
- * its PR), toasts the posted count, then clears the drafts it sent; on error it
- * stays open and shows the error's one-line summary, which keeps a
- * partial-posting headline from GitLab/Bitbucket ahead of any rewrite. Usable with
- * zero drafts too (a plain verdict + summary review).
+ * one batch review, unless the store no longer holds just the ones shown. On success
+ * it closes (while it is still the instance shown for its PR), toasts the posted
+ * count, then clears the drafts it sent; on error it stays open and shows the error's
+ * one-line summary, which keeps a partial-posting headline from GitLab/Bitbucket
+ * ahead of any rewrite. Usable with zero drafts too (a plain verdict + summary
+ * review).
  */
 export function SubmitReviewDialog({
   repoPath,
@@ -184,8 +206,8 @@ export function SubmitReviewDialog({
   const [verdict, setVerdict] = useState<ReviewVerdict>("comment");
   const [summary, setSummary] = useState("");
   const [error, setError] = useState<string | null>(null);
-  // Set before the post's await, so the lock holds from the press rather than one
-  // observer notification later. A boolean suffices: the parent keys this per PR.
+  // Set before the first await, so the lock holds from the press, through the question to
+  // the store, to the end of the post. A boolean suffices: the parent keys this per PR.
   const [sending, setSending] = useState(false);
   // The parent re-keys this dialog on the PR identity, so a switch can unmount it
   // mid-submit, past `handleOpenChange`'s pending guard. That takes away the inline
@@ -262,7 +284,7 @@ export function SubmitReviewDialog({
     );
   // Until an earlier post's sent comments have left the list, a dialog left open
   // through that post's success would send them again. Also holds while the user's
-  // own discard-all for this number runs, and during any read of the list (first
+  // own discard for this number runs, and during any read of the list (first
   // load, a retry, a re-read after an invalidation).
   const localReviewWrites = usePendingRepoWrites(
     LOCAL_REVIEW_WRITES_FAMILY,
@@ -279,6 +301,11 @@ export function SubmitReviewDialog({
   // A review sent now would leave out a comment being added, or post one as it was
   // before its edit or deletion.
   const writing = useWritingReviewDraft(repoPath, lens, number);
+  // Keyed inside the selector, which runs on every render and every change of the store: the
+  // repository can be looked up after the first render, outside React.
+  const submitting = useSubmits((s) =>
+    s.keys.includes(submitKey(repoPath, lens, number)),
+  );
   // `locked` carries the press-time `sending`, so a second press before the
   // cache notification lands can't post the review twice.
   const submitHeld =
@@ -286,6 +313,7 @@ export function SubmitReviewDialog({
     submitInFlight ||
     sentLeaving ||
     writing ||
+    submitting ||
     draftsUnread ||
     headHeldReason !== null;
   // Submit holds offline rather than park: a parked post keeps `pending` set,
@@ -301,11 +329,12 @@ export function SubmitReviewDialog({
   // Set by a failure that may have posted part of this review, so the next
   // Submit asks first: a second post can duplicate its comments.
   const mayHavePosted = useRef(false);
-  // submit() re-reads these after its prompt, when the press's render is stale.
+  // submit() re-reads these after its awaits, when the press's render is stale.
   const live = useLatestRef({
     open,
     summaryMissing,
     submitHeld,
+    headHeldReason,
     draftList,
     summary,
     effectiveVerdict,
@@ -352,6 +381,30 @@ export function SubmitReviewDialog({
     onOpenChange: handleOpenChange,
   });
 
+  // A dialog that is gone, hidden or closed shows no line, so the failure rides a toast.
+  function showFailure(e: unknown) {
+    if (mounted.current && live.current.open) setError(presentError(e).summary);
+    else toastError(e);
+  }
+
+  /** Whether the store holds just the comments this press would post: the shown list can
+   *  be older than a save from another checkout. Says so when it doesn't, or can't tell. */
+  async function areStored(shown: readonly ShownReviewDraft[]) {
+    let failure: unknown;
+    try {
+      const stored = await storedDrafts(repoPath, lens, number);
+      if (sameDrafts(shown, stored)) return true;
+      failure = new Error(DRAFTS_CHANGED);
+    } catch (e) {
+      failure = new Error(
+        `Your review wasn't submitted, because your pending comments couldn't be read. ${presentError(e).summary}`,
+      );
+    }
+    void drafts.refetch();
+    showFailure(failure);
+    return false;
+  }
+
   async function submit() {
     if (summaryMissing || submitHeld || refuseWhileOffline()) return;
     let state = { draftList, summary, effectiveVerdict };
@@ -391,7 +444,19 @@ export function SubmitReviewDialog({
     const sentSummary = state.summary.trim() || undefined;
     let result: Awaited<ReturnType<typeof submitReview.mutateAsync>>;
     setSending(true);
+    // Taken once: the question can find the repository under another key.
+    const key = submitKey(repoPath, lens, number);
+    useSubmits.setState((s) => ({ keys: [...s.keys, key] }));
     try {
+      if (!(await areStored(state.draftList))) return;
+      const held = live.current.headHeldReason;
+      if (held !== null) {
+        // Submit itself names it, where there is still one to read.
+        if (!mounted.current || !live.current.open)
+          toastError(new Error(`Your review wasn't submitted. ${held}`));
+        return;
+      }
+      if (refuseWhileOffline()) return;
       result = await submitReview.mutateAsync({
         number,
         verdict: state.effectiveVerdict,
@@ -400,22 +465,20 @@ export function SubmitReviewDialog({
       });
     } catch (e) {
       // The post itself failed — keep the dialog open, Submit re-armed, and show
-      // the error's one-line summary, partial-posting headline included. Unmounted
-      // mid-submit, that surface is gone, so the failure rides a toast instead.
-      // Set outside the guard: a tab hide also clears `mounted` while the dialog
-      // stays open. A verdict alone has nothing a second post could duplicate.
+      // the error's one-line summary, partial-posting headline included. A tab hide
+      // also ends in a toast while the dialog stays open, so `mayHavePosted` is set
+      // either way. A verdict alone has nothing a second post could duplicate.
       // Limit: a "Posted 0 of N" or "Saved 0 of N" failure with no summary asks.
       mayHavePosted.current =
         (sentSummary !== undefined || comments.length > 0) &&
         reviewMayHavePosted(e);
-      if (mounted.current) {
-        setError(presentError(e).summary);
-      } else {
-        toastError(e);
-      }
+      showFailure(e);
       return;
     } finally {
       setSending(false);
+      useSubmits.setState((s) => ({
+        keys: s.keys.filter((k) => k !== key),
+      }));
     }
     // The review posted. From here Submit must NEVER re-arm — a second click
     // would double-post the batch. The sender always resets and toasts, whatever
@@ -432,7 +495,7 @@ export function SubmitReviewDialog({
     // edited since the press stays pending, and a post that sent none clears none.
     if (sent.length > 0) {
       clearDrafts
-        .mutateAsync({ number, sent })
+        .mutateAsync({ number, shown: sent })
         .catch(() =>
           toast.warning(
             "Review posted, but clearing the pending comments failed — discard them from the pending review bar so they aren't submitted again.",
@@ -546,7 +609,7 @@ export function SubmitReviewDialog({
                   return pendingWriteReason(submitPaused, ACT_PENDING_REASON);
                 case draftsUnread && !locked:
                   return "Couldn't load your pending comments";
-                case locked || sentLeaving || writing:
+                case locked || sentLeaving || writing || submitting:
                   return ACT_PENDING_REASON;
                 default:
                   return offlineHold;

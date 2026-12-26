@@ -226,7 +226,8 @@ export function PendingReviewBar({
       (v: ClearReviewDraftsVars) => v.number === number,
     ) !== undefined;
   const [confirmDiscard, setConfirmDiscard] = useState(false);
-  const count = drafts.data?.length ?? 0;
+  const shown = drafts.data ?? [];
+  const count = shown.length;
   // The PR view swaps pull requests without remounting this bar, so its confirm
   // resets on a switch (a render-time adjustment), and a discard settling after
   // one leaves the next PR's confirm alone.
@@ -237,8 +238,8 @@ export function PendingReviewBar({
     setLastPrKey(prKey);
     setConfirmDiscard(false);
   }
-  // Discard deletes all that is stored, so it is never offered over a list that couldn't be
-  // read again: its prompt would count from the old one.
+  // Discard deletes the comments its prompt counts, so it is never offered over a list that
+  // couldn't be read again: that count would be a guess.
   if (drafts.isError && confirmDiscard) setConfirmDiscard(false);
 
   async function discard() {
@@ -247,7 +248,7 @@ export function PendingReviewBar({
     if (!confirmDiscard) return;
     const startedFor = prKey;
     try {
-      await clearDrafts.mutateAsync({ number });
+      await clearDrafts.mutateAsync({ number, shown });
       if (startedFor === prKeyRef.current) setConfirmDiscard(false);
     } catch {
       // Awaited with a do-nothing catch: see DraftCommentCard.

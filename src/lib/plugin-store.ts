@@ -200,9 +200,10 @@ export const isDamagedStore = (e: unknown): boolean =>
 export type StoreFile =
   "read" | "missing" | "empty" | "set-aside" | "rewritten";
 
-/** The two signatures above are every reload failure with provably nothing on disk left
- *  to preserve. Anything unmatched is never tolerated: it is damage to set aside, or it
- *  rethrows.
+/** Which file without bytes the plugin's re-read failed on, by the two signatures above; null
+ *  for any other failure. "missing" doesn't prove that nothing was ever written: a dead link or
+ *  a drive that is away gives the same codes, and only the Rust step tells them apart. Its own
+ *  error can quote them, but it is no string and no `Error`, so it is never one of the two.
  *
  *  The match modes differ on purpose. An io code sits MID-string by construction (the
  *  OS prose precedes it, and the plugin may frame it), so it can only be a substring
@@ -217,30 +218,26 @@ export function nothingToPreserve(e: unknown): "missing" | "empty" | null {
 }
 
 /**
- * Re-read a store's file into its in-memory cache, tolerating an EMPTY store — one
- * whose file is missing entirely, or is zero-byte from a crash mid-save — and
- * rethrowing on everything else. Its job is the reload that precedes a
+ * Re-read a store's file into its in-memory cache. Its job is the reload that precedes a
  * read-modify-write, so the write is based on current disk state rather than this
  * process's launch-time snapshot; `ignoreDefaults: true` matches the cache to disk
  * exactly, so a key deleted out of process drops instead of lingering.
  *
- * Asymmetry this exists for: `load()` tolerates a missing file but `reload()` rejects
- * with a raw io error until the first `save()` creates it, so an unguarded reload
- * makes the first-ever mutation throw before reaching `save()` and the store can
- * never bootstrap (live-hit 2026-07-10); an external delete of the file breaks every
- * mutation until restart the same way. Either empty form therefore returns normally —
- * the in-memory state stands and the next `save()` writes the file (the zero-byte arm
- * is {@link EMPTY_FILE_PARSE_ERROR}).
+ * `load()` tolerates a missing file but `reload()` rejects until the first `save()`
+ * creates it, so an unguarded reload keeps a store from ever being written. A file that
+ * isn't there therefore returns normally, in any store, and so does a zero-byte one
+ * ({@link EMPTY_FILE_PARSE_ERROR}) unless the store marks a loss: memory stands, and the
+ * next `save()` writes the file.
  *
- * A DAMAGED file of a store {@link memoizedStoreLoader} opened is moved aside, and what
- * replaces it is written, by one Rust step ({@link setAside}), for readers and writers alike
- * and without a lock of its own here: the caller can hold the store's, which isn't
- * re-entrant. For a store that marks a loss, a zero-byte or missing file goes the same way: a
- * kept copy beside a missing one tells a loss from a first run.
+ * For a store that {@link memoizedStoreLoader} opened, a damaged or missing file goes to one
+ * Rust step first ({@link setAside}), and where a loss is marked a zero-byte one too. It sets
+ * a damaged file aside and writes what replaces it, marks a loss, and rejects for a missing
+ * file that is only out of reach. It runs for readers and writers alike, without a lock here:
+ * the caller can hold the store's, which isn't re-entrant.
  *
- * EVERY other failure rethrows unchanged, which aborts the caller's read-modify-write. That
- * is the point: after a transient io error we do not know what is on disk, and saving the
- * in-memory cache over it would destroy whatever we failed to read.
+ * Everything else rejects, a step that failed included, which aborts the caller's
+ * read-modify-write: we do not know what is on disk, and saving the in-memory cache over it
+ * would destroy whatever we failed to read.
  */
 export async function reloadToleratingEmptyStore(
   store: Store,
@@ -255,10 +252,13 @@ async function reread(store: Store): Promise<StoreFile> {
   } catch (e) {
     const nothing = nothingToPreserve(e);
     const opened = openedAs.get(store);
-    const marksLoss = opened !== undefined && MARKS_LOSS.has(opened.file);
-    if (nothing !== null && !marksLoss) return nothing;
-    if (opened === undefined || (nothing === null && !isDamagedStore(e)))
-      throw e;
+    if (opened === undefined) {
+      if (nothing === null) throw e;
+      return nothing;
+    }
+    const marksLoss = MARKS_LOSS.has(opened.file);
+    if (nothing === "empty" && !marksLoss) return nothing;
+    if (nothing === null && !isDamagedStore(e)) throw e;
     return setAside(store, opened.name, marksLoss, { nothing, error: e });
   }
 }

@@ -69,11 +69,11 @@ afterEach(async () => {
 
 describe("the open", () => {
   it.each([
-    ["values", '{"x":1}', { found: "read" }, 1],
-    ["none in its file", "{}", { found: "read" }, 2],
-    ["no file", null, { found: "missing" }, 2],
-    ["an empty file", "", { found: "empty" }, 3],
-  ])("of a store with %s", async (_, text, read, reads) => {
+    ["values", '{"x":1}', { found: "read" }, 1, 0],
+    ["none in its file", "{}", { found: "read" }, 2, 0],
+    ["no file", null, { found: "missing" }, 3, 1],
+    ["an empty file", "", { found: "empty" }, 3, 0],
+  ])("of a store with %s", async (_, text, read, reads, asked) => {
     const { openerOf } = await start();
     const file = putFile("a.json", text);
     const hook = vi.fn();
@@ -82,7 +82,7 @@ describe("the open", () => {
     expect(await getStore()).toBe(store);
     expect(hook).toHaveBeenCalledExactlyOnceWith(store, read);
     expect(file.reads).toBe(reads);
-    expect(step.calls).toEqual([]);
+    expect(step.calls).toHaveLength(asked);
   });
 
   it("reads the file when it can't be told what is in memory", async () => {
@@ -107,6 +107,46 @@ describe("the open", () => {
       expect(await (await getStore()).get("x")).toBe(1);
     },
   );
+
+  it.each(["a.json", "analytics.json", "notifications.json", "settings.json"])(
+    "of %s fails while its file is out of reach, and works later",
+    async (name) => {
+      const { openerOf, nothingToPreserve } = await start();
+      const file = name === "settings.json" ? disk : putFile(name, null);
+      file.text = '{"x":1}';
+      file.isAway = true;
+      const hook = vi.fn();
+      const getStore = openerOf(name, hook);
+      const error = await getStore().catch((e) => e);
+      expect(error).toEqual({
+        kind: "command",
+        message: expect.stringMatching(/^Couldn't set aside .*os error 2.$/),
+      });
+      // It quotes the plugin's words for a missing file.
+      expect(nothingToPreserve(error)).toBeNull();
+      expect(hook).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
+        cause: error,
+      });
+      expect(step.calls).toHaveLength(2);
+      expect(file.isOpen).toBe(false);
+      file.isAway = false;
+      expect(await (await getStore()).get("x")).toBe(1);
+      expect(file.writes).toEqual([]);
+      await quiet();
+    },
+  );
+
+  it("of a store that never had a file lets its first save make one", async () => {
+    const { reloadToleratingEmptyStore, file, store } = await opened(
+      null,
+      null,
+    );
+    expect(await reloadToleratingEmptyStore(store)).toBe("missing");
+    await store.set("x", 1);
+    await store.save();
+    expect(file.text).toBe('{"x":1}');
+    expect(await reloadToleratingEmptyStore(store)).toBe("read");
+  });
 
   it("fails with its hook, and closes the store", async () => {
     const { openerOf } = await start();
@@ -446,20 +486,57 @@ describe("a re-read", () => {
     },
   );
 
-  it("asks the step about a missing file only for settings", async () => {
+  it.each([
+    ["a.json", false],
+    ["settings.json", true],
+  ])("asks the step once about a missing %s", async (name, markUnchecked) => {
+    const { openerOf } = await start();
+    const file = name === "a.json" ? putFile(name, null) : disk;
+    const store = await openerOf(name)();
+    // The plugin's own read, ours, and one after the step's answer.
+    expect(file.reads).toBe(3);
+    expect(step.calls).toEqual([{ store: name, markUnchecked }]);
+    expect(await store.length()).toBe(0);
+    await quiet();
+  });
+
+  it("finds a file that another instance wrote while the step looked", async () => {
     const { reloadToleratingEmptyStore, file, store } = await opened(
       null,
       null,
     );
+    step.onStart = () =>
+      queueMicrotask(() => {
+        file.text = '{"x":2}';
+      });
+    expect(await reloadToleratingEmptyStore(store)).toBe("read");
+    expect(await store.get("x")).toBe(2);
+  });
+
+  it.each(["a.json", "settings.json"])(
+    "of %s fails while its file is out of reach, and changes nothing",
+    async (name) => {
+      const { openerOf, reloadToleratingEmptyStore } = await start();
+      const file = name === "a.json" ? putFile(name, null) : disk;
+      file.text = '{"x":1}';
+      const store = await openerOf(name)();
+      file.isAway = true;
+      await expect(reloadToleratingEmptyStore(store)).rejects.toMatchObject({
+        kind: "command",
+      });
+      expect(file.memory).toEqual({ x: 1 });
+      expect(file.text).toBe('{"x":1}');
+      file.isAway = false;
+      expect(await reloadToleratingEmptyStore(store)).toBe("read");
+    },
+  );
+
+  it("takes a missing file of a store that was opened elsewhere for never written", async () => {
+    const { reloadToleratingEmptyStore } = await start();
+    const reload = vi.fn().mockRejectedValue("gone (os error 2)");
+    const store = { reload } as unknown as Store;
     expect(await reloadToleratingEmptyStore(store)).toBe("missing");
-    expect(file.reads).toBe(1);
     expect(step.calls).toEqual([]);
-    const settings = await (await start()).openerOf("settings.json")();
-    // The plugin's own read, ours, and one after the step's answer.
-    expect(disk.reads).toBe(3);
-    expect(step.calls).toHaveLength(1);
-    expect(await settings.length()).toBe(0);
-    await quiet();
   });
 
   it("fails for missing settings that the step can't look into", async () => {
@@ -496,7 +573,7 @@ describe("a re-read", () => {
   });
 
   it("asks the step only once, also when the file is damaged again", async () => {
-    const { reloadToleratingEmptyStore, file, store } = await opened(null, "{");
+    const { reloadToleratingEmptyStore, file, store } = await opened("{}", "{");
     step.onStart = () => {
       file.text = "{}";
       queueMicrotask(() => {
@@ -510,7 +587,7 @@ describe("a re-read", () => {
 
   it("fails as before for a file that is held", async () => {
     const { reloadToleratingEmptyStore, file, store } = await opened(
-      null,
+      "{}",
       "{}",
     );
     file.isLocked = true;

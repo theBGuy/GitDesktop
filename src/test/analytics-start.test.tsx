@@ -265,43 +265,49 @@ describe("Reset analytics identity", () => {
 });
 
 describe("the inbox", () => {
-  it("writes nothing over a file that can't be read, then adds to it", async () => {
-    const old = {
-      id: "old",
-      kind: "ci-run",
-      tone: "info",
-      title: "old",
-      ts: 1,
-      read: true,
-      repoPath: "C:/repos/beta",
-      repoName: "beta",
-    };
-    vi.resetModules();
-    const file = putFile("notifications.json", "{}");
-    file.isLocked = true;
-    const { pushNotification } = await import("@/lib/stores/notifications");
-    const push = (title: string) =>
-      pushNotification({
+  it.each([
+    ["is held", "isLocked"],
+    ["is out of reach", "isAway"],
+  ] as const)(
+    "writes nothing over a file that %s, then adds to it",
+    async (_, block) => {
+      const old = {
+        id: "old",
         kind: "ci-run",
         tone: "info",
-        title,
+        title: "old",
+        ts: 1,
+        read: true,
         repoPath: "C:/repos/beta",
         repoName: "beta",
+      };
+      vi.resetModules();
+      const history = JSON.stringify({ items: [old] });
+      const file = putFile("notifications.json", history);
+      file.isAutoSaved = true;
+      file[block] = true;
+      const { pushNotification } = await import("@/lib/stores/notifications");
+      const push = (title: string) =>
+        pushNotification({
+          kind: "ci-run",
+          tone: "info",
+          title,
+          repoPath: "C:/repos/beta",
+          repoName: "beta",
+        });
+      push("first");
+      // Two tries, each closed after its pause.
+      await waitFor(() => expect(file.reads).toBeGreaterThanOrEqual(3));
+      await waitFor(() => expect(file.isOpen).toBe(false));
+      expect(file.writes).toEqual([]);
+      expect(file.text).toBe(history);
+      file[block] = false;
+      push("second");
+      await waitFor(() => {
+        const { items } = JSON.parse(file.text ?? "");
+        const titles = items.map(({ title }: { title: string }) => title);
+        expect(titles.sort()).toEqual(["first", "old", "second"]);
       });
-    push("first");
-    // Two tries, each closed after its pause.
-    await waitFor(() => expect(file.reads).toBeGreaterThanOrEqual(3));
-    await waitFor(() => expect(file.isOpen).toBe(false));
-    expect(file.writes).toEqual([]);
-    file.isLocked = false;
-    file.text = JSON.stringify({ items: [old] });
-    push("second");
-    await waitFor(() =>
-      expect(
-        (file.memory.items as { title: string }[])
-          .map(({ title }) => title)
-          .sort(),
-      ).toEqual(["first", "old", "second"]),
-    );
-  });
+    },
+  );
 });

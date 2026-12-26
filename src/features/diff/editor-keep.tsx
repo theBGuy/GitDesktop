@@ -854,6 +854,7 @@ export function useKeptDraft(id: string | null): KeptDraft {
     },
     notes,
     addNote: (note) => {
+      if (notesRef.current.includes(note)) return;
       setNotes([...notesRef.current, note]);
       if (keep !== undefined && tokenRef.current !== null)
         keep.note(tokenRef.current, notesRef.current);

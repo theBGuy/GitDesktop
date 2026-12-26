@@ -1,6 +1,5 @@
-// A submitted review's clear removes only the drafts it sent, matched on id AND
-// body. The real drafts store runs over one fake file, answered at the IPC layer
-// the store plugin calls.
+// A clear removes only the drafts it is given, matched on id AND body. The real drafts
+// store runs over one fake file, answered at the IPC layer the store plugin calls.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, renderHook, waitFor } from "@testing-library/react";
@@ -15,10 +14,10 @@ import {
   vi,
 } from "vitest";
 import {
-  clearSentDrafts,
+  clearDrafts,
   listDrafts,
   type ReviewDraft,
-  type SentReviewDraft,
+  type ShownReviewDraft,
   updateDraft,
   useClearReviewDrafts,
 } from "@/lib/pulls/review-drafts";
@@ -47,7 +46,7 @@ const D2: ReviewDraft = {
   createdAt: "2026-11-01T00:05:00Z",
 };
 const EDITED = "Rename this, and its callers.";
-const sentOf = (d: ReviewDraft): SentReviewDraft => ({
+const shownOf = (d: ReviewDraft): ShownReviewDraft => ({
   id: d.id,
   body: d.body,
 });
@@ -196,28 +195,28 @@ afterEach(() => {
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
-describe("clearSentDrafts", () => {
+describe("clearDrafts", () => {
   it("keeps a draft that was never sent", async () => {
-    await clearSentDrafts(REPO, "origin", 7, [sentOf(D1)]);
+    await clearDrafts(REPO, "origin", 7, [shownOf(D1)]);
     expect(repoOnDisk()).toEqual({ "origin#7": [D2] });
   });
 
   it("keeps a sent draft whose body changed, with the new body", async () => {
     seed({ [ID]: { "origin#7": [{ ...D1, body: EDITED }, D2] } });
-    await clearSentDrafts(REPO, "origin", 7, [sentOf(D1), sentOf(D2)]);
+    await clearDrafts(REPO, "origin", 7, [shownOf(D1), shownOf(D2)]);
     expect(repoOnDisk()).toEqual({ "origin#7": [{ ...D1, body: EDITED }] });
   });
 
   it("keeps a different draft with the same body as a sent one", async () => {
     const twin: ReviewDraft = { ...D2, body: D1.body };
     seed({ [ID]: { "origin#7": [D1, twin] } });
-    await clearSentDrafts(REPO, "origin", 7, [sentOf(D1)]);
+    await clearDrafts(REPO, "origin", 7, [shownOf(D1)]);
     expect(repoOnDisk()).toEqual({ "origin#7": [twin] });
   });
 
   it("deletes the pull request's key when everything was sent", async () => {
     seed({ [ID]: { "origin#7": [D1, D2], "origin#8": [D1] } });
-    await clearSentDrafts(REPO, "origin", 7, [sentOf(D1), sentOf(D2)]);
+    await clearDrafts(REPO, "origin", 7, [shownOf(D1), shownOf(D2)]);
     expect(repoOnDisk()).toEqual({ "origin#8": [D1] });
     expect(await listDrafts(REPO, "origin", 7)).toEqual([]);
   });
@@ -226,7 +225,7 @@ describe("clearSentDrafts", () => {
     seed({
       [ID]: { "origin#7": [D1], "7": [D2], "upstream#7": [D1, D2] },
     });
-    await clearSentDrafts(REPO, "upstream", 7, [sentOf(D1)]);
+    await clearDrafts(REPO, "upstream", 7, [shownOf(D1)]);
     expect(repoOnDisk()).toEqual({
       "origin#7": [D1],
       "7": [D2],
@@ -236,11 +235,11 @@ describe("clearSentDrafts", () => {
 
   it("folds the pre-lens bare-number key on an origin clear", async () => {
     seed({ [ID]: { "7": [D1], "origin#7": [D2] } });
-    await clearSentDrafts(REPO, "origin", 7, [sentOf(D1)]);
+    await clearDrafts(REPO, "origin", 7, [shownOf(D1)]);
     expect(repoOnDisk()).toEqual({ "origin#7": [D2] });
 
     seed({ [ID]: { "7": [D1] } });
-    await clearSentDrafts(REPO, "origin", 7, [sentOf(D1)]);
+    await clearDrafts(REPO, "origin", 7, [shownOf(D1)]);
     expect(repoOnDisk()).toEqual({});
     expect(await listDrafts(REPO, "origin", 7)).toEqual([]);
   });
@@ -252,13 +251,13 @@ describe("clearSentDrafts", () => {
     file(FILE).disk = {
       [ID]: { "origin#7": [{ ...D1, body: EDITED }, D2] },
     };
-    await clearSentDrafts(REPO, "origin", 7, [sentOf(D1), sentOf(D2)]);
+    await clearDrafts(REPO, "origin", 7, [shownOf(D1), shownOf(D2)]);
     expect(repoOnDisk()).toEqual({ "origin#7": [{ ...D1, body: EDITED }] });
   });
 
   it("writes nothing when no stored draft matches", async () => {
     seed({ [ID]: { "origin#7": [{ ...D1, body: EDITED }] } });
-    await clearSentDrafts(REPO, "origin", 7, [sentOf(D1)]);
+    await clearDrafts(REPO, "origin", 7, [shownOf(D1)]);
     expect(h.commands).toContain("plugin:store|reload");
     expect(h.commands).toContain("plugin:store|get");
     expect(h.commands).not.toContain("plugin:store|set");
@@ -268,7 +267,7 @@ describe("clearSentDrafts", () => {
 
   it("leaves an unmatched bare-number key unfolded on disk", async () => {
     seed({ [ID]: { "7": [{ ...D1, body: EDITED }] } });
-    await clearSentDrafts(REPO, "origin", 7, [sentOf(D1)]);
+    await clearDrafts(REPO, "origin", 7, [shownOf(D1)]);
     expect(h.commands).not.toContain("plugin:store|save");
     expect(repoOnDisk()).toEqual({ "7": [{ ...D1, body: EDITED }] });
     expect(await listDrafts(REPO, "origin", 7)).toEqual([
@@ -277,14 +276,14 @@ describe("clearSentDrafts", () => {
   });
 
   it("makes no store call when nothing was sent", async () => {
-    await clearSentDrafts(REPO, "origin", 7, []);
+    await clearDrafts(REPO, "origin", 7, []);
     expect(h.commands).toEqual([]);
     expect(repoOnDisk()).toEqual({ "origin#7": [D1, D2] });
   });
 
   it("folds a checkout-path key onto the identity key", async () => {
     seed({ [PATH_KEYED_REPO]: { "origin#7": [D1, D2] } });
-    await clearSentDrafts(PATH_KEYED_REPO, "origin", 7, [sentOf(D1)]);
+    await clearDrafts(PATH_KEYED_REPO, "origin", 7, [shownOf(D1)]);
     expect(disk()).toEqual({ [ID]: { "origin#7": [D2] } });
   });
 
@@ -295,7 +294,7 @@ describe("clearSentDrafts", () => {
     // The clear starts once the edit sits in memory, held at its save: started
     // together, an unqueued clear reloads before the edit's set and then reads it.
     await waitFor(() => expect(gate.reached).toBe(true));
-    const clear = clearSentDrafts(REPO, "origin", 7, [sentOf(D1)]);
+    const clear = clearDrafts(REPO, "origin", 7, [shownOf(D1)]);
     // An unqueued clear would reload the pre-edit disk and save its result here.
     await flushTasks();
     gate.release();
@@ -306,7 +305,7 @@ describe("clearSentDrafts", () => {
   // Unreachable in the app (every add mints a fresh uuid); pinned as the rule decides it.
   it("clears a draft removed and re-added with the same id and body", async () => {
     seed({ [ID]: { "origin#7": [D2, { ...D1 }] } });
-    await clearSentDrafts(REPO, "origin", 7, [sentOf(D1)]);
+    await clearDrafts(REPO, "origin", 7, [shownOf(D1)]);
     expect(repoOnDisk()).toEqual({ "origin#7": [D2] });
   });
 });
@@ -325,15 +324,9 @@ describe("useClearReviewDrafts", () => {
     );
   }
 
-  it("clears the whole list when no sent set is given", async () => {
+  it("clears only the drafts it is given", async () => {
     const { result } = hook();
-    await act(() => result.current.mutateAsync({ number: 7 }));
-    expect(repoOnDisk()).toEqual({});
-  });
-
-  it("clears only the sent drafts when a sent set is given", async () => {
-    const { result } = hook();
-    await act(() => result.current.mutateAsync({ number: 7, sent: [D1] }));
+    await act(() => result.current.mutateAsync({ number: 7, shown: [D1] }));
     expect(repoOnDisk()).toEqual({ "origin#7": [D2] });
   });
 });

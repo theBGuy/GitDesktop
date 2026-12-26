@@ -659,8 +659,9 @@ function serializedRecentRepoWrite<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 /** The settings, healed; a {@link standIn} for a file that can't be read, which the next call
- *  tries again. From memory, unless the page knows of the "unchecked" mark or this very read
- *  meets one it doesn't know of (a failed save's rollback can take it in). Then it is an entry
+ *  tries again. From memory, unless the page knows of the "unchecked" mark or, by its end, the
+ *  read and the page differ on it: a failed save's rollback can take one in, and an answer
+ *  removes it in memory before that is saved. Then it is an entry
  *  of the writers' chain that reads the file again: it waits for an answer under way and finds
  *  a file that was put back. When that fails, memory answers, stamped even without the mark,
  *  which a rollback that couldn't restore leaves out. */
@@ -668,7 +669,7 @@ export async function loadSettings(): Promise<AppSettings> {
   const isMarkKnown = () => useSettingsFile.getState().isUnchecked;
   if (!isMarkKnown()) {
     const settings = await readSettings();
-    if (!isUncheckedSettings(settings) || isMarkKnown()) return settings;
+    if (isUncheckedSettings(settings) === isMarkKnown()) return settings;
   }
   const locked = () =>
     withAppStoreLock("settings.json", async () => {

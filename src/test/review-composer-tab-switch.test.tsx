@@ -76,6 +76,18 @@ const file = vi.hoisted(() => ({
   /** What the next read alone waits on, to answer what it found at its start. */
   slow: null as Promise<void> | null,
 }));
+/** What the open line composer has noted on its text. */
+const kept = vi.hoisted(() => ({ notes: [] as readonly string[] }));
+vi.mock("@/features/diff/editor-keep", async (importOriginal) => {
+  const real =
+    await importOriginal<typeof import("@/features/diff/editor-keep")>();
+  const useKeptDraft: typeof real.useKeptDraft = (id) => {
+    const draft = real.useKeptDraft(id);
+    if (id === real.LINE_COMPOSER_KEEP_ID) kept.notes = draft.notes;
+    return draft;
+  };
+  return { ...real, useKeptDraft };
+});
 /** The key that a repository's checkouts share. */
 const identityOf = vi.hoisted(
   () => (path: string) => `${path.replace(/-worktree$/, "")}/.git`,
@@ -147,6 +159,8 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
     if (file.isUnknown === "fails") throw new Error("git didn't answer");
     return file.isUnknown ? path : identityOf(path);
   },
+  repoIdentityUnmemoized: async (path: string) =>
+    file.isUnknown ? path : identityOf(path),
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -2544,6 +2558,32 @@ describe("where the submit shortcut sends a comment", () => {
     },
   );
 
+  it("a comment whose add failed twice is noted once, also after the rows are drawn again", async () => {
+    const { show, user } = await failedAdd();
+    expect(kept.notes).toHaveLength(1);
+    let fail: (e: Error) => void = () => undefined;
+    file.gate = new Promise<void>((_, reject) => {
+      fail = reject;
+    });
+    await user.click(review());
+    await waitFor(() => expect(file.gate).toBeNull());
+    await act(async () => fail(new Error("disk full")));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(box()).not.toHaveAttribute("readonly"));
+    await settled();
+    expect(kept.notes).toHaveLength(1);
+    const before = box();
+    await show({ ...counts, layout: "split" });
+    await waitFor(() => expect(box()).not.toBe(before));
+    expect(box()).toHaveValue("for the review");
+    expect(kept.notes).toHaveLength(1);
+    await expectHintOn("review");
+    box().focus();
+    await user.keyboard(chord);
+    await expectListed("for the review");
+    expect(posted()).toBe(0);
+  });
+
   it("a new comment on the line of a cancelled one posts by itself", async () => {
     const { user } = await failedAdd();
     await user.click(button("Cancel"));
@@ -2813,36 +2853,35 @@ describe("where the submit shortcut sends a comment", () => {
     await expectReview("elsewhere", "mine");
   });
 
+  it("with a folder whose lookup fails, to the review", async () => {
+    const { user } = await overAnEmptyList();
+    file.isUnknown = "fails";
+    await submit(user);
+    await expectComposers();
+    expect(posted()).toBe(0);
+    expect(stored().map((d) => d.body)).toEqual(["mine"]);
+  });
+
   it.each([
-    ["fails", identityOf(REPO)],
-    ["is no repository", REPO],
+    ["a file that can't be read", { isUnreadable: true }],
+    ["a folder that is no repository", { isUnknown: "is no repository" }],
   ] as const)(
-    "with a folder whose lookup %s, to the review",
-    async (how, key) => {
+    "with %s, not in public: the comment stays, meant for the review",
+    async (_name, trouble) => {
       const { user } = await overAnEmptyList();
-      file.isUnknown = how;
+      Object.assign(file, trouble);
       await submit(user);
-      await expectComposers();
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
       expect(posted()).toBe(0);
-      expect(file.data.get(key)).toEqual({
-        "origin#7": [expect.objectContaining({ body: "mine" })],
-      });
+      expect([...file.data.keys()]).not.toContain(REPO);
+      await waitFor(() => expect(box()).not.toHaveAttribute("readonly"));
+      expect(box()).toHaveValue("mine");
+      await expectHintOn("review");
+      Object.assign(file, { isUnreadable: false, isUnknown: false });
+      await submit(user);
+      await expectReview("mine");
     },
   );
-
-  it("with a file that can't be read, not in public: the comment stays, meant for the review", async () => {
-    const { user } = await overAnEmptyList();
-    file.isUnreadable = true;
-    await submit(user);
-    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
-    expect(posted()).toBe(0);
-    await waitFor(() => expect(box()).not.toHaveAttribute("readonly"));
-    expect(box()).toHaveValue("mine");
-    await expectHintOn("review");
-    file.isUnreadable = false;
-    await submit(user);
-    await expectReview("mine");
-  });
 
   it("with a comment that another process put into the file, to the review", async () => {
     const { user } = await overAnEmptyList();

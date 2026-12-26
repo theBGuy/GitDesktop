@@ -42,6 +42,7 @@
 //! The tests run over fakes of the plugin's stores. What reads the plugin itself, [`Opened`]'s
 //! `open` above all, was only ever run by hand, in a small app with the real plugin.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -155,9 +156,11 @@ fn look_until_readable(files: &impl Files, path: &Path) -> StoreFile {
 
 /// Whether a path that was "not found" may only be out of reach. Windows answers the same for a
 /// drive or share that is away, but then the root of the path doesn't answer either; and a link
-/// on the way can be there while its target isn't.
+/// on the way can be there while its target isn't. A share can refuse its root to a user whose
+/// folder in it works, so a refusal counts as an answer.
 pub(crate) fn is_away(path: &Path) -> bool {
-    let is_dead = |at: &Path| std::fs::metadata(at).is_err();
+    let is_refusal = |e: &io::Error| e.kind() == ErrorKind::PermissionDenied;
+    let is_dead = |at: &Path| std::fs::metadata(at).is_err_and(|e| !is_refusal(&e));
     let is_link = |at: &Path| std::fs::symlink_metadata(at).is_ok_and(|file| file.is_symlink());
     let root = path.ancestors().last();
     (path.is_absolute() && root.is_some_and(is_dead))
@@ -179,16 +182,11 @@ fn newest_kept_of(files: &impl Files, path: &Path) -> io::Result<Option<PathBuf>
         Err(e) if is_gone(&e, folder) => return Ok(None),
         entries => entries?,
     };
-    let mut kept_name = name.to_os_string();
-    kept_name.push(".damaged");
     let mut newest = None;
     for entry in entries {
         let entry = entry?;
-        let name = entry.file_name();
-        let is_kept = name
-            .as_encoded_bytes()
-            .starts_with(kept_name.as_encoded_bytes());
-        if !is_kept {
+        let entry_name = entry.file_name();
+        if !is_kept_name(name, &entry_name) {
             continue;
         }
         let kept = entry.path();
@@ -198,7 +196,7 @@ fn newest_kept_of(files: &impl Files, path: &Path) -> io::Result<Option<PathBuf>
         };
         if file.is_file() && file.len() > 0 {
             // Of two as old as each other, the higher number is the later one.
-            newest = newest.max(Some((file.modified()?, name.len(), kept)));
+            newest = newest.max(Some((file.modified()?, entry_name.len(), kept)));
         }
     }
     Ok(newest.map(|(_, _, kept)| kept))
@@ -343,9 +341,10 @@ fn named(store: &str, answer: Result<Option<SetAside>, String>) -> AppResult<Opt
 
 /// Moves a damaged file of the open store `store` aside and writes what replaces it: the values
 /// in memory, or with `mark_unchecked` the mark that there were none. It writes that mark also for
-/// a file that is missing beside a kept one. `None` = nothing done, the file is whole or was never
-/// there. After an error or a `failure` the page must not take a missing file
-/// for a first run: another process may be between its own move and its save.
+/// a file that is missing beside a kept one. `None` = nothing done: the file is whole, or it isn't
+/// there and nothing had to be marked. After an error or a `failure` the page must not take a
+/// missing file for a first run: it can be out of reach, or another process may be between its own
+/// move and its save.
 #[tauri::command]
 pub async fn app_store_set_aside(
     app: AppHandle,
@@ -540,16 +539,29 @@ fn try_unless_whole(
     }
 }
 
-/// Creates the first free `<name>.damaged`, `<name>.damaged-2` and so on, so the rename onto it
-/// can't replace an earlier kept file.
+/// The `number`th name for a kept file of `store`: `<store>.damaged`, `<store>.damaged-2` and
+/// so on.
+fn kept_name(store: &OsStr, number: u32) -> OsString {
+    let mut name = store.to_os_string();
+    name.push(".damaged");
+    if number > 1 {
+        name.push(format!("-{number}"));
+    }
+    name
+}
+
+/// Whether [`reserve`] gives out `name` for `store`.
+fn is_kept_name(store: &OsStr, name: &OsStr) -> bool {
+    let number = name.to_str().and_then(|name| name.rsplit_once('-'));
+    let number = number.and_then(|(_, number)| number.parse().ok());
+    name == kept_name(store, number.unwrap_or(1))
+}
+
+/// Creates the first free [`kept_name`], so the rename onto it can't replace an earlier kept file.
 fn reserve(path: &Path) -> io::Result<PathBuf> {
-    let mut number = 1_u32;
+    let mut number = 1;
     loop {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(".damaged");
-        if number > 1 {
-            name.push(format!("-{number}"));
-        }
+        let name = kept_name(path.as_os_str(), number);
         match std::fs::File::create_new(&name) {
             Ok(_) => return Ok(name.into()),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => number += 1,
@@ -1175,6 +1187,13 @@ mod tests {
             let time = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
             file.set_modified(time).unwrap();
         };
+        // Names that no step gives out, all newer than the kept files below.
+        for other in [
+            ".txt", ".swp", "~", "-", "-0", "-1", "-02", "-+2", "-2.txt", "-2-3", "-two", "2",
+        ] {
+            write(&format!("{KEPT}{other}"), 9_000);
+        }
+        assert_eq!(newest_kept(&path).unwrap(), None);
         for (name, seconds, newest) in [
             ("settings.json.damaged-2", 2_000, "settings.json.damaged-2"),
             (
@@ -1508,6 +1527,28 @@ mod tests {
             }
         }
         assert!(path.is_dir());
+        assert_eq!(std::fs::read_dir(folder.0.path()).unwrap().count(), 1);
+    }
+
+    /// The read says "not found", as for a store that was never saved.
+    #[test]
+    fn a_file_out_of_reach_is_an_error() {
+        let folder = Folder::new();
+        let link = test_support::dead_link(folder.0.path());
+        let path = link.join(NAME);
+        assert_eq!(
+            Disk.read(&path).map_err(|e| e.kind()),
+            Err(ErrorKind::NotFound)
+        );
+        for memory in [json!({}), json!({ "a": 1 })] {
+            for mark_unchecked in [false, true] {
+                let store = store(&path, memory.clone());
+                step_of(&Steered::default(), &store, mark_unchecked).unwrap_err();
+                assert_eq!(store.memory(), memory);
+                assert_eq!(store.events(), [""; 0]);
+            }
+        }
+        std::fs::metadata(&link).unwrap_err();
         assert_eq!(std::fs::read_dir(folder.0.path()).unwrap().count(), 1);
     }
 

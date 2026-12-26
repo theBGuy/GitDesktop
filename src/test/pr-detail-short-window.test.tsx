@@ -3,6 +3,7 @@ import {
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import {
   act,
   cleanup,
@@ -69,6 +70,7 @@ import type {
 } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { type LocalPr, listLocalPrs } from "@/lib/pulls/local";
+import { addDraft, updateDraft } from "@/lib/pulls/review-drafts";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
@@ -198,9 +200,9 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
-  repoIdentity: async (p: string) => p,
-  repoIdentityStrict: async (p: string) => p,
-  repoIdentityUnmemoized: async (p: string) => p,
+  repoIdentity: async (p: string) => `${p}/.git`,
+  repoIdentityStrict: async (p: string) => `${p}/.git`,
+  repoIdentityUnmemoized: async (p: string) => `${p}/.git`,
 }));
 vi.mock("@/features/pulls/useGeneratePrDescription", () => ({
   useGeneratePrDescription: () => ({
@@ -1516,14 +1518,110 @@ describe("a pull request painted for another one selected offline", () => {
       // closes the confirm.
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       await user.click(await pressDiscard());
-      await waitFor(() => expect(writes(c)).toEqual([{ number: 8 }]));
+      const discarded = {
+        number: 8,
+        shown: [expect.objectContaining({ body: "Draft for eight" })],
+      };
+      await waitFor(() => expect(writes(c)).toEqual([discarded]));
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       act(() => seedDrafts(c, 8, ["Draft for eight"]));
       await user.click(await pressDiscard());
-      await waitFor(() =>
-        expect(writes(c)).toEqual([{ number: 8 }, { number: 8 }]),
-      );
+      await waitFor(() => expect(writes(c)).toEqual([discarded, discarded]));
     }, 30_000);
+
+    /** The pending comments' file, whose saves wait until they are let go. */
+    function draftsFile(disk: Record<string, unknown>) {
+      let open: () => void = () => undefined;
+      const wait = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      const file = { disk, saves: 0, land: () => act(async () => open()) };
+      let memory = structuredClone(disk);
+      mockIPC(async (cmd, payload) => {
+        const args = payload as {
+          path?: string;
+          rid?: number;
+          key: string;
+          value?: unknown;
+        };
+        if (cmd === "plugin:store|load")
+          return args.path === "pr-review-drafts.json" ? 1 : 2;
+        if (args.rid !== 1) throw new Error(`unanswered: ${cmd}`);
+        switch (cmd) {
+          case "plugin:store|get":
+            return [structuredClone(memory[args.key]), args.key in memory];
+          case "plugin:store|length":
+            return Object.keys(memory).length;
+          case "plugin:store|entries":
+            return Object.entries(structuredClone(memory));
+          case "plugin:store|set":
+            memory[args.key] = structuredClone(args.value);
+            return null;
+          case "plugin:store|reload":
+            memory = structuredClone(file.disk);
+            return null;
+          case "plugin:store|save":
+            file.saves++;
+            await wait;
+            file.disk = structuredClone(memory);
+            return null;
+          default:
+            throw new Error(`unanswered: ${cmd}`);
+        }
+      });
+      onTestFinished(() => {
+        open();
+        clearMocks();
+      });
+      return file;
+    }
+
+    const SEVEN = {
+      id: "one",
+      path: "src/a.ts",
+      line: 1,
+      side: "new" as const,
+      body: "Draft for seven",
+      createdAt: "2026-11-01T10:00:00Z",
+    };
+    // Control: clear every stored comment; red: the file's content.
+    it.each([
+      {
+        name: "a comment whose save is on its way",
+        write: () => addDraft(REPO, "origin", 7, { ...SEVEN, id: "two" }),
+        stays: { ...SEVEN, id: "two" },
+      },
+      {
+        name: "the counted comment as it is being edited",
+        write: () => updateDraft(REPO, "origin", 7, "one", "Edited"),
+        stays: { ...SEVEN, body: "Edited" },
+      },
+    ])(
+      "the palette's discard leaves $name",
+      async ({ write, stays }) => {
+        const key = `${REPO}/.git`;
+        const file = draftsFile({ [key]: { "origin#7": [SEVEN] } });
+        const c = client();
+        const { user } = await openSection(c, "Conversation");
+        const listed = () =>
+          c.getQueryData(["repo", REPO, "pr", "origin", 7, "review-drafts"]);
+        await waitFor(() => expect(listed()).toEqual([SEVEN]));
+        const written = write();
+        await waitFor(() => expect(file.saves).toBe(1));
+        await openDiscard();
+        await screen.findByText(/deletes all 1 pending comment[.]/);
+        await user.click(
+          await screen.findByRole("button", { name: "Discard review" }),
+        );
+        await file.land();
+        await written;
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        await waitFor(() => expect(c.isMutating()).toBe(0));
+        expect(file.disk).toEqual({ [key]: { "origin#7": [stays] } });
+        await waitFor(() => expect(listed()).toEqual([stays]));
+      },
+      30_000,
+    );
 
     // Control: drop the shared edit hook's owner check; red: an edit of #8 carrying
     // #7's title.

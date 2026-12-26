@@ -349,6 +349,53 @@ describe("a read of the settings", () => {
   });
 
   it.each([
+    ["works", false],
+    ["fails", true],
+  ])(
+    "that began before the loss waits for an answer that %s",
+    async (_, isFailing) => {
+      putSettings({ zoom: 1.5 });
+      const app = await openWindow();
+      await app.loadSettings();
+      // The read's first look at the mark finds none, and goes on only once the answer is
+      // being saved.
+      let goOn = () => undefined as void;
+      const isAnswered = new Promise<void>((resolve) => {
+        goOn = resolve;
+      });
+      const looked = vi.fn(() => {
+        disk.onGet = null;
+        return isAnswered;
+      });
+      disk.onGet = looked;
+      let isBack = false;
+      const read = app.loadSettings().finally(() => {
+        isBack = true;
+      });
+      await vi.waitFor(() =>
+        expect(looked).toHaveBeenCalledExactlyOnceWith("unchecked"),
+      );
+      put({ ...MARK, settings: {} });
+      await app.readAgentIsolation();
+      expect(app.file().isUnchecked).toBe(true);
+      const letGo = holdSaves();
+      const kept = app.keepSettings().catch(() => undefined);
+      await vi.waitFor(() => expect(disk.writes.at(-1)).toBe("save"));
+      goOn();
+      // Long enough for one that doesn't wait.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(isBack).toBe(false);
+      disk.isSaveFailing = isFailing;
+      letGo();
+      await kept;
+      const settings = await read;
+      expect(settings.zoom).toBe(1);
+      expect(app.isUncheckedSettings(settings)).toBe(isFailing);
+      expect(app.file().isUnchecked).toBe(isFailing);
+    },
+  );
+
+  it.each([
     ["is held", () => Object.assign(disk, { isLocked: true })],
     [
       "is damaged and can't be set aside",
@@ -454,7 +501,13 @@ describe("a loss that this run didn't find itself", () => {
   });
 
   it("is read from a kept file with no settings beside it", async () => {
-    step.kept = { [KEPT]: "{", [`${KEPT}-2`]: "[", [`${KEPT}-3`]: "" };
+    step.kept = {
+      [KEPT]: "{",
+      [`${KEPT}-2`]: "[",
+      [`${KEPT}-3`]: "",
+      // Not one of the step's names.
+      [`${KEPT}.txt`]: "{",
+    };
     const app = await openWindow();
     const settings = await app.loadSettings();
     expect(app.isUncheckedSettings(settings)).toBe(true);

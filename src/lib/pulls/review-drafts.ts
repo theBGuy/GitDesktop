@@ -11,6 +11,7 @@ import {
   mergeById,
   repoIdentity,
   repoIdentityStrict,
+  repoIdentityUnmemoized,
 } from "@/lib/git/repo-identity";
 import type { RemoteLens } from "@/lib/git/types";
 import {
@@ -145,6 +146,33 @@ function draftsOf(
   return legacyDrafts ? mergeById(own, legacyDrafts) : (own ?? []);
 }
 
+// Where each checkout's comments were found, by checkout path. The identity memo can still
+// hold the folder itself after a second lookup found the repository.
+const storeKeys = new Map<string, string>();
+
+/** What the checkouts of one repository share: the key `repo`'s comments were last found
+ *  under, or its own path before any lookup. Any list of them on screen is past one. */
+export const knownStoreKey = (repo: string): string =>
+  storeKeys.get(repo) ?? repo;
+
+/** The key a repository's comments are stored under. The checkout folder itself is no key:
+ *  it stands in for a repository that git doesn't find, and the memo keeps such an answer,
+ *  so git is asked again past the memo, and the lookup rejects if it still finds none. */
+async function storeIdentity(
+  repo: string,
+  lookUp: (repo: string) => Promise<string>,
+): Promise<string> {
+  let id = await lookUp(repo);
+  if (id === repo) id = await repoIdentityUnmemoized(repo);
+  if (id !== repo) {
+    storeKeys.set(repo, id);
+    return id;
+  }
+  throw new Error(
+    "Git doesn't find a repository here right now, so your pending comments can't be read or changed.",
+  );
+}
+
 /** Rejects while the repository can't be looked up: under the checkout path alone, its
  *  comments would read as none. */
 export async function listDrafts(
@@ -152,29 +180,47 @@ export async function listDrafts(
   lens: RemoteLens,
   number: number,
 ): Promise<ReviewDraft[]> {
-  const id = await repoIdentityStrict(repo);
+  const id = await storeIdentity(repo, repoIdentityStrict);
   return draftsOf(await readMerged(repo, id), lens, number);
+}
+
+/** One PR's comments behind this app's writes, which are in memory before their save, and
+ *  after a fresh read of the file, for the writes of others. */
+function askStore(repo: string, lens: RemoteLens, number: number) {
+  return serialize(async () => {
+    const id = await storeIdentity(repo, repoIdentityStrict);
+    return withAppStoreLock(STORE_FILE, async () => {
+      const found = await reloadToleratingEmptyStore(await getStore());
+      const drafts = draftsOf(await readMerged(repo, id), lens, number);
+      return { found, drafts };
+    });
+  });
+}
+
+/** The pending comments this PR has now, asked before they are posted: the cached list can
+ *  be older. Rejects when the file or the repository can't be read. */
+export async function storedDrafts(
+  repo: string,
+  lens: RemoteLens,
+  number: number,
+): Promise<ReviewDraft[]> {
+  return (await askStore(repo, lens, number)).drafts;
 }
 
 /** Whether this PR surely has no pending comment, asked before a comment goes out in
  *  public. False also stands for every doubt, and it never rejects; a damaged file set
- *  aside earlier counts as holding none, since its notice has told the user. It runs behind
- *  this app's writes, in memory before their save, and re-reads the file for others'. */
+ *  aside earlier counts as holding none, since its notice has told the user. */
 export async function surelyNoDrafts(
   repo: string,
   lens: RemoteLens,
   number: number,
 ): Promise<boolean> {
-  return serialize(async () => {
-    const id = await repoIdentityStrict(repo);
-    // The folder itself is what stands in for a repository that git doesn't find.
-    if (id === repo) return false;
-    return withAppStoreLock(STORE_FILE, async () => {
-      const found = await reloadToleratingEmptyStore(await getStore());
-      if (found !== "read" && found !== "missing") return false;
-      return draftsOf(await readMerged(repo, id), lens, number).length === 0;
-    });
-  }).catch(() => false);
+  try {
+    const { found, drafts } = await askStore(repo, lens, number);
+    return (found === "read" || found === "missing") && drafts.length === 0;
+  } catch {
+    return false;
+  }
 }
 
 export async function addDraft(
@@ -184,7 +230,7 @@ export async function addDraft(
   draft: ReviewDraft,
 ): Promise<void> {
   return serialize(async () => {
-    const identity = await repoIdentity(repo);
+    const identity = await storeIdentity(repo, repoIdentity);
     await withAppStoreLock(STORE_FILE, async () => {
       await reloadRaw();
       const store = await getStore();
@@ -206,7 +252,7 @@ export async function updateDraft(
   body: string,
 ): Promise<void> {
   return serialize(async () => {
-    const identity = await repoIdentity(repo);
+    const identity = await storeIdentity(repo, repoIdentity);
     await withAppStoreLock(STORE_FILE, async () => {
       await reloadRaw();
       const store = await getStore();
@@ -230,7 +276,7 @@ export async function removeDraft(
   id: string,
 ): Promise<void> {
   return serialize(async () => {
-    const identity = await repoIdentity(repo);
+    const identity = await storeIdentity(repo, repoIdentity);
     await withAppStoreLock(STORE_FILE, async () => {
       await reloadRaw();
       const store = await getStore();
@@ -247,49 +293,23 @@ export async function removeDraft(
   });
 }
 
+/** What the user was shown of one draft: enough to tell it from a later edit. */
+export type ShownReviewDraft = Pick<ReviewDraft, "id" | "body">;
+
+/** Clears only the drafts the user was shown, by a submit or a discard: a stored draft
+ *  goes only when its id AND body both equal a shown one, so a draft added or edited
+ *  since stays pending. Compares against the store as reloaded under the lock, and makes
+ *  no write of its own when no stored draft matched (the once-per-session checkout-path
+ *  fold may still save). */
 export async function clearDrafts(
   repo: string,
   lens: RemoteLens,
   number: number,
+  shown: readonly ShownReviewDraft[],
 ): Promise<void> {
+  if (shown.length === 0) return;
   return serialize(async () => {
-    const identity = await repoIdentity(repo);
-    await withAppStoreLock(STORE_FILE, async () => {
-      await reloadRaw();
-      const store = await getStore();
-      return writeWithRollback(store, async () => {
-        const repoKey = await keyFor(repo, identity);
-        // Fold first: a discard must take the pre-lens entry with it, or `listDrafts`
-        // would read the legacy drafts straight back after the clear. Copied before the
-        // delete — the fold passes the store's own object through when there's nothing
-        // to fold, and that must not be mutated in place.
-        const next = {
-          ...foldLegacyKey(await readByKey(repoKey), lens, number),
-        };
-        delete next[draftKey(lens, number)];
-        await writeRepo(repoKey, next);
-      });
-    });
-  });
-}
-
-/** What a submitted review sent of one draft: enough to tell it from a later edit. */
-export type SentReviewDraft = Pick<ReviewDraft, "id" | "body">;
-
-/** Clears only the drafts a submitted review sent: a stored draft goes only when its
- *  id AND body both equal a sent one, so a draft added or edited while the review
- *  was posting stays pending. Compares against the store as reloaded under the lock,
- *  and makes no write of its own when no stored draft matched (the once-per-session
- *  checkout-path fold may still save). */
-export async function clearSentDrafts(
-  repo: string,
-  lens: RemoteLens,
-  number: number,
-  sent: readonly SentReviewDraft[],
-): Promise<void> {
-  if (sent.length === 0) return;
-  return serialize(async () => {
-    const identity = await repoIdentity(repo);
+    const identity = await storeIdentity(repo, repoIdentity);
     await withAppStoreLock(STORE_FILE, async () => {
       await reloadRaw();
       const store = await getStore();
@@ -299,7 +319,7 @@ export async function clearSentDrafts(
         const k = draftKey(lens, number);
         const stored = all[k] ?? [];
         const remaining = stored.filter(
-          (d) => !sent.some((s) => s.id === d.id && s.body === d.body),
+          (d) => !shown.some((s) => s.id === d.id && s.body === d.body),
         );
         // Nothing dropped: no write of its own (`keyFor`'s fold may still save).
         if (remaining.length === stored.length) return;
@@ -438,11 +458,11 @@ export function useRemoveReviewDraft(
 /** A draft clear's variables, shared by the mutation's generic and the readers' casts. */
 export type ClearReviewDraftsVars = {
   number: number;
-  sent?: readonly SentReviewDraft[];
+  shown: readonly ShownReviewDraft[];
 };
 
-/** Discards a PR/MR's pending drafts: every one when `sent` is absent (the user's
- *  discard-all), else only those a submitted review sent ({@link clearSentDrafts}).
+/** Takes the shown ones out of a PR/MR's pending drafts ({@link clearDrafts}), for the
+ *  user's discard and after a submit.
  *  The PR rides the variables, so a view holds only its own PR's clear. `silent`
  *  suppresses the hook-level failure toast — for a caller that reports the failure
  *  in its own words (react-query fires this callback for `mutateAsync` too, so
@@ -457,9 +477,7 @@ export function useClearReviewDrafts(
   return useMutation({
     mutationKey: [LOCAL_REVIEW_WRITES_FAMILY, "clear-drafts", repo],
     mutationFn: (args: ClearReviewDraftsVars) =>
-      args.sent === undefined
-        ? clearDrafts(repo, lens, args.number)
-        : clearSentDrafts(repo, lens, args.number, args.sent),
+      clearDrafts(repo, lens, args.number, args.shown),
     // Local draft write — never park it offline.
     networkMode: "always",
     // Mutation-level: see useUpdateReviewDraft. The pending-review bar unmounts on a
