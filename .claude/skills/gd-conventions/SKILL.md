@@ -1562,6 +1562,32 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `returning()` lives in the same component, after the hook call; a
   ScrollArea's scroller is read through `scrollAreaViewport`. A new sidebar
   list takes a row in `scripts/list-scroll-roster.test.mjs`.
+  A sidebar list with a filter passes `filter` and never scrolls itself on a
+  filter change (Changes does, always to the top). A change within a visit shows
+  the highlighted row, else the top; a visit's first key is a baseline, so a
+  repository switch still restores. From the top, a highlighted row landing
+  within ten seconds (`LATE_ROW_MS`) is shown, unless the user pressed in the
+  sidebar outside its tab list (any button or plain key but Tab), moved focus
+  into the list or scrolled; none ends a move owed. `key` comes from the stored
+  choices (Actions' This branch: the resolved name), never the forge status: one
+  string, or parts, one to each choice that can be unknown; the rest may share. A
+  part not known now (a choice being read, text not asked yet) is null: its first
+  value moves nothing; a known one gone null stores the top till it's back. Every
+  lens change calls `noteFilterChange`, by `noteLensFlip`. `drawn` is false only
+  while another filter's rows are on screen (not a growing Load more page's, nor
+  a parked read's); History also until both Search all reads settle, Actions and
+  Code TODOs over loading rows. `reveal` answers false while the row is about to
+  move: among another filter's rows, ahead of its grouping, a remote row before
+  the stored lens and scope are read, a Jira row under a remote page still to
+  land, a run before This branch's first status read, and under Actions' section
+  pick. A move owed stores the top alone; a hidden tab's change counts on its
+  next show. A virtualized list reveals through its virtualizer, others through
+  `revealRow`. If its hook host unmounts when nothing matches (History), a parent
+  that stays calls `useListFilterMark`. The roster requires `filter`, or an
+  `UNFILTERED` reason. A filtered list with no saved offset (dialogs, My work,
+  Dependencies) calls `useFilterScroll` below its `useVirtualizer`, keyed on what
+  the user set, never what the loaded rows leave of it, except Repository files'
+  rule filter (a reload with fewer rules clears it).
   `<RepositoryView>` is one instance across tabs, so a panel `useState` for
   such state leaks into every tab. A panel tells repository visits apart
   through `UiState.repoVisit`, which every `crossRepoReset` advances, read

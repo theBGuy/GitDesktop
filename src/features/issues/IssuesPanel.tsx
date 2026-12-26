@@ -168,7 +168,14 @@ export function IssuesPanel({
   // The origin|upstream lens (GitHub forks only) scopes ONLY the remote section
   // below — local + Jira issues are lens-independent. It decides which repo feeds
   // `remotes`, not how rows are partitioned.
-  const { lens, gate: lensGate, settled: lensSettled } = useLensState(repoPath);
+  const {
+    lens,
+    gate: lensGate,
+    settled: lensSettled,
+    storedLens,
+    storedLensKnown,
+    storedLensPending,
+  } = useLensState(repoPath);
   const setLens = useSetRepoLens(repoPath);
   const upstreamSlug = useRemoteSlug(repoPath, "upstream", lens === "upstream");
   const providerName = hostName ?? UNKNOWN_HOST;
@@ -724,6 +731,41 @@ export function IssuesPanel({
     settled: alignScrollSettled,
   });
 
+  // The stored lens or scope still decides the remote section's page.
+  const remotePageUndecided = storedLensPending || !listFilter.scopeReady;
+  const scrollFilter = {
+    // Stored choices only: the forge status gates the effective ones, so one that
+    // settles late would move the list with no action of the user's.
+    key: [
+      storedLensKnown ? storedLens : null,
+      listFilter.prefsReady ? listFilter.savedPicksKey : null,
+      JSON.stringify([
+        stateFilter,
+        filterText.trim().toLowerCase(),
+        [...listFilter.authorFilter],
+        [...listFilter.labelFilter],
+      ]),
+    ],
+    // Rows kept while a grown page loads answer this same filter.
+    drawn:
+      remoteCollapsed ||
+      !ghReady ||
+      parkedUnlessPermanent(issueList) ||
+      loadMore.growing ||
+      !issueList.isPlaceholderData,
+    // No target while about to move: a remote row among another filter's rows, a
+    // Jira row while the remote page above it is still to land.
+    row:
+      (selectedIssue?.kind === "remote" &&
+        (remotePageUndecided ||
+          (issueList.isPlaceholderData && !loadMore.growing))) ||
+      (selectedIssue?.kind === "jira" &&
+        !remoteCollapsed &&
+        (remotePageUndecided || remoteFirstLoad || gh.isPending))
+        ? null
+        : selectedRowKey,
+  };
+
   const onListKeyDown = listKeyboardNav({
     items: navTargets,
     activeIndex: navTargets.findIndex(
@@ -793,6 +835,7 @@ export function IssuesPanel({
         repoPath={repoPath}
         detailKey={detailKey}
         scrollArrival={owedScroll.arrival}
+        scrollFilter={scrollFilter}
         feature="issues"
         remoteLabel={remoteLabel}
         stateFilter={stateFilter}

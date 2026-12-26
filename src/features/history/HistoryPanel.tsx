@@ -118,7 +118,12 @@ import {
 import { toastErrorFrom } from "@/lib/origin-toast";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useListFilter } from "@/lib/stores/list-filters";
-import { echoingScrollToFn, useListScroll } from "@/lib/stores/list-scroll";
+import {
+  echoingScrollToFn,
+  type ListFilterScroll,
+  useListFilterMark,
+  useListScroll,
+} from "@/lib/stores/list-scroll";
 import {
   landedIn,
   originNoteFor,
@@ -527,6 +532,10 @@ function undoMidOpOf(
   return op?.merging ? "mid-merge" : null;
 }
 
+/** A message search's text with its letter case dropped. Only A to Z: whether git's -i
+ *  also ignores the case of other letters (É, é) differs by build. */
+const foldCase = (q: string) => q.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
 export function HistoryPanel({ repoPath }: { repoPath: string }) {
   const queryClient = useQueryClient();
   const log = useLog(repoPath);
@@ -713,6 +722,23 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     setMenuTarget(null);
   });
 
+  // The picks yield to a commit set from outside (Blame, Back, Forward), or the diff
+  // would show one commit and the list highlight another. `followed` is the store's
+  // commit as the panel last knew it: a handler that picks around its own sets it.
+  const [followed, setFollowed] = useState(selectedCommitHash);
+  const openedHash = useUiStore((s) => s.pendingCommitReveal);
+  if (followed !== selectedCommitHash) setFollowed(selectedCommitHash);
+  if (
+    // An explicit open counts for the commit the store already held, too.
+    (followed !== selectedCommitHash || openedHash !== null) &&
+    selectedCommitHash !== null &&
+    !selected.has(selectedCommitHash) &&
+    (selected.size > 0 || anchorHash !== null)
+  ) {
+    setSelected(new Set());
+    setAnchorHash(null);
+  }
+
   const searchActive = searchMode && filterText.trim().length > 0;
   // The commit detail's Edit dates holds on what this panel offers: no single
   // commit while several are selected or Search all history is searching, with
@@ -730,7 +756,9 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     setHistoryDatesHold(datesHold);
     return () => setHistoryDatesHold(null);
   }, [datesHold, setHistoryDatesHold]);
-  const search = useCommitSearch(repoPath, searchActive ? debouncedQuery : "");
+  // One read, and one list position, for every spelling that finds the same commits.
+  const searchQuery = foldCase(debouncedQuery);
+  const search = useCommitSearch(repoPath, searchActive ? searchQuery : "");
   const shaLookup = useCommitPrefixLookup(
     repoPath,
     searchActive ? debouncedQuery : "",
@@ -1452,6 +1480,16 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       (search.data === undefined && !grepFailed) ||
       (shaEligible && shaLookup.isFetching) ||
       shaPending);
+  // Search all's rows follow the debounced query, not the box, and are its own once
+  // both arms answered or died: the SHA arm's hits lead, so grep rows move under them.
+  // Text not asked for yet has no value.
+  const filterKey = searchActive
+    ? ["all", foldCase(filterText.trim()) === searchQuery ? searchQuery : null]
+    : ["loaded", query];
+  const filterDrawn =
+    !searchActive || ((search.data !== undefined || grepFailed) && !shaPending);
+  // CommitList, which hosts the scroll hook, unmounts whenever nothing matches.
+  useListFilterMark("history", repoPath, filterKey);
   // The empty state gives way to the off-branch notice once settled.
   const searchEmptyShown =
     searchShown &&
@@ -1717,6 +1755,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       }
       setSelected(next);
       setAnchorHash(hash);
+      setFollowed(hash);
     } else {
       setSelected(new Set([hash]));
       setAnchorHash(hash);
@@ -1842,6 +1881,8 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       commits={visibleCommits}
       selected={selected}
       selectedCommitHash={selectedCommitHash}
+      filterKey={filterKey}
+      filterDrawn={filterDrawn}
       unpushedCommits={markCommits}
       unpushedCount={markCount}
       upstream={markUpstream}
@@ -2571,6 +2612,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
             return next;
           });
           setAnchorHash((a) => (a === oldHash ? null : a));
+          setFollowed(useUiStore.getState().selectedCommitHash);
         }}
       />
 
@@ -2693,6 +2735,8 @@ function CommitList({
   commits,
   selected,
   selectedCommitHash,
+  filterKey,
+  filterDrawn,
   unpushedCommits,
   unpushedCount,
   upstream,
@@ -2704,6 +2748,9 @@ function CommitList({
   commits: CommitSummary[];
   selected: Set<string>;
   selectedCommitHash: string | null;
+  filterKey: ListFilterScroll["key"];
+  /** False while `commits` still lacks rows of `filterKey`. */
+  filterDrawn: boolean;
   /** The gated unpushed view's HEAD-order commits; the top `unpushedCount`
    *  are marked "not pushed". */
   unpushedCommits: CommitSummary[];
@@ -2738,6 +2785,25 @@ function CommitList({
       s.pendingCommitReveal !== null &&
       s.pendingCommitReveal === selectedCommitHash,
   );
+  // The picked commits, or the store's commit while none is picked.
+  const isHighlighted = (hash: string) =>
+    selected.size === 0 ? hash === selectedCommitHash : selected.has(hash);
+  // `reveal` goes through the virtualizer, since the row may have no DOM node. The
+  // store's commit leads: it is the one the diff shows.
+  const filterScroll = {
+    key: filterKey,
+    drawn: filterDrawn,
+    reveal: () => {
+      const shown = commits.findIndex(
+        (c) => c.hash === selectedCommitHash && isHighlighted(c.hash),
+      );
+      const index =
+        shown >= 0 ? shown : commits.findIndex((c) => isHighlighted(c.hash));
+      if (index < 0) return false;
+      virtualizer.scrollToIndex(index, { align: "auto" });
+      return true;
+    },
+  };
   // Mounted only with commits, so the rows are drawn whenever it runs.
   const scroll = useListScroll({
     repoPath,
@@ -2746,6 +2812,7 @@ function CommitList({
     ready: true,
     arrival: revealArmed,
     scrollTo: (top) => virtualizer.scrollToOffset(top),
+    filter: filterScroll,
   });
   useLayoutEffect(() => {
     scrollRef.current = scroll;
@@ -2771,7 +2838,9 @@ function CommitList({
     const reveal = (): number | null => {
       // A return keeps its restored offset; the hash is still taken as seen.
       if (scroll.returning()) return null;
-      if (!selectedCommitHash) return null;
+      // A commit dropped from the picks is still the store's, but isn't highlighted.
+      if (!selectedCommitHash || !isHighlighted(selectedCommitHash))
+        return null;
       const idx = commits.findIndex((c) => c.hash === selectedCommitHash);
       if (idx < 0) return null;
       virtualizer.scrollToIndex(idx, { align: "auto" });
@@ -2814,8 +2883,7 @@ function CommitList({
             data-hash={commit.hash}
             className={cn(
               "absolute top-0 left-0 flex w-full items-start gap-2 border-b px-3 py-2 text-left",
-              selected.has(commit.hash) ||
-                (selected.size === 0 && selectedCommitHash === commit.hash)
+              isHighlighted(commit.hash)
                 ? "bg-accent text-accent-foreground"
                 : "hover:bg-muted/60",
             )}

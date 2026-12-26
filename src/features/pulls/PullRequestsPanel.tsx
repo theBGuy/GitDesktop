@@ -232,7 +232,13 @@ export function PullRequestsPanel({
   // decides which repo the remote PR list + every PR read/write below target.
   // One call for both: each input behind the lens is async, so a fork's lens starts out
   // provisionally "origin", and the value and its settledness must come from one read.
-  const { lens, settled: lensSettled } = useLensState(repoPath);
+  const {
+    lens,
+    settled: lensSettled,
+    storedLens,
+    storedLensKnown,
+    storedLensPending,
+  } = useLensState(repoPath);
   // When browsing the parent, the section header names the parent slug (whose
   // data this is) — falling back to "Upstream" while the slug loads.
   const upstreamSlug = useRemoteSlug(repoPath, "upstream", lens === "upstream");
@@ -1173,6 +1179,43 @@ export function PullRequestsPanel({
     settled: alignScrollSettled,
   });
 
+  // The review map's first read, or the grown page it waits for, is still under way, so
+  // the flat rows are about to regroup. A failed, short or parked map leaves them flat.
+  const groupsPending =
+    groupingRequested &&
+    (reviewState.isLoading ||
+      (loadMore.growing && !parkedUnlessPermanent(prList)));
+  // A remote row is no target where it is about to move: among another filter's rows,
+  // ahead of the grouping, or while the stored lens or scope still decides the page.
+  const remoteRowMoves =
+    groupsPending ||
+    storedLensPending ||
+    !listFilter.scopeReady ||
+    (prList.isPlaceholderData && !loadMore.growing);
+  const scrollFilter = {
+    // Stored choices only: the forge status gates the effective ones, so one that
+    // settles late would move the list with no action of the user's.
+    key: [
+      storedLensKnown ? storedLens : null,
+      listFilter.prefsReady ? listFilter.savedPicksKey : null,
+      JSON.stringify([
+        stateFilter,
+        filterText.trim().toLowerCase(),
+        [...listFilter.authorFilter],
+        [...listFilter.labelFilter],
+      ]),
+    ],
+    // Rows kept while a grown page loads answer this same filter.
+    drawn:
+      remoteCollapsed ||
+      !ghReady ||
+      parkedUnlessPermanent(prList) ||
+      loadMore.growing ||
+      !prList.isPlaceholderData,
+    row:
+      selectedPr?.kind === "remote" && remoteRowMoves ? null : selectedRowKey,
+  };
+
   // One spelling for "this number is the selection", shared by the real rows and
   // the held rows standing in for them — the swap only carries the selection
   // across because both answer the same question.
@@ -1242,6 +1285,7 @@ export function PullRequestsPanel({
         detailKey={detailKey}
         scrollTab="pulls"
         scrollArrival={owedScroll.arrival}
+        scrollFilter={scrollFilter}
         feature={remoteNoun}
         remoteLabel={remoteLabel}
         stateFilter={stateFilter}

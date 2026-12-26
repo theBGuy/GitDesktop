@@ -20,6 +20,7 @@ import {
 import { openExternalUrl } from "@/lib/open-external-url";
 import { useListFilter } from "@/lib/stores/list-filters";
 import { useUiStore } from "@/lib/stores/ui";
+import { useFilterScroll } from "@/lib/use-filter-scroll";
 import { fmt } from "./primitives";
 import { canFetchPackageInfo, usePackageInfo } from "./usePackageInfo";
 
@@ -431,6 +432,9 @@ export function DependenciesCard({
     estimateSize: () => 26,
     overscan: 12,
   });
+  useFilterScroll(JSON.stringify([q, directOnly]), () =>
+    rowVirtualizer.scrollToOffset(0),
+  );
 
   if (!data.available) {
     return (

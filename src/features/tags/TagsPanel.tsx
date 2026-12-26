@@ -41,7 +41,11 @@ import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { toastErrorFrom } from "@/lib/origin-toast";
 import { useListFilter } from "@/lib/stores/list-filters";
-import { scrollAreaViewport, useListScroll } from "@/lib/stores/list-scroll";
+import {
+  revealRow,
+  scrollAreaViewport,
+  useListScroll,
+} from "@/lib/stores/list-scroll";
 import { landedIn } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import { parseableDate } from "@/lib/time";
@@ -153,6 +157,18 @@ export function TagsPanel({ repoPath }: { repoPath: string }) {
   const headOid = status.data?.branch?.oid ?? null;
 
   const scrollRoot = useRef<HTMLDivElement | null>(null);
+  const scrollFilter = {
+    key: query,
+    drawn: true,
+    reveal: () => {
+      const viewport = scrollAreaViewport(scrollRoot.current);
+      if (selectedTag === null) return false;
+      return revealRow(
+        viewport,
+        viewport?.querySelector(`[data-row="${CSS.escape(selectedTag.tag)}"]`),
+      );
+    },
+  };
   // Settled once the tag list has answered, or once its first read failed and the
   // releases answered, since the panel then draws the release rows.
   useListScroll({
@@ -162,6 +178,7 @@ export function TagsPanel({ repoPath }: { repoPath: string }) {
     ready:
       tagList.data !== undefined ||
       (tagList.isError && releaseList.data !== undefined),
+    filter: scrollFilter,
   });
 
   const onListKeyDown = listKeyboardNav({
