@@ -1,5 +1,6 @@
 // The landing of a terminal's launch request: when it is taken, when it lands,
 // and what refuses it.
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { type ReactNode, StrictMode } from "react";
 import { toast } from "sonner";
@@ -13,8 +14,10 @@ import {
 import { useLaunchRequests } from "@/features/launch/useLaunchRequests";
 import { createOpenClaims } from "@/features/repository/open-claims";
 import { announceApp } from "@/lib/app-announce";
-import type { LaunchRequest } from "@/lib/git/api";
+import type { LaunchRequest, LinkRequest } from "@/lib/git/api";
 import type { RepoInfo } from "@/lib/git/types";
+import type { AppSettings } from "@/lib/settings/api";
+import { useUiStore } from "@/lib/stores/ui";
 
 type OpenByPath = (
   path: string,
@@ -28,6 +31,8 @@ const h = vi.hoisted(() => ({
   listen: vi.fn<(name: string, cb: () => void) => Promise<() => void>>(),
   unlisten: vi.fn(),
   openByPath: vi.fn<OpenByPath>(),
+  openRecorded: vi.fn(),
+  loadSettings: vi.fn<() => Promise<Pick<AppSettings, "recentRepos">>>(),
   /** Called as a request claims its place. */
   claim: vi.fn(),
   /** Navigations made so far: the epoch the claims compare. */
@@ -43,6 +48,10 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
     return request && { askedAt: Date.now(), request };
   },
 }));
+vi.mock("@/lib/settings/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/settings/api")>()),
+  loadSettings: () => h.loadSettings(),
+}));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: (name: string, cb: () => void) => h.listen(name, cb),
 }));
@@ -50,6 +59,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 const claims = createOpenClaims(() => h.moves);
 vi.mock("@/features/repository/useOpenRepoByPath", () => ({
   useOpenRepoByPath: () => h.openByPath,
+  useOpenRecordedRepo: () => h.openRecorded,
   reserveRepoOpenOrder: () => {
     const place = claims.reserveOrder();
     return {
@@ -99,15 +109,22 @@ const flush = () =>
     for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0));
   });
 
-function Host({ ready = true, dialog = false }) {
+const client = new QueryClient();
+function Landing({ ready }: { ready: boolean }) {
   useLaunchRequests({ ready, onClone: h.onClone });
+  return null;
+}
+function Host({ ready = true, dialog = false }) {
   return (
-    <Dialog open={dialog}>
-      <DialogContent>
-        <DialogTitle>Another dialog</DialogTitle>
-        <DialogDescription>Holds the user's text.</DialogDescription>
-      </DialogContent>
-    </Dialog>
+    <QueryClientProvider client={client}>
+      <Landing ready={ready} />
+      <Dialog open={dialog}>
+        <DialogContent>
+          <DialogTitle>Another dialog</DialogTitle>
+          <DialogDescription>Holds the user's text.</DialogDescription>
+        </DialogContent>
+      </Dialog>
+    </QueryClientProvider>
   );
 }
 
@@ -131,6 +148,8 @@ beforeEach(() => {
     return h.unlisten;
   });
   h.openByPath.mockReset().mockResolvedValue(true);
+  h.openRecorded.mockReset().mockResolvedValue(true);
+  h.loadSettings.mockReset().mockResolvedValue({ recentRepos: [] });
   h.claim.mockClear();
   h.moves = 0;
   h.onClone.mockReset();
@@ -717,10 +736,11 @@ const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 // No dialog in the page: the one a landed clone opens would refuse the next. A run
 // ends in `cleanup`, which takes its container away too: left in the page by the
 // thousand, they slow every later run.
-const Bare = ({ ready = true }) => {
-  useLaunchRequests({ ready, onClone: h.onClone });
-  return null;
-};
+const Bare = ({ ready = true }) => (
+  <QueryClientProvider client={client}>
+    <Landing ready={ready} />
+  </QueryClientProvider>
+);
 
 /** A fake of the backend's slot, whose takes answer in `deliver`, and of a
  *  listener that registers at `register`. */
@@ -1136,5 +1156,282 @@ describe("landing a request", () => {
     expect(announceApp).not.toHaveBeenCalled();
     h.openByPath.mock.calls[0]?.[3].onApplied({ root: "/repo", name: "repo" });
     expect(vi.mocked(announceApp).mock.calls).toEqual([["Opened repo."]]);
+  });
+});
+
+// No repository is in the list, so a link that lands opens the Clone dialog.
+describe("a link", () => {
+  const url = (name: string) => `https://github.com/acme/${name}`;
+  const link = (name = "widgets", over: Partial<LinkRequest> = {}) =>
+    ({
+      kind: "link",
+      host: "github.com",
+      owner: "acme",
+      name,
+      url: url(name),
+      pr: null,
+      branch: null,
+      filepath: null,
+      ...over,
+    }) satisfies LaunchRequest;
+  const LINK_REFUSAL = [
+    "Close the open dialog, then open the link again.",
+    {
+      id: expect.stringMatching(/^link-notice-/),
+      duration: undefined,
+      description: undefined,
+      action: undefined,
+      onAutoClose: expect.any(Function),
+      onDismiss: expect.any(Function),
+    },
+  ];
+  const navigate = () => {
+    h.moves += 1;
+    useUiStore.getState().noteUserInteraction();
+  };
+  const openAnother = () => {
+    claims.claim();
+  };
+  const since = [
+    { what: "nothing", meanwhile: () => undefined },
+    { what: "a navigation", meanwhile: navigate },
+    { what: "an open", meanwhile: openAnother },
+  ];
+  /** Hands `request` to a mounted app. */
+  async function handOff(request: LaunchRequest) {
+    h.take.mockResolvedValueOnce(request);
+    h.emit?.();
+    await flush();
+  }
+  function openDialog() {
+    const node = document.createElement("div");
+    node.setAttribute("data-slot", "dialog-content");
+    node.setAttribute("data-open", "");
+    document.body.append(node);
+    return node;
+  }
+
+  it.each([null, 12])(
+    "for a repository that isn't here opens the Clone dialog filled in, its place claimed first (pull request: %s)",
+    async (pr) => {
+      const request = link("widgets", { pr, filepath: "docs/a b.md" });
+      render(<Host />);
+      await flush();
+      await handOff(request);
+      expect(h.onClone.mock.calls).toStrictEqual([
+        [{ source: url("widgets"), parentDir: null, link: request }],
+      ]);
+      expect(h.claim).toHaveBeenCalledTimes(1);
+      expect(h.claim.mock.invocationCallOrder[0]).toBeLessThan(
+        h.onClone.mock.invocationCallOrder[0],
+      );
+      expect(h.openRecorded).not.toHaveBeenCalled();
+      expect(toasts()).toEqual([]);
+    },
+  );
+
+  it.each(since)(
+    "that waited for the app, with $what since, lands only after nothing",
+    async ({ what, meanwhile }) => {
+      h.take.mockResolvedValueOnce(link());
+      const view = render(<Host ready={false} />);
+      await flush();
+      meanwhile();
+      view.rerender(<Host ready />);
+      await flush();
+      expect(landed()).toEqual(what === "nothing" ? [url("widgets")] : []);
+      expect(toasts()).toEqual([]);
+    },
+  );
+
+  it.each(since)(
+    "in a ready app, with $what during its take, lands unless that was an open",
+    async ({ what, meanwhile }) => {
+      render(<Host />);
+      await flush();
+      const slow = deferred<LaunchRequest | null>();
+      h.take.mockReturnValueOnce(slow.promise);
+      h.emit?.();
+      await flush();
+      meanwhile();
+      slow.resolve(link());
+      await flush();
+      expect(landed()).toEqual(what === "an open" ? [] : [url("widgets")]);
+      expect(toasts()).toEqual([]);
+    },
+  );
+
+  it.each(since)(
+    "whose lookup is running, with $what since, lands only after nothing",
+    async ({ what, meanwhile }) => {
+      const read = deferred<Pick<AppSettings, "recentRepos">>();
+      h.loadSettings.mockReturnValueOnce(read.promise);
+      render(<Host />);
+      await flush();
+      await handOff(link());
+      expect(h.loadSettings).toHaveBeenCalledTimes(1);
+      meanwhile();
+      read.resolve({ recentRepos: [] });
+      await flush();
+      expect(landed()).toEqual(what === "nothing" ? [url("widgets")] : []);
+      expect(toasts()).toEqual([]);
+    },
+  );
+
+  it("is refused by an open dialog in its own words, and claims nothing", async () => {
+    render(<Host dialog />);
+    await flush();
+    await handOff(link());
+    expect(landed()).toEqual([]);
+    expect(h.claim).not.toHaveBeenCalled();
+    expect(toasts()).toStrictEqual([LINK_REFUSAL]);
+  });
+
+  it.each([
+    { retired: false, shown: [LINK_REFUSAL] },
+    { retired: true, shown: [] },
+  ])(
+    "is refused by a dialog opened during its lookup (retired by an open too: $retired)",
+    async ({ retired, shown }) => {
+      const read = deferred<Pick<AppSettings, "recentRepos">>();
+      h.loadSettings.mockReturnValueOnce(read.promise);
+      render(<Host />);
+      await flush();
+      await handOff(link());
+      const dialog = openDialog();
+      try {
+        if (retired) openAnother();
+        read.resolve({ recentRepos: [] });
+        await flush();
+        expect(landed()).toEqual([]);
+        expect(toasts()).toStrictEqual(shown);
+      } finally {
+        dialog.remove();
+      }
+    },
+  );
+
+  it.each([
+    { older: link("older"), newer: open("newer"), slow: "first" },
+    { older: link("older"), newer: open("newer"), slow: "second" },
+    { older: link("older"), newer: clone("newer"), slow: "first" },
+    { older: link("older"), newer: clone("newer"), slow: "second" },
+    { older: link("older"), newer: link("newer"), slow: "first" },
+    { older: link("older"), newer: link("newer"), slow: "second" },
+    { older: open("older"), newer: link("newer"), slow: "first" },
+    { older: open("older"), newer: link("newer"), slow: "second" },
+    { older: clone("older"), newer: link("newer"), slow: "first" },
+    { older: clone("older"), newer: link("newer"), slow: "second" },
+  ])(
+    "$older.kind then $newer.kind with a slow $slow take lands only the newer",
+    async ({ older, newer, slow }) => {
+      let dialog: HTMLElement | undefined;
+      h.onClone.mockImplementation(() => {
+        dialog = openDialog();
+      });
+      try {
+        render(<Host />);
+        await flush();
+        const first = deferred<LaunchRequest | null>();
+        const second = deferred<LaunchRequest | null>();
+        h.take
+          .mockReturnValueOnce(first.promise)
+          .mockReturnValueOnce(second.promise);
+        h.emit?.();
+        h.emit?.();
+        if (slow === "first") second.resolve(newer);
+        else first.resolve(older);
+        await flush();
+        expect(landed(), "one still being taken").toEqual([]);
+        if (slow === "first") first.resolve(older);
+        else second.resolve(newer);
+        await flush();
+        expect(landed()).toEqual([
+          newer.kind === "link" ? url("newer") : "newer",
+        ]);
+        expect(toasts()).toEqual([]);
+      } finally {
+        dialog?.remove();
+      }
+    },
+  );
+
+  it("newer than one still being looked up lands alone", async () => {
+    const read = deferred<Pick<AppSettings, "recentRepos">>();
+    h.loadSettings.mockReturnValueOnce(read.promise);
+    render(<Host />);
+    await flush();
+    await handOff(link("older"));
+    await handOff(link("newer"));
+    read.resolve({ recentRepos: [] });
+    await flush();
+    expect(landed()).toEqual([url("newer")]);
+    expect(toasts()).toEqual([]);
+  });
+
+  describe("that the backend refused", () => {
+    const refused: LaunchRequest = { kind: "linkRefused", reason: "off" };
+    const OFF = [
+      [
+        '"Open with GitHub Desktop" links are turned off in GitDesktop.',
+        {
+          id: expect.stringMatching(/^link-notice-/),
+          duration: 10_000,
+          action: { label: "Open Settings", onClick: expect.any(Function) },
+          onAutoClose: expect.any(Function),
+          onDismiss: expect.any(Function),
+        },
+      ],
+    ];
+
+    it.each(
+      since.flatMap((s) => [
+        { ...s, dialog: false },
+        { ...s, dialog: true },
+      ]),
+    )(
+      "says so with $what since and a dialog open: $dialog",
+      async ({ meanwhile, dialog }) => {
+        h.take.mockResolvedValueOnce(refused);
+        const view = render(<Host ready={false} dialog={dialog} />);
+        await flush();
+        expect(toasts()).toEqual([]);
+        meanwhile();
+        view.rerender(<Host ready dialog={dialog} />);
+        await flush();
+        expect(toasts()).toEqual(OFF);
+        expect(h.claim).not.toHaveBeenCalled();
+      },
+    );
+
+    it("replaces an older command still waiting", async () => {
+      h.take.mockResolvedValueOnce(open("/older"));
+      const view = render(<Host ready={false} />);
+      await flush();
+      await handOff(refused);
+      view.rerender(<Host ready />);
+      await flush();
+      expect(landed()).toEqual([]);
+      expect(toasts()).toEqual(OFF);
+    });
+
+    it("says that a link isn't one the app opens, without a button", async () => {
+      render(<Host />);
+      await flush();
+      await handOff({ kind: "linkRefused", reason: "unsupported" });
+      expect(toasts()).toStrictEqual([
+        [
+          "GitDesktop can't open that link. It opens repositories on github.com and on GitHub servers you're signed in to.",
+          {
+            id: expect.stringMatching(/^link-notice-/),
+            duration: 10_000,
+            description: undefined,
+            action: undefined,
+            onAutoClose: expect.any(Function),
+            onDismiss: expect.any(Function),
+          },
+        ],
+      ]);
+    });
   });
 });

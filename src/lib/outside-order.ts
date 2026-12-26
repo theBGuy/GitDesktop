@@ -1,8 +1,8 @@
 // Import-free on purpose, so both request hooks and the two readers can share it.
 //
 // Which of two requests from outside the app (a notification click, a terminal
-// command) the user made last. They reach the webview through different takes, in
-// either order, so only their moments tell; milliseconds since the Unix epoch.
+// command or a link) the user made last. They reach the webview through different takes,
+// in either order, so only their moments tell; milliseconds since the Unix epoch.
 
 let newest = 0;
 let clickTakes: Promise<void> = Promise.resolve();
@@ -46,8 +46,8 @@ export function overtakenBy(at: number): number | null {
 /** Whether a request from outside made after `at` was noted. */
 export const isOvertaken = (at: number): boolean => overtakenBy(at) !== null;
 
-/** Sets a terminal command aside until the click made at `by`, which beat it, has
- *  ended: `release` runs only if that click opened nothing, which it may have done
+/** Sets a terminal command or a link aside until the click made at `by`, which beat it,
+ *  has ended: `release` runs only if that click opened nothing, which it may have done
  *  already. Replaces the one set aside before. */
 export function setAside(
   by: number,
@@ -57,8 +57,8 @@ export function setAside(
   releaseAside();
 }
 
-/** Reports a click that opened nothing. Only the command it beat is released: a click
- *  refused much later must not bring back an old one. */
+/** Reports a click that opened nothing. Only the terminal command or link it beat is
+ *  released: a click refused much later must not bring back an old one. */
 export function noteSpentClick(click: SpentClick): void {
   spent = click;
   releaseAside();

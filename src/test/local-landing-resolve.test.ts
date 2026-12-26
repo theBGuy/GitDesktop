@@ -5,6 +5,7 @@ import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
 import {
   type LocalLandingTarget,
   type LocalMatch,
+  type LocalResolveTarget,
   openableMatches,
 } from "@/lib/local-landing/match";
 import {
@@ -14,6 +15,13 @@ import {
 } from "@/lib/local-landing/resolve";
 import type { RecentRepo } from "@/lib/settings/api";
 
+const h = vi.hoisted(() => ({ isWindows: true }));
+vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
+  get isWindows() {
+    return h.isWindows;
+  },
+}));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   validateRepo: vi.fn(),
@@ -41,6 +49,8 @@ const PR: LocalLandingTarget = {
   isPullRequest: true,
 };
 const ISSUE: LocalLandingTarget = { ...PR, isPullRequest: false };
+/** The repository alone, with no item to number. */
+const REPO: LocalResolveTarget = { ...PR, number: null, isPullRequest: false };
 
 const PROVEN_ORIGIN: RepoOrigin = {
   host: "github.com",
@@ -97,19 +107,27 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  h.isWindows = true;
 });
+
+interface StartOptions {
+  preferWorktree?: boolean;
+  superseded?: () => boolean;
+  openPath?: string | null;
+}
 
 /** Starts a resolve and records when it settles, so a case can step the clock
  *  and read whether it has answered yet. */
 function start(
-  target: LocalLandingTarget,
+  target: LocalResolveTarget,
   candidates: readonly Candidate[],
-  opts: { preferWorktree?: boolean; superseded?: () => boolean } = {},
+  opts: StartOptions = {},
 ) {
   const state: { result?: LocalLanding; rejected?: unknown } = {};
   resolveLocalLanding(target, asMatches(candidates), {
     preferWorktree: opts.preferWorktree ?? true,
     superseded: opts.superseded ?? (() => false),
+    openPath: opts.openPath,
   }).then(
     (r) => {
       state.result = r;
@@ -122,9 +140,9 @@ function start(
 }
 
 async function settle(
-  target: LocalLandingTarget,
+  target: LocalResolveTarget,
   candidates: readonly Candidate[],
-  opts: { preferWorktree?: boolean; superseded?: () => boolean } = {},
+  opts: StartOptions = {},
 ) {
   const state = start(target, candidates, opts);
   await vi.advanceTimersByTimeAsync(LOCAL_LANDING_BUDGET_MS);
@@ -999,5 +1017,175 @@ describe("resolveLocalLanding: a later candidate's folder", () => {
     expect(
       await settle(PR, [recent("C:/a"), recent("C:/b"), recent("C:/c")]),
     ).toEqual({ kind: "browser", reason: "unproven" });
+  });
+});
+
+describe("resolveLocalLanding: the checkout on screen", () => {
+  const local = (path: string, name: string, side = "origin") => ({
+    kind: "local",
+    side,
+    path,
+    name,
+  });
+
+  beforeEach(() => {
+    worktrees.mockResolvedValue([
+      tree("C:/main", "master", true),
+      tree("C:/wt", "wip"),
+      tree("C:/feat", "feat"),
+    ]);
+  });
+
+  it.each<[string, LocalResolveTarget]>([
+    ["a repository", REPO],
+    ["an issue", ISSUE],
+    ["a pull request with no proven head", PR],
+  ])(
+    "a linked worktree on screen stays there for %s",
+    async (_label, target) => {
+      // The main workspace is the match; the store holds validate_repo's spelling.
+      expect(
+        await settle(target, [recent("C:/main")], { openPath: "C:\\wt" }),
+      ).toEqual(local("C:\\wt", "wt-validated"));
+    },
+  );
+
+  it("a linked worktree on screen that is the match itself makes no move", async () => {
+    expect(
+      await settle(REPO, [recent("C:/wt")], { openPath: "C:\\wt" }),
+    ).toEqual(local("C:/wt", "wt"));
+    expect(validate.mock.calls.map(([p]) => p)).toEqual(["C:/wt"]);
+  });
+
+  it("the main workspace on screen is where a matched worktree lands", async () => {
+    expect(
+      await settle(REPO, [recent("C:/wt")], { openPath: "C:\\main" }),
+    ).toEqual(local("C:\\main", "main-validated"));
+  });
+
+  it.each<[string, string | null]>([
+    ["another repository's checkout", "C:/elsewhere"],
+    ["nothing", null],
+  ])(
+    "%s on screen leaves the main workspace the landing",
+    async (_label, openPath) => {
+      expect(await settle(REPO, [recent("C:/wt")], { openPath })).toEqual(
+        local("C:\\main", "main-validated"),
+      );
+    },
+  );
+
+  it.each([
+    ["Windows", true, "C:/Wt"],
+    ["any other system", false, "C:/main"],
+  ])(
+    "a folder that differs from it in letter case alone, on %s",
+    async (_label, isWindows, lands) => {
+      h.isWindows = isWindows;
+      validate.mockImplementation(async (root) => ({
+        root,
+        name: "validated",
+      }));
+      worktrees.mockResolvedValue([
+        tree("C:/main", "master", true),
+        tree("C:/Wt", "wip"),
+      ]);
+      expect(
+        await settle(REPO, [recent("C:/clone")], { openPath: "C:/wt" }),
+      ).toEqual(local(lands, "validated"));
+    },
+  );
+
+  it("a worktree holding the pull request's proven head goes first", async () => {
+    headRef.mockResolvedValue({
+      headRefName: "feat",
+      headRepoFullName: "acme/widgets",
+    });
+    expect(
+      await settle(PR, [recent("C:/main")], { openPath: "C:/wt" }),
+    ).toEqual(local("C:\\feat", "feat-validated"));
+    // The head in the main workspace, with the match itself on screen.
+    headRef.mockResolvedValue({
+      headRefName: "master",
+      headRepoFullName: "acme/widgets",
+    });
+    expect(await settle(PR, [recent("C:/wt")], { openPath: "C:/wt" })).toEqual(
+      local("C:\\main", "main-validated"),
+    );
+  });
+
+  it("a checkout on screen whose own remotes prove nothing keeps the proven one", async () => {
+    origin.mockImplementation(async (p) =>
+      p === "C:\\wt"
+        ? { ...PROVEN_ORIGIN, path: "someone/else" }
+        : PROVEN_ORIGIN,
+    );
+    expect(
+      await settle(REPO, [recent("C:/main")], { openPath: "C:/wt" }),
+    ).toEqual(local("C:/main", "main"));
+    expect(origin).toHaveBeenCalledWith("C:\\wt");
+  });
+
+  it("a checkout on screen that doesn't validate keeps the proven one", async () => {
+    validate.mockImplementation(async (p) => {
+      if (p === "C:/wt") throw { kind: "notARepo", message: "gone" };
+      return canonical(p);
+    });
+    expect(
+      await settle(REPO, [recent("C:/main")], { openPath: "C:/wt" }),
+    ).toEqual(local("C:/main", "main"));
+  });
+
+  it("a fork clone's worktree on screen stays there on the upstream side", async () => {
+    origin.mockImplementation(async (_p, remote) =>
+      remote === "upstream"
+        ? PROVEN_ORIGIN
+        : { ...PROVEN_ORIGIN, path: "me/widgets" },
+    );
+    const fork: LocalMatch = { recent: recent("C:/main"), side: "upstream" };
+    expect(await settle(REPO, [fork], { openPath: "C:/wt" })).toEqual(
+      local("C:\\wt", "wt-validated", "upstream"),
+    );
+  });
+});
+
+describe("resolveLocalLanding: a repository with no item number", () => {
+  const FORK_MATCH: LocalMatch = { recent: recent("C:/a"), side: "upstream" };
+
+  it("reads no pull request head, worktrees preferred or not", async () => {
+    worktrees.mockResolvedValue([
+      tree("C:/a", "master", true),
+      tree("C:/feat", "feat"),
+    ]);
+    headRef.mockResolvedValue({
+      headRefName: "feat",
+      headRepoFullName: "acme/widgets",
+    });
+    for (const preferWorktree of [true, false]) {
+      expect(await settle(REPO, [recent("C:/a")], { preferWorktree })).toEqual({
+        kind: "local",
+        side: "origin",
+        path: "C:/a",
+        name: "a",
+      });
+    }
+    expect(headRef).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, Partial<RepoOrigin>, "local" | "browser"]>([
+    ["the target's own", {}, "local"],
+    ["another letter case", { path: "Acme/Widgets" }, "local"],
+    ["another repository on the host", { path: "acme/gadgets" }, "browser"],
+    ["another host", { host: "github.example.com" }, "browser"],
+    ["another port", { authority: "github.com:8443" }, "browser"],
+    ["another provider", { provider: "gitlab" }, "browser"],
+    ["an unread path", { path: "" }, "browser"],
+  ])("proves like an item's on both sides: %s", async (_label, over, kind) => {
+    origin.mockResolvedValue({ ...PROVEN_ORIGIN, ...over });
+    for (const candidate of [recent("C:/a"), FORK_MATCH]) {
+      const alone = await settle(REPO, [candidate]);
+      expect(alone).toMatchObject({ kind });
+      expect(alone).toEqual(await settle(PR, [candidate]));
+    }
   });
 });

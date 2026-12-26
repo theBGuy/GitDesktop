@@ -831,13 +831,36 @@ fn nearest_existing_dir(repo: &str, rel: &str) -> AppResult<PathBuf> {
     }
 }
 
+/// Whether opening the folder `dir` could start something instead of showing what is in it.
+/// A link whose target can't be read counts as one that could. On macOS any app can claim
+/// folders with an extension of its own, so there every extension counts.
+fn folder_could_start(dir: &str) -> bool {
+    let claimable = |path: &str| has_an_extension(final_name(path));
+    let leads_to_one =
+        || std::fs::canonicalize(dir).map_or(true, |real| claimable(&real.to_string_lossy()));
+    default_open_refusal(dir).unwrap_or(true)
+        || cfg!(target_os = "macos") && (claimable(dir) || leads_to_one())
+}
+
+/// A leading dot starts no extension.
+fn has_an_extension(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(stem, _)| stem.contains(|c| c != '.'))
+}
+
+/// A repository's author picks its folders' names, so a folder that could start is selected
+/// in its parent instead.
 #[tauri::command]
 pub async fn open_nearest_folder(repo_path: String, rel_path: String) -> AppResult<()> {
     let dir = nearest_existing_dir(&repo_path, &rel_path)?
         .to_string_lossy()
         .into_owned();
-    tauri_plugin_opener::open_path(&dir, None::<&str>)
-        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))
+    let shown = if folder_could_start(&dir) {
+        tauri_plugin_opener::reveal_item_in_dir(&dir)
+    } else {
+        tauri_plugin_opener::open_path(&dir, None::<&str>)
+    };
+    shown.map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))
 }
 
 /// Opens a terminal rooted at `path`. `terminal` is a known kind id (e.g.
@@ -1904,6 +1927,125 @@ mod tests {
             nearest_existing_dir(repo, "Foo.app/Contents/x").unwrap(),
             root.path().join("Foo.app/Contents")
         );
+    }
+
+    /// Asked without opening anything. A repository's own folder can have any name.
+    #[test]
+    fn a_folder_that_could_start_is_told_from_one_that_is_shown() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |name: &str| root.path().join(name);
+        let link = |name: &str, target: &Path| {
+            #[cfg(windows)]
+            crate::test_junction::make_junction(&at(name), target);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, at(name)).unwrap();
+        };
+        let shell_object = "x.{ED7BA470-8E54-465E-825C-99712043E01C}";
+        for repo in [
+            "Something.app",
+            "X.xcodeproj",
+            shell_object,
+            ".config",
+            "plain",
+        ] {
+            std::fs::create_dir_all(at(repo).join("docs")).unwrap();
+        }
+        std::fs::create_dir(at("plain").join("my.project")).unwrap();
+        link("to-app", &at("Something.app"));
+        link("to-project", &at("X.xcodeproj"));
+        link("to-object", &at(shell_object));
+        link("to-plain", &at("plain"));
+        link("named.project", &at("plain"));
+        let (macos, windows) = (cfg!(target_os = "macos"), cfg!(windows));
+        for (repo, file, starts) in [
+            ("Something.app", "gone.bin", macos),
+            ("to-app", "gone.bin", macos),
+            ("X.xcodeproj", "gone.bin", macos),
+            ("to-project", "gone.bin", macos),
+            ("named.project", "gone.bin", macos),
+            ("plain", "my.project/gone.bin", macos),
+            (shell_object, "gone.bin", windows || macos),
+            ("to-object", "gone.bin", windows || macos),
+            (".config", "gone.bin", false),
+            ("plain", "gone.bin", false),
+            ("to-plain", "gone.bin", false),
+            ("plain", "docs/gone.bin", false),
+            ("Something.app", "docs/gone.bin", false),
+        ] {
+            let dir = nearest_existing_dir(at(repo).to_str().unwrap(), file).unwrap();
+            let got = folder_could_start(dir.to_str().unwrap());
+            assert_eq!(got, starts, "{repo} {file}");
+        }
+
+        // Where this one leads can't be read.
+        std::fs::create_dir(at("away")).unwrap();
+        link("dangling", &at("away"));
+        std::fs::remove_dir(at("away")).unwrap();
+        assert!(folder_could_start(at("dangling").to_str().unwrap()));
+    }
+
+    #[test]
+    fn a_leading_dot_starts_no_extension() {
+        for name in ["X.xcodeproj", "my.project", ".config.d", "a.b.c"] {
+            assert!(has_an_extension(name), "{name}");
+        }
+        for name in ["", "plain", ".config", "..x", "."] {
+            assert!(!has_an_extension(name), "{name}");
+        }
+    }
+
+    /// Showing a folder starts a file manager, so no test does it.
+    #[test]
+    fn the_nearest_folder_is_opened_only_when_it_could_start_nothing() {
+        use crate::source_scan::{first_failing, flips, open_text, spliced, Kind, Node, Scan};
+        let scan = Scan::of_fn("fsops.rs", include_str!("fsops.rs"), "open_nearest_folder");
+        let check = |scan: &Scan| {
+            let choice = scan.nodes().kind(Kind::If).first();
+            let only = |block: Option<Node>, code: &str| {
+                block.is_some_and(|block| block.is(&format!("{{ {code} }}")))
+            };
+            let reveal = "tauri_plugin_opener::reveal_item_in_dir(&dir)";
+            let open = "tauri_plugin_opener::open_path(&dir, None::<&str>)";
+            first_failing(&[
+                (
+                    choice
+                        .and_then(|node| node.cond())
+                        .is_some_and(|cond| cond.is("folder_could_start(&dir)")),
+                    "asks whether it could start",
+                ),
+                (
+                    only(choice.and_then(|node| node.body()), reveal),
+                    "then only selects it",
+                ),
+                (
+                    only(choice.and_then(|node| node.else_body()), open),
+                    "else opens it",
+                ),
+                (scan.reach("open_path").len() == 1, "opens it nowhere else"),
+            ])
+        };
+        assert_eq!(check(&scan), Ok(()));
+        let body = open_text(&scan);
+        let open = scan.calls("tauri_plugin_opener::open_path").expect_one();
+        let reveal = scan.reach("reveal_item_in_dir").expect_one();
+        let choice = scan.nodes().kind(Kind::If).expect_one();
+        let before = choice.stmt().unwrap().at().start;
+        for (at, with, clause) in [
+            (
+                choice.cond().unwrap().at(),
+                "false",
+                "asks whether it could start",
+            ),
+            (reveal.at(), open.src(), "then only selects it"),
+            (open.at(), reveal.src(), "else opens it"),
+            (
+                before..before,
+                &format!("let _ = {};\n    ", open.src()),
+                "opens it nowhere else",
+            ),
+        ] {
+            flips(&check, &scan, &spliced(&body, at, with), with, clause);
+        }
     }
 
     /// Explorer opens a `.{<GUID>}` folder as the namespace object it names.

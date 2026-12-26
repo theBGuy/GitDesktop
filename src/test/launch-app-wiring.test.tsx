@@ -1,6 +1,10 @@
 // A launch request through the real App: what it waits for, what closes the
 // Clone dialog it opens, and the palette's deep link to the command's row.
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+} from "@tanstack/react-query";
 import {
   act,
   fireEvent,
@@ -15,10 +19,12 @@ import { toast } from "sonner";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import App from "@/App";
 import type { ExploreCloneTarget } from "@/features/explore/ExploreCloneDialog";
+import { useLinkQuestion } from "@/features/launch/link-question";
 import {
   reserveRepoOpen,
   useOpenRecordedRepo,
 } from "@/features/repository/useOpenRepoByPath";
+import { GITHUB_LINKS_STATUS_KEY } from "@/features/settings/GitHubLinksRow";
 import type { ClonePrefill } from "@/features/welcome/CloneRepoDialog";
 import type { LaunchRequest } from "@/lib/git/api";
 import type { RepoInfo } from "@/lib/git/types";
@@ -33,6 +39,7 @@ import {
 import { settingsKeys } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useUiStore } from "@/lib/stores/ui";
+import { getTransport, installTransport } from "@/lib/transport";
 
 type Boot = { git: "pending" | "missing" | "found"; tabs: boolean };
 
@@ -54,6 +61,8 @@ const h = vi.hoisted(() => {
     },
     take: vi.fn<() => Promise<LaunchRequest | null>>(),
     emit: undefined as (() => void) | undefined,
+    /** Tells App the window gained or lost focus. */
+    windowFocus: undefined as ((focused: boolean) => void) | undefined,
     cloneRepo: vi.fn<() => Promise<string>>(),
     forgeClone: vi.fn<() => Promise<string>>(),
     createRepo: vi.fn<() => Promise<string>>(),
@@ -115,7 +124,10 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
 }));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
-    onFocusChanged: async () => () => undefined,
+    onFocusChanged: async (cb: (event: { payload: boolean }) => void) => {
+      h.windowFocus = (payload) => cb({ payload });
+      return () => undefined;
+    },
   }),
 }));
 vi.mock("@/lib/git/queries", async (importOriginal) => ({
@@ -292,10 +304,10 @@ vi.mock("@/features/welcome/WelcomeScreen", async () => {
   };
 });
 
-const PREFILL: ClonePrefill = {
+const PREFILL = {
   source: "https://github.com/owner/name.git",
   parentDir: "/home/me/my code",
-};
+} satisfies ClonePrefill;
 const CLONE: LaunchRequest = { kind: "clone", ...PREFILL };
 const CLOSED = { open: false, prefill: null };
 
@@ -349,6 +361,7 @@ beforeEach(() => {
   h.state.boot = { git: "found", tabs: true };
   h.take.mockReset().mockResolvedValue(null);
   h.emit = undefined;
+  h.windowFocus = undefined;
   h.cloneRepo.mockReset();
   h.forgeClone.mockReset();
   h.createRepo.mockReset();
@@ -449,6 +462,45 @@ describe("a request that arrives while the app starts", () => {
     expect(cloneState()).toEqual({ open: true, prefill: PREFILL });
   });
 
+  it("hands a link for a repository that isn't here to the Clone dialog, settings read or not", async () => {
+    vi.mocked(loadSettings).mockRejectedValue(new Error("unreadable"));
+    const link = {
+      kind: "link" as const,
+      host: "github.com",
+      owner: "acme",
+      name: "widgets",
+      url: "https://github.com/acme/widgets",
+      pr: 12,
+      branch: null,
+      filepath: null,
+    };
+    h.take.mockResolvedValueOnce(link);
+    mountApp();
+    await flush();
+    expect(cloneState()).toEqual({
+      open: true,
+      prefill: { source: link.url, parentDir: null, link },
+    });
+  });
+
+  it("draws the question a link's branch asks", async () => {
+    await mountStarted();
+    act(() => {
+      useLinkQuestion.getState().ask({
+        repoPath: "/code/repo",
+        repository: "acme/widgets",
+        branch: "feat/a",
+        side: "origin",
+        filepath: null,
+        current: { label: "main", detached: false },
+      });
+    });
+    expect(
+      await screen.findByRole("dialog", { name: "Switch to feat/a?" }),
+    ).toBeInTheDocument();
+    act(() => useLinkQuestion.setState({ question: null }));
+  });
+
   it("lands once a retry finds git", async () => {
     h.setBoot({ git: "missing" });
     h.take.mockResolvedValueOnce(CLONE);
@@ -492,6 +544,61 @@ describe("the Clone dialog a request opened", () => {
     // One made by hand closes on any view change.
     act(() => useUiStore.setState({ view: "explore" }));
     expect(cloneState()).toEqual(CLOSED);
+  });
+
+  // Its landing leaves the welcome screen, and the App closes the dialog on that
+  // change as well.
+  it.each([
+    ["pull request", { pr: 12, branch: null }],
+    ["branch", { pr: null, branch: "feat/a" }],
+  ])("goes on to a link's %s after the clone", async (_name, names) => {
+    const before = getTransport();
+    installTransport({
+      ...before,
+      invoke: <T,>(cmd: string, args?: Record<string, unknown>) =>
+        cmd === "git_status"
+          ? Promise.resolve({
+              branch: { name: "main", detached: false },
+              entries: [],
+            } as T)
+          : before.invoke<T>(cmd, args),
+    });
+    h.realCloneDialog = true;
+    const running = held<string>();
+    h.cloneRepo.mockReturnValueOnce(running.promise);
+    await mountStarted();
+    await handOff({
+      kind: "link",
+      host: "github.com",
+      owner: "acme",
+      name: "widgets",
+      url: "https://github.com/acme/widgets",
+      filepath: null,
+      ...names,
+    });
+    fill(localPath(), "/code");
+    // A press right after the opening counts as meant for the browser.
+    await act(() => new Promise((r) => setTimeout(r, 750)));
+    await userEvent.click(screen.getByRole("button", { name: "Clone" }));
+    await flush();
+    await running.settle("/code/widgets");
+    expect(useUiStore.getState()).toMatchObject({
+      view: "repo",
+      repoPath: "/code/widgets",
+      selectedPr: names.pr === null ? null : { kind: "remote", id: "12" },
+    });
+    if (names.branch !== null)
+      expect(
+        await screen.findByRole("dialog", { name: "Switch to feat/a?" }),
+      ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Clone a repository" }),
+      ).toBeNull(),
+    );
+    expect(toast.info).not.toHaveBeenCalled();
+    act(() => useLinkQuestion.setState({ question: null }));
+    installTransport(before);
   });
 });
 
@@ -1298,6 +1405,57 @@ describe("a run that fails under the button that started it", () => {
       expect(run, "a fresh Enter").toHaveBeenCalledTimes(2);
     },
   );
+});
+
+describe("set-up-github-links", () => {
+  it.each([false, true])(
+    'opens Settings on the "Open with GitHub Desktop" links with Hide AI %s',
+    async (hideAi) => {
+      vi.mocked(loadSettings).mockImplementation(async () =>
+        settings({ hideAi }),
+      );
+      await mountStarted();
+      let ran = false;
+      act(() => {
+        ran = dispatchAction("set-up-github-links");
+      });
+      expect(ran).toBe(true);
+      expect(useUiStore.getState()).toMatchObject({
+        view: "settings",
+        settingsTarget: "general",
+        settingsAnchor: "github-links",
+      });
+    },
+  );
+
+  it("ships unbound on every platform: a palette-only action", () => {
+    const action = ACTIONS.find((a) => a.id === "set-up-github-links");
+    if (action === undefined) throw new Error("no links action");
+    expect(action.label).toBe('Set up "Open with GitHub Desktop" links');
+    for (const mac of [true, false])
+      expect(resolveDefaultBinding(action, mac), `mac=${mac}`).toBeNull();
+  });
+});
+
+it("asks who has the links again when the window gains focus, never when it loses it", async () => {
+  await mountStarted();
+  const read = vi.fn(async () => "status");
+  const stop = new QueryObserver(client, {
+    queryKey: GITHUB_LINKS_STATUS_KEY,
+    queryFn: read,
+  }).subscribe(() => undefined);
+  await flush();
+  expect(read).toHaveBeenCalledTimes(1);
+  act(() => h.windowFocus?.(false));
+  await flush();
+  expect(read, "focus lost").toHaveBeenCalledTimes(1);
+  act(() => h.windowFocus?.(true));
+  await flush();
+  expect(read, "focus gained").toHaveBeenCalledTimes(2);
+  stop();
+  act(() => h.windowFocus?.(true));
+  await flush();
+  expect(read, "nothing on screen shows it").toHaveBeenCalledTimes(2);
 });
 
 describe("set-up-terminal-command", () => {

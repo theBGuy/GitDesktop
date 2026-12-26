@@ -1361,8 +1361,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   older one's shortcuts stay inert until the newer unmounts, and a tab-panel
   dialog opening by itself after a still-open app-level modal answers though
   that modal paints above it. A route carrying no action id (the native menu's
-  File > Open Recent, and a terminal's request in `useLaunchRequests`) gates on
-  `anyOpenModal()` itself. A dialog-local chord handler on a container ignores
+  File > Open Recent, and a terminal's request or a GitHub link in
+  `useLaunchRequests`) gates on `anyOpenModal()` itself. A
+  dialog-local chord handler on a container ignores
   events from a nested modal through `fromOtherModal`
   (`src/lib/hotkeys/open-modal.ts`), because React bubbles synthetic events
   across portals; T3 in `scripts/hotkey-registry.test.mjs` is its tripwire.
@@ -1655,15 +1656,18 @@ one grep away on the named symbol. Grows via Conventions-sync.
   repository list or in a tab, or a worktree of one, spelled as the app or Git
   lists it; a new `NotificationTarget` type or field joins `TARGET_READERS`
   there, and a new producer the rows in `src/test/os-click-reader.test.ts`.
-  Requests from outside (an OS click, a terminal command) are ordered by the
-  moment the user made them, not by which take answers first:
+  Requests from outside (an OS click, a terminal command, a GitHub link) are
+  ordered by the moment the user made them, not by which take answers first:
   `src/lib/outside-order.ts` keeps the newest one noted, only a request that
   can open a repository or the Clone dialog is noted, each hook waits for the
   other's takes before it lands, and an overtaken request lands nothing and
-  says nothing, except a terminal command whose click then opened nothing: it
-  lands on that click's moment and place, up to 15 s after it was typed. So an
-  exit of `openNotification` that says why it opens nothing goes through its
-  `ended`; a dialog's refusal doesn't. `take_launch_request` hands over `askedAt` and
+  says nothing, except a terminal command or a link whose click then opened
+  nothing: it lands on that click's moment and place, up to 15 s after it was
+  asked for. The one exception is a link whose view is already opening, or that
+  landed with a question or a file still to come: an overtaking click ends it
+  for good. So an exit of `openNotification` that says why it opens nothing
+  goes through its `ended`; a dialog's refusal doesn't. `take_launch_request`
+  hands over `askedAt` and
   `os_notification_take_clicks` `clickedAt`, both in milliseconds; a click the
   notification plugin reports has only its callback's `Date.now()`. A new kind
   of request from outside notes itself there with its backend's moment.
@@ -1681,17 +1685,39 @@ one grep away on the named symbol. Grows via Conventions-sync.
   a press retired while the probe ran, and reports a bad folder by its
   submodule-relative path. A terminal's request lands only through
   `useLaunchRequests` (`src/features/launch/`), which opens through
-  `useOpenRepoByPath` and claims before it shows the Clone dialog. A dialog
+  `useOpenRepoByPath` and claims before it shows the Clone dialog. A GitHub
+  link lands there too, through `landLink` (see "GitHub links"). A dialog
   that opens its own result (Clone, Create, Explore's Clone) ends through
   `openFinishedRepo` (useOpenRepoByPath.ts) with a `reserveRepoOpenOrder`
   place taken before its first await and `ownDialog`, a live read of its own
   popup element (null once the run no longer owns it), so a newer open, or any
   other dialog open when it requests the switch, one stacked over its own
   included, keeps the screen and the result is recorded with a toast that
-  offers Open. A terminal's request, a finished dialog, a notification click
-  (bell row or OS) and a task row all claim the place they reserved at the
+  offers Open. A terminal's request, a link, a finished dialog, a notification
+  click (bell row or OS) and a task row all claim the place they reserved at the
   request, never a fresh one, which would outrank every open requested
   meanwhile.
+- **GitHub links** — an `x-github-client:` address is a stranger's text. The
+  backend looks for one before any other argument (`launch_args.rs`), reads it
+  in one place (`github_link.rs`) and hands over checked parts or a refusal,
+  and only while the setting's record exists (`github_links::is_on`). The
+  frontend shows what a link names. Before a press, a link by itself clones and
+  checks out nothing and starts no fetch (opening a repository can still run
+  the app's own periodic one), and no copy says where one came from
+  (`link-notices.tsx` holds the notices; the Clone dialog's note and the
+  branch question keep their own lines). A new thing a link may ask for is a
+  checked field in `github_link.rs`, never the raw text. In a dialog a link
+  opened, a button that acts (Switch, Clone, the changes dialog's) takes no
+  press in the first 700 ms (`early-press.ts`), and a link that brings another
+  repository or pull request on screen moves focus out of a text field
+  (`link-focus.ts`), so typing never goes on in the other one.
+  `LinkBranchQuestion` copies BranchSwitcher's switch, so a change to its
+  refusals, its hint or its stash strings goes in both. The setting claims the
+  link type only on the user's press, never at a start, and turning it off
+  removes only what is ours (`github_links.rs`). The Windows uninstallers run
+  the app with `--give-back-links` for the same (`src-tauri/windows/`), but
+  never during an update, which would leave the setting on with nothing
+  registered.
 - **Repository tabs** — the kept list lives in `src/lib/repo-tabs/store.ts`
   (`repo-tabs.json`): one ordered list keyed by repository identity, each
   entry naming the main checkout or, where none is known (a bare repository, or
@@ -1828,8 +1854,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   whose fresh read landed, and lands an upstream-side match only where
   the view's lens gate holds (forge status cached at any age else fetched,
   remotes re-read, both started beside the resolver), else in the proven
-  checkout when its gate holds, else the browser. What a row, card or menu
-  label may promise is `openKind` (`open-kind.ts`), over the matches and the
+  checkout when its gate holds, else the browser. A GitHub link's pull request
+  goes through `resolveAtClick` too; a link with no number calls
+  `resolveLocalLanding` itself, since switching to a repository reads no forge
+  number. What a row, card or menu label may promise is `openKind`
+  (`open-kind.ts`), over the matches and the
   fork clones' `upstream` identities (`remote-identity.ts`; the
   missing-upstream and upstream-elsewhere lines render only from a read that
   answered so, fork-unsupported from the provider alone, their words from
@@ -1890,7 +1919,7 @@ one grep away on the named symbol. Grows via Conventions-sync.
   reached through a linked folder), and a failed check opens nothing: both
   routes, `runOpenWorkingFile` with `"refuse"` and `revealWorkingPath`, go
   through it. For a folder, such as a submodule, or a link, the group has only
-  **Show in Explorer**; a link's opens the folder it is in (`openNearestFolder`),
+  **Show in Explorer**; a link's shows the folder it is in (`openNearestFolder`),
   since `revealInExplorer` follows links.
   The Changes list keeps `path_kind`, whose failure still opens.
 - **App-level announcements** — a status a screen reader must hear after the

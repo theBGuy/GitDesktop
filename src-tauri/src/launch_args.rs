@@ -15,6 +15,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// then runs from a neutral folder, and a Unix start knows not to detach a second time.
 const FROM_TERMINAL: &str = "--from-terminal";
 
+/// The system starts the app with this word and then the address, for a link another
+/// program opened. Any web page can send one, so nothing else in such a launch counts.
+pub const LINK_MARKER: &str = "--open-link";
+
+/// The Windows uninstallers start the app with this word alone, right before they delete it.
+pub const GIVE_BACK_LINKS: &str = "--give-back-links";
+
+/// The kind of link github.com's "Open with GitHub Desktop" button sends.
+pub const LINK_SCHEME: &str = "x-github-client";
+
 const NO_BASE: &str = "Couldn't tell which folder to start from. Give the full path.";
 const OPEN_USAGE: &str = "gitdesktop open takes one folder. Put a path with spaces in quotes.";
 const CLONE_USAGE: &str = "gitdesktop clone needs one address or owner/name.";
@@ -52,6 +62,11 @@ pub enum Launch {
     },
     Help,
     Version,
+    /// A link's address, unread. `None` when the launch held anything besides one address
+    /// in valid Unicode.
+    Link {
+        address: Option<String>,
+    },
     Unusable(Unusable),
 }
 
@@ -98,15 +113,14 @@ pub fn now() -> u64 {
 /// the environment nor the filesystem, and it sees every argument, so one rule here
 /// can refuse a whole launch.
 pub fn parse(args: &[OsString]) -> Parsed {
-    let plain = |launch| Parsed {
-        launch,
-        terminal_dir: None,
-        asked_at: None,
-    };
+    // First, so no word a web page adds to its address is read as a command.
+    if let Some(link) = read_link(args) {
+        return plain(link);
+    }
     let Some(first) = args.first() else {
         return plain(Launch::Start);
     };
-    // Ahead of every other rule: MCP clients pass options of the server's own.
+    // Ahead of every rule but a link's: MCP clients pass options of the server's own.
     if first == "mcp" {
         return plain(Launch::Mcp);
     }
@@ -129,6 +143,52 @@ pub fn parse(args: &[OsString]) -> Parsed {
         terminal_dir: Some(terminal_dir),
         asked_at,
     }
+}
+
+fn plain(launch: Launch) -> Parsed {
+    Parsed {
+        launch,
+        terminal_dir: None,
+        asked_at: None,
+    }
+}
+
+/// The link in `args`, if a marker or an address of that kind stands anywhere in them.
+fn read_link(args: &[OsString]) -> Option<Launch> {
+    let is_marker = |arg: &OsString| arg == LINK_MARKER;
+    if !args.iter().any(|arg| is_marker(arg) || is_link(arg)) {
+        return None;
+    }
+    let address = match args {
+        [address] if !is_marker(address) => address.to_str(),
+        [marker, address] if is_marker(marker) && !is_marker(address) => address.to_str(),
+        _ => None,
+    };
+    Some(Launch::Link {
+        address: address.map(str::to_owned),
+    })
+}
+
+/// Whether `arg` is an address of the kind this app takes. Compares bytes, so one that
+/// isn't valid Unicode still counts.
+pub fn is_link(arg: &OsStr) -> bool {
+    let bytes = arg.as_encoded_bytes();
+    let scheme = LINK_SCHEME.as_bytes();
+    bytes.get(scheme.len()) == Some(&b':') && bytes[..scheme.len()].eq_ignore_ascii_case(scheme)
+}
+
+/// Whether this start is an uninstaller's. One more word makes it any other launch, so
+/// nothing a link carries along can ask for it.
+pub fn is_give_back(args: &[OsString]) -> bool {
+    matches!(args, [word] if word == GIVE_BACK_LINKS)
+}
+
+/// The arguments that make another process read the same link back.
+pub fn link_args(address: Option<&str>) -> Vec<OsString> {
+    std::iter::once(LINK_MARKER)
+        .chain(address)
+        .map(OsString::from)
+        .collect()
 }
 
 /// Plain digits only: a number's own parser also takes a leading `+`.
@@ -270,7 +330,9 @@ pub fn resolve(parsed: &Parsed, caller_dir: Option<&Path>) -> Result<Resolved, S
             })
         }
         Launch::Unusable(unusable) => Err(unusable.message()),
-        Launch::Mcp | Launch::Start | Launch::Help | Launch::Version => Err(NO_BASE.to_owned()),
+        Launch::Mcp | Launch::Start | Launch::Help | Launch::Version | Launch::Link { .. } => {
+            Err(NO_BASE.to_owned())
+        }
     }
 }
 
@@ -639,6 +701,164 @@ mod tests {
         assert_eq!(launch(&["open", "mcp"]), open("mcp"));
         assert_eq!(launch(&["--", "mcp"]), open("mcp"));
         assert_eq!(launch(&["--hepl", "mcp"]), unknown("--hepl"));
+    }
+
+    const ADDRESS: &str = "x-github-client://openRepo/https://github.com/o/r?branch=main";
+
+    fn link(address: Option<&str>) -> Launch {
+        Launch::Link {
+            address: address.map(str::to_owned),
+        }
+    }
+
+    /// The words of every other rule, most of which would start or open something.
+    fn other_words() -> Vec<Vec<&'static str>> {
+        vec![
+            vec!["mcp"],
+            vec!["mcp", "--repo", "."],
+            vec!["agents"],
+            vec!["open", "lib"],
+            vec!["clone", "o/r"],
+            vec!["--help"],
+            vec!["--version"],
+            vec!["--"],
+            vec![FROM_TERMINAL, far_dir(), MOMENT_TEXT, "open", "--", "/a"],
+            vec!["-psn_0_1"],
+            vec!["--hepl"],
+            vec![""],
+        ]
+    }
+
+    #[test]
+    fn a_link_is_looked_for_before_every_other_rule() {
+        let mixed = ADDRESS.replacen("x-github-client", "X-GitHub-Client", 1);
+        for words in other_words() {
+            for sent in [
+                &[LINK_MARKER, ADDRESS][..],
+                &[LINK_MARKER],
+                &[ADDRESS],
+                &[&mixed],
+                &["x-github-client:"],
+            ] {
+                for at in 0..=words.len() {
+                    let mut all = words.clone();
+                    all.splice(at..at, sent.iter().copied());
+                    let parsed = parse(&args(&all));
+                    assert!(
+                        matches!(parsed.launch, Launch::Link { .. }),
+                        "{all:?}: {:?}",
+                        parsed.launch
+                    );
+                    assert_eq!((parsed.terminal_dir, parsed.asked_at), (None, None));
+                }
+            }
+        }
+        for near in ["--Open-Link", "--open-link=x-github-client://openRepo/"] {
+            assert_eq!(launch(&[near]), unknown(near));
+            assert_eq!(launch(&[near, "lib"]), unknown(near));
+        }
+        for near in ["x-github-client", "x-github-clients:a", "ax-github-client:"] {
+            assert_eq!(launch(&[near]), open(near));
+        }
+    }
+
+    #[test]
+    fn only_the_word_alone_gives_the_links_back() {
+        let asks = |words: &[&str]| is_give_back(&args(words));
+        let word = GIVE_BACK_LINKS;
+        assert!(asks(&[word]));
+        assert!(!asks(&[]));
+        for near in [
+            "--Give-Back-Links",
+            "--give-back-links=1",
+            "give-back-links",
+        ] {
+            assert!(!asks(&[near]), "{near}");
+        }
+        for mut words in other_words() {
+            for sent in [&[][..], &[LINK_MARKER, ADDRESS], &[LINK_MARKER], &[ADDRESS]] {
+                words.extend(sent);
+                for at in 0..=words.len() {
+                    let mut all = words.clone();
+                    all.insert(at, word);
+                    assert!(!asks(&all), "{all:?}");
+                }
+            }
+        }
+        // The link rule has these, whatever the order.
+        for words in [
+            &[LINK_MARKER, word][..],
+            &[word, LINK_MARKER],
+            &[word, ADDRESS],
+            &[ADDRESS, word],
+        ] {
+            assert!(!asks(words), "{words:?}");
+            assert!(matches!(launch(words), Launch::Link { .. }), "{words:?}");
+        }
+        // Everywhere else it means nothing.
+        assert_eq!(launch(&[word]), unknown(word));
+    }
+
+    #[test]
+    fn a_link_launch_holds_one_address_or_is_refused() {
+        for address in [ADDRESS, "", "mcp", "--help", "--", "two words", "/a"] {
+            assert_eq!(launch(&[LINK_MARKER, address]), link(Some(address)));
+        }
+        for address in [ADDRESS, "x-github-client:"] {
+            assert_eq!(launch(&[address]), link(Some(address)));
+        }
+        let upper = ADDRESS.replacen("x-github-client", "X-GITHUB-CLIENT", 1);
+        assert_eq!(launch(&[&upper]), link(Some(&upper)));
+        for words in other_words() {
+            for sent in [&[LINK_MARKER, ADDRESS][..], &[ADDRESS]] {
+                for all in [[sent, &words[..]].concat(), [&words[..], sent].concat()] {
+                    assert_eq!(launch(&all), link(None), "{all:?}");
+                }
+            }
+        }
+        for words in [
+            &[LINK_MARKER][..],
+            &[LINK_MARKER, LINK_MARKER],
+            &[ADDRESS, LINK_MARKER],
+            &["lib", LINK_MARKER],
+            &[ADDRESS, ADDRESS],
+            &[LINK_MARKER, ADDRESS, ADDRESS],
+            &[LINK_MARKER, LINK_MARKER, ADDRESS],
+            &[LINK_MARKER, "x-github-client://openRepo/https://a", "b"],
+        ] {
+            assert_eq!(launch(words), link(None), "{words:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_is_not_unicode_is_still_a_link_and_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        let address = OsString::from_vec([ADDRESS.as_bytes(), b"\xff"].concat());
+        for args in [
+            vec![address.clone()],
+            vec![LINK_MARKER.into(), address.clone()],
+            vec!["mcp".into(), address],
+        ] {
+            assert_eq!(parse(&args).launch, link(None), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_round_trips_and_never_resolves() {
+        for address in [
+            None,
+            Some(ADDRESS),
+            Some(""),
+            Some("x-github-client:a b&calc&%PATH% \"it's\" \\"),
+        ] {
+            let parsed = parse(&link_args(address));
+            assert_eq!(parsed, plain(link(address)));
+            assert_eq!(
+                resolve(&parsed, Some(Path::new(far_dir()))),
+                Err(NO_BASE.to_owned())
+            );
+        }
     }
 
     #[test]

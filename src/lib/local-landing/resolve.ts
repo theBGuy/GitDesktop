@@ -1,10 +1,10 @@
 /**
- * The async half of opening an issue or pull request in a local clone: prove
- * which candidate checkout really is the target's repository, then pick where
- * to land in it (its main workspace, or the worktree holding a PR's proven head
- * branch). Every leg runs under ONE budget, the first folder check included, and
- * every unknown falls to the safe answer: the browser, the main workspace, or
- * the matched checkout.
+ * The async half of opening an issue, a pull request or a repository alone in a
+ * local clone: prove which candidate checkout really is the target's repository,
+ * then pick where to land in it (its main workspace or the checkout on screen,
+ * or the worktree holding a PR's proven head branch). Every leg runs under ONE
+ * budget, the first folder check included, and every unknown falls to the safe
+ * answer: the browser, the main workspace, or the matched checkout.
  */
 import { forgePrHeadRef, repoOriginPath, validateRepo } from "@/lib/git/api";
 import { normPath } from "@/lib/git/path";
@@ -15,12 +15,15 @@ import type {
   RepoOrigin,
 } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
+import { sameOpenCheckout } from "@/lib/git/worktree-default-path";
 import { LOCAL_LANDING_BUDGET_MS, withDeadline } from "./deadline";
 import {
   asForgeProvider,
   type LocalLandingTarget,
   type LocalMatch,
   type LocalMatchSide,
+  type LocalRepoTarget,
+  type LocalResolveTarget,
 } from "./match";
 
 export { LOCAL_LANDING_BUDGET_MS } from "./deadline";
@@ -35,6 +38,10 @@ export interface LocalLandingOptions {
   /** false = the main workspace even when a worktree holds the PR's head
    *  (My Work's Shift+Enter / shift-click / context menu). Ignored for issues. */
   preferWorktree: boolean;
+  /** The checkout on screen. A worktree of the proven repository, it takes the
+   *  main workspace's place, so an open doesn't move the user off it; any other
+   *  path is ignored. */
+  openPath?: string | null;
   /** The caller's own supersession test, read after every await. */
   superseded: () => boolean;
   /** The open's deadline when the caller's click-time reads already spend from
@@ -42,9 +49,10 @@ export interface LocalLandingOptions {
   deadline?: number;
   /** Told the candidate the proof settled on, before any worktree leg runs. */
   onProven?: (match: LocalMatch) => void;
-  /** Told each checkout the open may move to (the main workspace, a worktree
-   *  holding the PR's head) once it validated, in the spelling a landing there
-   *  carries, so the caller can start that checkout's reads ahead of the answer. */
+  /** Told each checkout the open may move to (the main workspace, the one on
+   *  screen, a worktree holding the PR's head) once it validated, in the
+   *  spelling a landing there carries, so the caller can start that checkout's
+   *  reads ahead of the answer. */
   onLandingPath?: (path: string) => void;
 }
 
@@ -101,7 +109,7 @@ async function resolveTarget(
  *  wrong repo. `provider` is the live verdict `providerAgrees` can't see. Every
  *  unknown (slow or failed read, empty field, null authority) answers false. */
 async function originMatches(
-  target: LocalLandingTarget,
+  target: LocalRepoTarget,
   repoPath: string,
   deadline: number,
 ): Promise<boolean> {
@@ -134,7 +142,7 @@ async function originMatches(
  *  the caller's `deadline` when its other reads spend from the same budget, a
  *  fresh budget otherwise. */
 export function originProven(
-  target: LocalLandingTarget,
+  target: LocalRepoTarget,
   repoPath: string,
   deadline: number = Date.now() + LOCAL_LANDING_BUDGET_MS,
 ): Promise<boolean> {
@@ -149,7 +157,7 @@ export function originProven(
  *  answers the origin's path (the fork; empty when unread), the repository a
  *  PR head must live in for a local branch of this clone to be it. */
 async function upstreamMatches(
-  target: LocalLandingTarget,
+  target: LocalRepoTarget,
   repoPath: string,
   deadline: number,
 ): Promise<string | null> {
@@ -204,7 +212,7 @@ interface ProvenMatch {
  * without touching the folder. A failed check skips it; an expiry ends the loop.
  */
 async function provenCandidate(
-  target: LocalLandingTarget,
+  target: LocalRepoTarget,
   candidates: readonly LocalMatch[],
   checked: LocalMatch | null,
   deadline: number,
@@ -234,19 +242,28 @@ async function provenCandidate(
 }
 
 /**
- * The repo's main worktree when `repoPath` is itself a linked one, else null.
- * A worktree opened through the folder picker lands in recents like any other
- * checkout, so a matched candidate can't be assumed to be the main workspace.
+ * The checkout an open lands in when no worktree holds a PR's head: the one on
+ * screen when it is a worktree of this repo, else the main one. Null when that
+ * is `repoPath` itself. A worktree opened through the folder picker lands in
+ * recents like any other checkout, so a matched candidate can't be assumed to
+ * be the main workspace.
  */
-function mainWorktreeOf(
+function homeCheckoutOf(
   worktrees: UserWorktree[],
   repoPath: string,
+  openPath: string | null,
 ): string | null {
-  const main = worktrees.find((w) => w.isMain);
-  // normPath for comparison only — git spells worktree paths with forward
+  // A folder that differs only in letter case is another checkout wherever the
+  // file system tells them apart.
+  const onScreen =
+    openPath === null
+      ? undefined
+      : worktrees.find((w) => sameOpenCheckout(w.path, openPath));
+  const home = onScreen ?? worktrees.find((w) => w.isMain);
+  // normPath for comparison only: git spells worktree paths with forward
   // slashes where validate_repo hands back Windows separators.
-  if (!main || normPath(main.path) === normPath(repoPath)) return null;
-  return main.path;
+  if (!home || normPath(home.path) === normPath(repoPath)) return null;
+  return home.path;
 }
 
 /**
@@ -298,7 +315,7 @@ async function branchWorktreeOf(
  *  verdict, which no origin-side match yields, so that move reorders fork
  *  clones alone. */
 export async function resolveLocalLanding(
-  target: LocalLandingTarget,
+  target: LocalResolveTarget,
   candidates: readonly LocalMatch[],
   opts: LocalLandingOptions,
 ): Promise<LocalLanding> {
@@ -319,7 +336,7 @@ export async function resolveLocalLanding(
 }
 
 async function resolveLanding(
-  target: LocalLandingTarget,
+  target: LocalResolveTarget,
   candidates: readonly LocalMatch[],
   opts: LocalLandingOptions,
 ): Promise<LocalLanding> {
@@ -375,15 +392,19 @@ async function resolveLanding(
     [],
   );
   if (superseded()) return { kind: "superseded" };
-  const mainPath = mainWorktreeOf(worktrees, proven.path);
+  const homePath = homeCheckoutOf(
+    worktrees,
+    proven.path,
+    opts.openPath ?? null,
+  );
   // Proving a head matters only when a branch-bearing checkout sits somewhere
   // other than the fallback; otherwise every outcome is the path already held.
-  const fallbackPath = mainPath ?? proven.path;
+  const fallbackPath = homePath ?? proven.path;
   const lookupCanMove = worktrees.some(
     (w) => w.branch !== "" && normPath(w.path) !== normPath(fallbackPath),
   );
-  // A move off the proven checkout (its main workspace, a worktree) lands only
-  // where the same side's proof holds too: a linked worktree can carry its own
+  // A move off the proven checkout (to any other worktree) lands only where
+  // the same side's proof holds too: a linked worktree can carry its own
   // remotes config. On the upstream side the move's origin must also be the
   // proven head repository, the fork a local branch of this clone pushes to;
   // an unread one (empty) names no fork, so it proves no move.
@@ -395,7 +416,7 @@ async function resolveLanding(
   };
   type Landing = { path: string; name: string; holds: Promise<boolean> };
   // A move's proof starts once its checkout validates, beside any later leg,
-  // so the main-workspace move's proof doesn't wait behind the head-ref read;
+  // so the home checkout's proof doesn't wait behind the head-ref read;
   // only the selected move's proof is awaited. Awaited at the end unless the
   // open retires first; the `catch` only marks a rejection handled in the
   // meantime.
@@ -408,12 +429,12 @@ async function resolveLanding(
     return { ...to, holds };
   };
   let landing: Landing | null = null;
-  if (mainPath) {
-    const main = await resolveTarget(mainPath, deadline);
+  if (homePath) {
+    const home = await resolveTarget(homePath, deadline);
     if (superseded()) return { kind: "superseded" };
-    if (main) {
-      landing = moveTo(main);
-      opts.onLandingPath?.(main.path);
+    if (home) {
+      landing = moveTo(home);
+      opts.onLandingPath?.(home.path);
     }
   }
   if (lookupCanMove && target.isPullRequest && opts.preferWorktree) {
@@ -430,14 +451,14 @@ async function resolveLanding(
     if (superseded()) return { kind: "superseded" };
     if (branch && normPath(branch) === normPath(proven.path)) {
       // The proven head is the matched checkout itself: stay on the user's own
-      // branch rather than moving them to the main workspace.
+      // branch rather than moving them to the home checkout.
       landing = null;
     } else if (branch) {
       const branchTarget = await resolveTarget(branch, deadline);
       if (superseded()) return { kind: "superseded" };
       // A branch that won't validate keeps whatever landing is already held.
       if (branchTarget) {
-        // The head in the main workspace reuses the proof already running.
+        // The head in the home checkout reuses the proof already running.
         landing =
           landing && normPath(landing.path) === normPath(branchTarget.path)
             ? { ...branchTarget, holds: landing.holds }

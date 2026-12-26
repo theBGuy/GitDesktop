@@ -807,9 +807,9 @@ async function showResult(
  *  that left the process: it opens only a folder on screen, in the repository list or in
  *  a tab, or a worktree of one ({@link findKnownFolders}). `outside` is an OS click's own
  *  moment, the place it took when it was reported, and a wait for the terminal commands
- *  being taken: whichever of the two the user made last wins. Its `openedNothing` runs
- *  when a click that would have opened a repository opens nothing, unless a newer choice
- *  or a dialog is why. */
+ *  and links being taken: whichever of them the user made last wins. Its `openedNothing`
+ *  runs when a click that would have opened a repository opens nothing, unless a newer
+ *  choice or a dialog is why. */
 export function openNotification(
   n: NotificationClick,
   {
@@ -841,8 +841,8 @@ export function openNotification(
     return;
   }
   const place = outside?.place ?? reserveRepoOpenOrder();
-  // Never part of a `stillValid`: a terminal command that Settings' prompt for this
-  // click refused counts as newer, and would leave the user on Settings once they
+  // Never part of a `stillValid`: a terminal command or a link that Settings' prompt for
+  // this click refused counts as newer, and would leave the user on Settings once they
   // answered the prompt.
   const outranked = () => outside !== undefined && isOvertaken(outside.at);
   if (outranked() || !place.stands()) return;
@@ -960,8 +960,8 @@ export function openNotification(
       ]);
       reads = { lens, remote, origin };
     }
-    // A terminal command being taken can be the newer request, and only its answer
-    // tells.
+    // A terminal command or a link being taken can be the newer request, and only its
+    // answer tells.
     if (outside && !superseded()) await outside.answered();
     if (superseded()) return;
     if (endedByHiddenAi() || refusedByDialog(n)) return;

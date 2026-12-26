@@ -9,7 +9,11 @@ import {
 } from "@/lib/git/api";
 import type { ForgeStatus, PrHeadRef, RepoOrigin } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
-import { freshOpenKind, resolveAtClick } from "@/lib/local-landing/click-proof";
+import {
+  type ClickOpenOptions,
+  freshOpenKind,
+  resolveAtClick,
+} from "@/lib/local-landing/click-proof";
 import type { LocalLandingTarget, LocalMatch } from "@/lib/local-landing/match";
 import type { OpenKind } from "@/lib/local-landing/open-kind";
 import type { LocalLanding } from "@/lib/local-landing/resolve";
@@ -123,7 +127,7 @@ afterEach(() => {
 });
 
 /** Starts an open and records when it settles. */
-function start() {
+function start(opts: Partial<ClickOpenOptions> = {}) {
   const state: { result?: LocalLanding; at?: number } = {};
   const t0 = Date.now();
   void resolveAtClick(queryClient, PR, [FORK_MATCH], {
@@ -131,6 +135,7 @@ function start() {
     superseded: () => false,
     recheck: false,
     navPath: (p) => p,
+    ...opts,
   }).then((r) => {
     state.result = r;
     state.at = Date.now() - t0;
@@ -347,5 +352,49 @@ describe("resolveAtClick: a throwing re-check", () => {
         navPath: (p) => p,
       }),
     ).resolves.toEqual({ kind: "browser", reason: "unproven" });
+  });
+});
+
+describe("resolveAtClick: what a caller may add", () => {
+  it("the checkout on screen stays, once its own lens holds", async () => {
+    worktrees.mockResolvedValue([
+      tree("C:/fork", "main", true),
+      tree(WT, "wip"),
+    ]);
+    const state = start({ openPath: WT });
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(state.result).toEqual(landed(WT, "fork-wt"));
+    expect(status).toHaveBeenCalledWith(WT);
+  });
+
+  it("the proven match is named even when no lens lets the open land", async () => {
+    remotes.mockResolvedValue(["origin"]);
+    const onProven = vi.fn();
+    const state = start({ onProven });
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(state.result).toEqual({ kind: "browser", reason: "unproven" });
+    expect(onProven.mock.calls).toEqual([[FORK_MATCH]]);
+  });
+
+  it("no match is named when nothing proves", async () => {
+    origin.mockResolvedValue({ ...FORK_ORIGIN, path: "other/widgets" });
+    const onProven = vi.fn();
+    const state = start({ onProven });
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(state.result).toEqual({ kind: "browser", reason: "unproven" });
+    expect(onProven).not.toHaveBeenCalled();
+  });
+
+  it("a wider budget covers the folder check and the lens alike", async () => {
+    validate.mockImplementation((p) => after(2000, { root: p, name: "fork" }));
+    status.mockImplementation(() => after(4000, SIGNED_IN));
+    const standard = start();
+    const wide = start({ budgetMs: 5000 });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(standard).toEqual({
+      result: { kind: "browser", reason: "unproven" },
+      at: 1500,
+    });
+    expect(wide).toEqual({ result: landed("C:/fork", "fork"), at: 4000 });
   });
 });

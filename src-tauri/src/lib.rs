@@ -13,6 +13,8 @@ mod fsops;
 mod funding;
 mod git;
 mod github;
+mod github_link;
+mod github_links;
 mod health;
 mod hooks;
 mod hosted_image;
@@ -63,6 +65,8 @@ mod tray;
 
 use state::AppState;
 
+#[cfg(windows)]
+pub use github_links::give_links_back;
 pub use launch::{answer_terminal, forget_the_callers_repository, leave_the_appimage_mount};
 pub use mcp_server::agents::{is_helper_start, run_agents_server};
 pub use mcp_server::run_mcp_server;
@@ -156,6 +160,13 @@ pub fn run() {
                     tauri::async_runtime::spawn_blocking(move || {
                         mcp_launcher::refresh_if_present(&version);
                         terminal_command::refresh_if_present(&app);
+                    });
+                }
+                // Our own entry for GitHub's links names this program, which may have moved.
+                {
+                    let app = app.handle().clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        github_links::refresh_if_on(&app);
                     });
                 }
                 // Sweep leaked empty `gd-review-*` worktree husks from %TEMP%
@@ -847,6 +858,11 @@ pub fn run() {
             fsops::path_kind,
             fsops::committed_path_kind,
             fsops::open_nearest_folder,
+            github_link::link_file,
+            github_links::github_links_status,
+            github_links::github_links_turn_on,
+            github_links::github_links_turn_off,
+            github_links::github_links_open_windows_settings,
             fsops::open_in_terminal,
             fsops::open_with_program,
             fsops::detect_editors,
@@ -951,6 +967,11 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event {
                 tray::show_main_window(app);
+            }
+            // On a cold start this can come before `setup`. Last, since it moves the event.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = event {
+                launch::open_links(app, &urls);
             }
         });
 }

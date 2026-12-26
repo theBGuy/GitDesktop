@@ -171,7 +171,7 @@ fn shadow(first: Option<&Path>, program: &Path) -> Option<String> {
 
 /// Whether two paths name one file or folder. The spelling answers first, since a PATH
 /// entry need not exist.
-fn same_place(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     let spelled_alike = {
         let norm = |p: &Path| crate::path_launcher::platform::norm(&p.to_string_lossy());
@@ -531,7 +531,7 @@ mod platform {
 }
 
 #[cfg(unix)]
-mod platform {
+pub(crate) mod platform {
     use super::*;
     use crate::launch::{app_program, AppImage};
     use crate::path_launcher::platform::{
@@ -714,7 +714,7 @@ mod platform {
     /// Why macOS will not keep the app at `program`: it runs a quarantined app from a
     /// random folder, and a mounted disk image is ejected.
     #[cfg(any(target_os = "macos", test))]
-    pub(super) fn location_refusal(
+    pub(crate) fn location_refusal(
         program: &Path,
         read_only: impl FnOnce(&Path) -> bool,
     ) -> Option<&'static str> {
@@ -725,7 +725,7 @@ mod platform {
     }
 
     #[cfg(target_os = "macos")]
-    fn on_a_read_only_disk(path: &Path) -> bool {
+    pub(crate) fn on_a_read_only_disk(path: &Path) -> bool {
         use std::os::unix::ffi::OsStrExt;
         let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             return false;

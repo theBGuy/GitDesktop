@@ -10,9 +10,9 @@
 import type { ForgeProvider, RemoteLens } from "@/lib/git/types";
 import type { RecentRepo } from "@/lib/settings/api";
 
-/** What a surface knows about one issue or pull request, enough to find, prove
- *  and land a local clone of its repository. */
-export interface LocalLandingTarget {
+/** The repository half of a target: all that finding and proving a local clone
+ *  of it reads. */
+export interface LocalRepoTarget {
   provider: ForgeProvider;
   /** Forge host as the match key spells it ("github.com"); compared
    *  case-insensitively with RecentRepo.host and with the origin's host. */
@@ -25,9 +25,20 @@ export interface LocalLandingTarget {
   /** "owner/name" as the forge spells it; compared with the origin path and
    *  with a PR head's repo. */
   repoFullName: string;
+}
+
+/** What a surface knows about one issue or pull request, enough to find, prove
+ *  and land a local clone of its repository. */
+export interface LocalLandingTarget extends LocalRepoTarget {
   number: number;
   isPullRequest: boolean;
 }
+
+/** What a landing is resolved for: an item, or its repository alone. The
+ *  literal `false` lets `isPullRequest` narrow to a target with a number. */
+export type LocalResolveTarget =
+  | LocalLandingTarget
+  | (LocalRepoTarget & { number: null; isPullRequest: false });
 
 /** The part of a target the synchronous candidate check reads. */
 export type LocalMatchKey = Pick<

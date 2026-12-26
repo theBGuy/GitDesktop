@@ -104,10 +104,38 @@ profile (\`~/.zshrc\` on a Mac), then open a new terminal.
 If GitDesktop is already running, its window takes the request. If a dialog is open
 there, a message asks you to close it and run the command again. If you also click a
 notification that takes you to a repository around the same time, whichever you did last
-decides what opens. If the notification's repository can't be opened, a command run in
-the last 15 seconds still goes ahead. The Linux .deb and .rpm packages already include
-the command. *Set up the terminal command* in the command palette goes straight to the
-setting.
+decides what opens. If the notification's repository can't be opened, a command run or a
+link opened in the last 15 seconds still goes ahead. The Linux .deb and .rpm packages
+already include the command. *Set up the terminal command* in the command palette goes
+straight to the setting.
+
+GitHub's **Open with GitHub Desktop** button can open GitDesktop instead. Press **Turn
+on** beside **"Open with GitHub Desktop" links** in **Settings → General** (no admin
+rights needed). From then on:
+
+- A link to a repository opens it here. If it isn't in your repository list, the Clone
+  dialog opens filled in, and nothing is cloned until you press **Clone**.
+- A link to a pull request opens the pull request.
+- A link to a branch asks before it switches, and fetches the branch if you don't have
+  it yet.
+- A link to a file asks about its branch first if it names another one, then offers
+  **Show in folder**. GitDesktop never opens the file itself.
+
+This works for github.com and for GitHub Enterprise hosts you're signed in to with
+\`gh\`. Any web page can send such a link, so GitDesktop checks every part of it and
+refuses one it can't use, with a message. If a dialog is open, a message asks you to
+close it and open the link again. GitHub may offer a download in place of the link if
+you've never used GitHub Desktop.
+
+One app has these links at a time, and the setting says so when it isn't GitDesktop.
+On macOS and Linux, GitHub Desktop takes them back each time it starts; **Use GitDesktop
+again** switches them over. Windows may ask which app to use: choose GitDesktop, and
+tell Windows to always use it. If another app keeps them there, **Open Windows Settings**
+beside the setting takes you to Default apps. Go by protocol (on Windows 11, by link
+type), find X-GITHUB-CLIENT, and choose GitDesktop. **Turn off** gives the links back to
+the app that had them. On macOS and Linux, press it before you uninstall GitDesktop; on
+Windows, uninstalling does it for your account. *Set up "Open with GitHub Desktop"
+links* in the command palette goes straight to the setting.
 
 GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
 another repository in the meantime, or another dialog is open, you stay there, and a
@@ -932,7 +960,7 @@ the last list up, with a line above it saying it couldn't refresh.
   signed you in to it). A non-image binary file with unstaged changes (in your
   working tree or an agent session's) also offers **Open with default program** (a file
   your system would run instead is refused) and **Show in Explorer**; for a deleted one,
-  **Show in Explorer** opens the nearest folder that still exists. When a non-image
+  **Show in Explorer** shows the nearest folder that still exists. When a non-image
   binary file and a symbolic link trade places, in either direction, local diffs show
   both the binary side's size line and the link's text. A pull request's **Files** and
   **Commits** tabs do the same for any binary file, an image included (with the size
@@ -5920,9 +5948,10 @@ Sections:
   overridable per PR; pairs with *Review draft PRs when created* so a draft's automated
   first review waits until it's marked ready), **fetch link previews** (the title,
   description, and image behind a link in a rendered body; off leaves the card showing
-  the destination alone), and privacy options. If changes made offline are still waiting
-  to send, quitting from the tray or closing the window with the tray option off asks
-  before discarding them.
+  the destination alone), **open GitHub's "Open with GitHub Desktop" links** (off by
+  default; see *Getting started*), and privacy options. If changes made offline are still
+  waiting to send, quitting from the tray or closing the window with the tray option off
+  asks before discarding them.
 - **Appearance** — pick a theme: **System** (follows your OS's light/dark setting),
   **Light**, **Dark**, or **Slate** (a softer, blue-gray dark). Applies as you pick it,
   and *Cycle theme* in the command palette steps through them. **Interface zoom**

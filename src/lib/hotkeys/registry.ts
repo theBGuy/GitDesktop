@@ -134,6 +134,12 @@ export const ACTIONS = [
     defaultBinding: null,
   },
   {
+    id: "set-up-github-links",
+    label: 'Set up "Open with GitHub Desktop" links',
+    category: "Application",
+    defaultBinding: null,
+  },
+  {
     id: "set-up-terminal-command",
     label: "Set up the terminal command",
     category: "Application",

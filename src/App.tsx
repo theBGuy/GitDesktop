@@ -14,6 +14,7 @@ import { AutomationHistoryDialogHost } from "@/features/automations/AutomationHi
 import { AutomationResultDialog } from "@/features/automations/AutomationResultDialog";
 import { ExploreScreen } from "@/features/explore/ExploreScreen";
 import { HelpScreen } from "@/features/help/HelpScreen";
+import { LinkBranchQuestion } from "@/features/launch/LinkBranchQuestion";
 import { useLaunchRequests } from "@/features/launch/useLaunchRequests";
 import { MyWorkScreen } from "@/features/mywork/MyWorkScreen";
 import { RepoNotificationsDialogHost } from "@/features/notifications/RepoNotificationsDialog";
@@ -24,6 +25,7 @@ import { RepoTabStrip } from "@/features/repo-tabs/RepoTabStrip";
 import { OpenRepoLensKeeper } from "@/features/repository/OpenRepoLensKeeper";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import { usePickAndOpenRepo } from "@/features/repository/useOpenRepoByPath";
+import { GITHUB_LINKS_STATUS_KEY } from "@/features/settings/GitHubLinksRow";
 import { SettingsResetNotice } from "@/features/settings/SettingsResetNotice";
 import { SettingsScreen } from "@/features/settings/SettingsScreen";
 import {
@@ -299,6 +301,11 @@ function App() {
     gitInstalled.isSuccess,
   );
   useHotkeyAction(
+    "set-up-github-links",
+    () => openSettings("general", "github-links"),
+    gitInstalled.isSuccess,
+  );
+  useHotkeyAction(
     "toggle-sidebar-tab-position",
     () => {
       toggleSidebarTabPosition();
@@ -380,6 +387,11 @@ function App() {
                 // Best-effort: a failed reload just leaves the last known state.
               });
           }
+          // Another app, or a choice in Windows Settings, can move the links while
+          // the user is away. With the row closed this only marks the answer stale.
+          void queryClient.invalidateQueries({
+            queryKey: GITHUB_LINKS_STATUS_KEY,
+          });
         }
       },
     );
@@ -394,7 +406,8 @@ function App() {
   useNotificationClicks({ ready: gitInstalled.isSuccess && tabsLoaded });
 
   // The screens and dialogs a request lands on render below the early returns.
-  // A failed settings read counts as settled: the landing reads none of it.
+  // A failed settings read counts as settled: a link's landing reads the repository
+  // list itself, and offers a clone when it can't.
   useLaunchRequests({
     ready: gitInstalled.isSuccess && tabsLoaded && !settings.isPending,
     onClone: (prefill) =>
@@ -445,6 +458,7 @@ function App() {
         }}
         prefill={clone?.prefill ?? null}
       />
+      <LinkBranchQuestion />
       <CreateRepoDialog open={createOpen} onOpenChange={setCreateOpen} />
       <ConfirmDialogHost />
       <AppAnnouncer />
