@@ -54,7 +54,7 @@ export function useCommitOptionsControl(
   const save = useSaveCommitOption(repoPath);
   const signoff = read.options?.signoff ?? false;
   const pushAfterCommit = read.options?.pushAfterCommit ?? false;
-  const { plan, holds } = usePushPlan(pushSubject, pushAfterCommit);
+  const plan = usePushPlan(pushSubject, pushAfterCommit);
 
   async function saveOption(name: CommitOptionName, value: boolean) {
     try {
@@ -104,12 +104,17 @@ export function useCommitOptionsControl(
         toast.success(`Push after commit is off for ${repo}`);
         return;
       }
-      // Read here: with the option off, no render had the plan's reads.
+      // Read here: with the option off, no render had the plan's reads. A hold that
+      // will pass doesn't keep the option from working, so none is named.
+      const facts = await readPushFacts(queryClient, repoPath);
+      const live = useUiStore.getState();
       const why = pushSkipReason(
         pushAfterCommitPlan({
-          ...(await readPushFacts(queryClient, repoPath)),
-          ...holds,
-          amending: pushSubject.amending,
+          ...facts,
+          // The live amend is the open repository's, which can have changed since.
+          amending: live.repoPath === repoPath && live.amendingHash !== null,
+          offline: false,
+          publishing: false,
         }),
       );
       toast.success(

@@ -301,9 +301,13 @@ const HANDLERS = [
     file: "features/commit/useCommitSubmit.ts",
     name: "pushLanded",
     refusals: 1,
-    // The four refusals every push shares, after the last read.
+    // The four refusals the sync bar's push makes too, after the last read.
     order: [
+      "await branchPushesSettled(",
       "await Promise.all(",
+      "amendRunningNow(",
+      "undoRunningNow(",
+      "branchPushRunningNow(",
       "refuseWhileOffline(",
       "refuseWhilePushRuns(",
       "refuseWhilePublishing(",

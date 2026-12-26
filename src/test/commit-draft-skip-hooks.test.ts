@@ -81,3 +81,139 @@ describe("the commit draft's skip-hooks flag", () => {
     expect(ui().commitDrafts[FEAT2]?.skipHooks).toBe(true);
   });
 });
+
+describe("text written before the repository's branch is known", () => {
+  const OTHER = "C:/repos/other";
+  const KIM = { name: "Kim", email: "kim@example.com" };
+  const shown = () => ({
+    title: ui().commitTitle,
+    body: ui().commitBody,
+    coAuthors: ui().commitCoAuthors,
+    skipHooks: ui().commitSkipHooks,
+  });
+
+  beforeEach(() => {
+    useUiStore.setState(useUiStore.getInitialState(), true);
+    ui().openRepo({ root: REPO, name: "demo" });
+    expect(ui().activeDraftKey).toBeNull();
+  });
+
+  const write = () => {
+    ui().setCommitTitle("Early");
+    ui().setCommitBody("Typed while it loaded");
+    ui().setCommitCoAuthors([KIM]);
+    ui().setCommitSkipHooks(true);
+  };
+  const WRITTEN = {
+    title: "Early",
+    body: "Typed while it loaded",
+    coAuthors: [KIM],
+    skipHooks: true,
+  };
+
+  it("becomes that branch's draft", () => {
+    write();
+    ui().loadCommitDraft(MAIN);
+    expect(shown()).toEqual(WRITTEN);
+    expect(ui().commitDrafts).toEqual({
+      [MAIN]: { ...draft(true), ...WRITTEN },
+    });
+    // The other commit surface asks for the same draft.
+    ui().loadCommitDraft(MAIN);
+    ui().loadCommitDraft(FEAT);
+    expect(shown().title).toBe("");
+    ui().loadCommitDraft(MAIN);
+    expect(shown()).toEqual(WRITTEN);
+  });
+
+  it.each([
+    ["title", () => ui().setCommitTitle("Early")],
+    ["description", () => ui().setCommitBody("Early")],
+    ["co-author", () => ui().setCommitCoAuthors([KIM])],
+    ["skip-hooks option", () => ui().setCommitSkipHooks(true)],
+  ])("is kept when it is only a %s", (_name, act) => {
+    act();
+    const before = shown();
+    ui().loadCommitDraft(MAIN);
+    expect(shown()).toEqual(before);
+    expect(ui().commitDrafts[MAIN]).toMatchObject(before);
+  });
+
+  it("goes under the message the branch already had", () => {
+    useUiStore.setState({
+      commitDrafts: {
+        [MAIN]: { ...draft(false), title: "Saved", body: "Why" },
+      },
+    });
+    write();
+    ui().loadCommitDraft(MAIN);
+    const merged = {
+      title: "Saved",
+      body: "Why\n\nEarly\n\nTyped while it loaded",
+      coAuthors: [KIM],
+      skipHooks: true,
+    };
+    expect(shown()).toEqual(merged);
+    expect(ui().commitDrafts[MAIN]).toMatchObject(merged);
+  });
+
+  it("goes under a saved amend's message, which keeps its title and target", () => {
+    const amend = {
+      ...draft(false),
+      title: "Old commit",
+      body: "Its body",
+      amendingHash: "a".repeat(40),
+      amendingBranch: "main",
+    };
+    useUiStore.setState({ commitDrafts: { [MAIN]: amend } });
+    write();
+    ui().loadCommitDraft(MAIN);
+    expect(ui().commitDrafts[MAIN]).toEqual({
+      ...amend,
+      body: "Its body\n\nEarly\n\nTyped while it loaded",
+      coAuthors: [KIM],
+      skipHooks: true,
+    });
+    expect(ui()).toMatchObject({
+      commitTitle: "Old commit",
+      amendingHash: amend.amendingHash,
+      amendingBranch: "main",
+    });
+  });
+
+  it("leaves a saved draft alone when nothing was written", () => {
+    const saved = { [MAIN]: { ...draft(false), title: "Saved" } };
+    useUiStore.setState({ commitDrafts: saved });
+    ui().loadCommitDraft(MAIN);
+    expect(shown().title).toBe("Saved");
+    expect(ui().commitDrafts).toBe(saved);
+  });
+
+  it("stays out of an amend's way", () => {
+    ui().landAmend("a".repeat(40), null, "Old commit", "");
+    ui().loadCommitDraft(MAIN);
+    expect(shown().title).toBe("");
+    expect(ui().amendingHash).toBeNull();
+    expect(ui().commitDrafts).toEqual({});
+  });
+
+  it("never reaches another repository", () => {
+    const theirs = commitDraftKey(OTHER, "main");
+    useUiStore.setState({
+      commitDrafts: { [theirs]: { ...draft(false), title: "Theirs" } },
+    });
+    write();
+    ui().openRepo({ root: OTHER, name: "other" });
+    ui().loadCommitDraft(theirs);
+    expect(shown()).toMatchObject({ title: "Theirs", body: "", coAuthors: [] });
+    ui().openRepo({ root: REPO, name: "demo" });
+    ui().loadCommitDraft(MAIN);
+    expect(shown().title).toBe("");
+    // Nor does a late read of the repository that was left take what is typed now.
+    ui().openRepo({ root: OTHER, name: "other" });
+    write();
+    ui().loadCommitDraft(MAIN);
+    expect(shown().title).toBe("");
+    expect(ui().commitDrafts[MAIN]).toBeUndefined();
+  });
+});

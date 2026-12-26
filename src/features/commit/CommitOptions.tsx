@@ -91,9 +91,9 @@ export function CommitOptionsMenu({
   );
 }
 
-/** Its own component so the plan's reads run only while the menu is open. A push
- *  that can't follow the next commit is named, never held: the setting is the
- *  repository's, not this branch's. */
+/** Its own component so that, with the option off, the plan's reads run only while
+ *  the menu is open. A push that can't follow the next commit is named, never held:
+ *  the setting is the repository's, not this branch's. */
 function PushAfterCommitItem({
   options,
   hold,
@@ -101,7 +101,7 @@ function PushAfterCommitItem({
   options: CommitOptionsControl;
   hold: string | null;
 }) {
-  const { plan } = usePushPlan(options.pushSubject, true);
+  const plan = usePushPlan(options.pushSubject, true);
   return (
     <DropdownMenuCheckboxItem
       // A branch name in the reason has no break of its own.

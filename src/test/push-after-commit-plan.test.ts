@@ -4,10 +4,12 @@ import {
   headMovedClause,
   type PushPlanInput,
   type PushSkip,
+  pushAddressesLine,
   pushAfterCommitPlan,
   pushMayHaveLanded,
   pushSkipClause,
   pushSkipReason,
+  retargetedClause,
 } from "@/features/commit/push-after-commit";
 import {
   barePushTarget,
@@ -49,7 +51,6 @@ const input = (over: Partial<PushPlanInput> = {}): PushPlanInput => ({
   localUpstream: false,
   amending: false,
   offline: false,
-  pushing: null,
   publishing: false,
   ...over,
 });
@@ -103,6 +104,23 @@ const SKIPS: {
   {
     name: "an agent session's branch",
     over: { head: head({ name: "GD/Session/x" }) },
+    why: "session",
+    menu: "an agent session's branch is never pushed",
+  },
+  {
+    name: "a destination named like an agent session's branch",
+    over: {
+      head: head({
+        upstreamBranch: "GD/Session/x",
+        pushBranch: "GD/Session/x",
+      }),
+    },
+    why: "session",
+    menu: "an agent session's branch is never pushed",
+  },
+  {
+    name: "a push routed to such a branch elsewhere",
+    over: { head: head({ pushRemote: "fork", pushBranch: "gd/session/x" }) },
     why: "session",
     menu: "an agent session's branch is never pushed",
   },
@@ -234,24 +252,6 @@ const SKIPS: {
     target: "origin/feat",
   },
   {
-    name: "a push running",
-    over: { pushing: { paused: false } },
-    why: "pushing",
-    menu: "a push is running",
-    clause: "another push is running",
-    attempted: true,
-    target: "origin/feat",
-  },
-  {
-    name: "a push waiting for the connection",
-    over: { pushing: { paused: true } },
-    why: "pushing",
-    menu: "a push is waiting for the connection",
-    clause: "another push is running",
-    attempted: true,
-    target: "origin/feat",
-  },
-  {
     name: "a publish running",
     over: { publishing: true },
     why: "publishing",
@@ -275,11 +275,7 @@ describe("the plan skips", () => {
   });
 
   it("names a branch's own shape before a hold that will pass", () => {
-    const passing = {
-      offline: true,
-      pushing: { paused: false },
-      publishing: true,
-    };
+    const passing = { offline: true, publishing: true };
     for (const row of SKIPS.filter((r) => r.attempted === undefined))
       expect(
         pushAfterCommitPlan(input({ ...row.over, ...passing })),
@@ -322,48 +318,46 @@ it("plans a push exactly where the Push button is a plain push to the upstream",
       for (const keptLocal of flags)
         for (const amending of flags)
           for (const offline of flags)
-            for (const pushing of flags)
-              for (const publishing of flags) {
-                const sync = deriveSyncControls({
+            for (const publishing of flags) {
+              const sync = deriveSyncControls({
+                head: h,
+                statusError: false,
+                remotes,
+                remotesError: false,
+                busy: publishing,
+                offlineHold: offline ? "offline" : undefined,
+                remoteRebased: false,
+                mixedRewrite: false,
+                localAtRisk: 0,
+                remoteNewExists: false,
+                keptLocal,
+                sessionHead: h?.name === "gd/session/x",
+              });
+              const plain =
+                !amending &&
+                sync.hasOrigin &&
+                sync.pushLabel === "Push" &&
+                !sync.mismatch &&
+                !sync.push.disabled &&
+                sync.behindCount === 0 &&
+                h !== undefined &&
+                barePushTarget(h).kind === "upstream";
+              const plan = pushAfterCommitPlan(
+                input({
                   head: h,
-                  statusError: false,
                   remotes,
-                  remotesError: false,
-                  busy: pushing || publishing,
-                  offlineHold: offline ? "offline" : undefined,
-                  remoteRebased: false,
-                  mixedRewrite: false,
-                  localAtRisk: 0,
-                  remoteNewExists: false,
                   keptLocal,
-                  sessionHead: h?.name === "gd/session/x",
-                });
-                const plain =
-                  !amending &&
-                  sync.hasOrigin &&
-                  sync.pushLabel === "Push" &&
-                  !sync.mismatch &&
-                  !sync.push.disabled &&
-                  sync.behindCount === 0 &&
-                  h !== undefined &&
-                  barePushTarget(h).kind === "upstream";
-                const plan = pushAfterCommitPlan(
-                  input({
-                    head: h,
-                    remotes,
-                    keptLocal,
-                    amending,
-                    offline,
-                    pushing: pushing ? { paused: false } : null,
-                    publishing,
-                  }),
-                );
-                expect(plan.kind, JSON.stringify([h, remotes])).toBe(
-                  plain ? "push" : "skip",
-                );
-                if (plain) pushes++;
-                else skips++;
-              }
+                  amending,
+                  offline,
+                  publishing,
+                }),
+              );
+              expect(plan.kind, JSON.stringify([h, remotes])).toBe(
+                plain ? "push" : "skip",
+              );
+              if (plain) pushes++;
+              else skips++;
+            }
   expect(pushes).toBeGreaterThan(0);
   expect(skips).toBeGreaterThan(0);
 });
@@ -372,7 +366,7 @@ it("says how HEAD left the commit", () => {
   const tip = "a".repeat(40);
   expect(headMovedClause(head(), "feat", tip)).toBeNull();
   expect(headMovedClause(head({ oid: "b".repeat(40) }), "feat", tip)).toBe(
-    "feat has moved on since",
+    "feat is no longer at that commit",
   );
   expect(headMovedClause(head({ name: "main" }), "feat", tip)).toBe(
     "main is checked out now",
@@ -385,8 +379,33 @@ it("says how HEAD left the commit", () => {
   );
 });
 
+it("says where a push would go when that isn't the destination it named", () => {
+  const plan = pushAfterCommitPlan(input());
+  expect(retargetedClause(plan, "feat", "origin/feat")).toBeNull();
+  expect(retargetedClause(plan, "feat", null)).toBeNull();
+  expect(retargetedClause(plan, "feat", "origin/old")).toBe(
+    "feat tracks origin/feat now",
+  );
+  const skipped = pushAfterCommitPlan(input({ offline: true }));
+  expect(retargetedClause(skipped, "feat", "origin/old")).toBeNull();
+});
+
 describe("a push that may have landed", () => {
   const git = (stderr: string) => ({ kind: "git", message: stderr, stderr });
+  // Two push addresses: the first took the push and the second refused it.
+  const split = git(
+    "To a.git\n   5eb5336..82dfeff  main -> main\nTo b.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'b.git'\n",
+  );
+  // The same push tried again: the first address answers that it has it.
+  const again = git(
+    "Everything up-to-date\nTo b.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'b.git'\n",
+  );
+  const neither = git(
+    "To a.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'a.git'\nTo b.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to 'b.git'\n",
+  );
+  const unreachable = git(
+    "To a.git\n   82dfeff..d728657  main -> main\nfatal: 'b.git' does not appear to be a git repository\nfatal: Could not read from remote repository.\n",
+  );
   it.each([
     [
       "the push's own timeout",
@@ -404,8 +423,49 @@ describe("a push that may have landed", () => {
         "To o.git\n ! [remote failure]   main -> main (remote failed to report status)\n",
       ),
     ],
+    ["one push address that refused after another took it", split],
+    ["one push address out of reach after another took it", unreachable],
+    ["one push address that refused while another already had it", again],
   ])("%s", (_name, error) => {
     expect(pushMayHaveLanded(error)).toBe(true);
+  });
+
+  const SOME = "Not every push address took it.";
+  it.each<[string, unknown, string | null]>([
+    ["one took it and one refused", split, SOME],
+    ["one had it and one refused", again, SOME],
+    ["one took it and one was out of reach", unreachable, null],
+    ["both refused", neither, "No push address took it."],
+    ["one refused", git("To o.git\n ! [rejected] main -> main\n"), null],
+    [
+      "one refused and one never answered",
+      git(
+        "To a.git\n ! [rejected] main -> main\nTo b.git\n ! [remote failure] main -> main\n",
+      ),
+      null,
+    ],
+    [
+      "one took it and one never answered",
+      git(
+        "To a.git\n   1..2  main -> main\nTo b.git\n ! [remote failure] main -> main\n",
+      ),
+      null,
+    ],
+    [
+      "two refused and one never answered",
+      git(
+        "To a.git\n ! [rejected] main -> main\nTo b.git\n ! [rejected] main -> main\nTo c.git\n ! [remote failure] main -> main\n",
+      ),
+      null,
+    ],
+    [
+      "a server quotes git",
+      git("remote: Everything up-to-date\nTo o.git\n ! [rejected] a -> a\n"),
+      null,
+    ],
+    ["no app error", new Error("To a\n ! [x -> x\nTo b\n ! [x -> x"), null],
+  ])("names what several addresses answered: %s", (_name, error, line) => {
+    expect(pushAddressesLine(error)).toBe(line);
   });
 
   it.each([
@@ -418,7 +478,14 @@ describe("a push that may have landed", () => {
     [
       "refused by a hook",
       git(
-        " ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'o.git'\n",
+        "To o.git\n ! [remote rejected] main -> main (pre-receive hook declined)\nerror: failed to push some refs to 'o.git'\n",
+      ),
+    ],
+    ["refused by every push address", neither],
+    [
+      "refused by a pre-push hook whose advice starts like an address",
+      git(
+        "To fix this, run the tests\nTo skip this, use --no-verify\nerror: failed to push some refs to 'o.git'\n",
       ),
     ],
     [

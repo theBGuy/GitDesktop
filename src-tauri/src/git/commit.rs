@@ -848,7 +848,8 @@ pub(crate) async fn git_commit_core(
 /// that runs the user's hooks), so a separate process can still move HEAD in the
 /// milliseconds before the spawn: such an amend still lands, reported in `raced`.
 /// A plain commit that timed out after it provably landed is a success ([`or_landed`]);
-/// a timed-out amend never claims that.
+/// a timed-out amend never claims that. A plain commit that git made and that isn't on its
+/// branch afterwards is an error ([`kept_commit`]).
 #[allow(clippy::too_many_arguments)] // the commit inputs, the amend pins and the flags
 pub(crate) async fn git_commit_core_expecting(
     state: &AppState,
@@ -873,9 +874,6 @@ pub(crate) async fn git_commit_core_expecting(
     if flags.no_verify {
         args.push("--no-verify");
     }
-    if flags.signoff && signoff_needed(&repo_path, &title, body.as_deref()).await {
-        args.push("--signoff");
-    }
     args.extend(["-m", title.as_str()]);
     let body = body.filter(|b| !b.trim().is_empty());
     if let Some(body) = &body {
@@ -884,8 +882,8 @@ pub(crate) async fn git_commit_core_expecting(
     // Raw: a refusing `commit` writes its whole report to stdout and leaves
     // stderr EMPTY (measured, git 2.51.1) — this is the commit box's own error
     // path, so "git exited with code 1" would be the user's only explanation.
-    // The new commit's hash is read under its arm's hold: once that drops, a queued switch
-    // can move HEAD.
+    // The sign-off is decided and the new commit's hash read under the arm's hold: a queued
+    // switch can change the identity (`includeIf "onbranch:"`) before it, and HEAD after.
     let (hash, raced) = match expected_head.filter(|_| amend) {
         // The guard drops at the block's end, so the pick-close below takes its
         // store locks outside the working-tree hold.
@@ -908,6 +906,9 @@ pub(crate) async fn git_commit_core_expecting(
                     stderr: AMEND_HEAD_MOVED.to_string(),
                 });
             }
+            if flags.signoff && signoff_needed(&repo_path, &title, body.as_deref()).await {
+                args.push("--signoff");
+            }
             #[cfg(test)]
             run_phase_hook(&AMEND_PHASE_HOOK).await;
             let commit = run_git_raw_index_retry(&repo_path, &args, WORKTREE_OP_TIMEOUT).await?;
@@ -921,6 +922,9 @@ pub(crate) async fn git_commit_core_expecting(
             let domain = state.working_tree_lock(&repo_path).await;
             let _guard =
                 acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, holder_label("commit")).await?;
+            if flags.signoff && signoff_needed(&repo_path, &title, body.as_deref()).await {
+                args.push("--signoff");
+            }
             let landing = if amend {
                 None
             } else {
@@ -929,10 +933,11 @@ pub(crate) async fn git_commit_core_expecting(
             let run = run_git_raw_index_retry(&repo_path, &args, WORKTREE_OP_TIMEOUT).await;
             let (commit, landed) = or_landed(run, &repo_path, landing.as_ref()).await?;
             refuse_failed_commit(&commit)?;
-            // A failed read is returned after the pick-close below: the commit landed.
-            let hash = match landed {
-                Some(hash) => Ok(hash),
-                None => head_hash(&repo_path).await,
+            // An error here is returned after the pick-close below: git made the commit.
+            let hash = match (landed, &landing) {
+                (Some(hash), _) => Ok(hash),
+                (None, Some(landing)) => kept_commit(&repo_path, landing).await,
+                (None, None) => head_hash(&repo_path).await,
             };
             (hash, None)
         }
@@ -961,6 +966,77 @@ fn refuse_failed_commit(commit: &GitOutput) -> AppResult<()> {
 async fn head_hash(repo_path: &str) -> AppResult<String> {
     let out = run_git(Some(repo_path), &["rev-parse", "HEAD"], DEFAULT_TIMEOUT).await?;
     Ok(out.stdout_lossy().trim().to_string())
+}
+
+/// The answer for a commit git made that its branch, a full ref (none when detached), no
+/// longer holds.
+fn commit_not_kept(branch: Option<&str>) -> String {
+    let place = branch.map_or("in place".to_string(), |full| {
+        format!("on {}", full.strip_prefix("refs/heads/").unwrap_or(full))
+    });
+    format!(
+        "The commit didn't stay {place}: a hook or another Git command moved or undid it. Look for it in the reflog if you need it."
+    )
+}
+
+/// The one read of `rev`'s commit id and parents. Not `log`, which exits 128 on config
+/// values that `commit` accepts (a bad `log.date`; measured, git 2.51.1). It ends with `--`
+/// because a file can be named like `rev`.
+pub(crate) fn tip_args(rev: &str) -> [&str; 5] {
+    ["rev-list", "--parents", "--max-count=1", rev, "--"]
+}
+
+async fn tip_and_parents(repo_path: &str, rev: &str) -> AppResult<(String, Vec<String>)> {
+    let out = run_git(Some(repo_path), &tip_args(rev), DEFAULT_TIMEOUT).await?;
+    let text = out.stdout_lossy();
+    let mut ids = text.split_whitespace().map(str::to_string);
+    let tip = ids
+        .next()
+        .ok_or_else(|| AppError::Command(format!("git named no commit for {rev}")))?;
+    Ok((tip, ids.collect()))
+}
+
+/// The id a commit that exited 0 answers with: the tip of the branch it was made on, since a
+/// `post-commit` hook can leave HEAD on another. An error when that tip is the old HEAD or an
+/// ancestor of it: a hook moved or undid the commit. An ancestor check that can't answer counts
+/// as kept. The old HEAD among the tip's parents proves it with no second git process. When
+/// git can't read the branch, because a hook renamed or deleted it, HEAD is judged instead.
+async fn kept_commit(repo_path: &str, landing: &ExpectedLanding<'_>) -> AppResult<String> {
+    let branch = landing.branch.as_deref();
+    // A name that isn't UTF-8 was decoded lossily and can spell another branch.
+    let mut on_head = branch.is_none_or(|full| full.contains(char::REPLACEMENT_CHARACTER));
+    let rev = branch.filter(|_| !on_head).unwrap_or("HEAD");
+    let (tip, parents) = match tip_and_parents(repo_path, rev).await {
+        // Only git's own answer: a timeout is not followed by a second wait.
+        Err(AppError::Git { .. }) if !on_head => {
+            on_head = true;
+            tip_and_parents(repo_path, "HEAD").await?
+        }
+        read => read?,
+    };
+    if parents.contains(&landing.head) {
+        return Ok(tip);
+    }
+    let taken_back = tip == landing.head
+        || crate::git::worktree::is_ancestor(repo_path, &tip, &landing.head)
+            .await
+            .unwrap_or(false);
+    if !taken_back {
+        return Ok(tip);
+    }
+    // A `pre-commit` hook that switches branches has git commit onto the new one, so the old
+    // branch never moved and nothing was taken back.
+    if !on_head {
+        if let Ok((head, parents)) = tip_and_parents(repo_path, "HEAD").await {
+            if parents.contains(&landing.head) {
+                return Ok(head);
+            }
+        }
+    }
+    Err(AppError::Git {
+        code: 1,
+        stderr: commit_not_kept(branch),
+    })
 }
 
 /// What a pinned amend rewrote instead of `expected` on the pinned ref, `None` when it
@@ -1055,7 +1131,7 @@ pub(crate) enum LandedAs<'a> {
 /// the run, for [`or_landed`] to compare HEAD with if the run times out.
 pub(crate) struct ExpectedLanding<'a> {
     head: String,
-    /// `None` when detached.
+    /// The branch's full ref, `None` when detached.
     branch: Option<String>,
     /// The commit `MERGE_HEAD` names, tags peeled, which the new commit gets as a parent.
     merge_head: Option<String>,
@@ -1069,7 +1145,7 @@ impl<'a> ExpectedLanding<'a> {
         // Side by side, since every commit waits for them; boxed to keep that future small.
         let (head, branch, git_dir) = tokio::join!(
             Box::pin(ref_oid(repo_path, "HEAD^{commit}")),
-            Box::pin(crate::git::branches::current_branch_name(repo_path)),
+            Box::pin(crate::git::branches::current_branch_ref(repo_path)),
             Box::pin(crate::git::ops::absolute_git_dir(repo_path)),
         );
         let (head, branch, git_dir) = (head.ok()??, branch.ok()?, git_dir?);
@@ -1130,7 +1206,7 @@ pub(crate) async fn or_landed(
 /// the caller's cleanup.
 async fn landed_commit(repo_path: &str, landing: &ExpectedLanding<'_>) -> Option<String> {
     let head = ref_oid(repo_path, "HEAD^{commit}").await.ok()??;
-    let branch = crate::git::branches::current_branch_name(repo_path)
+    let branch = crate::git::branches::current_branch_ref(repo_path)
         .await
         .ok()?;
     if head == landing.head || branch != landing.branch {
@@ -5121,8 +5197,345 @@ mod tests {
         assert_eq!(texts[0], texts[1]);
     }
 
-    /// The reported hash is HEAD after the hooks ran, so a `post-commit` hook's own commit is
-    /// what a caller pins next.
+    /// The sign-off names the committer of the branch the commit lands on, also when a switch
+    /// changes that identity (`includeIf "onbranch:"`) while the commit waits for the lock.
+    #[tokio::test]
+    async fn the_signoff_is_decided_under_the_lock() {
+        const MAIN: &str = "Signed-off-by: M <m@t.local>";
+        const OTHER: &str = "Signed-off-by: O <o@t.local>";
+        const ADA: &str = "Co-authored-by: Ada <ada@example.invalid>";
+        let (dir, repo) = amend_fixture("gd-signoff-lock-", &["-b", "main"]).await;
+        for (branch, name) in [("main", "M"), ("other", "O")] {
+            let user = format!(
+                "[user]\n\tname = {name}\n\temail = {}@t.local\n",
+                name.to_lowercase()
+            );
+            std::fs::write(dir.path().join(".git").join(branch), user).unwrap();
+            let key = format!("includeIf.onbranch:{branch}.path");
+            run(&repo, &["config", &key, branch]).await;
+        }
+        let state = AppState::default();
+        // The first round has the other branch's line, the second its own above a trailer,
+        // which git alone would repeat.
+        let rounds = [
+            (false, MAIN.to_string(), format!("t\n\n{MAIN}\n{OTHER}")),
+            (
+                false,
+                format!("{OTHER}\n\n{ADA}"),
+                format!("t\n\n{OTHER}\n\n{ADA}"),
+            ),
+            (true, MAIN.to_string(), format!("t\n\n{MAIN}\n{OTHER}")),
+        ];
+        for (i, (amend, body, want)) in rounds.into_iter().enumerate() {
+            run(&repo, &["checkout", "-q", "-B", "main"]).await;
+            let tip = raw_commit(&dir, &repo, "seed.txt", &format!("seed {amend} {body}")).await;
+            run(&repo, &["branch", "-f", "other"]).await;
+            stage(&dir, &repo, &format!("{i}.txt")).await;
+            let domain = state.working_tree_lock(&repo).await;
+            let hold = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a test")
+                .await
+                .unwrap();
+            let commit = git_commit_core_expecting(
+                &state,
+                repo.clone(),
+                "t".to_string(),
+                Some(body),
+                amend,
+                amend.then_some(tip),
+                ExpectedRef::Any,
+                SIGNOFF,
+            );
+            let spawned = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = spawned.clone();
+            let log = std::sync::Arc::new(move |args: &[&str]| {
+                log.lock().unwrap().push(args.join(" "));
+            });
+            let mut commit = Box::pin(crate::git::runner::GIT_SPAWN_LOG.scope(log, commit));
+            // One poll runs it up to the held lock, whose key is already cached.
+            let waits = tokio::time::timeout(std::time::Duration::ZERO, &mut commit).await;
+            assert!(waits.is_err(), "the lock is held");
+            assert_eq!(*spawned.lock().unwrap(), Vec::<String>::new());
+            run(&repo, &["checkout", "-q", "other"]).await;
+            drop(hold);
+            commit.await.unwrap();
+            assert_eq!(head_message(&repo).await, want, "amend: {amend}");
+        }
+    }
+
+    /// A commit of a staged file on `main`, which is two commits deep, under a `hook`
+    /// script. Returns the outcome and the tip before it.
+    async fn hooked_commit(
+        tag: &str,
+        detached: bool,
+        hook: &str,
+        script: &str,
+    ) -> (tempfile::TempDir, String, AppResult<String>, String) {
+        let (dir, repo) = amend_fixture(tag, &["-b", "main"]).await;
+        raw_commit(&dir, &repo, "a.txt", "A").await;
+        let start = raw_commit(&dir, &repo, "b.txt", "B").await;
+        run(&repo, &["branch", "other"]).await;
+        if detached {
+            run(&repo, &["checkout", "-q", "--detach"]).await;
+        }
+        write_hook(&dir, hook, script);
+        stage(&dir, &repo, "c.txt").await;
+        let state = AppState::default();
+        let result = git_commit_core(&state, repo.clone(), "C".to_string(), None, false).await;
+        (dir, repo, result.map(|made| made.hash), start)
+    }
+
+    async fn oid_of(repo: &str, name: &str) -> String {
+        run(repo, &["rev-parse", name]).await.trim().to_string()
+    }
+
+    fn assert_not_kept(result: AppResult<String>, want: &str) {
+        match result {
+            Err(AppError::Git { code: 1, stderr }) => assert_eq!(stderr, want),
+            other => panic!("expected {want:?}, got {other:?}"),
+        }
+    }
+
+    const NOT_ON_MAIN: &str = "The commit didn't stay on main: a hook or another Git command moved or undid it. Look for it in the reflog if you need it.";
+
+    #[tokio::test]
+    async fn a_commit_a_hook_took_back_is_an_error() {
+        for (script, back) in [
+            ("git reset -q --hard HEAD~1", 0),
+            ("git reset -q --soft HEAD~1", 0),
+            ("git reset -q --hard HEAD~2", 1),
+        ] {
+            let (_dir, repo, result, start) =
+                hooked_commit("gd-taken-back-", false, "post-commit", script).await;
+            assert_not_kept(result, NOT_ON_MAIN);
+            assert_eq!(
+                head(&repo).await,
+                oid_of(&repo, &format!("{start}~{back}")).await
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_detached_commit_a_hook_took_back_is_an_error() {
+        let script = "git reset -q --hard HEAD~1";
+        let (_dir, repo, result, start) =
+            hooked_commit("gd-taken-back-", true, "post-commit", script).await;
+        assert_not_kept(
+            result,
+            "The commit didn't stay in place: a hook or another Git command moved or undid it. Look for it in the reflog if you need it.",
+        );
+        assert_eq!(head(&repo).await, start);
+    }
+
+    /// A hook that leaves HEAD on another branch hides neither the commit nor its loss.
+    #[tokio::test]
+    async fn a_commit_is_read_from_the_branch_it_was_made_on() {
+        let away = "git checkout -q other";
+        let (_dir, repo, result, start) =
+            hooked_commit("gd-switched-", false, "post-commit", away).await;
+        let made = oid_of(&repo, "refs/heads/main").await;
+        assert_eq!(
+            head(&repo).await,
+            start,
+            "fixture: HEAD is on the other tip"
+        );
+        assert_ne!(made, start);
+        assert_eq!(result.unwrap(), made);
+
+        let lost = "git reset -q --hard HEAD~1\ngit checkout -q other";
+        let (_dir, _repo, result, _) =
+            hooked_commit("gd-switched-", false, "post-commit", lost).await;
+        assert_not_kept(result, NOT_ON_MAIN);
+    }
+
+    /// The branch a `pre-commit` hook switches to is the one git commits onto.
+    #[tokio::test]
+    async fn a_commit_a_hook_moved_to_a_new_branch_is_kept() {
+        let script = "git switch -q -c side";
+        let (_dir, repo, result, start) =
+            hooked_commit("gd-moved-", false, "pre-commit", script).await;
+        let made = oid_of(&repo, "refs/heads/side").await;
+        assert_ne!(made, start);
+        assert_eq!(oid_of(&repo, "refs/heads/main").await, start);
+        assert_eq!(result.unwrap(), made);
+    }
+
+    /// A renamed or deleted branch can't be read, so HEAD answers when it has the commit.
+    #[tokio::test]
+    async fn a_commit_on_a_branch_a_hook_renamed_or_deleted_reads_head() {
+        for (script, now_on) in [
+            ("git branch -m main renamed", "refs/heads/renamed"),
+            (
+                "git switch -q other\ngit merge -q --ff-only main\ngit branch -q -D main",
+                "refs/heads/other",
+            ),
+        ] {
+            let (_dir, repo, result, start) =
+                hooked_commit("gd-renamed-", false, "post-commit", script).await;
+            assert!(ref_oid(&repo, "refs/heads/main").await.unwrap().is_none());
+            let made = oid_of(&repo, now_on).await;
+            assert_ne!(made, start);
+            assert_eq!(result.unwrap(), made);
+        }
+    }
+
+    /// HEAD without the commit is no answer for it, also while a renamed branch still has it:
+    /// the error names the branch it was made on.
+    #[tokio::test]
+    async fn a_commit_lost_with_its_branch_is_an_error() {
+        for script in [
+            "git branch -m main renamed\ngit checkout -q other",
+            "git branch -m main renamed\ngit reset -q --hard HEAD~1",
+            "git switch -q other\ngit branch -q -D main",
+        ] {
+            let (_dir, repo, result, start) =
+                hooked_commit("gd-lost-branch-", false, "post-commit", script).await;
+            assert!(ref_oid(&repo, "refs/heads/main").await.unwrap().is_none());
+            assert_eq!(head(&repo).await, start);
+            assert_not_kept(result, NOT_ON_MAIN);
+        }
+    }
+
+    /// A branch whose name isn't UTF-8 is judged through HEAD, never through the branch that
+    /// really has the name it decodes to.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn a_commit_on_a_branch_it_cant_spell_reads_head() {
+        use crate::git::runner::TestGitEnv;
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, repo) = amend_fixture("gd-undecodable-", &["-b", "main"]).await;
+        let start = raw_commit(&dir, &repo, "a.txt", "A").await;
+        // A commit of its own on top of the old tip, which would pass for the new one.
+        let twin = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "twin"];
+        let twin = run(&repo, &twin).await.trim().to_string();
+        run(&repo, &["branch", "odd-\u{FFFD}", &twin]).await;
+        let switched = std::process::Command::new("git")
+            .test_git_env()
+            .current_dir(dir.path())
+            .args(["checkout", "-q", "-b"])
+            .arg(std::ffi::OsStr::from_bytes(b"odd-\xff"))
+            .status();
+        assert!(switched.unwrap().success());
+        stage(&dir, &repo, "b.txt").await;
+        let state = AppState::default();
+        let commit = || git_commit_core(&state, repo.clone(), "B".to_string(), None, false);
+        let made = commit().await.unwrap().hash;
+        assert_eq!(made, head(&repo).await);
+        assert_eq!(oid_of(&repo, "refs/heads/odd-\u{FFFD}").await, twin);
+        assert_ne!(made, start);
+
+        write_hook(&dir, "post-commit", "git reset -q --hard HEAD~1");
+        stage(&dir, &repo, "c.txt").await;
+        assert_not_kept(
+            commit().await.map(|made| made.hash),
+            &NOT_ON_MAIN.replace("on main:", "on odd-\u{FFFD}:"),
+        );
+    }
+
+    /// Config values that `git log` refuses and `git commit` doesn't, set by the hook so only
+    /// the read after it meets them: a kept commit stays kept, a lost one is still seen.
+    #[tokio::test]
+    async fn a_commit_is_judged_under_config_that_git_log_refuses() {
+        for setting in [
+            "format.pretty missing-alias",
+            "log.date bogus",
+            "log.diffMerges bogus",
+            "log.follow maybe",
+        ] {
+            let keeps = format!("git config {setting}");
+            let (_dir, repo, result, start) =
+                hooked_commit("gd-log-config-", true, "post-commit", &keeps).await;
+            let log = run_git_raw(Some(&repo), &["log", "-1"], TEST_GIT_HANG_GUARD).await;
+            assert_eq!(log.unwrap().code, 128, "fixture: log refuses {setting}");
+            let made = head(&repo).await;
+            assert_ne!(made, start);
+            assert_eq!(result.unwrap(), made, "{setting}");
+
+            let loses = format!("git reset -q --hard HEAD~1\n{keeps}");
+            let (_dir, _repo, result, _) =
+                hooked_commit("gd-log-config-", false, "post-commit", &loses).await;
+            assert_not_kept(result, NOT_ON_MAIN);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hook_that_rewrites_or_adds_a_commit_answers_with_the_branchs_tip() {
+        for (step, subject) in [
+            ("--amend -m amended", "amended"),
+            ("--allow-empty -m added", "added"),
+        ] {
+            let script = format!("[ -e .git/ran ] && exit 0\n: > .git/ran\ngit commit -q {step}");
+            let (_dir, repo, result, _) =
+                hooked_commit("gd-hook-commits-", false, "post-commit", &script).await;
+            assert_eq!(head_subject(&repo).await, subject);
+            assert_eq!(result.unwrap(), head(&repo).await);
+        }
+    }
+
+    /// A first commit and a merge's conclusion answer with HEAD, and once an ordinary commit
+    /// ran, its id takes one git process.
+    #[tokio::test]
+    async fn an_untouched_commit_is_read_once() {
+        let (dir, repo) = amend_fixture("gd-kept-", &["-b", "main"]).await;
+        stage(&dir, &repo, "first.txt").await;
+        commit_flagged(&repo, "first", None, false, CommitFlags::default())
+            .await
+            .unwrap();
+        run(&repo, &["checkout", "-q", "-b", "side"]).await;
+        raw_commit(&dir, &repo, "side.txt", "side").await;
+        run(&repo, &["checkout", "-q", "main"]).await;
+        stage(&dir, &repo, "second.txt").await;
+
+        let spawned = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = spawned.clone();
+        let log = std::sync::Arc::new(move |args: &[&str]| {
+            log.lock().unwrap().push(args.join(" "));
+        });
+        let state = AppState::default();
+        let commit = git_commit_core(&state, repo.clone(), "second".to_string(), None, false);
+        let made = crate::git::runner::GIT_SPAWN_LOG.scope(log, commit).await;
+        assert_eq!(made.unwrap().hash, head(&repo).await);
+        let spawned = spawned.lock().unwrap().clone();
+        let ran = spawned.iter().position(|a| a.starts_with("commit "));
+        assert_eq!(
+            spawned[ran.expect("the commit ran") + 1..],
+            [tip_args("refs/heads/main").join(" ")]
+        );
+
+        run(&repo, &["merge", "-q", "--no-commit", "--no-ff", "side"]).await;
+        let message = commit_flagged(&repo, "merged", None, false, CommitFlags::default()).await;
+        assert_eq!(message.unwrap(), "merged");
+        let parents = commit_parents(&repo, "HEAD").await.unwrap();
+        assert_eq!(parents.len(), 2, "a merge commit");
+    }
+
+    /// The commit ended the pick whatever the hook did next, so its record closes.
+    #[tokio::test]
+    async fn a_pick_whose_commit_a_hook_took_back_still_closes_its_record() {
+        let (dir, repo) = amend_fixture("gd-pick-taken-back-", &["-b", "main"]).await;
+        raw_commit(&dir, &repo, "a.txt", "base").await;
+        run(&repo, &["checkout", "-q", "-b", "feature"]).await;
+        let picked = [raw_commit(&dir, &repo, "a.txt", "feature").await];
+        run(&repo, &["checkout", "-q", "main"]).await;
+        let start = raw_commit(&dir, &repo, "a.txt", "main").await;
+        let state = AppState::default();
+        let pick = crate::git::ops::cherry_pick_onto(&state, &repo, &picked, "main", None);
+        assert!(pick.await.is_err(), "fixture: the pick conflicts");
+        let status = || async {
+            let entries = crate::oplog::git_oplog_list(repo.clone()).await.unwrap();
+            let pick = entries.into_iter().find(|e| e.op == "cherry_pick_onto");
+            pick.expect("the pick is journaled").status
+        };
+        assert_eq!(status().await, "paused");
+        write_hook(&dir, "post-commit", "git reset -q --hard HEAD~1");
+        stage(&dir, &repo, "a.txt").await;
+        let result = git_commit_core(&state, repo.clone(), "C".to_string(), None, false).await;
+        assert_not_kept(result.map(|made| made.hash), NOT_ON_MAIN);
+        assert_eq!(head(&repo).await, start);
+        assert_eq!(status().await, "done");
+    }
+
+    /// The reported hash is the branch's tip after the hooks ran, so a `post-commit` hook's own
+    /// commit is what a caller pins next.
     #[tokio::test]
     async fn the_hash_is_head_after_a_post_commit_hook_commits() {
         let (dir, repo) = amend_fixture("gd-post-commit-", &[]).await;

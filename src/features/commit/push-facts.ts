@@ -4,7 +4,6 @@ import {
   remotesOptions,
   repoStatusOptions,
   usePendingPublishes,
-  usePushHolding,
 } from "@/lib/git/queries";
 import type { Branch } from "@/lib/git/types";
 import { useOnline } from "@/lib/use-online";
@@ -20,8 +19,6 @@ export interface PushSubject
   repo: string;
 }
 
-type PushHolds = Pick<PushPlanInput, "offline" | "pushing" | "publishing">;
-
 const headMarks = (rows: readonly Branch[] | undefined, name?: string | null) =>
   ({
     keptLocal: !!name && !!rows?.some((b) => b.name === name && b.keepLocal),
@@ -30,13 +27,12 @@ const headMarks = (rows: readonly Branch[] | undefined, name?: string | null) =>
       !!rows?.some((b) => b.name === name && b.upstreamRemote === "."),
   }) satisfies Partial<PushPlanInput>;
 
-/** The plan as a surface shows it, and the holds it rests on. `enabled` gates the
- *  remotes and branch-list reads, which a surface with the option off never
- *  starts. */
+/** The plan as a surface shows it. `enabled` gates the remotes and branch-list
+ *  reads: with the option off, only the open menu starts them. */
 export function usePushPlan(
   { repo, head, statusFailed, amending }: PushSubject,
   enabled: boolean,
-): { plan: PushPlan; holds: PushHolds } {
+): PushPlan {
   const name = head?.name ?? null;
   const remotes = useQuery({ ...remotesOptions(repo), enabled });
   const marks = useQuery({
@@ -44,21 +40,18 @@ export function usePushPlan(
     enabled,
     select: (rows: Branch[]) => headMarks(rows, name),
   }).data;
-  const holds: PushHolds = {
-    offline: !useOnline(),
-    pushing: usePushHolding(repo, name),
-    publishing: usePendingPublishes(repo).length > 0,
-  };
-  const plan = pushAfterCommitPlan({
+  const offline = !useOnline();
+  const publishing = usePendingPublishes(repo).length > 0;
+  return pushAfterCommitPlan({
     head,
     statusFailed,
     remotes: remotes.data,
     remotesFailed: remotes.data === undefined && remotes.errorUpdateCount > 0,
     ...(marks ?? headMarks(undefined)),
     amending,
-    ...holds,
+    offline,
+    publishing,
   });
-  return { plan, holds };
 }
 
 /** The plan's reads at event time. The status is read afresh, never joined to a

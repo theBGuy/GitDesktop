@@ -22720,6 +22720,7 @@ mod tests {
     /// the answer, with no second read, and the pick the commit ended still closes its record.
     #[tokio::test]
     async fn a_commit_whose_id_read_fails_reads_it_once_and_closes_the_pick_record() {
+        use crate::git::branches::current_branch_ref;
         use crate::git::runner::try_acquire_repo_lock;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let (dir, repo, target_tip) = setup_paused_pick("commit-id-unread").await;
@@ -22727,14 +22728,16 @@ mod tests {
         git(&repo, &["add", "a.txt"]).await;
         let reads = std::sync::Arc::new(AtomicUsize::new(0));
         let counted = reads.clone();
+        let branch = current_branch_ref(&repo).await.unwrap().unwrap();
         let state = AppState::default();
         let domain = state.working_tree_lock(&repo).await;
         let held = std::sync::Arc::new(AtomicBool::new(false));
         let (seen, probed) = (held.clone(), domain.clone());
         let expiry: crate::git::runner::RunExpiryHook = std::sync::Arc::new(move |args| {
-            let first =
-                args == ["rev-parse", "HEAD"] && counted.fetch_add(1, Ordering::SeqCst) == 0;
-            first.then(|| {
+            let id_read = args == crate::git::commit::tip_args(&branch);
+            let counts = id_read || args == ["rev-parse", "HEAD"];
+            let first = counts && counted.fetch_add(1, Ordering::SeqCst) == 0;
+            (first && id_read).then(|| {
                 let free = try_acquire_repo_lock(&probed, "a test").is_some();
                 seen.store(!free, Ordering::SeqCst);
                 Box::pin(std::future::ready(())) as _

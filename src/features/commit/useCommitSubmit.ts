@@ -16,15 +16,19 @@ import {
 import { loadCommitOptions } from "@/lib/commit-options/store";
 import { presentError } from "@/lib/error-summary";
 import { headBranchPin } from "@/lib/git/api";
-import { coAuthorTrailers } from "@/lib/git/co-authors";
+import { withCoAuthorTrailers } from "@/lib/git/co-authors";
 import {
+  amendRunningNow,
+  branchPushesSettled,
+  branchPushRunningNow,
   commitRunningNow,
   pendingRemoteRenamesNow,
+  refreshAfterFailedCommit,
   refuseWhileBranchPushes,
   refuseWhilePinnedBranchPushes,
   refuseWhilePushRuns,
-  repoKeys,
   repoStatusOptions,
+  undoRunningNow,
   useCommit,
   useCommitRunning,
   usePush,
@@ -32,7 +36,11 @@ import {
 } from "@/lib/git/queries";
 import type { AmendRace, ChangeKind, FileEntry } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
-import { OFFLINE_ITEM_REASON, refuseWhileOffline } from "@/lib/offline-writes";
+import {
+  isOfflineNow,
+  OFFLINE_ITEM_REASON,
+  refuseWhileOffline,
+} from "@/lib/offline-writes";
 import { toastErrorFrom } from "@/lib/origin-toast";
 import { useAiConfigured, useAiEnabled } from "@/lib/settings/queries";
 import { landedIn, originNoteFor } from "@/lib/stores/notifications";
@@ -44,9 +52,11 @@ import {
   attemptsPush,
   BRANCH_UNREAD,
   headMovedClause,
+  pushAddressesLine,
   pushAfterCommitPlan,
   pushMayHaveLanded,
   pushSkipClause,
+  retargetedClause,
 } from "./push-after-commit";
 import { readPushFacts } from "./push-facts";
 import { useGenerateCommitMessage } from "./useGenerateCommitMessage";
@@ -154,6 +164,72 @@ function generationWritesDraftOf(id: number): boolean {
     pending.key === s.generatingDraftKey &&
     (pending.key !== null || pending.repoPath === s.repoPath)
   );
+}
+
+/** One branch's pushes after commits, in one checkout. */
+interface PushQueue {
+  /** The newest landed commit's attempt, while it runs. */
+  newest: object | null;
+  /** Presses that will push, whose commit hasn't returned. */
+  presses: number;
+  waiting: (() => void)[];
+}
+
+// Module level: the box and the dialog are different mounts, and either can go
+// meanwhile. A queue leaves with its last attempt or press.
+const pushQueues = new Map<string, PushQueue>();
+
+function pushQueueOf(repoPath: string, branch: string | null) {
+  // No branch name is empty, so an unread one shares no other's key.
+  const key = commitDraftKey(repoPath, branch ?? "");
+  const queue = pushQueues.get(key) ?? {
+    newest: null,
+    presses: 0,
+    waiting: [],
+  };
+  pushQueues.set(key, queue);
+  const prune = () => {
+    if (queue.newest === null && queue.presses === 0) pushQueues.delete(key);
+  };
+  return { queue, prune };
+}
+
+/** Files a press whose commit will be pushed; returns its release, called once. */
+function filePushPress(repoPath: string, branch: string | null): () => void {
+  const { queue, prune } = pushQueueOf(repoPath, branch);
+  queue.presses++;
+  return () => {
+    queue.presses--;
+    if (queue.presses > 0) return;
+    for (const go of queue.waiting.splice(0)) go();
+    prune();
+  };
+}
+
+/** Files the push of a commit that just landed as its branch's newest. A newer commit
+ *  contains it, so the attempt filed then sends and reports for both. */
+function beginPushAttempt(repoPath: string, branch: string | null) {
+  const { queue, prune } = pushQueueOf(repoPath, branch);
+  const attempt = {};
+  queue.newest = attempt;
+  const isNewest = () => queue.newest === attempt;
+  return {
+    /** False once a newer attempt is filed, and still after that one ended. */
+    isNewest,
+    /** Resolves once no press is filed (each has filed its attempt or failed) to
+     *  whether one was. */
+    pressesOver: () =>
+      queue.presses === 0
+        ? Promise.resolve(false)
+        : new Promise<boolean>((resolve) => {
+            queue.waiting.push(() => resolve(true));
+          }),
+    end: () => {
+      if (!isNewest()) return;
+      queue.newest = null;
+      prune();
+    },
+  };
 }
 
 /**
@@ -362,10 +438,7 @@ export function useCommitSubmit(
     if (rulesSettling || locked || amendHeld) return;
     if (optionsUnread) return;
     const commitTitle = title.trim();
-    // Trailers must be the final paragraph of the message.
-    const fullBody = [body.trim(), coAuthorTrailers(coAuthors)]
-      .filter(Boolean)
-      .join("\n\n");
+    const fullBody = withCoAuthorTrailers(body, coAuthors);
     // Snapshot everything the in-flight commit (and its analytics) needs, since
     // we clear the draft *before* the async commit resolves. `draftKey` is
     // captured too so an error restores to this branch's draft even if the user
@@ -382,8 +455,10 @@ export function useCommitSubmit(
     const expectedHead = amendingHash;
     const expectedBranch = amendingBranch;
     const fileCount = stagedCount;
-    const thenPush =
-      options.pushPlan !== null && attemptsPush(options.pushPlan);
+    const { pushPlan } = options;
+    const thenPush = pushPlan !== null && attemptsPush(pushPlan);
+    // What the line above Commit named; null while it named no destination.
+    const promised = pushPlan?.target ?? null;
     // An amend rewrites the branch's tip, so it waits for a push of that branch;
     // refused, the draft and amend mode stay. A plain commit only adds one.
     if (
@@ -401,6 +476,7 @@ export function useCommitSubmit(
     clearCommitDraft();
     const pending = filePendingCommit(repoPath, draftKey);
     const dialogSession = useUiStore.getState().commitDialogSession;
+    const releasePress = thenPush ? filePushPress(repoPath, branchName) : null;
     try {
       const result = await commit.mutateAsync({
         title: commitTitle,
@@ -451,7 +527,7 @@ export function useCommitSubmit(
       }
       // Last and unawaited: the commit is already reported, and nothing about its
       // push may reach the failure arm below.
-      if (thenPush) void pushLanded(branchName, result.hash);
+      if (thenPush) void pushLanded(branchName, result.hash, promised);
     } catch (e) {
       // The commit failed — put the message back so it isn't lost (restores
       // amending mode too).
@@ -470,103 +546,143 @@ export function useCommitSubmit(
         });
       } else restore();
       toastErrorFrom(repoPath, e);
-      // A failed commit doesn't refresh status, so a moved HEAD would otherwise
-      // stay unheld until the next poll.
-      void queryClient.invalidateQueries({
-        queryKey: repoKeys.status(repoPath),
-      });
+      refreshAfterFailedCommit(queryClient, repoPath);
+    } finally {
+      // Here, where `pushLanded` has filed the attempt: an older one waiting on this
+      // press must find it.
+      releasePress?.();
     }
   }
 
-  // The push after a commit: only the branch it landed on, at the commit it left
-  // there, onto the live upstream. The option and the status are read again first,
-  // since the commit's hooks can run for minutes; the remotes and the branch list
-  // may come from the cache, and the backend refuses a Keep local mark or a removed
-  // remote they missed. It goes out for `repoPath` even when another repository is
-  // on screen, so each report reads where the user is as it is shown. Each stop is
-  // said, except the option having been turned off meanwhile. Never rejects.
-  async function pushLanded(branch: string | null, hash: string) {
+  // The push after a commit: only the branch it landed on, at the commit it left there,
+  // for `repoPath` whatever is on screen. Never rejects, and ends without a word only
+  // when a newer commit's attempt reports or the option was turned off meanwhile.
+  async function pushLanded(
+    branch: string | null,
+    hash: string,
+    promised: string | null,
+  ) {
+    const attempt = beginPushAttempt(repoPath, branch);
     const committed = () =>
       `Committed ${hash.slice(0, 7)}${landedIn(repoPath).away}`;
-    const notPushed = (clause: string) =>
-      `${committed()}, but it wasn't pushed: ${clause}`;
-    const [stillOn, facts] = await Promise.all([
-      loadCommitOptions(repoPath).then(
-        (o) => o.pushAfterCommit,
-        () => null,
-      ),
-      readPushFacts(queryClient, repoPath),
-    ]);
-    if (stillOn === false) return;
-    // Status alone here: what is in flight is the refusals' to say, below.
-    const plan = pushAfterCommitPlan({
-      ...facts,
-      amending: false,
-      offline: false,
-      pushing: null,
-      publishing: false,
-    });
-    const stopped = ((): string | null => {
-      switch (true) {
-        case stillOn === null:
-          return "couldn't read the commit options";
-        case branch === null || facts.head === undefined:
-          return BRANCH_UNREAD;
-        default:
-          return (
-            headMovedClause(facts.head, branch, hash) ?? pushSkipClause(plan)
-          );
-      }
-    })();
-    if (stopped !== null || branch === null || plan.kind !== "push") {
-      toast.warning(notPushed(stopped ?? BRANCH_UNREAD));
-      return;
-    }
-    const pushRunning = notPushed("another push is running");
-    if (
-      refuseWhileOffline(notPushed(OFFLINE_ITEM_REASON)) ||
-      refuseWhilePushRuns(queryClient, repoPath, pushRunning) ||
-      refuseWhilePublishing(
-        queryClient,
-        repoPath,
-        notPushed(PUBLISH_HOLD_ITEM_REASON),
-      ) ||
-      refuseWhileBranchPushes(queryClient, repoPath, branch, branch, {
-        message: pushRunning,
-      })
-    )
-      return;
-    const pin = { branch, hash };
-    const sent = push.mutateAsync({
-      setUpstream: false,
-      branch: pin.branch,
-      remote: plan.remote,
-      remoteBranch: plan.branch,
-      startedOn: pin.branch,
-      expectedBranch: pin.branch,
-      expectedHead: pin.hash,
-      updateOnly: true,
-    });
+    const skipped = (clause: string) =>
+      `${committed()}, but its push was skipped: ${clause}`;
     try {
-      await sent;
-    } catch (e) {
-      const moved = await pushMovedClause(e, branch, hash);
-      if (moved !== null) {
-        toast.warning(notPushed(moved));
+      // Another round only follows a wait: for a press, which is over then, or for a
+      // push that started meanwhile, which the round begins by waiting out.
+      while (attempt.isNewest()) {
+        // Offline, the refusal below answers without a wait.
+        if (branch !== null && !isOfflineNow())
+          await branchPushesSettled(queryClient, repoPath, branch);
+        // Read after the wait, since it and the commit's hooks can take minutes. The
+        // remotes and the branch list may come from the cache: the backend refuses a
+        // Keep local mark or a removed remote they missed.
+        const [stillOn, facts] = await Promise.all([
+          loadCommitOptions(repoPath).then(
+            (o) => o.pushAfterCommit,
+            () => null,
+          ),
+          readPushFacts(queryClient, repoPath),
+        ]);
+        if (!attempt.isNewest() || stillOn === false) return;
+        // The branch alone here: what is in flight is said by the checks below.
+        const plan = pushAfterCommitPlan({
+          ...facts,
+          amending: false,
+          offline: false,
+          publishing: false,
+        });
+        const moved =
+          branch === null || facts.head === undefined
+            ? null
+            : headMovedClause(facts.head, branch, hash);
+        const stopped = ((): string | null => {
+          switch (true) {
+            case stillOn === null:
+              return "couldn't read the commit options";
+            // Both rewrite the branch this would send, and the undo has checked that
+            // its commit is on no remote.
+            case amendRunningNow(queryClient, repoPath):
+              return "an amend is running";
+            case undoRunningNow(queryClient, repoPath):
+              return "an undo is running";
+            case branch === null || facts.head === undefined:
+              return BRANCH_UNREAD;
+            default:
+              return (
+                moved ??
+                pushSkipClause(plan) ??
+                retargetedClause(plan, branch, promised)
+              );
+          }
+        })();
+        // What moved it can be a commit whose call hasn't returned: that one reports
+        // once it lands, and one that a hook took back leaves this one to send.
+        const byCommit = moved !== null && stopped === moved;
+        if (byCommit && (await attempt.pressesOver())) continue;
+        if (stopped !== null || branch === null || plan.kind !== "push") {
+          toast.warning(skipped(stopped ?? BRANCH_UNREAD));
+          return;
+        }
+        // Nothing is awaited from the amend and undo checks to the send.
+        if (
+          !isOfflineNow() &&
+          branchPushRunningNow(queryClient, repoPath, branch)
+        )
+          continue;
+        const pushParked = skipped("another push is running");
+        if (
+          refuseWhileOffline(skipped(OFFLINE_ITEM_REASON)) ||
+          refuseWhilePushRuns(queryClient, repoPath, pushParked) ||
+          refuseWhilePublishing(
+            queryClient,
+            repoPath,
+            skipped(PUBLISH_HOLD_ITEM_REASON),
+          ) ||
+          refuseWhileBranchPushes(queryClient, repoPath, branch, branch, {
+            message: pushParked,
+          })
+        )
+          return;
+        const pin = { branch, hash };
+        const sent = push.mutateAsync({
+          setUpstream: false,
+          branch: pin.branch,
+          remote: plan.remote,
+          remoteBranch: plan.branch,
+          startedOn: pin.branch,
+          expectedBranch: pin.branch,
+          expectedHead: pin.hash,
+          updateOnly: true,
+        });
+        try {
+          await sent;
+        } catch (e) {
+          const movedSince = await pushMovedClause(e, branch, hash);
+          if (movedSince !== null && (await attempt.pressesOver())) continue;
+          if (!attempt.isNewest()) return;
+          if (movedSince !== null) {
+            toast.warning(skipped(movedSince));
+            return;
+          }
+          toastComposedError({
+            title: pushMayHaveLanded(e)
+              ? `${committed()}. The push may not have gone through`
+              : `${committed()}, but it wasn't pushed`,
+            errors: [e],
+            description: pushAddressesLine(e) ?? presentError(e).summary,
+          });
+          return;
+        }
+        if (attempt.isNewest())
+          toast.success(
+            `Pushed ${branch} to ${plan.target}${landedIn(repoPath).away}`,
+          );
         return;
       }
-      toastComposedError({
-        title: pushMayHaveLanded(e)
-          ? `${committed()}. The push may not have gone through`
-          : `${committed()}, but it wasn't pushed`,
-        errors: [e],
-        description: presentError(e).summary,
-      });
-      return;
+    } finally {
+      attempt.end();
     }
-    toast.success(
-      `Pushed ${branch} to ${plan.target}${landedIn(repoPath).away}`,
-    );
   }
 
   // The backend's pin refusals speak of a confirm nobody saw here, and a moved
@@ -577,12 +693,17 @@ export function useCommitSubmit(
     hash: string,
   ): Promise<string | null> {
     if (!isAppError(e)) return null;
-    const movedOn = `${branch} has moved on since`;
-    if (e.kind === "pushTipMoved") return movedOn;
+    if (e.kind === "pushTipMoved")
+      return `${branch} is no longer at that commit`;
     if (e.kind !== "pushHeadMoved") return null;
     try {
       const { branch: head } = await repoStatusOptions(repoPath).queryFn();
-      return headMovedClause(head, branch, hash) ?? movedOn;
+      // HEAD is back by now, and whether it was detached or on another branch is
+      // gone with it.
+      return (
+        headMovedClause(head, branch, hash) ??
+        `${branch} wasn't checked out at that moment`
+      );
     } catch {
       return BRANCH_UNREAD;
     }

@@ -544,8 +544,9 @@ pub(crate) async fn remote_rename_check(
 
 /// `merge-base --is-ancestor` over the commits as stored: replace refs off and
 /// `GIT_GRAFT_FILE` at a path under a regular file, which cannot exist, so a local graft or
-/// replacement never proves a containment. A shallow boundary can only answer false. Exit 0
-/// is true, 1 false, anything else the `Err`.
+/// replacement never proves a containment. A commit contains itself: equal ids answer true.
+/// A shallow boundary can only answer false. Exit 0 is true, 1 false, anything else the
+/// `Err`.
 pub(crate) async fn is_strict_ancestor(
     repo_path: &str,
     ancestor: &str,

@@ -1,8 +1,9 @@
 use super::*;
 
 /// `expected_branch` / `expected_head` pin the push to the branch it was pressed on (the
-/// short name, or `HEAD` for a detached HEAD) and the tip its confirm showed; `creates`
-/// says the caller's own check found the destination absent. All absent is unpinned.
+/// short name, or `HEAD` for a detached HEAD) and the tip its confirm showed or its commit
+/// left there; `creates` says the caller's own check found the destination absent. All
+/// absent is unpinned.
 /// `update_only` takes [`git_push_update_only_core`]; absent reads false.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // the push inputs plus the optional pins and mode
@@ -335,17 +336,27 @@ struct UpdateOnly {
 
 /// Reads [`UpdateOnly`] for `branch` (its full ref is `branch_ref`), refusing unless the
 /// push is proven a fast-forward: a passing lease also lets a push drop commits, so the
-/// containment check is what protects them.
+/// containment check is what protects them. `tracking` is where the fetch refspec keeps
+/// `dest`, when known; the conventional ref stands in for it. `pinned` is the only commit
+/// the caller lets the branch send.
 async fn update_only_tips(
     repo_path: &str,
     branch: &str,
     branch_ref: &str,
     remote: &str,
     dest: &str,
+    tracking: Option<&str>,
+    pinned: Option<&str>,
 ) -> AppResult<UpdateOnly> {
     let refuse = |stderr: String| Err(AppError::Git { code: 1, stderr });
-    let Some(expected) = ref_commit(repo_path, &format!("refs/remotes/{remote}/{dest}")).await
-    else {
+    let mut expected = None;
+    if let Some(full_ref) = tracking {
+        expected = ref_commit(repo_path, full_ref).await;
+    }
+    if expected.is_none() {
+        expected = ref_commit(repo_path, &format!("refs/remotes/{remote}/{dest}")).await;
+    }
+    let Some(expected) = expected else {
         return refuse(format!(
             "Couldn't find {remote}/{dest} in this repository, so nothing was pushed. Fetch, then push again."
         ));
@@ -353,6 +364,11 @@ async fn update_only_tips(
     let Some(tip) = ref_commit(repo_path, branch_ref).await else {
         return refuse(format!("Couldn't read {branch}, so nothing was pushed."));
     };
+    if pinned.is_some_and(|want| !tip.eq_ignore_ascii_case(want)) {
+        return Err(AppError::PushTipMoved {
+            branch: branch.to_string(),
+        });
+    }
     if !crate::git::branches::is_strict_ancestor(repo_path, &expected, &tip)
         .await
         .unwrap_or(false)
@@ -882,6 +898,20 @@ async fn git_push_with_policy(
                 "an update-only push can't force, set the upstream or create a branch".to_string(),
             ));
         }
+        // git's bytes are decoded lossily, so such a name can match another branch's.
+        let unreadable = |name: &Option<String>| {
+            name.as_ref()
+                .is_some_and(|n| n.contains(char::REPLACEMENT_CHARACTER))
+        };
+        if unreadable(&remote) || unreadable(&remote_branch) {
+            return Err(AppError::Git {
+                code: 1,
+                stderr: format!(
+                    "Couldn't read the name of the branch on {}, so nothing was pushed.",
+                    remote.unwrap_or_default()
+                ),
+            });
+        }
     }
     if remote_branch.is_some() && (branch.is_none() || remote.is_none()) {
         return Err(AppError::InvalidArgument(
@@ -985,21 +1015,24 @@ async fn git_push_with_policy(
             // matches a pattern as a prefix up to a slash (`refs/heads/feat` also
             // matches `refs/heads/feat/sub`), so emitting `%(refname)` and requiring
             // an exact match (in `parse_upstream_tracking`) is what makes this an
-            // exact-name lookup. `%(upstream:track)` carries `[gone]`.
+            // exact-name lookup. `%(upstream:track)` carries `[gone]`. The update-only
+            // push reads the upstream's tracking ref as one more field, after those.
+            let format = if update_only {
+                format!("{UPSTREAM_TRACKING_FORMAT}%00%(upstream)")
+            } else {
+                UPSTREAM_TRACKING_FORMAT.to_string()
+            };
             let out = run_git(
                 Some(&repo_path),
-                &[
-                    "for-each-ref",
-                    &format!("refs/heads/{b}"),
-                    UPSTREAM_TRACKING_FORMAT,
-                ],
+                &["for-each-ref", &format!("refs/heads/{b}"), &format],
                 DEFAULT_TIMEOUT,
             )
             .await?;
+            let tracking_text = out.stdout_lossy();
             // No exact-refname line ⇒ no such local branch (an *untracked* branch
             // still emits `refs/heads/<b>\0\0\0`).
             let Some((upstream, remotename, gone)) =
-                parse_upstream_tracking(&out.stdout_lossy(), &format!("refs/heads/{b}"))
+                parse_upstream_tracking(&tracking_text, &format!("refs/heads/{b}"))
             else {
                 if crate::git::branches::head_is_unborn(&repo_path).await?
                     && crate::git::branches::current_branch_name(&repo_path)
@@ -1061,15 +1094,30 @@ async fn git_push_with_policy(
             let mut args = route.argv(force, lease);
             if update_only {
                 // The proven commit, never the branch name: a branch rewritten before the
-                // spawn would otherwise go out under a lease that lets it drop commits.
+                // spawn would otherwise go out under a lease that lets it drop commits. Peeled,
+                // since a push takes a branch or tag named like a bare id over the commit
+                // (measured, git 2.51.1; a lease's id and `merge-base` read the commit).
+                let tracks_dest =
+                    remotename == target && matches!(&upstream, Upstream::Branch(up) if up == dest);
+                let tracking = tracking_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split('\0').nth(UPSTREAM_TRACKING_FIELDS))
+                    // A refspec onto `refs/heads/` makes a local branch its own tracking
+                    // ref, which proves nothing about the remote.
+                    .filter(|full_ref| {
+                        tracks_dest && !full_ref.is_empty() && !full_ref.starts_with("refs/heads/")
+                    });
+                let pinned = pins.and_then(|p| p.head.as_deref());
                 let branch_ref = format!("refs/heads/{b}");
                 let UpdateOnly { expected, tip } =
-                    update_only_tips(&repo_path, b, &branch_ref, &target, dest).await?;
+                    update_only_tips(&repo_path, b, &branch_ref, &target, dest, tracking, pinned)
+                        .await?;
                 args = vec![
                     "push".to_string(),
                     pinned_lease_arg(dest, &expected),
                     target.clone(),
-                    format!("{tip}:refs/heads/{dest}"),
+                    format!("{tip}^{{commit}}:refs/heads/{dest}"),
                 ];
                 // Recursing on demand would create the branch on a submodule's remote.
                 if push_may_recurse(&repo_path).await {
@@ -1157,12 +1205,15 @@ async fn git_push_with_policy(
                 dest,
             })
         }
-        // The update-only lease refuses a destination that moved or is gone; as above,
-        // only a one-destination report proves nothing landed.
+        // The update-only lease refuses a destination that moved or is gone, and a
+        // one-destination report says which. A push URL that already has the commit prints no
+        // `To` line, only "Everything up-to-date" (an earlier attempt under other credentials
+        // may have put it there), so git's text stays then: the caller tells the two apart.
         Err(AppError::Git { code, stderr })
             if update_only
                 && is_stale_lease_rejection(&stderr)
-                && reports_one_destination(&stderr) =>
+                && reports_one_destination(&stderr)
+                && !reports_up_to_date(&stderr) =>
         {
             let (dest, remote) = (
                 remote_branch.unwrap_or_default(),
@@ -1170,9 +1221,7 @@ async fn git_push_with_policy(
             );
             Err(AppError::Git {
                 code,
-                stderr: format!(
-                    "{dest} changed or was deleted on {remote}, so nothing was pushed."
-                ),
+                stderr: format!("{dest} changed or was deleted on {remote}, so it wasn't updated."),
             })
         }
         // Only the bare HEAD push reaches git's push.default=simple name check: every
@@ -1195,6 +1244,11 @@ fn reports_one_destination(stderr: &str) -> bool {
         .filter(|l| l.trim().starts_with("To "))
         .count()
         == 1
+}
+
+/// Whether git's push report says a push URL already has everything sent to it.
+fn reports_up_to_date(stderr: &str) -> bool {
+    stderr.lines().any(|l| l.trim() == "Everything up-to-date")
 }
 
 /// Whether git's push report refuses a ref for a stale lease: a line whose status start
@@ -6588,7 +6642,7 @@ mod tests {
         }
     }
 
-    const STALE_FEAT: &str = "feat changed or was deleted on origin, so nothing was pushed.";
+    const STALE_FEAT: &str = "feat changed or was deleted on origin, so it wasn't updated.";
     const UNPROVEN_FEAT: &str =
         "Couldn't confirm that feat contains everything on origin/feat, so nothing was pushed.";
 
@@ -6734,6 +6788,109 @@ mod tests {
         );
     }
 
+    /// The lease reads the tracking ref the fetch refspec writes, and only for the branch the
+    /// push goes to: an upstream naming another one leaves the conventional ref.
+    #[tokio::test]
+    async fn an_update_only_push_reads_the_upstreams_own_tracking_ref() {
+        let (_guard, _base, work, origin, published) = update_only_fixture("uo-refspec").await;
+        run(&work, &["branch", "-q", "elsewhere", "feat"]).await;
+        let set = ["branch", "-q", "--set-upstream-to=origin/main", "elsewhere"];
+        run(&work, &set).await;
+        update_only(&work, "elsewhere", "feat", None).await.unwrap();
+        let tip = tip_of(&work, "refs/heads/elsewhere").await;
+        assert_eq!(tip_of(&origin, "refs/heads/feat").await, tip);
+        assert_ne!(tip, Some(published));
+
+        let spec = "+refs/heads/*:refs/remotes/origin/team/*";
+        run(&work, &["config", "remote.origin.fetch", spec]).await;
+        run(&work, &["update-ref", "-d", "refs/remotes/origin/feat"]).await;
+        run(&work, &["update-ref", "-d", "refs/remotes/origin/main"]).await;
+        run(&work, &["fetch", "-q", "origin"]).await;
+        run(&work, &["commit", "-qm", "f3", "--allow-empty"]).await;
+        assert_eq!(tip_of(&work, "refs/remotes/origin/feat").await, None);
+        update_only(&work, "feat", "feat", None).await.unwrap();
+        let tip = tip_of(&work, "refs/heads/feat").await;
+        assert_eq!(tip_of(&origin, "refs/heads/feat").await, tip);
+
+        run(&work, &["commit", "-qm", "f4", "--allow-empty"]).await;
+        let gone = "refs/remotes/origin/team/feat";
+        run(&work, &["update-ref", "-d", gone]).await;
+        assert_not_pushed(
+            update_only(&work, "feat", "feat", None).await,
+            "Couldn't find origin/feat in this repository, so nothing was pushed. Fetch, then push again.",
+        );
+        assert_eq!(tip_of(&origin, "refs/heads/feat").await, tip);
+    }
+
+    /// Under a mirror fetch refspec the branch is its own upstream ref, so the lease keeps to
+    /// the conventional ref, and without that one the push is refused.
+    #[tokio::test]
+    async fn an_update_only_push_never_leases_on_a_local_branch() {
+        let (_guard, _base, work, origin, _) = update_only_fixture("uo-mirror-spec").await;
+        let spec = "+refs/heads/*:refs/heads/*";
+        run(&work, &["config", "remote.origin.fetch", spec]).await;
+        let read = ["for-each-ref", "--format=%(upstream)", "refs/heads/feat"];
+        assert_eq!(run(&work, &read).await.trim(), "refs/heads/feat");
+        update_only(&work, "feat", "feat", None).await.unwrap();
+        let tip = tip_of(&work, "refs/heads/feat").await;
+        assert_eq!(tip_of(&origin, "refs/heads/feat").await, tip);
+
+        run(&work, &["commit", "-qm", "f3", "--allow-empty"]).await;
+        run(&work, &["update-ref", "-d", "refs/remotes/origin/feat"]).await;
+        assert_not_pushed(
+            update_only(&work, "feat", "feat", None).await,
+            "Couldn't find origin/feat in this repository, so nothing was pushed. Fetch, then push again.",
+        );
+        assert_eq!(tip_of(&origin, "refs/heads/feat").await, tip);
+    }
+
+    /// A branch at another commit than the pin, as when it moves after the pins' own check:
+    /// refused, though that commit contains the published tip.
+    #[tokio::test]
+    async fn update_only_tips_refuse_a_tip_that_is_not_the_pin() {
+        let (_guard, _base, work, _origin, _) = update_only_fixture("uo-pinned-tip").await;
+        let asked = tip_of(&work, "refs/heads/feat").await.unwrap();
+        run(&work, &["commit", "-qm", "f3", "--allow-empty"]).await;
+        let now = tip_of(&work, "refs/heads/feat").await.unwrap();
+        let tips = |pin| {
+            let full = "refs/heads/feat";
+            super::update_only_tips(&work, "feat", full, "origin", "feat", None, pin)
+        };
+        let result = tips(Some(asked.as_str())).await;
+        assert!(
+            matches!(&result, Err(AppError::PushTipMoved { branch }) if branch == "feat"),
+            "{result:?}"
+        );
+        assert_eq!(tips(Some(now.as_str())).await.unwrap().tip, now);
+        assert_eq!(tips(None).await.unwrap().tip, now);
+    }
+
+    /// Answered before any git call, for either name.
+    #[tokio::test]
+    async fn an_update_only_push_refuses_a_name_that_is_not_utf8() {
+        let bad = format!("x{}", char::REPLACEMENT_CHARACTER);
+        for (remote, dest) in [("origin", bad.as_str()), (bad.as_str(), "feat")] {
+            let result = super::git_push_update_only_core(
+                &AppState::default(),
+                "/definitely/not/a/repo".into(),
+                false,
+                false,
+                Some("feat".into()),
+                Some(remote.into()),
+                Some(dest.into()),
+                None,
+                false,
+            )
+            .await;
+            assert_not_pushed(
+                result,
+                &format!(
+                    "Couldn't read the name of the branch on {remote}, so nothing was pushed."
+                ),
+            );
+        }
+    }
+
     /// Every refused argument mix, answered before any git call.
     #[tokio::test]
     async fn an_update_only_push_refuses_the_other_push_modes() {
@@ -6796,6 +6953,49 @@ mod tests {
             "update-only",
         );
         assert_eq!(tip_of(&origin, "refs/heads/feat").await, Some(published));
+    }
+
+    /// Local refs named like the ids the push works with redirect neither what goes out nor
+    /// the lease.
+    #[tokio::test]
+    async fn an_update_only_push_ignores_refs_named_like_its_ids() {
+        for kind in ["heads", "tags"] {
+            let (_guard, _base, work, origin, published) = update_only_fixture("uo-id-refs").await;
+            let tip = tip_of(&work, "refs/heads/feat").await.unwrap();
+            for id in [&tip, &published] {
+                let named = format!("refs/{kind}/{id}");
+                run(&work, &["update-ref", &named, "refs/heads/main"]).await;
+            }
+            update_only(&work, "feat", "feat", None).await.unwrap();
+            assert_eq!(
+                tip_of(&origin, "refs/heads/feat").await,
+                Some(tip),
+                "{kind}"
+            );
+        }
+    }
+
+    /// A push URL that already has the commit leaves only its "up-to-date" line, which git's
+    /// report keeps beside the other URL's refusal.
+    #[tokio::test]
+    async fn an_update_only_push_keeps_the_report_of_a_url_that_has_the_commit() {
+        let (_guard, base, work, origin, _) = update_only_fixture("uo-url-has-it").await;
+        let base_s = base.to_string_lossy().into_owned();
+        run(&base_s, &["clone", "-q", "--bare", &origin, "second.git"]).await;
+        let second = base.join("second.git").to_string_lossy().into_owned();
+        run(&second, &["update-ref", "-d", "refs/heads/feat"]).await;
+        run(&work, &["push", "-q", &origin, "refs/heads/feat"]).await;
+        for url in [&origin, &second] {
+            run(&work, &["config", "--add", "remote.origin.pushurl", url]).await;
+        }
+        match update_only(&work, "feat", "feat", None).await {
+            Err(AppError::Git { stderr, .. }) => {
+                assert!(stderr.contains("Everything up-to-date"), "{stderr}");
+                assert_rejection_reason(&stderr, STALE_LEASE_REJECTION);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(tip_of(&second, "refs/heads/feat").await, None);
     }
 
     /// With two push URLs one can land while the other refuses, so git's own report stands;

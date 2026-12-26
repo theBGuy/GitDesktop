@@ -4,7 +4,6 @@ import {
   type SyncHead,
 } from "@/features/repository/sync-controls-state";
 import { GIT_PUSH_TIMEOUT_MESSAGE } from "@/lib/error-summary";
-import { branchPushHoldItemReason } from "@/lib/git/queries/push-writes";
 import { isSessionBranchName } from "@/lib/git/ref-name";
 import { OFFLINE_ITEM_REASON } from "@/lib/offline-writes";
 import { type AppError, isAppError } from "@/lib/tauri/invoke";
@@ -27,8 +26,6 @@ export interface PushPlanInput {
   localUpstream: boolean;
   amending: boolean;
   offline: boolean;
-  /** A push in flight that would hold this one. */
-  pushing: { paused: boolean } | null;
   publishing: boolean;
 }
 
@@ -48,7 +45,6 @@ export type PushSkip =
   | "elsewhere"
   | "unresolved"
   | "offline"
-  | "pushing"
   | "publishing";
 
 interface PushSkipPlan {
@@ -59,8 +55,6 @@ interface PushSkipPlan {
   target: string | null;
   /** `elsewhere`: where Push sends the branch. */
   to?: string;
-  /** `pushing`: the push in flight waits for the connection. */
-  paused?: boolean;
 }
 
 export type PushPlan =
@@ -80,7 +74,7 @@ export function pushAfterCommitPlan(input: PushPlanInput): PushPlan {
     statusError: input.statusFailed,
     remotes: input.remotes,
     remotesError: input.remotesFailed,
-    busy: input.pushing !== null || input.publishing,
+    busy: input.publishing,
     offlineHold: input.offline ? OFFLINE_ITEM_REASON : undefined,
     // Label detail only: none of these changes which push the button would run.
     remoteRebased: false,
@@ -108,6 +102,8 @@ export function pushAfterCommitPlan(input: PushPlanInput): PushPlan {
   const bare = barePushTarget(head);
   if (bare.kind === "unresolved") return skip("unresolved");
   const { remote, branch } = bare;
+  // The backend sends nothing to a session branch's name, whatever tracks it.
+  if (isSessionBranchName(branch)) return skip("session");
   const target = `${remote}/${branch}`;
   if (bare.kind === "elsewhere") return skip("elsewhere", { to: target });
   if (!sync.push.disabled) return { kind: "push", remote, branch, target };
@@ -115,8 +111,6 @@ export function pushAfterCommitPlan(input: PushPlanInput): PushPlan {
   if (head.oid === null) return skip("unpublished");
   // Only passing holds are left, in the order the write itself refuses them.
   if (input.offline) return skip("offline", { target });
-  if (input.pushing !== null)
-    return skip("pushing", { target, paused: input.pushing.paused });
   return skip("publishing", { target });
 }
 
@@ -159,11 +153,6 @@ const SKIPS: Record<PushSkip, SkipRow> = {
     passing: false,
   },
   offline: { reason: OFFLINE_ITEM_REASON, passing: true },
-  pushing: {
-    reason: (p) => branchPushHoldItemReason(p.paused === true),
-    clause: "another push is running",
-    passing: true,
-  },
   publishing: { reason: "a publish is running", passing: true },
 };
 
@@ -194,8 +183,19 @@ export function headMovedClause(
   if (head.detached) return "HEAD is detached now";
   if (head.name === null) return BRANCH_UNREAD;
   if (head.name !== branch) return `${head.name} is checked out now`;
-  return head.oid === tip ? null : `${branch} has moved on since`;
+  return head.oid === tip ? null : `${branch} is no longer at that commit`;
 }
+
+/** A push that would go somewhere other than the destination named at the press
+ *  (`promised`, null when none was); null while they agree. */
+export const retargetedClause = (
+  plan: PushPlan,
+  branch: string,
+  promised: string | null,
+): string | null =>
+  plan.kind === "push" && promised !== null && plan.target !== promised
+    ? `${branch} tracks ${plan.target} now`
+    : null;
 
 // What git prints when the connection drops once a push's pack is on its way, over
 // HTTP and a pipe alike, and `[remote failure]` for a ref the remote never
@@ -206,10 +206,41 @@ const LOST_AFTER_SENDING =
 const gitText = (e: AppError) =>
   e.kind === "git" ? (e.stderr ?? e.message) : "";
 
-/** Whether a push that rejected may have reached the remote anyway: the push itself
- *  timed out (a local read before it gives the same kind with a shorter budget), or
- *  its connection dropped after sending. */
+// Git prints `To <address>` over each push address's result, `! [` for a refusal,
+// and `Everything up-to-date` for an address that holds the commit already, and it
+// goes on after a refusal (measured on git 2.51.1). A hook can print a line like
+// either, so the arrow only drops most of them.
+function addressAnswers(e: unknown): { taken: boolean; refused: number } {
+  const text = isAppError(e) ? gitText(e) : "";
+  const results = Array.from(
+    text.matchAll(/^To .+\r?\n(.+) -> /gm),
+    (m) => m[1],
+  );
+  return {
+    taken:
+      results.some((r) => !r.includes("! [")) ||
+      /^Everything up-to-date\r?$/m.test(text),
+    refused: results.filter(
+      (r) => r.includes("! [") && !r.includes("! [remote failure]"),
+    ).length,
+  };
+}
+
+/** Whether a push that rejected may have landed anyway: the push itself timed out (a
+ *  local read before it gives the same kind with a shorter budget), its connection
+ *  dropped after sending, or one push address has the commit. */
 export const pushMayHaveLanded = (e: unknown): boolean =>
   isAppError(e) &&
   ((e.kind === "timeout" && e.message === GIT_PUSH_TIMEOUT_MESSAGE) ||
-    LOST_AFTER_SENDING.test(gitText(e)));
+    LOST_AFTER_SENDING.test(gitText(e)) ||
+    addressAnswers(e).taken);
+
+/** The report's line when several push addresses answered; null for one, whose own
+ *  answer says more. */
+export function pushAddressesLine(e: unknown): string | null {
+  const { taken, refused } = addressAnswers(e);
+  if (taken && refused > 0) return "Not every push address took it.";
+  return refused > 1 && !pushMayHaveLanded(e)
+    ? "No push address took it."
+    : null;
+}

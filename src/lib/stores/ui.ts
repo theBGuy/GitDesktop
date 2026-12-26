@@ -19,7 +19,7 @@ import {
   sameSidebarTabs,
   shownSidebarTabs,
 } from "@/lib/sidebar-tabs";
-import { retargetAmendPin } from "@/lib/stores/draft-pin";
+import { draftKeyBranch, retargetAmendPin } from "@/lib/stores/draft-pin";
 import {
   type AnchorReader,
   armAnchorReader,
@@ -574,9 +574,20 @@ interface PendingCommit {
 }
 let lastPendingCommit = 0;
 
-/** An older draft (a failed commit's, or a renamed branch's) together with what was
- *  written in its place since: the older message leads and the newer text goes under
- *  it, so neither is lost. The amend target stays the older draft's. */
+/** The commit fields as shown, in a draft's form. */
+const liveDraft = (s: UiState): CommitDraft => ({
+  title: s.commitTitle,
+  body: s.commitBody,
+  coAuthors: s.commitCoAuthors,
+  aiGenerated: s.commitAiGenerated,
+  amendingHash: s.amendingHash,
+  amendingBranch: s.amendingBranch,
+  skipHooks: s.commitSkipHooks,
+});
+
+/** An older draft (a failed commit's, a renamed branch's or a saved one) together with
+ *  what was written since: the older message leads and the newer text goes under it, so
+ *  neither is lost. The amend target stays the older draft's. */
 function mergeFailedDraft(
   failed: CommitDraft,
   newer: CommitDraft,
@@ -1218,7 +1229,8 @@ export interface UiState {
     body: string,
   ) => void;
   /** Point the live commit fields at `key`'s saved draft (load on repo/branch
-   *  switch). The previous draft is already mirrored in `commitDrafts`. */
+   *  switch). Text written before any branch of that repository was loaded goes with
+   *  them, below a saved message. */
   loadCommitDraft: (key: string) => void;
   /** Records in {@link UiState.draftsMetByRename} what `key` holds. The first record
    *  stands until the rename settles, so coming back to the branch can't pass typed text
@@ -2822,17 +2834,7 @@ export const useUiStore = create<UiState>()((set, get) => {
         // Read from the draft's own slot, since another branch may own the live
         // fields; a draft with no key has no slot and lives only in them.
         const newer: CommitDraft | undefined =
-          target !== null
-            ? s.commitDrafts[target]
-            : {
-                title: s.commitTitle,
-                body: s.commitBody,
-                coAuthors: s.commitCoAuthors,
-                aiGenerated: s.commitAiGenerated,
-                amendingHash: s.amendingHash,
-                amendingBranch: s.amendingBranch,
-                skipHooks: s.commitSkipHooks,
-              };
+          target !== null ? s.commitDrafts[target] : liveDraft(s);
         const restored = newer ? mergeFailedDraft(failed, newer) : failed;
         // Put the message back into the draft it belonged to.
         if (target) {
@@ -2881,12 +2883,25 @@ export const useUiStore = create<UiState>()((set, get) => {
       })),
     loadCommitDraft: (key) =>
       set((s) => {
-        // The outgoing draft is already mirrored in commitDrafts, so just point
-        // the live fields at the requested key's draft (or a blank one).
         if (key === s.activeDraftKey) return {};
-        const d = s.commitDrafts[key] ?? EMPTY_COMMIT_DRAFT;
+        const saved = s.commitDrafts[key];
+        // Only a draft with a key is mirrored in commitDrafts. One written before this
+        // repository's branch was known has none, so it goes along to `key`; an amend's
+        // message doesn't, since it belongs to the commit it rewrites.
+        const live = liveDraft(s);
+        const carries =
+          s.activeDraftKey === null &&
+          s.repoPath !== null &&
+          draftKeyBranch(s.repoPath, key) !== null &&
+          live.amendingHash === null &&
+          !isEmptyDraft(live);
+        const d = ((): CommitDraft => {
+          if (!carries) return saved ?? EMPTY_COMMIT_DRAFT;
+          return saved ? mergeFailedDraft(saved, live) : live;
+        })();
         return {
           activeDraftKey: key,
+          ...(carries ? { commitDrafts: { ...s.commitDrafts, [key]: d } } : {}),
           // A real switch retires the rename record: the generation it was kept
           // for is bound to the key we're leaving. A pending commit outlives the
           // switch, so its key is kept apart, in `pendingCommits`.

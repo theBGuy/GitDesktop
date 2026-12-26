@@ -3,7 +3,14 @@ import {
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import {
@@ -22,12 +29,15 @@ import {
   loadCommitOptions,
   saveCommitOption,
 } from "@/lib/commit-options/store";
+import { gitFetch } from "@/lib/git/api";
+import { branchPushKey } from "@/lib/git/queries/push-writes";
 import { defaultBindingOf } from "@/lib/hotkeys/default-binding";
 import { dispatchShortcut } from "@/lib/hotkeys/dispatch-shortcut";
 import { getAvailableSnapshot } from "@/lib/hotkeys/handler-registry";
 import { ACTIONS } from "@/lib/hotkeys/registry";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useMutation } from "@/lib/started-mutation";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
@@ -94,6 +104,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
     branch: { name: "main", oid: "1111111", ...h.head },
     entries: [],
   }),
+  gitFetch: () => new Promise(() => undefined),
   gitRemotes: h.remotes,
   gitBranches: h.branches,
 }));
@@ -409,6 +420,23 @@ describe("the options on a commit", () => {
     expect(screen.queryByText("Skipping hooks")).toBeNull();
   });
 
+  it("keeps a co-author beside the trailers a message ends in", async () => {
+    const user = userEvent.setup();
+    await mount();
+    await settled();
+    typeTitle();
+    act(() => {
+      ui().setCommitBody("Why\n\nSigned-off-by: Pat <pat@example.com>\n");
+      ui().setCommitCoAuthors([{ name: "Kim", email: "kim@example.com" }]);
+    });
+    await user.click(commitButton());
+    expect(h.commit).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        body: "Why\n\nSigned-off-by: Pat <pat@example.com>\nCo-authored-by: Kim <kim@example.com>",
+      }),
+    );
+  });
+
   it("a commit running in one repository doesn't hold another's", async () => {
     const run = holdCommit();
     const user = userEvent.setup();
@@ -692,6 +720,31 @@ describe("a push that can't follow the next commit", () => {
   });
 });
 
+it("a running push, which the next commit's waits for, is no reason", async () => {
+  disk.pushAfterCommit = true;
+  const user = userEvent.setup();
+  await mount();
+  await screen.findByText("Then push to origin/main");
+  const { result } = renderHook(
+    () =>
+      useMutation({
+        mutationKey: branchPushKey(REPO, `${REPO}/.git`),
+        mutationFn: (_vars: object) => gitFetch(REPO),
+      }),
+    {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    },
+  );
+  act(() => void result.current.mutateAsync({ setUpstream: false }));
+  await waitFor(() => expect(result.current.isPending).toBe(true));
+  expect(screen.getByText("Then push to origin/main")).toBeInTheDocument();
+  await user.click(caret());
+  await screen.findByRole("menu");
+  expect(item(PUSH)).toHaveAttribute("aria-checked", "true");
+});
+
 describe("the palette's toggles", () => {
   it("are listed by their labels with no default key", () => {
     const rows = ACTIONS.filter((a) => a.id.startsWith("toggle-commit-"));
@@ -766,6 +819,51 @@ describe("the palette's toggles", () => {
     await toggle();
     await said(
       "Push after commit is on for demo (this branch isn't published)",
+    );
+  });
+
+  it.each<[string, () => void, () => void, string]>([
+    [
+      "names no hold that will pass",
+      () => onlineManager.setOnline(false),
+      () => undefined,
+      "",
+    ],
+    [
+      "names an amend begun while it saved",
+      () => undefined,
+      () => useUiStore.setState({ amendingHash: "1111111" }),
+      " (not for an amend)",
+    ],
+    [
+      "names no amend that ended while it saved",
+      () => useUiStore.setState({ amendingHash: "1111111" }),
+      () => useUiStore.setState({ amendingHash: null }),
+      "",
+    ],
+    [
+      "names no amend of the repository switched to meanwhile",
+      () => undefined,
+      () => useUiStore.setState({ repoPath: OTHER, amendingHash: "1111111" }),
+      "",
+    ],
+  ])("push after commit %s", async (_name, before, during, why) => {
+    let saved: () => void = () => undefined;
+    vi.mocked(saveCommitOption).mockReturnValueOnce(
+      new Promise((resolve) => {
+        saved = resolve;
+      }),
+    );
+    await mount();
+    await settled();
+    act(before);
+    await act(async () => void dispatchShortcut("toggle-push-after-commit"));
+    act(during);
+    await act(async () => saved());
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenLastCalledWith(
+        `Push after commit is on for demo${why}`,
+      ),
     );
   });
 

@@ -81,8 +81,8 @@ interface Unsettled {
   writes: SaveCommitOptionVars[];
 }
 
-// Module-level, not per hook: the box, the dialog and the palette each hold their
-// own mutation over the same record.
+// Module-level, not per hook: the box and the dialog (whose control the palette
+// uses) each hold their own mutation over the same record.
 const unsettled = new Map<string, Unsettled>();
 
 /** The window-focus sweep's re-read: another window may have saved an option. The

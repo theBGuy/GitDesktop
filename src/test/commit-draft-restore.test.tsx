@@ -615,6 +615,7 @@ describe("restoreCommitDraft", () => {
       expect(live()).toEqual({ ...FAILED, ...under });
       expect(store().commitDrafts[RENAMED]).toEqual(live());
 
+      store().clearCommitDraft();
       useUiStore.setState({ commitDrafts: {}, activeDraftKey: null });
       const settleAlone = meetGone(undefined, gone);
       edit();
