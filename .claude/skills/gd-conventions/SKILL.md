@@ -246,6 +246,10 @@ Component-layer mechanics (set by the spike; extend, don't re-derive):
   show under `--silent=false`, added to a scoped run
   (`pnpm exec vitest related --run <files> --silent=false`) or passed through
   the wrapper (`node scripts/full-suite.mjs vitest --silent=false`).
+- A negative control that swaps source in memory (a Vite plugin's `load` or
+  `transform`) runs with `test.fsModuleCache: false` in its own config: the
+  on-disk cache keys on plugin names, not their code, so with it on a control can
+  silently rerun the previous one's code. Print how many files the swap hit.
 
 ## Frontend conventions
 
