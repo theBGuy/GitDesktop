@@ -20,12 +20,15 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import { CommitDialog } from "@/features/commit/CommitDialog";
 import { useCommitSubmit } from "@/features/commit/useCommitSubmit";
 import { TabPanel } from "@/features/repository/TabPanel";
+import { useSaveCommitOption } from "@/lib/commit-options/queries";
 import {
+  type CommitOptionName,
   type CommitOptions,
   loadCommitOptions,
   saveCommitOption,
@@ -39,6 +42,7 @@ import {
 } from "@/lib/git/api";
 import { publishRepoKey, repoKeys, useUndoCommit } from "@/lib/git/queries";
 import { BRANCH_PUSH_KEY, branchPushKey } from "@/lib/git/queries/push-writes";
+import { repoIdentityQueryOptions } from "@/lib/git/repo-identity-query";
 import type { Branch, BranchHead } from "@/lib/git/types";
 import { useMutation } from "@/lib/started-mutation";
 import { useErrorDialog } from "@/lib/stores/error-dialog";
@@ -232,10 +236,14 @@ async function press({ result }: View) {
   expect(h.commit).toHaveBeenCalledTimes(1);
   return {
     /** HEAD as the commit left it, unless the case moves it elsewhere. */
-    land: (over: Partial<BranchHead> = {}, hash = LANDED) =>
+    land: (
+      over: Partial<BranchHead> = {},
+      hash = LANDED,
+      unconfirmed = false,
+    ) =>
       act(async () => {
         head = headOn({ ...head, oid: hash, ahead: 1, ...over });
-        resolve({ hash, raced: null });
+        resolve({ hash, unconfirmed, raced: null });
         await done;
         // The continuation is unawaited by design; give it its reads.
         for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r));
@@ -262,6 +270,36 @@ const settling = (fn: () => void) =>
     fn();
     for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r));
   });
+
+/** Holds every status read made once the next commit is reported, since the commit's
+ *  own end waits for one; the returned answer lets them go, with HEAD as it is then. */
+function holdStatus() {
+  const status = vi.mocked(gitStatus).getMockImplementation();
+  const held: (() => void)[] = [];
+  vi.mocked(gitStatus).mockImplementation((repo) =>
+    events.at(-1)?.startsWith("success: Committed")
+      ? new Promise((resolve) => {
+          held.push(() => resolve(status?.(repo) as never));
+        })
+      : (status?.(repo) as never),
+  );
+  return () =>
+    settling(() => {
+      if (status) vi.mocked(gitStatus).mockImplementation(status);
+      for (const go of held) go();
+    });
+}
+
+/** Holds the next read of the saved options, which answers with what is saved then. */
+function holdOptions() {
+  let answer: () => void = () => undefined;
+  vi.mocked(loadCommitOptions).mockReturnValueOnce(
+    new Promise((resolve) => {
+      answer = () => resolve({ ...disk });
+    }),
+  );
+  return () => settling(() => answer());
+}
 
 /** Leaves a write filed under `key` running until the returned finish is called.
  *  What it calls is no matter: the holds read its key and variables. */
@@ -469,7 +507,7 @@ describe("a commit that lands after a visit to another repository", () => {
     await settle();
     head = headOn({ oid: LANDED, ahead: 1 });
     await act(async () => {
-      resolve({ hash: LANDED, raced: null });
+      resolve({ hash: LANDED, unconfirmed: false, raced: null });
       await done;
     });
     await settle();
@@ -512,7 +550,9 @@ describe("a commit that lands after a visit to another repository", () => {
     expect(h.commit).toHaveBeenCalledTimes(1);
     return async () => {
       head = headOn({ oid: LANDED, ahead: 1 });
-      await act(async () => resolve({ hash: LANDED, raced: null }));
+      await act(async () =>
+        resolve({ hash: LANDED, unconfirmed: false, raced: null }),
+      );
       await settle();
     };
   }
@@ -681,6 +721,213 @@ describe("a commit that no push follows, silently", () => {
   });
 });
 
+describe("the option turned off while the push's reads run", () => {
+  const PUSHED = "success: Pushed main to origin/main";
+
+  it("and saved while git's status is read: no push, no word", async () => {
+    const run = await press(await mount());
+    const answer = holdStatus();
+    await run.land();
+    disk.pushAfterCommit = false;
+    await answer();
+    expect(events).toEqual(COMMITTED);
+    expect(h.push).not.toHaveBeenCalled();
+  });
+
+  /** A commit whose push waits for its read of the saved options, and a toggle in
+   *  `repo` whose saves settle at `finish`. `early` is asked for while the commit
+   *  still runs, so ahead of that read. */
+  async function readingWithToggle(repo: string, early?: boolean) {
+    const finishes: (() => void)[] = [];
+    vi.mocked(saveCommitOption).mockImplementation(
+      (_repo, name, value) =>
+        new Promise((resolve) => {
+          finishes.push(() => {
+            disk = { ...disk, [name]: value };
+            resolve();
+          });
+        }),
+    );
+    const save = renderHook(() => useSaveCommitOption(repo), { wrapper });
+    const toggle = (
+      value: boolean,
+      name: CommitOptionName = "pushAfterCommit",
+    ) =>
+      settling(() => {
+        void save.result.current.mutateAsync({ repo, name, value });
+      });
+    const view = await mount();
+    const run = await press(view);
+    if (early !== undefined) await toggle(early);
+    const answer = holdOptions();
+    await run.land();
+    expect(events).toEqual(COMMITTED);
+    const finish = () =>
+      settling(() => {
+        for (const go of finishes.splice(0)) go();
+      });
+    // The ledger of unsettled saves is module-level, so a failed case leaves none.
+    onTestFinished(finish);
+    return { view, answer, toggle, finish };
+  }
+
+  it.each([
+    ["here", REPO],
+    ["in a linked worktree", SIBLING],
+  ])("and still being saved, %s: no push, no word", async (_name, repo) => {
+    const { answer, toggle, finish } = await readingWithToggle(repo);
+    await toggle(false);
+    await answer();
+    await finish();
+    expect(events).toEqual(COMMITTED);
+    expect(h.push).not.toHaveBeenCalled();
+  });
+
+  it("and still being saved in a linked worktree, its own identity gone from the cache: no push, no word", async () => {
+    const { view, answer, toggle } = await readingWithToggle(SIBLING);
+    const { queryKey } = repoIdentityQueryOptions(REPO);
+    view.unmount();
+    client.removeQueries({ queryKey });
+    await toggle(false);
+    expect(client.getQueryData(queryKey)).toBeUndefined();
+    await answer();
+    expect(events).toEqual(COMMITTED);
+    expect(h.push).not.toHaveBeenCalled();
+  });
+
+  it("and on again: the push goes out", async () => {
+    const { answer, toggle, finish } = await readingWithToggle(REPO);
+    await toggle(false);
+    await toggle(true);
+    await answer();
+    expect(events).toEqual([...COMMITTED, "push", PUSHED]);
+    await finish();
+    expect(h.push).toHaveBeenCalledTimes(1);
+  });
+
+  it("before the option is read, and on again since: the push goes out", async () => {
+    const { answer, toggle, finish } = await readingWithToggle(REPO, false);
+    await finish();
+    expect(disk.pushAfterCommit).toBe(false);
+    await toggle(true);
+    await answer();
+    expect(events).toEqual([...COMMITTED, "push", PUSHED]);
+    await finish();
+  });
+
+  it("while a sign-off is being saved, which says nothing of it: no push", async () => {
+    const { answer, toggle } = await readingWithToggle(REPO);
+    await toggle(true, "signoff");
+    disk.pushAfterCommit = false;
+    await answer();
+    expect(events).toEqual(COMMITTED);
+    expect(h.push).not.toHaveBeenCalled();
+  });
+
+  it("and on again by another window, which this one hasn't read: the push goes out", async () => {
+    const run = await press(await mount());
+    const answer = holdOptions();
+    await run.land();
+    act(() => {
+      client.setQueryData(["commit-options", `${REPO}/.git`], {
+        ...disk,
+        pushAfterCommit: false,
+      });
+    });
+    await answer();
+    expect(events).toEqual([...COMMITTED, "push", PUSHED]);
+  });
+});
+
+describe("a commit that can't be proven the one made here", () => {
+  const WARNING = `warning: ${skipped("couldn't confirm it's the commit you made")}`;
+
+  it("isn't pushed, and says so", async () => {
+    const run = await press(await mount());
+    await run.land({}, LANDED, true);
+    expect(events).toEqual([...COMMITTED, WARNING]);
+    expect(h.push).not.toHaveBeenCalled();
+  });
+
+  it("says nothing once the option is off", async () => {
+    const run = await press(await mount());
+    disk.pushAfterCommit = false;
+    await run.land({}, LANDED, true);
+    expect(events).toEqual(COMMITTED);
+  });
+
+  it("doesn't keep the next commit from being pushed", async () => {
+    const view = await mount();
+    await (await press(view)).land({}, LANDED, true);
+    await (await pressAgain(view)).land({}, LATER);
+    expect(events).toEqual([
+      ...COMMITTED,
+      WARNING,
+      "closed",
+      "success: Committed 2222222",
+      "push",
+      "success: Pushed main to origin/main",
+    ]);
+    expect(pushVars()).toMatchObject([{ expectedHead: LATER }]);
+  });
+
+  describe("whose next commit moved the branch and hasn't returned", () => {
+    async function nextUnderWay() {
+      const view = await mount();
+      const run = await press(view);
+      const answer = holdStatus();
+      await run.land({}, LANDED, true);
+      const next = await pressAgain(view);
+      head = headOn({ oid: LATER, ahead: 2 });
+      await answer();
+      expect(events).toEqual(COMMITTED);
+      return next;
+    }
+
+    it("leaves the word to that one once it lands", async () => {
+      const next = await nextUnderWay();
+      await next.land({}, LATER);
+      expect(events).toEqual([
+        ...COMMITTED,
+        "closed",
+        "success: Committed 2222222",
+        "push",
+        "success: Pushed main to origin/main",
+      ]);
+    });
+
+    it.each([
+      ["still moved", LATER],
+      ["taken back", LANDED],
+    ])(
+      "says so once when that one fails, the branch %s",
+      async (_name, oid) => {
+        const next = await nextUnderWay();
+        head = headOn({ oid, ahead: 1 });
+        await next.fail();
+        expect(events).toEqual([...COMMITTED, "error: no", WARNING]);
+        expect(h.push).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it("leaves the word to a commit that lands during its reads", async () => {
+    const view = await mount();
+    const run = await press(view);
+    const answer = holdOptions();
+    await run.land({}, LANDED, true);
+    await (await pressAgain(view)).land({}, LATER);
+    await answer();
+    expect(events).toEqual([
+      ...COMMITTED,
+      "closed",
+      "success: Committed 2222222",
+      "push",
+      "success: Pushed main to origin/main",
+    ]);
+  });
+});
+
 describe("a push that was promised and didn't start", () => {
   const stopped: [string, () => void, Partial<BranchHead>, string][] = [
     [
@@ -808,13 +1055,8 @@ describe("a push that was promised and didn't start", () => {
   ])(
     "a push parked %s while this one's reads ran",
     async (_name, repo, branch) => {
-      let answer: () => void = () => undefined;
       const run = await press(await mount());
-      vi.mocked(loadCommitOptions).mockReturnValueOnce(
-        new Promise((resolve) => {
-          answer = () => resolve({ ...disk });
-        }),
-      );
+      const answer = holdOptions();
       await run.land();
       expect(events).toEqual(COMMITTED);
       runElsewhere(branchPushKey(repo, `${REPO}/.git`), {
@@ -827,7 +1069,7 @@ describe("a push that was promised and didn't start", () => {
         .getMutationCache()
         .findAll({ mutationKey: BRANCH_PUSH_KEY, status: "pending" });
       parked.state = { ...parked.state, isPaused: true };
-      await settling(answer);
+      await answer();
       expect(events).toEqual([
         ...COMMITTED,
         `info: ${skipped("another push is running")}`,
@@ -946,23 +1188,13 @@ describe("a commit that lands while a push runs", () => {
     }
 
     async function stoppedByRead() {
-      let answer: () => void = () => undefined;
-      const status = vi.mocked(gitStatus).getMockImplementation();
       const view = await mount();
       const run = await press(view);
-      // The attempt reads the options, then the status: that one status read waits.
-      vi.mocked(loadCommitOptions).mockImplementationOnce(async () => {
-        vi.mocked(gitStatus).mockReturnValueOnce(
-          new Promise((resolve) => {
-            answer = () => resolve(status?.(REPO) as never);
-          }),
-        );
-        return { ...disk };
-      });
+      const answer = holdStatus();
       await run.land();
       const second = await pressAgain(view);
       head = headOn({ oid: LATER, ahead: 2 });
-      await settling(answer);
+      await answer();
       return { second, sent: [] };
     }
 
@@ -1146,16 +1378,6 @@ describe("a commit that lands while a push runs", () => {
   });
 
   describe("whose own reads another push started under", () => {
-    /** Holds the attempt's next options read; the returned answer lets it go. */
-    const holdReads = () => {
-      let answer: () => void = () => undefined;
-      vi.mocked(loadCommitOptions).mockReturnValueOnce(
-        new Promise((resolve) => {
-          answer = () => resolve({ ...disk });
-        }),
-      );
-      return () => settling(() => answer());
-    };
     const startPush = (repo: string, branch: string) =>
       runElsewhere(branchPushKey(repo, `${REPO}/.git`), {
         setUpstream: false,
@@ -1167,7 +1389,7 @@ describe("a commit that lands while a push runs", () => {
       ["another worktree's of the branch", SIBLING, "main"],
     ])("waits for it, then goes out: %s", async (_name, repo, branch) => {
       const run = await press(await mount());
-      const read = holdReads();
+      const read = holdOptions();
       await run.land();
       const finish = startPush(repo, branch);
       await read();
@@ -1178,11 +1400,11 @@ describe("a commit that lands while a push runs", () => {
 
     it("waits as often as one starts, reading again each time", async () => {
       const run = await press(await mount());
-      const read = holdReads();
+      const read = holdOptions();
       await run.land();
       const finish = startPush(REPO, "other");
       await read();
-      const readAgain = holdReads();
+      const readAgain = holdOptions();
       await finish();
       const finishNext = startPush(REPO, "third");
       await readAgain();
@@ -1198,7 +1420,7 @@ describe("a commit that lands while a push runs", () => {
 
     it("says at once that the app went offline too", async () => {
       const run = await press(await mount());
-      const read = holdReads();
+      const read = holdOptions();
       await run.land();
       startPush(REPO, "other");
       act(() => onlineManager.setOnline(false));
@@ -1447,10 +1669,60 @@ it("commits a message typed before the repository's branch was read", async () =
   await settling(answer);
   await waitFor(() => expect(view.result.current.canCommit).toBe(true));
   expect(view.result.current.branchName).toBe("main");
-  h.commit.mockResolvedValueOnce({ hash: LANDED, raced: null });
+  h.commit.mockResolvedValueOnce({
+    hash: LANDED,
+    unconfirmed: false,
+    raced: null,
+  });
   await act(() => view.result.current.doCommit());
   expect(h.commit.mock.calls[0]?.[1]).toBe("Early");
   expect(h.commit.mock.calls[0]?.[6]).toMatchObject({ noVerify: true });
+});
+
+describe("a flag set on a HEAD the repository was opened detached on", () => {
+  const surface = () => renderHook(() => useCommitSubmit(REPO), { wrapper });
+  const switchToMain = async () => {
+    head = headOn();
+    await act(() =>
+      client.invalidateQueries({ queryKey: repoKeys.status(REPO) }),
+    );
+    await waitFor(() => expect(ui().activeDraftKey).not.toBeNull());
+  };
+
+  beforeEach(() => {
+    head = headOn({ name: null, detached: true });
+  });
+
+  it.each([
+    ["one surface", 1],
+    ["both surfaces", 2],
+  ])(
+    "stays off the branch switched to, its text kept: %s",
+    async (_n, count) => {
+      const views = Array.from({ length: count }, surface);
+      await waitFor(() => expect(views[0].result.current.stagedCount).toBe(1));
+      act(() => {
+        ui().setCommitTitle("Written there");
+        ui().setCommitSkipHooks(true);
+      });
+      await switchToMain();
+      expect(ui().commitTitle).toBe("Written there");
+      expect(ui().commitSkipHooks).toBe(false);
+    },
+  );
+
+  it("stays off it when another surface shows the branch", async () => {
+    const box = surface();
+    await waitFor(() => expect(box.result.current.stagedCount).toBe(1));
+    act(() => ui().setCommitSkipHooks(true));
+    box.unmount();
+    client.clear();
+    head = headOn();
+    surface();
+    await waitFor(() => expect(ui().activeDraftKey).not.toBeNull());
+    expect(ui().commitSkipHooks).toBe(false);
+    expect(ui().commitDrafts).toEqual({});
+  });
 });
 
 describe("a push that fails", () => {

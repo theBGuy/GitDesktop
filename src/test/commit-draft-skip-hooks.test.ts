@@ -157,6 +157,64 @@ describe("text written before the repository's branch is known", () => {
     expect(ui().commitDrafts[MAIN]).toMatchObject(merged);
   });
 
+  describe("on a HEAD confirmed detached", () => {
+    const saved = (skipHooks: boolean) => ({
+      [MAIN]: { ...draft(skipHooks), title: "Saved", body: "Why" },
+    });
+
+    it.each([
+      ["off", false],
+      ["on", true],
+    ])(
+      "keeps its text, while the flag stays as the branch's draft had it: %s",
+      (_name, flag) => {
+        useUiStore.setState({ commitDrafts: saved(flag) });
+        write();
+        ui().noteDetachedHead(REPO);
+        ui().loadCommitDraft(MAIN);
+        const merged = {
+          title: "Saved",
+          body: "Why\n\nEarly\n\nTyped while it loaded",
+          coAuthors: [KIM],
+          skipHooks: flag,
+        };
+        expect(shown()).toEqual(merged);
+        expect(ui().commitDrafts[MAIN]).toMatchObject(merged);
+      },
+    );
+
+    it("carries nothing when only the flag was set", () => {
+      const drafts = saved(false);
+      useUiStore.setState({ commitDrafts: drafts });
+      ui().noteDetachedHead(REPO);
+      ui().setCommitSkipHooks(true);
+      ui().loadCommitDraft(MAIN);
+      expect(shown()).toMatchObject({ title: "Saved", skipHooks: false });
+      expect(ui().commitDrafts).toBe(drafts);
+    });
+
+    it("counts for that repository's opening alone", () => {
+      ui().noteDetachedHead(REPO);
+      ui().openRepo({ root: OTHER, name: "other" });
+      // A late answer for the repository that was left.
+      ui().noteDetachedHead(REPO);
+      ui().setCommitSkipHooks(true);
+      ui().loadCommitDraft(commitDraftKey(OTHER, "main"));
+      expect(ui().commitSkipHooks).toBe(true);
+    });
+
+    it("changes nothing for a HEAD that detaches from a branch", () => {
+      ui().loadCommitDraft(FEAT);
+      ui().setCommitSkipHooks(true);
+      ui().noteDetachedHead(REPO);
+      expect(ui().draftOnDetachedHead).toBe(false);
+      ui().loadCommitDraft(MAIN);
+      expect(ui().commitSkipHooks).toBe(false);
+      ui().loadCommitDraft(FEAT);
+      expect(ui().commitSkipHooks).toBe(true);
+    });
+  });
+
   it("goes under a saved amend's message, which keeps its title and target", () => {
     const amend = {
       ...draft(false),

@@ -13,6 +13,8 @@ const h = vi.hoisted(() => ({
   onReload: null as (() => void) | null,
   failSave: false,
   failReload: false,
+  /** What a reload finds on disk. */
+  file: "read" as "read" | "missing" | "empty",
   identity: vi.fn<(repo: string) => Promise<string>>(),
 }));
 
@@ -22,6 +24,7 @@ vi.mock("@/lib/plugin-store", () => {
     set: async (key: string, value: unknown) => {
       h.data.set(key, structuredClone(value));
     },
+    delete: async (key: string) => h.data.delete(key),
     save: async () => {
       if (h.failSave) throw new Error("disk full");
     },
@@ -33,6 +36,7 @@ vi.mock("@/lib/plugin-store", () => {
       const external = h.onReload;
       h.onReload = null;
       external?.();
+      return h.file;
     },
   };
 });
@@ -66,6 +70,7 @@ beforeEach(() => {
   h.onReload = null;
   h.failSave = false;
   h.failReload = false;
+  h.file = "read";
   h.identity.mockReset();
   h.identity.mockImplementation(async (repo) =>
     repo === OTHER ? `${OTHER}/.git` : ID,
@@ -152,6 +157,76 @@ describe("the remembered commit options", () => {
     await expect(loadCommitOptions(MAIN)).rejects.toThrow();
     await expect(saveCommitOption(MAIN, "signoff", true)).rejects.toThrow();
     expect(h.data.size).toBe(0);
+  });
+
+  it("reads both off once the settings file was deleted, and saves over that alone", async () => {
+    const theirs = { signoff: true, pushAfterCommit: false };
+    h.data.set(ID, { signoff: true, pushAfterCommit: true });
+    h.data.set(`${OTHER}/.git`, theirs);
+    h.file = "missing";
+    await expect(loadCommitOptions(MAIN)).resolves.toEqual({
+      signoff: false,
+      pushAfterCommit: false,
+    });
+    await saveCommitOption(MAIN, "signoff", true);
+    expect(h.data.get(ID)).toEqual({ signoff: true, pushAfterCommit: false });
+    expect(h.data.get(`${OTHER}/.git`)).toEqual(theirs);
+  });
+
+  it("keeps what memory holds over an emptied file", async () => {
+    h.data.set(ID, { signoff: true, pushAfterCommit: true });
+    h.file = "empty";
+    await expect(loadCommitOptions(MAIN)).resolves.toEqual({
+      signoff: true,
+      pushAfterCommit: true,
+    });
+    await saveCommitOption(MAIN, "signoff", false);
+    expect(h.data.get(ID)).toEqual({ signoff: false, pushAfterCommit: true });
+  });
+
+  describe("a record filed under the folder's path", () => {
+    const both = { signoff: true, pushAfterCommit: true };
+
+    it("is read, and stays there until a save moves it", async () => {
+      h.data.set(MAIN, both);
+      await expect(loadCommitOptions(MAIN)).resolves.toEqual(both);
+      await expect(loadCommitOptions(MAIN)).resolves.toEqual(both);
+      expect([...h.data]).toEqual([[MAIN, both]]);
+      await saveCommitOption(MAIN, "signoff", false);
+      expect([...h.data]).toEqual([
+        [ID, { signoff: false, pushAfterCommit: true }],
+      ]);
+    });
+
+    it("gives way to the identity's own", async () => {
+      const own = { signoff: false, pushAfterCommit: true };
+      h.data.set(MAIN, both);
+      h.data.set(ID, own);
+      await expect(loadCommitOptions(MAIN)).resolves.toEqual(own);
+      await saveCommitOption(MAIN, "pushAfterCommit", false);
+      expect([...h.data]).toEqual([
+        [ID, { signoff: false, pushAfterCommit: false }],
+      ]);
+    });
+
+    it("stays there when the save fails", async () => {
+      h.data.set(MAIN, both);
+      h.failSave = true;
+      await expect(saveCommitOption(MAIN, "signoff", false)).rejects.toThrow(
+        "disk full",
+      );
+      expect([...h.data]).toEqual([[MAIN, both]]);
+      await expect(loadCommitOptions(MAIN)).resolves.toEqual(both);
+    });
+
+    it("is read each time a relocation files one", async () => {
+      h.data.set(MAIN, both);
+      await saveCommitOption(MAIN, "signoff", false);
+      const again = { signoff: true, pushAfterCommit: false };
+      h.data.clear();
+      h.data.set(MAIN, again);
+      await expect(loadCommitOptions(MAIN)).resolves.toEqual(again);
+    });
   });
 
   it("reads each field by itself, on only for a stored true", () => {

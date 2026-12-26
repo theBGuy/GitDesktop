@@ -863,7 +863,7 @@ describe("a commit that fails after the user typed on", () => {
     const success = vi.spyOn(toast, "success");
     const { land } = await startCommit();
     if (where === "away") goToB();
-    await land({ hash: "2222222", raced: null });
+    await land({ hash: "2222222", unconfirmed: false, raced: null });
     expect(success.mock.calls).toEqual([[line]]);
     success.mockRestore();
   });
@@ -879,6 +879,7 @@ describe("a commit that fails after the user typed on", () => {
       if (where === "away") goToB();
       await land({
         hash: "2222222",
+        unconfirmed: false,
         raced: { branch: "other", detached: false, rewrote: null },
       });
       expect(warning.mock.calls).toEqual([
@@ -945,7 +946,11 @@ describe("the hold while a commit runs", () => {
       () =>
         new Promise((resolve) => {
           landings.push(() =>
-            resolve({ hash: "2222222", raced: null } as unknown as Landed),
+            resolve({
+              hash: "2222222",
+              unconfirmed: false,
+              raced: null,
+            } as unknown as Landed),
           );
         }),
     );
@@ -1061,7 +1066,8 @@ describe("the dialog a commit was pressed in", () => {
     vi.mocked(gitCommit).mockImplementation(
       () =>
         new Promise((resolve, reject) => {
-          land = () => resolve({ hash: "2222222", raced: null });
+          land = () =>
+            resolve({ hash: "2222222", unconfirmed: false, raced: null });
           fail = reject;
         }),
     );

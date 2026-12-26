@@ -1066,9 +1066,9 @@ Write a **summary** (there's a 72-character budget indicator) and an optional
   skips those two hooks and still runs any others. The option turns itself off when the
   commit lands; if the commit fails, it stays on with your message.
 - **Add Signed-off-by** adds a \`Signed-off-by:\` line, with the name and email Git
-  commits as, to every commit you make here, amends included. A message that already has
-  your line doesn't get a second one. It's off until you turn it on, and remembered per
-  repository.
+  commits as, to every commit you make here, amends included. A message that already
+  ends with your line, alone or among other trailers, doesn't get a second one. It's off
+  until you turn it on, and remembered per repository.
 - **Push after commit** pushes the branch to the remote branch it tracks as soon as the
   commit lands. It's also off at first and remembered per repository. It only updates a
   branch that's already on the remote: it never publishes one and never force pushes. It

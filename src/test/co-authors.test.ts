@@ -30,6 +30,12 @@ describe("co-author trailers", () => {
     ["a bare link", "Why\n\nhttps://example.com/1"],
     ["an indented block", "Why\n\n  code: 1"],
     ["a name with a space", "Why\n\nBREAKING CHANGE: gone"],
+    // Text to git once core.commentChar names another character.
+    ["a # line among trailers", "Reviewed-by: A <a@x.y>\n# note"],
+    [
+      "a # line that breaks a sign-off's three to one",
+      "One\nTwo\nThree\n# note\nSigned-off-by: A <a@x>",
+    ],
   ])("start their own paragraph after %s", (_name, body) => {
     expect(withCoAuthorTrailers(body, [KIM])).toBe(`${body}\n\n${TRAILER}`);
   });
@@ -54,6 +60,7 @@ describe("co-author trailers", () => {
       "1\n2\n3\n4\n5\n6\nReviewed-by: B\nSigned-off-by: A <a@x>",
     ],
     ["a link beside a trailer", "https://example.com/1\nReviewed-by: A"],
+    ["a sign-off beside a # line", "Signed-off-by: A <a@x>\n# note"],
   ])("join %s", (_name, body) => {
     expect(withCoAuthorTrailers(body, [KIM])).toBe(`${body}\n${TRAILER}`);
   });

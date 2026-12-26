@@ -23,8 +23,9 @@ const GIT_WRITTEN = /^(?:Signed-off-by: |\(cherry picked from commit )/;
 const LINK = /^[A-Za-z0-9-]+:\/\//;
 
 /** Whether git reads the last paragraph of `text` as trailers, by the rule in its
- *  `find_trailer_block_start` (trailer.c, v2.51.1). One of links alone passes that too,
- *  but has no trailer to keep, so it doesn't count here. */
+ *  `find_trailer_block_start` (trailer.c, v2.51.1). Two differences: links alone have no
+ *  trailer to keep, so they don't count, and a `#` line counts as text, since a setting
+ *  decides which lines git skips as comments. */
 function endsInTrailers(text: string): boolean {
   const lines = text.split("\n");
   const start = lines.findLastIndex((line) => /^[ \t\r]*$/.test(line)) + 1;
@@ -34,9 +35,7 @@ function endsInTrailers(text: string): boolean {
   let linksOnly = true;
   let continues = false;
   for (const line of lines.slice(start)) {
-    if (line.startsWith("#")) {
-      continues = false;
-    } else if (/^[ \t\r]/.test(line)) {
+    if (/^[ \t\r]/.test(line)) {
       if (!continues) others++;
     } else {
       const own = GIT_WRITTEN.test(line);

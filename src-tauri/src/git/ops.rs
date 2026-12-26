@@ -22734,7 +22734,7 @@ mod tests {
         let held = std::sync::Arc::new(AtomicBool::new(false));
         let (seen, probed) = (held.clone(), domain.clone());
         let expiry: crate::git::runner::RunExpiryHook = std::sync::Arc::new(move |args| {
-            let id_read = args == crate::git::commit::tip_args(&branch);
+            let id_read = args == crate::git::commit::branch_tip_args(&branch);
             let counts = id_read || args == ["rev-parse", "HEAD"];
             let first = counts && counted.fetch_add(1, Ordering::SeqCst) == 0;
             (first && id_read).then(|| {
@@ -27526,16 +27526,26 @@ mod tests {
 
     /// The runs behind `COMMIT_ARGV`: (file, row, why). A row lists every call of its runner
     /// in its fn, so reads and merges that share the runner hold their places too.
-    const COMMIT_RUNS: [(&str, RunRow, &str); 21] = [
+    const COMMIT_RUNS: [(&str, RunRow, &str); 22] = [
         (
             "commit.rs",
             (
                 "git_commit_core_expecting",
                 "run_git_raw_index_retry",
                 None,
-                &["WORKTREE_OP_TIMEOUT", "WORKTREE_OP_TIMEOUT"],
+                &["WORKTREE_OP_TIMEOUT"],
             ),
             HOOKS,
+        ),
+        (
+            "commit.rs",
+            (
+                "git_commit_core_expecting",
+                "run_git_raw",
+                None,
+                &["DEFAULT_TIMEOUT", "WORKTREE_OP_TIMEOUT"],
+            ),
+            READS,
         ),
         (
             "ops.rs",
@@ -27903,7 +27913,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(moved, [23, 8], "floored and exempt budgets moved");
+        assert_eq!(moved, [23, 9], "floored and exempt budgets moved");
         // A new run beside listed ones, and a listed run gone.
         let anchor =
             "        let commit = run_git_raw(Some(worktree_path), &args, WORKTREE_OP_TIMEOUT)";

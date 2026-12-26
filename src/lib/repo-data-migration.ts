@@ -62,8 +62,8 @@ import { COLD_START, storeName } from "@/lib/test-mode";
 // (each file's section holds the cross-instance store lock, so only same-process
 // peers can interleave between its reload() and save()); and a store that throws
 // mid-migration orphans its old-key data permanently — nothing retries on reopen,
-// and the stores' own legacy folding only re-homes the CURRENT checkout's raw-path
-// key, never the departed `<oldPath>/.git` key.
+// and the stores' own later folds and moves only re-home the CURRENT checkout's
+// raw-path key, never the departed `<oldPath>/.git` key.
 
 /** Load through `storeLoadOptions`: the plugin keeps one instance per file and the
  *  first opener fixes its options, so this load must not arm autosave on a
@@ -322,9 +322,10 @@ export async function migrateRepoData(
 ): Promise<void> {
   try {
     // A fallback (raw-path) new key still proceeds. Stores that fold legacy keys
-    // re-home it onto the true identity later; deleted-branches reads a raw key
-    // beside its identity key and folds it on its next write. last-checkout does
-    // not fold: its record names the old folder, which no reader matches anyway.
+    // re-home it onto the true identity later; deleted-branches and commit-options
+    // read a raw key beside the identity key and move it on their next write.
+    // last-checkout does neither: its record names the old folder, which no reader
+    // matches anyway.
     const newKey = await repoIdentity(newPath);
     // A real memoized identity rides along (the raw-path fallback means none);
     // Rust still prefers a fresh real identity and uses this only when its own

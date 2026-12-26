@@ -293,9 +293,10 @@ pub(super) async fn git_push_core(
     }
 }
 
-/// The push that can only move a branch forward where `remote` still has it: it never
-/// creates one and never drops a commit. `branch`, `remote` and `remote_branch` are
-/// required; force, `set_upstream` and `creates` are refused, never ignored.
+/// The push that can only move a branch forward where `remote` still has it, and only while
+/// that is where the branch's own push goes ([`refuse_moved_destination`]): it never creates
+/// one and never drops a commit. `branch`, `remote` and `remote_branch` are required; force,
+/// `set_upstream` and `creates` are refused, never ignored.
 #[allow(clippy::too_many_arguments)] // the push inputs plus the GUI's pins
 async fn git_push_update_only_core(
     state: &AppState,
@@ -378,6 +379,33 @@ async fn update_only_tips(
         ));
     }
     Ok(UpdateOnly { expected, tip })
+}
+
+/// Refuses an update-only push unless the upstream of `branch` and the place its bare push
+/// lands are both `dest` on `remote` now. Through the status read's own derivation: the app
+/// starts this push on that read's word, so a second one could refuse what it promised.
+async fn refuse_moved_destination(
+    repo_path: &str,
+    branch: &str,
+    remote: &str,
+    dest: &str,
+) -> AppResult<()> {
+    let head = crate::git::status::branch_push_facts(repo_path, branch).await?;
+    let asked = (Some(remote), Some(dest));
+    let upstream = (
+        head.upstream_remote.as_deref(),
+        head.upstream_branch.as_deref(),
+    );
+    let push = (head.push_remote.as_deref(), head.push_branch.as_deref());
+    if upstream == asked && push == asked {
+        return Ok(());
+    }
+    Err(AppError::Git {
+        code: 1,
+        stderr: format!(
+            "Couldn't confirm that {branch} still tracks {remote}/{dest} and pushes to it, so nothing was pushed."
+        ),
+    })
 }
 
 /// Whether the config may have a push recurse into submodules. Of `push.recurseSubmodules`
@@ -662,11 +690,17 @@ pub(super) struct SpawnRecheck<'a> {
 
 /// `Head` re-runs every HEAD read; `Named` is an argv pinned to a branch, remote and
 /// destination, so it re-runs only the branch's publishing refusal (the remote's mirror
-/// flag is read once, early).
+/// flag is read once, early). `UpdateOnly` is such an argv that may also go only where the
+/// branch's own push goes ([`refuse_moved_destination`]).
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RecheckRoute<'a> {
     Head(HeadRoute),
     Named(&'a str),
+    UpdateOnly {
+        branch: &'a str,
+        remote: &'a str,
+        dest: &'a str,
+    },
 }
 
 impl<'a> SpawnRecheck<'a> {
@@ -689,6 +723,14 @@ impl<'a> SpawnRecheck<'a> {
                 }
             }
             RecheckRoute::Named(branch) => refuse_publishing_branch(repo_path, branch).await?,
+            RecheckRoute::UpdateOnly {
+                branch,
+                remote,
+                dest,
+            } => {
+                refuse_publishing_branch(repo_path, branch).await?;
+                Box::pin(refuse_moved_destination(repo_path, branch, remote, dest)).await?;
+            }
         }
         #[cfg(test)]
         let _ = RECHECK_PINS_HOOK.try_with(|hook| hook());
@@ -1093,12 +1135,11 @@ async fn git_push_with_policy(
             };
             let mut args = route.argv(force, lease);
             if update_only {
+                Box::pin(refuse_moved_destination(&repo_path, b, &target, dest)).await?;
                 // The proven commit, never the branch name: a branch rewritten before the
                 // spawn would otherwise go out under a lease that lets it drop commits. Peeled,
                 // since a push takes a branch or tag named like a bare id over the commit
                 // (measured, git 2.51.1; a lease's id and `merge-base` read the commit).
-                let tracks_dest =
-                    remotename == target && matches!(&upstream, Upstream::Branch(up) if up == dest);
                 let tracking = tracking_text
                     .lines()
                     .next()
@@ -1106,7 +1147,7 @@ async fn git_push_with_policy(
                     // A refspec onto `refs/heads/` makes a local branch its own tracking
                     // ref, which proves nothing about the remote.
                     .filter(|full_ref| {
-                        tracks_dest && !full_ref.is_empty() && !full_ref.starts_with("refs/heads/")
+                        !full_ref.is_empty() && !full_ref.starts_with("refs/heads/")
                     });
                 let pinned = pins.and_then(|p| p.head.as_deref());
                 let branch_ref = format!("refs/heads/{b}");
@@ -1119,10 +1160,14 @@ async fn git_push_with_policy(
                     target.clone(),
                     format!("{tip}^{{commit}}:refs/heads/{dest}"),
                 ];
-                // Recursing on demand would create the branch on a submodule's remote.
-                if push_may_recurse(&repo_path).await {
-                    args.insert(1, "--recurse-submodules=check".to_string());
-                }
+                // Recursing on demand would create the branch on a submodule's remote. Off is
+                // spelled out too: the config can change while the push waits for its spawn.
+                let recurse = if push_may_recurse(&repo_path).await {
+                    "check"
+                } else {
+                    "no"
+                };
+                args.insert(1, format!("--recurse-submodules={recurse}"));
             }
             if args.contains(&create_lease_arg(dest)) {
                 create_lease = Some((b.clone(), target.clone(), dest.to_string()));
@@ -1142,10 +1187,16 @@ async fn git_push_with_policy(
     };
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     // Only an argv naming no branch resolves HEAD at spawn; a pinned one re-reads its mark.
-    let route = match (branch.as_deref().or(head_branch.as_deref()), set_upstream) {
-        (Some(pinned), _) => RecheckRoute::Named(pinned),
-        (None, false) => RecheckRoute::Head(HeadRoute::Bare),
-        (None, true) => RecheckRoute::Head(HeadRoute::Publish),
+    let named = branch.as_deref().or(head_branch.as_deref());
+    let route = match (named, remote.as_deref(), remote_branch.as_deref()) {
+        (Some(branch), Some(remote), Some(dest)) if update_only => RecheckRoute::UpdateOnly {
+            branch,
+            remote,
+            dest,
+        },
+        (Some(pinned), ..) => RecheckRoute::Named(pinned),
+        (None, ..) if set_upstream => RecheckRoute::Head(HeadRoute::Publish),
+        (None, ..) => RecheckRoute::Head(HeadRoute::Bare),
     };
     let recheck = Some(SpawnRecheck {
         route,
@@ -6674,7 +6725,12 @@ mod tests {
         }
         assert_eq!(tip_of(&origin, "refs/tags/v1").await, None);
 
-        run(&work, &["checkout", "-q", "-b", "mine"]).await;
+        run(
+            &work,
+            &["checkout", "-q", "-b", "mine", "--track", "origin/feat"],
+        )
+        .await;
+        run(&work, &["config", "push.default", "upstream"]).await;
         run(&work, &["commit", "-qm", "f3", "--allow-empty"]).await;
         update_only(&work, "mine", "feat", None).await.unwrap();
         assert_eq!(
@@ -6765,22 +6821,17 @@ mod tests {
         run(&origin, &kept).await;
     }
 
-    /// No tracking ref, no lease to prove: refused with nothing pushed, whether or not the
-    /// remote has the branch. A missing local branch keeps the named push's own refusal.
+    /// No tracking ref, no lease to prove: refused with nothing pushed. A missing local branch
+    /// keeps the named push's own refusal.
     #[tokio::test]
     async fn an_update_only_push_needs_the_tracking_ref() {
         let (_guard, _base, work, origin, published) = update_only_fixture("uo-untracked").await;
         run(&work, &["update-ref", "-d", "refs/remotes/origin/feat"]).await;
-        for (dest, full, on_origin) in [
-            ("feat", "refs/heads/feat", Some(published)),
-            ("new", "refs/heads/new", None),
-        ] {
-            assert_not_pushed(
-                update_only(&work, "feat", dest, None).await,
-                &format!("Couldn't find origin/{dest} in this repository, so nothing was pushed. Fetch, then push again."),
-            );
-            assert_eq!(tip_of(&origin, full).await, on_origin);
-        }
+        assert_not_pushed(
+            update_only(&work, "feat", "feat", None).await,
+            "Couldn't find origin/feat in this repository, so nothing was pushed. Fetch, then push again.",
+        );
+        assert_eq!(tip_of(&origin, "refs/heads/feat").await, Some(published));
         let result = update_only(&work, "ghost", "main", None).await;
         assert!(
             matches!(&result, Err(AppError::InvalidArgument(m)) if m == "no such branch: ghost"),
@@ -6788,19 +6839,10 @@ mod tests {
         );
     }
 
-    /// The lease reads the tracking ref the fetch refspec writes, and only for the branch the
-    /// push goes to: an upstream naming another one leaves the conventional ref.
+    /// The lease reads the tracking ref the fetch refspec writes.
     #[tokio::test]
     async fn an_update_only_push_reads_the_upstreams_own_tracking_ref() {
-        let (_guard, _base, work, origin, published) = update_only_fixture("uo-refspec").await;
-        run(&work, &["branch", "-q", "elsewhere", "feat"]).await;
-        let set = ["branch", "-q", "--set-upstream-to=origin/main", "elsewhere"];
-        run(&work, &set).await;
-        update_only(&work, "elsewhere", "feat", None).await.unwrap();
-        let tip = tip_of(&work, "refs/heads/elsewhere").await;
-        assert_eq!(tip_of(&origin, "refs/heads/feat").await, tip);
-        assert_ne!(tip, Some(published));
-
+        let (_guard, _base, work, origin, _) = update_only_fixture("uo-refspec").await;
         let spec = "+refs/heads/*:refs/remotes/origin/team/*";
         run(&work, &["config", "remote.origin.fetch", spec]).await;
         run(&work, &["update-ref", "-d", "refs/remotes/origin/feat"]).await;
@@ -6820,6 +6862,80 @@ mod tests {
             "Couldn't find origin/feat in this repository, so nothing was pushed. Fetch, then push again.",
         );
         assert_eq!(tip_of(&origin, "refs/heads/feat").await, tip);
+    }
+
+    const ELSEWHERE_FEAT: &str =
+        "Couldn't confirm that feat still tracks origin/feat and pushes to it, so nothing was pushed.";
+
+    /// A `fork` remote with `feat` at its published tip, fetched.
+    async fn fork_with_feat(base: &std::path::Path, work: &str) -> String {
+        let fork = add_fork(base, work).await;
+        let refspec = "refs/remotes/origin/feat:refs/heads/feat";
+        run(work, &["push", "-q", "fork", refspec]).await;
+        run(work, &["fetch", "-q", "fork"]).await;
+        fork
+    }
+
+    /// Only where the branch's own push goes: another upstream, by remote or by name, and
+    /// another push remote refuse, and neither remote moves.
+    #[tokio::test]
+    async fn an_update_only_push_goes_only_where_the_branchs_own_push_goes() {
+        for keys in [
+            &[
+                ("branch.feat.remote", "fork"),
+                ("remote.pushDefault", "fork"),
+            ][..],
+            &[("branch.feat.remote", "fork")],
+            &[
+                ("branch.feat.merge", "refs/heads/main"),
+                ("push.default", "upstream"),
+            ],
+            &[("branch.feat.pushRemote", "fork")],
+            &[("remote.pushDefault", "fork")],
+        ] {
+            let (_guard, base, work, origin, published) = update_only_fixture("uo-elsewhere").await;
+            let fork = fork_with_feat(&base, &work).await;
+            for (key, value) in keys {
+                run(&work, &["config", key, value]).await;
+            }
+            assert_not_pushed(
+                update_only(&work, "feat", "feat", None).await,
+                ELSEWHERE_FEAT,
+            );
+            for at in [&origin, &fork] {
+                let tip = tip_of(at, "refs/heads/feat").await;
+                assert_eq!(tip.as_ref(), Some(&published), "{keys:?}");
+            }
+        }
+    }
+
+    /// The upstream moved to another remote while the push waits for the network lock: the
+    /// recheck at the spawn refuses it.
+    #[tokio::test]
+    async fn an_update_only_push_rechecks_its_destination_at_spawn() {
+        let (_guard, base, work, origin, published) = update_only_fixture("uo-dest-moved").await;
+        let fork = fork_with_feat(&base, &work).await;
+        let hook: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new({
+            let work = work.clone();
+            move || {
+                git_sync(&work, &["config", "remote.pushDefault", "fork"]);
+                git_sync(
+                    &work,
+                    &["branch", "-q", "--set-upstream-to=fork/feat", "feat"],
+                );
+            }
+        });
+        let push = update_only(&work, "feat", "feat", None);
+        assert_not_pushed(
+            NETWORK_LOCK_WAIT_HOOK.scope(hook, push).await,
+            ELSEWHERE_FEAT,
+        );
+        for at in [&origin, &fork] {
+            assert_eq!(
+                tip_of(at, "refs/heads/feat").await.as_ref(),
+                Some(&published)
+            );
+        }
     }
 
     /// Under a mirror fetch refspec the branch is its own upstream ref, so the lease keeps to
@@ -7024,7 +7140,8 @@ mod tests {
     }
 
     /// `push.recurseSubmodules=on-demand` never creates the branch on a submodule's remote: a
-    /// commit missing there refuses the push, and with recursion off the push runs.
+    /// commit missing there refuses the push, and with recursion off the push runs, also when
+    /// the config turns it on while the push waits for the network lock.
     #[tokio::test]
     async fn an_update_only_push_never_pushes_a_submodule() {
         let (_guard, base, work, origin, published) = update_only_fixture("uo-submodule").await;
@@ -7053,8 +7170,16 @@ mod tests {
         assert_eq!(tip_of(&sub_remote, "refs/heads/feat").await, None);
         assert_eq!(tip_of(&origin, "refs/heads/feat").await, Some(published));
 
+        // Off when the argv is built, on demand by the time git runs.
         run(&work, &["config", "push.recurseSubmodules", "no"]).await;
-        update_only(&work, "feat", "feat", None).await.unwrap();
+        let hook: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new({
+            let work = work.clone();
+            move || git_sync(&work, &["config", "push.recurseSubmodules", "on-demand"])
+        });
+        NETWORK_LOCK_WAIT_HOOK
+            .scope(hook, update_only(&work, "feat", "feat", None))
+            .await
+            .unwrap();
         assert_eq!(tip_of(&sub_remote, "refs/heads/feat").await, None);
         assert_eq!(
             tip_of(&origin, "refs/heads/feat").await,

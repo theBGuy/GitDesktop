@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
   type CommitOptionsRead,
+  commitOptionNow,
   useCommitOptions,
   useSaveCommitOption,
 } from "@/lib/commit-options/queries";
@@ -107,6 +108,9 @@ export function useCommitOptionsControl(
       // Read here: with the option off, no render had the plan's reads. A hold that
       // will pass doesn't keep the option from working, so none is named.
       const facts = await readPushFacts(queryClient, repoPath);
+      // Turned off during that read, "on" would be untrue by now.
+      if (commitOptionNow(queryClient, repoPath, "pushAfterCommit") !== true)
+        return;
       const live = useUiStore.getState();
       const why = pushSkipReason(
         pushAfterCommitPlan({

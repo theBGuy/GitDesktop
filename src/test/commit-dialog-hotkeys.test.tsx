@@ -29,7 +29,11 @@ import { unmockedCommands } from "./setup";
 // stubbed at their hook seams. jsdom is not macOS: mod is Ctrl.
 const REPO = "C:/repo";
 const commitWrite = vi.hoisted(() =>
-  vi.fn(async () => ({ hash: "abcdef1234567", raced: null })),
+  vi.fn(async () => ({
+    hash: "abcdef1234567",
+    unconfirmed: false,
+    raced: null,
+  })),
 );
 const generate = vi.hoisted(() => vi.fn());
 let sidebarCollapsed = false;

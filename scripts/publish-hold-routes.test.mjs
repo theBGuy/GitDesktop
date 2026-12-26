@@ -301,10 +301,13 @@ const HANDLERS = [
     file: "features/commit/useCommitSubmit.ts",
     name: "pushLanded",
     refusals: 1,
-    // The four refusals the sync bar's push makes too, after the last read.
+    // The option is the last thing read, from disk and then from a save under way; the
+    // four refusals the sync bar's push makes too come after it.
     order: [
       "await branchPushesSettled(",
-      "await Promise.all(",
+      "await readPushFacts(",
+      "await loadCommitOptions(",
+      "commitOptionOwed(",
       "amendRunningNow(",
       "undoRunningNow(",
       "branchPushRunningNow(",

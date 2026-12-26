@@ -42,7 +42,7 @@ pub async fn status_core(repo_path: &str) -> AppResult<RepoStatus> {
     )
     .await?;
     let mut status = parse_status_v2(&out.stdout_lossy());
-    fill_upstream_facts(repo_path, &mut status.branch).await;
+    let _ = fill_upstream_facts(repo_path, &mut status.branch).await;
     Ok(status)
 }
 
@@ -53,34 +53,34 @@ pub async fn git_status(_state: State<'_, AppState>, repo_path: String) -> AppRe
 
 /// Fills the upstream's remote/branch split, the bare push's destination and the
 /// mismatch facts the porcelain's short `branch.upstream` can't carry. Advisory, failing
-/// toward inaction: any failed read leaves its facts None/false. One spawn per upstream
-/// (two on a git without the push atoms); a cross-name upstream, a push remote other
-/// than the upstream's, or a destination other than a live upstream adds one config
-/// listing, and a refused bare push the remote-HEAD probe. Without the atoms the
-/// remote-default compare derives the upstream's tracking ref by name, exact only under
-/// the default fetch refspec.
-async fn fill_upstream_facts(repo_path: &str, head: &mut BranchHead) {
+/// toward inaction: any failed read leaves its facts None/false. A failed tracking or config
+/// read is also the error, which the status read drops; a failed remote-HEAD read isn't.
+/// One spawn per upstream (two on a git without the push atoms); a cross-name upstream, a
+/// push remote other than the upstream's, or a destination other than a live upstream adds
+/// one config listing, and a refused bare push the remote-HEAD probe. Without the atoms
+/// the remote-default compare derives the upstream's tracking ref by name, exact only
+/// under the default fetch refspec.
+async fn fill_upstream_facts(repo_path: &str, head: &mut BranchHead) -> AppResult<()> {
     let (Some(name), Some(_)) = (head.name.clone(), head.upstream.as_ref()) else {
-        return;
+        return Ok(());
     };
     // A for-each-ref pattern globs, so the name is checked first; git's own branch
     // names always pass.
     if validate_ref_name(&name).is_err() {
-        return;
+        return Ok(());
     }
     let refname = format!("refs/heads/{name}");
     // The shared tracking format plus the push-destination atoms, in this one spawn;
     // the shared constant stays as the push path parses it.
-    let Ok(text) =
-        read_refs_with_push_destination(repo_path, &refname, UPSTREAM_TRACKING_FORMAT).await
-    else {
-        return;
-    };
+    let text =
+        read_refs_with_push_destination(repo_path, &refname, UPSTREAM_TRACKING_FORMAT).await?;
     let tracking = parse_upstream_tracking(&text, &refname);
     let (atoms, push_remotename) = tracking_line_push_destination(&text, &refname, &name);
     // A local upstream's remote reads `.`, which the split drops; a named push remote
     // beside it is the same triangular shape as any other.
     let local_upstream = matches!(&tracking, Some((Upstream::Branch(_), r, _)) if r == ".");
+    // The status read's own `upstream_gone` says the same; [`branch_push_facts`] has none.
+    let gone = head.upstream_gone || matches!(&tracking, Some((_, _, true)));
     let split = upstream_split(&name, tracking);
     head.upstream_remote.clone_from(&split.remote);
     head.upstream_branch.clone_from(&split.branch);
@@ -89,27 +89,28 @@ async fn fill_upstream_facts(repo_path: &str, head: &mut BranchHead) {
     // upstream, a push remote of its own) may describe a push git won't make, such as
     // `matching`'s, so the config decides those; the everyday push to its own live
     // upstream reads none.
-    let off_upstream = atoms.0.is_some()
-        && (atoms != (split.remote.clone(), split.branch.clone()) || head.upstream_gone);
+    let off_upstream =
+        atoms.0.is_some() && (atoms != (split.remote.clone(), split.branch.clone()) || gone);
     let remote = match split.remote {
         Some(remote) => remote,
         None if local_upstream => ".".to_string(),
-        None => return,
+        None => return Ok(()),
     };
     // A triangular repo pushes to a remote that isn't the upstream's, even where the
     // atoms resolve nothing (`simple` there).
     let triangular = is_named_remote(&push_remotename) && push_remotename != remote;
     if !split.candidate && !triangular && !off_upstream {
-        return;
+        return Ok(());
     }
-    let config = push_config(repo_path).await;
+    let config = push_config_strict(repo_path).await.map(|c| c.0);
     (head.push_remote, head.push_branch) =
-        configured_destination(config.as_deref(), &name, &remote, atoms);
-    let (true, Some(c), Some(up)) = (split.candidate, config, split.branch) else {
-        return;
+        configured_destination(config.as_deref().ok(), &name, &remote, atoms);
+    let config = config?;
+    let (true, Some(up)) = (split.candidate, split.branch) else {
+        return Ok(());
     };
-    if !bare_push_refused(&c, &name, &remote) {
-        return;
+    if !bare_push_refused(&config, &name, &remote) {
+        return Ok(());
     }
     head.push_name_mismatch = true;
     head.upstream_is_remote_default =
@@ -120,6 +121,30 @@ async fn fill_upstream_facts(repo_path: &str, head: &mut BranchHead) {
             },
             None => None,
         };
+    Ok(())
+}
+
+/// The facts [`fill_upstream_facts`] gives the status read, for local branch `name` now: its
+/// upstream and its bare push's destination. A failed read is its own error.
+pub(crate) async fn branch_push_facts(repo_path: &str, name: &str) -> AppResult<BranchHead> {
+    let mut head = BranchHead {
+        name: Some(name.to_string()),
+        detached: false,
+        oid: None,
+        // Only its presence is read.
+        upstream: Some(String::new()),
+        ahead: 0,
+        behind: 0,
+        upstream_gone: false,
+        upstream_remote: None,
+        upstream_branch: None,
+        push_name_mismatch: false,
+        upstream_is_remote_default: None,
+        push_remote: None,
+        push_branch: None,
+    };
+    fill_upstream_facts(repo_path, &mut head).await?;
+    Ok(head)
 }
 
 /// The upstream's full tracking ref: `%(upstream)`, the last push-destination atom, or
@@ -340,12 +365,6 @@ pub(crate) async fn push_config_strict(repo_path: &str) -> AppResult<PushConfig>
     )
     .await?;
     Ok(PushConfig(parse_config_list(&out.stdout_lossy())))
-}
-
-/// The status read's listing; `None` when it failed, which callers treat as "not
-/// refused" and "no destination claimed".
-async fn push_config(repo_path: &str) -> Option<Vec<ConfigEntry>> {
-    push_config_strict(repo_path).await.ok().map(|c| c.0)
 }
 
 /// git's push remote ahead of the branch's own remote: `branch.<n>.pushRemote`, then

@@ -1,6 +1,9 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadCommitOptions } from "@/lib/commit-options/store";
+import {
+  loadCommitOptions,
+  saveCommitOption,
+} from "@/lib/commit-options/store";
 import { migrateRepoData } from "@/lib/repo-data-migration";
 
 // The real migration and the real options store over one in-memory map per store
@@ -9,6 +12,8 @@ import { migrateRepoData } from "@/lib/repo-data-migration";
 const h = vi.hoisted(() => ({
   files: new Map<string, Map<string, unknown>>(),
   rids: [] as Map<string, unknown>[],
+  /** A folder whose identity can't be read for now. */
+  unread: null as string | null,
 }));
 
 vi.mock("@/lib/app-store-lock", () => ({
@@ -19,8 +24,10 @@ vi.mock("@/lib/scripts/store", () => ({
 }));
 vi.mock("@/lib/tauri/invoke", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/tauri/invoke")>()),
-  invoke: async (_cmd: string, args: { repoPath: string }) =>
-    `${args.repoPath}/.git`,
+  invoke: async (_cmd: string, args: { repoPath: string }) => {
+    if (args.repoPath === h.unread) throw new Error("ipc down");
+    return `${args.repoPath}/.git`;
+  },
 }));
 
 const OLD = "C:/repos/moved-from";
@@ -71,6 +78,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  h.unread = null;
   clearMocks();
 });
 
@@ -82,6 +90,24 @@ describe("relocating a repository", () => {
       signoff: true,
       pushAfterCommit: false,
     });
+  });
+
+  it("moves them when the new folder's identity couldn't be read at the time", async () => {
+    // A folder this file hasn't resolved: a known identity would stand in.
+    const folder = "C:/repos/moved-unread";
+    h.unread = folder;
+    await migrateRepoData(OLD, folder);
+    expect([...records().keys()]).toEqual([folder]);
+    h.unread = null;
+    await expect(loadCommitOptions(folder)).resolves.toEqual({
+      signoff: true,
+      pushAfterCommit: false,
+    });
+    expect([...records().keys()]).toEqual([folder]);
+    await saveCommitOption(folder, "pushAfterCommit", true);
+    expect([...records()]).toEqual([
+      [`${folder}/.git`, { signoff: true, pushAfterCommit: true }],
+    ]);
   });
 
   it("keeps options already saved for the new folder", async () => {

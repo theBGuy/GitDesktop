@@ -62,6 +62,8 @@ export interface AmendRace {
 
 export interface CommitResult {
   hash: string;
+  /** The commit at `hash` couldn't be proven the one made here, so it isn't pushed. */
+  unconfirmed: boolean;
   raced: AmendRace | null;
 }
 

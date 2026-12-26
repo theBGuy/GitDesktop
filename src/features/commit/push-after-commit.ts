@@ -53,6 +53,10 @@ interface PushSkipPlan {
   /** The upstream the push would update, once everything but a passing hold has
    *  proven it. */
   target: string | null;
+  /** The two parts `target` spells, set with it: a remote can be named with a slash,
+   *  so the joined text can stand for another pair. */
+  remote?: string;
+  branch?: string;
   /** `elsewhere`: where Push sends the branch. */
   to?: string;
 }
@@ -110,8 +114,9 @@ export function pushAfterCommitPlan(input: PushPlanInput): PushPlan {
   // A branch with no commits is on no remote, whatever its upstream says.
   if (head.oid === null) return skip("unpublished");
   // Only passing holds are left, in the order the write itself refuses them.
-  if (input.offline) return skip("offline", { target });
-  return skip("publishing", { target });
+  const passing = { remote, branch, target };
+  if (input.offline) return skip("offline", passing);
+  return skip("publishing", passing);
 }
 
 /** Why the branch or its remotes couldn't be judged. */
@@ -186,16 +191,21 @@ export function headMovedClause(
   return head.oid === tip ? null : `${branch} is no longer at that commit`;
 }
 
-/** A push that would go somewhere other than the destination named at the press
- *  (`promised`, null when none was); null while they agree. */
-export const retargetedClause = (
+/** A push that would go somewhere other than where the plan at the press (`promised`)
+ *  said; null while they agree, or when that one named no destination. */
+export function retargetedClause(
   plan: PushPlan,
   branch: string,
-  promised: string | null,
-): string | null =>
-  plan.kind === "push" && promised !== null && plan.target !== promised
-    ? `${branch} tracks ${plan.target} now`
-    : null;
+  promised: PushPlan | null,
+): string | null {
+  if (plan.kind !== "push" || promised?.target == null) return null;
+  if (plan.remote === promised.remote && plan.branch === promised.branch)
+    return null;
+  // The same text for another pair would name what was already on screen.
+  return plan.target === promised.target
+    ? `${branch} tracks ${plan.branch} on ${plan.remote} now`
+    : `${branch} tracks ${plan.target} now`;
+}
 
 // What git prints when the connection drops once a push's pack is on its way, over
 // HTTP and a pipe alike, and `[remote failure]` for a ref the remote never

@@ -93,12 +93,14 @@ async function press() {
   await act(async () => {
     done = result.current.doCommit();
   });
-  expect(h.commit).toHaveBeenCalledTimes(1);
+  expect(h.commit).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ noVerify: true }),
+  );
   expect(ui().commitSkipHooks).toBe(false);
   return {
     land: () =>
       act(async () => {
-        resolve({ hash: "abc1234", raced: null });
+        resolve({ hash: "abc1234", unconfirmed: false, raced: null });
         await done;
       }),
     fail: () =>

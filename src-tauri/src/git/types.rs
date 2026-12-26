@@ -314,6 +314,10 @@ pub struct CommitResult {
     /// A pinned amend that still landed after another git process moved HEAD first;
     /// `None` on every clean commit and every unpinned one.
     pub raced: Option<AmendRace>,
+    /// A plain commit whose `hash` couldn't be proven to be, or to contain, the commit git
+    /// made: a hook or another process may have put another one there. No error, since the
+    /// commit was made. Never set for an amend, after which nothing is pushed.
+    pub unconfirmed: bool,
 }
 
 /// What a raced amend rewrote instead of the commit the user saw. Single-word fields,

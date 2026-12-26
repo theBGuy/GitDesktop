@@ -3,6 +3,7 @@ import { repoIdentityStrict } from "@/lib/git/repo-identity";
 import {
   memoizedStoreLoader,
   reloadToleratingEmptyStore,
+  type StoreFile,
 } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 
@@ -55,6 +56,24 @@ async function recordKey(repo: string): Promise<string> {
   return identity;
 }
 
+/** The record as the re-read that answered `file` left it. A deleted file holds none,
+ *  whatever memory still has; an empty one keeps memory's, since the plugin truncates
+ *  the file to save it, so a crash or a full disk leaves zero bytes and memory may hold
+ *  the only copy. */
+async function savedOptions(
+  file: StoreFile,
+  repo: string,
+  id: string,
+): Promise<CommitOptions> {
+  if (file === "missing") return normalizeCommitOptions(undefined);
+  const store = await getStore();
+  // A relocation that couldn't read the identity filed the record under the folder's
+  // path; the next save moves it.
+  return normalizeCommitOptions(
+    (await store.get(id)) ?? (await store.get(repo)),
+  );
+}
+
 /** A repository's remembered options, read from DISK. Rejects when its identity
  *  or the store can't be read. */
 export function loadCommitOptions(repo: string): Promise<CommitOptions> {
@@ -64,8 +83,8 @@ export function loadCommitOptions(repo: string): Promise<CommitOptions> {
     // Under the writers' lock: a reload replaces the shared cache, which an
     // in-lock writer (the relocate migration) may have staged.
     return withAppStoreLock(STORE_FILE, async () => {
-      await reloadToleratingEmptyStore(store);
-      return normalizeCommitOptions(await store.get(id));
+      const file = await reloadToleratingEmptyStore(store);
+      return savedOptions(file, repo, id);
     });
   });
 }
@@ -82,10 +101,11 @@ export function saveCommitOption(
     const id = await recordKey(repo);
     const store = await getStore();
     await withAppStoreLock(STORE_FILE, async () => {
-      await reloadToleratingEmptyStore(store);
+      const file = await reloadToleratingEmptyStore(store);
       return writeWithRollback(store, async () => {
-        const saved = normalizeCommitOptions(await store.get(id));
+        const saved = await savedOptions(file, repo, id);
         await store.set(id, { ...saved, [name]: value });
+        await store.delete(repo);
         await store.save();
       });
     });

@@ -951,6 +951,14 @@ pub async fn run_git_mutating_raw(
     run_git_raw_index_retry(repo_path, args, timeout).await
 }
 
+/// How long a mutating run waits before its one retry over an index.lock.
+pub(crate) const INDEX_LOCK_RETRY_DELAY: Duration = Duration::from_millis(300);
+
+/// Whether a failed git run's stderr blames another process's index.lock.
+pub(crate) fn blames_index_lock(stderr: &str) -> bool {
+    stderr.contains("index.lock")
+}
+
 /// The mutating runners' one-shot index.lock retry over a raw run, lock-free — the
 /// caller already holds the working-tree domain.
 pub(crate) async fn run_git_raw_index_retry(
@@ -959,8 +967,8 @@ pub(crate) async fn run_git_raw_index_retry(
     timeout: Duration,
 ) -> AppResult<GitOutput> {
     let out = run_git_raw(Some(repo_path), args, timeout).await?;
-    if out.code != 0 && out.stderr.contains("index.lock") {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+    if out.code != 0 && blames_index_lock(&out.stderr) {
+        tokio::time::sleep(INDEX_LOCK_RETRY_DELAY).await;
         return run_git_raw(Some(repo_path), args, timeout).await;
     }
     Ok(out)
@@ -982,8 +990,8 @@ pub async fn run_git_mutating_input(
     )
     .await?;
     match run_git_input(Some(repo_path), args, input, timeout).await {
-        Err(AppError::Git { ref stderr, .. }) if stderr.contains("index.lock") => {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        Err(AppError::Git { ref stderr, .. }) if blames_index_lock(stderr) => {
+            tokio::time::sleep(INDEX_LOCK_RETRY_DELAY).await;
             run_git_input(Some(repo_path), args, input, timeout).await
         }
         other => other,

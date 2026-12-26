@@ -509,6 +509,7 @@ const TRANSIENT_RESET: Partial<UiState> = {
   amendingBranch: null,
   commitSkipHooks: false,
   activeDraftKey: null,
+  draftOnDetachedHead: false,
   draftKeyRemaps: {},
   boardReturn: null,
 };
@@ -815,6 +816,10 @@ export interface UiState {
    *  The live commit fields above mirror the entry for `activeDraftKey`. */
   commitDrafts: Record<string, CommitDraft>;
   activeDraftKey: string | null;
+  /** While `activeDraftKey` is null: the status confirmed a detached HEAD, so the
+   *  fields weren't written for a branch still unread. In the store because the box and
+   *  the dialog both load drafts, and the one that does needn't have seen it. */
+  draftOnDetachedHead: boolean;
   /** Draft keys a branch rename moved: captured key -> where that draft lives now.
    *  Lets a generation started before the rename recognise its own draft after it;
    *  a genuine branch switch or a repo switch clears the whole record. */
@@ -1230,8 +1235,11 @@ export interface UiState {
   ) => void;
   /** Point the live commit fields at `key`'s saved draft (load on repo/branch
    *  switch). Text written before any branch of that repository was loaded goes with
-   *  them, below a saved message. */
+   *  them, below a saved message; its skip-hooks flag does too, unless HEAD was
+   *  detached, since the flag was set for a commit there. */
   loadCommitDraft: (key: string) => void;
+  /** Sets {@link UiState.draftOnDetachedHead} for `repoPath`, the open repository. */
+  noteDetachedHead: (repoPath: string) => void;
   /** Records in {@link UiState.draftsMetByRename} what `key` holds. The first record
    *  stands until the rename settles, so coming back to the branch can't pass typed text
    *  off as the draft that was there. */
@@ -1983,6 +1991,7 @@ export const useUiStore = create<UiState>()((set, get) => {
     commitSkipHooks: false,
     commitDrafts: {},
     activeDraftKey: null,
+    draftOnDetachedHead: false,
     draftKeyRemaps: {},
     draftsMetByRename: {},
     pendingCommits: {},
@@ -2888,7 +2897,10 @@ export const useUiStore = create<UiState>()((set, get) => {
         // Only a draft with a key is mirrored in commitDrafts. One written before this
         // repository's branch was known has none, so it goes along to `key`; an amend's
         // message doesn't, since it belongs to the commit it rewrites.
-        const live = liveDraft(s);
+        const written = liveDraft(s);
+        const live = s.draftOnDetachedHead
+          ? { ...written, skipHooks: false }
+          : written;
         const carries =
           s.activeDraftKey === null &&
           s.repoPath !== null &&
@@ -2901,6 +2913,7 @@ export const useUiStore = create<UiState>()((set, get) => {
         })();
         return {
           activeDraftKey: key,
+          draftOnDetachedHead: false,
           ...(carries ? { commitDrafts: { ...s.commitDrafts, [key]: d } } : {}),
           // A real switch retires the rename record: the generation it was kept
           // for is bound to the key we're leaving. A pending commit outlives the
@@ -2915,6 +2928,12 @@ export const useUiStore = create<UiState>()((set, get) => {
           commitSkipHooks: d.skipHooks,
         };
       }),
+    noteDetachedHead: (repoPath) =>
+      set((s) =>
+        s.activeDraftKey === null && s.repoPath === repoPath
+          ? { draftOnDetachedHead: true }
+          : {},
+      ),
     noteDraftMetByRename: (key) =>
       set((s) =>
         key in s.draftsMetByRename

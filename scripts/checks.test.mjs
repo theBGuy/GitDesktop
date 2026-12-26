@@ -11744,6 +11744,7 @@ const WRAPPER_RUNNERS = [
   "run_git_mutating_raw",
   "run_git_mutating_input",
   "run_git_raw_index_retry",
+  "run_git_as_stored",
   "run_git_config_write",
   "run_git_config_write_held",
   "run_git_mutating_config_write",

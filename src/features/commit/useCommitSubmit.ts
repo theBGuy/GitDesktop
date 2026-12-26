@@ -13,6 +13,7 @@ import {
   useEffectiveBranchRules,
   useEffectiveBranchRulesSettling,
 } from "@/lib/branch-rules/queries";
+import { commitOptionOwed } from "@/lib/commit-options/queries";
 import { loadCommitOptions } from "@/lib/commit-options/store";
 import { presentError } from "@/lib/error-summary";
 import { headBranchPin } from "@/lib/git/api";
@@ -34,7 +35,12 @@ import {
   usePush,
   useRepoStatus,
 } from "@/lib/git/queries";
-import type { AmendRace, ChangeKind, FileEntry } from "@/lib/git/types";
+import type {
+  AmendRace,
+  ChangeKind,
+  CommitResult,
+  FileEntry,
+} from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import {
   isOfflineNow,
@@ -52,6 +58,7 @@ import {
   attemptsPush,
   BRANCH_UNREAD,
   headMovedClause,
+  type PushPlan,
   pushAddressesLine,
   pushAfterCommitPlan,
   pushMayHaveLanded,
@@ -67,17 +74,23 @@ import { useGenerateCommitMessage } from "./useGenerateCommitMessage";
  *  (the settle's own move does nothing after that), unless a draft is saved under
  *  the new name, which stays until the settle (the act can still fail). What the
  *  new name held is recorded then, so the settle can tell text typed since from it.
- *  Exported for the rename tests. */
+ *  `detached` says the status confirmed there is no branch, rather than not having
+ *  answered yet. Exported for the rename tests. */
 export function useBranchCommitDraft(
   repoPath: string,
   branchName: string | null,
+  detached = false,
 ) {
   const queryClient = useQueryClient();
   const loadCommitDraft = useUiStore((s) => s.loadCommitDraft);
+  const noteDetachedHead = useUiStore((s) => s.noteDetachedHead);
   const migrateCommitDraftEarly = useUiStore((s) => s.migrateCommitDraftEarly);
   const noteDraftMetByRename = useUiStore((s) => s.noteDraftMetByRename);
   useEffect(() => {
-    if (!branchName) return;
+    if (!branchName) {
+      if (detached) noteDetachedHead(repoPath);
+      return;
+    }
     // Read at run time: the other commit surface may have moved it already.
     const { activeDraftKey: active, commitDrafts } = useUiStore.getState();
     const newKey = commitDraftKey(repoPath, branchName);
@@ -102,8 +115,10 @@ export function useBranchCommitDraft(
   }, [
     repoPath,
     branchName,
+    detached,
     queryClient,
     loadCommitDraft,
+    noteDetachedHead,
     migrateCommitDraftEarly,
     noteDraftMetByRename,
   ]);
@@ -345,7 +360,7 @@ export function useCommitSubmit(
   // message instead of clearing it. Idempotent (loadCommitDraft no-ops on the
   // active key), so the two surfaces running it together costs nothing — and the
   // dialog's copy keeps the key current while the box is Activity-hidden.
-  useBranchCommitDraft(repoPath, branchName);
+  useBranchCommitDraft(repoPath, branchName, status.data?.branch?.detached);
   // A "require pull request" rule locks the branch against direct commits.
   const locked = branchName
     ? requiresPullRequest(rulesConfig, branchName)
@@ -457,8 +472,6 @@ export function useCommitSubmit(
     const fileCount = stagedCount;
     const { pushPlan } = options;
     const thenPush = pushPlan !== null && attemptsPush(pushPlan);
-    // What the line above Commit named; null while it named no destination.
-    const promised = pushPlan?.target ?? null;
     // An amend rewrites the branch's tip, so it waits for a push of that branch;
     // refused, the draft and amend mode stay. A plain commit only adds one.
     if (
@@ -527,7 +540,7 @@ export function useCommitSubmit(
       }
       // Last and unawaited: the commit is already reported, and nothing about its
       // push may reach the failure arm below.
-      if (thenPush) void pushLanded(branchName, result.hash, promised);
+      if (thenPush) void pushLanded(branchName, result, pushPlan);
     } catch (e) {
       // The commit failed — put the message back so it isn't lost (restores
       // amending mode too).
@@ -557,11 +570,13 @@ export function useCommitSubmit(
   // The push after a commit: only the branch it landed on, at the commit it left there,
   // for `repoPath` whatever is on screen. Never rejects, and ends without a word only
   // when a newer commit's attempt reports or the option was turned off meanwhile.
+  // `promised` is the plan the line above Commit showed at the press.
   async function pushLanded(
     branch: string | null,
-    hash: string,
-    promised: string | null,
+    landed: CommitResult,
+    promised: PushPlan | null,
   ) {
+    const { hash, unconfirmed } = landed;
     const attempt = beginPushAttempt(repoPath, branch);
     const committed = () =>
       `Committed ${hash.slice(0, 7)}${landedIn(repoPath).away}`;
@@ -577,13 +592,16 @@ export function useCommitSubmit(
         // Read after the wait, since it and the commit's hooks can take minutes. The
         // remotes and the branch list may come from the cache: the backend refuses a
         // Keep local mark or a removed remote they missed.
-        const [stillOn, facts] = await Promise.all([
-          loadCommitOptions(repoPath).then(
-            (o) => o.pushAfterCommit,
-            () => null,
-          ),
-          readPushFacts(queryClient, repoPath),
-        ]);
+        const facts = await readPushFacts(queryClient, repoPath);
+        // Last, so nothing is waited for between its answer and the send: turned off
+        // in that time, the option would still push.
+        const saved = await loadCommitOptions(repoPath).then(
+          (o) => o.pushAfterCommit,
+          () => null,
+        );
+        // A save that hasn't settled is behind that read, so what it asks for counts.
+        // Never the cached value alone: another window may have saved since.
+        const stillOn = commitOptionOwed(repoPath, "pushAfterCommit") ?? saved;
         if (!attempt.isNewest() || stillOn === false) return;
         // The branch alone here: what is in flight is said by the checks below.
         const plan = pushAfterCommitPlan({
@@ -600,6 +618,8 @@ export function useCommitSubmit(
           switch (true) {
             case stillOn === null:
               return "couldn't read the commit options";
+            case unconfirmed:
+              return "couldn't confirm it's the commit you made";
             // Both rewrite the branch this would send, and the undo has checked that
             // its commit is on no remote.
             case amendRunningNow(queryClient, repoPath):
@@ -617,8 +637,8 @@ export function useCommitSubmit(
           }
         })();
         // What moved it can be a commit whose call hasn't returned: that one reports
-        // once it lands, and one that a hook took back leaves this one to send.
-        const byCommit = moved !== null && stopped === moved;
+        // once it lands, and one that failed leaves this one to send, or to say why not.
+        const byCommit = moved !== null && (unconfirmed || stopped === moved);
         if (byCommit && (await attempt.pressesOver())) continue;
         if (stopped !== null || branch === null || plan.kind !== "push") {
           toast.warning(skipped(stopped ?? BRANCH_UNREAD));

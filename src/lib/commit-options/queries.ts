@@ -5,6 +5,7 @@ import {
 } from "@tanstack/react-query";
 import { presentError } from "@/lib/error-summary";
 import { useRepoIdentity } from "@/lib/git/queries";
+import { peekRepoIdentity } from "@/lib/git/repo-identity";
 import { useMutation } from "@/lib/started-mutation";
 import { toastComposedError } from "@/lib/toast";
 import {
@@ -108,6 +109,34 @@ function showOwed(
   const owed = { ...saved };
   for (const w of writes) owed[w.name] = w.value;
   queryClient.setQueryData<CommitOptions>(optionsKey(identity), owed);
+}
+
+/** The value one option's newest unsettled save asks for, whichever worktree it was
+ *  made in; null with none. The identity is the session's, since the query cache drops
+ *  that of a repository left behind while its commit's hooks still run. */
+export function commitOptionOwed(
+  repo: string,
+  name: CommitOptionName,
+): boolean | null {
+  const identity = peekRepoIdentity(repo);
+  if (identity === undefined) return null;
+  const { writes } = unsettled.get(identity) ?? { writes: [] };
+  return writes.findLast((w) => w.name === name)?.value ?? null;
+}
+
+/** One option's value as the app shows it now, unsettled saves included. Null while
+ *  no values are cached; stale after another window's save. */
+export function commitOptionNow(
+  queryClient: QueryClient,
+  repo: string,
+  name: CommitOptionName,
+): boolean | null {
+  const identity = peekRepoIdentity(repo);
+  if (identity === undefined) return null;
+  return (
+    queryClient.getQueryData<CommitOptions>(optionsKey(identity))?.[name] ??
+    null
+  );
 }
 
 /** Saves one option. Optimistic; a failed save puts back only its own option and

@@ -110,6 +110,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
+  peekRepoIdentity: (repo: string) => `${repo}/.git`,
   repoIdentityStrict: async (repo: string) => `${repo}/.git`,
 }));
 vi.mock("@/lib/commit-options/store", async (importOriginal) => ({
@@ -168,7 +169,11 @@ beforeEach(() => {
     { name: "main", keepLocal: h.keptLocal, upstreamRemote: "origin" },
   ]);
   h.commit.mockReset();
-  h.commit.mockResolvedValue({ hash: "abc1234def", raced: null });
+  h.commit.mockResolvedValue({
+    hash: "abc1234def",
+    unconfirmed: false,
+    raced: null,
+  });
   vi.mocked(loadCommitOptions).mockReset();
   vi.mocked(loadCommitOptions).mockImplementation(async () => ({ ...disk }));
   vi.mocked(saveCommitOption).mockReset();
@@ -232,7 +237,8 @@ function holdCommit() {
   let fail: () => void = () => undefined;
   h.commit.mockReturnValueOnce(
     new Promise((resolve, reject) => {
-      ok = () => resolve({ hash: "abc1234def", raced: null });
+      ok = () =>
+        resolve({ hash: "abc1234def", unconfirmed: false, raced: null });
       fail = () => reject({ kind: "git", message: "fatal: hook said no" });
     }),
   );
@@ -851,7 +857,10 @@ describe("the palette's toggles", () => {
     let saved: () => void = () => undefined;
     vi.mocked(saveCommitOption).mockReturnValueOnce(
       new Promise((resolve) => {
-        saved = resolve;
+        saved = () => {
+          disk = { ...disk, pushAfterCommit: true };
+          resolve();
+        };
       }),
     );
     await mount();
@@ -864,6 +873,34 @@ describe("the palette's toggles", () => {
       expect(toast.success).toHaveBeenLastCalledWith(
         `Push after commit is on for demo${why}`,
       ),
+    );
+  });
+
+  it("never say push after commit is on once it was turned off again", async () => {
+    let read: () => void = () => undefined;
+    h.remotes.mockReturnValue(
+      new Promise((resolve) => {
+        read = () => resolve(["origin"]);
+      }),
+    );
+    await mount();
+    await settled();
+    const toggle = () =>
+      act(async () => void dispatchShortcut("toggle-push-after-commit"));
+    await toggle();
+    await screen.findByText("Then push");
+    await toggle();
+    await waitFor(() =>
+      expect(toast.success).toHaveBeenLastCalledWith(
+        "Push after commit is off for demo",
+      ),
+    );
+    await act(async () => {
+      read();
+      for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r));
+    });
+    expect(toast.success).toHaveBeenCalledExactlyOnceWith(
+      "Push after commit is off for demo",
     );
   });
 

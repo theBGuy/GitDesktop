@@ -379,16 +379,63 @@ it("says how HEAD left the commit", () => {
   );
 });
 
+/** The plan for a branch that tracks `branch` on `remote`. */
+const to = (
+  remote: string,
+  branch: string,
+  over: Partial<PushPlanInput> = {},
+) =>
+  pushAfterCommitPlan(
+    input({
+      head: head({
+        upstream: `${remote}/${branch}`,
+        upstreamRemote: remote,
+        upstreamBranch: branch,
+        pushRemote: remote,
+        pushBranch: branch,
+      }),
+      ...over,
+    }),
+  );
+
 it("says where a push would go when that isn't the destination it named", () => {
   const plan = pushAfterCommitPlan(input());
-  expect(retargetedClause(plan, "feat", "origin/feat")).toBeNull();
+  const old = to("origin", "old");
+  expect(retargetedClause(plan, "feat", plan)).toBeNull();
   expect(retargetedClause(plan, "feat", null)).toBeNull();
-  expect(retargetedClause(plan, "feat", "origin/old")).toBe(
+  expect(
+    retargetedClause(
+      plan,
+      "feat",
+      pushAfterCommitPlan(input({ head: undefined })),
+    ),
+  ).toBeNull();
+  expect(retargetedClause(plan, "feat", old)).toBe(
     "feat tracks origin/feat now",
   );
   const skipped = pushAfterCommitPlan(input({ offline: true }));
-  expect(retargetedClause(skipped, "feat", "origin/old")).toBeNull();
+  expect(retargetedClause(skipped, "feat", old)).toBeNull();
 });
+
+it.each<[string, Partial<PushPlanInput>]>([
+  ["a push", {}],
+  ["a push held offline", { offline: true }],
+  ["a push held by a publish", { publishing: true }],
+])(
+  "tells apart two destinations that read the same, promised as %s",
+  (_name, held) => {
+    const promised = to("team", "fork/main", held);
+    const now = to("team/fork", "main");
+    expect(promised.target).toBe("team/fork/main");
+    expect(now).toMatchObject({ kind: "push", target: "team/fork/main" });
+    expect(retargetedClause(now, "feat", promised)).toBe(
+      "feat tracks main on team/fork now",
+    );
+    expect(
+      retargetedClause(now, "feat", to("team/fork", "main", held)),
+    ).toBeNull();
+  },
+);
 
 describe("a push that may have landed", () => {
   const git = (stderr: string) => ({ kind: "git", message: stderr, stderr });
