@@ -16,9 +16,9 @@
 //! sign-ins in its own database: a 2.x host's are exported and piped into the
 //! container on the session's first turn, unless an earlier copied `auth.json`
 //! could not be removed (it would stay the active sign-in); a 1.x host's `auth.json` is
-//! copied and imported when that database is created; without either it runs
-//! free models. Copilot has none to mount (OS keychain) and authenticates from a
-//! `COPILOT_GITHUB_TOKEN` passed by env.
+//! copied each turn and imported when that database is created, and once into one that
+//! 1.x made; without either it runs free models. Copilot has none to mount (OS keychain)
+//! and authenticates from a `COPILOT_GITHUB_TOKEN` passed by env.
 //!
 //! Every agent runs host or container; only Codex's **MCP** support is
 //! container-only (see `mcp.rs`). Details: docs/agent-sandbox-docker.md.
@@ -267,8 +267,9 @@ fn home_dir() -> Option<PathBuf> {
 /// The host credentials file an agent's container home is seeded from. An allow-list:
 /// an agent it does not name gets no sign-in file (Copilot signs in from an environment
 /// token, Antigravity from the operating system's keyring), so no agent is handed
-/// Claude's. opencode's is the 1.x `auth.json`, which the container's 2.x imports only
-/// when it creates its database; a 2.x host may have none (its sign-ins are exported).
+/// Claude's. opencode's is the 1.x `auth.json`, which the container's 2.x imports when it
+/// creates its database, and once into one that 1.x made; a 2.x host may have none (its
+/// sign-ins are exported).
 fn host_creds(agent: &str) -> Option<PathBuf> {
     home_dir().and_then(|h| match agent {
         "claude" => Some(h.join(".claude").join(".credentials.json")),
@@ -1167,9 +1168,11 @@ fn session_home(app: &AppHandle, session_id: &str, agent: &str) -> AppResult<Pat
     Ok(agent_home_root(app)?.join(session_id).join(agent))
 }
 
-/// Ensures the per-session agent-home exists and returns the path to mount, copying
-/// nothing into it. The opencode export route uses it alone: a legacy `auth.json`
-/// beside the export would be imported first and stay the active sign-in.
+/// Ensures the per-session agent-home exists, with its owner's rights put back where the system
+/// allows it, and returns the path to mount, copying nothing into it. A home that still can't be
+/// written fails the write that follows. An opencode turn calls it directly, since only its copy
+/// route may copy: a legacy `auth.json` beside an export would be imported first and stay the
+/// active sign-in.
 pub(crate) fn prepare_session_home(
     app: &AppHandle,
     session_id: &str,
@@ -1177,39 +1180,116 @@ pub(crate) fn prepare_session_home(
 ) -> AppResult<PathBuf> {
     crate::sessions::validate_id(session_id)?; // no path traversal into the home root
     let home = session_home(app, session_id, agent)?;
-    std::fs::create_dir_all(&home)?;
+    ready_home(&home, agent)?;
     Ok(home)
+}
+
+/// Makes `home`, gives its owner back the rights an agent can take away, and removes the
+/// temporary files a crash left of the two files written there.
+fn ready_home(home: &Path, agent: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(home)?;
+    crate::fsops::own_again(home);
+    let sign_in = host_creds(agent).and_then(|src| Some(src.file_name()?.to_str()?.to_owned()));
+    let tools = container_mcp_config(agent).map(|(name, _)| name);
+    let ours: Vec<&str> = sign_in.as_deref().into_iter().chain(tools).collect();
+    sweep_temporaries(home, &ours);
+    Ok(())
+}
+
+/// Deletes the tools file `agent` got in `home`, which holds resolved secrets, and what a crash
+/// left of one. The sign-in stays.
+pub(crate) fn forget_tools_file(home: &Path, agent: &str) {
+    let Some((name, _)) = container_mcp_config(agent) else {
+        return;
+    };
+    crate::fsops::own_again(home);
+    let _ = std::fs::remove_file(home.join(name));
+    sweep_temporaries(home, &[name]);
+}
+
+/// Removes the temporary files of `files` in `home`, of any age. Only a start that was stopped
+/// can still be writing one, since a close waits for it no longer than its time limit: nobody
+/// needs that file, because such a start ends before its agent runs.
+fn sweep_temporaries(home: &Path, files: &[&str]) {
+    for entry in std::fs::read_dir(home).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let left = name.to_str().is_some_and(|name| {
+            files
+                .iter()
+                .any(|file| crate::fsops::is_temp_name(name, file, "tmp"))
+        });
+        if left {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Ensures the per-session agent-home exists and (re-)seeds the host's current
 /// credentials for `agent` into it, so the container authenticates with the
 /// user's live subscription and a refreshed token each run. Returns the home path
-/// to mount. Claude reads `~/.claude/.credentials.json`; Codex `~/.codex/auth.json`.
-pub(crate) fn seed_session_home(
+/// to mount, and what [`copy_sign_in`] answered.
+pub(crate) async fn seed_session_home(
     app: &AppHandle,
     session_id: &str,
     agent: &str,
-) -> AppResult<PathBuf> {
+) -> AppResult<(PathBuf, std::io::Result<bool>)> {
     let home = prepare_session_home(app, session_id, agent)?;
-    // Re-copy each run so an expired in-home token is refreshed.
-    if let Some(src) = host_creds(agent) {
-        if let (true, Some(name)) = (src.is_file(), src.file_name()) {
-            let _ = std::fs::copy(&src, home.join(name));
-        }
-    }
-    Ok(home)
+    let copied = copy_sign_in(&home, agent).await;
+    Ok((home, copied))
 }
 
-/// Removes from `home` the sign-in file [`seed_session_home`] copies for `agent`, and
+/// Copies this computer's sign-in for `agent` into `home`. `Ok(false)` = there is none.
+/// Claude reads `~/.claude/.credentials.json`; Codex `~/.codex/auth.json`.
+pub(crate) async fn copy_sign_in(home: &Path, agent: &str) -> std::io::Result<bool> {
+    match host_creds(agent) {
+        Some(src) => copy_sign_in_from(&src, home).await,
+        None => Ok(false),
+    }
+}
+
+/// An older copy in `home` stays as it is unless the new one is whole. What is no regular file,
+/// or a link to one, counts as none: a read of a pipe would wait for its writer.
+async fn copy_sign_in_from(src: &Path, home: &Path) -> std::io::Result<bool> {
+    let Some(name) = src.file_name() else {
+        return Ok(false);
+    };
+    match std::fs::metadata(src) {
+        Ok(there) if there.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let read = crate::fsops::while_held_open(|| std::future::ready(std::fs::read(src))).await;
+    let body = match read {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    crate::fsops::write_owner_only(&home.join(name), &body).await?;
+    Ok(true)
+}
+
+/// Removes from `home` the sign-in file [`copy_sign_in`] copies for `agent`, and
 /// nothing else. A missing file, or an agent that seeds nothing, is not an error.
 pub(crate) fn remove_seeded_creds(home: &Path, agent: &str) -> std::io::Result<()> {
-    let Some(name) = host_creds(agent).and_then(|src| src.file_name().map(|n| n.to_owned())) else {
+    let Some(file) = seeded_creds(home, agent) else {
         return Ok(());
     };
-    match std::fs::remove_file(home.join(name)) {
+    match std::fs::remove_file(file) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
+}
+
+/// Whether a plain sign-in file for `agent` is in `home`.
+pub(crate) fn has_seeded_creds(home: &Path, agent: &str) -> bool {
+    seeded_creds(home, agent)
+        .and_then(|file| file.symlink_metadata().ok())
+        .is_some_and(|there| there.is_file())
+}
+
+/// Where [`copy_sign_in`] puts the sign-in for `agent`.
+fn seeded_creds(home: &Path, agent: &str) -> Option<PathBuf> {
+    Some(home.join(host_creds(agent)?.file_name()?))
 }
 
 /// Removes a session's claude-home (on discard / kept-record delete) and force-
@@ -1218,6 +1298,8 @@ pub(crate) async fn agent_sandbox_cleanup(app: AppHandle, session_id: String) ->
     // This deletes a directory by id, so reject any traversal before touching FS.
     crate::sessions::validate_id(&session_id)?;
     let home = agent_home_root(&app).map(|r| r.join(&session_id)).ok();
+    // No change of rights here: until the containers are told to go, a running agent could
+    // close its folders again.
     if let Some(dir) = &home {
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1241,10 +1323,10 @@ pub(crate) async fn agent_sandbox_cleanup(app: AppHandle, session_id: String) ->
             .map(|argv| Box::pin(run_capture(&bin, argv, DETECT_TIMEOUT)));
         let _ = tokio::join!(run, probe, auth);
     }
-    // Again once the containers are gone: one that held files open in the home kept the
-    // first removal from finishing.
+    // Again, now that the containers were told to go: files one of them held open, or a folder
+    // closed to its owner, kept the first removal from finishing.
     if let Some(dir) = home.filter(|dir| dir.exists()) {
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = crate::fsops::remove_off_thread(&dir).await;
     }
     // Container state just changed under us; drop the settled pick so the next turn
     // re-walks rather than confirming a stale one.
@@ -3173,7 +3255,7 @@ mod tests {
         let dir = private_temp_dir("gd-test-oc-home-").unwrap();
         let home = dir.path();
         let seeded = home.join("auth.json");
-        // The file seed_session_home writes for opencode.
+        // The file copy_sign_in writes for opencode.
         assert_eq!(
             host_creds("opencode").as_deref().and_then(Path::file_name),
             seeded.file_name()
@@ -3199,6 +3281,578 @@ mod tests {
         let err = remove_seeded_creds(home, "opencode").unwrap_err();
         assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
         assert!(seeded.is_dir());
+    }
+
+    const NEW: &str = "the new content";
+
+    /// A session's home for `agent` where a start is about to write the file `name`, this
+    /// computer's sign-in in `host`, and a folder that no start may touch.
+    struct Seat {
+        dir: tempfile::TempDir,
+        agent: &'static str,
+        name: String,
+        sign_in: bool,
+    }
+
+    /// One for each file a start writes: every agent's tools file, and the sign-in of those
+    /// that have one.
+    fn seats() -> Vec<Seat> {
+        let mut seats = Vec::new();
+        for agent in ["claude", "codex", "copilot", "opencode"] {
+            let sign_in = host_creds(agent)
+                .and_then(|src| Some((src.file_name()?.to_str()?.to_string(), true)));
+            let tools = container_mcp_config(agent).map(|(name, _)| (name.to_string(), false));
+            for (name, sign_in) in sign_in.into_iter().chain(tools) {
+                let dir = private_temp_dir("gd-test-agent-home-").unwrap();
+                for folder in ["home", "host", "outside"] {
+                    std::fs::create_dir(dir.path().join(folder)).unwrap();
+                }
+                let seat = Seat {
+                    dir,
+                    agent,
+                    name,
+                    sign_in,
+                };
+                std::fs::write(seat.host(), NEW).unwrap();
+                std::fs::write(seat.home().join("transcript"), "talk").unwrap();
+                std::fs::write(seat.outside().join("kept"), "old").unwrap();
+                seats.push(seat);
+            }
+        }
+        assert_eq!(seats.len(), 7, "four tools files and three sign-ins");
+        seats
+    }
+
+    impl Seat {
+        fn home(&self) -> PathBuf {
+            self.dir.path().join("home")
+        }
+        fn at(&self) -> PathBuf {
+            self.home().join(&self.name)
+        }
+        fn host(&self) -> PathBuf {
+            self.dir.path().join("host").join(&self.name)
+        }
+        fn outside(&self) -> PathBuf {
+            self.dir.path().join("outside")
+        }
+        fn who(&self) -> String {
+            format!("{}'s {}", self.agent, self.name)
+        }
+        fn in_home(&self) -> Vec<String> {
+            let mut names: Vec<_> = std::fs::read_dir(self.home())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+        async fn put(&self) -> std::io::Result<()> {
+            if self.sign_in {
+                let copied = copy_sign_in_from(&self.host(), &self.home()).await?;
+                assert!(copied, "{}: this computer has one", self.who());
+                return Ok(());
+            }
+            crate::fsops::write_owner_only(&self.at(), NEW.as_bytes()).await
+        }
+        async fn start(&self) -> std::io::Result<()> {
+            ready_home(&self.home(), self.agent)?;
+            self.put().await
+        }
+        /// The new content is there as a plain file of its owner's, and nothing else changed.
+        fn assert_written(&self, ended: std::io::Result<()>) {
+            let who = self.who();
+            let there = self.at().symlink_metadata().unwrap();
+            assert!(there.is_file(), "{who}: not a plain file, {ended:?}");
+            assert_eq!(std::fs::read_to_string(self.at()).unwrap(), NEW, "{who}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(there.permissions().mode() & 0o777, 0o600, "{who}");
+            }
+            assert!(ended.is_ok(), "{who}: {ended:?}");
+            let mut names = vec![self.name.clone(), "transcript".to_string()];
+            names.sort();
+            assert_eq!(self.in_home(), names, "{who}");
+            let talk = std::fs::read_to_string(self.home().join("transcript")).unwrap();
+            assert_eq!(talk, "talk", "{who}");
+            let kept = std::fs::read_to_string(self.outside().join("kept")).unwrap();
+            assert_eq!(kept, "old", "{who}");
+        }
+    }
+
+    /// Links `at` to the folder `target`, on Windows as a junction, which needs no rights.
+    fn link_to_folder(target: &Path, at: &Path) {
+        #[cfg(windows)]
+        crate::test_junction::make_junction(at, target);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, at).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_a_file_at_the_name_is_replaced_and_its_target_keeps_its_bytes() {
+        for seat in seats() {
+            let target = seat.outside().join("kept");
+            std::os::unix::fs::symlink(&target, seat.at()).unwrap();
+            let ended = seat.start().await;
+            let bytes = std::fs::read_to_string(&target).unwrap();
+            assert_eq!(bytes, "old", "{}: the target changed", seat.who());
+            seat.assert_written(ended);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_nothing_at_the_name_is_replaced_and_its_target_is_not_made() {
+        for seat in seats() {
+            let target = seat.outside().join("missing");
+            std::os::unix::fs::symlink(&target, seat.at()).unwrap();
+            let ended = seat.start().await;
+            assert!(!target.exists(), "{}: the target was made", seat.who());
+            seat.assert_written(ended);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_folder_at_the_name_is_replaced() {
+        for seat in seats() {
+            link_to_folder(&seat.outside(), &seat.at());
+            let ended = seat.start().await;
+            seat.assert_written(ended);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_at_the_name_gives_way_and_a_link_in_it_is_not_followed() {
+        for seat in seats() {
+            let inner = seat.at().join("inner");
+            std::fs::create_dir_all(&inner).unwrap();
+            std::fs::write(inner.join("file"), "").unwrap();
+            link_to_folder(&seat.outside(), &seat.at().join("link"));
+            let ended = seat.start().await;
+            seat.assert_written(ended);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_only_file_at_the_name_is_replaced() {
+        for seat in seats() {
+            std::fs::write(seat.at(), "older").unwrap();
+            let mut rights = std::fs::metadata(seat.at()).unwrap().permissions();
+            rights.set_readonly(true);
+            std::fs::set_permissions(seat.at(), rights).unwrap();
+            let ended = seat.start().await;
+            seat.assert_written(ended);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_free_name_and_an_older_copy_both_get_the_new_content() {
+        for seat in seats() {
+            let ended = seat.start().await;
+            seat.assert_written(ended);
+            std::fs::write(seat.at(), "an older and longer copy, readable to others").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let wide = std::fs::Permissions::from_mode(0o644);
+                std::fs::set_permissions(seat.at(), wide).unwrap();
+            }
+            let ended = seat.start().await;
+            seat.assert_written(ended);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pipe_at_the_name_is_replaced() {
+        for seat in seats() {
+            let made = std::process::Command::new("mkfifo").arg(seat.at()).status();
+            assert!(made.is_ok_and(|status| status.success()), "mkfifo");
+            // Held open at both ends, so a write into it would end instead of waiting.
+            let _open = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(seat.at())
+                .unwrap();
+            let ended = seat.start().await;
+            seat.assert_written(ended);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_without_the_right_to_write_is_written_by_the_next_start() {
+        use std::os::unix::fs::PermissionsExt;
+        if writes_anywhere() {
+            return;
+        }
+        for seat in seats() {
+            let closed = std::fs::Permissions::from_mode(NO_WRITE);
+            std::fs::set_permissions(seat.home(), closed).unwrap();
+            assert!(seat.put().await.is_err(), "{}: premise", seat.who());
+            let ended = seat.start().await;
+            seat.assert_written(ended);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_that_cannot_write_its_new_file_leaves_the_old_one_or_the_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        if writes_anywhere() {
+            return;
+        }
+        for seat in seats() {
+            let who = seat.who();
+            for folder in [false, true] {
+                let old = if folder {
+                    std::fs::remove_file(seat.at()).unwrap();
+                    std::fs::create_dir(seat.at()).unwrap();
+                    seat.at().join("inside")
+                } else {
+                    seat.at()
+                };
+                std::fs::write(&old, "old").unwrap();
+                let before = seat.in_home();
+                let closed = std::fs::Permissions::from_mode(NO_WRITE);
+                std::fs::set_permissions(seat.home(), closed).unwrap();
+                assert!(seat.put().await.is_err(), "{who}");
+                crate::fsops::own_again(&seat.home());
+                assert_eq!(std::fs::read_to_string(&old).unwrap(), "old", "{who}");
+                assert_eq!(seat.in_home(), before, "{who}");
+            }
+        }
+    }
+
+    /// Opens `path` as a program that shares it with nobody.
+    #[cfg(windows)]
+    fn hold(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+
+    /// The program lets go at the first wait, or never.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_file_another_program_holds_at_the_name_is_tried_again_and_then_given_up() {
+        for seat in seats() {
+            let who = seat.who();
+            std::fs::write(seat.at(), "older").unwrap();
+            let held = hold(&seat.at());
+            let start = Instant::now();
+            let refused = seat.start().await.unwrap_err();
+            assert!(
+                matches!(refused.raw_os_error(), Some(5 | 32)),
+                "{who}: {refused:?}"
+            );
+            assert!(start.elapsed() >= Duration::from_millis(71), "{who}");
+            let mut names = vec![seat.name.clone(), "transcript".to_string()];
+            names.sort();
+            assert_eq!(seat.in_home(), names, "{who}: no temporary file is left");
+            let (ended, ()) = tokio::join!(seat.start(), async move { drop(held) });
+            seat.assert_written(ended);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_sign_in_another_program_holds_is_copied_once_it_lets_go() {
+        for seat in seats().into_iter().filter(|seat| seat.sign_in) {
+            let held = hold(&seat.host());
+            assert!(std::fs::read(seat.host()).is_err(), "premise: held");
+            let (ended, ()) = tokio::join!(seat.start(), async move { drop(held) });
+            seat.assert_written(ended);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_cannot_be_read_is_an_error_and_the_older_copy_stays() {
+        #[cfg(unix)]
+        if writes_anywhere() {
+            return;
+        }
+        for seat in seats().into_iter().filter(|seat| seat.sign_in) {
+            let who = seat.who();
+            std::fs::write(seat.at(), "older").unwrap();
+            #[cfg(windows)]
+            let _held = hold(&seat.host());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let closed = std::fs::Permissions::from_mode(0o000);
+                std::fs::set_permissions(seat.host(), closed).unwrap();
+            }
+            let copied = copy_sign_in_from(&seat.host(), &seat.home()).await;
+            assert!(copied.is_err(), "{who}: {copied:?}");
+            assert_eq!(std::fs::read_to_string(seat.at()).unwrap(), "older");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_is_gone_from_this_computer_is_no_error_and_no_copy() {
+        for seat in seats().into_iter().filter(|seat| seat.sign_in) {
+            let who = seat.who();
+            std::fs::remove_file(seat.host()).unwrap();
+            let copied = copy_sign_in_from(&seat.host(), &seat.home()).await;
+            assert!(!copied.unwrap(), "{who}");
+            assert_eq!(seat.in_home(), ["transcript"], "{who}");
+        }
+        let home = private_temp_dir("gd-test-agent-home-").unwrap();
+        let copilot = copy_sign_in(home.path(), "copilot").await;
+        assert!(!copilot.unwrap(), "Copilot has no sign-in file");
+    }
+
+    #[tokio::test]
+    async fn a_folder_as_this_computers_sign_in_is_no_error_and_no_copy() {
+        for seat in seats().into_iter().filter(|seat| seat.sign_in) {
+            std::fs::remove_file(seat.host()).unwrap();
+            std::fs::create_dir(seat.host()).unwrap();
+            let copied = copy_sign_in_from(&seat.host(), &seat.home()).await;
+            assert!(!copied.unwrap(), "{}", seat.who());
+            assert_eq!(seat.in_home(), ["transcript"], "{}", seat.who());
+        }
+    }
+
+    /// On a thread of its own, since a read of a pipe holds its thread until somebody writes.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_as_this_computers_sign_in_is_no_error_and_no_copy() {
+        for seat in seats().into_iter().filter(|seat| seat.sign_in) {
+            let who = seat.who();
+            std::fs::remove_file(seat.host()).unwrap();
+            let made = std::process::Command::new("mkfifo")
+                .arg(seat.host())
+                .status();
+            assert!(made.is_ok_and(|status| status.success()), "mkfifo");
+            let (said, answer) = std::sync::mpsc::channel();
+            let (host, home) = (seat.host(), seat.home());
+            std::thread::spawn(move || {
+                let copy = copy_sign_in_from(&host, &home);
+                let _ = said.send(tauri::async_runtime::block_on(copy));
+            });
+            let copied = answer.recv_timeout(Duration::from_secs(10));
+            let copied = copied.unwrap_or_else(|_| panic!("{who}: it waits for the pipe"));
+            assert!(!copied.unwrap(), "{who}");
+            assert_eq!(seat.in_home(), ["transcript"], "{who}");
+        }
+    }
+
+    #[test]
+    fn forgetting_the_tools_file_takes_what_a_crash_left_of_it_and_keeps_the_sign_in() {
+        for seat in seats() {
+            let who = seat.who();
+            let left = crate::fsops::temp_name(&seat.name, "tmp");
+            for name in [&seat.name, &left] {
+                std::fs::write(seat.home().join(name), "").unwrap();
+            }
+            #[cfg(unix)]
+            close(&seat.home(), NO_WRITE);
+            forget_tools_file(&seat.home(), seat.agent);
+            let mut stay = vec!["transcript".to_string()];
+            if seat.sign_in {
+                stay.extend([seat.name.clone(), left]);
+            }
+            stay.sort();
+            assert_eq!(seat.in_home(), stay, "{who}");
+        }
+    }
+
+    #[test]
+    fn a_start_removes_the_temporary_files_a_crash_left_and_no_other() {
+        for seat in seats() {
+            let left = crate::fsops::temp_name(&seat.name, "tmp");
+            let others = [
+                crate::fsops::temp_name("another.json", "tmp"),
+                crate::fsops::temp_name(&seat.name, "old"),
+                format!(".{}.backup.tmp", seat.name),
+            ];
+            for name in others.iter().chain([&left]) {
+                std::fs::write(seat.home().join(name), "").unwrap();
+            }
+            ready_home(&seat.home(), seat.agent).unwrap();
+            let mut stay = others.to_vec();
+            stay.push("transcript".to_string());
+            stay.sort();
+            assert_eq!(seat.in_home(), stay, "{}", seat.who());
+        }
+    }
+
+    /// Whether this user is root, whom no folder's rights stop.
+    #[cfg(unix)]
+    fn writes_anywhere() -> bool {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[cfg(unix)]
+    const NO_WRITE: u32 = 0o555;
+    #[cfg(unix)]
+    const NO_RIGHTS: u32 = 0o000;
+
+    #[cfg(unix)]
+    fn mode_of(folder: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        folder.metadata().unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn close(folder: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Fills `folder`: a file, a link to a closed folder outside that holds another closed one,
+    /// and, when `nested`, a folder with a file in it that nobody may even list.
+    #[cfg(unix)]
+    fn fill_with_closed(seat: &Seat, folder: &Path, nested: bool) {
+        let inner = seat.outside().join("inner");
+        if !inner.exists() {
+            std::fs::create_dir(&inner).unwrap();
+            std::fs::write(inner.join("kept"), "old").unwrap();
+            close(&inner, NO_WRITE);
+            close(&seat.outside(), NO_WRITE);
+        }
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("file"), "").unwrap();
+        link_to_folder(&seat.outside(), &folder.join("link"));
+        if nested {
+            let deeper = folder.join("nested");
+            std::fs::create_dir(&deeper).unwrap();
+            std::fs::write(deeper.join("file"), "").unwrap();
+            close(&deeper, NO_RIGHTS);
+        }
+    }
+
+    /// Checks that the folder outside kept its rights and content, then opens it for the
+    /// removal of the test's own folder.
+    #[cfg(unix)]
+    fn assert_outside_kept(seat: &Seat) {
+        let inner = seat.outside().join("inner");
+        for folder in [&seat.outside(), &inner] {
+            let who = format!("{}: {}", seat.who(), folder.display());
+            assert_eq!(mode_of(folder), NO_WRITE, "{who}");
+            let kept = std::fs::read_to_string(folder.join("kept")).unwrap();
+            assert_eq!(kept, "old", "{who}");
+        }
+        close(&seat.outside(), 0o700 | NO_WRITE);
+        close(&inner, 0o700 | NO_WRITE);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_folder_at_the_name_gives_way() {
+        for nested in [false, true] {
+            for seat in seats() {
+                fill_with_closed(&seat, &seat.at(), nested);
+                close(&seat.at(), NO_WRITE);
+                let ended = seat.start().await;
+                seat.assert_written(ended);
+                assert_outside_kept(&seat);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removing_a_home_takes_its_closed_folders_and_no_folder_outside() {
+        for (closed_home, nested) in [(true, false), (false, true), (true, true)] {
+            for seat in seats() {
+                fill_with_closed(&seat, &seat.home(), nested);
+                std::fs::write(seat.at(), NEW).unwrap();
+                if closed_home {
+                    close(&seat.home(), NO_WRITE);
+                }
+                let removed = crate::fsops::remove_off_thread(&seat.home()).await;
+                let who = seat.who();
+                assert!(removed.is_ok(), "{who}: {removed:?}");
+                assert!(!seat.home().exists(), "{who}: still there");
+                assert_outside_kept(&seat);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_a_home_leaves_what_a_link_in_it_names() {
+        for seat in seats() {
+            link_to_folder(&seat.outside(), &seat.at());
+            link_to_folder(&seat.outside(), &seat.home().join("link"));
+            let removed = crate::fsops::remove_off_thread(&seat.home()).await;
+            assert!(removed.is_ok(), "{}: {removed:?}", seat.who());
+            assert!(!seat.home().exists(), "{}: still there", seat.who());
+            let kept = std::fs::read_to_string(seat.outside().join("kept")).unwrap();
+            assert_eq!(kept, "old", "{}", seat.who());
+        }
+    }
+
+    /// Of the two removals, only the later one opens closed folders: before the engines were
+    /// asked, a running agent could close them again.
+    #[test]
+    fn of_a_discards_two_removals_only_the_later_opens_closed_folders() {
+        use crate::source_scan::{first_failing, flips, open_text, spliced, Kind, Scan};
+        const FIRST: &str = "a plain removal before the engines are asked";
+        const SECOND: &str = "a removal off the thread after the engines were asked";
+        const ONE_PLAIN: &str = "one plain removal";
+        const ONE_OFF: &str = "one removal off the thread";
+        const PLAIN: &str = "std::fs::remove_dir_all(dir)";
+        const OFF: &str = "crate::fsops::remove_off_thread(&dir).await";
+        // The loop over the engines, whole.
+        fn engines(scan: &Scan) -> std::ops::Range<usize> {
+            let asked = scan.calls("run_capture").expect_one().at();
+            let loops = scan.nodes().kind(Kind::ForLoop);
+            loops
+                .filter(|each| each.at().start < asked.start && asked.end <= each.at().end)
+                .expect_one()
+                .at()
+        }
+        let check = |scan: &Scan| {
+            let engines = engines(scan);
+            let plain = scan.calls("remove_dir_all");
+            let off = scan.calls("remove_off_thread");
+            let before = plain.iter().any(|call| call.at().end <= engines.start);
+            let after = off.iter().any(|call| engines.end <= call.at().start);
+            first_failing(&[
+                (before, FIRST),
+                (after, SECOND),
+                (plain.len() == 1, ONE_PLAIN),
+                (off.len() == 1, ONE_OFF),
+            ])
+        };
+        let source = include_str!("agent_sandbox.rs");
+        let scan = Scan::of_fn("agent_sandbox.rs", source, "agent_sandbox_cleanup");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        let first = text.replacen(PLAIN, "crate::fsops::remove_off_thread(dir).await", 1);
+        flips(&check, &scan, &first, "rights changed first", FIRST);
+        let second = text.replacen(OFF, "std::fs::remove_dir_all(&dir)", 1);
+        flips(&check, &scan, &second, "a plain second removal", SECOND);
+        let at = engines(&scan).start;
+        let early = spliced(
+            &text.replacen(OFF, "()", 1),
+            at..at,
+            &format!("let _ = {OFF}; "),
+        );
+        flips(&check, &scan, &early, "the second moved ahead", SECOND);
+        let twice = |removal: &str| spliced(&text, at..at, &format!("let _ = {removal}; "));
+        flips(
+            &check,
+            &scan,
+            &twice(PLAIN),
+            "a second plain one",
+            ONE_PLAIN,
+        );
+        flips(
+            &check,
+            &scan,
+            &twice(OFF),
+            "a second off the thread",
+            ONE_OFF,
+        );
     }
 
     #[test]

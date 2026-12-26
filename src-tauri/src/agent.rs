@@ -22,6 +22,7 @@ use tokio::process::Command;
 use tokio::sync::Notify;
 
 use crate::error::{AppError, AppResult};
+use crate::fsops::write_owner_only;
 use crate::state::AppState;
 
 pub(crate) mod outside;
@@ -2133,7 +2134,7 @@ const SIGN_INS_HOST_REFUSED: &str = "GitDesktop can't run this computer's openco
 enum SignInRoute {
     /// The host's opencode 2 exports them into an import container.
     Export,
-    /// The legacy `auth.json` is copied, with the notice the turn sends first, if any.
+    /// The legacy `auth.json` is copied, with the route's own text to send after it, if any.
     Copy(Option<&'static str>),
 }
 
@@ -2156,7 +2157,7 @@ fn opencode2_sign_in_route(verdict: Option<&OpencodeVerdict>, fresh: bool) -> Si
 
 /// The notice a container turn sends after its sign-in copy answered `copied` (`None`:
 /// cancelled), and whether the turn goes on. A cancelled import can leave a database
-/// behind, and no later turn copies into a home that is no longer fresh, so that case
+/// behind, and no later turn exports into a home that is no longer fresh, so that case
 /// still reports the copy as failed; a still-fresh home stays silent for the next turn.
 fn opencode2_after_copy(
     copied: Option<(&'static str, String)>,
@@ -2183,6 +2184,46 @@ fn opencode2_leftover_notice(removed: &std::io::Result<()>) -> Option<(&'static 
             SIGN_INS_LEFTOVER_KEPT.to_string(),
         )),
     }
+}
+
+/// Whether opencode 2 may still import a home's 1.x sign-in file: it does when it makes its
+/// database, and once into one that 1.x made. Only a `stored` conversation of its own says that
+/// it has: a session imported from 1.x can come without an id.
+fn opencode2_may_import(fresh: bool, stored: &NativeRef) -> bool {
+    fresh || !matches!(stored, NativeRef::V2 { .. })
+}
+
+/// Brings this computer's 1.x sign-in file into a home that exports nothing, and answers the
+/// turn's one notice: none unless opencode `may_import` the file, whatever happened to it. The
+/// turn goes on in any case.
+async fn opencode2_place_sign_in(
+    home: &Path,
+    fresh: bool,
+    may_import: bool,
+    route: SignInRoute,
+    copy: impl std::future::Future<Output = std::io::Result<bool>>,
+) -> Option<(&'static str, String)> {
+    let kept = || {
+        crate::agent_sandbox::has_seeded_creds(home, "opencode").then_some(SIGN_INS_LEFTOVER_KEPT)
+    };
+    let problem = match copy.await {
+        Ok(true) => None,
+        Ok(false) if fresh => {
+            let _ = crate::agent_sandbox::remove_seeded_creds(home, "opencode");
+            kept()
+        }
+        // In a home that 1.x used, the file is opencode's own.
+        Ok(false) => None,
+        Err(_) => kept().or(Some(SIGN_INS_NOT_COPIED)),
+    };
+    let of_route = match route {
+        SignInRoute::Copy(text) => text,
+        SignInRoute::Export => None,
+    };
+    problem
+        .or(of_route)
+        .filter(|_| may_import)
+        .map(|text| (NOTICE_SIGN_INS_NOT_COPIED, text.to_string()))
 }
 
 // --- opencode 2 runs ---------------------------------------------------------
@@ -7710,7 +7751,8 @@ pub(crate) async fn agent_session(
             ))
             .await;
         }
-        let home = crate::agent_sandbox::seed_session_home(&app, &session_id, agent_name)?;
+        let home = crate::agent_sandbox::seed_session_home(&app, &session_id, agent_name).await?;
+        let home = seeded_home(kind, home)?;
         // Write the opted-in MCP servers into the mounted home — the seeded home is
         // clean, so this file is the ONLY MCP source (secrets resolved into the file,
         // never argv). REMOVE a stale file when this turn has none: the CLIs read it
@@ -7738,7 +7780,9 @@ pub(crate) async fn agent_session(
                         return Err(AppError::Command(crate::agy::AGY_CONTAINER_REFUSAL.into()))
                     }
                 };
-                write_owner_only(&config_path, &body)?;
+                write_owner_only(&config_path, body.as_bytes())
+                    .await
+                    .map_err(|e| tools_not_put_in(&e))?;
             }
         }
         // Mount the user's global skills read-only so a skill nudged by name resolves
@@ -7864,20 +7908,31 @@ pub(crate) async fn agent_session(
     ended
 }
 
-/// Writes a file only its owner can read (Windows: whoever the folder lets in), as a new
-/// file: a descriptor or a mode left from an older one never reaches this body. Its folder
-/// keeps its mode, since a container mounts it.
-fn write_owner_only(path: &Path, body: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(body.as_bytes())
+/// The home of a container turn whose sign-in is in place. Claude and Codex have no other way
+/// to sign in there, so without the copy the turn ends. Copilot has no file to copy, and opencode
+/// never comes here.
+fn seeded_home(
+    kind: AgentKind,
+    (home, copied): (PathBuf, std::io::Result<bool>),
+) -> AppResult<PathBuf> {
+    let reason = match copied {
+        Ok(false) if matches!(kind, AgentKind::Claude | AgentKind::Codex) => {
+            "its sign-in file isn't there any more".to_string()
+        }
+        Ok(_) => return Ok(home),
+        Err(e) => e.to_string(),
+    };
+    Err(not_put_in(&format!("{}'s sign-in", kind.label()), &reason))
+}
+
+fn tools_not_put_in(error: &std::io::Error) -> AppError {
+    not_put_in("the tools you picked", &error.to_string())
+}
+
+fn not_put_in(what: &str, reason: &str) -> AppError {
+    AppError::Command(format!(
+        "GitDesktop couldn't put {what} into the container's folder, so this turn didn't start. Try again. ({reason})"
+    ))
 }
 
 /// An opencode 2 review or generation run, entered from `agent_review`'s dispatch. It
@@ -8181,12 +8236,12 @@ async fn opencode2_container_session(
         stdin_text
     };
     let home = crate::agent_sandbox::prepare_session_home(&app, &session_id, "opencode")?;
-    // Read before any container command of the turn: the sign-ins are copied once per
-    // home, on the turn that finds no opencode database in it.
+    // Read before any container command of the turn: an opencode 2 host's sign-ins are
+    // exported once per home, on the turn that finds no opencode database in it.
     let fresh = crate::agent_sandbox::opencode_home_is_fresh(&home);
     // Only an opencode 2 host can export its sign-ins, and only its model catalog gives
     // the turn's effort a variant. Any other host gets the copied auth.json, which the
-    // image's opencode imports when it creates its database.
+    // image's opencode imports when it creates its database, and once into one 1.x made.
     let host = resolve(AgentKind::Opencode, None).await;
     let verdict = match host.as_deref() {
         Some(host) => Some(opencode_verdict(host).await),
@@ -8202,16 +8257,12 @@ async fn opencode2_container_session(
         _ => None,
     };
     if export_host.is_none() {
-        if let SignInRoute::Copy(Some(text)) = route {
-            EventSink::send(
-                &on_event,
-                ReviewEvent::Notice {
-                    code: NOTICE_SIGN_INS_NOT_COPIED,
-                    text: text.to_string(),
-                },
-            );
+        let copy = crate::agent_sandbox::copy_sign_in(&home, "opencode");
+        let may_import = opencode2_may_import(fresh, &stored);
+        let placed = opencode2_place_sign_in(&home, fresh, may_import, route, copy).await;
+        if let Some((code, text)) = placed {
+            EventSink::send(&on_event, ReviewEvent::Notice { code, text });
         }
-        crate::agent_sandbox::seed_session_home(&app, &session_id, "opencode")?;
     }
     // opencode reads a leftover file too, so a turn with no servers removes it.
     if let Some((filename, _)) = crate::agent_sandbox::container_mcp_config("opencode") {
@@ -8219,10 +8270,10 @@ async fn opencode2_container_session(
         if mcp_specs.is_empty() {
             let _ = std::fs::remove_file(&config_file);
         } else {
-            write_owner_only(
-                &config_file,
-                &crate::mcp::build_opencode2_config(mcp_specs)?,
-            )?;
+            let body = crate::mcp::build_opencode2_config(mcp_specs)?;
+            write_owner_only(&config_file, body.as_bytes())
+                .await
+                .map_err(|e| tools_not_put_in(&e))?;
         }
     }
     let image = crate::agent_sandbox::resolve_session_image(&runtime, &worktree_path).await;
@@ -22117,7 +22168,7 @@ mod login_shell_tests {
 #[cfg(test)]
 mod session_core_tests {
     use super::*;
-    use crate::source_scan::{first_failing, flips, open_text, spliced, Scan};
+    use crate::source_scan::{first_failing, flips, open_text, spliced, Kind, Scan};
 
     fn args(of: &[&str]) -> Vec<String> {
         of.iter().map(|arg| arg.to_string()).collect()
@@ -22461,36 +22512,371 @@ mod session_core_tests {
     #[test]
     fn a_containers_mcp_file_is_written_for_its_owner_only() {
         const OWNER: &str = "one owner-only write, and no ordinary one";
+        const SAID: &str = "a failed write says which files are missing";
+        const ENDS: &str = "a failed write ends the turn";
+        const LEFT: &str = ".map_err(|e| tools_not_put_in(&e))?";
         let check = |scan: &Scan| {
             let (private, plain) = (scan.calls("write_owner_only"), scan.calls("write"));
-            first_failing(&[(private.len() == 1 && plain.is_empty(), OWNER)])
+            let ends = scan.nodes().kind(Kind::Try).iter().any(|tried| {
+                ["config_path", "config_file"].iter().any(|file| {
+                    let write = format!("write_owner_only(&{file}, body.as_bytes()).await");
+                    tried.is(&format!("{write}{LEFT}"))
+                })
+            });
+            first_failing(&[
+                (private.len() == 1 && plain.is_empty(), OWNER),
+                (scan.calls("tools_not_put_in").len() == 1, SAID),
+                (ends, ENDS),
+            ])
         };
         for name in ["agent_session", "opencode2_container_session"] {
             let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), name);
             assert_eq!(check(&scan), Ok(()), "{name}");
             let plain = open_text(&scan).replacen("write_owner_only(", "std::fs::write(", 1);
             flips(&check, &scan, &plain, "ordinary rights", OWNER);
+            let bare = open_text(&scan).replacen("tools_not_put_in(&e)", "AppError::Io(e)", 1);
+            flips(&check, &scan, &bare, "a bare system error", SAID);
+            let kept = LEFT.replace('?', ".ok()");
+            let goes_on = open_text(&scan).replacen(LEFT, &kept, 1);
+            flips(&check, &scan, &goes_on, "the turn goes on", ENDS);
         }
     }
 
     #[test]
-    fn an_owner_only_file_replaces_an_older_wider_one() {
-        let dir = std::env::temp_dir().join(format!("gd-owner-only-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("fixture dir");
-        let file = dir.join("mcp.json");
-        std::fs::write(&file, "an older and longer body").expect("older file");
-        write_owner_only(&file, "new").expect("written");
-        assert_eq!(std::fs::read_to_string(&file).expect("read back"), "new");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&file)
-                .expect("metadata")
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
+    fn a_container_turn_ends_on_what_its_sign_in_copy_answered() {
+        const SEEDED: &str = "the seeding's whole answer is kept";
+        const ENDS: &str = "a sign-in that isn't there ends the turn";
+        const SEED: &str = "let home = crate::agent_sandbox::seed_session_home(&app, &session_id, agent_name).await?;";
+        const HOME: &str = "let home = seeded_home(kind, home)?;";
+        let check = |scan: &Scan| {
+            let lets = scan.nodes().kind(Kind::Local);
+            let seeded = lets.iter().find(|stmt| stmt.is(SEED));
+            let next = seeded.as_ref().and_then(|seed| seed.next());
+            first_failing(&[
+                (seeded.is_some(), SEEDED),
+                (next.is_some_and(|stmt| stmt.is(HOME)), ENDS),
+            ])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_session");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        let dropped = text.replacen("agent_name).await?;", "agent_name).await?.0;", 1);
+        flips(&check, &scan, &dropped, "the copy's answer dropped", SEEDED);
+        for goes_on in [
+            "let home = home.0;",
+            "let home = seeded_home(kind, home).unwrap_or_default();",
+        ] {
+            let mutant = text.replacen(HOME, goes_on, 1);
+            flips(&check, &scan, &mutant, goes_on, ENDS);
         }
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The opencode turn copies this computer's file unless its host exports, hands over what it
+    /// read of the home, of its conversation and of its route, and tells the user what came back
+    /// and nothing else of the route.
+    #[test]
+    fn an_opencode_container_turn_places_its_sign_in_by_home_and_route() {
+        const ONE: &str = "one placing of the sign-in file";
+        const FRESH: &str = "the placing asks whether the home is fresh";
+        const MAY_IMPORT: &str = "the placing asks whether opencode may still import the file";
+        const COPIED: &str = "the placing awaits the copy of this computer's file";
+        const NO_EXPORT: &str = "the placing stands where nothing is exported";
+        const ROUTE: &str = "the placing knows the route";
+        const TOLD_ONCE: &str = "only the placing tells of the route";
+        const SENT: &str = "the placing's notice is sent once";
+        const PLACED: &str = "opencode2_place_sign_in(&home, fresh, may_import, route, copy)";
+        const STILL: &str = "opencode2_may_import(fresh, &stored)";
+        const COPY: &str = "let copy = crate::agent_sandbox::copy_sign_in(&home, \"opencode\");";
+        const UNLESS: &str = "if export_host.is_none()";
+        const SEND: &str = "EventSink::send(&on_event, ReviewEvent::Notice { code, text });";
+        let check = |scan: &Scan| {
+            let calls = scan.calls("opencode2_place_sign_in");
+            let Some(call) = calls.first().filter(|_| calls.len() == 1) else {
+                return Err(ONE.to_string());
+            };
+            let given = |index, name| call.arg(index).is_some_and(|arg| arg.is(name));
+            let lets = scan.nodes().kind(Kind::Local);
+            let is_let = |code: &str| lets.iter().any(|stmt| stmt.is(code));
+            let sent = scan.nodes().kind(Kind::If).iter().any(|branch| {
+                let asks = branch
+                    .cond()
+                    .is_some_and(|cond| cond.is("let Some((code, text)) = placed"));
+                let told = branch.stmts();
+                asks && told.len() == 1 && told.iter().all(|stmt| stmt.is(SEND))
+            });
+            let unless = scan.nodes().kind(Kind::If).iter().any(|branch| {
+                let asks = branch
+                    .cond()
+                    .is_some_and(|cond| cond.is("export_host.is_none()"));
+                let body = branch.body().filter(|_| asks);
+                body.is_some_and(|body| {
+                    let (body, call) = (body.at(), call.at());
+                    body.start < call.start && call.end < body.end
+                })
+            });
+            let answered = is_let(&format!("let placed = {PLACED}.await;"));
+            first_failing(&[
+                (given(1, "fresh"), FRESH),
+                (
+                    given(2, "may_import") && is_let(&format!("let may_import = {STILL};")),
+                    MAY_IMPORT,
+                ),
+                (given(3, "route"), ROUTE),
+                (given(4, "copy") && is_let(COPY), COPIED),
+                (unless, NO_EXPORT),
+                // Its other use picks the host of an export.
+                (scan.paths("route").len() == 2, TOLD_ONCE),
+                (sent && answered && scan.paths("placed").len() == 1, SENT),
+            ])
+        };
+        let name = "opencode2_container_session";
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), name);
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        let given =
+            |args: &str| text.replacen(PLACED, &format!("opencode2_place_sign_in({args})"), 1);
+        let twice = text.replacen(
+            "let placed =",
+            &format!("let _ = {PLACED}.await; let placed ="),
+            1,
+        );
+        let quiet = given("&home, fresh, may_import, SignInRoute::Copy(None), copy");
+        let told = "if let SignInRoute::Copy(Some(text)) = route { tell(text); } let placed =";
+        let at = scan.calls("opencode2_place_sign_in").expect_one().at().end;
+        let send = at + text[at..].find(SEND).expect("the notice's send");
+        for (mutant, what, clause) in [
+            (twice, "placed twice", ONE),
+            (
+                given("&home, !fresh, may_import, route, copy"),
+                "fresh swapped",
+                FRESH,
+            ),
+            (
+                given("&home, fresh, true, route, copy"),
+                "whatever the conversation",
+                MAY_IMPORT,
+            ),
+            (
+                text.replacen(STILL, "fresh", 1),
+                "a fresh home alone",
+                MAY_IMPORT,
+            ),
+            (
+                text.replacen(COPY, "let copy = async { Ok(true) };", 1),
+                "a copy that always worked",
+                COPIED,
+            ),
+            (
+                given("&home, fresh, may_import, route, async { Ok(true) }"),
+                "the copy left aside",
+                COPIED,
+            ),
+            (
+                text.replacen(UNLESS, "if true", 1),
+                "beside an export too",
+                NO_EXPORT,
+            ),
+            (quiet, "another route", ROUTE),
+            (
+                text.replacen("let placed =", told, 1),
+                "the route's text sent before",
+                TOLD_ONCE,
+            ),
+            (
+                spliced(&text, send..send + SEND.len(), "drop((code, text));"),
+                "the notice dropped",
+                SENT,
+            ),
+            (
+                spliced(&text, send..send, SEND),
+                "the notice sent twice",
+                SENT,
+            ),
+        ] {
+            flips(&check, &scan, &mutant, what, clause);
+        }
+    }
+
+    /// Claude and Codex sign in from the copied file alone; Copilot has none to copy.
+    #[test]
+    fn a_turn_without_its_sign_in_copy_ends_only_for_claude_and_codex() {
+        let home = || PathBuf::from("home");
+        let refused = || std::io::Error::from(ErrorKind::PermissionDenied);
+        for (kind, name) in [
+            (AgentKind::Claude, "Claude Code"),
+            (AgentKind::Codex, "Codex"),
+        ] {
+            assert_eq!(seeded_home(kind, (home(), Ok(true))).unwrap(), home());
+            for (copied, reason) in [
+                (
+                    Ok(false),
+                    "its sign-in file isn't there any more".to_string(),
+                ),
+                (Err(refused()), refused().to_string()),
+            ] {
+                let Err(AppError::Command(said)) = seeded_home(kind, (home(), copied)) else {
+                    panic!("{name}: the turn went on");
+                };
+                assert_eq!(
+                    said,
+                    format!(
+                        "GitDesktop couldn't put {name}'s sign-in into the container's folder, so this turn didn't start. Try again. ({reason})"
+                    )
+                );
+            }
+        }
+        let copilot = seeded_home(AgentKind::Copilot, (home(), Ok(false)));
+        assert_eq!(copilot.unwrap(), home());
+    }
+
+    #[test]
+    fn a_failed_write_of_the_picked_tools_is_said_in_the_same_words() {
+        let AppError::Command(said) = tools_not_put_in(&std::io::Error::other("disk full")) else {
+            panic!("another kind of error");
+        };
+        assert_eq!(
+            said,
+            "GitDesktop couldn't put the tools you picked into the container's folder, so this turn didn't start. Try again. (disk full)"
+        );
+        // In two pieces, so that this test isn't a second place that holds it.
+        let sentence = concat!(
+            "GitDesktop couldn't put {what}",
+            " into the container's folder"
+        );
+        assert_eq!(include_str!("agent.rs").matches(sentence).count(), 1);
+    }
+
+    /// A home with opencode's database, with an older sign-in file or without, and that file.
+    fn opencode_home(older: bool) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("auth.json");
+        std::fs::write(dir.path().join("opencode.db"), "").unwrap();
+        if older {
+            std::fs::write(&at, "older").unwrap();
+        }
+        (dir, at)
+    }
+
+    fn sign_in_notice(text: &str) -> Option<(&'static str, String)> {
+        Some((NOTICE_SIGN_INS_NOT_COPIED, text.to_string()))
+    }
+
+    fn refused() -> std::io::Result<bool> {
+        Err(ErrorKind::PermissionDenied.into())
+    }
+
+    /// opencode imports the file once into a database 1.x made, so every turn brings it.
+    #[tokio::test]
+    async fn an_opencode_home_with_its_database_gets_this_computers_sign_in() {
+        let quiet = SignInRoute::Copy(None);
+        for may_import in [true, false] {
+            let (home, at) = opencode_home(false);
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(outside.path(), "outside").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(outside.path(), &at).unwrap();
+            #[cfg(not(unix))]
+            std::fs::write(&at, "older").unwrap();
+            let copy = async { write_owner_only(&at, b"new").await.map(|()| true) };
+            let said = opencode2_place_sign_in(home.path(), false, may_import, quiet, copy).await;
+            assert_eq!(said, None);
+            assert!(at.symlink_metadata().unwrap().is_file());
+            assert_eq!(std::fs::read_to_string(&at).unwrap(), "new");
+            let kept = std::fs::read_to_string(outside.path()).unwrap();
+            assert_eq!(kept, "outside");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_beside_opencodes_database_is_told_until_opencode_2_has_an_id() {
+        let quiet = SignInRoute::Copy(None);
+        for (older, text) in [(true, SIGN_INS_LEFTOVER_KEPT), (false, SIGN_INS_NOT_COPIED)] {
+            // A session imported from 1.x can come without an id.
+            for (id, is_told) in [
+                (Some("ses_abc"), true),
+                (None, true),
+                (Some("oc2:w:ses_abc"), false),
+                (Some("oc2:p:ses_abc"), false),
+            ] {
+                let may_import = opencode2_may_import(false, &parse_native_ref(id));
+                let (home, at) = opencode_home(older);
+                let copy = async { refused() };
+                let said =
+                    opencode2_place_sign_in(home.path(), false, may_import, quiet, copy).await;
+                let told = sign_in_notice(text).filter(|_| is_told);
+                assert_eq!(said, told, "older: {older}, {id:?}");
+                assert_eq!(at.exists(), older);
+                assert!(opencode2_may_import(true, &parse_native_ref(id)));
+            }
+        }
+    }
+
+    /// The file of a home that 1.x used is opencode's own, so it stays when this computer has
+    /// none.
+    #[tokio::test]
+    async fn an_opencode_home_with_its_database_keeps_its_file_without_a_new_one() {
+        for may_import in [true, false] {
+            let (home, at) = opencode_home(true);
+            let (quiet, none) = (SignInRoute::Copy(None), async { Ok(false) });
+            let said = opencode2_place_sign_in(home.path(), false, may_import, quiet, none).await;
+            assert_eq!(said, None);
+            assert_eq!(std::fs::read_to_string(&at).unwrap(), "older");
+        }
+    }
+
+    /// What a fresh opencode home says of its sign-in file: one notice, never an error, so the
+    /// turn goes on. The route's own text says the session has that file's sign-ins, if there is
+    /// one, so a failure replaces it.
+    #[tokio::test]
+    async fn a_fresh_opencode_home_says_one_thing_of_its_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let at = home.join("auth.json");
+        for text in [None, Some(SIGN_INS_UNCHECKED), Some(SIGN_INS_HOST_REFUSED)] {
+            let place = |copied: std::io::Result<bool>| {
+                let route = SignInRoute::Copy(text);
+                opencode2_place_sign_in(home, true, true, route, async { copied })
+            };
+            let of_route = text.and_then(sign_in_notice);
+            assert_eq!(place(Ok(true)).await, of_route, "copied");
+            let said = place(refused()).await;
+            assert_eq!(said, sign_in_notice(SIGN_INS_NOT_COPIED), "a failed copy");
+
+            std::fs::write(&at, "older").unwrap();
+            let said = place(refused()).await;
+            assert_eq!(said, sign_in_notice(SIGN_INS_LEFTOVER_KEPT));
+            assert_eq!(std::fs::read_to_string(&at).unwrap(), "older");
+            let said = place(Ok(false)).await;
+            assert_eq!(said, of_route, "no sign-in on this computer");
+            assert!(!at.exists(), "the older copy went");
+
+            // opencode reads no folder.
+            std::fs::create_dir(&at).unwrap();
+            assert_eq!(place(Ok(false)).await, of_route, "a folder of that name");
+            std::fs::remove_dir(&at).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fresh_opencode_home_tells_of_an_older_sign_in_that_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root may remove it anyway.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        const NO_WRITE: u32 = 0o555;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("auth.json"), "older").unwrap();
+        let close = std::fs::Permissions::from_mode(NO_WRITE);
+        std::fs::set_permissions(dir.path(), close).unwrap();
+        let (route, none) = (SignInRoute::Copy(Some(SIGN_INS_UNCHECKED)), async {
+            Ok(false)
+        });
+        let said = opencode2_place_sign_in(dir.path(), true, true, route, none).await;
+        crate::fsops::own_again(dir.path());
+        assert_eq!(said, sign_in_notice(SIGN_INS_LEFTOVER_KEPT));
     }
 }
 
