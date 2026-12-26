@@ -2,12 +2,14 @@
 //! included, and no git of ours may run any of it.
 
 use super::again::{last_commit, tip};
+use super::cut_off::marked;
 use super::end::{asked, conflicts, diverge, folder_of, side_chat, unsaved, LEFT_CONFLICTS};
 use super::*;
 use crate::agent_sandbox::NEEDS_A_WORKTREE;
 use crate::git::container_worktree::{base_dir, is_container, unmark};
 use crate::git::worktree::BranchCleanup;
-use crate::live::contract::{ForkInput, RemovingBy};
+use crate::live::contract::{ForkInput, RemovingBy, ToldGone};
+use crate::live::ignored::Told;
 use crate::test_exec::write_executable;
 
 const HOOKS: [&str; 6] = [
@@ -397,6 +399,95 @@ async fn a_half_removed_folder_with_a_link_is_made_whole() {
         );
         inside.ran_nothing("putting files back");
         rig.manager.discard(&id, None, None).await.unwrap();
+    }
+}
+
+/// A resume asks about no ignored file, so it has to name those it would delete.
+#[tokio::test]
+async fn a_resume_deletes_no_ignored_file_of_a_contained_folder() {
+    let inside = Contained::new().await;
+    let rig = &inside.rig;
+    for lets_go in [false, true] {
+        let (id, folder) = inside
+            .finished(async |folder| std::fs::write(folder.join("x.log"), "x\n").unwrap())
+            .await;
+        let at = |name: &str| Path::new(&folder.path).join(name);
+        std::fs::remove_file(at("a.txt")).unwrap();
+        if lets_go {
+            std::fs::remove_dir_all(Path::new(&rig.repo).join(".git/worktrees")).unwrap();
+            let refused = why(rig.manager.resume(&id).await);
+            assert!(refused.ends_with("then try again.\nx.log"), "{refused}");
+            assert!(!at("a.txt").exists());
+        } else {
+            std::fs::remove_file(at(".git")).unwrap();
+            rig.manager.resume(&id).await.unwrap();
+            assert!(at("a.txt").exists());
+        }
+        assert!(at("x.log").exists() && at(".husky/pre-commit").exists());
+        assert_eq!(rig.logged(&id).record.removing_since, None);
+        inside.ran_nothing("a resume");
+        rig.manager.discard(&id, None, None).await.unwrap();
+    }
+}
+
+/// A marked session without its link and its rules. Its git folder is on record, so nothing says
+/// that the link is gone. The path is that of an ignored file.
+async fn lacks_its_rules(inside: &Contained, by: RemovingBy) -> (String, PathBuf) {
+    let (id, folder) = inside.finished(async |_| ()).await;
+    marked(&inside.rig, &id, by).await;
+    let ignored = Path::new(&folder.path).join("x.log");
+    std::fs::write(&ignored, "mine\n").unwrap();
+    for name in [".git", ".gitignore"] {
+        std::fs::remove_file(ignored.with_file_name(name)).unwrap();
+    }
+    (id, ignored)
+}
+
+/// The answer of a user whom the page asked about x.log.
+async fn told_of_it(inside: &Contained, id: &str) -> Option<Told> {
+    let asked = inside.rig.manager.ignored(id).await.unwrap();
+    assert_eq!(asked.names, ["x.log"]);
+    Some(Told {
+        names: asked.names,
+        key: asked.key,
+    })
+}
+
+#[tokio::test]
+async fn a_keep_of_a_contained_folder_names_what_a_missing_gitignore_hid() {
+    let inside = Contained::new().await;
+    for by in [RemovingBy::Keep, RemovingBy::HalfGone] {
+        let (id, ignored) = lacks_its_rules(&inside, by).await;
+        let told = told_of_it(&inside, &id).await;
+        inside.rig.manager.keep(&id, false, told).await.unwrap();
+        assert!(!ignored.parent().unwrap().exists(), "{by:?}");
+        inside.ran_nothing("a keep");
+    }
+}
+
+#[tokio::test]
+async fn a_discard_of_a_contained_folder_goes_by_missing_rules_too() {
+    let inside = Contained::new().await;
+    for by in [RemovingBy::Keep, RemovingBy::HalfGone] {
+        let (id, ignored) = lacks_its_rules(&inside, by).await;
+        let discard = |ignored| {
+            let told = ToldGone {
+                nothing: false,
+                ignored,
+            };
+            inside.rig.manager.discard(&id, None, Some(told))
+        };
+        let of_none = Told {
+            names: Vec::new(),
+            key: String::new(),
+        };
+        let refused = discard(Some(of_none)).await;
+        assert!(ignored.exists(), "{by:?}: deleted unnamed");
+        assert_eq!(code(refused), AgentSessionRefusal::ChangedSince);
+        let told = told_of_it(&inside, &id).await;
+        discard(told).await.unwrap();
+        assert!(!ignored.parent().unwrap().exists(), "{by:?}");
+        inside.ran_nothing("a discard");
     }
 }
 

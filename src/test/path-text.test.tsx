@@ -3,9 +3,9 @@ import { describe, expect, it } from "vitest";
 import { PathText } from "@/components/path-text";
 
 /** The head cap as specified, built independently of the component's constant
- *  so a drift in the advance or the floor goes red. */
+ *  so a drift in the unit, the slack or the floor goes red. */
 const formula = (n: number) =>
-  `max(calc(round(down, calc(100% - ${n} * 0.6em), 0.6em) + 0.05px), 1.2em)`;
+  `max(calc(round(down, calc(100% - ${n} * 1ch + 0.05px), 1ch) + 0.05px), 2ch)`;
 
 /** jsdom normalizes a math function it keeps, so compare through a probe. */
 function normalized(value: string): string {

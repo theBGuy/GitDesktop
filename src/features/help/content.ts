@@ -102,9 +102,12 @@ PATH, the setting says so: add \`export PATH="$HOME/.local/bin:$PATH"\` to your 
 profile (\`~/.zshrc\` on a Mac), then open a new terminal.
 
 If GitDesktop is already running, its window takes the request. If a dialog is open
-there, a message asks you to close it and run the command again. The Linux .deb and .rpm
-packages already include the command. *Set up the terminal command* in the command
-palette goes straight to the setting.
+there, a message asks you to close it and run the command again. If you also click a
+notification that takes you to a repository around the same time, whichever you did last
+decides what opens. If the notification's repository can't be opened, a command run in
+the last 15 seconds still goes ahead. The Linux .deb and .rpm packages already include
+the command. *Set up the terminal command* in the command palette goes straight to the
+setting.
 
 GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
 another repository in the meantime, or another dialog is open, you stay there, and a
@@ -232,8 +235,9 @@ issues hidden), apart from the **Mine** rows and the **Needs review** grouping e
 repository remembers (see *GitHub PRs*). Your tabs and their order are kept across
 restarts, and after a restart each repository tab opens its repository on the first
 of your three sidebar tabs (see *Finding your way around*), in the checkout it last
-used, its lists back at the top and on those starting filters. At launch nothing opens
-until you pick a tab.
+used, its lists back at the top and on those starting filters. The tab of a bare
+repository, or of one with a separate Git folder, always opens the folder it's named
+after. At launch nothing opens until you pick a tab.
 
 **What a tab you aren't on shows.** A tab you aren't on keeps watching its repository, in
 the checkout it would open in. A number shows how many files have changed there (staged,
@@ -258,8 +262,9 @@ repository, and a task running there keeps going. Close the one you're on while 
 remain and it stays at the end of the strip with **Keep**, so one click undoes it; close
 your last tab and the strip goes away, with the repository still open. **Remove…** on a
 repository's menu in the switcher or the welcome list closes its tab too when that row is
-the repository's main folder; a worktree's row, or the **Remove** on a missing folder's
-notice, leaves the tab. Drag a tab to reorder. When there are more
+the folder the tab is named after: the repository's main folder or, for a bare
+repository, one of its worktrees. Another worktree's row, or the **Remove** on a missing
+folder's notice, leaves the tab. Drag a tab to reorder. When there are more
 tabs than fit, the last ones fold into a **more** menu that counts them; the tab you're on,
 the **Keep** slot and **+** always stay in view. A tab whose folder has gone missing shows
 a warning, and stays until you close it.
@@ -383,6 +388,10 @@ what's inside.
   repository only after you confirm. A submodule with local changes, or one at a
   different commit than this repository records, asks a second time before that state is
   discarded, and so does one git can't read, since its local changes can't be checked.
+  While a worktree is inside the submodule's folder, which is where the submodule's own
+  new ones go by default, Remove stops and names the worktree to remove first. For a
+  submodule whose folder is a linked Git worktree, a worktree of a submodule nested in it
+  can stop Remove too, wherever it is.
 
 Updating fetches over the network; adding, removing, editing, and choosing a commit stage
 their change for you to commit. When you clone a repository, the **Clone submodules** checkbox initializes
@@ -1060,17 +1069,18 @@ Write a **summary** (there's a 72-character budget indicator) and an optional
   nothing. Undoing a branch's *first* commit also asks — it has no parent to fall
   back to, so the branch ref goes with it. If another Git process commits or switches
   branches after History last showed it, or while the undo runs, Undo stops without
-  undoing anything and says so. While a merge, cherry-pick or revert is in progress,
-  Undo is held: its menu item says to finish or abort that first, and the shortcut and
-  command palette say the same before any other prompt. With unresolved conflicts and
-  no operation in progress, Undo is held the same way until they are resolved. Undo is
-  offered only while the latest commit is unpushed: on a branch with an upstream,
-  while the branch is ahead of it; on a branch with no upstream whose latest commit a
-  remote branch already has, its menu item says the commit is already pushed. While
-  History is still checking which commits are pushed, the menu item waits and says so,
-  and the shortcut says to try again in a moment. Undo checks the remotes once more just
-  before it runs, so a commit you pushed from a terminal a moment earlier stays where it
-  is and Undo says it's already pushed. If the repository's state can't be
+  undoing anything and says so. While a commit from the commit box is still running in
+  this repository, Undo asks you to try again when it finishes. While a merge, cherry-pick
+  or revert is in progress, Undo is held: its menu item says to finish or abort that
+  first, and the shortcut and command palette say the same before any other prompt. With
+  unresolved conflicts and no operation in progress, Undo is held the same way until they
+  are resolved. Undo is offered only while the latest commit is unpushed: on a branch with
+  an upstream, while the branch is ahead of it; on a branch with no upstream whose latest
+  commit a remote branch already has, its menu item says the commit is already pushed.
+  While History is still checking which commits are pushed, the menu item waits and says
+  so, and the shortcut says to try again in a moment. Undo checks the remotes once more
+  just before it runs, so a commit you pushed from a terminal a moment earlier stays where
+  it is and Undo says it's already pushed. If the repository's state can't be
   read, Undo stops without undoing anything and says so. On a detached first commit,
   or when the latest commit's parent was never fetched (the oldest commit of a shallow
   clone), there is nothing to undo onto, and Undo says so instead. Fetching more
@@ -1138,11 +1148,12 @@ loaded list.
 
 - **Amend** the most recent commit (reword, or fold in staged changes). If the commit
   box already holds a title or description other than that commit's message, Amend
-  asks before replacing it, and Cancel does nothing. When the branch's upstream already
-  has the commit, Amend asks first, because the branch will then need a force push. On a
-  branch with no upstream, it asks when a remote branch already has the commit, and says
-  so when it couldn't check. **Don't show again** in that prompt turns it off for both
-  cases. The amend stays tied to where you
+  asks before replacing it, and Cancel does nothing. While a commit from the
+  commit box is still running in this repository, Amend asks you to try again when it
+  finishes. When the branch's upstream already has the commit, Amend asks first, because
+  the branch will then need a force push. On a branch with no upstream, it asks when a
+  remote branch already has the commit, and says so when it couldn't check. **Don't show
+  again** in that prompt turns it off for both cases. The amend stays tied to where you
   started it: that commit, on that branch or on a detached HEAD. If a new commit
   lands, or HEAD detaches from that branch or reattaches from a detached
   start, the commit box holds the amend and says why until HEAD is back where you
@@ -1182,9 +1193,10 @@ loaded list.
   copy lands), or **Cherry-pick to branch…** to copy
   it (or a multi-selection) onto another branch and switch to it. A single commit that
   conflicts pauses on the destination branch so you can resolve it and continue; a
-  multi-commit batch rolls back automatically on any failure. A multi-commit
-  cherry-pick that includes a merge is disabled — select the merge on its own to
-  choose its mainline.
+  multi-commit batch rolls back automatically on any failure. Unstaged changes that Git
+  shows in tracked files at that point go to **Stashes** before the rollback; if it
+  can't finish, the error says what to do. A multi-commit cherry-pick that includes a
+  merge is disabled — select the merge on its own to choose its mainline.
 - **Reset** the current branch to a commit — a **mixed reset**, so the changes from later
   commits return to your working tree as uncommitted changes. If HEAD moves while the
   dialog is open, or another Git process commits or switches branches before the reset
@@ -1221,8 +1233,8 @@ loaded list.
   asks once before going ahead. Rewritten commits you leave alone keep their author
   date, and Git stamps their committer date with the time of the rewrite. On a row set
   to **edit**, its dates are applied after the pause and replace any set by hand during
-  it. A rewrite that changes only dates runs no Git hooks at all, so every commit it
-  touches, the ones above a dated commit included, keeps its message. Once the plan also
+  it. A rewrite that changes only dates skips the scripts in your hooks folder, so they
+  can't change a message, not even of the commits above a dated one. Once the plan also
   rewords, squashes, reorders, drops or edits, Git runs its pick hooks on each commit it
   has to move, and a failing hook stops the rewrite; a row that changes only its dates
   still keeps its message, a row set to **edit** keeps what its pause leaves, a hook's
@@ -2128,10 +2140,12 @@ file that is itself a symbolic link skips the per-region accepts{{ai}} and
 **Resolve with AI**{{/ai}}; its whole-file accepts replace or remove the link, not what it
 points to. A file under a linked folder, or a Windows folder link, refuses them too. Files
 mark themselves resolved as you go — the \`!\` badge clears — and the finish control stays
-disabled, saying so, until every conflict is resolved. When one side of a conflict removed
-a file, the editor names the removal instead of showing regions, and the same whole-file
-accept actions choose between keeping the file and taking the deletion; when you've edited
-the surviving file yourself, **Mark resolved** keeps that edit. A file you resolved outside
+disabled, saying so, until every conflict is resolved. When nothing is staged but some
+files have uncommitted changes, **Continue cherry-pick** asks before it skips the
+commit, so you can go back and stage them. When one side of a conflict removed a file,
+the editor names the removal instead of showing regions, and the same whole-file accept
+actions choose between keeping the file and taking the deletion; when you've edited the
+surviving file yourself, **Mark resolved** keeps that edit. A file you resolved outside
 GitDesktop (its conflict markers gone, but Git still listing it as conflicted) offers
 **Mark resolved** too, staging it exactly as it is on disk, and so does one you emptied,
 deleted while both sides still have a version of it, or left with markers the editor can't
@@ -2481,7 +2495,9 @@ view (a dialog too full for even a small box scrolls instead), and a longer draf
 scrolls inside the box. In those dialogs, **Expand editor** (the arrows button at the
 right end of the Write / Preview row) or {{kbd:toggle-editor-expand}} grows the dialog
 to nearly the window's full height and gives the description all its spare height; the
-same button or shortcut shrinks it back, and every dialog opens at its usual size.
+same button or shortcut shrinks it back, and every dialog opens at its usual size. The
+merge dialog has the same button and shortcut for its message (see *Merge commit
+message*).
 
 Many dialogs and comment boxes ask before discarding text you've typed{{ai}} or
 generated{{/ai}} when you close them: **Discard this draft?** for something new (an item
@@ -2643,9 +2659,12 @@ configured, and every proposal is yours to review before it lands.{{/ai}} Once e
 conflict is resolved, **Finish & push** commits the merge and pushes it to the pull
 request's **head branch**, so the pull request itself picks the resolution up. That push is
 **never forced**: if the head moved while you were working, it's refused and your
-resolution is kept rather than overwritten. **Discard** deletes the hidden worktree and
-touches nothing else. Leave a resolution unfinished and it's offered back the next time
-you open that pull request from any checkout of the repository, as **Continue resolving**.
+resolution is kept rather than overwritten. If a file in the hidden worktree has changes
+that aren't staged, such as an edit you made in your own editor after resolving it, the
+finish stops and names the file and the folder, so you can stage or undo it first.
+**Discard** deletes the hidden worktree and touches nothing else. Leave a resolution
+unfinished and it's offered back the next time you open that pull request from any
+checkout of the repository, as **Continue resolving**.
 A local PR resolves its conflicts the same way, finishing with **Finish update** and
 pushing nothing (see *Local PRs*).
 
@@ -2731,12 +2750,21 @@ publishes no mergeability of its own, so no blocked line arms there.
 Choosing a merge method opens the merge dialog, and for a merge commit or a squash it
 shows the message the merge will write. A **Commit message** row carries the default
 title, a count of the lines under it (such as **+3 lines**) and an **Edit** button.
-**Edit** opens **Title** and **Description** fields in place, filled with that default;
-the description scrolls once it passes about six lines. Once you change either field,
-**Reset to default** appears and puts the default back. On a hosted pull request, a
-message you leave alone, or change back to the default, isn't sent: the forge writes its
-own default or commit template at merge time, and only a message you changed replaces it
-(on a GitHub branch that requires a merge queue, the queue writes its own message).
+**Edit** opens **Title** and **Description** fields in place, filled with that default.
+Once you change either field, **Reset to default** appears and puts the default back. On
+a hosted pull request, a message you leave alone, or change back to the default, isn't
+sent: the forge writes its own default or commit template at merge time, and only a
+message you changed replaces it (on a GitHub branch that requires a merge queue, the
+queue writes its own message).
+
+The description grows with its text as far as the dialog has room for, its corner drags
+it taller within that room, and longer text scrolls inside it. **Expand editor** (the
+arrows button at the right end of the message's caption line) or
+{{kbd:toggle-editor-expand}} grows the dialog to nearly the window's full height and
+gives the description its spare height; the same button or shortcut shrinks it back.
+When a GitLab merge has two messages open, one button expands both and they share the
+space. {{kbd:focus-filter}} searches the description, or both descriptions when two are
+open (see *Find in page* in **Keyboard & navigation**).
 
 **GitHub** and **GitLab** show their own default. **Bitbucket** doesn't report one, so
 its row reads **Bitbucket's default message** and **Edit** starts from a draft in
@@ -3251,7 +3279,8 @@ your branch and working tree are left untouched, so you don't need a clean tree 
 you're merging into the branch you're currently on). The PR view opens a **resolve
 surface** with the conflicted files and the in-app conflict editor (see *Syncing &
 conflicts*); once every conflict is resolved, **Finish merge** commits and marks the PR
-merged, or **Abort** throws the merge away.
+merged, or **Abort** throws the merge away. **Finish merge** and **Finish update** both
+stop when that worktree has changes that aren't staged, and name the files and the folder.
 
 **Managing the record** lives on the PR's list row, not the footer (which approves,
 merges, closes or publishes the PR): **{{Secondaryclick}}** a local PR to
@@ -3492,6 +3521,10 @@ repository, and every one under the **Upstream** lens, opens on GitHub in your b
 **GitLab** issues get the same feed for labels, state changes, milestones, assignment,
 locks, duplicates, and same-project mentions.
 
+In the sections below, a parent, sub-issue, dependency, or linked pull request from
+another repository shows that repository's name and opens on GitHub in your browser. A
+linked branch from another repository shows that repository's name too.
+
 - **Sub-issues** — break an issue into a parent/child checklist with completion tracking.
 - **Dependencies** — link issues as blocked-by / blocking.
 - **Development** — see linked PRs and branches, and **create a branch** wired to the
@@ -3567,7 +3600,8 @@ past its date reads "Past due"), a **confidential** toggle (hides the issue from
 non-members), **time tracking** (type an **estimate** like \`3h\`, log **spent** time
 like \`45m\` or subtract with \`-15m\`, with a progress bar and an "over" note when
 spent exceeds the estimate), and **related issues** (link other issues in this project,
-with an inline picker; open one from the rail or unlink it). The **More actions** menu works too: **lock / unlock** the conversation (GitLab
+with an inline picker; open one from the rail or unlink it). A related issue from another
+project shows that project's name and opens on GitLab in your browser. The **More actions** menu works too: **lock / unlock** the conversation (GitLab
 locks without a reason, so there's no reason submenu), **duplicate** the issue, **move**
 it to another project you have access to (the original closes with a "moved" marker),
 and **delete** it (Owner-only). **Creating issues** works too — the New menu (or
@@ -4318,12 +4352,15 @@ below covers the provider differences).
   leave the field; a **previous tag** that doesn't exist is flagged as ignored
   (generated notes use their default range). Closing the dialog asks before discarding
   a title or notes you've typed or generated, whether you press {{key:escape}}, click
-  outside, or use the close button or **Cancel**.
+  outside, or use the close button or **Cancel**. {{kbd:focus-filter}} finds text in the
+  notes, in **Write** or **Preview**. While the find bar is open, {{key:escape}} closes
+  the bar first.
 - **Edit a release** — revise its title and notes any time, in an editor that fills the
   dialog. When a **GitHub** release carries a \`latest.json\` updater manifest, the dialog
   offers to update the manifest's notes in the same save, so the "what's new" that
   installed apps show on update matches the release page. Emptying the notes clears
-  them on the release; the manifest's notes stay as they were.
+  them on the release; the manifest's notes stay as they were. {{kbd:focus-filter}}
+  finds text in the notes here too, in **Write** or **Preview**.
 {{ai}}- **Generate release notes with AI** — draft the notes from the commits and
   changelog between this tag and the previous one, then edit before publishing.{{/ai}}
 
@@ -5108,6 +5145,9 @@ can't change to Antigravity.
   the state of a pull request on its branch.
 - If a session's worktree was deleted outside GitDesktop, **Changes** says so and offers
   **Resume** too.
+- If a session's folder is only partly there, **Resume** makes it complete again. When
+  that would delete edits, or ignored files you could miss, it names them and stops. Move
+  them somewhere else, then resume again.
 
 Discard and Delete ask first. A session shows its **cost** where the agent reports one:
 Codex, Copilot and Antigravity don't.
@@ -5704,11 +5744,14 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   comments listed under a commit, a project's status update history, a README in
   **Explore**, the description of a Dependabot alert, a security advisory or a GitLab
   finding{{ai}}, the AI review you run on a pull request, the conversation of an agent
-  session{{/ai}} or the guide section you're reading. In a diff, find searches a Markdown
-  file's **Preview**, the review threads drawn on a pull request's lines and the commit
-  comments drawn on a commit's lines: on **Changes**, a commit in **History**,
-  **Compare**, local pull requests, a pull request's **Files** and **Commits** tabs, and
-  the diffs in **View stashes**, **Recover lost work** and **File history**{{ai}}, plus
+  session{{/ai}} or the guide section you're reading. It also searches text you're
+  writing: the description in the merge dialog, and the notes in the dialogs that create
+  and edit a release, in **Write** or **Preview** (titles are not searched).
+  In a diff, find searches a Markdown file's **Preview**, the review threads
+  drawn on a pull request's lines and the commit comments drawn on a commit's
+  lines: on **Changes**, a commit in **History**, **Compare**, local pull
+  requests, a pull request's **Files** and **Commits** tabs, and the diffs
+  in **View stashes**, **Recover lost work** and **File history**{{ai}}, plus
   an agent session's changes{{/ai}}. Only what the diff draws is searched: the code
   lines are not, and neither is a folded thread (resolved threads start folded), the box
   where you start a new comment on a line, or the lines past **Show full diff**; a
@@ -5724,31 +5767,40 @@ bindings (formatted for your platform) — rebind any of them in **Settings → 
   {{key:escape}} in the bar or the pane you're reading (outside the text box of a new
   line comment you're writing, which takes it first) closes the bar unless a menu, popup
   or preview card is open anywhere on the page, which closes first; in a dialog it
-  closes the bar first, then the menu, then the dialog. Wherever {{kbd:focus-filter}}
-  opens find, the shortcut works in a text box only if it uses {{key:mod}} or
-  {{key:alt}} and isn't reserved for editing text. To open find, press the shortcut in
+  closes the bar first, then the menu, then the dialog (an open suggestion list, or a
+  menu you're in, closes before the bar). In the merge dialog and the dialogs that
+  create and edit a release, {{key:escape}} in the bar, or the bar's close button,
+  selects the current match in the text box, ready to type over (a **Preview** has
+  nothing to select), and {{key:escape}} pressed anywhere else in the dialog closes the
+  bar and leaves you where you are. Wherever {{kbd:focus-filter}} opens find,
+  the shortcut works in a text box only if it uses {{key:mod}} or {{key:alt}}
+  and isn't reserved for editing text. To open find, press the shortcut in
   the pane you're reading, including its comment box (a diff counts only while it shows
   a Markdown **Preview**), or a second time in the list or file filter. In this guide
   and **Explore**, {{kbd:focus-filter}} opens find from anywhere. On **Projects**, it
   does so only while the status history is expanded and has text to search. When the
   history is folded, the shortcut does nothing. With the sidebar collapsed on any tab
   but **Compare**, {{kbd:focus-filter}} opens find outside file lists and **Raw** diffs
-  if there's text to search. A dialog with no filter of its own (**File history**) does
-  the same from anywhere in it but a **Raw** diff. When a file filter is on screen,
-  pressing {{kbd:focus-filter}} in the file list or a **Raw** diff focuses that filter.
-  On **Compare**, this applies across the tab while it lists files, except in a Markdown
-  **Preview** or a commit's comments with text to search, where it opens find. To search
+  if there's text to search. A dialog with no filter of its own (**File history**, the
+  merge dialog, and the dialogs that create and edit a release) does the same from
+  anywhere in it but a **Raw** diff; with no text to search, the shortcut does nothing
+  there. When a file filter is on screen, pressing {{kbd:focus-filter}} in
+  the file list or a **Raw** diff focuses that filter. On **Compare**, this
+  applies across the tab while it lists files, except in a Markdown **Preview**
+  or a commit's comments with text to search, where it opens find. To search
   a reading pane from a file list or a **Raw** diff, use {{kbd:find-in-page}}, press
   {{kbd:focus-filter}} again in the file filter, or press {{key:f3}} outside a text box.
   When the diff and another pane on the screen (the comments listed under a commit) both
   have text to search, find opens on the pane you're in; from anywhere else, on the pane
   whose bar is already open, and otherwise on the diff. While a bar is open, {{key:f3}}
   outside a text box steps through its matches from any pane. Moving to another file, or
-  between **Raw** and **Preview**, closes the diff's bar. On a pane with no text to
-  search (a code scanning alert, a diff that shows only code and folded threads{{ai}},
-  or a run the agent hasn't answered yet{{/ai}}), find stays out of the way and
-  {{kbd:focus-filter}} does its usual job, focusing the list or file filter where the
-  screen has one. With the bar closed, {{key:f3}} / {{key:shift+f3}} open it on your
+  between **Raw** and **Preview**, closes the diff's bar. Switching between **Write**
+  and **Preview** on a release's notes keeps the bar open and counts the matches in the
+  one showing. On a pane with no text to search (a code scanning alert, a diff
+  that shows only code and folded threads{{ai}}, or a run the agent hasn't
+  answered yet{{/ai}}), find stays out of the way and {{kbd:focus-filter}}
+  does its usual job, focusing the list or file filter where the screen has
+  one. With the bar closed, {{key:f3}} / {{key:shift+f3}} open it on your
   last search, at its first or last match when there is one; neither key does anything
   while you're typing in a text box. **Match case** finds only text with the same
   capitals. **Match whole word** skips a match where a letter, digit or underscore at
@@ -5900,8 +5952,9 @@ Sections:
   Windows, clicks work from the pop-up and from Action Center, even after you quit
   GitDesktop: the click starts the app, then opens the right place. A Windows click opens
   a repository only if it's open or in your repository list, or is a worktree of one that
-  is; otherwise the app comes forward and says why. Clicking the entry in the
-  bell has no such limit. On macOS and Linux, clicks work until you quit GitDesktop, and
+  is{{ai}}, or if the click is about an agent session that works there{{/ai}}; otherwise
+  the app comes forward and says why. Clicking the entry in the bell has no such limit.
+  On macOS and Linux, clicks work until you quit GitDesktop, and
   on macOS that includes entries in Notification Center. On those two, for a notification
   from before you quit, open its entry from the bell, if its source also lands there. On
   Linux with Wayland, the desktop may leave the window behind the others, with the right

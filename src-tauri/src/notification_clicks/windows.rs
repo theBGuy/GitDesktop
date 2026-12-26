@@ -3,7 +3,7 @@
 //! in-process `Activated`; from Action Center after a restart, or with the app closed, only
 //! through the activator. Both lead to [`super::clicked`], which counts it once.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,8 +16,8 @@ use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::Win32::Foundation::CLASS_E_NOAGGREGATION;
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoRegisterClassObject, IClassFactory, IClassFactory_Impl, CLSCTX_LOCAL_SERVER,
-    COINIT_MULTITHREADED, REGCLS_MULTIPLEUSE,
+    CoInitializeEx, CoRegisterClassObject, CoUninitialize, IClassFactory, IClassFactory_Impl,
+    CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, REGCLS_MULTIPLEUSE,
 };
 use windows::Win32::UI::Notifications::{
     INotificationActivationCallback, INotificationActivationCallback_Impl,
@@ -44,9 +44,6 @@ const ACTIVATOR_PREFIX: &str = "gitdesktop notification activator:";
 
 type OnClick = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// The file stem of the managed MCP copy (mcp_launcher.rs, `LAUNCHER_FILE`).
-const MCP_COPY_STEM: &str = "gitdesktop-mcp";
-
 /// What cargo leaves beside a build. Cargo 1.100 makes no `.fingerprint` there; the lock
 /// was present with 1.91, 1.99 and 1.100.
 const CARGO_MARKERS: [&str; 2] = [".cargo-lock", ".fingerprint"];
@@ -55,18 +52,15 @@ const CARGO_MARKERS: [&str; 2] = [".cargo-lock", ".fingerprint"];
 /// build's entries would replace the installed app's, and the MCP copy's would have Windows
 /// start a program the updater can't close.
 fn sends_own(exe: &Path, debug_build: bool) -> bool {
-    let named = |folder: &Path, name: &str| {
-        folder
-            .file_name()
+    let named = |path: &Path, name: &str| {
+        path.file_name()
             .is_some_and(|n| n.eq_ignore_ascii_case(name))
     };
     let in_cargo_output = exe.parent().is_some_and(|folder| {
         (named(folder, "debug") || named(folder, "release"))
             && folder.ancestors().skip(1).any(|a| named(a, "target"))
     });
-    let mcp_copy = exe
-        .file_stem()
-        .is_some_and(|stem| stem.eq_ignore_ascii_case(MCP_COPY_STEM));
+    let mcp_copy = named(exe, crate::mcp_launcher::LAUNCHER_FILE);
     !debug_build && !in_cargo_output && !mcp_copy
 }
 
@@ -203,28 +197,57 @@ impl IClassFactory_Impl for ClickFactory_Impl {
     }
 }
 
-/// Joins the multithreaded apartment, so a busy window thread can't hold a click up, and
-/// offers the activator there.
-fn register_activator(id: Uuid, on_click: OnClick) -> windows_core::Result<()> {
-    let factory: IClassFactory = ClickFactory { on_click }.into();
-    // SAFETY: plain COM calls on the thread that keeps the apartment; COM holds its own
-    // reference to the factory, and the registration ends with the process.
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        CoRegisterClassObject(
-            &GUID::from_u128(id.as_u128()),
-            &factory,
-            CLSCTX_LOCAL_SERVER,
-            REGCLS_MULTIPLEUSE,
-        )?;
+/// Joins this thread to the multithreaded apartment and runs `step` in it. The thread stays
+/// joined when `step` succeeds and leaves the apartment when it fails. `step` owns the COM
+/// objects it makes, so they are released before that.
+fn in_multithreaded_apartment(
+    step: impl FnOnce() -> windows_core::Result<()>,
+) -> windows_core::Result<()> {
+    // SAFETY: a plain COM call; a failed one joins nothing and returns here.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+    let done = step();
+    if done.is_err() {
+        // SAFETY: balances the successful call above, on the same thread.
+        unsafe { CoUninitialize() };
     }
-    Ok(())
+    done
+}
+
+/// Offers the activator in the multithreaded apartment, so a busy window thread can't hold
+/// a click up.
+fn register_activator(id: Uuid, on_click: OnClick) -> windows_core::Result<()> {
+    in_multithreaded_apartment(move || {
+        let factory: IClassFactory = ClickFactory { on_click }.into();
+        // SAFETY: a plain COM call inside the apartment, which this thread keeps once it
+        // succeeds; COM holds its own reference to the factory, and the registration ends
+        // with the process.
+        unsafe {
+            CoRegisterClassObject(
+                &GUID::from_u128(id.as_u128()),
+                &factory,
+                CLSCTX_LOCAL_SERVER,
+                REGCLS_MULTIPLEUSE,
+            )
+        }?;
+        Ok(())
+    })
+}
+
+/// Whether `args`, without the program's name, are those Windows starts the closed app with
+/// for a click.
+fn started_by_a_click(args: impl IntoIterator<Item = OsString>) -> bool {
+    args.into_iter().any(|arg| arg == START_ARG)
 }
 
 pub(super) fn start(app: &AppHandle) {
     let Some(exe) = own_exe() else {
         return;
     };
+    // Ahead of the thread: once that registers, the click can arrive.
+    if started_by_a_click(std::env::args_os().skip(1)) {
+        app.state::<NotificationClicks>()
+            .started_by_a_click(app.state::<crate::launch::LaunchSlot>().started_at());
+    }
     let app = app.clone();
     let spawned = std::thread::Builder::new()
         .name("notification-clicks".into())
@@ -336,10 +359,12 @@ mod tests {
     use std::os::windows::ffi::OsStringExt;
     use std::sync::Mutex;
 
-    use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER};
+    use windows::Win32::Foundation::{E_FAIL, E_NOINTERFACE, E_POINTER, RPC_E_CHANGED_MODE};
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
     use windows_core::PCWSTR;
 
     use super::*;
+    use crate::source_scan::{first_failing, flips, fn_text, open_text, spliced, Scan};
 
     const IDENTIFIER: &str = "com.thebguy.gitdesktop";
 
@@ -353,6 +378,8 @@ mod tests {
 
     #[test]
     fn only_an_installed_release_build_sends_its_own() {
+        let mcp_copy = crate::mcp_launcher::LAUNCHER_FILE.to_uppercase();
+        let mcp_copy = format!(r"C:\Data\bin\{mcp_copy}");
         for (exe, debug_build, expected) in [
             (r"C:\Program Files\GitDesktop\gitdesktop.exe", false, true),
             (r"C:\Program Files\GitDesktop\gitdesktop.exe", true, false),
@@ -369,6 +396,7 @@ mod tests {
             (r"C:\target\GitDesktop\gitdesktop.exe", false, true),
             (r"C:\release\gitdesktop.exe", false, true),
             (r"C:\Data\bin\GitDesktop-MCP.exe", false, false),
+            (&mcp_copy, false, false),
         ] {
             assert_eq!(
                 sends_own(Path::new(exe), debug_build),
@@ -476,6 +504,113 @@ mod tests {
         assert_eq!(
             *texts.lock().unwrap(),
             [launch.to_string_lossy(), String::new(), String::new()]
+        );
+    }
+
+    /// Runs `body` on a thread of its own, since an apartment belongs to its thread.
+    fn on_a_thread(body: impl FnOnce() + Send + 'static) {
+        std::thread::spawn(body).join().unwrap();
+    }
+
+    #[test]
+    fn a_failed_registration_leaves_the_apartment() {
+        on_a_thread(|| {
+            let failed = in_multithreaded_apartment(|| Err(E_FAIL.into()));
+            assert_eq!(failed.unwrap_err().code(), E_FAIL);
+            // SAFETY: plain COM calls, balanced on this thread.
+            unsafe {
+                let joined = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                assert!(joined.is_ok(), "still in the other apartment: {joined:?}");
+                CoUninitialize();
+            }
+        });
+    }
+
+    #[test]
+    fn an_apartment_that_cannot_be_joined_is_not_left() {
+        on_a_thread(|| {
+            // SAFETY: a plain COM call; its balance is the last one below.
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.unwrap();
+            let mut ran = false;
+            let refused = in_multithreaded_apartment(|| {
+                ran = true;
+                Ok(())
+            });
+            assert_eq!(refused.unwrap_err().code(), RPC_E_CHANGED_MODE);
+            assert!(!ran, "registered outside the apartment");
+            // SAFETY: plain COM calls on this thread; the first one is refused, so only the
+            // one at the top is balanced.
+            unsafe {
+                let still = CoInitializeEx(None, COINIT_MULTITHREADED);
+                assert_eq!(still, RPC_E_CHANGED_MODE, "still single-threaded");
+                CoUninitialize();
+            }
+        });
+    }
+
+    #[test]
+    fn only_the_argument_windows_adds_means_a_click_started_the_app() {
+        let started = |words: &[&str]| started_by_a_click(words.iter().map(OsString::from));
+        assert!(started(&["--from-notification", "-Embedding"]));
+        for words in [&[][..], &["-Embedding"], &["open", "x"]] {
+            assert!(!started(words), "{words:?}");
+        }
+    }
+
+    /// It needs an installed build, so no test can run it.
+    #[test]
+    fn the_starts_moment_is_handed_over_before_a_click_can_arrive() {
+        let source = include_str!("windows.rs");
+        let scan = Scan::body("start", &fn_text("windows.rs", source, "start"));
+        let moment = "app.state::<crate::launch::LaunchSlot>().started_at()";
+        let check = |scan: &Scan| {
+            let hand_over = scan.methods("started_by_a_click");
+            let handed = hand_over.first().and_then(|call| call.arg(0));
+            first_failing(&[
+                (
+                    hand_over.len() == 1 && handed.is_some_and(|arg| arg.is(moment)),
+                    "hands the start's moment over",
+                ),
+                (
+                    scan.ordered(&[&scan.calls("own_exe"), &hand_over, &scan.methods("spawn")]),
+                    "in an installed build, before the thread",
+                ),
+            ])
+        };
+        assert_eq!(check(&scan), Ok(()));
+        let body = open_text(&scan);
+        let handed = scan.methods("started_by_a_click").expect_one();
+        flips(
+            &check,
+            &scan,
+            &spliced(
+                &body,
+                handed.arg(0).unwrap().at(),
+                "crate::launch_args::now()",
+            ),
+            "with a moment of its own",
+            "hands the start's moment over",
+        );
+        let stmts: Vec<_> = scan.stmts().iter().collect();
+        let holds = |at: usize| {
+            stmts
+                .iter()
+                .find(|stmt| stmt.at().contains(&at))
+                .expect("a statement holds the call")
+        };
+        let hand_over = holds(handed.at().start).at();
+        let spawn = holds(scan.methods("spawn").expect_one().at().start).at();
+        let behind = format!(
+            "{}\n{}",
+            &body[hand_over.end..spawn.end],
+            &body[hand_over.clone()]
+        );
+        flips(
+            &check,
+            &scan,
+            &spliced(&body, hand_over.start..spawn.end, &behind),
+            "behind the spawn",
+            "in an installed build, before the thread",
         );
     }
 

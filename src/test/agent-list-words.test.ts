@@ -222,6 +222,7 @@ const CASES: Case[] = [
   ["Keep stopped half way", WarningCircleIcon, "warning", cut("keep")],
   ["Discard stopped half way", WarningCircleIcon, "warning", cut("discard")],
   ["Resume stopped half way", WarningCircleIcon, "warning", cut("resume")],
+  ["Folder only partly there", WarningCircleIcon, "warning", cut("halfGone")],
   ["Folder only partly there", WarningCircleIcon, "warning", cut("unknown")],
   ["Folder only partly there", WarningCircleIcon, "warning", cut(undefined)],
   [
@@ -236,6 +237,12 @@ const CASES: Case[] = [
     CircleNotchIcon,
     "muted",
     { ...cut("resume"), phase: "committing" },
+  ],
+  [
+    "Working on its folder",
+    CircleNotchIcon,
+    "muted",
+    { ...cut("halfGone"), phase: "committing" },
   ],
   [
     "Working on its folder",

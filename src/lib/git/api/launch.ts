@@ -1,3 +1,4 @@
+import { isMoment } from "@/lib/outside-order";
 import { invoke } from "@/lib/tauri/invoke";
 
 /** What a launch from a terminal asks the app to do. Paths are absolute;
@@ -7,6 +8,12 @@ export type LaunchRequest =
   | { kind: "open"; path: string }
   | { kind: "clone"; source: string; parentDir: string }
   | { kind: "invalid"; message: string };
+
+/** A request and the moment its command was typed, in milliseconds since the epoch. */
+export interface PendingLaunch {
+  askedAt: number;
+  request: LaunchRequest;
+}
 
 /** State of the `gitdesktop` terminal command (Settings → Terminal). */
 export interface TerminalCommandStatus {
@@ -46,10 +53,17 @@ function asLaunchRequest(raw: unknown): LaunchRequest | null {
   }
 }
 
+function asPendingLaunch(raw: unknown): PendingLaunch | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const { askedAt, request: rawRequest } = raw as Record<string, unknown>;
+  const request = asLaunchRequest(rawRequest);
+  return request !== null && isMoment(askedAt) ? { askedAt, request } : null;
+}
+
 /** Reads AND clears the one pending request: whoever receives it must land it,
  *  since no later call returns it again. */
 export const takeLaunchRequest = () =>
-  invoke<unknown>("take_launch_request").then(asLaunchRequest);
+  invoke<unknown>("take_launch_request").then(asPendingLaunch);
 
 export const terminalCommandStatus = () =>
   invoke<TerminalCommandStatus>("terminal_command_status");

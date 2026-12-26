@@ -26,6 +26,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Spinner } from "@/components/ui/spinner";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { refusesEscape } from "@/lib/combobox-escape";
 import { presentError } from "@/lib/error-summary";
 import { forgeBbAccount } from "@/lib/git/api";
 import { jiraSetAccount, jiraSetAccountFromBitbucket } from "@/lib/jira/api";
@@ -409,9 +410,13 @@ export function RepoJiraDialog({
               items={projectSearch.data ?? []}
               itemToStringLabel={(p: JiraProject) => `${p.key} · ${p.name}`}
               value={project}
-              onValueChange={(p: JiraProject | null) => setProject(p)}
+              onValueChange={(p: JiraProject | null, details) => {
+                if (!refusesEscape(details)) setProject(p);
+              }}
               inputValue={projectQuery}
-              onInputValueChange={setProjectQuery}
+              onInputValueChange={(v, details) => {
+                if (!refusesEscape(details)) setProjectQuery(v);
+              }}
               openOnInputClick
             >
               <ComboboxInput

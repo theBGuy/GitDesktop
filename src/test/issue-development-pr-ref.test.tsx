@@ -19,6 +19,7 @@ vi.mock("@/lib/git/queries", async (importOriginal) => ({
           title: "Fix login",
           state: "OPEN",
           url: "https://example.test/12",
+          repo: "",
         },
       ],
       branches: [],
@@ -66,7 +67,8 @@ describe("an issue's development links number a request by its forge's sigil", (
         />
       </QueryClientProvider>,
     );
-    const link = screen.getByTitle(`${ref} Fix login`);
+    const link = screen.getByText("Fix login").closest("button");
+    expect(link).toBeInstanceOf(HTMLButtonElement);
     expect(screen.getByText(ref).closest("button")).toBe(link);
   });
 });

@@ -81,7 +81,10 @@ vi.mock("@tauri-apps/api/event", async (importOriginal) => ({
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
-  takeLaunchRequest: () => h.take(),
+  takeLaunchRequest: async () => {
+    const request = await h.take();
+    return request && { askedAt: Date.now(), request };
+  },
   cloneRepo: () => h.cloneRepo(),
   forgeClone: () => h.forgeClone(),
   createRepo: () => h.createRepo(),

@@ -93,6 +93,11 @@ const EXCLUDED = {
     reason:
       "it is the publish; its own fire-time twin (isPublishActive) refuses a second one, pinned in HANDLERS",
   },
+  "test/conflict-views-stack.test.tsx": {
+    hooks: ["useFinishRemotePrResolve"],
+    reason:
+      "a Vitest harness that stubs the finish hook, so nothing reaches the backend; it presses Finish only to test its messages",
+  },
   "test/branch-push-hold.test.tsx": {
     hooks: ["usePush"],
     reason:
@@ -379,7 +384,9 @@ const RESOLVE_HOST = {
   file: "features/pulls/RemotePrView.tsx",
   tests: {
     "test/conflict-views-stack.test.tsx":
-      "a Vitest harness that pins the view's layout classes and never presses Finish, so nothing reaches the backend",
+      "a Vitest harness that pins the view's layout classes and messages over a stubbed finish hook, so nothing reaches the backend",
+    "test/pr-detail-short-window.test.tsx":
+      "a Vitest harness that renders the takeover through RemotePrView over a mocked transport, so nothing reaches the backend",
   },
 };
 

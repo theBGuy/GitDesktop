@@ -278,6 +278,25 @@ describe("a relocate re-homes the repository's tab", () => {
   });
 
   it.each([
+    ["its Git folder", "C:/repos/moved-to/.bare", "C:/repos/moved-to/.bare"],
+    ["the parent of its .git folder", NEW_ID, NEW],
+  ])(
+    "keeps the picked worktree of a bare repository whose main row is %s",
+    async (_n, identity, row) => {
+      const picked = "C:\\repos\\moved-to\\feat";
+      const bare = { ...wt(row, true), head: "", branch: "" };
+      h.list.mockResolvedValue([bare, wt("C:/repos/moved-to/feat")]);
+      seed([OTHER, OLD_TAB]);
+      const s = await session();
+      await s.rehomeRepoTabs(OLD, picked, identity);
+      expect(stored()).toEqual([
+        OTHER,
+        { identity, path: picked, name: "feat" },
+      ]);
+    },
+  );
+
+  it.each([
     ["fails", () => h.list.mockRejectedValue(new Error("git failed"))],
     ["names no main", () => h.list.mockResolvedValue([wt(NEW)])],
   ])(

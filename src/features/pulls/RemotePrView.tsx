@@ -183,6 +183,7 @@ import {
 } from "@/lib/git/diff-split";
 import { forgeFileRows } from "@/lib/git/forge-file-rows";
 import { useForgeGhHost } from "@/lib/git/host";
+import { normPath } from "@/lib/git/path";
 import {
   forgeFeatureReady,
   glMrMergeStateOptions,
@@ -205,6 +206,7 @@ import {
   prUpdateBranchKeys,
   recheckRunsAfterPush,
   remoteEpochOf,
+  remoteResolveRunNow,
   remoteUnchangedSince,
   repoKeys,
   repoStatusOptions,
@@ -308,6 +310,7 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { noteWithOrigin, toastErrorFrom } from "@/lib/origin-toast";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import { PR_NOUN, prStateWord } from "@/lib/pulls/pr-state";
 import {
@@ -321,7 +324,11 @@ import { useRemoteSlug, useRepoLens } from "@/lib/repo-lens/queries";
 import { useAiEnabled, useSettings } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
-import { refuseIfSwitched } from "@/lib/stores/notifications";
+import {
+  landedIn,
+  originNoteFor,
+  refuseIfSwitched,
+} from "@/lib/stores/notifications";
 import { useRepoVisitKey } from "@/lib/stores/repo-visit";
 import { queuedMergeKey, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
@@ -391,6 +398,7 @@ import {
 import {
   DISCARD_RESOLVE_CONFIRM,
   ResolveRemotePrView,
+  refuseDiscardWhileRunning,
 } from "./ResolveRemotePrView";
 import { ReviewComposer } from "./ReviewComposer";
 import { ReviewersPopover, userRefHint } from "./ReviewersPopover";
@@ -1652,6 +1660,7 @@ export function RemotePrView({
   const setDraftPending = writePending("set-draft");
   const updateBranchPending = writePending("update-branch");
   const resolveMergePending = writePending("resolve-merge");
+  const finishResolvePending = writePending("finish-resolve");
   // A stack create or add holds the offer of every PR it names, whichever PR fired it.
   const stackWritePending = isStackWritePendingFor(
     pendingWrites,
@@ -2253,6 +2262,15 @@ export function RemotePrView({
     // back, so a resolve waits for it.
     if (detailsStale || resolve || resolveMergePending || abortResolvePending)
       return;
+    // Nor may it reopen a worktree this PR's finish is committing in.
+    if (
+      remoteResolveRunNow(
+        queryClient,
+        repoPath,
+        (v) => v.number === number && v.lens === lens,
+      ) !== null
+    )
+      return;
     // A resolve with no conflicts left pushes straight to the head, so it holds
     // offline with the merge-class writes.
     if (refuseWhileOffline()) return;
@@ -2277,9 +2295,9 @@ export function RemotePrView({
       if (outcome.status === "pushed") {
         // Deliberately unguarded, and self-contextualizing instead: the push
         // landed on the forge whether or not the user navigated away, and the
-        // named PR keeps the toast honest from any screen.
+        // named PR and repository keep the toast honest from any screen.
         toast.success(
-          `No conflicts after all — merged ${info.baseRefName} into #${number} and pushed`,
+          `No conflicts after all — merged ${info.baseRefName} into #${number}${landedIn(repoPath).away} and pushed`,
         );
         return;
       }
@@ -2303,28 +2321,35 @@ export function RemotePrView({
       // than leaving the user on an unchanged view wondering what happened.
       toast.error("Could not open the conflict resolution worktree");
     } catch (e) {
-      onError(e);
+      toastErrorFrom(repoPath, e);
     }
   }
+
+  /** Leaves the takeover over `worktreePath` only: by the time its finish or discard
+   *  settles, the one on screen may be another PR's. */
+  const closeResolve = (worktreePath: string) =>
+    setResolve((cur) =>
+      cur && normPath(cur.worktreePath) === normPath(worktreePath) ? null : cur,
+    );
 
   async function discardResolve() {
     const target = resolve ?? findResolve.data;
     if (!target) return;
+    const refuse = () =>
+      refuseDiscardWhileRunning(queryClient, repoPath, target.worktreePath);
+    if (refuse()) return;
     if (!(await useConfirm.getState().ask(DISCARD_RESOLVE_CONFIRM))) return;
+    if (refuse()) return;
     // At the request, so a failed discard still ends its tree's AI run.
     useConflictResolve.getState().retire(target.worktreePath);
     try {
       await abortRemotePrResolve.mutateAsync({
         worktreePath: target.worktreePath,
       });
-      // Functional: by now the takeover may be another PR's resolve, which this
-      // discard never touched.
-      setResolve((cur) =>
-        cur?.worktreePath === target.worktreePath ? null : cur,
-      );
-      toast.success("Resolution discarded");
+      closeResolve(target.worktreePath);
+      toast.success(`Resolution discarded${landedIn(repoPath).away}`);
     } catch (e) {
-      onError(e);
+      toastErrorFrom(repoPath, e);
     }
   }
 
@@ -2338,6 +2363,7 @@ export function RemotePrView({
       (canResolveConflicts || resolveWorktree !== null) &&
       !resolve &&
       !resolveMergePending &&
+      !finishResolvePending &&
       !abortResolvePending &&
       !offlineHold,
   );
@@ -3197,10 +3223,10 @@ export function RemotePrView({
           });
           closeDialogIfStillHere();
           toast.success(
-            `Auto-merge enabled for #${number} — merges when the pipeline passes`,
+            `Auto-merge enabled for #${number}${landedIn(repoPath).away} — merges when the pipeline passes`,
           );
         } catch (e) {
-          onError(e);
+          toastErrorFrom(repoPath, e);
           afterFailedMerge(e);
         }
         return;
@@ -3222,9 +3248,15 @@ export function RemotePrView({
         // once — mirroring the auto-merge arm — instead of a "Merged" success
         // that the queue detail would immediately contradict.
         if (outcome.queued) {
-          toast.success(
-            outcome.cleanupWarning ?? `Merge queued for #${number}`,
-          );
+          // The backend's sentence stands as it came, so its repository rides below.
+          if (outcome.cleanupWarning)
+            toast.success(outcome.cleanupWarning, {
+              description: originNoteFor(repoPath),
+            });
+          else
+            toast.success(
+              `Merge queued for #${number}${landedIn(repoPath).away}`,
+            );
           // The toast is gone in seconds and nothing fetchable carries queue
           // state, so record it: the chip below is the only lasting sign the
           // merge is waiting rather than done. After an in-app remote change the
@@ -3244,12 +3276,15 @@ export function RemotePrView({
               );
           }
         } else {
-          toast.success(`Merged #${number}`);
+          toast.success(`Merged #${number}${landedIn(repoPath).away}`);
           // Merged for real; a cleanupWarning here means only the post-merge
           // remote head-branch deletion failed. Surface it as a (non-error)
           // warning so the successful merge isn't dressed up as a failure.
           if (outcome.cleanupWarning) {
-            toast.warning(outcome.cleanupWarning, { duration: 10000 });
+            toast.warning(outcome.cleanupWarning, {
+              description: originNoteFor(repoPath),
+              duration: 10000,
+            });
           }
         }
         closeDialogIfStillHere();
@@ -3261,10 +3296,13 @@ export function RemotePrView({
         if (bannerArm === "blocked")
           toastErrorWithNote(
             e,
-            gitlabBlockedNote ??
-              blockedMergeLine(blockedRequirements, blockedApprovals),
+            noteWithOrigin(
+              repoPath,
+              gitlabBlockedNote ??
+                blockedMergeLine(blockedRequirements, blockedApprovals),
+            ),
           );
-        else onError(e);
+        else toastErrorFrom(repoPath, e);
         afterFailedMerge(e);
       }
     } finally {
@@ -4518,9 +4556,9 @@ export function RemotePrView({
     if (refuseWhileOffline()) return;
     try {
       await checkout.mutateAsync({ number, lens, provider });
-      toast.success(`Checked out ${target}`);
+      toast.success(`Checked out ${target}${landedIn(repoPath).away}`);
     } catch (e) {
-      onError(e);
+      toastErrorFrom(repoPath, e);
     }
   }
 
@@ -4669,13 +4707,14 @@ export function RemotePrView({
         </header>
         <ResolveRemotePrView
           repoPath={repoPath}
+          number={number}
           head={pr.headRefName}
           base={pr.baseRefName}
           worktreePath={resolve.worktreePath}
           worktreeId={resolve.worktreeId}
           lens={lens}
           aiPaths={resolve.aiPaths}
-          onDone={() => setResolve(null)}
+          onDone={() => closeResolve(resolve.worktreePath)}
         />
       </div>
     );
@@ -5273,7 +5312,12 @@ export function RemotePrView({
         provider={shown}
         forkBlocked={!!pr.crossRepository}
         hasResolveWorktree={resolveWorktree !== null}
-        busy={resolveMergePending || abortResolvePending || detailsPlaceholder}
+        busy={
+          resolveMergePending ||
+          finishResolvePending ||
+          abortResolvePending ||
+          detailsPlaceholder
+        }
         // Ranked like `busy` above it, then offline; the running write outranks it.
         resolveHeldReason={(() => {
           switch (true) {
@@ -5281,7 +5325,9 @@ export function RemotePrView({
               return staleReason;
             case resolveMergePending:
               return ACT_PENDING_REASON;
-            // A Discard holds Resolve too, but isn't Resolve's own write.
+            // Neither a finish nor a Discard is Resolve's own write.
+            case finishResolvePending:
+              return "Finishing the resolution…";
             case abortResolvePending:
               return "Discarding the resolution…";
             default:

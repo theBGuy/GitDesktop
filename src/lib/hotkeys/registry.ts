@@ -1778,8 +1778,8 @@ export const ACTIONS = [
     id: "toggle-editor-expand",
     label: "Expand or collapse the description editor",
     category: "Navigation",
-    // Answered only by a dialog hosting a long-form description editor
-    // (useExpandableEditor), from its DialogContent keydown.
+    // Answered only by a dialog that calls `useExpandableEditor`, from its
+    // DialogContent keydown.
     defaultBinding: "mod+shift+e",
   },
 ] as const satisfies readonly ActionDef[];

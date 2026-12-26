@@ -38,6 +38,21 @@ pub(crate) enum LaunchRequest {
     },
 }
 
+/// A moment `launch_args::now` read, as the frontend gets it. A JSON number can't hold the
+/// nanoseconds: they lie past what JavaScript counts exactly.
+pub(crate) fn in_milliseconds(moment: u64) -> u64 {
+    moment / 1_000_000
+}
+
+/// The pending request as the frontend takes it.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TakenLaunch {
+    /// When it was asked for, in milliseconds since the Unix epoch.
+    asked_at: u64,
+    request: LaunchRequest,
+}
+
 /// The request in `args` (without the program's name), if they ask for anything, with
 /// the moment it was asked for: when it was typed, or `arrived` where nobody handed that
 /// over. An unknown option asks for nothing: nobody may have typed it.
@@ -75,6 +90,8 @@ fn request_from(
 #[derive(Default)]
 pub(crate) struct LaunchSlot {
     held: Mutex<Held>,
+    /// When this process started, as `launch_args::now` read it.
+    started_at: u64,
 }
 
 #[derive(Default)]
@@ -100,9 +117,18 @@ impl LaunchSlot {
         arrived: u64,
         clock: impl FnOnce() -> u64,
     ) -> Self {
-        let slot = Self::default();
+        let slot = Self {
+            started_at: arrived,
+            ..Self::default()
+        };
         slot.accept(args, caller_dir, arrived, clock);
         slot
+    }
+
+    /// The start's moment in nanoseconds, whether or not the start asked for anything.
+    #[cfg_attr(not(windows), allow(dead_code))] // only Windows starts the app for a click
+    pub(crate) fn started_at(&self) -> u64 {
+        self.started_at
     }
 
     fn held(&self) -> MutexGuard<'_, Held> {
@@ -140,14 +166,17 @@ impl LaunchSlot {
         true
     }
 
-    fn take(&self) -> Option<LaunchRequest> {
-        self.held().request.take()
+    fn take(&self) -> Option<TakenLaunch> {
+        let mut held = self.held();
+        let asked_at = in_milliseconds(held.newest);
+        let request = held.request.take()?;
+        Some(TakenLaunch { asked_at, request })
     }
 }
 
 /// Reads AND clears the pending request.
 #[tauri::command]
-pub(crate) fn take_launch_request(slot: State<'_, LaunchSlot>) -> Option<LaunchRequest> {
+pub(crate) fn take_launch_request(slot: State<'_, LaunchSlot>) -> Option<TakenLaunch> {
     slot.take()
 }
 
@@ -705,6 +734,10 @@ mod tests {
         LaunchRequest::Open { path: path.into() }
     }
 
+    fn taken_from(slot: &LaunchSlot) -> Option<LaunchRequest> {
+        slot.take().map(|taken| taken.request)
+    }
+
     #[test]
     fn launch_requests_have_exactly_the_wire_keys() {
         let wire = |request: LaunchRequest| serde_json::to_value(request).unwrap();
@@ -725,6 +758,86 @@ mod tests {
             }),
             serde_json::json!({ "kind": "invalid", "message": "no" })
         );
+    }
+
+    #[test]
+    fn a_taken_launch_has_exactly_the_wire_keys() {
+        const ASKED: u64 = 1_700_000_000_123_456_789;
+        let slot = LaunchSlot::default();
+        let wire = |slot: &LaunchSlot| serde_json::to_value(slot.take()).unwrap();
+        assert_eq!(wire(&slot), serde_json::Value::Null, "nothing is pending");
+
+        let request = LaunchRequest::Clone {
+            source: "o/r".into(),
+            parent_dir: "/a".into(),
+        };
+        assert!(slot.store(ASKED, request, || ASKED + 1));
+        let taken = wire(&slot);
+        assert_eq!(
+            taken,
+            serde_json::json!({
+                "askedAt": 1_700_000_000_123_u64,
+                "request": { "kind": "clone", "source": "o/r", "parentDir": "/a" },
+            })
+        );
+        let text = taken.to_string();
+        for key in ["asked_at", "parent_dir"] {
+            assert!(!text.contains(key), "{key} in {text}");
+        }
+        assert_eq!(wire(&slot), serde_json::Value::Null, "taken once");
+    }
+
+    #[test]
+    fn a_taken_launch_carries_the_moment_it_was_asked_for() {
+        const MS: u64 = 1_000_000;
+        let slot = LaunchSlot::default();
+        let store = |asked_at, path: &str| slot.store(asked_at * MS, open(path), || 100 * MS);
+        let taken = |asked_at, path: &str| {
+            Some(TakenLaunch {
+                asked_at,
+                request: open(path),
+            })
+        };
+        assert!(store(10, "first"));
+        assert!(store(20, "newer"));
+        assert_eq!(slot.take(), taken(20, "newer"), "the newer one's");
+
+        assert!(store(30, "kept"));
+        assert!(!store(25, "older"));
+        assert_eq!(slot.take(), taken(30, "kept"), "not the refused one's");
+
+        assert!(store(500, "ahead"));
+        assert_eq!(slot.take(), taken(100, "ahead"), "the clock's");
+    }
+
+    #[test]
+    fn a_slot_keeps_the_moment_its_process_started() {
+        let started = |words: &[&str]| {
+            LaunchSlot::started_with(&args(words), Some(Path::new("/a")), 60, || 1000)
+        };
+        for words in [
+            &[][..],
+            &["--from-notification", "-Embedding"],
+            &["clone", "https://github.com/o/r"],
+        ] {
+            assert_eq!(started(words).started_at(), 60, "{words:?}");
+        }
+    }
+
+    /// The words Windows starts the closed app with when one of its notifications is clicked.
+    #[test]
+    fn a_start_by_a_notification_click_goes_on_and_asks_for_nothing() {
+        let words = args(&["--from-notification", "-Embedding"]);
+        for on_terminal in [true, false] {
+            assert_eq!(
+                first_step(&launch_args::parse(&words), true, on_terminal, true, || {
+                    None
+                }),
+                FirstStep::Continue,
+                "on a terminal: {on_terminal}"
+            );
+        }
+        assert_eq!(request_from(&words, None, 7), None);
     }
 
     #[test]
@@ -769,22 +882,22 @@ mod tests {
     fn the_command_typed_last_wins_in_whatever_order_they_arrive() {
         let slot = LaunchSlot::default();
         let store = |asked_at, path: &str| slot.store(asked_at, open(path), || 100);
-        assert_eq!(slot.take(), None);
+        assert_eq!(taken_from(&slot), None);
 
         assert!(store(20, "newer"));
         assert!(!store(10, "older"), "older, before a take");
-        assert_eq!(slot.take(), Some(open("newer")));
-        assert_eq!(slot.take(), None);
+        assert_eq!(taken_from(&slot), Some(open("newer")));
+        assert_eq!(taken_from(&slot), None);
         assert!(!store(10, "older"), "older, after a take");
-        assert_eq!(slot.take(), None);
+        assert_eq!(taken_from(&slot), None);
 
         assert!(store(30, "next"));
         assert!(store(40, "last"));
-        assert_eq!(slot.take(), Some(open("last")));
+        assert_eq!(taken_from(&slot), Some(open("last")));
 
         assert!(store(50, "one"));
         assert!(store(50, "other"), "typed at the same moment");
-        assert_eq!(slot.take(), Some(open("other")));
+        assert_eq!(taken_from(&slot), Some(open("other")));
     }
 
     #[test]
@@ -813,11 +926,11 @@ mod tests {
 
         let slot = started(&handed("o/first", 50), 60);
         assert!(!forward(&slot, handed("o/older", 40), 70), "before a take");
-        assert_eq!(slot.take(), Some(clone("o/first")));
+        assert_eq!(taken_from(&slot), Some(clone("o/first")));
         assert!(!forward(&slot, handed("o/older", 40), 70), "after a take");
         // Typed after the first start's command, though before that start was up.
         assert!(forward(&slot, handed("o/newer", 55), 70));
-        assert_eq!(slot.take(), Some(clone("o/newer")));
+        assert_eq!(taken_from(&slot), Some(clone("o/newer")));
 
         // Without a moment of its own, a launch counts from when it arrived.
         let typed = |source: &str| args(&["clone", source]);
@@ -825,7 +938,7 @@ mod tests {
         assert!(!forward(&slot, handed("o/older", 55), 70));
         assert!(forward(&slot, typed("o/newer"), 80));
         assert!(!forward(&slot, handed("o/older", 75), 90));
-        assert_eq!(slot.take(), Some(clone("o/newer")));
+        assert_eq!(taken_from(&slot), Some(clone("o/newer")));
     }
 
     #[test]
@@ -835,7 +948,7 @@ mod tests {
         let slot = LaunchSlot::default();
         assert!(slot.store(HOUR + 10, open("ahead"), || 10));
         assert!(slot.store(20, open("next"), || 21));
-        assert_eq!(slot.take(), Some(open("next")));
+        assert_eq!(taken_from(&slot), Some(open("next")));
 
         // It counts as typed when it arrived, so an older one stays too late.
         let slot = LaunchSlot::default();
@@ -846,14 +959,14 @@ mod tests {
             slot.store(HOUR + 5, open("hour later"), || HOUR + 11),
             "typed an hour later"
         );
-        assert_eq!(slot.take(), Some(open("hour later")));
+        assert_eq!(taken_from(&slot), Some(open("hour later")));
 
         // The clock was set back an hour after a command landed.
         let slot = LaunchSlot::default();
         assert!(slot.store(HOUR, open("before"), || HOUR));
         assert!(slot.store(5, open("after"), || 6), "typed after the change");
         assert!(!slot.store(4, open("older"), || 7), "ordered again");
-        assert_eq!(slot.take(), Some(open("after")));
+        assert_eq!(taken_from(&slot), Some(open("after")));
 
         // A clock read before the lock could be older than what is stored by then.
         let slot = LaunchSlot::default();
@@ -949,15 +1062,15 @@ mod tests {
         for words in [&[][..], &["--hepl"], &["mcp"], &["--version"]] {
             assert!(!forward(words, &cwd), "{words:?}");
         }
-        assert_eq!(slot.take(), Some(open("pending")));
+        assert_eq!(taken_from(&slot), Some(open("pending")));
 
         assert!(forward(&["open"], &cwd));
-        assert_eq!(slot.take(), Some(open(&cwd)));
+        assert_eq!(taken_from(&slot), Some(open(&cwd)));
 
         // `src` exists beside this test process, which must never answer for the sender.
         assert!(forward(&["src"], ""));
         assert_eq!(
-            slot.take(),
+            taken_from(&slot),
             Some(LaunchRequest::Invalid {
                 message: "Couldn't tell which folder to start from. Give the full path.".into()
             })

@@ -60,6 +60,7 @@ const REVIEWED = {
   "src/features/agent/conversation/use-end-actions.ts": `${SETTLED_ONLY} (inside forgeFeatureReady issueCreate)`,
   "src/features/issues/CreateIssueDialog.tsx": `${SETTLED_ONLY} (IssuesPanel openers gate on issueCreate; the sub-issue opener never reads the label)`,
   "src/features/issues/PromoteLocalIssueDialog.tsx": `${SETTLED_ONLY} (every use needs canPublishForge = issueCreate)`,
+  "src/features/issues/OtherRepoLink.tsx": `${SETTLED_ONLY} (renders only beside an href, which needs an answered GitHub or GitLab status)`,
   "src/features/issues/LocalIssueView.tsx": `${SETTLED_ONLY}, outside the fence (forge arm needs canPublishForge)`,
   "src/features/tags/CreateReleaseDialog.tsx": `${SETTLED_ONLY} (TagsPanel item and request effect gate on releaseCreate, TagDetailView's button on ghReady, the palette on releaseCreate; a repo switch closes it via useFinishAndSurface, and its View reopen needs the same repo)`,
   "src/features/repository/RepositoryMenu.tsx":

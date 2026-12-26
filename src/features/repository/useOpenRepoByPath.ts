@@ -148,10 +148,14 @@ export const reserveRepoOpenOrder = () => {
 export type RepoOpenPlace = ReturnType<typeof reserveRepoOpenOrder>;
 
 // The store's cross-repo landings hold on this (src/lib can't import it). Below
-// `openClaims`, which it closes over; the module-level client is the app's. It
-// claims without capturing: a navigator captures its departure in its own plan.
-registerRepoShellWarmup((root) => {
-  const stillCurrent = openClaims.claim();
+// `openClaims`, which it closes over; the module-level client is the app's. The
+// departure a `place` captures goes unread: a navigator captures its own in its plan.
+// A place that no longer stands answers a check that fails, never null, which means
+// "no provider" and lands at once.
+registerRepoShellWarmup((root, place) => {
+  const stillCurrent = place ? place.claim() : openClaims.claim();
+  if (stillCurrent === null)
+    return { settled: Promise.resolve(), stillCurrent: () => false };
   return { settled: warmRepoShell(appQueryClient, root), stillCurrent };
 });
 

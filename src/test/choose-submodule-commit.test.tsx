@@ -82,6 +82,11 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
     rebaseStop: null,
   })),
 }));
+// Its worktree check too: none is linked.
+vi.mock("@/lib/git/worktree", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
+  listUserWorktrees: vi.fn(async () => []),
+}));
 vi.mock("@/lib/toast", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/toast")>()),
   toastError: vi.fn(),

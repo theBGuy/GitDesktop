@@ -606,6 +606,37 @@ describe("composeKeyDown", () => {
   });
 });
 
+describe("a dialog showing no editor for now", () => {
+  it("reads collapsed and leaves the chord alone, then gets the choice back", async () => {
+    let grow: ReturnType<typeof useExpandableEditor> | undefined;
+    function Host({ available }: { available?: boolean }) {
+      grow = useExpandableEditor(true, available);
+      return <div data-testid="content" onKeyDown={grow.composeKeyDown()} />;
+    }
+    const client = new QueryClient();
+    const ui = (available?: boolean) => (
+      <QueryClientProvider client={client}>
+        <Host available={available} />
+      </QueryClientProvider>
+    );
+    const view = render(ui());
+    const content = screen.getByTestId("content");
+    const collapsed = grow;
+    expect(collapsed?.expanded).toBe(false);
+    // fireEvent answers false when a handler took the key.
+    expect(chord(content)).toBe(false);
+    expect(grow?.expanded).toBe(true);
+    view.rerender(ui(false));
+    expect(grow?.expanded).toBe(false);
+    expect(grow?.editor.expanded).toBe(false);
+    expect(grow?.contentClass).toBe(collapsed?.contentClass);
+    expect(grow?.bodyClass).toBe(collapsed?.bodyClass);
+    expect(chord(content)).toBe(true);
+    view.rerender(ui(true));
+    expect(grow?.expanded).toBe(true);
+  });
+});
+
 describe("the reopen reset", () => {
   it("a reopen's first commit is already collapsed", () => {
     const commits: [open: boolean, expanded: boolean][] = [];

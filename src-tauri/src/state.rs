@@ -83,6 +83,32 @@ pub(crate) struct SessionContainerHold<'a> {
     _gate: SessionGateRef<'a>,
 }
 
+/// What is under way on a pull request's resolve worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolveUse {
+    Finish,
+    Discard,
+}
+
+/// Resolve worktree, as [`canonical_wt_path`] spells it → its use. A blocking mutex: every
+/// critical section is one lookup, never held across an await.
+type ResolveHolds = SyncMutex<HashMap<String, ResolveUse>>;
+
+/// A resolve worktree held for one use, from every checkout of its repository. Released on
+/// drop, so by an error, a panic and a dropped future too.
+#[derive(Debug)]
+pub(crate) struct ResolveHold<'a> {
+    holds: &'a ResolveHolds,
+    key: String,
+}
+
+impl Drop for ResolveHold<'_> {
+    fn drop(&mut self) {
+        let mut map = self.holds.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(&self.key);
+    }
+}
+
 /// The label of whatever currently holds a domain's lock, readable WITHOUT holding
 /// it — a waiter that times out reads this to name the operation it lost to. A
 /// blocking mutex because every critical section is one `Option` read or write.
@@ -161,6 +187,8 @@ pub struct AppState {
     /// One gate per agent session, held by a container turn for its whole container
     /// lifetime, since every turn of a session runs under one container name.
     session_containers: SessionContainers,
+    /// The pull request resolve worktrees a finish or a discard is using.
+    resolve_holds: ResolveHolds,
     /// Whether closing the window hides the app to the tray (keeping it running)
     /// instead of quitting. Mirrors the user's setting, pushed from the frontend;
     /// defaults to true so the first close behaves correctly before that sync.
@@ -188,6 +216,7 @@ impl Default for AppState {
             git_info: OnceCell::new(),
             agent_cancels: Arc::new(SyncMutex::new(HashMap::new())),
             session_containers: SyncMutex::new(HashMap::new()),
+            resolve_holds: SyncMutex::new(HashMap::new()),
             close_to_tray: AtomicBool::new(true),
             parked_writes: AtomicBool::new(false),
             running_tasks: AtomicBool::new(false),
@@ -442,6 +471,27 @@ impl AppState {
         SessionContainerHold {
             _guard: lock.lock_owned().await,
             _gate: gate,
+        }
+    }
+
+    /// Holds the resolve worktree at `path`, in any spelling, for `by`; the use already
+    /// holding it otherwise. Never waits.
+    pub(crate) fn hold_resolve(
+        &self,
+        path: &str,
+        by: ResolveUse,
+    ) -> Result<ResolveHold<'_>, ResolveUse> {
+        let key = canonical_wt_path(path);
+        let mut map = self.resolve_holds.lock().unwrap_or_else(|p| p.into_inner());
+        match map.entry(key.clone()) {
+            Entry::Occupied(held) => Err(*held.get()),
+            Entry::Vacant(free) => {
+                free.insert(by);
+                Ok(ResolveHold {
+                    holds: &self.resolve_holds,
+                    key,
+                })
+            }
         }
     }
 
@@ -1297,6 +1347,24 @@ mod session_container_tests {
             .expect("b's sender");
         let _ = release.send(());
         b.await.expect("b's task");
+    }
+
+    /// One use per resolve worktree, free again once its holder drops, a panic included.
+    #[test]
+    fn a_resolve_hold_is_one_per_worktree_and_ends_with_its_holder() {
+        let state = AppState::default();
+        let held = state.hold_resolve("/r/one", ResolveUse::Finish).unwrap();
+        let taken = |by| state.hold_resolve("/r/one", by).unwrap_err();
+        assert_eq!(taken(ResolveUse::Discard), ResolveUse::Finish);
+        assert_eq!(taken(ResolveUse::Finish), ResolveUse::Finish);
+        assert!(state.hold_resolve("/r/two", ResolveUse::Discard).is_ok());
+        drop(held);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = state.hold_resolve("/r/one", ResolveUse::Discard).unwrap();
+            panic!("while held");
+        }));
+        assert!(panicked.is_err());
+        assert!(state.hold_resolve("/r/one", ResolveUse::Finish).is_ok());
     }
 
     /// Holds of different sessions never wait on each other.

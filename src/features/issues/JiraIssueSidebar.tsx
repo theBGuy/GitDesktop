@@ -94,8 +94,10 @@ export function JiraIssueSidebar({
       // Stacked below the thread once JiraIssueView's pane drops under 672px,
       // where it keeps its own scroller, capped at a share of the detail column,
       // which scrolls as one; the thread's own floor is what keeps it readable.
+      // `relative`: hidden screen-reader copies inside scroll with the sidebar
+      // instead of growing the detail column.
       className={cn(
-        "w-64 shrink-0 space-y-4 overflow-y-auto border-l p-4 @max-2xl/jira-detail:max-h-[45%] @max-2xl/jira-detail:w-full @max-2xl/jira-detail:border-t @max-2xl/jira-detail:border-l-0",
+        "relative w-64 shrink-0 space-y-4 overflow-y-auto border-l p-4 @max-2xl/jira-detail:max-h-[45%] @max-2xl/jira-detail:w-full @max-2xl/jira-detail:border-t @max-2xl/jira-detail:border-l-0",
         className,
       )}
     >

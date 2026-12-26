@@ -2838,6 +2838,200 @@ describe("the outcome", () => {
     );
   });
 
+  /** A remote rename of feat to feat2 running, with the commit fields following the
+   *  branch `show` names. */
+  async function renameUnderDraft(seed: () => void) {
+    let branch = "feat";
+    function Draft() {
+      useBranchCommitDraft(REPO, branch);
+      return null;
+    }
+    const act$ = deferred<RemoteRenameOutcome>();
+    vi.mocked(gitRenameBranchRemote).mockReturnValue(act$.promise);
+    const { user, rerenderWith } = renderDialog({}, () => <Draft />);
+    act(() => {
+      useUiStore.setState({ commitDrafts: {}, activeDraftKey: null });
+      seed();
+    });
+    await rename(user);
+    await tickClear(user);
+    await user.click(submit());
+    await waitFor(() => expect(footerClose()).not.toBe(null));
+    return {
+      show: (name: string) => {
+        branch = name;
+        rerenderWith({});
+      },
+      settle: async () => {
+        await act(async () =>
+          act$.resolve({ status: "renamed", warning: null }),
+        );
+        await waitFor(() => expect(spies.success).toHaveBeenCalled());
+      },
+      reject: async () => {
+        await act(async () =>
+          act$.reject({ kind: "git", message: "fatal: boom" }),
+        );
+        await waitFor(() => expect(spies.error).toHaveBeenCalled());
+      },
+      refuse: async () => {
+        await act(async () =>
+          act$.resolve({ status: "refused", refusal: { code: "remoteGone" } }),
+        );
+        await waitFor(() => expect(ui().draftsMetByRename).toEqual({}));
+      },
+    };
+  }
+  const ui = () => useUiStore.getState();
+  const draftOf = (branch: string) =>
+    ui().commitDrafts[commitDraftKey(REPO, branch)];
+  const seedBoth = () => {
+    ui().loadCommitDraft(commitDraftKey(REPO, "feat2"));
+    ui().setCommitTitle("Gone branch's draft");
+    ui().loadCommitDraft(commitDraftKey(REPO, "feat"));
+    ui().setCommitTitle("Old name's draft");
+  };
+
+  it.each([
+    ["typed there", false],
+    ["typed there before a trip to another branch and back", true],
+  ])(
+    "keeps text %s under the new name while the rename runs",
+    async (_n, trip) => {
+      const { show, settle } = await renameUnderDraft(seedBoth);
+      show("feat2");
+      act(() => ui().setCommitTitle("Typed since"));
+      if (trip) {
+        show("topic");
+        show("feat2");
+      }
+      expect(ui().commitTitle).toBe("Typed since");
+      await settle();
+      expect(ui()).toMatchObject({
+        commitTitle: "Old name's draft",
+        commitBody: "Typed since",
+      });
+    },
+  );
+
+  it("carries only the title the user replaced, not the gone branch's body and co-authors", async () => {
+    const { show, settle } = await renameUnderDraft(() => {
+      ui().loadCommitDraft(commitDraftKey(REPO, "feat2"));
+      ui().setCommitDraft("Gone title", "Gone body");
+      ui().setCommitCoAuthors([{ name: "Eve", email: "eve@x.dev" }]);
+      ui().loadCommitDraft(commitDraftKey(REPO, "feat"));
+      ui().setCommitTitle("Old name's draft");
+    });
+    show("feat2");
+    act(() => ui().setCommitTitle("Mine"));
+    await settle();
+    expect(ui()).toMatchObject({
+      commitTitle: "Old name's draft",
+      commitBody: "Mine",
+      commitCoAuthors: [],
+    });
+  });
+
+  it.each([
+    ["on screen", "feat"],
+    ["off screen", "topic"],
+  ])(
+    "moves the draft once, so an old name created again keeps its own, %s",
+    async (_n, shown) => {
+      const { show, settle } = await renameUnderDraft(() => {
+        ui().loadCommitDraft(commitDraftKey(REPO, "feat"));
+        ui().setCommitTitle("Old name's draft");
+      });
+      show("feat2");
+      act(() => ui().setCommitTitle("Edited after the move"));
+      // A terminal creates the old name again and checks it out.
+      show("feat");
+      act(() => ui().setCommitTitle("On the new feat"));
+      const id = ui().filePendingCommit(REPO, commitDraftKey(REPO, "feat"));
+      show(shown);
+      await settle();
+      expect(ui().activeDraftKey).toBe(commitDraftKey(REPO, shown));
+      expect(ui().commitTitle).toBe(shown === "feat" ? "On the new feat" : "");
+      expect(draftOf("feat")?.title).toBe("On the new feat");
+      expect(draftOf("feat2")?.title).toBe("Edited after the move");
+      expect(ui().pendingCommits[id]?.key).toBe(commitDraftKey(REPO, "feat"));
+      expect(ui().draftsMetByRename).toEqual({});
+    },
+  );
+
+  it("doesn't move the draft again when the user returns to an emptied new name", async () => {
+    const { show, settle } = await renameUnderDraft(() => {
+      ui().loadCommitDraft(commitDraftKey(REPO, "feat"));
+      ui().setCommitTitle("Old name's draft");
+    });
+    show("feat2");
+    act(() => ui().clearCommitDraft());
+    show("feat");
+    act(() => ui().setCommitTitle("On the new feat"));
+    show("feat2");
+    expect(ui().commitTitle).toBe("");
+    await settle();
+    expect(draftOf("feat")?.title).toBe("On the new feat");
+    expect(draftOf("feat2")).toBe(undefined);
+  });
+
+  it.each(["settle", "reject", "refuse"] as const)(
+    "moves the draft of a later rename to the same name after a %s",
+    async (end) => {
+      const run = await renameUnderDraft(() => {
+        ui().loadCommitDraft(commitDraftKey(REPO, "feat"));
+        ui().setCommitTitle("Old name's draft");
+      });
+      run.show("feat2");
+      expect(ui().draftsMetByRename).not.toEqual({});
+      await run[end]();
+      act(() => {
+        ui().loadCommitDraft(commitDraftKey(REPO, "topic"));
+        ui().setCommitTitle("Topic's draft");
+        ui().migrateCommitDraft(REPO, "topic", "feat2");
+      });
+      expect(draftOf("topic")).toBe(undefined);
+      expect(draftOf("feat2")?.title).toBe("Topic's draft");
+    },
+  );
+
+  it("lets the old name's draft replace one left untouched under the new name", async () => {
+    const { show, settle } = await renameUnderDraft(seedBoth);
+    show("feat2");
+    await settle();
+    expect(ui()).toMatchObject({
+      commitTitle: "Old name's draft",
+      commitBody: "",
+    });
+  });
+
+  it("keeps text typed where nothing was saved when a commit pressed under the old name fails first", async () => {
+    const { show, settle } = await renameUnderDraft(() => undefined);
+    const id = ui().filePendingCommit(REPO, commitDraftKey(REPO, "feat"));
+    // A repository round trip leaves no live key.
+    act(() => useUiStore.setState({ activeDraftKey: null }));
+    show("feat2");
+    act(() => {
+      ui().setCommitTitle("Typed since");
+      ui().restoreCommitDraft(
+        {
+          title: "Failed",
+          body: "",
+          coAuthors: [],
+          aiGenerated: false,
+          amendingHash: null,
+          amendingBranch: null,
+        },
+        id,
+      );
+    });
+    await settle();
+    expect(ui()).toMatchObject({
+      commitTitle: "Failed",
+      commitBody: "Typed since",
+    });
+  });
+
   it("moves the old name's draft when the fields left it before the poll reports the new name", async () => {
     let branch = "feat";
     function Draft() {

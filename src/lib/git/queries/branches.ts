@@ -249,23 +249,34 @@ const headDeletePrListKeys = (repo: string) =>
 export function useRenameBranchOnRemote(repo: string) {
   const queryClient = useQueryClient();
   const identity = useRepoIdentity(repo).data;
+  const forgetDraft = (args: RemoteRenameVars) =>
+    useUiStore.getState().forgetDraftMetByRename(repo, args.newName);
   return useRepoMutation(
     repo,
-    (args: RemoteRenameVars) =>
-      api.gitRenameBranchRemote(
-        repo,
-        args.oldName,
-        args.newName,
-        args.remote,
-        args.expectedOldTip,
-      ),
+    async (args: RemoteRenameVars) => {
+      try {
+        return await api.gitRenameBranchRemote(
+          repo,
+          args.oldName,
+          args.newName,
+          args.remote,
+          args.expectedOldTip,
+        );
+      } catch (e) {
+        forgetDraft(args);
+        throw e;
+      }
+    },
     {
       // A member of the branch-push family while it runs (it pushes the new name
       // and deletes the old one), so every push hold covers it; the dialog's
       // running state is read from the same entries (usePendingRemoteRenames).
       identity: branchPushKey(repo, identity),
       onSuccess: (data, args) => {
-        if (data.status === "refused") return;
+        if (data.status === "refused") {
+          forgetDraft(args);
+          return;
+        }
         followLocalRename(queryClient, repo, args);
         if (data.status === "renamed" || data.status === "oldKept") {
           recheckRunsAfterPush(queryClient, repo);

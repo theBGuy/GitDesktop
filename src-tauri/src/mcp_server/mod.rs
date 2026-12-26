@@ -666,6 +666,10 @@ pub fn run_mcp_server() {
         eprintln!("gitdesktop-mcp: {e}");
         std::process::exit(1);
     }
+    // On Windows a pool thread stays parked on the output pipe of a process git left running,
+    // and dropping the runtime would wait for that process to end. Blocking work still running
+    // after the limit, such as moving files to the trash, is cut off.
+    rt.shutdown_timeout(std::time::Duration::from_secs(5));
 }
 
 async fn serve(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {

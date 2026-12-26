@@ -7,6 +7,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { MENU_HELD_ROW_CLASS } from "@/components/menu-held-row";
+import { PathText } from "@/components/path-text";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -25,6 +26,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
+import { clipTitle } from "@/lib/clip-title";
 import {
   useCreateLinkedBranch,
   useForgeStatus,
@@ -43,6 +45,7 @@ import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
 import { SectionReadLine, sectionReadFailed } from "./IssueRelations";
+import { OtherRepoLink } from "./OtherRepoLink";
 
 /** GitHub's default linked-branch name: `<number>-<slugified title>`. */
 function defaultBranchName(number: number, title: string): string {
@@ -56,7 +59,9 @@ function defaultBranchName(number: number, title: string): string {
 
 /**
  * GitHub's issue "Development" section: the PRs that close/reference the issue
- * and the branches linked to it. Clicking a PR opens it in the Pulls tab.
+ * and the branches linked to it. Clicking a PR opens it in the Pulls tab, or in
+ * the browser when it belongs to another repository. A branch opens nothing, and
+ * one of another repository names it.
  * "Create a branch" makes a new remote branch linked to the issue; linking an
  * existing PR/branch has no public mutation, so it links out to GitHub. A
  * meta-sidebar section (shows an empty state rather than hiding).
@@ -209,35 +214,85 @@ export function IssueDevelopment({
       {prs.map((pr) => {
         // The linked-PR payload carries no draft flag.
         const { Icon, tone, word } = prPill(pr.state, false);
-        return (
-          <button
-            key={pr.number}
-            type="button"
-            onClick={() => openLinkedPr(pr.number)}
-            className="flex w-full cursor-pointer items-center gap-1.5 text-left text-xs hover:underline"
-            title={`${prRef(provider, pr.number)} ${pr.title}`}
-          >
+        const lead = (
+          <>
             <Icon className={cn("size-3.5 shrink-0", tone)} />
             {/* The glyph's state in words for a reader; the trailing space keeps
                 it from running into the number in the accessible name. */}
             <span className="sr-only">{`${word} `}</span>
+          </>
+        );
+        // Keyed by url: pull requests of two repositories can share a number.
+        return pr.repo !== "" ? (
+          <OtherRepoLink
+            key={pr.url}
+            repoPath={repoPath}
+            repo={pr.repo}
+            refText={prRef(provider, pr.number)}
+            title={pr.title}
+            url={pr.url}
+            lead={lead}
+            className="w-full"
+          />
+        ) : (
+          <button
+            key={pr.url}
+            type="button"
+            onClick={() => openLinkedPr(pr.number)}
+            className="flex w-full cursor-pointer items-center gap-1.5 text-left text-xs hover:underline"
+          >
+            {lead}
             <span className="text-muted-foreground">
               {prRef(provider, pr.number)}
             </span>
-            <span className="min-w-0 flex-1 truncate">{pr.title}</span>
+            <span
+              className="min-w-0 flex-1 truncate"
+              onMouseEnter={clipTitle(pr.title)}
+            >
+              {pr.title}
+            </span>
           </button>
         );
       })}
-      {branches.map((b) => (
-        <div
-          key={b}
-          className="flex items-center gap-1.5 text-xs text-muted-foreground"
-          title={b}
-        >
-          <GitBranchIcon className="size-3.5 shrink-0" />
-          <span className="min-w-0 flex-1 truncate font-mono">{b}</span>
-        </div>
-      ))}
+      {branches.map((b) => {
+        // Branches of two repositories can share a name; neither part holds a space.
+        const key = `${b.repo} ${b.name}`;
+        return b.repo !== "" ? (
+          // `relative` keeps PathText's hidden copy inside the scroller.
+          <div
+            key={key}
+            className="relative flex min-w-0 items-start gap-1.5 text-xs text-muted-foreground"
+          >
+            <span className="flex h-4 shrink-0 items-center">
+              <GitBranchIcon className="size-3.5 shrink-0" />
+            </span>
+            {/* Laid out as OtherRepoLink's text. The space doesn't show in a flex
+                row; it keeps the two parts apart in the row's text. */}
+            <span className="flex min-w-0 flex-wrap gap-x-2">
+              <PathText path={b.repo} className="max-w-full" />{" "}
+              <span
+                className="min-w-0 max-w-full truncate font-mono"
+                onMouseEnter={clipTitle(b.name)}
+              >
+                {b.name}
+              </span>
+            </span>
+          </div>
+        ) : (
+          <div
+            key={key}
+            className="flex items-center gap-1.5 text-xs text-muted-foreground"
+          >
+            <GitBranchIcon className="size-3.5 shrink-0" />
+            <span
+              className="min-w-0 flex-1 truncate font-mono"
+              onMouseEnter={clipTitle(b.name)}
+            >
+              {b.name}
+            </span>
+          </div>
+        );
+      })}
       {!loaded
         ? reserve && (
             <SectionReadLine
