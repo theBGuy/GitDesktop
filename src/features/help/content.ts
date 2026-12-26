@@ -2279,20 +2279,41 @@ merges cleanly says so under its header, and **Resolve conflicts** settles it wi
 leaving the app — see *Conflicts with the base branch* below.
 
 **Checkout** switches your current folder to the pull request's branch, on GitHub, GitLab
-(for a merge request) and Bitbucket alike. To review a pull request without touching your
-current branch or uncommitted files, open the caret beside **Checkout** and pick **Check
-out in a worktree…** (or run *Check out pull request in a worktree…* from the command
-palette), which works on all three forges too. The popover suggests a folder inside the
-repository, \`.gitdesktop/worktrees/pr-<number>\`, which is kept out of \`git status\`
-for you (when the main repository is bare, it suggests a folder beside it instead); the
-**Full path** line under the folder field shows exactly where it will land.
+(for a merge request) and Bitbucket alike. A pull request from someone else's
+fork lands on a branch named after the fork's owner, \`<owner>/<branch>\`
+(\`<group>/<project>/<branch>\` on GitLab), so a branch of your own with the same name
+stays where it is. When an earlier **Checkout** already made a branch for the pull
+request, that one is used again; if you've since published it under that same name, or it
+tracks another branch on \`origin\`, **Checkout** asks you to rename it first. Under
+**Upstream**, the parent repository's own pull request takes the \`<owner>/<branch>\`
+form too when you have a branch of the same name that isn't the pull request's.
+
+When a fork's pull request is to your GitHub repository and you commit on the branch
+**Checkout** made for it in your current folder, **Push** (labeled **Publish branch**
+while the branch has no upstream) offers to send those commits to the fork, as
+*Maintaining a pull request from a fork* below describes. If the fork is one of your
+remotes, **Push** may stop instead and ask you to choose where to push from the Push
+menu. If your Git settings name one remote for every branch's pushes, it may stop and say
+which setting is in the way. This doesn't cover a pull request checked out in a worktree:
+**Push** may refuse there and say why.
+
+To review a pull request without touching your current branch or uncommitted files,
+open the caret beside **Checkout** and pick **Check out in a worktree…** (or run
+*Check out pull request in a worktree…* from the command palette), which works
+on all three forges too. The popover suggests a folder inside the repository,
+\`.gitdesktop/worktrees/pr-<number>\`, which is kept out of \`git status\` for you (when
+the main repository is bare, it suggests a folder beside it instead); the **Full path**
+line under the folder field shows exactly where it will land.
 Edit it, or **Browse** for a different parent folder, then **Check out**. Nothing is
 created until you confirm. When the pull request's branch already has a
 worktree, the popover offers **Open worktree** and **Update to PR** (**Update to MR** on
 GitLab) instead, along with **Check out into a new folder…**. A fork's pull request checked out this way
 lands on a branch named after the fork's owner (\`<owner>/<branch>\`), so it never
-collides with your own branch of the same name. On GitHub and Bitbucket the popover
-recognizes the fork's worktree by that name when you come back. On GitLab the owner is the
+collides with your own branch of the same name. The parent repository's own pull
+request, opened under **Upstream**, does the same when you have a branch of the same
+name that isn't the pull request's. On GitHub and Bitbucket the popover recognizes
+such a worktree by that branch when you come back, and doesn't take a worktree
+of your own for it because the branch names match. On GitLab the owner is the
 fork project's full path, and the branch reads \`<group>/<project>/<branch>\`; the merge
 request's details don't carry that path, so for a merge request from a fork the popover
 shows the folder form again, and **Worktrees…** lists the worktree it made. On GitHub and
@@ -2851,11 +2872,14 @@ change straight to your **working tree**, first verifying that you haven't switc
 branches and that the target lines still match what the reviewer saw (it refuses if the
 file has drifted), and preserving the file's line endings and BOM. It **stages** the file
 only when it had no other local changes; otherwise it applies unstaged and tells you why.
-Apply is disabled with an explanation when the thread is **outdated**, when a branch other
-than the PR's head is checked out, when you're on a branch of your own on \`origin\` that
-only shares the PR's branch name, or when GitDesktop couldn't check whose branch it is. A
-fork's pull request checked out as \`owner/branch\` counts as the head on GitHub and
-Bitbucket; a fork's merge request checked out from GitLab counts as another branch. In the
+Apply is disabled with an explanation when the thread is **outdated**, when the
+branch you're on isn't the one **Checkout** uses for the PR (even if it has the
+PR's branch name), or when GitDesktop couldn't check that. For a fork's pull
+request on GitHub and Bitbucket, the one it uses is usually \`owner/branch\`. When
+the fork's owner can't be read, which is every fork on GitLab, a branch with the
+plain name counts unless it tracks that name on \`origin\`. Under **Upstream** it
+counts there too, since \`origin\` can be the fork itself. On GitLab, a branch
+**Checkout** named after the fork's project counts as another branch. In the
 **Files** tab, the same threads are anchored **under their exact line** in the diff (both
 unified and split), so you read each comment next to the code it's about; outdated or
 unanchored threads stay in the Conversation tab instead. From either place you can

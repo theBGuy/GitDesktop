@@ -156,6 +156,10 @@ pub(crate) async fn git_create_branch_core(
         // (non-empty, no leading '-') rather than strictly a hash.
         validate_ref_name(start)?;
     }
+    let start_point = match start_point {
+        Some(start) => Some(create_start_rev(&repo_path, &start).await),
+        None => None,
+    };
     let args = build_create_branch_args(&name, checkout, start_point.as_deref(), no_track);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let (repo, local) = (repo_path.as_str(), name.as_str());
@@ -190,26 +194,8 @@ pub(crate) async fn git_create_branch_core(
     Ok(())
 }
 
-/// A write that mints the branch `name` (`replaces` is the branch a rename moves off):
-/// the working-tree domain, then the config-write mutex, each taken ONCE and both held
-/// through git, with [`refuse_new_name_twin`] inside the mutex, so a twin another creator
-/// in any checkout mints during the wait is still seen. A lost config lock hands the raw
-/// output and the held mutex to `repair`, as [`run_git_mutating_config_write`] does; the
-/// raw output comes back for the caller's verdict.
-///
-/// Before git runs, a name with no ref loses its leftover `branch.<name>` keys in the
-/// local config file under any header spelling, so a minted branch carries only its own
-/// settings from that file; keys set through an `[include]`d file are neither read nor
-/// removed, and the minted branch takes them up. Every key goes for a rename or a create
-/// whose name is not marked Keep local, every key but a true Keep local mark for a create
-/// of a marked name (Restore marks the name before it creates the branch and keeps the
-/// mark when that create fails). A drop that fails stops the mint. It, or a mint that does
-/// not land, puts back the records the drop removed while the name still has no ref, as
-/// [`restore_dropped_branch_settings`] decides from the local config file's listing alone,
-/// so a key set again in another scope or through an `[include]` does not stop a put-back
-/// ([`drop_leftover_branch_settings`] names the limits).
-///
-/// [`run_git_mutating_config_write`]: crate::git::runner::run_git_mutating_config_write
+/// [`run_minting_write_held`] under the working-tree domain, taken ONCE and held through
+/// git.
 pub(super) async fn run_minting_write<F, Fut>(
     state: &AppState,
     repo_path: &str,
@@ -225,6 +211,40 @@ where
     let domain = state.working_tree_lock(repo_path).await;
     let label = holder_label(subcommand_of(args));
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, label).await?;
+    run_minting_write_held(repo_path, args, name, replaces, repair).await
+}
+
+/// A write that mints the branch `name` (`replaces` is the branch a rename moves off), for
+/// a caller that holds the checkout's working-tree domain: this takes only the config-write
+/// mutex, held through git, with [`refuse_new_name_twin`] inside it, so a twin another
+/// creator in any checkout mints during the wait is still seen. A lost config lock hands the
+/// raw output and the held mutex to `repair`, as [`run_git_mutating_config_write`] does; the
+/// raw output comes back for the caller's verdict.
+///
+/// Before git runs, a name with no ref loses its leftover `branch.<name>` keys in the
+/// local config file under any header spelling, so a minted branch carries only its own
+/// settings from that file; keys set through an `[include]`d file are neither read nor
+/// removed, and the minted branch takes them up. Every key goes for a rename or a create
+/// whose name is not marked Keep local, every key but a true Keep local mark for a create
+/// of a marked name (Restore marks the name before it creates the branch and keeps the
+/// mark when that create fails). A drop that fails stops the mint. It, or a mint that does
+/// not land, puts back the records the drop removed while the name still has no ref, as
+/// [`restore_dropped_branch_settings`] decides from the local config file's listing alone,
+/// so a key set again in another scope or through an `[include]` does not stop a put-back
+/// ([`drop_leftover_branch_settings`] names the limits).
+///
+/// [`run_git_mutating_config_write`]: crate::git::runner::run_git_mutating_config_write
+pub(crate) async fn run_minting_write_held<F, Fut>(
+    repo_path: &str,
+    args: &[&str],
+    name: &str,
+    replaces: Option<&str>,
+    repair: F,
+) -> AppResult<GitOutput>
+where
+    F: FnOnce(GitOutput, ConfigWriteHeld) -> Fut,
+    Fut: std::future::Future<Output = AppResult<GitOutput>>,
+{
     with_config_write_lock(repo_path, |held| async move {
         if let Some(old) = replaces {
             // Both waits above reopen the window of the rename's pre-wait publish check.
@@ -279,7 +299,7 @@ pub(super) fn full_failure_verdict(out: GitOutput) -> AppResult<GitOutput> {
     Ok(out)
 }
 
-/// [`run_minting_write`]'s leftover-settings rule, under the held config-write mutex: a
+/// [`run_minting_write_held`]'s leftover-settings rule, under the held config-write mutex: a
 /// name whose branch ref exists is never touched, and a name with no local
 /// `branch.<name>` key writes nothing, so a mint with no leftovers gets no config write.
 /// The whole arm (a rename, or a create of a name not marked Keep local) removes the
@@ -1780,6 +1800,192 @@ mod tests {
             run(&repo_s, &["rev-parse", "refs/tags/origin/x"]).await,
             "fixture sanity: the tag sits on another commit"
         );
+    }
+
+    /// A repository whose local `alice/feature` shares its short name with the remote
+    /// `alice`'s `feature`, and local `rel` with a tag, each on another commit than the
+    /// branch. `plain` shares its name with nothing; it and `alice/feature` both track the
+    /// remote branch. Returns (guard, repo, the local branches' commit).
+    async fn shared_name_repo(tag: &str) -> (tempfile::TempDir, String, String) {
+        let (guard, base) = temp_base(tag);
+        let repo = base.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        run(&repo, &["remote", "add", "alice", &repo]).await;
+        let mut tips = Vec::new();
+        for side in ["local", "other"] {
+            let commit = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", side];
+            tips.push(run(&repo, &commit).await.trim().to_string());
+        }
+        let [local, other] = &tips[..] else {
+            unreachable!()
+        };
+        assert_ne!(local, other);
+        for (full, tip) in [
+            ("refs/heads/alice/feature", local),
+            ("refs/heads/plain", local),
+            ("refs/heads/rel", local),
+            ("refs/remotes/alice/feature", other),
+            ("refs/remotes/alice/only", other),
+            ("refs/tags/rel", other),
+        ] {
+            run(&repo, &["update-ref", full, tip]).await;
+        }
+        for name in ["alice/feature", "plain"] {
+            let key = |field: &str| format!("branch.{name}.{field}");
+            run(&repo, &["config", &key("remote"), "alice"]).await;
+            run(&repo, &["config", &key("merge"), "refs/heads/feature"]).await;
+        }
+        let local = local.clone();
+        (guard, repo, local)
+    }
+
+    /// A create from a branch whose short name a remote branch or a tag shares starts at
+    /// the branch, in every arm.
+    #[tokio::test]
+    async fn create_from_a_shared_name_starts_at_the_local_branch() {
+        let (_g, repo, local) = shared_name_repo("create-shared-start").await;
+        let state = AppState::default();
+        for (at, start) in ["alice/feature", "rel"].into_iter().enumerate() {
+            for (checkout, no_track) in [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let row = format!("{start} checkout={checkout} no_track={no_track}");
+                let name = format!("new-{at}-{checkout}-{no_track}");
+                let before = symbolic_head(&repo).await;
+                git_create_branch_core(
+                    &state,
+                    repo.clone(),
+                    name.clone(),
+                    checkout,
+                    Some(start.into()),
+                    no_track,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{row}: {e}"));
+                let full = branch_full_ref(&name).unwrap();
+                assert_eq!(
+                    full_ref_tip(&repo, &full).await.as_ref(),
+                    Some(&local),
+                    "{row}"
+                );
+                let on = if checkout { Some(full) } else { before };
+                assert_eq!(symbolic_head(&repo).await, on, "{row}");
+            }
+        }
+    }
+
+    /// The tracking a create from a shared name sets up is what a name of its own gives, a
+    /// config lock lost on the way included.
+    #[tokio::test]
+    async fn create_from_a_shared_name_tracks_as_an_unshared_one() {
+        use crate::git::runner::{release_config_lock_before_attempt, CONFIG_WRITE_ATTEMPT_HOOK};
+        let (_g, repo, _) = shared_name_repo("create-shared-track").await;
+        let state = AppState::default();
+        let made = |name: String, start: &str| {
+            let (state, repo, start) = (&state, repo.clone(), start.to_string());
+            async move { git_create_branch_core(state, repo, name, false, Some(start), false).await }
+        };
+        for (mode, want) in [
+            ("always", (".", "refs/heads/alice/feature")),
+            ("inherit", ("alice", "refs/heads/feature")),
+        ] {
+            run(&repo, &["config", "branch.autoSetupMerge", mode]).await;
+            let (shared, own) = (format!("{mode}-shared"), format!("{mode}-own"));
+            made(shared.clone(), "alice/feature").await.unwrap();
+            made(own.clone(), "plain").await.unwrap();
+            let section = branch_section(&repo, &shared).await;
+            assert_eq!(
+                section,
+                branch_section(&repo, &own)
+                    .await
+                    .replace(&own, &shared)
+                    .replace("refs/heads/plain", "refs/heads/alice/feature"),
+                "{mode}"
+            );
+            let want = (Some(want.0.to_string()), Some(want.1.to_string()));
+            assert_eq!(tracking_of(&repo, &shared).await, want, "{mode}");
+        }
+
+        run(&repo, &["config", "branch.autoSetupMerge", "always"]).await;
+        let lock = hold_config_lock(std::path::Path::new(&repo));
+        let (hook, _) = release_config_lock_before_attempt(lock.clone(), 2);
+        let repaired = CONFIG_WRITE_ATTEMPT_HOOK
+            .scope(hook, made("repaired".into(), "alice/feature"))
+            .await;
+        let _ = std::fs::remove_file(&lock);
+        repaired.unwrap();
+        assert_eq!(
+            tracking_of(&repo, "repaired").await,
+            (Some(".".into()), Some("refs/heads/alice/feature".into()))
+        );
+    }
+
+    /// Why the start reaches the repair as a full ref: git answers nothing for the short
+    /// name two refs share, and exits 0.
+    #[tokio::test]
+    async fn direct_tracking_target_answers_a_shared_name_only_in_full() {
+        let (_g, repo, _) = shared_name_repo("shared-target").await;
+        run(&repo, &["config", "branch.autoSetupMerge", "always"]).await;
+        let full = "refs/heads/alice/feature";
+        for (start, want) in [("alice/feature", None), (full, Some(full.to_string()))] {
+            assert_eq!(
+                direct_tracking_target(&repo, start, TrackedBy::AutoSetupMerge).await,
+                want,
+                "{start}"
+            );
+        }
+    }
+
+    /// The create's own argv: only a local branch's shared name is spelled in full. A full
+    /// id a branch and a tag are both named by goes as given too, which git refuses, so
+    /// nothing starts at that branch.
+    #[tokio::test]
+    async fn create_spells_only_a_shared_branch_name_in_full() {
+        let (_g, repo, local) = shared_name_repo("create-start-argv").await;
+        let shared_id = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        for kind in ["heads", "tags"] {
+            let named_by_id = ["refs", kind, shared_id.as_str()].join("/");
+            run(&repo, &["update-ref", &named_by_id, &local]).await;
+        }
+        for (at, (start, passed)) in [
+            ("HEAD", "HEAD"),
+            (local.as_str(), local.as_str()),
+            (shared_id.as_str(), shared_id.as_str()),
+            ("alice/only", "alice/only"),
+            ("plain~1", "plain~1"),
+            ("plain", "plain"),
+            ("alice/feature", "refs/heads/alice/feature"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = Arc::new({
+                let seen = seen.clone();
+                move |args: &[&str]| {
+                    if args.first() == Some(&"branch") {
+                        seen.lock().unwrap().push(args.join(" "));
+                    }
+                }
+            });
+            let name = format!("argv-{at}");
+            let made = GIT_SPAWN_LOG
+                .scope(log, create_no_track(&repo, &name, Some(start)))
+                .await;
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [format!("branch --no-track -- {name} {passed}")]
+            );
+            if start == shared_id {
+                assert!(
+                    matches!(&made, Err(AppError::Git { stderr, .. })
+                        if stderr.contains("ambiguous object name")),
+                    "{made:?}"
+                );
+                assert!(!branch_exists(&repo, &name).await);
+            } else {
+                made.unwrap_or_else(|e| panic!("{start}: {e}"));
+            }
+        }
     }
 
     /// The tracking checkout starts from the remote-tracking ref itself: a tag named

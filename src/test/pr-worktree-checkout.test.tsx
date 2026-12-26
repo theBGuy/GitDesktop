@@ -29,7 +29,6 @@ import {
 import { PROMOTION_BLOCKS_CHECKOUT } from "@/features/repository/checkout-copy";
 import {
   ghAccounts,
-  ghPrCheckout,
   ghPrCheckoutWorktree,
   isWorktreeDiverged,
   nativePrCheckout,
@@ -66,9 +65,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   // Off the real cap, so the discard label pins that it interpolates the constant.
   DIVERGED_COMMIT_CAP: 25,
   ghAccounts: vi.fn(),
-  ghPrCheckout: vi.fn(async () => undefined),
   ghPrCheckoutWorktree: vi.fn(),
-  nativePrCheckout: vi.fn(async () => undefined),
+  nativePrCheckout: vi.fn(async () => "feat/x"),
   nativePrCheckoutWorktree: vi.fn(),
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
@@ -133,24 +131,24 @@ function Harness({
   number = 7,
   lens = "origin",
   staleReason,
+  planReason,
   runningReason,
   apiRef,
   show = true,
   provider = "github",
   prNoun = "pull request",
-  crossRepository = false,
-  headRepositoryOwner = "base",
+  worktreeBranch = "feat/x",
 }: {
   show?: boolean;
   number?: number;
   lens?: RemoteLens;
   staleReason?: string;
+  planReason?: string;
   runningReason?: string;
   apiRef?: React.Ref<PrWorktreeCheckoutHandle>;
   provider?: ForgeProvider | null;
   prNoun?: PrNoun;
-  crossRepository?: boolean | null;
-  headRepositoryOwner?: string | null;
+  worktreeBranch?: string | null;
 }) {
   const checkout = useCheckoutPr(REPO);
   return (
@@ -163,12 +161,11 @@ function Harness({
           number={number}
           lens={lens}
           prNumber={number}
-          headRefName="feat/x"
+          worktreeBranch={worktreeBranch}
           provider={provider ?? undefined}
-          crossRepository={crossRepository}
-          headRepositoryOwner={headRepositoryOwner}
           prNoun={prNoun}
           staleReason={staleReason}
+          planReason={planReason}
           runningReason={runningReason}
           pending={false}
           detailsStale={staleReason !== undefined}
@@ -177,11 +174,7 @@ function Harness({
             variant="outline"
             size="xs"
             onClick={() =>
-              void checkout.mutateAsync({
-                number,
-                lens: "origin",
-                provider: provider ?? undefined,
-              })
+              void checkout.mutateAsync({ number, lens: "origin" })
             }
           >
             Checkout
@@ -273,7 +266,6 @@ beforeEach(() => {
   });
   vi.mocked(ghAccounts).mockReset();
   vi.mocked(ghAccounts).mockResolvedValue({ version: "2.98.0", accounts: [] });
-  vi.mocked(ghPrCheckout).mockClear();
   vi.mocked(ghPrCheckoutWorktree).mockReset();
   vi.mocked(ghPrCheckoutWorktree).mockResolvedValue(undefined);
   vi.mocked(nativePrCheckout).mockClear();
@@ -297,8 +289,8 @@ describe("PR split checkout", () => {
     const { user } = setup();
     expect(caret()).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Checkout" }));
-    expect(ghPrCheckout).toHaveBeenCalledTimes(1);
-    expect(ghPrCheckout).toHaveBeenCalledWith(REPO, 7, "origin");
+    expect(nativePrCheckout).toHaveBeenCalledTimes(1);
+    expect(nativePrCheckout).toHaveBeenCalledWith(REPO, 7, "origin");
     expect(ghPrCheckoutWorktree).not.toHaveBeenCalled();
   });
 
@@ -841,10 +833,10 @@ describe("PR split checkout edges", () => {
         : Promise.resolve(rows),
     );
     let finishPlain: (() => void) | undefined;
-    vi.mocked(ghPrCheckout).mockImplementationOnce(
+    vi.mocked(nativePrCheckout).mockImplementationOnce(
       () =>
         new Promise((res) => {
-          finishPlain = () => res(undefined);
+          finishPlain = () => res("feat/x");
         }),
     );
     const { user } = setup();
@@ -858,7 +850,7 @@ describe("PR split checkout edges", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Checkout", hidden: true }),
     );
-    await waitFor(() => expect(ghPrCheckout).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(nativePrCheckout).toHaveBeenCalledTimes(1));
     await act(async () => {
       for (const answer of waiting) answer(rows);
     });
@@ -873,10 +865,10 @@ describe("PR split checkout edges", () => {
       diverged({ path: REVIEW_TREE }),
     );
     let finishPlain: (() => void) | undefined;
-    vi.mocked(ghPrCheckout).mockImplementationOnce(
+    vi.mocked(nativePrCheckout).mockImplementationOnce(
       () =>
         new Promise((res) => {
-          finishPlain = () => res(undefined);
+          finishPlain = () => res("feat/x");
         }),
     );
     const { user } = setup();
@@ -888,7 +880,7 @@ describe("PR split checkout edges", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Checkout", hidden: true }),
     );
-    await waitFor(() => expect(ghPrCheckout).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(nativePrCheckout).toHaveBeenCalledTimes(1));
     await user.click(
       within(dialog).getByRole("button", {
         name: "Discard 1 commit and reset",
@@ -2243,12 +2235,11 @@ type Flavor = "plain" | "worktree";
 type Route = "gh" | "native";
 
 const CHECKOUT_SPIES = {
-  plain: { gh: ghPrCheckout, native: nativePrCheckout },
+  plain: { native: nativePrCheckout },
   worktree: { gh: ghPrCheckoutWorktree, native: nativePrCheckoutWorktree },
-} as const;
+} satisfies Record<Flavor, Partial<Record<Route, unknown>>>;
 
 const ALL_CHECKOUT_SPIES = [
-  ghPrCheckout,
   nativePrCheckout,
   ghPrCheckoutWorktree,
   nativePrCheckoutWorktree,
@@ -2267,7 +2258,9 @@ async function pressCheckout(
 }
 
 async function expectRoute(flavor: Flavor, route: Route) {
-  const fired = CHECKOUT_SPIES[flavor][route];
+  const spies: Partial<Record<Route, (typeof ALL_CHECKOUT_SPIES)[number]>> =
+    CHECKOUT_SPIES[flavor];
+  const fired = spies[route];
   await waitFor(() => expect(fired).toHaveBeenCalledTimes(1));
   for (const spy of ALL_CHECKOUT_SPIES)
     if (spy !== fired) expect(spy).not.toHaveBeenCalled();
@@ -2275,15 +2268,15 @@ async function expectRoute(flavor: Flavor, route: Route) {
 
 describe("checkout routing", () => {
   it.each<[string, ForgeProvider | null, string, Flavor, Route]>([
-    ["github, cached 2.98.0", "github", "2.98.0", "plain", "gh"],
+    ["github, cached 2.98.0", "github", "2.98.0", "plain", "native"],
     ["github, cached 2.98.0", "github", "2.98.0", "worktree", "gh"],
-    ["github, cached 2.94.0", "github", "2.94.0", "plain", "gh"],
+    ["github, cached 2.94.0", "github", "2.94.0", "plain", "native"],
     ["github, cached 2.94.0", "github", "2.94.0", "worktree", "native"],
     ["gitlab", "gitlab", "2.98.0", "plain", "native"],
     ["gitlab", "gitlab", "2.98.0", "worktree", "native"],
     ["bitbucket", "bitbucket", "2.98.0", "plain", "native"],
     ["bitbucket", "bitbucket", "2.98.0", "worktree", "native"],
-    ["unknown provider", null, "2.98.0", "plain", "gh"],
+    ["unknown provider", null, "2.98.0", "plain", "native"],
     ["unknown provider", null, "2.98.0", "worktree", "native"],
   ])(
     "%s (provider %s, gh %s): the %s checkout routes %s",
@@ -2390,8 +2383,6 @@ describe("checkout routing", () => {
     const { user } = setup({
       provider: "gitlab",
       prNoun: "merge request",
-      crossRepository: false,
-      headRepositoryOwner: null,
     });
     await openLoadedFromMenu(user, "!7");
     expect(
@@ -2463,8 +2454,6 @@ describe("checkout routing", () => {
     const { user } = setup({
       provider: "gitlab",
       prNoun: "merge request",
-      crossRepository: false,
-      headRepositoryOwner: null,
     });
     await user.click(
       screen.getByRole("button", { name: "Checkout options for !7" }),
@@ -2572,92 +2561,93 @@ describe("checkout routing", () => {
 });
 
 describe("existing-worktree match", () => {
-  it.each<
-    [
-      string,
-      ForgeProvider | null,
-      boolean | null,
-      string | null,
-      string[],
-      string | null,
-    ]
-  >([
-    [
-      "a fork beside the user's bare namesake",
-      "github",
-      true,
-      "alice",
-      ["feat/x"],
-      null,
-    ],
-    [
-      "a fork with its owner-prefixed worktree",
-      "github",
-      true,
-      "alice",
-      ["feat/x", "alice/feat/x"],
-      "alice/feat/x",
-    ],
-    ["a fork whose owner is gone", "github", true, null, ["feat/x"], null],
-    [
-      "a same-repo PR with its owner",
-      "github",
-      false,
-      "base",
-      ["feat/x"],
-      "feat/x",
-    ],
-    ["a GitHub row missing its owner", "github", false, null, ["feat/x"], null],
-    [
-      "the Bitbucket deleted-fork shape",
-      "bitbucket",
-      false,
-      null,
-      ["feat/x"],
-      null,
-    ],
-    ["a GitLab same-project MR", "gitlab", false, null, ["feat/x"], "feat/x"],
-    [
-      "a Bitbucket fork by workspace",
-      "bitbucket",
-      true,
-      "ws",
-      ["feat/x", "ws/feat/x"],
-      "ws/feat/x",
-    ],
-    ["a GitLab cross-project MR", "gitlab", true, null, ["feat/x"], null],
-  ])(
-    "%s",
-    async (_label, provider, crossRepository, headRepositoryOwner, branches, want) => {
-      vi.mocked(listUserWorktrees).mockResolvedValue([
+  const withTrees = (...branches: string[]) =>
+    vi
+      .mocked(listUserWorktrees)
+      .mockResolvedValue([
         worktree({}),
         ...branches.map((branch, i) =>
           worktree({ path: `D:/elsewhere/tree-${i}`, branch, isMain: false }),
         ),
       ]);
-      const { user } = setup({
-        provider,
-        crossRepository,
-        headRepositoryOwner,
-      });
-      await openLoadedFromMenu(user);
-      if (want === null) {
-        await waitFor(() => expect(document.activeElement).toBe(folder()));
-        expect(screen.queryByRole("button", { name: /^Update to/ })).toBeNull();
-      } else {
-        expect(
-          await screen.findByRole("button", { name: /^Update to/ }),
-        ).toBeInTheDocument();
-        expect(
-          screen.getByText(want, { selector: "code" }),
-        ).toBeInTheDocument();
-      }
+
+  it("recognizes a worktree by the branch the plan names, beside the user's bare namesake", async () => {
+    withTrees("feat/x", "alice/feat/x");
+    const { user } = setup({ worktreeBranch: "alice/feat/x" });
+    await openLoadedFromMenu(user);
+    expect(
+      await screen.findByRole("button", { name: /^Update to/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("alice/feat/x", { selector: "code" }),
+    ).toBeInTheDocument();
+  });
+
+  it("opens nothing before the plan has answered, then finds its worktree", async () => {
+    withTrees("feat/x", "alice/feat/x");
+    const planReason = "Checking which branch is checked out…";
+    const apiRef = createRef<PrWorktreeCheckoutHandle>();
+    const { user, rerender } = setup({
+      worktreeBranch: null,
+      planReason,
+      apiRef,
+    });
+    expect(caret()).toHaveAttribute("aria-disabled", "true");
+    expect(caret()).toHaveAccessibleDescription(planReason);
+    await user.click(caret());
+    expect(screen.queryByRole("menuitem")).toBeNull();
+    act(() => apiRef.current?.openFromPalette());
+    expect(screen.queryByLabelText("Folder")).toBeNull();
+    rerender({ worktreeBranch: "alice/feat/x", apiRef });
+    await openLoadedFromMenu(user);
+    expect(
+      await screen.findByRole("button", { name: /^Update to/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("holds the open menu's item when the plan is asked for again", async () => {
+    const planReason = "Checking which branch is checked out…";
+    const { user, rerender } = setup();
+    await user.click(caret());
+    const item = await screen.findByRole("menuitem", {
+      name: /Check out in a worktree/,
+    });
+    expect(item).not.toHaveAttribute("aria-disabled", "true");
+    rerender({ planReason, worktreeBranch: null });
+    expect(item).toHaveAttribute("aria-disabled", "true");
+    expect(item).toHaveTextContent(planReason);
+  });
+
+  it("never presents the user's own worktree on the bare name as the pull request's", async () => {
+    withTrees("feat/x");
+    const { user } = setup({ worktreeBranch: "alice/feat/x" });
+    await openLoadedFromMenu(user);
+    await waitFor(() => expect(document.activeElement).toBe(folder()));
+    expect(screen.queryByRole("button", { name: /^Update to/ })).toBeNull();
+    // The form names the branch the worktree will be on.
+    expect(
+      screen.getByText("alice/feat/x", { selector: "code" }),
+    ).toBeInTheDocument();
+  });
+
+  it.each([
+    ["pull request", "#7", "Checks out PR #7 in its own folder"],
+    ["merge request", "!7", "Checks out MR !7 in its own folder"],
+  ] as const)(
+    "without a plan opens the create form and names the %s by number",
+    async (prNoun, ref, sentence) => {
+      withTrees("feat/x", "alice/feat/x");
+      const { user } = setup({ worktreeBranch: null, prNoun });
+      await openLoadedFromMenu(user, ref);
+      await waitFor(() => expect(document.activeElement).toBe(folder()));
+      expect(screen.queryByRole("button", { name: /^Update to/ })).toBeNull();
+      expect(screen.getByText(new RegExp(`^${sentence}`))).toBeInTheDocument();
     },
   );
 });
 
 describe("native checkout wire shapes", () => {
-  async function capture(send: () => Promise<void>) {
+  async function capture(send: () => Promise<unknown>) {
     const previous = getTransport();
     const calls: { cmd: string; args: unknown }[] = [];
     installTransport({
@@ -2683,6 +2673,23 @@ describe("native checkout wire shapes", () => {
       "number",
       "repoPath",
     ]);
+  });
+
+  it("the plan sends its command's camelCase keys, the head's included", async () => {
+    const head = {
+      headRefName: "feat/x",
+      crossRepository: true,
+      headRepositoryOwner: "alice",
+      headRepository: "alice/demo",
+      originRepository: null,
+    };
+    const call = await capture(() =>
+      api.gitPrCheckoutPlan(REPO, 7, "upstream", head),
+    );
+    expect(call).toEqual({
+      cmd: "pr_checkout_plan",
+      args: { repoPath: REPO, number: 7, lens: "upstream", head },
+    });
   });
 
   it("the worktree checkout sends its command's camelCase keys", async () => {

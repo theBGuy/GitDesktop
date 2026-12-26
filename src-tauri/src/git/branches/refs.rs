@@ -101,6 +101,17 @@ pub(crate) async fn branch_first_rev(repo_path: &str, name: &str) -> String {
         .map_or_else(|| name.to_string(), str::to_string)
 }
 
+/// [`branch_first_rev`] for the start point of a command that CREATES a branch, which git
+/// refuses from a name two refs share. A full object id goes as given, never turned into a
+/// branch named by it: the caller means the commit. Only ever a start point: a checkout of
+/// the full ref detaches HEAD.
+pub(crate) async fn create_start_rev(repo_path: &str, start: &str) -> String {
+    if full_object_id(start).is_ok() {
+        return start.to_string();
+    }
+    branch_first_rev(repo_path, start).await
+}
+
 /// The refusal for an operation that needs a commit on HEAD's branch.
 pub(crate) fn unborn_head_error() -> AppError {
     AppError::InvalidArgument(
@@ -177,7 +188,7 @@ pub(crate) async fn branch_exists_exact(repo_path: &str, name: &str) -> AppResul
 }
 
 /// Every stored branch name, from one `for-each-ref` over `refs/heads/`.
-pub(super) async fn stored_branch_names(repo_path: &str) -> AppResult<Vec<String>> {
+pub(crate) async fn stored_branch_names(repo_path: &str) -> AppResult<Vec<String>> {
     let refs = run_git(
         Some(repo_path),
         &["for-each-ref", "--format=%(refname)", "refs/heads/"],

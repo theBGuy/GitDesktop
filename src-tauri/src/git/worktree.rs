@@ -362,6 +362,7 @@ pub(crate) async fn create_session_worktree(
     contained: bool,
 ) -> AppResult<WorktreeInfo> {
     let base = worktree_base_ref(base_ref)?;
+    let base = &crate::git::branches::create_start_rev(repo_path, base).await;
     let id = new_session_id();
     let branch = format!("gd/session/{id}");
     std::fs::create_dir_all(root)?;
@@ -573,7 +574,8 @@ pub(crate) async fn git_worktree_add_user_core(
     // Before the add: a line written ahead of a failed add is inert.
     exclude_if_inside_gitdesktop(repo_path, &resolve_worktree_path(repo_path, path)).await;
     if new_branch {
-        return add_worktree_on_new_branch(state, repo_path, path, branch, base).await;
+        let base = crate::git::branches::create_start_rev(repo_path, base).await;
+        return add_worktree_on_new_branch(state, repo_path, path, branch, &base).await;
     }
     // Existing-branch arm only: `-b` creates the name, so a collision there is
     // already git's clear "already exists". Here the branch may be held by an
@@ -581,6 +583,8 @@ pub(crate) async fn git_worktree_add_user_core(
     // the `worktree add` below takes the admin domain, and a sweep fired here
     // would win it first and turn a would-succeed add into a `Busy`.
     crate::git::update_marker::refuse_if_branch_updating_no_heal(state, repo_path, branch).await?;
+    // The short name even when a remote branch shares it: git takes the local branch, where
+    // the full ref would leave the worktree detached.
     let args = ["worktree", "add", path, branch];
     run_git_worktree_admin(state, repo_path, &args, WORKTREE_OP_TIMEOUT).await?;
     Ok(())
@@ -5833,6 +5837,115 @@ detached
                 assert_eq!(log, check_hold, "{case}: nothing to write");
             }
         }
+    }
+
+    /// `setup_repo` plus a remote `alice` whose `feature` and `new` tracking refs sit on
+    /// another commit than the local `alice/feature`, which tracks the first, as the local
+    /// `plain` beside it does. Returns the local branches' commit last.
+    async fn shared_name_repo(marker: &str) -> (tempfile::TempDir, String, String) {
+        let (base, repo) = setup_repo(marker).await;
+        run(&repo, &["remote", "add", "alice", &repo]).await;
+        let mut tips = Vec::new();
+        for side in ["local", "remote"] {
+            let commit = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", side];
+            tips.push(run(&repo, &commit).await.trim().to_string());
+        }
+        assert_ne!(tips[0], tips[1]);
+        for (full, tip) in [
+            ("refs/heads/alice/feature", &tips[0]),
+            ("refs/heads/plain", &tips[0]),
+            ("refs/remotes/alice/feature", &tips[1]),
+            ("refs/remotes/alice/new", &tips[1]),
+        ] {
+            run(&repo, &["update-ref", full, tip]).await;
+        }
+        for name in ["alice/feature", "plain"] {
+            let key = |field: &str| format!("branch.{name}.{field}");
+            run(&repo, &["config", &key("remote"), "alice"]).await;
+            run(&repo, &["config", &key("merge"), "refs/heads/feature"]).await;
+        }
+        (base, repo, tips.swap_remove(0))
+    }
+
+    /// The branch a worktree is on and its commit; a detached one fails the first read.
+    async fn on_branch(wt: &str) -> (String, String) {
+        let branch = run(wt, &["symbolic-ref", "HEAD"]).await;
+        let tip = run(wt, &["rev-parse", "HEAD"]).await;
+        let name = branch.trim().strip_prefix("refs/heads/").unwrap();
+        (name.to_string(), tip.trim().to_string())
+    }
+
+    /// A new branch's worktree from a name a remote branch shares starts at the local branch
+    /// and tracks what a start with a name of its own gives; a session's starts there too.
+    #[tokio::test]
+    async fn a_worktree_from_a_shared_name_starts_at_the_local_branch() {
+        let (base, repo, local) = shared_name_repo("shared-start").await;
+        let state = AppState::default();
+        for (mode, want) in [
+            ("false", (None, None)),
+            ("always", (Some("."), Some("refs/heads/alice/feature"))),
+            ("inherit", (Some("alice"), Some("refs/heads/feature"))),
+        ] {
+            run(&repo, &["config", "branch.autoSetupMerge", mode]).await;
+            for start in ["alice/feature", "plain"] {
+                let name = format!("{mode}-{}", start.replace('/', "-"));
+                let wt = base.path().join(&name).to_string_lossy().into_owned();
+                git_worktree_add_user_core(&state, &repo, &wt, &name, true, Some(start))
+                    .await
+                    .unwrap_or_else(|e| panic!("{mode} {start}: {e}"));
+                let on = (name.clone(), local.clone());
+                assert_eq!(on_branch(&wt).await, on, "{mode} {start}");
+                let own = |to: &str| to.replace("alice/feature", start);
+                let want = (want.0.map(str::to_string), want.1.map(own));
+                assert_eq!(tracking_of(&repo, &name).await, want, "{mode} {start}");
+            }
+        }
+
+        let root = base.path().join("sessions");
+        let made = create_session_worktree(&state, &root, &repo, Some("alice/feature"), false)
+            .await
+            .unwrap();
+        assert_eq!(made.base, local);
+        assert_eq!(on_branch(&made.path).await, (made.branch, local));
+    }
+
+    /// A worktree of an existing branch is ON it although a remote branch shares its name:
+    /// the user's own add, and the retry of a new branch whose tracking lost the config lock.
+    #[tokio::test]
+    async fn a_worktree_of_a_branch_with_a_shared_name_is_not_detached() {
+        use crate::git::runner::{release_config_lock_before_attempt, CONFIG_WRITE_ATTEMPT_HOOK};
+        let (base, repo, local) = shared_name_repo("shared-existing").await;
+        let state = AppState::default();
+        let at = |folder: &str| base.path().join(folder).to_string_lossy().into_owned();
+
+        let existing = at("existing");
+        git_worktree_add_user_core(&state, &repo, &existing, "alice/feature", false, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            on_branch(&existing).await,
+            ("alice/feature".to_string(), local.clone())
+        );
+
+        run(&repo, &["config", "branch.autoSetupMerge", "always"]).await;
+        let lock = hold_config_lock(&repo);
+        let (hook, attempts) = release_config_lock_before_attempt(lock.clone(), 2);
+        let retried = at("retried");
+        let start = Some("alice/feature");
+        let add = git_worktree_add_user_core(&state, &repo, &retried, "alice/new", true, start);
+        let added = CONFIG_WRITE_ATTEMPT_HOOK.scope(hook, add).await;
+        let _ = std::fs::remove_file(&lock);
+        added.unwrap();
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the retry ran"
+        );
+        assert_eq!(on_branch(&retried).await, ("alice/new".to_string(), local));
+        assert_eq!(
+            tracking_of(&repo, "alice/new").await,
+            (Some(".".into()), Some("refs/heads/alice/feature".into()))
+        );
     }
 
     /// The new-name refusal for `Feat` beside the stored `feat`.

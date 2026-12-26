@@ -3409,6 +3409,7 @@ pub async fn view_pr(repo_path: &str, number: u64) -> AppResult<PrDetails> {
         // The MR payload names only the source project id; resolving its owner
         // would cost an extra call per detail read, so it stays unknown.
         head_repository_owner: None,
+        head_repository: None,
         locked: mr.discussion_locked,
         // The lock is a field of the core read, so it is never unknown, and GitLab
         // has no lock reason.

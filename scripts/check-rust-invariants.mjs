@@ -275,7 +275,7 @@ const REFSPEC_ALLOWLIST = [
     file: "git/pr_checkout.rs",
     fn: "qualified_head_ref",
     rationale:
-      "validate_ref_name runs on the forge-supplied branch at fn entry, before refs/heads/<name> is built; the same validated name is the only source of the same-repo tracking refspec refs/heads/<name>:refs/remotes/<remote>/<name> (remote = a fixed lens literal); the pull/merge-request refs and the refs/gitdesktop pin are formatted from a u64 PR number (and, for the pin, the process id) only",
+      "validate_ref_name runs on the forge-supplied branch at fn entry, before refs/heads/<name> is built; the same validated name is the only source of the head's tracking refspec refs/heads/<name>:refs/remotes/<remote>/<name> (remote = a fixed lens literal, or for a fork a configured remote whose name passed validate_ref_name in Wanted::head_remote); the pull/merge-request refs and the refs/gitdesktop pin are formatted from a u64 PR number (and, for the pin, the process id) only",
   },
   {
     file: "git/remote/push.rs",

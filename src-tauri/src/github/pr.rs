@@ -6490,21 +6490,29 @@ pub async fn gh_pr_discard_pending_review(repo_path: String, review_id: String) 
 
 /// The `gh pr view` fields a checkout reads. Tolerant: gh output is untrusted, and a
 /// read asking for fewer fields leaves the rest `None`.
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct PrHeadView {
     head_ref_name: Option<String>,
     is_cross_repository: Option<bool>,
     head_ref_oid: Option<String>,
     head_repository_owner: Option<HeadOwner>,
+    head_repository: Option<HeadRepository>,
+    maintainer_can_modify: Option<bool>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 struct HeadOwner {
     login: Option<String>,
 }
 
+#[derive(Clone, Deserialize, Default)]
+struct HeadRepository {
+    name: Option<String>,
+}
+
 /// A checkout's mandatory view: the PR's head, trimmed and non-empty, beside the rest.
+#[derive(Clone)]
 struct PrHead {
     head: String,
     view: PrHeadView,
@@ -6538,21 +6546,26 @@ async fn read_pr_head(repo_path: &str, n: &str, slug: &str, fields: &str) -> App
     pr_head_from(&out.stdout_lossy(), n)
 }
 
-/// The plain checkout's session refusal. gh names that branch itself, and whether it
-/// prefixes a fork's owner hangs on its live default-branch read, which this side
-/// can't know, so either spelling being reserved refuses (an owner literally named
-/// `gd` is over-refused, deliberately).
-fn refuse_plain_checkout_session_names(pr: &PrHead) -> AppResult<()> {
-    refuse_session_head(&pr.head)?;
-    refuse_session_head(&pr_local_branch(pr))
-}
-
 /// The local branch the worktree checkout names itself (`--branch`), so gh never
-/// picks one: `<owner>/<head>` for a fork with a known owner, else the bare head. The
-/// bare head CAN name the user's own branch for a deleted fork (no owner), so the
-/// worktree gate refuses a bare-head namesake for every cross-repository PR.
+/// picks one, for every PR but upstream's own ([`gh_worktree_branch`]): `<owner>/<head>`
+/// for a fork with a known owner, else the bare head. The bare head CAN name the user's own
+/// branch for a deleted fork (no owner), so the worktree gate refuses a bare-head namesake
+/// for every cross-repository PR.
 fn pr_local_branch(pr: &PrHead) -> String {
     crate::git::pr_checkout::pr_local_branch_name(&pr.head, pr_is_fork(pr), head_owner(&pr.view))
+}
+
+/// The worktree checkout's `--branch`: upstream's own PR read through that lens takes the
+/// native checkout's name, which leaves a branch of the user's own alone.
+async fn gh_worktree_branch(
+    repo_path: &str,
+    pr: &PrHead,
+    lens: Option<&str>,
+    number: u64,
+) -> AppResult<String> {
+    let src = gh_checkout_source_from(pr.clone(), lens, number)?;
+    let own = crate::git::pr_checkout::upstreams_own_branch(repo_path, &src).await?;
+    Ok(own.map_or_else(|| pr_local_branch(pr), |own| own.name))
 }
 
 /// Whether gh says the PR is cross-repository. An absent field counts as same-repo,
@@ -6575,6 +6588,18 @@ fn head_owner_login(owner: Option<&HeadOwner>) -> Option<&str> {
         .filter(|l| !l.is_empty())
 }
 
+/// `owner/name` of the repository a PR's head is in, as GitHub names it now; None once that
+/// repository is gone. Shared by the checkout and the detail view, whose page the checkout's
+/// plan asks from.
+fn head_repository_name(
+    owner: Option<&HeadOwner>,
+    repository: Option<&HeadRepository>,
+) -> Option<String> {
+    let owner = head_owner_login(owner)?;
+    let name = repository?.name.as_deref()?.trim();
+    (!name.is_empty()).then(|| format!("{owner}/{name}"))
+}
+
 /// A full lowercase object id (SHA-1 or SHA-256): the only shape a forge-supplied
 /// or confirmed sha may take before it reaches a git rev position.
 pub(crate) fn is_full_lowercase_oid(s: &str) -> bool {
@@ -6588,10 +6613,9 @@ fn head_oid(view: &PrHeadView) -> Option<&str> {
         .filter(|o| is_full_lowercase_oid(o))
 }
 
-/// The branch the update guard may name. Only a PR from this same repo checks out
-/// under its own `headRefName`; gh gives a fork's branch a prefixed local name whose
-/// shape has changed between gh versions, so a cross-repository PR keeps repo scope.
-/// `isCrossRepository` must say false explicitly: an absent field proves nothing.
+/// The head of a PR proven to be from the repository itself, whose update guard is scoped
+/// to one branch; every other PR's covers the whole repository. `isCrossRepository` must
+/// say false explicitly: an absent field proves nothing.
 fn update_guard_branch(view: Option<&PrHeadView>) -> Option<&str> {
     view.filter(|v| v.is_cross_repository == Some(false))
         .and_then(|v| v.head_ref_name.as_deref())
@@ -6599,18 +6623,34 @@ fn update_guard_branch(view: Option<&PrHeadView>) -> Option<&str> {
         .filter(|b| !b.is_empty())
 }
 
-/// Refuses while an update holds the PR's branch, or any branch when the branch is
-/// unknown.
+/// What the worktree checkout's local refusals key on once it lands on `local`.
+#[derive(Debug, PartialEq)]
+struct WorktreeGuards<'a> {
+    /// The gate's `fork` flag. Off the bare head, a worktree on that head is the user's own
+    /// and must refuse.
+    prefixed: bool,
+    /// The branch whose running update refuses the checkout, never the bare head where that
+    /// is the user's own; None checks every branch.
+    updating: Option<&'a str>,
+}
+
+fn worktree_guards<'a>(pr: &PrHead, local: &'a str) -> WorktreeGuards<'a> {
+    WorktreeGuards {
+        prefixed: pr_is_fork(pr) || local != pr.head,
+        updating: update_guard_branch(Some(&pr.view)).map(|_| local),
+    }
+}
+
+/// Refuses while an update holds `branch`, or any branch when it is None.
 async fn refuse_if_pr_branch_updating(
     state: &AppState,
     repo_path: &str,
-    view: Option<&PrHeadView>,
+    branch: Option<&str>,
 ) -> AppResult<()> {
-    match update_guard_branch(view) {
-        Some(branch) => {
-            crate::git::update_marker::refuse_if_branch_updating(state, repo_path, branch).await
-        }
-        None => crate::git::update_marker::refuse_if_any_updating(state, repo_path).await,
+    use crate::git::update_marker::{refuse_if_any_updating, refuse_if_branch_updating};
+    match branch {
+        Some(branch) => refuse_if_branch_updating(state, repo_path, branch).await,
+        None => refuse_if_any_updating(state, repo_path).await,
     }
 }
 
@@ -6753,42 +6793,6 @@ pub(crate) fn is_git_worktree_path_exists(line: &str) -> bool {
         .is_some_and(|quoted| !quoted.is_empty())
 }
 
-/// Checks out a PR's branch locally (handles fork-sourced PRs too).
-#[tauri::command]
-pub async fn gh_pr_checkout(
-    state: tauri::State<'_, crate::state::AppState>,
-    repo_path: String,
-    number: u64,
-    lens: Option<String>,
-) -> AppResult<()> {
-    refuse_non_github(
-        crate::forge::detect_non_github(&repo_path)
-            .await
-            .map(|(p, _)| p),
-    )?;
-    let n = number.to_string();
-    let slug = crate::github::gh_lens_slug(&repo_path, lens.as_deref()).await?;
-    // The head must be known before anything runs: the session refusal needs it, and
-    // the update guard names the branch rather than holding every checkout in the
-    // repo for an update's minutes-long window.
-    let pr = read_pr_head(
-        &repo_path,
-        &n,
-        &slug,
-        "headRefName,isCrossRepository,headRepositoryOwner",
-    )
-    .await?;
-    refuse_plain_checkout_session_names(&pr)?;
-    refuse_if_pr_branch_updating(&state, &repo_path, Some(&pr.view)).await?;
-    run_gh(
-        Some(&repo_path),
-        &["pr", "checkout", &n, "--repo", &slug],
-        GH_NETWORK_TIMEOUT,
-    )
-    .await?;
-    Ok(())
-}
-
 /// The worktree checkout's mode: a forced reset needs the full oid the user confirmed.
 pub(crate) fn force_mode<'a>(
     force: bool,
@@ -6828,6 +6832,147 @@ pub(crate) async fn gh_pr_checkout_source(
     )
     .await?;
     gh_checkout_source_from(pr, lens, number)
+}
+
+/// The `gh pr view` fields the plain checkout reads: the worktree one's, and what tells
+/// where a fork's branch lives and whether its maintainers may push there.
+const PLAIN_CHECKOUT_FIELDS: &str =
+    "headRefName,isCrossRepository,headRepositoryOwner,headRepository,maintainerCanModify";
+
+/// The plain checkout's GitHub source, with what it needs to know of a fork's repository.
+pub(crate) async fn gh_plain_checkout_source(
+    repo_path: &str,
+    number: u64,
+    lens: Option<&str>,
+) -> AppResult<(
+    crate::git::pr_checkout::PrCheckoutSource,
+    crate::git::pr_checkout::HeadRepo,
+)> {
+    let slug = crate::github::gh_lens_slug(repo_path, lens).await?;
+    let n = number.to_string();
+    let pr = read_pr_head(repo_path, &n, &slug, PLAIN_CHECKOUT_FIELDS).await?;
+    let head = if pr_is_fork(&pr) {
+        gh_head_repo(repo_path, &pr.view, lens).await?
+    } else {
+        Default::default()
+    };
+    Ok((gh_checkout_source_from(pr, lens, number)?, head))
+}
+
+/// What the plain checkout needs to know of a fork's repository.
+async fn gh_head_repo(
+    repo_path: &str,
+    view: &PrHeadView,
+    lens: Option<&str>,
+) -> AppResult<crate::git::pr_checkout::HeadRepo> {
+    let remote = crate::github::lens_remote(lens)?;
+    let fork = head_repository_name(
+        view.head_repository_owner.as_ref(),
+        view.head_repository.as_ref(),
+    );
+    let ask = |slug| current_repo_name(repo_path, slug);
+    let head = fork_repo(repo_path, fork.as_deref(), remote, ask).await?;
+    Ok(crate::git::pr_checkout::HeadRepo {
+        maintainers_can_edit: view.maintainer_can_modify == Some(true),
+        ..head
+    })
+}
+
+/// Where the fork GitHub names `fork` now is, read through `remote`, and whether it is
+/// `origin`. The checkout and its plan both ask here, and differ only in `current_name`
+/// ([`is_origins_repository`]). A fork GitHub no longer names is nowhere.
+pub(crate) async fn fork_repo<F, Fut>(
+    repo_path: &str,
+    fork: Option<&str>,
+    remote: &str,
+    current_name: F,
+) -> AppResult<crate::git::pr_checkout::HeadRepo>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let Some(fork) = fork else {
+        return Ok(Default::default());
+    };
+    let base_url = crate::git::remote::git_remote_url(repo_path.into(), remote.into()).await?;
+    let url = head_fork_url(&base_url, fork);
+    let is_origin = match &url {
+        // Only a PR read through upstream can come from the user's own fork.
+        Some(url) if remote == "upstream" => {
+            is_origins_repository(repo_path, url, current_name).await
+        }
+        _ => false,
+    };
+    Ok(crate::git::pr_checkout::HeadRepo {
+        url,
+        is_origin,
+        ..Default::default()
+    })
+}
+
+/// The clone URL of `fork` (`owner/name`), spelled like the base repository's `base_url`
+/// but without its http login, since a branch's config stores it. None for no GitHub name.
+fn head_fork_url(base_url: &str, fork: &str) -> Option<String> {
+    let fork = fork.trim();
+    if !super::valid_github_slug(fork) {
+        return None;
+    }
+    let (owner, name) = fork.split_once('/')?;
+    let url = crate::forge::fork_url_from_origin(base_url, owner, name)?;
+    Some(without_http_login(&url))
+}
+
+/// `url` minus the `user:token@` of an http or https URL. An ssh login (`git@`) stays: the
+/// address doesn't work without it.
+fn without_http_login(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    if !["http", "https"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return url.to_string();
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = rest[..end].rfind('@').map_or(0, |at| at + 1);
+    format!("{scheme}://{}", &rest[host..])
+}
+
+/// Whether `origin` is the repository at `url`. A URL can hold a name from before a rename,
+/// so only when the two differ is `current_name` asked, once, for the name GitHub gives
+/// origin's slug now; without an answer it is not.
+async fn is_origins_repository<F, Fut>(repo_path: &str, url: &str, current_name: F) -> bool
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    use crate::git::pr_checkout::same_repository_url;
+    let origin = crate::git::remote::git_remote_url(repo_path.into(), "origin".into()).await;
+    let Ok(origin) = origin else {
+        return false;
+    };
+    if same_repository_url(&origin, url, true) {
+        return true;
+    }
+    let Ok(slug) = crate::github::slug_from_remote_url("origin", &origin) else {
+        return false;
+    };
+    let now = current_name(slug).await;
+    let Some((owner, name)) = now.as_deref().and_then(|n| n.trim().split_once('/')) else {
+        return false;
+    };
+    crate::forge::fork_url_from_origin(&origin, owner, name)
+        .is_some_and(|now| same_repository_url(&now, url, true))
+}
+
+/// The `owner/name` GitHub has for `slug` now, which a rename moves; None when the read
+/// fails.
+async fn current_repo_name(repo_path: &str, slug: String) -> Option<String> {
+    let argv = ["repo", "view", &slug, "--json", "nameWithOwner,url"];
+    let view = run_gh_raw(Some(repo_path), &argv, GH_TIMEOUT).await;
+    let (name, _, _) = repo_view_outcome(view).ok()?;
+    name
 }
 
 /// The GitHub source from gh's view, fetched from the remote `lens` names: the same
@@ -6895,7 +7040,7 @@ pub async fn gh_pr_checkout_worktree(
     validate_branch(head)?;
     // The local name is ours, so it passes the same refusals: an owner prefix can
     // spell a reserved `gd/session/` name the head alone doesn't.
-    let local = pr_local_branch(&pr);
+    let local = gh_worktree_branch(&repo_path, &pr, lens.as_deref(), number).await?;
     let local = local.as_str();
     refuse_session_head(local)?;
     validate_branch(local)?;
@@ -6905,13 +7050,22 @@ pub async fn gh_pr_checkout_worktree(
     let oid = head_oid(&pr.view);
     let resolved = crate::git::worktree::resolve_worktree_path(&repo_path, path);
     let mode = force_mode(force, expected_head.as_deref())?;
-    let fork = pr_is_fork(&pr);
-    refuse_if_pr_branch_updating(&state, &repo_path, Some(&pr.view)).await?;
+    let guards = worktree_guards(&pr, local);
+    refuse_if_pr_branch_updating(&state, &repo_path, guards.updating).await?;
     // Before the spawn, since the divergence arm below can create the worktree and still
     // Err; before the gate too, so no app-side await sits between its head check and gh.
     crate::git::worktree::exclude_if_inside_gitdesktop(&repo_path, &resolved).await;
-    let pre =
-        checkout_pre_spawn_gate(&repo_path, path, &resolved, oid, head, local, fork, mode).await?;
+    let pre = checkout_pre_spawn_gate(
+        &repo_path,
+        path,
+        &resolved,
+        oid,
+        head,
+        local,
+        guards.prefixed,
+        mode,
+    )
+    .await?;
 
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     let err = match run_gh(Some(&repo_path), &argv, GH_NETWORK_TIMEOUT).await {
@@ -9782,6 +9936,8 @@ struct RawPr {
     /// `HeadOwner`, never `RawLogin`: a `{"login":null}` must not fail this one parse.
     #[serde(default)]
     head_repository_owner: Option<HeadOwner>,
+    #[serde(default)]
+    head_repository: Option<HeadRepository>,
 }
 
 /// Whether a merge/pull request can currently merge, provider-neutral. `state` is
@@ -10242,6 +10398,9 @@ pub struct PrDetails {
     /// trimmed. `None` when the forge can't name it: a deleted or unreadable fork,
     /// and always on GitLab, whose MR payload carries only the project id.
     pub head_repository_owner: Option<String>,
+    /// `owner/name` as GitHub names the head's repository now, which a branch's tracking URL
+    /// can predate. `None` when that repository is gone, and on GitLab and Bitbucket.
+    pub head_repository: Option<String>,
     /// The conversation is locked. GitHub: `pullRequest.locked` (false when unreadable,
     /// see `lock_unknown`); GitLab: the MR's `discussion_locked`; Bitbucket: false.
     pub locked: bool,
@@ -10341,7 +10500,7 @@ pub struct ApprovalState {
     pub viewer_requested_changes: bool,
 }
 
-const PR_VIEW_FIELDS: &str = "id,number,title,body,author,state,isDraft,baseRefName,headRefName,headRefOid,baseRefOid,additions,deletions,url,commits,files,reviews,comments,statusCheckRollup,labels,assignees,reviewRequests,mergeable,mergeStateStatus,isCrossRepository,maintainerCanModify,headRepositoryOwner";
+const PR_VIEW_FIELDS: &str = "id,number,title,body,author,state,isDraft,baseRefName,headRefName,headRefOid,baseRefOid,additions,deletions,url,commits,files,reviews,comments,statusCheckRollup,labels,assignees,reviewRequests,mergeable,mergeStateStatus,isCrossRepository,maintainerCanModify,headRepositoryOwner,headRepository";
 
 /// Never add review-level `viewerCannotUpdateReasons` here: it errors while a PR is
 /// archived and would take the merge settings down with it. The top-level PR fields
@@ -11213,6 +11372,10 @@ pub async fn gh_pr_view(
         maintainer_can_modify: raw.maintainer_can_modify,
         head_repository_owner: head_owner_login(raw.head_repository_owner.as_ref())
             .map(str::to_string),
+        head_repository: head_repository_name(
+            raw.head_repository_owner.as_ref(),
+            raw.head_repository.as_ref(),
+        ),
         locked: conversation.locked,
         lock_unknown: conversation.lock_unknown,
         active_lock_reason: conversation.active_lock_reason,
@@ -14305,15 +14468,15 @@ mod tests {
         external_reviews_truncated, fallback_auth_outcome, flatten_slurped_pages, fork_head_host,
         fork_head_identity, gh_api_error_message, gh_api_write_result,
         gh_pr_discard_pending_review, gh_pr_list_args, gh_repo_url, head_owner_login,
-        host_from_url, is_canonical_github_remote, is_diff_too_large, is_object_id,
-        map_gh_mergeability, map_timeline_node, oid_outside_origin_graph, origin_tracking_tips,
-        parse_actions_run_job, parse_auth_accounts, parse_closed_pr_page, parse_pr_url_repo,
-        parse_publish_owners, pr_edit_payload, pr_head_ref_from_value, pr_head_ref_query,
-        pr_list_route, pr_poll_query, pull_stack_ref, real_check_time, real_time_or_empty,
-        reconstruct_pr_diff, reject_upstream_create_metadata, rest_comment_to_out,
-        rest_commit_to_out, rest_pull_to_pr_info, rest_review_to_out, rollup_state_to_ci,
-        scrape_pr_ref, select_fork_pr_match, split_commit_message, stack_members_from,
-        stack_members_from_output, stack_memberships_from, stack_write_args,
+        head_repository_name, host_from_url, is_canonical_github_remote, is_diff_too_large,
+        is_object_id, map_gh_mergeability, map_timeline_node, oid_outside_origin_graph,
+        origin_tracking_tips, parse_actions_run_job, parse_auth_accounts, parse_closed_pr_page,
+        parse_pr_url_repo, parse_publish_owners, pr_edit_payload, pr_head_ref_from_value,
+        pr_head_ref_query, pr_list_route, pr_poll_query, pull_stack_ref, real_check_time,
+        real_time_or_empty, reconstruct_pr_diff, reject_upstream_create_metadata,
+        rest_comment_to_out, rest_commit_to_out, rest_pull_to_pr_info, rest_review_to_out,
+        rollup_state_to_ci, scrape_pr_ref, select_fork_pr_match, split_commit_message,
+        stack_members_from, stack_members_from_output, stack_memberships_from, stack_write_args,
         stack_write_outcome_from, upstream_pulls_args, validate_branch, ForgeTimelineEventOut,
         ForkPrMatch, GhMergeabilityRow, GhPrFile, GhPrRestComment, GhPrRestCommit,
         GhPrRestCommitGitAuthor, GhPrRestCommitInner, GhPrRestPull, GhPrRestReview, GhStackEntry,
@@ -15879,6 +16042,7 @@ mod tests {
             cross_repository: false,
             maintainer_can_modify: None,
             head_repository_owner: None,
+            head_repository: None,
             locked: false,
             lock_unknown: false,
             active_lock_reason: None,
@@ -18832,6 +18996,7 @@ mod tests {
             "isCrossRepository",
             "headRefOid",
             "headRepositoryOwner",
+            "headRepository",
         ] {
             assert!(view.contains(&f), "{f} missing from: {PR_VIEW_FIELDS}");
         }
@@ -19144,17 +19309,51 @@ mod tests {
         assert!(head_owner_login(raw.head_repository_owner.as_ref()).is_none());
     }
 
-    /// The wire key the frontend reads: always present, `null` when unknown.
+    /// The wire keys the frontend reads: always present, `null` when unknown.
     #[test]
-    fn head_repository_owner_serializes_camel_case() {
+    fn the_heads_repository_serializes_camel_case() {
         let mut details = details_with_stack(None, Vec::new(), false, false);
         let v = serde_json::to_value(&details).unwrap();
-        assert!(v.get("headRepositoryOwner").is_some_and(|o| o.is_null()));
-        assert!(v.get("head_repository_owner").is_none());
+        for key in ["headRepositoryOwner", "headRepository"] {
+            assert!(v.get(key).is_some_and(|o| o.is_null()), "{key}");
+        }
         details.head_repository_owner = Some("alice".to_string());
+        details.head_repository = Some("alice/fork".to_string());
         let v = serde_json::to_value(&details).unwrap();
         assert_eq!(v["headRepositoryOwner"], "alice");
+        assert_eq!(v["headRepository"], "alice/fork");
         assert!(v.get("head_repository_owner").is_none());
+        assert!(v.get("head_repository").is_none());
+    }
+
+    /// The head's repository is named only by both of its parts, and no shape of either may
+    /// fail the shared view parse. A deleted fork keeps its owner and loses its name.
+    #[test]
+    fn the_heads_repository_is_named_by_its_owner_and_name() {
+        for (owner, repository, want) in [
+            (
+                r#"{"login":" alice "}"#,
+                r#"{"id":"R_1","name":" fork "}"#,
+                Some("alice/fork"),
+            ),
+            (r#"{"login":"alice"}"#, "null", None),
+            (r#"{"login":"alice"}"#, "{}", None),
+            (r#"{"login":"alice"}"#, r#"{"name":null}"#, None),
+            (r#"{"login":"alice"}"#, r#"{"name":" "}"#, None),
+            ("null", r#"{"name":"fork"}"#, None),
+        ] {
+            let body = format!(
+                r#"{{"number":7,"state":"OPEN","headRepositoryOwner":{owner},"headRepository":{repository}}}"#
+            );
+            let raw: RawPr = serde_json::from_str(&body).unwrap();
+            let got = head_repository_name(
+                raw.head_repository_owner.as_ref(),
+                raw.head_repository.as_ref(),
+            );
+            assert_eq!(got.as_deref(), want, "{body}");
+        }
+        let raw: RawPr = serde_json::from_str(r#"{"number":7,"state":"OPEN"}"#).unwrap();
+        assert!(raw.head_repository.is_none());
     }
 
     /// The narrow poll projections take the same null tolerance as the shared
@@ -21959,8 +22158,8 @@ github.acme.com
         use super::super::{
             classifiable, gh_version_at_least, head_oid, head_owner, is_full_lowercase_oid,
             parse_gh_version, pr_head_from, pr_is_fork, pr_local_branch, refuse_non_github,
-            refuse_plain_checkout_session_names, refuse_session_head, update_guard_branch,
-            worktree_checkout_args, worktree_not_empty, PrHeadView, GH_WORKTREE_FLOOR,
+            refuse_session_head, update_guard_branch, worktree_checkout_args, worktree_not_empty,
+            PrHeadView, GH_WORKTREE_FLOOR,
         };
         use crate::error::AppError;
         use crate::forge::model::Provider;
@@ -22151,32 +22350,6 @@ github.acme.com
             .unwrap();
             assert!(refuse_session_head(&pr.head).is_ok());
             assert!(refuse_session_head(&pr_local_branch(&pr)).is_err());
-        }
-
-        /// The plain checkout refuses when either spelling gh might pick is reserved:
-        /// the bare head, or the `<owner>/<head>` it composes for a fork's default branch.
-        #[test]
-        fn plain_checkout_refuses_a_session_name_gh_could_compose() {
-            let pr = |json: &str| pr_head_from(json, "7").unwrap();
-            let composed = pr(
-                r#"{"headRefName":"session/x","isCrossRepository":true,"headRepositoryOwner":{"login":"gd"}}"#,
-            );
-            assert_eq!(
-                invalid_argument(refuse_plain_checkout_session_names(&composed)),
-                "\"gd/session/x\" is in gd/session/, which is reserved for agent sessions, so this pull request's branch can't be checked out."
-            );
-            let bare = pr(r#"{"headRefName":"GD/Session/x","isCrossRepository":false}"#);
-            assert!(refuse_plain_checkout_session_names(&bare).is_err());
-            for json in [
-                r#"{"headRefName":"session/x","isCrossRepository":false,"headRepositoryOwner":{"login":"gd"}}"#,
-                r#"{"headRefName":"session/x","isCrossRepository":true,"headRepositoryOwner":{"login":"alice"}}"#,
-                r#"{"headRefName":"feat","isCrossRepository":true,"headRepositoryOwner":{"login":"gd"}}"#,
-            ] {
-                assert!(
-                    refuse_plain_checkout_session_names(&pr(json)).is_ok(),
-                    "{json}"
-                );
-            }
         }
 
         #[test]
@@ -22410,6 +22583,211 @@ mod checkout_source_tests {
         let unknown = r#"{"headRefName":"feat"}"#;
         let src = gh_checkout_source_from(head(unknown), None, 7).unwrap();
         assert!(!src.fork && !src.same_repo);
+    }
+
+    /// A fork's clone URL takes the base remote's spelling and leaves its http login behind,
+    /// since a branch's config would store it; an ssh login is part of the address.
+    #[test]
+    fn a_forks_url_is_spelled_like_the_base_without_its_http_login() {
+        for (base, url) in [
+            (
+                "https://github.com/base/repo.git",
+                "https://github.com/alice/fork.git",
+            ),
+            (
+                "https://github.com/base/repo",
+                "https://github.com/alice/fork",
+            ),
+            (
+                "https://u:tok@github.com/base/repo",
+                "https://github.com/alice/fork",
+            ),
+            (
+                "http://u:tok@ghe.invalid:8080/base/repo.git",
+                "http://ghe.invalid:8080/alice/fork.git",
+            ),
+            (
+                "HTTPS://tok@github.com/base/repo",
+                "HTTPS://github.com/alice/fork",
+            ),
+            (
+                "git@github.com-work:base/repo.git",
+                "git@github.com-work:alice/fork.git",
+            ),
+            (
+                "ssh://git@github.com:22/base/repo",
+                "ssh://git@github.com:22/alice/fork",
+            ),
+        ] {
+            assert_eq!(
+                head_fork_url(base, "alice/fork").as_deref(),
+                Some(url),
+                "{base}"
+            );
+        }
+        assert_eq!(
+            without_http_login("https://a@b:c@host.invalid/o/r@1"),
+            "https://host.invalid/o/r@1"
+        );
+        for unnamed in [
+            "", "alice", "alice/", "/fork", "a/b/fork", "-a/fork", "alice/..",
+        ] {
+            let url = head_fork_url("https://github.com/base/repo", unnamed);
+            assert_eq!(url, None, "{unnamed}");
+        }
+    }
+
+    /// gh's whole answer about a fork's PR, narrowed to the fields the plain checkout asks for,
+    /// still names the fork's repository and its edit permission. Only through upstream is
+    /// `origin` compared with it.
+    #[tokio::test]
+    async fn the_plain_checkout_asks_for_all_it_reads_of_a_fork() {
+        const REPO: &str = "gd-no-such-repository-for-the-fork";
+        let whole = serde_json::json!({
+            "headRefName": "feat",
+            "isCrossRepository": true,
+            "headRefOid": "0123456789abcdef0123456789abcdef01234567",
+            "headRepositoryOwner": {"login": "alice"},
+            "headRepository": {"name": "fork"},
+            "maintainerCanModify": true,
+        });
+        let asked: Vec<&str> = PLAIN_CHECKOUT_FIELDS.split(',').collect();
+        let mut answer = whole.as_object().unwrap().clone();
+        answer.retain(|field, _| asked.contains(&field.as_str()));
+        assert_eq!(answer.len(), asked.len(), "gh names every field");
+        let pr = head(&serde_json::Value::from(answer).to_string());
+        assert_eq!(pr_local_branch(&pr), "alice/feat");
+        let fork = "https://github.com/alice/fork";
+        for (lens, is_origin) in [("origin", false), ("upstream", true)] {
+            // Origin is the fork itself, so a compare through either lens would say so.
+            for (remote, url) in [
+                ("upstream", "https://github.com/base/repo"),
+                ("origin", fork),
+            ] {
+                crate::git::remote::cache_stale_remote_url(REPO, remote, url);
+            }
+            let repo = gh_head_repo(REPO, &pr.view, Some(lens)).await.unwrap();
+            assert_eq!(repo.url.as_deref(), Some(fork), "{lens}");
+            assert!(repo.maintainers_can_edit, "{lens}");
+            assert_eq!(repo.is_origin, is_origin, "{lens}");
+        }
+        // A fork that is gone still has an owner, and is nowhere.
+        let gone = head(
+            r#"{"headRefName":"feat","isCrossRepository":true,"headRepositoryOwner":{"login":"alice"},"headRepository":null}"#,
+        );
+        let repo = gh_head_repo(REPO, &gone.view, Some("upstream"))
+            .await
+            .unwrap();
+        assert!(repo.url.is_none() && !repo.maintainers_can_edit && !repo.is_origin);
+    }
+
+    /// Off the bare head the gate treats the head's worktree as the user's own, and the update
+    /// check asks about the branch the checkout lands on.
+    #[test]
+    fn the_worktree_guards_follow_the_landed_branch() {
+        let same = r#"{"headRefName":"feat","isCrossRepository":false}"#;
+        let fork = r#"{"headRefName":"feat","isCrossRepository":true}"#;
+        let flagless = r#"{"headRefName":"feat"}"#;
+        for (body, local, prefixed, updating) in [
+            (same, "feat", false, Some("feat")),
+            (same, "base/feat", true, Some("base/feat")),
+            (fork, "alice/feat", true, None),
+            (fork, "feat", true, None),
+            (flagless, "feat", false, None),
+        ] {
+            let want = WorktreeGuards { prefixed, updating };
+            assert_eq!(worktree_guards(&head(body), local), want, "{body} {local}");
+        }
+    }
+
+    /// The user's own fork is `origin`, by its URL or, after a rename, by the name GitHub has
+    /// for it now. GitHub is asked only when the URLs differ, and a failed read is a no.
+    #[tokio::test]
+    async fn the_users_own_fork_is_known_after_a_rename() {
+        const REPO: &str = "gd-no-such-repository-for-the-own-fork";
+        let url = "https://github.com/me/renamed";
+        for (origin, now, asked, own) in [
+            ("https://github.com/Me/Renamed.git", None, false, true),
+            ("git@github.com-work:me/renamed.git", None, false, true),
+            ("https://github.com/me/old", Some("me/renamed"), true, true),
+            ("git@work:me/old.git", Some("Me/Renamed"), true, true),
+            ("https://github.com/me/old", Some("me/old"), true, false),
+            ("https://github.com/me/old", None, true, false),
+            (
+                "https://ghe.invalid/me/old",
+                Some("me/renamed"),
+                true,
+                false,
+            ),
+        ] {
+            crate::git::remote::cache_stale_remote_url(REPO, "origin", origin);
+            let calls = std::cell::RefCell::new(Vec::new());
+            let got = is_origins_repository(REPO, url, |slug| {
+                calls.borrow_mut().push(slug);
+                std::future::ready(now.map(str::to_string))
+            })
+            .await;
+            assert_eq!(got, own, "{origin} {now:?}");
+            assert_eq!(calls.borrow().len(), usize::from(asked), "{origin}");
+        }
+    }
+
+    /// The worktree checkout's `--branch` for upstream's own PR: bare while that name is
+    /// free, `<owner>/<head>` beside a branch of the user's own; every other PR keeps its name.
+    #[tokio::test]
+    async fn the_worktree_argv_names_a_branch_that_isnt_the_users() {
+        use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+        let dir = tempfile::Builder::new()
+            .prefix("gd-pr-wt-branch-")
+            .tempdir()
+            .expect("create temp dir");
+        let repo = dir.path().to_string_lossy().into_owned();
+        let git = async |args: &[&str]| {
+            run_git(Some(&repo), args, TEST_GIT_HANG_GUARD)
+                .await
+                .unwrap_or_else(|e| panic!("git {args:?}: {e}"));
+        };
+        git(&["init", "-q", "-b", "main"]).await;
+        git(&["config", "user.email", "t@t.local"]).await;
+        git(&["config", "user.name", "T"]).await;
+        git(&["commit", "-q", "--allow-empty", "-m", "seed"]).await;
+        for (remote, url) in [
+            ("origin", "https://github.com/me/repo"),
+            ("upstream", "https://github.com/base/repo"),
+        ] {
+            git(&["remote", "add", remote, url]).await;
+        }
+        let same = r#"{"headRefName":"feat","isCrossRepository":false,"headRepositoryOwner":{"login":"base"}}"#;
+        let fork = r#"{"headRefName":"feat","isCrossRepository":true,"headRepositoryOwner":{"login":"alice"}}"#;
+        let argv = async |body: &str, lens: &str| {
+            let local = gh_worktree_branch(&repo, &head(body), Some(lens), 7)
+                .await
+                .unwrap();
+            worktree_checkout_args("2.98.0", "7", "base/repo", "C:/wt", &local, false).unwrap()
+        };
+        let named = |local: &str| {
+            let argv = [
+                "pr",
+                "checkout",
+                "7",
+                "--repo",
+                "base/repo",
+                "--branch",
+                local,
+                "--worktree",
+                "C:/wt",
+            ];
+            argv.map(String::from).to_vec()
+        };
+        assert_eq!(argv(same, "upstream").await, named("feat"));
+        git(&["branch", "feat"]).await;
+        git(&["config", "branch.feat.remote", "origin"]).await;
+        git(&["config", "branch.feat.merge", "refs/heads/feat"]).await;
+        assert_eq!(argv(same, "upstream").await, named("base/feat"));
+        assert_eq!(argv(same, "origin").await, named("feat"));
+        assert_eq!(argv(fork, "upstream").await, named("alice/feat"));
+        git(&["config", "branch.feat.remote", "upstream"]).await;
+        assert_eq!(argv(same, "upstream").await, named("feat"));
     }
 
     /// The view is read through the same lens the fetch remote follows.
