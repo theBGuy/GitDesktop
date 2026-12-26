@@ -2132,7 +2132,8 @@ const SIGN_INS_HOST_REFUSED: &str = "GitDesktop can't run this computer's openco
 /// How a container turn brings the host's sign-ins into its home.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SignInRoute {
-    /// The host's opencode 2 exports them into an import container.
+    /// The host's opencode 2 exports them into a fresh home. Into one already used, the legacy
+    /// `auth.json` is copied where `opencode2_copies` says so.
     Export,
     /// The legacy `auth.json` is copied, with the route's own text to send after it, if any.
     Copy(Option<&'static str>),
@@ -2193,7 +2194,21 @@ fn opencode2_may_import(fresh: bool, stored: &NativeRef) -> bool {
     fresh || !matches!(stored, NativeRef::V2 { .. })
 }
 
-/// Brings this computer's 1.x sign-in file into a home that exports nothing, and answers the
+/// Whether a turn copies this computer's 1.x sign-in file. A host with opencode 2 exports into a
+/// fresh home instead, and copies only beside a `stored` 1.x conversation, when its file is the
+/// newer one: opencode 2 leaves that file as it was, while a 1.x turn may have renewed the home's,
+/// which is imported only once. A session taken over from 1.x without an id keeps the file its
+/// last turn left there.
+fn opencode2_copies(
+    host_exports: bool,
+    fresh: bool,
+    stored: &NativeRef,
+    host_is_newer: bool,
+) -> bool {
+    !host_exports || (!fresh && matches!(stored, NativeRef::V1 { .. }) && host_is_newer)
+}
+
+/// Brings this computer's 1.x sign-in file into a home that gets no export, and answers the
 /// turn's one notice: none unless opencode `may_import` the file, whatever happened to it. The
 /// turn goes on in any case.
 async fn opencode2_place_sign_in(
@@ -8236,12 +8251,13 @@ async fn opencode2_container_session(
         stdin_text
     };
     let home = crate::agent_sandbox::prepare_session_home(&app, &session_id, "opencode")?;
-    // Read before any container command of the turn: an opencode 2 host's sign-ins are
-    // exported once per home, on the turn that finds no opencode database in it.
+    // Read before any container of the turn runs, since one can make the database: an
+    // opencode 2 host's sign-ins are exported on a turn that finds no database in the home.
     let fresh = crate::agent_sandbox::opencode_home_is_fresh(&home);
     // Only an opencode 2 host can export its sign-ins, and only its model catalog gives
-    // the turn's effort a variant. Any other host gets the copied auth.json, which the
-    // image's opencode imports when it creates its database, and once into one 1.x made.
+    // the turn's effort a variant. Any other host's auth.json is copied, which the image's
+    // opencode imports when it creates its database, and once into one 1.x made; an opencode 2
+    // host's only beside a stored 1.x conversation, and only when it is the newer one.
     let host = resolve(AgentKind::Opencode, None).await;
     let verdict = match host.as_deref() {
         Some(host) => Some(opencode_verdict(host).await),
@@ -8256,7 +8272,8 @@ async fn opencode2_container_session(
         ) => Some((host, identity, version)),
         _ => None,
     };
-    if export_host.is_none() {
+    let host_is_newer = crate::agent_sandbox::host_sign_in_is_newer(&home, "opencode");
+    if opencode2_copies(export_host.is_some(), fresh, &stored, host_is_newer) {
         let copy = crate::agent_sandbox::copy_sign_in(&home, "opencode");
         let may_import = opencode2_may_import(fresh, &stored);
         let placed = opencode2_place_sign_in(&home, fresh, may_import, route, copy).await;
@@ -22571,23 +22588,29 @@ mod session_core_tests {
         }
     }
 
-    /// The opencode turn copies this computer's file unless its host exports, hands over what it
-    /// read of the home, of its conversation and of its route, and tells the user what came back
-    /// and nothing else of the route.
+    /// The opencode turn exports into a fresh home alone, copies this computer's file where
+    /// `opencode2_copies` says so, hands over what it read of the home, of its conversation and of
+    /// its route, and tells the user what came back and nothing else of the route.
     #[test]
     fn an_opencode_container_turn_places_its_sign_in_by_home_and_route() {
         const ONE: &str = "one placing of the sign-in file";
+        const READ: &str = "the home is read for a database";
+        const EXPORTS: &str = "the export stands where the home is fresh";
         const FRESH: &str = "the placing asks whether the home is fresh";
         const MAY_IMPORT: &str = "the placing asks whether opencode may still import the file";
         const COPIED: &str = "the placing awaits the copy of this computer's file";
-        const NO_EXPORT: &str = "the placing stands where nothing is exported";
+        const NO_EXPORT: &str = "the placing stands where the turn copies";
         const ROUTE: &str = "the placing knows the route";
         const TOLD_ONCE: &str = "only the placing tells of the route";
         const SENT: &str = "the placing's notice is sent once";
         const PLACED: &str = "opencode2_place_sign_in(&home, fresh, may_import, route, copy)";
         const STILL: &str = "opencode2_may_import(fresh, &stored)";
         const COPY: &str = "let copy = crate::agent_sandbox::copy_sign_in(&home, \"opencode\");";
-        const UNLESS: &str = "if export_host.is_none()";
+        const HOME_IS_FRESH: &str = "crate::agent_sandbox::opencode_home_is_fresh(&home);";
+        const INTO_FRESH: &str = "export_host.as_ref().filter(|_| fresh)";
+        const NEWER: &str = "crate::agent_sandbox::host_sign_in_is_newer(&home, \"opencode\");";
+        const COPIES: &str =
+            "opencode2_copies(export_host.is_some(), fresh, &stored, host_is_newer)";
         const SEND: &str = "EventSink::send(&on_event, ReviewEvent::Notice { code, text });";
         let check = |scan: &Scan| {
             let calls = scan.calls("opencode2_place_sign_in");
@@ -22604,18 +22627,22 @@ mod session_core_tests {
                 let told = branch.stmts();
                 asks && told.len() == 1 && told.iter().all(|stmt| stmt.is(SEND))
             });
-            let unless = scan.nodes().kind(Kind::If).iter().any(|branch| {
-                let asks = branch
-                    .cond()
-                    .is_some_and(|cond| cond.is("export_host.is_none()"));
-                let body = branch.body().filter(|_| asks);
-                body.is_some_and(|body| {
-                    let (body, call) = (body.at(), call.at());
-                    body.start < call.start && call.end < body.end
+            let stands_under = |at: std::ops::Range<usize>, asked: &str| {
+                scan.nodes().kind(Kind::If).iter().any(|branch| {
+                    let asks = branch.cond().is_some_and(|cond| cond.is(asked));
+                    let body = branch.body().filter(|_| asks).map(|body| body.at());
+                    body.is_some_and(|body| body.start < at.start && at.end < body.end)
                 })
-            });
+            };
+            let newer = is_let(&format!("let host_is_newer = {NEWER}"));
+            let copies = newer && stands_under(call.at(), COPIES);
+            let export = scan.calls("opencode2_copy_sign_ins");
+            let into_fresh = format!("let Some((host, ..)) = {INTO_FRESH}");
+            let exports = export.len() == 1 && stands_under(export.expect_one().at(), &into_fresh);
             let answered = is_let(&format!("let placed = {PLACED}.await;"));
             first_failing(&[
+                (is_let(&format!("let fresh = {HOME_IS_FRESH}")), READ),
+                (exports, EXPORTS),
                 (given(1, "fresh"), FRESH),
                 (
                     given(2, "may_import") && is_let(&format!("let may_import = {STILL};")),
@@ -22623,7 +22650,7 @@ mod session_core_tests {
                 ),
                 (given(3, "route"), ROUTE),
                 (given(4, "copy") && is_let(COPY), COPIED),
-                (unless, NO_EXPORT),
+                (copies, NO_EXPORT),
                 // Its other use picks the host of an export.
                 (scan.paths("route").len() == 2, TOLD_ONCE),
                 (sent && answered && scan.paths("placed").len() == 1, SENT),
@@ -22646,6 +22673,16 @@ mod session_core_tests {
         let send = at + text[at..].find(SEND).expect("the notice's send");
         for (mutant, what, clause) in [
             (twice, "placed twice", ONE),
+            (
+                text.replacen(HOME_IS_FRESH, "true;", 1),
+                "every home taken for a fresh one",
+                READ,
+            ),
+            (
+                text.replacen(INTO_FRESH, "export_host.as_ref()", 1),
+                "an export on every turn",
+                EXPORTS,
+            ),
             (
                 given("&home, !fresh, may_import, route, copy"),
                 "fresh swapped",
@@ -22672,8 +22709,45 @@ mod session_core_tests {
                 COPIED,
             ),
             (
-                text.replacen(UNLESS, "if true", 1),
+                text.replacen(COPIES, "true", 1),
                 "beside an export too",
+                NO_EXPORT,
+            ),
+            (
+                text.replacen(COPIES, "export_host.is_none()", 1),
+                "never from a host that exports",
+                NO_EXPORT,
+            ),
+            (
+                text.replacen(
+                    COPIES,
+                    "opencode2_copies(export_host.is_some(), !fresh, &stored, host_is_newer)",
+                    1,
+                ),
+                "into a fresh home alone",
+                NO_EXPORT,
+            ),
+            (
+                text.replacen(
+                    COPIES,
+                    "opencode2_copies(export_host.is_some(), fresh, &NativeRef::Absent, host_is_newer)",
+                    1,
+                ),
+                "another conversation than the stored one",
+                NO_EXPORT,
+            ),
+            (
+                text.replacen(NEWER, "true;", 1),
+                "whichever file is the newer one",
+                NO_EXPORT,
+            ),
+            (
+                text.replacen(
+                    COPIES,
+                    "opencode2_copies(export_host.is_some(), fresh, &stored, true)",
+                    1,
+                ),
+                "the answer on the times left aside",
                 NO_EXPORT,
             ),
             (quiet, "another route", ROUTE),
@@ -22738,12 +22812,30 @@ mod session_core_tests {
             said,
             "GitDesktop couldn't put the tools you picked into the container's folder, so this turn didn't start. Try again. (disk full)"
         );
-        // In two pieces, so that this test isn't a second place that holds it.
-        let sentence = concat!(
-            "GitDesktop couldn't put {what}",
-            " into the container's folder"
-        );
-        assert_eq!(include_str!("agent.rs").matches(sentence).count(), 1);
+    }
+
+    #[test]
+    fn both_errors_of_what_couldnt_be_put_in_come_from_not_put_in() {
+        const SHARED: &str = "the error comes from one call of not_put_in";
+        const OWN: &str = "no error of its own";
+        const WORDED: &str = r#"AppError::Command("GitDesktop couldn't put it into the container's folder, so this turn didn't start. Try again.".into())"#;
+        let check = |scan: &Scan| {
+            first_failing(&[
+                (scan.calls("not_put_in").len() == 1, SHARED),
+                (scan.calls("Command").is_empty(), OWN),
+            ])
+        };
+        for name in ["seeded_home", "tools_not_put_in"] {
+            let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), name);
+            assert_eq!(check(&scan), Ok(()), "{name}");
+            let text = open_text(&scan);
+            let at = scan.calls("not_put_in").expect_one().at();
+            let instead = spliced(&text, at.clone(), WORDED);
+            flips(&check, &scan, &instead, "worded again", SHARED);
+            let both = format!("{{ let _ = {WORDED}; {} }}", &text[at.clone()]);
+            let beside = spliced(&text, at, &both);
+            flips(&check, &scan, &beside, "worded beside it", OWN);
+        }
     }
 
     /// A home with opencode's database, with an older sign-in file or without, and that file.
@@ -22765,7 +22857,7 @@ mod session_core_tests {
         Err(ErrorKind::PermissionDenied.into())
     }
 
-    /// opencode imports the file once into a database 1.x made, so every turn brings it.
+    /// opencode imports the file once into a database 1.x made, so a copy replaces an older one.
     #[tokio::test]
     async fn an_opencode_home_with_its_database_gets_this_computers_sign_in() {
         let quiet = SignInRoute::Copy(None);
@@ -22789,24 +22881,52 @@ mod session_core_tests {
 
     #[tokio::test]
     async fn a_failed_copy_beside_opencodes_database_is_told_until_opencode_2_has_an_id() {
-        let quiet = SignInRoute::Copy(None);
+        let (quiet, exports) = (SignInRoute::Copy(None), SignInRoute::Export);
         for (older, text) in [(true, SIGN_INS_LEFTOVER_KEPT), (false, SIGN_INS_NOT_COPIED)] {
             // A session imported from 1.x can come without an id.
-            for (id, is_told) in [
-                (Some("ses_abc"), true),
-                (None, true),
-                (Some("oc2:w:ses_abc"), false),
-                (Some("oc2:p:ses_abc"), false),
+            for (id, route, is_told) in [
+                (Some("ses_abc"), quiet, true),
+                (Some("ses_abc"), exports, true),
+                (None, quiet, true),
+                (Some("oc2:w:ses_abc"), quiet, false),
+                (Some("oc2:p:ses_abc"), quiet, false),
             ] {
                 let may_import = opencode2_may_import(false, &parse_native_ref(id));
                 let (home, at) = opencode_home(older);
                 let copy = async { refused() };
                 let said =
-                    opencode2_place_sign_in(home.path(), false, may_import, quiet, copy).await;
+                    opencode2_place_sign_in(home.path(), false, may_import, route, copy).await;
                 let told = sign_in_notice(text).filter(|_| is_told);
-                assert_eq!(said, told, "older: {older}, {id:?}");
+                assert_eq!(said, told, "older: {older}, {id:?}, {route:?}");
                 assert_eq!(at.exists(), older);
                 assert!(opencode2_may_import(true, &parse_native_ref(id)));
+            }
+        }
+    }
+
+    /// Without an id the home can be opencode 2's all the same: a conversation that starts over
+    /// has none, nor has one whose first turn ended early.
+    #[test]
+    fn an_opencode_2_host_copies_the_sign_in_file_only_beside_a_1x_conversation() {
+        for (id, from_a_host_that_exports) in [
+            (Some("ses_abc"), true),
+            (None, false),
+            (Some("not an id"), false),
+            (Some("oc2:w:ses_abc"), false),
+            (Some("oc2:p:ses_abc"), false),
+        ] {
+            let stored = parse_native_ref(id);
+            for host_is_newer in [true, false] {
+                let copies = |host_exports, fresh| {
+                    opencode2_copies(host_exports, fresh, &stored, host_is_newer)
+                };
+                let row = format!("{id:?}, newer: {host_is_newer}");
+                assert!(!copies(true, true), "{row}: beside an export");
+                let expected = from_a_host_that_exports && host_is_newer;
+                assert_eq!(copies(true, false), expected, "{row}");
+                for fresh in [true, false] {
+                    assert!(copies(false, fresh), "{row}, fresh: {fresh}");
+                }
             }
         }
     }

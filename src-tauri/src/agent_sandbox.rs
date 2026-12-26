@@ -15,10 +15,11 @@
 //! `--resume` works) and is removed on discard. The image's opencode (2.x) keeps
 //! sign-ins in its own database: a 2.x host's are exported and piped into the
 //! container on the session's first turn, unless an earlier copied `auth.json`
-//! could not be removed (it would stay the active sign-in); a 1.x host's `auth.json` is
+//! could not be removed (it would stay the active sign-in). A 1.x host's `auth.json` is
 //! copied each turn and imported when that database is created, and once into one that
-//! 1.x made; without either it runs free models. Copilot has none to mount (OS keychain)
-//! and authenticates from a `COPILOT_GITHUB_TOKEN` passed by env.
+//! 1.x made; a 2.x host's is copied only beside a stored 1.x conversation, and only when
+//! it is newer than the home's. Without any of them it runs free models. Copilot has none
+//! to mount (OS keychain) and authenticates from a `COPILOT_GITHUB_TOKEN` passed by env.
 //!
 //! Every agent runs host or container; only Codex's **MCP** support is
 //! container-only (see `mcp.rs`). Details: docs/agent-sandbox-docker.md.
@@ -264,24 +265,32 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The host credentials file an agent's container home is seeded from. An allow-list:
-/// an agent it does not name gets no sign-in file (Copilot signs in from an environment
-/// token, Antigravity from the operating system's keyring), so no agent is handed
-/// Claude's. opencode's is the 1.x `auth.json`, which the container's 2.x imports when it
-/// creates its database, and once into one that 1.x made; a 2.x host may have none (its
+/// The name of an agent's sign-in file, the same on the host and in a container home. An
+/// allow-list: an agent it does not name gets no sign-in file (Copilot signs in from an
+/// environment token, Antigravity from the operating system's keyring), so no agent is handed
+/// Claude's.
+fn sign_in_file(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude" => Some(".credentials.json"),
+        "codex" | "opencode" => Some("auth.json"),
+        _ => None,
+    }
+}
+
+/// The host credentials file an agent's container home is seeded from, for the agents
+/// [`sign_in_file`] names. opencode's is the 1.x `auth.json`, which the container's 2.x imports
+/// when it creates its database, and once into one that 1.x made; a 2.x host may have none (its
 /// sign-ins are exported).
 fn host_creds(agent: &str) -> Option<PathBuf> {
-    home_dir().and_then(|h| match agent {
-        "claude" => Some(h.join(".claude").join(".credentials.json")),
-        "codex" => Some(h.join(".codex").join("auth.json")),
-        "opencode" => Some(
-            h.join(".local")
-                .join("share")
-                .join("opencode")
-                .join("auth.json"),
-        ),
-        _ => None,
-    })
+    let name = sign_in_file(agent)?;
+    let home = home_dir()?;
+    let folder = match agent {
+        "claude" => home.join(".claude"),
+        "codex" => home.join(".codex"),
+        "opencode" => home.join(".local").join("share").join("opencode"),
+        _ => return None,
+    };
+    Some(folder.join(name))
 }
 
 /// Whether the agent CLI is logged in on the host (its creds file exists) — so a
@@ -1170,9 +1179,9 @@ fn session_home(app: &AppHandle, session_id: &str, agent: &str) -> AppResult<Pat
 
 /// Ensures the per-session agent-home exists, with its owner's rights put back where the system
 /// allows it, and returns the path to mount, copying nothing into it. A home that still can't be
-/// written fails the write that follows. An opencode turn calls it directly, since only its copy
-/// route may copy: a legacy `auth.json` beside an export would be imported first and stay the
-/// active sign-in.
+/// written fails the write that follows. An opencode turn calls it directly, since it copies only
+/// where it doesn't export: a legacy `auth.json` beside an export would be imported first and
+/// stay the active sign-in.
 pub(crate) fn prepare_session_home(
     app: &AppHandle,
     session_id: &str,
@@ -1189,9 +1198,8 @@ pub(crate) fn prepare_session_home(
 fn ready_home(home: &Path, agent: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(home)?;
     crate::fsops::own_again(home);
-    let sign_in = host_creds(agent).and_then(|src| Some(src.file_name()?.to_str()?.to_owned()));
     let tools = container_mcp_config(agent).map(|(name, _)| name);
-    let ours: Vec<&str> = sign_in.as_deref().into_iter().chain(tools).collect();
+    let ours: Vec<&str> = sign_in_file(agent).into_iter().chain(tools).collect();
     sweep_temporaries(home, &ours);
     Ok(())
 }
@@ -1287,9 +1295,33 @@ pub(crate) fn has_seeded_creds(home: &Path, agent: &str) -> bool {
         .is_some_and(|there| there.is_file())
 }
 
-/// Where [`copy_sign_in`] puts the sign-in for `agent`.
+/// Whether this computer's sign-in file for `agent` changed after the one in `home`. True as well
+/// where nothing tells, so that a copy is tried rather than left out.
+pub(crate) fn host_sign_in_is_newer(home: &Path, agent: &str) -> bool {
+    match (host_creds(agent), seeded_creds(home, agent)) {
+        (Some(host), Some(at)) => is_newer(&host, &at),
+        _ => true,
+    }
+}
+
+/// `host` is read through a link, as the copy reads it. In the home, all but a plain file counts
+/// as none. Equal times aren't newer: a copy an earlier version made on Windows or macOS can
+/// carry its source's time.
+fn is_newer(host: &Path, in_home: &Path) -> bool {
+    let there = in_home.symlink_metadata().ok();
+    let there = there.filter(|there| there.is_file());
+    let of_home = there.and_then(|there| there.modified().ok());
+    let of_host = host.metadata().and_then(|host| host.modified()).ok();
+    match (of_host, of_home) {
+        (Some(of_host), Some(of_home)) => of_host > of_home,
+        _ => true,
+    }
+}
+
+/// Where [`copy_sign_in`] puts the sign-in for `agent`. It doesn't rest on [`host_creds`], which
+/// names nothing without a home folder in the environment: an older copy can be there all the same.
 fn seeded_creds(home: &Path, agent: &str) -> Option<PathBuf> {
-    Some(home.join(host_creds(agent)?.file_name()?))
+    Some(home.join(sign_in_file(agent)?))
 }
 
 /// Removes a session's claude-home (on discard / kept-record delete) and force-
@@ -3608,6 +3640,42 @@ mod tests {
         assert!(!copilot.unwrap(), "Copilot has no sign-in file");
     }
 
+    #[test]
+    fn this_computers_sign_in_is_newer_only_when_it_changed_after_the_homes() {
+        let dir = private_temp_dir("gd-test-newer-").unwrap();
+        let (host, at) = (dir.path().join("host.json"), dir.path().join("auth.json"));
+        let (then, step) = (std::time::SystemTime::now(), Duration::from_secs(10));
+        let write = |file: &Path, time| {
+            std::fs::write(file, "{}").unwrap();
+            let open = std::fs::File::options().write(true).open(file).unwrap();
+            open.set_modified(time).unwrap();
+        };
+        write(&host, then);
+        assert!(is_newer(&host, &at), "none in the home");
+        for (of_home, newer) in [(then - step, true), (then, false), (then + step, false)] {
+            write(&at, of_home);
+            assert_eq!(is_newer(&host, &at), newer, "{of_home:?} against {then:?}");
+        }
+        // The copy finds no file then, so this answer changes nothing.
+        assert!(is_newer(&dir.path().join("gone.json"), &at), "none here");
+        std::fs::remove_file(&at).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let (later, link) = (dir.path().join("later.json"), dir.path().join("link.json"));
+            write(&later, then + step * 2);
+            symlink(&later, &link).unwrap();
+            write(&at, then + step);
+            assert!(is_newer(&link, &at), "a link here is followed");
+            std::fs::remove_file(&at).unwrap();
+            symlink(&later, &at).unwrap();
+            assert!(is_newer(&host, &at), "a link in the home isn't");
+            std::fs::remove_file(&at).unwrap();
+        }
+        std::fs::create_dir(&at).unwrap();
+        assert!(is_newer(&host, &at), "a folder in the home");
+    }
+
     #[tokio::test]
     async fn a_folder_as_this_computers_sign_in_is_no_error_and_no_copy() {
         for seat in seats().into_iter().filter(|seat| seat.sign_in) {
@@ -3799,6 +3867,7 @@ mod tests {
         const SECOND: &str = "a removal off the thread after the engines were asked";
         const ONE_PLAIN: &str = "one plain removal";
         const ONE_OFF: &str = "one removal off the thread";
+        const RUNS: &str = "the removal off the thread is awaited";
         const PLAIN: &str = "std::fs::remove_dir_all(dir)";
         const OFF: &str = "crate::fsops::remove_off_thread(&dir).await";
         // The loop over the engines, whole.
@@ -3816,11 +3885,15 @@ mod tests {
             let off = scan.calls("remove_off_thread");
             let before = plain.iter().any(|call| call.at().end <= engines.start);
             let after = off.iter().any(|call| engines.end <= call.at().start);
+            let lets = scan.nodes().kind(Kind::Local);
+            let run = format!("let _ = {OFF};");
+            let awaited = lets.iter().any(|stmt| stmt.is(&run));
             first_failing(&[
                 (before, FIRST),
                 (after, SECOND),
                 (plain.len() == 1, ONE_PLAIN),
                 (off.len() == 1, ONE_OFF),
+                (awaited, RUNS),
             ])
         };
         let source = include_str!("agent_sandbox.rs");
@@ -3831,6 +3904,8 @@ mod tests {
         flips(&check, &scan, &first, "rights changed first", FIRST);
         let second = text.replacen(OFF, "std::fs::remove_dir_all(&dir)", 1);
         flips(&check, &scan, &second, "a plain second removal", SECOND);
+        let never = text.replacen(OFF, "crate::fsops::remove_off_thread(&dir)", 1);
+        flips(&check, &scan, &never, "a second one never run", RUNS);
         let at = engines(&scan).start;
         let early = spliced(
             &text.replacen(OFF, "()", 1),
@@ -3856,13 +3931,59 @@ mod tests {
     }
 
     #[test]
-    fn unlisted_agents_get_no_credentials_file() {
+    fn listed_agents_get_their_sign_in_file_and_unlisted_ones_get_none() {
         assert_eq!(host_creds("antigravity"), None);
         assert_eq!(host_creds("copilot"), None);
         assert_eq!(host_creds("no-such-agent"), None);
         // Also proves home_dir() resolves here, so the None cases above are the arm's.
         let claude = host_creds("claude").expect("the test machine has a home folder");
         assert!(claude.ends_with(Path::new(".claude").join(".credentials.json")));
+        for (agent, name) in [
+            ("claude", Some(".credentials.json")),
+            ("codex", Some("auth.json")),
+            ("opencode", Some("auth.json")),
+            ("copilot", None),
+            ("antigravity", None),
+            ("no-such-agent", None),
+        ] {
+            assert_eq!(sign_in_file(agent), name, "{agent}");
+            let host = host_creds(agent);
+            let of_host = host.as_deref().and_then(Path::file_name);
+            assert_eq!(of_host, name.map(std::ffi::OsStr::new), "{agent}");
+        }
+    }
+
+    #[test]
+    fn a_session_homes_sign_in_file_is_named_without_a_home_folder_in_the_environment() {
+        use crate::source_scan::{first_failing, flips, open_text, prepended, Scan};
+        const NAMED: &str = "the name comes from the agent alone";
+        const ALONE: &str = "the name asks for no home folder";
+        let source = include_str!("agent_sandbox.rs");
+        let alone = |scan: &Scan| {
+            let asks = ["home_dir", "host_creds"];
+            let none = asks.iter().all(|name| scan.paths(name).is_empty());
+            first_failing(&[(none, ALONE)])
+        };
+        let scan = Scan::of_fn("agent_sandbox.rs", source, "sign_in_file");
+        assert_eq!(alone(&scan), Ok(()));
+        let asking = prepended(scan.label(), &open_text(&scan), "home_dir()?;");
+        flips(&alone, &scan, &asking, "a home folder asked for", ALONE);
+        let check = |scan: &Scan| {
+            let named = scan.calls("sign_in_file").len() == 1;
+            let by_path = !scan.paths("host_creds").is_empty();
+            first_failing(&[(named && !by_path, NAMED)])
+        };
+        for name in ["seeded_creds", "ready_home"] {
+            let scan = Scan::of_fn("agent_sandbox.rs", source, name);
+            assert_eq!(check(&scan), Ok(()), "{name}");
+            for by_path in [
+                "host_creds(agent).and_then(|src| src.file_name())",
+                "host_creds(agent).and(sign_in_file(agent))",
+            ] {
+                let mutant = open_text(&scan).replacen("sign_in_file(agent)", by_path, 1);
+                flips(&check, &scan, &mutant, by_path, NAMED);
+            }
+        }
     }
 
     #[test]
