@@ -70,8 +70,7 @@ const PINS = [
     anchor:
       "    elsewhereMessage?: string;\n    alsoHeld?: boolean;\n    exceptOwnRename?: boolean;\n  } = {},\n): boolean {",
     seq: [
-      'findAll({ mutationKey: BRANCH_PUSH_KEY, status: "pending" })',
-      "peekRepoIdentity(repo)",
+      "branchPushesNow(queryClient, repo)",
       "pushesBranch([p], branch, currentName)",
       "opts.alsoHeld !== true && holding.length === 0",
       "holding.every((p) => p.foreign)",
@@ -80,11 +79,22 @@ const PINS = [
       "BRANCH_PUSH_ACTIVE_MESSAGE",
     ],
     mutate: [
-      "peekRepoIdentity(repo)",
+      "branchPushesNow(queryClient, repo)",
       "pushesBranch([p], branch, currentName)",
       "holding.every((p) => p.foreign)",
       "opts.elsewhereMessage ??",
     ],
+  },
+  {
+    name: "shared push read",
+    file: SYNC,
+    anchor: "function branchPushesNow(",
+    seq: [
+      "withLearnedIdentities(",
+      'findAll({ mutationKey: BRANCH_PUSH_KEY, status: "pending" })',
+      "peekRepoIdentity(repo)",
+    ],
+    mutate: ["withLearnedIdentities(", "peekRepoIdentity(repo)"],
   },
   {
     name: "usePush files its identity",
@@ -912,6 +922,12 @@ const NO_CREATES = [
     fn: "pushToFork",
     setUpstream: "false",
     reason: "onto the pull request's head branch, which exists",
+  },
+  {
+    file: "src/features/commit/useCommitSubmit.ts",
+    fn: "pushLanded",
+    setUpstream: "false",
+    reason: "onto the live upstream, update-only: the backend never creates it",
   },
 ];
 const READ_MEMBERS = ["isPending", "isPaused"];

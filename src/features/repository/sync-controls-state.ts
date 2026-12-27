@@ -196,6 +196,26 @@ export function headFacts(head: SyncHead | undefined): {
   };
 }
 
+/** Where a bare push of `head` lands: on its upstream, elsewhere, or unresolved.
+ *  Nulls are tested first: an unresolved destination beside an unnamed upstream
+ *  would otherwise compare as the upstream. */
+type BarePushTarget =
+  | { kind: "upstream" | "elsewhere"; remote: string; branch: string }
+  | { kind: "unresolved" };
+
+export function barePushTarget(
+  head: Pick<
+    SyncHead,
+    "upstreamRemote" | "upstreamBranch" | "pushRemote" | "pushBranch"
+  >,
+): BarePushTarget {
+  const { pushRemote: remote, pushBranch: branch } = head;
+  if (remote == null || branch == null) return { kind: "unresolved" };
+  const toUpstream =
+    remote === head.upstreamRemote && branch === head.upstreamBranch;
+  return { kind: toUpstream ? "upstream" : "elsewhere", remote, branch };
+}
+
 function plural(n: number): string {
   return n === 1 ? "" : "s";
 }
@@ -525,16 +545,13 @@ export function deriveSyncControls(input: SyncControlsInput) {
   // A plain push that git sends somewhere other than the upstream names where it
   // goes, whatever the count: the count is upstream-relative, and the push still
   // sends at zero. The same resolved-and-differs test SyncControls' beginPush uses.
+  const bareTarget =
+    statusKnown && hasUpstream && !mismatch && !diverged
+      ? barePushTarget(head)
+      : null;
   const pushElsewhere =
-    statusKnown &&
-    hasUpstream &&
-    !mismatch &&
-    !diverged &&
-    head.pushRemote != null &&
-    head.pushBranch != null &&
-    (head.pushRemote !== head.upstreamRemote ||
-      head.pushBranch !== head.upstreamBranch)
-      ? `${head.pushRemote}/${head.pushBranch}`
+    bareTarget?.kind === "elsewhere"
+      ? `${bareTarget.remote}/${bareTarget.branch}`
       : null;
   const aheadLabel = (() => {
     switch (true) {

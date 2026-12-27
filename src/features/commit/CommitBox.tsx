@@ -5,12 +5,14 @@ import {
   XIcon,
 } from "@phosphor-icons/react";
 import { AnimatePresence, m } from "motion/react";
+import { useId, useLayoutEffect, useRef } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { clipTitleFromText } from "@/lib/clip-title";
+import { focusIsLost } from "@/lib/focus-lost";
 import { formatBinding } from "@/lib/hotkeys/binding";
 import { useEffectiveBindings } from "@/lib/hotkeys/hotkeys";
 import { ACTIONS } from "@/lib/hotkeys/registry";
@@ -20,6 +22,11 @@ import { useUiStore } from "@/lib/stores/ui";
 import { cn } from "@/lib/utils";
 import { AmendHoldSentence } from "./AmendHoldSentence";
 import { CoAuthorPicker } from "./CoAuthorPicker";
+import {
+  CommitOptionsLine,
+  CommitOptionsMenu,
+  hasOptionsLine,
+} from "./CommitOptions";
 import { SummaryCounter, useSummaryBudget } from "./summary-counter";
 import { useCommitSubmit } from "./useCommitSubmit";
 
@@ -28,6 +35,12 @@ import { useCommitSubmit } from "./useCommitSubmit";
 const POP_OUT_LABEL =
   ACTIONS.find((a) => a.id === "open-commit-dialog")?.label ??
   "Open commit dialog";
+
+// The field to focus in the box that replaces one removed this commit with focus
+// inside it: a repository switch mounts a new box in the same place. Written and
+// read only in layout effects; a microtask clears it, so an <Activity> hide, which
+// mounts no box, leaves nothing for a later show.
+let focusHandoff: "title" | "body" | null = null;
 
 export function CommitBox({ repoPath }: { repoPath: string }) {
   const {
@@ -48,6 +61,7 @@ export function CommitBox({ repoPath }: { repoPath: string }) {
     commitDisabledReason,
     commitLabel,
     committing,
+    options,
     aiEnabled,
     aiConfigured,
     generate,
@@ -65,9 +79,45 @@ export function CommitBox({ repoPath }: { repoPath: string }) {
   const popOutBinding = bindings.get("open-commit-dialog") ?? null;
   const generateHint = useGenerateChordHint();
   const budget = useSummaryBudget(title.length);
+  const optionsLineId = useId();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef<HTMLInputElement>(null);
+  const bodyRef = useRef<HTMLTextAreaElement>(null);
+  // The box's last focused element. A popup's DOM is portaled outside the root,
+  // but React's focus events bubble to it through the component tree.
+  const lastFocusedRef = useRef<Element | null>(null);
+  // The cleanup runs before React removes the DOM, so focus is still inside then.
+  // Focus on a button or in a popup lands on the title: a key still held must not
+  // press the next repository's Commit.
+  useLayoutEffect(() => {
+    const root = rootRef.current;
+    const body = bodyRef.current;
+    if (focusHandoff !== null && focusIsLost()) {
+      const field = focusHandoff === "body" ? body : titleRef.current;
+      field?.focus();
+      field?.setSelectionRange(field.value.length, field.value.length);
+    }
+    // Last: the React Compiler replaces a copy taken above with this variable.
+    focusHandoff = null;
+    return () => {
+      const held = document.activeElement;
+      if (held === null) return;
+      if (!root?.contains(held) && held !== lastFocusedRef.current) return;
+      focusHandoff = held === body ? "body" : "title";
+      queueMicrotask(() => {
+        focusHandoff = null;
+      });
+    };
+  }, []);
 
   return (
-    <div className="space-y-2 border-t p-3">
+    <div
+      ref={rootRef}
+      className="space-y-2 border-t p-3"
+      onFocus={(e) => {
+        lastFocusedRef.current = e.target;
+      }}
+    >
       {locked && (
         <div className="bg-muted px-2.5 py-2 text-xs text-muted-foreground">
           <p className="flex items-start gap-2">
@@ -99,6 +149,7 @@ export function CommitBox({ repoPath }: { repoPath: string }) {
       )}
       <div className="relative">
         <Input
+          ref={titleRef}
           placeholder="Commit title"
           value={title}
           onChange={(e) => setCommitTitle(e.target.value)}
@@ -114,6 +165,7 @@ export function CommitBox({ repoPath }: { repoPath: string }) {
         />
       </div>
       <Textarea
+        ref={bodyRef}
         placeholder="Description (optional)"
         value={body}
         onChange={(e) => setCommitBody(e.target.value)}
@@ -148,6 +200,7 @@ export function CommitBox({ repoPath }: { repoPath: string }) {
           <ArrowsOutSimpleIcon />
         </Button>
       </div>
+      <CommitOptionsLine id={optionsLineId} options={options} />
       <div className="flex gap-2">
         {aiEnabled && (
           <AnimatePresence mode="wait" initial={false}>
@@ -207,26 +260,32 @@ export function CommitBox({ repoPath }: { repoPath: string }) {
             )}
           </AnimatePresence>
         )}
-        <DisabledReasonButton
-          size="sm"
-          wrapperClassName="min-w-0 flex-1"
-          className="min-w-0 flex-1"
-          disabled={!canCommit || generating}
-          reason={commitDisabledReason}
-          title={commitBinding ? formatBinding(commitBinding) : undefined}
-          onClick={doCommit}
-        >
-          {committing && <Spinner data-icon="inline-start" />}
-          {/* Keyed on the label: the hover title is set imperatively, so a
-              reused span would keep the previous label's tooltip. */}
-          <span
-            key={commitLabel}
-            className="truncate"
-            onMouseEnter={clipTitleFromText}
+        <div className="flex min-w-0 flex-1">
+          <DisabledReasonButton
+            size="sm"
+            wrapperClassName="min-w-0 flex-1"
+            className="min-w-0 flex-1"
+            disabled={!canCommit || generating}
+            reason={commitDisabledReason}
+            aria-describedby={
+              hasOptionsLine(options) ? optionsLineId : undefined
+            }
+            title={commitBinding ? formatBinding(commitBinding) : undefined}
+            onClick={doCommit}
           >
-            {commitLabel}
-          </span>
-        </DisabledReasonButton>
+            {committing && <Spinner data-icon="inline-start" />}
+            {/* Keyed on the label: the hover title is set imperatively, so a
+                reused span would keep the previous label's tooltip. */}
+            <span
+              key={commitLabel}
+              className="truncate"
+              onMouseEnter={clipTitleFromText}
+            >
+              {commitLabel}
+            </span>
+          </DisabledReasonButton>
+          <CommitOptionsMenu options={options} size="sm" />
+        </div>
       </div>
     </div>
   );

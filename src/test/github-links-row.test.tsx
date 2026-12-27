@@ -95,7 +95,7 @@ const TURNED_ON = { ...ON, note: "These links open in GitDesktop now." };
 const TURNED_OFF = { ...OFF, note: "Turned off these links." };
 
 const ABOUT =
-  'Opens the repository in GitDesktop when you press "Open with GitHub Desktop" on github.com. GitHub may offer a download instead if you\'ve never used GitHub Desktop.';
+  'Opens the repository in GitDesktop when you press "Open with GitHub Desktop" on github.com. GitHub may offer a download instead if you\'re signed out there or have never used GitHub Desktop.';
 const USE =
   'Press "Open with GitHub Desktop" on github.com to open the repository here. GitDesktop asks before it clones or switches branches.';
 const OPEN_HERE = "These links open in GitDesktop";

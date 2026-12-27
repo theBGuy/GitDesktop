@@ -12,10 +12,10 @@ export function selectedSidebarTab(): HTMLElement | undefined {
 }
 
 /** Takes focus off a text field once a link brought another checkout or another pull
- *  request on screen: the commit box and the comment boxes stay mounted, so the rest of what
- *  is being typed would go into that one's text. Called as the switch applies, or once the
- *  link's own dialog has handed focus back; it runs after the switch is drawn, and before
- *  the next key. */
+ *  request on screen: the commit box hands its focus to the next repository's, and the
+ *  comment boxes stay mounted, so the rest of what is being typed would go into that one's
+ *  text. Called as the switch applies, or once the link's own dialog has handed focus back;
+ *  it runs after the switch is drawn, and before the next key. */
 export function leaveTextField(): void {
   queueMicrotask(() => {
     const field = document.activeElement;

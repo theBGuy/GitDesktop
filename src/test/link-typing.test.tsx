@@ -1,5 +1,5 @@
-// The commit box is one component for whatever repository is open, so its field outlives a
-// switch. The repository view and the commit box are real here; every other panel is a stub.
+// Each repository has a commit box of its own, and a switch hands the focus from one to the
+// next. The repository view and the commit box are real here; every other panel is a stub.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -108,16 +108,12 @@ it("a commit message being typed doesn't go on in the repository a link opened",
       <RepositoryView />
     </QueryClientProvider>,
   );
-  const field = screen.getByPlaceholderText("Description (optional)");
-  await userEvent.type(field, "Fix the ");
+  const field = () => screen.getByPlaceholderText("Description (optional)");
+  await userEvent.type(field(), "Fix the ");
   await act(async () => st().openRepo(B, { onApplied: leaveTextField }));
-  expect(
-    screen.getByPlaceholderText("Description (optional)"),
-    "the same field, now of the other repository",
-  ).toBe(field);
   await userEvent.keyboard("parser");
   expect(st()).toMatchObject({ repoPath: B.root, commitBody: "" });
   expect(screen.getByRole("tab", { selected: true })).toHaveFocus();
   await act(async () => st().openRepo(A));
-  expect(field, "what was typed before is kept").toHaveValue("Fix the ");
+  expect(field(), "what was typed before is kept").toHaveValue("Fix the ");
 });

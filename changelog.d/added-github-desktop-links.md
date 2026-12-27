@@ -5,5 +5,6 @@
   to show the file in its folder. If the repository isn't in your list yet, the
   Clone dialog opens filled in, and nothing is cloned until you press **Clone**.
   It works for github.com and for GitHub Enterprise hosts you're signed in to, on
-  Windows, macOS and Linux. It's off until you turn it on, and turning it off gives
-  the links back to the app that had them.
+  Windows, macOS and Linux. On Linux, GitHub shows the button only on pull
+  requests. It's off until you turn it on, and turning it off gives the links back
+  to the app that had them.

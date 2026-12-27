@@ -276,7 +276,7 @@ const show = (path: string) =>
 const spoken = () => vi.mocked(announceApp).mock.calls;
 const shown = () => info.mock.calls;
 
-/** The sidebar's row, a field that outlives a switch of repository as the commit box does,
+/** The sidebar's row, a field that outlives a switch of repository as a comment box does,
  *  and one inside a repository's own view. */
 function Host() {
   useLaunchRequests({ ready: true, onClone });

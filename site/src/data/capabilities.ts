@@ -143,6 +143,11 @@ export const capabilities: Capability[] = [
   {
     group: "Diffs & staging",
     label:
+      "Commit options: skip the pre-commit and commit-msg hooks for one commit, add Signed-off-by, push a published branch after each commit",
+  },
+  {
+    group: "Diffs & staging",
+    label:
       "Pop the commit box out into a dialog — a roomier editor with your staged files alongside",
   },
   { group: "Diffs & staging", label: "Recoverable, recycle-bin discards" },

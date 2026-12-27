@@ -48,6 +48,7 @@ const ADOPTED = new Set([
   "src/lib/automations/results.ts",
   "src/lib/automations/store.ts",
   "src/lib/branch-rules/store.ts",
+  "src/lib/commit-options/store.ts",
   "src/lib/conversation-filters/store.ts",
   "src/lib/deleted-branches/store.ts",
   "src/lib/issues/local.ts",

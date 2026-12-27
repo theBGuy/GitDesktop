@@ -128,8 +128,8 @@ function WarningLine({ children }: { children: ReactNode }) {
 const ABOUT = (
   <Muted>
     Opens the repository in GitDesktop when you press "Open with GitHub Desktop"
-    on github.com. GitHub may offer a download instead if you've never used
-    GitHub Desktop.
+    on github.com. GitHub may offer a download instead if you're signed out
+    there or have never used GitHub Desktop.
   </Muted>
 );
 

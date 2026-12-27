@@ -54,6 +54,7 @@ export const gitCommit = (
   amend = false,
   expectedHead?: string | null,
   expectedBranch?: string | null,
+  flags?: { noVerify?: boolean; signoff?: boolean },
 ) =>
   invoke<CommitResult>("git_commit", {
     repoPath,
@@ -62,6 +63,8 @@ export const gitCommit = (
     amend,
     expectedHead: expectedHead ?? null,
     expectedBranch: expectedBranch ?? null,
+    noVerify: flags?.noVerify ?? false,
+    signoff: flags?.signoff ?? false,
   });
 
 /** One file's bytes for the webview, or the reason they're withheld. */
