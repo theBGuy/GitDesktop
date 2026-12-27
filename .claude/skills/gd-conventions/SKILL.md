@@ -3406,8 +3406,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (queries/pr-actions.ts), and "Checked out" means that Checkout would leave
   you where you are. One check stays in TypeScript, for Apply on a fork with
   no known owner (`whoseForOwnerlessFork`, `src/lib/git/checkout-route.ts`).
-  The worktree checkout takes only the half for upstream's own PRs
-  (`upstreams_own_branch`).
+  Both worktree engines, gh's included, ask the same rule before they write
+  (`worktree_branch`, git/pr_checkout.rs); there a fork's branch is always
+  `<owner>/<head>`, and one with no known owner isn't judged.
 - **User input → git refspecs/argv** routes through the existing chokepoints:
   `validate_ref_name` (git/branches/names.rs), `validate_tag_name` (git/ops.rs),
   pushes via `build_push_args` (git/remote/push.rs) — never construct an inline

@@ -2322,31 +2322,35 @@ line under the folder field shows exactly where it will land.
 Edit it, or **Browse** for a different parent folder, then **Check out**. Nothing is
 created until you confirm. When the pull request's branch already has a
 worktree, the popover offers **Open worktree** and **Update to PR** (**Update to MR** on
-GitLab) instead, along with **Check out into a new folder…**. A fork's pull request checked out this way
-lands on a branch named after the fork's owner (\`<owner>/<branch>\`), so it never
-collides with your own branch of the same name. The parent repository's own pull
-request, opened under **Upstream**, does the same when you have a branch of the same
-name that isn't the pull request's. On GitHub and Bitbucket the popover recognizes
-such a worktree by that branch when you come back, and doesn't take a worktree
-of your own for it because the branch names match. On GitLab the owner is the
-fork project's full path, and the branch reads \`<group>/<project>/<branch>\`; the merge
-request's details don't carry that path, so for a merge request from a fork the popover
-shows the folder form again, and **Worktrees…** lists the worktree it made. On GitHub and
-GitLab, when the fork's owner can no longer be read, the plain branch name is used instead
-and the popover can't recognize that worktree when you come back (**Worktrees…** still
-lists it); on Bitbucket, a pull request whose source repository is gone can't be checked
-out at all. For a pull request from this repository or from a fork whose owner is known,
-**Check out into a new folder…** creates
-a separate worktree whenever the pull request's branch isn't checked out yet (when it is,
+GitLab) instead, along with **Check out into a new folder…**. A fork's pull request
+checked out this way lands on a branch named after the fork's owner
+(\`<owner>/<branch>\`), so it never collides with your own branch of the same name. The
+parent repository's own pull request, opened under **Upstream**, does the same when you
+have a branch of the same name that isn't the pull request's. When a fork's
+\`<owner>/<branch>\` has since been published under that same name, or tracks another
+branch on \`origin\`, a new checkout or an update stops and asks you to rename it first,
+as **Checkout** does. On GitHub and Bitbucket the popover recognizes such a worktree by
+that branch when you come back, and doesn't take a worktree of your own for it because
+the branch names match. On GitLab the owner is the fork project's full path, and the
+branch reads \`<group>/<project>/<branch>\`; the merge request's details don't carry
+that path, so for a merge request from a fork the popover shows the folder form again,
+and **Worktrees…** lists the worktree it made. On GitHub and GitLab, when the fork's
+owner can no longer be read, the plain branch name is used instead and the popover can't
+recognize that worktree when you come back (**Worktrees…** still lists it); on
+Bitbucket, a pull request whose source repository is gone can't be checked out at all.
+When the branch doesn't have to be renamed first, **Check out into a new folder…**
+creates a separate worktree for a pull request from this repository or from a fork whose
+owner is known, as long as the pull request's branch isn't checked out yet (when it is,
 the message names the worktree that already has it). A fork whose owner can no longer be
-read can't be checked out while a local branch has its plain name, and nothing is changed
-when that's refused. A worktree that already contains the pull request's tip reports
-"Worktree already up to date." and is left as it is. If the two histories have diverged,
-updating asks first (**Reset this worktree to the PR?**, or **…the MR?** on GitLab),
-listing the commits that resetting would discard (the newest 20, with a note when there
-are more), and noting when its uncommitted changes would go too. When GitDesktop can
-locate the worktree's folder, the success message offers **Open worktree**, which
-switches to it right away. The new worktree shows up in **Worktrees…** like any other.
+read can't be checked out while a local branch has its plain name, and nothing is
+changed when that's refused. A worktree that already contains the pull request's tip
+reports "Worktree already up to date." and is left as it is. If the two histories have
+diverged, updating asks first (**Reset this worktree to the PR?**, or **…the MR?** on
+GitLab), listing the commits that resetting would discard (the newest 20, with a note
+when there are more), and noting when its uncommitted changes would go too. When
+GitDesktop can locate the worktree's folder, the success message offers **Open
+worktree**, which switches to it right away. The new worktree shows up in **Worktrees…**
+like any other.
 
 Every pull request gets a **Projects** picker alongside its **labels**, **assignees**, and
 **reviewers**, closed and merged ones included (a board keeps its finished items in a Done
