@@ -357,7 +357,6 @@ async fn begin(
         wire.close().await;
         return Err(not_held(settings.permission));
     }
-    wire.mapper().mode_applied(mode);
     Ok(Begun::Live(wire, reply["models"].clone()))
 }
 
@@ -824,6 +823,12 @@ impl Live {
         self.asks == Some(protocol::is_guarded(&self.settings))
     }
 
+    /// Whether the mode Claude named last is another one than that of `settings`.
+    fn has_left_its_level(&self) -> bool {
+        let mode = protocol::permission_mode(self.settings.access, self.settings.permission);
+        mode.is_ok_and(|mode| self.wire.mapper().mode_drifted(mode))
+    }
+
     /// The rules of `settings`; none where it has none.
     fn rules_of(&self, settings: &TurnSettings) -> Vec<String> {
         match protocol::is_guarded(settings) {
@@ -852,12 +857,10 @@ impl Live {
         limit: Duration,
     ) -> Result<(), Unanswered> {
         let request = Step::Permission(permission, mode).request();
-        let stood = self.wire.mapper().mode_sent(mode);
         let answer = self.wire.control(request, limit).await;
         match answer {
             Ok(a) if same_mode(tools::str_of(&a, "mode"), mode) => {
                 self.settings.permission = permission;
-                self.wire.mapper().mode_applied(mode);
                 // The process takes one message after the other, so no earlier one counts.
                 if let Some(others) = &mut self.doubt {
                     others.clear();
@@ -865,17 +868,10 @@ impl Live {
                 Ok(())
             }
             Ok(a) => {
-                let named = permission_of(tools::str_of(&a, "mode"));
-                if named == Permission::AskAll {
-                    self.wire.mapper().mode_refused(stood);
-                }
-                self.may_be_at(named);
+                self.may_be_at(permission_of(tools::str_of(&a, "mode")));
                 Err(Unanswered::Refused(String::new()))
             }
-            Err(Unanswered::Refused(words)) => {
-                self.wire.mapper().mode_refused(stood);
-                Err(Unanswered::Refused(words))
-            }
+            Err(why @ Unanswered::Refused(_)) => Err(why),
             Err(why @ (Unanswered::Lost | Unanswered::TimedOut)) => {
                 self.may_be_at(permission);
                 Err(why)
@@ -885,9 +881,6 @@ impl Live {
 
     fn may_be_at(&mut self, permission: Permission) {
         self.doubt.get_or_insert_default().push(permission);
-        if permission != Permission::AskAll {
-            self.wire.mapper().may_accept_edits();
-        }
     }
 
     /// After a refused permission, whose rules went out ahead of it. When this fails too,
@@ -947,12 +940,12 @@ impl Live {
                         Ok(()) => {}
                         Err(Unanswered::Refused(_)) => {
                             // In a mode nobody asked for, the rules may be all that still asks.
-                            if self.doubt.is_none() {
+                            if self.doubt.is_none() && !self.has_left_its_level() {
                                 self.put_rules_back(limit).await;
                             }
-                            // Claude left the level it had by itself, for the mode it reported.
-                            // With none reported it counts as Manual, where a model switch out of
-                            // Auto ends (measured on 2.1.354).
+                            // Claude left the level it had by itself, for the mode it named last.
+                            // Where it named no other, it counts as at Manual, where a model
+                            // switch out of Auto ends (measured on 2.1.354).
                             if *permission == self.settings.permission {
                                 let mapper = self.wire.mapper();
                                 let left_for = match mapper.mode_drifted(mode) {

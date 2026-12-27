@@ -2480,19 +2480,31 @@ fn a_request_that_says_nothing_is_declined_and_noted_once() {
     }
 }
 
+/// An answer that names a mode, under an id nobody waits for.
+fn answer_naming(key: &str, mode: &str) -> Value {
+    json!({ "type": "control_response", "response": { "subtype": "success",
+        "request_id": "nobody", "response": { key: mode } } })
+}
+
 /// What a session approval sends back and says, when there is one to give.
-fn session_grant(
+fn session_grant(name: &str, input: Value, more: Value, cwd: &str) -> Option<(Value, String)> {
+    session_grant_at(Access::Edit, "default", name, input, more, cwd)
+}
+
+fn session_grant_at(
+    access: Access,
+    mode: &str,
     name: &str,
     input: Value,
     more: Value,
     cwd: &str,
-    mode: &str,
 ) -> Option<(Value, String)> {
     let mut played = Played::new(Setup {
+        access,
         cwd: cwd.into(),
         ..setup()
     });
-    played.mapper.mode_applied(mode);
+    played.json(answer_naming("mode", mode));
     let request = asked(&mut played, ask(name, input.clone(), more));
     let options = request["options"].as_array().unwrap();
     let option = options.iter().find(|o| o["effect"] == "allowSession")?;
@@ -2667,11 +2679,12 @@ fn an_allow_for_the_session_never_outlives_it() {
     let kept_rule = json!([rules_of("Bash", Some("npm test"))]);
     let kept_folder =
         json!([{ "type": "addDirectories", "directories": ["/data"], "destination": "session" }]);
-    let session = |name: &str, given: Value, mode: &str| {
+    let session_at = |access: Access, mode: &str, name: &str, given: Value| {
         let input = json!({ "command": "npm test", "file_path": "/data/a.txt" });
         let more = json!({ "permission_suggestions": given });
-        session_grant(name, input, more, "/work", mode)
+        session_grant_at(access, mode, name, input, more, "/work")
     };
+    let session = |name: &str, given: Value| session_at(Access::Edit, "default", name, given);
     let expected = [
         Some(&kept_rule),
         None,
@@ -2683,40 +2696,35 @@ fn an_allow_for_the_session_never_outlives_it() {
     ];
     let in_data = json!([rules_of("Edit", Some("//data/**"))]);
     for (suggestion, expected) in suggestions.iter().zip(expected) {
-        let kept = session("Bash", json!([suggestion]), "default");
+        let kept = session("Bash", json!([suggestion]));
         assert_eq!(kept.as_ref().map(|kept| &kept.0), expected, "{suggestion}");
         // An edit has one rule of its own, whatever the CLI suggests.
-        for mode in ["default", "acceptEdits"] {
-            let (updates, label) = session("Edit", json!([suggestion]), mode).unwrap();
-            assert_eq!(updates, in_data, "{suggestion}");
-            assert_eq!(
-                label,
-                "Allow writing in /data and everything below it for this session"
-            );
-        }
+        let (updates, label) = session("Edit", json!([suggestion])).unwrap();
+        assert_eq!(updates, in_data, "{suggestion}");
+        assert_eq!(
+            label,
+            "Allow writing in /data and everything below it for this session"
+        );
     }
-    let words =
-        |name: &str, given: Value, mode: &str| session(name, given, mode).map(|kept| kept.1);
+    let words = |name: &str, given: Value| session(name, given).map(|kept| kept.1);
     let says = |words: &str| Some(format!("Allow {words} for this session"));
-    assert_eq!(
-        words("Bash", json!([add("allow")]), "default"),
-        says("`npm test`")
-    );
+    assert_eq!(words("Bash", json!([add("allow")])), says("`npm test`"));
     // Every part of the grant is in its words.
     assert_eq!(
-        words("Bash", json!([add("allow"), folder]), "default"),
+        words("Bash", json!([add("allow"), folder])),
         says("`npm test` and working in /data and everything below it")
     );
-    assert_eq!(
-        words("Read", json!([folder]), "default"),
-        says("reading /data and everything below it")
-    );
-    for mode in ["acceptEdits", "auto", "bypassPermissions"] {
-        assert_eq!(
-            words("Read", json!([folder]), mode),
-            says("working in /data and everything below it"),
-            "{mode}"
-        );
+    // The grant stays when the user picks a permission that edits without a question.
+    for (access, mode, what) in [
+        (Access::Edit, "default", "working in"),
+        (Access::Edit, "acceptEdits", "working in"),
+        (Access::Research, "default", "reading"),
+        (Access::Plan, "default", "reading"),
+    ] {
+        let (updates, label) = session_at(access, mode, "Read", json!([folder])).unwrap();
+        assert_eq!(updates, kept_folder, "{access:?} {mode}");
+        let expected = says(&format!("{what} /data and everything below it"));
+        assert_eq!(Some(label), expected, "{access:?} {mode}");
     }
     // A whole drive, and places that aren't where they seem.
     for odd in [
@@ -2729,7 +2737,7 @@ fn an_allow_for_the_session_never_outlives_it() {
         "/a\nb",
     ] {
         let odd = json!({ "type": "addDirectories", "directories": ["/data", odd] });
-        assert_eq!(words("Read", json!([odd]), "default"), None, "{odd}");
+        assert_eq!(words("Read", json!([odd])), None, "{odd}");
     }
 
     for (tool, content, expected) in [
@@ -2758,11 +2766,7 @@ fn an_allow_for_the_session_never_outlives_it() {
         ("mcp__linear__get", None, says("get from linear")),
     ] {
         let given = json!([rules_of(tool, content)]);
-        assert_eq!(
-            words("Bash", given, "default"),
-            expected,
-            "{tool} {content:?}"
-        );
+        assert_eq!(words("Bash", given), expected, "{tool} {content:?}");
     }
 }
 
@@ -2772,7 +2776,7 @@ fn a_suggested_path_rule_is_named_in_full_or_not_offered() {
     let words = |tool: &str, rule: &str, cwd: &str| {
         let more = json!({ "permission_suggestions": [rules_of(tool, Some(rule))] });
         let input = json!({ "file_path": "/x/y" });
-        session_grant("Read", input, more, cwd, "default").map(|kept| kept.1)
+        session_grant("Read", input, more, cwd).map(|kept| kept.1)
     };
     let windows = "C:\\work";
     for (rule, folder) in [
@@ -2821,13 +2825,7 @@ fn a_long_rule_is_offered_only_when_it_is_the_command_itself() {
     let command = format!("echo {}", "x".repeat(70));
     let label = |rule: &str, command: &str| {
         let more = json!({ "permission_suggestions": [rules_of("Bash", Some(rule))] });
-        let kept = session_grant(
-            "Bash",
-            json!({ "command": command }),
-            more,
-            "/work",
-            "default",
-        );
+        let kept = session_grant("Bash", json!({ "command": command }), more, "/work");
         kept.map(|kept| kept.1)
     };
     let this = Some("Allow this command for this session".to_string());
@@ -2924,7 +2922,7 @@ fn edits_for_the_session_stay_in_one_folder() {
                 "file_path"
             };
             let more = json!({ "decision_reason_type": checked });
-            let kept = session_grant(name, json!({ key: path }), more, cwd, "default");
+            let kept = session_grant(name, json!({ key: path }), more, cwd);
             let expected = expected.map(|(rule, label): (&str, &str)| {
                 (json!([rules_of("Edit", Some(rule))]), label.to_string())
             });
@@ -2953,15 +2951,13 @@ fn no_session_grant_ever_opens_a_whole_disk_for_edits() {
             let expected = expected.map(|rule| json!([rules_of("Edit", Some(rule))]));
             for tool in EDITS {
                 for content in [None, Some("**"), Some("/**"), Some("//**"), Some("//")] {
-                    for mode in ["default", "acceptEdits"] {
-                        let input = json!({ "command": "x", "file_path": file });
-                        let more = json!({ "permission_suggestions": [
-                            { "type": "setMode", "mode": "acceptEdits", "destination": "session" },
-                            rules_of("Bash", Some("x")), rules_of(tool, content)] });
-                        let kept = session_grant(asked, input, more, cwd, mode);
-                        let kept = kept.map(|kept| kept.0);
-                        assert_eq!(kept, expected, "{asked} {file}: {tool} {content:?}");
-                    }
+                    let input = json!({ "command": "x", "file_path": file });
+                    let more = json!({ "permission_suggestions": [
+                        { "type": "setMode", "mode": "acceptEdits", "destination": "session" },
+                        rules_of("Bash", Some("x")), rules_of(tool, content)] });
+                    let kept = session_grant(asked, input, more, cwd);
+                    let kept = kept.map(|kept| kept.0);
+                    assert_eq!(kept, expected, "{asked} {file}: {tool} {content:?}");
                 }
             }
         }
@@ -2969,7 +2965,7 @@ fn no_session_grant_ever_opens_a_whole_disk_for_edits() {
     // On Windows the CLI's `//c/**` is a whole drive.
     let more = json!({ "permission_suggestions": [rules_of("Edit", Some("//c/**"))] });
     let input = json!({ "command": "x" });
-    assert_eq!(session_grant("Bash", input, more, windows, "default"), None);
+    assert_eq!(session_grant("Bash", input, more, windows), None);
 }
 
 #[test]
@@ -3915,7 +3911,8 @@ fn the_newest_reported_mode_is_the_one_that_counts() {
         !played.mapper.mode_drifted("auto"),
         "nothing was reported yet"
     );
-    played.mapper.mode_applied("auto");
+    played.json(answer_naming("current_permission_mode", "auto"));
+    assert_eq!(played.mapper.reported_mode(), Some("auto"));
     assert!(!played.mapper.mode_drifted("auto"));
     let mode = |mode: &str| json!({ "type": "system", "subtype": "status", "status": null, "permissionMode": mode });
     played.json(mode("default"));
@@ -3924,6 +3921,21 @@ fn the_newest_reported_mode_is_the_one_that_counts() {
     assert!(!played.mapper.mode_drifted("auto"));
     played.json(mode("manual"));
     assert!(!played.mapper.mode_drifted("default"), "its other name");
+
+    // Answers and reports count in the order of their lines.
+    let (answer, report) = (answer_naming("mode", "default"), mode("acceptEdits"));
+    for (first, then, newest) in [
+        (&answer, &report, "acceptEdits"),
+        (&report, &answer, "default"),
+    ] {
+        played.json(first.clone());
+        played.json(then.clone());
+        assert_eq!(played.mapper.reported_mode(), Some(newest));
+    }
+    let mut refusal = answer_naming("mode", "auto");
+    refusal["response"]["subtype"] = json!("error");
+    played.json(refusal);
+    assert_eq!(played.mapper.reported_mode(), Some("default"));
 }
 
 #[test]
@@ -4408,10 +4420,6 @@ fn fake_cli() {
                     say(ask("Write", input, json!({})));
                     say(result(json!({ "user_message_uuids": [uuid] })));
                 }
-                "folder" => {
-                    say(asks_for_a_folder(&uuid));
-                    say(result(json!({ "user_message_uuids": [uuid] })));
-                }
                 "drift" => {
                     let mode = match kind.as_str() {
                         "drifts-loose" => "acceptEdits",
@@ -4465,7 +4473,7 @@ fn fake_cli() {
                 },
                 "models": match kind.as_str() {
                     "unlisted" => Value::Null,
-                    "loses-auto" | "keeps-auto" => json!([
+                    "loses-auto" | "keeps-auto" | "refuses-auto" => json!([
                         { "value": "default", "supportsAutoMode": true },
                         { "value": "other", "supportsAutoMode": true }]),
                     _ => json!([{ "value": "default", "supportsAutoMode": true },
@@ -4476,10 +4484,17 @@ fn fake_cli() {
             "set_permission_mode" if kind == "mute" && request["mode"] == "acceptEdits" => {}
             "set_permission_mode" if kind.starts_with("mute-auto") && request["mode"] == "auto" => {
             }
-            // It is in its new mode, and asks, before it answers.
-            "set_permission_mode" if kind == "asks-first" => {
-                say(asks_for_a_folder(&message["request_id"]));
-                reply(json!({ "mode": request["mode"] }));
+            // Something else changes the mode right after the first answer.
+            "set_permission_mode"
+                if kind == "moves-on"
+                    && heard.iter().filter(|h| h["mode"].is_string()).count() == 1 =>
+            {
+                let mut answer = answer_naming("mode", request["mode"].as_str().unwrap());
+                answer["response"]["request_id"] = message["request_id"].clone();
+                let report = json!({ "type": "system", "subtype": "status", "status": null,
+                    "permissionMode": "acceptEdits" });
+                let both = format!("{answer}\n{report}\n");
+                std::io::stdout().write_all(both.as_bytes()).unwrap();
             }
             "set_permission_mode" if kind == "stubborn" => reply(json!({ "mode": "default" })),
             "set_permission_mode" if kind == "mute-manual" && request["mode"] == "default" => {}
@@ -4495,7 +4510,10 @@ fn fake_cli() {
             "set_permission_mode" if kind == "drifts-loose" && request["mode"] == "default" => {
                 refuse("This mode is unavailable")
             }
-            "set_permission_mode" if kind == "loses-auto" && request["mode"] == "auto" => {
+            "set_permission_mode"
+                if ["loses-auto", "refuses-auto"].contains(&kind.as_str())
+                    && request["mode"] == "auto" =>
+            {
                 refuse("Auto mode is unavailable for this model")
             }
             "apply_flag_settings"
@@ -4544,15 +4562,6 @@ fn fake_cli() {
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(look.join("ended"), "").unwrap();
     }
-}
-
-/// Claude's question about a file in a folder it has no access to yet.
-fn asks_for_a_folder(id: &Value) -> Value {
-    let more = json!({ "permission_suggestions": [
-        { "type": "addDirectories", "directories": ["/data"] }] });
-    let mut request = ask("Read", json!({ "file_path": "/data/a.txt" }), more);
-    request["request_id"] = id.clone();
-    request
 }
 
 fn rules_go(request: &Value) -> bool {
@@ -4941,24 +4950,18 @@ impl Fake {
     }
 
     /// A turn on this process, also when the driver starts none with it any more.
-    async fn anyhow(&mut self, text: &str) -> (Value, Vec<DriverEvent>) {
+    async fn anyhow(&mut self, text: &str) -> Value {
         let uuid = uuid::Uuid::new_v4().to_string();
         let message = protocol::user_message(&uuid, vec![protocol::text_block(text)]);
         let wire = &self.live().wire;
         wire.mapper().begin_turn(&uuid).unwrap();
         wire.write(&message).await.unwrap();
-        self.answered().await
+        self.answered().await.0
     }
 
     /// The changes the stand-in heard.
     async fn overheard(&mut self) -> Vec<String> {
-        changes_heard(&self.anyhow("Hello").await.0)
-    }
-
-    /// What "allow for this session" says when Claude asks to read in another folder.
-    async fn offered_for_a_folder(&mut self) -> String {
-        let events = self.anyhow("folder").await.1;
-        events.iter().find_map(for_the_session).unwrap()
+        changes_heard(&self.anyhow("Hello").await)
     }
 
     fn at(&self, permission: Permission) -> TurnSettings {
@@ -5092,80 +5095,69 @@ async fn a_permission_without_an_answer_is_not_forgotten() {
     assert_eq!(heard, ["acceptEdits", "rules", "default"]);
 }
 
-/// What "allow for this session" says in a request.
-fn for_the_session(event: &DriverEvent) -> Option<String> {
-    let shown = wire(std::slice::from_ref(event)).remove(0);
-    let mut options = shown["request"]["options"].as_array()?.iter();
-    let option = options.find(|option| option["effect"] == "allowSession")?;
-    option["label"].as_str().map(String::from)
-}
-
-/// For reading in the other folder, and for working in it.
-fn folder_labels() -> (String, String) {
-    let says = |what: &str| format!("Allow {what} /data and everything below it for this session");
-    (says("reading"), says("working in"))
-}
-
-/// A refusal takes back only what its own message added.
+/// The process may still run at the looser one.
 #[tokio::test]
-async fn an_approval_counts_a_mode_that_is_on_its_way() {
-    use Permission::{AskAll, Auto, EditFreely};
-    let (reading, working) = folder_labels();
-    let mut fake = Fake::open("asks-first", AskAll, None).await;
-    fake.turn("wait", None).await.unwrap();
-    let next = fake.at(EditFreely);
-    assert_eq!(fake.change(&next).await.unwrap(), Applied::Now);
-    let label = loop {
-        if let Some(label) = for_the_session(&fake.next().await) {
-            break label;
-        }
+async fn a_stricter_level_without_an_answer_is_an_error() {
+    let unanswered = |start| async move {
+        let mut fake = Fake::open("mute-manual", start, None).await;
+        let manual = fake.at(Permission::AskAll);
+        let error = fake.change(&manual).await.unwrap_err();
+        let words = "Claude Code didn't change the permission: Claude Code didn't answer.";
+        assert_eq!(error.to_string(), words, "{start:?}");
     };
-    assert_eq!(label, working);
+    tokio::join!(
+        unanswered(Permission::EditFreely),
+        unanswered(Permission::Full)
+    );
+}
 
-    // One refuses it, and one names Manual in its place.
-    for kind in ["no-edits", "stubborn"] {
+/// What Claude does next in that turn is under the new level already.
+#[tokio::test]
+async fn a_looser_level_reaches_a_running_turn() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    fake.turn("wait", None).await.unwrap();
+    let freely = fake.at(Permission::EditFreely);
+    assert_eq!(fake.change(&freely).await.unwrap(), Applied::Now);
+    fake.claude.interrupt().await.unwrap();
+    fake.answered().await;
+    let given = fake.anyhow("Hello").await;
+    assert_eq!(changes_heard(&given), ["acceptEdits"]);
+    let heard = given["heard"].as_array().unwrap().iter();
+    let heard: Vec<_> = heard.map(|heard| &heard["subtype"]).collect();
+    assert_eq!(
+        heard,
+        ["initialize", "set_permission_mode", "interrupt"],
+        "not only after the stop"
+    );
+}
+
+/// A refusal leaves the process where it was. Another mode in the answer is where it may be, also
+/// when that is the one it had.
+#[tokio::test]
+async fn a_looser_level_that_isnt_taken_is_an_error() {
+    use Permission::{AskAll, EditFreely};
+    for (kind, doubt) in [("no-edits", None), ("stubborn", Some(vec![AskAll]))] {
         let mut fake = Fake::open(kind, AskAll, None).await;
-        let next = fake.at(EditFreely);
-        assert!(fake.change(&next).await.is_err(), "{kind}");
-        assert_eq!(fake.offered_for_a_folder().await, reading, "{kind}");
+        let freely = fake.at(EditFreely);
+        let refused = fake.change(&freely).await.unwrap_err();
+        let words = "Claude Code can't run this session at “Accept edits”.";
+        assert_eq!(refused.to_string(), words, "{kind}");
+        assert_eq!(fake.live().doubt, doubt, "{kind}");
     }
+}
 
-    // Auto had no answer, so after the refusal the process may still be there.
+/// Auto had no answer, so after the refusal of another level the process may still be there.
+#[tokio::test]
+async fn a_refused_level_leaves_an_earlier_doubt() {
+    use Permission::{AskAll, Auto, EditFreely};
     let mut fake = Fake::open("mute-auto-no-edits", Auto, None).await;
     let manual = fake.at(AskAll);
     assert_eq!(fake.change(&manual).await.unwrap(), Applied::Now);
-    assert_eq!(fake.offered_for_a_folder().await, reading);
     let auto = fake.at(Auto);
     assert!(fake.change(&auto).await.is_err());
     let freely = fake.at(EditFreely);
     assert_eq!(fake.change(&freely).await.unwrap(), Applied::InPart);
-    assert_eq!(fake.offered_for_a_folder().await, working);
-}
-
-/// An approval says "reading" only where nothing edits in that folder without a question.
-#[tokio::test]
-async fn an_approval_doesnt_rest_on_a_mode_nobody_knows() {
-    use Permission::{AskAll, EditFreely, Full};
-    let (reading, working) = folder_labels();
-    for (kind, start, wrong) in [
-        ("mute", AskAll, EditFreely),
-        ("loose", AskAll, EditFreely),
-        // It may still be where it was.
-        ("mute-manual", EditFreely, AskAll),
-        ("mute-manual", Full, AskAll),
-    ] {
-        let mut fake = Fake::open(kind, start, None).await;
-        let before = if start == AskAll { &reading } else { &working };
-        assert_eq!(fake.offered_for_a_folder().await, *before, "{kind}");
-        let next = fake.at(wrong);
-        assert!(fake.change(&next).await.is_err(), "{kind}");
-        assert_eq!(fake.offered_for_a_folder().await, working, "{kind}");
-        if kind == "mute" {
-            let manual = fake.at(AskAll);
-            assert_eq!(fake.change(&manual).await.unwrap(), Applied::InPart);
-            assert_eq!(fake.offered_for_a_folder().await, reading);
-        }
-    }
+    assert_eq!(fake.live().doubt, Some(vec![Auto]));
 }
 
 /// The process may have taken it all the same, or is in the mode it named, so picking what it
@@ -5517,6 +5509,40 @@ async fn a_mode_the_cli_changed_is_put_back_before_a_turn() {
     .expect("the mode is put back");
 }
 
+/// The report can be read before the change that got the answer goes on.
+#[tokio::test]
+async fn a_mode_reported_right_after_an_answer_is_put_back_too() {
+    let mut fake = Fake::open("moves-on", Permission::EditFreely, None).await;
+    let manual = fake.at(Permission::AskAll);
+    assert_eq!(fake.change(&manual).await.unwrap(), Applied::Now);
+    // This turn ends after the report, so that has been read.
+    assert_eq!(fake.overheard().await, ["default"]);
+    fake.settings = manual;
+    let given = fake.ask("Hello").await;
+    assert_eq!(changes_heard(&given), ["default"; 2]);
+}
+
+/// Claude has left Auto for Accept edits, where the rules may be all that still asks.
+#[tokio::test]
+async fn a_refused_level_leaves_its_rules_where_claude_left_the_old_one() {
+    let mut fake = Fake::open("drifts-loose", Permission::Auto, None).await;
+    fake.ask("drift").await;
+    // This turn ends after the report, so that has been read.
+    assert_eq!(fake.overheard().await, [] as [String; 0]);
+    let manual = fake.at(Permission::AskAll);
+    let refused = fake.change(&manual).await.unwrap_err();
+    let words = "Claude Code can't run this session at “Manual”.";
+    assert_eq!(refused.to_string(), words);
+    assert_eq!(fake.overheard().await, ["rules", "default"]);
+
+    fake.is_given_up().await;
+    assert_eq!(fake.change(&manual).await.unwrap(), Applied::InPart);
+    fake.settings = manual;
+    fake.is_given_up().await;
+    let heard = fake.overheard().await;
+    assert_eq!(heard, ["rules", "default", "rules", "default"]);
+}
+
 /// Claude has left Auto by itself and doesn't take it again, so nothing may say that the process
 /// is there.
 #[tokio::test]
@@ -5566,16 +5592,41 @@ impl Fake {
     }
 }
 
-/// Claude can begin a turn by itself on that process, and an approval must say what it opens.
+/// Claude can begin a turn by itself on that process, so Manual goes out to it again.
 #[tokio::test]
-async fn an_approval_goes_by_the_mode_claude_left_for() {
-    let (reading, working) = folder_labels();
-    let mut fake = Fake::open("drifts-loose", Permission::AskAll, None).await;
-    assert_eq!(fake.offered_for_a_folder().await, reading);
+async fn the_level_claude_left_for_by_itself_is_not_forgotten() {
+    use Permission::{AskAll, EditFreely};
+    let mut fake = Fake::open("drifts-loose", AskAll, None).await;
     let refused = fake.drifts_for_good().await.to_string();
     assert_eq!(refused, "Claude Code can't run this session at “Manual”.");
-    assert_eq!(fake.offered_for_a_folder().await, working);
+    // Read here, since every later pick is answered as if it were Manual.
+    assert_eq!(fake.live().doubt, Some(vec![EditFreely]));
+    let manual = fake.at(AskAll);
+    assert_eq!(fake.change(&manual).await.unwrap(), Applied::InPart);
     fake.is_given_up().await;
+    assert_eq!(fake.overheard().await, ["default", "rules", "default"]);
+}
+
+/// A switch out of Auto ends at Manual, also when Claude doesn't say so.
+#[tokio::test]
+async fn a_refused_auto_with_no_mode_reported_counts_as_manual() {
+    let mut fake = Fake::open("refuses-auto", Permission::Auto, None).await;
+    let other = TurnSettings {
+        model: "other".into(),
+        ..fake.settings.clone()
+    };
+    let refused = fake.change(&other).await.unwrap_err();
+    let words = "Claude Code can't run this session at “Auto”.";
+    assert_eq!(refused.to_string(), words);
+    assert_eq!(fake.live().doubt, Some(vec![Permission::AskAll]));
+    assert_eq!(fake.change(&other).await.unwrap(), Applied::Reopen);
+    fake.settings = other;
+    fake.is_given_up().await;
+    assert_eq!(
+        fake.overheard().await,
+        ["other", "auto"],
+        "nothing after it"
+    );
 }
 
 /// Only a new process ends a doubt, so a change that goes through may leave none.

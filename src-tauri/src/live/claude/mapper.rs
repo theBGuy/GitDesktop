@@ -156,8 +156,6 @@ pub struct Mapper {
     places: Option<Places>,
     turn: Turn,
     turns: u64,
-    /// Edits in an added folder run without a question, or may: at every mode but `default`.
-    accepts_edits: bool,
 
     known_id: Option<String>,
     capabilities: HashSet<String>,
@@ -216,7 +214,6 @@ impl Mapper {
             places: None,
             turn: Turn::Idle,
             turns: 0,
-            accepts_edits: false,
             capabilities: HashSet::new(),
             reported_mode: None,
             main_model: None,
@@ -278,37 +275,14 @@ impl Mapper {
         self.start_failure.as_ref()
     }
 
-    /// The newest mode the CLI reported, or took.
+    /// The newest mode the CLI named, in a report or in an answer.
     pub fn reported_mode(&self) -> Option<&str> {
         self.reported_mode.as_deref()
     }
 
-    /// Whether the newest mode the CLI reported is another one than `mode`.
+    /// Whether the newest mode the CLI named is another one than `mode`.
     pub fn mode_drifted(&self, mode: &str) -> bool {
         self.reported_mode.is_some() && !same_mode(self.reported_mode.as_deref(), mode)
-    }
-
-    pub fn mode_applied(&mut self, mode: &str) {
-        self.reported_mode = Some(mode.to_string());
-        self.accepts_edits = mode != "default";
-    }
-
-    /// The process may be in another mode than `default`, and nobody knows whether it is.
-    pub fn may_accept_edits(&mut self) {
-        self.accepts_edits = true;
-    }
-
-    /// Comes before the message that asks for `mode`: Claude can be in it, and ask, before its
-    /// answer is read. Returns what stood there, for `mode_refused`.
-    pub fn mode_sent(&mut self, mode: &str) -> bool {
-        let stood = self.accepts_edits;
-        self.accepts_edits |= mode != "default";
-        stood
-    }
-
-    /// Not simply `false`: an earlier message without an answer may have set it.
-    pub fn mode_refused(&mut self, stood: bool) {
-        self.accepts_edits = stood;
     }
 
     /// The message's own frames can arrive before its write returns, so this comes first.
@@ -1757,7 +1731,7 @@ impl Mapper {
             let places = self.places.take();
             let setting = tools::Setting {
                 cwd: &self.setup.cwd,
-                accepts_edits: self.accepts_edits,
+                can_edit: self.setup.access == Access::Edit,
                 places: places.as_ref(),
                 at,
             };
@@ -1812,6 +1786,14 @@ impl Mapper {
             }
             _ => Ok(response["response"].clone()),
         };
+        // Not where the answer is waited for: a later report may be read before that task runs,
+        // and an answer past its limit still says what the process has.
+        if let Ok(answer) = &answer {
+            let mode = str_of(answer, "mode").or(str_of(answer, "current_permission_mode"));
+            if let Some(mode) = mode {
+                self.reported_mode = Some(mode.to_string());
+            }
+        }
         if self.interrupts.remove(id) {
             let cancelled = answer
                 .as_ref()

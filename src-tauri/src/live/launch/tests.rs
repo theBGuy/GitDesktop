@@ -1076,37 +1076,152 @@ fn only_a_claude_that_edits_on_the_host_is_asked_about_its_models() {
     assert!(!needs_look(driver, "2.8.5", Access::Edit), "it is known");
 }
 
+/// Every function of that name, labeled by its line. Exactly one of them is free, so a rename
+/// leaves no row that checks only a method, or nothing.
+fn fns_named(file: &str, source: &str, name: &str) -> Vec<crate::source_scan::Scan> {
+    let indexed = crate::source_scan::index(file, source);
+    let items = indexed.fns().iter().filter(|item| item.name == name);
+    let items: Vec<_> = items.collect();
+    let free = items.iter().filter(|item| item.top_level).count();
+    assert_eq!(free, 1, "{file}: free functions named {name}");
+    let lexed = indexed.lexed();
+    let scan = |item: &&crate::source_scan::FnItem| {
+        let line = lexed.line_starts().partition_point(|at| *at <= item.fn_at);
+        crate::source_scan::Scan::of_item(&format!("{file}:{line}: {name}"), &indexed, item)
+    };
+    items.iter().map(scan).collect()
+}
+
+/// The one function of that name.
+fn fn_named(file: &str, source: &str, name: &str) -> crate::source_scan::Scan {
+    let mut scans = fns_named(file, source, name);
+    assert_eq!(scans.len(), 1, "{file}: functions named {name}");
+    scans.remove(0)
+}
+
 /// What answers at once starts no process: nothing in it asks.
 #[test]
 fn only_preview_starts_a_version_check() {
-    let source = include_str!("../launch.rs");
-    let asks = |name: &str| {
-        let scan = crate::source_scan::Scan::of_fn("launch.rs", source, name);
-        let versions = scan.calls("ask_version").len() + scan.methods("read").len();
-        (versions, scan.calls("ask_about_auto").len())
+    use crate::source_scan::{
+        appended, first_failing, flips, open_text, respell_first_callee, Scan,
     };
-    assert_eq!(asks("preview_for"), (2, 1), "it does");
+    const VERSION: &str = "its version checks";
+    const READ: &str = "its reads of a version that may start one";
+    const MODELS: &str = "its looks at the models";
+    let asks = |scan: &Scan, times: usize| {
+        first_failing(&[
+            (scan.calls("ask_version").len() == times, VERSION),
+            (scan.methods("read").len() == times, READ),
+            (scan.calls("ask_about_auto").len() == times, MODELS),
+        ])
+    };
+    let one_more = [
+        ("ask_version(kind, &program)", VERSION),
+        ("VERSIONS.read(kind, &program, now, ask)", READ),
+        ("ask_about_auto(launch, None, version, LOOK_WAIT)", MODELS),
+    ];
+    let source = include_str!("../launch.rs");
+    let holds_at = |scan: &Scan, times: usize| {
+        let check = |scan: &Scan| asks(scan, times);
+        assert_eq!(check(scan), Ok(()), "{}", scan.label());
+        let open = open_text(scan);
+        for (call, clause) in one_more {
+            let mutant = appended(scan.label(), &open, call);
+            flips(&check, scan, &mutant, call, clause);
+        }
+    };
     for name in ["known", "known_from", "one_shot_abilities", "abilities"] {
-        assert_eq!(asks(name), (0, 0), "{name}");
+        for scan in fns_named("launch.rs", source, name) {
+            holds_at(&scan, 0);
+        }
+    }
+
+    let scan = fn_named("launch.rs", source, "preview_for");
+    holds_at(&scan, 1);
+    let check = |scan: &Scan| asks(scan, 1);
+    let open = open_text(&scan);
+    let without = |name: &str| respell_first_callee(scan.label(), &open, name, "other");
+    for (mutant, what, clause) in [
+        (without("ask_version"), "no version check", VERSION),
+        (open.replacen(".read(", ".known(", 1), "no read", READ),
+        (without("ask_about_auto"), "no look at the models", MODELS),
+    ] {
+        flips(&check, &scan, &mutant, what, clause);
     }
 }
 
 /// The engine's answer offers Auto before anybody knows, which the page must not.
 #[test]
 fn the_pages_command_asks_as_the_page() {
-    let commands = include_str!("../commands.rs");
+    use crate::source_scan::{
+        appended, first_failing, flips, open_text, respell_first_callee, Scan,
+    };
+    const PAGE: &str = "one question as the page";
+    const ENGINE: &str = "none as the engine";
+    const ONCE: &str = "one question";
+    const ASKER: &str = "who asks";
     let command = "agent_sessions_capabilities";
-    let scan = crate::source_scan::Scan::of_fn("commands.rs", commands, command);
-    assert_eq!(scan.calls("preview_for_page").len(), 1);
-    assert!(scan.calls("preview").is_empty());
-    let source = include_str!("../launch.rs");
-    for (name, asker) in [
-        ("preview_for_page", "Asker::Page"),
-        ("preview", "Asker::Engine"),
+    let check = |scan: &Scan| {
+        first_failing(&[
+            (scan.calls("preview_for_page").len() == 1, PAGE),
+            (scan.calls("preview").is_empty(), ENGINE),
+        ])
+    };
+    let scan = fn_named("commands.rs", include_str!("../commands.rs"), command);
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    for (mutant, what, clause) in [
+        (
+            respell_first_callee(command, &open, "preview_for_page", "preview"),
+            "the engine's in its place",
+            PAGE,
+        ),
+        (
+            appended(command, &open, "preview_for_page(agent, isolation, access)"),
+            "the page's twice",
+            PAGE,
+        ),
+        (
+            appended(
+                command,
+                &open,
+                "super::launch::preview(agent, isolation, access)",
+            ),
+            "the engine's beside it",
+            ENGINE,
+        ),
     ] {
-        let scan = crate::source_scan::Scan::of_fn("launch.rs", source, name);
-        let call = scan.calls("preview_for").expect_one();
-        assert!(call.arg(0).unwrap().is(asker), "{name}");
+        flips(&check, &scan, &mutant, what, clause);
+    }
+
+    let (page, engine) = ("Asker::Page", "Asker::Engine");
+    for (name, asker, other) in [
+        ("preview_for_page", page, engine),
+        ("preview", engine, page),
+    ] {
+        let check = |scan: &Scan| {
+            let calls = scan.calls("preview_for");
+            let first = calls.first().and_then(|call| call.arg(0));
+            first_failing(&[
+                (calls.len() == 1, ONCE),
+                (first.is_some_and(|first| first.is(asker)), ASKER),
+            ])
+        };
+        let scan = fn_named("launch.rs", include_str!("../launch.rs"), name);
+        assert_eq!(check(&scan), Ok(()), "{name}");
+        let open = open_text(&scan);
+        let again = format!("preview_for({asker}, agent, isolation, access)");
+        for (mutant, what, clause) in [
+            (appended(name, &open, &again), "a second question", ONCE),
+            (
+                respell_first_callee(name, &open, "preview_for", "known"),
+                "no question",
+                ONCE,
+            ),
+            (open.replacen(asker, other, 1), "the other asker", ASKER),
+        ] {
+            flips(&check, &scan, &mutant, what, clause);
+        }
     }
 }
 
