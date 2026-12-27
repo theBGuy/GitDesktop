@@ -19,13 +19,15 @@ import type { OpenKind } from "@/lib/local-landing/open-kind";
 import type { LocalLanding } from "@/lib/local-landing/resolve";
 import type { RecentRepo } from "@/lib/settings/api";
 
-const h = vi.hoisted(() => ({ isWindows: true }));
+const h = vi.hoisted(() => ({ isWindows: true, isMac: false }));
 vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
   get isWindows() {
     return h.isWindows;
   },
-  isMac: false,
+  get isMac() {
+    return h.isMac;
+  },
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -133,6 +135,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   h.isWindows = true;
+  h.isMac = false;
 });
 
 /** Starts an open and records when it settles. */
@@ -238,19 +241,28 @@ describe("resolveAtClick: an upstream-side landing's lens", () => {
     {
       host: "Linux",
       isWindows: false,
+      isMac: false,
+      what: "another checkout",
+      result: landed("C:/fork", "fork"),
+    },
+    {
+      host: "macOS",
+      isWindows: false,
+      isMac: true,
       what: "another checkout",
       result: landed("C:/fork", "fork"),
     },
     {
       host: "Windows",
       isWindows: true,
+      isMac: false,
       what: "the proven one",
       result: { kind: "browser", reason: "unproven" },
     },
   ])(
     "a landing that differs from the match in letter case alone is $what on $host",
-    async ({ isWindows, result }) => {
-      h.isWindows = isWindows;
+    async ({ isWindows, isMac, result }) => {
+      Object.assign(h, { isWindows, isMac });
       headInWorktree();
       validate.mockImplementation(async (p) =>
         p === WT

@@ -17,12 +17,11 @@ import { openLinkedPr, whileStanding } from "./link-landing";
 
 /**
  * Opens the clone a link asked for and goes on to the link's pull request, branch or file.
- * What it returns stands in for `openRecorded` in `openFinishedRepo`, and is that plain
- * open whenever the link no longer counts: for the toast's **Open**, which passes no
- * check, and once `ownDialog` answers null, since the dialog made the promise. A newer
- * open, a navigation or a dialog that comes before the switch applies ends it in the
- * finished clone's toast. `dialogClosed` waits for the clone's dialog, which closes only
- * after this answered.
+ * What it returns stands in for `openRecorded` in `openFinishedRepo`. Once `ownDialog`
+ * answers null the clone only opens, since that dialog made the promise of the rest. A
+ * newer open, a navigation or a dialog that comes before the switch applies ends either
+ * one in the finished clone's toast, whose **Open** passes no check and is a plain open.
+ * `dialogClosed` waits for the clone's dialog, which closes only after this answered.
  */
 export function useLinkedCloneOpener() {
   const queryClient = useQueryClient();
@@ -35,8 +34,7 @@ export function useLinkedCloneOpener() {
     dialogClosed: () => Promise<void>,
   ) =>
     async (info: RepoInfo, stillCurrent?: () => boolean): Promise<boolean> => {
-      if (stillCurrent === undefined || ownDialog() === null || !stillCurrent())
-        return openRecorded(info, stillCurrent);
+      if (stillCurrent === undefined) return openRecorded(info);
       const { root, name } = info;
       // The dialog hands focus back as it closes, maybe to a text field.
       const leaveFieldBehind = () => void dialogClosed().then(leaveTextField);
@@ -49,6 +47,11 @@ export function useLinkedCloneOpener() {
       // Never `openFinishedRepo`: while the place stands, that would open the clone after
       // all. The clone was recorded ahead of the switch, as far as it could be.
       const offer = () => offerFinishedRepo(openRecorded, info, "Cloned");
+      const stillValid = (epochAtRequest: number) => {
+        if (mayApply(epochAtRequest)) return true;
+        offer();
+        return false;
+      };
       if (link.pr === null) {
         // Read as the switch is requested: by the time it applies, the dialog can have
         // closed by itself.
@@ -60,11 +63,7 @@ export function useLinkedCloneOpener() {
             return stillCurrent();
           },
           {
-            stillValid: (epochAtRequest) => {
-              if (!isPromised || mayApply(epochAtRequest)) return true;
-              offer();
-              return false;
-            },
+            stillValid,
             onApplied: () => {
               if (!isPromised) return;
               announceApp(`Opened ${name}.`);
@@ -82,11 +81,14 @@ export function useLinkedCloneOpener() {
           },
         );
       }
+      if (ownDialog() === null || !stillCurrent())
+        return openRecorded(info, stillCurrent, { stillValid });
       const departure = captureDeparture(useUiStore.getState().repoPath);
       // Best effort: a settings failure must never keep the clone from opening.
       await addRecent({ path: root, name }).catch(() => undefined);
       if (!stillCurrent()) return false;
-      if (ownDialog() === null) return openRecorded(info, stillCurrent);
+      if (ownDialog() === null)
+        return openRecorded(info, stillCurrent, { stillValid });
       // One navigation: opened first and selected after, the view would show the
       // repository's remembered place in between.
       openLinkedPr({

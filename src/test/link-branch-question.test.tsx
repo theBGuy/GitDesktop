@@ -43,13 +43,16 @@ const h = vi.hoisted(() => ({
   emit: undefined as (() => void) | undefined,
   promoting: false,
   isWindows: true,
+  isMac: false,
 }));
 vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
   get isWindows() {
     return h.isWindows;
   },
-  isMac: false,
+  get isMac() {
+    return h.isMac;
+  },
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (_event: string, cb: () => void) => {
@@ -95,7 +98,8 @@ const ALPHA = "C:/repos/alpha";
 const WIDGETS = "C:/repos/widgets";
 const FORK = "C:/repos/my-fork";
 const LINKED = "C:/repos/widgets-linked";
-/** Another folder on Linux, and the same one on Windows. */
+/** The same folder on Windows; another one on Linux, and on a Mac volume that tells
+ *  letter case apart. */
 const TWIN = "C:/repos/Widgets";
 const OID = "abcdef0123456789abcdef0123456789abcdef01";
 const EARLY = 700;
@@ -426,6 +430,7 @@ beforeEach(async () => {
   slot = null;
   h.promoting = false;
   h.isWindows = true;
+  h.isMac = false;
   head = { name: "main", detached: false, oid: OID };
   entries = [];
   local = ["main", "feat/a"];
@@ -807,12 +812,18 @@ describe("Switch", () => {
   });
 
   it.each([
-    ["another checkout on Linux", false, TWIN, []],
-    ["this one on Windows", true, WIDGETS, ["git_checkout_branch"]],
+    ["another checkout on Linux", {}, TWIN, []],
+    ["another checkout on macOS", { isMac: true }, TWIN, []],
+    [
+      "this one on Windows",
+      { isWindows: true },
+      WIDGETS,
+      ["git_checkout_branch"],
+    ],
   ])(
     "a folder that holds the branch and differs in letter case alone is %s",
-    async (_n, isWindows, repoPath, writes) => {
-      h.isWindows = isWindows;
+    async (_n, host, repoPath, writes) => {
+      Object.assign(h, { isWindows: false }, host);
       worktrees = [tree(WIDGETS, "main", true), tree(TWIN, "feat/a")];
       await asked();
       await press("Switch");
@@ -1570,16 +1581,22 @@ describe("the repository changed", () => {
     expect(ran("link_file")).toEqual([]);
   });
 
-  it("ends the question at a folder that differs in letter case alone, on Linux", async () => {
-    h.isWindows = false;
-    await asked({ filepath: "docs/a.md" });
-    show(TWIN);
-    await gone(question);
-    await flush();
-    expect(said(info)).toEqual([NOTHING_IN_WIDGETS]);
-    expect(wrote()).toEqual([]);
-    expect(ran("link_file")).toEqual([]);
-  });
+  it.each([
+    ["Linux", false],
+    ["macOS", true],
+  ])(
+    "ends the question at a folder that differs in letter case alone, on %s",
+    async (_n, isMac) => {
+      Object.assign(h, { isWindows: false, isMac });
+      await asked({ filepath: "docs/a.md" });
+      show(TWIN);
+      await gone(question);
+      await flush();
+      expect(said(info)).toEqual([NOTHING_IN_WIDGETS]);
+      expect(wrote()).toEqual([]);
+      expect(ran("link_file")).toEqual([]);
+    },
+  );
 
   it("keeps it through another spelling of the same folder, on Windows", async () => {
     await asked();

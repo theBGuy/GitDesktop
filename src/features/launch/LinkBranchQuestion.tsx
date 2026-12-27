@@ -44,7 +44,7 @@ import {
 import { isLocalRepoQuery } from "@/lib/git/queries/local-query-filter";
 import type { RepoStatus } from "@/lib/git/types";
 import type { UserWorktree } from "@/lib/git/worktree";
-import { sameCheckout } from "@/lib/git/worktree-default-path";
+import { sameOpenCheckout } from "@/lib/git/worktree-default-path";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import { noteWithOrigin, toastErrorFrom } from "@/lib/origin-toast";
 import { useSaveSettingsPatch, useSettings } from "@/lib/settings/queries";
@@ -317,7 +317,7 @@ function Asked({
       }
       if (branches.some((b) => b.name === branch)) {
         const holder = worktrees.find(
-          (w) => w.branch === branch && !sameCheckout(w.path, repoPath),
+          (w) => w.branch === branch && !sameOpenCheckout(w.path, repoPath),
         );
         if (holder !== undefined) {
           const removing = Boolean(

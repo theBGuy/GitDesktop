@@ -1178,22 +1178,65 @@ describe("a switch that applies only after the dialog closed", () => {
       await expectPlainOpen();
     });
   });
+});
 
-  it("is a plain open, asked nothing more, once the user closed the clone's own dialog", async () => {
-    const finish = await cloning(BRANCH);
-    const write = hold("recents");
-    await finish();
+describe.each([
+  ["a pull request", PR],
+  ["a branch and a file", BRANCH_AND_FILE],
+])("after the user closed the clone's own dialog: %s", (_n, request) => {
+  const closeDialog = async () => {
     await userEvent.keyboard("{Escape}");
     await waitFor(() => expect(dialog()).toBeNull());
+  };
+  const CLOSED: [string, () => Promise<() => Promise<void>>][] = [
+    ["while it cloned", () => requested(false)],
+    ["while the clone was recorded", () => requested(true)],
+  ];
+  /** Clones, with that dialog closed meanwhile, and returns what applies the switch. */
+  async function requested(isRecording: boolean) {
+    const finish = await cloning(request);
     const updates = holdSwitches();
-    await write();
+    if (isRecording) {
+      const write = hold("recents");
+      await finish();
+      await closeDialog();
+      await write();
+    } else {
+      await closeDialog();
+      await finish();
+    }
     expect(updates).toHaveLength(1);
-    openDialog();
-    act(() => updates[0]());
-    await flush();
-    expect(st().repoPath).toBe(CLONED);
-    expectNoFollowUp();
-    expect(said(success)).toEqual([]);
+    expect(st().repoPath).toBe(ALPHA);
+    return async () => {
+      act(() => updates[0]());
+      await flush();
+    };
+  }
+
+  describe.each(CLOSED)("%s", (_when, closed) => {
+    it.each<[string, () => void]>([
+      ["another repository was opened", () => void claimRepoOpen()],
+      ["the user went elsewhere", () => st().setRepoTab("history")],
+      ["another dialog opened", openDialog],
+    ])("is dropped when %s, and offers the clone", async (_m, meanwhile) => {
+      const apply = await closed();
+      act(meanwhile);
+      expect(said(success)).toEqual([]);
+      await apply();
+      expectOfferedNow();
+      // Its own Open asks nothing: here it opens under that dialog.
+      Reflect.deleteProperty(document, "startViewTransition");
+      await pressOpen();
+      await expectPlainOpen();
+      expect(said(success), "once").toEqual(["Cloned widgets."]);
+    });
+
+    it("opens the clone alone, without a word, when nothing came", async () => {
+      const apply = await closed();
+      await apply();
+      await expectPlainOpen();
+      expect(said(success)).toEqual([]);
+    });
   });
 });
 

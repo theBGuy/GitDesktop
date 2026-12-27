@@ -651,6 +651,110 @@ describe("a pull request", () => {
   });
 });
 
+describe("a fork's upstream pull request, asked again as its switch applies", () => {
+  const PR = link({ pr: 12 });
+  const status = (authenticated: boolean) =>
+    client.setQueryData(["repo", FORK, "forge-status"], {
+      provider: "github",
+      authenticated,
+    });
+  const SPOILS: [string, () => void][] = [
+    ["signed out", () => void status(false)],
+    [
+      "without its upstream remote",
+      () => void client.setQueryData(["repo", FORK, "remotes"], ["origin"]),
+    ],
+    [
+      "with no sign-in on record",
+      () => client.removeQueries({ queryKey: ["repo", FORK, "forge-status"] }),
+    ],
+  ];
+  const PLACES: [string, string][] = [
+    ["in the repository on screen", FORK],
+    ["in another one", ALPHA],
+  ];
+  /** Proves the link at its press, and returns what applies its switch. */
+  async function proven(onScreen: string, request = PR) {
+    settings.recentRepos = [FORK_ROW];
+    show(onScreen);
+    await mount();
+    const updates = holdSwitches();
+    await pressed(request);
+    expect(updates).toHaveLength(1);
+    expect(shown()).toEqual([]);
+    return async () => {
+      act(() => updates[0]());
+      await flush();
+    };
+  }
+
+  describe.each(PLACES)("%s", (_where, onScreen) => {
+    it.each(SPOILS)("opens nothing and says so once: %s", async (_n, spoil) => {
+      const apply = await proven(onScreen);
+      const lens = client.getQueryData(lensKey(FORK));
+      act(spoil);
+      await apply();
+      expect(st()).toMatchObject({ repoPath: onScreen, selectedPr: null });
+      expect(applyRepoLens).not.toHaveBeenCalled();
+      expect(client.getQueryData(lensKey(FORK))).toBe(lens);
+      expect(shown()).toStrictEqual([UPSTREAM_UNREAD]);
+      expect(spoken()).toEqual([]);
+    });
+
+    it.each<[string, () => void, unknown[]]>([
+      ["a newer open came", () => void claimRepoOpen(), []],
+      ["the user navigated", () => st().openHelp(), []],
+      ["a dialog opened", () => void openDialog(), [DIALOG_REFUSAL]],
+    ])("says nothing of it once %s", async (_n, meanwhile, says) => {
+      const apply = await proven(onScreen);
+      act(() => void status(false));
+      act(meanwhile);
+      await apply();
+      expect(st().selectedPr).toBeNull();
+      expect(applyRepoLens).not.toHaveBeenCalled();
+      expect(shown()).toStrictEqual(says);
+    });
+
+    it("opens while both reads stand", async () => {
+      const apply = await proven(onScreen);
+      await apply();
+      expect(st()).toMatchObject({ repoPath: FORK, selectedPr: { id: "12" } });
+      expect(client.getQueryData(lensKey(FORK))).toBe("upstream");
+      expect(shown()).toEqual([]);
+    });
+
+    it("leaves a link to the repository alone, which needs neither", async () => {
+      const apply = await proven(onScreen, link());
+      act(() => void status(false));
+      await apply();
+      expect(st().repoPath).toBe(FORK);
+      expect(shown()).toEqual([]);
+    });
+  });
+
+  it("asks for the repository on screen in the spelling it has there", async () => {
+    const onScreen = FORK.replaceAll("/", "\\");
+    const apply = await proven(onScreen);
+    await apply();
+    expect(st()).toMatchObject({
+      repoPath: onScreen,
+      selectedPr: { id: "12" },
+    });
+    expect(shown()).toEqual([]);
+  });
+
+  it("leaves a newer notice alone", async () => {
+    const apply = await proven(ALPHA);
+    act(() => void status(false));
+    // Refused by the backend: it takes no place, but its notice is newer.
+    await pressed({ kind: "linkRefused", reason: "off" });
+    const before = shown().length;
+    await apply();
+    expect(st().selectedPr).toBeNull();
+    expect(shown()).toHaveLength(before);
+  });
+});
+
 describe("what is being typed when a link lands", () => {
   const field = () => screen.getByLabelText("commit message");
   const openTab = () => screen.getByRole("tab", { selected: true });

@@ -10,7 +10,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { forgeStatusOptions, remotesOptions } from "@/lib/git/queries";
 import type { ForgeStatus, RepoOrigin } from "@/lib/git/types";
-import { sameCheckout } from "@/lib/git/worktree-default-path";
+import { sameOpenCheckout } from "@/lib/git/worktree-default-path";
 import { lensFromReads } from "@/lib/repo-lens/queries";
 import { LOCAL_LANDING_BUDGET_MS, withDeadline } from "./deadline";
 import type { LocalLandingTarget, LocalMatch } from "./match";
@@ -210,7 +210,7 @@ export async function resolveAtClick(
   if (holds) return landing;
   // The resolver hands back the proven checkout itself unless it moved.
   const from = proof.match;
-  if (from === null || sameCheckout(from.recent.path, landing.path)) {
+  if (from === null || sameOpenCheckout(from.recent.path, landing.path)) {
     return { kind: "browser", reason: "unproven" };
   }
   const fallback = await lensHolds(readLens(from.recent.path), deadline);

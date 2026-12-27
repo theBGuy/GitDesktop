@@ -78,10 +78,10 @@ export function sameCheckout(
   return key(a) === key(b);
 }
 
-/** `sameCheckout` for the open-in-place callers, which hand an item to the open
- *  checkout when a proven clone is that folder. Letter case folds on Windows
- *  only: a Mac volume can be case-sensitive, and a case-variant folder there can
- *  be another repository. */
+/** `sameCheckout` for what acts on the open checkout: handing it an item when a
+ *  proven clone is that folder, and asking whether it is still the one an action
+ *  began in. Letter case folds on Windows only: a Mac volume can be
+ *  case-sensitive, and a case-variant folder there can be another repository. */
 export function sameOpenCheckout(
   landingPath: string,
   openPath: string,

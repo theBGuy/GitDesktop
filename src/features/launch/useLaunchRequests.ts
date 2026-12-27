@@ -255,10 +255,11 @@ async function openFromLink(
  * for the listener's registration and until no take is in flight; meanwhile a
  * newer one replaces it and a newer choice of the user's drops it. It lands on the
  * place it got when it was handed over, so a choice made while it was taken still
- * outranks it. One that a newer notification click beat opens after all when that click
- * opens nothing. One handed over between the first take and the listener's
- * registration gets its place at the registration: its order against a repository
- * picked in that gap is unknown, so the request wins. Mounted once, in App.
+ * outranks it. One that a newer notification click beat while it was still waiting to
+ * open does so after all when that click opens nothing. One handed over between the first
+ * take and the listener's registration gets its place at the registration: its order
+ * against a repository picked in that gap is unknown, so the request wins. Mounted once,
+ * in App.
  */
 export function useLaunchRequests({
   ready,

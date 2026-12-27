@@ -17,7 +17,7 @@ import {
   urlAuthority,
 } from "@/lib/local-landing/match";
 import { resolveLocalLanding } from "@/lib/local-landing/resolve";
-import { applyRepoLens } from "@/lib/repo-lens/queries";
+import { applyRepoLens, upstreamLensGap } from "@/lib/repo-lens/queries";
 import type { DepartureCell } from "@/lib/repo-tabs/store";
 import { loadSettings, type RecentRepo } from "@/lib/settings/api";
 import { useUiStore } from "@/lib/stores/ui";
@@ -278,6 +278,14 @@ export async function landLink(
   // Never `stillCurrent`: the navigator claims the place again, which ends that check.
   const stillValid = linkMayApply(place, isNewest);
   if (pr !== null) {
+    // Proven at the click, but Settings can hold the switch for long, and without that
+    // lens the view reads the fork's own pull request of this number. Asked last, so an
+    // overtaken link says nothing of it.
+    const upstreamHolds = () => {
+      if (upstreamLensGap(queryClient, repoPath) === null) return true;
+      if (isNewest()) showLinkUpstreamUnread(repository.repoFullName, pr);
+      return false;
+    };
     // All its link asks for: its files aren't checked out.
     openLinkedPr({
       queryClient,
@@ -286,7 +294,9 @@ export async function landLink(
       pr,
       side: landing.side,
       leaveField: leaveTextField,
-      stillValid,
+      stillValid: (epochAtRequest) =>
+        stillValid(epochAtRequest) &&
+        (landing.side === "origin" || upstreamHolds()),
       departure,
       place,
     });

@@ -93,7 +93,7 @@ tauri-plugin-updater = "2"
 # resolver can find a tool added to PATH AFTER the app launched (Windows never
 # pushes PATH edits into a running process). See agent.rs `registry_path_dirs`.
 [target.'cfg(windows)'.dependencies]
-winreg = "0.56"
+winreg = { version = "0.56", features = ["transactions"] }
 # Broadcasting WM_SETTINGCHANGE so a freshly-added PATH entry reaches new terminals
 # without a logout (path_launcher.rs), expanding the registry's PATH values, job objects
 # so an abandoned child takes its whole process tree with it (proc_tree.rs), the terminal

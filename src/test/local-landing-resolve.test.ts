@@ -1187,14 +1187,14 @@ describe("resolveLocalLanding: two folders whose names differ in letter case alo
     settle(target, [{ ...recent(match), name: "validated" }]);
 
   it.each(HOSTS)(
-    "are two checkouts on Linux alone: $host",
+    "are one checkout on Windows alone: $host",
     async ({ host, isWindows, isMac }) => {
       Object.assign(h, { isWindows, isMac });
       worktrees.mockResolvedValue([
         tree(TWIN, "master", true),
         tree(APP, "wip"),
       ]);
-      expect(await land(REPO)).toEqual(at(host === "Linux" ? TWIN : APP));
+      expect(await land(REPO)).toEqual(at(host === "Windows" ? APP : TWIN));
     },
   );
 
@@ -1209,32 +1209,32 @@ describe("resolveLocalLanding: two folders whose names differ in letter case alo
       ]);
       expect(await land(REPO)).toEqual(at(APP));
       const read = origin.mock.calls.map(([path]) => path);
-      expect(read.includes(TWIN)).toBe(host === "Linux");
+      expect(read.includes(TWIN)).toBe(host !== "Windows");
     },
   );
 
   it.each(HOSTS)(
-    "a pull request's branch in the twin lands there on Linux alone: $host",
+    "a pull request's branch in the twin lands there, but for Windows: $host",
     async ({ host, isWindows, isMac }) => {
       Object.assign(h, { isWindows, isMac });
       worktrees.mockResolvedValue([
         tree(APP, "master", true),
         tree(TWIN, "feat"),
       ]);
-      expect(await land(PR)).toEqual(at(host === "Linux" ? TWIN : APP));
-      expect(headRef).toHaveBeenCalledTimes(host === "Linux" ? 1 : 0);
+      expect(await land(PR)).toEqual(at(host === "Windows" ? APP : TWIN));
+      expect(headRef).toHaveBeenCalledTimes(host === "Windows" ? 0 : 1);
     },
   );
 
   it.each(HOSTS)(
-    "a pull request's branch in the match itself, in another spelling, keeps the match: $host",
+    "a pull request's branch in the match's own folder keeps the match on Windows: $host",
     async ({ host, isWindows, isMac }) => {
       Object.assign(h, { isWindows, isMac });
       worktrees.mockResolvedValue([
         tree(OTHER, "master", true),
         tree(TWIN, "feat"),
       ]);
-      expect(await land(PR)).toEqual(at(host === "Linux" ? TWIN : APP));
+      expect(await land(PR)).toEqual(at(host === "Windows" ? APP : TWIN));
     },
   );
 
