@@ -550,11 +550,25 @@ fn writes_global_config(args: &[&str], envs: &[(&str, &str)]) -> bool {
     global && !reads && !own_file
 }
 
+#[cfg(windows)]
+tokio::task_local! {
+    /// Set by [`ending_with_its_tree`].
+    static ENDS_WITH_ITS_TREE: ();
+}
+
+/// Runs `git` so that a git that exits with anything but success takes the rest of its job
+/// with it. Git for Windows' `git.exe` on PATH only starts the real one, so when it alone is
+/// ended that one goes on deleting, and must not once a link in its way is back.
+#[cfg(windows)]
+pub(super) async fn ending_with_its_tree<T>(git: impl std::future::Future<Output = T>) -> T {
+    ENDS_WITH_ITS_TREE.scope((), git).await
+}
+
 /// The one spawn path under every raw runner. An abandoned run (a timeout, a failed
-/// wait) kills git's whole process tree on both platforms (`TreeGuard`). A run ends with
-/// git: a process left holding git's output lives on and delays the return only by what
-/// [`Drain::settle`] allows. Only [`git_call`] and the hardened calls it hands over spawn
-/// through this.
+/// wait) kills git's whole process tree on both platforms (`TreeGuard`), and so does a
+/// failed one in `ending_with_its_tree`. Any other run ends with git: a process left
+/// holding git's output lives on and delays the return only by what [`Drain::settle`]
+/// allows. Only [`git_call`] and the hardened calls it hands over spawn through this.
 pub(super) async fn run_git_spawn(
     repo_path: Option<&str>,
     args: &[&str],
@@ -683,7 +697,13 @@ pub(super) async fn run_git_spawn(
             Err(e) => return Err(AppError::Io(written.err().unwrap_or(e))),
         };
         // Before any further await: a reaped leader no longer pins its group id.
+        #[cfg(not(windows))]
         guard.disarm();
+        #[cfg(windows)]
+        match !status.success() && ENDS_WITH_ITS_TREE.try_with(|()| ()).is_ok() {
+            true => guard.kill(),
+            false => guard.disarm(),
+        }
         Ok((stdout, stderr, status))
     };
     // The expiry is polled first, so one already complete ends the run before its spawn;
@@ -3097,6 +3117,90 @@ mod tree_kill_tests {
             "the released holder never exited"
         );
         remove_when_free(dir);
+    }
+
+    /// While a link is a folder, a git that fails leaves no process behind that could delete
+    /// through the link once it is back. Any other run leaves its processes alone.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_failed_git_takes_its_tree_along_while_links_are_out() {
+        use crate::git::junctions::test_support::{assert_linked, link_inside, spawns_with};
+        use crate::git::junctions::Removal;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for (has_link, is_asked, hook_exit) in [
+            (true, false, 3),
+            (true, true, 3),
+            (true, false, 0),
+            (true, true, 0),
+            (false, false, 3),
+            (false, true, 3),
+        ] {
+            let case = format!("link {has_link}, asked {is_asked}, hook exit {hook_exit}");
+            let dir = tempfile::Builder::new()
+                .prefix("gd-runner-links-")
+                .tempdir()
+                .expect("create temp dir");
+            let fx = hook_repo(dir.path()).await;
+            let holder = Holder::new(&fx.holder_dir);
+            write_hook(
+                &fx.repo,
+                &[
+                    gate_loop(&fx.gate),
+                    holder.launch_snippet(HostShell::Sh, Keeps::Both),
+                    gate_loop(&fx.holder_dir.join("started")),
+                    format!("exit {hook_exit}"),
+                ],
+            );
+            let (folder, away) = (dir.path().join("wt"), dir.path().join("away"));
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::create_dir(&away).unwrap();
+            let link = folder.join("link");
+            let data = has_link.then(|| link_inside(dir.path(), &link, &away));
+            let folder = folder.to_string_lossy();
+            let removal = Removal::of_submodule(&folder).await.unwrap();
+            assert_eq!(removal.has_links(), has_link);
+
+            let git = run_git_raw(Some(&fx.repo), COMMIT, TEST_GIT_HANG_GUARD);
+            let guarded = async {
+                match is_asked {
+                    true => removal.ask(true, git).await,
+                    false => removal.run(true, git).await,
+                }
+            };
+            // From that hook on the run doesn't pause before git is spawned and in its job.
+            let is_near = Arc::new(AtomicBool::new(false));
+            let near = is_near.clone();
+            let guarded = spawns_with(
+                &["commit"],
+                move || near.store(true, Ordering::Relaxed),
+                guarded,
+            );
+            let open = async {
+                while !is_near.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                open_gate(&fx.gate);
+            };
+            let both = async { tokio::join!(guarded, open) };
+            let ended = tokio::time::timeout(HANG_GUARD, both).await;
+            let ((out, _), ()) =
+                ended.expect("no git ran, or the run waited for its hook's process");
+            let out = out.unwrap();
+            assert_eq!(out.code == 0, hook_exit == 0, "{case}: {}", out.stderr);
+            assert!(holder.started(), "{case}");
+            if let Some(data) = data {
+                assert_linked(&link, &data);
+            }
+            match has_link && hook_exit != 0 {
+                true => assert!(
+                    wait_until(|| !holder.alive(), HANG_GUARD),
+                    "{case}: the hook's holder outlived the failed git"
+                ),
+                false => end_holder(&holder),
+            }
+            remove_when_free(dir);
+        }
     }
 
     /// A run of `args` whose output a process may still hold. Bounded, so a run that waits

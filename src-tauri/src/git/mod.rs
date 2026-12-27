@@ -12,6 +12,7 @@ pub mod diff;
 pub(crate) mod hidden_checkout;
 pub mod history;
 pub(crate) mod ignored_guard;
+pub(crate) mod junctions;
 pub(crate) mod nested_git;
 pub mod ops;
 pub mod pathspec;

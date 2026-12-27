@@ -36,9 +36,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::git::runner::{
-    run_git_raw, try_acquire_repo_lock, DEFAULT_TIMEOUT, WORKTREE_OP_TIMEOUT,
-};
+use crate::git::runner::try_acquire_repo_lock;
 use crate::state::AppState;
 
 /// The basename prefix every update mint carries (`branches/update.rs::update_worktree_path`).
@@ -806,12 +804,7 @@ async fn remove_update_leftover(repo_path: &str, root: &Path, stem: &str) -> boo
     let dir = root.join(stem);
     if dir.exists() {
         let dir_str = dir.to_string_lossy().into_owned();
-        let _ = run_git_raw(
-            Some(repo_path),
-            &["worktree", "remove", "--force", &dir_str],
-            WORKTREE_OP_TIMEOUT,
-        )
-        .await;
+        let _ = crate::git::worktree::force_remove_worktree(repo_path, &dir_str).await;
         // git's own recursive delete mishandles Windows reparse points, and an
         // unregistered leftover is never its job at all. Blocking I/O over a whole
         // checkout, so it runs off the async workers.
@@ -821,7 +814,7 @@ async fn remove_update_leftover(repo_path: &str, root: &Path, stem: &str) -> boo
     }
     // Whatever the delete above did: a registration whose checkout is already gone (a
     // partial forced remove, a hand-deleted directory) clears only here.
-    let _ = run_git_raw(Some(repo_path), &["worktree", "prune"], DEFAULT_TIMEOUT).await;
+    let _ = crate::git::worktree::prune_worktrees(repo_path).await;
     if dir.exists() || still_registered(repo_path, &dir).await {
         return false;
     }
@@ -937,7 +930,7 @@ fn stem_age(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
+    use crate::git::runner::{run_git, run_git_raw, TEST_GIT_HANG_GUARD};
 
     fn temp_root(tag: &str) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::Builder::new()
@@ -1197,6 +1190,31 @@ mod tests {
         assert!(claim_dead_update_worktree(&state, &repo_s, &orphaned.to_string_lossy()).await);
         assert!(!listed().await.contains("gd-update-orphaned"));
         assert!(sidecars("gd-update-orphaned").iter().all(|p| !p.exists()));
+    }
+
+    /// A leftover goes whole, and nothing that a junction in it leads to goes with it.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_leftover_goes_and_its_linked_away_folder_stays() {
+        use crate::git::junctions::test_support::*;
+        git_version().await;
+        let (_guard, base) = temp_root("leftover-linked");
+        let repo = scratch_repo(&base).await;
+        for setting in ["user.name", "user.email"] {
+            git(&repo, &["config", setting, "t@t.local"]).await;
+        }
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "seed"]).await;
+        let away = outside(&base, "away");
+        let root = base.join("worktrees");
+        for target in [Some(away.as_path()), None] {
+            let dir = root.join("gd-update-linked");
+            let dir_s = dir.to_string_lossy().into_owned();
+            git(&repo, &["worktree", "add", "-q", "--detach", &dir_s]).await;
+            link_ignored(&base, Path::new(&repo), &dir, target);
+            assert!(remove_update_leftover(&repo, &root, "gd-update-linked").await);
+            assert!(!is_there(&dir), "{target:?}: left");
+            assert_whole(&away);
+        }
     }
 
     /// A sidecar a removal couldn't delete is still the sweep's to collect: a lone manifest

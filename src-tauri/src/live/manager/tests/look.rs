@@ -2359,3 +2359,24 @@ async fn a_rest_is_looked_at_again_before_it_goes() {
         assert!(!Path::new(&case.folder.path).exists());
     }
 }
+
+/// A Keep deletes the folder, a link that pnpm made in it, and one that leads out of it, but
+/// nothing of what that one leads to.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_keep_takes_the_links_in_the_folder_and_nothing_behind_them() {
+    use crate::git::junctions::test_support::*;
+    git_version().await;
+    let case = Case::new().await;
+    let base = case.rig.root.path();
+    let held = case.at("links.log");
+    let package = held.join(".pnpm").join("a");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("index.js"), "1").unwrap();
+    link_inside(base, &held.join("a"), &package);
+    let away = outside(base, "away");
+    link_inside(base, &held.join("out"), &away);
+    case.keep().await.unwrap();
+    assert!(!is_there(Path::new(&case.folder.path)));
+    assert_whole(&away);
+}

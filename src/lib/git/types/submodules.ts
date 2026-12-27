@@ -17,10 +17,12 @@ export interface Submodule {
 }
 
 /** What a submodule removal actually did. Every field matters to the user: the
- *  removal only ever stages, and a dirty or unreadable refusal means nothing
- *  changed at all. */
+ *  removal only ever stages, a refusal deletes nothing, and an unreadable one
+ *  means nothing changed at all. */
 export interface SubmoduleRemoveOutcome {
-  /** The submodule has local changes and nothing was mutated — retry with force. */
+  /** The submodule has local changes and nothing was deleted — retry with force.
+   *  Its own `.git` directory, or a nested submodule's repository, may have moved
+   *  into the module data by then. */
   refusedDirty: boolean;
   /** Git couldn't read the submodule or its status and nothing was mutated —
    *  its local changes can't be checked, so a retry with force is confirmed

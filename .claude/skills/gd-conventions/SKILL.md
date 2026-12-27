@@ -3505,19 +3505,21 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `TreeGuard::prepare(&mut cmd)` before the spawn, `TreeGuard::arm(&child)`
   right after it, the guard declared after the `Child` so it drops first (an
   unreaped leader pins the unix group id), and `disarm()` only once
-  `child.wait()` returned Ok, whatever the exit code. Every abandoned path
-  stays armed, and `kill_on_drop(true)` stays as the fallback for a failed
-  arm: alone it reaches only the direct child, so Git for Windows' `git.exe`
-  shim would leave the real git and its hooks running. A caller that must kill
-  before it can reap (an agent run's Stop) calls `terminate()` on Windows, or
-  signals the group on unix, and still disarms only after a reap. Adopters:
-  the git runner (`run_git_spawn`), the gh and glab runners, host-mode agent
-  runs, the opencode 2.x captured commands (agent.rs `capture_tree`: the lock
-  read-back, the model listing and catalog, the sign-in export, and the
-  container probe and import clients), the Antigravity model listing (also
-  `capture_tree`), the login-shell probes, which arm their `setsid` child
-  and never call `prepare`, and the live agent processes (live/process.rs
-  `LineProcess`), which never disarm, so their tree ends on a clean exit too.
+  `child.wait()` returned Ok, whatever the exit code (one exception, on
+  Windows: a git that fails while `git/junctions.rs` has links out ends its
+  job). Every abandoned path stays armed, and `kill_on_drop(true)` stays as
+  the fallback for a failed arm: alone it reaches only the direct child, so
+  Git for Windows' `git.exe` shim would leave the real git and its hooks
+  running. A caller that must kill before it can reap (an agent run's Stop)
+  calls `terminate()` on Windows, or signals the group on unix, and still
+  disarms only after a reap. Adopters: the git runner (`run_git_spawn`), the gh
+  and glab runners, host-mode agent runs, the opencode 2.x captured commands
+  (agent.rs `capture_tree`: the lock read-back, the model listing and catalog,
+  the sign-in export, and the container probe and import clients), the
+  Antigravity model listing (also `capture_tree`), the login-shell probes,
+  which arm their `setsid` child and never call `prepare`, and the live agent
+  processes (live/process.rs `LineProcess`), which never disarm, so their tree
+  ends on a clean exit too.
   Unarmed on purpose:
   the gh/glab sign-in child in forge/session.rs, the two console launchers, and
   the PTY children (pty.rs `start_kill`): a teardown kills only the live tree,
@@ -3621,6 +3623,39 @@ one grep away on the named symbol. Grows via Conventions-sync.
   the Merge dialog's merge, its stash route and Update in place refuse without
   reading it. Exempt: fresh throwaway checkouts. A caller of an argv builder
   runs the guard itself (guard: check-rust-invariants check H, per function).
+- **Git never deletes a folder on Windows without `git::junctions::Removal`:**
+  git for Windows up to 2.53 deletes through a junction, and from 2.54 on it
+  leaves the folder behind with exit 0 (measured, 2.51.1, 2.53.0, 2.56.0). A
+  call that makes git delete a folder (`worktree remove`, `submodule deinit`,
+  `git rm` of a submodule) runs inside `Removal::run`, which for a worktree
+  also covers the junctions in git's own data for it, the folder in
+  `<common>/worktrees`. After an exit 0 the caller deletes what is left only
+  when `is_left()` says so and git is done with the folder: a worktree it no
+  longer lists, a submodule folder it cleared or removed. An unforced call that
+  found a link asks git's own check first, and after a yes git still runs
+  unforced, so it checks again right before it deletes. A worktree takes one
+  force after any refusal of that run, whatever its words, that the check,
+  asked again with the links in place, contradicts. A submodule takes one only
+  when a cleared link alone makes the tree read dirty or stops git's check, or
+  when its folder is a link to a clone. After a no, `worktree remove` isn't
+  run: the refusal is made in git's words, since a cleared link can hide the
+  only reason and git would delete through one in place if that reason goes. A
+  temporary worktree goes through `git::worktree::force_remove_worktree`, and
+  every prune through `prune_worktrees` beside it, which takes no lock itself
+  (`prune_worktrees_locked` does) and first deletes, for good, the links in the
+  entries that git is about to prune. While a junction out of a submodule's
+  folder is in place, at the folder or anywhere in it, Remove runs no git call
+  that absorbs (`absorbgitdirs`, `deinit`, `git rm` without `--cached`, a dry
+  run too): git would follow it and move a repository of the user's. Such a
+  call that deletes nothing runs inside `Removal::ask`, and `is_unchanged`
+  reads, links in place, what a cleared one hides or makes. Links below a
+  `.git` stay links while git is asked, since they move with it. On Windows
+  `git submodule--helper` takes the unforced `deinit` of a path with a glob
+  character, with literal pathspecs: `git submodule` would match a neighbour
+  too, and move the `.git` of a clone behind it. Pass absolute paths: a
+  relative one is an error, and a worktree's without a drive (`/mnt/c/x`) is
+  taken on the repository's drive. Guard: the scan test in `git/junctions.rs`.
+  Our own `std::fs::remove_dir_all` removes a link as one.
 - **A container session's folder is untrusted input to git:** a container start
   gets its workspace mounts only from `agent_sandbox::prepare_workspace`, and
   production git runs only through `git_call`'s wrappers in `git/runner.rs`,
