@@ -6,6 +6,7 @@
 
 let newest = 0;
 let clickTakes: Promise<void> = Promise.resolve();
+let launchTakes: Promise<void> = Promise.resolve();
 let aside: { by: number; release: (click: SpentClick) => void } | null = null;
 let spent: SpentClick | null = null;
 
@@ -89,4 +90,26 @@ export async function clickTakesAnswered(): Promise<void> {
     answered = clickTakes;
     await answered;
   } while (answered !== clickTakes);
+}
+
+/** Notes the launch hook's take chain, for {@link launchTakesAnswered}. */
+export function trackLaunchTakes(takes: Promise<void>): void {
+  launchTakes = takes;
+}
+
+/** Resolves once no launch take is in flight, those tracked during the wait included. */
+export async function launchTakesAnswered(): Promise<void> {
+  let answered: Promise<void>;
+  do {
+    answered = launchTakes;
+    await answered;
+  } while (answered !== launchTakes);
+}
+
+/** Resolves once nothing from outside is still being taken. Launch takes last: each ends
+ *  by waiting for the click takes, but not the other way round. A launch take starts its
+ *  landings without waiting for them, so a landing may wait here for that very take. */
+export async function outsideTakesAnswered(): Promise<void> {
+  await clickTakesAnswered();
+  await launchTakesAnswered();
 }

@@ -22,7 +22,7 @@ import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import { announceApp } from "@/lib/app-announce";
 import type { LaunchRequest, LinkedPath, LinkRequest } from "@/lib/git/api";
 import { branchesOptions } from "@/lib/git/queries";
-import type { RepoOrigin } from "@/lib/git/types";
+import type { RemoteLens, RepoOrigin } from "@/lib/git/types";
 import type { UserWorktree } from "@/lib/git/worktree";
 import { LEAVE_PROMPT_ATTR } from "@/lib/hotkeys/open-modal";
 import { __resetRepoTabsForTests } from "@/lib/repo-tabs/store";
@@ -184,6 +184,8 @@ let kinds: Map<string, LinkedPath>;
 let outcome: unknown;
 /** What a command throws, and what it waits for first. */
 let failures: Map<string, unknown>;
+/** What a remote is once the user pointed it elsewhere; null fails its read. */
+let repointed: Map<RemoteLens, RepoOrigin | null>;
 /** A failing checkout moves to the branch first, as under a failing `post-checkout` hook. */
 let landsAnyway: boolean;
 let gates: Map<string, Promise<void>>;
@@ -266,12 +268,18 @@ async function answer(cmd: string, args: Record<string, unknown> = {}) {
       return launch;
     case "validate_repo":
       return { root: at, name: at.split("/").pop() };
-    case "repo_origin_path":
+    case "repo_origin_path": {
+      const now = repointed.get(
+        args.remote === "upstream" ? "upstream" : "origin",
+      );
+      if (now === null) throw refusal("fatal: No such remote");
+      if (now !== undefined) return now;
       return origin(
         at === FORK && args.remote !== "upstream"
           ? "me/widgets"
           : "acme/widgets",
       );
+    }
     case "git_repo_identity":
       return `${at}/.git`;
     case "git_worktree_list_user":
@@ -425,6 +433,7 @@ beforeEach(async () => {
   vi.spyOn(document, "hasFocus").mockReturnValue(true);
   gates = new Map();
   failures = new Map();
+  repointed = new Map();
   landsAnyway = false;
   calls = [];
   slot = null;
@@ -607,6 +616,60 @@ describe("the question", () => {
     await found();
     expect(question()).toHaveAccessibleName("Switch to feat/new?");
     expect(said(info)).toEqual([]);
+  });
+});
+
+describe("while a newer request is still being taken", () => {
+  /** An older link whose status is read, and then a newer one on its way in. */
+  async function reading() {
+    await mount();
+    const read = hold("git_status");
+    await pressed();
+    expect(ran("git_status")).toHaveLength(1);
+    const taken = hold("take_launch_request");
+    return { read, taken };
+  }
+
+  it("isn't asked, and the newer link's is, with no refusal", async () => {
+    const { read, taken } = await reading();
+    await pressed(link({ branch: "feat/b" }));
+    await read();
+    expect(question()).toBeNull();
+    await taken();
+    await waitFor(() => expect(question()).toHaveFocus());
+    expect(question()).toHaveAccessibleName("Switch to feat/b?");
+    expect(useLinkQuestion.getState().asked).toBe(1);
+    expect(said(info)).toEqual([]);
+  });
+
+  it("is asked once that take brought nothing", async () => {
+    const { read, taken } = await reading();
+    act(() => h.emit?.());
+    await read();
+    expect(question()).toBeNull();
+    await taken();
+    await waitFor(() => expect(question()).toHaveFocus());
+    expect(question()).toHaveAccessibleName(TITLE);
+  });
+
+  it("is asked once that one was refused, which is said", async () => {
+    const { read, taken } = await reading();
+    await pressed({ kind: "linkRefused", reason: "unsupported" });
+    await read();
+    await taken();
+    await waitFor(() => expect(question()).toHaveFocus());
+    expect(question()).toHaveAccessibleName(TITLE);
+    expect(said(info)).toHaveLength(1);
+  });
+
+  it("isn't asked over a dialog that opened meanwhile", async () => {
+    const { read, taken } = await reading();
+    act(() => h.emit?.());
+    await read();
+    openDialog();
+    await taken();
+    expect(question()).toBeNull();
+    expect(said(info)).toEqual([DIALOG_REFUSAL]);
   });
 });
 
@@ -1044,6 +1107,253 @@ describe("Switch", () => {
       expect(button("Switch")).toBeEnabled();
     },
   );
+});
+
+describe("the remote is asked about once more", () => {
+  const SIDES: [RemoteLens, string][] = [
+    ["origin", WIDGETS],
+    ["upstream", FORK],
+  ];
+  const text = (side: RemoteLens) =>
+    `Couldn't confirm that the ${side} remote is still acme/widgets, so nothing was checked out. Check the remote's address, then try again.`;
+  const elsewhere = origin("evil/widgets");
+  const NOT_IT: [string, RepoOrigin | null][] = [
+    ["another repository", elsewhere],
+    ["unreadable", null],
+  ];
+  /** The reads that go past the backend's cache. */
+  const fresh = () =>
+    ran("repo_origin_path")
+      .map(([, args]) => args)
+      .filter((args) => "fresh" in args);
+  const inFork = () => {
+    settings.recentRepos = [
+      row(FORK, { owner: "me", isFork: true, forkParent: "acme/widgets" }),
+    ];
+    client.setQueryData(settingsKeys.settings, structuredClone(settings));
+  };
+  /** Up to the question, for a branch only the remote has. */
+  async function askedFor(side: RemoteLens, isKnown: boolean) {
+    if (side === "upstream") inFork();
+    local = ["main"];
+    if (isKnown) known.push(`${side}/feat/a`);
+    else onRemote = [`${side}/feat/a`];
+    await asked();
+    expect(useLinkQuestion.getState().question?.side).toBe(side);
+    expect(fresh()).toEqual([]);
+  }
+  /** The same, up to the app's question about changes. */
+  async function askedAboutChangesFor(side: RemoteLens) {
+    entries = [{ path: "new.txt" }];
+    await askedFor(side, true);
+    await press("Switch");
+    await waitFor(() => expect(changes()).toContainElement(focused()));
+    expect(fresh()).toEqual([]);
+  }
+
+  describe.each(SIDES)("%s", (side, repoPath) => {
+    const read = { repoPath, remote: side, fresh: true };
+
+    it("before the fetch and before the checkout", async () => {
+      await askedFor(side, false);
+      await press("Switch");
+      await gone(question);
+      expect(
+        calls
+          .filter(([cmd, args]) => WRITES.includes(cmd) || "fresh" in args)
+          .map(([cmd]) => cmd),
+      ).toEqual([
+        "repo_origin_path",
+        "git_fetch_remote",
+        "repo_origin_path",
+        "git_checkout_remote_branch",
+      ]);
+      expect(fresh()).toEqual([read, read]);
+    });
+
+    it.each(NOT_IT)("fetches nothing when it is %s", async (_n, now) => {
+      await askedFor(side, false);
+      repointed.set(side, now);
+      await press("Switch");
+      expect(wrote()).toEqual([]);
+      expect(statusLine()).toHaveTextContent(text(side));
+      expectOpen(question);
+      // The next press starts over.
+      repointed.clear();
+      await press("Switch");
+      await gone(question);
+      expect(head.name).toBe("feat/a");
+    });
+
+    it.each(NOT_IT)(
+      "checks nothing out when it is %s after the fetch",
+      async (_n, now) => {
+        await askedFor(side, false);
+        const fetched = hold("git_fetch_remote");
+        await press("Switch");
+        repointed.set(side, now);
+        await fetched();
+        expect(wrote().map(([cmd]) => cmd)).toEqual(["git_fetch_remote"]);
+        expect(statusLine()).toHaveTextContent(text(side));
+        expectOpen(question);
+      },
+    );
+
+    it.each(NOT_IT)(
+      "checks out no branch it knows when it is %s",
+      async (_n, now) => {
+        await askedFor(side, true);
+        repointed.set(side, now);
+        await press("Switch");
+        expect(wrote()).toEqual([]);
+        expect(statusLine()).toHaveTextContent(text(side));
+      },
+    );
+
+    describe.each([
+      ["Bring changes", "git_checkout_remote_branch"],
+      ["Stash and switch", "git_switch_autostash"],
+    ])("%s", (name, cmd) => {
+      it("goes on when it is the same", async () => {
+        await askedAboutChangesFor(side);
+        await press(name);
+        await gone(changes);
+        expect(fresh()).toEqual([read]);
+        expect(wrote()).toEqual([
+          [
+            cmd,
+            expect.objectContaining({ repoPath, remote: side, name: "feat/a" }),
+          ],
+        ]);
+      });
+
+      it.each(NOT_IT)("does nothing when it is %s", async (_n, now) => {
+        await askedAboutChangesFor(side);
+        repointed.set(side, now);
+        await press(name);
+        await gone(changes);
+        expect(wrote()).toEqual([]);
+        expect(said(error)).toEqual([text(side)]);
+        expect(useLinkQuestion.getState().question).toBeNull();
+      });
+    });
+  });
+
+  it("refuses another host in a repository that was here, whatever its path", async () => {
+    await askedFor("origin", true);
+    repointed.set("origin", {
+      ...origin("acme/widgets"),
+      host: "github-work",
+      authority: "github-work",
+    });
+    await press("Switch");
+    expect(wrote()).toEqual([]);
+    expect(statusLine()).toHaveTextContent(text("origin"));
+  });
+
+  it("not for a branch that is here, whatever its remote is now", async () => {
+    repointed.set("upstream", null);
+    await asked();
+    repointed.set("origin", null);
+    await press("Switch");
+    await gone(question);
+    expect(fresh()).toEqual([]);
+    expect(wrote().map(([cmd]) => cmd)).toEqual(["git_checkout_branch"]);
+  });
+
+  it.each([
+    ["Bring changes", "git_checkout_branch"],
+    ["Stash and switch", "git_switch_autostash"],
+  ])("nor by %s for one", async (name, cmd) => {
+    await askedAboutChanges();
+    repointed.set("origin", null);
+    await press(name);
+    await gone(changes);
+    expect(fresh()).toEqual([]);
+    expect(wrote().map(([c]) => c)).toEqual([cmd]);
+  });
+
+  describe("writes nothing", () => {
+    const LEFT: [string, () => void | Promise<void>, string[]][] = [
+      ["was closed", () => pressNow("Stay on main"), []],
+      ["lost its repository", () => show(ALPHA), [NOTHING_IN_WIDGETS]],
+    ];
+    it.each(
+      LEFT.flatMap(([what, leave, says]) =>
+        [false, true].map(
+          (isKnown) =>
+            [
+              isKnown ? "checkout" : "fetch",
+              what,
+              isKnown,
+              leave,
+              says,
+            ] as const,
+        ),
+      ),
+    )(
+      "when the question ahead of the %s %s during the read",
+      async (_n, _what, isKnown, leave, says) => {
+        await askedFor("origin", isKnown);
+        const read = hold("repo_origin_path");
+        await press("Switch");
+        expect(fresh()).toHaveLength(1);
+        await leave();
+        await read();
+        await gone(question);
+        expect(wrote()).toEqual([]);
+        expect(said(info)).toEqual(says);
+        expect(said(error)).toEqual([]);
+      },
+    );
+
+    it.each([
+      ["Bring changes", null],
+      ["Bring changes", elsewhere],
+      ["Stash and switch", null],
+      ["Stash and switch", elsewhere],
+    ])("when %s lost its repository during the read", async (name, now) => {
+      await askedAboutChangesFor("origin");
+      const read = hold("repo_origin_path");
+      if (now !== null) repointed.set("origin", now);
+      await press(name);
+      show(ALPHA);
+      await read();
+      expect(wrote()).toEqual([]);
+      expect(said(info)).toEqual([NOTHING_IN_WIDGETS]);
+      expect(said(error)).toEqual([]);
+    });
+
+    it("when a commit is being amended by then", async () => {
+      await askedFor("origin", true);
+      const read = hold("repo_origin_path");
+      await press("Switch");
+      act(() => useUiStore.setState({ amendingHash: OID }));
+      await read();
+      expect(wrote()).toEqual([]);
+      expect(said(info)).toHaveLength(1);
+      expectOpen(question);
+    });
+
+    it.each(["Bring changes", "Stash and switch"])(
+      "when a worktree is being promoted by then, and asks again: %s",
+      async (name) => {
+        await askedAboutChangesFor("origin");
+        const read = hold("repo_origin_path");
+        await press(name);
+        h.promoting = true;
+        await read();
+        expect(wrote()).toEqual([]);
+        expect(said(info)).toHaveLength(1);
+        await waitFor(() => expect(changes()).not.toBeNull());
+        h.promoting = false;
+        await waitFor(() => expect(changes()).toContainElement(focused()));
+        await press(name);
+        await gone(changes);
+        expect(wrote()).toHaveLength(1);
+      },
+    );
+  });
 });
 
 describe("closed before it is done", () => {
@@ -1519,6 +1829,12 @@ describe("a second link", () => {
       useLinkQuestion.getState().ask({
         repoPath: ALPHA,
         repository: "acme/alpha",
+        identity: {
+          provider: "github",
+          host: "github.com",
+          authority: "github.com",
+          repoFullName: "acme/alpha",
+        },
         branch: "feat/a",
         side: "origin",
         filepath: null,

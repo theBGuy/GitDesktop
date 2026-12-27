@@ -1162,6 +1162,78 @@ describe("a repository not found here", () => {
   });
 });
 
+describe("a repository not found here, while a newer request is still being taken", () => {
+  const NEWER = link({
+    name: "gadgets",
+    url: "https://github.com/acme/gadgets",
+  });
+  /** An older link whose lookup ends without a clone, and then a newer one on its way in. */
+  async function looking() {
+    settings.recentRepos = [row(WIDGETS), row(SECOND, { repoName: "gadgets" })];
+    remotes[WIDGETS] = { origin: origin("other/widgets") };
+    remotes[SECOND] = { origin: origin("acme/gadgets") };
+    await mount();
+    const read = hold(`repo_origin_path ${WIDGETS}`);
+    await pressed();
+    expect(commands).toContain("repo_origin_path");
+    const taken = hold("take_launch_request");
+    return { read, taken };
+  }
+  const offered = () => onClone.mock.calls.map(([{ source }]) => source);
+
+  it.each([null, 12])(
+    "opens no dialog, and the newer link lands: pull request %s",
+    async (pr) => {
+      const { read, taken } = await looking();
+      await pressed({ ...NEWER, pr });
+      await read();
+      expect(onClone).not.toHaveBeenCalled();
+      await taken();
+      expect(st().repoPath).toBe(SECOND);
+      expect(onClone).not.toHaveBeenCalled();
+      expect(shown()).toEqual([]);
+    },
+  );
+
+  it("opens the newer one's alone when neither is here", async () => {
+    const { read, taken } = await looking();
+    const url = "https://github.com/acme/nowhere";
+    await pressed(link({ name: "nowhere", url }));
+    await read();
+    await taken();
+    expect(offered()).toEqual([url]);
+    expect(shown()).toEqual([]);
+  });
+
+  it("opens it once that take brought nothing", async () => {
+    const { read, taken } = await looking();
+    act(() => h.emit?.());
+    await read();
+    expect(onClone).not.toHaveBeenCalled();
+    await taken();
+    expect(offered()).toEqual([link().url]);
+  });
+
+  it("opens it once that one was refused, which is said", async () => {
+    const { read, taken } = await looking();
+    await pressed({ kind: "linkRefused", reason: "unsupported" });
+    await read();
+    await taken();
+    expect(offered()).toEqual([link().url]);
+    expect(shown()).toHaveLength(1);
+  });
+
+  it("opens none over a dialog that came meanwhile", async () => {
+    const { read, taken } = await looking();
+    act(() => h.emit?.());
+    await read();
+    openDialog();
+    await taken();
+    expect(onClone).not.toHaveBeenCalled();
+    expect(shown()).toEqual([DIALOG_REFUSAL]);
+  });
+});
+
 describe("the lookup's time", () => {
   /** Lands a link directly, on a clock the case moves. */
   function start(request: LinkRequest, stillCurrent = () => true) {

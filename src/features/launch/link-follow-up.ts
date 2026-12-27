@@ -8,7 +8,14 @@ import {
 } from "@/lib/git/api";
 import { repoStatusOptions } from "@/lib/git/queries";
 import type { BranchHead, RemoteLens } from "@/lib/git/types";
+import {
+  type LocalRepoTarget,
+  type RemoteIdentity,
+  urlAuthority,
+} from "@/lib/local-landing/match";
+import { clonedOrigin } from "@/lib/local-landing/resolve";
 import { toastErrorFrom } from "@/lib/origin-toast";
+import { outsideTakesAnswered } from "@/lib/outside-order";
 import { landedIn } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 import {
@@ -20,6 +27,21 @@ import {
   takeTurn,
 } from "./link-notices";
 import { checkedOut, linkBlock, useLinkQuestion } from "./link-question";
+
+/** The repository a link names, as finding, proving and asking about it read one. */
+export const repositoryOf = ({
+  host,
+  owner,
+  name,
+  url,
+}: LinkRequest): LocalRepoTarget => ({
+  provider: "github",
+  host,
+  authority: urlAuthority(url),
+  repoOwner: owner,
+  repoName: name,
+  repoFullName: `${owner}/${name}`,
+});
 
 /**
  * Does what a link still asks for once its repository is on screen: its branch is asked
@@ -45,13 +67,14 @@ export async function continueLink({
   /** The store's `interactionEpoch` as the landing applied. */
   epoch: number;
   place: RepoOpenPlace;
-  /** Waits until the dialog the landing came from is gone; absent for one from outside. */
+  /** Waits until the dialog of the clone made for the link is gone; absent for a landing in
+   *  a repository that was here. */
   dialogClosed?: () => Promise<void>;
   /** The landing's turn (`takeTurn`), which its notices ask; absent after a clone, whose
    *  end is the newest event there. */
   isNewest?: () => boolean;
 }): Promise<void> {
-  const { branch, filepath, owner, name } = link;
+  const { branch, filepath } = link;
   // The place is asked first: with a newer link on its way, a question asked now would
   // refuse that one.
   const isStanding = () =>
@@ -72,18 +95,29 @@ export async function continueLink({
     }
     if (!isStanding()) return;
     if (head !== null && (head.detached || head.name !== branch)) {
+      const repository = repositoryOf(link);
+      let identity: RemoteIdentity = repository;
       if (dialogClosed) {
         // Still on screen, that dialog would refuse the question; fading out, it would
         // take the question's focus when it hands its own back.
-        await dialogClosed();
+        [identity] = await Promise.all([
+          clonedOrigin(repository, repoPath),
+          dialogClosed(),
+        ]);
         if (!isStanding()) return;
       }
+      // A newer request can still be on its way in, and the question would refuse it. A
+      // click that waits for the same take claims its place ahead of this by the order of
+      // microtasks alone, which "a click that came during the wait lands" holds.
+      await outsideTakesAnswered();
+      if (!isStanding()) return;
       const block = linkBlock({ ignoreLeavePrompt: true });
       const isAsked =
         block === null &&
         useLinkQuestion.getState().ask({
           repoPath,
-          repository: `${owner}/${name}`,
+          repository: repository.repoFullName,
+          identity,
           branch,
           side,
           filepath,

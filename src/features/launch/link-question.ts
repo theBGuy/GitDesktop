@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import type { BranchHead, RemoteLens } from "@/lib/git/types";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
+import type { RemoteIdentity } from "@/lib/local-landing/match";
 import { landedIn, notifyRepoChanged } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
 
@@ -10,6 +11,9 @@ export interface LinkQuestion {
   /** The link's repository, `<owner>/<name>`, which is what a missing branch is fetched
    *  from. */
   repository: string;
+  /** What `side` has to answer still before a fetch or a checkout from it: it can be
+   *  pointed at another repository while the question is open. */
+  identity: RemoteIdentity;
   branch: string;
   /** The remote that repository is here. */
   side: RemoteLens;

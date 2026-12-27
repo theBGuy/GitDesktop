@@ -14,15 +14,15 @@ import {
   type LocalMatch,
   type LocalRepoTarget,
   openableMatches,
-  urlAuthority,
 } from "@/lib/local-landing/match";
 import { resolveLocalLanding } from "@/lib/local-landing/resolve";
+import { outsideTakesAnswered } from "@/lib/outside-order";
 import { applyRepoLens, upstreamLensGap } from "@/lib/repo-lens/queries";
 import type { DepartureCell } from "@/lib/repo-tabs/store";
 import { loadSettings, type RecentRepo } from "@/lib/settings/api";
 import { useUiStore } from "@/lib/stores/ui";
 import { leaveTextField } from "./link-focus";
-import { continueLink } from "./link-follow-up";
+import { continueLink, repositoryOf } from "./link-follow-up";
 import {
   showLinkBlock,
   showLinkUpstreamUnread,
@@ -205,14 +205,7 @@ export async function landLink(
     return true;
   };
 
-  const repository: LocalRepoTarget = {
-    provider: "github",
-    host: link.host,
-    authority: urlAuthority(link.url),
-    repoOwner: link.owner,
-    repoName: link.name,
-    repoFullName: `${link.owner}/${link.name}`,
-  };
+  const repository = repositoryOf(link);
   const { pr } = link;
   // Read here, not from a render: the app counts as ready even when its own read failed.
   const recents = await withDeadline<RecentRepo[]>(
@@ -254,7 +247,11 @@ export async function landLink(
     // The Clone dialog would offer a repository the user already reaches.
     if (pr !== null && proof.match?.side === "upstream") {
       if (isNewest()) showLinkUpstreamUnread(repository.repoFullName, pr);
-    } else onClone({ source: link.url, parentDir: null, link });
+      return;
+    }
+    // A newer request can still be on its way in, and the dialog would refuse it.
+    await outsideTakesAnswered();
+    if (!isOver()) onClone({ source: link.url, parentDir: null, link });
     return;
   }
 

@@ -27,6 +27,12 @@ export interface LocalRepoTarget {
   repoFullName: string;
 }
 
+/** The part of a target that a remote's address answers. */
+export type RemoteIdentity = Pick<
+  LocalRepoTarget,
+  "provider" | "host" | "authority" | "repoFullName"
+>;
+
 /** What a surface knows about one issue or pull request, enough to find, prove
  *  and land a local clone of its repository. */
 export interface LocalLandingTarget extends LocalRepoTarget {

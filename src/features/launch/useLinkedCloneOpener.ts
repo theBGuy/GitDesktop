@@ -36,8 +36,13 @@ export function useLinkedCloneOpener() {
     async (info: RepoInfo, stillCurrent?: () => boolean): Promise<boolean> => {
       if (stillCurrent === undefined) return openRecorded(info);
       const { root, name } = info;
-      // The dialog hands focus back as it closes, maybe to a text field.
-      const leaveFieldBehind = () => void dialogClosed().then(leaveTextField);
+      // For every switch made here. Once closed, the dialog handed focus back, maybe to a
+      // text field, and its close can be reported only some keys later. While it is on
+      // screen focus belongs to it, and moves off once it closed.
+      const leaveFieldBehind = () => {
+        if (ownDialog() === null) leaveTextField();
+        void dialogClosed().then(leaveTextField);
+      };
       const mayApply = whileStanding(
         place,
         (epochAtRequest) =>
@@ -65,9 +70,9 @@ export function useLinkedCloneOpener() {
           {
             stillValid,
             onApplied: () => {
+              leaveFieldBehind();
               if (!isPromised) return;
               announceApp(`Opened ${name}.`);
-              leaveFieldBehind();
               void continueLink({
                 queryClient,
                 link,
@@ -81,14 +86,17 @@ export function useLinkedCloneOpener() {
           },
         );
       }
-      if (ownDialog() === null || !stillCurrent())
-        return openRecorded(info, stillCurrent, { stillValid });
+      const openPlain = () =>
+        openRecorded(info, stillCurrent, {
+          stillValid,
+          onApplied: leaveFieldBehind,
+        });
+      if (ownDialog() === null || !stillCurrent()) return openPlain();
       const departure = captureDeparture(useUiStore.getState().repoPath);
       // Best effort: a settings failure must never keep the clone from opening.
       await addRecent({ path: root, name }).catch(() => undefined);
       if (!stillCurrent()) return false;
-      if (ownDialog() === null)
-        return openRecorded(info, stillCurrent, { stillValid });
+      if (ownDialog() === null) return openPlain();
       // One navigation: opened first and selected after, the view would show the
       // repository's remembered place in between.
       openLinkedPr({

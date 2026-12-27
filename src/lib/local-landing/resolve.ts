@@ -23,6 +23,7 @@ import {
   type LocalMatchSide,
   type LocalRepoTarget,
   type LocalResolveTarget,
+  type RemoteIdentity,
 } from "./match";
 
 export { LOCAL_LANDING_BUDGET_MS } from "./deadline";
@@ -101,12 +102,81 @@ async function resolveTarget(
   return info ? { path: info.root, name: info.name } : null;
 }
 
-/** Whether `repoPath`'s origin is the target's repository on the target's
- *  instance and integration. Every axis must match: the key's host is a stored
- *  value a re-pointed remote leaves stale, two ports are two instances, and host
- *  plus authority both count so a drift between them opens the browser, never a
- *  wrong repo. `provider` is the live verdict `providerAgrees` can't see. Every
- *  unknown (slow or failed read, empty field, null authority) answers false. */
+/** Whether what was read of a remote names the target's repository on the target's
+ *  instance. Every axis must match: the key's host is a stored value a re-pointed
+ *  remote leaves stale, two ports are two instances, and host plus authority both
+ *  count so a drift between them opens the browser, never a wrong repo. Every
+ *  unknown (no read, empty field, null authority) answers false. */
+function namesTarget(
+  { host, authority, repoFullName }: RemoteIdentity,
+  remote: RepoOrigin | null,
+): boolean {
+  if (
+    remote === null ||
+    authority === null ||
+    remote.host === "" ||
+    remote.authority === "" ||
+    remote.path === ""
+  ) {
+    return false;
+  }
+  return (
+    remote.path.toLowerCase() === repoFullName.toLowerCase() &&
+    remote.host.toLowerCase() === host.toLowerCase() &&
+    remote.authority.toLowerCase() === authority
+  );
+}
+
+/** {@link namesTarget} for an origin, whose `provider` counts too: it is the live
+ *  verdict `providerAgrees` can't see. */
+const originNames = (
+  target: RemoteIdentity,
+  origin: RepoOrigin | null,
+): boolean =>
+  namesTarget(target, origin) && origin?.provider === target.provider;
+
+/** Whether `side` of the checkout at `repoPath` is still the target's repository,
+ *  asked of git itself: right before a fetch or a checkout from it, a remembered
+ *  address could be the one it had before. Whatever goes wrong answers false. */
+export async function remoteStillNames(
+  target: RemoteIdentity,
+  repoPath: string,
+  side: LocalMatchSide,
+): Promise<boolean> {
+  const names = side === "origin" ? originNames : namesTarget;
+  try {
+    return names(target, await repoOriginPath(repoPath, side, { fresh: true }));
+  } catch {
+    return false;
+  }
+}
+
+/** What {@link remoteStillNames} compares with in a clone made for `target`: what its
+ *  origin answers now. That one is the target's repository by construction, though Git's
+ *  `insteadOf` can give its address another host. The target itself when that read fails or
+ *  lacks a part. */
+export async function clonedOrigin(
+  target: RemoteIdentity,
+  repoPath: string,
+): Promise<RemoteIdentity> {
+  try {
+    const origin = await repoOriginPath(repoPath, "origin", { fresh: true });
+    const provider = asForgeProvider(origin.provider);
+    const authority = origin.authority.toLowerCase();
+    if (!provider || !origin.host || !authority || !origin.path) return target;
+    return {
+      provider,
+      host: origin.host,
+      authority,
+      repoFullName: origin.path,
+    };
+  } catch {
+    return target;
+  }
+}
+
+/** Whether `repoPath`'s origin is the target's repository, by {@link originNames}.
+ *  A slow or failed read answers false. */
 async function originMatches(
   target: LocalRepoTarget,
   repoPath: string,
@@ -117,23 +187,7 @@ async function originMatches(
     deadline,
     null,
   );
-  const authority = target.authority;
-  if (
-    origin === null ||
-    authority === null ||
-    origin.host === "" ||
-    origin.authority === "" ||
-    origin.path === "" ||
-    origin.provider === ""
-  ) {
-    return false;
-  }
-  return (
-    origin.path.toLowerCase() === target.repoFullName.toLowerCase() &&
-    origin.host.toLowerCase() === target.host.toLowerCase() &&
-    origin.authority.toLowerCase() === authority &&
-    origin.provider === target.provider
-  );
+  return originNames(target, origin);
 }
 
 /** {@link originMatches} for a checkout the open made itself (a review clone):
@@ -170,25 +224,13 @@ async function upstreamMatches(
       null,
     ),
   ]);
-  if (
-    origin === null ||
-    upstream === null ||
-    origin.host === "" ||
-    origin.authority === "" ||
-    upstream.host === "" ||
-    upstream.authority === "" ||
-    upstream.path === ""
-  ) {
+  if (origin === null || origin.host === "" || origin.authority === "")
     return null;
-  }
-  const host = target.host.toLowerCase();
   const proved =
     origin.provider === "github" &&
-    origin.host.toLowerCase() === host &&
+    origin.host.toLowerCase() === target.host.toLowerCase() &&
     origin.authority.toLowerCase() === authority &&
-    upstream.path.toLowerCase() === target.repoFullName.toLowerCase() &&
-    upstream.host.toLowerCase() === host &&
-    upstream.authority.toLowerCase() === authority;
+    namesTarget(target, upstream);
   return proved ? origin.path : null;
 }
 

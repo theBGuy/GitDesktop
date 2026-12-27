@@ -24,7 +24,7 @@ import {
 } from "@/features/welcome/CloneRepoDialog";
 import { announceApp } from "@/lib/app-announce";
 import type { LinkRequest } from "@/lib/git/api";
-import type { ForgeRepo } from "@/lib/git/types";
+import type { ForgeRepo, RepoOrigin } from "@/lib/git/types";
 import { lensKey } from "@/lib/repo-lens/queries";
 import { __resetRepoTabsForTests } from "@/lib/repo-tabs/store";
 import {
@@ -121,12 +121,29 @@ const link = (over: Partial<LinkRequest> = {}): LinkRequest => ({
 });
 const PR = link({ pr: 214 });
 const BRANCH = link({ branch: "feat/a" });
+const GITHUB: RepoOrigin = {
+  host: "github.com",
+  authority: "github.com",
+  path: "acme/widgets",
+  provider: "github",
+};
+/** What a rule for a second account makes of it (`url.<base>.insteadOf`). */
+const REWRITTEN: RepoOrigin = {
+  ...GITHUB,
+  host: "github-work",
+  authority: "github-work",
+};
 const BRANCH_AND_FILE = link({ branch: "feat/a", filepath: FILE });
 
 let client: QueryClient;
 let slot: unknown;
 let settings: AppSettings;
 let failing: Set<string>;
+/** What the clone's origin answers; null fails the read. */
+let remote: RepoOrigin | null;
+/** The branches known here from it; a fetch brings `feat/a`. */
+let known: string[];
+let entries: unknown[];
 let calls: [string, Record<string, unknown>][];
 let info: ReturnType<typeof vi.spyOn>;
 let success: ReturnType<typeof vi.spyOn>;
@@ -229,8 +246,22 @@ async function answer(cmd: string, args: Record<string, unknown> = {}) {
     case "git_status":
       return {
         branch: { name: "main", detached: false, oid: "abcdef0123" },
-        entries: [],
+        entries,
       };
+    case "repo_origin_path":
+      if (remote === null) throw { kind: "git", message: "no", stderr: "no" };
+      return remote;
+    case "git_branches":
+      return [{ name: "main" }];
+    case "git_worktree_list_user":
+      return [];
+    case "git_remote_branches":
+      return known.map((name) => ({ remote: "origin", name }));
+    case "git_fetch_remote":
+      known = [...known, "feat/a"];
+      return undefined;
+    case "git_checkout_remote_branch":
+      return undefined;
     case "link_file":
       return "file";
     default:
@@ -408,6 +439,9 @@ beforeEach(async () => {
   h.gates.clear();
   h.repos = [];
   failing = new Set();
+  remote = GITHUB;
+  known = ["main"];
+  entries = [];
   calls = [];
   slot = null;
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -1183,6 +1217,7 @@ describe("a switch that applies only after the dialog closed", () => {
 describe.each([
   ["a pull request", PR],
   ["a branch and a file", BRANCH_AND_FILE],
+  ["nothing more", link()],
 ])("after the user closed the clone's own dialog: %s", (_n, request) => {
   const closeDialog = async () => {
     await userEvent.keyboard("{Escape}");
@@ -1231,6 +1266,29 @@ describe.each([
       expect(said(success), "once").toEqual(["Cloned widgets."]);
     });
 
+    it("takes the focus off a text field", async () => {
+      const apply = await closed();
+      const field = screen.getByRole("textbox", { name: "behind" });
+      await userEvent.type(field, "Fix the ");
+      await apply();
+      expect(st().repoPath).toBe(CLONED);
+      expect(document.body).toHaveFocus();
+      await userEvent.keyboard("parser");
+      expect(field).toHaveValue("Fix the ");
+    });
+
+    it("leaves it there when the message's Open opens the clone", async () => {
+      const apply = await closed();
+      act(() => void claimRepoOpen());
+      await apply();
+      const field = screen.getByRole("textbox", { name: "behind" });
+      field.focus();
+      Reflect.deleteProperty(document, "startViewTransition");
+      await pressOpen();
+      await expectPlainOpen();
+      expect(field).toHaveFocus();
+    });
+
     it("opens the clone alone, without a word, when nothing came", async () => {
       const apply = await closed();
       await apply();
@@ -1238,6 +1296,102 @@ describe.each([
       expect(said(success)).toEqual([]);
     });
   });
+});
+
+it("leaves focus to the clone's own dialog while that is on screen", async () => {
+  await asked(link());
+  vi.advanceTimersByTime(EARLY);
+  const fade = holdFade();
+  holdCloseLimit();
+  address().focus();
+  await userEvent.keyboard("{Enter}");
+  await flush();
+  expect(st().repoPath).toBe(CLONED);
+  expect(address(), "fading out").toHaveFocus();
+  await fade();
+  await closed();
+  await waitFor(() => expect(document.body).toHaveFocus());
+});
+
+describe("Switch after the clone", () => {
+  const WRITES = [
+    "git_fetch_remote",
+    "git_checkout_remote_branch",
+    "git_switch_autostash",
+  ];
+  const wrote = () => ran(...WRITES).map(([cmd]) => cmd);
+  const REFUSED =
+    "Couldn't confirm that the origin remote is still acme/widgets, so nothing was checked out. Check the remote's address, then try again.";
+  /** Up to the question, which has read what origin answers. */
+  async function questioned() {
+    await asked(BRANCH);
+    await pressClone();
+    await waitFor(() => expect(question()).toHaveFocus());
+    expect(ran("repo_origin_path").map(([, args]) => args)).toEqual([
+      { repoPath: CLONED, remote: "origin", fresh: true },
+    ]);
+  }
+  const press = async (name: string) => {
+    vi.advanceTimersByTime(EARLY);
+    await userEvent.click(screen.getByRole("button", { name }));
+    await flush();
+  };
+  const refusal = () =>
+    within(question() as HTMLElement).getByRole("status").textContent;
+
+  it.each([
+    ["with a fetch", ["main"], WRITES.slice(0, 2)],
+    ["without one", ["main", "feat/a"], WRITES.slice(1, 2)],
+  ])(
+    "goes on though the address was rewritten to another host, %s",
+    async (_n, names, writes) => {
+      remote = REWRITTEN;
+      known = names;
+      await questioned();
+      await press("Switch");
+      await waitFor(() => expect(question()).toBeNull());
+      expect(wrote()).toEqual(writes);
+    },
+  );
+
+  it("brings changes along there too", async () => {
+    remote = REWRITTEN;
+    known = ["main", "feat/a"];
+    entries = [{ path: "new.txt" }];
+    await questioned();
+    await press("Switch");
+    await screen.findByRole("button", { name: "Bring changes" });
+    await press("Bring changes");
+    expect(wrote()).toEqual(["git_checkout_remote_branch"]);
+    expect(said(error)).toEqual([]);
+  });
+
+  it.each<[string, RepoOrigin | null]>([
+    ["another repository", { ...REWRITTEN, path: "evil/widgets" }],
+    ["the link's own address", GITHUB],
+    ["unreadable", null],
+  ])("refuses once that is %s", async (_n, now) => {
+    remote = REWRITTEN;
+    await questioned();
+    remote = now;
+    await press("Switch");
+    expect(wrote()).toEqual([]);
+    expect(refusal()).toBe(REFUSED);
+  });
+
+  it.each<[string, RepoOrigin, string[]]>([
+    ["the link's address passes", GITHUB, WRITES.slice(0, 2)],
+    ["another host doesn't", REWRITTEN, []],
+  ])(
+    "compares with the link when the first read failed: %s",
+    async (_n, now, writes) => {
+      remote = null;
+      await questioned();
+      remote = now;
+      await press("Switch");
+      expect(wrote()).toEqual(writes);
+    },
+  );
 });
 
 describe("the branch question after the clone", () => {
@@ -1271,6 +1425,36 @@ describe("the branch question after the clone", () => {
     expect(question()).toBeNull();
     await read();
     await inFront();
+  });
+
+  it("isn't asked once the user went elsewhere while origin was read", async () => {
+    const finish = await cloning(BRANCH);
+    const read = hold("repo_origin_path");
+    await finish();
+    await closed();
+    expect(ran("repo_origin_path")).toHaveLength(1);
+    act(() => st().setRepoTab("history"));
+    await read();
+    expect(question()).toBeNull();
+    expect(said(info)).toEqual([]);
+  });
+
+  it("gives way to a newer link that is still being taken", async () => {
+    const finish = await cloning(BRANCH);
+    const read = hold("git_status");
+    await finish();
+    await closed();
+    const taken = hold("take_launch_request");
+    const url = "https://github.com/acme/other";
+    slot = { askedAt: Date.now(), request: link({ name: "other", url }) };
+    act(() => h.emit?.());
+    await read();
+    expect(question()).toBeNull();
+    await taken();
+    await waitFor(() => expect(dialog()).not.toBeNull());
+    expect(address()).toHaveValue(url);
+    expect(question()).toBeNull();
+    expect(said(info)).toEqual([]);
   });
 
   it("comes though that dialog never reports its end", async () => {

@@ -182,6 +182,9 @@ pub struct RepoOrigin {
 /// origin at all): the caller reads an absent axis as UNPROVEN, never as a
 /// mismatch, so a hostless origin proves nothing rather than matching everything.
 ///
+/// `fresh` asks git for that remote's URL again instead of the TTL cache, for a proof right
+/// before a write.
+///
 /// `remote` (a lens: `origin` by default, or `upstream`; anything else refuses
 /// before any spawn) picks whose URL feeds `host`/`path`/`authority`, while
 /// `provider` stays the origin-derived landing verdict. The origin read folds
@@ -196,11 +199,21 @@ pub struct RepoOrigin {
 /// listing. All are local and sit inside the caller's existing open-time
 /// deadline.
 #[tauri::command]
-pub async fn repo_origin_path(repo_path: String, remote: Option<String>) -> AppResult<RepoOrigin> {
+pub async fn repo_origin_path(
+    repo_path: String,
+    remote: Option<String>,
+    fresh: Option<bool>,
+) -> AppResult<RepoOrigin> {
     let name = crate::github::lens_remote(remote.as_deref())?;
+    let read_url = async || {
+        if fresh == Some(true) {
+            crate::git::remote::fresh_remote_url(&repo_path, name, false).await
+        } else {
+            crate::git::remote::git_remote_url(repo_path.clone(), name.to_string()).await
+        }
+    };
     let url = if name == "origin" {
-        let Ok(url) = crate::git::remote::git_remote_url(repo_path.clone(), name.to_string()).await
-        else {
+        let Ok(url) = read_url().await else {
             return Ok(RepoOrigin::default());
         };
         url
@@ -209,7 +222,7 @@ pub async fn repo_origin_path(repo_path: String, remote: Option<String>) -> AppR
         if !remote_is_listed(listing, name)? {
             return Ok(RepoOrigin::default());
         }
-        let url = crate::git::remote::git_remote_url(repo_path.clone(), name.to_string()).await?;
+        let url = read_url().await?;
         // Empty axes mean the remote is absent; a listed one that names no forge
         // repository (a local folder, `file://`, a relative path) is a failure. The
         // shape check comes first: `remote_host` alone reads `C:/x` as host `c`.
@@ -1650,7 +1663,7 @@ mod origin_path_tests {
         if let Some(url) = remote {
             run(&repo_s, &["remote", "add", "origin", url]).await;
         }
-        repo_origin_path(repo_s, None).await.unwrap()
+        repo_origin_path(repo_s, None, None).await.unwrap()
     }
 
     /// A fresh real repository with the given remotes, kept alive by the returned
@@ -1844,7 +1857,7 @@ mod origin_path_tests {
             .tempdir()
             .expect("create temp dir");
         let path = dir.path().to_string_lossy().into_owned();
-        let unproven = repo_origin_path(path, None).await.unwrap();
+        let unproven = repo_origin_path(path, None, None).await.unwrap();
         assert_eq!(unproven, RepoOrigin::default());
         assert!(
             unproven.host.is_empty()
@@ -1865,13 +1878,59 @@ mod origin_path_tests {
             ],
         )
         .await;
-        let default = repo_origin_path(repo.clone(), None).await.unwrap();
+        let default = repo_origin_path(repo.clone(), None, None).await.unwrap();
         assert_eq!(
             default,
             origin("gitlab.com", "team/app", "gitlab.com", "gitlab")
         );
-        let explicit = repo_origin_path(repo, Some("origin".into())).await.unwrap();
+        let explicit = repo_origin_path(repo, Some("origin".into()), None)
+            .await
+            .unwrap();
         assert_eq!(explicit, default);
+    }
+
+    /// A remote re-pointed outside the app: only the fresh read sees it at once, and what it
+    /// read is what the next plain read gets.
+    #[tokio::test]
+    async fn a_fresh_read_sees_a_url_that_the_cache_doesnt() {
+        for name in ["origin", "upstream"] {
+            let old = "https://gitlab.com/team/app.git";
+            let (_dir, repo) = repo_with(
+                &format!("fresh-{name}"),
+                &[("origin", old), ("upstream", old)],
+            )
+            .await;
+            let read = |fresh| repo_origin_path(repo.clone(), Some(name.into()), fresh);
+            let before = origin("gitlab.com", "team/app", "gitlab.com", "gitlab");
+            assert_eq!(read(None).await.unwrap(), before, "{name}");
+
+            crate::git::runner::run_git(
+                Some(&repo),
+                &[
+                    "remote",
+                    "set-url",
+                    name,
+                    "https://github.com/other/app.git",
+                ],
+                crate::git::runner::TEST_GIT_HANG_GUARD,
+            )
+            .await
+            .expect("git remote set-url");
+            crate::git::remote::cache_stale_remote_url(&repo, name, old);
+            // Its read starts no program before it takes the cached address, so that can't
+            // expire on a slow runner. An upstream one lists the remotes first.
+            if name == "origin" {
+                for plain in [None, Some(false)] {
+                    assert_eq!(read(plain).await.unwrap(), before, "{plain:?}");
+                    crate::git::remote::cache_stale_remote_url(&repo, name, old);
+                }
+            }
+            // The provider is the one origin's address leads to.
+            let provider = if name == "origin" { "github" } else { "gitlab" };
+            let after = origin("github.com", "other/app", "github.com", provider);
+            assert_eq!(read(Some(true)).await.unwrap(), after, "{name}");
+            assert_eq!(read(None).await.unwrap(), after, "{name}");
+        }
     }
 
     /// The upstream read takes its identity axes from the upstream URL and keeps
@@ -1890,7 +1949,7 @@ mod origin_path_tests {
             ],
         )
         .await;
-        let upstream = repo_origin_path(repo, Some("upstream".into()))
+        let upstream = repo_origin_path(repo, Some("upstream".into()), None)
             .await
             .unwrap();
         assert_eq!(
@@ -1913,7 +1972,7 @@ mod origin_path_tests {
             &[("origin", "https://github.com/theBGuy/git-scm.com.git")],
         )
         .await;
-        let absent = repo_origin_path(repo, Some("upstream".into()))
+        let absent = repo_origin_path(repo, Some("upstream".into()), None)
             .await
             .unwrap();
         assert_eq!(absent, RepoOrigin::default());
@@ -1944,7 +2003,7 @@ mod origin_path_tests {
                 ],
             )
             .await;
-            let upstream = repo_origin_path(repo, Some("upstream".into())).await;
+            let upstream = repo_origin_path(repo, Some("upstream".into()), None).await;
             assert!(
                 matches!(upstream, Err(crate::error::AppError::Command(_))),
                 "case {case} ({url}): {upstream:?}",
@@ -1964,10 +2023,10 @@ mod origin_path_tests {
         let plain = dir.path().to_string_lossy().into_owned();
         let missing = dir.path().join("missing").to_string_lossy().into_owned();
         for (case, path) in [("plain", plain), ("missing", missing)] {
-            let upstream = repo_origin_path(path.clone(), Some("upstream".into())).await;
+            let upstream = repo_origin_path(path.clone(), Some("upstream".into()), None).await;
             assert!(upstream.is_err(), "case {case}: {upstream:?}");
             assert_eq!(
-                repo_origin_path(path, None).await.unwrap(),
+                repo_origin_path(path, None, None).await.unwrap(),
                 RepoOrigin::default(),
                 "case {case}: the origin read still folds",
             );
@@ -1984,7 +2043,7 @@ mod origin_path_tests {
             .expect("create temp dir");
         let missing = dir.path().join("missing").to_string_lossy().into_owned();
         for junk in ["junk", "--upload-pack=x", "Upstream", ""] {
-            let refused = repo_origin_path(missing.clone(), Some(junk.into())).await;
+            let refused = repo_origin_path(missing.clone(), Some(junk.into()), None).await;
             assert!(
                 matches!(refused, Err(crate::error::AppError::InvalidArgument(_))),
                 "lens {junk:?}: {refused:?}",

@@ -1716,9 +1716,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
   opened, a button that acts (Switch, Clone, the changes dialog's) takes no
   press in the first 700 ms (`early-press.ts`), and a link that brings another
   repository or pull request on screen moves focus out of a text field
-  (`link-focus.ts`), so typing never goes on in the other one.
+  (`link-focus.ts`), so typing never goes on in the other one. A dialog that a
+  link opens by itself waits for `outsideTakesAnswered` first and then asks
+  everything again, or it would refuse a newer request still being taken.
   `LinkBranchQuestion` copies BranchSwitcher's switch, so a change to its
-  refusals, its hint or its stash strings goes in both. The setting claims the
+  refusals, its hint or its stash strings goes in both; before each fetch or
+  checkout from a remote it also asks git whether that remote is still the one
+  the question came with (`remoteStillNames`). The setting claims the
   link type only on the user's press, never at a start, and turning it off
   removes only what is ours (`github_links.rs`). The Windows uninstallers run
   the app with `--give-back-links` for the same (`src-tauri/windows/`), but

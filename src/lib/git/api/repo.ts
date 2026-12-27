@@ -25,9 +25,18 @@ export const pathIsDir = (path: string) =>
  *  moment a remote is re-pointed. `remote: "upstream"` reads that remote's host,
  *  path and authority (the verdict stays origin's): every axis `""` means the
  *  remote is absent, and any other failure rejects, where the origin read
- *  answers `""` axes for every failure. */
-export const repoOriginPath = (repoPath: string, remote?: RemoteLens) =>
-  invoke<RepoOrigin>("repo_origin_path", { repoPath, remote: remote ?? null });
+ *  answers `""` axes for every failure. `fresh` asks git itself, past the
+ *  backend's few seconds of remembered remotes. */
+export const repoOriginPath = (
+  repoPath: string,
+  remote?: RemoteLens,
+  { fresh = false }: { fresh?: boolean } = {},
+) =>
+  invoke<RepoOrigin>("repo_origin_path", {
+    repoPath,
+    remote: remote ?? null,
+    ...(fresh ? { fresh } : {}),
+  });
 
 /** `originRemote` names the new remote `origin`, whatever the user's Git setting
  *  (`clone.defaultRemoteName`) says. */

@@ -11,6 +11,7 @@ import {
   openTaskRun,
 } from "@/features/activity/open-notification";
 import { useAgentStore } from "@/features/agent/store";
+import { useLinkQuestion } from "@/features/launch/link-question";
 import { useLaunchRequests } from "@/features/launch/useLaunchRequests";
 import { useNotificationClicks } from "@/features/notifications/useNotificationClicks";
 import {
@@ -18,7 +19,7 @@ import {
   reserveRepoOpenOrder,
 } from "@/features/repository/useOpenRepoByPath";
 import { openAutomationResult } from "@/lib/automations/results";
-import type { LaunchRequest } from "@/lib/git/api";
+import type { LaunchRequest, LinkRequest } from "@/lib/git/api";
 import { LEAVE_PROMPT_ATTR } from "@/lib/hotkeys/open-modal";
 import { emitNotification } from "@/lib/notifications/emit";
 import { __resetRepoTabsForTests } from "@/lib/repo-tabs/store";
@@ -1457,7 +1458,7 @@ describe("how a click ends decides whether the command opens", () => {
 });
 
 describe("a link against a notification click", () => {
-  const LINK: LaunchRequest = {
+  const LINK: LinkRequest = {
     kind: "link",
     host: "github.com",
     owner: "acme",
@@ -1587,6 +1588,106 @@ describe("a link against a notification click", () => {
     await refused();
     await flush();
     expect(onClone).toHaveBeenCalledTimes(1);
+  });
+
+  describe("opens no dialog while a newer click is still being taken", () => {
+    /** The link, up to the read that decides about its dialog, and the click's take. */
+    async function deciding(read: string, branch: string | null = null) {
+      await mount();
+      const decided = hold(read);
+      await typed(later(), { ...LINK, branch });
+      const taken = hold("os_notification_take_clicks");
+      return { decided, taken };
+    }
+    const asked = () => useLinkQuestion.getState().question;
+    // Ahead of the store's own reset, whose change would end it with a notice.
+    afterEach(() =>
+      act(() =>
+        useLinkQuestion.setState(useLinkQuestion.getInitialState(), true),
+      ),
+    );
+    beforeEach(() => {
+      h.answers.set(`git_status ${GAMMA}`, () => ({
+        branch: { name: "main", detached: false, oid: "abcdef0123" },
+        entries: [],
+      }));
+    });
+
+    it("the Clone dialog: the click lands", async () => {
+      h.answers.set(ORIGIN, () => null);
+      const { decided, taken } = await deciding(ORIGIN);
+      await clicked(later());
+      await decided();
+      expect(onClone).not.toHaveBeenCalled();
+      await taken();
+      await lands(BETA);
+      expect(onClone).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
+    });
+
+    it("the Clone dialog: it comes once the take brought nothing", async () => {
+      h.answers.set(ORIGIN, () => null);
+      const { decided, taken } = await deciding(ORIGIN);
+      emit("os-notification-click");
+      await decided();
+      expect(onClone).not.toHaveBeenCalled();
+      await taken();
+      expect(onClone).toHaveBeenCalledTimes(1);
+    });
+
+    it("the branch question: the click lands", async () => {
+      const { decided, taken } = await deciding(
+        `git_status ${GAMMA}`,
+        "feat/a",
+      );
+      await lands(GAMMA);
+      await clicked(later());
+      const asks = vi.fn();
+      const stop = useLinkQuestion.subscribe(asks);
+      await decided();
+      await taken();
+      await lands(BETA);
+      stop();
+      expect(asks).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["the Clone dialog", ORIGIN, null],
+      ["the branch question", `git_status ${GAMMA}`, "feat/a"],
+    ])(
+      "%s: a click that came during the wait lands",
+      async (_n, read, branch) => {
+        if (branch === null) h.answers.set(ORIGIN, () => null);
+        await mount();
+        const decided = hold(read);
+        await typed(later(), { ...LINK, branch });
+        const taken = hold("take_launch_request");
+        emit("launch-request");
+        await decided();
+        await clicked(later());
+        const asks = vi.fn();
+        const stop = useLinkQuestion.subscribe(asks);
+        await taken();
+        await lands(BETA);
+        stop();
+        expect(asks).not.toHaveBeenCalled();
+        expect(onClone).not.toHaveBeenCalled();
+        expect(info).not.toHaveBeenCalled();
+      },
+    );
+
+    it("the branch question: it comes once the take brought nothing", async () => {
+      const { decided, taken } = await deciding(
+        `git_status ${GAMMA}`,
+        "feat/a",
+      );
+      emit("os-notification-click");
+      await decided();
+      expect(asked()).toBeNull();
+      await taken();
+      expect(asked()).toMatchObject({ repoPath: GAMMA, branch: "feat/a" });
+    });
   });
 
   it("a refused link shows its line and beats no click", async () => {

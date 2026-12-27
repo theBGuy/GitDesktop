@@ -21,9 +21,11 @@ import {
   clearSpentClick,
   clickTakesAnswered,
   noteOutsideRequest,
+  outsideTakesAnswered,
   overtakenBy,
   type SpentClick,
   setAside,
+  trackLaunchTakes,
 } from "@/lib/outside-order";
 import { captureDeparture } from "@/lib/repo-tabs/store";
 import { useUiStore } from "@/lib/stores/ui";
@@ -93,16 +95,7 @@ function take(announced: boolean) {
     })
     .catch(() => undefined);
   takes = mine;
-}
-
-/** Resolves once no take is in flight, those queued during the wait included.
- *  Outside the hook for the reason `claimWaiting` is. */
-export async function takesAnswered(): Promise<void> {
-  let answered: Promise<void>;
-  do {
-    answered = takes;
-    await answered;
-  } while (answered !== takes);
+  trackLaunchTakes(mine);
 }
 
 /** Reads and clears the waiting request. Outside the hook on purpose: in there the
@@ -183,10 +176,8 @@ async function handOn(command: Waiting, { at, place, epoch }: SpentClick) {
   if (!canOpen || waiting !== null) forget(next);
   if (current !== next) return;
   waiting = next;
-  // A newer request still being taken would be beaten by a landing now. Launch takes
-  // last: each ends by waiting for the click takes, but not the other way round.
-  await clickTakesAnswered();
-  await takesAnswered();
+  // A newer request still being taken would be beaten by a landing now.
+  await outsideTakesAnswered();
   for (const land of landings) land();
 }
 
@@ -373,8 +364,7 @@ export function useLaunchRequests({
     let cancelled = false;
     const catchUp = async () => {
       await subscribedRef.current;
-      await clickTakesAnswered();
-      await takesAnswered();
+      await outsideTakesAnswered();
       if (cancelled) return;
       caughtUpRef.current = true;
       land(true);

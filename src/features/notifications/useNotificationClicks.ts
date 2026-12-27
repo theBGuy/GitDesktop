@@ -8,10 +8,7 @@ import {
   refusedByDialog,
   refusedByHiddenAi,
 } from "@/features/activity/open-notification";
-import {
-  takesAnswered,
-  yieldToClick,
-} from "@/features/launch/useLaunchRequests";
+import { yieldToClick } from "@/features/launch/useLaunchRequests";
 import {
   type RepoOpenPlace,
   reserveRepoOpenOrder,
@@ -25,6 +22,7 @@ import {
 } from "@/lib/notifications/os-clicks";
 import {
   isOvertaken,
+  launchTakesAnswered,
   noteOutsideRequest,
   noteSpentClick,
   trackClickTakes,
@@ -145,7 +143,7 @@ function openWaiting(queryClient: QueryClient) {
       outside: {
         at,
         place,
-        answered: takesAnswered,
+        answered: launchTakesAnswered,
         openedNothing: () => spend(entry, unmoved),
       },
     });
@@ -188,7 +186,7 @@ export function useNotificationClicks({ ready }: { ready: boolean }) {
     let unlisten: (() => void) | undefined;
     // The wait stays out of the take chain, which a launch take waits for in turn.
     const landOnceAnswered = async () => {
-      await takesAnswered();
+      await launchTakesAnswered();
       if (!cancelled) open();
     };
     const land = () => {

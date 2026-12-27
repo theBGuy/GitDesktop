@@ -46,6 +46,7 @@ import type { RepoStatus } from "@/lib/git/types";
 import type { UserWorktree } from "@/lib/git/worktree";
 import { sameOpenCheckout } from "@/lib/git/worktree-default-path";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
+import { remoteStillNames } from "@/lib/local-landing/resolve";
 import { noteWithOrigin, toastErrorFrom } from "@/lib/origin-toast";
 import { useSaveSettingsPatch, useSettings } from "@/lib/settings/queries";
 import {
@@ -113,6 +114,7 @@ function Asked({
   isOpen: boolean;
 }) {
   const { repoPath, repository, branch, side, filepath, current } = question;
+  const remoteUnconfirmed = `Couldn't confirm that the ${side} remote is still ${repository}, so nothing was checked out. Check the remote's address, then try again.`;
   const stage = useLinkQuestion((s) => s.stage);
   const amending = useUiStore((s) => s.amendingHash !== null);
   const queryClient = useQueryClient();
@@ -177,6 +179,28 @@ function Asked({
       return false;
     }
     return true;
+  }
+
+  /** Whether `remote` is still the repository the question names. Asked right before a
+   *  fetch or a checkout from it; `isCurrent` and `mayWrite` are then asked again, since
+   *  this waits. A local branch has no remote. */
+  const isSameRemote = async ({ remote }: Target): Promise<boolean> =>
+    remote === null ||
+    (await remoteStillNames(question.identity, repoPath, side));
+
+  /** What `isSameRemote` found, for a choice in the changes dialog: that one is off the
+   *  screen by then, so another remote ends the attempt and a refusal of `mayWrite` brings
+   *  the dialog back. */
+  function mayGoOn(isSame: boolean): boolean {
+    if (!isCurrent()) return false;
+    if (!isSame) {
+      toastErrorFrom(repoPath, new Error(remoteUnconfirmed));
+      over();
+      return false;
+    }
+    if (mayWrite()) return true;
+    if (isCurrent()) toStage(question, "changes");
+    return false;
   }
 
   /** Asks git itself, since `fetchQuery` joins a read begun before the checkout. */
@@ -332,6 +356,12 @@ function Asked({
         let isHere = await readRemoteBranch();
         if (!isCurrent()) return;
         if (!isHere) {
+          const isSame = await isSameRemote(to);
+          if (!isCurrent()) return;
+          if (!isSame) {
+            fail(remoteUnconfirmed);
+            return;
+          }
           if (!mayWrite()) {
             setProgress(IDLE);
             return;
@@ -365,6 +395,12 @@ function Asked({
       await askAboutChanges(to, status);
       return;
     }
+    const isSame = await isSameRemote(to);
+    if (!isCurrent()) return;
+    if (!isSame) {
+      fail(remoteUnconfirmed);
+      return;
+    }
     if (!mayWrite()) {
       setProgress(IDLE);
       return;
@@ -391,6 +427,7 @@ function Asked({
     if (target === null || !isChoosing() || !mayWrite()) return;
     const touched = reapplyTouchedRef.current;
     toStage(question, "working");
+    if (!mayGoOn(await isSameRemote(target))) return;
     try {
       saySwitched(await checkOut(target));
     } catch (e) {
@@ -421,6 +458,7 @@ function Asked({
     if (isEarlyForChanges()) return;
     if (target === null || !isChoosing() || !mayWrite()) return;
     toStage(question, "working");
+    if (!mayGoOn(await isSameRemote(target))) return;
     if (
       reapplyTouchedRef.current &&
       settings.data &&

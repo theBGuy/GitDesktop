@@ -489,6 +489,12 @@ describe("a request that arrives while the app starts", () => {
       useLinkQuestion.getState().ask({
         repoPath: "/code/repo",
         repository: "acme/widgets",
+        identity: {
+          provider: "github",
+          host: "github.com",
+          authority: "github.com",
+          repoFullName: "acme/widgets",
+        },
         branch: "feat/a",
         side: "origin",
         filepath: null,

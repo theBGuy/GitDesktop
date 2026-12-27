@@ -3,8 +3,9 @@
 //!
 //! * **On or off** is a record in the app's data folder, and only while it can be read.
 //! * **Windows**: GitDesktop registers itself beside the other apps that open these links.
-//!   What those apps wrote is never changed or removed, except a label that one writes into
-//!   the key named after the links in the moment that we make it.
+//!   What those apps wrote is never changed or removed, with two exceptions: an empty key
+//!   named after the links, which says nothing to Windows, and, where no registry transaction
+//!   works, a value that one writes into that key in the moment that we fill it.
 //! * **Linux**: GitDesktop becomes the default in the user's `mimeapps.list`, with a desktop
 //!   entry of its own.
 //! * **macOS**: GitDesktop becomes the default app through LaunchServices.
@@ -543,7 +544,10 @@ mod platform {
     use super::*;
     use crate::launch_args::{LINK_MARKER, LINK_SCHEME};
     use windows_sys::core::HRESULT;
-    use windows_sys::Win32::Foundation::{E_ACCESSDENIED, E_POINTER, S_OK};
+    use windows_sys::Win32::Foundation::{
+        ERROR_TRANSACTIONAL_CONFLICT, ERROR_TRANSACTION_ALREADY_ABORTED,
+        ERROR_TRANSACTION_NOT_ACTIVE, E_ACCESSDENIED, E_POINTER, S_OK,
+    };
     use windows_sys::Win32::UI::Shell::{
         AssocQueryStringW, SHChangeNotify, ASSOCF_IS_PROTOCOL, ASSOCF_NOTRUNCATE, ASSOCSTR,
         ASSOCSTR_COMMAND, ASSOCSTR_FRIENDLYAPPNAME, ASSOCSTR_PROGID, SHCNE_ASSOCCHANGED,
@@ -568,6 +572,15 @@ mod platform {
     /// Our text in the key named after the links, which tells that key from another app's.
     pub(super) const MARK: &str = "URL:GitHub links (GitDesktop)";
     pub(super) const URL_PROTOCOL: &str = "URL Protocol";
+    /// Why a transaction fails once another app writes in the same key, with or without one of
+    /// its own (measured on Windows 10 19045).
+    const ANOTHER_WROTE: [u32; 3] = [
+        ERROR_TRANSACTION_ALREADY_ABORTED,
+        ERROR_TRANSACTION_NOT_ACTIVE,
+        ERROR_TRANSACTIONAL_CONFLICT,
+    ];
+    /// All that is in that key as we make it.
+    const WHOLE_MARK: [(&str, &str); 2] = [(URL_PROTOCOL, ""), ("", MARK)];
     const DESCRIPTION: &str = r#"Opens "Open with GitHub Desktop" links in GitDesktop."#;
 
     /// Nothing is ever restored here, so only the file's presence counts.
@@ -637,7 +650,7 @@ mod platform {
         Remove {
             tree: &'a str,
         },
-        /// Makes the key named after the links, unless there is one.
+        /// Makes the key named after the links, or fills the one that is there and empty.
         Mark,
         /// Removes that key while it is exactly what [`Change::Mark`] makes. Never fails: a
         /// key that can't be removed stays.
@@ -864,17 +877,20 @@ mod platform {
 
         /// Windows follows no registered app for a kind of link it doesn't know, and a key of
         /// that name with an empty `URL Protocol` is enough (measured on Windows 10 19041,
-        /// 11 26200, Server 2022 and 2025). A key that is there or can't be read is another app's.
+        /// 11 26200, Server 2022 and 2025). An empty key says nothing to it, so whoever left one,
+        /// a press fills it, and turning off then removes it. A key that holds anything else or
+        /// can't be read is another app's.
         fn lacks_a_mark(&self) -> bool {
             let key = RegKey::predef(HKEY_CURRENT_USER)
                 .open_subkey_with_flags(self.at(&self.scheme_key()), KEY_QUERY_VALUE);
             let none = key.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
             let marked_for_all = |shell: &Shell| (shell.marked_for_all)();
-            none && !self.shell.as_ref().is_some_and(marked_for_all)
+            let says_nothing = none || self.values_of_ours() == Some(0);
+            says_nothing && !self.shell.as_ref().is_some_and(marked_for_all)
         }
 
         /// How many of the two values that [`Change::Mark`] writes are in the key named after
-        /// the links. `None` with anything else in it, or unreadable: it is another app's.
+        /// the links. `None` with anything else in it, or where it is gone or can't be read.
         fn values_of_ours(&self) -> Option<u32> {
             let key = self.scheme_key();
             let info = RegKey::predef(HKEY_CURRENT_USER)
@@ -885,8 +901,7 @@ mod platform {
                 self.text(&key, name)
                     .is_ok_and(|text| text.as_deref() == Some(want))
             };
-            let ours = [("", MARK), (URL_PROTOCOL, "")].map(holds);
-            let ours = ours.into_iter().map(u32::from).sum();
+            let ours = WHOLE_MARK.map(holds).into_iter().map(u32::from).sum();
             ((info.sub_keys, info.values) == (0, ours)).then_some(ours)
         }
 
@@ -966,6 +981,27 @@ mod platform {
                     let _ = removal.commit();
                 }
             };
+            // The look comes after our writes for the same reason: what came before them it
+            // sees, and a value that comes later refuses the commit. Then the key stays as it
+            // is. A key that comes inside it so late refuses nothing (measured): our values then
+            // stand beside it, and stay.
+            let fill = || {
+                #[cfg(test)]
+                self.watch.step("transaction")?;
+                let filling = Transaction::new()?;
+                let key = user.open_subkey_transacted_with_flags(&mark, &filling, KEY_SET_VALUE)?;
+                for (name, text) in WHOLE_MARK {
+                    #[cfg(test)]
+                    self.watch.step("a value")?;
+                    key.set_value(name, &text)?;
+                }
+                if self.values_of_ours() != Some(0) {
+                    return Ok(());
+                }
+                #[cfg(test)]
+                self.watch.step("fill")?;
+                filling.commit()
+            };
             let changed = match change {
                 Change::SaveRecord => {
                     return crate::fsops::atomic_write(&self.record, RECORD.as_bytes())
@@ -982,12 +1018,25 @@ mod platform {
                     .open_subkey_with_flags(self.at(key), KEY_SET_VALUE)
                     .and_then(|key| key.delete_value(name)),
                 Change::Remove { tree } => user.delete_subkey_all(self.at(tree)),
-                // No transaction: until its commit, another app that makes this key would fail
-                // (measured).
+                // The key itself is made without a transaction: until its commit, another app
+                // that makes this key would fail (measured).
                 Change::Mark => user
                     .create_subkey_with_flags(&mark, KEY_SET_VALUE)
                     .and_then(|(made, how)| {
-                        if how != REG_CREATED_NEW_KEY {
+                        // Another app that wrote there can do so again, so the key is left to it
+                        // even when it looks empty.
+                        let is_settled = fill().map_or_else(
+                            |e| {
+                                let code = e.raw_os_error().unwrap_or_default() as u32;
+                                ANOTHER_WROTE.contains(&code)
+                            },
+                            |()| true,
+                        );
+                        // Where no transaction works links must still work, so a key that this
+                        // press made and that is surely still empty is filled without one. Another
+                        // app's value that comes between this look and our own write of it is lost.
+                        let is_empty = || self.values_of_ours() == Some(0);
+                        if is_settled || how != REG_CREATED_NEW_KEY || !is_empty() {
                             return Ok(());
                         }
                         let mut written = 0;
@@ -999,10 +1048,16 @@ mod platform {
                             written += 1;
                             Ok(())
                         };
-                        // We made the key, so it is ours with exactly what we wrote, even nothing.
-                        write(URL_PROTOCOL, "")
-                            .and_then(|()| write("", MARK))
-                            .inspect_err(|_| take_away(written))
+                        // An empty key stays: it harms nothing, a later press can fill it, and by
+                        // now it can be one that another app made.
+                        WHOLE_MARK
+                            .iter()
+                            .try_for_each(|(name, text)| write(name, text))
+                            .inspect_err(|_| {
+                                if written > 0 {
+                                    take_away(written);
+                                }
+                            })
                     }),
                 Change::Unmark => {
                     take_away(2);
@@ -1349,10 +1404,19 @@ mod platform {
             let program = match claimed {
                 Ok(program) => program,
                 Err(e) => {
-                    // Our entry can go below, so whoever put us on the line, we come off it.
-                    let line_back = self.put_line_back(line, wrote.as_deref());
+                    // A line this press didn't write is others' to change, unless it names us
+                    // only since then and our entry goes below: it would lead nowhere.
+                    let named_us =
+                        line.is_some_and(|line| names(line).any(|name| name == self.entry));
+                    let entry_stays = entry.is_some() || self.entry_is_anothers(&exec);
+                    let line_back = if wrote.is_none() && (entry_stays || named_us) {
+                        Ok(())
+                    } else {
+                        self.put_line_back(line, wrote.as_deref())
+                    };
                     // If that fails, the line needs our entry, and turning off the record.
-                    let undone = line_back.and_then(|()| self.put_entry_back(entry.as_deref()));
+                    let undone =
+                        line_back.and_then(|()| self.put_entry_back(entry.as_deref(), &exec));
                     if undone.is_ok() {
                         let _ = self.change(match &earlier {
                             Some(earlier) => Change::SaveRecord(&earlier.bytes),
@@ -1461,8 +1525,9 @@ mod platform {
         }
 
         /// Reads the file again: `line` goes back as it was only where the one we `wrote`
-        /// still stands. On any other line that names us, the names of `line` take our place and
-        /// the rest stays. When we wrote none, a file that can't be read holds nothing to undo.
+        /// still stands. Where others changed that since, the names of `line` take our place and
+        /// the rest stays. When we wrote none, only our name comes off, since they took off what
+        /// is missing, and a file that can't be read holds nothing to undo.
         fn put_line_back(&self, line: Option<&str>, wrote: Option<&str>) -> AppResult<()> {
             let defaults = match self.defaults() {
                 Err(_) if wrote.is_none() => return Ok(()),
@@ -1472,9 +1537,11 @@ mod platform {
             let back = match now {
                 now if now == line => return Ok(()),
                 Some(now) if Some(now) == wrote => line.map(str::to_owned),
-                Some(now) if names(now).any(|name| name == self.entry) => {
-                    self.with_earlier(now, line)
-                }
+                Some(now) if names(now).any(|name| name == self.entry) => match wrote {
+                    Some(_) => self.with_earlier(now, line),
+                    // A line that names nobody else can't stay, so the earlier one is back.
+                    None => self.without_us(now).or(line.map(str::to_owned)),
+                },
                 _ => return Ok(()),
             };
             if back.as_deref() == now {
@@ -1509,8 +1576,16 @@ mod platform {
             names_one.then_some(line)
         }
 
-        fn put_entry_back(&self, entry: Option<&[u8]>) -> AppResult<()> {
-            if read(&self.entry_path())?.as_deref() == entry {
+        /// Whether another writer's text stands where this press put ours, which starts `exec`.
+        fn entry_is_anothers(&self, exec: &str) -> bool {
+            let now = read(&self.entry_path());
+            now.is_ok_and(|now| now.is_some_and(|now| now != entry_text(exec).as_bytes()))
+        }
+
+        /// Only while the entry is still the one that this press wrote, which starts `exec`.
+        fn put_entry_back(&self, entry: Option<&[u8]>, exec: &str) -> AppResult<()> {
+            let now = read(&self.entry_path())?;
+            if now.as_deref() == entry || now.as_deref() != Some(entry_text(exec).as_bytes()) {
                 return Ok(());
             }
             self.change(entry.map_or(Change::RemoveEntry, Change::SaveEntry))
@@ -1546,19 +1621,22 @@ mod platform {
 
         /// Whether `exec`, a command that has a place for a link, surely starts this program
         /// with something else than `launch_args` reads. With another program in front, such
-        /// as a script or `env`, or with another field code, nobody can tell, and calling one
-        /// that works broken would be worse.
+        /// as a script or `env`, nobody can tell, and calling one that works broken would be
+        /// worse. So the other field codes count as nothing, which some of them can become.
         fn would_refuse(&self, exec: &str) -> bool {
             let Some((program, rest)) = split_command(exec) else {
                 return false;
             };
-            if !same_place(&program, &self.program) || has_another_code(&rest) {
+            if !same_place(&program, &self.program) {
                 return false;
             }
             let words = words(&rest).unwrap_or_default();
-            let words: Vec<_> = words.iter().map(String::as_str).collect();
-            let reads = matches!(words[..], [LINK_MARKER, "%u" | "%U"] | ["%u" | "%U"]);
-            !reads || !rest.starts_with(char::is_whitespace)
+            let left: Vec<_> = words.iter().map(|word| without_other_codes(word)).collect();
+            // Without a space the first word is a part of the program's name.
+            let is_apart = rest.starts_with(char::is_whitespace) || matches!(left[..], [None, ..]);
+            let left: Vec<_> = left.iter().flatten().map(String::as_str).collect();
+            let reads = matches!(left[..], [LINK_MARKER, "%u" | "%U"] | ["%u" | "%U"]);
+            !reads || !is_apart
         }
 
         fn is_ours(&self, line: &str) -> bool {
@@ -1789,17 +1867,20 @@ mod platform {
         false
     }
 
-    /// Whether `text` has a field code besides the ones for a link. Some become nothing, some
-    /// several words, and some depend on the desktop.
-    fn has_another_code(text: &str) -> bool {
-        let mut chars = text.chars();
-        while chars.any(|c| c == '%') {
-            let code = chars.next();
+    /// `word` without its field codes other than the ones for a link; `None` when it was
+    /// nothing else. Some become nothing, some several words, and some depend on the desktop.
+    fn without_other_codes(word: &str) -> Option<String> {
+        let mut left = String::new();
+        let mut chars = word.chars();
+        while let Some(c) = chars.next() {
+            let code = if c == '%' { chars.next() } else { None };
             if code.is_some_and(|c| c.is_ascii_alphabetic() && !matches!(c, 'u' | 'U')) {
-                return true;
+                continue;
             }
+            left.push(c);
+            left.extend(code);
         }
-        false
+        (word.is_empty() || !left.is_empty()).then_some(left)
     }
 
     /// The words of a command as the desktop hands them over, so without quotes. `None` when
@@ -3408,6 +3489,7 @@ mod windows_tests {
     use winreg::enums::{
         RegType, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_EXPAND_SZ, REG_SZ,
     };
+    use winreg::transaction::Transaction;
     use winreg::types::ToRegValue;
     use winreg::{RegKey, RegValue};
 
@@ -3579,6 +3661,9 @@ mod windows_tests {
             "create_subkey_transacted",
             "create_subkey_transacted_with_flags",
             "create_subkey_transacted_with_options_flags",
+            "open_subkey_transacted",
+            "open_subkey_transacted_with_flags",
+            "open_subkey_transacted_with_options_flags",
             "set_value",
             "set_raw_value",
             "delete_value",
@@ -3601,7 +3686,8 @@ mod windows_tests {
             assert_eq!(writes(&production, name), through_doors, "{name}");
         }
         for (name, times) in [
-            ("set_value", 2),
+            ("set_value", 3),
+            ("open_subkey_transacted_with_flags", 1),
             ("delete_value", 1),
             ("delete_subkey", 0),
             ("delete_subkey_transacted", 1),
@@ -4117,7 +4203,7 @@ mod windows_tests {
     }
 
     #[test]
-    fn turning_on_marks_the_links_only_where_there_is_no_key() {
+    fn turning_on_marks_the_links_only_where_no_key_says_anything() {
         let place = place();
         place.follows_us();
         place.setup.turn_on().unwrap();
@@ -4127,16 +4213,21 @@ mod windows_tests {
         for (what, ours, put) in SITUATIONS {
             let place = self::place();
             put(&place, &format!(r"Classes\{LINK_SCHEME}"));
-            let before = place.somebody_elses_entry();
+            let mut after = place.somebody_elses_entry();
+            // The key alone is one to fill.
+            let is_empty = after.len() == 1;
+            if is_empty {
+                after = mark();
+            }
             place.follows_us();
             place.setup.turn_on().unwrap();
-            let writes: &[&str] = if ours {
+            let writes: &[&str] = if ours || is_empty {
                 &["unmark", "mark"]
             } else {
                 &["unmark"]
             };
             assert_eq!(place.marks(), writes, "{what}");
-            assert_eq!(place.somebody_elses_entry(), before, "{what}");
+            assert_eq!(place.somebody_elses_entry(), after, "{what}");
             assert!(place.setup.is_registered().unwrap(), "{what}");
         }
     }
@@ -4280,25 +4371,220 @@ mod windows_tests {
         }
     }
 
-    /// The key and its two values are three writes, so a press can fail with only some of them
-    /// done.
+    /// A press that stopped between the key and its values leaves it, and so does one that
+    /// couldn't look into it.
+    #[test]
+    fn an_empty_key_is_filled_by_the_next_press_and_goes_when_turned_off() {
+        let key = format!(r"Classes\{LINK_SCHEME}");
+        let empty = |place: &Place| place.somebody_elses_entry().len() == 1;
+        let mut place = place();
+        // Another app's value is there at our look and gone again right after.
+        let path = format!(r"{}\{key}", place.setup.root);
+        place.fate(move |_, step| {
+            let user = RegKey::predef(HKEY_CURRENT_USER);
+            if step == "a value" {
+                let (key, _) = user.create_subkey(&path).unwrap();
+                key.set_value("More", &"theirs").unwrap();
+            } else if step.starts_with("set ") {
+                let theirs = user.open_subkey_with_flags(&path, KEY_WRITE);
+                let _ = theirs.and_then(|key| key.delete_value("More"));
+            }
+            Fate::Done
+        });
+        place.setup.turn_on().unwrap_err();
+        assert!(empty(&place), "left by that press");
+        turn_off(&place.setup).unwrap();
+        assert!(empty(&place), "not ours to remove yet");
+
+        place.fate(|_, _| Fate::Done);
+        place.follows_us();
+        place.setup.turn_on().unwrap();
+        assert_eq!(place.somebody_elses_entry(), mark());
+        turn_off(&place.setup).unwrap();
+        assert!(place.somebody_elses_entry().is_empty());
+
+        // Without a transaction such a key stays empty: it can be another app's by now.
+        place.key(&key);
+        place.fate(|_, step| match step {
+            "transaction" => Fate::Broken,
+            _ => Fate::Done,
+        });
+        place.answer([Answers::nobody()]);
+        assert_eq!(message(place.setup.turn_on().unwrap_err()), NOT_TAKEN);
+        assert!(empty(&place));
+        turn_off(&place.setup).unwrap();
+        assert!(empty(&place));
+    }
+
+    /// Another app can write there before our writes, between them, or once we have looked;
+    /// into a key that this press made, or one that was there and empty.
+    #[test]
+    fn a_value_that_comes_while_we_fill_the_key_stays_as_it_is() {
+        let command = r"\shell\open\command";
+        let steps = [
+            ("transaction", 1),
+            ("a value", 1),
+            ("a value", 2),
+            ("fill", 1),
+        ];
+        for ((on, nth), was_there) in steps
+            .into_iter()
+            .flat_map(|step| [(step, false), (step, true)])
+        {
+            for (below, name, text) in [
+                ("", URL_PROTOCOL, "theirs.exe"),
+                ("", URL_PROTOCOL, ""),
+                ("", "", "URL:theirs"),
+                ("", "More", "theirs"),
+                (command, "", "theirs.exe"),
+            ] {
+                for works in [true, false] {
+                    let mut place = place();
+                    if works {
+                        place.follows_us();
+                    }
+                    if was_there {
+                        place.key(&format!(r"Classes\{LINK_SCHEME}"));
+                    }
+                    let path = format!(r"{}\Classes\{LINK_SCHEME}{below}", place.setup.root);
+                    let times = Cell::new(0);
+                    place.fate(move |_, step| {
+                        times.set(times.get() + usize::from(step == on));
+                        if step == on && times.get() == nth {
+                            let user = RegKey::predef(HKEY_CURRENT_USER);
+                            let (key, _) = user.create_subkey(&path).unwrap();
+                            key.set_value(name, &text).unwrap();
+                        }
+                        Fate::Done
+                    });
+                    let what = format!("{on} {nth} {was_there} {below} [{name}]={text} {works}");
+                    assert_eq!(place.setup.turn_on().is_ok(), works, "{what}");
+                    let bytes = text.to_reg_value().bytes.into_owned();
+                    let theirs = (below.to_owned(), name.to_owned(), REG_SZ as u32, bytes);
+                    let entry = place.somebody_elses_entry();
+                    let mut values: Vec<_> = entry.iter().filter(|v| v.2 != u32::MAX).collect();
+                    if (on, below) == ("fill", command) {
+                        // A key alone doesn't refuse our commit, and nothing of theirs changed.
+                        let ours = mark();
+                        assert!(ours[1..].iter().all(|value| values.contains(&value)));
+                        values.retain(|value| !ours.contains(value));
+                    }
+                    assert_eq!(values, [&theirs], "{what}");
+                    turn_off(&place.setup).unwrap();
+                    assert_eq!(place.somebody_elses_entry(), entry, "{what}");
+                    assert!(place.has_no_keys_of_ours(), "{what}");
+                }
+            }
+        }
+    }
+
+    /// It can write again at any moment, so an empty key is no reason for plain writes then.
+    #[test]
+    fn a_key_where_another_app_wrote_is_left_to_it_even_when_it_looks_empty() {
+        for (on, nth) in [("a value", 2), ("fill", 1)] {
+            let mut place = place();
+            let path = format!(r"{}\Classes\{LINK_SCHEME}", place.setup.root);
+            let times = Cell::new(0);
+            place.fate(move |_, step| {
+                assert_ne!(step, "an empty key", "a plain write");
+                times.set(times.get() + usize::from(step == on));
+                if step == on && times.get() == nth {
+                    let user = RegKey::predef(HKEY_CURRENT_USER);
+                    let (key, _) = user.create_subkey(&path).unwrap();
+                    key.set_value("More", &"theirs").unwrap();
+                    key.delete_value("More").unwrap();
+                }
+                Fate::Done
+            });
+            assert_eq!(message(place.setup.turn_on().unwrap_err()), NOT_TAKEN);
+            assert_eq!(place.somebody_elses_entry().len(), 1, "{on}: the key alone");
+            place.fate(|_, _| Fate::Done);
+            place.follows_us();
+            place.setup.turn_on().unwrap();
+            assert_eq!(place.somebody_elses_entry(), mark(), "{on}");
+        }
+    }
+
+    /// A plain write of ours would end their transaction.
+    #[test]
+    fn a_transaction_that_another_app_has_open_in_the_key_can_still_be_committed() {
+        let mut place = place();
+        place.follows_us();
+        let path = format!(r"{}\Classes\{LINK_SCHEME}", place.setup.root);
+        let open = Rc::new(RefCell::new(None));
+        let theirs = open.clone();
+        place.fate(move |_, step| {
+            if step == "transaction" {
+                let user = RegKey::predef(HKEY_CURRENT_USER);
+                let transaction = Transaction::new().unwrap();
+                let key = user
+                    .open_subkey_transacted_with_flags(&path, &transaction, KEY_WRITE)
+                    .unwrap();
+                key.set_value(URL_PROTOCOL, &"theirs.exe").unwrap();
+                *theirs.borrow_mut() = Some(transaction);
+            }
+            Fate::Done
+        });
+        place.setup.turn_on().unwrap();
+        assert_eq!(place.somebody_elses_entry().len(), 1, "nothing of ours");
+        open.take().unwrap().commit().unwrap();
+        let entry = place.somebody_elses_entry();
+        let bytes = "theirs.exe".to_reg_value().bytes.into_owned();
+        let value = (String::new(), URL_PROTOCOL.to_owned(), REG_SZ as u32, bytes);
+        assert_eq!(entry[1..], [value]);
+    }
+
+    #[test]
+    fn links_can_be_turned_on_where_no_transaction_works() {
+        // None can be made, or its commit fails.
+        for fails in ["transaction", "fill"] {
+            let mut place = place();
+            place.follows_us();
+            // Turning off can't commit either.
+            place.fate(move |_, step| {
+                if step == fails || step == "commit" {
+                    Fate::Broken
+                } else {
+                    Fate::Done
+                }
+            });
+            for _ in 0..2 {
+                place.setup.turn_on().unwrap();
+                assert_eq!(place.somebody_elses_entry(), mark(), "{fails}");
+                turn_off(&place.setup).unwrap();
+                assert_eq!(place.somebody_elses_entry(), mark(), "{fails}: it stays");
+                assert_eq!(place.record(), None, "{fails}");
+            }
+            place.fate(|_, _| Fate::Done);
+            turn_off(&place.setup).unwrap();
+            assert!(place.somebody_elses_entry().is_empty(), "{fails}: it goes");
+        }
+    }
+
+    /// Without a transaction the key and its two values are three writes, so a press can fail
+    /// with only some of them done.
     #[test]
     fn half_a_mark_goes_again_unless_another_app_wrote_there_too() {
         const EMPTY: &str = "an empty key";
         const HALF: &str = "half a mark";
-        /// What fails, when another app writes which value, and which values stay.
+        /// What fails, when another app writes which value, and which values stay; `None` where
+        /// the key goes.
         type Row = (
             &'static str,
             Option<(&'static str, &'static str)>,
-            &'static [&'static str],
+            Option<&'static [&'static str]>,
         );
-        let rows: [Row; 6] = [
-            (EMPTY, None, &[]),
-            (EMPTY, Some((EMPTY, URL_PROTOCOL)), &[URL_PROTOCOL]),
-            (EMPTY, Some(("commit", "More")), &["More"]),
-            (HALF, None, &[]),
-            (HALF, Some((HALF, "More")), &[URL_PROTOCOL, "More"]),
-            (HALF, Some(("commit", "More")), &[URL_PROTOCOL, "More"]),
+        let rows: [Row; 5] = [
+            // It harms nothing, and the next press fills it.
+            (EMPTY, None, Some(&[])),
+            (EMPTY, Some((EMPTY, URL_PROTOCOL)), Some(&[URL_PROTOCOL])),
+            (HALF, None, None),
+            (HALF, Some((HALF, "More")), Some(&[URL_PROTOCOL, "More"])),
+            (
+                HALF,
+                Some(("commit", "More")),
+                Some(&[URL_PROTOCOL, "More"]),
+            ),
         ];
         for (fails, theirs, stay) in rows {
             let mut place = place();
@@ -4312,7 +4598,7 @@ mod windows_tests {
                     let (key, _) = user.create_subkey(&path).unwrap();
                     key.set_value(name, &"").unwrap();
                 }
-                if text == fails {
+                if text == fails || text == "transaction" {
                     Fate::Refused
                 } else {
                     Fate::Done
@@ -4322,8 +4608,8 @@ mod windows_tests {
             let entry = place.somebody_elses_entry();
             // The first row is the key itself.
             let names: Vec<_> = entry.iter().skip(1).map(|value| &*value.1).collect();
-            assert_eq!(names, stay, "{fails} {theirs:?}");
-            assert_eq!(entry.is_empty(), stay.is_empty(), "{fails} {theirs:?}");
+            assert_eq!(names, stay.unwrap_or_default(), "{fails} {theirs:?}");
+            assert_eq!(entry.is_empty(), stay.is_none(), "{fails} {theirs:?}");
             assert_eq!(place.record(), None);
         }
     }
@@ -5979,29 +6265,26 @@ printf '%s\n' "${line%%;*}""#;
         }
     }
 
-    /// Our entry goes with the press, so a line that names it would lead nowhere.
+    /// Our entry goes with the press, so a line that names it would lead nowhere. Where the
+    /// entry or our name on the line was there before, the line stays.
     #[test]
-    fn a_failed_press_takes_us_off_a_line_where_another_writer_put_us() {
+    fn a_failed_press_that_wrote_no_line_leaves_us_only_on_one_that_leads_somewhere() {
         let line = |names: &str| format!("x-scheme-handler/x-github-client={names}");
         const OLDER: Option<&str> = Some("older.desktop");
         const NOT_TAKEN: &str = "Your desktop didn't take the change.";
         let ours = |rest: &str| format!("{ENTRY}{rest}");
         let ours_then_newer = ours(";newer.desktop");
         let newer_then_ours = format!("newer.desktop;{ENTRY}");
+        let older_then_ours = format!("older.desktop;{ENTRY}");
         for (before, now, after, want) in [
             (OLDER, &*ours(""), OLDER, NOT_TAKEN),
             (None, &*ours(""), None, NOT_TAKEN),
-            (
-                OLDER,
-                &*ours_then_newer,
-                Some("older.desktop;newer.desktop"),
-                NOT_TAKEN,
-            ),
+            (OLDER, &*ours_then_newer, Some("newer.desktop"), NOT_TAKEN),
             (None, &*ours_then_newer, Some("newer.desktop"), NOT_TAKEN),
             (
                 OLDER,
                 &*newer_then_ours,
-                Some("newer.desktop;older.desktop"),
+                Some("newer.desktop"),
                 CHANGED_MEANWHILE,
             ),
             (
@@ -6011,6 +6294,12 @@ printf '%s\n' "${line%%;*}""#;
                 CHANGED_MEANWHILE,
             ),
             // We were on it before this press, which leaves that as it was.
+            (
+                Some(&*older_then_ours),
+                &*ours_then_newer,
+                Some(&*ours_then_newer),
+                NOT_TAKEN,
+            ),
             (Some(ENTRY), ENTRY, Some(ENTRY), NOT_TAKEN),
             (
                 Some("com.example.links.desktop; b.desktop;"),
@@ -6033,7 +6322,8 @@ printf '%s\n' "${line%%;*}""#;
                 place.write_defaults(list(before));
                 let [record, entry, _] = place.all();
                 overtaken(&mut place, list(Some(now)));
-                let what = format!("{before:?} {now}");
+                let what = format!("{before:?} {now} {}", entry.is_some());
+                let after = if entry.is_some() { Some(now) } else { after };
                 assert_eq!(place.turn_on_fails(), want, "{what}");
                 assert_eq!(place.all(), [record, entry, Some(list(after))], "{what}");
             }
@@ -6097,6 +6387,38 @@ printf '%s\n' "${line%%;*}""#;
                 );
                 let what = format!("{before:?} {now}");
                 assert_eq!(place.all(), [record, entry, Some(list(after))], "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_press_leaves_the_entry_that_another_writer_put_in_place_of_ours() {
+        let theirs = entry_starting("/bin/sh %u");
+        let shared = defaults(&format!("{OURS};newer.desktop"));
+        for overtakes in [false, true] {
+            for mut place in [place(), place_with_leftovers()] {
+                place.write_defaults(defaults(THEIRS));
+                let [record, _, _] = place.all();
+                let want = if overtakes {
+                    // Their entry stays, so their line leads somewhere.
+                    overtaken(&mut place, shared.clone());
+                    shared.clone()
+                } else {
+                    defaults(THEIRS)
+                };
+                let new = place.at("new");
+                place.write(&new, &theirs);
+                place.answers(&format!(
+                    "cp '{}' '{}'; exit 4",
+                    new.display(),
+                    place.setup.entry_path().display()
+                ));
+                assert_eq!(
+                    place.turn_on_fails(),
+                    "Your desktop didn't take the change."
+                );
+                let want = [record, Some(theirs.clone()), Some(want)];
+                assert_eq!(place.all(), want, "{overtakes}");
             }
         }
     }
@@ -6785,6 +7107,10 @@ printf '%s\n' "${line%%;*}""#;
                 "--open-link %u %k",
                 "%c %u",
                 "--open-link \"%m\" %u",
+                "%i%c --open-link %u '%k'",
+                "--open-link %i%u",
+                "--open-link%i %u",
+                "%c--open-link \"%U%k\"",
             ] {
                 let exec = format!("{name} {unclear}");
                 assert_eq!(state(exec), LinksState::On, "{unclear}");
@@ -6806,6 +7132,14 @@ printf '%s\n' "${line%%;*}""#;
                 "--open-link \"%u",
                 "--open-link \"\" %u",
                 "%%i --open-link %u",
+                "--open-link %u --extra %i",
+                "%i --extra %u",
+                "--open-link %u --name=%c",
+                "--open-link %u %cx",
+                "--open-link %u %i%",
+                "%i --open-link \"%u",
+                "--open-link %%i%u",
+                "--open-link %i%u%u",
             ] {
                 let exec = format!("{name} {refused}");
                 assert_eq!(state(exec), unclaimed.state, "{refused}");
@@ -6816,6 +7150,7 @@ printf '%s\n' "${line%%;*}""#;
             let glued = format!("{name}--open-link %u");
             let glued_state = state(glued);
             assert_eq!(glued_state == LinksState::On, !name.starts_with('"'));
+            assert_eq!(state(format!("{name}%i --open-link %u")), LinksState::On);
         }
         let text = entry_starting("/bin/sh %u").replace("Exec=", "X-Exec=");
         place.write(&place.setup.entry_path(), text);

@@ -9,8 +9,10 @@ import {
   openableMatches,
 } from "@/lib/local-landing/match";
 import {
+  clonedOrigin,
   LOCAL_LANDING_BUDGET_MS,
   type LocalLanding,
+  remoteStillNames,
   resolveLocalLanding,
 } from "@/lib/local-landing/resolve";
 import type { RecentRepo } from "@/lib/settings/api";
@@ -1312,5 +1314,88 @@ describe("resolveLocalLanding: a repository with no item number", () => {
       expect(alone).toMatchObject({ kind });
       expect(alone).toEqual(await settle(PR, [candidate]));
     }
+  });
+});
+
+describe("clonedOrigin", () => {
+  const WORK: RepoOrigin = {
+    host: "github-work",
+    authority: "GitHub-Work",
+    path: "acme/widgets",
+    provider: "github",
+  };
+
+  it("is what origin answers, which then still names it", async () => {
+    origin.mockResolvedValue(WORK);
+    const identity = await clonedOrigin(REPO, "C:/a");
+    expect(origin.mock.calls).toEqual([["C:/a", "origin", { fresh: true }]]);
+    expect(await remoteStillNames(identity, "C:/a", "origin")).toBe(true);
+    expect(await remoteStillNames(REPO, "C:/a", "origin")).toBe(false);
+    origin.mockResolvedValue({ ...WORK, path: "evil/widgets" });
+    expect(await remoteStillNames(identity, "C:/a", "origin")).toBe(false);
+  });
+
+  it.each<[string, () => void]>([
+    ["the read failed", () => origin.mockRejectedValue(new Error("no"))],
+    ...(["host", "authority", "path", "provider"] as const).map(
+      (part): [string, () => void] => [
+        `it lacks its ${part}`,
+        () => origin.mockResolvedValue({ ...WORK, [part]: "" }),
+      ],
+    ),
+  ])("is the target when %s", async (_label, spoil) => {
+    spoil();
+    expect(await clonedOrigin(REPO, "C:/a")).toBe(REPO);
+  });
+});
+
+describe("remoteStillNames", () => {
+  const ask = (side: "origin" | "upstream", target = REPO) =>
+    remoteStillNames(target, "C:/a", side);
+
+  it.each(["origin", "upstream"] as const)(
+    "asks git itself about the one remote: %s",
+    async (side) => {
+      expect(await ask(side)).toBe(true);
+      expect(origin.mock.calls).toEqual([["C:/a", side, { fresh: true }]]);
+    },
+  );
+
+  it.each<[string, Partial<RepoOrigin>, boolean]>([
+    ["another letter case", { path: "Acme/Widgets" }, true],
+    ["another repository on the host", { path: "acme/gadgets" }, false],
+    ["another host", { host: "github.example.com" }, false],
+    ["another port", { authority: "github.com:8443" }, false],
+    ["no path", { path: "" }, false],
+    ["no host", { host: "" }, false],
+    ["no authority", { authority: "" }, false],
+  ])("answers alike for both remotes: %s", async (_label, over, is) => {
+    origin.mockResolvedValue({ ...PROVEN_ORIGIN, ...over });
+    expect(await ask("origin")).toBe(is);
+    expect(await ask("upstream")).toBe(is);
+  });
+
+  it("asks origin for its integration, which is origin's for an upstream too", async () => {
+    origin.mockResolvedValue({ ...PROVEN_ORIGIN, provider: "gitlab" });
+    expect(await ask("origin")).toBe(false);
+    expect(await ask("upstream")).toBe(true);
+  });
+
+  it.each<[string, () => void]>([
+    ["a failed read", () => origin.mockRejectedValue(new Error("no"))],
+    [
+      "an answer of an unexpected shape",
+      () => origin.mockResolvedValue(undefined as unknown as RepoOrigin),
+    ],
+  ])("answers no for %s", async (_label, spoil) => {
+    spoil();
+    expect(await ask("origin")).toBe(false);
+    expect(await ask("upstream")).toBe(false);
+  });
+
+  it("answers no for a target with no authority", async () => {
+    const target = { ...REPO, authority: null };
+    expect(await ask("origin", target)).toBe(false);
+    expect(await ask("upstream", target)).toBe(false);
   });
 });

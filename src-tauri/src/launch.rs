@@ -38,7 +38,7 @@ pub(crate) enum LaunchRequest {
     Invalid {
         message: String,
     },
-    /// A github.com link, checked part by part.
+    /// A link to a repository on GitHub or a GitHub Enterprise host, checked part by part.
     Link(LinkRequest),
     LinkRefused {
         reason: Refusal,
@@ -890,6 +890,21 @@ mod tests {
         assert_eq!(
             wire(LaunchRequest::Link(LinkRequest {
                 pr: Some(u32::MAX),
+                ..linked("r")
+            })),
+            serde_json::json!({
+                "kind": "link",
+                "host": "github.com",
+                "owner": "o",
+                "name": "r",
+                "url": "https://github.com/o/r",
+                "pr": 4_294_967_295_u32,
+                "branch": null,
+                "filepath": null,
+            })
+        );
+        assert_eq!(
+            wire(LaunchRequest::Link(LinkRequest {
                 branch: Some("main".into()),
                 filepath: Some("a/b".into()),
                 ..linked("r")
@@ -900,7 +915,7 @@ mod tests {
                 "owner": "o",
                 "name": "r",
                 "url": "https://github.com/o/r",
-                "pr": 4_294_967_295_u32,
+                "pr": null,
                 "branch": "main",
                 "filepath": "a/b",
             })
