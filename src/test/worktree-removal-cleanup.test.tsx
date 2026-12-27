@@ -47,6 +47,7 @@ import {
   useWorktreeRemovalStore,
   type WorktreeRemoval,
 } from "@/lib/stores/worktree-removal";
+import { HEAD_TIP } from "./fixtures/local-pr-approval";
 import { forgetSpy, releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
@@ -95,6 +96,16 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitSetBranchArchived: vi.fn(),
   gitUpdateBranchFrom: vi.fn(),
   validateRepo: vi.fn(),
+}));
+// The merge reads its record before the command, which never answers here.
+vi.mock("@/lib/pulls/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  readLocalPrFromDisk: async (_repo: string, id: string) => ({
+    id,
+    status: "open",
+    approved: true,
+    approvedCommit: HEAD_TIP,
+  }),
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
@@ -177,6 +188,7 @@ const stageMerge = (repo: string, base: string, head: string) =>
     head,
     message: "Merge",
     strategy: "merge",
+    approvedCommit: HEAD_TIP,
   });
 
 const stageFinish = (repo: string, base: string) =>

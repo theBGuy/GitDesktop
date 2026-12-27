@@ -2093,9 +2093,10 @@ The branch you have checked out waits for **Pull**. Branches checked out in any 
 branches with commits of their own, {{ai}}agent session branches, {{/ai}}and branches that
 track no remote branch, or one with another name, stay where they are, and no file changes. So
 a bookmark made with \`git branch before-x origin/main\` keeps its place. The branch of an
-open, approved **local PR** stays, so you merge what you approved, and a local PR's branch and
-its base stay while a merge or update of it is paused on conflicts. If the branch of a closed
-local PR moves, its approval is cleared, so you approve it again after reopening it.
+open **local PR** stays on the commit you approved, so you can merge it, and a local PR's
+branch and its base stay while a merge or update of it is paused on conflicts. If the branch
+of a closed local PR moves, its approval is cleared, so you approve it again after reopening
+it.
 
 A branch you reset to an older commit counts as behind. A branch it can't move safely stays
 behind and is tried again the next time this runs. Where Git keeps a reflog for the branch,
@@ -3318,6 +3319,12 @@ commit message starts from the pull request's title and description, **Edit** ch
 it, and **Rebase and merge** says there is no merge message to edit. When the pull
 request's branch is already part of its base, the dialog says so, and merging marks the
 pull request merged without writing a commit.
+
+An approval is for one commit. When the PR's branch moves to another one, after a new
+commit, an amend, a rebase or **Update branch**, the approval no longer counts: a line
+above the buttons names the commit that was approved, and **Merge** waits until you press
+**Approve** again. An approval from an older GitDesktop version doesn't name a commit, so
+it asks for a new one too.
 
 **Resolve conflicts** needs no approval. It merges the base into the PR's branch in an
 isolated worktree and opens the conflict editor (see *Syncing & conflicts*); **Finish

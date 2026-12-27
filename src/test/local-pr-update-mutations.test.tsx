@@ -41,6 +41,7 @@ import {
   type LocalPr,
   openPendingUpdate,
   type PendingUpdate,
+  readLocalPrFromDisk,
   updateLocalPr,
 } from "@/lib/pulls/local";
 import { localPrKey } from "@/lib/pulls/queries";
@@ -62,6 +63,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 }));
 vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  readLocalPrFromDisk: vi.fn(),
   updateLocalPr: vi.fn(),
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
@@ -85,6 +87,32 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
+
+const APPROVED_COMMIT = "d".repeat(40);
+
+/** Stored approvals, and what a write that moved the head reports about each. */
+const APPROVALS = [
+  {
+    approval: "an approval that names its commit",
+    stored: { approved: true, approvedCommit: APPROVED_COMMIT },
+    cleared: true,
+  },
+  {
+    approval: "an approval that names no commit",
+    stored: { approved: true },
+    cleared: true,
+  },
+  { approval: "no approval", stored: { approved: false }, cleared: false },
+  {
+    approval: "no approval but a commit left behind",
+    stored: { approved: false, approvedCommit: APPROVED_COMMIT },
+    cleared: false,
+  },
+];
+
+/** The record as the store writes it: JSON drops an undefined field. */
+const stored = (record: LocalPr | undefined) =>
+  JSON.parse(JSON.stringify(record)) as LocalPr;
 
 const pr = (over: Partial<LocalPr> = {}): LocalPr => ({
   id: "pr-1",
@@ -217,6 +245,9 @@ beforeEach(() => {
   vi.mocked(gitDiscardLocalPrUpdate).mockReset();
   vi.mocked(gitDiscardLocalPrUpdate).mockResolvedValue({ status: "discarded" });
   vi.mocked(gitMergeLocalPr).mockReset();
+  vi.mocked(readLocalPrFromDisk).mockImplementation(async (_repo, id) =>
+    records.get(id),
+  );
   vi.mocked(gitAbortLocalPrMerge).mockReset();
 });
 
@@ -506,6 +537,27 @@ describe("useStartLocalPrUpdate", () => {
     expect(records.get("pr-1")?.pendingUpdate).toBeUndefined();
   });
 
+  it.each(APPROVALS)(
+    "a clean start removes the approved commit over $approval",
+    async ({ stored: approval, cleared }) => {
+      records.set("pr-1", pr(approval));
+      vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(updated);
+      const view = await mount(useStartLocalPrUpdate);
+      let result: unknown;
+      await act(async () => {
+        result = await view.result.current.hook.mutateAsync({
+          id: "pr-1",
+          base: "main",
+          head: "feat",
+        });
+      });
+      expect(result).toMatchObject({ approvalCleared: cleared });
+      const written = stored(records.get("pr-1"));
+      expect(written.approved).toBe(false);
+      expect(written).not.toHaveProperty("approvedCommit");
+    },
+  );
+
   it("leaves an unapproved record as the same object on a clean start", async () => {
     vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(updated);
     const view = await mount(useStartLocalPrUpdate);
@@ -567,6 +619,13 @@ describe("useStartLocalPrUpdate", () => {
 });
 
 describe("useMergeLocalPr", () => {
+  beforeEach(() => {
+    records.set(
+      "pr-1",
+      pr({ approved: true, approvedCommit: APPROVED_COMMIT }),
+    );
+  });
+
   it("marks the record merged when the head was already in the base", async () => {
     const outcome: LocalPrMergeOutcome = {
       status: "already-merged",
@@ -587,6 +646,7 @@ describe("useMergeLocalPr", () => {
         head: "feat",
         message: "m",
         strategy: "squash",
+        approvedCommit: APPROVED_COMMIT,
       });
     });
     expect(result).toMatchObject({
@@ -619,6 +679,7 @@ describe("useMergeLocalPr", () => {
         head: "feat",
         message: "m",
         strategy: "merge",
+        approvedCommit: APPROVED_COMMIT,
       });
     });
     expect(records.get("pr-1")?.pendingMerge).toMatchObject({
@@ -656,6 +717,7 @@ describe("useMergeLocalPr", () => {
           head: "feat",
           message: "m",
           strategy: "merge",
+          approvedCommit: APPROVED_COMMIT,
         })
         .then(
           () => undefined,
@@ -696,6 +758,7 @@ describe("useMergeLocalPr", () => {
           head: "feat",
           message: "m",
           strategy: "merge",
+          approvedCommit: APPROVED_COMMIT,
         })
         .then(
           () => undefined,
@@ -737,6 +800,24 @@ describe("useFinishLocalPrUpdate", () => {
     expect(written?.status).toBe("open");
     expect(written).not.toHaveProperty("mergedAt");
   });
+
+  it.each(APPROVALS)(
+    "a finish removes the approved commit over $approval",
+    async ({ stored: approval, cleared }) => {
+      records.set("pr-1", pr({ ...approval, pendingUpdate: update() }));
+      vi.mocked(gitFinishLocalPrUpdate).mockResolvedValue(updated);
+      const view = await mount(useFinishLocalPrUpdate);
+      let result: unknown;
+      await act(async () => {
+        result = await view.result.current.hook.mutateAsync(finishVars);
+      });
+      expect(result).toEqual({ status: "updated", approvalCleared: cleared });
+      const written = stored(records.get("pr-1"));
+      expect(written.approved).toBe(false);
+      expect(written).not.toHaveProperty("approvedCommit");
+      expect(written).not.toHaveProperty("pendingUpdate");
+    },
+  );
 
   it("keeps a field that names another worktree", async () => {
     const other = update({ worktreeId: "fedcba987654" });
@@ -815,14 +896,42 @@ describe("useDiscardLocalPrUpdate", () => {
   });
 
   it("clears the field and keeps the approval on a plain discard", async () => {
-    records.set("pr-1", pr({ approved: true, pendingUpdate: update() }));
+    records.set(
+      "pr-1",
+      pr({
+        approved: true,
+        approvedCommit: APPROVED_COMMIT,
+        pendingUpdate: update(),
+      }),
+    );
     const view = await mount(useDiscardLocalPrUpdate);
     await act(async () => {
       await view.result.current.hook.mutateAsync(discardVars());
     });
     expect(records.get("pr-1")?.pendingUpdate).toBeUndefined();
     expect(records.get("pr-1")?.approved).toBe(true);
+    expect(records.get("pr-1")?.approvedCommit).toBe(APPROVED_COMMIT);
   });
+
+  it.each(APPROVALS)(
+    "a discard that had landed removes the approved commit over $approval",
+    async ({ stored: approval, cleared }) => {
+      records.set("pr-1", pr({ ...approval, pendingUpdate: update() }));
+      vi.mocked(gitDiscardLocalPrUpdate).mockResolvedValue({
+        status: "updated",
+      });
+      const view = await mount(useDiscardLocalPrUpdate);
+      let result: unknown;
+      await act(async () => {
+        result = await view.result.current.hook.mutateAsync(discardVars());
+      });
+      expect(result).toEqual({ status: "updated", approvalCleared: cleared });
+      const written = stored(records.get("pr-1"));
+      expect(written.approved).toBe(false);
+      expect(written).not.toHaveProperty("approvedCommit");
+      expect(written).not.toHaveProperty("pendingUpdate");
+    },
+  );
 
   it("clears the approval when the update had in fact landed", async () => {
     records.set("pr-1", pr({ approved: true, pendingUpdate: update() }));

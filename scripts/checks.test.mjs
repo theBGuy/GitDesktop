@@ -364,6 +364,7 @@ const unnamedRadioGroup = scanner("unnamed-radio-group");
 const unguardedDispatcher = scanner("unguarded-binding-dispatcher");
 const looseSubmitChord = scanner("loose-submit-chord");
 const rawDefaultBinding = scanner("raw-default-binding-read");
+const rawLocalApproval = scanner("raw-local-approval-read");
 const chordedArrow = scanner("chorded-arrow-handler");
 const titledDisabledTrigger = scanner("titled-disabled-trigger");
 const titledBadge = scanner("titled-badge");
@@ -3787,6 +3788,51 @@ test("unguarded-binding-dispatcher allowlists the non-rebindable dispatchers", (
   assert.deepEqual(runCheck(check, files, views).violations, [
     "src/features/pulls/SomeNewView.tsx:1",
   ]);
+});
+
+test("raw-local-approval-read flags every member-read spelling", () => {
+  assert.deepEqual(rawLocalApproval("const a = pr.approved;"), [1]);
+  assert.deepEqual(rawLocalApproval("const a = find(id)?.approved ?? 0;"), [1]);
+  assert.deepEqual(rawLocalApproval("const a = pr . approved;"), [1]);
+  // The dot wrapped onto either line still reads the mark.
+  assert.deepEqual(rawLocalApproval("const a = pr\n  .approved;"), [2]);
+  assert.deepEqual(rawLocalApproval("const a = pr?.\n  approved;"), [1]);
+});
+
+test("raw-local-approval-read passes the rule's own spellings", () => {
+  for (const source of [
+    "const s = approvalState(pr, tip);",
+    "if (approvalIsSet(cur)) clear();",
+    "const c = pr.approvedCommit;",
+    "const w = { ...cur, approved: true, approvedCommit: commit };",
+    "const r = { ...approved };",
+    "// pr.approved in a comment is no read",
+    // The documented blind spots: neither is a member read.
+    "const { approved } = pr;",
+    'const a = pr["approved"];',
+  ]) {
+    assert.deepEqual(rawLocalApproval(source), [], source);
+  }
+});
+
+test("raw-local-approval-read allowlists the rule's module alone and leaves tests out", () => {
+  const check = CHECKS.find((c) => c.name === "raw-local-approval-read");
+  const read = view("return pr.approved;");
+  const files = [
+    "src/lib/pulls/approval.ts",
+    "src/features/pulls/LocalPrView.tsx",
+  ];
+  const views = new Map(files.map((f) => [f, read]));
+  const result = runCheck(check, files, views);
+  assert.deepEqual(result.violations, ["src/features/pulls/LocalPrView.tsx:1"]);
+  assert.deepEqual(result.stale, []);
+  // An allowlisted module that lost its read turns the entry stale.
+  views.set("src/lib/pulls/approval.ts", view("return true;"));
+  assert.deepEqual(runCheck(check, files, views).stale, [
+    "src/lib/pulls/approval.ts",
+  ]);
+  assert.equal(check.appliesTo("src/test/some.test.ts"), false);
+  assert.equal(check.appliesTo("src/lib/pulls/local.ts"), true);
 });
 
 test("raw-default-binding-read flags every member-read spelling", () => {

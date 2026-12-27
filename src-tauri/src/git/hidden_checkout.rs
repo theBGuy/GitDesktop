@@ -128,7 +128,8 @@ impl HiddenCall<'_> {
 mod tests {
     use super::*;
     use crate::git::container_worktree::{known_container, session_made, unmark};
-    use crate::git::ops::{merge_local_pr, update_local_pr_head};
+    use crate::git::ops::approval_fixtures::merge_approving_the_tip as merge_local_pr;
+    use crate::git::ops::update_local_pr_head;
     use crate::git::runner::{run_git_raw, TEST_GIT_HANG_GUARD};
     use crate::state::AppState;
     use crate::test_exec::write_executable;

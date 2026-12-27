@@ -17,6 +17,7 @@ import {
 } from "vitest";
 import { PromoteLocalPrDialog } from "@/features/pulls/PromoteLocalPrDialog";
 import { keptLocalPromoteReason } from "@/features/repository/keep-local-copy";
+import { refuseWhilePublishing } from "@/features/repository/PublishPendingBanner";
 import {
   BRANCH_PUSHED_FAILED_LEAD,
   GIT_PUSH_TIMEOUT_MESSAGE,
@@ -52,6 +53,20 @@ vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   repoIdentity: async (repo: string) => repo,
   repoIdentityUnmemoized: async (repo: string) => repo,
 }));
+// Spied through; a case answers for a repository publish that starts mid-run.
+vi.mock(
+  "@/features/repository/PublishPendingBanner",
+  async (importOriginal) => {
+    const real =
+      await importOriginal<
+        typeof import("@/features/repository/PublishPendingBanner")
+      >();
+    return {
+      ...real,
+      refuseWhilePublishing: vi.fn(real.refuseWhilePublishing),
+    };
+  },
+);
 // Spied through; a case overrides the predicate by identity, so no Rust sentence
 // is spelled here (its meaning is pinned where it is defined).
 vi.mock("@/lib/error-summary", async (importOriginal) => {
@@ -465,6 +480,82 @@ describe("PromoteLocalPrDialog when the create fails and the reopen lands", () =
       expect(await failCreate(rejection, away)).toBe(note);
     },
   );
+});
+
+describe("PromoteLocalPrDialog over a record merged meanwhile", () => {
+  const MERGED: LocalPr = {
+    ...PR,
+    status: "merged",
+    mergedAt: "2026-11-02T00:00:00Z",
+  };
+  /** The stored record, which each write reads fresh. */
+  let disk: LocalPr;
+
+  beforeEach(() => {
+    disk = PR;
+    vi.mocked(gitBranches).mockResolvedValue([
+      row("main", false),
+      row("feat", false),
+    ]);
+    vi.mocked(updateLocalPr).mockImplementation(async (_repo, _id, mutate) => {
+      disk = mutate(disk);
+      return disk;
+    });
+  });
+
+  async function pressPublish() {
+    const error = vi.spyOn(toast, "error").mockImplementation(() => "");
+    const onOpenChange = vi.fn();
+    const user = userEvent.setup();
+    renderDialog({ onOpenChange });
+    await waitFor(() => expect(gitBranches).toHaveBeenCalled());
+    await user.click(publishButton());
+    return { error, onOpenChange };
+  }
+
+  it("Publish over a record merged on disk leaves it as it was, says why, and never reaches the create", async () => {
+    disk = MERGED;
+    const { error, onOpenChange } = await pressPublish();
+    await waitFor(() => expect(error).toHaveBeenCalledTimes(1));
+    expect(error.mock.calls[0][0]).toBe(
+      "This pull request was merged, so it can't be published.",
+    );
+    expect(disk).toBe(MERGED);
+    // One write, so nothing reopened it and nothing linked to it.
+    expect(updateLocalPr).toHaveBeenCalledTimes(1);
+    expect(forgePrCreate).not.toHaveBeenCalled();
+    expect(forgePrComment).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(publishButton()).not.toHaveAttribute("aria-disabled"),
+    );
+  });
+
+  it("a record merged between this flow's close and a failed create is not moved by the undo", async () => {
+    forgePrCreate.mockImplementationOnce(async () => {
+      expect(disk.status).toBe("closed");
+      disk = MERGED;
+      throw { kind: "gh", message: "HTTP 500" };
+    });
+    const { error } = await pressPublish();
+    await waitFor(() => expect(error).toHaveBeenCalledTimes(1));
+    expect(updateLocalPr).toHaveBeenCalledTimes(2);
+    expect(disk).toBe(MERGED);
+  });
+
+  it("a record merged before a repository publish stops this flow is not moved by the undo", async () => {
+    vi.mocked(refuseWhilePublishing)
+      .mockImplementationOnce(() => false)
+      .mockImplementationOnce(() => {
+        expect(disk.status).toBe("closed");
+        disk = MERGED;
+        return true;
+      });
+    await pressPublish();
+    await waitFor(() => expect(updateLocalPr).toHaveBeenCalledTimes(2));
+    expect(disk).toBe(MERGED);
+    expect(forgePrCreate).not.toHaveBeenCalled();
+  });
 });
 
 describe("PromoteLocalPrDialog on GitLab names the merge request !N", () => {

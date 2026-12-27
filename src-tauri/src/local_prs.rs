@@ -366,13 +366,23 @@ pub fn list(repo: &str) -> AppResult<Vec<Value>> {
     }
 }
 
-/// The branch names the local PRs filed under any of `repos` depend on: an open, approved
-/// one's `head`, whose approval names no commit, and the `head` and `base` of an open one
-/// whose update is paused and of any whose merge is, since that merge can be finished
-/// whatever the status says. A closed one's approval holds nothing; [`clear_approvals`] drops
-/// it when the branch moves. `repos` holds the identity and each checkout path, since the
-/// interface still reads records under an old path key. Read-only, and it folds no keys.
-pub(crate) async fn held_branches(repos: Vec<String>) -> AppResult<Vec<String>> {
+/// The branches the local PRs of a repository depend on.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HeldBranches {
+    /// The `head` and `base` of a paused operation, held wherever they are.
+    pub(crate) paused: Vec<String>,
+    /// Each approved `head` with the commit it was approved at, held only while the branch
+    /// is on that commit.
+    pub(crate) approved: Vec<(String, String)>,
+}
+
+/// The branches the local PRs filed under any of `repos` depend on: an open one's `head`
+/// with its [`approved_commit`], and the `head` and `base` of an open one whose update is
+/// paused and of any whose merge is, since that merge can be finished whatever the status
+/// says. A closed one's approval holds nothing; [`clear_approvals`] drops it when the branch
+/// moves. `repos` holds the identity and each checkout path, since the interface still reads
+/// records under an old path key. Read-only, and it folds no keys.
+pub(crate) async fn held_branches(repos: Vec<String>) -> AppResult<HeldBranches> {
     crate::store_lock::locked_store_task(move || {
         collect_held_branches(&read_store(&store_path()?)?, &repos)
     })
@@ -380,10 +390,14 @@ pub(crate) async fn held_branches(repos: Vec<String>) -> AppResult<Vec<String>> 
 }
 
 /// [`held_branches`] over a store already read. Nobody validates the records, so an odd
-/// value holds its branch, and one that leaves a needed name unknown is the `Err`.
-fn collect_held_branches(store: &Map<String, Value>, repos: &[String]) -> AppResult<Vec<String>> {
+/// `status` or paused operation holds its branch, and one that leaves a needed name unknown
+/// is the `Err`. An approval without a full commit id counts for nothing, so it holds nothing.
+fn collect_held_branches(store: &Map<String, Value>, repos: &[String]) -> AppResult<HeldBranches> {
     let odd = || AppError::Command("the local-prs store holds an unreadable entry".to_string());
-    let mut names = Vec::new();
+    let mut held = HeldBranches {
+        paused: Vec::new(),
+        approved: Vec::new(),
+    };
     for (key, prs) in store {
         if !repos.iter().any(|repo| same_repo(key, repo)) {
             continue;
@@ -393,37 +407,56 @@ fn collect_held_branches(store: &Map<String, Value>, repos: &[String]) -> AppRes
             let status = pr.get("status").and_then(Value::as_str);
             let is_open = !matches!(status, Some("merged" | "closed"));
             let set = |field: &str| pr.get(field).filter(|value| !value.is_null());
-            let approved = is_open && is_approved(pr);
+            let name_in = |field: &str| pr.get(field).and_then(Value::as_str).ok_or_else(odd);
             let updating = set("pendingUpdate").filter(|_| is_open);
             let paused: Vec<&Value> = set("pendingMerge").into_iter().chain(updating).collect();
-            let needed: &[&str] = match (paused.is_empty(), approved) {
-                (false, _) => &["head", "base"],
-                (true, true) => &["head"],
-                (true, false) => &[],
-            };
-            for field in needed {
-                let name = pr.get(*field).and_then(Value::as_str).ok_or_else(odd)?;
-                names.push(name.to_string());
+            if paused.is_empty() {
+                if let Some(commit) = approved_commit(pr).filter(|_| is_open) {
+                    held.approved.push((name_in("head")?.to_string(), commit));
+                }
+                continue;
+            }
+            for field in ["head", "base"] {
+                held.paused.push(name_in(field)?.to_string());
                 // A paused operation keeps the names it started with beside the PR's own.
                 let started = paused
                     .iter()
-                    .filter_map(|pending| pending.get(*field)?.as_str());
-                names.extend(started.map(str::to_string));
+                    .filter_map(|pending| pending.get(field)?.as_str());
+                held.paused.extend(started.map(str::to_string));
             }
         }
     }
-    Ok(names)
+    Ok(held)
 }
 
-/// Whether `pr`'s approval counts as one: anything but a missing, null or false value.
+/// Whether `pr` is marked approved: anything but a missing, null or false value. The mark
+/// alone approves nothing; [`approved_commit`] says what it is for.
 fn is_approved(pr: &Map<String, Value>) -> bool {
     pr.get("approved")
         .is_some_and(|value| !value.is_null() && *value != Value::Bool(false))
 }
 
+/// The commit `pr`'s approval is for, lowercased: `None` unless it is marked approved and
+/// `approvedCommit` is a full object id. The approval counts only while the head branch is on
+/// that commit. The page holds the same rule: its twin is `approvalState` in
+/// `src/lib/pulls/approval.ts`.
+fn approved_commit(pr: &Map<String, Value>) -> Option<String> {
+    let commit = pr.get("approvedCommit").and_then(Value::as_str)?;
+    crate::git::branches::full_object_id(commit)
+        .ok()
+        .filter(|_| is_approved(pr))
+}
+
+/// Takes `pr`'s approval away: the mark and the commit it was for go together, so an older
+/// build that later sets the mark alone approves nothing.
+fn drop_approval(pr: &mut Map<String, Value>) {
+    pr.insert("approved".to_string(), Value::Bool(false));
+    pr.remove("approvedCommit");
+}
+
 /// Clears the approval of every unmerged local PR filed under any of `repos` whose `head`
-/// `has_moved` accepts, and answers whether there was one. An approval names no commit, so
-/// after a move it would cover commits nobody reviewed, a closed PR's once it is reopened.
+/// `has_moved` accepts, whatever commit it names, and answers whether there was one. A closed
+/// PR's goes too, so reopening it shows a plain unapproved PR.
 pub(crate) async fn clear_approvals(
     repos: Vec<String>,
     has_moved: impl Fn(&str) -> bool + Send + 'static,
@@ -460,7 +493,7 @@ fn clear_approvals_in(
         let is_merged = pr.get("status").and_then(Value::as_str) == Some("merged");
         let head = pr.get("head").and_then(Value::as_str);
         if !is_merged && is_approved(pr) && head.is_some_and(&has_moved) {
-            pr.insert("approved".to_string(), Value::Bool(false));
+            drop_approval(pr);
             cleared = true;
         }
     }
@@ -598,8 +631,9 @@ pub async fn add_comment(repo: &str, id: &str, body: &str) -> AppResult<Value> {
 
 /// Set the status of the PR with `id` under `repo` to `"open"` or `"closed"`.
 /// `"merged"` is rejected here — merging is a git operation the MCP server must never
-/// perform (it happens in GitDesktop). A close stamps `closedAt` only on the transition
-/// (an already-closed PR keeps its date, or its absence); a reopen clears it. Returns the
+/// perform (it happens in GitDesktop). A merged PR is rejected whatever the value, since its
+/// status says what git already did. A close stamps `closedAt` only on the transition (an
+/// already-closed PR keeps its date, or its absence); a reopen clears it. Returns the
 /// updated record.
 pub async fn set_status(repo: &str, id: &str, status: &str) -> AppResult<Value> {
     if status != "open" && status != "closed" {
@@ -608,7 +642,11 @@ pub async fn set_status(repo: &str, id: &str, status: &str) -> AppResult<Value> 
         )));
     }
     let status = status.to_string();
+    let merged = format!("local PR {id} is already merged, so its status can't change");
     mutate_pr(repo, id, move |pr| {
+        if pr.get("status").and_then(Value::as_str) == Some("merged") {
+            return Err(AppError::Command(merged));
+        }
         if status == "closed" {
             if pr.get("status").and_then(Value::as_str) != Some("closed") {
                 pr.insert("closedAt".to_string(), Value::String(now_iso()));
@@ -622,10 +660,28 @@ pub async fn set_status(repo: &str, id: &str, status: &str) -> AppResult<Value> 
     .await
 }
 
-/// Set the `approved` flag on the PR with `id` under `repo`. Returns the updated record.
-pub async fn set_approved(repo: &str, id: &str, approved: bool) -> AppResult<Value> {
+/// Approve the PR with `id` under `repo` for `commit`, the full id its branch `head` was read
+/// at. The record's `head` is compared again under the store lock, so a branch renamed since
+/// that read is never approved with the old name's commit. Returns the updated record.
+pub async fn approve(repo: &str, id: &str, head: &str, commit: &str) -> AppResult<Value> {
+    let (head, commit) = (head.to_string(), commit.to_string());
+    let renamed =
+        format!("local PR {id} is on another branch now, so it wasn't approved. Try again.");
     mutate_pr(repo, id, move |pr| {
-        pr.insert("approved".to_string(), Value::Bool(approved));
+        if pr.get("head").and_then(Value::as_str) != Some(head.as_str()) {
+            return Err(AppError::Command(renamed));
+        }
+        pr.insert("approved".to_string(), Value::Bool(true));
+        pr.insert("approvedCommit".to_string(), Value::String(commit));
+        Ok(())
+    })
+    .await
+}
+
+/// Withdraw the approval of the PR with `id` under `repo`. Returns the updated record.
+pub async fn withdraw_approval(repo: &str, id: &str) -> AppResult<Value> {
+    mutate_pr(repo, id, |pr| {
+        drop_approval(pr);
         Ok(())
     })
     .await
@@ -837,6 +893,41 @@ pub(crate) mod tests {
         assert_eq!(back["title"], "Title");
         assert_eq!(back["comments"][0]["body"], "looks good");
         assert_eq!(list(repo).unwrap().len(), 1);
+    }
+
+    /// Approving stores the commit beside the mark and withdrawing takes both away, with every
+    /// other field kept; a record that is on another branch by then is left as it was.
+    // The serializing guard spans the awaits, as in the round-trip test above.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn approve_stores_the_commit_and_withdrawing_removes_it() {
+        let _serialized = store_dir_lock();
+        let (tmp, _unused) = tmp_store();
+        let _override = StoreDirOverride::set(tmp.path());
+        let repo = "C:/local-prs/approve/.git";
+        let (commit, other) = ("a1".repeat(20), "b2".repeat(20));
+        let plain = json!({ "id": "pr-1", "status": "open", "head": "feature", "base": "main", "approved": false, "later": { "kept": [1] } });
+        let mut store = Map::new();
+        store.insert(repo.to_string(), json!([plain]));
+        write_store(&store_path().unwrap(), &store).unwrap();
+
+        let mut approved = plain.clone();
+        approved["approved"] = json!(true);
+        approved["approvedCommit"] = json!(commit);
+        let answered = approve(repo, "pr-1", "feature", &commit).await.unwrap();
+        assert_eq!(answered, approved);
+        assert_eq!(get(repo, "pr-1").unwrap(), approved);
+
+        let before = std::fs::read(store_path().unwrap()).unwrap();
+        let err = approve(repo, "pr-1", "renamed", &other)
+            .await
+            .expect_err("the record is on another branch");
+        let expected = "local PR pr-1 is on another branch now, so it wasn't approved. Try again.";
+        assert!(err.to_string().contains(expected), "{err}");
+        assert_eq!(std::fs::read(store_path().unwrap()).unwrap(), before);
+
+        assert_eq!(withdraw_approval(repo, "pr-1").await.unwrap(), plain);
+        assert_eq!(get(repo, "pr-1").unwrap(), plain);
     }
 
     // The serializing guard spans the awaits, as in the round-trip test above.
@@ -1361,8 +1452,9 @@ pub(crate) mod tests {
         // exercises the same read logic over a temp store file.)
     }
 
-    /// Only what plainly holds nothing lets a branch go; an odd value holds it, and a name
-    /// that is needed and missing, or an entry of another shape, is the error.
+    /// Only what plainly holds nothing lets a branch go, an approval without a full commit id
+    /// among it; any other odd value holds the branch, and a name that is needed and missing,
+    /// or an entry of another shape, is the error.
     #[test]
     fn held_branches_reads_every_doubt_as_a_hold() {
         let held = |store: Value| {
@@ -1377,7 +1469,19 @@ pub(crate) mod tests {
                 .extend(extra.as_object().unwrap().clone());
             one(pr)
         };
-        let names = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect());
+        let commit = "a1".repeat(20);
+        let names = |names: &[&str]| {
+            Some(HeldBranches {
+                paused: names.iter().map(|n| n.to_string()).collect(),
+                approved: Vec::new(),
+            })
+        };
+        let approved_at = |commit: &str| {
+            Some(HeldBranches {
+                paused: Vec::new(),
+                approved: vec![("h".to_string(), commit.to_string())],
+            })
+        };
 
         assert_eq!(held(json!({})), names(&[]));
         for free in [
@@ -1385,9 +1489,18 @@ pub(crate) mod tests {
             json!({ "approved": false }),
             json!({ "approved": null, "pendingMerge": null, "pendingUpdate": null }),
             json!({ "approved": false, "head": 7 }),
-            json!({ "status": "merged", "approved": true, "pendingUpdate": {} }),
-            json!({ "status": "closed", "approved": true, "pendingUpdate": {} }),
-            json!({ "status": "closed", "approved": true, "pendingMerge": null }),
+            json!({ "approved": false, "approvedCommit": commit }),
+            json!({ "approved": null, "approvedCommit": commit }),
+            json!({ "approvedCommit": commit }),
+            json!({ "status": "merged", "approved": true, "approvedCommit": commit, "pendingUpdate": {} }),
+            json!({ "status": "closed", "approved": true, "approvedCommit": commit, "pendingUpdate": {} }),
+            json!({ "status": "closed", "approved": true, "approvedCommit": commit, "pendingMerge": null }),
+            json!({ "approved": true }),
+            json!({ "approved": true, "head": 7 }),
+            json!({ "approved": true, "approvedCommit": &commit[..7] }),
+            json!({ "approved": true, "approvedCommit": 7 }),
+            json!({ "approved": true, "approvedCommit": null }),
+            json!({ "approved": true, "approvedCommit": "g".repeat(40) }),
         ] {
             assert_eq!(with(free.clone()), names(&[]), "{free}");
         }
@@ -1400,7 +1513,12 @@ pub(crate) mod tests {
             json!({ "approved": true, "status": 1 }),
             json!({ "approved": true, "base": 7 }),
         ] {
-            assert_eq!(with(approved.clone()), names(&["h"]), "{approved}");
+            for id in [&commit, &commit.to_uppercase(), &"a1".repeat(32)] {
+                let mut row = approved.clone();
+                row["approvedCommit"] = json!(id);
+                let expected = approved_at(&id.to_lowercase());
+                assert_eq!(with(row.clone()), expected, "{row}");
+            }
         }
         for field in ["pendingMerge", "pendingUpdate"] {
             for odd in [json!({}), json!(false), json!("x"), json!({ "head": 1 })] {
@@ -1409,6 +1527,8 @@ pub(crate) mod tests {
             let old_names = json!({ "head": "old-h", "base": "old-b" });
             let both = names(&["h", "old-h", "b", "old-b"]);
             assert_eq!(with(json!({ field: old_names })), both, "{field}");
+            let approved = json!({ field: {}, "approved": true, "approvedCommit": commit });
+            assert_eq!(with(approved), names(&["h", "b"]), "{field}");
             assert_eq!(with(json!({ field: {}, "base": 7 })), None, "{field}");
             assert_eq!(with(json!({ field: {}, "head": null })), None, "{field}");
         }
@@ -1416,23 +1536,25 @@ pub(crate) mod tests {
             let paused = json!({ "status": status, "pendingMerge": {} });
             assert_eq!(with(paused), names(&["h", "b"]), "{status}");
         }
-        assert_eq!(with(json!({ "approved": true, "head": 7 })), None);
+        let nameless = json!({ "approved": true, "approvedCommit": commit, "head": 7 });
+        assert_eq!(with(nameless), None);
         assert_eq!(one(json!("pr")), None);
         assert_eq!(held(json!({ "C:/r": {} })), None);
 
-        let pr = |head: &str| json!([{ "head": head, "approved": true }]);
+        let pr = |head: &str| json!([{ "head": head, "approved": true, "approvedCommit": commit }]);
         let keyed = json!({ "c:\\r": pr("path"), "C:/r/.git": pr("id"), "C:/r2": 7 });
-        let mut found = held(keyed).unwrap();
+        let mut found = held(keyed).unwrap().approved;
         found.sort();
         assert_eq!(
             found,
-            ["id", "path"],
+            ["id", "path"].map(|head| (head.to_string(), commit.clone())),
             "another repository's entry isn't read"
         );
     }
 
-    /// Every approval [`collect_held_branches`] counts is cleared on an open or closed record
-    /// whose head moved, under each of the repository's keys; everything else stays as it is.
+    /// Every approval, whatever commit it names, goes with its commit from an open or closed
+    /// record whose head moved, under each of the repository's keys; everything else stays as
+    /// it is.
     #[test]
     fn clear_approvals_edits_only_the_approval_of_an_unmerged_record_that_moved() {
         let repos = ["C:/r/.git".to_string(), "C:/r".to_string()];
@@ -1440,7 +1562,11 @@ pub(crate) mod tests {
             clear_approvals_in(store.as_object_mut().unwrap(), &repos, |head| head == "h")
         };
         let pr = |approved: &Value, extra: Value| {
-            let mut pr = json!({ "head": "h", "base": "b", "approved": approved });
+            let mut pr =
+                json!({ "head": "h", "base": "b", "approved": approved, "unknown": { "y": [2] } });
+            if *approved != json!(false) {
+                pr["approvedCommit"] = json!("a1".repeat(20));
+            }
             pr.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());

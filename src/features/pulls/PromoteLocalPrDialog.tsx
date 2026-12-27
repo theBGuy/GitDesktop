@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -45,7 +45,7 @@ import {
 } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
 import { withCrossNameGuidance } from "@/lib/pulls/cross-name-create";
-import type { LocalPr } from "@/lib/pulls/local";
+import { LOCAL_PR_MERGED_REFUSAL, type LocalPr } from "@/lib/pulls/local";
 import { prRef } from "@/lib/pulls/pr-state";
 import { useUpdateLocalPr } from "@/lib/pulls/queries";
 import { useSetRepoLens } from "@/lib/repo-lens/queries";
@@ -96,12 +96,18 @@ export function PromoteLocalPrDialog({
   pr,
   open,
   onOpenChange,
+  finalFocus,
 }: {
   repoPath: string;
   pr: LocalPr;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Where focus lands when the dialog closes (Base UI's `finalFocus`), given
+   *  the dialog's popup; absent = the default return to the element that
+   *  opened it. */
+  finalFocus?: (popup: HTMLElement | null) => boolean;
 }) {
+  const popupRef = useRef<HTMLDivElement | null>(null);
   const createPr = useCreatePr(repoPath);
   const update = useUpdateLocalPr(repoPath);
   const queryClient = useQueryClient();
@@ -195,11 +201,16 @@ export function PromoteLocalPrDialog({
 
   // The local writes promotion makes, one per step. Each is a functional update,
   // so a concurrent MCP edit to the same record survives it.
-  function closeLocal(closedAt: string) {
-    return update.mutateAsync({
+
+  /** Rejects over a record merged meanwhile, which it leaves as it is. */
+  async function closeLocal(closedAt: string) {
+    const written = await update.mutateAsync({
       id: pr.id,
-      mutate: (cur) => ({ ...cur, status: "closed", closedAt }),
+      mutate: (cur) =>
+        cur.status === "merged" ? cur : { ...cur, status: "closed", closedAt },
     });
+    if (written.status === "merged")
+      throw new Error(LOCAL_PR_MERGED_REFUSAL.publish);
   }
 
   function linkLocal(body: string) {
@@ -519,7 +530,10 @@ export function PromoteLocalPrDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent
+        ref={popupRef}
+        finalFocus={finalFocus && (() => finalFocus(popupRef.current))}
+      >
         <DialogHeader>
           <DialogTitle className="pr-8">
             Publish this pull request to {remoteLabel}?

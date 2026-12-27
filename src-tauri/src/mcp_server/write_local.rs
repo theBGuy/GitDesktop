@@ -58,6 +58,11 @@ struct ApproveLocalPrArgs {
     id: String,
     /// Whether the local PR is approved.
     approved: bool,
+    /// With `approved: true`: the full id (40 or 64 hex characters) of the commit you
+    /// reviewed. The approval is refused when the head branch is on another commit. Omit it
+    /// to approve the branch's current commit. Ignored when `approved` is false.
+    #[serde(default)]
+    commit: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -169,7 +174,8 @@ impl GitDesktopMcp {
     #[tool(
         description = "Set a local PR's status to \"open\" or \"closed\" (by id). \"merged\" is \
                        rejected — merging a local PR happens in GitDesktop (a git operation this \
-                       server never performs). Returns the updated record as JSON.",
+                       server never performs). Refuses a local PR that is already merged. Returns \
+                       the updated record as JSON.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn set_local_pr_status(
@@ -185,8 +191,13 @@ impl GitDesktopMcp {
     }
 
     #[tool(
-        description = "Set a local PR's approved flag (by id) in the bound repository. Returns the \
-                       updated record as JSON.",
+        description = "Approve a local PR, or withdraw its approval (by id), in the bound \
+                       repository. An approval is for one commit: it records the head branch's \
+                       current commit as `approvedCommit`, and stops counting once the branch is \
+                       on another commit (a new commit, an amend, a rebase). Pass `commit`, the \
+                       full id of the commit you reviewed, to be refused when the branch is on \
+                       another one. Refuses when the head branch doesn't exist; withdrawing needs \
+                       no branch. Returns the updated record as JSON.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn approve_local_pr(
@@ -194,10 +205,14 @@ impl GitDesktopMcp {
         Parameters(args): Parameters<ApproveLocalPrArgs>,
     ) -> Result<CallToolResult, McpError> {
         self.ensure_write()?;
-        let repo = self.local_pr_key().await?;
-        let record = crate::local_prs::set_approved(&repo, &args.id, args.approved)
-            .await
-            .map_err(app_err)?;
+        let record = if args.approved {
+            self.approve_at_tip(&args.id, args.commit).await?
+        } else {
+            let repo = self.local_pr_key().await?;
+            crate::local_prs::withdraw_approval(&repo, &args.id)
+                .await
+                .map_err(app_err)?
+        };
         json_result(&record)
     }
 
@@ -323,7 +338,9 @@ impl GitDesktopMcp {
     #[tool(
         description = "List local PRs — GitDesktop's own app-data review artifacts for the bound \
                        repository (NOT GitHub/remote PRs). Optionally filter by status \
-                       (\"open\"/\"closed\"/\"merged\"). Returns the matching records as a JSON array.",
+                       (\"open\"/\"closed\"/\"merged\"). `approved` counts only while \
+                       `approvedCommit` is the head branch's current commit. Returns the matching \
+                       records as a JSON array.",
         annotations(read_only_hint = true)
     )]
     async fn list_local_prs(
@@ -337,8 +354,9 @@ impl GitDesktopMcp {
 
     #[tool(
         description = "Get a single local PR (by id) — one of GitDesktop's own app-data review \
-                       artifacts for the bound repository (NOT a GitHub/remote PR). Returns the \
-                       record as JSON.",
+                       artifacts for the bound repository (NOT a GitHub/remote PR). `approved` \
+                       counts only while `approvedCommit` is the head branch's current commit. \
+                       Returns the record as JSON.",
         annotations(read_only_hint = true)
     )]
     async fn get_local_pr(
@@ -420,6 +438,42 @@ fn refuse_nothing_to_merge(count: AppResult<u32>, base: &str, head: &str) -> Res
 }
 
 impl GitDesktopMcp {
+    /// Approves local PR `id` for the commit its head branch is on, refusing when `commit`,
+    /// the one the caller reviewed, is another. The tip comes from the reader the merge checks
+    /// an approval with, so what is approved here is what the merge accepts.
+    async fn approve_at_tip(
+        &self,
+        id: &str,
+        commit: Option<String>,
+    ) -> Result<serde_json::Value, McpError> {
+        let refuse = |message: String| McpError::invalid_params(message, None);
+        let reviewed = commit
+            .map(|commit| crate::git::branches::full_object_id(&commit))
+            .transpose()
+            .map_err(|_| {
+                refuse("commit must be a full commit id (40 or 64 hex characters)".to_string())
+            })?;
+        let repo = self.local_pr_key().await?;
+        let record = crate::local_prs::get(&repo, id).map_err(app_err)?;
+        let head = record
+            .get("head")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| refuse(format!("local PR {id} names no head branch")))?;
+        let tip = crate::git::branches::branch_tip_sha(&self.repo, head)
+            .await
+            .map_err(app_err)?
+            .ok_or_else(|| refuse(format!("branch not found in this repository: {head}")))?;
+        if let Some(reviewed) = reviewed.filter(|reviewed| *reviewed != tip) {
+            return Err(refuse(format!(
+                "{head} is on {tip}, not {reviewed}, so it wasn't approved. Review the new \
+                 commit, then approve again."
+            )));
+        }
+        crate::local_prs::approve(&repo, id, head, &tip)
+            .await
+            .map_err(app_err)
+    }
+
     /// The worktree-stable store key for this server's local ISSUES, after folding any
     /// records still stored under the raw `--repo` checkout path onto it — the direct
     /// parallel of `local_pr_key` (in `mod.rs`) for the separate `local-issues.json`
@@ -499,6 +553,7 @@ mod tests {
         assert_gated!(h.approve_local_pr(Parameters(ApproveLocalPrArgs {
             id: "1".into(),
             approved: true,
+            commit: None,
         })));
         assert_gated!(h.create_local_issue(Parameters(CreateLocalIssueArgs {
             title: "t".into(),
@@ -677,6 +732,198 @@ mod tests {
         commit(&repo, "feature work").await;
         create(&repo).await.expect("ahead head creates");
         assert_eq!(stored_count(&repo).await, 1);
+    }
+
+    async fn rev(repo: &str, name: &str) -> String {
+        let args = ["rev-parse", "--verify", name];
+        let out = run_git_raw(Some(repo), &args, TEST_GIT_HANG_GUARD)
+            .await
+            .unwrap();
+        assert_eq!(out.code, 0, "{name}");
+        out.stdout_lossy().trim().to_string()
+    }
+
+    /// The record a tool answered with, or its refusal.
+    fn record(answer: Result<CallToolResult, McpError>) -> Result<serde_json::Value, McpError> {
+        let answer = serde_json::to_value(answer?).unwrap();
+        let text = answer["content"][0]["text"].as_str().unwrap();
+        Ok(serde_json::from_str(text).unwrap())
+    }
+
+    /// [`repo_with_feat`] with `feat` one commit ahead of the checked-out `main`, and the id
+    /// of an open local PR for it.
+    async fn repo_with_open_pr() -> (tempfile::TempDir, String, String) {
+        let (dir, repo) = repo_with_feat().await;
+        git(&repo, &["checkout", "-q", "feat"]).await;
+        commit(&repo, "feature work").await;
+        git(&repo, &["checkout", "-q", "main"]).await;
+        let created = record(create(&repo).await).expect("ahead head creates");
+        let id = created["id"].as_str().unwrap().to_string();
+        (dir, repo, id)
+    }
+
+    async fn approve(
+        repo: &str,
+        id: &str,
+        approved: bool,
+        commit: Option<&str>,
+    ) -> Result<serde_json::Value, McpError> {
+        let h = GitDesktopMcp::with_options(repo.to_string(), true, false, false, false);
+        let args = ApproveLocalPrArgs {
+            id: id.to_string(),
+            approved,
+            commit: commit.map(str::to_string),
+        };
+        record(h.approve_local_pr(Parameters(args)).await)
+    }
+
+    async fn stored(repo: &str, id: &str) -> serde_json::Value {
+        let h = GitDesktopMcp::with_options(repo.to_string(), false, false, false, false);
+        let args = LocalIdArg { id: id.to_string() };
+        record(h.get_local_pr(Parameters(args)).await).unwrap()
+    }
+
+    fn store_bytes() -> Vec<u8> {
+        std::fs::read(crate::local_prs::store_path().unwrap()).unwrap()
+    }
+
+    /// Writes `record`, given as JSON text, as the only local PR of `repo`.
+    async fn write_record(repo: &str, record: &str) {
+        let key = crate::git::repo::repo_identity(repo).await.unwrap();
+        let store = format!("{{{}: [{record}]}}", serde_json::json!(key));
+        std::fs::write(crate::local_prs::store_path().unwrap(), store).unwrap();
+    }
+
+    // Holds the local-PR store's serializing guard across awaits: the store resolves
+    // through a process-wide override (each `#[tokio::test]` owns a current-thread runtime).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn approve_local_pr_records_the_reviewed_commit_and_refuses_another() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_dir, repo, id) = repo_with_open_pr().await;
+        let (tip, parent) = (rev(&repo, "feat").await, rev(&repo, "feat~1").await);
+        let shouted = tip.to_uppercase();
+        for commit in [None, Some(tip.as_str()), Some(shouted.as_str())] {
+            let answered = approve(&repo, &id, true, commit).await.unwrap();
+            assert_eq!(answered["approved"], true, "{commit:?}");
+            assert_eq!(answered["approvedCommit"], tip.as_str(), "{commit:?}");
+            assert_eq!(stored(&repo, &id).await, answered, "{commit:?}");
+            approve(&repo, &id, false, None).await.unwrap();
+        }
+
+        let before = store_bytes();
+        let err = approve(&repo, &id, true, Some(&parent))
+            .await
+            .expect_err("the branch is on another commit");
+        let expected = format!(
+            "feat is on {tip}, not {parent}, so it wasn't approved. Review the new commit, then \
+             approve again."
+        );
+        assert!(err.to_string().contains(&expected), "got: {err}");
+        assert_eq!(store_bytes(), before);
+    }
+
+    // Holds the local-PR store's serializing guard across awaits: the store resolves
+    // through a process-wide override (each `#[tokio::test]` owns a current-thread runtime).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn approve_local_pr_refuses_a_malformed_commit_and_a_missing_branch() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_dir, repo, id) = repo_with_open_pr().await;
+        let tip = rev(&repo, "feat").await;
+        let before = store_bytes();
+        for commit in ["", &tip[..7], "feat", &format!("{tip}^{{commit}}")] {
+            let err = approve(&repo, &id, true, Some(commit))
+                .await
+                .expect_err("not a full id");
+            let expected = "commit must be a full commit id (40 or 64 hex characters)";
+            assert!(err.to_string().contains(expected), "{commit}: {err}");
+        }
+
+        git(&repo, &["branch", "-q", "-D", "feat"]).await;
+        for tagged in [false, true] {
+            if tagged {
+                git(&repo, &["tag", "feat", &tip]).await;
+                assert_eq!(rev(&repo, "feat").await, tip);
+            }
+            let err = approve(&repo, &id, true, None)
+                .await
+                .expect_err("no such branch");
+            let expected = "branch not found in this repository: feat";
+            assert!(err.to_string().contains(expected), "tag: {tagged}: {err}");
+        }
+        assert_eq!(store_bytes(), before);
+    }
+
+    // Holds the local-PR store's serializing guard across awaits: the store resolves
+    // through a process-wide override (each `#[tokio::test]` owns a current-thread runtime).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn withdrawing_a_local_pr_approval_needs_no_branch_and_no_commit() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_dir, repo, id) = repo_with_open_pr().await;
+        let unapproved = stored(&repo, &id).await;
+        for commit in [None, Some("short")] {
+            approve(&repo, &id, true, None).await.unwrap();
+            let tip = rev(&repo, "feat").await;
+            git(&repo, &["branch", "-q", "-D", "feat"]).await;
+            let withdrawn = approve(&repo, &id, false, commit).await.unwrap();
+            assert_eq!(withdrawn, unapproved, "{commit:?}");
+            assert_eq!(stored(&repo, &id).await, unapproved, "{commit:?}");
+            git(&repo, &["branch", "feat", &tip]).await;
+        }
+    }
+
+    // Holds the local-PR store's serializing guard across awaits: the store resolves
+    // through a process-wide override (each `#[tokio::test]` owns a current-thread runtime).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn set_local_pr_status_leaves_a_merged_record_alone() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_dir, repo) = repo_with_feat().await;
+        let merged = r#"{"status":"merged", "later":{"z":1,"a":2}, "id":"pr-1", "head":"feat"}"#;
+        write_record(&repo, merged).await;
+        let before = store_bytes();
+        let h = GitDesktopMcp::with_options(repo.clone(), true, false, false, false);
+        for status in ["open", "closed"] {
+            let args = SetLocalPrStatusArgs {
+                id: "pr-1".into(),
+                status: status.into(),
+            };
+            let err = h
+                .set_local_pr_status(Parameters(args))
+                .await
+                .expect_err("a merged local PR stays merged");
+            let expected = "local PR pr-1 is already merged, so its status can't change";
+            assert!(err.to_string().contains(expected), "{status}: {err}");
+            assert_eq!(store_bytes(), before, "{status}");
+        }
+    }
+
+    /// An approval stored without a commit is read as it is, never migrated.
+    // Holds the local-PR store's serializing guard across awaits: the store resolves
+    // through a process-wide override (each `#[tokio::test]` owns a current-thread runtime).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn get_local_pr_reads_an_approval_without_a_commit_unchanged() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_dir, repo) = repo_with_feat().await;
+        let old = r#"{"id":"pr-1", "status":"open", "head":"feat", "approved":true, "later":[1]}"#;
+        write_record(&repo, old).await;
+        let before = store_bytes();
+        let expected: serde_json::Value = serde_json::from_str(old).unwrap();
+        assert_eq!(stored(&repo, "pr-1").await, expected);
+        assert_eq!(store_bytes(), before);
     }
 
     /// git accepts `refs/tags/x` as a BRANCH name (stored as `refs/heads/refs/tags/x`);

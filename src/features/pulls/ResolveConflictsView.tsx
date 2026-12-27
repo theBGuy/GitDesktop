@@ -163,11 +163,11 @@ const MODE_COPY: Record<
     ),
     discardLabel: "Discard",
     finishLabel: "Finish update",
-    doneLine: (head, approved) => (
+    doneLine: (head, approvalAtStake) => (
       <>
         All conflicts resolved. Finish update to apply the merge to{" "}
         <span className={CONFLICT_BRANCH_CLASS}>{head}</span>
-        {approved ? "; this clears the PR's approval." : "."}
+        {approvalAtStake ? "; this clears the PR's approval." : "."}
       </>
     ),
     confirm: DISCARD_UPDATE_CONFIRM,
@@ -211,6 +211,7 @@ export function ResolveConflictsView({
   repoPath,
   pr,
   mode,
+  approvalAtStake,
   finishHeldReason,
   onBack,
   onHeadMoved,
@@ -218,6 +219,8 @@ export function ResolveConflictsView({
   repoPath: string;
   pr: LocalPr;
   mode: ResolveMode;
+  /** The PR shows as approved, so an update's done line says that finishing clears it. */
+  approvalAtStake: boolean;
   /** Holds Finish with this reason (update mode: a dirty checked-out head). */
   finishHeldReason?: string;
   /** Back to PR (update mode): leaves the editor, discarding nothing. */
@@ -236,6 +239,10 @@ export function ResolveConflictsView({
   const update = openPendingUpdate(pr);
   const pending = mode === "merge" ? merge : update;
   const copy = MODE_COPY[mode];
+  // The paused merge's own head: the record's can change under it. Not for an
+  // update, whose incoming side is the base.
+  const incomingBranch =
+    mode === "merge" ? (merge?.head ?? pr.head) : undefined;
   const worktreePath = pending?.worktreePath ?? "";
   const status = useRepoStatus(worktreePath);
   const queryClient = useQueryClient();
@@ -348,7 +355,7 @@ export function ResolveConflictsView({
   // the branch Finish moves; the base is the one the update merged.
   const headingHead = pr.head;
   const headingBase = mode === "update" && update ? update.base : pr.base;
-  const doneLine = copy.doneLine(headingHead, pr.approved);
+  const doneLine = copy.doneLine(headingHead, approvalAtStake);
   const unreadableLine = (
     <div className="p-3 text-xs text-muted-foreground">
       {UPDATE_WORKTREE_UNREADABLE}
@@ -677,6 +684,7 @@ export function ResolveConflictsView({
                       repoPath={worktreePath}
                       path={selectedPath}
                       focusSink={paneSinkRef}
+                      incomingBranch={incomingBranch}
                     />
                   );
               }

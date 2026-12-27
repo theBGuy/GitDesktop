@@ -57,6 +57,7 @@ import {
   exceedsPromptSection,
   PROMPT_SECTION_MAX,
 } from "@/lib/git/conflict-prefilter";
+import { FULL_OID_RE } from "@/lib/git/oid";
 import {
   refreshConflictFile,
   repoKeys,
@@ -578,6 +579,24 @@ function ConflictFallback({
   );
 }
 
+const PEEL_SUFFIX = "^{commit}";
+
+/** The incoming label to show. A local PR's merge names the approved commit by
+ *  one of the two revs `approved_merge_rev` (git/ops.rs) builds, and git copies
+ *  that rev into the marker, with `:<path>` behind it when a rename gives the
+ *  sides different paths. Any other label may be a real name and stays. */
+function shownIncomingLabel(label: string, branch: string | undefined): string {
+  if (!branch) return label;
+  // Neither a branch name nor an id can hold a colon, so the first one ends the rev.
+  const colon = label.indexOf(":");
+  const rev = colon === -1 ? label : label.slice(0, colon);
+  const approvedRev =
+    rev === `worktree/${branch}` ||
+    (rev.endsWith(PEEL_SUFFIX) &&
+      FULL_OID_RE.test(rev.slice(0, -PEEL_SUFFIX.length)));
+  return approvedRev ? branch + label.slice(rev.length) : label;
+}
+
 /**
  * The conflicted-file editor: renders the file with git's conflict markers
  * resolved into reviewable regions. Each region shows Current (ours) over
@@ -591,12 +610,16 @@ export function ConflictFileView({
   repoPath,
   path,
   focusSink,
+  incomingBranch,
 }: {
   repoPath: string;
   path: string;
   /** The host's landing outside this pane, which outlives it: the host drops
    *  the pane once the file stops being conflicted. */
   focusSink?: RefObject<HTMLElement | null>;
+  /** The branch the incoming side came from, for a merge handed a rev the user
+   *  never typed; the region headers then show this name. */
+  incomingBranch?: string;
 }) {
   // Every read of the file's pending / error state goes through the held read:
   // a failing file re-reads every tick and must not flash its spinner.
@@ -1681,7 +1704,9 @@ export function ConflictFileView({
                 <div className="bg-info/5">
                   <div className="px-3 py-0.5 text-[10px] font-medium text-info">
                     Incoming (theirs)
-                    {seg.incomingLabel ? ` · ${seg.incomingLabel}` : ""}
+                    {seg.incomingLabel
+                      ? ` · ${shownIncomingLabel(seg.incomingLabel, incomingBranch)}`
+                      : ""}
                   </div>
                   <HighlightedCode
                     path={path}

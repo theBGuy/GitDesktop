@@ -146,7 +146,7 @@ async function readsOver(ms: number): Promise<number> {
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
-function renderView() {
+function renderView(incomingBranch?: string) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -154,7 +154,12 @@ function renderView() {
   const view = render(
     <QueryClientProvider client={client}>
       <div ref={sink} tabIndex={-1} />
-      <ConflictFileView repoPath={REPO} path={PATH} focusSink={sink} />
+      <ConflictFileView
+        repoPath={REPO}
+        path={PATH}
+        focusSink={sink}
+        incomingBranch={incomingBranch}
+      />
     </QueryClientProvider>,
   );
   return { client, container: view.container };
@@ -228,5 +233,62 @@ describe("the region view's render cost stays bounded", () => {
     await screen.findByText("Conflict 1 of 4");
     expect(resolveConflict).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(client.getMutationCache().getAll()).toEqual([]));
+  });
+});
+
+describe("the incoming label", () => {
+  const SHA1 = "0123456789abcdef0123456789abcdef01234567";
+  const SHA256 = "0123456789abcdef".repeat(4);
+
+  /** The region's incoming heading over a marker labelled `label`. */
+  async function incomingHeading(label: string, branch?: string) {
+    disk = `<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> ${label}\n`;
+    renderView(branch);
+    return (await screen.findByText(/^Incoming \(theirs\)/)).textContent;
+  }
+
+  it.each([
+    ["the worktree ref", "worktree/feature"],
+    ["a peeled SHA-1 id", `${SHA1}^{commit}`],
+    ["a peeled SHA-256 id", `${SHA256}^{commit}`],
+    ["a peeled upper-case id", `${SHA1.toUpperCase()}^{commit}`],
+  ])("shows the branch's name for %s", async (_form, label) => {
+    expect(await incomingHeading(label, "feature")).toBe(
+      "Incoming (theirs) · feature",
+    );
+  });
+
+  it.each([
+    ["the worktree ref", "worktree/feature", "a.txt"],
+    ["a peeled id", `${SHA1}^{commit}`, "a.txt"],
+    ["a path holding a colon", "worktree/feature", "dir/a:b.txt"],
+    ["a path holding a space", `${SHA1}^{commit}`, "my dir/a b.txt"],
+  ])("keeps the path behind the name: %s", async (_form, rev, path) => {
+    expect(await incomingHeading(`${rev}:${path}`, "feature")).toBe(
+      `Incoming (theirs) · feature:${path}`,
+    );
+  });
+
+  it.each([
+    ["another branch", "topic"],
+    ["another branch's worktree ref", "worktree/topic"],
+    ["another branch's renamed file", "worktree/topic:a.txt"],
+    ["a longer name under the worktree ref", "worktree/feature/x"],
+    ["a rebase's commit", "0123456 (Add a thing)"],
+    ["a full id with no peel", SHA1],
+    ["a peeled short id", "0123456^{commit}"],
+  ])("keeps the label for %s", async (_form, label) => {
+    expect(await incomingHeading(label, "feature")).toBe(
+      `Incoming (theirs) · ${label}`,
+    );
+  });
+
+  it.each([
+    "worktree/x",
+    `${SHA1}^{commit}`,
+    "worktree/x:a.txt",
+    `${SHA1}^{commit}:a.txt`,
+  ])("keeps %s with no branch named", async (label) => {
+    expect(await incomingHeading(label)).toBe(`Incoming (theirs) · ${label}`);
   });
 });

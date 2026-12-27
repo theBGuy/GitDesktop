@@ -1,7 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { LocalPrView } from "@/features/pulls/LocalPrView";
 import {
   loadBranchRules,
@@ -13,6 +21,7 @@ import {
   gitCompareBranches,
   gitConflictPreview,
   gitDefaultBranch,
+  gitLocalPrHeadTip,
   gitMergeAutostash,
   gitStatus,
   gitUpdateBranchFrom,
@@ -20,6 +29,7 @@ import {
 import {
   conflictPreviewKey,
   conflictPreviewQueryKey,
+  repoKeys,
   useMergeLocalPr,
   useUpdateBranchFrom,
 } from "@/lib/git/queries";
@@ -31,11 +41,18 @@ import type {
   RepoStatus,
 } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
-import { type LocalPr, listLocalPrs, updateLocalPr } from "@/lib/pulls/local";
+import {
+  type LocalPr,
+  listLocalPrs,
+  readLocalPrFromDisk,
+  updateLocalPr,
+} from "@/lib/pulls/local";
 import { useUpdateLocalPr } from "@/lib/pulls/queries";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { toastError } from "@/lib/toast";
+import { HEAD_TIP, named } from "./fixtures/local-pr-approval";
 import { unmockedCommands } from "./setup";
 
 vi.mock("sonner", () => ({
@@ -60,6 +77,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitConflictPreview: vi.fn(),
   gitCompareBranches: vi.fn(),
   gitDefaultBranch: vi.fn(),
+  gitLocalPrHeadTip: vi.fn(),
   gitStatus: vi.fn(),
   gitUpdateBranchFrom: vi.fn(),
   gitMergeAutostash: vi.fn(),
@@ -81,6 +99,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
   listLocalPrs: vi.fn(),
+  readLocalPrFromDisk: vi.fn(),
   updateLocalPr: vi.fn(),
 }));
 vi.mock("@/lib/branch-rules/store", async (importOriginal) => ({
@@ -108,13 +127,19 @@ const behindBy = (n: number): BranchComparison => ({
   behind: Array.from({ length: n }, (_, i) => commit(i)),
 });
 
+/** The commits list, newest first. */
+const listing = (...newestFirst: number[]): BranchComparison => ({
+  ahead: newestFirst.map(commit),
+  behind: [],
+});
+
 const preview = (
   status: MergePreview["status"],
   conflicts: string[] = [],
 ): MergePreview => ({ status, conflicts });
 
 function makePr(over: Partial<LocalPr> = {}): LocalPr {
-  return {
+  return named({
     id: "a",
     title: "PR A",
     body: "",
@@ -126,7 +151,7 @@ function makePr(over: Partial<LocalPr> = {}): LocalPr {
     comments: [],
     createdAt: "2026-01-01T00:00:00Z",
     ...over,
-  };
+  });
 }
 
 function statusOn(branch: string, dirty: boolean): RepoStatus {
@@ -141,10 +166,12 @@ function statusOn(branch: string, dirty: boolean): RepoStatus {
 /** A promise the test settles by hand. */
 function deferred<T>() {
   let resolve!: (v: T) => void;
-  const promise = new Promise<T>((r) => {
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((r, j) => {
     resolve = r;
+    reject = j;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 let records: LocalPr[] = [];
@@ -163,7 +190,7 @@ function UpdateProbe() {
  *  surface or a remounted view's earlier press would: no click slot is set. */
 let stageRecordWrite!: (vars: {
   mutate: (pr: LocalPr) => LocalPr;
-  approved?: boolean;
+  setsApproval?: boolean;
 }) => void;
 let stageMerge!: () => void;
 function WriteProbe() {
@@ -179,6 +206,7 @@ function WriteProbe() {
       head: "feature",
       message: "m",
       strategy: "merge" as const,
+      approvedCommit: HEAD_TIP,
     };
     void merge.mutateAsync(vars).catch(() => undefined);
   };
@@ -226,6 +254,16 @@ function renderView(id = "a") {
 
 const settle = () => act(() => new Promise((r) => setTimeout(r, 30)));
 
+/** The footer's Approve, once the reads it waits for let it be pressed. */
+async function readyApprove(): Promise<HTMLElement> {
+  await waitFor(() =>
+    expect(
+      within(footer()).getByRole("button", { name: "Approve" }),
+    ).not.toHaveAttribute("aria-disabled"),
+  );
+  return within(footer()).getByRole("button", { name: "Approve" });
+}
+
 /** The strip: the element right after the normal view's header. */
 function strip(): HTMLElement | null {
   const next = document.querySelector("header")?.nextElementSibling;
@@ -265,6 +303,10 @@ beforeEach(() => {
     records = records.map((p) => (p.id === id ? mutate(p) : p));
     return records.find((p) => p.id === id) as LocalPr;
   });
+  vi.mocked(readLocalPrFromDisk).mockImplementation(async (_repo, id) =>
+    records.find((p) => p.id === id),
+  );
+  vi.mocked(gitLocalPrHeadTip).mockResolvedValue(HEAD_TIP);
   vi.mocked(loadBranchRules).mockResolvedValue(EMPTY_BRANCH_RULES);
   vi.mocked(loadSharedBranchRules).mockResolvedValue(EMPTY_BRANCH_RULES);
   vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
@@ -339,7 +381,7 @@ describe("LocalPrView merge strip", () => {
       expect(approve).toHaveAttribute("aria-pressed", "false");
     }
     expect(screen.getAllByRole("button", { name: "Approve" })).toHaveLength(2);
-    await user.click(within(footer()).getByRole("button", { name: "Approve" }));
+    await user.click(await readyApprove());
     expect(updateLocalPr).toHaveBeenCalledTimes(1);
     const mutate = vi.mocked(updateLocalPr).mock.calls[0][2];
     expect(mutate(makePr()).approved).toBe(true);
@@ -375,7 +417,7 @@ describe("LocalPrView merge strip", () => {
     vi.mocked(updateLocalPr).mockReturnValueOnce(new Promise(() => undefined));
     const view = renderView();
     await findStrip("No conflicts with main.");
-    await user.click(within(footer()).getByRole("button", { name: "Approve" }));
+    await user.click(await readyApprove());
     await waitFor(() =>
       expect(
         within(footer()).getByRole("button", { name: "Approve" }),
@@ -383,8 +425,7 @@ describe("LocalPrView merge strip", () => {
     );
     view.showPr("b");
     await screen.findByRole("heading", { name: /PR B/ });
-    const approve = within(footer()).getByRole("button", { name: "Approve" });
-    expect(approve).not.toHaveAttribute("aria-disabled");
+    expect(await readyApprove()).toHaveAttribute("aria-pressed", "false");
   });
 
   it("Merge holds while an approval change saves", async () => {
@@ -416,7 +457,7 @@ describe("LocalPrView merge strip", () => {
     expect(merge()).toHaveAccessibleDescription(
       "Approve the PR before merging",
     );
-    await user.click(within(footer()).getByRole("button", { name: "Approve" }));
+    await user.click(await readyApprove());
     await waitFor(() => expect(merge()).toHaveAccessibleDescription("Saving…"));
     expect(merge()).toHaveAttribute("aria-disabled", "true");
     expect(records[0].approved).toBe(false);
@@ -436,7 +477,7 @@ describe("LocalPrView merge strip", () => {
     act(() =>
       stageRecordWrite({
         mutate: (cur) => ({ ...cur, approved: true }),
-        approved: true,
+        setsApproval: true,
       }),
     );
     await waitFor(() => expect(merge()).toHaveAccessibleDescription("Saving…"));
@@ -453,7 +494,7 @@ describe("LocalPrView merge strip", () => {
     act(() =>
       stageRecordWrite({
         mutate: (cur) => ({ ...cur, approved: false }),
-        approved: false,
+        setsApproval: false,
       }),
     );
     // Control: the approval write alone reads as saving.
@@ -481,6 +522,11 @@ describe("LocalPrView merge strip", () => {
 
     records = [makePr({ approved: true })];
     vi.mocked(gitStatus).mockResolvedValue(statusOn("main", true));
+    // A head with a commit of its own: one already in its base is exempt.
+    vi.mocked(gitCompareBranches).mockResolvedValue({
+      ahead: [{ ...commit(1), hash: HEAD_TIP }],
+      behind: [],
+    });
     const dirty = renderView();
     const line = await screen.findByText(DIRTY, { selector: "p > span" });
     expect(merge()).toHaveAccessibleDescription(DIRTY);
@@ -874,6 +920,605 @@ describe("LocalPrView merge strip", () => {
     await findStrip("No conflicts with main.");
     expect(strip()).not.toHaveTextContent("clash.ts");
   });
+});
+
+describe("LocalPrView approval for one commit", () => {
+  const OLD = "4f1c9ae".padEnd(40, "0");
+  const CHANGED =
+    "feature changed after 4f1c9ae was approved. Approve again to merge.";
+  const UNNAMED =
+    "This approval doesn't say which commit it was for. Approve again to merge.";
+  const CHECKING = "Checking feature for new commits…";
+  const TIP_FAILED =
+    "Couldn't read feature's latest commit, so approving and merging have to wait.";
+  const LIST_FAILED =
+    "Couldn't compare feature with main, so approving has to wait.";
+  const MISSING =
+    "feature is not a local branch, so there is nothing to approve or merge.";
+  const NEEDS_APPROVAL = "Approve the PR before merging";
+  const unnamed = { approved: true, approvedCommit: undefined };
+  const never = () => new Promise<never>(() => undefined);
+
+  const merge = () => screen.getByRole("button", { name: "Merge" });
+  /** Why a control is held, or null while it can be pressed. */
+  const heldBy = (control: HTMLElement) =>
+    control.getAttribute("aria-disabled") === "true"
+      ? document.getElementById(control.getAttribute("aria-describedby") ?? "")
+          ?.textContent
+      : null;
+  /** The Approve toggle, once its two mounts are seen to agree. */
+  function toggle() {
+    const mounts = screen
+      .getAllByRole("button", { name: /^Approved?$/ })
+      .map((b) => ({
+        name: b.textContent,
+        pressed: b.getAttribute("aria-pressed") === "true",
+        held: heldBy(b),
+      }));
+    expect(mounts).toHaveLength(2);
+    expect(mounts[0]).toEqual(mounts[1]);
+    expect(mounts[0].name).toBe(mounts[0].pressed ? "Approved" : "Approve");
+    return { pressed: mounts[0].pressed, held: mounts[0].held };
+  }
+  const badge = () => screen.queryByText("approved");
+  /** The text of each line above the buttons. */
+  const lines = () =>
+    [...footer().querySelectorAll("p")].map((p) => p.textContent);
+
+  const PAIR = repoKeys.compare(REPO, "main", "feature");
+  /** Re-asks the commits list and the tip together, as a moved branch does. */
+  const branchMoved = (client: QueryClient) =>
+    act(async () => {
+      void client.invalidateQueries({ queryKey: PAIR });
+    });
+
+  async function open(over: Partial<LocalPr> = {}) {
+    records = [makePr(over)];
+    const view = renderView();
+    await screen.findByRole("heading", { name: /PR A/ });
+    await settle();
+    return view;
+  }
+
+  /** The approval the stored record holds, as JSON keeps it. */
+  const storedApproval = () => {
+    const { approved, approvedCommit } = JSON.parse(JSON.stringify(records[0]));
+    return { approved, approvedCommit };
+  };
+
+  /** Only the interval is faked, so rendering and the reads run on real time. */
+  function fakeRereads() {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  }
+  const nextReread = async () => {
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    await settle();
+  };
+  afterEach(() => vi.useRealTimers());
+
+  it("an approval for the head's current commit opens Merge", async () => {
+    await open({ approved: true });
+    expect(toggle()).toEqual({ pressed: true, held: null });
+    expect(badge()).toBeInTheDocument();
+    expect(heldBy(merge())).toBeNull();
+    expect(lines()).toEqual([]);
+  });
+
+  it("changed shows the line once, worded as Merge's reason, with Approve unpressed and no badge", async () => {
+    vi.mocked(gitLocalPrHeadTip).mockResolvedValue(commit(1).hash);
+    vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+    await open({ approved: true, approvedCommit: OLD });
+    expect(lines()).toEqual([CHANGED]);
+    expect(heldBy(merge())).toBe(CHANGED);
+    expect(merge().closest("span[title]")).toHaveAttribute("title", CHANGED);
+    expect(toggle()).toEqual({ pressed: false, held: null });
+    expect(badge()).toBeNull();
+    const line = footer().querySelector("p") as HTMLElement;
+    for (const b of within(footer()).getAllByRole("button"))
+      expect(
+        line.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    // It sits in the docked bar, so every tab shows it.
+    const user = userEvent.setup();
+    for (const tab of [/^Commits/, /^Files/, /^Review/]) {
+      await user.click(screen.getByRole("button", { name: tab }));
+      expect(lines()).toEqual([CHANGED]);
+    }
+  });
+
+  it("a branch name with no break wraps inside the line", async () => {
+    const head = "x".repeat(120);
+    await open({ head, approved: true, approvedCommit: OLD });
+    const line = footer().querySelector("p") as HTMLElement;
+    expect(line).toHaveTextContent(`${head} changed after 4f1c9ae`);
+    const name = within(line).getByText(head);
+    expect(name).toHaveClass("font-mono", "wrap-anywhere");
+    expect(within(line).getByText("4f1c9ae")).toHaveClass("font-mono");
+    expect(name.parentElement).toHaveClass("min-w-0");
+  });
+
+  it("a second new commit keeps the line with no gap", async () => {
+    vi.mocked(gitLocalPrHeadTip).mockResolvedValue(commit(1).hash);
+    vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+    const { client } = await open({ approved: true, approvedCommit: OLD });
+    const seen: (string | null)[][] = [];
+    const watch = new MutationObserver(() => seen.push(lines()));
+    watch.observe(footer(), {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+    });
+    const list = deferred<BranchComparison>();
+    vi.mocked(gitLocalPrHeadTip).mockResolvedValue(commit(2).hash);
+    vi.mocked(gitCompareBranches).mockReturnValue(list.promise);
+    await branchMoved(client);
+    await settle();
+    // The tip answered first: the list still ends in the commit before it.
+    expect(toggle()).toEqual({ pressed: false, held: CHECKING });
+    expect(lines()).toEqual([CHANGED]);
+    await act(async () => list.resolve(listing(2, 1)));
+    await settle();
+    watch.disconnect();
+    expect(toggle()).toEqual({ pressed: false, held: null });
+    expect(seen.length).toBeGreaterThan(0);
+    for (const at of seen) expect(at).toEqual([CHANGED]);
+  });
+
+  it("unnamed shows its line before any tip read answers", async () => {
+    vi.mocked(gitLocalPrHeadTip).mockImplementation(never);
+    await open(unnamed);
+    expect(lines()).toEqual([UNNAMED]);
+    expect(heldBy(merge())).toBe(UNNAMED);
+    expect(toggle()).toEqual({ pressed: false, held: CHECKING });
+    expect(badge()).toBeNull();
+  });
+
+  it("a tip not read yet keeps the stored approval on screen and holds Merge", async () => {
+    vi.mocked(gitLocalPrHeadTip).mockImplementation(never);
+    await open({ approved: true });
+    expect(toggle()).toEqual({ pressed: true, held: null });
+    expect(badge()).toBeInTheDocument();
+    expect(heldBy(merge())).toBe(CHECKING);
+    expect(lines()).toEqual([]);
+  });
+
+  it.each([
+    ["no approval", {}, { pressed: false, held: TIP_FAILED }, NEEDS_APPROVAL],
+    ["an approval", { approved: true }, { pressed: true, held: null }, null],
+  ])(
+    "a rejected tip read over %s says so, asks again by itself and recovers",
+    async (_name, over, failed, recovered) => {
+      fakeRereads();
+      vi.mocked(gitLocalPrHeadTip)
+        .mockRejectedValueOnce(new Error("busy"))
+        .mockRejectedValueOnce(new Error("busy"));
+      await open(over);
+      expect(heldBy(merge())).toBe(TIP_FAILED);
+      expect(toggle()).toEqual(failed);
+      expect(lines()).toEqual([]);
+      await nextReread();
+      expect(gitLocalPrHeadTip).toHaveBeenCalledTimes(2);
+      expect(heldBy(merge())).toBe(TIP_FAILED);
+      await nextReread();
+      expect(gitLocalPrHeadTip).toHaveBeenCalledTimes(3);
+      expect(heldBy(merge())).toBe(recovered);
+      expect(toggle().held).toBeNull();
+      await nextReread();
+      await nextReread();
+      expect(gitLocalPrHeadTip).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it("a comparison that failed without ever answering keeps the list-failed text through each re-read and recovers by itself", async () => {
+    fakeRereads();
+    const second = deferred<BranchComparison>();
+    vi.mocked(gitCompareBranches)
+      .mockRejectedValueOnce(new Error("busy"))
+      .mockReturnValueOnce(second.promise);
+    await open();
+    expect(toggle()).toEqual({ pressed: false, held: LIST_FAILED });
+    const failedStrip = strip()?.textContent;
+    expect(failedStrip).not.toMatch(/Checking/);
+    await nextReread();
+    // The re-read is in flight, and react-query calls the read pending again.
+    expect(gitCompareBranches).toHaveBeenCalledTimes(2);
+    expect(toggle()).toEqual({ pressed: false, held: LIST_FAILED });
+    expect(strip()?.textContent).toBe(failedStrip);
+    await act(async () => second.reject(new Error("busy")));
+    await settle();
+    expect(toggle()).toEqual({ pressed: false, held: LIST_FAILED });
+    await nextReread();
+    expect(gitCompareBranches).toHaveBeenCalledTimes(3);
+    expect(toggle()).toEqual({ pressed: false, held: null });
+    await nextReread();
+    expect(gitCompareBranches).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    [
+      "the list one commit behind the tip",
+      { tips: [2, 2], lists: [[1], [2, 1]] },
+    ],
+    [
+      "the tip one commit behind the list",
+      {
+        tips: [1, 2],
+        lists: [
+          [2, 1],
+          [2, 1],
+        ],
+      },
+    ],
+  ])(
+    "%s holds Approve as checking, and both are re-read until they agree",
+    async (_name, { tips, lists }) => {
+      fakeRereads();
+      const user = userEvent.setup();
+      vi.mocked(gitLocalPrHeadTip)
+        .mockResolvedValueOnce(commit(tips[0]).hash)
+        .mockResolvedValue(commit(tips[1]).hash);
+      vi.mocked(gitCompareBranches)
+        .mockResolvedValueOnce(listing(...lists[0]))
+        .mockResolvedValue(listing(...lists[1]));
+      await open();
+      expect(toggle()).toEqual({ pressed: false, held: CHECKING });
+      await user.click(
+        within(footer()).getByRole("button", { name: "Approve" }),
+      );
+      expect(updateLocalPr).not.toHaveBeenCalled();
+      await nextReread();
+      expect(toggle()).toEqual({ pressed: false, held: null });
+      const reads = () => [
+        vi.mocked(gitLocalPrHeadTip).mock.calls.length,
+        vi.mocked(gitCompareBranches).mock.calls.length,
+      ];
+      expect(reads()).toEqual([2, 2]);
+      await nextReread();
+      await nextReread();
+      expect(reads()).toEqual([2, 2]);
+    },
+  );
+
+  it.each([
+    [
+      "ends in a newer commit than the tip",
+      { approved: 1, tips: [1, 1], lists: [[2, 1], [1]] },
+      null,
+    ],
+    [
+      "ends in an older commit than the tip",
+      { approved: 2, tips: [2, 2], lists: [[1], [2, 1]] },
+      null,
+    ],
+    [
+      "saw the branch move before the tip did",
+      {
+        approved: 1,
+        tips: [1, 2],
+        lists: [
+          [2, 1],
+          [2, 1],
+        ],
+      },
+      "feature changed after 0000000 was approved. Approve again to merge.",
+    ],
+  ])(
+    "a current approval holds Merge as checking while the list %s, and nothing else",
+    async (_name, { approved, tips, lists }, once) => {
+      fakeRereads();
+      vi.mocked(gitLocalPrHeadTip)
+        .mockResolvedValueOnce(commit(tips[0]).hash)
+        .mockResolvedValue(commit(tips[1]).hash);
+      vi.mocked(gitCompareBranches)
+        .mockResolvedValueOnce(listing(...lists[0]))
+        .mockResolvedValue(listing(...lists[1]));
+      await open({ approved: true, approvedCommit: commit(approved).hash });
+      expect(heldBy(merge())).toBe(CHECKING);
+      expect(toggle()).toEqual({ pressed: true, held: null });
+      expect(badge()).toBeInTheDocument();
+      expect(lines()).toEqual([]);
+      await nextReread();
+      expect(heldBy(merge())).toBe(once);
+    },
+  );
+
+  it.each([
+    ["still pending", never],
+    ["empty", async () => listing()],
+  ])("a list that is %s never holds Merge", async (_name, read) => {
+    vi.mocked(gitCompareBranches).mockImplementation(read);
+    await open({ approved: true });
+    expect(heldBy(merge())).toBeNull();
+  });
+
+  it("a hidden window re-reads nothing until it shows again", async () => {
+    fakeRereads();
+    vi.mocked(gitLocalPrHeadTip).mockRejectedValueOnce(new Error("busy"));
+    await open({ approved: true });
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      await nextReread();
+      expect(gitLocalPrHeadTip).toHaveBeenCalledTimes(1);
+      expect(gitCompareBranches).toHaveBeenCalledTimes(1);
+      expect(heldBy(merge())).toBe(TIP_FAILED);
+    } finally {
+      hidden.mockRestore();
+    }
+    await nextReread();
+    expect(gitLocalPrHeadTip).toHaveBeenCalledTimes(2);
+    expect(heldBy(merge())).toBeNull();
+  });
+
+  it.each<[string, "unread" | "failed" | "missing", Partial<LocalPr>, string]>([
+    ["no approval", "unread", {}, NEEDS_APPROVAL],
+    ["no approval", "failed", {}, TIP_FAILED],
+    ["no approval", "missing", {}, MISSING],
+    ["an unnamed approval", "unread", unnamed, UNNAMED],
+    ["an unnamed approval", "failed", unnamed, TIP_FAILED],
+    ["an unnamed approval", "missing", unnamed, MISSING],
+    ["a named approval", "unread", { approved: true }, CHECKING],
+    ["a named approval", "failed", { approved: true }, TIP_FAILED],
+    ["a named approval", "missing", { approved: true }, MISSING],
+  ])(
+    "over %s, a tip that is %s gives Merge its reason",
+    async (_name, tip, over, reason) => {
+      vi.mocked(gitLocalPrHeadTip).mockImplementation(
+        {
+          unread: never,
+          failed: () => Promise.reject(new Error("busy")),
+          missing: async () => null,
+        }[tip],
+      );
+      await open(over);
+      expect(heldBy(merge())).toBe(reason);
+      expect(lines()).toEqual(reason === UNNAMED ? [UNNAMED] : []);
+      const named = over.approved === true && !("approvedCommit" in over);
+      expect(toggle()).toEqual(
+        named
+          ? { pressed: true, held: null }
+          : {
+              pressed: false,
+              held: { unread: CHECKING, failed: TIP_FAILED, missing: MISSING }[
+                tip
+              ],
+            },
+      );
+    },
+  );
+
+  it("a failed comparison leaves Merge open over a current approval, which can be withdrawn", async () => {
+    vi.mocked(gitCompareBranches).mockRejectedValue(new Error("busy"));
+    await open({ approved: true });
+    expect(heldBy(merge())).toBeNull();
+    expect(toggle()).toEqual({ pressed: true, held: null });
+    await userEvent.click(
+      within(footer()).getByRole("button", { name: "Approved" }),
+    );
+    await waitFor(() =>
+      expect(toggle()).toEqual({ pressed: false, held: LIST_FAILED }),
+    );
+    expect(heldBy(merge())).toBe(NEEDS_APPROVAL);
+  });
+
+  it("both reads refetching over a list with commits leaves Approve pressable, and the press records the commit shown", async () => {
+    vi.mocked(gitLocalPrHeadTip).mockResolvedValue(commit(1).hash);
+    vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+    const { client } = await open();
+    vi.mocked(gitLocalPrHeadTip).mockImplementation(never);
+    vi.mocked(gitCompareBranches).mockImplementation(never);
+    await branchMoved(client);
+    await settle();
+    expect(client.isFetching({ queryKey: PAIR })).toBe(2);
+    expect(toggle()).toEqual({ pressed: false, held: null });
+    await userEvent.click(await readyApprove());
+    await waitFor(() =>
+      expect(storedApproval()).toEqual({
+        approved: true,
+        approvedCommit: commit(1).hash,
+      }),
+    );
+  });
+
+  it.each([
+    ["the commits list", gitCompareBranches, () => listing()],
+    ["the tip", gitLocalPrHeadTip, () => HEAD_TIP],
+  ] as const)(
+    "an empty list holds Approve only while a read of %s is in flight",
+    async (_name, read, answer) => {
+      const { client } = await open();
+      expect(toggle()).toEqual({ pressed: false, held: null });
+      const again = deferred<unknown>();
+      vi.mocked(read as () => Promise<unknown>).mockReturnValue(again.promise);
+      await branchMoved(client);
+      await settle();
+      expect(toggle()).toEqual({ pressed: false, held: CHECKING });
+      await act(async () => again.resolve(answer()));
+      await settle();
+      expect(toggle()).toEqual({ pressed: false, held: null });
+    },
+  );
+
+  it("a pull request whose head is its base compares nothing and can still be approved", async () => {
+    await open({ base: "feature" });
+    expect(gitCompareBranches).not.toHaveBeenCalled();
+    expect(toggle()).toEqual({ pressed: false, held: null });
+  });
+
+  it("pressing Approve records the commit shown without another tip read", async () => {
+    vi.mocked(gitLocalPrHeadTip).mockResolvedValue(commit(1).hash);
+    vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+    await open({ approved: true, approvedCommit: OLD });
+    // The branch moves unseen: a read at the press would name this commit.
+    vi.mocked(gitLocalPrHeadTip).mockResolvedValue(commit(2).hash);
+    const reads = vi.mocked(gitLocalPrHeadTip).mock.calls.length;
+    await userEvent.click(await readyApprove());
+    await waitFor(() => expect(updateLocalPr).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(storedApproval()).toEqual({
+      approved: true,
+      approvedCommit: commit(1).hash,
+    });
+    expect(gitLocalPrHeadTip).toHaveBeenCalledTimes(reads);
+    expect(toggle()).toEqual({ pressed: true, held: null });
+    expect(heldBy(merge())).toBeNull();
+    expect(lines()).toEqual([]);
+  });
+
+  it("while a new approval saves, the line gives way to the saving reason and returns if it fails", async () => {
+    const write = deferred<LocalPr>();
+    vi.mocked(updateLocalPr).mockReturnValueOnce(write.promise);
+    await open({ approved: true, approvedCommit: OLD });
+    expect(lines()).toEqual([CHANGED]);
+    await userEvent.click(await readyApprove());
+    await waitFor(() => expect(heldBy(merge())).toBe("Saving…"));
+    expect(lines()).toEqual([]);
+    expect(toggle()).toEqual({ pressed: false, held: "Saving…" });
+    await act(async () => write.reject(new Error("store locked")));
+    await waitFor(() => expect(lines()).toEqual([CHANGED]));
+    expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  it("withdrawing leaves no commit on the record", async () => {
+    await open({ approved: true });
+    await userEvent.click(
+      within(footer()).getByRole("button", { name: "Approved" }),
+    );
+    await waitFor(() => expect(updateLocalPr).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(toggle()).toEqual({ pressed: false, held: null }),
+    );
+    expect(records[0].approved).toBe(false);
+    expect(JSON.parse(JSON.stringify(records[0]))).not.toHaveProperty(
+      "approvedCommit",
+    );
+    expect(heldBy(merge())).toBe(NEEDS_APPROVAL);
+  });
+
+  it("an approval that lands after a switch stays with its pull request and its commit", async () => {
+    const write = deferred<void>();
+    const store = vi.mocked(updateLocalPr).getMockImplementation();
+    vi.mocked(updateLocalPr).mockImplementationOnce(async (...args) => {
+      await write.promise;
+      return (store as typeof updateLocalPr)(...args);
+    });
+    vi.mocked(gitLocalPrHeadTip).mockImplementation(async (_repo, head) =>
+      head === "feature" ? commit(1).hash : commit(2).hash,
+    );
+    vi.mocked(gitCompareBranches).mockImplementation(async (_r, _b, head) =>
+      head === "feature" ? listing(1) : listing(2),
+    );
+    const other = makePr({ id: "b", title: "PR B", head: "other" });
+    records = [makePr(), other];
+    const view = renderView();
+    await screen.findByRole("heading", { name: /PR A/ });
+    await userEvent.click(await readyApprove());
+    view.showPr("b");
+    await screen.findByRole("heading", { name: /PR B/ });
+    await readyApprove();
+    await act(async () => write.resolve());
+    await waitFor(() =>
+      expect(storedApproval()).toEqual({
+        approved: true,
+        approvedCommit: commit(1).hash,
+      }),
+    );
+    expect(records[1]).toBe(other);
+    expect(toggle()).toEqual({ pressed: false, held: null });
+  });
+
+  it("the strip tells a changed approval to approve first, and a current one only to merge", async () => {
+    vi.mocked(gitConflictPreview).mockResolvedValue(
+      preview("conflict", ["src/a.ts"]),
+    );
+    // A promotion offers no Resolve, so its conflict line names the steps.
+    const promotion = { base: "release", head: "main", approved: true };
+    const changed = await open({ ...promotion, approvedCommit: OLD });
+    await findStrip("Approve, then Merge to resolve the conflicts.");
+    changed.unmount();
+    await open(promotion);
+    await findStrip("Merge to resolve the conflicts.");
+    expect(strip()).not.toHaveTextContent("Approve");
+  });
+});
+
+describe("LocalPrView Close and Reopen", () => {
+  const cases = [
+    {
+      press: "Close",
+      status: "open" as const,
+      refusal: "This pull request was merged, so it can't be closed.",
+    },
+    {
+      press: "Reopen",
+      status: "closed" as const,
+      refusal: "This pull request was merged, so it can't be reopened.",
+    },
+  ];
+
+  /** Opens a PR in `status` with a typed note, and presses its status button once
+   *  `meanwhile` has changed the stored record behind the page. */
+  async function pressWithNote(
+    { press, status }: (typeof cases)[number],
+    meanwhile: () => void,
+  ) {
+    records = [makePr({ status })];
+    const user = userEvent.setup();
+    renderView();
+    const note = await screen.findByRole("textbox", { name: "Leave a note" });
+    await user.type(note, "Done here");
+    meanwhile();
+    // The typed note rides the press, which the button's name says.
+    await user.click(
+      screen.getByRole("button", { name: new RegExp(`^${press}`) }),
+    );
+    await waitFor(() => expect(updateLocalPr).toHaveBeenCalledTimes(1));
+  }
+
+  it.each(cases)(
+    "$press over a record merged meanwhile says why, changes nothing and keeps the typed note",
+    async (row) => {
+      const merged = makePr({
+        status: "merged",
+        mergedAt: "2026-01-02T00:00:00Z",
+      });
+      await pressWithNote(row, () => {
+        records = [merged];
+      });
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      expect(vi.mocked(toastError).mock.calls[0][0]).toMatchObject({
+        message: row.refusal,
+      });
+      expect(records).toEqual([merged]);
+      expect(records[0]).toBe(merged);
+      // The page re-reads the list, so it now shows the merged record.
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: /^(Close|Reopen)/ })).toBe(
+          null,
+        ),
+      );
+      expect(screen.getByRole("textbox", { name: "Leave a note" })).toHaveValue(
+        "Done here",
+      );
+    },
+  );
+
+  it.each(cases)(
+    "$press over an unchanged record stores the note and clears it",
+    async (row) => {
+      await pressWithNote(row, () => undefined);
+      await waitFor(() =>
+        expect(
+          screen.getByRole("textbox", { name: "Leave a note" }),
+        ).toHaveValue(""),
+      );
+      expect(toastError).not.toHaveBeenCalled();
+      expect(records[0].status).toBe(row.status === "open" ? "closed" : "open");
+      expect(records[0].comments.map((c) => c.body)).toEqual(["Done here"]);
+    },
+  );
 });
 
 describe("LocalPrView Edit dialog", () => {

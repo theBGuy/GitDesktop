@@ -77,6 +77,10 @@ export interface LocalPr {
   head: string;
   status: LocalPrStatus;
   approved: boolean;
+  /** The full object id of the head branch's tip the approval was given for: an approval
+   *  is for that commit alone. Absent on records stored before it existed; an older build
+   *  that withdraws leaves it behind. Read through `approvalState` (./approval). */
+  approvedCommit?: string;
   /** Free-form labels (local PRs aren't tied to the repo's GitHub labels). */
   labels: string[];
   comments: LocalPrComment[];
@@ -96,6 +100,16 @@ export interface LocalPr {
    *  only while the PR is open: read it through {@link openPendingUpdate}. */
   pendingUpdate?: PendingUpdate;
 }
+
+/** Why a write refuses a record another window or the MCP server merged meanwhile. */
+export const LOCAL_PR_MERGED_REFUSAL: Record<
+  "close" | "reopen" | "publish",
+  string
+> = {
+  close: "This pull request was merged, so it can't be closed.",
+  reopen: "This pull request was merged, so it can't be reopened.",
+  publish: "This pull request was merged, so it can't be published.",
+};
 
 const PENDING_UPDATE_FIELDS = [
   "base",
@@ -155,6 +169,18 @@ async function reloadRaw(): Promise<void> {
  *  Serialized so it can't land between another mutation's set and its flush. */
 export async function reloadLocalPrs(): Promise<void> {
   return serialize(reloadRaw);
+}
+
+/** The record as the file holds it now, for a check right before an action that rests on
+ *  it: another window or the MCP server may have changed it. Writes nothing. */
+export async function readLocalPrFromDisk(
+  repo: string,
+  id: string,
+): Promise<LocalPr | undefined> {
+  return serialize(async () => {
+    await reloadRaw();
+    return (await listLocalPrs(repo)).find((p) => p.id === id);
+  });
 }
 
 const withLabels = (p: LocalPr): LocalPr => ({ ...p, labels: p.labels ?? [] });

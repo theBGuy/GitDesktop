@@ -277,6 +277,10 @@ const NEUTRAL_CALLEES = [
   "runRemoteWrite",
   // A failed remote rename drops its commit-draft record in the UI store; no I/O.
   "forgetDraft",
+  // A pure predicate over a stored local pull request record; no I/O.
+  "approvalIsSet",
+  // A local read of the stored record beside the merge it gates.
+  "localMergeRefusal",
 ];
 
 /** JS globals whose names fit a local family (`setTimeout` is not a `setX` write):
