@@ -1787,7 +1787,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   where a Keep asks by path first (`certainRemoveRefusal`), and by id only when
   that answers `invalidArgument` or the folder is only partly there. The other
   sessions that a Keep discards ask only before their release. Resume doesn't ask,
-  since it doesn't always delete. `certainRemoveRefusal` then reads the backend's refusal axes
+  since it doesn't always delete. `certainRemoveRefusal` then reads the
+  backend's refusal axes
   (`git_worktree_remove_refusal`: git's lock, submodule and status checks;
   the read skips git's `validate_worktree` check) and walks the axes in
   git's order, locked, then submodules, then dirty: the first axis that

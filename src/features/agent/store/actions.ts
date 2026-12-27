@@ -1015,12 +1015,13 @@ export interface KeepOptions {
 /** Frees the worktree and keeps its branch. `discardOthers` then discards the resting
  *  sessions that did the same task. */
 export async function keep(id: string, options: KeepOptions): Promise<boolean> {
+  // Read at the press: a second try's question belongs to this repository too.
+  const { repoPath } = useUiStore.getState();
   let others: Counted[] = [];
   const keepAs = async (
     { squash, ...rest }: KeepOptions,
     before: Agreed | null = null,
   ): Promise<boolean> => {
-    const { repoPath } = useUiStore.getState();
     const pressed = keepable(id);
     if (!pressed) return false;
     // Before the question, which would ask about a deletion that can't happen.

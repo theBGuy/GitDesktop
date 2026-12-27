@@ -5,8 +5,9 @@
 //! and refuses, forced or not.
 //!
 //! A copy of a worktree that lies in it is none: git's record leads to the worktree around it, and
-//! its `.git` file isn't older than that record. Anywhere else a `.git` file whose record leads to
-//! another worktree counts, since git gives the name of a record that it dropped to the next one.
+//! its `.git` file is at most three seconds older than that record. Anywhere else a `.git` file
+//! whose record leads to another worktree counts, since git gives the name of a record that it
+//! dropped to the next one.
 //!
 //! In a folder that a container has used, a `.git` file counts by its text alone, no record in
 //! the folder is read, and nothing is looked up that a record of git's names in the session's
@@ -1028,10 +1029,11 @@ mod tests {
         let shut = f.folder.join("repo");
         std::fs::create_dir(&shut).unwrap();
         assert_eq!(f.told(false), None, "control: nothing is there");
+        let was = shut.metadata().unwrap().permissions();
         std::fs::set_permissions(&shut, PermissionsExt::from_mode(0)).unwrap();
         let is_shut = shut.join(".git").metadata().is_err_and(|e| !absent(&e));
         let told = f.told(false);
-        std::fs::set_permissions(&shut, PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&shut, was).unwrap();
         if !is_shut {
             eprintln!("skipped: permissions don't stop this user");
             return;

@@ -1774,6 +1774,58 @@ describe("over another worktree inside the session's folder", () => {
           : [],
       );
     });
+
+    /** Goes to another repository while the first try still runs in the engine. */
+    const leavesDuringFirst = async (page: Page) => {
+      const asked = answerPrompts(page, true);
+      const kept = page.actions.keep("a", { squash });
+      await vi.waitFor(() => expect(callsOf("keepSession")).toHaveLength(1));
+      await page.goTo(OTHER_REPO);
+      return { asked, kept };
+    };
+
+    it("asks and deletes nothing when the user went there before it began", async () => {
+      const page = await loadList();
+      const { asked, kept } = await leavesDuringFirst(page);
+      ignores();
+      // A second one would go through.
+      fake.answers = { keepSession: undefined };
+      await leavesOne();
+      expect(await kept).toBe(false);
+      expect(asked).toEqual([]);
+      expect(nested).toHaveBeenCalledTimes(2);
+      expect(order()).toEqual([`release ${FOLDER}`, "keepSession", "done"]);
+      expect(toasts.error).not.toHaveBeenCalled();
+      expect(toasts.info.mock.calls).toEqual(
+        squash
+          ? [["The session wasn't kept, but its commits are one now."]]
+          : [],
+      );
+    });
+
+    it("goes on there when there is nothing to ask", async () => {
+      const page = await loadList();
+      const { asked, kept } = await leavesDuringFirst(page);
+      await leavesOne();
+      const [, second] = callsOf("keepSession");
+      expect(second.args).toEqual(["a", false, NONE]);
+      await second.resolve();
+      expect(await kept).toBe(true);
+      expect(asked).toEqual([]);
+      expect(order()).toEqual([
+        `release ${FOLDER}`,
+        "keepSession",
+        "done",
+        `release ${FOLDER}`,
+        "keepSession",
+        "forget",
+        "done",
+      ]);
+      expect(toasts.info).not.toHaveBeenCalled();
+      expect(toasts.success.mock.calls).toEqual([
+        ["Kept on branch gd/session/a"],
+      ]);
+    });
   });
 
   it("Keep looks again in a folder that is only partly there, where git isn't asked", async () => {
