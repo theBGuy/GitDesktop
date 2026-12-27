@@ -1,5 +1,12 @@
-import { useEffect, useEffectEvent } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import { toast } from "sonner";
+import { landFocus } from "@/components/confirm-swap-focus";
 import { SelectClipText } from "@/components/select-clip-text";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,6 +28,7 @@ import {
   useSetGlobalIdentity,
   useSetLocalIdentity,
 } from "@/lib/git/queries";
+import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 
 /** core.autocrlf choices; the sentinel "default" maps to an unset value (Base
@@ -78,8 +86,37 @@ export function GitIdentitySection() {
     if (identity.data) seed(identity.data.name, identity.data.email);
   }, [identity.data]);
 
+  const nameId = useId();
+  const sectionRef = useRef<HTMLElement>(null);
+  const landingFrame = useRef<number | null>(null);
+  const settingsAnchor = useUiStore((s) => s.settingsAnchor);
+  const clearSettingsAnchor = useUiStore((s) => s.clearSettingsAnchor);
+
+  // A deep link lands here once: a frame after the scroll (a closing dialog's focus
+  // return would steal an earlier focus) the Name field takes focus. No cleanup is
+  // returned here: clearing the anchor re-runs this effect, which would cancel the
+  // frame.
+  useLayoutEffect(() => {
+    if (settingsAnchor !== "git-identity") return;
+    sectionRef.current?.scrollIntoView({ block: "start", behavior: "instant" });
+    clearSettingsAnchor();
+    if (landingFrame.current !== null)
+      cancelAnimationFrame(landingFrame.current);
+    landingFrame.current = requestAnimationFrame(() => {
+      landingFrame.current = null;
+      landFocus(document.getElementById(nameId));
+    });
+  }, [settingsAnchor, clearSettingsAnchor, nameId]);
+  useEffect(
+    () => () => {
+      if (landingFrame.current !== null)
+        cancelAnimationFrame(landingFrame.current);
+    },
+    [],
+  );
+
   return (
-    <section className="space-y-4">
+    <section ref={sectionRef} className="scroll-mt-6 space-y-4">
       <div>
         <h2 className="text-sm font-medium">Git identity</h2>
         <p className="text-xs text-muted-foreground">
@@ -101,7 +138,11 @@ export function GitIdentitySection() {
             validators={{ onChange: ({ value }) => required(value) }}
           >
             {(field) => (
-              <field.TextField label="Name" placeholder="Your name" />
+              <field.TextField
+                id={nameId}
+                label="Name"
+                placeholder="Your name"
+              />
             )}
           </form.AppField>
           <form.AppField

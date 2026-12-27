@@ -233,6 +233,12 @@ const REFSPEC_ALLOWLIST = [
       "validates with validate_branch_name in the Branch arm; the full ref is update-ref's compare-and-swap target, never a refspec",
   },
   {
+    file: "git/init_folder.rs",
+    fn: "first_branch",
+    rationale:
+      "read-only `check-ref-format` of a new repository's first branch (never a refspec); validates with validate_ref_name at fn entry",
+  },
+  {
     file: "git/ops.rs",
     fn: "fast_import_chain",
     rationale:

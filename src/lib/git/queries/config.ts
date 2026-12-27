@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryOptions, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMutation } from "@/lib/started-mutation";
 import * as api from "../api";
 
@@ -12,6 +12,17 @@ export function useGlobalIdentity() {
   });
 }
 
+/** Whether Git can put a name and email on a commit made in `repoPath`, a folder that need
+ *  not exist yet; null asks without one. */
+export const commitIdentityOptions = (repoPath: string | null) =>
+  queryOptions({
+    queryKey: ["commit-identity", repoPath] as const,
+    queryFn: () => api.gitCommitIdentity(repoPath),
+    networkMode: "always",
+    // The config can change outside the app at any time, so an old answer proves nothing.
+    staleTime: 0,
+  });
+
 export function useSetGlobalIdentity() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -20,7 +31,10 @@ export function useSetGlobalIdentity() {
     // Local git-config write — never park it offline.
     networkMode: "always",
     onSettled: () =>
-      queryClient.invalidateQueries({ queryKey: ["global-identity"] }),
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["global-identity"] }),
+        queryClient.invalidateQueries({ queryKey: ["commit-identity"] }),
+      ]),
   });
 }
 

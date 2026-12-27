@@ -28,8 +28,9 @@ export function useOpenSubmoduleAsRepo(
       // any failed open does.
       const stillCurrent = claimRepoOpen();
       const notARepo = () => toast.error(`${subPath} is not a git repository.`);
-      // Probed here rather than left to useOpenRepoByPath, whose failure toast
-      // names the full path: a bad submodule reports its relative path.
+      // Probed here rather than left to useOpenRepoByPath, which would offer to
+      // make a repository of a submodule folder that is none; the toast names its
+      // relative path.
       let info: RepoInfo;
       try {
         info = await validateRepo(full);

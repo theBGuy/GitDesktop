@@ -73,13 +73,16 @@ Use the welcome screen's buttons, the repo switcher in the header, or the comman
 palette. Once GitDesktop has found Git, these actions and their shortcuts work
 wherever you are in the app, except while a dialog is open:
 
-- **Open repository** ({{kbd:add-local-repository}}) — point at a folder that's already
-  a Git repo.
+- **Open repository** ({{kbd:add-local-repository}}) — point at a folder. If it isn't
+  a Git repository yet, GitDesktop offers to make it one (see *Make a folder a
+  repository* below).
 - **Clone repository** ({{kbd:clone-repository}}) — clone from a URL or a GitHub
   \`owner/name\`, or browse and clone your **GitHub**, **GitLab**, or **Bitbucket**
   repos from their tabs.
 - **Create repository** ({{kbd:new-repository}}) — start a new repo with an optional
-  README, \`.gitignore\`, and license.
+  README, \`.gitignore\`, and license. If Git has no name and email yet, the dialog asks
+  for them, since every commit carries both. They're saved for all your repositories, or
+  for the new one alone when your Git settings pick a name by folder.
 
 On macOS, the menu bar mirrors these: **File → New / Open / Clone Repository…** plus
 an **Open Recent** list of your last ten repos, with **Settings…** in the **GitDesktop**
@@ -112,6 +115,19 @@ command* in the command palette goes straight to the setting.
 GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
 another repository in the meantime, or another dialog is open, you stay there, and a
 message offers to open the new one.
+
+## Make a folder a repository
+
+Open a folder that isn't a repository yet, drop it on the window, or name it with
+\`gitdesktop open\`, and GitDesktop offers to make it one. Press **Create repository** and
+it opens with your files in **Changes**, uncommitted, so you choose what goes in the
+first commit. The dialog can also add a README and a \`.gitignore\`, unless the folder
+already has them.
+
+There's no offer for a folder that holds other repositories (ones a \`.gitignore\` leaves
+out don't count), your home folder, a whole drive, or a folder whose \`.git\` Git can't
+use. A message says which it is. On the Agent screen, a dropped folder that isn't a
+repository is attached to your message instead.
 
 ## Finding your way around
 

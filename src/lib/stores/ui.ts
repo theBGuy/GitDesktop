@@ -13,6 +13,7 @@ import {
   tabForPath,
   tabKnownForPath,
 } from "@/lib/repo-tabs/store";
+import { registerSettingsOpener } from "@/lib/settings-opener";
 import {
   DEFAULT_SIDEBAR_TABS,
   type SidebarTabs,
@@ -168,6 +169,7 @@ export const SETTINGS_ANCHOR_PANEL = {
   "agent-sandbox": "ai",
   "sidebar-tabs": "appearance",
   "terminal-command": "terminal",
+  "git-identity": "git",
 } as const satisfies Record<string, SettingsTarget>;
 export type SettingsAnchor = keyof typeof SETTINGS_ANCHOR_PANEL;
 
@@ -3177,6 +3179,10 @@ registerNavTabProbe((repoPath) => {
     return false;
   return ownTabIdentity(repoPath);
 });
+
+registerSettingsOpener((...args) =>
+  useUiStore.getState().openSettings(...args),
+);
 
 // `repointedPlaces` belongs to the open repository's tab: a delivered list that
 // leaves the open repository known to have no tab parks it under `repoVisit` and

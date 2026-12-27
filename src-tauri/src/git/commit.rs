@@ -51,6 +51,19 @@ pub async fn git_local_identity(repo_path: String) -> AppResult<CommitAuthor> {
     })
 }
 
+/// Refuses a blank part of an identity, and a dash-led one, which `git config` would read
+/// as an option. Both parts come trimmed.
+pub(super) fn refuse_blank_or_dashed(name: &str, email: &str) -> AppResult<()> {
+    for (value, what) in [(name, "name"), (email, "email")] {
+        if value.is_empty() || value.starts_with('-') {
+            return Err(AppError::InvalidArgument(format!(
+                "invalid {what}: {value}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Sets or clears the repo-local identity override. A blank name and email
 /// clears it (the repo falls back to the global identity); otherwise both are
 /// required, so commits never get a half-set author.
@@ -90,13 +103,7 @@ pub async fn git_set_local_identity(
         })
         .await;
     }
-    for (value, what) in [(name, "name"), (email, "email")] {
-        if value.is_empty() || value.starts_with('-') {
-            return Err(crate::error::AppError::InvalidArgument(format!(
-                "invalid {what}: {value}"
-            )));
-        }
-    }
+    refuse_blank_or_dashed(name, email)?;
     with_config_write_lock(repo, |held| async move {
         for (key, value) in [("user.name", name), ("user.email", email)] {
             let args = ["config", "--local", "--replace-all", key, value];
@@ -133,13 +140,7 @@ pub async fn git_global_identity() -> AppResult<CommitAuthor> {
 pub async fn git_set_global_identity(name: String, email: String) -> AppResult<()> {
     let name = name.trim();
     let email = email.trim();
-    for (value, what) in [(name, "name"), (email, "email")] {
-        if value.is_empty() || value.starts_with('-') {
-            return Err(crate::error::AppError::InvalidArgument(format!(
-                "invalid {what}: {value}"
-            )));
-        }
-    }
+    refuse_blank_or_dashed(name, email)?;
     run_git(
         None,
         &["config", "--global", "--replace-all", "user.name", name],

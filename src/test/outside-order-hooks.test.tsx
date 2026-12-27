@@ -13,6 +13,7 @@ import {
 import { useAgentStore } from "@/features/agent/store";
 import { useLaunchRequests } from "@/features/launch/useLaunchRequests";
 import { useNotificationClicks } from "@/features/notifications/useNotificationClicks";
+import { useInitFolder } from "@/features/repository/init-folder";
 import {
   claimRepoOpen,
   reserveRepoOpenOrder,
@@ -902,6 +903,14 @@ describe("a click that opens nothing gives the command it beat its turn", () => 
     h.answers.set(`validate_repo ${GAMMA}`, () => {
       throw { kind: "notARepo", message: "not a git repository" };
     });
+    // The click retires the first try, so the folder is named without an offer.
+    h.answers.set(`git_check_folder ${GAMMA}`, () => ({
+      kind: "ready",
+      name: "gamma",
+      hasFiles: true,
+      hasReadme: false,
+      hasGitignore: false,
+    }));
     await mount();
     const listed = holdUnknown();
     const validated = hold(`validate_repo ${GAMMA}`);
@@ -909,7 +918,13 @@ describe("a click that opens nothing gives the command it beat its turn", () => 
     await clicked(later(), unknown());
     await validated();
     await listed();
-    expect(error.mock.calls).toEqual([[`${GAMMA} is not a git repository.`]]);
+    expect(error.mock.calls).toEqual([
+      [
+        "gamma isn't a Git repository",
+        { description: undefined, duration: 10_000 },
+      ],
+    ]);
+    expect(useInitFolder.getState().offer).toBeNull();
     expect(seen).toEqual([]);
   });
 

@@ -61,6 +61,13 @@ const EXCLUDED = [
       "This fn only compares a folder with temp_dir(), to recognize a review worktree by its place before git runs in it; it creates nothing.",
   },
   {
+    file: "git/init_folder.rs",
+    fn: "identity_git_dir",
+    count: 1,
+    reason:
+      "This fn only takes the root of temp_dir() (C:\\, /) to name a git dir directly under it that isn't there, for `git var` to be asked about; it creates nothing.",
+  },
+  {
     file: "oplog.rs",
     fn: "resolve_test_store",
     count: 1,

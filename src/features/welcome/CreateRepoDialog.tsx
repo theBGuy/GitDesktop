@@ -1,7 +1,17 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSelector } from "@tanstack/react-store";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { useEffectEvent, useRef } from "react";
+import {
+  useEffect,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
-import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
+import { ignoreHeldEnter, landFocus } from "@/components/confirm-swap-focus";
+import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -11,15 +21,29 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import {
   openFinishedRepo,
   reserveRepoOpenOrder,
   useOpenRecordedRepo,
 } from "@/features/repository/useOpenRepoByPath";
-import { required, useAppForm } from "@/lib/form";
-import { createRepo, validateRepo } from "@/lib/git/api";
-import { useGlobalDefaultBranch } from "@/lib/git/queries";
-import { toastError } from "@/lib/toast";
+import { isIdentityUnknown, presentError } from "@/lib/error-summary";
+import { required, useAppForm, withForm } from "@/lib/form";
+import {
+  type CommitIdentity,
+  type CreatedRepo,
+  createRepo,
+  validateRepo,
+} from "@/lib/git/api";
+import {
+  commitIdentityOptions,
+  useGlobalDefaultBranch,
+  useGlobalIdentity,
+  useSetGlobalIdentity,
+} from "@/lib/git/queries";
+import { GITIGNORE_TEMPLATES, LICENSES } from "@/lib/git/repo-templates";
+import { toastComposedError, toastError } from "@/lib/toast";
+import { useDebouncedValue } from "@/lib/use-debounced-value";
 import {
   ARIA_DISABLED_CLASS,
   useDisabledReason,
@@ -30,8 +54,6 @@ import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 import { cn } from "@/lib/utils";
 
 const NONE = "__none__";
-const GITIGNORE_TEMPLATES = ["Node", "Python", "Rust", "Go"];
-const LICENSES = ["MIT", "Unlicense"];
 
 function selectItems(values: string[]): Record<string, string> {
   return { [NONE]: "None", ...Object.fromEntries(values.map((v) => [v, v])) };
@@ -44,7 +66,100 @@ const DEFAULTS = {
   initReadme: true,
   gitignore: NONE,
   license: NONE,
+  authorName: "",
+  authorEmail: "",
 };
+type Draft = typeof DEFAULTS;
+
+/** Whether the draft makes a first commit, the only step that needs an author. */
+const plansFirstCommit = (draft: Draft) =>
+  draft.initReadme || draft.gitignore !== NONE || draft.license !== NONE;
+
+/** The folder the repository will be in, or "" until both of its parts are there. */
+function folderToCome(draft: Draft): string {
+  const parent = draft.parentDir.trim();
+  const name = draft.name.trim();
+  return parent && name ? `${parent}/${name}` : "";
+}
+
+/** The question about one folder. It leaves the cache once nothing asks it: the
+ *  config can change outside the app, so no later draft may start from its answer. */
+const folderIdentityOptions = (folder: string) => ({
+  ...commitIdentityOptions(folder),
+  gcTime: 0,
+});
+
+/** How the name and email are asked for: globally, or for one `folder` alone. */
+type AuthorAsk =
+  { perFolder: false; folder: null } | { perFolder: true; folder: string };
+
+/** What an answer asks for, null when Git has a name. `folder` is the one it is about. */
+function askOf(
+  answer: CommitIdentity | undefined | null,
+  folder: string,
+): AuthorAsk | null {
+  if (answer?.kind !== "unknown") return null;
+  return answer.perFolder
+    ? { perFolder: true, folder }
+    : { perFolder: false, folder: null };
+}
+
+/** Whether `ask` holds for `draft`: one about a folder only while it names that one. */
+const counts = (ask: AuthorAsk, draft: Draft) =>
+  !ask.perFolder || ask.folder === folderToCome(draft);
+
+/** The name and email Git lacks. Mounted only while they are asked for. */
+const AuthorFields = withForm({
+  defaultValues: DEFAULTS,
+  props: { perFolder: false, nameId: "" },
+  render: function AuthorFieldsRender({ form, perFolder, nameId }) {
+    const textId = useId();
+    const { data: saved } = useGlobalIdentity();
+
+    // What the user typed stays, however late the saved values arrive.
+    useEffect(() => {
+      if (!saved) return;
+      const quietly = { dontUpdateMeta: true };
+      if (!form.getFieldMeta("authorName")?.isDirty)
+        form.setFieldValue("authorName", saved.name, quietly);
+      if (!form.getFieldMeta("authorEmail")?.isDirty)
+        form.setFieldValue("authorEmail", saved.email, quietly);
+    }, [saved, form]);
+
+    return (
+      <div
+        role="group"
+        aria-labelledby={textId}
+        className="space-y-3 border-t pt-4"
+      >
+        <p id={textId} className="text-xs text-muted-foreground">
+          {perFolder
+            ? "Git puts a name and email on every commit. Your Git settings pick them by folder and have none for this one, so they are saved in this repository only."
+            : "Git puts a name and email on every commit, and this computer is missing one or both. They are saved in your global Git settings."}
+        </p>
+        <div className="grid grid-cols-2 gap-4">
+          <form.AppField name="authorName">
+            {(field) => (
+              <field.TextField
+                id={nameId}
+                label="Your name"
+                placeholder="Your name"
+              />
+            )}
+          </form.AppField>
+          <form.AppField name="authorEmail">
+            {(field) => (
+              <field.TextField
+                label="Your email"
+                placeholder="you@example.com"
+              />
+            )}
+          </form.AppField>
+        </div>
+      </div>
+    );
+  },
+});
 
 export function CreateRepoDialog({
   open,
@@ -57,6 +172,10 @@ export function CreateRepoDialog({
   const globalDefaultBranch = useGlobalDefaultBranch();
   const popupRef = useRef<HTMLDivElement>(null);
   const openRef = useLatestRef(open);
+  const queryClient = useQueryClient();
+  const { mutateAsync: saveGlobalIdentity } = useSetGlobalIdentity();
+  const authorNameId = useId();
+  const landOnAuthorName = useRef(false);
 
   // The branch `git init` uses, from global git config; "main" when unset.
   const defaultBranch = (globalDefaultBranch.data ?? "").trim() || "main";
@@ -66,8 +185,28 @@ export function CreateRepoDialog({
     onSubmit: async ({ value }) => {
       const place = reserveRepoOpenOrder();
       const run = createHold.begin();
+      const asked = authorAsked;
+      // The save below turns Git's answer to "known" mid-run, which must not take
+      // the fields away, nor the focus in them.
+      if (asked) setPinned(asked);
+      const author = {
+        name: value.authorName.trim(),
+        email: value.authorEmail.trim(),
+      };
+      const folder = folderToCome(value);
       try {
-        const root = await createRepo({
+        // The fields on screen can still answer for the folder typed before this one,
+        // which may have a name of its own that the typed one must not replace.
+        let writesAuthor = asked?.perFolder === true;
+        if (asked?.perFolder && asked.folder !== folder) {
+          const ask = askOf(await askAboutFolder(folder), folder);
+          writesAuthor = ask !== null;
+          if (ask && createHold.holds(run.gen))
+            setPinned({ perFolder: true, folder });
+        }
+        // Ahead of the create, so a save that fails leaves nothing made.
+        if (asked && !asked.perFolder) await saveGlobalIdentity(author);
+        const created = await createRepo({
           name: value.name.trim(),
           description: value.description.trim(),
           parentDir: value.parentDir.trim(),
@@ -75,23 +214,15 @@ export function CreateRepoDialog({
           gitignore: value.gitignore === NONE ? null : value.gitignore,
           license: value.license === NONE ? null : value.license,
           defaultBranch,
+          identity: writesAuthor ? author : null,
         });
-        const info = await validateRepo(root);
-        const opened = await openFinishedRepo(openRecorded, info, {
-          verb: "Created",
-          place,
-          ownDialog: () =>
-            openRef.current && createHold.holds(run.gen)
-              ? popupRef.current
-              : null,
-        });
-        // Closes even when a newer request superseded the switch: the repository
-        // exists either way. Only its own dialog, though: one opened since keeps
-        // its text.
-        if (openRef.current && createHold.holds(run.gen)) onOpenChange(false);
-        if (opened) toast.success(`Created ${info.name}`);
+        await openCreated(created, value, place, run.gen);
       } catch (e) {
-        toastError(e);
+        const asksNow =
+          !asked &&
+          isIdentityUnknown(e) &&
+          (await askForAuthor(folder, run.gen));
+        if (!asksNow) toastError(e);
       } finally {
         run.end();
       }
@@ -100,6 +231,129 @@ export function CreateRepoDialog({
   /** Which opening the form serves and whether its own create runs: a close
    *  during a create and a reopen put another one behind the same form. */
   const createHold = useDraftCreateHold(form);
+  const ownsDialog = (gen: number) => openRef.current && createHold.holds(gen);
+
+  /** Opens the repository a run made. It exists whatever fails here, so the run's
+   *  dialog always closes: a second press would only find the folder taken. */
+  async function openCreated(
+    { root, setupError }: CreatedRepo,
+    made: Draft,
+    place: ReturnType<typeof reserveRepoOpenOrder>,
+    gen: number,
+  ) {
+    const name = made.name.trim();
+    try {
+      const info = await validateRepo(root);
+      const opened = await openFinishedRepo(openRecorded, info, {
+        verb: "Created",
+        place,
+        ownDialog: () => (ownsDialog(gen) ? popupRef.current : null),
+      });
+      // Closes even when a newer request superseded the switch. Only its own
+      // dialog, though: one opened since keeps its text.
+      if (ownsDialog(gen)) onOpenChange(false);
+      if (setupError)
+        toastComposedError({
+          title: plansFirstCommit(made)
+            ? `Created ${name} without its first commit`
+            : `Created ${name}, but its description wasn't saved`,
+          errors: [setupError],
+          description: presentError(setupError).summary,
+        });
+      else if (opened) toast.success(`Created ${info.name}`);
+    } catch (e) {
+      if (ownsDialog(gen)) onOpenChange(false);
+      toastComposedError({
+        title: `Created ${name}, but it couldn't be opened`,
+        errors: setupError ? [e, setupError] : [e],
+        description: presentError(e).summary,
+      });
+    }
+  }
+
+  /** One fresh answer about `folder`, null when the question failed. */
+  const askAboutFolder = (folder: string) =>
+    queryClient.fetchQuery(folderIdentityOptions(folder)).catch(() => null);
+
+  /** After Git refused for want of an author nobody was asked for: asks about that
+   *  folder again and shows the fields. False when they can't be shown, so the caller
+   *  says why nothing was made. */
+  async function askForAuthor(folder: string, gen: number): Promise<boolean> {
+    if (!ownsDialog(gen)) return false;
+    const ask = askOf(await askAboutFolder(folder), folder);
+    const now = form.state.values;
+    if (
+      ask === null ||
+      !ownsDialog(gen) ||
+      !plansFirstCommit(now) ||
+      !counts(ask, now)
+    )
+      return false;
+    landOnAuthorName.current = true;
+    setPinned(ask);
+    return true;
+  }
+
+  const general = useQuery({ ...commitIdentityOptions(null), enabled: open });
+  // How this draft's last press found the fields, or how a refusal asked for them:
+  // they stay that way for the rest of the draft, or while it names that folder.
+  const [pinned, setPinned] = useState<AuthorAsk | null>(null);
+  // An answer from before this opening may be out of date, and fields shown to
+  // somebody who has a name since are worse than a wait for the new read.
+  const [opening, setOpening] = useState({ open: false, leftOver: 0 });
+  if (opening.open !== open) {
+    setOpening({
+      open,
+      leftOver: open ? general.dataUpdatedAt : opening.leftOver,
+    });
+    if (open) setPinned(null);
+  }
+  const everywhere =
+    general.dataUpdatedAt > opening.leftOver ? general.data : undefined;
+  // Only a config that names authors per folder can answer differently for one.
+  const byFolder = everywhere?.kind === "unknown" && everywhere.perFolder;
+
+  const draft = useSelector(form.store, (s) => s.values);
+  const folder = folderToCome(draft);
+  const settledFolder = useDebouncedValue(folder, 300);
+  const askedFolder = byFolder && folder ? settledFolder : "";
+  const inFolder = useQuery({
+    ...folderIdentityOptions(askedFolder),
+    enabled: open && askedFolder !== "",
+  });
+  // The last folder's answer holds while the next one is asked, so the fields don't
+  // blink as the user types. `placeholderData` would also bring back an answer from
+  // before the path was emptied, or from an earlier draft.
+  const [held, setHeld] = useState<{
+    folder: string;
+    answer: CommitIdentity | null;
+  }>({ folder: "", answer: null });
+  const isAsking =
+    askedFolder !== "" && inFolder.data === undefined && !inFolder.isError;
+  const answer = inFolder.data ?? null;
+  if (!isAsking && (held.folder !== askedFolder || held.answer !== answer))
+    setHeld({ folder: askedFolder, answer });
+
+  /** Set while the fields show, and says where their values are saved. */
+  const authorAsked = (() => {
+    if (!plansFirstCommit(draft)) return null;
+    if (pinned !== null && counts(pinned, draft)) return pinned;
+    return byFolder
+      ? askOf(held.answer, held.folder)
+      : askOf(everywhere, folder);
+  })();
+  const lacksAuthor = (values: Draft) =>
+    authorAsked !== null &&
+    !(values.authorName.trim() && values.authorEmail.trim());
+
+  useLayoutEffect(() => {
+    if (pinned === null || !landOnAuthorName.current) return;
+    landOnAuthorName.current = false;
+    landFocus(document.getElementById(authorNameId));
+  }, [pinned, authorNameId]);
+  // An answer can take the fields away under the user (the folder's own name, a config
+  // changed outside), so focus inside them goes to the dialog, never the page.
+  const { hostRef, retryRef } = useRetryFocusRescue(authorAsked !== null);
 
   const seedOnOpen = useEffectEvent(() => {
     createHold.nextDraft();
@@ -107,12 +361,15 @@ export function CreateRepoDialog({
   });
   useSeedOnOpen(open, seedOnOpen);
 
+  const authorMissing = lacksAuthor(draft);
   // Held with a reason while it runs, so the button keeps the focus its press
   // left on it.
   const { blockedReason, reasonId, wrapperTitle, describedBy } =
     useDisabledReason({
-      disabled: createHold.running,
-      reason: "Creating the repository…",
+      disabled: createHold.running || authorMissing,
+      reason: createHold.running
+        ? "Creating the repository…"
+        : "Enter your name and email first.",
     });
 
   async function pickParentDir() {
@@ -125,14 +382,21 @@ export function CreateRepoDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent ref={popupRef}>
+      <DialogContent
+        className="flex max-h-[85vh] flex-col"
+        ref={(node) => {
+          popupRef.current = node;
+          hostRef(node);
+        }}
+      >
         <form
-          className="space-y-4"
+          className="flex min-h-0 min-w-0 flex-col gap-4"
           onKeyDown={ignoreHeldEnter}
           onSubmit={(e) => {
             e.preventDefault();
             // Form-core doesn't refuse a submit while one runs.
-            if (createHold.isRunning()) return;
+            if (createHold.isRunning() || lacksAuthor(form.state.values))
+              return;
             form.handleSubmit();
           }}
         >
@@ -143,60 +407,76 @@ export function CreateRepoDialog({
               (change in Settings).
             </DialogDescription>
           </DialogHeader>
-          <form.AppField
-            name="name"
-            validators={{ onChange: ({ value }) => required(value) }}
-          >
-            {(field) => (
-              <field.TextField label="Name" placeholder="repository name" />
-            )}
-          </form.AppField>
-          <form.AppField name="description">
-            {(field) => <field.TextField label="Description" />}
-          </form.AppField>
-          <form.AppField
-            name="parentDir"
-            validators={{ onChange: ({ value }) => required(value) }}
-          >
-            {(field) => (
-              <div className="flex items-end gap-2">
-                <div className="flex-1">
-                  <field.TextField
-                    label="Local path"
-                    placeholder="Type, paste, or choose a folder…"
-                  />
+          {/* Fields scroll; the header and the buttons stay in view. */}
+          <div className={cn(DIALOG_SCROLL, "min-h-0 flex-1 space-y-4")}>
+            <form.AppField
+              name="name"
+              validators={{ onChange: ({ value }) => required(value) }}
+            >
+              {(field) => (
+                <field.TextField label="Name" placeholder="repository name" />
+              )}
+            </form.AppField>
+            <form.AppField name="description">
+              {(field) => <field.TextField label="Description" />}
+            </form.AppField>
+            <form.AppField
+              name="parentDir"
+              validators={{ onChange: ({ value }) => required(value) }}
+            >
+              {(field) => (
+                <div className="flex items-end gap-2">
+                  <div className="flex-1">
+                    <field.TextField
+                      label="Local path"
+                      placeholder="Type, paste, or choose a folder…"
+                    />
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={pickParentDir}
+                  >
+                    Choose…
+                  </Button>
                 </div>
-                <Button type="button" variant="outline" onClick={pickParentDir}>
-                  Choose…
-                </Button>
+              )}
+            </form.AppField>
+            <form.AppField name="initReadme">
+              {(field) => (
+                <field.CheckboxField
+                  label="Initialize this repository with a README"
+                  className="flex cursor-pointer items-center gap-2 text-xs"
+                />
+              )}
+            </form.AppField>
+            <div className="grid grid-cols-2 gap-4">
+              <form.AppField name="gitignore">
+                {(field) => (
+                  <field.SelectField
+                    label="Git ignore"
+                    items={selectItems(GITIGNORE_TEMPLATES)}
+                  />
+                )}
+              </form.AppField>
+              <form.AppField name="license">
+                {(field) => (
+                  <field.SelectField
+                    label="License"
+                    items={selectItems(LICENSES)}
+                  />
+                )}
+              </form.AppField>
+            </div>
+            {authorAsked ? (
+              <div ref={retryRef}>
+                <AuthorFields
+                  form={form}
+                  perFolder={authorAsked.perFolder}
+                  nameId={authorNameId}
+                />
               </div>
-            )}
-          </form.AppField>
-          <form.AppField name="initReadme">
-            {(field) => (
-              <field.CheckboxField
-                label="Initialize this repository with a README"
-                className="flex cursor-pointer items-center gap-2 text-xs"
-              />
-            )}
-          </form.AppField>
-          <div className="grid grid-cols-2 gap-4">
-            <form.AppField name="gitignore">
-              {(field) => (
-                <field.SelectField
-                  label="Git ignore"
-                  items={selectItems(GITIGNORE_TEMPLATES)}
-                />
-              )}
-            </form.AppField>
-            <form.AppField name="license">
-              {(field) => (
-                <field.SelectField
-                  label="License"
-                  items={selectItems(LICENSES)}
-                />
-              )}
-            </form.AppField>
+            ) : null}
           </div>
           <DialogFooter>
             <Button
@@ -216,7 +496,7 @@ export function CreateRepoDialog({
               >
                 <form.SubmitButton
                   focusableWhenDisabled={!!blockedReason}
-                  disabled={createHold.running}
+                  disabled={createHold.running || authorMissing}
                   pending={createHold.running}
                   aria-describedby={describedBy}
                   className={ARIA_DISABLED_CLASS}

@@ -1,5 +1,6 @@
-import { invoke } from "@/lib/tauri/invoke";
+import { type AppError, invoke } from "@/lib/tauri/invoke";
 import type {
+  CommitAuthor,
   ForgeProvider,
   GitInfo,
   RemoteLens,
@@ -50,10 +51,81 @@ export interface CreateRepoOptions {
   gitignore: string | null;
   license: string | null;
   defaultBranch: string;
+  /** Saved in the new repository's own config, before its first commit; null saves
+   *  nothing. */
+  identity: CommitAuthor | null;
+}
+
+/** `setupError`: what stopped a step after `git init`. The repository exists all the
+ *  same, with whatever was done before that step. */
+export interface CreatedRepo {
+  root: string;
+  setupError: AppError | null;
 }
 
 export const createRepo = (options: CreateRepoOptions) =>
-  invoke<string>("create_repo", { options });
+  invoke<CreatedRepo>("create_repo", { options });
+
+/** What a folder that isn't a repository is, and what stands in the way of making it one.
+ *  `above` in `home`: it holds the home folder. In `broken`: the refused `.git` is in a
+ *  folder above, and `at` is a resolved path, so never compare it with the path asked about.
+ *  `openable`: Git can open each repository inside; false once one is bare or damaged. */
+export type FolderCheck =
+  | {
+      kind: "ready";
+      name: string;
+      hasFiles: boolean;
+      hasReadme: boolean;
+      hasGitignore: boolean;
+    }
+  | { kind: "repository"; root: string }
+  | { kind: "missing" }
+  | { kind: "notAFolder" }
+  | { kind: "home"; above: boolean }
+  | { kind: "drive" }
+  | {
+      kind: "broken";
+      at: string;
+      above: boolean;
+      isFile: boolean;
+      missingTarget: string | null;
+      worktreeOf: string | null;
+    }
+  | {
+      kind: "holdsRepositories";
+      names: string[];
+      total: number;
+      openable: boolean;
+    };
+
+export interface InitFolderOptions {
+  path: string;
+  defaultBranch: string;
+  readme: boolean;
+  gitignore: string | null;
+}
+
+/** `unwritten`: the one-line reason when the repository exists but a chosen file couldn't
+ *  be written. */
+export type InitFolderOutcome =
+  | { kind: "created"; root: string; unwritten: string | null }
+  | { kind: "refused"; check: FolderCheck };
+
+export const gitCheckFolder = (path: string) =>
+  invoke<FolderCheck>("git_check_folder", { path });
+
+/** Makes the folder a repository, unless a fresh check answers anything but `ready`. The
+ *  files in it stay uncommitted. */
+export const gitInitFolder = (options: InitFolderOptions) =>
+  invoke<InitFolderOutcome>("git_init_folder", { options });
+
+/** `perFolder`: the Git config names an author for certain folders only, and a global name
+ *  could win over it there. */
+export type CommitIdentity =
+  { kind: "known" } | { kind: "unknown"; perFolder: boolean };
+
+export const gitCommitIdentity = (repoPath: string | null) =>
+  invoke<CommitIdentity>("git_commit_identity", { repoPath });
 
 /** Moves a repository folder to the OS recycle bin. */
 export const deleteRepoFolder = (path: string) =>

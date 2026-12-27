@@ -643,6 +643,12 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
+      "Make a folder a repository — open, drop or name a folder that isn't one yet and start there, with your files uncommitted in Changes and a README or .gitignore if you want one",
+    ai: false,
+  },
+  {
+    group: "Repository & workspace",
+    label:
       "Terminal command — gitdesktop open brings up the repository in the current folder, and gitdesktop clone opens the Clone dialog filled in; add it in Settings, which says if your shell profile needs a line too (the Linux .deb and .rpm already include it)",
     ai: false,
   },
