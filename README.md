@@ -140,8 +140,9 @@ Settings → Accounts switches the active GitHub account per host.
   globally in **Excluded files** under Settings → AI or per repository in
   `.gitdesktop/aiignore`. A changed file's context menu offers **Exclude from
   AI**, and the repository menu's **Manage files… → AI excluded** shows what
-  each rule hides. An agentic review reads the repository itself, so these
-  patterns don't limit it.
+  each rule hides. The patterns filter the diffs that go into drafts and
+  non-agentic reviews. They don't limit an agent session, an agentic review, or
+  Codex, which can open files itself, for drafts too.
 - **Hide AI features** (Settings → General) hides every AI surface, mutes AI
   notifications and pauses automations. Your configuration stays put for when
   you turn it back on.

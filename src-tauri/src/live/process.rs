@@ -154,6 +154,9 @@ async fn holds_stand_in(repo: &Path, env: &[(String, String)]) -> bool {
     let look = move || {
         let pairs = env
             .iter()
+            // Codex starts with a shortened `PATH`, and its commands get the full one back where it
+            // fits. So the app's own is judged, which holds every folder of the short one.
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("PATH"))
             .map(|(name, value)| (name.as_str(), value.clone()));
         crate::repo_programs::holds_stand_in(&repo, &pairs.collect::<Vec<_>>())
     };
@@ -578,6 +581,41 @@ mod tests {
         assert_eq!(seen(&[]).await, "1");
         let undone = [("NODEFAULTCURRENTDIRECTORYINEXEPATH", String::new())];
         assert_eq!(seen(&undone).await, "1", "no pair of the launch undoes it");
+    }
+
+    /// As for a Codex whose `PATH` leaves the Store's folders out. The launch brings a value of the
+    /// variable, so the one this process inherits doesn't matter.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_shorter_path_of_the_launch_hides_no_stand_in() {
+        // In Windows's System32, which has to be on this process's `PATH`, and on none of the
+        // lists of tools.
+        const PROGRAM: &str = "xcopy.exe";
+        let path = std::env::var_os("PATH").unwrap();
+        let mut folders = std::env::split_paths(&path);
+        assert!(
+            folders.any(|folder| folder.join(PROGRAM).is_file()),
+            "this test needs Windows's System32 on PATH, for {PROGRAM}"
+        );
+        let repo = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let seen = |name| {
+            let env = [
+                (name, empty.path().to_str().unwrap().to_string()),
+                ("NoDefaultCurrentDirectoryInExePath", "own".to_string()),
+            ];
+            let repo = repo.path();
+            async move {
+                let (_process, mut lines) = start_for(repo, "lookup", &env).await;
+                next(&mut lines).await.unwrap()
+            }
+        };
+        std::fs::write(repo.path().join("gd-no-programs-name.bat"), "").unwrap();
+        assert_eq!(seen("PATH").await, "own", "an ordinary file");
+        std::fs::write(repo.path().join(PROGRAM), "").unwrap();
+        for name in ["PATH", "Path"] {
+            assert_eq!(seen(name).await, "1", "{name}");
+        }
     }
 
     #[tokio::test]
