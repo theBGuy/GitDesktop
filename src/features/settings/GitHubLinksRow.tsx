@@ -21,7 +21,7 @@ import {
   githubLinksTurnOff,
   githubLinksTurnOn,
 } from "@/lib/git/api";
-import { isWindows } from "@/lib/hotkeys/binding";
+import { isWindows, platform } from "@/lib/hotkeys/binding";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastComposedError } from "@/lib/toast";
 import { cn } from "@/lib/utils";
@@ -125,20 +125,29 @@ function WarningLine({ children }: { children: ReactNode }) {
   );
 }
 
-const ABOUT = (
-  <Muted>
-    Opens the repository in GitDesktop when you press "Open with GitHub Desktop"
-    on github.com. GitHub may offer a download instead if you're signed out
-    there or have never used GitHub Desktop.
-  </Muted>
-);
+/** On Linux, github.com shows the button on pull requests only, under another name. */
+function About() {
+  return (
+    <Muted>
+      {platform === "linux"
+        ? 'Opens a pull request in GitDesktop when you press "Checkout with GitHub Desktop" on github.com.'
+        : 'Opens the repository in GitDesktop when you press "Open with GitHub Desktop" on github.com.'}{" "}
+      GitHub may offer a download instead if you're signed out there or have
+      never used GitHub Desktop.
+    </Muted>
+  );
+}
 
-const USE = (
-  <Muted>
-    Press "Open with GitHub Desktop" on github.com to open the repository here.
-    GitDesktop asks before it clones or switches branches.
-  </Muted>
-);
+function Use() {
+  return (
+    <Muted>
+      {platform === "linux"
+        ? 'Press "Checkout with GitHub Desktop" on a pull request on github.com to open it here.'
+        : 'Press "Open with GitHub Desktop" on github.com to open the repository here.'}{" "}
+      GitDesktop asks before it clones or switches branches.
+    </Muted>
+  );
+}
 
 /** What each state says. `current` is false once a later read failed: who has the
  *  links may have changed since, so only what doesn't rest on that stays. */
@@ -146,10 +155,10 @@ const STATE_COPY: Record<
   GithubLinksStatus["state"],
   (status: GithubLinksStatus, current: boolean) => ReactNode
 > = {
-  off: () => ABOUT,
+  off: () => <About />,
   on: (_, current) => (
     <>
-      {USE}
+      <Use />
       {current ? (
         <p className="flex items-center gap-1.5 text-xs text-success">
           <CheckIcon className="shrink-0" />
@@ -160,7 +169,7 @@ const STATE_COPY: Record<
   ),
   asks: (_, current) => (
     <>
-      {USE}
+      <Use />
       {current ? (
         <WarningLine>
           Windows will ask which app to use the next time you open one of these
@@ -171,13 +180,13 @@ const STATE_COPY: Record<
   ),
   taken: (status, current) => (
     <>
-      {USE}
+      <Use />
       {current ? <WarningLine>{takenLine(status)}</WarningLine> : null}
     </>
   ),
   unclaimed: (_, current) => (
     <>
-      {USE}
+      <Use />
       {current ? (
         <WarningLine>No app opens these links now.</WarningLine>
       ) : null}

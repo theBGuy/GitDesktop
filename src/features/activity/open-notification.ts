@@ -406,7 +406,8 @@ function parentDir(p: string): string | null {
   return cut > 0 ? p.slice(0, cut) : null;
 }
 
-/** Casefolded `normPath` is the app-wide path compare. */
+/** Folds letter case on every system, so on Linux two folders whose names differ in
+ *  nothing else compare equal here. */
 const samePath = (a: string, b: string) => normPath(a) === normPath(b);
 
 /** Whether a live checkout is the repository `stamp` names, on git's own answer: the

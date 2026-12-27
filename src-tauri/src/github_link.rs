@@ -216,7 +216,15 @@ fn is_branch(branch: &str) -> bool {
     branch.len() <= MAX_BRANCH_BYTES
         && validate_branch_name(branch).is_ok()
         && !is_session_branch_name(branch)
+        && git_can_have(branch)
         && !branch.contains(|c| draws_a_gap(c) || draws_nothing(c))
+}
+
+/// The rules of `git check-ref-format --branch` that `validate_branch_name` doesn't ask, so
+/// that no question is about a branch no repository has.
+fn git_can_have(branch: &str) -> bool {
+    let fits = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock");
+    branch != "HEAD" && !branch.ends_with('.') && branch.split('/').all(fits)
 }
 
 /// With a gap in it, a name could read as a sentence in the app's own question. The five
@@ -573,6 +581,12 @@ mod tests {
             ("pr/12", "pr/12"),
             ("caf%C3%A9%26%25", "caf\u{e9}&%"),
             ("gd/sessions", "gd/sessions"),
+            ("x.y", "x.y"),
+            ("a./b", "a./b"),
+            ("a.locked", "a.locked"),
+            ("a.lock.x", "a.lock.x"),
+            ("HEAD2", "HEAD2"),
+            ("feat/HEAD", "feat/HEAD"),
         ] {
             let got = with(&format!("branch={sent}")).unwrap();
             assert_eq!(got.branch.as_deref(), Some(name));
@@ -606,6 +620,15 @@ mod tests {
             "main%E1%85%9Fnow",
             "main%E1%85%A0now",
             "main%EF%BE%A0now",
+            "feat//x",
+            "/x",
+            "feature/",
+            ".hidden",
+            "a/.b",
+            "x.",
+            "feature.lock",
+            "a.lock/b",
+            "HEAD",
         ] {
             query_refused(&format!("branch={sent}"));
         }
@@ -617,6 +640,34 @@ mod tests {
             Err(Refusal::Unsupported),
             "counted in bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn git_agrees_on_the_names_a_branch_can_have() {
+        use crate::git::runner::{run_git_raw, TEST_GIT_HANG_GUARD};
+        for (name, fits) in [
+            ("main", true),
+            ("x.y", true),
+            ("a./b", true),
+            ("a.locked", true),
+            ("a.lock.x", true),
+            ("HEAD2", true),
+            ("feat/HEAD", true),
+            ("feat//x", false),
+            ("/x", false),
+            ("feature/", false),
+            (".hidden", false),
+            ("a/.b", false),
+            ("x.", false),
+            ("feature.lock", false),
+            ("a.lock/b", false),
+            ("HEAD", false),
+        ] {
+            let args = ["check-ref-format", "--branch", name];
+            let git = run_git_raw(None, &args, TEST_GIT_HANG_GUARD).await.unwrap();
+            assert_eq!(git.code == 0, fits, "git on {name:?}");
+            assert_eq!(git_can_have(name), fits, "{name:?}");
+        }
     }
 
     fn encoded(c: char) -> String {

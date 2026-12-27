@@ -29,17 +29,21 @@ export const pathIsDir = (path: string) =>
 export const repoOriginPath = (repoPath: string, remote?: RemoteLens) =>
   invoke<RepoOrigin>("repo_origin_path", { repoPath, remote: remote ?? null });
 
+/** `originRemote` names the new remote `origin`, whatever the user's Git setting
+ *  (`clone.defaultRemoteName`) says. */
 export const cloneRepo = (
   url: string,
   parentDir: string,
   dirName?: string,
   recurseSubmodules = false,
+  originRemote = false,
 ) =>
   invoke<string>("clone_repo", {
     url,
     parentDir,
     dirName: dirName ?? null,
     recurseSubmodules,
+    originRemote,
   });
 
 export interface CreateRepoOptions {

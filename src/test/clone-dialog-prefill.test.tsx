@@ -252,7 +252,8 @@ describe("a prefilled opening", () => {
     await userEvent.click(cloneButton());
     await flush();
     expect(h.cloneRepo.mock.calls).toEqual([
-      [HTTPS.source, HTTPS.parentDir, undefined, false],
+      // The remote keeps the name the user's Git gives it.
+      [HTTPS.source, HTTPS.parentDir, undefined, false, false],
     ]);
     expectOpens({ root: "C:\\my code\\name", name: "name" });
     expect(toast.success).not.toHaveBeenCalled();

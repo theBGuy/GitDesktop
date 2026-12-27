@@ -20,7 +20,10 @@ import {
 } from "@/features/repository/checkout-copy";
 import { useCloseSettled } from "@/features/repository/publish-confirm";
 import { SwitchWithChangesDialog } from "@/features/repository/SwitchWithChangesDialog";
-import { useOpenWorktree } from "@/features/repository/useOpenRepoByPath";
+import {
+  reserveRepoOpenOrder,
+  useOpenWorktree,
+} from "@/features/repository/useOpenRepoByPath";
 import { reportAutostashOutcome } from "@/features/repository/useStashReapplyRecovery";
 import { refuseWhileLeaving } from "@/features/repository/WorktreesDialog";
 import { announceApp } from "@/lib/app-announce";
@@ -28,7 +31,6 @@ import { clipTitleFromText } from "@/lib/clip-title";
 import { isDirtyTreeRefusal, presentError } from "@/lib/error-summary";
 import { focusIsLost, isRendered } from "@/lib/focus-lost";
 import { gitFetchRemote, gitStatus } from "@/lib/git/api";
-import { normPath } from "@/lib/git/path";
 import {
   branchesOptions,
   remoteBranchesOptions,
@@ -42,6 +44,7 @@ import {
 import { isLocalRepoQuery } from "@/lib/git/queries/local-query-filter";
 import type { RepoStatus } from "@/lib/git/types";
 import type { UserWorktree } from "@/lib/git/worktree";
+import { sameCheckout } from "@/lib/git/worktree-default-path";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import { noteWithOrigin, toastErrorFrom } from "@/lib/origin-toast";
 import { useSaveSettingsPatch, useSettings } from "@/lib/settings/queries";
@@ -61,6 +64,7 @@ import { cn } from "@/lib/utils";
 import { isStrayOutsidePress, useEarlyPress } from "./early-press";
 import { leaveTextField, selectedSidebarTab } from "./link-focus";
 import { showLinkedFile } from "./link-follow-up";
+import { linkMayApply } from "./link-landing";
 import { showLinkDialogRefusal, takeTurn } from "./link-notices";
 import {
   checkedOut,
@@ -250,7 +254,10 @@ function Asked({
     end(question);
     // The switch applies later, and a newer link can begin to land before it does.
     const isNewest = takeTurn();
+    const place = reserveRepoOpenOrder();
     await openWorktree(path, undefined, {
+      place,
+      stillValid: linkMayApply(place, isNewest),
       onApplied: () => {
         toast.success(rowCheckoutCopy(isMain).opened(path));
         // The question hands focus back as it closes, maybe to a text field.
@@ -310,7 +317,7 @@ function Asked({
       }
       if (branches.some((b) => b.name === branch)) {
         const holder = worktrees.find(
-          (w) => w.branch === branch && normPath(w.path) !== normPath(repoPath),
+          (w) => w.branch === branch && !sameCheckout(w.path, repoPath),
         );
         if (holder !== undefined) {
           const removing = Boolean(

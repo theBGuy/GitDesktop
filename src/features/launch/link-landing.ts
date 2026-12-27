@@ -75,10 +75,22 @@ function navPathOf(path: string): string {
 
 /** `stillValid`, and that no newer link or open claimed its place: that moves no epoch,
  *  which is all a navigator compares. The link's own later claim leaves it standing. */
-const whileStanding =
+export const whileStanding =
   (place: RepoOpenPlace, stillValid: (epochAtRequest: number) => boolean) =>
   (epochAtRequest: number) =>
     place.stands() && stillValid(epochAtRequest);
+
+/** A link's check as its switch applies: something newer ends it without a word, and a
+ *  dialog with the link's refusal, unless a newer notice came (`isNewest`). Settings' own
+ *  question about unsaved edits doesn't count, since it holds this move. */
+export const linkMayApply = (place: RepoOpenPlace, isNewest: () => boolean) =>
+  whileStanding(place, (epochAtRequest) => {
+    if (useUiStore.getState().interactionEpoch !== epochAtRequest) return false;
+    const block = linkBlock({ ignoreLeavePrompt: true });
+    if (block === null) return true;
+    if (isNewest()) showLinkBlock(block);
+    return false;
+  });
 
 /** Opens a link's pull request, reading nothing from its branch. The number is valid only
  *  in the repository `side` names, so that lens is applied with the selection: earlier,
@@ -92,6 +104,7 @@ export function openLinkedPr({
   leaveField,
   place,
   stillValid,
+  onDropped,
   departure,
 }: {
   queryClient: QueryClient;
@@ -103,14 +116,29 @@ export function openLinkedPr({
    *  what is being typed there then still belongs to it. */
   leaveField: () => void;
   stillValid: (epochAtRequest: number) => boolean;
+  /** Runs once when `stillValid` or something newer ends the landing. A move that
+   *  Settings held and then dropped ends without it. */
+  onDropped?: () => void;
   departure: DepartureCell;
   place: RepoOpenPlace;
 }): void {
   let isOnScreen = false;
+  const told = (stands: boolean) => {
+    if (!stands) onDropped?.();
+    return stands;
+  };
   useUiStore.getState().openPr({
-    place,
+    // The warm-up ends an overtaken landing on this claim, without asking `stillValid`.
+    place: {
+      claim: () => {
+        const claimed = place.claim();
+        if (claimed !== null) return () => told(claimed());
+        onDropped?.();
+        return null;
+      },
+    },
     departure,
-    stillValid: whileStanding(place, stillValid),
+    stillValid: (epochAtRequest) => told(stillValid(epochAtRequest)),
     kind: "remote",
     repoPath,
     repoName,
@@ -248,14 +276,7 @@ export async function landLink(
     });
   };
   // Never `stillCurrent`: the navigator claims the place again, which ends that check.
-  // Settings' own question about unsaved edits doesn't count, since it holds this move.
-  const stillValid = (epochAtRequest: number) => {
-    if (useUiStore.getState().interactionEpoch !== epochAtRequest) return false;
-    const block = linkBlock({ ignoreLeavePrompt: true });
-    if (block === null) return true;
-    if (isNewest()) showLinkBlock(block);
-    return false;
-  };
+  const stillValid = linkMayApply(place, isNewest);
   if (pr !== null) {
     // All its link asks for: its files aren't checked out.
     openLinkedPr({
@@ -275,7 +296,7 @@ export async function landLink(
     useUiStore.getState().openRepoView({
       repoPath,
       repoName,
-      stillValid: whileStanding(place, stillValid),
+      stillValid,
       departure,
       place,
       onApplied,
@@ -284,6 +305,7 @@ export async function landLink(
   }
   await openRecorded({ root: repoPath, name: repoName }, stillCurrent, {
     onApplied,
+    stillValid,
   });
   sayRefusal();
 }

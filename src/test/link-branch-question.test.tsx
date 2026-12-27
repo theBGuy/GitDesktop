@@ -42,10 +42,14 @@ import { installTransport } from "@/lib/transport";
 const h = vi.hoisted(() => ({
   emit: undefined as (() => void) | undefined,
   promoting: false,
+  isWindows: true,
 }));
 vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
-  isWindows: true,
+  get isWindows() {
+    return h.isWindows;
+  },
+  isMac: false,
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (_event: string, cb: () => void) => {
@@ -91,6 +95,8 @@ const ALPHA = "C:/repos/alpha";
 const WIDGETS = "C:/repos/widgets";
 const FORK = "C:/repos/my-fork";
 const LINKED = "C:/repos/widgets-linked";
+/** Another folder on Linux, and the same one on Windows. */
+const TWIN = "C:/repos/Widgets";
 const OID = "abcdef0123456789abcdef0123456789abcdef01";
 const EARLY = 700;
 const TITLE = "Switch to feat/a?";
@@ -419,6 +425,7 @@ beforeEach(async () => {
   calls = [];
   slot = null;
   h.promoting = false;
+  h.isWindows = true;
   head = { name: "main", detached: false, oid: OID };
   entries = [];
   local = ["main", "feat/a"];
@@ -797,6 +804,72 @@ describe("Switch", () => {
     expect(notices(), "no word of a cancelled question").toEqual([
       [THERE, "docs/a.md"],
     ]);
+  });
+
+  it.each([
+    ["another checkout on Linux", false, TWIN, []],
+    ["this one on Windows", true, WIDGETS, ["git_checkout_branch"]],
+  ])(
+    "a folder that holds the branch and differs in letter case alone is %s",
+    async (_n, isWindows, repoPath, writes) => {
+      h.isWindows = isWindows;
+      worktrees = [tree(WIDGETS, "main", true), tree(TWIN, "feat/a")];
+      await asked();
+      await press("Switch");
+      await isOver();
+      expect(st().repoPath).toBe(repoPath);
+      expect(wrote().map(([cmd]) => cmd)).toEqual(writes);
+    },
+  );
+
+  describe("the switch to the checkout that holds the branch, before it applies", () => {
+    async function switching() {
+      worktrees = [tree(WIDGETS, "main", true), tree(LINKED, "feat/a")];
+      kinds.set("docs/a.md", "file");
+      await asked({ filepath: "docs/a.md" });
+      const updates: (() => void)[] = [];
+      Object.defineProperty(document, "startViewTransition", {
+        configurable: true,
+        value: (update: () => void) => {
+          updates.push(update);
+          return {
+            ready: Promise.resolve(),
+            finished: Promise.resolve(),
+            skipTransition: () => undefined,
+          };
+        },
+      });
+      await press("Switch");
+      await isOver();
+      expect(updates).toHaveLength(1);
+      expect(st().repoPath).toBe(WIDGETS);
+      return async () => {
+        act(() => updates[0]());
+        await flush();
+      };
+    }
+
+    it.each<[string, () => void, string[]]>([
+      ["a dialog opened", () => openDialog(), [DIALOG_REFUSAL]],
+      ["the user went elsewhere", () => st().setRepoTab("history"), []],
+      ["another repository was opened", () => void claimRepoOpen(), []],
+    ])("ends when %s", async (_n, meanwhile, says) => {
+      const apply = await switching();
+      act(meanwhile);
+      await apply();
+      expect(st().repoPath).toBe(WIDGETS);
+      expect(said(success)).toEqual([]);
+      expect(ran("link_file")).toEqual([]);
+      expect(said(info)).toEqual(says);
+    });
+
+    it("goes on when nothing came", async () => {
+      const apply = await switching();
+      await apply();
+      expect(st().repoPath).toBe(LINKED);
+      expect(said(success)).toEqual(["Opened worktree widgets-linked"]);
+      expect(notices()).toEqual([[THERE, "docs/a.md"]]);
+    });
   });
 
   it("stays when that checkout is being removed", async () => {
@@ -1497,6 +1570,25 @@ describe("the repository changed", () => {
     expect(ran("link_file")).toEqual([]);
   });
 
+  it("ends the question at a folder that differs in letter case alone, on Linux", async () => {
+    h.isWindows = false;
+    await asked({ filepath: "docs/a.md" });
+    show(TWIN);
+    await gone(question);
+    await flush();
+    expect(said(info)).toEqual([NOTHING_IN_WIDGETS]);
+    expect(wrote()).toEqual([]);
+    expect(ran("link_file")).toEqual([]);
+  });
+
+  it("keeps it through another spelling of the same folder, on Windows", async () => {
+    await asked();
+    act(() => st().openRepo({ root: "C:\\repos\\Widgets", name: "Widgets" }));
+    await flush();
+    expectOpen(question);
+    expect(said(info)).toEqual([]);
+  });
+
   it("checks nothing out after a fetch that was running", async () => {
     local = ["main"];
     onRemote = ["origin/feat/a"];
@@ -1800,7 +1892,8 @@ describe("the file", () => {
       expect(updates).toHaveLength(2);
       act(() => updates[0]());
       await flush();
-      expect(said(success)).toEqual(["Opened worktree widgets-linked"]);
+      expect(st().repoPath).toBe(WIDGETS);
+      expect(said(success)).toEqual([]);
       expect(ran("link_file")).toEqual([]);
       act(() => updates[1]());
       await flush();

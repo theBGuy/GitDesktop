@@ -1,7 +1,7 @@
 import { toast } from "sonner";
 import { create } from "zustand";
-import { normPath } from "@/lib/git/path";
 import type { RemoteLens } from "@/lib/git/types";
+import { sameCheckout } from "@/lib/git/worktree-default-path";
 import { memoizedStoreLoader } from "@/lib/plugin-store";
 import { type RepoTab, useUiStore } from "@/lib/stores/ui";
 
@@ -437,9 +437,9 @@ export function repoNameFromPath(repoPath: string): string {
 
 /** The origin-repo note a toast carries when its operation settles somewhere
  *  else — `undefined` while `repoPath` IS the live repo, so a same-repo toast
- *  stays bare and the undefined doubles as the still-here test. Normalized on
- *  both sides: callers pass paths from sources the store's own string need not
- *  match byte-for-byte. Read at settle time, never before the await. */
+ *  stays bare and the undefined doubles as the still-here test. Compared by
+ *  `sameCheckout`: callers pass paths from sources the store's own string need
+ *  not match byte-for-byte. Read at settle time, never before the await. */
 export function originNoteFor(repoPath: string): string | undefined {
   return landedIn(repoPath).live
     ? undefined
@@ -458,7 +458,7 @@ export function landedIn(repoPath: string): {
   closed: boolean;
 } {
   const current = useUiStore.getState().repoPath;
-  const live = normPath(current ?? "") === normPath(repoPath);
+  const live = current !== null && sameCheckout(current, repoPath);
   return {
     live,
     away: live ? "" : ` in ${repoNameFromPath(repoPath)}`,

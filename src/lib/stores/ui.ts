@@ -932,16 +932,20 @@ export interface UiState {
    *  within one folder neither saves nor restores a place.
    *  `bypassLeaveGuard` is for the worktree promote's landing only (it moves off
    *  a folder it is about to delete), never a user's gesture. `onApplied` runs
-   *  inside the transition callback after the set: every call reaching that
-   *  callback applies (a skipped transition still runs its update), so only a
-   *  held move that Settings cancels, replaces or drops never fires it, and
-   *  callers gate with `claimRepoOpen`/`repoOpenWatermark` before calling. It
-   *  never bumps the epoch; the request's bump counted the move. */
+   *  inside the transition callback after the set: a call reaching that callback
+   *  applies (a skipped transition still runs its update) unless `stillValid`
+   *  refuses it, so callers gate with `claimRepoOpen`/`repoOpenWatermark`
+   *  before calling. A held move that Settings cancels, replaces or drops never
+   *  fires it either. It never bumps the epoch; the request's bump counted the
+   *  move. */
   openRepo: (
     info: RepoInfo,
     opts?: {
       bypassLeaveGuard?: boolean;
       onApplied?: () => void;
+      /** Asked with this call's epoch as the switch applies, before anything of it
+       *  has: false drops the switch without a word. */
+      stillValid?: (epochAtRequest: number) => boolean;
       /** A plain open's plan for `info.root`, read by the landing when it runs.
        *  Only with it can the landing re-point the tab the request captured to
        *  `info.root`, keeping that tab's trail with the arrival as a new segment. */
@@ -2052,6 +2056,7 @@ export const useUiStore = create<UiState>()((set, get) => {
         return;
       const epochAtRequest = bumpEpochNow();
       startViewTransition(() => {
+        if (opts?.stillValid?.(epochAtRequest) === false) return;
         const departure = departureNow();
         const from = departure.state.repoPath;
         if (from === info.root && tabForPath(from) != null) {

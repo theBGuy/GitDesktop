@@ -2,6 +2,7 @@ import {
   ArrowsClockwiseIcon,
   BookBookmarkIcon,
   GitForkIcon,
+  InfoIcon,
   LockSimpleIcon,
 } from "@phosphor-icons/react";
 import { useSelector } from "@tanstack/react-store";
@@ -18,7 +19,6 @@ import {
 } from "react";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
-import { InfoNote } from "@/components/info-note";
 import { PathText } from "@/components/path-text";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -161,10 +161,16 @@ function LinkNote({
     isFollowed && pr === null && (branch !== null || filepath !== null);
   return (
     <div className="bg-info/10 px-2.5 py-2 text-xs leading-snug">
-      <div id={id} role="status">
-        <InfoNote className="items-start border-b-0 bg-transparent p-0 text-xs text-foreground [&>svg]:mt-px [&>svg]:text-info">
+      <div
+        id={id}
+        role="status"
+        className="flex items-start gap-2 text-foreground"
+      >
+        {/* mt-px centres it on the first line; the text may wrap. */}
+        <InfoIcon aria-hidden className="mt-px size-3.5 shrink-0 text-info" />
+        <span className="min-w-0 flex-1 wrap-break-word">
           {linkNote(link, isFollowed)}
-        </InfoNote>
+        </span>
       </div>
       {hasNames ? (
         <dl
@@ -286,6 +292,8 @@ export function CloneRepoDialog({
                 dest,
                 undefined,
                 value.recurseSubmodules,
+                // What the link goes on to is read from `origin`.
+                link !== null,
               )
             : await forgeClone(
                 provider,

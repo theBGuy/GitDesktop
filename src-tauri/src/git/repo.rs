@@ -453,18 +453,55 @@ where
     format!("https://github.com/{text}")
 }
 
+/// With `origin_remote` the clone's remote is `origin` whatever `clone.defaultRemoteName`
+/// says, for a caller that looks there next. An option, since git hands a `-c` down to the
+/// clones of the submodules, where the user's setting stands.
 #[tauri::command]
 pub async fn clone_repo(
     url: String,
     parent_dir: String,
     dir_name: Option<String>,
     recurse_submodules: bool,
+    origin_remote: Option<bool>,
 ) -> AppResult<String> {
     let url = expand_clone_shorthand(url, |path| {
         tokio::fs::try_exists(Path::new(&parent_dir).join(path))
     })
     .await;
-    clone_repo_core(&url, &parent_dir, dir_name, recurse_submodules, &[]).await
+    let options: &[&str] = if origin_remote.unwrap_or_default() {
+        &["--origin", "origin"]
+    } else {
+        &[]
+    };
+    clone_with(
+        &url,
+        &parent_dir,
+        dir_name,
+        recurse_submodules,
+        &[],
+        options,
+    )
+    .await
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The file that stands for the user's global config in this task's clones.
+    static USERS_CONFIG: String;
+}
+
+async fn run_clone(parent_dir: &str, args: &[&str]) -> AppResult<()> {
+    #[cfg(test)]
+    if let Ok(file) = USERS_CONFIG.try_with(Clone::clone) {
+        let envs = [("GIT_CONFIG_GLOBAL", file.as_str())];
+        let run =
+            crate::git::runner::run_git_raw_env(Some(parent_dir), args, &envs, NETWORK_TIMEOUT);
+        let out = run.await?;
+        assert_eq!(out.code, 0, "{}", out.full_failure_text());
+        return Ok(());
+    }
+    run_git(Some(parent_dir), args, NETWORK_TIMEOUT).await?;
+    Ok(())
 }
 
 /// Clone `url` into `parent_dir/<dir_name>` (dir inferred from the URL when not
@@ -479,6 +516,26 @@ pub(crate) async fn clone_repo_core(
     dir_name: Option<String>,
     recurse_submodules: bool,
     extra_config: &[String],
+) -> AppResult<String> {
+    clone_with(
+        url,
+        parent_dir,
+        dir_name,
+        recurse_submodules,
+        extra_config,
+        &[],
+    )
+    .await
+}
+
+/// [`clone_repo_core`] with `options` of `git clone` itself.
+async fn clone_with(
+    url: &str,
+    parent_dir: &str,
+    dir_name: Option<String>,
+    recurse_submodules: bool,
+    extra_config: &[String],
+    options: &[&str],
 ) -> AppResult<String> {
     if url.starts_with('-') {
         return Err(AppError::InvalidArgument("invalid clone URL".into()));
@@ -499,11 +556,12 @@ pub(crate) async fn clone_repo_core(
         args.push(c.as_str());
     }
     args.push("clone");
+    args.extend_from_slice(options);
     if recurse_submodules {
         args.push("--recurse-submodules");
     }
     args.extend_from_slice(&["--", url, dir_name.as_str()]);
-    run_git(Some(parent_dir), &args, NETWORK_TIMEOUT).await?;
+    run_clone(parent_dir, &args).await?;
     let cloned = Path::new(parent_dir).join(&dir_name);
     Ok(cloned.to_string_lossy().into_owned())
 }
@@ -1169,7 +1227,7 @@ mod validate_repo_tests {
 
 #[cfg(test)]
 mod clone_dir_tests {
-    use super::{clone_repo, default_clone_dir_name, expand_clone_shorthand};
+    use super::{clone_repo, default_clone_dir_name, expand_clone_shorthand, USERS_CONFIG};
     use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
 
     #[tokio::test]
@@ -1257,6 +1315,7 @@ mod clone_dir_tests {
             root.into_owned(),
             Some("copy".into()),
             false,
+            None,
         )
         .await
         .unwrap_or_else(|err| panic!("local clone failed: {err}"));
@@ -1288,11 +1347,58 @@ mod clone_dir_tests {
         for (folder, recurse_submodules) in [("plain", false), ("recursed", true)] {
             let to = parent.path().join(folder);
             std::fs::create_dir(&to).unwrap();
-            let cloned = clone_repo(text(&from), text(&to), None, recurse_submodules)
+            let cloned = clone_repo(text(&from), text(&to), None, recurse_submodules, None)
                 .await
                 .unwrap();
             assert_eq!(cloned, text(&to.join("-r")));
             assert!(to.join("-r").join(".git").is_dir());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_clone_that_asks_for_it_names_its_remote_origin_against_the_users_setting() {
+        let parent = tempfile::Builder::new()
+            .prefix("gd-clone-")
+            .tempdir()
+            .unwrap();
+        let text = |name: &str| parent.path().join(name).to_str().unwrap().to_owned();
+        let git = |folder: &str, args: &[&str]| {
+            let mut all = vec!["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+            all.extend_from_slice(args);
+            let all: Vec<String> = all.into_iter().map(str::to_owned).collect();
+            let folder = text(folder);
+            async move {
+                let all: Vec<&str> = all.iter().map(String::as_str).collect();
+                let out = run_git(Some(&folder), &all, TEST_GIT_HANG_GUARD).await;
+                out.unwrap().stdout_lossy().trim().to_owned()
+            }
+        };
+        for (repository, sub) in [("sub", None), ("from", Some(text("sub")))] {
+            git("", &["init", repository]).await;
+            if let Some(sub) = sub {
+                git(repository, &["submodule", "add", &sub, "sub"]).await;
+            }
+            git(repository, &["commit", "--allow-empty", "-m", "x"]).await;
+        }
+        std::fs::write(
+            text("gitconfig"),
+            "[clone]\n\tdefaultRemoteName = company\n",
+        )
+        .unwrap();
+        for (folder, origin_remote, remote) in [
+            ("absent", None, "company"),
+            ("off", Some(false), "company"),
+            ("on", Some(true), "origin"),
+        ] {
+            let name = Some(folder.to_owned());
+            let cloning = clone_repo(text("from"), text(""), name, true, origin_remote);
+            USERS_CONFIG
+                .scope(text("gitconfig"), cloning)
+                .await
+                .unwrap();
+            assert_eq!(git(folder, &["remote"]).await, remote, "{origin_remote:?}");
+            let sub = git(&format!("{folder}/sub"), &["remote"]).await;
+            assert_eq!(sub, "company", "the submodule, {origin_remote:?}");
         }
     }
 
@@ -1304,7 +1410,7 @@ mod clone_dir_tests {
             .unwrap();
         let refusal = |url: &str, name: &str| {
             let root = parent.path().to_string_lossy().into_owned();
-            let cloning = clone_repo(url.into(), root, Some(name.into()), false);
+            let cloning = clone_repo(url.into(), root, Some(name.into()), false, None);
             async move { cloning.await.unwrap_err().to_string() }
         };
         let address = refusal("--upload-pack=x", "copy").await;

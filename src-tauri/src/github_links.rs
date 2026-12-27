@@ -12,8 +12,9 @@
 //! and turning them off gives them back.
 //!
 //! Other apps share these links, so only the user's press claims them. The same press gives
-//! them back, and on Windows so does an uninstall. A refresh rewrites nothing but the program
-//! in our own entry.
+//! them back, and on Windows so does an uninstall. On macOS a claim that lands only after they
+//! were turned off gives them back by itself. A refresh rewrites nothing but the program in
+//! our own entry.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -1166,6 +1167,8 @@ mod platform {
     pub(super) const SPECIAL_FOLDER: &str =
         "Move GitDesktop to a folder without spaces or special characters in its name, then try again.";
     pub(super) const NOT_TEXT: &str = "The file mimeapps.list isn't valid text.";
+    pub(super) const CHANGED_MEANWHILE: &str =
+        "Another app changed these links at the same moment. Try again.";
     pub(super) const HAS_PERCENT: &str =
         "GitDesktop's folder has a % in its name, which your desktop can't use in a link.";
     pub(super) const MAY_NOT_START: &str =
@@ -1279,14 +1282,13 @@ mod platform {
                     .and_then(|text| shown_name(value(&text, ENTRY, "Name")?));
                 return Ok(Opens::Other { name });
             }
-            Ok(match read(&self.entry_path())? {
-                Some(text) => Opens::Us {
-                    program: value(&String::from_utf8_lossy(&text), ENTRY, "Exec")
-                        .and_then(own_program),
-                },
-                // A default whose entry is gone starts nothing.
-                None => Opens::Nobody,
-            })
+            let entry = read(&self.entry_path())?.unwrap_or_default();
+            let entry = String::from_utf8_lossy(&entry);
+            // Without a place for the link the entry starts the app alone, or nothing.
+            let exec = value(&entry, ENTRY, "Exec").filter(|exec| takes_a_link(exec));
+            Ok(exec.map_or(Opens::Nobody, |exec| Opens::Us {
+                program: own_program(exec),
+            }))
         }
 
         /// A claim replaces the earlier one here, so ours never stands beside another.
@@ -1312,14 +1314,21 @@ mod platform {
             };
             // First, so a stop halfway leaves "on", and turning off then gives back.
             self.change(Change::SaveRecord(&Record { before }.bytes()))?;
-            let claimed = self.claim(&exec).and_then(|()| self.followed(&exec));
+            let mut wrote_line = false;
+            let claimed = self
+                .claim(&exec, line, &mut wrote_line)
+                .and_then(|()| self.followed(&exec));
             let program = match claimed {
                 Ok(program) => program,
                 Err(e) => {
-                    let undone = self
-                        .put_line_back(line)
-                        .and_then(|()| self.put_entry_back(entry.as_deref()));
-                    // Otherwise the record stays, so turning off can still give back.
+                    // A line this press didn't write is another writer's, even with us on it.
+                    let line_back = if wrote_line {
+                        self.put_line_back(line)
+                    } else {
+                        Ok(())
+                    };
+                    // A line of ours that stays needs our entry, and turning off the record.
+                    let undone = line_back.and_then(|()| self.put_entry_back(entry.as_deref()));
                     if undone.is_ok() {
                         let _ = self.change(match &earlier {
                             Some(earlier) => Change::SaveRecord(&earlier.bytes),
@@ -1386,14 +1395,21 @@ mod platform {
         }
 
         /// Reads the file again right before the write: what others wrote since then stays.
-        fn claim(&self, exec: &str) -> AppResult<()> {
+        /// `line` is the one the record is made from, so no other may be replaced. `wrote_line`
+        /// is set before the write, since one that reports a failure can have happened.
+        fn claim(&self, exec: &str, line: Option<&str>, wrote_line: &mut bool) -> AppResult<()> {
             self.change(Change::SaveEntry(entry_text(exec).as_bytes()))?;
             let defaults = self.defaults()?;
+            let now = default_line(&defaults);
             // Apps that the user put behind us on the line stay there.
-            if default_line(&defaults).is_some_and(|line| self.is_ours(line)) {
+            if now.is_some_and(|now| self.is_ours(now)) {
                 return Ok(());
             }
+            if now != line {
+                return Err(refused(CHANGED_MEANWHILE));
+            }
             let line = format!("{}={}", kind(), self.entry);
+            *wrote_line = true;
             self.change(Change::SaveDefaults(&with_default(&defaults, Some(&line))))
         }
 
@@ -1675,6 +1691,18 @@ mod platform {
         exec_for(program).is_ok_and(|exec| exec.starts_with('"'))
     }
 
+    /// Whether a desktop entry's command has a place for the link.
+    pub(super) fn takes_a_link(exec: &str) -> bool {
+        let mut chars = exec.chars();
+        // A code is two characters, so `%%u` is a percent sign and a `u`.
+        while chars.any(|c| c == '%') {
+            if matches!(chars.next(), Some('u' | 'U')) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The program in a command of exactly the shape [`exec_for`] writes.
     pub(super) fn own_program(exec: &str) -> Option<PathBuf> {
         first_word(exec).filter(|program| {
@@ -1792,6 +1820,7 @@ mod platform {
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 mod claims {
     use super::*;
+    use std::sync::Arc;
 
     pub(super) const GITHUB_DESKTOP_ID: &str = "com.github.GitHubClient";
 
@@ -1802,12 +1831,27 @@ mod claims {
         pub(super) path: PathBuf,
     }
 
-    type Ask = Box<dyn Fn(&str) -> Option<App>>;
-    type HandTo = Box<dyn Fn(&str, &App) -> std::io::Result<()>>;
-    type GiveUp = Box<dyn Fn(&str) -> std::io::Result<()>>;
+    type Ask = Arc<dyn Fn(&str) -> Option<App> + Send + Sync>;
+    type HandTo = Arc<dyn Fn(&str, &App) -> Result<(), NotDone> + Send + Sync>;
+    type GiveUp = Arc<dyn Fn(&str) -> std::io::Result<()> + Send + Sync>;
+    /// Blocks until a late answer comes, whatever it says; `false` when none ever will.
+    pub(super) type Wait = Box<dyn FnOnce() -> bool + Send>;
+    pub(super) type Job = Box<dyn FnOnce() + Send>;
 
-    /// The rest of macOS. Each call but `find` takes the kind of link first. A change that
-    /// got no answer fails as `TimedOut`, and nothing else does.
+    pub(super) enum NotDone {
+        Failed(std::io::Error),
+        /// macOS didn't answer in time, so it can still happen.
+        Unanswered(Wait),
+    }
+
+    impl From<std::io::Error> for NotDone {
+        fn from(e: std::io::Error) -> Self {
+            Self::Failed(e)
+        }
+    }
+
+    /// The rest of macOS. Each call that gets a text but `find` takes the kind of link first.
+    #[derive(Clone)]
     pub(super) struct System {
         /// The app that opens the links now.
         pub(super) who: Ask,
@@ -1816,6 +1860,8 @@ mod claims {
         pub(super) hand_to: HandTo,
         /// Leaves the links without an app.
         pub(super) give_up: GiveUp,
+        /// Runs a job on a thread of its own.
+        pub(super) apart: Arc<dyn Fn(Job) + Send + Sync>,
     }
 
     /// Everything a claim works on, passed in so tests answer for the system.
@@ -1847,24 +1893,32 @@ mod claims {
     /// A change that didn't happen, as far as we know.
     struct Failed {
         why: AppError,
-        /// macOS didn't answer in time, so it can still happen.
-        unanswered: bool,
+        unanswered: Option<Wait>,
     }
 
     impl From<AppError> for Failed {
         fn from(why: AppError) -> Self {
             Self {
                 why,
-                unanswered: false,
+                unanswered: None,
             }
         }
     }
 
     impl From<std::io::Error> for Failed {
         fn from(e: std::io::Error) -> Self {
-            Self {
-                why: change_failed(&e),
-                unanswered: e.kind() == std::io::ErrorKind::TimedOut,
+            change_failed(&e).into()
+        }
+    }
+
+    impl From<NotDone> for Failed {
+        fn from(not_done: NotDone) -> Self {
+            match not_done {
+                NotDone::Failed(e) => e.into(),
+                NotDone::Unanswered(wait) => Self {
+                    why: change_failed(&std::io::ErrorKind::TimedOut.into()),
+                    unanswered: Some(wait),
+                },
             }
         }
     }
@@ -1882,7 +1936,8 @@ mod claims {
 
         /// A success only once macOS names us. Anything else is undone, since nothing here
         /// could explain it later. Without an answer the claim can still land, so the record
-        /// stays: the links are on then, and turning them off gives them back.
+        /// stays: the links are on then, and turning them off gives them back, before or after
+        /// the claim lands.
         pub(super) fn turn_on(&self) -> AppResult<GithubLinksStatus> {
             if let Some(reason) = self.refusal {
                 return Err(refused(reason));
@@ -1898,7 +1953,8 @@ mod claims {
                 app => app.as_ref().and_then(|app| app.id.clone()),
             };
             // First, so a stop halfway leaves "on", and turning off then gives back.
-            self.change(Change::SaveRecord(&Record { before }.bytes()))?;
+            let record = Record { before };
+            self.change(Change::SaveRecord(&record.bytes()))?;
             let claimed = self.change(Change::HandTo(&self.app)).and_then(|()| {
                 let now = settled(
                     self.patience,
@@ -1911,8 +1967,12 @@ mod claims {
                 }
             });
             if let Err(Failed { why, unanswered }) = claimed {
+                if let Some(wait) = unanswered {
+                    self.look_again_after(wait, record.before);
+                    return Err(why);
+                }
                 // Otherwise the record stays, so turning off can still give back.
-                if !unanswered && self.put_back(had.as_ref()).is_ok() {
+                if self.put_back(had.as_ref()).is_ok() {
                     let _ = self.change(match &earlier {
                         Some(earlier) => Change::SaveRecord(&earlier.bytes),
                         None => Change::RemoveRecord,
@@ -1926,15 +1986,51 @@ mod claims {
             })
         }
 
+        /// Links that land here once they are off go to `before`, who had them at this press,
+        /// or the next heir. Not covered: an app that had them only in between, an answer after
+        /// we quit, and a late one to the hand-back, where a press at the setting takes them back.
+        fn look_again_after(&self, wait: Wait, before: Option<String>) {
+            let setup = Self {
+                record: self.record.clone(),
+                program: self.program.clone(),
+                patience: self.patience,
+                scheme: self.scheme.clone(),
+                app: self.app.clone(),
+                refusal: self.refusal,
+                system: self.system.clone(),
+                #[cfg(test)]
+                watch: Default::default(),
+            };
+            (self.system.apart)(Box::new(move || {
+                if wait() {
+                    let _held = held();
+                    setup.after_a_late_answer(before.as_deref());
+                }
+            }));
+        }
+
+        /// Who has the links counts, not what the answer says: a change that failed can have
+        /// happened. The record is read last, since macOS can name us later than it answers. One
+        /// that is there or can't be read is "on", where the links are ours to have.
+        fn after_a_late_answer(&self, before: Option<&str>) {
+            let ours = |now: &AppResult<Opens>| matches!(now, Ok(Opens::Us { .. }));
+            let has_them = ours(&settled(self.patience, || self.opens(), ours));
+            if has_them && matches!(recorded(&self.record), Ok(false)) {
+                // Nobody waits for this one, and the next press shows who has the links.
+                let _ = self.give_back(self.heirs(before));
+            }
+        }
+
+        fn heirs(&self, before: Option<&str>) -> Vec<Option<App>> {
+            heirs(before, self.app.id.as_deref(), &*self.system.find)
+        }
+
         /// The record goes last, so a stop in between leaves "on" and another press finishes.
         pub(super) fn turn_off(&self) -> AppResult<()> {
             let record = read_record(&self.record)?;
             let before = record.as_ref().and_then(Found::before);
             match self.now() {
-                Some(app) if self.is_us(&app) => {
-                    let own = self.app.id.as_deref();
-                    self.give_back(heirs(before, own, &self.system.find))?;
-                }
+                Some(app) if self.is_us(&app) => self.give_back(self.heirs(before))?,
                 // The claim got lost, so only the app that had the links before gets them.
                 None => {
                     let app = before.and_then(|id| (self.system.find)(id));
@@ -2074,7 +2170,7 @@ mod claims {
 /// which gets us no link until we claim them (measured on macOS 15.3).
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::claims::{App, System};
+    use super::claims::{App, NotDone, System};
     use super::*;
     use crate::launch_args::LINK_SCHEME;
     use crate::terminal_command::platform::{location_refusal, on_a_read_only_disk};
@@ -2085,7 +2181,7 @@ mod platform {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSBundle, NSError, NSString, NSURL};
     use std::io::ErrorKind;
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Arc};
 
     pub(super) use super::claims::Setup;
 
@@ -2131,10 +2227,13 @@ mod platform {
                 app,
                 refusal,
                 system: System {
-                    who: Box::new(who_opens),
-                    find: Box::new(find),
-                    hand_to: Box::new(hand_to),
-                    give_up: Box::new(|scheme| set_by_id(scheme, "")),
+                    who: Arc::new(who_opens),
+                    find: Arc::new(find),
+                    hand_to: Arc::new(hand_to),
+                    give_up: Arc::new(|scheme| set_by_id(scheme, "")),
+                    apart: Arc::new(|job| {
+                        let _ = std::thread::Builder::new().spawn(job);
+                    }),
                 },
                 #[cfg(test)]
                 watch: Default::default(),
@@ -2179,7 +2278,7 @@ mod platform {
     }
 
     /// Blocks until macOS answers, so never on the main thread.
-    fn hand_to(scheme: &str, app: &App) -> std::io::Result<()> {
+    fn hand_to(scheme: &str, app: &App) -> Result<(), NotDone> {
         autoreleasepool(|_| {
             let workspace = NSWorkspace::sharedWorkspace();
             // macOS 12 and later.
@@ -2187,8 +2286,8 @@ mod platform {
             if !workspace.respondsToSelector(call) {
                 // Without an id it would give the claim up.
                 let id = app.id.as_deref().filter(|id| !id.is_empty());
-                let id = id.ok_or(ErrorKind::Other)?;
-                return set_by_id(scheme, id);
+                let id = id.ok_or_else(|| std::io::Error::from(ErrorKind::Other))?;
+                return Ok(set_by_id(scheme, id)?);
             }
             let (answered, answer) = mpsc::channel();
             let done = RcBlock::new(move |error: *mut NSError| {
@@ -2196,7 +2295,7 @@ mod platform {
                 let error = unsafe { error.as_ref() };
                 let failed =
                     error.map(|error| failure(&error.domain().to_string(), error.code() as i64));
-                // Nobody listens any more once the wait is over.
+                // Nobody listens to a late answer about another app.
                 let _ = answered.send(failed);
             });
             workspace.setDefaultApplicationAtURL_toOpenURLsWithScheme_completionHandler(
@@ -2206,8 +2305,8 @@ mod platform {
             );
             match answer.recv_timeout(ANSWERS_WITHIN) {
                 Ok(None) => Ok(()),
-                Ok(Some(kind)) => Err(kind.into()),
-                Err(_) => Err(ErrorKind::TimedOut.into()),
+                Ok(Some(kind)) => Err(NotDone::Failed(kind.into())),
+                Err(_) => Err(NotDone::Unanswered(Box::new(move || answer.recv().is_ok()))),
             }
         })
     }
@@ -5037,7 +5136,7 @@ mod unix_tests {
     }
 
     /// A change's fate, by its place in the list and its text.
-    type Decide = Box<dyn Fn(usize, &str) -> Fate>;
+    type Decide = Box<dyn Fn(usize, &str) -> Fate + Send>;
 
     /// Lists every change in order and settles its fate.
     pub(super) struct Watch {
@@ -5073,7 +5172,7 @@ mod unix_tests {
             self.seen.take()
         }
 
-        pub(super) fn decide(&mut self, fate: impl Fn(usize, &str) -> Fate + 'static) {
+        pub(super) fn decide(&mut self, fate: impl Fn(usize, &str) -> Fate + Send + 'static) {
             self.seen.take();
             self.fate = Box::new(fate);
         }
@@ -5197,9 +5296,9 @@ mod unix_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests {
     use super::platform::{
-        applications, default_line, exec_for, first_word, kind, own_program, with_default,
-        CANT_HOLD, DEFAULTS_FILE, HAS_PERCENT, MAY_NOT_START, NOT_TEXT, NO_IMAGE_FILE,
-        NO_XDG_UTILS, SPECIAL_FOLDER,
+        applications, default_line, exec_for, first_word, kind, own_program, takes_a_link,
+        with_default, CANT_HOLD, CHANGED_MEANWHILE, DEFAULTS_FILE, HAS_PERCENT, MAY_NOT_START,
+        NOT_TEXT, NO_IMAGE_FILE, NO_XDG_UTILS, SPECIAL_FOLDER,
     };
     use super::unix_tests::{door, may_write, message, record_text, Fate, Watch};
     use super::*;
@@ -5603,6 +5702,58 @@ printf '%s\n' "${line%%;*}""#;
                     assert_eq!(place.all(), before, "{step}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_failed_press_puts_back_only_a_line_that_it_wrote() {
+        // Another writer put us in front of its own app, and the desktop follows nobody.
+        let shared = defaults(&format!("{OURS};newer.desktop")).into_bytes();
+        // The list can't be read any more.
+        let unread = b"[Default Applications]\n\xff\n".to_vec();
+        for (list, want) in [
+            (shared, "Your desktop didn't take the change."),
+            (unread, NOT_TEXT),
+        ] {
+            for mut place in [place(), place_with_leftovers()] {
+                place.write_defaults(defaults(THEIRS));
+                place.answers("exit 4");
+                let [record, entry, _] = place.all();
+                let file = place.setup.config.join(DEFAULTS_FILE);
+                let (at, new) = (file.clone(), list.clone());
+                let first = std::cell::Cell::new(true);
+                place.setup.watch.decide(move |_, text| {
+                    if text == "save entry" && first.replace(false) {
+                        std::fs::write(&at, &new).unwrap();
+                    }
+                    Fate::Done
+                });
+                assert_eq!(place.turn_on_fails(), want);
+                assert_eq!(std::fs::read(&file).unwrap(), list, "{want}");
+                assert_eq!([place.record(), place.entry()], [record, entry], "{want}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_whose_write_failed_but_happened_goes_back() {
+        for mut place in [place(), place_with_leftovers()] {
+            place.write_defaults(defaults(THEIRS));
+            let before = place.all();
+            let file = place.setup.config.join(DEFAULTS_FILE);
+            let first = std::cell::Cell::new(true);
+            place.setup.watch.decide(move |_, text| {
+                if text == "save defaults" && first.replace(false) {
+                    std::fs::write(&file, defaults(OURS)).unwrap();
+                    return Fate::Broken;
+                }
+                Fate::Done
+            });
+            assert_eq!(
+                place.turn_on_fails(),
+                "Your desktop couldn't make the change."
+            );
+            assert_eq!(place.all(), before);
         }
     }
 
@@ -6197,8 +6348,36 @@ printf '%s\n' "${line%%;*}""#;
         let copy = status(Some("/bin/sh --open-link %u"));
         assert_eq!(copy.state, LinksState::On);
         assert!(copy.warning.unwrap().contains("at /bin/sh. Turn this off"));
-        let edited = status(Some("env X=1 /bin/sh --open-link %u"));
-        assert_eq!(edited, GithubLinksStatus::of(LinksState::On));
+        for edited in ["env X=1 /bin/sh --open-link %u", "/bin/sh --open-link %U"] {
+            let on = GithubLinksStatus::of(LinksState::On);
+            assert_eq!(status(Some(edited)), on, "{edited}");
+        }
+        for without in [
+            "/bin/sh",
+            "/bin/sh --open-link",
+            "/bin/sh %%u",
+            "/bin/sh %f",
+            "",
+        ] {
+            assert_eq!(status(Some(without)), unclaimed, "{without:?}");
+        }
+        let text = entry_starting("/bin/sh %u").replace("Exec=", "X-Exec=");
+        place.write(&place.setup.entry_path(), text);
+        assert_eq!(super::status(&place.setup).unwrap(), unclaimed, "no Exec");
+        // The press that the row offers then writes the entry anew.
+        place.setup.turn_on().unwrap();
+        let on = GithubLinksStatus::of(LinksState::On);
+        assert_eq!(super::status(&place.setup).unwrap(), on);
+    }
+
+    #[test]
+    fn a_command_takes_a_link_only_with_a_place_for_it() {
+        for exec in ["a %u", "a %U", "%u", "a %%%u", "a %f %u", "a --x=%u"] {
+            assert!(takes_a_link(exec), "{exec}");
+        }
+        for exec in ["", "a", "a u", "a %", "a %%u", "a %%%%U", "a %f", "a % u"] {
+            assert!(!takes_a_link(exec), "{exec}");
+        }
     }
 
     #[test]
@@ -6367,6 +6546,39 @@ printf '%s\n' "${line%%;*}""#;
         });
         place.setup.turn_on().unwrap();
         assert_eq!(place.defaults(), Some(format!("{}d/e=f\n", defaults(OURS))));
+
+        let newer = "x-scheme-handler/x-github-client=newer.desktop";
+        let behind_us = format!("{OURS};newer.desktop");
+        for (before, now, fails) in [
+            (Some(THEIRS), Some(newer), true),
+            (Some(THEIRS), None, true),
+            (None, Some(newer), true),
+            (Some(OURS), Some(newer), true),
+            // Another copy of ours was faster.
+            (Some(THEIRS), Some(&*behind_us), false),
+        ] {
+            for mut place in [self::place(), place_with_leftovers()] {
+                let list = |line: Option<&str>| defaults(line.unwrap_or("a/b=c"));
+                place.write_defaults(list(before));
+                let [record, entry, _] = place.all();
+                let (file, new) = (place.setup.config.join(DEFAULTS_FILE), list(now));
+                let first = std::cell::Cell::new(true);
+                place.setup.watch.decide(move |_, text| {
+                    if text == "save entry" && first.replace(false) {
+                        std::fs::write(&file, &new).unwrap();
+                    }
+                    Fate::Done
+                });
+                let what = format!("{before:?} {now:?}");
+                if fails {
+                    assert_eq!(place.turn_on_fails(), CHANGED_MEANWHILE, "{what}");
+                    assert_eq!(place.all(), [record, entry, Some(list(now))], "{what}");
+                } else {
+                    place.setup.turn_on().unwrap();
+                    assert_eq!(place.defaults(), Some(list(now)), "{what}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -6413,11 +6625,11 @@ printf '%s\n' "${line%%;*}""#;
 /// macOS' part of a claim with a system that only these tests know.
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod claims_tests {
-    use super::claims::{heirs, App, Setup, System, GITHUB_DESKTOP_ID};
+    use super::claims::{heirs, App, Job, NotDone, Setup, System, GITHUB_DESKTOP_ID};
     use super::unix_tests::{door, may_write, message, record_text, Fate, Watch};
     use super::*;
-    use std::cell::{Cell, RefCell};
-    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::{mpsc, Arc};
 
     const SCHEME: &str = "x-gitdesktop-test-links";
     const US: &str = "com.example.GitDesktop";
@@ -6458,30 +6670,45 @@ mod claims_tests {
 
     /// A Mac with some apps, one of which has the links.
     struct Mac {
-        has: RefCell<Option<App>>,
-        installed: RefCell<Vec<&'static str>>,
+        has: Mutex<Option<App>>,
+        installed: Vec<&'static str>,
         /// Whether it does what it says it did.
-        follows: Cell<bool>,
+        follows: AtomicBool,
         /// Whether it answers in time.
-        answers: Cell<bool>,
+        answers: AtomicBool,
+        /// The changes it hasn't answered yet, and what waits for each answer.
+        open: Mutex<Vec<mpsc::Sender<()>>>,
+        waiting: Mutex<Vec<Job>>,
+        /// Whom it still names, one question each, before it names the app in `has`.
+        still: Mutex<Vec<App>>,
+    }
+
+    impl Mac {
+        fn gets(&self, id: Option<&str>) {
+            *self.has.lock().unwrap() = id.map(app);
+        }
     }
 
     struct Place {
         folder: tempfile::TempDir,
-        mac: Rc<Mac>,
+        mac: Arc<Mac>,
         setup: Setup,
     }
 
     fn place(has: Option<&str>, installed: &[&'static str]) -> Place {
         let folder = tempfile::tempdir().unwrap();
-        let mac = Rc::new(Mac {
-            has: RefCell::new(has.map(app)),
-            installed: RefCell::new(installed.to_vec()),
-            follows: Cell::new(true),
-            answers: Cell::new(true),
+        let mac = Arc::new(Mac {
+            has: Mutex::new(has.map(app)),
+            installed: installed.to_vec(),
+            follows: AtomicBool::new(true),
+            answers: AtomicBool::new(true),
+            open: Mutex::default(),
+            waiting: Mutex::default(),
+            still: Mutex::default(),
         });
-        let on = |mac: &Rc<Mac>| mac.clone();
+        let on = |mac: &Arc<Mac>| mac.clone();
         let (who, find, hand_to, give_up) = (on(&mac), on(&mac), on(&mac), on(&mac));
+        let apart = on(&mac);
         let setup = Setup {
             record: folder.path().join("data").join(RECORD_FILE),
             program: std::env::current_exe().unwrap(),
@@ -6490,28 +6717,33 @@ mod claims_tests {
             app: app(US),
             refusal: None,
             system: System {
-                who: Box::new(move |scheme| {
+                who: Arc::new(move |scheme| {
                     assert_eq!(scheme, SCHEME);
-                    who.has.borrow().clone()
+                    let still = who.still.lock().unwrap().pop();
+                    still.or_else(|| who.has.lock().unwrap().clone())
                 }),
-                find: Box::new(move |id| find.installed.borrow().contains(&id).then(|| app(id))),
-                hand_to: Box::new(move |scheme, app| {
+                find: Arc::new(move |id| find.installed.contains(&id).then(|| app(id))),
+                hand_to: Arc::new(move |scheme, app| {
                     assert_eq!(scheme, SCHEME);
-                    if !hand_to.answers.get() {
-                        return Err(std::io::ErrorKind::TimedOut.into());
+                    if !hand_to.answers.load(SeqCst) {
+                        let (answers, answer) = mpsc::channel();
+                        hand_to.open.lock().unwrap().push(answers);
+                        let wait = move || answer.recv().is_ok();
+                        return Err(NotDone::Unanswered(Box::new(wait)));
                     }
-                    if hand_to.follows.get() {
-                        *hand_to.has.borrow_mut() = Some(app.clone());
-                    }
-                    Ok(())
-                }),
-                give_up: Box::new(move |scheme| {
-                    assert_eq!(scheme, SCHEME);
-                    if give_up.follows.get() {
-                        *give_up.has.borrow_mut() = None;
+                    if hand_to.follows.load(SeqCst) {
+                        *hand_to.has.lock().unwrap() = Some(app.clone());
                     }
                     Ok(())
                 }),
+                give_up: Arc::new(move |scheme| {
+                    assert_eq!(scheme, SCHEME);
+                    if give_up.follows.load(SeqCst) {
+                        *give_up.has.lock().unwrap() = None;
+                    }
+                    Ok(())
+                }),
+                apart: Arc::new(move |job| apart.waiting.lock().unwrap().push(job)),
             },
             watch: Watch::default(),
         };
@@ -6520,7 +6752,33 @@ mod claims_tests {
 
     impl Place {
         fn has(&self) -> Option<String> {
-            self.mac.has.borrow().as_ref()?.id.clone()
+            self.mac.has.lock().unwrap().as_ref()?.id.clone()
+        }
+
+        /// A press that macOS doesn't answer in time.
+        fn turn_on_unanswered(&self) {
+            self.mac.answers.store(false, SeqCst);
+            assert_eq!(
+                self.turn_on_fails(),
+                system_says("couldn't make the change.")
+            );
+            self.mac.answers.store(true, SeqCst);
+        }
+
+        /// The first open claim lands when `lands`, and then macOS answers it.
+        fn answer_late(&self, lands: bool) {
+            if lands {
+                self.mac.gets(Some(US));
+            }
+            let answers = self.mac.open.lock().unwrap().remove(0);
+            answers.send(()).unwrap();
+            self.wait_is_over();
+        }
+
+        /// Runs what waited for the first open claim, as the app does: on its own thread.
+        fn wait_is_over(&self) {
+            let job = self.mac.waiting.lock().unwrap().remove(0);
+            std::thread::spawn(job).join().unwrap();
         }
 
         fn write_record(&self, text: &str) {
@@ -6612,7 +6870,7 @@ mod claims_tests {
                 if let Some(earlier) = earlier {
                     place.write_record(earlier);
                 }
-                place.mac.follows.set(false);
+                place.mac.follows.store(false, SeqCst);
                 assert_eq!(place.turn_on_fails(), system_says(want));
                 assert_eq!(place.record().as_deref(), earlier);
                 assert_eq!(place.has().as_deref(), had);
@@ -6629,7 +6887,7 @@ mod claims_tests {
                 if at != 1 {
                     return Fate::Done;
                 }
-                *mac.has.borrow_mut() = Some(app(US));
+                mac.gets(Some(US));
                 Fate::Refused
             });
             assert_eq!(place.turn_on_fails(), system_says("refused the change."));
@@ -6643,7 +6901,7 @@ mod claims_tests {
             if text.starts_with("save") {
                 return Fate::Done;
             }
-            *mac.has.borrow_mut() = Some(app(US));
+            mac.gets(Some(US));
             Fate::Broken
         });
         assert_eq!(
@@ -6663,15 +6921,13 @@ mod claims_tests {
             if let Some(earlier) = earlier {
                 place.write_record(earlier);
             }
-            place.mac.answers.set(false);
-            let failed = place.turn_on_fails();
-            assert_eq!(failed, system_says("couldn't make the change."));
+            place.turn_on_unanswered();
             assert_eq!(place.record(), Some(record_text(Some(OTHER))));
             let seen = place.setup.watch.seen();
             assert_eq!(seen, ["save record", &format!("hand to {US}")]);
 
-            *place.mac.has.borrow_mut() = Some(app(US));
-            place.mac.answers.set(true);
+            place.answer_late(true);
+            assert_eq!(place.has().as_deref(), Some(US));
             let setup = &place.setup;
             let late = status_of(
                 recorded(&setup.record).unwrap(),
@@ -6685,6 +6941,124 @@ mod claims_tests {
             assert_eq!(place.has().as_deref(), Some(OTHER));
             assert_eq!(place.record(), None);
         }
+    }
+
+    #[test]
+    fn a_claim_that_lands_after_turning_off_gives_the_links_back() {
+        const GHD: &str = GITHUB_DESKTOP_ID;
+        for (had, installed, heir) in [
+            (Some(OTHER), &[OTHER, GHD][..], Some(OTHER)),
+            (Some(OTHER), &[GHD], Some(GHD)),
+            (None, &[GHD], Some(GHD)),
+            (None, &[], None),
+        ] {
+            let place = place(had, installed);
+            place.turn_on_unanswered();
+            place.setup.turn_off().unwrap();
+            assert_eq!(place.record(), None);
+            // Turning off may give them to the app that had them; the claim lands on top.
+            place.answer_late(true);
+            assert_eq!(place.has().as_deref(), heir, "{had:?} {installed:?}");
+            assert_eq!(place.record(), None);
+        }
+    }
+
+    #[test]
+    fn a_claim_that_lands_while_the_links_are_on_again_changes_nothing() {
+        let place = place(Some(OTHER), &[OTHER, GITHUB_DESKTOP_ID]);
+        place.turn_on_unanswered();
+        place.setup.turn_off().unwrap();
+        place.setup.turn_on().unwrap();
+        place.answer_late(true);
+        assert_eq!(place.has().as_deref(), Some(US));
+        assert_eq!(place.record(), Some(record_text(Some(OTHER))));
+
+        // The second claim is open too: each answer is looked at by itself.
+        let place = self::place(Some(OTHER), &[OTHER, GITHUB_DESKTOP_ID]);
+        place.turn_on_unanswered();
+        place.setup.turn_off().unwrap();
+        place.turn_on_unanswered();
+        place.answer_late(true);
+        assert_eq!(place.has().as_deref(), Some(US));
+        assert_eq!(place.record(), Some(record_text(Some(OTHER))));
+        place.setup.turn_off().unwrap();
+        assert_eq!(place.has().as_deref(), Some(OTHER));
+        place.answer_late(true);
+        assert_eq!(place.has().as_deref(), Some(OTHER));
+        assert_eq!(place.record(), None);
+
+        // A record nobody can read is still "on".
+        let place = self::place(Some(OTHER), &[OTHER]);
+        place.turn_on_unanswered();
+        place.setup.turn_off().unwrap();
+        std::fs::create_dir(&place.setup.record).unwrap();
+        place.answer_late(true);
+        assert_eq!(place.has().as_deref(), Some(US));
+    }
+
+    #[test]
+    fn a_late_failure_gives_back_only_what_is_ours() {
+        let off = || {
+            let place = place(Some(OTHER), &[OTHER, GITHUB_DESKTOP_ID]);
+            place.turn_on_unanswered();
+            place.setup.turn_off().unwrap();
+            place
+        };
+        // Another app has taken the links since.
+        let place = off();
+        place.mac.gets(Some(GITHUB_DESKTOP_ID));
+        place.answer_late(false);
+        assert_eq!(place.has().as_deref(), Some(GITHUB_DESKTOP_ID));
+        // No answer will ever come, so nothing is known to have landed.
+        let place = off();
+        place.mac.gets(Some(US));
+        place.mac.open.lock().unwrap().clear();
+        place.wait_is_over();
+        assert_eq!(place.has().as_deref(), Some(US));
+    }
+
+    /// Turning off in that moment sees the app that had them, or waits for the look at them.
+    #[test]
+    fn a_claim_that_macos_follows_only_after_its_answer_is_still_given_back() {
+        let mut place = place(Some(OTHER), &[OTHER]);
+        // Long enough for a slow runner; it stops at the first good answer.
+        place.setup.patience = Duration::from_secs(20);
+        place.turn_on_unanswered();
+        *place.mac.still.lock().unwrap() = vec![app(OTHER); 3];
+        place.mac.gets(Some(US));
+        let answers = place.mac.open.lock().unwrap().remove(0);
+        answers.send(()).unwrap();
+        let job = place.mac.waiting.lock().unwrap().remove(0);
+        let looks = std::thread::spawn(job);
+        let asked = || place.mac.still.lock().unwrap().len() < 3;
+        while !asked() && !looks.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let _press = held();
+            place.setup.turn_off().unwrap();
+        }
+        looks.join().unwrap();
+        assert_eq!(place.has().as_deref(), Some(OTHER));
+        assert_eq!(place.record(), None);
+    }
+
+    #[test]
+    fn a_late_answer_waits_for_a_press_that_is_still_running() {
+        let place = place(Some(OTHER), &[OTHER]);
+        place.turn_on_unanswered();
+        place.setup.turn_off().unwrap();
+        place.mac.gets(Some(US));
+        let press = held();
+        let answers = place.mac.open.lock().unwrap().remove(0);
+        answers.send(()).unwrap();
+        let job = place.mac.waiting.lock().unwrap().remove(0);
+        let waits = std::thread::spawn(job);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(place.has().as_deref(), Some(US));
+        drop(press);
+        waits.join().unwrap();
+        assert_eq!(place.has().as_deref(), Some(OTHER));
     }
 
     /// The changes of turning off, and how it ended.
@@ -6720,7 +7094,7 @@ mod claims_tests {
         let mac = ignored.mac.clone();
         let to = first.clone();
         ignored.setup.watch.decide(move |_, text| {
-            mac.follows.set(text != to);
+            mac.follows.store(text != to, SeqCst);
             Fate::Done
         });
         assert_eq!(turned_off(&ignored), (seen, None));
@@ -6770,7 +7144,7 @@ mod claims_tests {
                 if text.starts_with("remove") {
                     return Fate::Done;
                 }
-                *mac.has.borrow_mut() = Some(app(OTHER));
+                mac.gets(Some(OTHER));
                 Fate::Refused
             });
             let seen = vec![format!("hand to {OTHER}"), "remove record".into()];
@@ -6853,7 +7227,7 @@ mod claims_tests {
         let place = place(Some(US), &[OTHER]);
         for record in [record_text(Some(OTHER)), record_text(None)] {
             place.write_record(&record);
-            place.mac.follows.set(false);
+            place.mac.follows.store(false, SeqCst);
             let error = place.setup.turn_off().unwrap_err();
             assert_eq!(message(error), system_says("didn't take the change."));
             assert_eq!(place.record(), Some(record));
@@ -6916,7 +7290,7 @@ mod claims_tests {
     fn another_app_is_named_by_its_folder_and_github_desktop_by_its_id() {
         let named = |id: Option<&str>, path: &str| {
             let place = place(None, &[]);
-            *place.mac.has.borrow_mut() = Some(App {
+            *place.mac.has.lock().unwrap() = Some(App {
                 id: id.map(str::to_owned),
                 path: path.into(),
             });

@@ -104,10 +104,10 @@ profile (\`~/.zshrc\` on a Mac), then open a new terminal.
 If GitDesktop is already running, its window takes the request. If a dialog is open
 there, a message asks you to close it and run the command again. If you also click a
 notification that takes you to a repository around the same time, whichever you did last
-decides what opens. If the notification's repository can't be opened, a command run or a
-link opened in the last 15 seconds still goes ahead. The Linux .deb and .rpm packages
-already include the command. *Set up the terminal command* in the command palette goes
-straight to the setting.
+decides what opens. If the notification's repository can't be opened, a command or a link
+from the last 15 seconds that was still waiting goes ahead. The Linux .deb and .rpm
+packages already include the command. *Set up the terminal command* in the command
+palette goes straight to the setting.
 
 GitHub's **Open with GitHub Desktop** button can open GitDesktop instead. Press **Turn
 on** beside **"Open with GitHub Desktop" links** in **Settings → General** (no admin

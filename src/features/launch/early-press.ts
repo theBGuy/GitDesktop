@@ -7,7 +7,7 @@ export const EARLY_PRESS_MS = 700;
 /**
  * Answers whether a press on a dialog that opened by itself comes too soon to be meant for
  * it. The time counts from the opening, or from the window's first focus after it: what was
- * pressed until then went to another program. Always false while `isOpen` is.
+ * pressed until then went to another program. Always false while the dialog is closed.
  */
 export function useEarlyPress(isOpen: boolean): () => boolean {
   const seenAtRef = useRef<number | null>(null);

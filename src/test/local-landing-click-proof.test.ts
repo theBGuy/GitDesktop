@@ -19,6 +19,14 @@ import type { OpenKind } from "@/lib/local-landing/open-kind";
 import type { LocalLanding } from "@/lib/local-landing/resolve";
 import type { RecentRepo } from "@/lib/settings/api";
 
+const h = vi.hoisted(() => ({ isWindows: true }));
+vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
+  get isWindows() {
+    return h.isWindows;
+  },
+  isMac: false,
+}));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   validateRepo: vi.fn(),
@@ -124,6 +132,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  h.isWindows = true;
 });
 
 /** Starts an open and records when it settles. */
@@ -224,6 +233,38 @@ describe("resolveAtClick: an upstream-side landing's lens", () => {
     expect(status).toHaveBeenCalledWith(WT);
     expect(state.result).toEqual(landed("C:/fork", "fork"));
   });
+
+  it.each([
+    {
+      host: "Linux",
+      isWindows: false,
+      what: "another checkout",
+      result: landed("C:/fork", "fork"),
+    },
+    {
+      host: "Windows",
+      isWindows: true,
+      what: "the proven one",
+      result: { kind: "browser", reason: "unproven" },
+    },
+  ])(
+    "a landing that differs from the match in letter case alone is $what on $host",
+    async ({ isWindows, result }) => {
+      h.isWindows = isWindows;
+      headInWorktree();
+      validate.mockImplementation(async (p) =>
+        p === WT
+          ? { root: "C:/Fork", name: "Fork" }
+          : { root: p, name: p.split("/").at(-1) ?? p },
+      );
+      status.mockImplementation((p) =>
+        p === "C:/fork" ? Promise.resolve(SIGNED_IN) : never(),
+      );
+      const state = start();
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(state.result).toEqual(result);
+    },
+  );
 
   it("nothing provable takes the browser", async () => {
     headInWorktree();

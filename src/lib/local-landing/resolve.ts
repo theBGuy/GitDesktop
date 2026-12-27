@@ -7,7 +7,6 @@
  * answer: the browser, the main workspace, or the matched checkout.
  */
 import { forgePrHeadRef, repoOriginPath, validateRepo } from "@/lib/git/api";
-import { normPath } from "@/lib/git/path";
 import type {
   ForgeProvider,
   PrHeadRef,
@@ -15,7 +14,10 @@ import type {
   RepoOrigin,
 } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
-import { sameOpenCheckout } from "@/lib/git/worktree-default-path";
+import {
+  sameCheckout,
+  sameOpenCheckout,
+} from "@/lib/git/worktree-default-path";
 import { LOCAL_LANDING_BUDGET_MS, withDeadline } from "./deadline";
 import {
   asForgeProvider,
@@ -260,9 +262,9 @@ function homeCheckoutOf(
       ? undefined
       : worktrees.find((w) => sameOpenCheckout(w.path, openPath));
   const home = onScreen ?? worktrees.find((w) => w.isMain);
-  // normPath for comparison only: git spells worktree paths with forward
-  // slashes where validate_repo hands back Windows separators.
-  if (!home || normPath(home.path) === normPath(repoPath)) return null;
+  // Never compared as text: git spells worktree paths with forward slashes
+  // where validate_repo hands back Windows separators.
+  if (!home || sameCheckout(home.path, repoPath)) return null;
   return home.path;
 }
 
@@ -401,13 +403,15 @@ async function resolveLanding(
   // other than the fallback; otherwise every outcome is the path already held.
   const fallbackPath = homePath ?? proven.path;
   const lookupCanMove = worktrees.some(
-    (w) => w.branch !== "" && normPath(w.path) !== normPath(fallbackPath),
+    (w) => w.branch !== "" && !sameCheckout(w.path, fallbackPath),
   );
   // A move off the proven checkout (to any other worktree) lands only where
   // the same side's proof holds too: a linked worktree can carry its own
-  // remotes config. On the upstream side the move's origin must also be the
-  // proven head repository, the fork a local branch of this clone pushes to;
-  // an unread one (empty) names no fork, so it proves no move.
+  // remotes config. A proof is reused only by `sameOpenCheckout`: a Mac volume
+  // can tell letter case apart, and a needless second proof costs one read.
+  // On the upstream side the move's origin must also be the proven head
+  // repository, the fork a local branch of this clone pushes to; an unread one
+  // (empty) names no fork, so it proves no move.
   const moveHolds = async (path: string): Promise<boolean> => {
     if (side !== "upstream") return originMatches(target, path, deadline);
     if (found.headRepo === "") return false;
@@ -421,7 +425,7 @@ async function resolveLanding(
   // open retires first; the `catch` only marks a rejection handled in the
   // meantime.
   const moveTo = (to: { path: string; name: string }): Landing => {
-    if (normPath(to.path) === normPath(proven.path)) {
+    if (sameOpenCheckout(to.path, proven.path)) {
       return { ...to, holds: Promise.resolve(true) };
     }
     const holds = moveHolds(to.path);
@@ -449,7 +453,7 @@ async function resolveLanding(
       deadline,
     );
     if (superseded()) return { kind: "superseded" };
-    if (branch && normPath(branch) === normPath(proven.path)) {
+    if (branch && sameCheckout(branch, proven.path)) {
       // The proven head is the matched checkout itself: stay on the user's own
       // branch rather than moving them to the home checkout.
       landing = null;
@@ -460,7 +464,7 @@ async function resolveLanding(
       if (branchTarget) {
         // The head in the home checkout reuses the proof already running.
         landing =
-          landing && normPath(landing.path) === normPath(branchTarget.path)
+          landing && sameOpenCheckout(landing.path, branchTarget.path)
             ? { ...branchTarget, holds: landing.holds }
             : moveTo(branchTarget);
         opts.onLandingPath?.(branchTarget.path);
@@ -468,7 +472,7 @@ async function resolveLanding(
     }
   }
   // A failed or late proof keeps the proven checkout.
-  if (landing && normPath(landing.path) !== normPath(proven.path)) {
+  if (landing && !sameOpenCheckout(landing.path, proven.path)) {
     const holds = await landing.holds;
     if (superseded()) return { kind: "superseded" };
     if (!holds) landing = null;

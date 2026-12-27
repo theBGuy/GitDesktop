@@ -179,6 +179,7 @@ registerRepoShellWarmup((root, place) => {
  * still hold it behind its Unsaved changes prompt, whose Keep editing cancels
  * it, and one with nothing unsaved but a save still writing holds it until the
  * save lands (a failed save, a later move or a newer open drops it).
+ * `stillValid` can refuse it even then, as it applies.
  * Callers whose own awaits are part of the open request (drop, Recents, the
  * folder picker, a submodule opened as a repo) claim before those awaits and
  * pass `stillCurrent`, as {@link useOpenWorktree} claims before its own; the
@@ -189,7 +190,8 @@ registerRepoShellWarmup((root, place) => {
  * instead. Clone, create, and Explore's clone open their own result through
  * {@link openFinishedRepo}: they reserve their place at the press and claim it at
  * their completion, unless a newer open was claimed in between or another dialog
- * is open; either one stops the switch until it is requested.
+ * is open; either one stops the switch until it is requested, and that of a clone a
+ * link asked for until it applies.
  */
 export function useOpenRecordedRepo() {
   const openRepo = useUiStore((s) => s.openRepo);
@@ -199,14 +201,20 @@ export function useOpenRecordedRepo() {
     async (
       info: RepoInfo,
       stillCurrent: () => boolean = claimRepoOpen(),
-      // `onApplied` rides to `openRepo`, firing only when the switch lands.
+      // `onApplied` rides to `openRepo`, firing only when the switch lands, and so
+      // does `stillValid`, which it asks as the switch applies.
       // `recordAs` is the row recents records when it isn't the one opened.
       // `tab: "pick"` (a tab pick or new-tab open) never re-points a tab.
       {
         recordAs,
         tab,
         ...base
-      }: { onApplied?: () => void; recordAs?: RepoInfo; tab?: "pick" } = {},
+      }: {
+        onApplied?: () => void;
+        stillValid?: (epochAtRequest: number) => boolean;
+        recordAs?: RepoInfo;
+        tab?: "pick";
+      } = {},
     ): Promise<boolean> => {
       const warmed = warmRepoShell(queryClient, info.root);
       const plan =
@@ -245,7 +253,8 @@ export function useOpenRecordedRepo() {
  * caller's first await; `ownDialog` answers the popup element of the
  * dialog this run was started from while the run still owns it, else null. The
  * dialog check runs again when the switch is requested, since a dialog can open
- * during the recents write and the warm-up.
+ * during the recents write and the warm-up. A clone a link asked for is checked once
+ * more as its switch applies, and ends in the same toast ({@link offerFinishedRepo}).
  * Resolves whether the switch was requested.
  */
 export async function openFinishedRepo(
@@ -268,13 +277,21 @@ export async function openFinishedRepo(
   let opened = false;
   if (stillCurrent === null) await openRecorded(info, () => false);
   else opened = await openRecorded(info, stillCurrent);
-  if (!opened)
-    toast.success(`${verb} ${info.name}.`, {
-      // It ends a wait of minutes and can hold the only way back.
-      duration: 10_000,
-      action: { label: "Open", onClick: () => void openRecorded(info) },
-    });
+  if (!opened) offerFinishedRepo(openRecorded, info, verb);
   return opened;
+}
+
+/** Names a finished clone or create that wasn't opened and offers a plain open of it. */
+export function offerFinishedRepo(
+  openRecorded: ReturnType<typeof useOpenRecordedRepo>,
+  info: RepoInfo,
+  verb: "Cloned" | "Created",
+): void {
+  toast.success(`${verb} ${info.name}.`, {
+    // It ends a wait of minutes and can hold the only way back.
+    duration: 10_000,
+    action: { label: "Open", onClick: () => void openRecorded(info) },
+  });
 }
 
 /**
@@ -577,7 +594,10 @@ async function resolveRedirectTarget(
  * open meanwhile, or when `stillWanted` retired it; all but the failure are
  * silent. A requested switch can still be held by a dirty Settings, whose Keep
  * editing cancels it, so a caller that reports the navigation to the user does
- * so from `opts.onApplied`, which runs only when the switch lands. The guard
+ * so from `opts.onApplied`, which runs only when the switch lands, and
+ * `opts.stillValid` can refuse it as it applies. `opts.place` is a
+ * {@link reserveRepoOpenOrder} this open claims instead of a fresh place, for a
+ * caller that asks later whether it still stands. The guard
  * reads the live repo when this is CALLED, so a caller that awaits something
  * else FIRST needs its own check before calling.
  *
@@ -593,7 +613,14 @@ export function useOpenWorktree() {
     async (
       path: string,
       stillWanted?: () => boolean,
-      opts?: { onApplied?: () => void },
+      {
+        place,
+        ...opts
+      }: {
+        onApplied?: () => void;
+        stillValid?: (epochAtRequest: number) => boolean;
+        place?: RepoOpenPlace;
+      } = {},
     ) => {
       // `openRepo` writes GLOBAL navigation state, so it may only fire while the
       // app is still where this call started — the user can switch repositories,
@@ -606,7 +633,8 @@ export function useOpenWorktree() {
       // THIS open is pending, and nothing global moves in that case. A caller
       // whose open stands alone passes nothing.
       const firedOn = useUiStore.getState().repoPath;
-      const stillCurrent = claimRepoOpen();
+      const stillCurrent = place ? place.claim() : claimRepoOpen();
+      if (stillCurrent === null) return false;
       try {
         const info = await validateRepo(path);
         await warmRepoShell(queryClient, info.root);

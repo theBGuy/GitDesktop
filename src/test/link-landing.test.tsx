@@ -276,6 +276,23 @@ const show = (path: string) =>
 const spoken = () => vi.mocked(announceApp).mock.calls;
 const shown = () => info.mock.calls;
 
+/** Collects the switches asked for, for the test to apply. */
+function holdSwitches() {
+  const updates: (() => void)[] = [];
+  Object.defineProperty(document, "startViewTransition", {
+    configurable: true,
+    value: (update: () => void) => {
+      updates.push(update);
+      return {
+        ready: Promise.resolve(),
+        finished: Promise.resolve(),
+        skipTransition: () => undefined,
+      };
+    },
+  });
+  return updates;
+}
+
 /** The sidebar's row, a field that outlives a switch of repository as a comment box does,
  *  and one inside a repository's own view. */
 function Host() {
@@ -643,18 +660,7 @@ describe("what is being typed when a link lands", () => {
   ];
   /** Holds each transition until the returned call applies it. */
   function crossfade() {
-    const updates: (() => void)[] = [];
-    Object.defineProperty(document, "startViewTransition", {
-      configurable: true,
-      value: (update: () => void) => {
-        updates.push(update);
-        return {
-          ready: Promise.resolve(),
-          finished: Promise.resolve(),
-          skipTransition: () => undefined,
-        };
-      },
-    });
+    const updates = holdSwitches();
     return () => act(async () => updates[0]());
   }
 
@@ -775,18 +781,7 @@ describe("a landing that waits for the crossfade", () => {
     "applies only after nothing: $what since (pull request: $pr)",
     async ({ pr, what, meanwhile, says }) => {
       show(WIDGETS);
-      const updates: (() => void)[] = [];
-      Object.defineProperty(document, "startViewTransition", {
-        configurable: true,
-        value: (update: () => void) => {
-          updates.push(update);
-          return {
-            ready: Promise.resolve(),
-            finished: Promise.resolve(),
-            skipTransition: () => undefined,
-          };
-        },
-      });
+      const updates = holdSwitches();
       await mount();
       await pressed(link({ pr }));
       expect(updates).toHaveLength(1);
@@ -810,18 +805,7 @@ describe("a pull request overtaken while it waits for the crossfade", () => {
   ])("lands nothing, and the newer link does: %s", async (_n, onScreen) => {
     show(onScreen);
     await mount();
-    const updates: (() => void)[] = [];
-    Object.defineProperty(document, "startViewTransition", {
-      configurable: true,
-      value: (update: () => void) => {
-        updates.push(update);
-        return {
-          ready: Promise.resolve(),
-          finished: Promise.resolve(),
-          skipTransition: () => undefined,
-        };
-      },
-    });
+    const updates = holdSwitches();
     await pressed(link({ pr: 12 }));
     expect(updates).toHaveLength(1);
     // Claimed, and still looking for its clone: nothing has moved the epoch.
@@ -844,18 +828,7 @@ it("an overtaken link to the repository on screen brings nothing forward and say
   show(WIDGETS);
   await mount();
   act(() => st().openHelp());
-  const updates: (() => void)[] = [];
-  Object.defineProperty(document, "startViewTransition", {
-    configurable: true,
-    value: (update: () => void) => {
-      updates.push(update);
-      return {
-        ready: Promise.resolve(),
-        finished: Promise.resolve(),
-        skipTransition: () => undefined,
-      };
-    },
-  });
+  const updates = holdSwitches();
   await pressed();
   expect(updates).toHaveLength(1);
   // Claimed, and still looking for its clone: nothing has moved the epoch.
@@ -868,6 +841,41 @@ it("an overtaken link to the repository on screen brings nothing forward and say
   act(() => updates[1]());
   expect(st()).toMatchObject({ view: "repo", repoPath: WIDGETS });
   expect(spoken()).toEqual([["Opened widgets."]]);
+});
+
+describe("a link to another repository, while its switch waits for the crossfade", () => {
+  const meanwhiles: [string, () => void, string, unknown[]][] = [
+    ["a newer open", () => void claimRepoOpen(), "repo", []],
+    ["a navigation", () => st().openHelp(), "help", []],
+    ["a dialog", () => void openDialog(), "repo", [DIALOG_REFUSAL]],
+  ];
+  it.each(meanwhiles)(
+    "opens nothing after %s",
+    async (_n, meanwhile, view, says) => {
+      await mount();
+      const updates = holdSwitches();
+      await pressed();
+      expect(updates).toHaveLength(1);
+      act(meanwhile);
+      act(() => {
+        for (const update of updates) update();
+      });
+      await flush();
+      expect(st()).toMatchObject({ view, repoPath: ALPHA });
+      expect(spoken()).toEqual([]);
+      expect(shown()).toStrictEqual(says);
+    },
+  );
+
+  it("opens once nothing came", async () => {
+    await mount();
+    const updates = holdSwitches();
+    await pressed();
+    act(() => updates[0]());
+    expect(st()).toMatchObject({ view: "repo", repoPath: WIDGETS });
+    expect(spoken()).toEqual([["Opened widgets."]]);
+    expect(shown()).toEqual([]);
+  });
 });
 
 describe("a notice that a link shows late", () => {
@@ -981,18 +989,7 @@ describe("a notice that a link shows late", () => {
     async (_what, pr, isNewest) => {
       show(WIDGETS);
       await mount();
-      const updates: (() => void)[] = [];
-      Object.defineProperty(document, "startViewTransition", {
-        configurable: true,
-        value: (update: () => void) => {
-          updates.push(update);
-          return {
-            ready: Promise.resolve(),
-            finished: Promise.resolve(),
-            skipTransition: () => undefined,
-          };
-        },
-      });
+      const updates = holdSwitches();
       if (isNewest) await turnedAway();
       await pressed(link({ pr }));
       if (!isNewest) await turnedAway();

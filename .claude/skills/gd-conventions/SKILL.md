@@ -1147,9 +1147,9 @@ a breakpoint that gives room back too early overflows above a minimum that fits.
   (1000 ms) when the warm-up also plans a tab re-point (`claimWarmRepoShell`;
   see "Held repo navigation").
   `openRepo` applies every call that reaches its callback (a skipped view
-  transition still runs its update), so its callers gate with
-  `claimRepoOpen`/`repoOpenWatermark` before calling. `onApplied` itself never
-  bumps the epoch.
+  transition still runs its update) unless the caller's `stillValid` refuses
+  it there, so its callers gate with `claimRepoOpen`/`repoOpenWatermark`
+  before calling. `onApplied` itself never bumps the epoch.
 - Navigators that can leave Settings open with
   `if (interceptSettingsLeave(() => get().<self>(<original args>))) return;`
   ahead of their own epoch bump: the intercept bumps for the request and hands
@@ -1697,7 +1697,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   popup element (null once the run no longer owns it), so a newer open, or any
   other dialog open when it requests the switch, one stacked over its own
   included, keeps the screen and the result is recorded with a toast that
-  offers Open. A terminal's request, a link, a finished dialog, a notification
+  offers Open. A clone a link asked for is checked again as its switch applies
+  (`useLinkedCloneOpener`) and ends in that same toast (`offerFinishedRepo`).
+  A terminal's request, a link, a finished dialog, a notification
   click (bell row or OS) and a task row all claim the place they reserved at the
   request, never a fresh one, which would outrank every open requested
   meanwhile.

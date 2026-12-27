@@ -192,6 +192,23 @@ function holdCloseLimit() {
   };
 }
 
+/** Collects the switches asked for, for the test to apply. */
+function holdSwitches() {
+  const updates: (() => void)[] = [];
+  Object.defineProperty(document, "startViewTransition", {
+    configurable: true,
+    value: (update: () => void) => {
+      updates.push(update);
+      return {
+        ready: Promise.resolve(),
+        finished: Promise.resolve(),
+        skipTransition: () => undefined,
+      };
+    },
+  });
+  return updates;
+}
+
 async function answer(cmd: string, args: Record<string, unknown> = {}) {
   calls.push([cmd, args]);
   const at = String(args.path ?? args.repoPath ?? "");
@@ -872,6 +889,24 @@ describe("after the clone", () => {
   });
 });
 
+it.each([
+  ["a pull request", PR],
+  ["a branch and a file", BRANCH_AND_FILE],
+  ["nothing more", link()],
+])("a link's clone names its remote origin: %s", async (_name, request) => {
+  await asked(request);
+  await pressClone();
+  expect(ran("clone_repo").map(([, args]) => args)).toEqual([
+    {
+      url: URL,
+      parentDir: "C:/repos",
+      dirName: null,
+      recurseSubmodules: false,
+      originRemote: true,
+    },
+  ]);
+});
+
 describe.each([
   ["a pull request", PR],
   ["a branch and a file", BRANCH_AND_FILE],
@@ -882,6 +917,7 @@ describe.each([
     await pressClone();
     expect(ran("clone_repo")[0]?.[1]).toMatchObject({
       url: "https://github.com/acme/other",
+      originRemote: false,
     });
     await expectPlainOpen();
     expect(said(success)).toEqual([]);
@@ -1027,34 +1063,27 @@ describe("a pull request's landing", () => {
     expect(dialog()).toHaveAttribute("data-open");
   });
 
-  it("is dropped without a word when the user went elsewhere meanwhile", async () => {
+  it.each<[string, () => void]>([
+    ["the user went elsewhere", () => st().setRepoTab("history")],
+    ["another repository was opened", () => void claimRepoOpen()],
+  ])("offers the clone when %s while it warmed up", async (_n, meanwhile) => {
     const finish = await cloning(PR);
     const warmed = hold("warm");
     await finish();
-    act(() => st().setRepoTab("history"));
-    await warmed();
-    await closed();
-    expect(st()).toMatchObject({ repoPath: ALPHA, selectedPr: null });
-    expectNoFollowUp();
     expect(said(success)).toEqual([]);
+    act(meanwhile);
+    await warmed();
+    await expectOffered();
+    await pressOpen();
+    await expectPlainOpen();
+    expect(said(success), "once").toEqual(["Cloned widgets."]);
   });
 });
 
 describe("a switch that applies only after the dialog closed", () => {
   /** Clones, and returns what applies the switch. */
   async function cloned(request: LinkRequest) {
-    const updates: (() => void)[] = [];
-    Object.defineProperty(document, "startViewTransition", {
-      configurable: true,
-      value: (update: () => void) => {
-        updates.push(update);
-        return {
-          ready: Promise.resolve(),
-          finished: Promise.resolve(),
-          skipTransition: () => undefined,
-        };
-      },
-    });
+    const updates = holdSwitches();
     await asked(request);
     await pressClone();
     await waitFor(() => expect(dialog()).toBeNull());
@@ -1081,19 +1110,88 @@ describe("a switch that applies only after the dialog closed", () => {
     await waitFor(() => expect(question()).not.toBeNull());
   });
 
-  it("brings no pull request once a newer open claimed its place", async () => {
-    const apply = await cloned(PR);
-    act(() => void claimRepoOpen());
-    await apply();
-    expect(st()).toMatchObject({ repoPath: ALPHA, selectedPr: null });
-    expectNoFollowUp();
+  describe.each([
+    ["a pull request", PR],
+    ["a branch and a file", BRANCH_AND_FILE],
+    ["nothing more", link()],
+  ])("opens nothing: %s", (_name, request) => {
+    it.each<[string, () => void]>([
+      ["a newer open claimed its place", () => void claimRepoOpen()],
+      ["the user went elsewhere", () => st().setRepoTab("history")],
+    ])("once %s, and offers the clone", async (_n, meanwhile) => {
+      const apply = await cloned(request);
+      act(meanwhile);
+      expect(said(success)).toEqual([]);
+      await apply();
+      expectOfferedNow();
+      Reflect.deleteProperty(document, "startViewTransition");
+      await pressOpen();
+      await expectPlainOpen();
+      expect(said(success), "once").toEqual(["Cloned widgets."]);
+    });
+
+    it("once a newer open came, though it couldn't be recorded", async () => {
+      vi.mocked(addRecentRepo).mockRejectedValueOnce(new Error("disk full"));
+      const apply = await cloned(request);
+      act(() => void claimRepoOpen());
+      await apply();
+      expect(said(success)).toEqual(["Cloned widgets."]);
+      Reflect.deleteProperty(document, "startViewTransition");
+      await pressOpen();
+      await expectPlainOpen();
+    });
+
+    it("once a newer open came while Settings held the switch", async () => {
+      const held: (() => void)[] = [];
+      const finish = await cloning(request);
+      act(() =>
+        useUiStore.setState({
+          view: "settings",
+          settingsLeaveGuard: (resume) => void held.push(resume),
+        }),
+      );
+      await finish();
+      expect(held).toHaveLength(1);
+      act(() => void claimRepoOpen());
+      act(() => {
+        useUiStore.setState({ settingsLeaveGuard: null });
+        held[0]();
+      });
+      await expectOffered();
+    });
+
+    it("says nothing of the clone when it opened", async () => {
+      const apply = await cloned(request);
+      await apply();
+      expect(st().repoPath).toBe(CLONED);
+      expect(said(success)).toEqual([]);
+    });
+
+    it("once another dialog opened, and offers the clone", async () => {
+      const apply = await cloned(request);
+      openDialog();
+      await apply();
+      expectOfferedNow();
+      closeOtherDialogs();
+      Reflect.deleteProperty(document, "startViewTransition");
+      await pressOpen();
+      await expectPlainOpen();
+    });
   });
 
-  it("brings no pull request once the user went elsewhere", async () => {
-    const apply = await cloned(PR);
-    act(() => st().setRepoTab("history"));
-    await apply();
-    expect(st()).toMatchObject({ repoPath: ALPHA, selectedPr: null });
+  it("is a plain open, asked nothing more, once the user closed the clone's own dialog", async () => {
+    const finish = await cloning(BRANCH);
+    const write = hold("recents");
+    await finish();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(dialog()).toBeNull());
+    const updates = holdSwitches();
+    await write();
+    expect(updates).toHaveLength(1);
+    openDialog();
+    act(() => updates[0]());
+    await flush();
+    expect(st().repoPath).toBe(CLONED);
     expectNoFollowUp();
     expect(said(success)).toEqual([]);
   });

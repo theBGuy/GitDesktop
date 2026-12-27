@@ -16,7 +16,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { Fragment, StrictMode, useState, useSyncExternalStore } from "react";
 import { toast } from "sonner";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import App from "@/App";
 import type { ExploreCloneTarget } from "@/features/explore/ExploreCloneDialog";
 import { useLinkQuestion } from "@/features/launch/link-question";
@@ -553,6 +553,15 @@ describe("the Clone dialog a request opened", () => {
     ["branch", { pr: null, branch: "feat/a" }],
   ])("goes on to a link's %s after the clone", async (_name, names) => {
     const before = getTransport();
+    // The one clock a press is timed by; everything else runs in real time.
+    vi.useFakeTimers({ toFake: ["performance"] });
+    // The press is timed from the window's focus, which jsdom starts without.
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    onTestFinished(() => {
+      focus.mockRestore();
+      vi.useRealTimers();
+      installTransport(before);
+    });
     installTransport({
       ...before,
       invoke: <T,>(cmd: string, args?: Record<string, unknown>) =>
@@ -578,7 +587,7 @@ describe("the Clone dialog a request opened", () => {
     });
     fill(localPath(), "/code");
     // A press right after the opening counts as meant for the browser.
-    await act(() => new Promise((r) => setTimeout(r, 750)));
+    vi.advanceTimersByTime(700);
     await userEvent.click(screen.getByRole("button", { name: "Clone" }));
     await flush();
     await running.settle("/code/widgets");
@@ -598,7 +607,6 @@ describe("the Clone dialog a request opened", () => {
     );
     expect(toast.info).not.toHaveBeenCalled();
     act(() => useLinkQuestion.setState({ question: null }));
-    installTransport(before);
   });
 });
 

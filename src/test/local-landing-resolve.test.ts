@@ -15,11 +15,14 @@ import {
 } from "@/lib/local-landing/resolve";
 import type { RecentRepo } from "@/lib/settings/api";
 
-const h = vi.hoisted(() => ({ isWindows: true }));
+const h = vi.hoisted(() => ({ isWindows: true, isMac: false }));
 vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
   get isWindows() {
     return h.isWindows;
+  },
+  get isMac() {
+    return h.isMac;
   },
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
@@ -108,6 +111,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   h.isWindows = true;
+  h.isMac = false;
 });
 
 interface StartOptions {
@@ -1147,6 +1151,127 @@ describe("resolveLocalLanding: the checkout on screen", () => {
       local("C:\\wt", "wt-validated", "upstream"),
     );
   });
+});
+
+describe("resolveLocalLanding: two folders whose names differ in letter case alone", () => {
+  const APP = "/work/App";
+  const TWIN = "/work/app";
+  const OTHER = "/work/other";
+  const HOSTS = [
+    { host: "Linux", isWindows: false, isMac: false },
+    { host: "Windows", isWindows: true, isMac: false },
+    { host: "macOS", isWindows: false, isMac: true },
+  ];
+  const at = (path: string) => ({
+    kind: "local",
+    side: "origin",
+    path,
+    name: "validated",
+  });
+  /** The checkouts whose remotes name another repository. */
+  let foreign: Set<string>;
+  beforeEach(() => {
+    foreign = new Set();
+    validate.mockImplementation(async (root) => ({ root, name: "validated" }));
+    origin.mockImplementation(async (path) =>
+      foreign.has(path)
+        ? { ...PROVEN_ORIGIN, path: "acme/another" }
+        : PROVEN_ORIGIN,
+    );
+    headRef.mockResolvedValue({
+      headRefName: "feat",
+      headRepoFullName: "acme/widgets",
+    });
+  });
+  const land = (target: LocalResolveTarget, match = APP) =>
+    settle(target, [{ ...recent(match), name: "validated" }]);
+
+  it.each(HOSTS)(
+    "are two checkouts on Linux alone: $host",
+    async ({ host, isWindows, isMac }) => {
+      Object.assign(h, { isWindows, isMac });
+      worktrees.mockResolvedValue([
+        tree(TWIN, "master", true),
+        tree(APP, "wip"),
+      ]);
+      expect(await land(REPO)).toEqual(at(host === "Linux" ? TWIN : APP));
+    },
+  );
+
+  it.each(HOSTS)(
+    "never pass for each other's remotes: $host",
+    async ({ host, isWindows, isMac }) => {
+      Object.assign(h, { isWindows, isMac });
+      foreign.add(TWIN);
+      worktrees.mockResolvedValue([
+        tree(TWIN, "master", true),
+        tree(APP, "wip"),
+      ]);
+      expect(await land(REPO)).toEqual(at(APP));
+      const read = origin.mock.calls.map(([path]) => path);
+      expect(read.includes(TWIN)).toBe(host === "Linux");
+    },
+  );
+
+  it.each(HOSTS)(
+    "a pull request's branch in the twin lands there on Linux alone: $host",
+    async ({ host, isWindows, isMac }) => {
+      Object.assign(h, { isWindows, isMac });
+      worktrees.mockResolvedValue([
+        tree(APP, "master", true),
+        tree(TWIN, "feat"),
+      ]);
+      expect(await land(PR)).toEqual(at(host === "Linux" ? TWIN : APP));
+      expect(headRef).toHaveBeenCalledTimes(host === "Linux" ? 1 : 0);
+    },
+  );
+
+  it.each(HOSTS)(
+    "a pull request's branch in the match itself, in another spelling, keeps the match: $host",
+    async ({ host, isWindows, isMac }) => {
+      Object.assign(h, { isWindows, isMac });
+      worktrees.mockResolvedValue([
+        tree(OTHER, "master", true),
+        tree(TWIN, "feat"),
+      ]);
+      expect(await land(PR)).toEqual(at(host === "Linux" ? TWIN : APP));
+    },
+  );
+
+  // A Mac volume can tell letter case apart, so no proof passes from one to the other.
+  it.each(HOSTS)(
+    "the main workspace's proof is the twin's on Windows alone: $host",
+    async ({ host, isWindows, isMac }) => {
+      Object.assign(h, { isWindows, isMac });
+      foreign.add(TWIN);
+      worktrees.mockResolvedValue([
+        tree(APP, "master", true),
+        tree(TWIN, "feat"),
+        tree(OTHER, "wip"),
+      ]);
+      expect(await land(PR, OTHER)).toEqual(
+        at(host === "Windows" ? TWIN : OTHER),
+      );
+    },
+  );
+
+  it.each(HOSTS)(
+    "the match's proof is that of a move into the twin on Windows alone: $host",
+    async ({ host, isWindows, isMac }) => {
+      Object.assign(h, { isWindows, isMac });
+      foreign.add(TWIN);
+      // Git lists the main workspace in a spelling that validates as the twin.
+      validate.mockImplementation(async (root) => ({
+        root: root === OTHER ? TWIN : root,
+        name: "validated",
+      }));
+      worktrees.mockResolvedValue([
+        tree(OTHER, "master", true),
+        tree(APP, "wip"),
+      ]);
+      expect(await land(REPO)).toEqual(at(host === "Windows" ? TWIN : APP));
+    },
+  );
 });
 
 describe("resolveLocalLanding: a repository with no item number", () => {

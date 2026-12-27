@@ -649,7 +649,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      'GitHub links — the "Open with GitHub Desktop" button on github.com opens the repository or pull request in GitDesktop, asks before it switches to a branch, and can show a file in its folder, once you turn that on in Settings; nothing is cloned and no branch is switched until you press a button',
+      'GitHub links — the "Open with GitHub Desktop" button on github.com (on Linux, "Checkout with GitHub Desktop" on pull requests) opens the repository or pull request in GitDesktop, asks before it switches to a branch, and can show a file in its folder, once you turn that on in Settings; nothing is cloned and no branch is switched until you press a button',
     ai: false,
   },
   {

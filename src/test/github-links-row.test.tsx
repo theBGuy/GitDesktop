@@ -27,12 +27,17 @@ import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 
-const platform = vi.hoisted(() => ({ windows: false }));
+const host = vi.hoisted(() => ({
+  platform: "mac" as "windows" | "mac" | "linux",
+}));
 
 vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/hotkeys/binding")>()),
   get isWindows() {
-    return platform.windows;
+    return host.platform === "windows";
+  },
+  get platform() {
+    return host.platform;
   },
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
@@ -98,6 +103,10 @@ const ABOUT =
   'Opens the repository in GitDesktop when you press "Open with GitHub Desktop" on github.com. GitHub may offer a download instead if you\'re signed out there or have never used GitHub Desktop.';
 const USE =
   'Press "Open with GitHub Desktop" on github.com to open the repository here. GitDesktop asks before it clones or switches branches.';
+const ABOUT_ON_LINUX =
+  'Opens a pull request in GitDesktop when you press "Checkout with GitHub Desktop" on github.com. GitHub may offer a download instead if you\'re signed out there or have never used GitHub Desktop.';
+const USE_ON_LINUX =
+  'Press "Checkout with GitHub Desktop" on a pull request on github.com to open it here. GitDesktop asks before it clones or switches branches.';
 const OPEN_HERE = "These links open in GitDesktop";
 const WILL_ASK =
   "Windows will ask which app to use the next time you open one of these links. Choose GitDesktop, and tell Windows to always use it.";
@@ -116,7 +125,7 @@ const scrollIntoView = vi.fn();
 let client: QueryClient;
 
 beforeEach(() => {
-  platform.windows = false;
+  host.platform = "mac";
   read.mockReset().mockResolvedValue(OFF);
   turnOn.mockReset().mockResolvedValue(TURNED_ON);
   turnOff.mockReset().mockResolvedValue(TURNED_OFF);
@@ -229,6 +238,26 @@ describe("the row's states", () => {
     },
   );
 
+  it.each([
+    { on: "windows", about: ABOUT, use: USE },
+    { on: "mac", about: ABOUT, use: USE },
+    { on: "linux", about: ABOUT_ON_LINUX, use: USE_ON_LINUX },
+  ] as const)(
+    "names the button that GitHub shows: $on",
+    async ({ on, about, use }) => {
+      host.platform = on;
+      for (const [status, text] of [
+        [OFF, about],
+        [ON, use + OPEN_HERE],
+        [UNCLAIMED, use + NO_APP],
+      ] as const) {
+        const view = await mountWith(status);
+        expect(lines().textContent, status.state).toBe(text);
+        view.unmount();
+      }
+    },
+  );
+
   it("draws the asks line as a warning, and the success line as a success", async () => {
     const view = await mountWith(ASKS);
     expectWarningIcon(WILL_ASK);
@@ -273,7 +302,7 @@ describe("the row's states", () => {
   );
 
   it("on Windows never says that GitHub Desktop takes them back", async () => {
-    platform.windows = true;
+    host.platform = "windows";
     await mountWith(TAKEN);
     expect(lines().textContent).toBe(
       `${USE}These links open in GitHub Desktop now.`,
