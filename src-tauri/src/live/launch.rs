@@ -713,12 +713,13 @@ async fn sandbox_setting(
 /// else is looked at.
 fn is_unelevated(result: &Value) -> bool {
     let on = |switch: &str| result["config"]["features"][switch] == true;
-    match result["config"]["windows"]["sandbox"].as_str() {
-        Some(mode) if !mode.is_empty() => mode == "unelevated",
-        _ => {
+    match &result["config"]["windows"]["sandbox"] {
+        Value::String(mode) if !mode.is_empty() => mode == "unelevated",
+        Value::Null | Value::String(_) => {
             !on("elevated_windows_sandbox")
                 && (on("experimental_windows_sandbox") || on("enable_experimental_windows_sandbox"))
         }
+        _ => false,
     }
 }
 
@@ -792,6 +793,9 @@ async fn result_of(
                 continue;
             };
             if message.get("id") == Some(&json!(id)) && message.get("method").is_none() {
+                if message.get("error").is_some() {
+                    return None;
+                }
                 return message.get_mut("result").map(Value::take);
             }
         }
@@ -891,7 +895,7 @@ fn path_setting(full: &str, program: &Path) -> Option<String> {
     } else {
         SETTING_CHARS
     };
-    (setting.chars().count() <= most).then_some(setting)
+    (setting.encode_utf16().count() <= most).then_some(setting)
 }
 
 /// What `codex_path` says of this computer's `PATH`. Only Windows has a Store.

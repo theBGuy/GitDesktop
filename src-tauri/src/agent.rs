@@ -5,8 +5,8 @@
 //! Reuses the user's existing CLI subscription auth, so no API key is needed.
 //! Reviews are read-only. Tier 1 (diff-only): Claude exposes no builtin tools, opencode
 //! a read tool that denies every path, and Copilot denies only write and shell (its read
-//! tools stay); Codex has no diff-only mode and always explores. A self-MCP server's
-//! tools stay callable.
+//! tools stay); Codex has no diff-only mode and explores wherever its sandbox lets it
+//! start a shell. A self-MCP server's tools stay callable.
 
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -4248,7 +4248,7 @@ fn codex_session_args(
         // Host: confine writes to the worktree via Codex's own OS sandbox. `exec`
         // is non-interactive, so approval is already "never" (no `-a` flag exists).
         // It can't ask, so its commands are told to stay offline; Windows's `unelevated`
-        // sandbox confines files alone, so some may go online there anyway.
+        // sandbox holds back file changes alone, so some may go online there anyway.
         args.push("-c".into());
         args.push(CODEX_OFFLINE.into());
         if cfg!(target_os = "windows") {
@@ -5703,11 +5703,12 @@ fn clip_target(s: &str) -> String {
 }
 
 /// Codex `exec` runs as a read-only agent — there is no diff-only mode, it
-/// always explores via shell read commands. Globals (`--cd`/`-a`/`-s`/`-m`)
-/// must precede `exec`; the prompt is read from stdin via the `-` sentinel.
+/// explores via shell read commands wherever its sandbox lets it start a shell.
+/// Globals (`--cd`/`-a`/`-s`/`-m`) must precede `exec`; the prompt is read from
+/// stdin via the `-` sentinel.
 ///
-/// `sandbox` is the `-c` value that selects a Windows sandbox, `None` to leave that to the user's
-/// own settings.
+/// `sandbox` is the `-c` value that selects a Windows sandbox, `None` to leave
+/// that to the user's own settings.
 fn codex_review_args(
     model: &str,
     repo_path: &str,
@@ -5718,8 +5719,8 @@ fn codex_review_args(
         "--cd".into(),
         repo_path.into(),
         "--ask-for-approval".into(),
-        // It never prompts, and the read-only sandbox denies every write. Windows's
-        // `unelevated` one confines files alone, so some commands may go online there anyway.
+        // It never prompts, and the read-only sandbox denies every write. Windows's `unelevated`
+        // one holds back file changes alone, so some commands may go online there anyway.
         "never".into(),
         "--sandbox".into(),
         "read-only".into(),
@@ -6499,8 +6500,8 @@ async fn wait_for_session_container<'a>(
 }
 
 /// The `PATH` for a Codex run on this computer in the unelevated sandbox, which can't start the
-/// Store's PowerShell. The setting that gives its commands the full one back goes into `args`.
-/// Any other run keeps both, and `path` isn't asked for it.
+/// Store's PowerShell. The setting that gives its commands the full one back goes into `args`
+/// where it fits. Any other run keeps both, and `path` isn't asked for it.
 fn codex_shell(
     kind: AgentKind,
     container: bool,
@@ -6592,7 +6593,7 @@ async fn stream_agent(
     // A container's opencode is a Linux program, which never looks in its working folder.
     let host_opencode = kind == AgentKind::Opencode && container_kill.is_none();
     // All after `extra_env`, so no caller's pair can undo them. The look for a stand-in below
-    // judges the full `PATH` all the same, since Codex's commands get it back.
+    // judges the full `PATH` all the same, since Codex's commands get it back where it fits.
     if let Some(path) = codex_path {
         cmd.env("PATH", path);
     }
@@ -7180,9 +7181,10 @@ pub async fn agent_review(
         &read_mirror,
     );
 
-    // Codex always explores the repo, so it gets the longer agentic budget too — and
-    // a self-MCP review is agentic regardless of `repo_aware` (the agent pulls the
-    // full diff / reads files via the server), so it gets the agentic budget too.
+    // Codex explores the repo wherever its sandbox lets it start a shell, so it gets
+    // the longer agentic budget too — and a self-MCP review is agentic regardless of
+    // `repo_aware` (the agent pulls the full diff / reads files via the server), so
+    // it gets the agentic budget too.
     let timeout = review_timeout(
         repo_aware || self_mcp_wanted || matches!(kind, AgentKind::Codex),
         timeout_secs,
