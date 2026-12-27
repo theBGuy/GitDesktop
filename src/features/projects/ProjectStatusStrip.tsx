@@ -328,6 +328,9 @@ export function ProjectStatusStrip({
   }
 
   function onListKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    // A dialog opened in a row keeps its keys; a row menu's still count, as in
+    // `listKeyboardNav`.
+    if (fromOtherModal(e.target, e.currentTarget)) return;
     if (e.key === "Home" || e.key === "End") {
       const rows = e.currentTarget.querySelectorAll<HTMLElement>("[data-row]");
       const row = e.key === "Home" ? rows[0] : rows[rows.length - 1];

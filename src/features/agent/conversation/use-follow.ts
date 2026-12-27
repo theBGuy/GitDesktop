@@ -166,10 +166,12 @@ export function useFollow({
   };
 
   /** Before the scroll it causes: text that arrives in between would pull the column back
-   *  down. */
+   *  down. Input in a dialog opened from the column bubbles here through React and scrolls
+   *  nothing of it. */
   const letGo = (target: EventTarget) => {
     const column = scrollRef.current;
-    if (column && !findOpen && scrollsColumn(target, column)) follow(false);
+    if (!column?.contains(target as Node) || findOpen) return;
+    if (scrollsColumn(target, column)) follow(false);
   };
   const upInputs = {
     onWheel: (e: WheelEvent) => {
@@ -190,14 +192,16 @@ export function useFollow({
     },
     onFocus: ({ target }: FocusEvent) => {
       const column = scrollRef.current;
-      if (!column || target === column || findOpen) return;
+      // Focus in a dialog opened from the column scrolls nothing of it either.
+      if (!column?.contains(target) || target === column || findOpen) return;
       const isAbove =
         target.getBoundingClientRect().top < column.getBoundingClientRect().top;
       // A press focuses without a scroll.
       if (isAbove && target.matches(":focus-visible")) follow(false);
     },
-    onPointerDown: () => {
-      isHeld.current = true;
+    onPointerDown: (e: PointerEvent) => {
+      // A press in a dialog opened from the column is no hand on it.
+      if (scrollRef.current?.contains(e.target as Node)) isHeld.current = true;
     },
     // A scrollbar that is let go of reports no end, but the next move has no button down.
     onPointerMove: (e: PointerEvent) => {

@@ -234,7 +234,7 @@ export function StashesDialog({
   // Apply/pop confirm as a NESTED dialog, like the drop confirm below. The
   // app-root confirm host is a SIBLING dialog: it handles its own Escape once
   // it holds focus, but an Escape in the frame before that still reaches this
-  // dialog. Base UI suppresses a parent's Escape only for nested dialogs.
+  // dialog, which only a nested one holds back.
   const [confirmApply, setConfirmApply] = useState<PendingApply | null>(null);
   const shownApply = useRetained(confirmApply);
   const shownDrop = useRetained(confirmDrop);

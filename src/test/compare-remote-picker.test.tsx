@@ -362,6 +362,50 @@ describe("Compare picker add-upstream action row", () => {
     expect(gitFetchRemote).not.toHaveBeenCalled();
   });
 
+  /** The closed trigger focused, after an open that listed the action row: a
+   *  letter typed there picks from the rows of that open. */
+  async function focusClosedTrigger(names: string[]) {
+    forkWithoutUpstream();
+    vi.mocked(gitBranches).mockResolvedValue([
+      branch("feat", day(9), true),
+      ...names.map((name, index) => branch(name, day(8 - index))),
+    ]);
+    vi.mocked(gitRemoteBranches).mockResolvedValue([
+      remote("origin", "old", day(1)),
+    ]);
+    const user = userEvent.setup();
+    renderPanel();
+    const list = await openPicker(user);
+    await within(list).findByRole("option", { name: /^Add upstream remote/ });
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(findPopup()).toBeUndefined());
+    expect(trigger()).toHaveFocus();
+    return user;
+  }
+  const settle = () => act(() => new Promise((r) => setTimeout(r, 50)));
+
+  it("runs nothing for a letter typed on the closed picker that only the action matches", async () => {
+    const user = await focusClosedTrigger(["main", "next"]);
+    await user.keyboard("a");
+    await settle();
+    expect(gitRemoteAdd).not.toHaveBeenCalled();
+    expect(trigger()).toHaveAttribute("aria-expanded", "false");
+    expect(useUiStore.getState().compareBranch).toBe("main");
+  });
+
+  it("runs nothing for a letter repeated on the closed picker after it picked a branch", async () => {
+    const user = await focusClosedTrigger(["main", "alpha", "bb-test"]);
+    await user.keyboard("a");
+    await waitFor(() =>
+      expect(useUiStore.getState().compareBranch).toBe("alpha"),
+    );
+    await user.keyboard("a");
+    await settle();
+    expect(gitRemoteAdd).not.toHaveBeenCalled();
+    expect(trigger()).toHaveAttribute("aria-expanded", "false");
+    expect(useUiStore.getState().compareBranch).toBe("alpha");
+  });
+
   it("offers nothing to a signed-out fork that already has the upstream remote", async () => {
     forkWithoutUpstream();
     vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);

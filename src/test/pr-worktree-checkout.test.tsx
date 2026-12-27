@@ -1348,7 +1348,7 @@ describe("PR split checkout edges", () => {
       expect(document.activeElement).toHaveAccessibleName(name);
     }
     // Past the last control, the popup's focus guard hands focus back to the
-    // first, on the next frame.
+    // first.
     await user.tab();
     await waitFor(() => expect(document.activeElement).toBe(folder()));
     await user.tab({ shift: true });
@@ -1378,14 +1378,16 @@ describe("PR split checkout edges", () => {
     }
   });
 
+  // The trap hides the page's other controls from assistive tech, not from the
+  // pointer. Found by text: `aria-hidden` sits on the button itself, which
+  // leaves it no accessible name.
+  const pressOutside = (user: ReturnType<typeof userEvent.setup>) =>
+    user.click(screen.getByText("Elsewhere", { selector: "button" }));
+
   it("a press outside still closes the popover", async () => {
     const { user } = setup();
     await openFromMenu(user);
-    // The trap hides the rest of the page from assistive tech, not from the
-    // pointer.
-    await user.click(
-      screen.getByRole("button", { name: "Elsewhere", hidden: true }),
-    );
+    await pressOutside(user);
     await waitFor(() => expect(screen.queryByLabelText("Folder")).toBeNull());
   });
 
@@ -1394,13 +1396,7 @@ describe("PR split checkout edges", () => {
       "Escape",
       (u: ReturnType<typeof userEvent.setup>) => u.keyboard("{Escape}"),
     ],
-    [
-      "a press outside",
-      (u: ReturnType<typeof userEvent.setup>) =>
-        u.click(
-          screen.getByRole("button", { name: "Elsewhere", hidden: true }),
-        ),
-    ],
+    ["a press outside", pressOutside],
     [
       "its Close button",
       (u: ReturnType<typeof userEvent.setup>) =>

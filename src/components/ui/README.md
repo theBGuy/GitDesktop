@@ -143,7 +143,27 @@ grep -n '"anchor"' src/components/ui/combobox.tsx
 ```
 
 No match means the anchor delta is gone. That file carries the panel-portal
-delta too, so check both of its markers.
+and Space deltas too, so check all three of its markers.
+
+## Space types in a search box
+
+A fourth delta, sharing no code with the three above. In a search box with no
+text, Base UI spends Space on picking the highlighted row, or on nothing when
+no row is highlighted. In this app Enter picks and Space always types.
+
+- **`combobox.tsx`** — `ComboboxInput` and `ComboboxChipsInput` both pass
+  `onKeyDown={typeSpace(onKeyDown)}` after `{...props}`: a caller's own
+  handler still runs, first, but cannot replace it. `typeSpace` calls
+  `preventBaseUIHandler()` on Space and never `preventDefault()`, which would
+  stop the space from being typed.
+
+Grep the file after regenerating it:
+
+```sh
+grep -n 'onKeyDown={typeSpace(onKeyDown)}' src/components/ui/combobox.tsx
+```
+
+It must print two lines, one for each input.
 
 ## Check before re-applying
 

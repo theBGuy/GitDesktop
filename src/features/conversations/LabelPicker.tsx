@@ -248,9 +248,10 @@ function LabelPickerBody({
   const data = repoLabels.data;
   const hasData = data !== undefined;
   const query = inputValue.trim();
-  // Base UI holds its highlight by row index, so a refetch landing while the
-  // popup shows must not move a row under it. The open popup lists a record
-  // of the labels, taken when they first load and re-taken only when the
+  // When rows move under one query, Base UI's highlight follows its item only
+  // after an arrow key or a pointer move and else keeps its index, so a refetch
+  // landing while the popup shows must not move a row. The open popup lists a
+  // record of the labels, taken when they first load and re-taken only when the
   // trimmed query changes (typing, where Base UI moves its highlight, and the
   // create's landing, which sets the query itself) or the form's own create
   // lands; it lasts until the popup unmounts. Checked state stays live.
@@ -410,8 +411,8 @@ function LabelPickerBody({
     }
     setOpen(next);
     if (next) {
-      // A reopen before the popup unmounted keeps the order: Base UI restores
-      // its highlight there by index, and re-indexes only after an unmount.
+      // A reopen before the popup unmounted keeps the order: its rows are
+      // still on screen.
       setSnapshot((prev) => prev ?? new Set(selected));
       // A reopen during the exit animation finds the old view still set. A
       // key typed into the fading search reopens it, and Base UI has already

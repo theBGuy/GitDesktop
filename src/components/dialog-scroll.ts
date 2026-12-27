@@ -15,8 +15,8 @@ export const DIALOG_SCROLL_X_HIDDEN =
  *  The vendored viewport's `size-full` is 100% of an indefinite height, which
  *  never resolves, so the viewport grows to its content and nothing scrolls;
  *  as the root's only flex item it shrinks to the root instead. The bars and
- *  the corner take no flex space: Base UI 1.9.0 positions them `absolute`
- *  inline (scroll-area/scrollbar/ScrollAreaScrollbar.mjs:174,
+ *  the corner take no flex space: Base UI 1.10.0 positions them `absolute`
+ *  inline (scroll-area/scrollbar/ScrollAreaScrollbar.mjs:168,
  *  scroll-area/corner/ScrollAreaCorner.mjs:30). */
 export const DIALOG_SCROLL_AREA_FILL =
   "flex min-h-0 flex-1 flex-col [&>[data-slot=scroll-area-viewport]]:min-h-0 [&>[data-slot=scroll-area-viewport]]:flex-1";

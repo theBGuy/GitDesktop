@@ -223,10 +223,12 @@ export function CompareBranchCombobox({
       // open while the remote is added (the caller closes it on success). A
       // colliding local row is disabled; it cancels here too. The test reads
       // the LOCAL item's name: every remote item starts with `refs/remotes/`.
+      // Letters typed on the closed picker arrive here too, and only a pressed
+      // row runs the action.
       onValueChange={(picked: string | null, details) => {
         if (picked === ADD_UPSTREAM_VALUE) {
           details.cancel();
-          addUpstream?.onAdd();
+          if (details.reason === "item-press") addUpstream?.onAdd();
           return;
         }
         if (!picked) return;
