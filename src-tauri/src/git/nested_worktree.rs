@@ -1030,7 +1030,7 @@ mod tests {
         std::fs::create_dir(&shut).unwrap();
         assert_eq!(f.told(false), None, "control: nothing is there");
         let was = shut.metadata().unwrap().permissions();
-        std::fs::set_permissions(&shut, PermissionsExt::from_mode(0)).unwrap();
+        std::fs::set_permissions(&shut, PermissionsExt::from_mode(0o000)).unwrap();
         let is_shut = shut.join(".git").metadata().is_err_and(|e| !absent(&e));
         let told = f.told(false);
         std::fs::set_permissions(&shut, was).unwrap();
@@ -1098,7 +1098,7 @@ mod tests {
         link(&around, &around);
         let record = f.folder.join("worktrees/a/gitdir");
         let was = shut.metadata().unwrap().permissions();
-        std::fs::set_permissions(&shut, PermissionsExt::from_mode(0)).unwrap();
+        std::fs::set_permissions(&shut, PermissionsExt::from_mode(0o000)).unwrap();
         let is_shut = shut.join("far").metadata().is_err();
         let mut told = Vec::new();
         for place in [&around, &shut] {
