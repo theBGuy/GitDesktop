@@ -30,11 +30,20 @@ const remote = (r: string, name: string, date: string): RemoteBranch => ({
   lastCommitDate: date,
 });
 
-function renderPicker(defaultName = "main") {
+function renderPicker(
+  defaultName = "main",
+  {
+    value = "feat",
+    onValueChange = () => undefined,
+  }: {
+    value?: string | null;
+    onValueChange?: (value: string, isRemote: boolean) => void;
+  } = {},
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  return render(
+  render(
     <QueryClientProvider client={client}>
       {/* The create-branch dialog names the trigger the same way. */}
       <label htmlFor="base-trigger">Base</label>
@@ -43,12 +52,13 @@ function renderPicker(defaultName = "main") {
         open
         currentName="feat"
         defaultName={defaultName}
-        value="feat"
-        onValueChange={() => undefined}
+        value={value}
+        onValueChange={onValueChange}
         triggerId="base-trigger"
       />
     </QueryClientProvider>,
   );
+  return client;
 }
 
 async function openPicker(defaultName?: string) {
@@ -109,6 +119,47 @@ beforeEach(() => {
       lockReason: "",
     } as UserWorktree,
   ]);
+});
+
+// A pick closes this list, so a Space spent on one would change the base.
+describe("Base branch picker, Space in an empty search", () => {
+  it.each([
+    { how: "the opening highlighted", value: "main", keys: "", row: /^main/ },
+    {
+      how: "ArrowDown reached",
+      value: null,
+      keys: "{ArrowDown}{ArrowDown}",
+      row: /^main/,
+    },
+  ])(
+    "types a space and picks nothing on a row $how",
+    async ({ value, keys, row }) => {
+      const onValueChange = vi.fn();
+      const user = userEvent.setup();
+      const client = renderPicker("main", { value, onValueChange });
+      // The opening highlights the value only among rows it already has.
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      screen.getByRole("combobox", { name: "Base" }).focus();
+      await user.keyboard("{Enter}");
+      const list = await screen.findByRole("listbox", {
+        name: "Base branches",
+      });
+      const search = screen.getByPlaceholderText("Filter branches…");
+      await waitFor(() => expect(search).toHaveFocus());
+      const option = await within(list).findByRole("option", { name: row });
+      if (keys !== "") await user.keyboard(keys);
+      await waitFor(() => expect(option).toHaveAttribute("data-highlighted"));
+      expect(search).toHaveValue("");
+
+      await user.keyboard(" ");
+      expect(search).toHaveValue(" ");
+      expect(onValueChange).not.toHaveBeenCalled();
+      expect(list).toBeInTheDocument();
+      expect(
+        screen.getByRole("combobox", { name: "Base", hidden: true }),
+      ).toHaveAttribute("aria-expanded", "true");
+    },
+  );
 });
 
 describe("Base branch picker row names", () => {

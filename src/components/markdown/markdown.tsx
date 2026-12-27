@@ -338,7 +338,7 @@ const FOCUS_HOST_SELECTOR = '[role="dialog"],[role="alertdialog"]';
 const FOCUS_GUARD_ATTR = "data-base-ui-focus-guard";
 
 /** A popover trigger's focus guard moves focus on from its own focus: Base UI
- *  1.9.0 flushSyncs the close, unmounting the guard, then focuses the next
+ *  1.10.0 flushSyncs the close, unmounting the guard, then focuses the next
  *  tabbable synchronously (utils/popups/useTriggerFocusGuards.mjs:21-29), so it
  *  lands with no relatedTarget. A focus nested in that dispatch (a Tab or a
  *  VoiceOver cursor on it) counts; the record is dropped a task later. */

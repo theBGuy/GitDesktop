@@ -327,7 +327,7 @@ const MODAL_CONTENT =
 /** Whether the user holds focus where a late start must not take it: inside an
  *  open modal, or in a text field outside one. A modal playing its exit holds
  *  it only on the way out, whatever it sits on: Base UI swaps `data-open` for
- *  `data-closed` as the close starts (utils/popupStateMapping.js). */
+ *  `data-closed` as the close starts (utils/popups/popupStateMapping.mjs). */
 function focusIsHeld(): boolean {
   const el = document.activeElement;
   if (!(el instanceof Element)) return false;

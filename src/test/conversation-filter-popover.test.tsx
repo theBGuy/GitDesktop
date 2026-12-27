@@ -239,7 +239,7 @@ describe("filter popover, highlight on open", () => {
     );
   });
 
-  it("a reopen during the exit animation keeps the order and the last pressed row highlighted", async () => {
+  it("a reopen during the exit animation keeps the order and highlights the row still selected", async () => {
     const { user } = setup({ labels: ["enhancement"] });
     await openBy(user, "pointer");
     await user.click(screen.getByRole("option", { name: /^bug/ }));
@@ -258,12 +258,14 @@ describe("filter popover, highlight on open", () => {
     await waitFor(() =>
       expect(trigger()).toHaveAttribute("aria-expanded", "true"),
     );
-    await waitFor(() => expect(highlighted()).not.toBeNull());
-    // Base UI restores the highlight to the last pressed row by its index.
-    expect(
-      highlighted(),
-      "the highlight is still on the last pressed row",
-    ).toBe("enhancement");
+    // A reopen starts from the first selected row, not the last pressed one
+    // ("enhancement", turned off above): the row a reopen after a full close
+    // highlights too, as the test before this one shows.
+    await waitFor(() =>
+      expect(highlighted(), "the highlight is on the row still selected").toBe(
+        "bug",
+      ),
+    );
     expect(rowNames()).toEqual(["alice", "bob", "enhancement", "bug", "docs"]);
     await exit.finish();
   });

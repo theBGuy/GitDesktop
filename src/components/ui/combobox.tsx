@@ -49,12 +49,26 @@ function ComboboxClear({ className, ...props }: ComboboxPrimitive.Clear.Props) {
   );
 }
 
+type ComboboxInputKeyDown = NonNullable<
+  ComboboxPrimitive.Input.Props["onKeyDown"]
+>;
+
+/** Space always types: in an empty box Base UI spends it on picking the
+ *  highlighted row, or on nothing. The caller's own handler runs first. */
+function typeSpace(onKeyDown?: ComboboxInputKeyDown): ComboboxInputKeyDown {
+  return (event) => {
+    onKeyDown?.(event);
+    if (event.key === " ") event.preventBaseUIHandler();
+  };
+}
+
 function ComboboxInput({
   className,
   children,
   disabled = false,
   showTrigger = true,
   showClear = false,
+  onKeyDown,
   ...props
 }: ComboboxPrimitive.Input.Props & {
   showTrigger?: boolean;
@@ -65,6 +79,7 @@ function ComboboxInput({
       <ComboboxPrimitive.Input
         render={<InputGroupInput disabled={disabled} />}
         {...props}
+        onKeyDown={typeSpace(onKeyDown)}
       />
       <InputGroupAddon align="inline-end">
         {showTrigger && (
@@ -266,6 +281,7 @@ function ComboboxChip({
 
 function ComboboxChipsInput({
   className,
+  onKeyDown,
   ...props
 }: ComboboxPrimitive.Input.Props) {
   return (
@@ -273,6 +289,7 @@ function ComboboxChipsInput({
       data-slot="combobox-chip-input"
       className={cn("min-w-16 flex-1 outline-none", className)}
       {...props}
+      onKeyDown={typeSpace(onKeyDown)}
     />
   );
 }

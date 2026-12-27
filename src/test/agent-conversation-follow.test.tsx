@@ -1,4 +1,4 @@
-import { act, fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Item, Snapshot, Trigger } from "@/features/agent/contract";
 import { Timeline } from "@/features/agent/conversation/Timeline";
@@ -345,6 +345,56 @@ describe("following", () => {
     output.scrollTop = 50;
     fireEvent.wheel(output, { deltaY: -8 });
     fireEvent.wheel(column(), { deltaY: 8 });
+    await say();
+    expect(column().scrollTop).toBe(1100);
+  });
+
+  /** An answer's picture opened in the viewer, while the next turn writes. */
+  async function openViewer() {
+    const { user } = draw({
+      phase: "running",
+      turns: [
+        turn("t0", [text("p", "![Shot](https://example.test/shot.png)")]),
+        running("t1", [text("x", "Hello", false)]),
+      ],
+    });
+    await user.click(screen.getByRole("button", { name: /^Show picture/ }));
+    const picture = screen.getByAltText<HTMLImageElement>("Shot");
+    Object.defineProperty(picture, "naturalWidth", { value: 400 });
+    Object.defineProperty(picture, "naturalHeight", { value: 300 });
+    fireEvent.load(picture);
+    fireEvent.click(picture);
+    const viewer = await screen.findByRole("dialog", { name: "Shot" });
+    expect(column().contains(viewer)).toBe(false);
+    return viewer;
+  }
+
+  it("stays when focus lands in a picture's viewer, above the column's top", async () => {
+    const viewer = await openViewer();
+    const control = within(viewer).getByRole("button", { name: "Close" });
+    vi.spyOn(control, "getBoundingClientRect").mockReturnValue({
+      top: -50,
+    } as DOMRect);
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    act(() => control.focus());
+    expect(control).toHaveFocus();
+    expect(control.matches(":focus-visible")).toBe(true);
+    expect(latest()).toBeNull();
+    await say();
+    expect(column().scrollTop).toBe(1100);
+  });
+
+  it("stays for input in a picture's viewer, whose keys reach the column through React", async () => {
+    const viewer = await openViewer();
+    fireEvent.keyDown(viewer, { key: "ArrowUp" });
+    fireEvent.wheel(viewer, { deltaY: -8 });
+    fireEvent.touchStart(viewer, { touches: [{ clientY: 100 }] });
+    fireEvent.touchMove(viewer, { touches: [{ clientY: 108 }] });
+    expect(latest()).toBeNull();
+    await say();
+    expect(column().scrollTop).toBe(1100);
+    // The same key on the column lets go.
+    act(() => void fireEvent.keyDown(column(), { key: "ArrowUp" }));
     await say();
     expect(column().scrollTop).toBe(1100);
   });

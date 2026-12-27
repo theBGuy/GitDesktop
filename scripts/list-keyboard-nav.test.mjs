@@ -32,11 +32,14 @@ try {
 const ITEMS = ["a", "b", "c"];
 
 /** A keydown stub carrying only what the handler reads when no `rowKey` is
- *  passed: it never reaches `e.target` (ignoreTextEntry is off) or
- *  `e.currentTarget`, so no DOM is involved. */
-function keyEvent(key, mods) {
+ *  passed and ignoreTextEntry is off: beside the key, the modal the target
+ *  and the list (`currentTarget`) each sit in, null for none. No DOM is
+ *  involved. */
+function keyEvent(key, { targetModal = null, listModal = null, ...mods }) {
   return {
     key,
+    target: { closest: () => targetModal },
+    currentTarget: { closest: () => listModal },
     shiftKey: mods.shift === true,
     ctrlKey: mods.ctrl === true,
     altKey: mods.alt === true,
@@ -110,6 +113,32 @@ describe("listKeyboardNav Tab advance", { skip }, () => {
     const r = press("Tab", { activeIndex: -1, items: [] });
     assert.deepEqual(r.moves, []);
     assert.equal(r.prevented, 0);
+  });
+
+  test("a key from another modal moves nothing and stays native", () => {
+    for (const listModal of [null, "own"])
+      for (const key of ["ArrowDown", "Tab"]) {
+        const r = press(key, {
+          activeIndex: 0,
+          targetModal: "nested",
+          listModal,
+        });
+        assert.deepEqual(r.moves, [], `${key} moved the selection`);
+        assert.equal(r.prevented, 0, `${key} was prevented`);
+      }
+  });
+
+  test("a key from a popup inside the list's own modal, or none, moves the row", () => {
+    for (const modal of [null, "own"])
+      for (const key of ["ArrowDown", "Tab"]) {
+        const r = press(key, {
+          activeIndex: 0,
+          targetModal: modal,
+          listModal: modal,
+        });
+        assert.deepEqual(r.moves, [{ item: "b", to: 1, shift: false }], key);
+        assert.equal(r.prevented, 1, key);
+      }
   });
 
   test("without tabAdvances, Tab is not this handler's key", () => {

@@ -269,6 +269,11 @@ the same change (`listKeyboardNav` in `src/lib/list-keyboard-nav.ts`) — an
 invariant, not polish. A list container that co-hosts a text editor (inline
 edit field, reply box) passes `ignoreTextEntry` so arrows keep moving the
 caret; leave it off where arrows deliberately drive nav from a filter input.
+A dialog opened from inside a list is still its React child, and its arrows, Home
+and End bubble to the list: `listKeyboardNav` ignores them through
+`fromOtherModal` (`src/lib/hotkeys/open-modal.ts`), and a hand-written handler for
+those keys on a container that can hold a dialog calls it first (a plain DOM
+containment test would also drop a key pressed while a row menu fades out).
 A combobox-driven listbox whose rows aren't tabbable (My work, Explore) takes
 `keepNonRowPressOffList` (same module) as its `onMouseDown`, so a press off the
 rows never moves focus out of the input.
@@ -2119,9 +2124,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   second line, never hidden. A dialog host passes `fromLabelPicker` as
   `composeKeyDown`'s `skip`, so the popup's keys reach neither the dialog's
   handler nor its chords.
-- **Held combobox rows** — a Base UI Combobox holds its highlight by row
-  index, so a popup whose rows a refetch or a pick could move records its
-  rows while open and re-takes them only when the trimmed query changes
+- **Held combobox rows** — when rows move under one query, a Base UI
+  Combobox keeps its highlight on the row index unless an arrow key or a
+  pointer move set it, so a popup whose rows a refetch or a pick could move
+  records its rows while open and re-takes them only when the trimmed query changes
   (`LabelPicker` also on the labels' first arrival and when its own create
   lands); the record lasts until the popup unmounts, and only checked state
   (and the filter popover's free-entry slot) is live. Adopters:

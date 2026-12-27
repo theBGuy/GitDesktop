@@ -224,10 +224,12 @@ export function ConversationFilterPopover({
 
   // A typed query holds the rows recorded when the trimmed query changed: a
   // group with an existing match above one without, each group's names in
-  // order, and whether it showed a free-entry row. Base UI keeps its highlight
-  // on an index and the panels add every pick to `authors`/`labels`, so until
-  // the query changes or the popup unmounts no row appears, leaves or moves;
-  // only checked state and the free slot (the typed name once listed) are live.
+  // order, and whether it showed a free-entry row. When rows move under one
+  // query, Base UI's highlight follows its item only after an arrow key or a
+  // pointer move and else keeps its index, and the panels add every pick to
+  // `authors`/`labels`; so until the query changes or the popup unmounts no
+  // row appears, leaves or moves. Only checked state and the free slot (the
+  // typed name once listed) are live.
   const [held, setHeld] = useState<{ query: string; groups: HeldGroup[] }>({
     query: "",
     groups: [],
@@ -356,8 +358,8 @@ export function ConversationFilterPopover({
     }
     setOpen(next);
     if (next) {
-      // A reopen before the popup unmounted keeps the order: Base UI restores
-      // its highlight there by index, and re-indexes only after an unmount.
+      // A reopen before the popup unmounted keeps the order: its rows are
+      // still on screen.
       setSelectedSnapshot(
         (prev) =>
           prev ?? {

@@ -1,4 +1,7 @@
 import { type KeyboardEvent, type MouseEvent, useState } from "react";
+// Relative with its suffix: `scripts/list-keyboard-nav.test.mjs` loads this
+// module in plain Node, which resolves no alias.
+import { fromOtherModal } from "./hotkeys/open-modal.ts";
 
 export interface ListKeyboardNavOptions<T> {
   /** The navigable rows, in render order. */
@@ -49,6 +52,10 @@ export function listKeyboardNav<T>({
     const tab =
       tabAdvances && e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey;
     if (!arrow && !tab) return;
+    // A dialog, sheet or drawer opened from a row bubbles its keys here through
+    // React and keeps them. A menu's or popover's still count: one fading out
+    // holds focus, and the arrow pressed then is meant for the list.
+    if (fromOtherModal(e.target, e.currentTarget)) return;
     // Before any preventDefault, so an empty list leaves Tab native.
     if (items.length === 0) return;
     // Ancestor walk for the form controls (a keydown can bubble from a wrapper

@@ -3940,7 +3940,7 @@ describe("the held ref trigger", () => {
       expect(trigger).not.toHaveAttribute("aria-disabled", "true"),
     );
     // The trigger's typeahead string resets 750 ms after its last key (Base UI
-    // 1.9's useTypeahead `resetMs`); before that this "m" would join it.
+    // 1.10's useTypeahead `resetMs`); before that this "m" would join it.
     await new Promise((r) => setTimeout(r, 800));
     act(() => trigger.focus());
     await user.keyboard("m");
