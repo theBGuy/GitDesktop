@@ -122,7 +122,10 @@ async fn ensure_not_publishing_anothers_branch(
     if remotes.iter().any(|r| r == address) {
         return Ok(());
     }
-    let ways = ways_to_repository(repo, address).await.map_err(app_err)?;
+    let mut ways = ways_to_repository(repo, address).await.map_err(app_err)?;
+    // A remote can be named by an address with a login, which no message may hold.
+    let is_nameable = |(name, _): &(String, bool)| redact_url_userinfo(name) == *name;
+    ways.remotes.retain(is_nameable);
     let is_origin = |(name, pushes_there): &(String, bool)| *pushes_there && name == "origin";
     if ways.remotes.iter().any(is_origin) {
         return Ok(());
@@ -483,14 +486,14 @@ struct PushArgs {
     /// Publish under the branch's own name and track that (`-u`): the current branch
     /// goes to origin; a named branch to `remote`, else its live upstream's remote,
     /// else origin, but one that tracks another repository's address is refused without
-    /// `remote`. Use it for a first push, or to retrack a branch whose upstream has a
-    /// different name. Defaults to false.
+    /// `remote` or a configured push remote. Use it for a first push, or to retrack a
+    /// branch whose upstream has a different name. Defaults to false.
     #[serde(default)]
     set_upstream: bool,
     /// Local branch to push instead of the current one (pushed by name — no
     /// checkout, no working-tree changes; an untracked branch is published with
     /// `-u`, to `remote` or else origin; one that tracks another repository's address is
-    /// refused without `remote`). Defaults to the current branch.
+    /// refused without `remote` or a configured push remote). Defaults to the current branch.
     branch: Option<String>,
     /// Remote to push to; defaults to the branch's own upstream remote (origin when
     /// it has none, or its upstream is gone). Requires branch.
@@ -3402,6 +3405,47 @@ mod tests {
             .await
             .expect("origin is the branch's repository");
         assert_eq!(heads_of(&origin).await, "refs/heads/feat");
+    }
+
+    /// No refusal shows a login: git may push the address where the branch is tracked, and yet
+    /// no command holds it, nor does a remote whose name is such an address.
+    #[tokio::test]
+    async fn a_refusal_never_shows_a_login() {
+        use crate::git::pr_checkout::{qualified_head_ref, ways_to_repository};
+        use crate::git::remote::redact_url_userinfo;
+        let bare = "https://host.invalid/alice/repo.git";
+        let https = "https://u:secret@host.invalid/alice/repo.git";
+        let ssh = "ssh://git:secret@host.invalid/alice/repo.git";
+        let to_other = "url.https://v:secret@other.invalid/.insteadOf";
+        let pushed_there = "url.https://v:secret@other.invalid/.pushInsteadOf";
+        for (address, key, value, by_address) in [
+            (https, "branch.feat.rebase", "true", true),
+            (ssh, "branch.feat.rebase", "true", true),
+            (https, to_other, "https://u:secret@host.invalid/", true),
+            (https, pushed_there, "https://u:secret@host.invalid/", false),
+            (bare, to_other, "https://host.invalid/", true),
+            (
+                bare,
+                "remote.https://u:secret@host.invalid/alice/repo.git.prune",
+                "true",
+                true,
+            ),
+        ] {
+            let (_dir, [work, ..]) = fork_branch_repo().await;
+            git(&work, &["config", "branch.feat.remote", address]).await;
+            git(&work, &["config", key, value]).await;
+            let row = redact_url_userinfo(address) + " " + &redact_url_userinfo(value);
+            let ways = ways_to_repository(&work, address).await.unwrap();
+            assert_eq!(ways.by_address, by_address, "{row}");
+            for merge in ["feat", "topic"] {
+                let full = qualified_head_ref(merge).unwrap();
+                git(&work, &["config", "branch.feat.merge", &full]).await;
+                let err = push_as(&work, Some("feat"), None, false).await.unwrap_err();
+                assert!(!err.message.contains("secret"), "{row} shows its login");
+                let has_command = err.message.contains("git push");
+                assert_eq!(has_command, address == bare && merge == "topic", "{row}");
+            }
+        }
     }
 
     /// Each reason a branch may still go to `origin` without naming a remote. The check alone,

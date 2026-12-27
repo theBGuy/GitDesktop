@@ -398,7 +398,8 @@ export interface PrCheckoutPlan {
   checkedOut: boolean;
   /** `current` has one of the two names a checkout of this PR uses. */
   currentIsNamedLikeIt: boolean;
-  /** The local branch the worktree checkout would use. */
+  /** The local branch the worktree checkout would use, or would refuse; null when that
+   *  is the user's own, and for a fork whose owner isn't known. */
   worktreeBranch: string | null;
 }
 

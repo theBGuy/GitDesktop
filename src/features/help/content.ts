@@ -2297,10 +2297,14 @@ leaving the app — see *Conflicts with the base branch* below.
 fork lands on a branch named after the fork's owner, \`<owner>/<branch>\`
 (\`<group>/<project>/<branch>\` on GitLab), so a branch of your own with the same name
 stays where it is. When an earlier **Checkout** already made a branch for the pull
-request, that one is used again; if you've since published it under that same name, or it
-tracks another branch on \`origin\`, **Checkout** asks you to rename it first. Under
-**Upstream**, the parent repository's own pull request takes the \`<owner>/<branch>\`
-form too when you have a branch of the same name that isn't the pull request's.
+request, that one is used again. If it now tracks a published copy of itself or another
+branch on \`origin\`, or has a push remote of its own that GitDesktop can't match to the
+repository the pull request comes from, **Checkout** asks you to rename it first. A pull
+request from the repository itself takes the \`<owner>/<branch>\` form too when your
+branch of the same name belongs to another remote, because it tracks that name there or
+is set to push there; on GitLab and Bitbucket, **Checkout** asks you to rename yours
+instead. Under **Upstream**, the parent repository's own pull request takes that form
+whenever you have a branch of the same name that isn't the pull request's.
 
 When a fork's pull request is to your GitHub repository and you commit on the branch
 **Checkout** made for it in your current folder, **Push** (labeled **Publish branch**
@@ -2324,12 +2328,11 @@ created until you confirm. When the pull request's branch already has a
 worktree, the popover offers **Open worktree** and **Update to PR** (**Update to MR** on
 GitLab) instead, along with **Check out into a new folder…**. A fork's pull request
 checked out this way lands on a branch named after the fork's owner
-(\`<owner>/<branch>\`), so it never collides with your own branch of the same name. The
-parent repository's own pull request, opened under **Upstream**, does the same when you
-have a branch of the same name that isn't the pull request's. When a fork's
-\`<owner>/<branch>\` has since been published under that same name, or tracks another
-branch on \`origin\`, a new checkout or an update stops and asks you to rename it first,
-as **Checkout** does. On GitHub and Bitbucket the popover recognizes such a worktree by
+(\`<owner>/<branch>\`), so it never collides with your own branch of the same name. A pull
+request from the repository itself, or the parent repository's own under **Upstream**,
+takes that form in the same cases as with **Checkout**. When a branch has to be renamed
+first, for the reasons given there, a new checkout or an update stops and says so, as
+**Checkout** does. On GitHub and Bitbucket the popover recognizes such a worktree by
 that branch when you come back, and doesn't take a worktree of your own for it because
 the branch names match. On GitLab the owner is the fork project's full path, and the
 branch reads \`<group>/<project>/<branch>\`; the merge request's details don't carry

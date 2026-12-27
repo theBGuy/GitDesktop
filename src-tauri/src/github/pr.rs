@@ -6547,26 +6547,50 @@ async fn read_pr_head(repo_path: &str, n: &str, slug: &str, fields: &str) -> App
 }
 
 /// The local branch the worktree checkout names itself (`--branch`), so gh never
-/// picks one, for every PR that [`gh_worktree_branch`] doesn't judge: `<owner>/<head>`
-/// for a fork with a known owner, else the bare head. The bare head CAN name the user's own
-/// branch for a deleted fork (no owner), so the worktree gate refuses a bare-head namesake
-/// for every cross-repository PR.
+/// picks one, for the PR [`gh_worktree_branch`] doesn't judge: a fork's without a known
+/// owner. Its bare head CAN name the user's own branch, so the worktree gate refuses a
+/// bare-head namesake for every cross-repository PR.
 fn pr_local_branch(pr: &PrHead) -> String {
     crate::git::pr_checkout::pr_local_branch_name(&pr.head, pr_is_fork(pr), head_owner(&pr.view))
 }
 
 /// The worktree checkout's `--branch`: the native checkout's name, and its refusal of a branch
-/// of the user's own, which gh would fast-forward.
+/// of the user's own, which gh would fast-forward. Beside it, whether that branch existed: the
+/// name holds only while that does ([`refuse_changed_branch`]).
 async fn gh_worktree_branch(
     repo_path: &str,
     pr: &PrHead,
     lens: Option<&str>,
     number: u64,
-) -> AppResult<String> {
+) -> AppResult<(String, bool)> {
     use crate::git::pr_checkout::worktree_branch;
     let (src, head) = gh_judged_source_from(repo_path, pr.clone(), lens, number).await?;
     let judged = worktree_branch(repo_path, "GitHub", &src, &head).await?;
-    Ok(judged.map_or_else(|| pr_local_branch(pr), |judged| judged.name))
+    Ok(match judged {
+        Some(judged) => (judged.name, judged.existed),
+        // The gate clears an ownerless fork only while its bare-named branch is absent.
+        None => (pr_local_branch(pr), false),
+    })
+}
+
+/// Refuses once the branch `local` came or went since [`gh_worktree_branch`] named it: gh would
+/// fast-forward one the user made meanwhile. A fork's bare name is the gate's, which refuses any
+/// branch there and says why.
+async fn refuse_changed_branch(
+    repo_path: &str,
+    pr: &PrHead,
+    local: &str,
+    existed: bool,
+    path: &str,
+) -> AppResult<()> {
+    if pr_is_fork(pr) && pr.head == local {
+        return Ok(());
+    }
+    let tip = crate::git::branches::branch_tip_sha(repo_path, local).await?;
+    if tip.is_some() != existed {
+        return Err(crate::git::pr_checkout::changed_during_checkout(path));
+    }
+    Ok(())
 }
 
 /// Whether gh says the PR is cross-repository. An absent field counts as same-repo,
@@ -6627,8 +6651,8 @@ fn update_guard_branch(view: Option<&PrHeadView>) -> Option<&str> {
 /// What the worktree checkout's local refusals key on once it lands on `local`.
 #[derive(Debug, PartialEq)]
 struct WorktreeGuards<'a> {
-    /// The gate's `fork` flag. Off the bare head, a worktree on that head is the user's own
-    /// and must refuse.
+    /// The gate's `fork` flag. Off the bare head, in any spelling git takes for it, a worktree
+    /// on that head is the user's own and must refuse.
     prefixed: bool,
     /// The branch whose running update refuses the checkout, never the bare head where that
     /// is the user's own; None checks every branch.
@@ -6637,7 +6661,7 @@ struct WorktreeGuards<'a> {
 
 fn worktree_guards<'a>(pr: &PrHead, local: &'a str) -> WorktreeGuards<'a> {
     WorktreeGuards {
-        prefixed: pr_is_fork(pr) || local != pr.head,
+        prefixed: pr_is_fork(pr) || !crate::git::branches::eq_ignoring_case(local, &pr.head),
         updating: update_guard_branch(Some(&pr.view)).map(|_| local),
     }
 }
@@ -7049,7 +7073,7 @@ pub async fn gh_pr_checkout_worktree(
     validate_branch(head)?;
     // The local name is ours, so it passes the same refusals: an owner prefix can
     // spell a reserved `gd/session/` name the head alone doesn't.
-    let local = gh_worktree_branch(&repo_path, &pr, lens.as_deref(), number).await?;
+    let (local, existed) = gh_worktree_branch(&repo_path, &pr, lens.as_deref(), number).await?;
     let local = local.as_str();
     refuse_session_head(local)?;
     validate_branch(local)?;
@@ -7064,43 +7088,50 @@ pub async fn gh_pr_checkout_worktree(
     // Before the spawn, since the divergence arm below can create the worktree and still
     // Err; before the gate too, so no app-side await sits between its head check and gh.
     crate::git::worktree::exclude_if_inside_gitdesktop(&repo_path, &resolved).await;
-    let pre = checkout_pre_spawn_gate(
-        &repo_path,
-        path,
-        &resolved,
-        oid,
-        head,
-        local,
-        guards.prefixed,
-        mode,
-    )
-    .await?;
+    // A deleted branch's settings go before the gate for the same reason: the drop waits for the
+    // config lock. An error from here on puts them back.
+    let run = Box::pin(async {
+        // That wait is long enough for the user to make this branch.
+        refuse_changed_branch(&repo_path, &pr, local, existed, path).await?;
+        let pre = checkout_pre_spawn_gate(
+            &repo_path,
+            path,
+            &resolved,
+            oid,
+            head,
+            local,
+            guards.prefixed,
+            mode,
+        )
+        .await?;
 
-    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let err = match run_gh(Some(&repo_path), &argv, GH_NETWORK_TIMEOUT).await {
-        Ok(_) => return Ok(()),
-        Err(err) => err,
-    };
-    if let Some(not_empty) = worktree_not_empty(&err, path) {
-        return Err(not_empty);
-    }
-    // A forced run, a timeout (gh's git children can outlive the kill) and every
-    // failure without fresh state evidence keep gh's own error.
-    let (Some(oid), Some(pre)) = (oid, pre.as_ref()) else {
-        return Err(err);
-    };
-    if force || !classifiable(&err) {
-        return Err(err);
-    }
-    let Ok(post) = probe_worktree(&repo_path, &resolved, Some(oid)).await else {
-        return Err(err);
-    };
-    let Some(e) = post_spawn_candidate(pre, &post, local) else {
-        return Err(err);
-    };
-    Err(divergence_error(&repo_path, path, e, oid)
-        .await
-        .unwrap_or(err))
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let err = match run_gh(Some(&repo_path), &argv, GH_NETWORK_TIMEOUT).await {
+            Ok(_) => return Ok(()),
+            Err(err) => err,
+        };
+        if let Some(not_empty) = worktree_not_empty(&err, path) {
+            return Err(not_empty);
+        }
+        // A forced run, a timeout (gh's git children can outlive the kill) and every
+        // failure without fresh state evidence keep gh's own error.
+        let (Some(oid), Some(pre)) = (oid, pre.as_ref()) else {
+            return Err(err);
+        };
+        if force || !classifiable(&err) {
+            return Err(err);
+        }
+        let Ok(post) = probe_worktree(&repo_path, &resolved, Some(oid)).await else {
+            return Err(err);
+        };
+        let Some(e) = post_spawn_candidate(pre, &post, local) else {
+            return Err(err);
+        };
+        Err(divergence_error(&repo_path, path, e, oid)
+            .await
+            .unwrap_or(err))
+    });
+    crate::git::branches::without_leftover_settings(&repo_path, local, run).await
 }
 
 /// "owner/repo" from a remote URL — handles https://host/owner/repo(.git)
@@ -22718,6 +22749,8 @@ mod checkout_source_tests {
         for (body, local, prefixed, updating) in [
             (same, "feat", false, Some("feat")),
             (same, "base/feat", true, Some("base/feat")),
+            // Another spelling is the same branch where git takes it for one.
+            (same, "Feat", false, Some("Feat")),
             (fork, "alice/feat", true, None),
             (fork, "feat", true, None),
             (flagless, "feat", false, None),
@@ -22758,8 +22791,8 @@ mod checkout_source_tests {
         }
     }
 
-    /// The worktree checkout's `--branch` for upstream's own PR: bare while that name is
-    /// free, `<owner>/<head>` beside a branch of the user's own; every other PR keeps its name.
+    /// The worktree checkout's `--branch`: for a PR that is no fork's, bare while that name is
+    /// free or the PR's and `<owner>/<head>` beside a branch of the user's own.
     #[tokio::test]
     async fn the_worktree_argv_names_a_branch_that_isnt_the_users() {
         use crate::git::runner::{run_git, TEST_GIT_HANG_GUARD};
@@ -22786,9 +22819,21 @@ mod checkout_source_tests {
         let same = r#"{"headRefName":"feat","isCrossRepository":false,"headRepositoryOwner":{"login":"base"}}"#;
         let fork = r#"{"headRefName":"feat","isCrossRepository":true,"headRepositoryOwner":{"login":"alice"}}"#;
         let argv = async |body: &str, lens: &str| {
-            let local = gh_worktree_branch(&repo, &head(body), Some(lens), 7)
-                .await
-                .unwrap();
+            let pr = head(body);
+            let named = gh_worktree_branch(&repo, &pr, Some(lens), 7).await;
+            let (local, existed) = named.unwrap();
+            let full = crate::git::pr_checkout::qualified_head_ref(&local).unwrap();
+            let listed = ["for-each-ref", "--format=%(refname)", &full];
+            let listed = run_git(Some(&repo), &listed, TEST_GIT_HANG_GUARD).await;
+            let is_there = !listed.unwrap().stdout_lossy().is_empty();
+            assert_eq!(existed, is_there, "{local}");
+            // The name holds while that does.
+            for (was, holds) in [(existed, true), (!existed, false)] {
+                let got = refuse_changed_branch(&repo, &pr, &local, was, "C:/wt").await;
+                let want = crate::git::pr_checkout::changed_during_checkout("C:/wt").to_string();
+                let want = (!holds).then_some(want);
+                assert_eq!(got.err().map(|e| e.to_string()), want, "{local} {was}");
+            }
             worktree_checkout_args("2.98.0", "7", "base/repo", "C:/wt", &local, false).unwrap()
         };
         let named = |local: &str| {
@@ -22814,6 +22859,8 @@ mod checkout_source_tests {
         assert_eq!(argv(fork, "upstream").await, named("alice/feat"));
         git(&["config", "branch.feat.remote", "upstream"]).await;
         assert_eq!(argv(same, "upstream").await, named("feat"));
+        // Another remote's, for a head on origin too.
+        assert_eq!(argv(same, "origin").await, named("base/feat"));
 
         // A fork's own name: refused where the native checkout refuses it, and else as it is,
         // the user's own fork's included, whose head is on origin.
@@ -22842,11 +22889,22 @@ mod checkout_source_tests {
                 "{label}"
             );
         }
+        git(&["config", "branch.alice/feat.pushRemote", "origin"]).await;
+        let err = gh_worktree_branch(&repo, &head(theirs), Some("upstream"), 7).await;
+        let err = err.unwrap_err().to_string();
+        assert!(err.contains("alice/feat is pushed to origin"), "{err}");
         git(&["branch", "-D", "alice/feat"]).await;
         git(&["symbolic-ref", "refs/heads/alice/feat", "refs/heads/main"]).await;
         let err = gh_worktree_branch(&repo, &head(theirs), Some("upstream"), 7).await;
         let err = err.unwrap_err().to_string();
         assert!(err.contains("alice/feat is another name for main"), "{err}");
+
+        // Without an owner the bare name is the gate's to refuse, a branch there or not.
+        let nobodys = head(r#"{"headRefName":"feat","isCrossRepository":true}"#);
+        let named = gh_worktree_branch(&repo, &nobodys, Some("upstream"), 7).await;
+        assert_eq!(named.unwrap(), ("feat".to_string(), false));
+        let got = refuse_changed_branch(&repo, &nobodys, "feat", false, "C:/wt").await;
+        assert!(got.is_ok(), "{got:?}");
     }
 
     /// The command names its branch by an answer that says which repository the head is in,
@@ -22902,6 +22960,113 @@ mod checkout_source_tests {
         }
         let quoted = prepended(scan.label(), &body, "let _ = \"run_gh(a)\";");
         holds(&judged, &scan, &quoted, "a literal ahead");
+    }
+
+    /// A deleted branch's settings are gone before the gate, with nothing between that and gh, and
+    /// every error from the gate on puts them back. The branch is looked at again after the wait
+    /// for the drop, ahead of the gate.
+    #[test]
+    fn the_worktree_command_starts_gh_without_leftover_settings() {
+        use crate::source_scan::{flips, open_text, Scan};
+        let around = |s: &Scan| -> Result<(), String> {
+            let drops = s.calls("without_leftover_settings");
+            let drops = drops.filter(|c| c.args_are(&["&repo_path", "local", "run"]));
+            let Some(drops) = drops.first().filter(|c| c.chain_names() == ["await"]) else {
+                return Err("drops them around the run".into());
+            };
+            let pins = s.calls("Box::pin");
+            let Some(run) = pins.first().filter(|_| pins.len() == 1) else {
+                return Err("one run".into());
+            };
+            if run.at().start > drops.at().start {
+                return Err("made before the drop".into());
+            }
+            for name in [
+                "refuse_changed_branch",
+                "checkout_pre_spawn_gate",
+                "run_gh",
+                "divergence_error",
+            ] {
+                let calls = s.calls(name);
+                let is_in = |c: &crate::source_scan::Node| {
+                    run.at().start < c.at().start && c.at().end < run.at().end
+                };
+                if calls.is_empty() || !calls.iter().all(|c| is_in(&c)) {
+                    return Err(format!("{name} is in the run"));
+                }
+            }
+            let looks = s.calls("refuse_changed_branch");
+            let looks = looks.filter(|c| c.chain_names() == ["await", "?"]);
+            let gates = s.calls("checkout_pre_spawn_gate");
+            let (Some(look), Some(gate)) = (looks.first(), gates.first()) else {
+                return Err("its refusal ends the run".into());
+            };
+            if !look.args_are(&["&repo_path", "&pr", "local", "existed", "path"]) {
+                return Err("looks at the branch as it was named".into());
+            }
+            if look.at().end > gate.at().start {
+                return Err("looks before the gate".into());
+            }
+            Ok(())
+        };
+        let scan = Scan::of_fn(
+            "github/pr.rs",
+            include_str!("pr.rs"),
+            "gh_pr_checkout_worktree",
+        );
+        assert_eq!(around(&scan), Ok(()));
+        let body = open_text(&scan);
+        let look = "refuse_changed_branch(&repo_path, &pr, local, existed, path).await?;";
+        let unlooked = body.replacen(look, "", 1);
+        for (what, from, clause) in [
+            (
+                "the look outside",
+                "let run = Box::pin(",
+                "refuse_changed_branch is in the run",
+            ),
+            (
+                "the look after the gate",
+                "let argv: Vec<&str>",
+                "looks before the gate",
+            ),
+        ] {
+            let moved = unlooked.replacen(from, &format!("{look} {from}"), 1);
+            flips(&around, &scan, &moved, what, clause);
+        }
+        for (what, from, to, clause) in [
+            (
+                "a look that goes on",
+                "existed, path).await?;",
+                "existed, path).await.ok();",
+                "its refusal ends the run",
+            ),
+            (
+                "a look at no choice",
+                "local, existed, path)",
+                "local, false, path)",
+                "looks at the branch as it was named",
+            ),
+            (
+                "no drop",
+                "without_leftover_settings(&repo_path, local, run)",
+                "other(run)",
+                "drops them around the run",
+            ),
+            (
+                "the gate outside",
+                "let run = Box::pin(",
+                "checkout_pre_spawn_gate(a).await?; let run = Box::pin(",
+                "checkout_pre_spawn_gate is in the run",
+            ),
+            (
+                "gh outside",
+                "let run = Box::pin(",
+                "run_gh(a).await?; let run = Box::pin(",
+                "run_gh is in the run",
+            ),
+        ] {
+            flips(&around, &scan, &body.replacen(from, to, 1), what, clause);
+        }
     }
 
     /// The view is read through the same lens the fetch remote follows.

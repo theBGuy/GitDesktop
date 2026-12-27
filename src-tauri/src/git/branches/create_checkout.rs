@@ -285,6 +285,33 @@ where
     .await
 }
 
+/// Runs `mint` (any command that can make the branch `name`) without a deleted one's settings,
+/// put back while there is still no such branch. That is read by [`branch_tip_sha`], as git
+/// reads HEAD: a branch in a folder of another case is listed under a spelling not its config's.
+pub(crate) async fn without_leftover_settings<T>(
+    repo_path: &str,
+    name: &str,
+    mint: impl std::future::Future<Output = AppResult<T>>,
+) -> AppResult<T> {
+    let dropped = with_config_write_lock(repo_path, |held| async move {
+        if branch_tip_sha(repo_path, name).await?.is_some() {
+            return Ok(Vec::new());
+        }
+        drop_leftover_branch_settings(&held, repo_path, name, false).await
+    });
+    let dropped = dropped.await?;
+    let out = mint.await;
+    if !dropped.is_empty() {
+        with_config_write_lock(repo_path, |held| async move {
+            if matches!(branch_tip_sha(repo_path, name).await, Ok(None)) {
+                restore_dropped_branch_settings(&held, repo_path, name, &dropped, &dropped).await;
+            }
+        })
+        .await;
+    }
+    out
+}
+
 /// [`run_git_mutating_config_write`]'s verdict: a non-zero exit is [`AppError::Git`]
 /// with [`GitOutput::full_failure_text`].
 ///
@@ -299,9 +326,10 @@ pub(super) fn full_failure_verdict(out: GitOutput) -> AppResult<GitOutput> {
     Ok(out)
 }
 
-/// [`run_minting_write_held`]'s leftover-settings rule, under the held config-write mutex: a
-/// name whose branch ref exists is never touched, and a name with no local
-/// `branch.<name>` key writes nothing, so a mint with no leftovers gets no config write.
+/// The leftover-settings rule of [`run_minting_write_held`] and
+/// [`without_leftover_settings`], under the held config-write mutex: a name whose
+/// branch ref exists is never touched, and a name with no local `branch.<name>` key
+/// writes nothing, so a mint with no leftovers gets no config write.
 /// The whole arm (a rename, or a create of a name not marked Keep local) removes the
 /// section, then unsets every listed key, which reaches a header in another letter case
 /// that the removal does not match. The marked arm (a create of a marked name) unsets
@@ -920,6 +948,96 @@ mod tests {
             .await
             .is_err());
         assert_eq!(sorted(branch_section(&repo, "m").await), before);
+    }
+
+    /// Around a mint of another command: the leftovers are gone while it runs and stay gone once
+    /// it made the branch, whatever it answers. Without one they are back, a Keep local mark
+    /// never goes, and a branch that exists keeps its settings.
+    #[tokio::test]
+    async fn a_mint_outside_the_lock_starts_without_leftover_settings() {
+        use super::without_leftover_settings;
+        let (_g, _base, repo) = keep_local_repo("orphan-around").await;
+        let sorted = async |name: &str| {
+            let text = branch_section(&repo, name).await;
+            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+            lines.sort_unstable();
+            lines
+        };
+        for (name, makes, fails, marked) in [
+            ("a", true, false, false),
+            ("b", true, true, false),
+            ("c", false, true, false),
+            ("d", false, false, false),
+            ("e", true, false, true),
+            ("f", false, true, true),
+        ] {
+            let mark = if marked {
+                "\tgitdesktopLocalOnly = true\n"
+            } else {
+                ""
+            };
+            let left = format!("[branch \"{name}\"]\n\tpushRemote = mine\n\trebase = true\n{mark}");
+            append_config(&repo, &left);
+            let before = sorted(name).await;
+            let kept: Vec<_> = before.iter().filter(|l| l.contains("localonly")).collect();
+            assert_eq!(
+                (before.len(), kept.len()),
+                (2 + kept.len(), usize::from(marked))
+            );
+            let got = without_leftover_settings(&repo, name, async {
+                let now = sorted(name).await;
+                assert_eq!(now.iter().collect::<Vec<_>>(), kept, "{name}");
+                if makes {
+                    run(&repo, &["branch", name]).await;
+                }
+                match fails {
+                    true => Err(crate::error::AppError::Command("no".into())),
+                    false => Ok(()),
+                }
+            })
+            .await;
+            assert_eq!(got.is_err(), fails, "{name}");
+            let after = sorted(name).await;
+            match makes {
+                true => assert_eq!(after.iter().collect::<Vec<_>>(), kept, "{name}"),
+                false => assert_eq!(after, before, "{name}"),
+            }
+        }
+
+        run(&repo, &["branch", "own"]).await;
+        run(&repo, &["config", "branch.own.pushRemote", "mine"]).await;
+        let before = sorted("own").await;
+        let seen = without_leftover_settings(&repo, "own", async { Ok(sorted("own").await) });
+        assert_eq!(seen.await.unwrap(), before);
+        assert_eq!(sorted("own").await, before);
+
+        // In a folder another spelling made, git lists the branch under that folder's.
+        let name = "feature/bar";
+        run(&repo, &["branch", "Feature/x"]).await;
+        append_config(
+            &repo,
+            &format!("[branch \"{name}\"]\n\tpushRemote = mine\n"),
+        );
+        let made = without_leftover_settings(&repo, name, async {
+            assert_eq!(sorted(name).await, Vec::<String>::new());
+            run(&repo, &["branch", name]).await;
+            Ok(())
+        });
+        made.await.unwrap();
+        if !crate::git::branches::tests::is_aliased(&repo, name).await {
+            return;
+        }
+        assert_eq!(sorted(name).await, Vec::<String>::new());
+        run(
+            &repo,
+            &["config", &format!("branch.{name}.pushRemote"), "mine"],
+        )
+        .await;
+        let before = sorted(name).await;
+        assert_eq!(before.len(), 1);
+        let seen = without_leftover_settings(&repo, name, async { Ok(sorted(name).await) });
+        assert_eq!(seen.await.unwrap(), before);
+        assert_eq!(sorted(name).await, before);
     }
 
     /// A hand-capitalised `[Branch "<name>"]` header is no section `--remove-section`

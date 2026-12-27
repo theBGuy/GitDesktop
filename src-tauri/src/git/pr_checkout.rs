@@ -7,6 +7,7 @@ use crate::forge::model::Provider;
 use crate::git::branches::{
     branch_tip_sha, current_branch_name, eq_ignoring_case, refs_can_alias_strict,
     run_minting_write_held, stored_branch_names, stored_branch_spelling, validate_ref_name,
+    without_leftover_settings,
 };
 use crate::git::ignored_guard::{
     check_failed, fast_forward_relation, finalize_refusal, ignored_files_in_the_way,
@@ -16,9 +17,9 @@ use crate::git::ops::merge_config_names_subtree;
 use crate::git::remote::{redact_url_userinfo, run_git_with_creds_once};
 use crate::git::runner::{
     acquire_repo_lock, config_lock_busy, holder_label, is_config_lock_contention, run_git,
-    run_git_config_write_held, run_git_raw, run_git_raw_index_retry, with_config_write_lock,
-    GitOutput, RepoLockGuard, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT, NETWORK_LOCK_WAIT_TIMEOUT,
-    NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    run_git_config_write_held, run_git_raw, run_git_raw_env, run_git_raw_index_retry,
+    with_config_write_lock, GitOutput, RepoLockGuard, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT,
+    NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
 use crate::git::worktree::{
     changed_since_confirm, checkout_pre_spawn_gate_on, divergence_error,
@@ -253,12 +254,23 @@ pub(crate) fn same_repository_url(a: &str, b: &str, host_aliases: bool) -> bool 
     (alias || a_host == b_host) && a_path.eq_ignore_ascii_case(&b_path)
 }
 
-/// Whose an existing local branch is, by what it tracks.
+/// Whose an existing local branch is, by what it tracks and where it is pushed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Whose {
     ThisPrs,
+    /// Not this PR's.
     Anothers,
     Unknown,
+}
+
+/// Where the config says a branch is pushed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pushed<'t> {
+    ToHead,
+    /// Somewhere else, by the branch's own `pushRemote`: a remote's name or a URL.
+    Elsewhere(&'t str),
+    /// Somewhere else than the head its remote fetches from, by that remote's push addresses.
+    ElsewhereByRemote,
 }
 
 /// A configured remote, its addresses as git uses them: every rewrite in the config applied.
@@ -286,15 +298,22 @@ async fn read_remotes(
     unused: &str,
     addresses: &[String],
 ) -> AppResult<(Vec<Remote>, Vec<Remote>)> {
-    // git lists an address as it does a remote's once it is one: named `unused` and a number,
-    // which no configured remote's name may start with.
-    let numbered = addresses.iter().enumerate();
-    let entries: Vec<String> = numbered
-        .map(|(i, at)| format!("remote.{unused}{i}.url={at}"))
+    // git lists an address as it does a remote's once it is one, named `unused` and a number: no
+    // configured name may start so. The environment carries it, since it can hold a password and
+    // every program here can read a command line.
+    let variable = |i: usize| format!("GITDESKTOP_ADDRESS_{i}");
+    let variables: Vec<String> = (0..addresses.len()).map(variable).collect();
+    let named = variables.iter().enumerate();
+    let mut argv: Vec<String> = named
+        .map(|(i, variable)| format!("--config-env=remote.{unused}{i}.url={variable}"))
         .collect();
-    let configs = entries.iter().flat_map(|entry| ["-c", entry.as_str()]);
-    let argv: Vec<&str> = configs.chain(["remote", "-v"]).collect();
-    let out = run_git(Some(repo_path), &argv, DEFAULT_TIMEOUT).await?;
+    argv.extend(["remote", "-v"].map(String::from));
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let values = addresses.iter().map(String::as_str);
+    let env: Vec<(&str, &str)> = variables.iter().map(String::as_str).zip(values).collect();
+    let out = run_git_raw_env(Some(repo_path), &argv, &env, DEFAULT_TIMEOUT).await?;
+    // Its error has stderr alone: what git listed before it failed can hold a password.
+    let out = out.exit_verdict()?;
     let mut remotes = parse_remotes(&out.stdout_lossy())?;
     let mut raw = Vec::new();
     for (i, at) in addresses.iter().enumerate() {
@@ -317,14 +336,10 @@ fn is_one_place(addresses: &[String]) -> bool {
     addresses.iter().all(is_all)
 }
 
-/// Whether `address` holds what could be a password: an ssh login alone is none.
-fn may_hold_secret(address: &str) -> bool {
-    let Some((_, rest)) = address.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    let login = authority.rsplit_once('@').map(|(login, _)| login);
-    login.is_some_and(|login| !is_ssh_url(address) || login.contains(':'))
+/// Whether pushes to `addresses`, one remote's, all go to one repository that `is_there`
+/// answers for. git lists none for a remote without an address, which proves nothing.
+fn all_push_to(addresses: &[String], is_there: impl Fn(&str) -> bool) -> bool {
+    !addresses.is_empty() && is_one_place(addresses) && addresses.iter().all(|at| is_there(at))
 }
 
 /// The remotes of a `git remote -v` listing: a name, a tab, an address and its kind, which
@@ -372,7 +387,7 @@ pub(crate) struct WaysThere {
     /// The remotes that fetch from there, each with whether every push to it goes there too.
     pub remotes: Vec<(String, bool)>,
     /// Whether git pushes the address itself there, which a `pushInsteadOf` can change; false
-    /// where git wasn't asked.
+    /// where git can't be asked. The address can hold a password all the same.
     pub by_address: bool,
 }
 
@@ -382,17 +397,14 @@ pub(crate) async fn ways_to_repository(repo_path: &str, address: &str) -> AppRes
     let config = read_config(repo_path).await?;
     let t = Tracking::list(repo_path, config, vec![address.to_string()]).await?;
     let tracked = t.url_of(address);
-    let is_there = |at: &String| same_repository_url(at, tracked, true);
-    let pushes_there = |remote: &Remote| {
-        let pushes = &remote.pushes;
-        // git lists none for a remote without an address, which it pushes to by its name.
-        !pushes.is_empty() && is_one_place(pushes) && pushes.iter().all(is_there)
+    let is_there = |at: &str, host_aliases| {
+        tracked.is_some_and(|tracked| same_repository_url(at, tracked, host_aliases))
     };
-    let mut remotes: Vec<&Remote> = t.remotes.iter().collect();
-    remotes.retain(|remote| same_repository_url(remote.address(), tracked, false));
-    let named = remotes.into_iter();
+    let pushes_there = |remote: &Remote| all_push_to(&remote.pushes, |at| is_there(at, true));
+    let named = t.remotes.iter();
     Ok(WaysThere {
         remotes: named
+            .filter(|remote| is_there(remote.address(), false))
             .map(|remote| (remote.name.clone(), pushes_there(remote)))
             .collect(),
         by_address: t.addresses.first().is_some_and(pushes_there),
@@ -419,6 +431,15 @@ impl Tracking {
     /// The reading the branches `judged` are judged by, in any letter case.
     async fn read(repo_path: &str, judged: &[&str]) -> AppResult<Self> {
         let config = read_config(repo_path).await?;
+        Self::of(repo_path, config, judged).await
+    }
+
+    /// [`Tracking::read`] over a config already listed.
+    async fn of(
+        repo_path: &str,
+        config: Vec<(String, String)>,
+        judged: &[&str],
+    ) -> AppResult<Self> {
         let mut addresses: Vec<String> = Vec::new();
         for (key, value) in &config {
             let branch = key.strip_prefix("branch.").and_then(|b| b.rsplit_once('.'));
@@ -435,8 +456,7 @@ impl Tracking {
     }
 
     /// The remotes beside `config`, and those of `addresses` that name none. One with a control
-    /// character, which no listing could hold, or a password, which a command line would show
-    /// to every program here, counts as written.
+    /// character is left out, since no listing could hold it, and so proves nothing.
     async fn list(
         repo_path: &str,
         config: Vec<(String, String)>,
@@ -448,10 +468,7 @@ impl Tracking {
             let mut named = sections.filter_map(|(section, _)| section.strip_prefix("remote."));
             named.any(|name| name == at)
         };
-        addresses.retain(|at| {
-            let as_written = at.contains(char::is_control) || may_hold_secret(at);
-            !as_written && !names_remote(at)
-        });
+        addresses.retain(|at| !at.contains(char::is_control) && !names_remote(at));
         let is_taken = |start: &str| config.iter().any(|(key, _)| key.starts_with(start));
         let mut unused = "gitdesktop-address-".to_string();
         while is_taken(&format!("remote.{unused}")) {
@@ -530,28 +547,10 @@ impl Tracking {
         self.remote(value).or_else(raw)
     }
 
-    /// The URL behind a `branch.<b>.remote` value, which is a remote's name or a URL.
-    fn url_of<'a>(&'a self, value: &'a str) -> &'a str {
-        self.read_as(value).map_or(value, Remote::address)
-    }
-
-    /// Where a push to `value`, a remote's name or a URL, goes: `value` itself unless git
-    /// pushes to another repository than it fetches from there, by a `pushurl` or a
-    /// `pushInsteadOf`. None where its push addresses are of several repositories.
-    fn push_place<'a>(&'a self, value: &'a str) -> Option<&'a str> {
-        let Some(remote) = self.read_as(value) else {
-            return Some(value);
-        };
-        let pushes = &remote.pushes;
-        if !is_one_place(pushes) {
-            return None;
-        }
-        let is_own = |at: &&String| same_repository_url(remote.address(), at, true);
-        match pushes.iter().filter(is_own).count() {
-            own if own == pushes.len() => Some(value),
-            0 => pushes.first().map(String::as_str),
-            _ => None,
-        }
+    /// The address git fetches from for a `branch.<b>.remote` value, a remote's name or a URL;
+    /// None for one git lists nothing for, which is no repository's then.
+    fn url_of(&self, value: &str) -> Option<&str> {
+        self.read_as(value).map(Remote::address)
     }
 
     /// Whether `branch.<name>.pushRemote` only repeats the URL in `.remote`, as gh writes
@@ -674,7 +673,7 @@ fn turns_on_case(other: &str, asked: &str) -> bool {
 pub(crate) struct LocalBranch {
     pub(crate) name: String,
     /// Whether the branch existed when it was chosen: the choice holds only while that does.
-    existed: bool,
+    pub(crate) existed: bool,
     /// A fork's bare name with nothing proving it the PR's, taken for want of an owner.
     ownerless: bool,
     /// The branch of a PR on `origin`, whose `pushRemote` only repeats its `remote` URL. The
@@ -709,29 +708,40 @@ impl Wanted<'_> {
 
     /// Whether `value`, a remote's name or a URL, is the repository of the remote `name`.
     fn is_remotes(&self, t: &Tracking, value: &str, name: &str) -> bool {
-        value == name || same_repository_url(t.url_of(value), t.url_of(name), false)
+        let both = t.url_of(value).zip(t.url_of(name));
+        value == name || both.is_some_and(|(a, b)| same_repository_url(a, b, false))
     }
 
-    /// Whether nothing tells whose `<owner>/<head>` is: it tracks its own name, as a branch
-    /// somebody pushed under it does, or a branch of `origin` or of the PR's base repository,
-    /// where the next push would take the PR's commits. The plain name has rules of its own.
-    fn is_undecided(&self, t: &Tracking, name: &str, whose: Whose) -> bool {
-        if whose == Whose::ThisPrs || eq_ignoring_case(name, &self.src.head) {
+    /// Whether `name` is the PR's plain name, in any letter case, and not `<owner>/<head>`.
+    fn is_plain(&self, name: &str) -> bool {
+        eq_ignoring_case(name, &self.src.head)
+    }
+
+    /// Whether nothing tells whose `<owner>/<head>` is: its upstream speaks against it, or its
+    /// own `pushRemote` sends it anywhere but to the head, where the next push would publish the
+    /// PR's commits. The plain name has rules of its own.
+    fn is_undecided(&self, t: &Tracking, name: &str) -> bool {
+        let is_sent_away = || matches!(self.pushed(t, name), Some(Pushed::Elsewhere(_)));
+        !self.is_plain(name) && (self.is_undecided_by_upstream(t, name) || is_sent_away())
+    }
+
+    /// Whether `<owner>/<head>` tracks its own name, as a branch somebody pushed under it does,
+    /// or a branch of `origin` or of the PR's base repository, which would take its next push.
+    fn is_undecided_by_upstream(&self, t: &Tracking, name: &str) -> bool {
+        if self.whose_by_upstream(t, name) == Whose::ThisPrs {
             return false;
         }
         let upstream = t.upstream(name);
-        let Some((remote, branch)) =
-            upstream.and_then(|(r, merge)| Some((r, merge_branch(merge)?)))
-        else {
-            return false;
-        };
-        branch == name || self.is_remotes(t, remote, "origin") || self.is_base(t, remote)
+        let branch = upstream.and_then(|(remote, merge)| Some((remote, merge_branch(merge)?)));
+        branch.is_some_and(|(remote, branch)| {
+            branch == name || self.is_remotes(t, remote, "origin") || self.is_base(t, remote)
+        })
     }
 
-    /// How far the upstream under the spelling `name` speaks for the branch being the PR's.
+    /// How far the config under the spelling `name` speaks for the branch being the PR's.
     fn speaks(&self, t: &Tracking, name: &str) -> u8 {
         match self.whose(t, name) {
-            whose if self.is_undecided(t, name, whose) => 0,
+            _ if self.is_undecided(t, name) => 0,
             Whose::Anothers => 1,
             Whose::Unknown => 2,
             Whose::ThisPrs => 3,
@@ -746,24 +756,40 @@ impl Wanted<'_> {
         both.is_some_and(|(now, found)| same_repository_url(now, found, false))
     }
 
-    /// Whether `value`, a remote's name or a URL, is the repository the PR's head is in.
-    /// A fork nothing names matches none.
+    /// Whether the PR's head is on `origin`, where a branch of its name is the user's own copy
+    /// of it unless the config says otherwise.
+    fn is_on_origin(&self, t: &Tracking) -> bool {
+        match self.src.fork {
+            true => self.origin_is_heads(t),
+            false => base_remote(self.src) == "origin",
+        }
+    }
+
+    /// Whether `value`, a remote's name or a URL, fetches from the PR's head's repository.
     fn is_heads(&self, t: &Tracking, value: &str) -> bool {
-        if !self.src.fork {
-            return self.is_base(t, value);
-        }
-        let on_origin = self.origin_is_heads(t);
-        if on_origin && value == "origin" {
-            return true;
-        }
-        let Some(url) = &self.head.url else {
-            return false;
+        t.url_of(value).is_some_and(|at| self.is_heads_at(t, at))
+    }
+
+    /// Whether the address `at` is by itself the repository the PR's head is in. A fork nothing
+    /// names matches none. `origin`'s own address counts beside the user's own fork's, since it
+    /// can hold a name from before a rename, but as it is: its host can be an ssh alias.
+    fn is_heads_at(&self, t: &Tracking, at: &str) -> bool {
+        let is_at = |place: Option<&str>, host_aliases| {
+            place.is_some_and(|place| same_repository_url(at, place, host_aliases))
         };
-        let theirs = t.url_of(value);
-        if on_origin && same_repository_url(theirs, t.url_of("origin"), true) {
-            return true;
+        if !self.src.fork {
+            return is_at(t.url_of(base_remote(self.src)), false);
         }
-        same_repository_url(theirs, url, true)
+        let origin = t.url_of("origin").filter(|_| self.origin_is_heads(t));
+        is_at(self.head.url.as_deref(), true) || is_at(origin, false)
+    }
+
+    /// Whether every push to `value`, a remote's name or a URL, goes to the PR's head. Each
+    /// address is held against the head itself: what `value` fetches from can pass for more
+    /// than one place.
+    fn pushes_to_head(&self, t: &Tracking, value: &str) -> bool {
+        let there = |remote: &Remote| all_push_to(&remote.pushes, |at| self.is_heads_at(t, at));
+        t.read_as(value).is_some_and(there)
     }
 
     /// Whether `name` tracks the PR's own ref on its base repository.
@@ -773,48 +799,53 @@ impl Wanted<'_> {
             .is_some_and(|(remote, merge)| own.as_deref() == Some(merge) && self.is_base(t, remote))
     }
 
-    /// Whether the user pushes the plain `name` to the PR's head; None where nothing says: not
-    /// its `pushRemote`, nor its remote by pushing elsewhere than it fetches from. A push default
-    /// only ever speaks for the PR. Of upstream's own PR, what is every branch's says nothing.
-    fn is_pushed_to_head(&self, t: &Tracking, name: &str) -> Option<bool> {
-        let is_heads = |place: &str| self.is_heads(t, place);
+    /// Where the config says `name` is pushed, its own `pushRemote` first; None where it says
+    /// nothing. What a checkout can leave on the branch it made, and what belongs to every
+    /// branch, never counts against one, or a second checkout would leave the first one's.
+    fn pushed<'t>(&self, t: &'t Tracking, name: &str) -> Option<Pushed<'t>> {
         let remote = t.of_branch(name, "remote").pop();
-        // Only a checkout tracks the PR's own ref, gh's with that remote as `pushRemote` too.
-        let is_checkouts = self.tracks_own_ref(t, name);
-        let own_push = t.of_branch(name, "pushremote").pop();
-        if let Some(push) = own_push.filter(|push| !is_checkouts || Some(*push) != remote) {
-            return Some(t.push_place(push).is_some_and(is_heads));
+        let own = t.of_branch(name, "pushremote").pop();
+        if let Some(own) = own {
+            // Nowhere, and git asks no push default then.
+            if own.is_empty() || own == "." {
+                return None;
+            }
+            if self.pushes_to_head(t, own) {
+                return Some(Pushed::ToHead);
+            }
+            // gh writes the remote as `pushRemote` too: under the plain name for the PR's own ref
+            // or a remote of the head, and a renamed fork leaves any under `<owner>/<head>`.
+            let can_be_checkouts =
+                || !self.is_plain(name) || self.tracks_own_ref(t, name) || self.is_heads(t, own);
+            if remote != Some(own) || !can_be_checkouts() {
+                return Some(Pushed::Elsewhere(own));
+            }
         }
         if is_upstreams_own(self.src) {
             return None;
         }
-        let default = t.push_default().and_then(|default| t.push_place(default));
-        if default.is_some_and(is_heads) {
-            return Some(true);
+        let default = t.push_default();
+        // git asks the default only for a branch without a `pushRemote`.
+        if own.is_none() && default.is_some_and(|default| self.pushes_to_head(t, default)) {
+            return Some(Pushed::ToHead);
         }
-        let place = t.push_place(remote?);
-        if is_checkouts || place == remote {
-            return None;
-        }
-        match place.is_some_and(is_heads) {
-            // git pushes to the default instead.
-            true if t.push_default().is_some() => None,
-            is_there => Some(is_there),
+        let remote = remote?;
+        match (self.is_heads(t, remote), self.pushes_to_head(t, remote)) {
+            (false, true) if default.is_none() => Some(Pushed::ToHead),
+            (true, false) if !self.is_on_origin(t) => Some(Pushed::ElsewhereByRemote),
+            _ => None,
         }
     }
 
     /// Whose the existing branch `name` is. Where the user pushes the plain name outranks what
-    /// it tracks: at the PR's head it is the PR's, and anywhere else its upstream proves
-    /// nothing. Any other name git pushes under that name, never to the PR's branch.
+    /// it tracks: at the PR's head it is the PR's, and anywhere else it isn't. Any other name git
+    /// pushes under that name, never to the PR's branch.
     fn whose(&self, t: &Tracking, name: &str) -> Whose {
-        let by_upstream = self.whose_by_upstream(t, name);
-        if !eq_ignoring_case(name, &self.src.head) {
-            return by_upstream;
-        }
-        match self.is_pushed_to_head(t, name) {
-            Some(true) if name == self.src.head => Whose::ThisPrs,
-            Some(false) if by_upstream == Whose::ThisPrs => Whose::Unknown,
-            _ => by_upstream,
+        let pushed = self.pushed(t, name).filter(|_| self.is_plain(name));
+        match pushed {
+            Some(Pushed::ToHead) if name == self.src.head => Whose::ThisPrs,
+            Some(Pushed::Elsewhere(_) | Pushed::ElsewhereByRemote) => Whose::Anothers,
+            _ => self.whose_by_upstream(t, name),
         }
     }
 
@@ -870,7 +901,7 @@ impl Wanted<'_> {
             let anothers = stands_for.as_ref().map(|_| Whose::Anothers);
             let whose = unborn.map(|_| Whose::Unknown).or(anothers);
             return Ok(Candidate {
-                undecided: whose.is_some_and(|whose| self.is_undecided(t, &name, whose)),
+                undecided: whose.is_some() && self.is_undecided(t, &name),
                 settings: name.clone(),
                 name,
                 open: unborn.is_some(),
@@ -894,7 +925,7 @@ impl Wanted<'_> {
             None => self.whose(t, settings),
         };
         Ok(Candidate {
-            undecided: self.is_undecided(t, settings, whose),
+            undecided: self.is_undecided(t, settings),
             whose: Some(whose),
             stands_for,
             name: name.to_string(),
@@ -936,26 +967,36 @@ impl Wanted<'_> {
         })
     }
 
-    /// Why `c` can't be used. `undecided` is an [`Wanted::is_undecided`] one: somebody else's,
-    /// or one an earlier checkout made.
+    /// Why `c` can't be used: its upstream, or where it is pushed when its upstream alone would
+    /// have let it through. `undecided` is an [`Wanted::is_undecided`] one: somebody else's, or
+    /// one an earlier checkout made.
     fn refusal(&self, t: &Tracking, c: &Candidate, undecided: bool) -> AppError {
         let (noun, name) = (self.noun, &c.name);
-        let what = match t.upstream(&c.settings) {
-            Some((remote, merge)) => {
-                let branch = merge_branch(merge).unwrap_or(merge.trim_start_matches("refs/"));
-                let place = if t.remote(remote).is_some() {
-                    format!("{remote}/{branch}")
-                } else {
-                    format!("{branch} at {}", redact_url_userinfo(remote))
-                };
-                if undecided {
-                    format!(
-                        "tracks {place}, so GitDesktop can't tell that it's this {noun}'s branch"
-                    )
-                } else {
-                    format!("tracks {place}, so it isn't this {noun}'s branch")
-                }
+        let by_upstream = match self.whose_by_upstream(t, &c.settings) {
+            _ if undecided => self.is_undecided_by_upstream(t, &c.settings),
+            Whose::ThisPrs => false,
+            Whose::Anothers => true,
+            Whose::Unknown => !self.is_on_origin(t),
+        };
+        let what = match (self.pushed(t, &c.settings), t.upstream(&c.settings)) {
+            (Some(Pushed::Elsewhere(push)), _) if !by_upstream => {
+                Some(format!("is pushed to {}", redact_url_userinfo(push)))
             }
+            (_, Some((remote, merge))) => {
+                let branch = merge_branch(merge).unwrap_or(merge.trim_start_matches("refs/"));
+                let shown = redact_url_userinfo(remote);
+                Some(match t.remote(remote) {
+                    Some(_) => format!("tracks {shown}/{branch}"),
+                    None => format!("tracks {branch} at {shown}"),
+                })
+            }
+            _ => None,
+        };
+        let what = match what {
+            Some(what) if undecided => {
+                format!("{what}, so GitDesktop can't tell that it's this {noun}'s branch")
+            }
+            Some(what) => format!("{what}, so it isn't this {noun}'s branch"),
             None => format!("tracks nothing that shows it is this {noun}'s branch"),
         };
         let it = if undecided { "it" } else { "yours" };
@@ -967,35 +1008,13 @@ impl Wanted<'_> {
     /// The bare head name wherever it is the PR's or safe to take, else `<owner>/<head>`.
     /// Whose head it is decides what is safe: on `origin` the name is the user's own copy
     /// unless it is another's; upstream's own PR needs it free or proven, since a
-    /// never-pushed branch of the user's would move; a fork's PR needs it proven. An open
-    /// `<owner>/<head>` the checkout may use wins over a proven bare name, and a worktree takes
-    /// a fork's bare name only for want of an owner. The `Err` is a refusal.
+    /// never-pushed branch of the user's would move; a fork's PR needs it proven. An
+    /// `<owner>/<head>` that is the PR's and may be used goes before an unproven bare name, an
+    /// open one before a proven one too, and a worktree takes a fork's bare name only for want of
+    /// an owner. The `Err` is a refusal.
     fn choose(&self, c: &Candidates, target: Target) -> Result<LocalBranch, AppError> {
         let (src, t) = (self.src, &c.tracking);
-        let on_bare = c.bare.whose;
-        let on_prefixed = c.prefixed.as_ref().and_then(|p| p.whose);
-        let proven = on_bare == Some(Whose::ThisPrs);
-        let on_origin = if src.fork {
-            self.origin_is_heads(t)
-        } else {
-            base_remote(src) == "origin"
-        };
-        let prefixed_is_undecided = c.prefixed.as_ref().is_some_and(|p| p.undecided);
-        let open = c.prefixed.as_ref().is_some_and(|p| p.open);
-        let stays = target == Target::Open
-            && open
-            && !prefixed_is_undecided
-            && ((src.fork && !on_origin) || on_prefixed == Some(Whose::ThisPrs));
-        let by_owner = target == Target::Worktree && src.fork && c.prefixed.is_some();
-        let ownerless = src.fork && !on_origin && !proven && c.prefixed.is_none();
-        let takes_bare = !stays
-            && !by_owner
-            && (proven
-                || ownerless
-                || (on_origin && on_bare != Some(Whose::Anothers))
-                || (is_upstreams_own(src)
-                    && on_bare.is_none()
-                    && on_prefixed != Some(Whose::ThisPrs)));
+        let takes_bare = self.takes_bare(c, target);
         let prefixed = c.prefixed.as_ref().filter(|_| !takes_bare);
         let taken = prefixed.unwrap_or(&c.bare);
         let name = taken.name.as_str();
@@ -1004,7 +1023,7 @@ impl Wanted<'_> {
                 "Your branch {name} is another name for {target}, so this would change {target}. Remove that name, then check out again. Nothing was checked out."
             )));
         }
-        if !takes_bare && (prefixed.is_none() || prefixed_is_undecided) {
+        if !takes_bare && prefixed.is_none_or(|prefixed| prefixed.undecided) {
             return Err(self.refusal(t, taken, prefixed.is_some()));
         }
         if taken.unborn {
@@ -1024,10 +1043,36 @@ impl Wanted<'_> {
                 && taken.whose == Some(Whose::ThisPrs)
                 && t.repeats_push_url(name),
             has_push_default: t.push_default().is_some(),
-            ownerless,
+            ownerless: self.is_ownerless(c),
             existed: taken.whose.is_some(),
             name: name.to_string(),
         })
+    }
+
+    /// Whether nothing but its name makes the bare branch a fork's, whose owner isn't known.
+    fn is_ownerless(&self, c: &Candidates) -> bool {
+        let proven = c.bare.whose == Some(Whose::ThisPrs);
+        self.src.fork && !self.is_on_origin(&c.tracking) && !proven && c.prefixed.is_none()
+    }
+
+    /// Whether [`Wanted::choose`] looks at the bare head name, and not at `<owner>/<head>`.
+    fn takes_bare(&self, c: &Candidates, target: Target) -> bool {
+        let (src, t) = (self.src, &c.tracking);
+        let on_bare = c.bare.whose;
+        let proven = on_bare == Some(Whose::ThisPrs);
+        let on_origin = self.is_on_origin(t);
+        // One set to push elsewhere is refused where it is taken, so it holds nothing back.
+        let usable = c.prefixed.as_ref().filter(|p| !p.undecided);
+        let is_prs = usable.is_some_and(|p| p.whose == Some(Whose::ThisPrs));
+        let stays = target == Target::Open
+            && usable.is_some_and(|p| p.open)
+            && ((src.fork && !on_origin) || is_prs);
+        let by_owner = target == Target::Worktree && src.fork && c.prefixed.is_some();
+        let is_free = match on_origin {
+            true => on_bare != Some(Whose::Anothers),
+            false => is_upstreams_own(src) && on_bare.is_none(),
+        };
+        !stays && !by_owner && (proven || self.is_ownerless(c) || (is_free && !is_prs))
     }
 
     /// The configured remote a GitHub fork's head branch can be tracked through: one on the
@@ -1042,10 +1087,7 @@ impl Wanted<'_> {
         }
         let url = self.head.url.as_deref()?;
         let usable = |remote: &&Remote| validate_ref_name(&remote.name).is_ok();
-        let pushes_there = |remote: &&Remote| {
-            let name = remote.name.as_str();
-            t.push_place(name) == Some(name)
-        };
+        let pushes_there = |remote: &&Remote| self.pushes_to_head(t, &remote.name);
         let found = |host_aliases| {
             let is_forks =
                 |remote: &&Remote| same_repository_url(remote.address(), url, host_aliases);
@@ -1057,17 +1099,15 @@ impl Wanted<'_> {
     }
 }
 
-/// The branch a worktree checkout takes, gh's and the app's own, for upstream's own PR read
-/// through that lens and for a fork of a known owner, or [`Wanted::choose`]'s refusal. None for
-/// every other PR, which keeps its name whatever is here.
+/// The branch a worktree checkout takes, gh's and the app's own, or [`Wanted::choose`]'s
+/// refusal. None for a fork without a known owner, whose bare name has a rule of its own.
 pub(crate) async fn worktree_branch(
     repo_path: &str,
     forge: &str,
     src: &PrCheckoutSource,
     head: &HeadRepo,
 ) -> AppResult<Option<LocalBranch>> {
-    let owner = src.owner.as_deref().filter(|_| src.fork);
-    if owner.is_none() && !is_upstreams_own(src) {
+    if src.fork && src.owner.is_none() {
         return Ok(None);
     }
     let wanted = Wanted {
@@ -1078,9 +1118,9 @@ pub(crate) async fn worktree_branch(
     };
     let read = wanted.candidates().await?;
     let mut local = wanted.choose(&read, Target::Worktree)?;
-    if owner.is_some() {
+    if src.fork {
         // The name the page finds an existing worktree by, never a stored spelling of it.
-        local.name = pr_local_branch_name(&src.head, true, owner);
+        local.name = pr_local_branch_name(&src.head, true, src.owner.as_deref());
     }
     Ok(Some(local))
 }
@@ -1111,23 +1151,19 @@ fn refuse_unusable_name(name: &str) -> AppResult<()> {
 }
 
 /// The worktree checkout's local name, it and the head refused before they are used (an
-/// owner prefix can turn either reserved), beside whether its branch has to exist: only an
-/// ownerless fork's and a judged name ([`worktree_branch`]) rest on that.
+/// owner prefix can turn either reserved), beside whether its branch existed when it was
+/// named: the name holds only while that does.
 async fn worktree_local_name(
     repo_path: &str,
     forge: &str,
     src: &PrCheckoutSource,
     head: &HeadRepo,
-) -> AppResult<(String, Option<bool>)> {
+) -> AppResult<(String, bool)> {
     refuse_unusable_name(&src.head)?;
     let (local, existed) = match worktree_branch(repo_path, forge, src, head).await? {
-        Some(judged) => (judged.name, Some(judged.existed)),
-        None => {
-            let local = pr_local_branch_name(&src.head, src.fork, src.owner.as_deref());
-            // The gate clears an ownerless fork only while its bare-named branch is absent.
-            let ownerless = src.fork && src.head == local;
-            (local, ownerless.then_some(false))
-        }
+        Some(judged) => (judged.name, judged.existed),
+        // The gate clears an ownerless fork only while its bare-named branch is absent.
+        None => (src.head.clone(), false),
     };
     refuse_unusable_name(&local)?;
     Ok((local, existed))
@@ -1728,7 +1764,7 @@ fn diverged_sync_error(diverged: Option<AppError>) -> AppError {
 }
 
 /// The sync guard's refusal when the worktree left the PR's branch before its hold.
-fn changed_during_checkout(echo_path: &str) -> AppError {
+pub(crate) fn changed_during_checkout(echo_path: &str) -> AppError {
     AppError::InvalidArgument(format!(
         "The worktree at {echo_path} changed during the checkout, so it wasn't updated — run the checkout again."
     ))
@@ -1825,22 +1861,30 @@ async fn worktree_add(
     let domain = state.worktree_admin_lock(repo_path).await;
     let _admin = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a worktree operation").await?;
     refuse_unlinked(top, top).await?;
-    match run_git(Some(repo_path), args, WORKTREE_OP_TIMEOUT).await {
-        Err(AppError::Git { stderr, .. }) if stderr.lines().any(is_git_worktree_path_exists) => {
-            // git mints `-b`'s branch before refusing the folder, so the refusal would leave
-            // a stray branch that steals tracking from the next run. Old-value guarded: a
-            // branch anything moved since is kept.
-            if let Some((local, pr_tip)) = minted {
-                if let Ok(full) = qualified_head_ref(local) {
-                    let delete = ["update-ref", "-d", full.as_str(), pr_tip];
-                    let _ = run_git_raw(Some(repo_path), &delete, DEFAULT_TIMEOUT).await;
+    let add = async {
+        match run_git(Some(repo_path), args, WORKTREE_OP_TIMEOUT).await {
+            Err(AppError::Git { stderr, .. })
+                if stderr.lines().any(is_git_worktree_path_exists) =>
+            {
+                // git mints `-b`'s branch before refusing the folder, so the refusal would leave
+                // a stray branch that steals tracking from the next run. Old-value guarded: a
+                // branch anything moved since is kept.
+                if let Some((local, pr_tip)) = minted {
+                    if let Ok(full) = qualified_head_ref(local) {
+                        let delete = ["update-ref", "-d", full.as_str(), pr_tip];
+                        let _ = run_git_raw(Some(repo_path), &delete, DEFAULT_TIMEOUT).await;
+                    }
                 }
+                Err(AppError::InvalidArgument(worktree_not_empty_message(
+                    path, &stderr,
+                )))
             }
-            Err(AppError::InvalidArgument(worktree_not_empty_message(
-                path, &stderr,
-            )))
+            other => other.map(|_| ()),
         }
-        other => other.map(|_| ()),
+    };
+    match minted {
+        Some((local, _)) => without_leftover_settings(repo_path, local, add).await,
+        None => add.await,
     }
 }
 
@@ -1906,8 +1950,9 @@ pub(crate) async fn worktree_checkout_core(
         fetch_pr_tip(state, repo_path, &top, number, forge, src, None, cred).await?;
     // Read again, since branches can change during the fetch.
     let (local, existed) = worktree_local_name(repo_path, forge, src, head).await?;
-    // Off the bare head, a worktree on that head is the user's own and must refuse.
-    let prefixed = src.fork || local != src.head;
+    // Off the bare head, in any spelling git takes for it, a worktree on that head is the user's
+    // own and must refuse.
+    let prefixed = src.fork || !eq_ignoring_case(&local, &src.head);
     let pre = checkout_pre_spawn_gate_on(
         forge,
         repo_path,
@@ -1933,7 +1978,7 @@ pub(crate) async fn worktree_checkout_core(
         )));
     };
     // A branch the user made since the name was chosen is theirs, never to be adopted.
-    let changed = |exists: bool| existed.is_some_and(|then| then != exists);
+    let changed = |exists: bool| existed != exists;
     let Some(e) = pre.entry else {
         let exists = branch_tip_sha(repo_path, &local).await?.is_some();
         if changed(exists) {
@@ -1986,7 +2031,8 @@ pub(crate) async fn worktree_checkout_core(
         git_verdict(run_git_raw_index_retry(wt, &switch, DEFAULT_TIMEOUT).await?)?;
     } else {
         let create = ["switch", "-c", local.as_str(), pr_tip.as_str()];
-        git_verdict(run_git_raw_index_retry(wt, &create, DEFAULT_TIMEOUT).await?)?;
+        let as_is = |out, _| async move { Ok(out) };
+        git_verdict(run_minting_write_held(wt, &create, &local, None, as_is).await?)?;
         refuse_unlinked(&top, &top).await?;
         track_new_branch(repo_path, &local, same_repo_upstream(src, tracked)?).await?;
     }
@@ -2086,7 +2132,7 @@ pub struct PrCheckoutPlan {
     pub current_is_named_like_it: bool,
     /// The branch the worktree checkout uses, or would refuse: an existing worktree is found by
     /// it. None for a name git or the app can't use, for want of an owner as `lands_on` is, and
-    /// where upstream's own PR has no branch to take.
+    /// where the checkout refuses the plain name, which is the user's own then.
     pub worktree_branch: Option<String>,
 }
 
@@ -2187,10 +2233,15 @@ pub async fn pr_checkout_plan(
     let read = wanted.candidates().await?;
     let usable = |name: String| refuse_unusable_name(&name).is_ok().then_some(name);
     let chosen = |target| wanted.choose(&read, target).ok().map(|local| local.name);
-    let worktree_branch = if is_upstreams_own(&src) {
-        chosen(Target::Worktree)
-    } else {
-        Some(pr_local_branch_name(&src.head, src.fork, owner))
+    // `<owner>/<head>` even where the checkout refuses it, so that a worktree on it can still be
+    // opened, but never a plain name it refuses, which is the user's own branch.
+    let refused = || {
+        let named = read.prefixed.as_ref().map(|prefixed| prefixed.name.clone());
+        named.filter(|_| !wanted.takes_bare(&read, Target::Worktree))
+    };
+    let worktree_branch = match src.fork {
+        true => prefixed.clone(),
+        false => chosen(Target::Worktree).or_else(refused),
     };
     let lands_on = chosen(Target::Open).and_then(usable);
     Ok(plan(
@@ -6235,6 +6286,111 @@ mod tests {
             );
         }
 
+        /// A branch pushed elsewhere says where, and one its upstream alone refuses says that.
+        #[tokio::test]
+        async fn a_branch_pushed_elsewhere_is_refused_before_any_write() {
+            let own = "refs/heads/feat";
+            let secret = "https://u:secret@host.invalid/o/r.git";
+            let to_mine = "is pushed to mine, so it isn't this";
+            let cant_tell = "is pushed to origin, so GitDesktop can't tell that it's this";
+            for (forge, src, name, keys, what) in [
+                (
+                    "GitLab",
+                    gl("feat", false, None),
+                    "feat",
+                    &[("remote", "origin"), ("merge", own), ("pushRemote", "mine")][..],
+                    to_mine,
+                ),
+                (
+                    "Bitbucket",
+                    gh("feat", false, true, None),
+                    "feat",
+                    &[("remote", "origin"), ("merge", own), ("pushRemote", "mine")],
+                    to_mine,
+                ),
+                (
+                    "GitLab",
+                    gl("feat", false, None),
+                    "feat",
+                    &[
+                        ("remote", "mine"),
+                        ("merge", "refs/heads/main"),
+                        ("pushRemote", "mine"),
+                    ],
+                    to_mine,
+                ),
+                (
+                    "GitHub",
+                    alices(),
+                    "alice/feat",
+                    &[
+                        ("remote", "origin"),
+                        ("merge", "refs/heads/main"),
+                        ("pushRemote", ""),
+                    ],
+                    "tracks origin/main, so GitDesktop can't tell that it's this",
+                ),
+                (
+                    "GitLab",
+                    gl("feat", false, None),
+                    "feat",
+                    &[("pushRemote", secret)],
+                    "is pushed to https://***@host.invalid/o/r.git, so it isn't this",
+                ),
+                (
+                    "GitLab",
+                    gl("feat", false, None),
+                    "feat",
+                    &[("remote", "mine"), ("merge", own), ("pushRemote", secret)],
+                    "tracks mine/feat, so it isn't this",
+                ),
+                (
+                    "GitHub",
+                    alices(),
+                    "alice/feat",
+                    &[("remote", "mine"), ("merge", own), ("pushRemote", "origin")],
+                    cant_tell,
+                ),
+                (
+                    "GitHub",
+                    alices(),
+                    "alice/feat",
+                    &[("remote", "mine"), ("merge", own), ("pushRemote", secret)],
+                    "is pushed to https://***@host.invalid/o/r.git, so GitDesktop can't tell that it's this",
+                ),
+                (
+                    "GitHub",
+                    alices(),
+                    "alice/feat",
+                    &[
+                        ("remote", "origin"),
+                        ("merge", "refs/heads/main"),
+                        ("pushRemote", "mine"),
+                    ],
+                    "tracks origin/main, so GitDesktop can't tell that it's this",
+                ),
+            ] {
+                let fx = forge_fixture("wb-pushed").await;
+                run(&fx.clone, &["remote", "add", "mine", &fx.fork]).await;
+                branch_with(&fx.clone, name, keys).await;
+                let before = (every_ref(&fx.clone).await, kept(&fx.clone, name).await);
+                let head = match src.fork {
+                    true => fork_at(&fx.fork),
+                    false => HeadRepo::default(),
+                };
+                let err = go(&fx, forge, &src, &head).await.unwrap_err();
+                let noun = request_noun(forge);
+                let rename = if src.fork { "it" } else { "yours" };
+                assert_eq!(
+                    err.to_string(),
+                    format!("invalid argument: Your branch {name} {what} {noun}'s branch. Rename {rename}, then check out again. Nothing was checked out."),
+                );
+                let after = (every_ref(&fx.clone).await, kept(&fx.clone, name).await);
+                assert_eq!(after, before, "{forge} {what}");
+                assert_eq!(on_branch(&fx.clone).await, "main", "{forge} {what}");
+            }
+        }
+
         /// A same-repository PR beside a branch that is another repository's.
         #[tokio::test]
         async fn a_same_repository_pr_passes_over_another_repositorys_branch() {
@@ -6698,9 +6854,202 @@ mod tests {
             assert_eq!(on_branch(&path).await, "feat");
         }
 
-        /// A worktree keeps its present name for every other PR, whatever `feat` tracks.
+        /// A PR of the repository itself never moves the user's `feat` of another remote, in
+        /// no shape and by no confirmed reset; without an owner to name another it is refused.
         #[tokio::test]
-        async fn a_worktree_of_any_other_pr_keeps_its_name() {
+        async fn a_worktree_of_the_repositorys_own_pr_leaves_the_users_branch() {
+            let same = |owner| gh("feat", false, true, owner);
+            for (forge, src) in [
+                ("GitHub", same(Some("base"))),
+                ("GitLab", gl("feat", false, None)),
+                ("Bitbucket", same(None)),
+            ] {
+                for (shape, force) in [
+                    (Shape::NewFolder, false),
+                    (Shape::OnAnother, false),
+                    (Shape::OpenThere, false),
+                    (Shape::OpenThere, true),
+                ] {
+                    let row = format!("{forge} {shape:?} {force}");
+                    let fx = forge_fixture("wb-wt-mine").await;
+                    run(&fx.clone, &["remote", "add", "mine", &fx.fork]).await;
+                    run(&fx.clone, &["fetch", "-q", "mine"]).await;
+                    branch_with(&fx.clone, "feat", &tracks("mine", "refs/heads/feat")).await;
+                    let path = shaped(&fx, "feat", shape).await;
+                    let theirs = async || {
+                        let mine = rev(&fx.clone, "refs/remotes/mine/feat").await;
+                        (kept(&fx.clone, "feat").await, mine)
+                    };
+                    let before = (theirs().await, heads(&fx.clone).await);
+                    let expected = before.0 .0 .0.clone();
+                    let judged = (&src, forge, &HeadRepo::default());
+                    let is_open = matches!(shape, Shape::OpenThere);
+                    if forge == "GitHub" && !is_open {
+                        wt_judged(&fx, judged, &path, None).await.unwrap();
+                        assert_eq!(theirs().await, before.0, "{row}");
+                        run(&fx.clone, &["branch", "-q", "-m", "feat", "topic"]).await;
+                        wt_judged(&fx, judged, &path, None).await.unwrap();
+                        assert_eq!(on_branch(&path).await, "base/feat", "{row}, feat gone");
+                        assert!(!exists(&fx.clone, "refs/heads/feat").await, "{row}");
+                        run(&fx.clone, &["branch", "-q", "-m", "topic", "feat"]).await;
+                    }
+                    for round in ["first", "again"] {
+                        let force = force.then_some(expected.as_str());
+                        let got = wt_judged(&fx, judged, &path, force).await;
+                        assert_eq!(theirs().await, before.0, "{row}, {round}");
+                        if forge == "GitHub" && !is_open {
+                            got.unwrap_or_else(|e| panic!("{row}, {round}: {e}"));
+                            assert_eq!(on_branch(&path).await, "base/feat", "{row}, {round}");
+                            assert_eq!(rev(&path, "HEAD").await, fx.tip, "{row}, {round}");
+                            assert_eq!(
+                                upstream_of(&fx.clone, "base/feat").await,
+                                ["origin", "refs/heads/feat", "-"],
+                                "{row}, {round}"
+                            );
+                            continue;
+                        }
+                        let err = got.unwrap_err().to_string();
+                        let want = match (forge, force.is_some()) {
+                            ("GitHub", false) => "is on your own branch feat, not the",
+                            ("GitHub", true) => "since you confirmed",
+                            _ => "Your branch feat tracks mine/feat, so it isn't this",
+                        };
+                        assert!(err.contains(want), "{row}: {err}");
+                        assert_eq!(heads(&fx.clone).await, before.1, "{row}");
+                        assert_eq!(
+                            std::path::Path::new(&path).exists(),
+                            !matches!(shape, Shape::NewFolder),
+                            "{row}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// The user's own copy of the PR's branch is updated and a new one is made as ever.
+        #[tokio::test]
+        async fn a_worktree_of_the_repositorys_own_pr_takes_its_plain_name() {
+            for shape in SHAPES {
+                for keys in [
+                    Some(&tracks("origin", "refs/heads/feat")[..]),
+                    Some(&[]),
+                    None,
+                ] {
+                    let row = format!("{shape:?} {keys:?}");
+                    if keys.is_none() && matches!(shape, Shape::OpenThere) {
+                        continue;
+                    }
+                    let fx = forge_fixture("wb-wt-same").await;
+                    if let Some(keys) = keys {
+                        branch_with(&fx.clone, "feat", keys).await;
+                    }
+                    let path = shaped(&fx, "feat", shape).await;
+                    let src = gh("feat", false, true, Some("base"));
+                    let judged = (&src, "GitHub", &HeadRepo::default());
+                    let got = wt_judged(&fx, judged, &path, None).await;
+                    got.unwrap_or_else(|e| panic!("{row}: {e}"));
+                    assert_eq!(on_branch(&path).await, "feat", "{row}");
+                    assert_eq!(rev(&path, "HEAD").await, fx.tip, "{row}");
+                    let want = match keys {
+                        Some([]) => ["-", "-", "-"],
+                        _ => ["origin", "refs/heads/feat", "-"],
+                    };
+                    assert_eq!(upstream_of(&fx.clone, "feat").await, want, "{row}");
+                    assert!(!exists(&fx.clone, "refs/heads/base/feat").await, "{row}");
+                }
+            }
+        }
+
+        /// A branch a worktree checkout makes takes nothing from a deleted one of its name, so the
+        /// next press updates it; where git makes none, the old settings are back. A branch beside
+        /// it whose folder has another case changes nothing.
+        #[tokio::test]
+        async fn a_worktrees_new_branch_starts_without_an_old_ones_settings() {
+            let same = gh("feat", false, true, Some("base"));
+            let nested = gh("feature/bar", false, true, Some("base"));
+            for (src, local, push, beside) in [
+                (&same, "feat", "mine", None),
+                (&alices(), "alice/feat", "origin", None),
+                (&alices(), "alice/feat", "origin", Some("Alice/x")),
+                (&nested, "feature/bar", "mine", Some("Feature/x")),
+            ] {
+                for shape in [Shape::NewFolder, Shape::OnAnother] {
+                    let row = format!("{local} {shape:?} beside {beside:?}");
+                    let fx = forge_fixture("wb-wt-left").await;
+                    let on_forge = qualified_head_ref(&src.head).unwrap();
+                    run(&fx.forge, &["update-ref", &on_forge, &fx.tip]).await;
+                    if let Some(beside) = beside {
+                        branch_with(&fx.clone, beside, &[]).await;
+                    }
+                    run(&fx.clone, &["remote", "add", "mine", &fx.fork]).await;
+                    let path = shaped(&fx, "", shape).await;
+                    let key = |name: &str| format!("branch.{local}.{name}");
+                    set(&fx.clone, &key("pushRemote"), push).await;
+                    set(&fx.clone, &key("rebase"), "true").await;
+                    let own = async || {
+                        let listed = run(&fx.clone, &["config", "--local", "--list"]).await;
+                        let start = format!("branch.{local}.");
+                        let own = listed.lines().filter(|line| line.starts_with(&start));
+                        let mut own: Vec<_> = own.map(str::to_string).collect();
+                        own.sort_unstable();
+                        own
+                    };
+                    let left = own().await;
+                    assert_eq!(left.len(), 2, "{row}: {left:?}");
+                    let head = fork_at(&fx.fork);
+                    let judged = (src, "GitHub", &head);
+
+                    // git refuses a full folder and an edit the switch would lose.
+                    let is_new = matches!(shape, Shape::NewFolder);
+                    std::fs::create_dir_all(&path).unwrap();
+                    let edited = std::path::Path::new(&path).join("a.txt");
+                    std::fs::write(&edited, "local edit\n").unwrap();
+                    let refused = wt_judged(&fx, judged, &path, None).await.unwrap_err();
+                    let named = qualified_head_ref(local).unwrap();
+                    assert!(!exists(&fx.clone, &named).await, "{row}: {refused}");
+                    assert_eq!(own().await, left, "{row}: {refused}");
+                    match is_new {
+                        true => std::fs::remove_dir_all(&path).unwrap(),
+                        false => std::fs::write(&edited, "base\n").unwrap(),
+                    }
+
+                    for round in ["first", "again"] {
+                        let got = wt_judged(&fx, judged, &path, None).await;
+                        got.unwrap_or_else(|e| panic!("{row}, {round}: {e}"));
+                        assert_eq!(on_branch(&path).await, local, "{row}, {round}");
+                        assert_eq!(rev(&path, "HEAD").await, fx.tip, "{row}, {round}");
+                        let want = match src.fork {
+                            true => vec![],
+                            false => {
+                                let merge = format!("merge={on_forge}");
+                                vec![key(&merge), key("remote=origin")]
+                            }
+                        };
+                        assert_eq!(own().await, want, "{row}, {round}");
+                    }
+                }
+            }
+        }
+
+        /// On a disk that folds letter case the plain name's stored spelling is still the plain
+        /// name: a worktree open on the other spelling isn't the user's own.
+        #[tokio::test]
+        async fn a_worktree_on_another_spelling_of_the_plain_name_is_the_prs() {
+            let fx = forge_fixture("wb-wt-spelled").await;
+            branch_with(&fx.clone, "Feat", &[]).await;
+            if !crate::git::branches::tests::is_aliased(&fx.clone, "feat").await {
+                return;
+            }
+            let path = shaped(&fx, "feat", Shape::OpenThere).await;
+            let src = gh("feat", false, true, Some("base"));
+            wt(&fx, "GitHub", &src, &path, None).await.unwrap();
+            assert_eq!(rev(&path, "HEAD").await, fx.tip);
+            assert!(eq_ignoring_case(&on_branch(&path).await, "feat"));
+        }
+
+        /// A fork's PR keeps its owner's name in a worktree, whatever `feat` tracks.
+        #[tokio::test]
+        async fn a_worktree_of_a_forks_pr_keeps_its_name() {
             let fx = forge_fixture("wb-wt-fork").await;
             branch_with(&fx.clone, "feat", &tracks("origin", "refs/pull/7/head")).await;
             let path = beside(&fx, "wt");
@@ -6746,17 +7095,22 @@ mod tests {
             path
         }
 
-        /// Into a worktree too, `<owner>/<head>` that somebody published or that is another
-        /// name for a branch is refused before any write, a forced reset included.
+        /// Into a worktree too, `<owner>/<head>` that somebody published, that the user pushes
+        /// elsewhere or that is another name for a branch is refused before any write, a forced
+        /// reset included.
         #[tokio::test]
         async fn a_worktree_never_takes_an_owners_branch_that_isnt_known_to_be_theirs() {
             let published = "tracks origin/alice/feat, so GitDesktop can't tell that it's this";
             let symbolic = "is another name for mine, so this would change mine";
-            for (a, is_symbolic) in [
-                (Arm::Gh, false),
-                (Arm::Gl, false),
-                (Arm::Bbf, false),
-                (Arm::Gh, true),
+            let pushed = "is pushed to origin, so GitDesktop can't tell that it's this";
+            for (a, what) in [
+                (Arm::Gh, published),
+                (Arm::Gl, published),
+                (Arm::Bbf, published),
+                (Arm::Gh, symbolic),
+                (Arm::Gh, pushed),
+                (Arm::Gl, pushed),
+                (Arm::Bbf, pushed),
             ] {
                 let fx = forge_fixture("wb-wt-theirs").await;
                 let (src, forge, head) = match a {
@@ -6768,10 +7122,12 @@ mod tests {
                     ),
                     _ => (arm(&fx, a).0, "Bitbucket", HeadRepo::default()),
                 };
-                if is_symbolic {
+                if what == symbolic {
                     run(&fx.clone, &["branch", "--no-track", "mine", "main"]).await;
                     let to = ["symbolic-ref", "refs/heads/alice/feat", "refs/heads/mine"];
                     run(&fx.clone, &to).await;
+                } else if what == pushed {
+                    branch_with(&fx.clone, "alice/feat", &[("pushRemote", "origin")]).await;
                 } else {
                     let keys = tracks("origin", "refs/heads/alice/feat");
                     branch_with(&fx.clone, "alice/feat", &keys).await;
@@ -6785,12 +7141,11 @@ mod tests {
                 let main = rev(&fx.clone, "main").await;
                 let judged = (&src, forge, &head);
                 for (shape, path) in &paths {
-                    let row = format!("{a:?} {is_symbolic} {shape:?}");
+                    let row = format!("{a:?} {what} {shape:?}");
                     let expected = [None, matches!(shape, Shape::OpenThere).then_some(&*main)];
                     for expected in &expected[..1 + usize::from(expected[1].is_some())] {
                         let err = wt_judged(&fx, judged, path, *expected).await.unwrap_err();
                         let err = err.to_string();
-                        let what = if is_symbolic { symbolic } else { published };
                         let lead = format!("invalid argument: Your branch alice/feat {what}");
                         assert!(err.starts_with(&lead), "{row}: {err}");
                         assert!(err.ends_with("Nothing was checked out."), "{row}: {err}");
@@ -7615,6 +7970,318 @@ mod tests {
                     ..GITHUB
                 },
                 State {
+                    row: "same repository, tracked, that the user pushes elsewhere",
+                    fork: None,
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat")],
+                    then: &["remote add mine ssh://git@github.com/me/repo.git", "config branch.feat.pushRemote mine"],
+                    lands: Some("base/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, tracked, with that remote for its pushes",
+                    fork: None,
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat pushRemote=origin")],
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, tracked, with origin's own address for its pushes",
+                    fork: None,
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat pushRemote=ssh://git@github.com/base/repo.git")],
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, that the user only pushes elsewhere",
+                    fork: None,
+                    branches: &[("feat", "")],
+                    then: &["remote add mine ssh://git@github.com/me/repo.git", "config branch.feat.pushRemote mine"],
+                    lands: Some("base/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, beside another remote's",
+                    fork: None,
+                    branches: &[("feat", "remote=mine merge=refs/heads/feat")],
+                    then: &["remote add mine ssh://git@github.com/me/repo.git"],
+                    lands: Some("base/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, beside another remote's and a base/feat pushed there",
+                    fork: None,
+                    branches: &[
+                        ("feat", "remote=mine merge=refs/heads/feat"),
+                        ("base/feat", "remote=origin merge=refs/heads/feat pushRemote=mine"),
+                    ],
+                    then: &["remote add mine ssh://git@github.com/me/repo.git"],
+                    lands: None,
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, never pushed",
+                    fork: None,
+                    branches: &[("feat", "")],
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, tracked, under a push default elsewhere",
+                    fork: None,
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat")],
+                    then: &["remote add mine ssh://git@github.com/me/repo.git", "config remote.pushDefault mine"],
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, nothing here, no pushes to origin",
+                    fork: None,
+                    then: &["remote set-url --push origin DISABLED"],
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, tracked, whose origin pushes elsewhere",
+                    fork: None,
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat")],
+                    then: &["remote set-url --push origin ssh://git@github.com/me/repo.git"],
+                    ..GITHUB
+                },
+                State {
+                    row: "own fork, tracked, that the user pushes to upstream",
+                    fork: Some("me"),
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat pushRemote=upstream")],
+                    lands: Some("me/feat"),
+                    ..UPSTREAM
+                },
+                State {
+                    row: "own fork, tracked, with that remote for its pushes",
+                    fork: Some("me"),
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat pushRemote=origin")],
+                    ..UPSTREAM
+                },
+                State {
+                    row: "own fork, tracked, with origin's own address for its pushes",
+                    fork: Some("me"),
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat pushRemote=ssh://git@github.com/me/repo.git")],
+                    ..UPSTREAM
+                },
+                State {
+                    row: "own fork, that the user only pushes to upstream",
+                    fork: Some("me"),
+                    branches: &[("feat", "pushRemote=upstream")],
+                    lands: Some("me/feat"),
+                    ..UPSTREAM
+                },
+                State {
+                    row: "own fork, nothing here, no pushes to origin",
+                    fork: Some("me"),
+                    then: &["remote set-url --push origin DISABLED"],
+                    ..UPSTREAM
+                },
+                State {
+                    row: "own fork, tracked, no pushes to origin",
+                    fork: Some("me"),
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat")],
+                    then: &["remote set-url --push origin DISABLED"],
+                    ..UPSTREAM
+                },
+                State {
+                    row: "alice's, tracking the fork, that the user pushes to origin",
+                    branches: &[("alice/feat", OLD_URL)],
+                    then: &["config branch.alice/feat.pushRemote origin"],
+                    lands: None,
+                    ..GITHUB
+                },
+                State {
+                    row: "me/feat that the user pushes to upstream",
+                    fork: Some("me"),
+                    branches: &[("me/feat", "remote=origin merge=refs/heads/feat pushRemote=upstream")],
+                    only_here: true,
+                    ..UPSTREAM
+                },
+                State {
+                    row: "me/feat that the user pushes to upstream, beside upstream's feat",
+                    fork: Some("me"),
+                    branches: &[("feat", "remote=upstream merge=refs/heads/feat"), ("me/feat", "remote=origin merge=refs/heads/feat pushRemote=upstream")],
+                    lands: None,
+                    ..UPSTREAM
+                },
+                State {
+                    row: "upstream's own base/feat that the user pushes to origin",
+                    branches: &[("base/feat", "remote=upstream merge=refs/heads/feat pushRemote=origin")],
+                    ..UPSTREAM
+                },
+                State {
+                    row: "alice's at the fork's old address, with it for its pushes",
+                    branches: &[("alice/feat", "remote=ssh://git@github.com/alice/before.git merge=refs/heads/feat pushRemote=ssh://git@github.com/alice/before.git")],
+                    lands: Some("alice/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "alice's by this PR's ref, with that remote for its pushes",
+                    branches: &[("alice/feat", "remote=origin merge=refs/pull/7/head pushRemote=origin")],
+                    lands: Some("alice/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "a leftover push remote of alice/feat",
+                    then: &["config branch.alice/feat.pushRemote origin"],
+                    lands: Some("alice/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "pushed to a remote that fetches by an ssh alias and pushes to another forge",
+                    branches: &[("feat", "remote=origin merge=refs/heads/main")],
+                    then: &["remote add lab git@work:alice/repo", "remote set-url --push lab https://gitlab.com/alice/repo", "config branch.feat.pushRemote lab"],
+                    lands: Some("alice/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "tracked through a remote that pushes to another forge",
+                    branches: &[("feat", "remote=lab merge=refs/heads/feat")],
+                    then: &["remote add lab git@work:alice/repo", "remote set-url --push lab https://gitlab.com/alice/repo"],
+                    lands: Some("alice/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "from the main of a remote that pushes to another forge",
+                    branches: &[("feat", "remote=lab merge=refs/heads/main")],
+                    then: &["remote add lab ssh://git@github.com/carol/repo.git", "remote set-url --push lab https://gitlab.com/alice/repo"],
+                    lands: Some("alice/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "GitLab, tracked, that the user pushes elsewhere",
+                    host: "gitlab.com",
+                    fork: None,
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat")],
+                    then: &["remote add mine ssh://git@gitlab.com/me/repo.git", "config branch.feat.pushRemote mine"],
+                    lands: None,
+                    ..GITHUB
+                },
+                State {
+                    row: "Bitbucket, tracked, that the user pushes elsewhere",
+                    host: "bitbucket.org",
+                    fork: None,
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat")],
+                    then: &["remote add mine ssh://git@bitbucket.org/me/repo.git", "config branch.feat.pushRemote mine"],
+                    lands: None,
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, from another remote's main, with it for its pushes",
+                    fork: None,
+                    branches: &[("feat", "remote=mine merge=refs/heads/main pushRemote=mine")],
+                    then: &["remote add mine ssh://git@github.com/me/repo.git"],
+                    lands: Some("base/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, with another remote alone for its pushes too",
+                    fork: None,
+                    branches: &[("feat", "remote=mine pushRemote=mine")],
+                    then: &["remote add mine ssh://git@github.com/me/repo.git"],
+                    lands: Some("base/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "GitLab, from another remote's main, with it for its pushes",
+                    host: "gitlab.com",
+                    fork: None,
+                    branches: &[("feat", "remote=mine merge=refs/heads/main pushRemote=mine")],
+                    then: &["remote add mine ssh://git@gitlab.com/me/repo.git"],
+                    lands: None,
+                    ..GITHUB
+                },
+                State {
+                    row: "own fork, from upstream's main, with it for its pushes",
+                    fork: Some("me"),
+                    branches: &[("feat", "remote=upstream merge=refs/heads/main pushRemote=upstream")],
+                    lands: Some("me/feat"),
+                    ..UPSTREAM
+                },
+                State {
+                    row: "own fork, from upstream's main",
+                    fork: Some("me"),
+                    branches: &[("feat", "remote=upstream merge=refs/heads/main")],
+                    ..UPSTREAM
+                },
+                State {
+                    row: "own fork, from upstream's main, under a push default to origin",
+                    fork: Some("me"),
+                    branches: &[("feat", "remote=upstream merge=refs/heads/main")],
+                    then: &["config remote.pushDefault origin"],
+                    ..UPSTREAM
+                },
+                State {
+                    row: "own fork, by its PR ref, with that remote for its pushes",
+                    fork: Some("me"),
+                    branches: &[("feat", "remote=upstream merge=refs/pull/7/head pushRemote=upstream")],
+                    ..UPSTREAM
+                },
+                State {
+                    row: "same repository, with origin for its pushes, which it forbids",
+                    fork: None,
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat pushRemote=origin")],
+                    then: &["remote set-url --push origin DISABLED"],
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, tracked, with an empty push remote",
+                    fork: None,
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat pushRemote=")],
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, tracked, with this repository for its pushes",
+                    fork: None,
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat pushRemote=.")],
+                    ..GITHUB
+                },
+                State {
+                    row: "alice's, tracking the fork, with an empty push remote",
+                    branches: &[("alice/feat", "remote=ALICE merge=refs/heads/feat pushRemote=")],
+                    lands: Some("alice/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, a base/feat of an earlier checkout",
+                    fork: None,
+                    branches: &[("base/feat", "remote=origin merge=refs/heads/feat")],
+                    lands: Some("base/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, a base/feat of an earlier checkout, beside an unpushed feat",
+                    fork: None,
+                    branches: &[("feat", ""), ("base/feat", "remote=origin merge=refs/heads/feat")],
+                    lands: Some("base/feat"),
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, a base/feat of an earlier checkout, beside a proven feat",
+                    fork: None,
+                    branches: &[("feat", "remote=origin merge=refs/heads/feat"), ("base/feat", "remote=origin merge=refs/heads/feat")],
+                    ..GITHUB
+                },
+                State {
+                    row: "same repository, a base/feat pushed elsewhere",
+                    fork: None,
+                    branches: &[("base/feat", "remote=origin merge=refs/heads/feat pushRemote=mine")],
+                    then: &["remote add mine ssh://git@github.com/me/repo.git"],
+                    ..GITHUB
+                },
+                State {
+                    row: "own fork, a me/feat of an earlier checkout",
+                    fork: Some("me"),
+                    branches: &[("me/feat", "remote=origin merge=refs/heads/feat")],
+                    lands: Some("me/feat"),
+                    ..UPSTREAM
+                },
+                State {
+                    row: "own fork, a me/feat of an earlier checkout, beside an unpushed feat",
+                    fork: Some("me"),
+                    branches: &[("feat", ""), ("me/feat", "remote=origin merge=refs/heads/feat")],
+                    lands: Some("me/feat"),
+                    ..UPSTREAM
+                },
+                State {
                     row: "Bitbucket, a fork beside its own URL's branch",
                     host: "bitbucket.org",
                     branches: &[("feat", OLD_URL)],
@@ -7629,9 +8296,8 @@ mod tests {
         /// the fork the way it does outside of tests: in the page's fields, and from
         /// [`fork_repo`]. A worktree checkout refuses `<owner>/<head>` wherever this one does,
         /// and the plan names it all the same.
-        #[tokio::test]
-        async fn the_plan_names_the_branch_the_checkout_lands_on() {
-            'states: for s in states() {
+        async fn the_plan_names_the_branch_the_checkout_lands_on(part: usize) {
+            'states: for s in part_of(part) {
                 let row = s.row;
                 let fx = forge_fixture("wb-plan").await;
                 hosted(&fx, s.host, s.lens).await;
@@ -7711,11 +8377,15 @@ mod tests {
                 assert_eq!(before.checked_out, s.lands == Some(open.as_str()), "{row}");
                 assert_eq!(before.current.as_deref(), Some(open.as_str()), "{row}");
                 let by_owner = s.fork.map(|owner| format!("{owner}/{}", s.head));
-                if by_owner.is_some() {
-                    assert_eq!(before.worktree_branch, by_owner, "{row}");
-                }
+                // One of the base repository's own names `base/feat` where that is what the
+                // checkout refuses, and never the user's `feat`.
+                let is_kept = s.branches.iter().any(|(name, _)| *name == "base/feat");
+                let refused = is_kept.then(|| "base/feat".to_string());
+                let named = s.lands.map(str::to_string).or(refused);
+                let named = by_owner.clone().or(named);
+                assert_eq!(before.worktree_branch, named, "{row}");
                 match worktree_branch(&fx.clone, forge, &src, &head).await {
-                    Ok(None) => assert!(by_owner.is_none() && s.lens.is_none(), "{row}"),
+                    Ok(None) => panic!("{row}: not judged"),
                     Ok(Some(judged)) => {
                         assert!(s.lands.is_some() && !s.only_here, "{row}");
                         let want = by_owner.as_deref().or(s.lands);
@@ -7763,7 +8433,59 @@ mod tests {
                 assert_eq!(after.lands_on.as_deref(), Some(lands), "{row}");
                 assert!(after.checked_out, "{row}");
                 assert!(after.current_is_named_like_it, "{row}");
+                // A second press, from there and from where the user was, finds the same branch
+                // by what the first one left.
+                let refs = every_ref(&fx.clone).await;
+                for from in [lands, open.as_str()] {
+                    run(&fx.clone, &["switch", "-q", from]).await;
+                    let got = go(&fx, forge, &src, &head).await;
+                    landed(&fx, got, lands, &format!("{row}, again from {from}")).await;
+                    assert_eq!(every_ref(&fx.clone).await, refs, "{row}, from {from}");
+                }
+                let judged = worktree_branch(&fx.clone, forge, &src, &head).await;
+                assert_eq!(judged.is_err(), s.only_here, "{row}: {judged:?}");
             }
+        }
+
+        /// One test for each part of [`states`], since they take minutes one after another.
+        macro_rules! parts {
+            ($($name:ident: $part:literal),* $(,)?) => {
+                const PARTS: &[usize] = &[$($part),*];
+                $(
+                    #[tokio::test]
+                    async fn $name() {
+                        the_plan_names_the_branch_the_checkout_lands_on($part).await;
+                    }
+                )*
+            };
+        }
+        parts! {
+            the_plan_names_the_branch_the_checkout_lands_on_0: 0,
+            the_plan_names_the_branch_the_checkout_lands_on_1: 1,
+            the_plan_names_the_branch_the_checkout_lands_on_2: 2,
+            the_plan_names_the_branch_the_checkout_lands_on_3: 3,
+            the_plan_names_the_branch_the_checkout_lands_on_4: 4,
+            the_plan_names_the_branch_the_checkout_lands_on_5: 5,
+            the_plan_names_the_branch_the_checkout_lands_on_6: 6,
+            the_plan_names_the_branch_the_checkout_lands_on_7: 7,
+        }
+
+        fn part_of(part: usize) -> impl Iterator<Item = State> {
+            states().into_iter().skip(part).step_by(PARTS.len())
+        }
+
+        /// The parts that have a test hold every state once, and no two states share a name.
+        #[test]
+        fn every_state_is_in_one_part() {
+            let mut all: Vec<_> = states().iter().map(|s| s.row).collect();
+            let parts = PARTS.iter().flat_map(|part| part_of(*part));
+            let mut run: Vec<_> = parts.map(|s| s.row).collect();
+            all.sort_unstable();
+            run.sort_unstable();
+            assert_eq!(run, all);
+            let count = all.len();
+            all.dedup();
+            assert_eq!(all.len(), count, "two states of one name");
         }
 
         fn base_of(lens: Option<&str>) -> &'static str {
@@ -8001,21 +8723,40 @@ mod tests {
             assert_eq!(heads(&fx.clone).await.lines().count(), 2);
         }
 
-        /// An ssh login is no secret, and any other login can be one.
-        #[test]
-        fn an_address_with_a_password_goes_into_no_command() {
-            for (address, secret) in [
-                ("https://github.com/alice/repo", false),
-                ("https://github.com/alice/repo@v1", false),
-                ("https://github.com?x=a@b", false),
-                ("git@github.com:alice/repo", false),
-                ("ssh://git@github.com/alice/repo", false),
-                ("C:/repos/a@b", false),
-                ("https://token@github.com/alice/repo", true),
-                ("http://u:p@h.invalid/r", true),
-                ("ssh://git:p@h.invalid/r", true),
-            ] {
-                assert_eq!(may_hold_secret(address), secret, "{address}");
+        /// Git is asked what it makes of an address with a login, and no command line and no
+        /// error shows it.
+        #[tokio::test]
+        async fn an_address_with_a_password_goes_into_no_command() {
+            let fx = forge_fixture("wb-secret").await;
+            let address = "https://u:secret@h.invalid/alice/repo";
+            let keys = [("remote", address), ("pushRemote", address)];
+            branch_with(&fx.clone, "feat", &keys).await;
+            set(&fx.clone, "remote.pushDefault", "https://token@h.invalid/r").await;
+            for broken in [false, true] {
+                if broken {
+                    // The config still lists, and `git remote -v` fails.
+                    set(&fx.clone, "remote.origin.prune", "maybe").await;
+                }
+                let ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let into = ran.clone();
+                let log = std::sync::Arc::new(move |args: &[&str]| {
+                    into.lock().unwrap().push(args.join(" "));
+                });
+                let read = Tracking::read(&fx.clone, &["feat"]);
+                let got = crate::git::runner::GIT_SPAWN_LOG.scope(log, read).await;
+                let ran = ran.lock().unwrap().join("\n");
+                assert!(ran.contains(" remote -v"), "premise: git was asked");
+                for secret in ["secret", "token"] {
+                    assert!(!ran.contains(secret), "a command line shows a login");
+                }
+                match got {
+                    Ok(t) => assert!(!broken && t.addresses.len() == 2, "{broken}"),
+                    Err(e) => {
+                        let error = e.to_string();
+                        assert!(broken && error.contains("remote.origin.prune"), "{broken}");
+                        assert!(!error.contains("secret") && !error.contains("token@"));
+                    }
+                }
             }
         }
 
@@ -8149,7 +8890,7 @@ mod tests {
         /// says nothing of upstream's own PR.
         #[tokio::test]
         async fn where_a_branch_is_pushed_is_its_push_address() {
-            let (own, unknown) = (Whose::ThisPrs, Whose::Unknown);
+            let (own, other, unknown) = (Whose::ThisPrs, Whose::Anothers, Whose::Unknown);
             let up = || upstream_pr(false, Some("base"));
             let mine = || upstream_pr(true, Some("me"));
             // (row, the PR, its fork's repository, config, verdict); FORK and FORGE are paths.
@@ -8183,7 +8924,7 @@ mod tests {
                         ("branch.feat.pushRemote", "upstream"),
                         ("remote.upstream.pushurl", "FORK"),
                     ],
-                    unknown,
+                    other,
                 ),
                 (
                     "origin pushes to upstream",
@@ -8334,7 +9075,7 @@ mod tests {
                     Some(to_fork),
                     Whose::ThisPrs,
                 ),
-                ("no rewrite", alices(), &pushes, None, Whose::Unknown),
+                ("no rewrite", alices(), &pushes, None, Whose::Anothers),
                 (
                     "upstream's own, over ssh",
                     up(),
@@ -8378,8 +9119,10 @@ mod tests {
             const ALICE: &str = "https://github.com/alice/repo";
             const TO_BASE: &str = "https://github.com/base/repo";
             const WITH_PASSWORD: &str = "https://u:secret@github.com/alice/repo";
+            const UNLISTED: &str = "https://github.com/alice/repo\t";
             let from_alice = [("remote", ALICE), ("merge", "refs/heads/feat")];
             let from_main = [("remote", ALICE), ("merge", "refs/heads/main")];
+            let secret = [("remote", WITH_PASSWORD), ("merge", "refs/heads/feat")];
             let to = |place: &str, what: &str| (format!("url.{place}.{what}"), ALICE.to_string());
             let (own, other, unknown) = (Whose::ThisPrs, Whose::Anothers, Whose::Unknown);
             for (row, keys, rewrites, want) in [
@@ -8400,16 +9143,32 @@ mod tests {
                     "pushed to the base repository",
                     &from_alice,
                     vec![to(TO_BASE, "pushInsteadOf")],
-                    unknown,
+                    other,
                 ),
+                ("with a password", &secret, vec![], own),
                 (
-                    "with a password, as written",
-                    &[("remote", WITH_PASSWORD), ("merge", "refs/heads/feat")],
+                    "with a password, another repository's",
+                    &secret,
                     vec![(
                         format!("url.{TO_BASE}.insteadOf"),
                         WITH_PASSWORD.to_string(),
                     )],
-                    own,
+                    other,
+                ),
+                (
+                    "with a password, pushed to the base repository",
+                    &secret,
+                    vec![(
+                        format!("url.{TO_BASE}.pushInsteadOf"),
+                        "https://".to_string(),
+                    )],
+                    other,
+                ),
+                (
+                    "with a control character",
+                    &[("remote", UNLISTED), ("merge", "refs/heads/feat")],
+                    vec![],
+                    other,
                 ),
                 ("from the fork's main", &from_main, vec![], unknown),
                 (
@@ -8442,9 +9201,11 @@ mod tests {
                 assert_eq!(wanted.whose(&t, "feat"), want, "{row}");
                 let names: Vec<_> = t.remotes.iter().map(|r| r.name.as_str()).collect();
                 assert_eq!(names, ["gitdesktop-address-0", "origin"], "{row}");
-                assert_eq!(t.url_of("gitdesktop-address-0"), theirs, "{row}");
+                assert_eq!(t.url_of("gitdesktop-address-0"), Some(theirs), "{row}");
                 assert!(t.remote(ALICE).is_none() && wanted.head_remote(&t).is_none());
-                let listed = usize::from(!row.contains("password"));
+                let as_git_reads = t.url_of(UNLISTED);
+                assert!(as_git_reads.is_none(), "{row}: {as_git_reads:?}");
+                let listed = usize::from(!row.contains("control"));
                 assert_eq!(t.addresses.len(), listed, "{row}");
             }
         }
@@ -8460,6 +9221,7 @@ mod tests {
             let gitlab = ("e-gitlab", "git@gitlab.com:alice/repo.git");
             let elsewhere = ("a-elsewhere", "https://github.com/alice/repo.git");
             let mixed = ("a-mixed", "https://github.com/alice/repo.git");
+            let lab = ("a-lab", "git@work.invalid:alice/repo.git");
             for (remotes, want) in [
                 (&[mirror, own, again][..], Some("c-own")),
                 (&[mirror, work], Some("a-mirror")),
@@ -8473,6 +9235,10 @@ mod tests {
                 (&[elsewhere], Some("a-elsewhere")),
                 (&[elsewhere, mixed], Some("a-elsewhere")),
                 (&[elsewhere, work], Some("a-elsewhere")),
+                // What it fetches from can be the fork's host by another name, but not what it
+                // pushes to.
+                (&[lab, work], Some("b-work")),
+                (&[lab], Some("a-lab")),
             ] {
                 let fx = forge_fixture("wb-head-remote").await;
                 for (name, url) in remotes {
@@ -8480,6 +9246,7 @@ mod tests {
                     let pushes: &[&str] = match *name {
                         "a-elsewhere" => &["DISABLED"],
                         "a-mixed" => &[url, "https://github.com/base/repo"],
+                        "a-lab" => &["https://gitlab.com/alice/repo"],
                         _ => &[],
                     };
                     for push in pushes {
@@ -8702,8 +9469,7 @@ mod tests {
                                 tracking_of(&[(one, first.0, first.1), (two, second.0, second.1)]);
                             let got = t.spelling(asked, listed, None, |n| wanted.speaks(&t, n));
                             let row = format!("{one} {a}, {two} {b}");
-                            let undecided =
-                                |name: &&str| wanted.is_undecided(&t, name, wanted.whose(&t, name));
+                            let undecided = |name: &&str| wanted.is_undecided(&t, name);
                             let is = |whose| [one, two].map(|name| wanted.whose(&t, name) == whose);
                             let any_undecided = [one, two].iter().any(undecided);
                             assert_eq!(undecided(&got), any_undecided, "{row}");
@@ -8732,10 +9498,11 @@ mod tests {
                 config.push((format!("branch.{name}.remote"), remote.to_string()));
                 config.push((format!("branch.{name}.merge"), merge.to_string()));
             }
+            let named = branches.iter().filter(|(_, remote, _)| *remote != "origin");
             Tracking {
                 config,
                 remotes: vec![at("origin", "https://github.com/base/repo")],
-                addresses: vec![],
+                addresses: named.map(|(_, remote, _)| at(remote, remote)).collect(),
             }
         }
 
@@ -9524,7 +10291,7 @@ mod tests {
                     &named,
                     "feat",
                     "pushremote=origin default=fork",
-                    unknown,
+                    other,
                 ),
                 (
                     &fork,
@@ -9533,12 +10300,35 @@ mod tests {
                     "remote=origin merge=refs/heads/main pushremote=fork",
                     unknown,
                 ),
+                // git asks no push default for a branch with a push remote of its own, one that
+                // is nowhere included.
+                (
+                    &fork,
+                    &named,
+                    "feat",
+                    "remote=origin merge=refs/heads/main pushremote= default=fork",
+                    unknown,
+                ),
+                (
+                    &fork,
+                    &named,
+                    "feat",
+                    "remote=origin merge=refs/heads/main pushremote=. default=fork",
+                    unknown,
+                ),
+                (
+                    &fork,
+                    &named,
+                    "feat",
+                    "remote=origin merge=refs/heads/main pushremote=origin default=fork",
+                    other,
+                ),
                 (
                     &fork,
                     &ghost,
                     "feat",
                     "remote=origin merge=refs/heads/main pushremote=fork",
-                    unknown,
+                    other,
                 ),
                 // Pushed elsewhere by its own setting, whatever it tracks. gh writes the remote of
                 // the PR's own ref as `pushRemote` too, which says nothing.
@@ -9547,7 +10337,7 @@ mod tests {
                     &named,
                     "feat",
                     "remote=fork merge=refs/heads/feat pushremote=origin",
-                    unknown,
+                    other,
                 ),
                 (
                     &fork,
@@ -9596,7 +10386,7 @@ mod tests {
                     &named,
                     "feat",
                     "remote=origin merge=refs/pull/7/head pushremote=mirror",
-                    unknown,
+                    other,
                 ),
                 // No upstream.
                 (&fork, &named, "feat", "", unknown),
@@ -9756,14 +10546,9 @@ mod tests {
                     unknown,
                 ),
             ];
-            let mut t = Tracking {
-                config: vec![],
-                remotes: read_remotes(repo, "unused", &[]).await.unwrap().0,
-                addresses: vec![],
-            };
             let mut wrong = Vec::new();
             for (src, head, name, keys, want) in rows {
-                t.config = keys
+                let config = keys
                     .split_whitespace()
                     .map(|pair| pair.split_once('=').unwrap())
                     .map(|(key, value)| match key {
@@ -9771,6 +10556,7 @@ mod tests {
                         _ => (format!("branch.{name}.{key}"), value.to_string()),
                     })
                     .collect();
+                let t = Tracking::of(repo, config, &[name]).await.unwrap();
                 let wanted = Wanted {
                     repo_path: repo,
                     noun: "pull request",
@@ -9978,29 +10764,39 @@ sp\tC:/a b/c (push) x.git (push)
             }
         }
 
-        /// A remote's pushes name a place only where all of them go to one repository.
+        /// A remote pushes to the head only where every push address is the head's repository by
+        /// itself and all of them are one place, whatever the remote fetches from.
         #[test]
         fn a_push_of_several_addresses_names_one_repository_or_nothing() {
             let base = "https://github.com/base/r";
             let alice = "https://github.com/alice/r";
             let work = "git@work:base/r";
             let gitlab = "https://gitlab.com/base/r";
-            for (fetch, pushes, want) in [
-                (base, &[][..], Some("fork")),
-                (base, &[base], Some("fork")),
-                (base, &["git@github.com:base/r.git", base], Some("fork")),
-                (base, &[alice], Some(alice)),
-                (base, &[alice, "git@github.com:alice/r.git"], Some(alice)),
-                (base, &[alice, base], None),
-                (base, &[base, alice], None),
-                (base, &[alice, "https://github.com/carol/r"], None),
+            for (fetch, pushes, head, want) in [
+                (base, &[base][..], base, true),
+                (base, &[base], alice, false),
+                (base, &["git@github.com:base/r.git", base], base, true),
+                (base, &[alice], alice, true),
+                (base, &[alice], base, false),
+                (base, &[alice, "git@github.com:alice/r.git"], alice, true),
+                (base, &[alice, base], base, false),
+                (base, &[alice, base], alice, false),
+                (base, &[base, alice], base, false),
+                (base, &[alice, "https://github.com/carol/r"], alice, false),
+                // What it fetches from can be either forge, but what it pushes to is one.
+                (work, &[gitlab], base, false),
+                (work, &[gitlab], gitlab, true),
+                (work, &[base], base, true),
+                (work, &[work], base, true),
+                (work, &[work, base], base, true),
                 // The first can be either host's alias, but the second is another forge.
-                (base, &[work, gitlab], None),
+                (base, &[work, gitlab], base, false),
+                (base, &[work, gitlab], gitlab, true),
                 // The alias can be either forge, but never both.
-                (work, &[base, gitlab], None),
-                (work, &[work, base, gitlab], None),
-                (work, &[work, base], Some("fork")),
-                (work, &[gitlab], Some("fork")),
+                (work, &[base, gitlab], work, false),
+                (work, &[work, base, gitlab], work, false),
+                (base, &[], base, false),
+                (base, &["fork"], base, false),
             ] {
                 let mut remote = at("fork", fetch);
                 remote.pushes = pushes.iter().map(|at| at.to_string()).collect();
@@ -10009,8 +10805,48 @@ sp\tC:/a b/c (push) x.git (push)
                     remotes: vec![remote],
                     addresses: vec![],
                 };
-                assert_eq!(t.push_place("fork"), want, "{fetch} {pushes:?}");
-                assert_eq!(t.push_place(alice), Some(alice));
+                let (src, head) = (alices(), fork_at(head));
+                let wanted = Wanted {
+                    repo_path: "",
+                    noun: "pull request",
+                    src: &src,
+                    head: &head,
+                };
+                let row = format!("{fetch} {pushes:?} {:?}", head.url);
+                assert_eq!(wanted.pushes_to_head(&t, "fork"), want, "{row}");
+                // An address git listed nothing for proves nothing.
+                assert!(!wanted.pushes_to_head(&t, alice), "{row}");
+            }
+        }
+
+        /// `origin` lends the user's own fork its address from before a rename, never its host:
+        /// behind an ssh alias that can be any.
+        #[test]
+        fn an_ssh_origin_stands_for_no_other_forge() {
+            let origin = "git@work:me/before";
+            let src = upstream_pr(true, Some("me"));
+            let head = HeadRepo {
+                origin: Some(origin.into()),
+                ..fork_at("https://github.com/me/repo")
+            };
+            let wanted = Wanted {
+                repo_path: "",
+                noun: "pull request",
+                src: &src,
+                head: &head,
+            };
+            let t = Tracking {
+                config: vec![],
+                remotes: vec![
+                    at("origin", origin),
+                    at("lab", "https://gitlab.com/me/before"),
+                    at("same", "https://github.com/me/repo.git"),
+                ],
+                addresses: vec![],
+            };
+            for (remote, want) in [("origin", true), ("lab", false), ("same", true)] {
+                assert_eq!(wanted.is_heads(&t, remote), want, "{remote}");
+                assert_eq!(wanted.pushes_to_head(&t, remote), want, "{remote}");
             }
         }
 

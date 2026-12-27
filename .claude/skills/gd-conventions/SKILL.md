@@ -3397,15 +3397,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   `HANG_GUARD`, `started_within`, `remove_when_free`): they observe the
   holder start and die and never sleep for either, and a survivor is proven
   by `confirm_alive`, never by a bare `alive()`.
-- **Whose a local branch is, by what it tracks:** a PR checkout picks its
-  local branch through `Wanted::choose` (git/pr_checkout.rs), never by the
-  head's name. A branch of that name can be the user's own, and moving it puts
-  somebody else's commits behind their next push. The page never decides this
-  itself, since the status shows nothing for a URL upstream: it asks
-  `pr_checkout_plan`, which runs the same rule, through `usePrCheckoutPlan`
-  (queries/pr-actions.ts), and "Checked out" means that Checkout would leave
-  you where you are. One check stays in TypeScript, for Apply on a fork with
-  no known owner (`whoseForOwnerlessFork`, `src/lib/git/checkout-route.ts`).
+- **Whose a local branch is, by what it tracks and where it is pushed:** a PR
+  checkout picks its local branch through `Wanted::choose`
+  (git/pr_checkout.rs), never by the head's name. A branch of that name can be
+  the user's own, and moving it puts somebody else's commits behind their next
+  push. The page never decides this itself, since the status shows nothing for
+  a URL upstream: it asks `pr_checkout_plan`, which runs the same rule, through
+  `usePrCheckoutPlan` (queries/pr-actions.ts), and "Checked out" means that
+  Checkout would leave you where you are. One check stays in TypeScript, for
+  Apply on a fork with no known owner (`whoseForOwnerlessFork`,
+  `src/lib/git/checkout-route.ts`).
   Both worktree engines, gh's included, ask the same rule before they write
   (`worktree_branch`, git/pr_checkout.rs); there a fork's branch is always
   `<owner>/<head>`, and one with no known owner isn't judged.
