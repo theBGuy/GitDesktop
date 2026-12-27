@@ -588,11 +588,15 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn a_shorter_path_of_the_launch_hides_no_stand_in() {
-        // In System32, and on none of the lists of tools.
+        // In Windows's System32, which has to be on this process's `PATH`, and on none of the
+        // lists of tools.
         const PROGRAM: &str = "xcopy.exe";
         let path = std::env::var_os("PATH").unwrap();
         let mut folders = std::env::split_paths(&path);
-        assert!(folders.any(|folder| folder.join(PROGRAM).is_file()));
+        assert!(
+            folders.any(|folder| folder.join(PROGRAM).is_file()),
+            "this test needs Windows's System32 on PATH, for {PROGRAM}"
+        );
         let repo = tempfile::tempdir().unwrap();
         let empty = tempfile::tempdir().unwrap();
         let seen = |name| {

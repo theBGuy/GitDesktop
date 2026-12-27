@@ -5390,14 +5390,14 @@ The server also exposes GitDesktop's own **AI generation recipes** (always on, n
 \`generate_commit_message\`, \`generate_pr_description\`, and \`generate_branch_name\` each hand
 the agent the *same* fully assembled context and prompt the in-app feature builds — the
 staged or branch diff (with the same low-value-file budgeting), recent commit subjects as a
-style reference, your repo and global instructions, and \`.aiignore\` filtering. They refuse
-while your settings can't be read, or were lost and not checked yet, so files you keep from
-AI aren't handed over. The tools don't call a model; the agent completes the returned
-prompt with its own inference, so you
-can trigger GitDesktop's generation from any client. The same three recipes are also exposed
-as native **MCP prompts** (\`commit-message\`, \`pr-description\`, \`branch-name\`) — the
-slash-command-like primitive many clients surface — each handing your model the assembled
-prompt to complete.
+style reference, and your repo and global instructions, with your AI-ignore patterns
+(global and \`.gitdesktop/aiignore\`) applied. They refuse while your settings can't be
+read, or were lost and not checked yet, so files you keep from AI aren't handed over. The
+tools don't call a model; the agent completes the returned prompt with its own inference,
+so you can trigger GitDesktop's generation from any client. The same three recipes are
+also exposed as native **MCP prompts** (\`commit-message\`, \`pr-description\`,
+\`branch-name\`) — the slash-command-like primitive many clients surface — each handing
+your model the assembled prompt to complete.
 
 New to MCP? **Browse** opens the official Model Context Protocol registry right in that
 panel — search it and add a server in a click; it arrives **disabled** for you to review
@@ -5460,7 +5460,7 @@ Bring your own model:
   Settings. Generation runs the CLI per request, so it's noticeably slower than an
   HTTP provider and draws on your plan's quota; the agent only completes the prepared
   prompt and never explores the repo on the generation path. Codex is the exception: it
-  has no prompt-only mode, so it may still read files in the repo, without changing any.
+  has no prompt-only mode, so it may still read files in the repo (read-only sandbox).
   GitDesktop runs opencode 1.x and 2.x (2.x from 2.2.0,
   tested with opencode 2.2.0 to 2.3.2), and an opencode it can't run is named, with the
   version it reports, in **Settings → AI**, the PR review panel, and **Settings → About**
@@ -5523,16 +5523,18 @@ runs and a toast tells you when the description is ready; **View** reopens it on
 - **AI-ignore patterns** keep sensitive or noisy files (lockfiles, vendored folders) out
   of the AI's context while still committing them normally — global in Settings, or
   per-repo via \`.gitdesktop/aiignore\`. A model that reads your repository itself isn't
-  limited by them — like every Codex review, or one with **Agentic review** on (see
-  *Pull requests*). They're \`.gitignore\` patterns: \`secrets.env\` hides that file at
-  any depth, \`/secrets.env\` only the copy at the repo root, \`node_modules\` or
-  \`vendor/\` a folder wherever it sits, and \`docs/*.log\` just that folder's logs. A
-  \`!\` line puts back something a broader pattern hid — to spare a file inside an
-  excluded folder, exclude the folder's *contents* (\`vendor/*\`, not \`vendor/\`), since
-  git never re-includes below an excluded directory. Your global patterns are applied
-  last, so a repo's committed file can never re-expose what you excluded yourself.
+  limited by them: an agent session, a review with **Agentic review** on (see *Pull
+  requests*), or Codex, which can read files for a draft too. They're \`.gitignore\`
+  patterns: \`secrets.env\` hides that file at any depth, \`/secrets.env\` only the copy
+  at the repo root, \`node_modules\` or \`vendor/\` a folder wherever it sits, and
+  \`docs/*.log\` just that folder's logs. A \`!\` line puts back something a broader
+  pattern hid — to spare a file inside an excluded folder, exclude the folder's
+  *contents* (\`vendor/*\`, not \`vendor/\`), since git never re-includes below an
+  excluded directory. Your global patterns are applied last, so a repo's committed file
+  can never re-expose what you excluded yourself.
   While patterns are set, any part of a diff whose file can't be identified is kept
-  from AI too, so nothing reaches a model without being checked against them.
+  from AI too, so outside an agentic review GitDesktop puts no part of a diff into a
+  draft or review prompt without checking it against them.
   No need to hand-edit the file: {{secondaryclick}} a changed file → *Exclude from AI*
   (the file, its folder, or its file type — or a multi-selection) appends to
   \`.gitdesktop/aiignore\`, creating it if needed — an anchored line (\`/src/config.ts\`,
@@ -5544,7 +5546,8 @@ runs and a toast tells you when the description is ready; **View** reopens it on
   are always kept from AI, in their own always-hidden row. Rule-hidden files are
   labelled with the rule that decided them and whether it came from **Repo**
   (\`.gitdesktop/aiignore\`) or **Global** (Settings). Untracked files your
-  \`.gitignore\` already hides aren't listed, since they never reach an AI feature.
+  \`.gitignore\` already hides aren't listed, since the diffs GitDesktop sends never
+  include them.
   Above the list are your rules in evaluation order with how many files each one
   hides; click a rule to narrow the list to its own matches. A \`!\` line that
   decides nothing is flagged right there, and where an earlier rule excludes the

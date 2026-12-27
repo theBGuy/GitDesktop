@@ -158,7 +158,7 @@ pub(crate) async fn launch(
             )?;
             for_claude(program, cwd, file.as_deref())
         }
-        AgentKind::Codex => for_codex(program, cwd, own_codex_path(), temp.as_deref()),
+        AgentKind::Codex => for_codex(program, cwd, look_up_codex_path().await, temp.as_deref()),
         AgentKind::Opencode => plain(program, &opencode_start(&local_data(app)?, id)?),
         AgentKind::Copilot => {
             let own = copilots_servers(app, &program, cwd, settings.access == Access::Edit).await?;
@@ -678,29 +678,36 @@ pub(super) fn without_picked(own: Vec<String>, picked: &[ResolvedMcp]) -> Vec<St
 /// Store's PowerShell.
 pub(crate) const CODEX_UNELEVATED: &str = "windows.sandbox=\"unelevated\"";
 
-/// How long Codex may take to say which mode is set, its start included.
+/// How long a review waits for the user's mode: the look at `PATH`, then Codex's start and its
+/// answers.
 const SANDBOX_LIMIT: Duration = Duration::from_secs(5);
-/// How long it may then take to exit once its input has ended.
+/// How long any one look at `PATH` may take.
+const PATH_LOOK_LIMIT: Duration = Duration::from_secs(5);
+/// How long Codex may then take to exit once its input has ended.
 const SANDBOX_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// The Windows sandbox setting a Codex review passes: the user's own mode where it can't start the
 /// Store's PowerShell, which the run's `PATH` then has to leave out. `None` = the run stays as it is.
 pub(crate) async fn codex_sandbox_setting(program: &Path, cwd: &Path) -> Option<&'static str> {
     let launch = plain(program.to_path_buf(), cwd);
-    sandbox_setting(own_codex_path(), &launch, SANDBOX_LIMIT, SANDBOX_EXIT_GRACE).await
+    let look = look_up_codex_path();
+    sandbox_setting(look, &launch, SANDBOX_LIMIT, SANDBOX_EXIT_GRACE).await
 }
 
-/// At the limit the question is dropped, and its process tree with it.
+/// At the limit the look at `PATH` or the question is dropped, and the question's process tree
+/// with it.
 async fn sandbox_setting(
-    path: Option<CodexPath>,
+    look: impl Future<Output = Option<CodexPath>>,
     launch: &Launch,
     limit: Duration,
     grace: Duration,
 ) -> Option<&'static str> {
-    // With no `PATH` to change the answer changes nothing, so the run doesn't wait for it.
-    path?;
-    let asked = tokio::time::timeout(limit, codex_settings(launch, grace)).await;
-    let answers = asked.ok().flatten()?;
+    let asked = async {
+        // With no `PATH` to change the answer changes nothing, so the run doesn't wait for it.
+        look.await?;
+        codex_settings(launch, grace).await
+    };
+    let answers = tokio::time::timeout(limit, asked).await.ok().flatten()?;
     answers
         .iter()
         .all(is_unelevated)
@@ -712,6 +719,11 @@ async fn sandbox_setting(
 /// so GitDesktop doesn't turn it on by itself. The rest of the result can hold secrets, so nothing
 /// else is looked at.
 fn is_unelevated(result: &Value) -> bool {
+    // An older Codex answers with the top-level settings, and its selected profile can name
+    // another mode.
+    if !result["config"]["profile"].is_null() {
+        return false;
+    }
     let on = |switch: &str| result["config"]["features"][switch] == true;
     match &result["config"]["windows"]["sandbox"] {
         Value::String(mode) if !mode.is_empty() => mode == "unelevated",
@@ -904,10 +916,18 @@ fn own_codex_path() -> Option<CodexPath> {
     codex_path(&path, &|file| file.symlink_metadata().is_ok())
 }
 
+/// `own_codex_path` off this thread, since a folder of `PATH` can be on a drive that is gone. A
+/// look that fails or passes its limit changes nothing.
+async fn look_up_codex_path() -> Option<CodexPath> {
+    let look = tokio::task::spawn_blocking(own_codex_path);
+    let looked = tokio::time::timeout(PATH_LOOK_LIMIT, look).await;
+    looked.ok()?.ok()?
+}
+
 /// The arguments and the `PATH` that a Codex run in the unelevated sandbox needs when its first
 /// `pwsh` is the Store's. Empty and `None` off Windows, or when there is nothing to change.
-pub(crate) fn codex_shell_path(program: &Path) -> (Vec<String>, Option<String>) {
-    shell_path_for(own_codex_path(), program)
+pub(crate) async fn codex_shell_path(program: &Path) -> (Vec<String>, Option<String>) {
+    shell_path_for(look_up_codex_path().await, program)
 }
 
 fn shell_path_for(path: Option<CodexPath>, program: &Path) -> (Vec<String>, Option<String>) {

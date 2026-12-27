@@ -994,7 +994,7 @@ export const AiProviderSection = withForm({
                 Generation runs the agent CLI per request, so it's noticeably
                 slower than an HTTP provider and draws on your plan's quota.{" "}
                 {ai.provider === "codex-cli"
-                  ? "Codex has no prompt-only mode, so it may still read files in the repository, without changing any."
+                  ? "Codex has no prompt-only mode, so it may still read files in the repository (read-only sandbox)."
                   : "The agent only completes the prepared prompt; it doesn't explore the repository."}
               </>
             }

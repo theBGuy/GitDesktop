@@ -53,8 +53,10 @@ export const InstructionsSection = withForm({
             since git never re-includes below an excluded directory. These
             patterns are applied after a repository's own file, so a repo can
             never re-expose what you excluded here. Matching files stay staged
-            and committed as usual, but their diffs are left out of what the AI
-            sees, so noisy folders don't dominate the message.
+            and committed as usual, but their diffs are left out of drafts and
+            non-agentic reviews, so noisy folders don't dominate the message.
+            The patterns don't limit an agent session, an agentic review, or
+            Codex, which can open files itself, for drafts too.
           </p>
         </div>
         <p className="text-xs text-muted-foreground">

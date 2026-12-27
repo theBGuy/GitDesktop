@@ -701,7 +701,12 @@ fn codexs_commands_get_the_full_path_back_when_it_fits() {
 /// pair where `stream_agent` starts it, so nothing here hands it one.
 #[test]
 fn a_live_codex_gets_its_path_once_from_its_launch() {
-    use crate::source_scan::Scan;
+    use crate::source_scan::{first_failing, flips, open_text, prepended, Scan};
+    const BUILT: &str = "built once, with the PATH looked up here and the temporary folder";
+    const NO_HELPER: &str = "no helper of a turn's";
+    const NO_RUNNER: &str = "the per-turn runner isn't called";
+    const NO_SHELL: &str = "nor what adds a turn's path";
+    const STARTED: &str = "one start, of the launch it was handed, in the session's folder";
     let path = CodexPath {
         short: "S".into(),
         full: "P".into(),
@@ -714,27 +719,96 @@ fn a_live_codex_gets_its_path_once_from_its_launch() {
         1
     );
 
-    let launch = Scan::of_fn("launch.rs", include_str!("../launch.rs"), "launch");
-    let given = ["program", "cwd", "own_codex_path()", "temp.as_deref()"];
-    let built = launch.calls("for_codex");
-    assert!(built.len() == 1 && built.expect_one().args_are(&given));
-    assert!(launch.idents("codex_shell_path").is_empty());
-    let driver = Scan::file("codex/mod.rs", include_str!("../codex/mod.rs"));
-    assert!(driver.idents("stream_agent").is_empty());
-    assert!(driver.idents("codex_shell").is_empty());
+    let check = |scan: &Scan| {
+        let built = scan.calls("for_codex");
+        let given = [
+            "program",
+            "cwd",
+            "look_up_codex_path().await",
+            "temp.as_deref()",
+        ];
+        first_failing(&[
+            (
+                built.len() == 1 && built.expect_one().args_are(&given),
+                BUILT,
+            ),
+            (scan.idents("codex_shell_path").is_empty(), NO_HELPER),
+        ])
+    };
+    let scan = Scan::of_fn("launch.rs", include_str!("../launch.rs"), "launch");
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    for (from, to) in [
+        ("for_codex(program, cwd,", "for_codex(program, other,"),
+        ("look_up_codex_path().await, temp", "None, temp"),
+        ("().await, temp.as_deref()", "().await, None"),
+    ] {
+        flips(&check, &scan, &open.replacen(from, to, 1), to, BUILT);
+    }
+    for (first, clause) in [
+        ("for_codex(program, cwd, None, None);", BUILT),
+        ("codex_shell_path(cwd).await;", NO_HELPER),
+    ] {
+        let mutant = prepended("launch", &open, first);
+        flips(&check, &scan, &mutant, first, clause);
+    }
+
+    let driver = include_str!("../codex/mod.rs");
+    let check = |text: &str| {
+        let scan = Scan::file("codex/mod.rs", text);
+        first_failing(&[
+            (scan.idents("stream_agent").is_empty(), NO_RUNNER),
+            (scan.idents("codex_shell").is_empty(), NO_SHELL),
+        ])
+    };
+    assert_eq!(check(driver), Ok(()));
+    for (call, clause) in [
+        ("crate::agent::stream_agent()", NO_RUNNER),
+        ("crate::live::launch::codex_shell_path()", NO_SHELL),
+    ] {
+        let mutant = format!("{driver}\nfn more() {{ {call}; }}\n");
+        assert_eq!(check(&mutant), Err(clause.to_string()), "{call}");
+    }
+
+    let check = |scan: &Scan| {
+        let started = scan.calls("LineProcess::spawn");
+        let given = [
+            "&request.launch",
+            "&request.settings.cwd",
+            "[\"app-server\"]",
+        ];
+        first_failing(&[(
+            started.len() == 1 && started.expect_one().args_are(&given),
+            STARTED,
+        )])
+    };
+    let scan = Scan::of_fn("codex/mod.rs", driver, "open");
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    for (from, to) in [
+        ("spawn(&request.launch,", "spawn(&another,"),
+        ("&request.settings.cwd,", "&request.launch.cwd,"),
+        ("[\"app-server\"]", "[\"exec\"]"),
+    ] {
+        flips(&check, &scan, &open.replacen(from, to, 1), to, STARTED);
+    }
+    let twice = "LineProcess::spawn(&request.launch, &request.settings.cwd, [\"app-server\"]);";
+    let mutant = prepended("open", &open, twice);
+    flips(&check, &scan, &mutant, twice, STARTED);
+
     let temp = Path::new("t");
     let turn = per_turn(Path::new("f"), Some(temp));
     assert!(turn.args.is_empty());
     assert_eq!(turn.env, temp_variables(temp));
 }
 
-#[test]
-fn nothing_is_added_when_the_path_stays() {
+#[tokio::test]
+async fn nothing_is_added_when_the_path_stays() {
     let none = (Vec::new(), None);
     assert_eq!(shell_path_for(None, Path::new("codex.exe")), none);
     if !cfg!(windows) {
         assert_eq!(own_codex_path(), None);
-        assert_eq!(codex_shell_path(Path::new("codex")), none);
+        assert_eq!(codex_shell_path(Path::new("codex")).await, none);
     }
 }
 
@@ -778,10 +852,24 @@ fn only_an_unelevated_mode_counts_in_codexs_order() {
         (json!({ "sandbox": false }), older.clone(), false),
         (json!({ "sandbox": 1 }), older.clone(), false),
         (json!({ "sandbox": ["unelevated"] }), older.clone(), false),
-        (json!({ "sandbox": { "mode": "unelevated" } }), older, false),
+        (
+            json!({ "sandbox": { "mode": "unelevated" } }),
+            older.clone(),
+            false,
+        ),
     ] {
         let case = format!("{windows} {features}");
         let config = json!({ "model": "m", "windows": windows, "features": features });
+        let result = json!({ "config": config });
+        assert_eq!(is_unelevated(&result), wanted, "{case}");
+    }
+    for (profile, windows, features, wanted) in [
+        (json!("work"), mode("unelevated"), none(), false),
+        (json!("work"), none(), older, false),
+        (none(), mode("unelevated"), none(), true),
+    ] {
+        let case = format!("{profile} {windows} {features}");
+        let config = json!({ "profile": profile, "windows": windows, "features": features });
         let result = json!({ "config": config });
         assert_eq!(is_unelevated(&result), wanted, "{case}");
     }
@@ -948,8 +1036,8 @@ fn stand_in(folder: &Path, plays: &str, snippet: String) -> Launch {
     }
 }
 
-/// The answer of a computer whose first `pwsh` is the Store's.
-fn to_change() -> Option<CodexPath> {
+/// The look on a computer whose first `pwsh` is the Store's.
+async fn to_change() -> Option<CodexPath> {
     let (short, full) = ("S".into(), "P".into());
     Some(CodexPath { short, full })
 }
@@ -1019,8 +1107,21 @@ async fn a_repositorys_other_mode_stays() {
 async fn codex_isnt_asked_when_the_path_stays() {
     let folder = Folder::new("ask-not");
     let launch = stand_in(&folder.0, "unelevated/unelevated", String::new());
-    let setting = sandbox_setting(None, &launch, HANG_GUARD, HANG_GUARD).await;
+    let stays = std::future::ready(None);
+    let setting = sandbox_setting(stays, &launch, HANG_GUARD, HANG_GUARD).await;
     assert_eq!(setting, None);
+    assert!(!folder.0.join(PLAYED).exists());
+}
+
+/// As with a folder of `PATH` on a drive that is gone.
+#[tokio::test]
+async fn a_look_at_the_path_that_never_ends_counts_into_the_limit() {
+    let folder = Folder::new("ask-late");
+    let launch = stand_in(&folder.0, "unelevated/unelevated", String::new());
+    let limit = Duration::from_millis(200);
+    let asked = sandbox_setting(std::future::pending(), &launch, limit, HANG_GUARD);
+    let setting = tokio::time::timeout(HANG_GUARD, asked).await;
+    assert_eq!(setting.expect("it returns at its limit"), None);
     assert!(!folder.0.join(PLAYED).exists());
 }
 
@@ -1046,22 +1147,20 @@ async fn a_question_that_fails_changes_nothing() {
 #[test]
 fn a_review_asks_with_its_own_path_and_limits() {
     use crate::source_scan::{first_failing, flips, open_text, Scan};
-    const ASKED: &str = "one question, with this computer's PATH, the limit, then the grace";
+    const ASKED: &str = "one question, with the look at PATH to come, the limit, then the grace";
+    const LOOK: &str = "the look handed over before it has begun";
     const STARTED: &str = "the program itself, in the repository";
     let check = |scan: &Scan| {
         let asked = scan.calls("sandbox_setting");
-        let given = [
-            "own_codex_path()",
-            "&launch",
-            "SANDBOX_LIMIT",
-            "SANDBOX_EXIT_GRACE",
-        ];
+        let given = ["look", "&launch", "SANDBOX_LIMIT", "SANDBOX_EXIT_GRACE"];
+        let look = "let look = look_up_codex_path();";
         let launch = "let launch = plain(program.to_path_buf(), cwd);";
         first_failing(&[
             (
                 asked.len() == 1 && asked.expect_one().args_are(&given),
                 ASKED,
             ),
+            (scan.stmts().iter().any(|stmt| stmt.is(look)), LOOK),
             (scan.stmts().iter().any(|stmt| stmt.is(launch)), STARTED),
         ])
     };
@@ -1075,12 +1174,51 @@ fn a_review_asks_with_its_own_path_and_limits() {
             "SANDBOX_EXIT_GRACE, SANDBOX_LIMIT",
             ASKED,
         ),
-        ("own_codex_path()", "None", ASKED),
+        (
+            "look_up_codex_path()",
+            "std::future::ready(look_up_codex_path().await)",
+            LOOK,
+        ),
+        ("look_up_codex_path()", "std::future::ready(None)", LOOK),
         (
             "plain(program.to_path_buf(), cwd)",
             "plain(program.to_path_buf(), program)",
             STARTED,
         ),
+    ] {
+        flips(&check, &scan, &open.replacen(from, to, 1), to, clause);
+    }
+}
+
+/// A look that never ends can't tell one limit over both from one for each.
+#[test]
+fn the_look_and_the_question_share_one_limit() {
+    use crate::source_scan::{first_failing, flips, open_text, Scan};
+    const INSIDE: &str = "the look inside what is limited, ahead of the question";
+    const ONE: &str = "one limit, over both";
+    let check = |scan: &Scan| {
+        let asked = "let asked = async { look.await?; codex_settings(launch, grace).await };";
+        let limits = scan.calls("timeout");
+        first_failing(&[
+            (scan.stmts().iter().any(|stmt| stmt.is(asked)), INSIDE),
+            (
+                limits.len() == 1 && limits.expect_one().args_are(&["limit", "asked"]),
+                ONE,
+            ),
+        ])
+    };
+    let scan = Scan::of_fn("launch.rs", include_str!("../launch.rs"), "sandbox_setting");
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    let own = "let look = async { tokio::time::timeout(limit, look).await.ok()? }; let asked";
+    for (from, to, clause) in [
+        ("let asked", own, ONE),
+        (
+            "look.await?;",
+            "tokio::time::timeout(limit, look).await.ok()??;",
+            INSIDE,
+        ),
+        ("(limit, asked)", "(grace, asked)", ONE),
     ] {
         flips(&check, &scan, &open.replacen(from, to, 1), to, clause);
     }
@@ -1092,11 +1230,14 @@ fn codexs_path_is_looked_up_on_this_computer() {
     use crate::source_scan::{first_failing, flips, open_text, Scan};
     const WHOLE: &str = "nothing else in the body";
     const HANDED: &str = "this computer's answer handed on for this program";
+    const ASIDE: &str = "off the async thread, a failure read as nothing to change";
+    const LIMITED: &str = "given up at its own limit";
+    const ONLY: &str = "looked up in that helper alone";
     const READ: &str = "its PATH, on Windows alone";
     const LOOKED: &str = "a look that doesn't follow the Store's link";
     let source = include_str!("../launch.rs");
 
-    let handed = "shell_path_for(own_codex_path(), program)";
+    let handed = "shell_path_for(look_up_codex_path().await, program)";
     let check = |scan: &Scan| {
         let stmts = scan.stmts();
         first_failing(&[
@@ -1109,7 +1250,7 @@ fn codexs_path_is_looked_up_on_this_computer() {
     let open = open_text(&scan);
     for (from, to, clause) in [
         (handed, "(Vec::new(), None)", HANDED),
-        ("own_codex_path()", "None", HANDED),
+        ("look_up_codex_path().await", "None", HANDED),
         (
             "shell_path_for",
             "return (Vec::new(), None); shell_path_for",
@@ -1118,6 +1259,55 @@ fn codexs_path_is_looked_up_on_this_computer() {
     ] {
         flips(&check, &scan, &open.replacen(from, to, 1), to, clause);
     }
+
+    let check = |scan: &Scan| {
+        let stmts = scan.stmts();
+        let look = "let look = tokio::task::spawn_blocking(own_codex_path);";
+        let limited = "let looked = tokio::time::timeout(PATH_LOOK_LIMIT, look).await;";
+        let answer = "looked.ok()?.ok()?";
+        first_failing(&[
+            (stmts.len() == 3, WHOLE),
+            (
+                stmts.expect_first().is(look) && stmts.last().is_some_and(|stmt| stmt.is(answer)),
+                ASIDE,
+            ),
+            (stmts.filter(|stmt| stmt.is(limited)).len() == 1, LIMITED),
+        ])
+    };
+    let scan = Scan::of_fn("launch.rs", source, "look_up_codex_path");
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    for (from, to, clause) in [
+        (
+            "tokio::task::spawn_blocking(own_codex_path)",
+            "std::future::ready(Ok::<_, ()>(own_codex_path()))",
+            ASIDE,
+        ),
+        ("looked.ok()?.ok()?", "looked.ok()?.unwrap()", ASIDE),
+        (
+            "tokio::time::timeout(PATH_LOOK_LIMIT, look).await",
+            "Ok::<_, ()>(look.await)",
+            LIMITED,
+        ),
+        ("PATH_LOOK_LIMIT", "SANDBOX_EXIT_GRACE", LIMITED),
+        ("let look", "return own_codex_path(); let look", WHOLE),
+    ] {
+        flips(&check, &scan, &open.replacen(from, to, 1), to, clause);
+    }
+
+    // The fn itself and the helper's mention of it.
+    let check = |text: &str| {
+        let named = Scan::file("launch.rs", text).idents("own_codex_path").len();
+        first_failing(&[(named == 2, ONLY)])
+    };
+    assert_eq!(check(source), Ok(()));
+    let elsewhere = source.replacen(
+        "cwd, look_up_codex_path().await",
+        "cwd, own_codex_path()",
+        1,
+    );
+    assert_ne!(elsewhere, source);
+    assert_eq!(check(&elsewhere), Err(ONLY.to_string()));
 
     let looked = "codex_path(&path, &|file| file.symlink_metadata().is_ok())";
     let check = |scan: &Scan| {

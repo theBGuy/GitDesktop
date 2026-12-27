@@ -6501,18 +6501,18 @@ async fn wait_for_session_container<'a>(
 
 /// The `PATH` for a Codex run on this computer in the unelevated sandbox, which can't start the
 /// Store's PowerShell. The setting that gives its commands the full one back goes into `args`
-/// where it fits. Any other run keeps both, and `path` isn't asked for it.
-fn codex_shell(
+/// where it fits. Any other run keeps both, and `path` isn't polled for it.
+async fn codex_shell(
     kind: AgentKind,
     container: bool,
     args: &mut Vec<String>,
-    path: impl FnOnce() -> (Vec<String>, Option<String>),
+    path: impl std::future::Future<Output = (Vec<String>, Option<String>)>,
 ) -> Option<String> {
     let unelevated = |pair: &[String]| pair[0] == "-c" && pair[1] == CODEX_UNELEVATED;
     if kind != AgentKind::Codex || container || !args.windows(2).any(unelevated) {
         return None;
     }
-    let (added, path) = path();
+    let (added, path) = path.await;
     // Ahead of the closing `-`, which stands for the prompt.
     let end = args.len() - 1;
     args.splice(end..end, added);
@@ -6568,15 +6568,20 @@ async fn stream_agent(
     if wait_for_executing_capture(&cancel).await {
         return Ok(None);
     }
-    // A permit stored before this call ends the run before anything is spawned, for every
+    // Ahead of the check, since a slow drive on `PATH` leaves time for a Stop.
+    let codex_path = codex_shell(
+        kind,
+        container_kill.is_some(),
+        &mut args,
+        crate::live::launch::codex_shell_path(binary),
+    )
+    .await;
+    // A permit stored before this check ends the run before anything is spawned, for every
     // caller; one stored later is the select's cancel arm's.
     if turn_cancel_fired(&cancel) {
         return Ok(None);
     }
     let claude_resumed = claude_args_resume(&args);
-    let codex_path = codex_shell(kind, container_kill.is_some(), &mut args, || {
-        crate::live::launch::codex_shell_path(binary)
-    });
     let mut cmd = Command::new(binary);
     sanitize_child_env(&mut cmd);
     cmd.args(args)
@@ -22497,13 +22502,18 @@ mod session_core_tests {
     }
 
     /// The Store's PowerShell comes first on this `PATH`.
-    fn store_path() -> (Vec<String>, Option<String>) {
+    async fn store_path() -> (Vec<String>, Option<String>) {
         (args(&["-c", "FULL"]), Some("SHORT".into()))
     }
 
+    /// For a run that needs no look at this computer's `PATH`.
+    async fn never_polled() -> (Vec<String>, Option<String>) {
+        panic!("this computer's PATH was looked at")
+    }
+
     /// `run` as it starts on this computer, and the `PATH` it gets.
-    fn started_here(mut run: Vec<String>) -> (Vec<String>, Option<String>) {
-        let path = codex_shell(AgentKind::Codex, false, &mut run, store_path);
+    async fn started_here(mut run: Vec<String>) -> (Vec<String>, Option<String>) {
+        let path = codex_shell(AgentKind::Codex, false, &mut run, store_path()).await;
         (run, path)
     }
 
@@ -22515,19 +22525,23 @@ mod session_core_tests {
         ([before, &pair].concat(), Some("SHORT".into()))
     }
 
-    #[test]
-    fn a_codex_review_gets_the_path_pair_with_the_unelevated_sandbox_only() {
+    #[tokio::test]
+    async fn a_codex_review_gets_the_path_pair_with_the_unelevated_sandbox_only() {
         let run = codex_review_args("m", "REPO", "high", Some(CODEX_UNELEVATED));
-        assert_eq!(started_here(run.clone()), with_pair(&run));
+        assert_eq!(started_here(run.clone()).await, with_pair(&run));
         let other = codex_review_args("m", "REPO", "high", None);
-        assert_eq!(started_here(other.clone()), (other, None));
+        assert_eq!(started_here(other.clone()).await, (other, None));
         let folder = codex_review_args("", CODEX_UNELEVATED, "", None);
-        assert_eq!(started_here(folder.clone()), (folder, None), "no setting");
+        assert_eq!(
+            started_here(folder.clone()).await,
+            (folder, None),
+            "no setting"
+        );
     }
 
     /// Off Windows no session selects a Windows sandbox, so none gets the pair.
-    #[test]
-    fn every_codex_turn_on_this_computer_gets_the_path_pair() {
+    #[tokio::test]
+    async fn every_codex_turn_on_this_computer_gets_the_path_pair() {
         for resume in [false, true] {
             for read_only in [false, true] {
                 let run = codex_session_args("m", resume, false, Some("t"), "low", read_only, true);
@@ -22536,43 +22550,43 @@ mod session_core_tests {
                 } else {
                     (run.clone(), None)
                 };
-                assert_eq!(started_here(run), wanted, "{resume} {read_only}");
+                assert_eq!(started_here(run).await, wanted, "{resume} {read_only}");
             }
         }
     }
 
-    #[test]
-    fn a_path_that_stays_changes_nothing() {
+    #[tokio::test]
+    async fn a_path_that_stays_changes_nothing() {
         let run = codex_review_args("m", "REPO", "", Some(CODEX_UNELEVATED));
         let mut same = run.clone();
-        let path = codex_shell(AgentKind::Codex, false, &mut same, || (Vec::new(), None));
+        let stays = std::future::ready((Vec::new(), None));
+        let path = codex_shell(AgentKind::Codex, false, &mut same, stays).await;
         assert_eq!((same, path), (run.clone(), None));
         // The full one didn't fit, so the commands keep the short one.
         let mut short = run.clone();
-        let path = codex_shell(AgentKind::Codex, false, &mut short, || {
-            (Vec::new(), Some("SHORT".into()))
-        });
+        let too_long = std::future::ready((Vec::new(), Some("SHORT".into())));
+        let path = codex_shell(AgentKind::Codex, false, &mut short, too_long).await;
         assert_eq!((short, path), (run, Some("SHORT".into())));
     }
 
     /// There the program is Docker, while the agent is still Codex.
-    #[test]
-    fn a_codex_in_a_container_gets_no_path_pair() {
+    #[tokio::test]
+    async fn a_codex_in_a_container_gets_no_path_pair() {
         for read_only in [false, true] {
             let inner = codex_session_args("m", false, true, None, "", read_only, false);
             let sandboxed = codex_review_args("m", "/workspace", "", Some(CODEX_UNELEVATED));
             for inner in [inner, sandboxed] {
                 let run = [args(&["run", "--rm", "image", "codex"]), inner].concat();
                 let mut same = run.clone();
-                let asked = || panic!("this computer's PATH was asked for");
-                assert_eq!(codex_shell(AgentKind::Codex, true, &mut same, asked), None);
+                let path = codex_shell(AgentKind::Codex, true, &mut same, never_polled()).await;
+                assert_eq!(path, None);
                 assert_eq!(same, run);
             }
         }
     }
 
-    #[test]
-    fn no_other_agent_gets_codexs_path() {
+    #[tokio::test]
+    async fn no_other_agent_gets_codexs_path() {
         let run = codex_review_args("m", "REPO", "", Some(CODEX_UNELEVATED));
         for kind in [
             AgentKind::Claude,
@@ -22581,8 +22595,8 @@ mod session_core_tests {
             AgentKind::Antigravity,
         ] {
             let mut same = run.clone();
-            assert_eq!(codex_shell(kind, false, &mut same, store_path), None);
-            assert_eq!(same, run, "{kind:?}");
+            let path = codex_shell(kind, false, &mut same, never_polled()).await;
+            assert_eq!((same, path), (run.clone(), None), "{kind:?}");
         }
     }
 
@@ -22630,7 +22644,9 @@ mod session_core_tests {
 
     #[test]
     fn stream_agent_hands_codex_its_path() {
+        const ENDED: &str = "if turn_cancel_fired(&cancel) { return Ok(None); }";
         const ASKED: &str = "asked once, with the run's own arguments and whether it is contained";
+        const STOP: &str = "one check for a Stop, after the look and before the start";
         const ARGS: &str = "the arguments handed on after that";
         const SET: &str = "the PATH set after the caller's pairs";
         let check = |scan: &Scan| {
@@ -22639,8 +22655,11 @@ mod session_core_tests {
                 "kind",
                 "container_kill.is_some()",
                 "&mut args",
-                "|| { crate::live::launch::codex_shell_path(binary) }",
+                "crate::live::launch::codex_shell_path(binary)",
             ];
+            let waits = scan.calls("wait_for_executing_capture");
+            let stop = scan.calls("turn_cancel_fired");
+            let ended = scan.stmts().filter(|stmt| stmt.is(ENDED));
             let kept = scan.nodes().kind(Kind::Local);
             let kept =
                 kept.filter(|local| local.src().starts_with("let codex_path = codex_shell("));
@@ -22656,6 +22675,10 @@ mod session_core_tests {
                     asked.len() == 1 && kept.len() == 1 && asked.expect_one().args_are(&given),
                     ASKED,
                 ),
+                (
+                    stop.len() == 1 && scan.ordered(&[&waits, &asked, &ended, &spawned]),
+                    STOP,
+                ),
                 (passed.len() == 1 && scan.ordered(&[&asked, &passed]), ARGS),
                 (
                     set.len() == 1 && scan.ordered(&[&pairs, &set, &spawned]),
@@ -22667,13 +22690,22 @@ mod session_core_tests {
         assert_eq!(check(&scan), Ok(()));
         let open = open_text(&scan);
         for (from, to, clause) in [
-            ("container_kill.is_some(), &mut", "false, &mut", ASKED),
+            ("container_kill.is_some(),", "false,", ASKED),
             ("&mut args,", "&mut args.clone(),", ASKED),
             ("cmd.args(args)", "cmd.args(Vec::<String>::new())", ARGS),
             ("cmd.env(\"PATH\", path);", "", SET),
         ] {
             flips(&check, &scan, &open.replacen(from, to, 1), to, clause);
         }
+        let look = scan.calls("codex_shell").expect_one().at();
+        let look = scan.stmts().filter(|stmt| stmt.at().contains(&look.start));
+        let look = look.expect_one();
+        let ended = scan.stmts().filter(|stmt| stmt.is(ENDED)).expect_one();
+        let gone = spliced(&open, ended.at(), "");
+        flips(&check, &scan, &gone, "no check for a Stop", STOP);
+        let late = format!("{}\n    {}", ended.src(), look.src());
+        let late = spliced(&gone, look.at(), &late);
+        flips(&check, &scan, &late, "the look after the check", STOP);
     }
 
     /// The arguments are the CLI's own in both, so only the core tells the two apart.
