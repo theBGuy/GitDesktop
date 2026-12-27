@@ -8323,7 +8323,7 @@ mod tests {
                         // git before 2.46 has no `refs migrate`; 2.46 and 2.47 refuse reflogs.
                         let refusals = ["not a git command", "migrating reflogs is not supported"];
                         if refusals.iter().any(|refusal| out.stderr.contains(refusal)) {
-                            eprintln!("note: this git can't migrate to a reftable; skipping {row}");
+                            eprintln!("note: this git can't migrate reflogs; skipping {row}");
                             continue 'states;
                         }
                         assert_eq!(out.code, 0, "{row}: {}", out.stderr);
