@@ -171,9 +171,15 @@ fn new_owner_only(path: &Path, body: &[u8]) -> std::io::Result<tempfile::TempPat
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(path)?;
     let temp = tempfile::TempPath::try_from_path(path)?;
+    let mut fill = || {
+        // A umask or the folder's default access list can narrow the mode given above.
+        #[cfg(unix)]
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        file.write_all(body)
+    };
     // The handle closes before the guard can drop: on Windows a deleted file can keep its name
     // until its last handle closes.
-    let written = file.write_all(body);
+    let written = fill();
     drop(file);
     written.map(|()| temp)
 }
@@ -2021,6 +2027,43 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         assert_eq!(names_in(dir.path()), ["mcp.json"]);
+    }
+
+    /// Linux gives a new file no more than its folder's default access list allows.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_owner_only_file_is_its_owners_whatever_list_its_folder_hands_on() {
+        use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+        const ANY_ID: u32 = u32::MAX;
+        let dir = tempfile::tempdir().unwrap();
+        // The kernel's form: version 2, then a tag, its rights and an id for the owner, the
+        // group and everybody else.
+        let mut list = 2u32.to_le_bytes().to_vec();
+        for tag in [0x01u16, 0x04, 0x20] {
+            list.extend(tag.to_le_bytes());
+            list.extend(0u16.to_le_bytes());
+            list.extend(ANY_ID.to_le_bytes());
+        }
+        let folder = std::ffi::CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+        let name = c"system.posix_acl_default";
+        // SAFETY: both names are NUL-ended, and `list` is as long as the length given.
+        let set = unsafe {
+            let entries = list.as_ptr().cast();
+            libc::setxattr(folder.as_ptr(), name.as_ptr(), entries, list.len(), 0)
+        };
+        if set != 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.raw_os_error(), Some(libc::EOPNOTSUPP), "{error}");
+            eprintln!("not tested: this file system keeps no default access list ({error})");
+            return;
+        }
+        let mode = |file: &Path| file.metadata().unwrap().permissions().mode() & 0o777;
+        let (plain, file) = (dir.path().join("plain"), dir.path().join("mcp.json"));
+        std::fs::write(&plain, "").unwrap();
+        assert_eq!(mode(&plain), 0, "premise: the list takes every right");
+        write_owner_only(&file, b"new").await.expect("written");
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
     }
 
     /// The name fits its folder and the longer one of its temporary file doesn't, so the new

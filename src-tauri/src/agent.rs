@@ -2203,9 +2203,9 @@ fn opencode2_copies(
     host_exports: bool,
     fresh: bool,
     stored: &NativeRef,
-    host_is_newer: bool,
+    host_is_newer: impl FnOnce() -> bool,
 ) -> bool {
-    !host_exports || (!fresh && matches!(stored, NativeRef::V1 { .. }) && host_is_newer)
+    !host_exports || (!fresh && matches!(stored, NativeRef::V1 { .. }) && host_is_newer())
 }
 
 /// Brings this computer's 1.x sign-in file into a home that gets no export, and answers the
@@ -8272,7 +8272,7 @@ async fn opencode2_container_session(
         ) => Some((host, identity, version)),
         _ => None,
     };
-    let host_is_newer = crate::agent_sandbox::host_sign_in_is_newer(&home, "opencode");
+    let host_is_newer = || crate::agent_sandbox::host_sign_in_is_newer(&home, "opencode");
     if opencode2_copies(export_host.is_some(), fresh, &stored, host_is_newer) {
         let copy = crate::agent_sandbox::copy_sign_in(&home, "opencode");
         let may_import = opencode2_may_import(fresh, &stored);
@@ -22608,7 +22608,7 @@ mod session_core_tests {
         const COPY: &str = "let copy = crate::agent_sandbox::copy_sign_in(&home, \"opencode\");";
         const HOME_IS_FRESH: &str = "crate::agent_sandbox::opencode_home_is_fresh(&home);";
         const INTO_FRESH: &str = "export_host.as_ref().filter(|_| fresh)";
-        const NEWER: &str = "crate::agent_sandbox::host_sign_in_is_newer(&home, \"opencode\");";
+        const NEWER: &str = "|| crate::agent_sandbox::host_sign_in_is_newer(&home, \"opencode\");";
         const COPIES: &str =
             "opencode2_copies(export_host.is_some(), fresh, &stored, host_is_newer)";
         const SEND: &str = "EventSink::send(&on_event, ReviewEvent::Notice { code, text });";
@@ -22737,14 +22737,14 @@ mod session_core_tests {
                 NO_EXPORT,
             ),
             (
-                text.replacen(NEWER, "true;", 1),
+                text.replacen(NEWER, "|| true;", 1),
                 "whichever file is the newer one",
                 NO_EXPORT,
             ),
             (
                 text.replacen(
                     COPIES,
-                    "opencode2_copies(export_host.is_some(), fresh, &stored, true)",
+                    "opencode2_copies(export_host.is_some(), fresh, &stored, || true)",
                     1,
                 ),
                 "the answer on the times left aside",
@@ -22918,7 +22918,7 @@ mod session_core_tests {
             let stored = parse_native_ref(id);
             for host_is_newer in [true, false] {
                 let copies = |host_exports, fresh| {
-                    opencode2_copies(host_exports, fresh, &stored, host_is_newer)
+                    opencode2_copies(host_exports, fresh, &stored, || host_is_newer)
                 };
                 let row = format!("{id:?}, newer: {host_is_newer}");
                 assert!(!copies(true, true), "{row}: beside an export");
@@ -22927,6 +22927,10 @@ mod session_core_tests {
                 for fresh in [true, false] {
                     assert!(copies(false, fresh), "{row}, fresh: {fresh}");
                 }
+            }
+            if !from_a_host_that_exports {
+                let compared = || -> bool { panic!("{id:?}: the files' times don't count") };
+                assert!(!opencode2_copies(true, false, &stored, compared));
             }
         }
     }

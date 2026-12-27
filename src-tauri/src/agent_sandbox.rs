@@ -1264,16 +1264,28 @@ async fn copy_sign_in_from(src: &Path, home: &Path) -> std::io::Result<bool> {
     match std::fs::metadata(src) {
         Ok(there) if there.is_file() => {}
         Ok(_) => return Ok(false),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return known_gone(src, e),
         Err(e) => return Err(e),
     }
     let read = crate::fsops::while_held_open(|| std::future::ready(std::fs::read(src))).await;
     let body = match read {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return known_gone(src, e),
         other => other?,
     };
     crate::fsops::write_owner_only(&home.join(name), &body).await?;
     Ok(true)
+}
+
+/// `Ok(false)` = no sign-in is at `src`, which a look answered with `not_found`. A link to a
+/// target that can't be reached and a drive that is away answer the same, but they don't say
+/// that the user signed out: they are errors, and so is a file that is back by now.
+fn known_gone(src: &Path, not_found: std::io::Error) -> std::io::Result<bool> {
+    let stands = |at: &&Path| {
+        let look = at.symlink_metadata();
+        !look.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let folder = src.ancestors().find(stands).filter(|at| *at != src);
+    folder.ok_or(not_found)?.metadata().map(|_| false)
 }
 
 /// Removes from `home` the sign-in file [`copy_sign_in`] copies for `agent`, and
@@ -3331,8 +3343,7 @@ mod tests {
     fn seats() -> Vec<Seat> {
         let mut seats = Vec::new();
         for agent in ["claude", "codex", "copilot", "opencode"] {
-            let sign_in = host_creds(agent)
-                .and_then(|src| Some((src.file_name()?.to_str()?.to_string(), true)));
+            let sign_in = sign_in_file(agent).map(|name| (name.to_string(), true));
             let tools = container_mcp_config(agent).map(|(name, _)| (name.to_string(), false));
             for (name, sign_in) in sign_in.into_iter().chain(tools) {
                 let dir = private_temp_dir("gd-test-agent-home-").unwrap();
@@ -3633,11 +3644,71 @@ mod tests {
             std::fs::remove_file(seat.host()).unwrap();
             let copied = copy_sign_in_from(&seat.host(), &seat.home()).await;
             assert!(!copied.unwrap(), "{who}");
+            let never_used = seat.dir.path().join("no").join("such").join(&seat.name);
+            let copied = copy_sign_in_from(&never_used, &seat.home()).await;
+            assert!(!copied.unwrap(), "{who}: no folder for it either");
             assert_eq!(seat.in_home(), ["transcript"], "{who}");
         }
         let home = private_temp_dir("gd-test-agent-home-").unwrap();
         let copilot = copy_sign_in(home.path(), "copilot").await;
         assert!(!copilot.unwrap(), "Copilot has no sign-in file");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_cannot_be_reached_is_an_error_and_the_older_copy_stays() {
+        for seat in seats().into_iter().filter(|seat| seat.sign_in) {
+            std::fs::write(seat.at(), "older").unwrap();
+            let missing = seat.outside().join("missing");
+            let linked = seat.dir.path().join("linked");
+            // The helper makes a junction only to a folder that is there.
+            std::fs::create_dir(&missing).unwrap();
+            link_to_folder(&missing, &linked);
+            std::fs::remove_dir(&missing).unwrap();
+            #[cfg(unix)]
+            let elsewhere = {
+                std::fs::remove_file(seat.host()).unwrap();
+                std::os::unix::fs::symlink(&missing, seat.host()).unwrap();
+                seat.host()
+            };
+            #[cfg(windows)]
+            let elsewhere = {
+                let roots = ('A'..='Z').map(|letter| PathBuf::from(format!("{letter}:\\")));
+                let away = |root: &PathBuf| {
+                    let look = root.symlink_metadata().map_err(|e| e.kind());
+                    matches!(look, Err(std::io::ErrorKind::NotFound))
+                };
+                let free = roots.rev().find(away).expect("a drive letter not in use");
+                free.join("host").join(&seat.name)
+            };
+            let in_link = linked.join(&seat.name);
+            let deeper = linked.join("deeper").join(&seat.name);
+            for host in [in_link, deeper, elsewhere] {
+                let who = format!("{} at {}", seat.who(), host.display());
+                let copied = copy_sign_in_from(&host, &seat.home()).await;
+                assert!(copied.is_err(), "{who}: {copied:?}");
+                let left = std::fs::read_to_string(seat.at()).unwrap();
+                assert_eq!(left, "older", "{who}");
+            }
+            let back = known_gone(&seat.at(), std::io::ErrorKind::NotFound.into());
+            assert!(back.is_err(), "{}: a file that is back", seat.who());
+        }
+    }
+
+    #[test]
+    fn this_computers_sign_in_is_the_one_asked_whether_it_is_newer() {
+        use crate::source_scan::{first_failing, flips, open_text, Scan};
+        const THIS_FIRST: &str = "this computer's file comes before the home's";
+        const ASKED: &str = "is_newer(&host, &at)";
+        let source = include_str!("agent_sandbox.rs");
+        let check = |scan: &Scan| {
+            let calls = scan.calls("is_newer");
+            let asked = calls.len() == 1 && calls.expect_one().is(ASKED);
+            first_failing(&[(asked, THIS_FIRST)])
+        };
+        let scan = Scan::of_fn("agent_sandbox.rs", source, "host_sign_in_is_newer");
+        assert_eq!(check(&scan), Ok(()));
+        let swapped = open_text(&scan).replacen(ASKED, "is_newer(&at, &host)", 1);
+        flips(&check, &scan, &swapped, "the two swapped", THIS_FIRST);
     }
 
     #[test]
