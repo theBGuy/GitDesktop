@@ -41,6 +41,8 @@ use crate::error::{AgentSessionRefusal, AppError, AppResult};
 
 const INITIALIZE_LIMIT: Duration = Duration::from_secs(30);
 const CONTROL_LIMIT: Duration = Duration::from_secs(10);
+/// How often a turn asks for its mode again, when Claude keeps leaving it, before it is refused.
+const MODE_TRIES: usize = 3;
 
 pub struct Claude {
     /// `None` when the CLI can't hold a live session: the manager opens another driver.
@@ -666,9 +668,11 @@ impl Live {
         self.apply(steps, &settings, CONTROL_LIMIT).await?;
         // The CLI can change its mode by itself. A turn never runs under another one.
         let mode = protocol::permission_mode(settings.access, settings.permission)?;
+        let again = || vec![Step::Permission(settings.permission, mode)];
+        let mut tries = 0;
         if self.wire.mapper().mode_drifted(mode) {
-            let step = Step::Permission(settings.permission, mode);
-            self.apply(vec![step], &settings, CONTROL_LIMIT).await?;
+            tries += 1;
+            self.apply(again(), &settings, CONTROL_LIMIT).await?;
         }
 
         self.recall_instructions();
@@ -683,7 +687,21 @@ impl Live {
             .collect();
         let uuid = self.compose(&mut content, &text, &attached).await?;
         let message = protocol::user_message(&uuid, content);
-        self.wire.mapper().begin_turn(&uuid)?;
+        loop {
+            {
+                // One lock for the look and the start: a report between them would go unseen.
+                let mut mapper = self.wire.mapper();
+                if !mapper.mode_drifted(mode) {
+                    mapper.begin_turn(&uuid)?;
+                    break;
+                }
+            }
+            if tries == MODE_TRIES {
+                return Err(not_held(settings.permission));
+            }
+            tries += 1;
+            self.apply(again(), &settings, CONTROL_LIMIT).await?;
+        }
         if let Err(e) = self.wire.write(&message).await {
             self.wire.mapper().abandon_turn();
             return Err(e);

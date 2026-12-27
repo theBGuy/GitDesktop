@@ -4484,10 +4484,15 @@ fn fake_cli() {
             "set_permission_mode" if kind == "mute" && request["mode"] == "acceptEdits" => {}
             "set_permission_mode" if kind.starts_with("mute-auto") && request["mode"] == "auto" => {
             }
-            // Something else changes the mode right after the first answer.
+            // Something else changes the mode right after an answer.
             "set_permission_mode"
-                if kind == "moves-on"
-                    && heard.iter().filter(|h| h["mode"].is_string()).count() == 1 =>
+                if heard.iter().filter(|h| h["mode"].is_string()).count()
+                    <= match kind.as_str() {
+                        "moves-on" => 1,
+                        "moves-twice" => 2,
+                        "keeps-moving" => usize::MAX,
+                        _ => 0,
+                    } =>
             {
                 let mut answer = answer_naming("mode", request["mode"].as_str().unwrap());
                 answer["response"]["request_id"] = message["request_id"].clone();
@@ -5520,6 +5525,56 @@ async fn a_mode_reported_right_after_an_answer_is_put_back_too() {
     fake.settings = manual;
     let given = fake.ask("Hello").await;
     assert_eq!(changes_heard(&given), ["default"; 2]);
+}
+
+impl Fake {
+    /// At Manual, with a report of Accept edits after that answer which has been read.
+    async fn moved_from_manual(kind: &str) -> Self {
+        let mut fake = Self::open(kind, Permission::EditFreely, None).await;
+        fake.settings = fake.at(Permission::AskAll);
+        let manual = fake.settings.clone();
+        assert_eq!(fake.change(&manual).await.unwrap(), Applied::Now);
+        assert_eq!(fake.overheard().await, ["default"]);
+        fake
+    }
+}
+
+/// A report that is read only once the turn has begun belongs to that turn, so each of these two
+/// goes on until one was read in time.
+#[tokio::test]
+async fn a_turn_starts_only_in_the_mode_that_was_named_last() {
+    let seen = tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let mut fake = Fake::moved_from_manual("moves-twice").await;
+            let heard = changes_heard(&fake.ask("Hello").await);
+            if heard == ["default"; 3] {
+                break;
+            }
+            assert_eq!(heard, ["default"; 2], "one was too late");
+        }
+    });
+    seen.await.expect("a second correction before the message");
+}
+
+#[tokio::test]
+async fn a_turn_is_refused_when_claude_keeps_leaving_its_mode() {
+    let mut fake = Fake::moved_from_manual("keeps-moving").await;
+    let mut before = 1;
+    let refused = tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            match fake.turn("not sent", None).await {
+                Ok(()) => before = changes_heard(&fake.answered().await.0).len(),
+                Err(error) => break error,
+            }
+        }
+    });
+    let refused = refused.await.expect("it is refused").to_string();
+    assert_eq!(refused, "Claude Code can't run this session at “Manual”.");
+    assert_eq!(fake.live().doubt, None, "each answer named the mode");
+    // The first message Claude reads after it is this one.
+    let given = fake.anyhow("Hello").await;
+    assert_eq!(texts(&given), ["Hello"]);
+    assert_eq!(changes_heard(&given).len(), before + super::MODE_TRIES);
 }
 
 /// Claude has left Auto for Accept edits, where the rules may be all that still asks.
