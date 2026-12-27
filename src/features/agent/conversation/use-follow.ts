@@ -199,8 +199,9 @@ export function useFollow({
       // A press focuses without a scroll.
       if (isAbove && target.matches(":focus-visible")) follow(false);
     },
-    onPointerDown: () => {
-      isHeld.current = true;
+    onPointerDown: (e: PointerEvent) => {
+      // A press in a dialog opened from the column is no hand on it.
+      if (scrollRef.current?.contains(e.target as Node)) isHeld.current = true;
     },
     // A scrollbar that is let go of reports no end, but the next move has no button down.
     onPointerMove: (e: PointerEvent) => {

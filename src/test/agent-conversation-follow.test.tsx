@@ -80,6 +80,9 @@ const blocks = () => [...document.querySelectorAll<HTMLElement>("[data-turn]")];
 const isLive = (id: ActionId) =>
   hasEligibleHandler(id, ({ enabled }) => enabled);
 const latest = () => screen.queryByRole("button", { name: "Latest" });
+/** The same button behind an open viewer, which hides the page from the tree. */
+const latestBehindViewer = () =>
+  screen.queryByRole("button", { name: "Latest", hidden: true });
 
 function draw(state: Partial<Snapshot>) {
   put("s", state);
@@ -379,7 +382,7 @@ describe("following", () => {
     act(() => control.focus());
     expect(control).toHaveFocus();
     expect(control.matches(":focus-visible")).toBe(true);
-    expect(latest()).toBeNull();
+    expect(latestBehindViewer()).toBeNull();
     await say();
     expect(column().scrollTop).toBe(1100);
   });
@@ -390,13 +393,29 @@ describe("following", () => {
     fireEvent.wheel(viewer, { deltaY: -8 });
     fireEvent.touchStart(viewer, { touches: [{ clientY: 100 }] });
     fireEvent.touchMove(viewer, { touches: [{ clientY: 108 }] });
-    expect(latest()).toBeNull();
+    expect(latestBehindViewer()).toBeNull();
     await say();
     expect(column().scrollTop).toBe(1100);
     // The same key on the column lets go.
     act(() => void fireEvent.keyDown(column(), { key: "ArrowUp" }));
     await say();
     expect(column().scrollTop).toBe(1100);
+  });
+
+  it("stays while a press is held in a picture's viewer", async () => {
+    const viewer = await openViewer();
+    fireEvent.pointerDown(viewer);
+    column().scrollTop = 900;
+    await say();
+    expect(column().scrollTop).toBe(1100);
+    expect(latestBehindViewer()).toBeNull();
+    fireEvent.pointerUp(viewer);
+    // The same press on the column lets go.
+    fireEvent.pointerDown(column());
+    column().scrollTop = 900;
+    await say();
+    expect(column().scrollTop).toBe(900);
+    expect(latestBehindViewer()).not.toBeNull();
   });
 
   it("holds still while find is open, and follows again after", async () => {

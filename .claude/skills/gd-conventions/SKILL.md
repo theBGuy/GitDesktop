@@ -269,11 +269,11 @@ the same change (`listKeyboardNav` in `src/lib/list-keyboard-nav.ts`) — an
 invariant, not polish. A list container that co-hosts a text editor (inline
 edit field, reply box) passes `ignoreTextEntry` so arrows keep moving the
 caret; leave it off where arrows deliberately drive nav from a filter input.
-A dialog opened from inside a list is still its React child, and its arrows, Home
-and End bubble to the list: `listKeyboardNav` ignores them through
-`fromOtherModal` (`src/lib/hotkeys/open-modal.ts`), and a hand-written handler for
-those keys on a container that can hold a dialog calls it first (a plain DOM
-containment test would also drop a key pressed while a row menu fades out).
+A dialog opened from inside a list is still its React child, and its arrows,
+Home and End bubble to the list: `listKeyboardNav` ignores them through
+`fromOtherModal` (`src/lib/hotkeys/open-modal.ts`), and a hand-written handler
+for those keys on a container that can hold a dialog calls it first (a plain
+DOM containment test would also drop a key pressed while a row menu fades out).
 A combobox-driven listbox whose rows aren't tabbable (My work, Explore) takes
 `keepNonRowPressOffList` (same module) as its `onMouseDown`, so a press off the
 rows never moves focus out of the input.
@@ -2127,10 +2127,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **Held combobox rows** — when rows move under one query, a Base UI
   Combobox keeps its highlight on the row index unless an arrow key or a
   pointer move set it, so a popup whose rows a refetch or a pick could move
-  records its rows while open and re-takes them only when the trimmed query changes
-  (`LabelPicker` also on the labels' first arrival and when its own create
-  lands); the record lasts until the popup unmounts, and only checked state
-  (and the filter popover's free-entry slot) is live. Adopters:
+  records its rows while open and re-takes them only when the trimmed query
+  changes (`LabelPicker` also on the labels' first arrival and when its own
+  create lands); the record lasts until the popup unmounts. It holds which rows
+  there are and their order; what a row shows (checked state, count, held
+  reason, the filter popover's free-entry slot) stays live. Adopters:
   `ConversationFilterPopover`, which records only for a nonempty trimmed
   query (an empty one renders the live default groups), and `LabelPicker`,
   which records for an empty query too and drops its record while the list
