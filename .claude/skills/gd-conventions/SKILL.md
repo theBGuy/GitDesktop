@@ -2140,6 +2140,14 @@ one grep away on the named symbol. Grows via Conventions-sync.
   holds keeps its place with `LABEL_NOT_LOADED_REASON` as its description:
   unchecked it is held (`aria-disabled`, still in arrow order, picks nothing),
   checked it can be unchecked and is held after.
+- **Typing on a closed picker** — a single-choice Combobox whose search box sits
+  in its popup spreads `trigger` and `input` from `useTypeToOpen`
+  (`src/components/use-type-to-open.ts`) on its trigger and search box, and is
+  controlled by the `open` the hook reads. A character typed on the closed button
+  then opens the list and searches, where Base UI's own typeahead would pick a row
+  blind, and focus is back on the button as soon as the list closes. A picker that
+  can be held passes `canOpen`. `scripts/type-to-open-adopters.test.mjs` fails a
+  single-choice trigger without it.
 - **Settings dirty compare** — a settings form holding a list the forge
   normalises (topics) compares its draft through `settingsDirty`
   (`src/features/repo-settings/settings-dirty.ts`), never through a raw

@@ -5,6 +5,7 @@ import {
   GitBranchIcon,
   TreeStructureIcon,
 } from "@phosphor-icons/react";
+import { useState } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,6 +17,7 @@ import {
   ComboboxList,
   ComboboxTrigger,
 } from "@/components/ui/combobox";
+import { useTypeToOpen } from "@/components/use-type-to-open";
 import type {
   Isolation,
   NewWorkspace,
@@ -117,6 +119,12 @@ function BasePick({
   held: string | null;
   onPick: (branch: string) => void;
 }) {
+  const [open, setOpen] = useState(false);
+  const typeToOpen = useTypeToOpen({
+    open,
+    onOpenChange: setOpen,
+    canOpen: () => held === null,
+  });
   const branches = useBranches(repoPath);
   const names = (branches.data ?? [])
     .filter(
@@ -131,8 +139,11 @@ function BasePick({
       onValueChange={(picked: string | null) => {
         if (picked) onPick(picked);
       }}
+      open={open}
+      onOpenChange={setOpen}
     >
       <ComboboxTrigger
+        {...typeToOpen.trigger}
         aria-label={
           commitName
             ? `What it starts from: ${commitName}`
@@ -157,7 +168,11 @@ function BasePick({
         </span>
       </ComboboxTrigger>
       <ComboboxContent className="w-64">
-        <ComboboxInput showTrigger={false} placeholder="Filter branches…" />
+        <ComboboxInput
+          {...typeToOpen.input}
+          showTrigger={false}
+          placeholder="Filter branches…"
+        />
         <ComboboxEmpty>
           {branches.isPending ? "Loading branches…" : "No branches match"}
         </ComboboxEmpty>

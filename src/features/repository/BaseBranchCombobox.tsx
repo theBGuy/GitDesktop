@@ -1,5 +1,5 @@
 import { TreeStructureIcon } from "@phosphor-icons/react";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { RelativeTime } from "@/components/relative-time";
 import {
   Combobox,
@@ -14,6 +14,7 @@ import {
   ComboboxTrigger,
   ComboboxValue,
 } from "@/components/ui/combobox";
+import { useTypeToOpen } from "@/components/use-type-to-open";
 import { clipTitle } from "@/lib/clip-title";
 import { normPath } from "@/lib/git/path";
 import {
@@ -90,6 +91,11 @@ export function BaseBranchCombobox({
    *  name it (the trigger is a labelable button). */
   triggerId?: string;
 }) {
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const typeToOpen = useTypeToOpen({
+    open: pickerOpen,
+    onOpenChange: setPickerOpen,
+  });
   // useBranches is cached app-wide; the remote list + worktrees fetch only while
   // the dialog is open (same open-gating idiom as CompareBranchCombobox).
   const branches = useBranches(repoPath);
@@ -190,8 +196,11 @@ export function BaseBranchCombobox({
       items={groups}
       value={value}
       onValueChange={(name) => name && onValueChange(name, remoteSet.has(name))}
+      open={pickerOpen}
+      onOpenChange={setPickerOpen}
     >
       <ComboboxTrigger
+        {...typeToOpen.trigger}
         id={triggerId}
         className="flex w-full items-center justify-between gap-1.5 rounded-none border border-input bg-transparent py-2 pr-2 pl-2.5 text-xs whitespace-nowrap transition-colors outline-none select-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring/50 data-placeholder:text-muted-foreground dark:bg-input/30 dark:hover:bg-input/50"
       >
@@ -201,7 +210,11 @@ export function BaseBranchCombobox({
         </span>
       </ComboboxTrigger>
       <ComboboxContent>
-        <ComboboxInput showTrigger={false} placeholder="Filter branches…" />
+        <ComboboxInput
+          {...typeToOpen.input}
+          showTrigger={false}
+          placeholder="Filter branches…"
+        />
         <ComboboxEmpty>No branches match</ComboboxEmpty>
         <ComboboxList aria-label="Base branches">
           {(group: { value: string; items: string[] }) => (

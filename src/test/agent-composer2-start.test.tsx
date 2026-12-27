@@ -1,7 +1,16 @@
 import "./fixtures/agent/composer-mocks";
-import { act, cleanup, screen, within } from "@testing-library/react";
-import type { UserEvent } from "@testing-library/user-event";
+import { QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { WorkspacePick } from "@/features/agent/composer/Workspace";
 import type {
   NewSession,
   PageEvent,
@@ -14,7 +23,7 @@ import { useAgentStore } from "@/features/agent/store";
 import { useContainerStatus } from "@/lib/ai/sandbox-queries";
 import type { AppSettings } from "@/lib/settings/api";
 import { useUiStore } from "@/lib/stores/ui";
-import { SERVERS } from "./fixtures/agent/composer-client";
+import { composerClient, SERVERS } from "./fixtures/agent/composer-client";
 import {
   answer,
   box,
@@ -46,6 +55,7 @@ import {
 } from "./fixtures/agent/composer-sessions";
 import { callsOf, fake } from "./fixtures/agent/store-harness";
 import { REPO } from "./fixtures/agent/summaries";
+import { holdExitAnimations } from "./hold-exit-animations";
 import { unmockedCommands } from "./setup";
 
 // Each popup costs a good part of a second, and more on a busy machine.
@@ -238,6 +248,138 @@ describe("what a new session starts with", () => {
     const { user } = await drawComposer();
     setDraft(NEW, { start: { permission: "full" } });
     expect((await started(user)).permission).toBe("askAll");
+  });
+});
+
+describe("typing on the closed branch picker", () => {
+  const settle = () => act(() => new Promise((r) => setTimeout(r, 50)));
+  const branchesKey = ["repo", REPO, "branches"];
+
+  /** The picker over a list of `names`, focused; `setNames` changes the list. */
+  async function draw(
+    names: string[],
+    {
+      from = "main",
+      held = null,
+    }: { from?: string; held?: string | null } = {},
+  ) {
+    const client = composerClient();
+    const [like] = client.getQueryData<object[]>(branchesKey) ?? [];
+    const setNames = (next: string[]) => {
+      client.setQueryData(
+        branchesKey,
+        next.map((name) => ({ ...like, name })),
+        { updatedAt: Date.now() + 1e9 },
+      );
+    };
+    setNames(names);
+    const onPick = vi.fn();
+    render(
+      <QueryClientProvider client={client}>
+        <WorkspacePick
+          repoPath={REPO}
+          value={{ mode: "worktree", from }}
+          currentBranch="main"
+          held={held}
+          onPick={onPick}
+        />
+      </QueryClientProvider>,
+    );
+    const trigger = screen.getByRole("combobox", { name: /it starts from/ });
+    act(() => trigger.focus());
+    await settle();
+    return { user: userEvent.setup(), trigger, onPick, setNames };
+  }
+  const search = () => screen.getByPlaceholderText("Filter branches…");
+
+  it.each([
+    { list: "unchanged", after: null, key: "a" },
+    {
+      list: "joined by a newer branch",
+      after: ["newest", "main", "beta", "alpha", "delta"],
+      key: "a",
+    },
+    {
+      list: "missing a deleted branch",
+      after: ["main", "alpha", "delta"],
+      key: "d",
+    },
+  ])(
+    "searches a list $list under focus, and picks nothing",
+    async ({ after, key }) => {
+      const names = ["main", "beta", "alpha", "delta"];
+      const { user, trigger, onPick, setNames } = await draw(names);
+      if (after) {
+        act(() => setNames(after));
+        await settle();
+      }
+      await user.keyboard(key);
+      await settle();
+      expect(onPick).not.toHaveBeenCalled();
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+      expect(search()).toHaveFocus();
+      expect(search()).toHaveValue(key);
+      // The whole list again: the change under focus reached the picker.
+      await user.clear(search());
+      await settle();
+      const listed = ["newest", "main", "beta", "alpha", "delta"].filter(
+        (name) =>
+          screen.queryByRole("option", { name: new RegExp(`^${name}`) }),
+      );
+      expect(listed).toEqual(after ?? ["main", "beta", "alpha", "delta"]);
+    },
+  );
+
+  it("searches when it starts from a commit, which no row is", async () => {
+    const { user, onPick } = await draw(["main", "release"], {
+      from: "c".repeat(40),
+    });
+    await user.keyboard("r");
+    await settle();
+    expect(search()).toHaveValue("r");
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByRole("option", { name: "release" })).toHaveAttribute(
+      "data-highlighted",
+    );
+    expect(onPick).not.toHaveBeenCalled();
+    await user.keyboard("{Enter}");
+    expect(onPick.mock.calls).toEqual([
+      [{ mode: "worktree", from: "release" }],
+    ]);
+  });
+
+  it("starts a new search, first match first, for a letter typed while the list fades out", async () => {
+    const { user, onPick } = await draw(["main", "beta", "domain"], {
+      from: "domain",
+    });
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(search()).toHaveFocus());
+    await settle();
+    await user.keyboard("dom");
+    await settle();
+    const exit = holdExitAnimations();
+    await user.keyboard("{Escape}");
+    await user.keyboard("i");
+    await settle();
+    expect(search()).toHaveValue("i");
+    await user.keyboard("{ArrowDown}");
+    const rows = screen.getAllByRole("option");
+    expect(rows.map((one) => one.textContent)).toEqual(["main", "domain"]);
+    expect(rows[0]).toHaveAttribute("data-highlighted");
+    expect(onPick).not.toHaveBeenCalled();
+    await act(async () => exit.release());
+  });
+
+  it("opens nothing while it is held", async () => {
+    const { user, trigger, onPick } = await draw(["main", "release"], {
+      held: "The session is starting.",
+    });
+    expect(trigger).toHaveFocus();
+    await user.keyboard("r");
+    await settle();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByPlaceholderText("Filter branches…")).toBeNull();
+    expect(onPick).not.toHaveBeenCalled();
   });
 });
 

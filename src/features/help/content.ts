@@ -359,6 +359,7 @@ what's inside.
   to review and stage in **Changes**.
 - **Choose commit…** (on a row's ⋮) lists the history of a branch or tag inside the
   submodule; search the commit messages, or paste a commit id to reach any other commit.
+  Typing while the branch and tag picker is closed opens it and searches.
   Arrow keys move through the commits, and {{key:enter}} on one, or **Check out and
   stage**, checks it out in the submodule and stages the new pointer together. Before you
   apply, it checks whether the commit would overwrite local changes or files in its way,
@@ -1386,7 +1387,8 @@ the branch has one more open request; the palette action opens the one shown.
   deleting that worktree); **Unarchive** has no such limit — it works even on the branch
   you're checked out on. When creating, the **Base it on** picker is a searchable list
   grouped into **Local** and **Remote** branches, so you can start from *any* branch — not
-  just the one you're on. Basing on a remote branch (e.g. \`origin/epic/…\`) starts from the
+  just the one you're on. Typing while the picker is closed opens it and searches.
+  Basing on a remote branch (e.g. \`origin/epic/…\`) starts from the
   remote tip and leaves the new branch with **no upstream**, so its first push publishes it
   under its own name — pairs with pushing a branch without switching to it (below).
   Renaming changes only the local name unless you tick the dialog's **Also rename on
@@ -1728,7 +1730,8 @@ orphaned changes, or dismiss the notice.
 The **Compare** tab (in the **More ▾** menu by default, or {{kbd:tab-compare}}) lets you
 pick a base branch, local or on a remote, and see what the current branch adds: the
 commits ahead and behind, and the full three-dot diff a PR would show. The base-branch
-picker is searchable (type to filter) and lists your **Local** branches, then a **Remote**
+picker is searchable (type to filter; typing while it is closed opens it and searches)
+and lists your **Local** branches, then a **Remote**
 group with every remote's branches: \`upstream\` first, then \`origin\`, then any others.
 It hides archived branches, and shows which local branches live in other worktrees plus,
 when one has diverged, how far it is ahead of and behind your current branch. A local

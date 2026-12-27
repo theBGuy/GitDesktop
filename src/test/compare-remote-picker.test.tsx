@@ -24,6 +24,7 @@ import type {
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
+import { holdExitAnimations } from "./hold-exit-animations";
 
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
@@ -98,10 +99,10 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function renderPanel() {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
+const newClient = () =>
+  new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+function renderPanel(client = newClient()) {
   return render(
     <QueryClientProvider client={client}>
       <ComparePanel repoPath={REPO} />
@@ -362,8 +363,7 @@ describe("Compare picker add-upstream action row", () => {
     expect(gitFetchRemote).not.toHaveBeenCalled();
   });
 
-  /** The closed trigger focused, after an open that listed the action row: a
-   *  letter typed there picks from the rows of that open. */
+  /** The closed trigger focused, after an open that listed the action row. */
   async function focusClosedTrigger(names: string[]) {
     forkWithoutUpstream();
     vi.mocked(gitBranches).mockResolvedValue([
@@ -384,26 +384,27 @@ describe("Compare picker add-upstream action row", () => {
   }
   const settle = () => act(() => new Promise((r) => setTimeout(r, 50)));
 
-  it("runs nothing for a letter typed on the closed picker that only the action matches", async () => {
+  it("lists the action for a letter typed on the closed picker that only it matches, and runs nothing", async () => {
     const user = await focusClosedTrigger(["main", "next"]);
-    await user.keyboard("a");
+    await user.keyboard("u");
     await settle();
+    expect(screen.getByPlaceholderText("Filter branches…")).toHaveValue("u");
+    const rows = within(await popup()).getAllByRole("option");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent("Add upstream remote");
     expect(gitRemoteAdd).not.toHaveBeenCalled();
-    expect(trigger()).toHaveAttribute("aria-expanded", "false");
     expect(useUiStore.getState().compareBranch).toBe("main");
   });
 
-  it("runs nothing for a letter repeated on the closed picker after it picked a branch", async () => {
+  it("searches for a letter repeated on the closed picker, and neither picks nor runs the action", async () => {
     const user = await focusClosedTrigger(["main", "alpha", "bb-test"]);
     await user.keyboard("a");
-    await waitFor(() =>
-      expect(useUiStore.getState().compareBranch).toBe("alpha"),
-    );
     await user.keyboard("a");
     await settle();
+    expect(screen.getByPlaceholderText("Filter branches…")).toHaveValue("aa");
     expect(gitRemoteAdd).not.toHaveBeenCalled();
-    expect(trigger()).toHaveAttribute("aria-expanded", "false");
-    expect(useUiStore.getState().compareBranch).toBe("alpha");
+    expect(trigger()).toHaveAttribute("aria-expanded", "true");
+    expect(useUiStore.getState().compareBranch).toBe("main");
   });
 
   it("offers nothing to a signed-out fork that already has the upstream remote", async () => {
@@ -420,6 +421,104 @@ describe("Compare picker add-upstream action row", () => {
     expect(
       within(list).queryByRole("option", { name: /Add upstream remote/ }),
     ).toBeNull();
+  });
+});
+
+describe("typing on the closed Compare picker", () => {
+  const settle = () => act(() => new Promise((r) => setTimeout(r, 50)));
+  const listOf = (names: string[]) => [
+    branch("feat", day(20), true),
+    ...names.map((name, index) => branch(name, day(19 - index))),
+  ];
+  const filter = () => screen.getByPlaceholderText("Filter branches…");
+
+  it.each([
+    { list: "unchanged", after: null, key: "a" },
+    {
+      list: "joined by a newer branch",
+      after: ["newest", "main", "beta", "alpha", "delta"],
+      key: "a",
+    },
+    {
+      list: "missing a deleted branch",
+      after: ["main", "alpha", "delta"],
+      key: "d",
+    },
+  ])(
+    "searches a list $list under focus, and picks and fetches nothing",
+    async ({ after, key }) => {
+      vi.mocked(gitBranches).mockResolvedValue(
+        listOf(["main", "beta", "alpha", "delta"]),
+      );
+      vi.mocked(gitRemoteBranches).mockResolvedValue([
+        remote("origin", "old", day(1)),
+      ]);
+      const client = newClient();
+      const user = userEvent.setup();
+      renderPanel(client);
+      // An open reads the remote rows, which the closed list then keeps.
+      const list = await openPicker(user);
+      await within(list).findByRole("option", { name: /^origin\/old/ });
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(findPopup()).toBeUndefined());
+      act(() => trigger().blur());
+      act(() => trigger().focus());
+      await settle();
+      if (after) {
+        const reads = vi.mocked(gitBranches).mock.calls.length;
+        vi.mocked(gitBranches).mockResolvedValue(listOf(after));
+        void client.invalidateQueries();
+        await waitFor(() =>
+          expect(vi.mocked(gitBranches).mock.calls.length).toBeGreaterThan(
+            reads,
+          ),
+        );
+        await settle();
+      }
+      await user.keyboard(key);
+      await settle();
+      expect(useUiStore.getState().compareBranch).toBe("main");
+      expect(gitFetchRemote).not.toHaveBeenCalled();
+      expect(trigger()).toHaveAttribute("aria-expanded", "true");
+      expect(filter()).toHaveFocus();
+      expect(filter()).toHaveValue(key);
+      // The whole list again: the change under focus reached the picker.
+      await user.clear(filter());
+      await settle();
+      const listed = ["newest", "main", "beta", "alpha", "delta"].filter(
+        (name) =>
+          screen.queryByRole("option", { name: new RegExp(`^${name}`) }),
+      );
+      expect(listed).toEqual(after ?? ["main", "beta", "alpha", "delta"]);
+    },
+  );
+
+  it("starts a new search, first match first, for a letter typed while the list fades out", async () => {
+    vi.mocked(gitBranches).mockResolvedValue(
+      listOf(["main", "beta", "domain"]),
+    );
+    useUiStore.setState({ compareBranch: "domain" });
+    const user = userEvent.setup();
+    renderPanel();
+    await waitFor(() => expect(trigger()).toHaveTextContent("domain"));
+    await user.click(trigger());
+    await popup();
+    await waitFor(() => expect(filter()).toHaveFocus());
+    await settle();
+    await user.keyboard("dom");
+    await settle();
+    const exit = holdExitAnimations();
+    await user.keyboard("{Escape}");
+    await user.keyboard("i");
+    await settle();
+    expect(filter()).toHaveValue("i");
+    await user.keyboard("{ArrowDown}");
+    const rows = within(await popup()).getAllByRole("option");
+    expect(rows[0]).toHaveAccessibleName(/^main/);
+    expect(rows[0]).toHaveAttribute("data-highlighted");
+    expect(rows[1]).toHaveAccessibleName(/^domain/);
+    expect(useUiStore.getState().compareBranch).toBe("domain");
+    await act(async () => exit.release());
   });
 });
 

@@ -429,9 +429,9 @@ describe("Compare picker colliding local row", () => {
     ).toBeInTheDocument();
   });
 
-  // Base UI's closed-trigger typeahead commits the matched item through the
-  // root's onValueChange, disabled rows included; its labels are filled when
-  // the trigger takes focus.
+  // Base UI's own typeahead, which the picker keeps from running, would commit
+  // the matched item, disabled rows included; its labels are filled when the
+  // trigger takes focus.
   async function typeOnClosedTrigger(
     user: ReturnType<typeof userEvent.setup>,
     keys: string,
@@ -454,24 +454,29 @@ describe("Compare picker colliding local row", () => {
     });
   }
 
-  it("picks an ordinary branch typed on the closed trigger", async () => {
+  it("searches for an ordinary branch typed on the closed trigger, and picks nothing", async () => {
     const user = userEvent.setup();
     await typeOnClosedTrigger(user, "n");
-    expect(useUiStore.getState().compareBranch).toBe("next");
+    expect(filterInput()).toHaveFocus();
+    expect(filterInput()).toHaveValue("n");
+    expect(screen.getByRole("option", { name: /^next/ })).toBeInTheDocument();
+    expect(useUiStore.getState().compareBranch).toBe("main");
     expect(gitFetchRemote).not.toHaveBeenCalled();
-    expect(trigger()).toHaveAttribute("aria-expanded", "false");
+    expect(trigger()).toHaveAttribute("aria-expanded", "true");
   });
 
-  it("refuses it when typed on the closed trigger", async () => {
+  it("searches for it when typed on the closed trigger, and lists it disabled, so Enter picks nothing", async () => {
     const user = userEvent.setup();
-    await typeOnClosedTrigger(user, "r");
+    await typeOnClosedTrigger(user, "refs/");
+    expect(filterInput()).toHaveValue("refs/");
+    expect(screen.getByRole("option", { name: /^refs/ })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
     expect(useUiStore.getState().compareBranch).toBe("main");
-    expect(trigger()).toHaveTextContent("main");
+    await user.keyboard("{ArrowDown}{Enter}");
+    expect(useUiStore.getState().compareBranch).toBe("main");
     expect(gitFetchRemote).not.toHaveBeenCalled();
-    expect(trigger()).toHaveAttribute("aria-expanded", "false");
-    expect(
-      screen.queryByRole("listbox", { name: "Branches to compare with" }),
-    ).toBeNull();
   });
 
   it("rests on the prompt when it is the only other local branch", async () => {

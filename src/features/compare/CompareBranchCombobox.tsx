@@ -4,7 +4,7 @@ import {
   PlusIcon,
   TreeStructureIcon,
 } from "@phosphor-icons/react";
-import { type Ref, useMemo } from "react";
+import { type Ref, type RefObject, useMemo } from "react";
 import { RelativeTime } from "@/components/relative-time";
 import {
   Combobox,
@@ -18,6 +18,7 @@ import {
   ComboboxList,
   ComboboxTrigger,
 } from "@/components/ui/combobox";
+import { useTypeToOpen } from "@/components/use-type-to-open";
 import { rowCheckoutCopy } from "@/features/repository/checkout-copy";
 import { clipTitle, clipTitleFromText } from "@/lib/clip-title";
 import { normPath } from "@/lib/git/path";
@@ -114,7 +115,7 @@ export function CompareBranchCombobox({
    *  below (BranchSwitcher's `open`-gated queries). */
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  triggerRef?: Ref<HTMLButtonElement>;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
   /** The popup node, for the caller's focus rescue. */
   popupRef?: Ref<HTMLDivElement>;
   /** The trigger's text while nothing is picked. */
@@ -126,6 +127,7 @@ export function CompareBranchCombobox({
    *  refresh, so the filter searched them. */
   remoteSearched: boolean;
 }) {
+  const typeToOpen = useTypeToOpen({ open, onOpenChange, triggerRef });
   // Ahead/behind vs the CURRENT branch (the compare base), fetched only while
   // open. Keyed under `currentName` so switching branches re-derives.
   const divergence = useBranchDivergence(repoPath, currentName, open);
@@ -223,8 +225,9 @@ export function CompareBranchCombobox({
       // open while the remote is added (the caller closes it on success). A
       // colliding local row is disabled; it cancels here too. The test reads
       // the LOCAL item's name: every remote item starts with `refs/remotes/`.
-      // Letters typed on the closed picker arrive here too, and only a pressed
-      // row runs the action.
+      // Only a pressed row runs the action: Base UI's own typeahead on the
+      // closed button, which useTypeToOpen keeps from running, sets a value
+      // without a press.
       onValueChange={(picked: string | null, details) => {
         if (picked === ADD_UPSTREAM_VALUE) {
           details.cancel();
@@ -246,7 +249,7 @@ export function CompareBranchCombobox({
       onOpenChange={onOpenChange}
     >
       <ComboboxTrigger
-        ref={triggerRef}
+        {...typeToOpen.trigger}
         aria-label="Compare with branch"
         className="flex w-full items-center justify-between gap-1.5 rounded-none border border-input bg-transparent py-2 pr-2 pl-2.5 text-xs whitespace-nowrap transition-colors outline-none select-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring/50 data-placeholder:text-muted-foreground dark:bg-input/30 dark:hover:bg-input/50"
       >
@@ -293,7 +296,11 @@ export function CompareBranchCombobox({
         )}
       </ComboboxTrigger>
       <ComboboxContent ref={popupRef}>
-        <ComboboxInput showTrigger={false} placeholder="Filter branches…" />
+        <ComboboxInput
+          {...typeToOpen.input}
+          showTrigger={false}
+          placeholder="Filter branches…"
+        />
         {/* Until remote rows are known, a miss can only speak for the local
             branches; cached rows a failed refresh left were searched too. */}
         <ComboboxEmpty>
