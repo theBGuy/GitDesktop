@@ -1726,6 +1726,56 @@ describe("over another worktree inside the session's folder", () => {
     expect(toasts.info).not.toHaveBeenCalled();
   });
 
+  describe.each([
+    ["with a squash", true],
+    ["without one", false],
+  ])("Keep's second try, %s, over a file its hook left", (_, squash) => {
+    /** The second try's look for another worktree waits for `meanwhile`. */
+    const triesAgain = async (
+      page: Page,
+      ok: boolean,
+      meanwhile?: () => unknown,
+    ) => {
+      nested.mockResolvedValueOnce(null).mockImplementationOnce(async () => {
+        await meanwhile?.();
+        ignores();
+        return null;
+      });
+      const asked = answerPrompts(page, ok);
+      const kept = page.actions.keep("a", { squash });
+      await leavesOne();
+      return { asked, kept };
+    };
+
+    it("asks about it", async () => {
+      const page = await loadList();
+      const { asked, kept } = await triesAgain(page, true);
+      await vi.waitFor(() => expect(callsOf("keepSession")).toHaveLength(2));
+      expect(asked).toHaveLength(1);
+      expect(asked[0]).toContain("draft.local");
+      await callsOf("keepSession")[1].resolve(undefined);
+      expect(await kept).toBe(true);
+      expect(toasts.info).not.toHaveBeenCalled();
+    });
+
+    it("asks and deletes nothing when the user went to another repository meanwhile", async () => {
+      const page = await loadList();
+      const { asked, kept } = await triesAgain(page, false, () =>
+        page.goTo(OTHER_REPO),
+      );
+      expect(await kept).toBe(false);
+      expect(asked).toEqual([]);
+      expect(nested).toHaveBeenCalledTimes(2);
+      expect(order()).toEqual([`release ${FOLDER}`, "keepSession", "done"]);
+      expect(toasts.error).not.toHaveBeenCalled();
+      expect(toasts.info.mock.calls).toEqual(
+        squash
+          ? [["The session wasn't kept, but its commits are one now."]]
+          : [],
+      );
+    });
+  });
+
   it("Keep looks again in a folder that is only partly there, where git isn't asked", async () => {
     const cut = { removingSince: 1, removingBy: "discard" } as const;
     const page = await loadList([summary("a", { ...cut, changes: undefined })]);

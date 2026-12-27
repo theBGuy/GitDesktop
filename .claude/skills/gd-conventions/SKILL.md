@@ -1784,7 +1784,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   A forced removal asks it alone. A session's Keep and Discard ask by the
   session's id (`agent_session_nested_refusal`), which answers none for a folder
   that isn't the session's: before their question and again before the release,
-  the other sessions that a Keep discards only before theirs. Resume doesn't ask,
+  where a Keep asks by path first (`certainRemoveRefusal`), and by id only when
+  that answers `invalidArgument` or the folder is only partly there. The other
+  sessions that a Keep discards ask only before their release. Resume doesn't ask,
   since it doesn't always delete. `certainRemoveRefusal` then reads the backend's refusal axes
   (`git_worktree_remove_refusal`: git's lock, submodule and status checks;
   the read skips git's `validate_worktree` check) and walks the axes in

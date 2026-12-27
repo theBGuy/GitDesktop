@@ -5332,6 +5332,38 @@ detached
             std::fs::write(at.join("draft.txt"), "only here").unwrap();
         }
 
+        /// Has git write the paths between the worktree at `at` and its repository relative.
+        async fn make_relative(at: &str) {
+            let admin = admin_dir(at).await;
+            let from = crate::git::junctions::common_dir(at).await.unwrap();
+            let repair = [
+                "-c",
+                "worktree.useRelativePaths=true",
+                "worktree",
+                "repair",
+                at,
+            ];
+            run(&from.to_string_lossy(), &repair).await;
+            let record = std::fs::read_to_string(admin.join("gitdir")).unwrap();
+            assert!(record.starts_with(".."), "fixture: {record}");
+        }
+
+        /// Whether git can write them so, from 2.48 on.
+        async fn writes_relative_paths() -> bool {
+            let said = run(".", &["--version"]).await;
+            let mut parts = said.trim_start_matches("git version ").split('.');
+            let mut next = || {
+                parts
+                    .next()
+                    .and_then(|part| part.trim().parse::<u32>().ok())
+            };
+            let can = (next(), next()) >= (Some(2), Some(48));
+            if !can {
+                eprintln!("skipped: git before 2.48 writes only absolute worktree paths");
+            }
+            can
+        }
+
         async fn hide(repo: &str, rule: &str) {
             let common = crate::git::junctions::common_dir(repo).await.unwrap();
             let info = common.join("info");
@@ -5371,21 +5403,58 @@ detached
             GitFolder,
             /// Of a submodule, in the submodule's folder.
             Submodule,
+            /// In git's data for the outer worktree.
+            OwnData,
             /// Of a submodule, in git's data for the outer worktree.
             Data,
             /// Of a submodule, with its record there.
             Elsewhere,
         }
 
+        /// Copies the files of the worktree at `from` into `to`, as `cp -r` does.
+        fn copy_of(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for name in [".git", "a.txt"] {
+                std::fs::copy(from.join(name), to.join(name)).unwrap();
+            }
+            std::fs::write(to.join("out.txt"), "made here").unwrap();
+        }
+
+        /// Dates the file `at` as `by` seconds older than `than`.
+        fn date(at: &Path, by: u64, than: &Path) {
+            let than = than.metadata().unwrap().modified().unwrap();
+            let file = std::fs::File::options().write(true).open(at).unwrap();
+            file.set_modified(than - Duration::from_secs(by)).unwrap();
+        }
+
+        impl Kept {
+            const ALL: [Self; 8] = [
+                Self::Folder,
+                Self::Pruned,
+                Self::Another,
+                Self::GitFolder,
+                Self::Submodule,
+                Self::OwnData,
+                Self::Data,
+                Self::Elsewhere,
+            ];
+        }
+
         struct Nested {
             base: tempfile::TempDir,
             repo: String,
             wt: String,
+            /// The repository that the other worktree is of.
+            of: String,
             kept: PathBuf,
         }
 
         impl Nested {
             async fn new(place: Kept) -> Self {
+                Self::with(place, false).await
+            }
+
+            async fn with(place: Kept, relative: bool) -> Self {
                 let (base, repo, wt, of, kept) = match place {
                     Kept::Submodule | Kept::Data | Kept::Elsewhere => {
                         let (base, repo, wt, sub) = with_submodule("nested-sub").await;
@@ -5406,6 +5475,8 @@ detached
                         };
                         let kept = match place {
                             Kept::GitFolder => of.join(".git").join(APPS_PLACE),
+                            // Beside its own record, so a relative pointer is `../../inner`.
+                            Kept::OwnData => admin_dir(&wt).await.join("inner"),
                             _ => Path::new(&wt).join(APPS_PLACE),
                         };
                         if matches!(place, Kept::Another | Kept::GitFolder) {
@@ -5415,6 +5486,10 @@ detached
                     }
                 };
                 worktree_at(&of, &kept).await;
+                if relative {
+                    make_relative(&kept.to_string_lossy()).await;
+                    make_relative(&wt).await;
+                }
                 if place == Kept::Pruned {
                     std::fs::remove_dir_all(admin_dir(&kept.to_string_lossy()).await).unwrap();
                 }
@@ -5422,8 +5497,31 @@ detached
                     base,
                     repo,
                     wt,
+                    of,
                     kept,
                 }
+            }
+
+            /// The worktrees that git lists and that go along: one in the folder or in git's data
+            /// for it, or with its own data there.
+            async fn listed(&self) -> Vec<PathBuf> {
+                let resolved = |at: &Path| dunce::canonicalize(at).unwrap();
+                let folder = resolved(Path::new(&self.wt));
+                let data = resolved(&admin_dir(&self.wt).await);
+                let goes = |at: &Path| at.starts_with(&folder) || at.starts_with(&data);
+                let mut along = Vec::new();
+                for repo in [&self.repo, &self.of] {
+                    let listed = list_worktree_records(repo).await.unwrap();
+                    // The first one is the repository's own checkout.
+                    for one in listed.iter().skip(1) {
+                        let own = resolved(&admin_dir(&one.path).await);
+                        let at = resolved(Path::new(&one.path));
+                        if at != folder && !along.contains(&at) && (goes(&at) || goes(&own)) {
+                            along.push(at);
+                        }
+                    }
+                }
+                along
             }
 
             async fn remove(&self, force: bool) -> AppResult<WorktreeRemoveOutcome> {
@@ -5440,7 +5538,7 @@ detached
                 let at = dunce::canonicalize(&self.kept).unwrap();
                 let at = at.display();
                 match place {
-                    Kept::Data => format!(
+                    Kept::Data | Kept::OwnData => format!(
                         "Can't remove the worktree while another one is inside Git's data for it \
                          — remove or move the one at {at} first."
                     ),
@@ -5539,42 +5637,23 @@ detached
         }
 
         #[tokio::test]
+        async fn one_of_the_repository_in_gits_data_refuses() {
+            refuses(Kept::OwnData).await;
+        }
+
+        #[tokio::test]
         async fn one_elsewhere_with_its_record_there_refuses() {
             refuses(Kept::Elsewhere).await;
         }
 
-        /// `worktree.useRelativePaths` for both worktrees, which git from 2.48 on knows.
+        /// `worktree.useRelativePaths` for both worktrees.
         #[tokio::test]
         async fn one_with_relative_paths_refuses() {
-            let said = run(".", &["--version"]).await;
-            let mut parts = said.trim_start_matches("git version ").split('.');
-            let mut next = || {
-                parts
-                    .next()
-                    .and_then(|part| part.trim().parse::<u32>().ok())
-            };
-            if (next(), next()) < (Some(2), Some(48)) {
-                eprintln!("skipped: git before 2.48 writes only absolute worktree paths");
+            if !writes_relative_paths().await {
                 return;
             }
-            let is_relative = |admin: &Path| {
-                let record = std::fs::read_to_string(admin.join("gitdir")).unwrap();
-                assert!(record.starts_with(".."), "fixture: {record}");
-            };
-            for place in [Kept::Folder, Kept::Data, Kept::Elsewhere] {
-                let nested = Nested::new(place).await;
-                let on = ["-c", "worktree.useRelativePaths=true"];
-                let both = [
-                    nested.kept.to_string_lossy().into_owned(),
-                    nested.wt.clone(),
-                ];
-                for at in &both {
-                    let admin = admin_dir(at).await;
-                    let from = crate::git::junctions::common_dir(at).await.unwrap();
-                    let repair = [&on[..], &["worktree", "repair", at]].concat();
-                    run(&from.to_string_lossy(), &repair).await;
-                    is_relative(&admin);
-                }
+            for place in [Kept::Folder, Kept::OwnData, Kept::Data, Kept::Elsewhere] {
+                let nested = Nested::with(place, true).await;
                 let predicted = text(nested.predicted().await.expect("predicted"));
                 assert_eq!(predicted, nested.refusal(place), "{place:?}");
                 for force in [false, true] {
@@ -5582,6 +5661,338 @@ detached
                     assert_eq!(text(refused), predicted, "{place:?}, force {force}");
                     nested.assert_whole(&format!("{place:?}, relative")).await;
                 }
+            }
+        }
+
+        /// Git's own list says which worktrees there are.
+        #[tokio::test]
+        async fn every_worktree_that_git_lists_there_refuses() {
+            for relative in [false, true] {
+                if relative && !writes_relative_paths().await {
+                    return;
+                }
+                for place in Kept::ALL {
+                    let case = format!("{place:?}, relative {relative}");
+                    let nested = Nested::with(place, relative).await;
+                    // Deeper than any other one, so that it would be told first.
+                    let wt = Path::new(&nested.wt);
+                    copy_of(wt, &wt.join(".gitdesktop/copy/a/b/c/d"));
+                    let listed = nested.listed().await;
+                    // Without a record git lists none.
+                    let expected = usize::from(place != Kept::Pruned);
+                    assert_eq!(listed.len(), expected, "{case}: {listed:?}");
+                    for at in listed {
+                        let refused = nested.remove(true).await.expect_err(&case);
+                        let told = text(refused);
+                        assert!(
+                            told.contains(&format!(" {} ", at.display())),
+                            "{case}: {told}"
+                        );
+                        assert!(at.join("draft.txt").is_file(), "{case}");
+                    }
+                }
+            }
+        }
+
+        /// Nothing but files goes with a copy of the worktree that lies in it.
+        #[tokio::test]
+        async fn a_copy_of_a_worktree_in_itself_goes() {
+            let can_be_relative = writes_relative_paths().await;
+            for force in [false, true] {
+                for layout in [
+                    "fresh",
+                    "as old",
+                    "a second older",
+                    "relative",
+                    "relative, a second older",
+                    "moved by git since",
+                    "link",
+                ] {
+                    let is_relative = layout.starts_with("relative");
+                    if is_relative && !can_be_relative {
+                        continue;
+                    }
+                    let (base, repo, mut wt) = refusal_fixture("nested-copy").await;
+                    hide(&repo, "/build").await;
+                    if is_relative {
+                        make_relative(&wt).await;
+                    }
+                    let own = Path::new(&wt).join(".git");
+                    let build = Path::new(&wt).join("build");
+                    let copy = build.join(".git");
+                    if layout == "link" {
+                        std::fs::create_dir(&build).unwrap();
+                        std::fs::write(build.join("out.txt"), "made here").unwrap();
+                        #[cfg(windows)]
+                        let made = std::os::windows::fs::symlink_file(own, copy);
+                        #[cfg(unix)]
+                        let made = std::os::unix::fs::symlink(own, copy);
+                        if let Err(e) = made {
+                            assert!(std::env::var_os("CI").is_none(), "CI must make it: {e}");
+                            eprintln!("skipped: can't make a link here: {e}");
+                            continue;
+                        }
+                    } else {
+                        copy_of(Path::new(&wt), &build);
+                        let made = admin_dir(&wt).await.join("commondir");
+                        if layout == "as old" {
+                            date(&copy, 0, &own);
+                        } else if layout.ends_with("a second older") {
+                            date(&copy, 1, &made);
+                        } else if layout == "moved by git since" {
+                            date(&made, 60, &made);
+                            date(&copy, 0, &made);
+                            let to = base.path().join("wt 2").to_string_lossy().into_owned();
+                            run(&repo, &["worktree", "move", &wt, &to]).await;
+                            wt = to;
+                        }
+                    }
+                    let status = run(&wt, &["status", "--porcelain"]).await;
+                    assert_eq!(status, "", "{layout}: fixture");
+                    goes(&repo, &wt, force).await;
+                }
+            }
+        }
+
+        /// Work can go on in each of these, though the record is another one's by now.
+        #[tokio::test]
+        async fn one_whose_record_names_another_worktree_refuses() {
+            let can_be_relative = writes_relative_paths().await;
+            for case in [
+                "its name was given again",
+                "another one is at its old place",
+                "git gave it up for a copy",
+                "the new one of its name is around it",
+                "relative, the new one of its name is around it",
+                "it was copied there",
+            ] {
+                let is_relative = case.starts_with("relative");
+                if is_relative && !can_be_relative {
+                    continue;
+                }
+                let (base, repo, wt) = refusal_fixture("nested-given").await;
+                hide(&repo, "/in").await;
+                let kept = Path::new(&wt).join("in/old");
+                let far = base.path().join("far");
+                let aside = base.path().join("aside");
+                let add = async |at: &Path| {
+                    let at = at.to_string_lossy();
+                    run(&repo, &["worktree", "add", "-q", "-f", "--detach", &at]).await;
+                };
+                // The worktree that has the record in the end.
+                let newer = match case {
+                    "its name was given again" => {
+                        worktree_at(&repo, &far).await;
+                        std::fs::rename(&far, &aside).unwrap();
+                        run(&repo, &["worktree", "prune"]).await;
+                        let again = base.path().join("b/far");
+                        add(&again).await;
+                        again
+                    }
+                    "another one is at its old place" => {
+                        worktree_at(&repo, &far).await;
+                        std::fs::rename(&far, &aside).unwrap();
+                        add(&far).await;
+                        far
+                    }
+                    "git gave it up for a copy" => {
+                        worktree_at(&repo, &far).await;
+                        std::fs::rename(&far, &aside).unwrap();
+                        copy_of(&aside, &base.path().join("copy"));
+                        let copy = base.path().join("copy");
+                        run(&repo, &["worktree", "repair", &copy.to_string_lossy()]).await;
+                        copy
+                    }
+                    "it was copied there" => {
+                        worktree_at(&repo, &far).await;
+                        copy_of(&far, &aside);
+                        far
+                    }
+                    _ => {
+                        if is_relative {
+                            make_relative(&wt).await;
+                        }
+                        std::fs::rename(&wt, &aside).unwrap();
+                        run(&repo, &["worktree", "prune"]).await;
+                        add(Path::new(&wt)).await;
+                        if is_relative {
+                            make_relative(&wt).await;
+                        }
+                        let made = admin_dir(&wt).await.join("commondir");
+                        date(&aside.join(".git"), 60, &made);
+                        PathBuf::from(&wt)
+                    }
+                };
+                std::fs::create_dir(Path::new(&wt).join("in")).unwrap();
+                std::fs::rename(&aside, &kept).unwrap();
+                std::fs::write(kept.join("draft.txt"), "only here").unwrap();
+                let read = |at: &Path| std::fs::read(at.join(".git")).unwrap();
+                assert_eq!(read(&kept), read(&newer), "{case}: fixture");
+                assert!(
+                    worktree_is_registered(&repo, &newer.to_string_lossy()).await,
+                    "{case}: fixture"
+                );
+                refuses_over(&repo, &wt, &kept, case).await;
+            }
+        }
+
+        /// Its `.git` file has the very text of the removed one's, but the record names it.
+        #[tokio::test]
+        async fn a_copy_that_git_made_the_worktree_refuses() {
+            let (_base, repo, wt) = refusal_fixture("nested-repaired").await;
+            hide(&repo, "/in").await;
+            let kept = Path::new(&wt).join("in/new");
+            copy_of(Path::new(&wt), &kept);
+            run(&repo, &["worktree", "repair", &kept.to_string_lossy()]).await;
+            std::fs::write(kept.join("draft.txt"), "only here").unwrap();
+            let read = |at: &Path| std::fs::read(at.join(".git")).unwrap();
+            assert_eq!(read(&kept), read(Path::new(&wt)), "fixture");
+            assert!(worktree_is_registered(&repo, &kept.to_string_lossy()).await);
+            refuses_over(&repo, &wt, &kept, "repaired").await;
+        }
+
+        /// Neither removal of `wt` goes through, for the worktree at `kept` in it.
+        async fn refuses_over(repo: &str, wt: &str, kept: &Path, case: &str) {
+            let at = dunce::canonicalize(kept).unwrap();
+            let want = format!(
+                "inside its folder — remove or move the one at {} ",
+                at.display()
+            );
+            for force in [false, true] {
+                let state = AppState::default();
+                let refused = remove_worktree(&state, repo, wt, None, force, None).await;
+                let told = text(refused.expect_err(case));
+                assert!(told.contains(&want), "{case}, force {force}: {told}");
+                assert!(kept.join("draft.txt").is_file(), "{case}");
+            }
+        }
+
+        /// Git works on in it, though its record names the old place. One whose record spells its
+        /// place through a link reads much the same.
+        #[tokio::test]
+        async fn a_worktree_that_was_moved_there_by_hand_refuses() {
+            for case in [
+                "moved",
+                "locked",
+                "beside a copy",
+                "through a link",
+                "within",
+            ] {
+                let (base, repo, mut wt) = refusal_fixture("nested-moved").await;
+                hide(&repo, "/in").await;
+                let far = base.path().join("far");
+                let far_s = far.to_string_lossy().into_owned();
+                let mut kept = Path::new(&wt).join("in/far");
+                std::fs::create_dir(Path::new(&wt).join("in")).unwrap();
+                match case {
+                    "through a link" => {
+                        let around = base.path().join("around");
+                        #[cfg(windows)]
+                        crate::test_junction::make_junction(&around, Path::new(&wt));
+                        #[cfg(unix)]
+                        std::os::unix::fs::symlink(&wt, &around).unwrap();
+                        let through = around.join("in/far");
+                        worktree_at(&repo, &through).await;
+                        // Git may have written the resolved one.
+                        let record = admin_dir(&kept.to_string_lossy()).await.join("gitdir");
+                        let spelled = format!("{}/.git\n", through.display()).replace('\\', "/");
+                        std::fs::write(record, spelled).unwrap();
+                    }
+                    "within" => {
+                        // The worktree goes into a new folder of its own name.
+                        worktree_at(&repo, &far).await;
+                        let aside = base.path().join("aside");
+                        std::fs::rename(&far, &aside).unwrap();
+                        std::fs::create_dir(&far).unwrap();
+                        kept = far.join("old");
+                        std::fs::rename(&aside, &kept).unwrap();
+                        wt = far_s;
+                    }
+                    _ => {
+                        worktree_at(&repo, &far).await;
+                        if case == "locked" {
+                            run(&repo, &["worktree", "lock", &far_s]).await;
+                        }
+                        std::fs::rename(&far, &kept).unwrap();
+                        if case == "beside a copy" {
+                            let wt = Path::new(&wt);
+                            copy_of(wt, &wt.join("in/copy/a/b"));
+                        }
+                    }
+                }
+                refuses_over(&repo, &wt, &kept, case).await;
+                let status = run(&kept.to_string_lossy(), &["status", "--porcelain"]).await;
+                assert_eq!(status, "?? draft.txt\n", "{case}: git still works there");
+            }
+        }
+
+        /// Git keeps the record of a locked one, whatever became of its folder.
+        #[tokio::test]
+        async fn a_locked_one_without_its_git_file_refuses() {
+            for place in [Kept::Submodule, Kept::Folder] {
+                let nested = Nested::new(place).await;
+                let kept = nested.kept.to_string_lossy().into_owned();
+                run(&nested.of, &["worktree", "lock", &kept]).await;
+                std::fs::remove_file(nested.kept.join(".git")).unwrap();
+                let predicted = text(nested.predicted().await.expect("predicted"));
+                assert_eq!(predicted, nested.refusal(place), "{place:?}");
+                for force in [false, true] {
+                    let refused = nested.remove(force).await.expect_err("refused");
+                    assert_eq!(text(refused), predicted, "{place:?}, force {force}");
+                    nested.assert_whole(&format!("{place:?}, locked")).await;
+                }
+                run(&nested.of, &["worktree", "unlock", &kept]).await;
+                let told = nested.predicted().await;
+                assert!(told.is_none(), "{place:?}, unlocked: {told:?}");
+                if place == Kept::Folder {
+                    run(&nested.of, &["worktree", "lock", &kept]).await;
+                    assert!(nested.predicted().await.is_some(), "control");
+                    std::fs::remove_dir_all(&nested.kept).unwrap();
+                    std::fs::create_dir(&nested.kept).unwrap();
+                    goes(&nested.repo, &nested.wt, false).await;
+                }
+            }
+        }
+
+        /// Tracked files called like those of a locked record.
+        #[tokio::test]
+        async fn a_projects_own_files_called_like_a_record_go() {
+            for named in ["../../../absent/readme", "../../../absent/.git"] {
+                let (_base, repo, wt) = refusal_fixture("nested-tracked").await;
+                let entry = Path::new(&wt).join("worktrees/example");
+                std::fs::create_dir_all(&entry).unwrap();
+                std::fs::write(entry.join("gitdir"), format!("{named}\n")).unwrap();
+                std::fs::write(entry.join("locked"), "").unwrap();
+                run(&wt, &["add", "-A"]).await;
+                run(&wt, &["commit", "-qm", "example"]).await;
+                goes(&repo, &wt, false).await;
+            }
+        }
+
+        /// `.git` files that name no worktree's data, and a stale record.
+        #[tokio::test]
+        async fn repositories_kept_elsewhere_and_a_stale_worktree_go() {
+            for force in [false, true] {
+                let (_base, repo, wt) = refusal_fixture("nested-stores").await;
+                hide(&repo, "/in").await;
+                let modules = Path::new(&repo).join(".git/modules");
+                std::fs::create_dir(&modules).unwrap();
+                let inside = Path::new(&wt).join("in");
+                for (name, store) in [("x", "x"), ("y", "x/gitdir")] {
+                    let store = modules.join(store).to_string_lossy().into_owned();
+                    let at = inside.join(name).to_string_lossy().into_owned();
+                    let clone = ["clone", "-q", "--separate-git-dir", &store, &repo, &at];
+                    run(&repo, &clone).await;
+                    assert!(Path::new(&at).join(".git").is_file(), "fixture");
+                }
+                let moved = inside.join("moved");
+                std::fs::create_dir(&moved).unwrap();
+                let pointer = format!("gitdir: {}\n", modules.join("gone").display());
+                std::fs::write(moved.join(".git"), pointer).unwrap();
+                let stale = inside.join("stale");
+                worktree_at(&repo, &stale).await;
+                std::fs::remove_file(stale.join(".git")).unwrap();
+                goes(&repo, &wt, force).await;
             }
         }
 

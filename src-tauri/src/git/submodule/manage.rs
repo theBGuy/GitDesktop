@@ -631,12 +631,10 @@ fn linked_admin_dir(folder: &Path) -> std::io::Result<Option<PathBuf>> {
 }
 
 /// The first worktree that a repository stored below `data` keeps the record of, wherever it
-/// lies: a `worktrees/<id>` whose `gitdir` names a `.git` file that leads back to that entry,
-/// or a locked one with no `.git` at its place, its folder gone or an empty mount point, a record
-/// git keeps on purpose. A stale record is none. No link below `data` is entered. `data` itself
-/// may be one and is read through: a worktree can name its record by its path through that link,
-/// and breaks when the link goes (measured, git 2.47.3). Err when a read fails other than as
-/// [`nowhere`].
+/// lies: a `worktrees/<id>` that [`worktree_of_record`] counts. No link below `data` is entered.
+/// `data` itself may be one and is read through: a worktree can name its record by its path
+/// through that link, and breaks when the link goes (measured, git 2.47.3). Err when a read fails
+/// other than as [`nowhere`].
 fn recorded_worktree(data: &Path) -> std::io::Result<Option<PathBuf>> {
     let mut pending = vec![data.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -658,7 +656,9 @@ fn recorded_worktree(data: &Path) -> std::io::Result<Option<PathBuf>> {
             }
             let at = entry.path();
             if records {
-                if let Some(kept) = worktree_of_record(&at)? {
+                let dot_git = recorded_dot_git(&at)?;
+                let kept = dot_git.map(|dot_git| worktree_of_record(&at, &dot_git));
+                if let Some(kept) = kept.transpose()?.flatten() {
                     return Ok(Some(kept));
                 }
             }
@@ -668,9 +668,9 @@ fn recorded_worktree(data: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// The folder of the worktree that `entry`, a `worktrees/<id>`, records, while the record is
-/// in use as [`recorded_worktree`] says. A relative path in it is the entry's.
-pub(crate) fn worktree_of_record(entry: &Path) -> std::io::Result<Option<PathBuf>> {
+/// The place of the `.git` file that `entry`, a `worktrees/<id>`, records. Nothing there is
+/// looked up. A relative path in the record is the entry's.
+pub(crate) fn recorded_dot_git(entry: &Path) -> std::io::Result<Option<PathBuf>> {
     let record = entry.join("gitdir");
     let Some(text) = present(
         crate::hooks::read_if_regular(&record, Some(MAX_GITFILE)),
@@ -682,32 +682,67 @@ pub(crate) fn worktree_of_record(entry: &Path) -> std::io::Result<Option<PathBuf
     let Some(text) = text else { return Ok(None) };
     let dot_git = place_in(entry, record_value(&text));
     // A drive-relative path names no place of its own.
-    let Some(folder) = dot_git.parent().filter(|_| dot_git.is_absolute()) else {
+    Ok(dot_git.is_absolute().then_some(dot_git))
+}
+
+/// The folder of the worktree whose [`recorded_dot_git`] in `entry` is `dot_git`, while the
+/// record is in use, as [`leads_back`] says. With nothing there, its folder gone or an empty
+/// mount point, a locked record counts too, since git keeps it on purpose, but only one in git's
+/// own form and place: a project can track files of these names. A stale record is none.
+pub(crate) fn worktree_of_record(entry: &Path, dot_git: &Path) -> std::io::Result<Option<PathBuf>> {
+    let counts = match leads_back(entry, dot_git)? {
+        Some(is_in_use) => is_in_use,
+        None => {
+            let lock = entry.join("locked");
+            let locked = present(std::fs::symlink_metadata(&lock), &lock)?.is_some();
+            locked && dot_git.ends_with(".git") && is_in_a_store(entry)
+        }
+    };
+    let folder = dot_git.parent().filter(|_| counts);
+    Ok(folder.map(Path::to_path_buf))
+}
+
+/// Whether `dot_git` is a file that names `entry`, a `worktrees/<id>`, as that of a worktree in
+/// use does. None when nothing is there.
+pub(crate) fn leads_back(entry: &Path, dot_git: &Path) -> std::io::Result<Option<bool>> {
+    let Some(folder) = dot_git.parent() else {
         return Ok(None);
     };
     let there = match present(std::fs::metadata(folder), folder)? {
-        Some(_) => present(std::fs::metadata(&dot_git), &dot_git)?,
+        Some(_) => present(std::fs::metadata(dot_git), dot_git)?,
         None => None,
     };
     let Some(there) = there else {
-        let lock = entry.join("locked");
-        let locked = present(std::fs::symlink_metadata(&lock), &lock)?.is_some();
-        return Ok(locked.then(|| folder.to_path_buf()));
+        return Ok(None);
     };
     // A `.git` directory there is another repository's.
     if !there.is_file() {
-        return Ok(None);
+        return Ok(Some(false));
     }
     let text = present(
-        crate::hooks::read_if_regular(&dot_git, Some(MAX_GITFILE)),
-        &dot_git,
+        crate::hooks::read_if_regular(dot_git, Some(MAX_GITFILE)),
+        dot_git,
     )?;
     let Some(back) = text.flatten().and_then(|text| gitfile_place(folder, &text)) else {
-        return Ok(None);
+        return Ok(Some(false));
     };
     let back = present(std::fs::canonicalize(&back), &back)?.filter(|_| back.is_absolute());
     let own = present(std::fs::canonicalize(entry), entry)?;
-    Ok((back.is_some() && back == own).then(|| folder.to_path_buf()))
+    Ok(Some(back.is_some() && back == own))
+}
+
+/// Whether `entry`, a `worktrees/<id>`, lies in what looks like a repository's git folder: it
+/// has a `HEAD` and an `objects` folder. What can't be looked up counts as there.
+pub(crate) fn is_in_a_store(entry: &Path) -> bool {
+    let Some(store) = entry.ancestors().nth(2) else {
+        return false;
+    };
+    let has = |name: &str, fits: fn(&std::fs::Metadata) -> bool| {
+        let there = std::fs::symlink_metadata(store.join(name));
+        there.map_or_else(|e| !absent(&e), |there| fits(&there))
+    };
+    // Git reads either one through a link.
+    has("HEAD", |there| !there.is_dir()) && has("objects", |there| !there.is_file())
 }
 
 /// What a read or lookup of `at` found: None when [`nowhere`], any other failure naming `at`.
@@ -799,10 +834,11 @@ fn worktree_inside(folder: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Whether `git_file`, the `.git` file in `dir`, names a linked worktree's admin dir: a
-/// place directly in a `worktrees` folder that is missing, can't be looked up, or
-/// [`is_admin_dir`]. A submodule named `worktrees/x` keeps a whole repository there instead.
-/// The path is read by [`gitfile_place`]: one that isn't UTF-8 names a worktree too.
+/// Whether `git_file`, the `.git` file in `dir`, names a linked worktree's admin dir: the place
+/// it leads to holds a file that [`is_admin_dir`] goes by, whatever the folder around it is
+/// called. A submodule named `worktrees/x` keeps a whole repository there instead. A place that
+/// is missing or can't be looked up goes by its name, [`is_in_worktrees`]. The path is read by
+/// [`gitfile_place`]: one that isn't UTF-8 names a worktree too.
 pub(crate) fn names_admin_dir(dir: &Path, git_file: &Path) -> std::io::Result<bool> {
     let text = match crate::hooks::read_if_regular(git_file, Some(MAX_GITFILE)) {
         Ok(Some(text)) => text,
@@ -813,18 +849,23 @@ pub(crate) fn names_admin_dir(dir: &Path, git_file: &Path) -> std::io::Result<bo
     let Some(admin) = gitfile_place(dir, &text) else {
         return Ok(false);
     };
-    let store = admin.parent().and_then(Path::file_name);
-    if !store.is_some_and(|store| store.eq_ignore_ascii_case("worktrees")) {
-        return Ok(false);
-    }
     // A drive-relative path names no place of its own.
     if !admin.is_absolute() {
-        return Ok(true);
+        return Ok(is_in_worktrees(&admin));
     }
-    Ok(match is_admin_dir(&admin) {
-        Ok(false) => std::fs::metadata(&admin).is_err(),
-        _ => true,
-    })
+    // A folder there is the repository of a submodule named `<x>/gitdir`, in that of `<x>`.
+    match holds_admin_file(&admin, |there| !there.is_dir()) {
+        Ok(true) => Ok(true),
+        Ok(false) if std::fs::metadata(&admin).is_ok() => Ok(false),
+        _ => Ok(is_in_worktrees(&admin)),
+    }
+}
+
+/// Whether `place`, by its text alone, is directly in a folder called `worktrees`.
+pub(crate) fn is_in_worktrees(place: &Path) -> bool {
+    let place = crate::state::lexically_normal(place);
+    let store = place.parent().and_then(Path::file_name);
+    store.is_some_and(|store| store.eq_ignore_ascii_case("worktrees"))
 }
 
 /// The place a git file in `dir` holding `text` names: its [`gitfile_target`] [`place_in`]
@@ -1320,9 +1361,15 @@ fn holds_admin_dir(worktrees: &Path) -> std::io::Result<bool> {
 /// Whether `dir` holds `gitdir`, what git lists and prunes worktrees by, or `commondir`, as a
 /// linked worktree's admin dir does.
 fn is_admin_dir(dir: &Path) -> std::io::Result<bool> {
+    holds_admin_file(dir, |_| true)
+}
+
+/// Whether `dir` holds one of the two names that [`is_admin_dir`] goes by, and it `counts`.
+fn holds_admin_file(dir: &Path, counts: fn(&std::fs::Metadata) -> bool) -> std::io::Result<bool> {
     for file in ["gitdir", "commondir"] {
         match std::fs::symlink_metadata(dir.join(file)) {
-            Ok(_) => return Ok(true),
+            Ok(there) if counts(&there) => return Ok(true),
+            Ok(_) => {}
             Err(e) if absent(&e) => {}
             Err(e) => return Err(e),
         }
@@ -9160,6 +9207,9 @@ mod tests {
         let away = dir.path().join("away");
         std::fs::create_dir_all(&entry).unwrap();
         std::fs::create_dir(&away).unwrap();
+        // The repository that keeps the record.
+        std::fs::create_dir(admin.join("modules/x/objects")).unwrap();
+        std::fs::write(admin.join("modules/x/HEAD"), "ref: refs/heads/main\n").unwrap();
         let find = || recorded_worktree(&admin).unwrap();
         assert_eq!(find(), None, "no record");
         let root = dir.path().to_string_lossy().into_owned();
@@ -9203,6 +9253,55 @@ mod tests {
         std::fs::write(entry.join("gitdir"), "\"C:/x/.git\"\n").unwrap();
         std::fs::remove_file(entry.join("locked")).unwrap();
         assert_eq!(find(), None, "no place at all");
+    }
+
+    /// Only in a repository's own data is a locked record one, and only what isn't there says
+    /// that it is none. A folder called like a file of an admin dir guards the data around it,
+    /// but makes no worktree of a `.git` file that leads there.
+    #[test]
+    fn a_record_and_an_admin_dir_are_told_by_what_git_writes() {
+        let dir = temp("admin-shape");
+        let store = dir.path().join("store");
+        let entry = store.join("worktrees/a");
+        std::fs::create_dir_all(entry.join("gitdir")).unwrap();
+        std::fs::create_dir(entry.join("commondir")).unwrap();
+        assert!(holds_admin_dir(&store.join("worktrees")).unwrap());
+        let pointer = dir.path().join("pointer");
+        let names = |at: &Path| {
+            std::fs::write(&pointer, format!("gitdir: {}", at.display())).unwrap();
+            names_admin_dir(dir.path(), &pointer).unwrap()
+        };
+        assert!(!names(&entry), "two folders");
+        for file in ["gitdir", "commondir"] {
+            std::fs::remove_dir(entry.join(file)).unwrap();
+            std::fs::write(entry.join(file), "").unwrap();
+            assert!(names(&entry), "{file}");
+            std::fs::remove_file(entry.join(file)).unwrap();
+        }
+        assert!(!names(&entry), "neither, in a folder that is there");
+        assert!(!holds_admin_dir(&store.join("worktrees")).unwrap());
+        assert!(names(&store.join("worktrees/gone")), "its name says it");
+        assert!(!names(&store.join("modules/gone")), "its name says no");
+        std::fs::create_dir_all(store.join("modules/x/gitdir")).unwrap();
+        assert!(!names(&store.join("modules/x")), "beside x/gitdir");
+
+        assert!(!is_in_a_store(&entry), "neither");
+        std::fs::write(store.join("HEAD"), "").unwrap();
+        assert!(!is_in_a_store(&entry), "no objects");
+        std::fs::create_dir(store.join("objects")).unwrap();
+        assert!(is_in_a_store(&entry), "both");
+        std::fs::remove_file(store.join("HEAD")).unwrap();
+        assert!(!is_in_a_store(&entry), "no HEAD");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let was = store.metadata().unwrap().permissions();
+            std::fs::set_permissions(&store, PermissionsExt::from_mode(0o600)).unwrap();
+            let is_shut = store.join("objects").symlink_metadata().is_err();
+            let counts = is_in_a_store(&entry);
+            std::fs::set_permissions(&store, was).unwrap();
+            assert_eq!(counts, is_shut, "nobody may look");
+        }
     }
 
     /// Deleting an embedded repository takes a worktree stored inside its `.git` directory and

@@ -871,8 +871,8 @@ interface Agreed {
 async function askToKeep(
   id: string,
   { discardOthers = false, commits }: KeepOptions,
-  before: Agreed | null = null,
-  repoPath = useUiStore.getState().repoPath,
+  before: Agreed | null,
+  repoPath: string | null,
 ): Promise<Agreed | null> {
   const summary = keepable(id);
   if (!summary) return null;
@@ -1025,19 +1025,14 @@ export async function keep(id: string, options: KeepOptions): Promise<boolean> {
     if (!pressed) return false;
     // Before the question, which would ask about a deletion that can't happen.
     const nested = await refusalOverNested(pressed);
-    // In another repository a first try says and asks nothing, but a Keep with nothing to ask
-    // goes on. A second try says why it stopped: the session may be squashed by then.
+    // In another repository neither try asks, but a Keep with nothing to ask goes on. A first
+    // one says nothing either. A second one says why it stopped: the session may be squashed.
     const isAway = !before && useUiStore.getState().repoPath !== repoPath;
     if (nested) {
       if (isAway || !keepable(id)) return false;
       throw nested;
     }
-    const agreed = await askToKeep(
-      id,
-      { squash, ...rest },
-      before,
-      before ? undefined : repoPath,
-    );
+    const agreed = await askToKeep(id, { squash, ...rest }, before, repoPath);
     if (!agreed) return false;
     others = agreed.others;
     const summary = keepable(id);
