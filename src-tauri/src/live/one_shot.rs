@@ -1166,8 +1166,8 @@ fn how_it_runs(agent: Agent, container: bool, edits: bool, windows: bool) -> Str
     let name = name_of(agent);
     match (edits, agent, container) {
         (false, ..) => format!("{name} can't ask here, so a step this session doesn't allow is refused."),
-        (true, Agent::Codex, false) if windows => "Codex can't ask here. Its sandbox blocks changes outside the folder. Commands are told to stay offline, but on Windows some may go online anyway. Going online on purpose needs “Never asks”, which Codex has only in a live session.".into(),
-        (true, Agent::Codex, false) => "Codex can't ask here. Its sandbox blocks changes outside the folder and keeps commands offline. Going online needs “Never asks”, which Codex has only in a live session.".into(),
+        (true, Agent::Codex, false) if windows => "Codex can't ask here. Its sandbox blocks changes outside the folder. Commands are told to stay offline, but on Windows some may go online anyway. To let a command go online, you need a live session, where Codex can ask you first.".into(),
+        (true, Agent::Codex, false) => "Codex can't ask here. Its sandbox blocks changes outside the folder and keeps commands offline. To let a command go online, you need a live session, where Codex can ask you first.".into(),
         (true, ..) => {
             format!("{name} can't ask here, so it runs every command and edit without asking.")
         }

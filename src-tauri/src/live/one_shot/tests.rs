@@ -1593,9 +1593,16 @@ fn no_note_says_that_a_session_only_reads() {
 #[test]
 fn codex_offline_is_claimed_only_where_it_holds() {
     let on = |windows| how_it_runs(Agent::Codex, false, true, windows);
-    assert!(on(false).contains("keeps commands offline") && on(false).contains("“Never asks”"));
-    assert!(on(true).contains("some may go online anyway") && on(true).contains("“Never asks”"));
+    assert!(on(false).contains("keeps commands offline"));
+    assert!(on(true).contains("some may go online anyway"));
     assert!(!on(true).contains("keeps commands offline"));
+    // A live Codex can ask, so no level is needed to go online.
+    for text in [on(false), on(true)] {
+        let ends =
+            " To let a command go online, you need a live session, where Codex can ask you first.";
+        assert!(text.ends_with(ends), "{text}");
+        assert!(!text.contains("Never asks"), "{text}");
+    }
     let notes = capabilities(Agent::Codex, false, Access::Edit, None).notes;
     let full = notes.iter().find(|note| note.feature == "full").unwrap();
     assert_eq!(

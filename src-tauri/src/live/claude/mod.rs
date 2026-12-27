@@ -795,9 +795,9 @@ impl Live {
         Applied::InPart
     }
 
-    /// Whether `next` can't make the process looser: it is stricter than the loosest permission
-    /// the process may have, or the only one it may have. As the loosest of several it could undo
-    /// a stricter one that was taken.
+    /// Whether `next` goes out to a process in doubt: it is stricter than the loosest permission
+    /// the process may have, or the only one it may have. The first lowers the worst case, and
+    /// can still loosen a process that took a stricter one.
     fn can_tighten(&self, next: &TurnSettings) -> bool {
         let now = &self.settings;
         let is_same_process =
@@ -949,6 +949,18 @@ impl Live {
                             // In a mode nobody asked for, the rules may be all that still asks.
                             if self.doubt.is_none() {
                                 self.put_rules_back(limit).await;
+                            }
+                            // Claude left the level it had by itself, for the mode it reported.
+                            // With none reported it counts as Manual, where a model switch out of
+                            // Auto ends (measured on 2.1.354).
+                            if *permission == self.settings.permission {
+                                let mapper = self.wire.mapper();
+                                let left_for = match mapper.mode_drifted(mode) {
+                                    true => permission_of(mapper.reported_mode()),
+                                    false => Permission::AskAll,
+                                };
+                                drop(mapper);
+                                self.may_be_at(left_for);
                             }
                             return Err(not_held(*permission).into());
                         }

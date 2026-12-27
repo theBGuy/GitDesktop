@@ -472,6 +472,30 @@ async fn a_model_never_undoes_a_level_that_isnt_known() {
     assert_eq!(has, ("m5", Permission::AskAll));
 }
 
+/// The way back didn't get through either, so the stricter level may still be there.
+#[tokio::test]
+async fn a_failed_way_back_doesnt_make_the_level_known() {
+    let model = |name: &str| json!({ "model": name });
+    let rig = Rig::new(EDIT).await;
+    rig.started("go").await;
+    rig.script.fail("configure", "no answer");
+    rig.configure(to("askAll")).await.unwrap();
+    rig.configure(to("editFreely")).await.unwrap();
+    rig.script.mend("configure");
+    let later = unsure(result(&[], &["model"]));
+    assert_eq!(rig.configure(model("m2")).await.unwrap(), later);
+    rig.look().await;
+    assert_eq!(rig.script.names()[2..], ["configure"; 2]);
+
+    let told = rig.configure(to("askAll")).await.unwrap();
+    assert_eq!(told, result(&["permission"], &[]));
+    let now = result(&["model"], &[]);
+    assert_eq!(rig.configure(model("m3")).await.unwrap(), now);
+    let settings = rig.configured(4).await;
+    let has = (&*settings.model, settings.permission);
+    assert_eq!(has, ("m3", Permission::AskAll));
+}
+
 /// The record has the level that didn't get through.
 #[tokio::test]
 async fn a_turn_of_the_clis_own_is_shown_at_the_last_known_level() {

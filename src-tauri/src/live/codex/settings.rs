@@ -1,7 +1,7 @@
 //! What a session's settings mean to Codex: policies, the thread's config, its MCP servers,
 //! the version live sessions need, and what the connection can do.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -354,6 +354,19 @@ pub(super) enum Contradiction {
 /// Codex's approval policies, from the strictest on.
 const POLICIES: [&str; 3] = ["untrusted", "on-request", "never"];
 
+/// What a granular policy asks about; `None` for one that is no granular policy. A flag that is
+/// left out counts as off, since another Codex may leave one out or add one.
+fn flags_on(policy: &Value) -> Option<BTreeSet<&str>> {
+    let flags = policy["granular"].as_object()?;
+    let on = flags.iter().filter(|(_, is_on)| **is_on == true);
+    Some(on.map(|(flag, _)| flag.as_str()).collect())
+}
+
+/// Whether `policy` is a granular one that names no flag at all.
+fn names_no_flag(policy: &Value) -> bool {
+    policy["granular"].as_object().is_some_and(Map::is_empty)
+}
+
 impl Contradiction {
     pub fn sentence(self) -> &'static str {
         match self {
@@ -393,9 +406,13 @@ impl Policy {
         asks_more || is_open(last) && !is_open(self)
     }
 
+    fn only_reads(&self) -> bool {
+        self.sandbox["type"] == "readOnly"
+    }
+
     /// `found`, or what stands for it in a session that only reads.
     fn against(&self, found: Contradiction) -> Contradiction {
-        match self.sandbox["type"] == "readOnly" {
+        match self.only_reads() {
             true => Contradiction::ReadsOnly,
             false => found,
         }
@@ -412,11 +429,37 @@ impl Policy {
             _ => {}
         }
         // Codex would take no turn at this level then, also where its own policy is stricter.
-        match (self.approval.as_str(), reply["approvalPolicy"].as_str()) {
-            (Some(sent), Some(opened)) if sent != opened => {
-                Err(self.against(Contradiction::OtherPolicy))
-            }
-            _ => Ok(()),
+        let opened = &reply["approvalPolicy"];
+        let differs = match (flags_on(&self.approval), flags_on(opened)) {
+            (Some(sent), Some(opened)) => sent != opened,
+            (None, Some(_)) => !names_no_flag(opened),
+            (_, None) => opened.is_string() && *opened != self.approval,
+        };
+        match differs {
+            true => Err(self.against(Contradiction::OtherPolicy)),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether Codex lets more happen by `now` than by this policy, asked about or not.
+    fn is_loosened_by(&self, now: &Value) -> bool {
+        let place = |policy: &Value| POLICIES.iter().position(|known| policy == known);
+        // In a sandbox that only reads, `never` refuses whatever a flag would let Codex ask.
+        let refuses_all = self.only_reads() && self.asks_nobody();
+        let sent = match refuses_all {
+            true => Some(BTreeSet::new()),
+            false => flags_on(&self.approval),
+        };
+        match (sent, flags_on(now)) {
+            (Some(sent), Some(now)) => !now.is_subset(&sent),
+            // It refuses what its flags leave out, and these two ask or run it.
+            (Some(_), None) => now == "untrusted" || now == "on-request",
+            // Whatever its flags are, ordinary commands in the sandbox run unasked.
+            (None, Some(_)) => self.approval == "untrusted" && !names_no_flag(now),
+            (None, None) => match (place(&self.approval), place(now)) {
+                (Some(sent), Some(now)) => now > sent,
+                _ => false,
+            },
         }
     }
 
@@ -434,12 +477,9 @@ impl Policy {
                 _ => self.against(Contradiction::ReviewerAnswers),
             });
         }
-        let place = |policy: &Value| POLICIES.iter().position(|known| policy == known);
-        match (place(&self.approval), place(approval)) {
-            (Some(sent), Some(now)) if is_ours && now > sent => {
-                Err(self.against(Contradiction::OtherPolicy))
-            }
-            _ => Ok(()),
+        match is_ours && self.is_loosened_by(approval) {
+            true => Err(self.against(Contradiction::OtherPolicy)),
+            false => Ok(()),
         }
     }
 

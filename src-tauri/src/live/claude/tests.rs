@@ -4413,10 +4413,14 @@ fn fake_cli() {
                     say(result(json!({ "user_message_uuids": [uuid] })));
                 }
                 "drift" => {
+                    let mode = match kind.as_str() {
+                        "drifts-loose" => "acceptEdits",
+                        _ => "plan",
+                    };
                     say(result(json!({ "user_message_uuids": [uuid] })));
                     say(
                         json!({ "type": "system", "subtype": "status", "status": null,
-                        "permissionMode": "plan" }),
+                        "permissionMode": mode }),
                     );
                 }
                 _ => say(result(json!({ "user_message_uuids": [uuid] }))),
@@ -4461,6 +4465,9 @@ fn fake_cli() {
                 },
                 "models": match kind.as_str() {
                     "unlisted" => Value::Null,
+                    "loses-auto" | "keeps-auto" => json!([
+                        { "value": "default", "supportsAutoMode": true },
+                        { "value": "other", "supportsAutoMode": true }]),
                     _ => json!([{ "value": "default", "supportsAutoMode": true },
                         { "value": "small", "supportsAutoMode": false }]),
                 },
@@ -4477,6 +4484,20 @@ fn fake_cli() {
             "set_permission_mode" if kind == "stubborn" => reply(json!({ "mode": "default" })),
             "set_permission_mode" if kind == "mute-manual" && request["mode"] == "default" => {}
             "set_model" if kind == "mute-model" => {}
+            // As Claude does for a model without Auto: the notice comes before the answer.
+            "set_model" if kind == "loses-auto" => {
+                say(
+                    json!({ "type": "system", "subtype": "status", "status": null,
+                    "permissionMode": "default" }),
+                );
+                reply(json!({}));
+            }
+            "set_permission_mode" if kind == "drifts-loose" && request["mode"] == "default" => {
+                refuse("This mode is unavailable")
+            }
+            "set_permission_mode" if kind == "loses-auto" && request["mode"] == "auto" => {
+                refuse("Auto mode is unavailable for this model")
+            }
             "apply_flag_settings"
                 if kind == "mute-effort" && request["settings"]["effortLevel"].is_string() => {}
             "set_permission_mode"
@@ -5494,6 +5515,81 @@ async fn a_mode_the_cli_changed_is_put_back_before_a_turn() {
     })
     .await
     .expect("the mode is put back");
+}
+
+/// Claude has left Auto by itself and doesn't take it again, so nothing may say that the process
+/// is there.
+#[tokio::test]
+async fn a_refused_auto_that_was_in_force_is_in_force_no_longer() {
+    let words = "Claude Code can't run this session at “Auto”.";
+    let mut fake = Fake::open("loses-auto", Permission::Auto, None).await;
+    let other = TurnSettings {
+        model: "other".into(),
+        ..fake.settings.clone()
+    };
+    let refused = fake.change(&other).await.unwrap_err();
+    assert_eq!(refused.to_string(), words);
+    fake.settings = other.clone();
+    assert_eq!(fake.change(&other).await.unwrap(), Applied::Reopen);
+    fake.is_given_up().await;
+    assert_eq!(
+        fake.overheard().await,
+        ["other", "auto"],
+        "nothing after it"
+    );
+
+    // It left for another mode with no change of ours, which the next turn finds.
+    let mut fake = Fake::open("loses-auto", Permission::Auto, None).await;
+    assert_eq!(fake.drifts_for_good().await.to_string(), words);
+    // Nobody here knows that mode, so it counts as looser than Auto and Auto goes out again.
+    let same = fake.settings.clone();
+    assert_eq!(fake.change(&same).await.unwrap(), Applied::InPart);
+    fake.is_given_up().await;
+    assert_eq!(fake.overheard().await, ["auto"; 2]);
+}
+
+impl Fake {
+    /// The process leaves its mode after a turn and refuses the way back: how the next turn
+    /// fails.
+    async fn drifts_for_good(&mut self) -> AppError {
+        self.ask("drift").await;
+        let refused = tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                // The frame that says so may still be on its way.
+                match self.turn("Hello", None).await {
+                    Ok(()) => drop(self.answered().await),
+                    Err(error) => break error,
+                }
+            }
+        });
+        refused.await.expect("the mode is asked for again")
+    }
+}
+
+/// Claude can begin a turn by itself on that process, and an approval must say what it opens.
+#[tokio::test]
+async fn an_approval_goes_by_the_mode_claude_left_for() {
+    let (reading, working) = folder_labels();
+    let mut fake = Fake::open("drifts-loose", Permission::AskAll, None).await;
+    assert_eq!(fake.offered_for_a_folder().await, reading);
+    let refused = fake.drifts_for_good().await.to_string();
+    assert_eq!(refused, "Claude Code can't run this session at “Manual”.");
+    assert_eq!(fake.offered_for_a_folder().await, working);
+    fake.is_given_up().await;
+}
+
+/// Only a new process ends a doubt, so a change that goes through may leave none.
+#[tokio::test]
+async fn a_model_that_keeps_auto_leaves_no_doubt() {
+    let mut fake = Fake::open("keeps-auto", Permission::Auto, None).await;
+    fake.settings.model = "other".into();
+    let other = fake.settings.clone();
+    for _ in 0..2 {
+        assert_eq!(fake.change(&other).await.unwrap(), Applied::Now);
+        assert_eq!(fake.live().doubt, None);
+    }
+    let given = fake.ask("Hello").await;
+    assert_eq!(changes_heard(&given), ["other", "auto"]);
 }
 
 #[tokio::test]

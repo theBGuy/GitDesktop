@@ -1104,39 +1104,282 @@ async fn a_recorded_contradiction_already_refuses_a_call() {
     assert_eq!(refused, Err(CallError::Contradicted(contradiction)));
 }
 
-/// Its own limit holds, however long the process takes to end.
-#[tokio::test]
-async fn a_call_waits_no_longer_for_a_process_that_is_being_ended() {
+/// A client whose app-server answers nothing and ends when told, with a turn about to be asked
+/// for at Manual.
+fn slow_to_end() -> (Arc<Client>, Server, DriverSink, Arc<tokio::sync::Notify>) {
     let (script, out, server, sink) = scripted(|_| Some(Vec::new()));
     let mut mapper = conversation();
     mapper.sent = Some(super::super::settings::policy(&at(Permission::AskAll)).unwrap());
-    let client = Client::new(mapper, out, sink);
+    mapper.starting(Access::Edit, Permission::AskAll);
+    let client = Client::new(mapper, out, sink.clone());
     client.start_reporting();
     assert!(client.opened());
+    let may_end = Arc::new(tokio::sync::Notify::new());
     let incoming = SlowToEnd {
         script,
-        may_end: Arc::default(),
+        may_end: may_end.clone(),
     };
-    let _reader = tokio::spawn(super::super::transport::read(incoming, client.clone()));
-    let call = |method: &'static str, means| {
-        let client = client.clone();
-        async move {
-            let limit = Duration::from_secs(1);
-            client.call(method, json!({}), limit, means).await
+    tokio::spawn(super::super::transport::read(incoming, client.clone()));
+    (client, server, sink, may_end)
+}
+
+impl Server {
+    /// Returns once its process is being ended.
+    async fn is_ending(&self) {
+        let ending = async {
+            while self.at_once.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let ending = tokio::time::timeout(HANG_GUARD, ending).await;
+        ending.expect("the process is ended");
+    }
+
+    /// Leaves no room for another event.
+    async fn fill(&self, sink: &DriverSink) {
+        while self.events.capacity() > 0 {
+            let text = String::new();
+            let code = "filler".into();
+            sink.send(DriverEvent::Note { code, text }).await;
+        }
+    }
+}
+
+/// Well below what a start waits for an end that hangs.
+const AT_ONCE: Duration = Duration::from_secs(2);
+
+/// Asserts that `call` is still waiting, well after a limit of `SOON`.
+async fn waits_on(call: impl std::future::Future<Output = Result<Value, CallError>>) {
+    let early = tokio::time::timeout(SOON * 10, call).await;
+    assert!(early.is_err(), "its process still runs: {early:?}");
+}
+
+const OTHER: CallError =
+    CallError::Contradicted(super::super::settings::Contradiction::OtherPolicy);
+
+/// Polls `call` once, which sends its request, and goes no further: a second poll could find it
+/// past its limit already.
+async fn sent<F: std::future::Future>(call: F) -> std::pin::Pin<Box<F>> {
+    let mut call = Box::pin(call);
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(call.as_mut().poll(cx))).await;
+    assert!(first.is_pending(), "nothing answers it");
+    call
+}
+
+#[tokio::test]
+async fn a_call_that_starts_no_turn_waits_no_longer_for_a_process_that_is_being_ended() {
+    let (client, server, _sink, _never) = slow_to_end();
+    let call = sent(client.call("x", json!({}), SOON, Means::Nothing)).await;
+    server.say(SETTINGS, asking_by(Permission::AskAll, "never"));
+    server.is_ending().await;
+    let ended = tokio::time::timeout(AT_ONCE, call).await;
+    assert_eq!(ended.expect("its limit is over"), Err(OTHER));
+}
+
+/// The engine takes the turn for over with the answer, and Codex could still work in it.
+#[tokio::test]
+async fn a_turns_start_outwaits_its_limit_until_the_process_is_gone() {
+    let (client, server, _sink, may_end) = slow_to_end();
+    let mut call = sent(client.call("turn/start", json!({}), SOON, Means::Turn)).await;
+    server.say(SETTINGS, asking_by(Permission::AskAll, "never"));
+    server.is_ending().await;
+    waits_on(&mut call).await;
+    may_end.notify_one();
+    let ended = tokio::time::timeout(AT_ONCE, call).await;
+    assert_eq!(ended.expect("it is gone"), Err(OTHER));
+}
+
+/// A turn that began under the wrong policy isn't handed over as ours, also before the reader
+/// ends the process.
+#[tokio::test]
+async fn a_turns_start_waits_from_the_moment_a_contradiction_is_recorded() {
+    let (client, mut server, _sink, may_end) = slow_to_end();
+    let started = json!({ "threadId": "thread-1", "turn": { "id": "turn-7" } });
+    server.say("turn/started", started);
+    assert_eq!(server.so_far().await, NOTHING, "it waits for the reply");
+    let mut call = sent(client.call("turn/start", json!({}), SOON, Means::Turn)).await;
+    let other = super::super::settings::Contradiction::OtherPolicy;
+    client.with(|mapper| mapper.contradicted(other)).await;
+    assert!(!client.is_ended());
+    waits_on(&mut call).await;
+    // Any line lets the reader see it.
+    server.say("warning", json!({}));
+    server.is_ending().await;
+    waits_on(&mut call).await;
+    may_end.notify_one();
+    let ended = tokio::time::timeout(AT_ONCE, call).await;
+    assert_eq!(ended.expect("it is gone"), Err(OTHER));
+}
+
+/// The start is past its limit, and what comes ahead of it there is the contradiction.
+#[tokio::test]
+async fn a_contradiction_recorded_after_the_limit_still_holds_a_turns_start() {
+    let (client, mut server, sink, may_end) = slow_to_end();
+    server.fill(&sink).await;
+    let mut call = sent(client.call("turn/start", json!({}), SOON, Means::Turn)).await;
+    // The reader can't pass this on, so everyone else has to wait.
+    server.say("warning", json!({ "message": "full" }));
+    let is_held = async {
+        while tokio::time::timeout(SOON, client.with(|_| ()))
+            .await
+            .is_ok()
+        {
+            tokio::task::yield_now().await;
         }
     };
-    let ended = async {
-        let calls =
-            async { tokio::join!(call("turn/start", Means::Turn), call("x", Means::Nothing)) };
-        let says = async { server.say(SETTINGS, asking_by(Permission::AskAll, "never")) };
-        tokio::join!(calls, says).0
+    let held = tokio::time::timeout(HANG_GUARD, is_held).await;
+    held.expect("the reader holds everyone up");
+    let other = super::super::settings::Contradiction::OtherPolicy;
+    let record = sent(client.with(|mapper| mapper.contradicted(other))).await;
+    waits_on(&mut call).await;
+    assert_eq!(
+        client.contradiction(),
+        None,
+        "past the limit, none is known"
+    );
+
+    server.next().await;
+    record.await;
+    waits_on(&mut call).await;
+    server.say("warning", json!({}));
+    server.is_ending().await;
+    waits_on(&mut call).await;
+    may_end.notify_one();
+    let ended = tokio::time::timeout(AT_ONCE, call).await;
+    assert_eq!(ended.expect("it is gone"), Err(OTHER));
+}
+
+/// The reader has the answer in hand and is ahead of the start, which waits its turn to report.
+#[tokio::test]
+async fn an_answer_past_the_limit_counts_while_the_start_waits_its_turn() {
+    let (client, mut server, sink, _never) = slow_to_end();
+    server.fill(&sink).await;
+    let blocked = sent(client.with(|mapper| mapper.say("m", "Full.".into()))).await;
+    let mut call = sent(client.call("turn/start", json!({}), SOON, Means::Turn)).await;
+    let turn = json!({ "turn": { "id": "turn-7" } });
+    server.print(&json!({ "id": 1, "result": turn }).to_string());
+    // Nothing shows that the reader waits for the lock. This test has one thread, though, and the
+    // reader is ready to run with nothing to wait for before the lock, so it gets there first.
+    tokio::time::sleep(SOON).await;
+    waits_on(&mut call).await;
+
+    server.next().await;
+    blocked.await;
+    let started = tokio::time::timeout(AT_ONCE, call).await;
+    assert_eq!(started.expect("its answer is there"), Ok(turn));
+    assert!(!client.is_ended());
+}
+
+/// What Codex told of its turn without answering counts, also when the process is gone before
+/// the start has its turn to report.
+#[tokio::test]
+async fn a_process_that_ends_by_itself_leaves_a_waiting_start_the_turn_that_began() {
+    let in_turn = |mut params: Value| {
+        params["threadId"] = json!("thread-1");
+        params["turnId"] = json!("turn-7");
+        params
     };
-    let ended = tokio::time::timeout(HANG_GUARD, ended).await;
-    let (turn, other) = ended.expect("their limit is over");
-    for error in [turn.unwrap_err(), other.unwrap_err()] {
-        is_not_offered(error.into_app_error("do it"), OTHER_POLICY);
+    let answer = json!({ "type": "agentMessage", "id": "m7", "text": "Done." });
+    for began in [true, false] {
+        let (client, mut server, sink, _never) = slow_to_end();
+        if began {
+            let started = json!({ "threadId": "thread-1", "turn": { "id": "turn-7" } });
+            server.say("turn/started", started);
+            server.say("item/completed", in_turn(json!({ "item": answer })));
+            server.say("turn/completed", ended("turn-7", "completed"));
+            assert_eq!(server.so_far().await, NOTHING, "it waits for the reply");
+        }
+        server.fill(&sink).await;
+        let blocked = sent(client.with(|mapper| mapper.say("m", "Full.".into()))).await;
+        let mut call = sent(client.call("turn/start", json!({}), SOON, Means::Turn)).await;
+        waits_on(&mut call).await;
+        server.end();
+        server.is_ending().await;
+        assert!(client.is_ended());
+
+        server.next().await;
+        blocked.await;
+        let start = tokio::time::timeout(AT_ONCE, call);
+        if !began {
+            let start = start.await.expect("nothing answers it now");
+            assert_eq!(start, Err(CallError::Ended));
+            continue;
+        }
+        let (start, seen) = tokio::join!(start, server.until("turnDone"));
+        let turn = json!({ "turn": { "id": "turn-7" } });
+        assert_eq!(start.expect("its turn is known"), Ok(turn));
+        assert_eq!(of_kind(&seen, "nativeTurn")[0]["nativeId"], "turn-7");
+        let last = of_kind(&seen, "item").pop().unwrap();
+        assert_eq!(last["item"]["text"], "Done.");
+        assert_eq!(seen.last().unwrap()["outcome"], "done");
     }
-    assert_eq!(*server.at_once.lock().unwrap(), Some(true));
+}
+
+/// A session that only reads and has a server: of its flags, only the one for servers is on.
+fn planning_with_a_server() -> TurnSettings {
+    let mut settings = turn_settings(Access::Plan, Permission::AskAll);
+    settings.mcp = vec![server("linear", "hush-hush")];
+    settings
+}
+
+#[tokio::test]
+async fn a_reading_session_with_a_server_opens_only_with_the_flags_it_sent() {
+    for (approval, holds) in [
+        (json!({ "granular": { "mcp_elicitations": true } }), true),
+        (
+            json!({ "granular": { "mcp_elicitations": true, "rules": true } }),
+            false,
+        ),
+        (json!("on-request"), false),
+        (json!("never"), false),
+    ] {
+        let reported = approval.clone();
+        let answer = move |message: &Value| {
+            let opens = message["method"] == "thread/start" || message["method"] == "thread/resume";
+            let mut lines = usual(message, 0);
+            opens.then(|| {
+                lines[0]["result"]["approvalPolicy"] = reported.clone();
+                lines
+            })
+        };
+        let settings = planning_with_a_server();
+        for request in [open_request(settings.clone()), resuming(settings)] {
+            let (opened, _server) = try_open(request, answer.clone()).await;
+            assert_eq!(opened.is_ok(), holds, "{approval}");
+            if let Err(error) = opened {
+                is_not_offered(error, READS_ONLY);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_flag_that_comes_on_ends_a_reading_session_with_a_server() {
+    let settings = planning_with_a_server();
+    let (mut codex, mut server) = open(settings.clone(), |_| None).await;
+    codex.start_turn(prompt(settings.clone())).await.unwrap();
+    server.so_far().await;
+    let says = |flags: Value| {
+        json!({ "threadId": "thread-1", "threadSettings": {
+            "approvalPolicy": { "granular": flags }, "approvalsReviewer": "user",
+        } })
+    };
+    server.say(
+        SETTINGS,
+        says(json!({ "mcp_elicitations": true, "someday": false })),
+    );
+    assert_eq!(server.so_far().await, NOTHING);
+    server.say(
+        SETTINGS,
+        says(json!({ "mcp_elicitations": true, "sandbox_approval": true })),
+    );
+    let seen = server.until("exited").await;
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0]["outcome"], "failed");
+    assert_eq!(seen[0]["error"], READS_ONLY);
+    ended_at_once(&server, &seen[1], READS_ONLY);
+    let late = codex.start_turn(prompt(settings)).await;
+    is_not_offered(late.unwrap_err(), READS_ONLY);
 }
 
 /// Nobody is asked at Never asks, so a reviewer can only make it stricter.

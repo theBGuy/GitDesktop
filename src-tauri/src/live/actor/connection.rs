@@ -135,10 +135,12 @@ impl<H: Host> Actor<H> {
     }
 
     /// It may have taken a part of what it was `told`, so nothing goes on without telling it
-    /// again.
+    /// again. Once another permission was among it, that counts until `applies`: a later message
+    /// that fails too takes nothing back.
     fn may_differ(&mut self, told: &TurnSettings) {
         if let Some(applied) = &mut self.applied {
-            let permission = applied.settings.permission != told.permission;
+            let permission = applied.settings.permission != told.permission
+                || applied.hold == (Hold::Unsure { permission: true });
             applied.hold = Hold::Unsure { permission };
         }
     }

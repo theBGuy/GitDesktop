@@ -20,6 +20,11 @@ use crate::error::AppError;
 /// How long a process may take to exit once its input or output has ended.
 pub(super) const EXIT_GRACE: Duration = Duration::from_secs(2);
 
+/// How long a turn's start waits past its limit for a process that is being ended. Longer than
+/// `Incoming::exit` takes, so only an end that hangs reaches it. It runs once more for an end
+/// that begins while the start already waits for its turn to report.
+const ENDING_LIMIT: Duration = Duration::from_secs(10);
+
 /// Where the app-server's lines come from.
 pub(super) trait Incoming: Send + 'static {
     fn next(&mut self) -> impl Future<Output = Option<String>> + Send;
@@ -164,7 +169,8 @@ impl Client {
         self.write(&json!({ "method": method }));
     }
 
-    /// Sends a request and waits for its result, at most `limit`.
+    /// Sends a request and waits for its result, at most `limit`. A turn's start can take
+    /// longer: it waits its turn to report, and for a process that broke its policy to end.
     pub async fn call(
         &self,
         method: &str,
@@ -179,20 +185,13 @@ impl Client {
         let result = match tokio::time::timeout(limit, &mut reply).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(CallError::Ended),
+            Err(_) if means == Means::Turn => self.start_at_its_limit(id, reply).await,
             Err(_) if self.state().pending.remove(&id).is_none() => {
                 // The reader took the answer just now, and may have acted on it.
                 reply.await.unwrap_or(Err(CallError::Ended))
             }
             // Codex is being ended, which can take longer than this call may.
-            Err(_) if self.is_ended() => Err(CallError::Ended),
-            Err(_) if means == Means::Turn => match self.with(Mapper::unanswered).await {
-                Some(turn) => Ok(json!({ "turn": { "id": turn } })),
-                None => {
-                    // It may still start, and nothing would say that it is ours.
-                    self.give_up();
-                    Err(CallError::TimedOut)
-                }
-            },
+            Err(_) if self.contradiction().is_some() => Err(CallError::Ended),
             Err(_) => Err(CallError::TimedOut),
         };
         result.map_err(|error| match error {
@@ -201,6 +200,70 @@ impl Client {
             },
             CallError::Ended => self.ended(),
             other => other,
+        })
+    }
+
+    /// What an unanswered `turn/start` comes to. The engine takes the turn for over once this
+    /// returns, so after a contradiction it waits until the process is gone: `end` then drops
+    /// the request, which stays in `pending` for that.
+    async fn start_at_its_limit(
+        &self,
+        id: u64,
+        mut reply: oneshot::Receiver<Result<Value, CallError>>,
+    ) -> Result<Value, CallError> {
+        // A block of its own: the lock can be handed to a future nobody polls any more, and the
+        // reader would never get it back to end the process.
+        let reporting = {
+            // One future throughout, since a new one starts at the end of the queue.
+            let mut lock = std::pin::pin!(self.reporting.lock());
+            loop {
+                if self.contradiction().is_some() {
+                    break None;
+                }
+                tokio::select! {
+                    biased;
+                    // Dropped when the process ends by itself, and a turn that began still counts.
+                    answer = &mut reply, if !reply.is_terminated() => {
+                        if let Ok(answer) = answer {
+                            return answer;
+                        }
+                    }
+                    reporting = &mut lock => break Some(reporting),
+                    // Whoever holds it may be ending the process by now.
+                    () = tokio::time::sleep(ENDING_LIMIT) => {}
+                }
+            }
+        };
+        if let Some(_reporting) = reporting {
+            if let Ok(answer) = reply.try_recv() {
+                return answer;
+            }
+            // A contradiction is recorded only under this lock, so none comes in between.
+            let was_open = {
+                let mut state = self.state();
+                let is_right = state.mapper.contradiction().is_none();
+                is_right.then(|| state.pending.remove(&id).is_some())
+            };
+            if let Some(was_open) = was_open {
+                let (began, events) = self.apply(Mapper::unanswered);
+                self.deliver(events).await;
+                return match began {
+                    Some(turn) => Ok(json!({ "turn": { "id": turn } })),
+                    None if was_open => {
+                        // It may still start, and nothing would say that it is ours.
+                        self.give_up();
+                        Err(CallError::TimedOut)
+                    }
+                    None => Err(CallError::Ended),
+                };
+            }
+        }
+        if reply.is_terminated() {
+            return Err(CallError::Ended);
+        }
+        let answer = tokio::time::timeout(ENDING_LIMIT, reply).await;
+        answer.map_or(Err(CallError::Ended), |answer| {
+            answer.unwrap_or(Err(CallError::Ended))
         })
     }
 

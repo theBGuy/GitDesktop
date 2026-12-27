@@ -278,6 +278,11 @@ impl Mapper {
         self.start_failure.as_ref()
     }
 
+    /// The newest mode the CLI reported, or took.
+    pub fn reported_mode(&self) -> Option<&str> {
+        self.reported_mode.as_deref()
+    }
+
     /// Whether the newest mode the CLI reported is another one than `mode`.
     pub fn mode_drifted(&self, mode: &str) -> bool {
         self.reported_mode.is_some() && !same_mode(self.reported_mode.as_deref(), mode)

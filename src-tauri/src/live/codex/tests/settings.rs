@@ -154,6 +154,7 @@ fn an_approval_policy_nobody_sent_is_a_contradiction() {
     let edit = |permission| turn_settings(Access::Edit, permission);
     // What was sent; what each check says to a report of the three, from the strictest on. A
     // thread that opened stricter takes no turn either.
+    let reading = |access| turn_settings(access, Permission::AskAll);
     for (settings, opened, later) in [
         (
             edit(Permission::AskAll),
@@ -171,13 +172,19 @@ fn an_approval_policy_nobody_sent_is_a_contradiction() {
             [Ok(()), Ok(()), other],
         ),
         (edit(Permission::Full), [other, other, Ok(())], [Ok(()); 3]),
+        // These refuse what the first two would let Codex ask.
         (
-            turn_settings(Access::Plan, Permission::AskAll),
+            reading(Access::Plan),
             [reads, reads, Ok(())],
-            [Ok(()); 3],
+            [reads, reads, Ok(())],
         ),
-        // Codex has a form of its own for these.
-        (tools, [Ok(()); 3], [Ok(()); 3]),
+        (
+            reading(Access::Research),
+            [reads, reads, Ok(())],
+            [reads, reads, Ok(())],
+        ),
+        // The same, sent as a granular policy.
+        (tools, [reads; 3], [reads, reads, Ok(())]),
     ] {
         let sent = policy(&settings).unwrap();
         let says = |approval: &Value| json!({ "approvalPolicy": approval, "approvalsReviewer": sent.reviewer });
@@ -188,23 +195,68 @@ fn an_approval_policy_nobody_sent_is_a_contradiction() {
             assert_eq!(sent.check_settings(&says, true), later[at], "{case}");
             assert_eq!(sent.check_settings(&says, false), Ok(()), "{case}");
         }
-        for silent in [Value::Null, json!({ "granular": {} }), json!(1)] {
-            assert_eq!(sent.check_opened(&says(&silent)), Ok(()), "{silent}");
-            assert_eq!(
-                sent.check_settings(&says(&silent), true),
-                Ok(()),
-                "{silent}"
-            );
+        let differs = match settings.access {
+            Access::Edit => other,
+            _ => reads,
+        };
+        let is_granular = !sent.approval.is_string();
+        let no_flag = json!({ "granular": {} });
+        for silent in [Value::Null, no_flag.clone(), json!(1), json!({ "x": 1 })] {
+            let case = format!("{} {silent}", sent.approval);
+            let opened = match is_granular && silent == no_flag {
+                true => differs,
+                false => Ok(()),
+            };
+            assert_eq!(sent.check_opened(&says(&silent)), opened, "{case}");
+            assert_eq!(sent.check_settings(&says(&silent), true), Ok(()), "{case}");
         }
         let unknown = says(&json!("someday"));
         assert_eq!(sent.check_settings(&unknown, true), Ok(()));
-        let opened = match (sent.approval.is_string(), settings.access) {
-            (false, _) => Ok(()),
-            (true, Access::Plan) => reads,
-            (true, _) => other,
-        };
-        assert_eq!(sent.check_opened(&unknown), opened);
+        assert_eq!(sent.check_opened(&unknown), differs);
+
+        // The flags; whether they are those of a session that only asks about its servers, and
+        // whether one is on that isn't on there.
+        for (flags, is_same, asks_more) in [
+            (all_flags(false, true), true, false),
+            (json!({ "mcp_elicitations": true }), true, false),
+            (
+                json!({ "mcp_elicitations": true, "someday": false }),
+                true,
+                false,
+            ),
+            (
+                json!({ "mcp_elicitations": true, "someday": true }),
+                false,
+                true,
+            ),
+            (all_flags(true, true), false, true),
+            (all_flags(true, false), false, true),
+            (all_flags(false, false), false, false),
+        ] {
+            let now = says(&json!({ "granular": flags }));
+            let case = format!("{} {flags}", sent.approval);
+            let agrees = is_granular && is_same;
+            let opened = if agrees { Ok(()) } else { differs };
+            assert_eq!(sent.check_opened(&now), opened, "{case}");
+            let any_on = flags.as_object().unwrap().values().any(|on| *on == true);
+            let is_looser = match settings.access {
+                Access::Edit => sent.approval == strict,
+                _ if is_granular => asks_more,
+                _ => any_on,
+            };
+            let later = if is_looser { differs } else { Ok(()) };
+            assert_eq!(sent.check_settings(&now, true), later, "{case}");
+            assert_eq!(sent.check_settings(&now, false), Ok(()), "{case}");
+        }
     }
+}
+
+/// The flags of Codex 0.177.4.
+fn all_flags(sandbox: bool, servers: bool) -> Value {
+    json!({
+        "sandbox_approval": sandbox, "rules": false, "skill_approval": false,
+        "request_permissions": false, "mcp_elicitations": servers,
+    })
 }
 
 #[test]
