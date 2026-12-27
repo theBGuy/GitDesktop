@@ -721,10 +721,12 @@ async function worktreeInsideRefusal(folder: string): Promise<AppError | null> {
   return null;
 }
 
-/** Resolves to the removal's outcome — callers must read it: a `refusedDirty`
- *  or `refusedUnreadable` result mutated nothing and is not an error. A
- *  `refusedEmbedded` result is no error either: nothing was deleted and the
- *  folder's repository stayed in its folder; git's own absorb may have moved
+/** Resolves to the removal's outcome — callers must read it: a
+ *  `refusedUnreadable` result mutated nothing and is not an error. Neither is a
+ *  `refusedDirty` one: nothing was deleted, though the submodule's own `.git`
+ *  directory, or a nested submodule's repository, may have moved into the module
+ *  data. A `refusedEmbedded` result is no error either: nothing was deleted and
+ *  the folder's repository stayed in its folder; git's own absorb may have moved
  *  nested submodules' repositories into it, and nothing else was left behind
  *  (empty folders can remain under .git/modules when the cleanup fails). */
 export function useRemoveSubmodule(repo: string) {

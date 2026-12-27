@@ -3606,8 +3606,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   force after any refusal of that run, whatever its words, that the check,
   asked again with the links in place, contradicts. A submodule takes one only
   when a cleared link alone makes the tree read dirty or stops git's check, or
-  when its folder is a link to a clone. After a no, `worktree remove` keeps
-  every link in place, since a cleared one can hide the only reason. A
+  when its folder is a link to a clone. After a no, `worktree remove` isn't
+  run: the refusal is made in git's words, since a cleared link can hide the
+  only reason and git would delete through one in place if that reason goes. A
   temporary worktree goes through `git::worktree::force_remove_worktree`, and
   every prune through `prune_worktrees` beside it, which takes no lock itself
   (`prune_worktrees_locked` does) and first deletes, for good, the links in the

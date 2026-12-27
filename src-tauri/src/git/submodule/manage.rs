@@ -107,7 +107,7 @@ fn inferred_added_path(
 /// Removes the submodule at `path`, leaving the deregistration staged: `deinit`
 /// clears its worktree and `.git/config` entry, then `git rm` stages the
 /// `.gitmodules` edit plus the deleted gitlink. Without `force` a dirty submodule
-/// worktree, or one git can't read, is refused with nothing mutated.
+/// worktree, or one git can't read, is refused with nothing deleted.
 /// A folder holding its own `.git` directory that git's absorb skips (its real path starts
 /// with the parent's common git dir as text) has it moved into the module data first,
 /// forced or not. A precondition that stops the move, or a move it rolled back, is an
@@ -311,7 +311,7 @@ pub(crate) async fn git_submodule_remove_core(
             match Box::pin(check).await? {
                 RmCheck::Passed | RmCheck::PassedButForLinks => {}
                 RmCheck::Hidden => return Ok(refused_dirty()),
-                RmCheck::Refused(git) => return Err(git),
+                RmCheck::Refused { git, .. } => return Err(git),
             }
         } else {
             let linked = child.as_ref().is_some_and(ChildRepo::is_linked_worktree);
@@ -373,7 +373,7 @@ pub(crate) async fn git_submodule_remove_core(
     // It exits 0 even when there is nothing registered to clear. Both steps delete a
     // whole checkout, so they take the worktree budget rather than the fixed one.
     let mut args = vec!["submodule", "deinit"];
-    let (mut named, mut envs) = (spec.as_str(), &[][..]);
+    let (mut pathspec, mut envs) = (spec.as_str(), &[][..]);
     if is_forced {
         args.push("-f");
     } else if cfg!(windows) && path.contains(GLOB_CHARS) {
@@ -381,9 +381,9 @@ pub(crate) async fn git_submodule_remove_core(
         // `.git` of a clone behind each junction that matches. The `git submodule` script is
         // left out: its shell expands the path too, and it does nothing else with it.
         args[0] = "submodule--helper";
-        (named, envs) = (path.as_str(), &LITERAL_ONLY);
+        (pathspec, envs) = (path.as_str(), &LITERAL_ONLY);
     }
-    args.extend_from_slice(&["--", named]);
+    args.extend_from_slice(&["--", pathspec]);
     let git = run_git_raw_env(Some(&repo_path), &args, envs, WORKTREE_OP_TIMEOUT);
     let deinit = removal.run(is_forced, git).await?.exit_verdict()?;
     // Without `had_git` this could be a folder deinit passed over with exit 0, one no section
@@ -508,11 +508,23 @@ pub(crate) async fn git_submodule_remove_core(
     }
     match left {
         None => Ok(outcome),
-        Some(e) => Err(AppError::Command(format!(
-            "The submodule was removed, but its folder is still at {shown}: {e}. Close any \
-             program using it, then delete the folder."
-        ))),
+        Some(e) => Err(folder_left(
+            &shown,
+            &e,
+            outcome.module_data_error.as_deref(),
+        )),
     }
+}
+
+/// The error for a folder that stays although git removed the submodule. `kept` is why its data
+/// wasn't deleted, when the user asked for that.
+fn folder_left(shown: &str, e: &std::io::Error, kept: Option<&str>) -> AppError {
+    let data = kept.map(|why| format!(" Its cached repository data was not deleted: {why}"));
+    AppError::Command(format!(
+        "The submodule was removed, but its folder is still at {shown}: {e}. Close any program \
+         using it, then delete the folder.{}",
+        data.unwrap_or_default()
+    ))
 }
 
 /// Refuses a Remove that would delete a linked worktree with the folder, its uncommitted
@@ -888,8 +900,11 @@ enum RmCheck {
     /// Only the links are in the way: as folders they read as a change or make git's look for one
     /// fail, or one is the clone's.
     PassedButForLinks,
-    /// Git's own words.
-    Refused(AppError),
+    /// Git's own words, and whether anything is changed with the links in place too.
+    Refused {
+        git: AppError,
+        is_changed: bool,
+    },
     /// Something is changed that git doesn't see while the links are folders.
     Hidden,
 }
@@ -934,7 +949,10 @@ async fn removal_check(
         _ if is_for_links => Ok(RmCheck::PassedButForLinks),
         Ok(()) if is_unchanged => Ok(RmCheck::Passed),
         Ok(()) => Ok(RmCheck::Hidden),
-        Err(git) => Ok(RmCheck::Refused(git)),
+        Err(git) => Ok(RmCheck::Refused {
+            git,
+            is_changed: !is_unchanged,
+        }),
     }
 }
 
@@ -960,8 +978,9 @@ const LITERAL_ONLY: [(&str, &str); 3] = [
 ];
 
 /// Whether `deinit` and `git rm` take `-f`: the user's, or ours when nothing but the links would
-/// make git refuse. Without it git looks for changes itself right before it deletes, and a refusal
-/// is left to that call, which gives it in its own words. `None` for one that git wouldn't give.
+/// make git refuse. Without it git looks for changes itself right before it deletes, but not at
+/// what the cleared links hide. So a refusal of its first look, which can have been for a moment,
+/// is left to that call only when nothing is changed. `None` for one that git wouldn't give.
 async fn may_force(
     repo_path: &str,
     path: &str,
@@ -976,7 +995,11 @@ async fn may_force(
     Ok(
         match removal_check(repo_path, path, spec, removal, is_clone_link).await? {
             RmCheck::PassedButForLinks => Some(true),
-            RmCheck::Passed | RmCheck::Refused(_) => Some(false),
+            RmCheck::Refused {
+                git,
+                is_changed: true,
+            } => return Err(git),
+            RmCheck::Passed | RmCheck::Refused { .. } => Some(false),
             RmCheck::Hidden => None,
         },
     )
@@ -5008,6 +5031,34 @@ mod tests {
         assert!(!folder.exists(), "folder gone");
     }
 
+    /// No section names the path, so no module dir can hold data for it.
+    #[tokio::test]
+    async fn remove_deleting_an_embedded_repository_without_a_section_reports_it_deleted() {
+        let path = ".github/dep";
+        let (_dir, host, folder, _) = embedded_fixture("rm-embedded-no-section", path).await;
+        let section = format!("submodule.{path}");
+        let args = ["config", "-f", ".gitmodules", "--remove-section", &section];
+        git(&host, &args).await;
+        git(&host, &["commit", "-qam", "no section"]).await;
+        let state = AppState::default();
+        let removed = git_submodule_remove_core(&state, host, path.into(), true, true, true).await;
+        let outcome = removed.unwrap();
+        assert_eq!(outcome.module_data_error, None);
+        assert!(outcome.module_data_deleted && !folder.exists());
+    }
+
+    /// Follows the dialog's words for the same thing.
+    #[test]
+    fn a_folder_that_stays_tells_of_the_data_too() {
+        let e = std::io::Error::other("in use");
+        let said = "The submodule was removed, but its folder is still at C:/a/sub: in use. Close \
+                    any program using it, then delete the folder.";
+        assert_eq!(folder_left("C:/a/sub", &e, None).to_string(), said);
+        let more = "Its cached repository data was not deleted: it is locked";
+        let kept = folder_left("C:/a/sub", &e, Some("it is locked"));
+        assert_eq!(kept.to_string(), format!("{said} {more}"));
+    }
+
     /// A repository stored at the module dir for the name, which git reuses for it, keeps
     /// the data from counting as deleted after a deletion of the embedded repository; the
     /// dir itself is never touched.
@@ -7202,6 +7253,39 @@ mod tests {
             }
         }
 
+        /// The lock is gone again when git looks once more, and with the links out it wouldn't see
+        /// the change.
+        #[tokio::test]
+        async fn a_hidden_change_is_refused_when_gits_first_look_only_met_a_lock() {
+            for (has_section, _) in EACH_DELETION {
+                let f = Fixture::new("").await;
+                f.nest("nested").await;
+                let f = f.with_section(has_section).await;
+                let sub = f.sub.to_string_lossy().into_owned();
+                git(&sub, &["config", "submodule.nested.ignore", "all"]).await;
+                let clone = f.replace_nested("nested", Some("nested"), true).await;
+                std::fs::write(clone.at.join("inner.txt"), "changed").unwrap();
+                let link = f.sub.join("nested");
+                let bytes = crate::git::junctions::test_support::link_data(&link);
+                let lock = index_lock_of(&f.host).await;
+                let hook: SpawnHook =
+                    Arc::new(move |args: &[&str]| match args.starts_with(&["rm", "-n"]) {
+                        true => std::fs::write(&lock, "").unwrap(),
+                        false => drop(std::fs::remove_file(&lock)),
+                    });
+                let run = f.remove(false, false);
+                match crate::git::runner::GIT_SPAWN_LOG.scope(hook, run).await {
+                    Err(AppError::Git { stderr, .. }) => {
+                        assert!(stderr.contains("index.lock"), "{stderr}")
+                    }
+                    other => panic!("section={has_section}: {other:?}"),
+                }
+                assert_linked(&link, &bytes);
+                assert!(f.sub.join("dep.txt").exists() && f.sub.join(".git").is_file());
+                assert_eq!(git(&f.host, &["status", "--porcelain", "-uno"]).await, "");
+            }
+        }
+
         /// A checkout of the submodule's repository in its place, by way of a junction. Git's
         /// absorb would move a repository that is nested in the checkout.
         #[tokio::test]
@@ -7340,26 +7424,31 @@ mod tests {
         /// An older git fails over the link itself.
         #[tokio::test]
         async fn a_folder_that_we_cant_delete_is_told() {
-            let f = Fixture::new("node_modules\n")
-                .await
-                .with_section(false)
-                .await;
-            let link: PathBuf = f.link_inside_itself().components().collect();
-            let kept = Undeletable::new(link);
-            let said = f.remove(true, false).await.expect_err("the folder is left");
-            assert!(is_there(&kept.0));
-            if git_passes_over_links().await {
-                let lead = format!(
-                    "The submodule was removed, but its folder is still at {}: ",
-                    Path::new(&f.host).join("libs").join("dep").display()
-                );
-                let said = said.to_string();
-                assert!(said.starts_with(&lead), "{said}");
-                let end = ". Close any program using it, then delete the folder.";
-                assert!(said.ends_with(end), "{said}");
-                f.assert_staged().await;
-            } else {
-                assert!(matches!(said, AppError::Git { .. }), "{said}");
+            for data in [false, true] {
+                let f = Fixture::new("node_modules\n")
+                    .await
+                    .with_section(false)
+                    .await;
+                let link: PathBuf = f.link_inside_itself().components().collect();
+                let kept = Undeletable::new(link);
+                let said = f.remove(true, data).await.expect_err("the folder is left");
+                assert!(is_there(&kept.0));
+                if git_passes_over_links().await {
+                    let lead = format!(
+                        "The submodule was removed, but its folder is still at {}: ",
+                        Path::new(&f.host).join("libs").join("dep").display()
+                    );
+                    let said = said.to_string();
+                    assert!(said.starts_with(&lead), "{said}");
+                    let end = ". Close any program using it, then delete the folder.";
+                    let (_, more) = said.split_once(end).expect(&said);
+                    let tells = more.starts_with(" Its cached repository data was not deleted: ");
+                    assert!(tells == data && (data || more.is_empty()), "{said}");
+                    assert!(f.has_module_data().await);
+                    f.assert_staged().await;
+                } else {
+                    assert!(matches!(said, AppError::Git { .. }), "{said}");
+                }
             }
         }
 

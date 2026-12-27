@@ -405,13 +405,14 @@ pub struct Submodule {
 
 /// What `git_submodule_remove` actually did. A refusal is DATA, not an error, so the
 /// caller can offer the force retry, or the repository's deletion, without parsing
-/// stderr. A dirty or unreadable refusal mutated nothing; an embedded one says what it
-/// left on its field.
+/// stderr. An unreadable refusal mutated nothing; a dirty and an embedded one say what
+/// they left on their fields.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmoduleRemoveOutcome {
-    /// The submodule worktree had local changes and `force` was off: NOTHING was
-    /// mutated.
+    /// The submodule worktree had local changes and `force` was off: nothing was
+    /// deleted. Its own `.git` directory, or a nested submodule's repository, may
+    /// have moved into the module data by then.
     pub refused_dirty: bool,
     /// Git couldn't read the submodule or its status and `force` was off: NOTHING
     /// was mutated. The clause completes "Git couldn't read <path>: <clause>", with

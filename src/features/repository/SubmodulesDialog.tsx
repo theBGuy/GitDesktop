@@ -552,7 +552,7 @@ function SubmoduleList({
         deleteModuleData: first.checked,
         deleteEmbeddedRepo: false,
       });
-      // Nothing was mutated by either refusal — escalate rather than report a
+      // Nothing was deleted by either refusal — escalate rather than report a
       // failure. An unreadable submodule is checked first: it is no evidence of
       // local changes, so its copy never claims any.
       const unreadable = outcome.refusedUnreadable;

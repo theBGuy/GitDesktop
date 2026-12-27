@@ -1291,16 +1291,22 @@ pub(crate) async fn remove_worktree_after(
         true => ask().await,
         false => Check::Unknown,
     };
+    // Never on to the fallback below, which is for a git that ran and failed.
+    if let Check::Refuses(stderr) = check {
+        return Err(AppError::Git {
+            code: REFUSED,
+            stderr,
+        });
+    }
     let git = run_git_raw(Some(repo_path), &args, WORKTREE_OP_TIMEOUT);
     let answer = match check {
-        Check::Refuses => git.await,
         Check::Passed => {
             let mut args = args.clone();
             args.insert(args.len() - 1, "--force");
             let forced = run_git_raw(Some(repo_path), &args, WORKTREE_OP_TIMEOUT);
             Box::pin(remove_checked(&removal, git, ask(), forced)).await
         }
-        Check::Unknown => removal.run(force, git).await,
+        _ => removal.run(force, git).await,
     };
 
     // `git worktree remove` deletes the directory itself, but its recursive delete
@@ -1422,15 +1428,45 @@ pub struct WorktreeRemoveRefusal {
     pub leftover: Option<Leftover>,
 }
 
-/// What git's own check of an unforced removal says, by [`read_remove_refusal`]. A lock that
+/// Git's exit code when it refuses a removal.
+pub(crate) const REFUSED: i32 = 128;
+
+/// What git's own check of an unforced removal of `path` says, by [`read_remove_refusal`]: its
+/// words for the first axis that reads true in its order, as `worktreeRemoveRefusalError`
+/// (src/lib/git/worktree.ts) spells them too, or for its status that failed. A lock that
 /// couldn't be read is no doubt here: git refuses a locked worktree under one `--force` too.
-fn check_of(read: &AppResult<WorktreeRemoveRefusal>) -> Check {
-    let Ok(read) = read else {
+fn check_of(path: &str, read: &AppResult<(WorktreeRemoveRefusal, Option<GitOutput>)>) -> Check {
+    let Ok((read, failed_status)) = read else {
         return Check::Unknown;
     };
-    match [read.locked, read.dirty, read.submodules] {
-        axes if axes.contains(&Some(true)) => Check::Refuses,
-        [_, Some(false), Some(false)] => Check::Passed,
+    if read.locked == Some(true) {
+        let reason = read.lock_reason.as_deref().unwrap_or_default();
+        let reason = match reason {
+            "" => ";".to_string(),
+            reason => format!(", lock reason: {reason}"),
+        };
+        return Check::Refuses(format!(
+            "fatal: cannot remove a locked working tree{reason}\n\
+             use 'remove -f -f' to override or unlock first"
+        ));
+    }
+    if read.submodules == Some(true) {
+        let words = "fatal: working trees containing submodules cannot be moved or removed";
+        return Check::Refuses(words.to_string());
+    }
+    match (read.dirty, failed_status) {
+        (Some(true), _) => Check::Refuses(format!(
+            "fatal: '{path}' contains modified or untracked files, use --force to delete it"
+        )),
+        // Git ends that line with an error text of the system, which says nothing.
+        (_, Some(status)) => {
+            let words = format!(
+                "{}\nfatal: failed to run 'git status' on '{path}', code {}",
+                status.stderr, status.code
+            );
+            Check::Refuses(words.trim_start().to_string())
+        }
+        (Some(false), _) if read.submodules == Some(false) => Check::Passed,
         _ => Check::Unknown,
     }
 }
@@ -1439,7 +1475,7 @@ fn check_of(read: &AppResult<WorktreeRemoveRefusal>) -> Check {
 /// that gave up sooner would have a large clean worktree refused.
 pub(crate) async fn check_removal(repo_path: &str, path: &str) -> Check {
     let read = read_remove_refusal(repo_path, path, WORKTREE_OP_TIMEOUT);
-    check_of(&Box::pin(read).await)
+    check_of(path, &Box::pin(read).await)
 }
 
 /// Runs `unforced`, a `worktree remove` after [`Check::Passed`], with the links turned into
@@ -1506,6 +1542,7 @@ pub(crate) async fn worktree_remove_refusal(
     path: &str,
 ) -> AppResult<WorktreeRemoveRefusal> {
     let read = read_remove_refusal(repo_path, path, DEFAULT_TIMEOUT).await;
+    let read = read.map(|(axes, _)| axes);
     if read.is_err() {
         if let Some(leftover) = removal_leftover(repo_path, path).await {
             return Ok(WorktreeRemoveRefusal {
@@ -1527,12 +1564,13 @@ pub(crate) async fn worktree_remove_refusal(
 /// stays small. Errs when `path` is not inside a linked worktree, or is one of another
 /// repository than `repo_path`'s: the removal would run against that repository. A
 /// `path` that isn't the registered worktree itself reads doubt on every axis. `timeout` is for
-/// each of the two reads that walk the index or the tree.
+/// each of the two reads that walk the index or the tree. Beside the axes: the status run that
+/// exited with an error and printed nothing, over which git refuses as well.
 async fn read_remove_refusal(
     repo_path: &str,
     path: &str,
     timeout: Duration,
-) -> AppResult<WorktreeRemoveRefusal> {
+) -> AppResult<(WorktreeRemoveRefusal, Option<GitOutput>)> {
     let dirs = read_worktree_dirs(path).await?;
     // A main worktree, or a submodule checkout: git dies on the main one too.
     if normalize_wt_path(&dirs.admin) == normalize_wt_path(&dirs.common) {
@@ -1555,13 +1593,14 @@ async fn read_remove_refusal(
     let wt = match registered_path(admin) {
         Some(wt) if canonical_wt_path(&wt) == canonical_wt_path(path) => wt,
         _ => {
-            return Ok(WorktreeRemoveRefusal {
+            let doubt = WorktreeRemoveRefusal {
                 locked: None,
                 lock_reason: None,
                 dirty: None,
                 submodules: None,
                 leftover: None,
-            })
+            };
+            return Ok((doubt, None));
         }
     };
     // git's `file_exists` is an lstat; its reason read follows a symlink.
@@ -1597,13 +1636,15 @@ async fn read_remove_refusal(
         timeout,
     )
     .await;
-    Ok(WorktreeRemoveRefusal {
+    let axes = WorktreeRemoveRefusal {
         locked,
         lock_reason,
         dirty: dirty_axis(&status),
         submodules,
         leftover: None,
-    })
+    };
+    let failed = status.ok().filter(|_| axes.dirty.is_none());
+    Ok((axes, failed))
 }
 
 /// The longest reason git 2.51.1 prints whole: `vreportf` (usage.c) formats into a
@@ -5947,19 +5988,95 @@ detached
             assert_whole(&f.away);
         }
 
-        /// The status that git's check runs fails here, so nobody knows what it will say.
+        /// Git's look for changes fails over a submodule with a broken `.git`. Behind a link that
+        /// is a folder it would be one that was never checked out.
         #[tokio::test]
-        async fn a_check_that_cant_be_read_leaves_the_refusal_to_git() {
+        async fn a_broken_submodule_refuses_also_when_only_the_link_shows_it() {
+            for is_behind in [false, true] {
+                let f = Fixture::new("away\n").await;
+                commit_gitlink(&f.repo, &f.wt, "sub").await;
+                let (link, data) = if is_behind {
+                    f.link("sub", &f.away)
+                } else {
+                    std::fs::create_dir(f.at("sub")).unwrap();
+                    f.link("away", &f.away)
+                };
+                std::fs::write(f.at("sub/.git"), "gitdir: ../missing\n").unwrap();
+                let args = [&SHOW_UNTRACKED[..], &REMOVE, &[&f.wt]].concat();
+                let alone = run_git_raw(Some(&f.repo), &args, TEST_GIT_HANG_GUARD).await;
+                let alone = alone.unwrap();
+                match f.remove(false).await {
+                    Err(AppError::Git { code, stderr }) => {
+                        assert_eq!(code, alone.code);
+                        assert!(stderr.contains("failed to run 'git status'"), "{stderr}");
+                        assert!(alone.stderr.starts_with(&stderr), "{}", alone.stderr);
+                    }
+                    other => panic!("not git's refusal: {other:?}"),
+                }
+                assert!(f.at("a.txt").exists());
+                assert!(worktree_is_registered(&f.repo, &f.wt).await);
+                assert_linked(&link, &data);
+                assert_whole(&f.away);
+                f.assert_removed(true).await;
+                assert_whole(&f.away);
+            }
+        }
+
+        /// So it doesn't matter when the reason goes away.
+        #[tokio::test]
+        async fn after_a_no_git_isnt_run_again() {
             let f = Fixture::new("away\n").await;
-            commit_gitlink(&f.repo, &f.wt, "sub").await;
-            std::fs::create_dir(f.at("sub")).unwrap();
-            std::fs::write(f.at("sub/.git"), "gitdir: ../missing\n").unwrap();
-            assert_eq!(check_removal(&f.repo, &f.wt).await, Check::Unknown);
             let (link, data) = f.link("away", &f.away);
-            f.assert_refused("fatal: failed to run 'git status' on")
-                .await;
+            let file = f.at("new.txt");
+            std::fs::write(&file, "new").unwrap();
+            let goes = move || std::fs::remove_file(&file).unwrap();
+            let (said, gits) = spawns_with(&["worktree"], goes, f.remove(false)).await;
+            assert_eq!(gits, Vec::<Vec<String>>::new());
+            let said = said.expect_err("refused").to_string();
+            assert!(said.contains(CHANGED), "{said}");
+            assert!(f.at("a.txt").exists());
+            assert!(worktree_is_registered(&f.repo, &f.wt).await);
             assert_linked(&link, &data);
             assert_whole(&f.away);
+        }
+
+        /// Git's own data can't be looked at then, and git would delete through a link in it.
+        #[tokio::test]
+        async fn a_failed_look_for_gits_folder_ends_the_removal() {
+            for is_temporary in [false, true] {
+                let f = Fixture::new("").await;
+                let (link, data) = f.link_data("away", &f.away);
+                let head = Path::new(&f.repo).join(".git/HEAD");
+                let aside = head.with_file_name("HEAD-aside");
+                let deletes = std::sync::Arc::new(AtomicBool::new(false));
+                let (from, to, saw) = (head.clone(), aside.clone(), deletes.clone());
+                let hook = std::sync::Arc::new(move |args: &[&str]| {
+                    if *args == ["rev-parse", "--git-common-dir"] {
+                        std::fs::rename(&from, &to).unwrap();
+                    } else if to.exists() {
+                        std::fs::rename(&to, &from).unwrap();
+                    }
+                    let is_removal = REMOVE.iter().all(|word| args.contains(word));
+                    saw.fetch_or(is_removal, Ordering::Relaxed);
+                });
+                let run = async {
+                    match is_temporary {
+                        true => force_remove_worktree(&f.repo, &f.wt).await.map(drop),
+                        false => f.remove(true).await.map(drop),
+                    }
+                };
+                let said = crate::git::runner::GIT_SPAWN_LOG.scope(hook, run).await;
+                if aside.exists() {
+                    std::fs::rename(&aside, &head).unwrap();
+                }
+                let said = said.expect_err("no removal").to_string();
+                assert!(said.contains("not a git repository"), "{said}");
+                assert!(!deletes.load(Ordering::Relaxed), "git ran");
+                assert!(f.at("a.txt").exists());
+                assert!(worktree_is_registered(&f.repo, &f.wt).await);
+                assert_linked(&link, &data);
+                assert_whole(&f.away);
+            }
         }
 
         /// Clean behind the link, and dirty once it is a folder with a note in it.
@@ -6130,17 +6247,19 @@ detached
 
     #[test]
     fn linked_away_check_passes_only_when_both_halves_were_read() {
-        let of = |locked, dirty, submodules| check_of(&Ok(refusal(locked, dirty, submodules)));
+        let of = |locked, dirty, submodules| {
+            check_of("wt", &Ok((refusal(locked, dirty, submodules), None)))
+        };
         assert_eq!(of(F, F, F), Check::Passed);
         assert_eq!(of(None, F, F), Check::Passed);
         for refused in [of(T, F, F), of(F, T, None), of(None, None, T)] {
-            assert_eq!(refused, Check::Refuses);
+            assert!(matches!(refused, Check::Refuses(_)), "{refused:?}");
         }
         for unknown in [of(F, None, F), of(F, F, None), of(None, None, None)] {
             assert_eq!(unknown, Check::Unknown);
         }
         let failed = Err(AppError::Command("no".into()));
-        assert_eq!(check_of(&failed), Check::Unknown);
+        assert_eq!(check_of("wt", &failed), Check::Unknown);
     }
 
     /// The main worktree is never deleted behind git's back: git refuses in
@@ -9101,6 +9220,45 @@ detached
             assert_lock_refusal_text(&repo, &wt, read).await;
             run(&repo, &["worktree", "unlock", &wt]).await;
         }
+    }
+
+    /// A removal shows the check's words in place of git's. Of several reasons it names the one
+    /// that git names, and git ends its line on a failed status with an error text of the system.
+    #[tokio::test]
+    async fn check_refuses_in_the_words_that_git_prints() {
+        let (_base, repo, wt) = refusal_fixture("refusal-words").await;
+        let assert_words = async |case: &str| {
+            let args = [&SHOW_UNTRACKED[..], &["worktree", "remove", &wt]].concat();
+            let git = run_git_raw(Some(&repo), &args, TEST_GIT_HANG_GUARD).await;
+            let git = git.unwrap();
+            assert_eq!(git.code, REFUSED, "{case}");
+            let Check::Refuses(said) = check_removal(&repo, &wt).await else {
+                panic!("{case}: no refusal");
+            };
+            assert!(said.contains(case), "{case}: {said}");
+            match git.stderr.strip_prefix(&said) {
+                Some("") => assert!(!case.contains("status")),
+                Some(end) => assert!(case.contains("status") && end.starts_with(": "), "{end}"),
+                None => panic!("{case}: {said}\nnot what git says: {}", git.stderr),
+            }
+        };
+        let stray = Path::new(&wt).join("new.txt");
+        std::fs::write(&stray, "new\n").unwrap();
+        assert_words("contains modified or untracked files").await;
+        let nested = Path::new(&wt).join("sub");
+        nested_repo(&nested).await;
+        commit_gitlink(&repo, &wt, "sub").await;
+        assert_words("working trees containing submodules").await;
+        run(&repo, &["worktree", "lock", "--reason", "on a disk", &wt]).await;
+        assert_words("lock reason: on a disk").await;
+        run(&repo, &["worktree", "unlock", &wt]).await;
+        run(&repo, &["worktree", "lock", &wt]).await;
+        assert_words("locked working tree;").await;
+        run(&repo, &["worktree", "unlock", &wt]).await;
+        std::fs::remove_file(&stray).unwrap();
+        std::fs::remove_dir_all(nested.join(".git")).unwrap();
+        std::fs::write(nested.join(".git"), "gitdir: ../missing\n").unwrap();
+        assert_words("failed to run 'git status'").await;
     }
 
     /// A `locked` file written by hand: git trims, stops at a NUL and prints control

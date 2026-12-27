@@ -349,7 +349,7 @@ mod child_repo {
         run_git_raw, run_git_raw_env, run_git_raw_input_env, GitOutput, DEFAULT_TIMEOUT,
     };
     use crate::git::types::SubmoduleCheckout;
-    use crate::git::worktree::{check_removal, remove_checked, SHOW_UNTRACKED};
+    use crate::git::worktree::{check_removal, remove_checked, REFUSED, SHOW_UNTRACKED};
 
     /// Why a folder isn't usable: its checkout state, and git's or the check's line.
     pub(super) type Unusable = (SubmoduleCheckout, Option<String>);
@@ -552,6 +552,15 @@ mod child_repo {
                 true => ask().await,
                 false => Check::Unknown,
             };
+            if let Check::Refuses(stderr) = check {
+                let refused = GitOutput {
+                    stdout: Vec::new(),
+                    stderr,
+                    code: REFUSED,
+                };
+                let is_gone = admin_gone(&self.git_dir);
+                return Ok(Some(linked_removal_result(Ok(refused), is_gone)));
+            }
             let pin = format!("--git-dir={}/", linked.common.trim_end_matches('/'));
             let mut argv = vec![pin.as_str(), "worktree", "remove"];
             if force {
@@ -567,14 +576,13 @@ mod child_repo {
                 run_git_raw(Some(&linked.common), &argv, timeout).await
             };
             let run = match check {
-                Check::Refuses => git.await,
                 Check::Passed => {
                     let mut argv = argv.clone();
                     argv.insert(argv.len() - 2, "--force");
                     let forced = run_git_raw(Some(&linked.common), &argv, timeout);
                     Box::pin(remove_checked(&removal, git, ask(), forced)).await
                 }
-                Check::Unknown => removal.run(force, git).await,
+                _ => removal.run(force, git).await,
             };
             if !was_run {
                 return run.map(|_| None);
@@ -3492,6 +3500,46 @@ mod tests {
                     assert!(link.join("a.txt").exists());
                 }
             }
+        }
+
+        /// So it doesn't matter when the reason goes away.
+        #[tokio::test]
+        async fn after_a_no_git_isnt_run_again() {
+            let f = Fixture::new("away\n").await;
+            let (link, data) = f.link("away", &f.away);
+            let file = f.folder.join("new.txt");
+            std::fs::write(&file, "new").unwrap();
+            let goes = move || std::fs::remove_file(&file).unwrap();
+            let refused = f.assert_refused("contains modified or untracked files");
+            let ((), gits) = spawns_with(&["worktree"], goes, refused).await;
+            assert_eq!(gits, Vec::<Vec<String>>::new());
+            assert_linked(&link, &data);
+            assert_whole(&f.away);
+        }
+
+        /// Git's look for changes fails over a broken `.git` behind the link. As a folder that is a
+        /// submodule that was never checked out.
+        #[tokio::test]
+        async fn a_broken_submodule_that_only_the_link_shows_still_refuses() {
+            let f = Fixture::new("").await;
+            let folder = f.folder.to_string_lossy().into_owned();
+            let head = git(&folder, &["rev-parse", "HEAD"]).await;
+            let entry = format!("160000,{},nested", head.trim());
+            git(&folder, &["update-index", "--add", "--cacheinfo", &entry]).await;
+            let id = ["-c", "user.name=t", "-c", "user.email=t@t"];
+            git(&folder, &[&id[..], &["commit", "-qm", "nested"]].concat()).await;
+            let (link, data) = f.link("nested", &f.away);
+            std::fs::write(link.join(".git"), "gitdir: ../missing\n").unwrap();
+            // What Remove shows of git's words is their first line.
+            let args = ["worktree", "remove", &folder];
+            let alone = run_git_raw(Some(&folder), &args, TEST_GIT_HANG_GUARD).await;
+            let alone = alone.unwrap().stderr;
+            assert!(alone.contains("failed to run 'git status'"), "{alone}");
+            f.assert_refused(alone.lines().next().unwrap()).await;
+            assert_linked(&link, &data);
+            assert_whole(&f.away);
+            f.assert_removed(true).await;
+            assert_whole(&f.away);
         }
 
         /// Git's look for changes runs the program behind the link, and fails without it.

@@ -21,8 +21,6 @@
 //!   between the dry run of a prune and the prune.
 //! - A folder that nothing can be read of when it is looked at, as on a drive that isn't ready, and
 //!   that is there again when git runs.
-//! - For a worktree, the moment between a [`Check::Refuses`] and git's own check: git then runs
-//!   with every link in place, and deletes through them if its reason went away meanwhile.
 //! - A junction ABOVE the folder: git deletes the real folder behind it.
 //! - A worktree folder that is itself a link: git empties what a symbolic link leads to, and up to
 //!   2.53 what a junction leads to (measured, 2.51.1 and 2.56.0).
@@ -44,12 +42,13 @@
 //!   never be put back ("Access is denied").
 
 /// What git's own check says of an unforced `worktree remove`, asked before anything was touched.
-/// After [`Self::Refuses`] git runs as it is, not in [`Removal::run`]: without a link its only
-/// reason to refuse can be gone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// After [`Self::Refuses`], which holds git's stderr for it, no `worktree remove` runs: without a
+/// link its only reason to refuse can be gone, and with every link in place it would delete through
+/// them if that reason went away meanwhile.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Check {
     Passed,
-    Refuses,
+    Refuses(String),
     Unknown,
 }
 
@@ -184,13 +183,10 @@ mod on_windows {
     impl Removal {
         /// A folder that is itself a link is walked where it leads, since git deletes there, and
         /// is never cleared: the `.git` that git needs is behind it. `repo_path` is where git
-        /// will run. In no repository git refuses by itself, so there is no data to look at.
+        /// will run.
         pub(crate) async fn of_worktree(repo_path: &str, folder: &str) -> AppResult<Self> {
-            let common = match common_dir(repo_path).await {
-                Err(AppError::Git { .. }) => None,
-                common => Some(common?),
-            };
-            Self::look(folder, Some(repo_path), common).await
+            let common = common_dir(repo_path).await?;
+            Self::look(folder, Some(repo_path), Some(common)).await
         }
 
         /// [`Self::of_worktree`] for a caller who knows the repository's common folder.
@@ -501,7 +497,10 @@ mod on_windows {
             for link in &self.links {
                 let target = std::fs::read_link(link).ok();
                 let target = target.map(|to| strip_verbatim(&to.to_string_lossy()));
-                if let Err(e) = cleared.clear(link, target.clone(), is_forced) {
+                // Deinit deletes a submodule's folder and makes an empty one, which is to be the
+                // link again.
+                let keeps_id = !self.is_link;
+                if let Err(e) = cleared.clear(link, target.clone(), keeps_id, is_forced) {
                     let mut said = vec![self.cant_clear(link, target.as_deref(), &e)];
                     said.extend(cleared.put_back());
                     return Err(AppError::Command(said.join("\n")));
@@ -786,6 +785,8 @@ mod on_windows {
         /// Its reparse data, whole.
         pub(super) data: Vec<u8>,
         pub(super) was_read_only: bool,
+        /// Of the folder it was turned into, by [`id_of`]. None = any folder there counts as it.
+        pub(super) id: Option<(u32, u64)>,
     }
 
     impl Drop for Cleared {
@@ -796,7 +797,13 @@ mod on_windows {
 
     impl Cleared {
         /// One that is gone, or no junction any more, is nothing to do.
-        fn clear(&mut self, at: &Path, target: Option<String>, is_forced: bool) -> io::Result<()> {
+        fn clear(
+            &mut self,
+            at: &Path,
+            target: Option<String>,
+            keeps_id: bool,
+            is_forced: bool,
+        ) -> io::Result<()> {
             let link = match open_itself(at, FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
                 link => link?,
@@ -814,6 +821,7 @@ mod on_windows {
                 target,
                 data,
                 was_read_only,
+                id: id_of_open(&link).filter(|_| keeps_id),
             };
             let noted = one.note();
             self.0.push(one);
@@ -856,9 +864,19 @@ mod on_windows {
     }
 
     impl ClearedLink {
-        /// Only in a real folder: through a link it would be a file of the user's.
+        /// Whether another folder is where the link was turned into one. In doubt none is.
+        fn is_another(&self) -> bool {
+            let differs = |id| id_of(&self.at).is_some_and(|there| there != id);
+            self.id.is_some_and(differs)
+        }
+
+        fn is_in_place(&self) -> bool {
+            is_real_folder(&self.at) && !self.is_another()
+        }
+
+        /// Only in that folder: in another one, or through a link, it would be the user's file.
         pub(super) fn note(&self) -> io::Result<()> {
-            if !is_real_folder(&self.at) {
+            if !self.is_in_place() {
                 return Ok(());
             }
             let target = self.target.as_deref().unwrap_or("(unknown)");
@@ -870,9 +888,9 @@ mod on_windows {
             std::fs::write(self.at.join(NOTE), text)
         }
 
-        /// Only from a real folder, for the same reason.
+        /// Only from that folder, for the same reason.
         fn drop_note(&self) -> io::Result<()> {
-            if !is_real_folder(&self.at) {
+            if !self.is_in_place() {
                 return Ok(());
             }
             match std::fs::remove_file(self.at.join(NOTE)) {
@@ -899,7 +917,7 @@ mod on_windows {
                 there => there?,
             };
             // A link again, or something else that took its place.
-            if !there.is_dir() {
+            if !there.is_dir() || self.is_another() {
                 return Ok(());
             }
             self.drop_note()?;
@@ -959,7 +977,10 @@ mod on_windows {
     /// one in its place doesn't have. Turning a link into a folder in place keeps them.
     fn id_of(path: &Path) -> Option<(u32, u64)> {
         // With no more access than this it can be opened while a program shares it with nobody.
-        let there = open_itself(path, FILE_READ_ATTRIBUTES).ok()?;
+        id_of_open(&open_itself(path, FILE_READ_ATTRIBUTES).ok()?)
+    }
+
+    fn id_of_open(there: &File) -> Option<(u32, u64)> {
         let mut told = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: `there` keeps the handle open for the whole call, which writes to `told` alone.
         let is_told = unsafe { GetFileInformationByHandle(there.as_raw_handle(), &mut told) };
@@ -1738,8 +1759,8 @@ mod linked_away {
         let f = Fixture::new();
         let (first, first_data) = f.link("deep/a", &f.away);
         let (second, second_data) = f.link("deep/b", &f.away);
-        let removal = f.removal().await;
-        assert!(removal.links[0].ends_with("deep/a"), "{:?}", removal.links);
+        let mut removal = f.removal().await;
+        removal.links.sort();
         let was_run = AtomicBool::new(false);
         let said = {
             let _denied = Denied::new(&second);
@@ -1798,6 +1819,43 @@ mod linked_away {
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].file_name(), "mine.txt");
         assert_linked(&link, &data);
+    }
+
+    /// Only the folder that the link was turned into becomes the link again. The one exception is a
+    /// submodule's own, which deinit makes anew.
+    #[tokio::test]
+    async fn another_folder_in_a_links_place_stays_as_it_is() {
+        let f = Fixture::new();
+        let (empty, _) = f.link("empty", &f.away);
+        let (held, _) = f.link("held", &f.away);
+        let (link, data) = f.link("still", &f.away);
+        let make_anew = |at: &Path| {
+            std::fs::remove_dir_all(at).unwrap();
+            std::fs::create_dir(at).unwrap();
+        };
+        let removal = f.removal().await;
+        let run = removal.run(false, async {
+            make_anew(&empty);
+            make_anew(&held);
+            std::fs::write(held.join(NOTE), "mine").unwrap();
+            answer(3, "no")
+        });
+        assert_eq!(run.await.unwrap().stderr, "no", "nothing to tell of");
+        for (at, count) in [(&empty, 0), (&held, 1)] {
+            assert!(at.symlink_metadata().unwrap().is_dir(), "{}", at.display());
+            assert_eq!(std::fs::read_dir(at).unwrap().count(), count);
+        }
+        assert_eq!(std::fs::read_to_string(held.join(NOTE)).unwrap(), "mine");
+        assert_linked(&link, &data);
+
+        let itself = Removal::of_submodule(&link.to_string_lossy()).await;
+        let run = async {
+            make_anew(&link);
+            answer(0, "")
+        };
+        itself.unwrap().run(false, run).await.unwrap();
+        assert_linked(&link, &data);
+        assert_whole(&f.away);
     }
 
     #[tokio::test]
@@ -2103,6 +2161,7 @@ mod linked_away {
             target: None,
             data: data.clone(),
             was_read_only: true,
+            id: None,
         };
         one.note().unwrap();
         assert_whole(&f.away);
@@ -2247,8 +2306,8 @@ mod scan {
     /// Out of its sight: words built at run time, with `String::from` too, or pushed or put in one
     /// by one, an argv in a const, one in a macro other than `vec!`, one with a word it can't read
     /// ahead of `"rm"` or `"clean"`, a test-only file that isn't called `tests` (its calls count
-    /// as the app's), and which git run is handed to `run` or `ask`: `Check::Refuses` needs a
-    /// bare one beside the guarded one, and so does `"rm"` with a `"--cached"` pushed onto it.
+    /// as the app's), and which git run is handed to `run` or `ask`: `"rm"` with a `"--cached"`
+    /// pushed onto it needs a bare one beside the guarded one.
     fn violations(files: &[(String, String)]) -> Vec<String> {
         let listed = listed();
         let (mut wrong, mut seen) = (Vec::new(), Vec::new());
