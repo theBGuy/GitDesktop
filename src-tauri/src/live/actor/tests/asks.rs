@@ -424,6 +424,63 @@ async fn a_change_in_one_turn_ends_with_it() {
     assert!(rig.call(Agent::Codex, "X").await.is_err());
 }
 
+/// The agent may have the stricter level by now, although the turn's own says otherwise.
+#[tokio::test]
+async fn a_stricter_level_that_isnt_confirmed_needs_a_yes() {
+    for fails in [true, false] {
+        let (rig, _) = Rig::with_ours(EDIT).await;
+        rig.configure(json!({ "permission": "full" }))
+            .await
+            .unwrap();
+        rig.script.set_applied(Applied::InPart);
+        if fails {
+            rig.script.fail("configure", "no answer");
+        }
+        // Which model it has says nothing of the level.
+        let told = rig.configure(json!({ "model": "m2" })).await.unwrap();
+        assert!(told.unsure);
+        assert!(rig.call(Agent::Codex, "X").await.is_ok(), "{fails}");
+        let told = rig.configure(json!({ "permission": "askAll" })).await;
+        assert!(told.unwrap().unsure);
+        let refused = rig.refused(Agent::Codex, "Y").await;
+        assert_eq!(refused, "The user hasn't allowed this in GitDesktop.");
+        rig.answer("r1", "Y", "yes").await.unwrap();
+        assert!(rig.call(Agent::Codex, "Y").await.is_ok(), "{fails}");
+    }
+}
+
+/// A turn the CLI begins has what the connection had last, which is the looser level here.
+#[tokio::test]
+async fn a_level_that_isnt_confirmed_needs_a_yes_in_the_clis_own_turn_too() {
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    let clis_own = || async {
+        rig.emit(turn_done(Outcome::Done)).await;
+        rig.page.phase(Phase::Idle).await;
+        rig.emit(cli_turn(None)).await;
+        rig.page.phase(Phase::Running).await;
+    };
+    rig.configure(json!({ "permission": "full" }))
+        .await
+        .unwrap();
+    rig.script.fail("configure", "no answer");
+    let told = rig.configure(json!({ "model": "m2" })).await.unwrap();
+    assert!(told.unsure);
+    clis_own().await;
+    assert!(rig.call(Agent::Codex, "X").await.is_ok());
+
+    rig.script.mend("configure");
+    rig.script.set_applied(Applied::InPart);
+    let told = rig.configure(json!({ "permission": "askAll" })).await;
+    assert!(told.unwrap().unsure);
+    clis_own().await;
+    let refused = rig.refused(Agent::Codex, "Y").await;
+    assert_eq!(refused, "The user hasn't allowed this in GitDesktop.");
+    rig.answer("r1", "Y", "always").await.unwrap();
+    for task in ["Y", "Z"] {
+        assert!(rig.call(Agent::Codex, task).await.is_ok(), "{task}");
+    }
+}
+
 /// A yes that wasn't needed is no second one once it is again.
 #[tokio::test]
 async fn a_start_uses_its_yes_up_also_where_it_needs_none() {

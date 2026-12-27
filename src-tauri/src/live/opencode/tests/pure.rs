@@ -316,7 +316,9 @@ fn a_permission_nobody_can_hold_to_is_refused() {
     ] {
         for permission in [AskAll, EditFreely, Full, Auto, Unknown] {
             let level = Level::of(access, permission);
-            let fine = access != Access::Unknown && !matches!(permission, Auto | Unknown);
+            let fine = access != Access::Unknown
+                && permission != Unknown
+                && (access, permission) != (Access::Edit, Auto);
             assert_eq!(level.is_ok(), fine, "{access:?} {permission:?}");
             if let Err(error) = level {
                 let AppError::AgentSession { code, .. } = error else {
@@ -328,6 +330,12 @@ fn a_permission_nobody_can_hold_to_is_refused() {
     }
     assert_eq!(Level::of(Access::Edit, Full).ok(), Some(Level::Full));
     assert_eq!(Level::of(Access::Plan, Full).ok(), Some(Level::Plan));
+    // The new-session form keeps a level that another agent had.
+    assert_eq!(Level::of(Access::Plan, Auto).ok(), Some(Level::Plan));
+    assert_eq!(
+        Level::of(Access::Research, Auto).ok(),
+        Some(Level::Research)
+    );
 }
 
 #[test]

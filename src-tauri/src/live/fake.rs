@@ -115,6 +115,8 @@ pub fn capabilities() -> Capabilities {
         questions: QuestionSupport::Blocking,
         decline_feedback: true,
         permissions: vec![Permission::AskAll, Permission::EditFreely, Permission::Full],
+        auto_models: None,
+        auto_pending: false,
         permission_live: true,
         model_live: true,
         access_live: true,

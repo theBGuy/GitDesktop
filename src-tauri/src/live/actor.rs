@@ -890,6 +890,8 @@ fn nothing_yet(why: String) -> Capabilities {
         questions: QuestionSupport::None,
         decline_feedback: false,
         permissions: Vec::new(),
+        auto_models: None,
+        auto_pending: false,
         permission_live: false,
         model_live: false,
         access_live: false,
@@ -1296,6 +1298,42 @@ impl Running {
     }
 }
 
+/// The settings the connection's driver was last known to have. It reads as them.
+struct Known {
+    settings: TurnSettings,
+    hold: Hold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    InForce,
+    /// For the next turn, and none of ours has begun since: what runs meanwhile, a turn of the
+    /// CLI's own too, has older settings.
+    Waits,
+    /// A change or a start didn't go through, so the driver may have others by now. They are
+    /// what a pick is built on, and equal to nothing.
+    Unsure {
+        /// Another permission was among them. The driver may have taken it, and it may be the
+        /// stricter one, so only a pick that names a permission itself goes out.
+        permission: bool,
+    },
+}
+
+impl Known {
+    /// Whether the driver has nothing to hear before it has these.
+    fn is_surely(&self, settings: &TurnSettings) -> bool {
+        !matches!(self.hold, Hold::Unsure { .. }) && self.settings == *settings
+    }
+}
+
+impl std::ops::Deref for Known {
+    type Target = TurnSettings;
+
+    fn deref(&self) -> &TurnSettings {
+        &self.settings
+    }
+}
+
 /// A turn of ours that the CLI's own came before while `start_turn` was on its way. Its message
 /// is in the queue under `id`, unless its goal asked for it.
 struct Undecided {
@@ -1354,7 +1392,8 @@ struct Actor<H> {
     connection: Option<Connection>,
     /// Whose connection it is.
     agent: Agent,
-    applied: Option<TurnSettings>,
+    /// There exactly while there is a connection.
+    applied: Option<Known>,
     events: Option<mpsc::Receiver<DriverEvent>>,
     call: Option<CallInFlight>,
     /// The steer that call is about, while its sender waits.
@@ -1973,17 +2012,15 @@ fn refuse<T>(answer: Answering<T>, error: AppError) -> AppResult<()> {
 }
 
 pub(super) fn not_offered(permission: Permission) -> AppError {
-    let level = match permission {
-        Permission::AskAll => "asks before every change",
-        Permission::EditFreely => "edits freely and asks to go further",
-        Permission::Auto => "decides by itself when to ask",
-        Permission::Full => "never asks",
-        Permission::Unknown => "this version of GitDesktop doesn't know",
-    };
-    refusal(
-        AgentSessionRefusal::PermissionNotOffered,
-        &format!(
-            "This agent's installed version can't hold to a level that {level}. Pick another one."
+    let why = match permission {
+        Permission::Unknown => {
+            "This session has a permission this version of GitDesktop doesn't know. Pick another one."
+                .to_string()
+        }
+        known => format!(
+            "This agent's installed version can't run at “{}”. Pick another permission.",
+            known.name()
         ),
-    )
+    };
+    refusal(AgentSessionRefusal::PermissionNotOffered, &why)
 }

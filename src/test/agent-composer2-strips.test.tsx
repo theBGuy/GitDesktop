@@ -409,6 +409,7 @@ describe("a plan that is ready", () => {
   it("goes on with another agent, or in the checkout", async () => {
     const { user } = await drawComposer([planSession("a")]);
     await pickIn(user, "Use another agent", "Codex");
+    await press(user, "Start editing with Codex");
     await refuse("startEditingSession");
     await pickIn(user, "Where to edit", "In my current checkout");
     expect(sent("startEditingSession").map(([, ...rest]) => rest)).toEqual([
@@ -483,6 +484,8 @@ describe("a plan that is ready", () => {
     it("goes on there with another agent too", async () => {
       const { user } = await drawComposer([placed("worktree")]);
       await pickIn(user, "Use another agent", "Codex");
+      expect(sent("startEditingSession")).toEqual([]);
+      await press(user, "Start editing with Codex");
       expect(sent("startEditingSession")).toEqual([
         ["a", { mode: "none" }, "codex"],
       ]);

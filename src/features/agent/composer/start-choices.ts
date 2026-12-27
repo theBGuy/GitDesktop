@@ -44,6 +44,25 @@ export function fittingFor(
   ).findLast((one) => offered.includes(one));
 }
 
+/** What the agent can do with this model. A name counts as it is written, and blank is the
+ *  agent's own choice. KEEP IN SYNC with `model_takes_auto` in `live/claude/protocol.rs`. */
+export function forModel(
+  capabilities: Capabilities,
+  model: string,
+): Capabilities {
+  const { autoModels, permissions, notes } = capabilities;
+  if (!autoModels || autoModels.includes(model.trim() || "default"))
+    return capabilities;
+  return {
+    ...capabilities,
+    permissions: permissions.filter((one) => one !== "auto"),
+    notes: [
+      ...notes.filter(({ feature }) => feature !== "auto"),
+      { feature: "auto", text: "Auto isn't offered for this model." },
+    ],
+  };
+}
+
 /** The permission that makes sense only for the work it was picked for. */
 export const isLoosest = (permission: Permission | undefined) =>
   permission === "full";
@@ -90,8 +109,8 @@ export function applyPicks(
   return staysTimed ? next : stricter(next);
 }
 
-const quoted = (permission: Permission) =>
-  `“${PERMISSION_LABEL[permission].long}”`;
+export const quoted = (permission: Permission) =>
+  `“${PERMISSION_LABEL[permission]}”`;
 
 /** An offer without anything as strict as what is wanted. */
 export interface Looser {
@@ -106,21 +125,29 @@ export const looserText = ({ agent, wanted }: Looser): string =>
 export const pickText = (permission: Permission): string =>
   `Use ${quoted(permission)}`;
 
-/** What the move to Edit does to the session's permission, with the agent it has. */
+/** What the move to Edit does to the session's permission, with the agent it has. `reasons` =
+ *  what the agent says about the one that is lost: it can be that nobody knows yet whether it
+ *  is on offer, so nothing is claimed beside them. */
 export const moveLossOf = (
   agent: Agent,
   from: Permission,
   to: Permission,
+  reasons: string[],
 ): string =>
-  `At Edit, ${AGENT_LABEL[agent]} doesn't offer ${quoted(from)}. This session goes on at the stricter ${quoted(to)}.`;
+  reasons.length > 0
+    ? `${reasons.join(" ")} At Edit, this session goes on at the stricter ${quoted(to)}.`
+    : `At Edit, ${AGENT_LABEL[agent]} doesn't offer ${quoted(from)}. This session goes on at the stricter ${quoted(to)}.`;
 
 /** The same for a change to another agent. */
 export const lossOf = (
   agent: Agent,
   from: Permission,
   to: Permission,
+  reasons: string[],
 ): string =>
-  `${AGENT_LABEL[agent]} doesn't offer ${quoted(from)}. With it, this session goes on at the stricter ${quoted(to)}.`;
+  reasons.length > 0
+    ? `${reasons.join(" ")} With ${AGENT_LABEL[agent]}, this session goes on at the stricter ${quoted(to)}.`
+    : `${AGENT_LABEL[agent]} doesn't offer ${quoted(from)}. With it, this session goes on at the stricter ${quoted(to)}.`;
 
 /** What another agent starts to edit at, where that isn't on the page yet. */
 export const runsAtText = (agent: Agent, permission: Permission): string =>
@@ -320,15 +347,17 @@ export type NoteFeature =
 
 /** The notes that no control and no permission on offer shows. An agent can write one
  *  under any name, and some say that commands run unasked, so none is left out.
- *  `showsTools` = the tools' control is on the page, with their note. */
+ *  `showsTools` = the tools' control is on the page, with their note. A look at the models
+ *  that still runs is no news: its answer is there within seconds. */
 export function otherNotes(
   capabilities: Capabilities | undefined,
   showsTools = false,
 ): string[] {
-  const { notes = [], permissions = [] } = capabilities ?? {};
+  const { notes = [], permissions = [], autoPending } = capabilities ?? {};
   const shown: readonly string[] = [
     ...CONTROL_FEATURES,
     ...permissions,
+    ...(autoPending ? ["auto"] : []),
     ...(showsTools ? ["mcp"] : []),
   ];
   return eachOnce(
@@ -337,6 +366,14 @@ export function otherNotes(
       .map(({ text }) => text),
   );
 }
+
+/** Without what the agent says about Research and Plan, which a start at Edit isn't. */
+export const aboutEditing = (capabilities: Capabilities): Capabilities => ({
+  ...capabilities,
+  notes: capabilities.notes.filter(
+    ({ feature }) => feature !== "research" && feature !== "plan",
+  ),
+});
 
 /** What changes no answer the user gives while the agent edits: what it reports, what it can't
  *  go back to, its other levels. The agent's own notes beside the box say it. */

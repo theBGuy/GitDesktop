@@ -15,6 +15,7 @@ import {
 } from "@phosphor-icons/react";
 import type {
   Access,
+  Agent,
   ApprovalEffect,
   Isolation,
   NewWorkspace,
@@ -30,6 +31,7 @@ import type {
   ToolStatus,
   Trigger,
   Turn,
+  WorkspaceMode,
 } from "@/features/agent/contract";
 import type { EndReason } from "@/features/agent/store/groups";
 
@@ -244,7 +246,8 @@ export function turnFooter(turn: FooterTurn): string {
 }
 
 /** The notes the user has to see, by code, and what a screen reader hears of each. KEEP IN
- *  SYNC with the codes in the engine's `turns.rs`, `events.rs` and `checkpoint.rs`. */
+ *  SYNC with the codes in the engine's `turns.rs`, `events.rs`, `checkpoint.rs` and
+ *  `codex/reviews.rs`. */
 const WARNINGS: ReadonlyMap<string, string> = new Map([
   ["unsavedNames", "Some files couldn't be saved."],
   ["guardedFiles", "This turn changed files that can start programs."],
@@ -253,6 +256,8 @@ const WARNINGS: ReadonlyMap<string, string> = new Map([
     "GitDesktop couldn't check the files that can start programs.",
   ],
   ["hookFailed", "The repository's post-checkout hook failed."],
+  ["reviewRefused", "Codex's reviewer refused a step."],
+  ["reviewUndecided", "Codex's reviewer didn't decide about a step."],
 ]);
 
 export const isWarning = (code: string): boolean => WARNINGS.has(code);
@@ -382,12 +387,70 @@ const WHERE_IT_EDITS: Record<NewWorkspace["mode"], string> = {
   none: "",
 };
 
-const HOW_IT_ASKS: Record<Exclude<Permission, "full">, string> = {
-  askAll: "It asks before every change.",
-  editFreely: "It changes files there freely and asks before it goes further.",
-  auto: "It decides for itself when to ask.",
-  unknown: "",
+const READS_UNASKED =
+  "Asks before each edit and command, except simple commands that only read.";
+
+/** What runs unasked differs by agent, so each line holds only for the ones it names.
+ *  `others` = the agents without one. */
+const HOW_IT_ASKS: Record<
+  Exclude<Permission, "full">,
+  Partial<Record<Agent, string>> & { others: string }
+> = {
+  askAll: {
+    claude: READS_UNASKED,
+    codex: READS_UNASKED,
+    others: "Asks before each edit and command.",
+  },
+  editFreely: {
+    claude:
+      "Edits files in its folder freely, and runs common file commands there, such as mkdir, mv and rm. Asks before other commands and anything beyond.",
+    codex:
+      "Edits files and runs commands freely inside its sandbox. Asks when one has to leave it.",
+    others:
+      "Edits files in its folder freely. Asks before commands and anything beyond.",
+  },
+  auto: {
+    claude:
+      "Edits files in its folder freely and checks riskier steps itself in your place. It can still ask, and your own Claude settings count too.",
+    codex:
+      "Like Accept edits, but Codex's own reviewer answers in your place. Your own Codex settings count too.",
+    others: "It decides for itself when to ask.",
+  },
+  unknown: { others: "" },
 };
+
+const CODEX_CANT_ASK =
+  "Edits files and runs commands freely inside its sandbox.";
+/** One turn at a time the engine keeps none of those files read-only, in a worktree either. */
+const CODEX_UNGUARDED =
+  "It also changes files that can start programs, such as Git hooks in .husky, without asking.";
+/** Codex's own sandbox keeps `.git`, `.codex` and `.agents` read-only here too (measured on
+ *  0.177.4). The engine adds the other such files only in a session's own worktree. */
+const CODEX_IN_CHECKOUT =
+  "In your current checkout, Codex also changes files that can start programs, such as Git hooks in .husky, without asking.";
+
+/** Codex at a level where it changes files without asking. */
+const codexEditsFreely = (agent: Agent, permission: Permission): boolean =>
+  agent === "codex" && (permission === "editFreely" || permission === "auto");
+
+/** What the agent changes without asking only because of where it works; empty = nothing. */
+export const checkoutLines = (
+  agent: Agent,
+  permission: Permission,
+  workspace: WorkspaceMode,
+): string[] =>
+  workspace === "checkout" && codexEditsFreely(agent, permission)
+    ? [CODEX_IN_CHECKOUT]
+    : [];
+
+/** What to know before the current checkout is picked; null when there is nothing. */
+export const checkoutWarning = (
+  agent: Agent,
+  permission: Permission,
+): string | null =>
+  codexEditsFreely(agent, permission)
+    ? "Codex can change files that start programs there, such as Git hooks in .husky, without asking."
+    : null;
 
 /** Nothing about a branch or the user's files stands beside it: it isn't held to them. In a
  *  container it is held to what `agent_sandbox.rs` mounts. */
@@ -404,16 +467,49 @@ const READ_ONLY: Record<Exclude<Access, "edit">, string> = {
   unknown: "",
 };
 
-/** One sentence or two on what the picks above it mean. */
+/** What decides, beside the permission, what runs without asking. */
+export interface PermissionPlace {
+  isolation: Isolation;
+  agent: Agent;
+  workspace: WorkspaceMode;
+  /** Whether the agent can ask here at all. */
+  approvals: boolean;
+}
+
+/** What really runs without asking at this permission. */
+export function permissionHelp(
+  permission: Permission,
+  { isolation, agent, workspace, approvals }: PermissionPlace,
+): string {
+  if (permission === "full") return FULL_HELP[isolation];
+  const lines = HOW_IT_ASKS[permission];
+  const cantAsk =
+    agent === "codex" && permission === "editFreely" && !approvals;
+  const placed = checkoutLines(agent, permission, workspace);
+  return [
+    cantAsk ? CODEX_CANT_ASK : (lines[agent] ?? lines.others),
+    ...(cantAsk && placed.length === 0 ? [CODEX_UNGUARDED] : placed),
+  ].join(" ");
+}
+
+/** A few sentences on what the picks above it mean. */
 export function choicesHelp(
   access: Access,
   workspace: NewWorkspace["mode"],
   permission: Permission,
   isolation: Isolation = "host",
+  agent: Agent = "unknown",
+  approvals = true,
 ): string {
   if (access !== "edit") return READ_ONLY[access];
-  if (permission === "full") return FULL_HELP[isolation];
-  return [WHERE_IT_EDITS[workspace], HOW_IT_ASKS[permission]]
-    .filter(Boolean)
-    .join(" ");
+  const how = permissionHelp(permission, {
+    isolation,
+    agent,
+    workspace,
+    approvals,
+  });
+  // Nothing about a branch stands beside a permission that isn't held to it.
+  return permission === "full"
+    ? how
+    : [WHERE_IT_EDITS[workspace], how].filter(Boolean).join(" ");
 }

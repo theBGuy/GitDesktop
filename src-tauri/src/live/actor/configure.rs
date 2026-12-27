@@ -125,7 +125,11 @@ impl<H: Host> Actor<H> {
         self.show_next_abilities();
         let later = |field: &String| NEXT_TURN.contains(&field.as_str());
         let (next_turn, now) = fields.into_iter().partition(later);
-        let mut told = ConfigureResult { now, next_turn };
+        let mut told = ConfigureResult {
+            now,
+            next_turn,
+            unsure: false,
+        };
         // A turn that is being prepared keeps what it was started with. One that runs keeps it
         // when its agent is picked again: the page sends a model and an effort along then, which
         // nobody pressed.
@@ -146,6 +150,7 @@ impl<H: Host> Actor<H> {
             Vec::new()
         };
         if live.is_empty() {
+            told.unsure = self.is_unsure();
             let _ = answer.send(Ok(told));
             return;
         }
@@ -188,10 +193,15 @@ impl<H: Host> Actor<H> {
         self.record(SessionEvent::SessionPatched { patch })
     }
 
-    /// The connection's settings with `change`, and nothing else of the record: that can hold
-    /// what the user set for the next turn, for another agent even. `None` = it can't be told.
+    /// The connection's last known settings with `change`, and nothing else of the record: that
+    /// can hold what the user set for the next turn, for another agent even. `None` = there is
+    /// no connection, or they could undo a stricter permission.
     pub(super) fn live_settings(&self, change: &SessionPatch) -> Option<TurnSettings> {
-        let mut settings = self.applied.clone()?;
+        let applied = self.applied.as_ref()?;
+        if applied.hold == (Hold::Unsure { permission: true }) && change.permission.is_none() {
+            return None;
+        }
+        let mut settings = applied.settings.clone();
         if let Some(model) = &change.model {
             settings.model.clone_from(model);
         }
@@ -256,6 +266,7 @@ pub(in crate::live) fn configured_at_rest(
     let told = ConfigureResult {
         now: field_names(&input),
         next_turn: Vec::new(),
+        unsure: false,
     };
     Ok((patch_of(input, session)?, told))
 }

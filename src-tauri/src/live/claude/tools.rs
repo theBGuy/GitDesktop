@@ -376,7 +376,8 @@ impl TaskBoard {
 /// The session's side of an approval.
 pub struct Setting<'a> {
     pub cwd: &'a str,
-    pub accepts_edits: bool,
+    /// Some of its permissions run edits in an added folder without a question.
+    pub can_edit: bool,
     /// Where the paths of `paths_to_place` lead. `None` = nobody looked, as in a container.
     pub places: Option<&'a Places>,
     pub at: i64,
@@ -734,8 +735,8 @@ fn session_rules(
                     )
                 };
                 let named: Vec<&str> = named.filter(is_new).collect();
-                // An added folder is one more the session works in, not only one it reads.
-                let what = if setting.accepts_edits || action == ApprovalAction::Command {
+                // The grant outlives the current permission, so the words don't go by that.
+                let what = if setting.can_edit {
                     "working in"
                 } else {
                     "reading"

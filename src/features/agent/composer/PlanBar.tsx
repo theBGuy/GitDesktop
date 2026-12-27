@@ -20,6 +20,7 @@ import {
   newestCommitOf,
   PERMISSION_LABEL,
 } from "@/features/agent/words/copy";
+import { checkoutWarning } from "@/features/agent/words/timeline";
 import { clipTitleFromText } from "@/lib/clip-title";
 import { useSettings } from "@/lib/settings/queries";
 import { useAgentCheck } from "./AgentCheck";
@@ -29,38 +30,43 @@ import { useCanContain } from "./isolation";
 import { detailOf } from "./Permission";
 import { say } from "./pending";
 import { AGENTS } from "./start-choices";
+import { lastUsed } from "./state";
 import type { Level } from "./use-level";
 import type { MoveTo } from "./use-send";
 
 const BRANCHES_HOLD = "Your branches are still loading.";
 
-/** One place to edit in, with the reason under its name while it is held. */
+/** One place to edit in. Under its name stands the reason while it is held, else what to know
+ *  before it is picked. */
 function PlaceItem({
   name,
   hold = null,
+  warning = null,
   onPick,
 }: {
   name: string;
   hold?: string | null;
+  warning?: string | null;
   onPick: () => void;
 }) {
-  const whyId = useId();
+  const lineId = useId();
+  const line = hold ?? warning;
   return (
     <DropdownMenuItem
       aria-label={name}
-      aria-describedby={hold ? whyId : undefined}
+      aria-describedby={line ? lineId : undefined}
       disabled={hold !== null}
       className={MENU_HELD_ROW_CLASS}
       onClick={onPick}
     >
       <span className="flex min-w-0 flex-col gap-0.5">
         {name}
-        {hold ? (
+        {line ? (
           <span
-            id={whyId}
+            id={lineId}
             className="text-[11px] leading-4 text-pretty opacity-80"
           >
-            {hold}
+            {line}
           </span>
         ) : null}
       </span>
@@ -79,6 +85,7 @@ export function PlanBar({
   hold,
   otherHold,
   placeHold,
+  loss,
   note,
   sends,
   onStart,
@@ -100,7 +107,9 @@ export function PlanBar({
   otherHold: string | null;
   /** Why it can't edit in that place yet. */
   placeHold: (workspace: NewWorkspace) => string | null;
-  /** What changes for the session when it edits. */
+  /** The stricter permission it edits at, and why. */
+  loss: string | null;
+  /** What has to be picked before it can edit. */
   note: ReactNode;
   /** The box holds a message, which goes out with it. */
   sends: boolean;
@@ -131,6 +140,16 @@ export function PlanBar({
   })();
   const [showsPlaces, setShowsPlaces] = useState(false);
   const canContain = useCanContain(agent, onHost && showsPlaces) && onHost;
+  /** What the bar says about the permission, and what another agent's line is held against. */
+  const line =
+    move === null
+      ? undefined
+      : detailOf(move.permission, {
+          isolation,
+          agent,
+          workspace: own.mode,
+          approvals: move.approvals,
+        });
   const draftAt = () => useAgentStore.getState().drafts[id];
   const other = useAgentCheck({
     record,
@@ -139,7 +158,12 @@ export function PlanBar({
         ? `Start editing with ${name} and send`
         : `Start editing with ${name}`,
     unchanged: "nothing was sent",
-    shown: move?.permission ?? null,
+    shown: move && { permission: move.permission, line },
+    // Once the session has moved, it gets the model this agent last had here.
+    modelFor: (one) => {
+      const session = useAgentStore.getState().open[id];
+      return (session && lastUsed(session, one)?.model) ?? "";
+    },
     refusal: (capabilities, one) =>
       attachedHold(draftAt()?.attachments ?? [], capabilities, one),
     // What was typed since isn't what the press was about.
@@ -196,10 +220,16 @@ export function PlanBar({
           )}
           {move ? (
             <p className="mt-1 text-[11px] text-pretty">
-              Permission: {PERMISSION_LABEL[move.permission].long}.{" "}
-              {detailOf(move.permission, isolation)}
+              Permission: {PERMISSION_LABEL[move.permission]}. {line}
             </p>
           ) : null}
+          {/* There from the start, so that a screen reader says what comes into it. */}
+          <div
+            role="status"
+            className="mt-1 text-[11px] text-pretty empty:mt-0"
+          >
+            {loss}
+          </div>
           {note ? (
             <div className="mt-1 text-[11px] text-pretty">{note}</div>
           ) : null}
@@ -271,6 +301,7 @@ export function PlanBar({
                 <PlaceItem
                   name="In my current checkout"
                   hold={placeHold({ mode: "checkout" })}
+                  warning={move && checkoutWarning(agent, move.permission)}
                   onPick={() => go({ mode: "checkout" })}
                 />
                 {canContain ? (

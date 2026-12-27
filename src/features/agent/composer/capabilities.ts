@@ -1,7 +1,16 @@
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { type Query, useQueries, useQuery } from "@tanstack/react-query";
 import { agentCapabilities } from "@/features/agent/api";
-import type { Access, Agent, Isolation } from "@/features/agent/contract";
+import type {
+  Access,
+  Agent,
+  Capabilities,
+  Isolation,
+} from "@/features/agent/contract";
 import type { Arm } from "@/features/agent/store";
+
+type Answer = Query<Capabilities, Error, Capabilities, readonly unknown[]>;
+/** The agent is still being asked for its models, so the answer isn't the last one. */
+const isPending = ({ state }: Answer) => state.data?.autoPending === true;
 
 export function capabilitiesOptions(
   agent: Agent,
@@ -14,7 +23,8 @@ export function capabilitiesOptions(
     // A probe of a program on this machine, which also works offline. An updated CLI can
     // answer differently.
     networkMode: "always" as const,
-    staleTime: 60_000,
+    staleTime: (query: Answer) => (isPending(query) ? 0 : 60_000),
+    refetchInterval: (query: Answer) => (isPending(query) ? 1000 : false),
   };
 }
 

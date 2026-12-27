@@ -2,7 +2,7 @@ import { PlusIcon, XIcon } from "@phosphor-icons/react";
 import { type KeyboardEvent, useRef, useState } from "react";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { Button } from "@/components/ui/button";
-import type { Agent } from "@/features/agent/contract";
+import type { Agent, Permission } from "@/features/agent/contract";
 import {
   AgentPicker,
   ModelPicker,
@@ -20,8 +20,14 @@ import { hasChordModifier } from "@/lib/hotkeys/binding";
 import { listKeyboardNav } from "@/lib/list-keyboard-nav";
 import { EffortPick } from "./AgentModel";
 import { AgentNote } from "./AgentNote";
-import { LooserLine } from "./Permission";
-import { AGENTS, eachOnce, otherNotes, startNotes } from "./start-choices";
+import { detailOf, LooserLine } from "./Permission";
+import {
+  AGENTS,
+  eachOnce,
+  notesFor,
+  otherNotes,
+  startNotes,
+} from "./start-choices";
 import { armHold, type Start } from "./use-start";
 
 /** Another agent than the ones there, while there is one: the same one twice mostly
@@ -71,15 +77,18 @@ function useEstimate(repoPath: string, agents: Agent[]): string | null {
 export function CompareArms({
   repoPath,
   start,
+  wanted,
   showsTools,
 }: {
   repoPath: string;
   start: Start;
+  /** The permission that is picked, which the main choice's can stand in for. */
+  wanted: Permission;
   /** The main choice's tools have a control below, with the note about them. */
   showsTools: boolean;
 }) {
   const { choices, pick, count, pickedArms } = start;
-  const { agent, model, effort, permission, isolation } = choices;
+  const { agent, model, effort, permission, isolation, workspace } = choices;
   const others = choices.compareWith ?? [];
   const arms = [{ agent, model, effort, permission }, ...others];
   const estimate = useEstimate(
@@ -130,14 +139,43 @@ export function CompareArms({
           // The main choice has the note of its level, and its question, under the form.
           const own = index > 0 ? start.arms[index - 1] : undefined;
           const looser = own?.looser;
-          const notes = eachOnce([
-            ...(own && !looser && arm.permission
-              ? startNotes(own.capabilities, arm.permission)
-              : []),
-            ...(own
-              ? otherNotes(own.capabilities)
-              : otherNotes(start.capabilities, showsTools)),
-          ]);
+          // The line under the form is about the main choice's agent and level. While that one
+          // has a question there is none, and an arm of the same agent then has either the same
+          // question or another level.
+          const isSaidBelow =
+            arm.agent === agent && arm.permission === permission;
+          const detail =
+            own && !looser && arm.permission && !isSaidBelow
+              ? detailOf(arm.permission, {
+                  isolation,
+                  agent: arm.agent,
+                  workspace: workspace.mode,
+                  approvals: own.capabilities?.approvals ?? true,
+                })
+              : undefined;
+          const saidInForm = start.looser
+            ? []
+            : notesFor(start.capabilities, wanted);
+          /** The one this arm's stands in for, where it isn't its own. */
+          const asked = pickedArms[index - 1]?.permission ?? permission;
+          const lossNotes =
+            own &&
+            !looser &&
+            arm.permission &&
+            asked &&
+            asked !== arm.permission
+              ? notesFor(own.capabilities, asked)
+              : [];
+          const notes = own
+            ? eachOnce([
+                ...(!looser && arm.permission
+                  ? startNotes(own.capabilities, arm.permission)
+                  : []),
+                ...otherNotes(own.capabilities),
+              ]).filter((one) => !lossNotes.includes(one))
+            : otherNotes(start.capabilities, showsTools).filter(
+                (one) => !saidInForm.includes(one),
+              );
           return (
             <li
               key={index}
@@ -177,7 +215,7 @@ export function CompareArms({
               />
               {arm.permission && !looser && arm.permission !== permission ? (
                 <span className="text-[11px] text-muted-foreground">
-                  {PERMISSION_LABEL[arm.permission].long}
+                  {PERMISSION_LABEL[arm.permission]}
                 </span>
               ) : null}
               <DisabledReasonButton
@@ -197,6 +235,29 @@ export function CompareArms({
                     looser={looser}
                     onPick={(next) => change(index, { permission: next })}
                   />
+                </div>
+              ) : null}
+              {detail ? (
+                <p className="basis-full pl-8 text-[11px] text-pretty text-muted-foreground">
+                  {detail}
+                </p>
+              ) : null}
+              {/* There from the start, so that a screen reader says what comes into it. Empty
+                  it takes the gap beside it back, and wraps to no line of its own. */}
+              {index > 0 ? (
+                <div
+                  role="status"
+                  aria-atomic={false}
+                  className="flex basis-full flex-col gap-1.5 pl-8 empty:-ms-1.5 empty:basis-0 empty:pl-0"
+                >
+                  {lossNotes.map((note) => (
+                    <AgentNote
+                      key={note}
+                      agent={arm.agent}
+                      text={note}
+                      className="text-muted-foreground"
+                    />
+                  ))}
                 </div>
               ) : null}
               {notes.map((note) => (

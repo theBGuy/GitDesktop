@@ -41,6 +41,7 @@ import {
 } from "@/features/agent/words/goal";
 import { cutOffText } from "@/features/agent/words/status";
 import {
+  checkoutLines,
   END_HOLD_REASON,
   PAUSED_REASON,
   QUEUE_STOPPING,
@@ -60,6 +61,7 @@ import { Meaning } from "./Meaning";
 import { MessageBox } from "./MessageBox";
 import { ContextMeter } from "./Meter";
 import { type ReferenceKind, useComposerMentions } from "./mention-source";
+import { noteNextTurn, useNextTurn } from "./next-turn";
 import { usePlaceHold } from "./no-commit";
 import { LooserLine, PermissionPick } from "./Permission";
 import { PlanBar } from "./PlanBar";
@@ -123,35 +125,18 @@ const NEEDS_WORDS = {
     "An answer needs words. What you attached stays here for your next message.",
 } as const;
 
-const turnOf = (session: ComposerSession | undefined) => session?.turns.at(-1);
-
-/** Sends a change of the session's settings, and keeps which ones wait for the next
- *  turn until that turn starts. */
+/** Sends a change of the session's settings, and keeps which ones wait until a
+ *  turn that has them starts. */
 function useConfigure(sessionId: string, session: ComposerSession | undefined) {
-  const [waiting, setWaiting] = useState<{
-    fields: string[];
-    turn: string | undefined;
-  }>({ fields: [], turn: undefined });
-  const running: Record<string, unknown> = { ...turnOf(session) };
-  const turn = turnOf(session)?.id;
-  const waits = waiting.turn === turn ? waiting.fields : [];
+  const waits = useNextTurn(sessionId, session);
   return {
     waits: (...fields: (keyof ConfigurePatch)[]) =>
       fields.some((one) => waits.includes(one)),
     change: async (patch: ConfigurePatch) => {
       const result = await configure(sessionId, patch);
-      if (!result) return;
-      const changed: Record<string, unknown> = { ...patch };
-      setWaiting((before) => ({
-        turn,
-        fields: [
-          ...(before.turn === turn ? before.fields : []).filter(
-            (one) => !(one in changed),
-          ),
-          // What the running turn has already waits for nothing.
-          ...result.nextTurn.filter((one) => changed[one] !== running[one]),
-        ],
-      }));
+      // A turn can have started while the answer was on its way.
+      const now = useAgentStore.getState().open[sessionId] ?? session;
+      if (result && now) noteNextTurn(sessionId, now, patch, result);
     },
   };
 }
@@ -225,6 +210,7 @@ export function SessionComposer({
     record,
     verb: (name) => `Switch to ${name}`,
     unchanged: "the agent wasn't changed",
+    modelFor: (next) => (session && lastUsed(session, next)?.model) ?? "",
     refusal: (capabilities, next) =>
       queuedHold(session?.queue ?? [], capabilities, next),
     onGo: (next, permission) => {
@@ -743,15 +729,14 @@ export function SessionComposer({
           hold={moveHere}
           otherHold={moveHold}
           placeHold={placeHold}
+          loss={at.looser ? null : at.loss}
           note={
             at.looser ? (
               <LooserLine
                 looser={at.looser}
                 onPick={(next) => pick({ permission: next })}
               />
-            ) : (
-              at.loss
-            )
+            ) : null
           }
           sends={view.orphaned ? hasContent({ ...draft, text: "" }) : !isEmpty}
           onStart={(to) =>
@@ -892,11 +877,13 @@ export function SessionComposer({
               <PermissionPick
                 agent={record.agent}
                 isolation={record.isolation}
+                workspace={(wantsFolder ? at : record).workspace.mode}
                 edits={level === "edit"}
                 value={at.permission}
                 capabilities={at.capabilities}
                 compact
                 held={movingHold ?? at.asking ?? at.failed?.text}
+                picksAgain={wantsFolder}
                 onPick={(next) =>
                   wantsFolder
                     ? pick({ permission: next })
@@ -939,10 +926,23 @@ export function SessionComposer({
         />
       ) : null}
       {session ? <Notes texts={missingHere(view.name, session)} /> : null}
+      {/* There from the start, so that a screen reader says what comes into it. Empty it only
+          takes the gap above it back. */}
+      <div role="status" className="empty:-mt-2">
+        {wantsFolder && at.loss && !isLocked ? (
+          <Notes texts={[at.loss]} />
+        ) : null}
+      </div>
       {record && level === "edit" && !isLocked ? (
         <Notes
           texts={[
-            ...(wantsFolder && at.loss ? [at.loss] : []),
+            ...((wantsFolder || isSwitched) && at.permission
+              ? checkoutLines(
+                  record.agent,
+                  at.permission,
+                  (wantsFolder ? workspace : record.workspace).mode,
+                )
+              : []),
             ...(at.permission ? notesFor(at.capabilities, at.permission) : []),
           ]}
         />

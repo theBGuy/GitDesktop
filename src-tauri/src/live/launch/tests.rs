@@ -4,7 +4,9 @@ use std::sync::Arc;
 use serde_json::json;
 
 use super::*;
+use crate::live::claude::tests::look_launch;
 use crate::live::contract::{Interrupt, Permission};
+use crate::proc_tree::test_support::HANG_GUARD;
 
 const ACCESS: [Access; 3] = [Access::Research, Access::Plan, Access::Edit];
 const ID: &str = "0123456789abcdef0123456789abcdef";
@@ -630,8 +632,32 @@ fn codex_leaves_the_store_folder_out_only_when_its_shell_comes_from_there() {
     );
     let quoted = format!("\"C:\\a;b\";\"{STORE}\";{real}");
     assert_eq!(short(&quoted, &both), Some(format!("\"C:\\a;b\";{real}")));
-    let lookalike = r"C:\Tools\WindowsApps";
-    assert_eq!(short(lookalike, &[lookalike]), None);
+    for below in [
+        r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\Microsoft.PowerShell_8wekyb3d8bbwe",
+        r"C:\program files\windowsapps\Microsoft.PowerShell_7.7.0.0_x64__8wekyb3d8bbwe\",
+        r"C:\Program Files\\WindowsApps\PowerShell",
+        r"C:\Program Files/.\WindowsApps\PowerShell",
+        r"C:\Program Files\PowerShell\..\WindowsApps\PowerShell",
+        r"C:\Program Files\PowerShell/7\..\.\..//WindowsApps",
+        r"C:\Program Files\WindowsApps\PowerShell\..",
+        r"C:\..\Program Files\WindowsApps",
+    ] {
+        let from_store = path(&[below, STORE, real]);
+        let holds = [below, STORE, real];
+        assert_eq!(short(&from_store, &holds), Some(real.into()), "{below}");
+    }
+    for lookalike in [
+        r"C:\Tools\WindowsApps",
+        r"C:\Tools\WindowsApps\PowerShell",
+        r"C:\Program Files\WindowsApps-old\PowerShell",
+        r"C:\Program Files\My WindowsApps",
+        r"C:\Program Files\WindowsApps\..\PowerShell\7",
+        r"C:\Program Files\WindowsApps\PowerShell\..\..\7",
+        r"C:\Program Files\..\WindowsApps",
+        r"C:\Program Files\WindowsApps\..",
+    ] {
+        assert_eq!(short(lookalike, &[lookalike]), None, "{lookalike}");
+    }
 }
 
 #[test]
@@ -874,9 +900,9 @@ fn preview_and_the_one_shot_connection_say_the_same() {
     for (agent, _, old) in LIVE {
         let access = Access::Edit;
         let driver = driver_for(agent, Isolation::Host, access, false).unwrap();
-        let module = module_preview(driver, agent, Some(old), access).unwrap();
+        let module = module_preview(driver, agent, Some(old), access, Asker::Page).unwrap();
         assert!(!module.live, "{agent:?}");
-        let preview = abilities(driver, agent, false, access, Some(old));
+        let preview = abilities(driver, agent, false, access, Some(old), Asker::Page);
         let opened = one_shot_abilities_from(agent, false, access, Some(old));
         assert_eq!(preview, opened, "{agent:?}");
         let live = &preview.notes[0];
@@ -898,7 +924,7 @@ fn a_cli_new_enough_that_didnt_start_live_says_so() {
         }
         let driver = driver_for(agent, Isolation::Host, Access::Edit, false).unwrap();
         assert!(
-            abilities(driver, agent, false, Access::Edit, Some(new)).live,
+            abilities(driver, agent, false, Access::Edit, Some(new), Asker::Page).live,
             "{agent:?}"
         );
         let inside = one_shot_abilities_from(agent, true, Access::Edit, Some(new));
@@ -911,6 +937,7 @@ fn a_cli_new_enough_that_didnt_start_live_says_so() {
         true,
         Access::Plan,
         None,
+        Asker::Page,
     );
     assert_eq!(inside, preview);
 }
@@ -927,29 +954,309 @@ async fn known_answers_only_from_what_was_read() {
     assert_eq!(inside.interrupt, Interrupt::Kill);
     assert!(known(Agent::Copilot, Isolation::Host, Access::Plan).is_none());
     assert!(known(Agent::Antigravity, Isolation::Container, Access::Plan).is_none());
-    let ask = || async { Ok(LIVE[0].1.to_string()) };
+    let version = "2.8.1 (Claude Code)";
+    let ask = || async { Ok(version.to_string()) };
     versions
         .read(AgentKind::Claude, &program, Instant::now, ask)
         .await
         .unwrap();
-    assert!(
-        known(Agent::Claude, Isolation::Host, Access::Edit)
-            .unwrap()
-            .live
-    );
+    for reads in [Access::Research, Access::Plan] {
+        assert!(known(Agent::Claude, Isolation::Host, reads).unwrap().live);
+    }
+    let editing = || known(Agent::Claude, Isolation::Host, Access::Edit);
+    assert!(editing().is_none(), "nobody asked about its models");
+    claude::auto_unread(version);
+    let can = editing().expect("a failure is remembered");
+    assert!(can.live && can.permissions.contains(&Permission::Auto));
+}
+
+/// The page offers what is known, and the engine refuses only what is known: its gates run for
+/// sessions already at Auto.
+#[tokio::test]
+async fn auto_is_offered_as_the_look_at_claudes_models_allows() {
+    let folder = Folder::new("look");
+    let told = |version: &str| {
+        [Asker::Page, Asker::Engine].map(|asker| {
+            let (driver, access) = (DriverKind::Claude, Access::Edit);
+            let can = abilities(driver, Agent::Claude, false, access, Some(version), asker);
+            let note = can.notes.into_iter().find(|note| note.feature == "auto");
+            let offers = can.permissions.contains(&Permission::Auto);
+            (
+                offers,
+                can.auto_models,
+                can.auto_pending,
+                note.map(|n| n.text),
+            )
+        })
+    };
+    let look = |kind: &str, root: PathBuf, version: &'static str, wait| {
+        let launch = look_launch(kind, &folder.0);
+        ask_about_auto(launch, Some(root), version, wait)
+    };
+    let hasnt = Some("GitDesktop doesn't know yet whether Claude can run at Auto here.");
+    let passes = (true, None, false, hasnt.map(String::from));
+    let page = |pending: bool, words: &str| (false, None, pending, Some(words.to_string()));
+
+    let root = folder.0.join("claude-ask");
+    look("slow", root.clone(), "2.8.2", Duration::ZERO).await;
+    let still = "GitDesktop is still checking whether Claude can run at Auto here.";
+    assert_eq!(told("2.8.2"), [page(true, still), passes.clone()]);
+    let second = folder.0.join("second");
+    look("slow", second.clone(), "2.8.2", Duration::ZERO).await;
+    assert!(!second.exists(), "it only waits for the look that runs");
+    std::fs::write(folder.0.join("go"), "").unwrap();
+    look("slow", root.clone(), "2.8.2", HANG_GUARD).await;
+    let answered = (true, Some(vec!["default".to_string()]), false, None);
+    assert_eq!(told("2.8.2"), [answered.clone(), answered]);
+    let gone = async {
+        while std::fs::read_dir(&root).unwrap().next().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let gone = tokio::time::timeout(HANG_GUARD, gone).await;
+    gone.expect("the folder goes with the process");
+
+    look("flag", root, "2.8.3", HANG_GUARD).await;
+    // A folder that can't be made is a failed look.
+    look("cli", folder.0.join("go"), "2.8.4", HANG_GUARD).await;
+    let couldnt = "GitDesktop couldn't check whether Claude can run at Auto here.";
+    for failed in ["2.8.3", "2.8.4"] {
+        assert_eq!(
+            told(failed),
+            [page(false, couldnt), passes.clone()],
+            "{failed}"
+        );
+    }
+}
+
+/// A look that starts clears up what killed ones left, and no other window's.
+#[tokio::test]
+async fn a_new_look_takes_old_empty_folders_away() {
+    let folder = Folder::new("sweep");
+    let root = folder.0.join("claude-ask");
+    let old = SystemTime::now() - Duration::from_secs(660);
+    let make = |name: &str, holds: bool, is_old: bool| {
+        let made = root.join(name);
+        std::fs::create_dir_all(&made).unwrap();
+        if holds {
+            std::fs::write(made.join("kept"), "").unwrap();
+        }
+        if is_old {
+            backdate(&made, old);
+        }
+        made
+    };
+    let left = make("ask-left", false, true);
+    let kept = [
+        make("ask-new", false, false),
+        make("ask-full", true, true),
+        make("other", false, true),
+    ];
+    let launch = look_launch("cli", &folder.0);
+    ask_about_auto(launch, Some(root), "2.8.6", HANG_GUARD).await;
+    assert!(!left.exists());
+    for one in kept {
+        assert!(one.exists(), "{}", one.display());
+    }
+}
+
+fn backdate(folder: &Path, to: SystemTime) {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS, which opening a directory
+        // needs.
+        options.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    #[cfg(unix)]
+    options.read(true);
+    options.open(folder).unwrap().set_modified(to).unwrap();
+}
+
+#[test]
+fn only_a_claude_that_edits_on_the_host_is_asked_about_its_models() {
+    for (agent, isolation, access, version, asks) in [
+        (Agent::Claude, Isolation::Host, Access::Edit, "2.8.5", true),
+        (
+            Agent::Claude,
+            Isolation::Host,
+            Access::Research,
+            "2.8.5",
+            false,
+        ),
+        (Agent::Claude, Isolation::Host, Access::Plan, "2.8.5", false),
+        (
+            Agent::Claude,
+            Isolation::Container,
+            Access::Edit,
+            "2.8.5",
+            false,
+        ),
+        (
+            Agent::Claude,
+            Isolation::Host,
+            Access::Edit,
+            "2.1.295",
+            false,
+        ),
+        (Agent::Codex, Isolation::Host, Access::Edit, "2.8.5", false),
+    ] {
+        let driver = driver_for(agent, isolation, access, false).unwrap();
+        let case = format!("{agent:?} {isolation:?} {access:?} {version}");
+        assert_eq!(needs_look(driver, version, access), asks, "{case}");
+    }
+    claude::auto_unread("2.8.5");
+    let driver = DriverKind::Claude;
+    assert!(!needs_look(driver, "2.8.5", Access::Edit), "it is known");
+}
+
+/// Every function of that name, labeled by its line. Exactly one of them is free, so a rename
+/// leaves no row that checks only a method, or nothing.
+fn fns_named(file: &str, source: &str, name: &str) -> Vec<crate::source_scan::Scan> {
+    let indexed = crate::source_scan::index(file, source);
+    let items = indexed.fns().iter().filter(|item| item.name == name);
+    let items: Vec<_> = items.collect();
+    let free = items.iter().filter(|item| item.top_level).count();
+    assert_eq!(free, 1, "{file}: free functions named {name}");
+    let lexed = indexed.lexed();
+    let scan = |item: &&crate::source_scan::FnItem| {
+        let line = lexed.line_starts().partition_point(|at| *at <= item.fn_at);
+        crate::source_scan::Scan::of_item(&format!("{file}:{line}: {name}"), &indexed, item)
+    };
+    items.iter().map(scan).collect()
+}
+
+/// The one function of that name.
+fn fn_named(file: &str, source: &str, name: &str) -> crate::source_scan::Scan {
+    let mut scans = fns_named(file, source, name);
+    assert_eq!(scans.len(), 1, "{file}: functions named {name}");
+    scans.remove(0)
 }
 
 /// What answers at once starts no process: nothing in it asks.
 #[test]
 fn only_preview_starts_a_version_check() {
-    let source = include_str!("../launch.rs");
-    let asks = |name: &str| {
-        let scan = crate::source_scan::Scan::of_fn("launch.rs", source, name);
-        scan.calls("ask_version").len() + scan.methods("read").len()
+    use crate::source_scan::{
+        appended, first_failing, flips, open_text, respell_first_callee, Scan,
     };
-    assert_eq!(asks("preview"), 2, "it does");
+    const VERSION: &str = "its version checks";
+    const READ: &str = "its reads of a version that may start one";
+    const MODELS: &str = "its looks at the models";
+    let asks = |scan: &Scan, times: usize| {
+        first_failing(&[
+            (scan.calls("ask_version").len() == times, VERSION),
+            (scan.methods("read").len() == times, READ),
+            (scan.calls("ask_about_auto").len() == times, MODELS),
+        ])
+    };
+    let one_more = [
+        ("ask_version(kind, &program)", VERSION),
+        ("VERSIONS.read(kind, &program, now, ask)", READ),
+        ("ask_about_auto(launch, None, version, LOOK_WAIT)", MODELS),
+    ];
+    let source = include_str!("../launch.rs");
+    let holds_at = |scan: &Scan, times: usize| {
+        let check = |scan: &Scan| asks(scan, times);
+        assert_eq!(check(scan), Ok(()), "{}", scan.label());
+        let open = open_text(scan);
+        for (call, clause) in one_more {
+            let mutant = appended(scan.label(), &open, call);
+            flips(&check, scan, &mutant, call, clause);
+        }
+    };
     for name in ["known", "known_from", "one_shot_abilities", "abilities"] {
-        assert_eq!(asks(name), 0, "{name}");
+        for scan in fns_named("launch.rs", source, name) {
+            holds_at(&scan, 0);
+        }
+    }
+
+    let scan = fn_named("launch.rs", source, "preview_for");
+    holds_at(&scan, 1);
+    let check = |scan: &Scan| asks(scan, 1);
+    let open = open_text(&scan);
+    let without = |name: &str| respell_first_callee(scan.label(), &open, name, "other");
+    for (mutant, what, clause) in [
+        (without("ask_version"), "no version check", VERSION),
+        (open.replacen(".read(", ".known(", 1), "no read", READ),
+        (without("ask_about_auto"), "no look at the models", MODELS),
+    ] {
+        flips(&check, &scan, &mutant, what, clause);
+    }
+}
+
+/// The engine's answer offers Auto before anybody knows, which the page must not.
+#[test]
+fn the_pages_command_asks_as_the_page() {
+    use crate::source_scan::{
+        appended, first_failing, flips, open_text, respell_first_callee, Scan,
+    };
+    const PAGE: &str = "one question as the page";
+    const ENGINE: &str = "none as the engine";
+    const ONCE: &str = "one question";
+    const ASKER: &str = "who asks";
+    let command = "agent_sessions_capabilities";
+    let check = |scan: &Scan| {
+        first_failing(&[
+            (scan.calls("preview_for_page").len() == 1, PAGE),
+            (scan.calls("preview").is_empty(), ENGINE),
+        ])
+    };
+    let scan = fn_named("commands.rs", include_str!("../commands.rs"), command);
+    assert_eq!(check(&scan), Ok(()));
+    let open = open_text(&scan);
+    for (mutant, what, clause) in [
+        (
+            respell_first_callee(command, &open, "preview_for_page", "preview"),
+            "the engine's in its place",
+            PAGE,
+        ),
+        (
+            appended(command, &open, "preview_for_page(agent, isolation, access)"),
+            "the page's twice",
+            PAGE,
+        ),
+        (
+            appended(
+                command,
+                &open,
+                "super::launch::preview(agent, isolation, access)",
+            ),
+            "the engine's beside it",
+            ENGINE,
+        ),
+    ] {
+        flips(&check, &scan, &mutant, what, clause);
+    }
+
+    let (page, engine) = ("Asker::Page", "Asker::Engine");
+    for (name, asker, other) in [
+        ("preview_for_page", page, engine),
+        ("preview", engine, page),
+    ] {
+        let check = |scan: &Scan| {
+            let calls = scan.calls("preview_for");
+            let first = calls.first().and_then(|call| call.arg(0));
+            first_failing(&[
+                (calls.len() == 1, ONCE),
+                (first.is_some_and(|first| first.is(asker)), ASKER),
+            ])
+        };
+        let scan = fn_named("launch.rs", include_str!("../launch.rs"), name);
+        assert_eq!(check(&scan), Ok(()), "{name}");
+        let open = open_text(&scan);
+        let again = format!("preview_for({asker}, agent, isolation, access)");
+        for (mutant, what, clause) in [
+            (appended(name, &open, &again), "a second question", ONCE),
+            (
+                respell_first_callee(name, &open, "preview_for", "known"),
+                "no question",
+                ONCE,
+            ),
+            (open.replacen(asker, other, 1), "the other asker", ASKER),
+        ] {
+            flips(&check, &scan, &mutant, what, clause);
+        }
     }
 }
 
@@ -973,6 +1280,11 @@ fn what_the_engine_awaits_can_be_spawned() {
         sendable(launch(app, record, of, with, false));
         sendable(forget_conversation(app, &of.id));
         sendable(preview(record.agent, record.isolation, with.access));
+        sendable(preview_for_page(
+            record.agent,
+            record.isolation,
+            with.access,
+        ));
     }
     let _ = check;
 }
@@ -1145,11 +1457,11 @@ fn a_version_is_read_past_a_wrappers_lines_or_not_at_all() {
             format!("Welcome!\n  {new}"),
         ] {
             let line = version_line(kind, &text).unwrap_or_else(|| panic!("{text:?}"));
-            let live = module_preview(driver(agent), agent, Some(&line), Access::Edit);
+            let live = module_preview(driver(agent), agent, Some(&line), Access::Edit, Asker::Page);
             assert!(live.unwrap().live, "{agent:?} {text:?} -> {line:?}");
         }
         let line = version_line(kind, old).unwrap();
-        let live = module_preview(driver(agent), agent, Some(&line), Access::Edit);
+        let live = module_preview(driver(agent), agent, Some(&line), Access::Edit, Asker::Page);
         assert!(!live.unwrap().live, "too old stays too old");
         for text in ["", "Welcome!", "version two", "1.2", "a 1.2.3\nb 4.5.6"] {
             assert_eq!(version_line(kind, text), None, "{agent:?} {text:?}");

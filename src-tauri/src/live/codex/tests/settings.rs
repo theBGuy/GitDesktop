@@ -39,7 +39,6 @@ fn every_access_and_permission_has_one_policy_or_is_refused() {
                 }
                 let expected = match (access, permission) {
                     (Access::Unknown, _) | (_, Permission::Unknown) => None,
-                    (Access::Edit, Permission::Auto) => None,
                     (Access::Research | Access::Plan, _) if with_server => {
                         Some((only_servers.clone(), read_only.clone()))
                     }
@@ -49,7 +48,7 @@ fn every_access_and_permission_has_one_policy_or_is_refused() {
                     (Access::Edit, Permission::AskAll) => {
                         Some((json!("untrusted"), workspace.clone()))
                     }
-                    (Access::Edit, Permission::EditFreely) => {
+                    (Access::Edit, Permission::EditFreely | Permission::Auto) => {
                         Some((json!("on-request"), workspace.clone()))
                     }
                     (Access::Edit, Permission::Full) => {
@@ -57,9 +56,18 @@ fn every_access_and_permission_has_one_policy_or_is_refused() {
                     }
                 };
                 let case = format!("{access:?} {permission:?} {with_server}");
+                let reviewer = match (access, permission) {
+                    (Access::Edit, Permission::Auto) => "auto_review",
+                    _ => "user",
+                };
                 match (policy(&settings), expected) {
                     (Ok(got), Some((approval, sandbox))) => {
-                        assert_eq!(got, Policy { approval, sandbox }, "{case}");
+                        let expected = Policy {
+                            approval,
+                            reviewer,
+                            sandbox,
+                        };
+                        assert_eq!(got, expected, "{case}");
                     }
                     (Err(AppError::AgentSession { code, .. }), None) => {
                         assert_eq!(code, AgentSessionRefusal::PermissionNotOffered, "{case}");
@@ -69,6 +77,186 @@ fn every_access_and_permission_has_one_policy_or_is_refused() {
             }
         }
     }
+}
+
+/// Who answers is what the level promises, so whatever Codex says of it is held against that.
+#[test]
+fn a_reviewer_nobody_asked_for_is_a_contradiction() {
+    let sent = |permission| policy(&turn_settings(Access::Edit, permission)).unwrap();
+    let (auto, asks, never) = (
+        sent(Permission::Auto),
+        [sent(Permission::AskAll), sent(Permission::EditFreely)],
+        sent(Permission::Full),
+    );
+    let none = Err(Contradiction::NoReviewer);
+    let answers = Err(Contradiction::ReviewerAnswers);
+    // At the open, silence is only good enough where the user is asked.
+    for (named, at_auto, asked) in [
+        (json!("auto_review"), Ok(()), answers),
+        (json!("user"), none, Ok(())),
+        (json!("guardian_subagent"), none, answers),
+        (json!("someone"), none, answers),
+        (json!({ "later": 1 }), none, answers),
+        (Value::Null, none, Ok(())),
+    ] {
+        let reply = json!({ "approvalsReviewer": named });
+        assert_eq!(auto.check_opened(&reply), at_auto, "{named}");
+        for asks in &asks {
+            assert_eq!(asks.check_opened(&reply), asked, "{named}");
+        }
+        assert_eq!(never.check_opened(&reply), Ok(()), "{named}");
+
+        let now =
+            |approval: &str| json!({ "approvalPolicy": approval, "approvalsReviewer": named });
+        let silent = named.is_null();
+        let later = if silent { Ok(()) } else { at_auto };
+        for is_ours in [true, false] {
+            let strict = now("untrusted");
+            assert_eq!(auto.check_settings(&strict, is_ours), later, "{named}");
+            for asks in &asks {
+                assert_eq!(asks.check_settings(&strict, is_ours), asked, "{named}");
+            }
+            // Nobody was to be asked.
+            let nobody = now("never");
+            assert_eq!(never.check_settings(&nobody, is_ours), Ok(()), "{named}");
+        }
+        for sent in asks.iter().chain([&auto]) {
+            assert_eq!(sent.check_settings(&now("never"), false), Ok(()), "{named}");
+        }
+        // Both are wrong, and the reviewer says more.
+        let ours = |sent: &Policy| sent.check_settings(&now("never"), true);
+        let or_policy = |reviewer: Result<(), _>| reviewer.and(Err(Contradiction::OtherPolicy));
+        assert_eq!(ours(&auto), or_policy(later), "{named}");
+        for asks in &asks {
+            assert_eq!(ours(asks), or_policy(asked), "{named}");
+        }
+        let both = json!({ "approvalsReviewer": named, "approvalPolicy": "never" });
+        assert_eq!(auto.check_opened(&both), or_policy(at_auto), "{named}");
+        assert_eq!(asks[0].check_opened(&both), or_policy(asked), "{named}");
+    }
+    assert_eq!(auto.check_opened(&json!({})), none);
+    for sent in asks.iter().chain([&auto, &never]) {
+        assert_eq!(sent.check_settings(&Value::Null, true), Ok(()));
+    }
+    assert_eq!(auto.check_review(), Ok(()));
+    assert_eq!(never.check_review(), Ok(()));
+    assert_eq!(asks[0].check_review(), answers);
+    assert_eq!(asks[1].check_review(), answers);
+}
+
+#[test]
+fn an_approval_policy_nobody_sent_is_a_contradiction() {
+    let other = Err(Contradiction::OtherPolicy);
+    let reads = Err(Contradiction::ReadsOnly);
+    let (strict, middle, loose) = ("untrusted", "on-request", "never");
+    let mut tools = turn_settings(Access::Plan, Permission::AskAll);
+    tools.mcp = vec![server("linear", "hush-hush")];
+    let edit = |permission| turn_settings(Access::Edit, permission);
+    // What was sent; what each check says to a report of the three, from the strictest on. A
+    // thread that opened stricter takes no turn either.
+    let reading = |access| turn_settings(access, Permission::AskAll);
+    for (settings, opened, later) in [
+        (
+            edit(Permission::AskAll),
+            [Ok(()), other, other],
+            [Ok(()), other, other],
+        ),
+        (
+            edit(Permission::EditFreely),
+            [other, Ok(()), other],
+            [Ok(()), Ok(()), other],
+        ),
+        (
+            edit(Permission::Auto),
+            [other, Ok(()), other],
+            [Ok(()), Ok(()), other],
+        ),
+        (edit(Permission::Full), [other, other, Ok(())], [Ok(()); 3]),
+        // These refuse what the first two would let Codex ask.
+        (
+            reading(Access::Plan),
+            [reads, reads, Ok(())],
+            [reads, reads, Ok(())],
+        ),
+        (
+            reading(Access::Research),
+            [reads, reads, Ok(())],
+            [reads, reads, Ok(())],
+        ),
+        // The same, sent as a granular policy.
+        (tools, [reads; 3], [reads, reads, Ok(())]),
+    ] {
+        let sent = policy(&settings).unwrap();
+        let says = |approval: &Value| json!({ "approvalPolicy": approval, "approvalsReviewer": sent.reviewer });
+        for (at, approval) in [strict, middle, loose].into_iter().enumerate() {
+            let says = says(&json!(approval));
+            let case = format!("{} {approval}", sent.approval);
+            assert_eq!(sent.check_opened(&says), opened[at], "{case}");
+            assert_eq!(sent.check_settings(&says, true), later[at], "{case}");
+            assert_eq!(sent.check_settings(&says, false), Ok(()), "{case}");
+        }
+        let differs = match settings.access {
+            Access::Edit => other,
+            _ => reads,
+        };
+        let is_granular = !sent.approval.is_string();
+        let no_flag = json!({ "granular": {} });
+        for silent in [Value::Null, no_flag.clone(), json!(1), json!({ "x": 1 })] {
+            let case = format!("{} {silent}", sent.approval);
+            let opened = match is_granular && silent == no_flag {
+                true => differs,
+                false => Ok(()),
+            };
+            assert_eq!(sent.check_opened(&says(&silent)), opened, "{case}");
+            assert_eq!(sent.check_settings(&says(&silent), true), Ok(()), "{case}");
+        }
+        let unknown = says(&json!("someday"));
+        assert_eq!(sent.check_settings(&unknown, true), Ok(()));
+        assert_eq!(sent.check_opened(&unknown), differs);
+
+        // The flags; whether they are those of a session that only asks about its servers, and
+        // whether one is on that isn't on there.
+        for (flags, is_same, asks_more) in [
+            (all_flags(false, true), true, false),
+            (json!({ "mcp_elicitations": true }), true, false),
+            (
+                json!({ "mcp_elicitations": true, "someday": false }),
+                true,
+                false,
+            ),
+            (
+                json!({ "mcp_elicitations": true, "someday": true }),
+                false,
+                true,
+            ),
+            (all_flags(true, true), false, true),
+            (all_flags(true, false), false, true),
+            (all_flags(false, false), false, false),
+        ] {
+            let now = says(&json!({ "granular": flags }));
+            let case = format!("{} {flags}", sent.approval);
+            let agrees = is_granular && is_same;
+            let opened = if agrees { Ok(()) } else { differs };
+            assert_eq!(sent.check_opened(&now), opened, "{case}");
+            let any_on = flags.as_object().unwrap().values().any(|on| *on == true);
+            let is_looser = match settings.access {
+                Access::Edit => sent.approval == strict,
+                _ if is_granular => asks_more,
+                _ => any_on,
+            };
+            let later = if is_looser { differs } else { Ok(()) };
+            assert_eq!(sent.check_settings(&now, true), later, "{case}");
+            assert_eq!(sent.check_settings(&now, false), Ok(()), "{case}");
+        }
+    }
+}
+
+/// The flags of Codex 0.177.4.
+fn all_flags(sandbox: bool, servers: bool) -> Value {
+    json!({
+        "sandbox_approval": sandbox, "rules": false, "skill_approval": false,
+        "request_permissions": false, "mcp_elicitations": servers,
+    })
 }
 
 #[test]
@@ -302,14 +490,14 @@ fn a_preview_says_what_a_live_codex_can_do() {
     assert!(live.live && live.steer && live.approvals && live.fork && live.rewind);
     assert_eq!(live.interrupt, Interrupt::Clean);
     assert_eq!(live.questions, QuestionSupport::Polling);
-    assert!(!live.permissions.contains(&Permission::Auto) && live.permissions.len() == 3);
+    assert_eq!(live.permissions, PERMISSIONS[..4]);
     assert!(!live.stop_item && !live.goal);
     let features: Vec<&str> = live
         .notes
         .iter()
         .map(|note| note.feature.as_str())
         .collect();
-    assert!(features.starts_with(&["auto", "stopItem"]), "{features:?}");
+    assert!(features.starts_with(&["stopItem"]), "{features:?}");
 
     for (version, text) in [
         (
@@ -331,13 +519,13 @@ fn what_a_live_codex_cant_do_is_said() {
     let none = Bypasses::default();
     let features = |rewind, windows, bypasses| -> Vec<String> {
         let notes = live(rewind, windows, bypasses).notes;
-        notes.into_iter().map(|note| note.feature).skip(2).collect()
+        notes.into_iter().map(|note| note.feature).skip(1).collect()
     };
     let reading = ["research", "plan"];
     assert_eq!(features(true, false, none), reading);
     let outside = "Codex can read files outside this repository.";
     let notes = live(true, false, none).notes;
-    assert!(notes[2..].iter().all(|note| note.text == outside));
+    assert!(notes[1..].iter().all(|note| note.text == outside));
     let slow = "On Windows, Codex's first command in a folder can take a minute when the folder holds many files.";
     let notes = live(true, true, none).notes;
     let slow = notes.iter().filter(|note| note.text == slow);
@@ -345,7 +533,14 @@ fn what_a_live_codex_cant_do_is_said() {
     assert_eq!(slow, ["firstCommand"]);
     assert_eq!(
         features(true, true, none),
-        ["editFreely", "askAll", "firstCommand", "research", "plan"]
+        [
+            "editFreely",
+            "auto",
+            "askAll",
+            "firstCommand",
+            "research",
+            "plan"
+        ]
     );
     assert_eq!(features(false, false, none), ["rewind", "research", "plan"]);
     assert!(!live(false, false, none).rewind);
@@ -368,15 +563,65 @@ fn what_can_run_a_command_unasked_is_said_at_each_level() {
             ("plan", reading),
             ("askAll", editing),
             ("editFreely", editing),
+            ("auto", editing),
         ] {
             expected.extend(what.map(|what| (feature.to_string(), sentence(what))));
         }
         let notes = live(true, false, Bypasses { rules, hooks }).notes;
         let said: Vec<_> = notes
             .into_iter()
-            .skip(4)
+            .skip(3)
             .map(|n| (n.feature, n.text))
             .collect();
         assert_eq!(said, expected);
     }
+}
+
+/// Nobody picks a permission there, so no sentence may ask for another one.
+#[test]
+fn a_session_that_only_reads_has_a_contradiction_of_its_own() {
+    let reads = Err(Contradiction::ReadsOnly);
+    for access in [Access::Plan, Access::Research] {
+        let mut tools = turn_settings(access, Permission::Full);
+        tools.mcp = vec![server("linear", "hush-hush")];
+        let sent = policy(&tools).unwrap();
+        let named = json!({ "approvalsReviewer": "auto_review" });
+        assert_eq!(sent.check_opened(&named), reads);
+        for is_ours in [true, false] {
+            assert_eq!(sent.check_settings(&named, is_ours), reads);
+        }
+        assert_eq!(sent.check_review(), reads);
+    }
+    assert!(!Contradiction::ReadsOnly.sentence().contains("ick another"));
+}
+
+#[test]
+fn which_policy_is_stricter() {
+    let edit = |permission| policy(&turn_settings(Access::Edit, permission)).unwrap();
+    // From the strictest on; Auto differs only in who answers.
+    let levels = [
+        (0, edit(Permission::AskAll)),
+        (1, edit(Permission::EditFreely)),
+        (1, edit(Permission::Auto)),
+        (2, edit(Permission::Full)),
+    ];
+    for (now, next) in &levels {
+        for (before, last) in &levels {
+            assert_eq!(next.is_stricter_than(last), now < before, "{now} {before}");
+        }
+    }
+    let full = edit(Permission::Full);
+    let sandboxed = Policy {
+        sandbox: edit(Permission::AskAll).sandbox,
+        ..full.clone()
+    };
+    assert!(sandboxed.is_stricter_than(&full));
+    assert!(!full.is_stricter_than(&sandboxed));
+    // A form this can't place counts as stricter, unless nothing changed.
+    let unknown = Policy {
+        approval: json!("someday"),
+        ..full.clone()
+    };
+    assert!(unknown.is_stricter_than(&full));
+    assert!(!unknown.is_stricter_than(&unknown));
 }

@@ -56,7 +56,7 @@ it.each(["a new session", "a session"])(
     );
     // The first one of all is new too.
     expect(mark()).not.toBeNull();
-    const menu = await open(user, /^Permission: Asks[^,]*, new note$/);
+    const menu = await open(user, /^Permission: Accept edits, new note$/);
     expect(within(menu).getByText("About Claude here")).toBeVisible();
     expect(within(menu).getByText(MADE_UP[1])).toBeVisible();
     expect(menu).toHaveAccessibleDescription(MADE_UP[1]);
@@ -109,7 +109,7 @@ it("marks the button when one arrives, until it was read", async () => {
   await user.keyboard("{Escape}");
   expect(mark()).toBeNull();
   await changed(says(MADE_UP, LATER));
-  expect(button(/^Permission: Asks, new note$/)).toBeVisible();
+  expect(button(/^Permission: Accept edits, new note$/)).toBeVisible();
   expect(mark()).not.toBeNull();
   // It waits for the user to come back.
   await show(session("b"));
@@ -184,12 +184,15 @@ it("the note about tools stands with them only where they have a control", async
   fake.answers.agentCapabilities = says(["mcp", TOOLS]);
   const { user } = await drawComposer();
   expect(screen.getByText(TOOLS)).toBeVisible();
-  const menu = await open(user, /^Permission: Asks[^,]*$/);
+  const menu = await open(user, /^Permission: Accept edits$/);
   expect(within(menu).queryByText(TOOLS)).toBeNull();
   cleanup();
   const without = await drawComposer([], { settings: { mcpServers: [] } });
   expect(screen.queryByText(TOOLS)).toBeNull();
-  const other = await open(without.user, /^Permission: Asks.*, new note$/);
+  const other = await open(
+    without.user,
+    /^Permission: Accept edits, new note$/,
+  );
   expect(within(other).getByText(TOOLS)).toBeVisible();
 });
 

@@ -135,6 +135,20 @@ pub enum Permission {
     Unknown,
 }
 
+impl Permission {
+    /// What the user reads. KEEP IN SYNC with `PERMISSION_LABEL` in the page's `words/copy.ts`;
+    /// `fixtures/permission-names.json` holds both to it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Permission::AskAll => "Manual",
+            Permission::EditFreely => "Accept edits",
+            Permission::Auto => "Auto",
+            Permission::Full => "Never asks",
+            Permission::Unknown => "Unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Agent {
@@ -1654,6 +1668,10 @@ pub struct ConfigurePatch {
 pub struct ConfigureResult {
     pub now: Vec<String>,
     pub next_turn: Vec<String>,
+    /// Set while nobody can say what settings the connection has: a change or a start failed, or
+    /// a change was taken only in part.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2003,6 +2021,13 @@ pub struct Capabilities {
     pub decline_feedback: bool,
     /// What this CLI can truly hold to; the picker offers only these.
     pub permissions: Vec<Permission>,
+    /// The model names `auto` is for, "default" for the agent's own choice. Absent = every
+    /// model, where `permissions` lists `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_models: Option<Vec<String>>,
+    /// The agent is still being asked which models `auto` is for, so ask again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_pending: bool,
     pub permission_live: bool,
     pub model_live: bool,
     pub access_live: bool,
@@ -2035,6 +2060,19 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e} reading {sample}"));
         assert_eq!(&serde_json::to_value(&value).unwrap(), sample);
         value
+    }
+
+    #[test]
+    fn a_permission_has_the_name_the_page_gives_it() {
+        use Permission::{AskAll, Auto, EditFreely, Full};
+        let names: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("fixtures/permission-names.json")).unwrap();
+        let ours = [AskAll, EditFreely, Auto, Full].map(|one| {
+            let value = serde_json::to_value(one).unwrap();
+            (value.as_str().unwrap().to_owned(), one.name().to_owned())
+        });
+        assert_eq!(names, ours.into());
+        assert_eq!(Permission::Unknown.name(), "Unknown");
     }
 
     /// Every string enum with each value's literal. The macro's `match` has no wildcard, so a
@@ -2590,7 +2628,10 @@ mod tests {
         with_goal["goal"] = json!(true);
         round_trips::<NewSession>(&with_goal);
         round_trips::<NewSchedule>(&json!({ "input": new_session(), "when": whens()[0] }));
-        round_trips::<ConfigureResult>(&json!({ "now": ["title"], "nextTurn": ["mcpServers"] }));
+        let mut told = json!({ "now": ["title"], "nextTurn": ["mcpServers"] });
+        round_trips::<ConfigureResult>(&told);
+        told["unsure"] = json!(true);
+        round_trips::<ConfigureResult>(&told);
         round_trips::<ForkInput>(&json!({
             "id": "s", "turnId": "t", "as": "side", "access": "plan",
             "workspace": { "mode": "share" }, "prompt": prompt(), "draftId": "d",

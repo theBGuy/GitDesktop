@@ -481,12 +481,17 @@ impl<H: Host> Actor<H> {
         if self.others.started >= A_TURN {
             return refused(asks_text::FOUR_THIS_TURN);
         }
-        let decides_itself =
-            access == Access::Edit && matches!(permission, Permission::Auto | Permission::Full);
+        // A stricter level the user picked may be in force although nobody confirmed it, and the
+        // turn still says the one before.
+        let unconfirmed = Hold::Unsure { permission: true };
+        let is_sure = self.applied.as_ref().is_none_or(|a| a.hold != unconfirmed);
+        let decides_itself = is_sure
+            && access == Access::Edit
+            && matches!(permission, Permission::Auto | Permission::Full);
         // Used up also where none is needed, or it would be left for a second one later.
         let yes = self.others.take_yes(&asking);
         if yes.is_none() && !decides_itself && !self.others.is_allowed_always() {
-            return match self.others.was_shown {
+            return match self.others.was_shown || !is_sure {
                 true => refused(asks_text::NOT_ALLOWED),
                 false => refused(&asks_text::never_asked(self.agent)),
             };

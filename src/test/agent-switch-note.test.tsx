@@ -572,6 +572,8 @@ describe("going back to an agent", () => {
       },
     ]);
     await pickIn(user, "Use another agent", "Codex");
+    expect(writes()).toEqual([]);
+    await press(user, "Start editing with Codex");
     expect(writes()).toEqual(["startEditingSession"]);
     await answer("startEditingSession");
     expect(sent("configureSession")).toEqual([

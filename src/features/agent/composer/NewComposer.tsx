@@ -57,6 +57,7 @@ import { endCorrected, inPlace, PLACE_LOST } from "./place";
 import { ScheduleList } from "./ScheduleList";
 import { SendButton } from "./SendButton";
 import {
+  DEFAULT_PERMISSION,
   eachOnce,
   notesFor,
   type StartPull,
@@ -245,6 +246,11 @@ export function NewComposer({
   const newest = draft.unsent?.at(-1);
 
   const edits = access === "edit";
+  const wanted = draft.start?.permission ?? DEFAULT_PERMISSION;
+  const showsLevel = edits && !setup.looser;
+  /** What stands under the form about the level that the one shown stands in for. */
+  const lossNotes =
+    showsLevel && wanted !== permission ? notesFor(capabilities, wanted) : [];
   /** The notes about servers say nothing to somebody without one. */
   const showsTools = tools.servers.length > 0;
   const toolsNote = capabilities && !capabilities.mcp;
@@ -358,6 +364,7 @@ export function NewComposer({
           <CompareArms
             repoPath={repoPath}
             start={setup}
+            wanted={wanted}
             showsTools={showsTools}
           />
         ) : null}
@@ -395,11 +402,13 @@ export function NewComposer({
           <PermissionPick
             agent={agent}
             isolation={isolation}
+            workspace={workspace.mode}
             edits={edits}
             value={setup.looser ? null : permission}
             capabilities={capabilities}
             showsTools={showsTools}
             held={asking ?? failed?.text}
+            picksAgain
             onPick={(next) => pick({ permission: next })}
           />
           {toolsNote ? null : (
@@ -425,7 +434,14 @@ export function NewComposer({
             <PickLine>
               {when && edits && permission === "full"
                 ? neverAsksHelp(isolation)
-                : choicesHelp(access, workspace.mode, permission, isolation)}
+                : choicesHelp(
+                    access,
+                    workspace.mode,
+                    permission,
+                    isolation,
+                    agent,
+                    capabilities?.approvals,
+                  )}
             </PickLine>
           )}
           {when && edits && permission !== "full" ? (
@@ -435,14 +451,25 @@ export function NewComposer({
           {formHold && !isSaidInBox ? (
             <PickLine strong>{formHold}</PickLine>
           ) : null}
+          {/* There from the start, so that a screen reader says what comes into it. Empty it
+              only takes the gap above it back. */}
+          <div
+            role="status"
+            aria-atomic={false}
+            className="flex flex-col gap-1 empty:-mt-1"
+          >
+            {lossNotes.map((note) => (
+              <PickLine key={note}>{note}</PickLine>
+            ))}
+          </div>
           {eachOnce([
-            ...(edits && !setup.looser
-              ? startNotes(capabilities, permission)
-              : []),
+            ...(showsLevel ? startNotes(capabilities, permission) : []),
             ...(showsTools ? notesFor(capabilities, "mcp") : []),
-          ]).map((note) => (
-            <PickLine key={note}>{note}</PickLine>
-          ))}
+          ])
+            .filter((note) => !lossNotes.includes(note))
+            .map((note) => (
+              <PickLine key={note}>{note}</PickLine>
+            ))}
           {isolationNote ? (
             <PickLine strong={isolationNote.blocks}>
               {isolationNote.once &&

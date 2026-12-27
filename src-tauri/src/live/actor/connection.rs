@@ -97,9 +97,10 @@ impl<H: Host> Actor<H> {
             } = &mut next
             {
                 *settings = self.live_settings(change);
-                if settings.is_none() || *settings == self.applied {
-                    let knows = settings.is_some();
-                    adjusted(next, knows);
+                let has = self.applied.as_ref().zip(settings.as_ref());
+                if has.is_none_or(|(applied, wanted)| applied.is_surely(wanted)) {
+                    let is_in_force = settings.is_some() && !self.runs_with_older();
+                    self.adjusted(next, is_in_force);
                     continue;
                 }
             }
@@ -128,6 +129,58 @@ impl<H: Host> Actor<H> {
         }
     }
 
+    /// The driver has said that it has these.
+    fn applies(&mut self, settings: TurnSettings, hold: Hold) {
+        self.applied = Some(Known { settings, hold });
+    }
+
+    /// It may have taken a part of what it was `told`, so nothing goes on without telling it
+    /// again. Once another permission was among it, that counts until `applies`: a later message
+    /// that fails too takes nothing back.
+    fn may_differ(&mut self, told: &TurnSettings) {
+        if let Some(applied) = &mut self.applied {
+            let permission = applied.settings.permission != told.permission
+                || applied.hold == (Hold::Unsure { permission: true });
+            applied.hold = Hold::Unsure { permission };
+        }
+    }
+
+    /// Whether nobody can say what the connection's settings are. It counts at rest too: a turn
+    /// that the CLI begins by itself has them.
+    pub(super) fn is_unsure(&self) -> bool {
+        let mut applied = self.applied.iter();
+        applied.any(|applied| matches!(applied.hold, Hold::Unsure { .. }))
+    }
+
+    /// Says since when a change of settings holds: `now`, or from the next turn on.
+    fn adjusted(&self, ask: Ask, now: bool) {
+        if let Ask::Adjust {
+            live,
+            mut told,
+            answer,
+            ..
+        } = ask
+        {
+            let fields = if now {
+                &mut told.now
+            } else {
+                &mut told.next_turn
+            };
+            fields.extend(live);
+            told.unsure = self.is_unsure();
+            let _ = answer.send(Ok(told));
+        }
+    }
+
+    /// Whether the running turn has other settings than `applied`, as far as anybody can tell.
+    /// One that isn't sent yet brings them along, and one of ours that waits behind the CLI's
+    /// own is the first to have them.
+    fn runs_with_older(&self) -> bool {
+        let runs = self.turn.as_ref().is_some_and(|turn| turn.sent);
+        let has = self.applied.as_ref().map(|applied| applied.hold);
+        runs && (has != Some(Hold::InForce) || self.behind.is_some())
+    }
+
     pub(super) fn give_up_asks(&mut self) {
         for ask in std::mem::take(&mut self.asks) {
             self.give_up(ask);
@@ -153,7 +206,7 @@ impl<H: Host> Actor<H> {
             Ask::Fork { forked, answer, .. } => {
                 let _ = answer.send(Ok(forked));
             }
-            ask @ Ask::Adjust { .. } => adjusted(ask, false),
+            ask @ Ask::Adjust { .. } => self.adjusted(ask, false),
             _ => {}
         }
     }
@@ -197,7 +250,7 @@ impl<H: Host> Actor<H> {
             } => {
                 self.connection = Some(connection);
                 self.runs_with(&settings.mcp);
-                self.applied = Some(settings);
+                self.applies(settings, Hold::InForce);
                 self.set_capabilities(capabilities);
                 self.drain()?;
                 self.opened(kind)
@@ -288,6 +341,12 @@ impl<H: Host> Actor<H> {
     pub(super) fn asked(&mut self, ask: Ask, result: AppResult<Said>) -> AppResult<()> {
         match (ask, result) {
             (Ask::Start { turn_id, .. }, Ok(_)) => {
+                if let Some(applied) = &mut self.applied {
+                    // Taken with the turn, unless something went wrong since.
+                    if applied.hold == Hold::Waits {
+                        applied.hold = Hold::InForce;
+                    }
+                }
                 if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == turn_id) {
                     (turn.sent, turn.on_its_way) = (true, false);
                     turn.answer(Sent::Started);
@@ -299,7 +358,10 @@ impl<H: Host> Actor<H> {
                 }
                 Ok(())
             }
-            (Ask::Start { turn_id, .. }, Err(e)) => {
+            (Ask::Start { turn_id, input }, Err(e)) => {
+                // Whatever the reason, the next turn hears its settings again. Taken for known,
+                // they would lead every one of them to the same refusal.
+                self.may_differ(&input.settings);
                 if self.is_current(&turn_id) {
                     return self.finish(End::failed(e));
                 }
@@ -315,23 +377,34 @@ impl<H: Host> Actor<H> {
                 // goes on as it is, and ours says its settings again when it comes up.
                 let is_for_it = self.is_current(&turn_id);
                 match result {
-                    Ok(Said::Applied(Applied::Reopen)) => {
+                    // The last two answer no change.
+                    Ok(
+                        said @ (Said::Applied(Applied::Reopen | Applied::InPart)
+                        | Said::Nothing
+                        | Said::Forked(_)),
+                    ) => {
+                        if matches!(said, Said::Applied(Applied::InPart)) {
+                            self.may_differ(&settings);
+                        }
                         if is_for_it {
                             self.close_connection();
                         }
                         Ok(())
                     }
-                    Ok(_) => {
+                    Ok(Said::Applied(how @ (Applied::Now | Applied::NextTurn))) => {
                         self.runs_with(&settings.mcp);
-                        self.applied = Some(settings);
+                        let hold = match how {
+                            Applied::NextTurn => Hold::Waits,
+                            _ => Hold::InForce,
+                        };
+                        self.applies(settings, hold);
                         if is_for_it {
                             return self.start();
                         }
                         Ok(())
                     }
                     Err(e) => {
-                        // It may have taken a part of it.
-                        self.applied = None;
+                        self.may_differ(&settings);
                         if is_for_it {
                             return self.finish(End::failed(e));
                         }
@@ -341,30 +414,34 @@ impl<H: Host> Actor<H> {
             }
             (ask @ Ask::Adjust { .. }, result) => {
                 let Ask::Adjust {
-                    settings, change, ..
+                    settings: Some(settings),
+                    change,
+                    ..
                 } = &ask
                 else {
+                    // Nothing was asked of the driver.
+                    self.adjusted(ask, false);
                     return Ok(());
                 };
                 let now = match result {
                     Ok(Said::Applied(Applied::Now)) => {
                         self.others.moved_by(change);
-                        self.applied.clone_from(settings);
+                        self.applies(settings.clone(), Hold::InForce);
                         true
                     }
                     Ok(Said::Applied(Applied::NextTurn)) => {
-                        self.applied.clone_from(settings);
+                        self.applies(settings.clone(), Hold::Waits);
                         false
                     }
-                    // The turn goes on as it is; the next one starts on a new connection.
-                    Ok(_) => false,
-                    // It may have taken a part of it, so the next turn says all of it again.
-                    Err(_) => {
-                        self.applied = None;
+                    // The turn goes on as it is; the next one starts on a new connection. The
+                    // last two answer no change.
+                    Ok(Said::Applied(Applied::Reopen) | Said::Nothing | Said::Forked(_)) => false,
+                    Ok(Said::Applied(Applied::InPart)) | Err(_) => {
+                        self.may_differ(settings);
                         false
                     }
                 };
-                adjusted(ask, now);
+                self.adjusted(ask, now);
                 Ok(())
             }
             (Ask::Steer { id, sender, .. }, Ok(_)) => {
@@ -606,24 +683,5 @@ impl<H: Host> Actor<H> {
             },
         };
         self.record(event)
-    }
-}
-
-/// Says since when a change of settings holds: `now`, or from the next turn on.
-fn adjusted(ask: Ask, now: bool) {
-    if let Ask::Adjust {
-        live,
-        mut told,
-        answer,
-        ..
-    } = ask
-    {
-        let fields = if now {
-            &mut told.now
-        } else {
-            &mut told.next_turn
-        };
-        fields.extend(live);
-        let _ = answer.send(Ok(told));
     }
 }

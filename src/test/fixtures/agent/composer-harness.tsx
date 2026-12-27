@@ -5,6 +5,7 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { vi } from "vitest";
 import { Composer } from "@/features/agent/composer/Composer";
+import { forgetNextTurnForTests } from "@/features/agent/composer/next-turn";
 import { reloadNotesRead } from "@/features/agent/composer/notes-read";
 import { useBoxes } from "@/features/agent/composer/pending";
 import type { StartPull } from "@/features/agent/composer/start-choices";
@@ -73,6 +74,7 @@ export async function resetComposer() {
   useBoxes.setState({}, true);
   useGoingOut.setState({}, true);
   forgetUsedForTests();
+  forgetNextTurnForTests();
   useSettingsFile.setState({ isLost: false, isUnreadable: false });
   Object.assign(fake, { log: [], calls: [], channels: [] });
   fake.answers = { watch: undefined, agentCapabilities: able() };
