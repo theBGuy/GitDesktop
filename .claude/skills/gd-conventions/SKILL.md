@@ -270,10 +270,11 @@ invariant, not polish. A list container that co-hosts a text editor (inline
 edit field, reply box) passes `ignoreTextEntry` so arrows keep moving the
 caret; leave it off where arrows deliberately drive nav from a filter input.
 A dialog opened from inside a list is still its React child, and its arrows,
-Home and End bubble to the list: `listKeyboardNav` ignores them through
-`fromOtherModal` (`src/lib/hotkeys/open-modal.ts`), and a hand-written handler
-for those keys on a container that can hold a dialog calls it first (a plain
-DOM containment test would also drop a key pressed while a row menu fades out).
+Home and End bubble to the list. `listKeyboardNav` drops the ones it handles
+(Up and Down) through `fromOtherModal` (`src/lib/hotkeys/open-modal.ts`), and
+a hand-written handler for any of those keys, Home and End included, on a
+container that can hold a dialog calls it first (a plain DOM containment test
+would also drop a key pressed while a row menu fades out).
 A combobox-driven listbox whose rows aren't tabbable (My work, Explore) takes
 `keepNonRowPressOffList` (same module) as its `onMouseDown`, so a press off the
 rows never moves focus out of the input.
@@ -2130,15 +2131,15 @@ one grep away on the named symbol. Grows via Conventions-sync.
   records its rows while open and re-takes them only when the trimmed query
   changes (`LabelPicker` also on the labels' first arrival and when its own
   create lands); the record lasts until the popup unmounts. It holds which rows
-  there are and their order; what a row shows (checked state, count, held
-  reason, the filter popover's free-entry slot) stays live. Adopters:
-  `ConversationFilterPopover`, which records only for a nonempty trimmed
-  query (an empty one renders the live default groups), and `LabelPicker`,
-  which records for an empty query too and drops its record while the list
-  has no data. In `LabelPicker` a row the live list no longer holds keeps
-  its place with `LABEL_NOT_LOADED_REASON` as its description: unchecked it
-  is held (`aria-disabled`, still in arrow order, picks nothing), checked it
-  can be unchecked and is held after.
+  there are and their order, plus a label's color in `LabelPicker`; checked
+  state, count, held reason and the filter popover's free-entry slot stay live.
+  Adopters: `ConversationFilterPopover`, which records only for a nonempty
+  trimmed query (an empty one renders the live default groups), and
+  `LabelPicker`, which records for an empty query too and drops its record
+  while the list has no data. In `LabelPicker` a row the live list no longer
+  holds keeps its place with `LABEL_NOT_LOADED_REASON` as its description:
+  unchecked it is held (`aria-disabled`, still in arrow order, picks nothing),
+  checked it can be unchecked and is held after.
 - **Settings dirty compare** — a settings form holding a list the forge
   normalises (topics) compares its draft through `settingsDirty`
   (`src/features/repo-settings/settings-dirty.ts`), never through a raw
