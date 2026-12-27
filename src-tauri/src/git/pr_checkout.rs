@@ -8320,8 +8320,10 @@ mod tests {
                         let argv: Vec<_> = MIGRATE.split(' ').collect();
                         let out = run_git_raw(Some(&fx.clone), &argv, TEST_GIT_HANG_GUARD).await;
                         let out = out.unwrap();
-                        if out.stderr.contains("not a git command") {
-                            eprintln!("note: this git has no refs migrate; skipping {row}");
+                        // git before 2.46 has no `refs migrate`; 2.46 and 2.47 refuse reflogs.
+                        let refusals = ["not a git command", "migrating reflogs is not supported"];
+                        if refusals.iter().any(|refusal| out.stderr.contains(refusal)) {
+                            eprintln!("note: this git can't migrate to a reftable; skipping {row}");
                             continue 'states;
                         }
                         assert_eq!(out.code, 0, "{row}: {}", out.stderr);
