@@ -29,6 +29,7 @@ import {
   removeWorktreeForCleanup,
   useWorktreeRemovalStore,
 } from "@/lib/stores/worktree-removal";
+import type { AppError } from "@/lib/tauri/invoke";
 import { pty, STOP_DEADLINE } from "./pty-boundary";
 import {
   closesOf,
@@ -52,6 +53,10 @@ const h = vi.hoisted(() => ({
       submodules: false,
     }),
   ),
+  // The look for another worktree inside: none unless a case says so.
+  nested: vi.fn(
+    async (_args?: Record<string, unknown>): Promise<AppError | null> => null,
+  ),
 }));
 
 // The registry, task store and agent-shell module are real; the PTY, the
@@ -69,6 +74,7 @@ vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
     ...actual,
     invoke: vi.fn((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "pty_close_all") return h.closeAll();
+      if (cmd === "git_worktree_nested_refusal") return h.nested(args);
       if (cmd === "git_worktree_remove_refusal") return h.refusal(args);
       return actual.invoke(cmd, args);
     }),
@@ -157,6 +163,14 @@ const LEFTOVER = { kind: "command", message: "pty table busy" };
 const LEFTOVER_REJECTION =
   "Couldn't stop terminals left running from before the app reloaded: pty table busy";
 
+const NESTED_SENTENCE =
+  "Can't remove the worktree while another one is inside its folder — remove or move the one at C:/repos/wt-feat/.claude/worktrees/x first.";
+/** The backend's refusal while another worktree is inside `WT`. */
+const NESTED: AppError = {
+  kind: "invalidArgument",
+  message: `invalid argument: ${NESTED_SENTENCE}`,
+};
+
 /** What the store held for the worktree's run when git was asked to remove it. */
 let atRemove: string[] = [];
 
@@ -167,6 +181,8 @@ beforeEach(() => {
   h.closeAll.mockReset();
   h.refusal.mockReset();
   h.refusal.mockResolvedValue(NONE);
+  h.nested.mockReset();
+  h.nested.mockResolvedValue(null);
   vi.mocked(toast.error).mockClear();
   vi.mocked(toast.success).mockClear();
   vi.mocked(listUserWorktrees).mockResolvedValue([worktree]);
@@ -184,14 +200,14 @@ afterEach(async () => {
   expect(unmockedCommands).toEqual([]);
 });
 
-const startRemove = () =>
+const startRemove = (force = false) =>
   useWorktreeRemovalStore.getState().startRemoval({
     repoPath: REPO,
     path: WT,
     name: "wt-feat",
     branch: BRANCH,
     archiveWhenDone: false,
-    force: false,
+    force,
   });
 
 const cleanup = () =>
@@ -475,6 +491,43 @@ describe("the dialog removal reads git's refusal at the IPC", () => {
   });
 });
 
+describe("a removal over another worktree inside the folder", () => {
+  it.each([false, true])(
+    "is refused with the task still running (forced: %s)",
+    async (force) => {
+      h.nested.mockResolvedValue(NESTED);
+      const run = await startTask("build", WT);
+      startRemove(force);
+      await vi.waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+      expect(vi.mocked(toast.error).mock.calls[0][0]).toBe(NESTED_SENTENCE);
+      expect(useWorktreeRemovalStore.getState().byRepo).toEqual({});
+      expect(h.nested).toHaveBeenCalledExactlyOnceWith({
+        repoPath: REPO,
+        path: WT,
+      });
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(pruneWorktrees).not.toHaveBeenCalled();
+      expect(closesOf(run)).toBe(0);
+      await expectStillRunningWithStop(run);
+    },
+  );
+
+  it.each([false, true])(
+    "that couldn't be looked for stops the task and leaves it to the backend (forced: %s)",
+    async (force) => {
+      h.nested.mockRejectedValue(new Error("worktree list failed"));
+      await startTask("build", WT);
+      startRemove(force);
+      await vi.waitFor(() =>
+        expect(toast.success).toHaveBeenCalledWith("Worktree removed"),
+      );
+      expect(h.refusal).toHaveBeenCalledTimes(force ? 0 : 1);
+      expect(atRemove).toEqual(["exited"]);
+      expect(toast.error).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe("a promote reads git's refusal at fire time", () => {
   const MAIN = "C:/repos/main";
   /** The promote's steps in order, as the seams saw them. */
@@ -538,6 +591,24 @@ describe("a promote reads git's refusal at fire time", () => {
       expect(gitCheckoutBranch).toHaveBeenCalledWith(MAIN, BRANCH);
       expect(liveRun(WT)).toBeNull();
     }
+  });
+
+  it("another worktree inside the folder refuses it before anything stops, and says why", async () => {
+    h.nested.mockResolvedValue(NESTED);
+    const run = await startTask("build", WT);
+    expect(promote()).toBeNull();
+    await vi.waitFor(() => expect(isWorktreePromoting(WT)).toBe(false));
+    expect(h.nested).toHaveBeenCalledExactlyOnceWith({
+      repoPath: MAIN,
+      path: WT,
+    });
+    expect(vi.mocked(toast.error).mock.calls.map((c) => c[0])).toEqual([
+      NESTED_SENTENCE,
+    ]);
+    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(gitCheckoutBranch).not.toHaveBeenCalled();
+    expect(closesOf(run)).toBe(0);
+    await expectStillRunningWithStop(run);
   });
 
   it("a task's close that fails removes, stashes and checks out nothing, keeps the run's Stop, and lifts the promote's hold", async () => {

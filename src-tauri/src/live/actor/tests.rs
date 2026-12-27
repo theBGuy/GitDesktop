@@ -265,7 +265,7 @@ impl Host for TestHost {
         self.world(|world| {
             world.dropped.push(made.path.clone());
             match &world.drop_error {
-                Some(error) => Err(AppError::Command(error.clone())),
+                Some(error) => Err(AppError::InvalidArgument(error.clone())),
                 None => Ok(()),
             }
         })

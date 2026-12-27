@@ -1772,12 +1772,20 @@ one grep away on the named symbol. Grows via Conventions-sync.
   (`remove_worktree_after`). Before the folder goes the log says so
   (`removingBy`), so a removal that was cut off is known as one, and what is left
   of the folder is deleted only when nothing in it is anybody's. The user's
-  Discard always asks first, and then removes by force. Every unforced removal in
+  Discard never removes unasked, and then removes by force. Every unforced removal in
   `git/worktree.rs`, and the refusal read, runs git with
   `status.showUntrackedFiles=normal`, since git would otherwise delete a new file
   the user's config hides.
   `certainRemoveRefusal` in
-  `src/lib/stores/worktree-removal.ts` reads the backend's refusal axes
+  `src/lib/stores/worktree-removal.ts` first asks `nestedWorktreeRefusal` (same
+  file): the backend's own refusal, forced or not, while another worktree would go
+  with the folder. It is an `invalidArgument` that names the other one's path, so
+  every reader of refusal words checks that kind first, and a failed ask is doubt.
+  A forced removal asks it alone. A session's Keep and Discard ask by the
+  session's id (`agent_session_nested_refusal`), which answers none for a folder
+  that isn't the session's: before their question and again before the release,
+  the other sessions that a Keep discards only before theirs. Resume doesn't ask,
+  since it doesn't always delete. `certainRemoveRefusal` then reads the backend's refusal axes
   (`git_worktree_remove_refusal`: git's lock, submodule and status checks;
   the read skips git's `validate_worktree` check) and walks the axes in
   git's order, locked, then submodules, then dirty: the first axis that
@@ -1786,7 +1794,7 @@ one grep away on the named symbol. Grows via Conventions-sync.
   it in git 2.51.1's measured words, a lock's reason (every line of it) as
   git prints it from the worktree's `locked` file, which the same read
   returns; every route, Clean up included, spells it from that read. A pinned
-  Clean up delete that predicts a refusal first answers as the backend's pin
+  Clean up delete that predicts git's refusal first answers as the backend's pin
   check, which runs before git's refusal, would (a moved tip or a gone branch;
   a clean row's moved tip still releases first), judged from the fresh
   list's HEAD, which case-twin refs can make differ from the backend's tip
@@ -1801,9 +1809,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   leave the tree clean. Git decides for a registered worktree (an unreadable
   list counts as one); for a path git doesn't list, or lists only as
   prunable, `remove_worktree`'s fallback deletes the folder itself
-  once git refuses. A forced removal always releases first, except a
-  submodule with a worktree listed inside its folder, which
-  `worktreeInsideRefusal` answers forced or not. The worktree dialog offers
+  once git refuses. A forced removal always releases first, except over another
+  worktree, forced or not: for a worktree `nestedWorktreeRefusal` (one in the
+  folder, one in git's data for it, or one elsewhere whose record is there), for a
+  submodule `worktreeInsideRefusal` (one inside the folder). The worktree dialog offers
   Force only for the refusals its classifier reads (dirty, locked), and
   git's submodule refusal is not among them. Every release
   first awaits the close of the terminals a previous page load left

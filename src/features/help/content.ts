@@ -1839,7 +1839,9 @@ sits in the collapsed "Archived" section, and filter text can hide the rest.
   branch other than the default one that isn't already archived — the dialog says so when
   it is). If you check the branch out again before the removal finishes, it stays
   unarchived. A worktree with uncommitted changes, or a locked one, asks before
-  force-removing. Removing a worktree can take a few minutes, and you can
+  force-removing. One that has another worktree in its folder, or that holds another
+  worktree's Git data, isn't removed, by force either: the message names that other one and
+  says what to do with it first. Removing a worktree can take a few minutes, and you can
   close the dialog and carry on: the removal keeps a line at the top of the repository view
   until it finishes, its row here reads **Removing…**, and the actions held while it runs
   say *removal in progress*. It runs to completion once started, so there's nothing to
@@ -5168,6 +5170,8 @@ can't change to Antigravity.
 - **Discard** deletes the session, its worktree and its branch, unless the branch gained
   commits from somewhere else. It names the ignored files that go too. A session in your
   current checkout leaves its changes in your files, and has no **Keep**.
+  **Keep** and **Discard** both stop when another worktree is in the session's folder, or
+  has its Git data there, and say what to do with that one first.
 - A kept session offers **Create PR** (a local pull request from its branch, proposed for
   the branch the session started from) and **Delete**, which removes the conversation and
   leaves the branch. **Resume** builds the worktree again so you can go on. The row shows
@@ -5726,10 +5730,12 @@ tab menu (its place by default), or from the command palette ({{kbd:command-pale
   (such as uncommitted changes, a lock, a submodule inside, or, for a submodule, a merge
   or rebase in progress in the repository holding it), the task keeps running; when the
   app can't tell, it stops the task first. A forced remove, where the dialog offers one,
-  stops it first too.{{ai}}
+  stops it first too, unless it can't go ahead because another worktree is in the folder
+  or, when you remove a worktree, has its Git data there.{{ai}}
   Keeping or discarding an agent session stops a task running in its worktree first. A
   **Keep** that is certain to be refused leaves the task running, for example when it
-  would lose edits or when the worktree is on another branch.{{/ai}}
+  would lose edits or when the worktree is on another branch, and so does a **Discard**
+  while another worktree is in the session's folder or has its Git data there.{{/ai}}
 - **Which file it runs.** A task pointed at a script in the repo names the **exact file**
   it resolved in this repository, in the confirmation and again in the running task's
   header, and says so when that file isn't there.

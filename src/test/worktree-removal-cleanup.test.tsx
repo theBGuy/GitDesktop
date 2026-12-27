@@ -47,6 +47,7 @@ import {
   useWorktreeRemovalStore,
   type WorktreeRemoval,
 } from "@/lib/stores/worktree-removal";
+import type { AppError } from "@/lib/tauri/invoke";
 import { forgetSpy, releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
@@ -62,16 +63,20 @@ const h = vi.hoisted(() => ({
       submodules: false,
     }),
   ),
+  // The look for another worktree inside: none unless a case says so.
+  nested: vi.fn(
+    async (_args?: Record<string, unknown>): Promise<AppError | null> => null,
+  ),
 }));
 vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/tauri/invoke")>();
   return {
     ...actual,
-    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) =>
-      cmd === "git_worktree_remove_refusal"
-        ? h.refusal(args)
-        : actual.invoke(cmd, args),
-    ),
+    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "git_worktree_nested_refusal") return h.nested(args);
+      if (cmd === "git_worktree_remove_refusal") return h.refusal(args);
+      return actual.invoke(cmd, args);
+    }),
   };
 });
 // `isWindows` is read once at import, and jsdom's empty platform reads as
@@ -239,6 +244,8 @@ beforeEach(() => {
   // A queued answer a failing case left unspent never reaches the next case.
   h.refusal.mockReset();
   h.refusal.mockResolvedValue(NO_REFUSAL);
+  h.nested.mockReset();
+  h.nested.mockResolvedValue(null);
   vi.mocked(removeWorktree).mockResolvedValue(outcome("deleted"));
   vi.mocked(pruneWorktrees).mockResolvedValue(undefined);
   vi.mocked(listUserWorktrees).mockImplementation(listMarkedWorktrees);
@@ -2207,6 +2214,78 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
         deleted: { tip: TIP, keptLocal: false, upstream: null },
       });
       expect(log).toEqual([`release:${path}`, "remove", `forget:${path}`]);
+    });
+  });
+
+  describe("Clean up over another worktree inside the folder", () => {
+    const path = "C:/repos/wt/cleanup-nested";
+    // Its name is the word a dirty tree's refusal is read by.
+    const reason =
+      "Can't remove the worktree while another one is inside its folder — remove or move the one at C:/repos/wt/cleanup-nested/untracked-x first";
+    const NESTED: AppError = {
+      kind: "invalidArgument",
+      message: `invalid argument: ${reason}.`,
+    };
+
+    it("gives the backend's sentence as the reason, with nothing stopped and git never asked", async () => {
+      h.nested.mockResolvedValueOnce(NESTED);
+      expect(await cleanup(path)).toEqual({ ok: false, reason });
+      expect(h.nested).toHaveBeenCalledExactlyOnceWith({
+        repoPath: REPO,
+        path,
+      });
+      expect(h.refusal).not.toHaveBeenCalled();
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(pruneWorktrees).not.toHaveBeenCalled();
+      expectSilent();
+    });
+
+    it("gives the same reason when the backend's removal refuses, without a retry", async () => {
+      vi.mocked(removeWorktree).mockRejectedValueOnce(NESTED);
+      expect(await cleanup(path)).toEqual({ ok: false, reason });
+      expect(removeWorktree).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ["a moved tip", "2".repeat(40)],
+      ["a head that names no commit", ""],
+    ])("answers before the pin check over %s", async (_name, head) => {
+      vi.mocked(listUserWorktrees).mockResolvedValueOnce([
+        { ...worktree(path, BRANCH), head },
+      ]);
+      h.nested.mockResolvedValueOnce(NESTED);
+      expect(
+        await removeWorktreeForCleanup(qc, {
+          repoPath: REPO,
+          path,
+          name: BRANCH,
+          branch: BRANCH,
+          then: "delete",
+          expectedTip: "1".repeat(40),
+        }),
+      ).toEqual({ ok: false, reason });
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expect(removeWorktree).not.toHaveBeenCalled();
+    });
+
+    it("that couldn't be looked for goes on to git's refusal, then releases and removes", async () => {
+      const log = logCalls();
+      h.nested.mockImplementationOnce(async () => {
+        log.push("nested");
+        throw new Error("worktree list failed");
+      });
+      h.refusal.mockImplementationOnce(async () => {
+        log.push("refusal");
+        return NO_REFUSAL;
+      });
+      expect((await cleanup(path)).ok).toBe(true);
+      expect(log).toEqual([
+        "nested",
+        "refusal",
+        `release:${path}`,
+        `forget:${path}`,
+      ]);
     });
   });
 

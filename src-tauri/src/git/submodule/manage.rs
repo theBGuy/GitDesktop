@@ -632,10 +632,11 @@ fn linked_admin_dir(folder: &Path) -> std::io::Result<Option<PathBuf>> {
 
 /// The first worktree that a repository stored below `data` keeps the record of, wherever it
 /// lies: a `worktrees/<id>` whose `gitdir` names a `.git` file that leads back to that entry,
-/// or a locked one whose folder isn't there now, a record git keeps on purpose. A stale record
-/// is none. No link below `data` is entered. `data` itself may be one and is read through: a
-/// worktree can name its record by its path through that link, and breaks when the link goes
-/// (measured, git 2.47.3). Err when a read fails other than as [`nowhere`].
+/// or a locked one with no `.git` at its place, its folder gone or an empty mount point, a record
+/// git keeps on purpose. A stale record is none. No link below `data` is entered. `data` itself
+/// may be one and is read through: a worktree can name its record by its path through that link,
+/// and breaks when the link goes (measured, git 2.47.3). Err when a read fails other than as
+/// [`nowhere`].
 fn recorded_worktree(data: &Path) -> std::io::Result<Option<PathBuf>> {
     let mut pending = vec![data.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -669,7 +670,7 @@ fn recorded_worktree(data: &Path) -> std::io::Result<Option<PathBuf>> {
 
 /// The folder of the worktree that `entry`, a `worktrees/<id>`, records, while the record is
 /// in use as [`recorded_worktree`] says. A relative path in it is the entry's.
-fn worktree_of_record(entry: &Path) -> std::io::Result<Option<PathBuf>> {
+pub(crate) fn worktree_of_record(entry: &Path) -> std::io::Result<Option<PathBuf>> {
     let record = entry.join("gitdir");
     let Some(text) = present(
         crate::hooks::read_if_regular(&record, Some(MAX_GITFILE)),
@@ -684,13 +685,17 @@ fn worktree_of_record(entry: &Path) -> std::io::Result<Option<PathBuf>> {
     let Some(folder) = dot_git.parent().filter(|_| dot_git.is_absolute()) else {
         return Ok(None);
     };
-    if present(std::fs::metadata(folder), folder)?.is_none() {
+    let there = match present(std::fs::metadata(folder), folder)? {
+        Some(_) => present(std::fs::metadata(&dot_git), &dot_git)?,
+        None => None,
+    };
+    let Some(there) = there else {
         let lock = entry.join("locked");
         let locked = present(std::fs::symlink_metadata(&lock), &lock)?.is_some();
         return Ok(locked.then(|| folder.to_path_buf()));
-    }
+    };
     // A `.git` directory there is another repository's.
-    if !present(std::fs::metadata(&dot_git), &dot_git)?.is_some_and(|meta| meta.is_file()) {
+    if !there.is_file() {
         return Ok(None);
     }
     let text = present(
@@ -798,7 +803,7 @@ fn worktree_inside(folder: &Path) -> std::io::Result<Option<PathBuf>> {
 /// place directly in a `worktrees` folder that is missing, can't be looked up, or
 /// [`is_admin_dir`]. A submodule named `worktrees/x` keeps a whole repository there instead.
 /// The path is read by [`gitfile_place`]: one that isn't UTF-8 names a worktree too.
-fn names_admin_dir(dir: &Path, git_file: &Path) -> std::io::Result<bool> {
+pub(crate) fn names_admin_dir(dir: &Path, git_file: &Path) -> std::io::Result<bool> {
     let text = match crate::hooks::read_if_regular(git_file, Some(MAX_GITFILE)) {
         Ok(Some(text)) => text,
         Ok(None) => return Ok(false),
@@ -825,7 +830,7 @@ fn names_admin_dir(dir: &Path, git_file: &Path) -> std::io::Result<bool> {
 /// The place a git file in `dir` holding `text` names: its [`gitfile_target`] [`place_in`]
 /// `dir`. `None` when it names nothing. Unlike [`gitfile_named`], it takes a path that isn't
 /// UTF-8.
-fn gitfile_place(dir: &Path, text: &[u8]) -> Option<PathBuf> {
+pub(crate) fn gitfile_place(dir: &Path, text: &[u8]) -> Option<PathBuf> {
     gitfile_target(text).map(|named| place_in(dir, named))
 }
 
@@ -841,7 +846,7 @@ fn place_in(dir: &Path, named: &[u8]) -> PathBuf {
 
 /// `kept` as a message shows it: one spelling of the separators and no verbatim prefix, a
 /// share's included.
-fn plain_path(kept: &Path) -> String {
+pub(crate) fn plain_path(kept: &Path) -> String {
     let kept: PathBuf = kept.components().collect();
     crate::git::worktree::strip_verbatim(&kept.display().to_string())
 }
@@ -1457,7 +1462,7 @@ async fn parent_common_dir(repo_path: &str) -> Option<PathBuf> {
 
 /// `path` resolved as far as it exists, through `dunce`: [`resolve_lenient_by`], any failure
 /// `None`.
-fn resolve_lenient(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_lenient(path: &Path) -> Option<PathBuf> {
     resolve_lenient_by(path, |at| dunce::canonicalize(at))
         .ok()
         .flatten()
@@ -1494,7 +1499,7 @@ fn resolve_lenient_by(
 
 /// Whether a lookup failed because nothing is there: a missing name, or (on unix) a
 /// regular file where the path needs a directory.
-fn absent(e: &std::io::Error) -> bool {
+pub(crate) fn absent(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
@@ -1502,7 +1507,7 @@ fn absent(e: &std::io::Error) -> bool {
 }
 
 /// The largest `.git` file git reads (`read_gitfile_gently`, setup.c, git 2.51.1).
-const MAX_GITFILE: u64 = 1 << 20;
+pub(crate) const MAX_GITFILE: u64 = 1 << 20;
 
 /// The path a `.git` file names, as git 2.51.1's `read_gitfile_gently` reads it, in bytes:
 /// the [`record_value`] after a leading `gitdir: `. An empty one names nothing, as git
@@ -9160,6 +9165,14 @@ mod tests {
         let root = dir.path().to_string_lossy().into_owned();
         std::fs::write(entry.join("gitdir"), format!("{root}/away/.git\n")).unwrap();
         assert_eq!(find(), None, "no .git");
+        std::fs::write(entry.join("locked"), "").unwrap();
+        let found = find().map(|at| dunce::canonicalize(at).unwrap());
+        assert_eq!(
+            found,
+            Some(dunce::canonicalize(&away).unwrap()),
+            "locked, no .git"
+        );
+        std::fs::remove_file(entry.join("locked")).unwrap();
         std::fs::write(
             away.join(".git"),
             "gitdir: ../admin/modules/x/worktrees/b\n",

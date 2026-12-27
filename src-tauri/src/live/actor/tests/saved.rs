@@ -519,7 +519,7 @@ async fn a_worktree_no_session_names_is_taken_away() {
         rig.host.world(|world| {
             world.worktree.clone_from(&folder);
             world.move_gate = Some(Arc::clone(&gate));
-            world.drop_error = stuck.then(|| "it is in use".to_string());
+            world.drop_error = stuck.then(|| "Another one is in it.".to_string());
         });
         let handle = rig.handle.clone();
         let from = "main".to_string();
@@ -542,7 +542,9 @@ async fn a_worktree_no_session_names_is_taken_away() {
         let error = editing.await.unwrap().unwrap_err().to_string();
         let dropped = rig.host.world(|world| world.dropped.clone());
         assert_eq!(dropped, std::slice::from_ref(&folder));
-        assert_eq!(error.contains("it is in use"), stuck, "{error}");
+        let left = format!("The worktree made for it is still at {folder}: Another one is in it.");
+        let told = error.split_once('\n').map(|(_, told)| told);
+        assert_eq!(told, stuck.then_some(left.as_str()), "{error}");
         assert_eq!(rig.logged().record.workspace.path, "");
     }
 }

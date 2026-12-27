@@ -25,23 +25,26 @@ import {
   working,
 } from "./fixtures/agent/summaries";
 
-const { shells, refusal, toasts, gitStatus, gitOpState } = vi.hoisted(() => ({
-  gitStatus: vi.fn(),
-  gitOpState: vi.fn(),
-  shells: { releaseFolder: vi.fn(), endSessionShell: vi.fn() },
-  refusal: vi.fn(),
-  toasts: {
-    error: vi.fn(),
-    composed: vi.fn(),
-    plain: vi.fn(),
-    success: vi.fn(),
-    info: vi.fn(),
-  },
-}));
-vi.mock(
-  "@/features/agent/api",
-  async () => (await import("./fixtures/agent/store-harness")).fakeApi,
+const { shells, refusal, nested, toasts, gitStatus, gitOpState } = vi.hoisted(
+  () => ({
+    gitStatus: vi.fn(),
+    gitOpState: vi.fn(),
+    shells: { releaseFolder: vi.fn(), endSessionShell: vi.fn() },
+    refusal: vi.fn(),
+    nested: vi.fn(),
+    toasts: {
+      error: vi.fn(),
+      composed: vi.fn(),
+      plain: vi.fn(),
+      success: vi.fn(),
+      info: vi.fn(),
+    },
+  }),
 );
+vi.mock("@/features/agent/api", async () => ({
+  ...(await import("./fixtures/agent/store-harness")).fakeApi,
+  sessionNestedRefusal: nested,
+}));
 vi.mock("@/features/agent/agentNumber", () => ({
   useAgentNumbers: { getState: () => ({ ensure: () => undefined }) },
 }));
@@ -86,6 +89,8 @@ beforeEach(async () => {
   localStorage.clear();
   vi.clearAllMocks();
   refusal.mockResolvedValue(null);
+  nested.mockReset();
+  nested.mockResolvedValue(null);
   gitStatus.mockImplementation(async (folder: string) => ({
     branch: { name: `gd/session/${folder.split("/").at(-1)}` },
     entries: [],
@@ -1558,6 +1563,286 @@ describe("keep", () => {
         "This also deletes files Git ignores, which are in no commit: .env and mine.",
       );
     });
+  });
+});
+
+describe("over another worktree inside the session's folder", () => {
+  const FOLDER = "C:/worktrees/a";
+  const NESTED = {
+    kind: "invalidArgument",
+    message:
+      "invalid argument: Can't remove the worktree while another one is inside its folder — remove or move the one at C:/worktrees/a/.claude/worktrees/x first.",
+  };
+  /** Another worktree is there from now on. */
+  const appears = () => nested.mockResolvedValue(NESTED);
+  const ignores = () => {
+    fake.ignored = async () => ({ names: ["draft.local"], more: 0 });
+  };
+
+  it("Keep refuses before it asks, with nothing stopped", async () => {
+    appears();
+    const page = await loadList();
+    ignores();
+    const asked = answerPrompts(page, true);
+    expect(await page.actions.keep("a", { squash: true })).toBe(false);
+    expect(nested.mock.calls).toEqual([["a"]]);
+    expect(asked).toEqual([]);
+    expect(order()).toEqual([]);
+    expect(toasts.error.mock.calls).toEqual([[NESTED]]);
+    expect(page.get().busy).toEqual({});
+  });
+
+  it("Keep refuses after a yes when one appeared during the question", async () => {
+    const page = await loadList();
+    ignores();
+    const asked = answerPrompts(page, true, () => {
+      // As the real one does, which asks the backend itself.
+      refusal.mockResolvedValue(NESTED);
+      appears();
+    });
+    expect(await page.actions.keep("a", { squash: true })).toBe(false);
+    expect(asked).toHaveLength(1);
+    expect(order()).toEqual([]);
+    expect(toasts.error.mock.calls).toEqual([[NESTED]]);
+  });
+
+  it("Keep doesn't read the other one's path as files in no commit", async () => {
+    const named = {
+      ...NESTED,
+      message: NESTED.message.replace(
+        "/x first",
+        "/contains modified or untracked files first",
+      ),
+    };
+    refusal.mockResolvedValue(named);
+    nested.mockResolvedValueOnce(null).mockResolvedValue(named);
+    const page = await loadList();
+    expect(await page.actions.keep("a", { squash: false })).toBe(false);
+    expect(order()).toEqual([]);
+    expect(toasts.error.mock.calls).toEqual([[named]]);
+  });
+
+  it("Keep lets the engine answer over a folder that isn't the session's", async () => {
+    refusal.mockResolvedValue(NESTED);
+    const page = await loadList();
+    fake.answers = { keepSession: undefined };
+    expect(await page.actions.keep("a", { squash: false })).toBe(true);
+    expect(nested.mock.calls).toEqual([["a"], ["a"]]);
+    expect(toasts.error).not.toHaveBeenCalled();
+  });
+
+  it.each(["Keep", "Discard"])(
+    "%s goes on when nobody could look",
+    async (act) => {
+      nested.mockRejectedValue({ kind: "command", message: "No answer." });
+      const page = await loadList();
+      fake.answers = {
+        keepSession: undefined,
+        sessionHasWork: true,
+        discardSession: DISCARDED,
+      };
+      answerPrompts(page, true);
+      const { keep, discard } = page.actions;
+      const goes = act === "Keep" ? keep("a", { squash: false }) : discard("a");
+      expect(await goes).toBe(true);
+      expect(nested).toHaveBeenCalled();
+      expect(toasts.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["one is there", NESTED],
+    ["there is something to ask", null],
+  ])(
+    "Keep says and asks nothing in another repository, although %s",
+    async (_, found) => {
+      const page = await loadList();
+      ignores();
+      const asked = answerPrompts(page, true);
+      nested.mockImplementation(async () => {
+        await page.goTo(OTHER_REPO);
+        return found;
+      });
+      expect(await page.actions.keep("a", { squash: true })).toBe(false);
+      expect(asked).toEqual([]);
+      expect(order()).toEqual([]);
+      expect(toasts.error).not.toHaveBeenCalled();
+      expect(toasts.info).not.toHaveBeenCalled();
+    },
+  );
+
+  it("Keep goes on in another repository when there is nothing to say or ask", async () => {
+    const page = await loadList();
+    fake.answers = { keepSession: undefined };
+    const asked = answerPrompts(page, true);
+    nested.mockImplementationOnce(async () => {
+      await page.goTo(OTHER_REPO);
+      return null;
+    });
+    expect(await page.actions.keep("a", { squash: false })).toBe(true);
+    expect(asked).toEqual([]);
+    expect(order()).toEqual([
+      `release ${FOLDER}`,
+      "keepSession",
+      "forget",
+      "done",
+    ]);
+    expect(toasts.success.mock.calls).toEqual([
+      ["Kept on branch gd/session/a"],
+    ]);
+  });
+
+  /** What the engine answers when the squash's hook left a file. */
+  const LEFT = { kind: "agentSession", code: "ignoredLeft", message: "Left." };
+  /** Ends the first try of a Keep that way. */
+  const leavesOne = async () => {
+    await vi.waitFor(() => expect(callsOf("keepSession")).toHaveLength(1));
+    return callsOf("keepSession")[0].reject(LEFT);
+  };
+
+  it("Keep says that the commits are one, and why it stopped, when its second try meets one", async () => {
+    const page = await loadList();
+    nested.mockResolvedValueOnce(null).mockResolvedValue(NESTED);
+    const kept = page.actions.keep("a", { squash: true });
+    await leavesOne();
+    expect(await kept).toBe(false);
+    expect(callsOf("keepSession")).toHaveLength(1);
+    expect(toasts.info.mock.calls).toEqual([
+      ["The session wasn't kept, but its commits are one now."],
+    ]);
+    expect(toasts.error.mock.calls).toEqual([[NESTED]]);
+  });
+
+  it("Keep's second try says why in another repository too", async () => {
+    const page = await loadList();
+    nested.mockResolvedValueOnce(null).mockImplementation(async () => {
+      await page.goTo(OTHER_REPO);
+      return NESTED;
+    });
+    const kept = page.actions.keep("a", { squash: false });
+    await leavesOne();
+    expect(await kept).toBe(false);
+    expect(toasts.error.mock.calls).toEqual([[NESTED]]);
+    expect(toasts.info).not.toHaveBeenCalled();
+  });
+
+  it("Keep looks again in a folder that is only partly there, where git isn't asked", async () => {
+    const cut = { removingSince: 1, removingBy: "discard" } as const;
+    const page = await loadList([summary("a", { ...cut, changes: undefined })]);
+    ignores();
+    const asked = answerPrompts(page, true, appears);
+    expect(await page.actions.keep("a", { squash: false })).toBe(false);
+    expect(asked).toHaveLength(1);
+    expect(refusal).not.toHaveBeenCalled();
+    expect(order()).toEqual([]);
+    expect(toasts.error.mock.calls).toEqual([[NESTED]]);
+  });
+
+  it("Keep says nothing of it over a session that works again by then", async () => {
+    const page = await loadList();
+    nested.mockImplementation(async () => {
+      emit({ kind: "upserted", summary: working("a") });
+      return NESTED;
+    });
+    expect(await page.actions.keep("a", { squash: true })).toBe(false);
+    expect(toasts.error).not.toHaveBeenCalled();
+    expect(toasts.info).toHaveBeenCalledOnce();
+  });
+
+  it("Discard refuses before it asks, with nothing stopped", async () => {
+    appears();
+    const page = await loadList();
+    fake.answers = { sessionHasWork: true };
+    const asked = answerPrompts(page, true);
+    expect(await page.actions.discard("a")).toBe(false);
+    expect(nested.mock.calls).toEqual([["a"]]);
+    expect(asked).toEqual([]);
+    expect(order()).toEqual(["sessionHasWork"]);
+    expect(toasts.error.mock.calls).toEqual([[NESTED]]);
+    expect(page.get().busy).toEqual({});
+  });
+
+  it("Discard refuses after a yes when one appeared during the question", async () => {
+    const page = await loadList();
+    fake.answers = { sessionHasWork: true };
+    const asked = answerPrompts(page, true, appears);
+    expect(await page.actions.discard("a")).toBe(false);
+    expect(asked).toHaveLength(1);
+    expect(order()).toEqual(["sessionHasWork"]);
+    expect(toasts.error.mock.calls).toEqual([[NESTED]]);
+    expect(toasts.info).not.toHaveBeenCalled();
+    expect(page.get().busy).toEqual({});
+  });
+
+  it("Discard stops nothing for a session that had a turn during that last look, and asks anew", async () => {
+    const page = await loadList();
+    fake.answers = { sessionHasWork: true };
+    let answers = true;
+    let asked = 0;
+    page.useConfirm.setState({
+      ask: async () => {
+        asked++;
+        const said = answers;
+        answers = false;
+        nested.mockImplementationOnce(async () => {
+          emit({
+            kind: "upserted",
+            summary: summary("a", {
+              last: { outcome: "done", access: "edit", endedAt: 9 },
+            }),
+          });
+          return null;
+        });
+        return said;
+      },
+    });
+    expect(await page.actions.discard("a")).toBe(false);
+    expect(asked).toBe(2);
+    expect(shells.releaseFolder).not.toHaveBeenCalled();
+  });
+
+  it.each(["none", "checkout"] as const)(
+    "Discard doesn't look in a folder that stays: %s",
+    async (mode) => {
+      appears();
+      const page = await loadList([
+        summary("a", { workspace: { ...NO_WORKSPACE, mode, path: REPO } }),
+      ]);
+      fake.answers = { sessionHasWork: false, discardSession: DISCARDED };
+      answerPrompts(page, true);
+      expect(await page.actions.discard("a")).toBe(true);
+      expect(nested).not.toHaveBeenCalled();
+    },
+  );
+
+  it("Keep and discard others leaves each one that has it, and says why", async () => {
+    const arm = { groupId: "g" };
+    const page = await loadList(["a", "b", "c"].map((id) => summary(id, arm)));
+    fake.answers = { keepSession: undefined, discardSession: DISCARDED };
+    nested.mockImplementation(async (id: string) =>
+      id === "b" ? NESTED : null,
+    );
+    answerPrompts(page, true);
+    expect(
+      await page.actions.keep("a", { squash: false, discardOthers: true }),
+    ).toBe(true);
+    expect(order().filter((line) => line.startsWith("release "))).toEqual([
+      `release ${FOLDER}`,
+      "release C:/worktrees/c",
+    ]);
+    expect(toasts.error.mock.calls).toEqual([[NESTED]]);
+    // It hasn't changed: the error is all there is to say of it.
+    expect(toasts.info).not.toHaveBeenCalled();
+  });
+
+  it("Resume doesn't look, since it doesn't always delete", async () => {
+    appears();
+    const page = await loadList([
+      summary("a", { removingSince: 1, removingBy: "discard" }),
+    ]);
+    fake.answers = { resumeSession: undefined };
+    expect(await page.actions.resume("a")).toBe(true);
+    expect(nested).not.toHaveBeenCalled();
   });
 });
 

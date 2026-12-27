@@ -739,6 +739,16 @@ async function withFolderReleased(
   }
 }
 
+/** The refusal of a removal that would delete another worktree along with the session's own.
+ *  Null = nothing is in the way, or nobody could look, or its folder stays anyway. */
+const refusalOverNested = ({
+  id,
+  workspace: { mode },
+}: SessionSummary): Promise<AppError | null> =>
+  mode === "worktree"
+    ? api.sessionNestedRefusal(id).catch(() => null)
+    : Promise.resolve(null);
+
 /** Whether git ran the squash's commit and something said no to it. Its other failures, the
  *  removal of the worktree after a squash that worked included, end with another code. */
 const isCommitRefused = (error: unknown): boolean =>
@@ -857,13 +867,13 @@ interface Agreed {
 
 /** Asks before a Keep that deletes something no commit has, again when a look after the
  *  answer finds other files than the prompt was about. `before` = what they agreed to
- *  already. Null = no Keep. */
+ *  already. Asks only while `repoPath` is the open repository. Null = no Keep. */
 async function askToKeep(
   id: string,
   { discardOthers = false, commits }: KeepOptions,
   before: Agreed | null = null,
+  repoPath = useUiStore.getState().repoPath,
 ): Promise<Agreed | null> {
-  const { repoPath } = useUiStore.getState();
   const summary = keepable(id);
   if (!summary) return null;
   let others =
@@ -957,9 +967,13 @@ function halfWay(
  *  where files are in no commit: git's name a flag that would delete them. A squash takes along
  *  what is staged, and only that. Null = the engine decides. */
 async function certainKeepRefusal(
-  { repoPath, workspace: { path, branch } }: SessionSummary,
+  summary: SessionSummary,
   squashes: boolean,
 ): Promise<AppError | null> {
+  const {
+    repoPath,
+    workspace: { path, branch },
+  } = summary;
   const refused = (message: string): AppError => ({ kind: "command", message });
   const [status, state] = await Promise.all([
     gitStatus(path).catch(() => null),
@@ -977,6 +991,8 @@ async function certainKeepRefusal(
       return refused(KEEP_REFUSED.offBranch(on, branch));
   }
   const refusal = await certainRemoveRefusal(repoPath, path);
+  // Over another worktree, but of a folder that it can't tell from the session's own.
+  if (refusal?.kind === "invalidArgument") return refusalOverNested(summary);
   if (!refusal || !isUncommittedRefusal(refusal)) return refusal;
   const lost = entries.filter(
     (one) => !isThrownAway(one) && !(squashes && one.unstaged === null),
@@ -1004,19 +1020,37 @@ export async function keep(id: string, options: KeepOptions): Promise<boolean> {
     { squash, ...rest }: KeepOptions,
     before: Agreed | null = null,
   ): Promise<boolean> => {
-    const agreed = await askToKeep(id, { squash, ...rest }, before);
+    const { repoPath } = useUiStore.getState();
+    const pressed = keepable(id);
+    if (!pressed) return false;
+    // Before the question, which would ask about a deletion that can't happen.
+    const nested = await refusalOverNested(pressed);
+    // In another repository a first try says and asks nothing, but a Keep with nothing to ask
+    // goes on. A second try says why it stopped: the session may be squashed by then.
+    const isAway = !before && useUiStore.getState().repoPath !== repoPath;
+    if (nested) {
+      if (isAway || !keepable(id)) return false;
+      throw nested;
+    }
+    const agreed = await askToKeep(
+      id,
+      { squash, ...rest },
+      before,
+      before ? undefined : repoPath,
+    );
     if (!agreed) return false;
     others = agreed.others;
     const summary = keepable(id);
     if (!summary) return false;
     const { workspace } = summary;
     // A certain refusal answers before anything is stopped for it. In a folder that is only
-    // partly there git counts what is missing as edits, so it isn't asked.
-    if (cutOffBy(summary) === null) {
-      const refusal = await certainKeepRefusal(summary, squash);
-      if (!keepable(id)) return false;
-      if (refusal) throw refusal;
-    }
+    // partly there git counts what is missing as edits, so git isn't asked.
+    const refusal =
+      cutOffBy(summary) === null
+        ? await certainKeepRefusal(summary, squash)
+        : await refusalOverNested(summary);
+    if (!keepable(id)) return false;
+    if (refusal) throw refusal;
     let written: boolean;
     try {
       written = await withFolderReleased(
@@ -1028,8 +1062,12 @@ export async function keep(id: string, options: KeepOptions): Promise<boolean> {
       // A hook of the squash can leave a file behind. The commits are one by then.
       if (!before && isRefusedAs(error, "ignoredLeft")) {
         const again = { ...rest, squash: false, commits: undefined };
-        const isKept = await keepAs(again, agreed);
-        if (squash && !isKept) toast.info(ONLY_SQUASHED);
+        let isKept = false;
+        try {
+          isKept = await keepAs(again, agreed);
+        } finally {
+          if (squash && !isKept) toast.info(ONLY_SQUASHED);
+        }
         return isKept;
       }
       if (!squash || !isCommitRefused(error)) throw error;
@@ -1109,7 +1147,8 @@ const askFor = ({ title, body, confirmLabel }: EndPrompt) =>
     .getState()
     .ask({ title, body, confirmLabel, confirmVariant: "destructive" });
 
-/** Always asks: a conversation is lost even when no file is. Asks again when the session isn't
+/** Asks before it deletes anything: a conversation is lost even when no file is. A refusal over
+ *  another worktree comes ahead of the question. Asks again when the session isn't
  *  what the prompt was about any more, but once in a row where only the engine says so, and not
  *  at all once the user went to another one. `from` = the session whose tab shows it. `waits`
  *  = it goes only once the prompt has given the focus back, which then can go on from its
@@ -1137,10 +1176,11 @@ export const discard = (
       const summary = sessionAt(id);
       if (!summary || !canGo()) return sayStayed();
       const asked = counted(summary);
-      const [hasWork, aside, looked] = await Promise.all([
+      const [hasWork, aside, looked, nested] = await Promise.all([
         api.sessionHasWork(id).catch(() => true),
         findSetAside(summary),
         lookForIgnored(summary),
+        refusalOverNested(summary),
       ]);
       const ahead = promptAhead();
       if (ahead) {
@@ -1155,6 +1195,7 @@ export const discard = (
         return sayStayed();
       // What was found is of before then.
       if (!isAsCounted(asked)) continue;
+      if (nested) throw nested;
       const prompt = promptToDiscard(
         summary,
         hasWork,
@@ -1217,6 +1258,11 @@ async function discardNow(
   const { id, workspace } = asked.summary;
   const { mode, path, branch } = workspace;
   if (!isAsCounted(asked)) return false;
+  // Again: the prompt can have been open for long, and the others of a Keep come without
+  // the look of a discard.
+  const nested = await refusalOverNested(asked.summary);
+  if (!isAsCounted(asked)) return false;
+  if (nested) throw nested;
   const write = async () => {
     const outcome = await api.discardSession(
       id,

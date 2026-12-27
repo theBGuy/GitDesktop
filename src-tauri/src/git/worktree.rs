@@ -18,6 +18,7 @@ use crate::git::branches::{
 };
 use crate::git::commit::{or_landed, ExpectedLanding, LandedAs};
 use crate::git::junctions::{Check, Removal};
+use crate::git::nested_worktree::{refusal_of, refuse_nested};
 use crate::git::runner::{
     acquire_repo_lock, acquire_repo_lock_unbounded, config_lock_busy, is_config_lock_contention,
     run_git, run_git_raw, run_git_raw_env, run_git_raw_input, run_git_worktree_admin,
@@ -1179,7 +1180,8 @@ fn may_change(folder: &Path) -> bool {
 
 /// `remove_worktree` for a caller that answers for the files in the folder: its last look runs
 /// once the removal holds the lock, which other removals can keep for minutes, and its error
-/// ends the call.
+/// ends the call. Without a pin, `InvalidArgument` out of here is always the refusal of
+/// [`refuse_nested`]: a Discard and the page tell it by its kind alone.
 pub(crate) async fn remove_worktree_after(
     state: &AppState,
     repo_path: &str,
@@ -1223,6 +1225,8 @@ pub(crate) async fn remove_worktree_after(
     // Nothing may error out of the wait: the removal IS the long operation.
     let domain = state.worktree_admin_lock(repo_path).await;
     let _guard = acquire_repo_lock_unbounded(&domain, "a worktree removal").await;
+    // Before a caller's last look, which can already delete files.
+    refuse_nested(repo_path, path).await?;
     let mut leaves_rest = false;
     if let Some(answered) = answered {
         leaves_rest = answered.leaves_rest;
@@ -1533,6 +1537,16 @@ pub async fn git_worktree_remove_refusal(
     path: String,
 ) -> AppResult<WorktreeRemoveRefusal> {
     worktree_remove_refusal(&repo_path, &path).await
+}
+
+/// The error that a removal of the worktree at `path`, forced or not, gives for another worktree
+/// that would go with it. Lock-free and read-only.
+#[tauri::command]
+pub async fn git_worktree_nested_refusal(
+    repo_path: String,
+    path: String,
+) -> AppResult<Option<AppError>> {
+    refusal_of(&repo_path, &path).await
 }
 
 /// [`read_remove_refusal`], with a folder its removal left behind answered as a
@@ -5305,6 +5319,377 @@ detached
         );
     }
 
+    /// Removals of a worktree with another one in it, or in git's data for it.
+    mod nested_worktree {
+        use super::*;
+
+        const APPS_PLACE: &str = ".gitdesktop/worktrees/topic";
+
+        /// A detached worktree of the repository at `repo`, with a file no commit has.
+        async fn worktree_at(repo: &str, at: &Path) {
+            let at_s = at.to_string_lossy();
+            run(repo, &["worktree", "add", "-q", "--detach", &at_s]).await;
+            std::fs::write(at.join("draft.txt"), "only here").unwrap();
+        }
+
+        async fn hide(repo: &str, rule: &str) {
+            let common = crate::git::junctions::common_dir(repo).await.unwrap();
+            let info = common.join("info");
+            std::fs::create_dir_all(&info).unwrap();
+            std::fs::write(info.join("exclude"), rule).unwrap();
+        }
+
+        /// A worktree of a repository with the submodule `dep`, checked out: the repository, the
+        /// worktree, and the submodule's folder in it.
+        async fn with_submodule(marker: &str) -> (tempfile::TempDir, String, String, String) {
+            let (base, repo) = setup_repo(marker).await;
+            let dep = base
+                .path()
+                .join("dep-origin")
+                .to_string_lossy()
+                .into_owned();
+            run(&repo, &["clone", "-q", &repo, &dep]).await;
+            run(&repo, &["submodule", "add", "-q", &dep, "dep"]).await;
+            run(&repo, &["commit", "-qm", "dep"]).await;
+            let wt = base.path().join("wt dir").to_string_lossy().into_owned();
+            run(&repo, &["worktree", "add", "-q", "-b", marker, &wt, "HEAD"]).await;
+            run(&wt, &["submodule", "update", "-q", "--init"]).await;
+            let sub = Path::new(&wt).join("dep").to_string_lossy().into_owned();
+            hide(&sub, "/.gitdesktop").await;
+            (base, repo, wt, sub)
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Kept {
+            /// Where the app puts one, in the folder.
+            Folder,
+            /// Its record is gone.
+            Pruned,
+            /// Of another repository.
+            Another,
+            /// In a nested repository's `.git` folder.
+            GitFolder,
+            /// Of a submodule, in the submodule's folder.
+            Submodule,
+            /// Of a submodule, in git's data for the outer worktree.
+            Data,
+            /// Of a submodule, with its record there.
+            Elsewhere,
+        }
+
+        struct Nested {
+            base: tempfile::TempDir,
+            repo: String,
+            wt: String,
+            kept: PathBuf,
+        }
+
+        impl Nested {
+            async fn new(place: Kept) -> Self {
+                let (base, repo, wt, of, kept) = match place {
+                    Kept::Submodule | Kept::Data | Kept::Elsewhere => {
+                        let (base, repo, wt, sub) = with_submodule("nested-sub").await;
+                        let kept = match place {
+                            Kept::Submodule => Path::new(&sub).join(APPS_PLACE),
+                            Kept::Data => admin_dir(&sub).await.join(APPS_PLACE),
+                            _ => base.path().join("far"),
+                        };
+                        (base, repo, wt, sub, kept)
+                    }
+                    _ => {
+                        let (base, repo, wt) = refusal_fixture("nested").await;
+                        hide(&repo, "/.gitdesktop\n/vendor\n").await;
+                        let of = match place {
+                            Kept::Another => base.path().join("another"),
+                            Kept::GitFolder => Path::new(&wt).join("vendor"),
+                            _ => PathBuf::from(&repo),
+                        };
+                        let kept = match place {
+                            Kept::GitFolder => of.join(".git").join(APPS_PLACE),
+                            _ => Path::new(&wt).join(APPS_PLACE),
+                        };
+                        if matches!(place, Kept::Another | Kept::GitFolder) {
+                            nested_repo(&of).await;
+                        }
+                        (base, repo, wt, of.to_string_lossy().into_owned(), kept)
+                    }
+                };
+                worktree_at(&of, &kept).await;
+                if place == Kept::Pruned {
+                    std::fs::remove_dir_all(admin_dir(&kept.to_string_lossy()).await).unwrap();
+                }
+                Self {
+                    base,
+                    repo,
+                    wt,
+                    kept,
+                }
+            }
+
+            async fn remove(&self, force: bool) -> AppResult<WorktreeRemoveOutcome> {
+                let state = AppState::default();
+                remove_worktree(&state, &self.repo, &self.wt, None, force, None).await
+            }
+
+            async fn predicted(&self) -> Option<AppError> {
+                let asked = git_worktree_nested_refusal(self.repo.clone(), self.wt.clone());
+                asked.await.unwrap()
+            }
+
+            fn refusal(&self, place: Kept) -> String {
+                let at = dunce::canonicalize(&self.kept).unwrap();
+                let at = at.display();
+                match place {
+                    Kept::Data => format!(
+                        "Can't remove the worktree while another one is inside Git's data for it \
+                         — remove or move the one at {at} first."
+                    ),
+                    Kept::Elsewhere => format!(
+                        "Can't remove the worktree while the one at {at} keeps its history in \
+                         Git's data for it — push the commits you need from that one, then \
+                         remove it first."
+                    ),
+                    _ => format!(
+                        "Can't remove the worktree while another one is inside its folder — \
+                         remove or move the one at {at} first."
+                    ),
+                }
+            }
+
+            /// Nothing was removed, and the other worktree is as it was.
+            async fn assert_whole(&self, case: &str) {
+                let draft = std::fs::read_to_string(self.kept.join("draft.txt"));
+                assert_eq!(draft.unwrap(), "only here", "{case}");
+                assert!(Path::new(&self.wt).join("a.txt").is_file(), "{case}");
+                assert!(
+                    worktree_is_registered(&self.repo, &self.wt).await,
+                    "{case}: git lists it"
+                );
+                run(&self.wt, &["status", "--porcelain"]).await;
+            }
+        }
+
+        fn text(refused: AppError) -> String {
+            match refused {
+                AppError::InvalidArgument(text) => text,
+                other => panic!("another kind: {other:?}"),
+            }
+        }
+
+        async fn refuses(place: Kept) {
+            let nested = Nested::new(place).await;
+            let kept = nested.kept.to_string_lossy().into_owned();
+            let mut head = None;
+            if place != Kept::Pruned {
+                std::fs::write(nested.kept.join("staged.txt"), "staged").unwrap();
+                let id = ["-c", "user.name=T", "-c", "user.email=t@t.local"];
+                let commit = [
+                    &id[..],
+                    &["commit", "-q", "--allow-empty", "-m", "unpushed"],
+                ];
+                run(&kept, &commit.concat()).await;
+                run(&kept, &["add", "staged.txt"]).await;
+                head = Some(run(&kept, &["rev-parse", "HEAD"]).await);
+            }
+            let predicted = text(nested.predicted().await.expect("predicted"));
+            assert_eq!(predicted, nested.refusal(place), "{place:?}");
+            for force in [false, true] {
+                let case = format!("{place:?}, force {force}");
+                let refused = nested.remove(force).await.expect_err(&case);
+                assert_eq!(text(refused), predicted, "{case}");
+                nested.assert_whole(&case).await;
+                if let Some(head) = &head {
+                    let now = run(&kept, &["rev-parse", "HEAD^{commit}"]).await;
+                    assert_eq!(&now, head, "{case}");
+                    let status = run(&kept, &["status", "--porcelain"]).await;
+                    assert_eq!(status, "A  staged.txt\n?? draft.txt\n", "{case}");
+                }
+            }
+            drop(nested.base);
+        }
+
+        #[tokio::test]
+        async fn one_in_the_folder_refuses() {
+            refuses(Kept::Folder).await;
+        }
+
+        #[tokio::test]
+        async fn one_whose_record_is_gone_refuses() {
+            refuses(Kept::Pruned).await;
+        }
+
+        #[tokio::test]
+        async fn one_of_another_repository_refuses() {
+            refuses(Kept::Another).await;
+        }
+
+        #[tokio::test]
+        async fn one_in_a_nested_git_folder_refuses() {
+            refuses(Kept::GitFolder).await;
+        }
+
+        #[tokio::test]
+        async fn one_of_a_submodule_in_its_folder_refuses() {
+            refuses(Kept::Submodule).await;
+        }
+
+        #[tokio::test]
+        async fn one_in_gits_data_refuses() {
+            refuses(Kept::Data).await;
+        }
+
+        #[tokio::test]
+        async fn one_elsewhere_with_its_record_there_refuses() {
+            refuses(Kept::Elsewhere).await;
+        }
+
+        /// `worktree.useRelativePaths` for both worktrees, which git from 2.48 on knows.
+        #[tokio::test]
+        async fn one_with_relative_paths_refuses() {
+            let said = run(".", &["--version"]).await;
+            let mut parts = said.trim_start_matches("git version ").split('.');
+            let mut next = || {
+                parts
+                    .next()
+                    .and_then(|part| part.trim().parse::<u32>().ok())
+            };
+            if (next(), next()) < (Some(2), Some(48)) {
+                eprintln!("skipped: git before 2.48 writes only absolute worktree paths");
+                return;
+            }
+            let is_relative = |admin: &Path| {
+                let record = std::fs::read_to_string(admin.join("gitdir")).unwrap();
+                assert!(record.starts_with(".."), "fixture: {record}");
+            };
+            for place in [Kept::Folder, Kept::Data, Kept::Elsewhere] {
+                let nested = Nested::new(place).await;
+                let on = ["-c", "worktree.useRelativePaths=true"];
+                let both = [
+                    nested.kept.to_string_lossy().into_owned(),
+                    nested.wt.clone(),
+                ];
+                for at in &both {
+                    let admin = admin_dir(at).await;
+                    let from = crate::git::junctions::common_dir(at).await.unwrap();
+                    let repair = [&on[..], &["worktree", "repair", at]].concat();
+                    run(&from.to_string_lossy(), &repair).await;
+                    is_relative(&admin);
+                }
+                let predicted = text(nested.predicted().await.expect("predicted"));
+                assert_eq!(predicted, nested.refusal(place), "{place:?}");
+                for force in [false, true] {
+                    let refused = nested.remove(force).await.expect_err("refused");
+                    assert_eq!(text(refused), predicted, "{place:?}, force {force}");
+                    nested.assert_whole(&format!("{place:?}, relative")).await;
+                }
+            }
+        }
+
+        /// A session's last look deletes files.
+        #[tokio::test]
+        async fn it_refuses_before_the_callers_last_look() {
+            let nested = Nested::new(Kept::Folder).await;
+            let has_run = AtomicBool::new(false);
+            for (is_there, force) in [(true, false), (true, true), (false, true)] {
+                if !is_there {
+                    let kept = nested.kept.to_string_lossy().into_owned();
+                    let args = ["worktree", "remove", "--force", &kept];
+                    run(&nested.repo, &args).await;
+                }
+                let answered = Answered {
+                    last_look: Box::pin(async {
+                        has_run.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }),
+                    leaves_rest: false,
+                };
+                let state = AppState::default();
+                let removed = remove_worktree_after(
+                    &state,
+                    &nested.repo,
+                    &nested.wt,
+                    None,
+                    force,
+                    None,
+                    Some(answered),
+                )
+                .await;
+                assert_eq!(removed.is_err(), is_there, "{removed:?}");
+                assert_eq!(has_run.load(Ordering::SeqCst), !is_there, "force {force}");
+            }
+        }
+
+        /// Removals that take no other worktree along.
+        #[tokio::test]
+        async fn the_others_go_on() {
+            // Beside the folder.
+            let (base, repo, wt) = refusal_fixture("nested-none").await;
+            let beside = base.path().join("wt dir 2");
+            worktree_at(&repo, &beside).await;
+            // Behind a link in it, hidden so that git goes on unforced.
+            hide(&repo, "/link").await;
+            let link = Path::new(&wt).join("link");
+            #[cfg(windows)]
+            crate::test_junction::make_junction(&link, &beside);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&beside, &link).unwrap();
+            assert!(link.join(".git").is_file(), "control");
+            goes(&repo, &wt, false).await;
+            assert!(beside.join("draft.txt").is_file());
+            run(&beside.to_string_lossy(), &["status"]).await;
+
+            // A stale record.
+            let nested = Nested::new(Kept::Elsewhere).await;
+            assert!(nested.predicted().await.is_some(), "control");
+            std::fs::remove_dir_all(&nested.kept).unwrap();
+            goes(&nested.repo, &nested.wt, true).await;
+
+            // One in the data of another worktree of the repository.
+            let nested = Nested::new(Kept::Data).await;
+            let second = nested.base.path().join("second");
+            let second_s = second.to_string_lossy().into_owned();
+            worktree_at(&nested.repo, &second).await;
+            goes(&nested.repo, &second_s, true).await;
+            nested.assert_whole("the second one is gone").await;
+
+            // A submodule whose repository is in a folder called `worktrees`.
+            let (base, repo) = setup_repo("nested-named").await;
+            let dep = base
+                .path()
+                .join("dep-origin")
+                .to_string_lossy()
+                .into_owned();
+            run(&repo, &["clone", "-q", &repo, &dep]).await;
+            let add = [
+                "submodule",
+                "add",
+                "-q",
+                "--name",
+                "worktrees/x",
+                &dep,
+                "dep",
+            ];
+            run(&repo, &add).await;
+            run(&repo, &["commit", "-qm", "dep"]).await;
+            let wt = base.path().join("wt").to_string_lossy().into_owned();
+            run(&repo, &["worktree", "add", "-q", "--detach", &wt]).await;
+            run(&wt, &["submodule", "update", "-q", "--init"]).await;
+            let sub = Path::new(&wt).join("dep");
+            let store = admin_dir(&sub.to_string_lossy()).await;
+            assert!(store.ends_with("modules/worktrees/x"), "control: {store:?}");
+            goes(&repo, &wt, true).await;
+        }
+
+        async fn goes(repo: &str, wt: &str, force: bool) {
+            let asked = git_worktree_nested_refusal(repo.into(), wt.into()).await;
+            assert!(matches!(asked, Ok(None)), "{asked:?}");
+            let state = AppState::default();
+            let removed = remove_worktree(&state, repo, wt, None, force, None).await;
+            assert!(removed.is_ok(), "{removed:?}");
+            assert!(!Path::new(wt).exists());
+        }
+    }
+
     /// Removals of a worktree with a junction in it. What it leads to is always in the test's own
     /// temp folder, since an older git empties that when the clearing is broken.
     #[cfg(windows)]
@@ -5484,7 +5869,7 @@ detached
             }
         }
 
-        /// No check of ours, and one git that deletes.
+        /// One git that deletes, and none of git's own checks is asked.
         #[tokio::test]
         async fn a_worktree_without_a_link_takes_one_call() {
             let f = Fixture::new("").await;
@@ -5496,7 +5881,9 @@ detached
             let expected = [
                 vec!["rev-parse", "--show-toplevel"],
                 vec!["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                // This one finds git's own data for the worktree.
+                // These find git's own data for the worktree, to look for another worktree in it
+                // and for links. No flag: a git before 2.31 prints it back as a line of its own.
+                vec!["rev-parse", "--git-common-dir"],
                 vec!["rev-parse", "--git-common-dir"],
                 vec![flag, setting, "worktree", "remove", &f.wt],
             ];

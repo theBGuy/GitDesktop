@@ -14,6 +14,7 @@ pub mod history;
 pub(crate) mod ignored_guard;
 pub(crate) mod junctions;
 pub(crate) mod nested_git;
+pub(crate) mod nested_worktree;
 pub mod ops;
 pub mod pathspec;
 pub mod pr_checkout;

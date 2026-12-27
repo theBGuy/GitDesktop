@@ -22,6 +22,7 @@ import {
   useIsRemovingWorktree,
   useWorktreeRemovalStore,
 } from "@/lib/stores/worktree-removal";
+import { isAppError } from "@/lib/tauri/invoke";
 import { toastError } from "@/lib/toast";
 import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn } from "@/lib/utils";
@@ -120,6 +121,12 @@ export function DeleteWorktreeDialog({
     onSuccess: () => onClose(),
     onError: (e: unknown, force: boolean) => {
       if (!worktree) return;
+      // The app's own refusal (another worktree inside the folder): force doesn't
+      // override it, and it names a path the word test below would read.
+      if (isAppError(e) && e.kind === "invalidArgument") {
+        toastError(e);
+        return;
+      }
       const msg = String((e as { message?: string })?.message ?? e);
       // git refuses a non-force remove of a dirty/locked worktree; surface
       // the escalation rather than failing silently. The path is stripped

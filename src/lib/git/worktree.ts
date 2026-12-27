@@ -169,6 +169,12 @@ export const worktreeRemoveRefusal = (repoPath: string, path: string) =>
     path,
   });
 
+/** The refusal the backend answers a removal of the worktree at `path` with, forced
+ *  or not, while another worktree would go with its folder; null when nothing is in
+ *  the way. Rejects when it couldn't be asked. */
+export const worktreeNestedRefusal = (repoPath: string, path: string) =>
+  invoke<AppError | null>("git_worktree_nested_refusal", { repoPath, path });
+
 const LOCK_OVERRIDE = "use 'remove -f -f' to override or unlock first";
 
 /** `is_eol_warning` in src-tauri/src/git/runner.rs. */
@@ -200,7 +206,7 @@ const UNCOMMITTED = "contains modified or untracked files";
 /** Whether a refusal of {@link worktreeRemoveRefusalError} is about files that no commit
  *  has, for a caller that has better words for it than git. */
 export const isUncommittedRefusal = (refusal: AppError): boolean =>
-  refusal.message.includes(UNCOMMITTED);
+  refusal.kind === "git" && refusal.message.includes(UNCOMMITTED);
 
 /** What the backend rejects with when git 2.51.1 refuses `worktree remove <path>`
  *  for the first axis git checks (locked, then submodules, then dirty; git's
