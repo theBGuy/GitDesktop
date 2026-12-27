@@ -691,6 +691,362 @@ fn codexs_commands_get_the_full_path_back_when_it_fits() {
     assert!(same.args.is_empty() && same.env.is_empty());
 }
 
+/// Its driver starts what `launch` built, and only that. The per-turn runner's Codex gets the
+/// pair where `stream_agent` starts it, so nothing here hands it one.
+#[test]
+fn a_live_codex_gets_its_path_once_from_its_launch() {
+    use crate::source_scan::Scan;
+    let path = CodexPath {
+        short: "S".into(),
+        full: "P".into(),
+    };
+    let live = for_codex("codex.exe".into(), Path::new("f"), Some(path), None);
+    let setting = |arg: &&String| arg.starts_with("shell_environment_policy");
+    assert_eq!(live.args.iter().filter(setting).count(), 1);
+    assert_eq!(
+        live.env.iter().filter(|(name, _)| name == "PATH").count(),
+        1
+    );
+
+    let launch = Scan::of_fn("launch.rs", include_str!("../launch.rs"), "launch");
+    let given = ["program", "cwd", "own_codex_path()", "temp.as_deref()"];
+    let built = launch.calls("for_codex");
+    assert!(built.len() == 1 && built.expect_one().args_are(&given));
+    assert!(launch.idents("codex_shell_path").is_empty());
+    let driver = Scan::file("codex/mod.rs", include_str!("../codex/mod.rs"));
+    assert!(driver.idents("stream_agent").is_empty());
+    assert!(driver.idents("codex_shell").is_empty());
+    let temp = Path::new("t");
+    let turn = per_turn(Path::new("f"), Some(temp));
+    assert!(turn.args.is_empty());
+    assert_eq!(turn.env, temp_variables(temp));
+}
+
+#[test]
+fn nothing_is_added_when_the_path_stays() {
+    let none = (Vec::new(), None);
+    assert_eq!(shell_path_for(None, Path::new("codex.exe")), none);
+    if !cfg!(windows) {
+        assert_eq!(own_codex_path(), None);
+        assert_eq!(codex_shell_path(Path::new("codex")), none);
+    }
+}
+
+// ---------------------------------------------------- Codex's own sandbox mode
+
+#[test]
+fn only_an_unelevated_mode_counts_in_codexs_order() {
+    let none = || json!(null);
+    let older = json!({ "experimental_windows_sandbox": true });
+    let oldest = json!({ "enable_experimental_windows_sandbox": true });
+    let elevated = json!({ "elevated_windows_sandbox": true });
+    let all = json!({
+        "elevated_windows_sandbox": true,
+        "experimental_windows_sandbox": true,
+        "enable_experimental_windows_sandbox": true,
+    });
+    let off = json!({
+        "elevated_windows_sandbox": false,
+        "experimental_windows_sandbox": false,
+        "enable_experimental_windows_sandbox": "true",
+    });
+    let not_elevated = json!({
+        "elevated_windows_sandbox": false,
+        "experimental_windows_sandbox": true,
+    });
+    let mode = |name: &str| json!({ "sandbox": name, "sandbox_private_desktop": null });
+    for (windows, features, wanted) in [
+        (mode("unelevated"), none(), true),
+        (mode("unelevated"), elevated.clone(), true),
+        (none(), older.clone(), true),
+        (none(), oldest, true),
+        (mode(""), not_elevated, true),
+        (mode("elevated"), none(), false),
+        (mode("elevated"), older, false),
+        (mode("mxc"), none(), false),
+        (mode("one of tomorrow"), none(), false),
+        (none(), elevated, false),
+        (none(), all, false),
+        (json!({ "sandbox": null }), off, false),
+    ] {
+        let case = format!("{windows} {features}");
+        let config = json!({ "model": "m", "windows": windows, "features": features });
+        let result = json!({ "config": config });
+        assert_eq!(is_unelevated(&result), wanted, "{case}");
+    }
+}
+
+#[test]
+fn a_user_without_a_mode_gets_no_sandbox_from_us() {
+    for config in [
+        json!({ "model": "m" }),
+        json!({ "windows": null, "features": null }),
+        json!({ "windows": {}, "features": {} }),
+        json!({ "windows": { "sandbox": "" }, "features": { "hooks": true } }),
+    ] {
+        assert!(!is_unelevated(&json!({ "config": config })), "{config}");
+    }
+}
+
+#[test]
+fn a_result_without_settings_gets_no_sandbox_from_us() {
+    for result in [
+        json!(null),
+        json!({}),
+        json!({ "config": null }),
+        json!("x"),
+    ] {
+        assert!(!is_unelevated(&result), "{result}");
+    }
+}
+
+/// Tells this test binary, run again, how to play Codex's app-server: one word for the whole of
+/// it, or the mode it names for the folder and the one without, as in `unelevated/none`.
+const PLAYS: &str = "GD_TEST_CODEX_SETTINGS";
+const FOLDER: &str = "GD_TEST_CODEX_SETTINGS_FOLDER";
+const SNIPPET: &str = "GD_TEST_CODEX_SETTINGS_SNIPPET";
+/// Written first of all.
+const PLAYED: &str = "played";
+/// Written once the input has ended, so by a process that got to its own end.
+const ENDED: &str = "ended";
+
+/// A check that fails here ends the process, which the asking test reads as no answer.
+#[test]
+#[ignore = "run by the tests below"]
+fn plays_codexs_settings() {
+    use std::io::{BufRead, Write};
+    use std::sync::mpsc::RecvTimeoutError;
+    let Ok(plays) = std::env::var(PLAYS) else {
+        return;
+    };
+    let folder = std::env::var(FOLDER).unwrap();
+    std::fs::write(Path::new(&folder).join(PLAYED), "").unwrap();
+    let args: Vec<String> = std::env::args().collect();
+    assert_eq!(args.last().map(String::as_str), Some("app-server"));
+    let (heard, input) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            heard.send(message).unwrap();
+        }
+    });
+    let say = |line: Value| {
+        let mut out = std::io::stdout();
+        writeln!(out, "{line}").unwrap();
+        out.flush().unwrap();
+    };
+    println!();
+    if plays == "silent" {
+        let snippet = std::env::var(SNIPPET).unwrap();
+        #[cfg(windows)]
+        let mut shell = {
+            use std::os::windows::process::CommandExt;
+            let mut shell = std::process::Command::new("cmd.exe");
+            shell.raw_arg(format!("/d /s /c \"{snippet}\""));
+            shell
+        };
+        #[cfg(unix)]
+        let mut shell = {
+            let mut shell = std::process::Command::new("sh");
+            shell.arg("-c").arg(snippet);
+            shell
+        };
+        assert!(shell.status().unwrap().success());
+        // Longer than any test waits, and an end all the same.
+        std::thread::sleep(10 * HANG_GUARD);
+        return;
+    }
+
+    let hello = input.recv().unwrap();
+    assert_eq!(
+        (&hello["id"], &hello["method"]),
+        (&json!(1), &json!("initialize"))
+    );
+    assert_eq!(hello["params"]["clientInfo"]["name"], "gitdesktop");
+    match plays.as_str() {
+        "refuses hello" => say(json!({ "id": 1, "error": { "code": 1, "message": "no" } })),
+        "ends" => return,
+        _ => say(json!({ "id": 1, "result": { "userAgent": "x" } })),
+    }
+    if let Ok(ready) = input.recv() {
+        assert_eq!(ready, json!({ "method": "initialized" }));
+        let params = [
+            json!({ "cwd": folder, "includeLayers": false }),
+            json!({ "includeLayers": false }),
+        ];
+        for ((id, params), mode) in (2..).zip(params).zip(plays.split('/')) {
+            let Ok(read) = input.recv() else {
+                break;
+            };
+            let wanted = json!({ "id": id, "method": "config/read", "params": params });
+            assert_eq!(read, wanted);
+            // Codex drops a question whose input ends before the reply.
+            let more = input.recv_timeout(Duration::from_millis(200));
+            assert_eq!(more, Err(RecvTimeoutError::Timeout));
+            let named = |mode: Value| json!({ "config": { "windows": { "sandbox": mode } } });
+            let wrong = named(json!("elevated"));
+            println!("not a message");
+            say(json!([id]));
+            say(json!({ "method": "configWarning", "params": {} }));
+            say(json!({ "id": id, "method": "asks/something", "result": wrong }));
+            say(json!({ "id": id + 7, "result": wrong }));
+            say(json!({ "id": id.to_string(), "result": wrong }));
+            say(match mode {
+                "refused" => json!({ "id": id, "error": { "code": 1, "message": "no" } }),
+                "nothing" => json!({ "id": id, "result": {} }),
+                "none" => json!({ "id": id, "result": named(json!(null)) }),
+                mode => json!({ "id": id, "result": named(json!(mode)) }),
+            });
+        }
+        assert!(input.recv().is_err(), "nothing else is asked");
+    }
+    // Long enough that a kill right after the answer comes first.
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::write(Path::new(&folder).join(ENDED), "").unwrap();
+}
+
+fn stand_in(folder: &Path, plays: &str, snippet: String) -> Launch {
+    let args = [
+        "--exact",
+        "live::launch::tests::plays_codexs_settings",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ];
+    let folder_text = folder.to_str().unwrap().to_string();
+    Launch {
+        args: args.map(str::to_string).into(),
+        env: vec![
+            (PLAYS.into(), plays.into()),
+            (FOLDER.into(), folder_text),
+            (SNIPPET.into(), snippet),
+        ],
+        ..plain(std::env::current_exe().unwrap(), folder)
+    }
+}
+
+/// The answer of a computer whose first `pwsh` is the Store's.
+fn to_change() -> Option<CodexPath> {
+    let (short, full) = ("S".into(), "P".into());
+    Some(CodexPath { short, full })
+}
+
+fn stage() -> tempfile::TempDir {
+    let mut named = tempfile::Builder::new();
+    named.prefix("gd-codex-asked-").tempdir().unwrap()
+}
+
+/// Waits until the stand-in of `folder` has come to its own end.
+async fn ended(folder: &Path, case: &str) {
+    let deadline = Instant::now() + HANG_GUARD;
+    while !folder.join(ENDED).exists() {
+        assert!(Instant::now() < deadline, "{case}: killed, or never let go");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// What a review passes after a stand-in that plays `plays` and comes to its own end.
+async fn setting_after(plays: &str) -> Option<&'static str> {
+    use crate::proc_tree::test_support::remove_when_free;
+    let folder = stage();
+    let launch = stand_in(folder.path(), plays, String::new());
+    let began = Instant::now();
+    let setting = sandbox_setting(to_change(), &launch, HANG_GUARD, HANG_GUARD).await;
+    assert!(
+        began.elapsed() < HANG_GUARD,
+        "{plays}: known before the limit"
+    );
+    assert!(folder.path().join(PLAYED).exists(), "{plays}");
+    if plays != "ends" {
+        ended(folder.path(), plays).await;
+    }
+    remove_when_free(folder);
+    setting
+}
+
+/// The right answer only comes back if every other line was passed over.
+#[tokio::test]
+async fn codex_is_asked_for_the_users_mode_and_may_end_by_itself() {
+    let setting = setting_after("unelevated/unelevated").await;
+    assert_eq!(setting, Some("windows.sandbox=\"unelevated\""));
+}
+
+#[tokio::test]
+async fn a_mode_only_the_repository_names_isnt_the_users() {
+    for plays in ["unelevated/none", "unelevated/elevated"] {
+        assert_eq!(setting_after(plays).await, None, "{plays}");
+    }
+}
+
+#[tokio::test]
+async fn a_repositorys_other_mode_stays() {
+    for plays in ["elevated/unelevated", "none/unelevated"] {
+        assert_eq!(setting_after(plays).await, None, "{plays}");
+    }
+}
+
+#[tokio::test]
+async fn codex_isnt_asked_when_the_path_stays() {
+    let folder = Folder::new("ask-not");
+    let launch = stand_in(&folder.0, "unelevated/unelevated", String::new());
+    let setting = sandbox_setting(None, &launch, HANG_GUARD, HANG_GUARD).await;
+    assert_eq!(setting, None);
+    assert!(!folder.0.join(PLAYED).exists());
+}
+
+#[tokio::test]
+async fn a_question_that_fails_changes_nothing() {
+    for plays in [
+        "refuses hello",
+        "refused/unelevated",
+        "unelevated/refused",
+        "nothing/unelevated",
+        "unelevated/nothing",
+        "ends",
+    ] {
+        assert_eq!(setting_after(plays).await, None, "{plays}");
+    }
+    let folder = Folder::new("ask-none");
+    let missing = plain(folder.0.join("no-codex"), &folder.0);
+    let setting = sandbox_setting(to_change(), &missing, HANG_GUARD, HANG_GUARD).await;
+    assert_eq!(setting, None);
+}
+
+#[tokio::test]
+async fn a_codex_that_never_answers_is_given_up_with_all_it_started() {
+    use crate::proc_tree::test_support::{remove_when_free, wait_until, Holder, HostShell, Keeps};
+    #[cfg(windows)]
+    let shell = HostShell::Cmd;
+    #[cfg(unix)]
+    let shell = HostShell::Sh;
+    // On a busy computer the first limit can pass before the stand-in has started anything.
+    for seconds in [3, 12, 40] {
+        let dir = tempfile::Builder::new()
+            .prefix("gd-codex-silent-")
+            .tempdir()
+            .unwrap();
+        let holder = Holder::new(dir.path());
+        let snippet = holder.launch_snippet(shell, Keeps::Neither);
+        let launch = stand_in(dir.path(), "silent", snippet);
+        let limit = Duration::from_secs(seconds);
+        let asked = sandbox_setting(to_change(), &launch, limit, HANG_GUARD);
+        let setting = tokio::time::timeout(HANG_GUARD, asked).await;
+        assert_eq!(setting.expect("it returns"), None);
+        // The task that ends the process runs on this thread.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = holder.started();
+        if started {
+            assert!(wait_until(|| !holder.alive(), HANG_GUARD));
+        }
+        drop(holder);
+        remove_when_free(dir);
+        if started {
+            return;
+        }
+    }
+    panic!("the stand-in never started");
+}
+
 #[test]
 fn codex_gets_a_temporary_folder_of_the_conversations_own() {
     let root = Folder::new("temp");

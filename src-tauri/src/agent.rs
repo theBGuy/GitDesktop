@@ -23,6 +23,7 @@ use tokio::sync::Notify;
 
 use crate::error::{AppError, AppResult};
 use crate::fsops::write_owner_only;
+use crate::live::launch::CODEX_UNELEVATED;
 use crate::state::AppState;
 
 pub(crate) mod outside;
@@ -4239,7 +4240,7 @@ fn codex_session_args(
             // only". The unelevated restricted token allows reads; the read-only
             // policy still denies every write.
             args.push("-c".into());
-            args.push("windows.sandbox=\"unelevated\"".into());
+            args.push(CODEX_UNELEVATED.into());
         }
     } else if container {
         args.push("--dangerously-bypass-approvals-and-sandbox".into());
@@ -4254,7 +4255,7 @@ fn codex_session_args(
             // Select the unelevated restricted-token sandbox, else `workspace-write`
             // silently degrades to read-only on Windows.
             args.push("-c".into());
-            args.push("windows.sandbox=\"unelevated\"".into());
+            args.push(CODEX_UNELEVATED.into());
         }
     }
     if web {
@@ -5704,12 +5705,22 @@ fn clip_target(s: &str) -> String {
 /// Codex `exec` runs as a read-only agent — there is no diff-only mode, it
 /// always explores via shell read commands. Globals (`--cd`/`-a`/`-s`/`-m`)
 /// must precede `exec`; the prompt is read from stdin via the `-` sentinel.
-fn codex_review_args(model: &str, repo_path: &str, effort: &str) -> Vec<String> {
+///
+/// `sandbox` is the `-c` value that selects a Windows sandbox, `None` to leave that to the user's
+/// own settings.
+fn codex_review_args(
+    model: &str,
+    repo_path: &str,
+    effort: &str,
+    sandbox: Option<&str>,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--cd".into(),
         repo_path.into(),
         "--ask-for-approval".into(),
-        "never".into(), // no approval path ⇒ writes/network denied, never prompts
+        // It never prompts, and the read-only sandbox denies every write. Windows's
+        // `unelevated` one confines files alone, so some commands may go online there anyway.
+        "never".into(),
         "--sandbox".into(),
         "read-only".into(),
     ];
@@ -5721,6 +5732,10 @@ fn codex_review_args(model: &str, repo_path: &str, effort: &str) -> Vec<String> 
     args.push("--json".into());
     args.push("-c".into());
     args.push(CODEX_HOOKS_OFF.into());
+    if let Some(setting) = sandbox {
+        args.push("-c".into());
+        args.push(setting.into());
+    }
     if let Some(e) = codex_effort(effort) {
         args.push("-c".into());
         args.push(format!("model_reasoning_effort=\"{e}\""));
@@ -6483,6 +6498,26 @@ async fn wait_for_session_container<'a>(
     }
 }
 
+/// The `PATH` for a Codex run on this computer in the unelevated sandbox, which can't start the
+/// Store's PowerShell. The setting that gives its commands the full one back goes into `args`.
+/// Any other run keeps both, and `path` isn't asked for it.
+fn codex_shell(
+    kind: AgentKind,
+    container: bool,
+    args: &mut Vec<String>,
+    path: impl FnOnce() -> (Vec<String>, Option<String>),
+) -> Option<String> {
+    let unelevated = |pair: &[String]| pair[0] == "-c" && pair[1] == CODEX_UNELEVATED;
+    if kind != AgentKind::Codex || container || !args.windows(2).any(unelevated) {
+        return None;
+    }
+    let (added, path) = path();
+    // Ahead of the closing `-`, which stands for the prompt.
+    let end = args.len() - 1;
+    args.splice(end..end, added);
+    path
+}
+
 /// Spawns an agent CLI, streams its stdout as `ReviewEvent`s until a terminal
 /// event / EOF / cancel / timeout, then emits a final `Error` if no terminal
 /// result arrived. Shared by `agent_review` (read-only) and `agent_session`
@@ -6499,7 +6534,7 @@ async fn stream_agent(
     cancel: Arc<Notify>,
     kind: AgentKind,
     binary: &Path,
-    args: Vec<String>,
+    mut args: Vec<String>,
     stdin_text: String,
     cwd: &str,
     timeout: Duration,
@@ -6538,6 +6573,9 @@ async fn stream_agent(
         return Ok(None);
     }
     let claude_resumed = claude_args_resume(&args);
+    let codex_path = codex_shell(kind, container_kill.is_some(), &mut args, || {
+        crate::live::launch::codex_shell_path(binary)
+    });
     let mut cmd = Command::new(binary);
     sanitize_child_env(&mut cmd);
     cmd.args(args)
@@ -6553,7 +6591,11 @@ async fn stream_agent(
     }
     // A container's opencode is a Linux program, which never looks in its working folder.
     let host_opencode = kind == AgentKind::Opencode && container_kill.is_none();
-    // Both after `extra_env`, so no caller's pair can undo them.
+    // All after `extra_env`, so no caller's pair can undo them. The look for a stand-in below
+    // judges the full `PATH` all the same, since Codex's commands get it back.
+    if let Some(path) = codex_path {
+        cmd.env("PATH", path);
+    }
     if host_opencode {
         cmd.envs(crate::repo_programs::opencode_pathext(
             Path::new(cwd),
@@ -7037,6 +7079,12 @@ pub async fn agent_review(
         }
         _ => Vec::new(),
     };
+    // The answer isn't kept, since the user can change the mode between two runs.
+    let codex_sandbox = if kind == AgentKind::Codex && cfg!(windows) {
+        Box::pin(crate::live::launch::codex_sandbox_setting(&binary, repo)).await
+    } else {
+        None
+    };
     // `mcp__gitdesktop` for Claude's strict `--tools` allowlist (empty otherwise).
     let mcp_tools = crate::mcp::tool_allow_patterns(&self_specs);
     // The generated config path for whichever CLI applies: Claude `--mcp-config`,
@@ -7080,7 +7128,7 @@ pub async fn agent_review(
             )
         }
         AgentKind::Codex => (
-            codex_review_args(&model, &repo_path, &effort),
+            codex_review_args(&model, &repo_path, &effort, codex_sandbox),
             format!("{system_prompt}\n\n{user_prompt}"),
         ),
         // Copilot takes the prompt as an argument, not stdin (see copilot_review_args).
@@ -22421,7 +22469,7 @@ mod session_core_tests {
                 }
             }
         }
-        let review = codex_review_args("m", "REPO", "high");
+        let review = codex_review_args("m", "REPO", "high", None);
         let wanted = args(&[
             "--cd",
             "REPO",
@@ -22440,6 +22488,190 @@ mod session_core_tests {
             "-",
         ]);
         assert_eq!(review, wanted);
+        let mut with_it = wanted.clone();
+        with_it.splice(12..12, args(&["-c", "windows.sandbox=\"unelevated\""]));
+        let review = codex_review_args("m", "REPO", "high", Some(CODEX_UNELEVATED));
+        assert_eq!(review, with_it);
+    }
+
+    /// The Store's PowerShell comes first on this `PATH`.
+    fn store_path() -> (Vec<String>, Option<String>) {
+        (args(&["-c", "FULL"]), Some("SHORT".into()))
+    }
+
+    /// `run` as it starts on this computer, and the `PATH` it gets.
+    fn started_here(mut run: Vec<String>) -> (Vec<String>, Option<String>) {
+        let path = codex_shell(AgentKind::Codex, false, &mut run, store_path);
+        (run, path)
+    }
+
+    /// `run` with the pair where Codex reads it: ahead of the `-` that stands for the prompt.
+    fn with_pair(run: &[String]) -> (Vec<String>, Option<String>) {
+        let (prompt, before) = run.split_last().unwrap();
+        assert_eq!(prompt, "-");
+        let pair = args(&["-c", "FULL", "-"]);
+        ([before, &pair].concat(), Some("SHORT".into()))
+    }
+
+    #[test]
+    fn a_codex_review_gets_the_path_pair_with_the_unelevated_sandbox_only() {
+        let run = codex_review_args("m", "REPO", "high", Some(CODEX_UNELEVATED));
+        assert_eq!(started_here(run.clone()), with_pair(&run));
+        let other = codex_review_args("m", "REPO", "high", None);
+        assert_eq!(started_here(other.clone()), (other, None));
+        let folder = codex_review_args("", CODEX_UNELEVATED, "", None);
+        assert_eq!(started_here(folder.clone()), (folder, None), "no setting");
+    }
+
+    /// Off Windows no session selects a Windows sandbox, so none gets the pair.
+    #[test]
+    fn every_codex_turn_on_this_computer_gets_the_path_pair() {
+        for resume in [false, true] {
+            for read_only in [false, true] {
+                let run = codex_session_args("m", resume, false, Some("t"), "low", read_only, true);
+                let wanted = if cfg!(windows) {
+                    with_pair(&run)
+                } else {
+                    (run.clone(), None)
+                };
+                assert_eq!(started_here(run), wanted, "{resume} {read_only}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_that_stays_changes_nothing() {
+        let run = codex_review_args("m", "REPO", "", Some(CODEX_UNELEVATED));
+        let mut same = run.clone();
+        let path = codex_shell(AgentKind::Codex, false, &mut same, || (Vec::new(), None));
+        assert_eq!((same, path), (run.clone(), None));
+        // The full one didn't fit, so the commands keep the short one.
+        let mut short = run.clone();
+        let path = codex_shell(AgentKind::Codex, false, &mut short, || {
+            (Vec::new(), Some("SHORT".into()))
+        });
+        assert_eq!((short, path), (run, Some("SHORT".into())));
+    }
+
+    /// There the program is Docker, while the agent is still Codex.
+    #[test]
+    fn a_codex_in_a_container_gets_no_path_pair() {
+        for read_only in [false, true] {
+            let inner = codex_session_args("m", false, true, None, "", read_only, false);
+            let sandboxed = codex_review_args("m", "/workspace", "", Some(CODEX_UNELEVATED));
+            for inner in [inner, sandboxed] {
+                let run = [args(&["run", "--rm", "image", "codex"]), inner].concat();
+                let mut same = run.clone();
+                let asked = || panic!("this computer's PATH was asked for");
+                assert_eq!(codex_shell(AgentKind::Codex, true, &mut same, asked), None);
+                assert_eq!(same, run);
+            }
+        }
+    }
+
+    #[test]
+    fn no_other_agent_gets_codexs_path() {
+        let run = codex_review_args("m", "REPO", "", Some(CODEX_UNELEVATED));
+        for kind in [
+            AgentKind::Claude,
+            AgentKind::Copilot,
+            AgentKind::Opencode,
+            AgentKind::Antigravity,
+        ] {
+            let mut same = run.clone();
+            assert_eq!(codex_shell(kind, false, &mut same, store_path), None);
+            assert_eq!(same, run, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_review_asks_codex_once_and_only_on_windows() {
+        const ASKED: &str = "one question, to the program that runs, about this repository";
+        const ONLY: &str = "asked for Codex on Windows alone, off the stack";
+        const PASSED: &str = "the answer in the arguments";
+        let check = |scan: &Scan| {
+            let asked = scan.calls("codex_sandbox_setting");
+            let kept = "let codex_sandbox = if kind == AgentKind::Codex && cfg!(windows) {
+                Box::pin(crate::live::launch::codex_sandbox_setting(&binary, repo)).await
+            } else { None };";
+            let run = scan.calls("codex_review_args");
+            let given = ["&model", "&repo_path", "&effort", "codex_sandbox"];
+            first_failing(&[
+                (
+                    asked.len() == 1 && asked.expect_one().args_are(&["&binary", "repo"]),
+                    ASKED,
+                ),
+                (scan.stmts().iter().any(|stmt| stmt.is(kept)), ONLY),
+                (run.len() == 1 && run.expect_one().args_are(&given), PASSED),
+            ])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_review");
+        assert_eq!(check(&scan), Ok(()));
+        let open = open_text(&scan);
+        for (from, to, clause) in [
+            ("setting(&binary, repo)", "setting(&binary, cwd)", ASKED),
+            (
+                "AgentKind::Codex && cfg!(windows)",
+                "AgentKind::Codex",
+                ONLY,
+            ),
+            (
+                "kind == AgentKind::Codex && cfg!(windows)",
+                "cfg!(windows)",
+                ONLY,
+            ),
+            ("&effort, codex_sandbox)", "&effort, None)", PASSED),
+        ] {
+            flips(&check, &scan, &open.replacen(from, to, 1), to, clause);
+        }
+    }
+
+    #[test]
+    fn stream_agent_hands_codex_its_path() {
+        const ASKED: &str = "asked once, with the run's own arguments and whether it is contained";
+        const ARGS: &str = "the arguments handed on after that";
+        const SET: &str = "the PATH set after the caller's pairs";
+        let check = |scan: &Scan| {
+            let asked = scan.calls("codex_shell");
+            let given = [
+                "kind",
+                "container_kill.is_some()",
+                "&mut args",
+                "|| { crate::live::launch::codex_shell_path(binary) }",
+            ];
+            let kept = scan.nodes().kind(Kind::Local);
+            let kept =
+                kept.filter(|local| local.src().starts_with("let codex_path = codex_shell("));
+            let passed = scan.methods("args").filter(|call| call.args_are(&["args"]));
+            let pairs = scan
+                .methods("envs")
+                .filter(|call| call.args_are(&["extra_env.iter().map(|(k, v)| (*k, v.as_str()))"]));
+            let set = "if let Some(path) = codex_path { cmd.env(\"PATH\", path); }";
+            let set = scan.stmts().filter(|stmt| stmt.is(set));
+            let spawned = scan.methods("spawn");
+            first_failing(&[
+                (
+                    asked.len() == 1 && kept.len() == 1 && asked.expect_one().args_are(&given),
+                    ASKED,
+                ),
+                (passed.len() == 1 && scan.ordered(&[&asked, &passed]), ARGS),
+                (
+                    set.len() == 1 && scan.ordered(&[&pairs, &set, &spawned]),
+                    SET,
+                ),
+            ])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "stream_agent");
+        assert_eq!(check(&scan), Ok(()));
+        let open = open_text(&scan);
+        for (from, to, clause) in [
+            ("container_kill.is_some(), &mut", "false, &mut", ASKED),
+            ("&mut args,", "&mut args.clone(),", ASKED),
+            ("cmd.args(args)", "cmd.args(Vec::<String>::new())", ARGS),
+            ("cmd.env(\"PATH\", path);", "", SET),
+        ] {
+            flips(&check, &scan, &open.replacen(from, to, 1), to, clause);
+        }
     }
 
     /// The arguments are the CLI's own in both, so only the core tells the two apart.
