@@ -15,7 +15,9 @@
 //! 2. Disarm only after a reap: once `child.wait()` returned Ok, whatever the exit
 //!    code. Every path that abandons an unreaped child (timeout, cancel, failed drain,
 //!    failed wait, panic unwind, dropped future) leaves the guard armed; a drain that
-//!    fails after the reap finds it already disarmed.
+//!    fails after the reap finds it already disarmed. One exception, on Windows, where a
+//!    reaped leader's job is still ours alone: a git that fails while `git::junctions` has
+//!    links out ends its job, so that nothing of it deletes on once they are back.
 //! 3. `kill_on_drop(true)` stays on every armed command: it covers the direct child
 //!    when arming failed.
 //! 4. A process the child spawns before the Windows job assignment lands does not join

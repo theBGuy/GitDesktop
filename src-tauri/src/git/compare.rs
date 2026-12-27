@@ -6,9 +6,11 @@ use crate::git::diff::{
     parse_numstat_z, truncate_at_char_boundary, with_ignore_whitespace, PathDiff, VIEWER_MAX_BYTES,
 };
 use crate::git::history::{parse_commit_log, validate_hash, LOG_FORMAT};
+use crate::git::junctions::Removal;
 use crate::git::runner::{
-    run_git, run_git_input, run_git_raw, run_git_raw_env, run_git_raw_input_env,
-    try_acquire_repo_lock, DEFAULT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    acquire_repo_lock, run_git, run_git_input, run_git_raw, run_git_raw_env, run_git_raw_input_env,
+    try_acquire_repo_lock, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT,
+    WORKTREE_OP_TIMEOUT,
 };
 use crate::git::types::{ChangeKind, CommitSummary, DiffStatEntry, FileDiff, StagedDiff};
 use crate::state::AppState;
@@ -1651,8 +1653,8 @@ async fn is_persistent_review_path(repo_path: &str, path: &str) -> bool {
 }
 
 /// Re-points an existing persistent review worktree at `sha`. `false` when it is
-/// absent, is no longer a worktree, the forcing checkout failed, or the tree
-/// could not be cleaned — the caller then rebuilds it.
+/// absent, is no longer a worktree, holds a junction that leads out of it, the forcing
+/// checkout failed, or the tree could not be cleaned — the caller then rebuilds it.
 ///
 /// The checkout runs UNCONDITIONALLY, even when HEAD already names `sha`: only a
 /// forcing checkout restores a tracked file a previous run left modified, and a
@@ -1660,12 +1662,17 @@ async fn is_persistent_review_path(repo_path: &str, path: &str) -> bool {
 /// near-free checkout. `checkout --detach`, never `reset --hard`: a reset would move
 /// a branch if HEAD ever ended up attached here, while a detaching checkout cannot
 /// move a ref.
-async fn reuse_persistent_review_worktree(path_str: &str, sha: &str) -> bool {
+async fn reuse_persistent_review_worktree(repo_path: &str, path_str: &str, sha: &str) -> bool {
     if !std::path::Path::new(path_str).exists() {
         return false;
     }
     let git_dir = run_git_raw(Some(path_str), &["rev-parse", "--git-dir"], DEFAULT_TIMEOUT).await;
     if !matches!(&git_dir, Ok(out) if out.code == 0) {
+        return false;
+    }
+    // The checkout would delete through such a junction (measured, 2.51.1 and 2.56.0).
+    let looked = Removal::of_worktree(repo_path, path_str).await;
+    if !looked.is_ok_and(|found| !found.has_links()) {
         return false;
     }
     // Same budget as the `add` — a big tree is the same order of work.
@@ -1698,17 +1705,13 @@ async fn reuse_persistent_review_worktree(path_str: &str, sha: &str) -> bool {
 /// exists AND is exactly this repo's persistent review dir.
 async fn demolish_persistent_review_worktree(repo_path: &str, path: &std::path::Path) {
     let path_str = path.to_string_lossy().into_owned();
-    let _ = run_git_raw(
-        Some(repo_path),
-        &["worktree", "remove", "--force", &path_str],
-        WORKTREE_OP_TIMEOUT,
-    )
-    .await;
-    let _ = run_git_raw(Some(repo_path), &["worktree", "prune"], DEFAULT_TIMEOUT).await;
+    let _ = crate::git::worktree::force_remove_worktree(repo_path, &path_str).await;
     if path.exists() && is_persistent_review_path(repo_path, &path_str).await {
         // Blocking I/O over a whole checkout, kept off the async workers.
         let _ = tokio::fs::remove_dir_all(path).await;
     }
+    // Last: git keeps the registration of a worktree that is still there.
+    let _ = crate::git::worktree::prune_worktrees(repo_path).await;
 }
 
 /// Brings this repo's persistent review worktree to `sha`, rebuilding it when it is
@@ -1726,7 +1729,7 @@ async fn prepare_persistent_review_worktree(
     sha: &str,
 ) -> bool {
     let path_str = path.to_string_lossy().into_owned();
-    if reuse_persistent_review_worktree(&path_str, sha).await {
+    if reuse_persistent_review_worktree(repo_path, &path_str, sha).await {
         return true;
     }
     let domain = state.worktree_admin_lock(repo_path).await;
@@ -1939,38 +1942,13 @@ async fn git_remove_worktree_core(
     }
     // Admin work on the shared registry: serialized against a branch update's own
     // add/remove, with the same bounded wait every other worktree command takes.
-    let removal = crate::git::runner::run_git_worktree_admin(
-        state,
-        &repo_path,
-        &["worktree", "remove", "--force", &worktree_path],
-        WORKTREE_OP_TIMEOUT,
-    )
-    .await;
-    // Skipped when the removal already read `Busy`: the same held domain would charge
-    // this prune a second full bounded wait, and the lock-free arm below re-runs both.
-    if !matches!(removal, Err(AppError::Busy { .. })) {
-        let _ = crate::git::runner::run_git_worktree_admin(
-            state,
-            &repo_path,
-            &["worktree", "prune"],
-            DEFAULT_TIMEOUT,
-        )
-        .await;
-    }
-    // A `Busy` removal never reached git — the domain was held past the bounded wait.
-    // Retry WITHOUT the domain rather than leave the mint registered: nothing else
-    // would ever reclaim it (the husk sweep takes only EMPTY dirs, prune only absent
-    // ones), and an OS-temp worktree passes every session filter, so it would render
-    // as one of the user's own worktrees forever. A lock-free run cannot report Busy.
-    if matches!(removal, Err(AppError::Busy { .. })) {
-        let _ = run_git_raw(
-            Some(&repo_path),
-            &["worktree", "remove", "--force", &worktree_path],
-            WORKTREE_OP_TIMEOUT,
-        )
-        .await;
-        let _ = run_git_raw(Some(&repo_path), &["worktree", "prune"], DEFAULT_TIMEOUT).await;
-    }
+    let domain = state.worktree_admin_lock(&repo_path).await;
+    let admin = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a worktree operation").await;
+    // `Busy` = the domain was held past the bounded wait. Go on WITHOUT it rather than
+    // leave the mint registered: nothing else would ever reclaim it (the husk sweep takes
+    // only EMPTY dirs, prune only absent ones), and an OS-temp worktree passes every
+    // session filter, so it would render as one of the user's own worktrees forever.
+    let _ = crate::git::worktree::force_remove_worktree(&repo_path, &worktree_path).await;
     // On Windows git's own recursive delete can lose a handle race (antivirus/indexer)
     // and leave a husk that would leak in %TEMP% forever, so finish it here with a
     // short backoff — a recursive delete only the shape gate above makes safe. Off the
@@ -1985,6 +1963,9 @@ async fn git_remove_worktree_core(
         }
         tokio::time::sleep(std::time::Duration::from_millis(75)).await;
     }
+    // Last: git keeps the registration of a worktree that is still there.
+    let _ = crate::git::worktree::prune_worktrees(&repo_path).await;
+    drop(admin);
     Ok(())
 }
 
@@ -3600,6 +3581,114 @@ mod tests {
             .unwrap();
     }
 
+    /// The next commit has a file where a strayed agent run left a folder with a junction in it,
+    /// so a checkout would have to delete that folder.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_review_worktree_with_a_junction_is_rebuilt_without_what_it_leads_to() {
+        use crate::git::junctions::test_support::*;
+
+        git_version().await;
+        let (base, repo, sha1, _) = seed_review_repo("review-junction").await;
+        run(&repo, &["checkout", "-q", "feature"]).await;
+        std::fs::write(std::path::Path::new(&repo).join("build"), "a file\n").unwrap();
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "build"]).await;
+        let theirs = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        run(&repo, &["checkout", "-q", "-"]).await;
+        let away = outside(base.path(), "away");
+
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let review = async |sha: &str| {
+            let made = git_review_worktree_core(&state, repo.clone(), sha.to_string());
+            let (made, adds) = spawns_with(&["worktree", "add"], || (), made).await;
+            let made = made.unwrap().expect("a review worktree");
+            let head = run(&made, &["rev-parse", "HEAD"]).await;
+            assert_eq!(head.trim(), sha);
+            let gone = git_remove_worktree_core(&state, repo.clone(), made.clone());
+            gone.await.unwrap();
+            (made, adds.len())
+        };
+
+        let (first, adds) = review(&sha1).await;
+        assert_eq!(adds, 1);
+        let build = std::path::Path::new(&first).join("build");
+        std::fs::create_dir(&build).unwrap();
+        assert_eq!(review(&sha1).await, (first.clone(), 0), "used again");
+        assert!(!build.exists(), "cleaned");
+
+        std::fs::create_dir(&build).unwrap();
+        link_inside(base.path(), &build.join("away"), &away);
+        let again = review(&theirs).await;
+        assert_whole(&away);
+        assert_eq!(again, (first.clone(), 1), "rebuilt");
+        assert!(build.is_file());
+        assert_eq!(review(&sha1).await, (first, 0), "used again");
+    }
+
+    /// Git never ran for a link that can't be taken out, and the app deletes the folder itself. A
+    /// registration left behind would fail the next `worktree add` there.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_review_worktree_that_git_couldnt_remove_leaves_no_registration() {
+        use crate::git::junctions::test_support::*;
+
+        let (base, repo, sha1, _) = seed_review_repo("review-denied").await;
+        let away = outside(base.path(), "away");
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let review = || git_review_worktree_core(&state, repo.clone(), sha1.clone());
+
+        let first = review().await.unwrap().expect("a review worktree");
+        let gone = git_remove_worktree_core(&state, repo.clone(), first.clone());
+        gone.await.unwrap();
+        let link = std::path::Path::new(&first).join("away");
+        link_inside(base.path(), &link, &away);
+        let again = {
+            let _denied = Denied::new(&link);
+            review().await.unwrap().expect("a review worktree")
+        };
+        assert_eq!(again, first, "rebuilt at once");
+        assert!(!is_there(&link));
+        assert!(is_registered_worktree(&repo, &first).await);
+        assert_whole(&away);
+    }
+
+    /// The same of a temp mint, whose folder isn't made again.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_mint_that_git_couldnt_remove_leaves_no_registration() {
+        use crate::git::junctions::test_support::*;
+
+        let (base, repo, sha1, _) = seed_review_repo("mint-denied").await;
+        let away = outside(base.path(), "away");
+        let made = base.path().join("made");
+        let made_s = made.to_string_lossy().into_owned();
+        let add = ["worktree", "add", "-q", "--detach", &made_s, &sha1];
+        run(&repo, &add).await;
+        link_inside(base.path(), &made.join("away"), &away);
+        let mint = Mint::new(3);
+        let mint_s = mint.0.to_string_lossy().into_owned();
+        run(&repo, &["worktree", "move", &made_s, &mint_s]).await;
+        let link = mint.0.join("away");
+        let _denied = Denied::new(&link);
+        let state = AppState::default();
+        let gone = git_remove_worktree_core(&state, repo.clone(), mint_s.clone());
+        gone.await.unwrap();
+        assert!(!is_there(&mint.0));
+        assert!(!is_registered_worktree(&repo, &mint_s).await);
+        assert_whole(&away);
+    }
+
     /// Releasing the persistent worktree leaves the checkout AND its registration on
     /// disk — the whole point of reusing it.
     #[tokio::test]
@@ -4181,6 +4270,100 @@ mod tests {
             assert!(is_registered_worktree(&repo, path_s).await);
         }
         assert_eq!(std::fs::read_to_string(&dirty).unwrap(), "unsaved\n");
+    }
+
+    /// A temp mint's path, in the user's temp folder. Cleared when a test ends early.
+    #[cfg(windows)]
+    struct Mint(std::path::PathBuf);
+
+    #[cfg(windows)]
+    impl Mint {
+        fn new(n: i64) -> Self {
+            let nanos = now_epoch_ms() * 1_000_000 + n;
+            let name = format!("gd-review-{:08x}-{nanos}", std::process::id());
+            let mint = std::env::temp_dir().join(name);
+            assert!(is_review_worktree_temp_path(&mint) && !mint.exists());
+            Self(mint)
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Mint {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A rebuild's teardown and a temp mint's removal each take the whole checkout, and
+    /// nothing that a junction in it leads to.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_review_worktree_goes_and_its_linked_away_folder_stays() {
+        use crate::git::junctions::test_support::*;
+        git_version().await;
+        let (base, repo, sha1, _sha2) = seed_review_repo("review-linked").await;
+        let (base, root) = (base.path(), std::path::Path::new(&repo));
+        let away = outside(base, "away");
+        let state = AppState::default();
+        let made = base.join("made");
+        let made_s = made.to_string_lossy().into_owned();
+        let add = ["worktree", "add", "-q", "--detach", &made_s, &sha1];
+        for (n, target) in [(0, Some(away.as_path())), (1, None)] {
+            run(&repo, &add).await;
+            link_ignored(base, root, &made, target);
+            demolish_persistent_review_worktree(&repo, &made).await;
+            assert!(!is_there(&made), "{target:?}: left");
+            assert!(!is_registered_worktree(&repo, &made_s).await);
+            assert_whole(&away);
+
+            // A mint lies outside the test's own folder, so a link that leads out of it is
+            // made in there and moves along.
+            let mint = Mint::new(n);
+            let mint_s = mint.0.to_string_lossy().into_owned();
+            run(&repo, &add).await;
+            if target.is_some() {
+                link_ignored(base, root, &made, target);
+            }
+            run(&repo, &["worktree", "move", &made_s, &mint_s]).await;
+            if target.is_none() {
+                link_ignored(&mint.0, root, &mint.0, None);
+            }
+            git_remove_worktree_core(&state, repo.clone(), mint_s.clone())
+                .await
+                .unwrap();
+            assert!(!is_there(&mint.0), "{target:?}: left");
+            assert!(!is_registered_worktree(&repo, &mint_s).await);
+            assert_whole(&away);
+        }
+    }
+
+    /// The same without the domain, once another operation held it past the wait.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_mint_goes_and_its_linked_away_folder_stays_under_a_held_domain() {
+        use crate::git::junctions::test_support::*;
+        let (base, repo, sha1, _sha2) = seed_review_repo("review-linked-busy").await;
+        let away = outside(base.path(), "away");
+        let made = base.path().join("made");
+        let made_s = made.to_string_lossy().into_owned();
+        run(
+            &repo,
+            &["worktree", "add", "-q", "--detach", &made_s, &sha1],
+        )
+        .await;
+        link_ignored(base.path(), std::path::Path::new(&repo), &made, Some(&away));
+        let mint = Mint::new(2);
+        let mint_s = mint.0.to_string_lossy().into_owned();
+        run(&repo, &["worktree", "move", &made_s, &mint_s]).await;
+        let state = AppState::default();
+        let domain = state.worktree_admin_lock(&repo).await;
+        let _held = try_acquire_repo_lock(&domain, "a worktree removal").expect("free");
+        git_remove_worktree_core(&state, repo.clone(), mint_s.clone())
+            .await
+            .unwrap();
+        assert!(!is_there(&mint.0));
+        assert!(!is_registered_worktree(&repo, &mint_s).await);
+        assert_whole(&away);
     }
 
     /// The mint name is built from the hex digits of `sha` alone, so no ref spelling

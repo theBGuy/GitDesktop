@@ -212,7 +212,7 @@ export function carryCells(
   });
 }
 
-/** Moves a relocated repository's tab to `moved`, its new main folder. A tab
+/** Moves a relocated repository's tab to `moved`, its new folder. A tab
  *  matches by an identity in either on-disk form of the old path (the relocate
  *  migration's rule, under `norm`) or by its own path. The first match takes
  *  `moved` and, when given, `newKey`; later matches collapse into it. When the

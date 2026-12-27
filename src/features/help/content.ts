@@ -105,9 +105,9 @@ If GitDesktop is already running, its window takes the request. If a dialog is o
 there, a message asks you to close it and run the command again. If you also click a
 notification that takes you to a repository around the same time, whichever you did last
 decides what opens. If the notification's repository can't be opened, a command run in
-the last 15 seconds still goes ahead. The Linux .deb and .rpm packages already include
-the command. *Set up the terminal command* in the command palette goes straight to the
-setting.
+the last 15 seconds still goes ahead, unless you've gone somewhere else in the app since.
+The Linux .deb and .rpm packages already include the command. *Set up the terminal
+command* in the command palette goes straight to the setting.
 
 GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
 another repository in the meantime, or another dialog is open, you stay there, and a
@@ -390,8 +390,8 @@ what's inside.
   discarded, and so does one git can't read, since its local changes can't be checked.
   While a worktree is inside the submodule's folder, which is where the submodule's own
   new ones go by default, Remove stops and names the worktree to remove first. For a
-  submodule whose folder is a linked Git worktree, a worktree of a submodule nested in it
-  can stop Remove too, wherever it is.
+  submodule whose folder is a linked Git worktree, or whose own repository is deleted with
+  it, a worktree of a submodule nested in it can stop Remove too, wherever it is.
 
 Updating fetches over the network; adding, removing, editing, and choosing a commit stage
 their change for you to commit. When you clone a repository, the **Clone submodules** checkbox initializes
