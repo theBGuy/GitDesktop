@@ -36,6 +36,7 @@ function emptyState(): Snapshot {
     phase: "idle",
     capabilities: NO_CAPABILITIES,
     heldElsewhere: false,
+    nextTurn: [],
     seq: 0,
   };
 }
@@ -69,12 +70,19 @@ const delta = {
 
 describe("applyEvent", () => {
   it("rebuilds the fixture session as the Rust fold does", () => {
-    // The page alone tracks the phase and the connection.
-    const { phase, phaseDetail, capabilities, heldElsewhere, ...folded } =
-      foldAll(numbered(EVENTS));
-    expect({ phase, phaseDetail, heldElsewhere }).toEqual({
+    // The page alone tracks the phase, the connection and what waits for the next turn.
+    const {
+      phase,
+      phaseDetail,
+      capabilities,
+      heldElsewhere,
+      nextTurn,
+      ...folded
+    } = foldAll(numbered(EVENTS));
+    expect({ phase, phaseDetail, heldElsewhere, nextTurn }).toEqual({
       phase: "running",
       heldElsewhere: false,
+      nextTurn: ["model", "mcpServers"],
     });
     expect(capabilities.questions).toBe("polling");
     // Through JSON, so a field set to undefined and an absent one read the same.
@@ -94,6 +102,16 @@ describe("applyEvent", () => {
     expect(next.capabilities).toBe(capabilities);
     expect(next.heldElsewhere).toBe(true);
     expect(next.turns).toBe(state.turns);
+  });
+
+  it("takes what waits for the next turn from its event, whole", () => {
+    const state = { ...twoTurns(), nextTurn: ["model", "effort"] };
+    const event: PageEvent = { kind: "nextTurnChanged", nextTurn: ["access"] };
+    expect(isLogged(event)).toBe(false);
+    expect(applyEvent(state, event)).toEqual({
+      ...state,
+      nextTurn: ["access"],
+    });
   });
 
   it("keeps a phase's detail until the next phase", () => {

@@ -436,16 +436,26 @@ async fn a_stricter_level_that_isnt_confirmed_needs_a_yes() {
         if fails {
             rig.script.fail("configure", "no answer");
         }
-        // Which model it has says nothing of the level.
-        let told = rig.configure(json!({ "model": "m2" })).await.unwrap();
-        assert!(told.unsure);
+        // Which model it has says nothing of the level. Nobody knows which, so the mark stays when
+        // the first one is picked again.
+        for model in ["m2", "m"] {
+            rig.configure(json!({ "model": model })).await.unwrap();
+            rig.marks(&["model"]).await;
+        }
         assert!(rig.call(Agent::Codex, "X").await.is_ok(), "{fails}");
-        let told = rig.configure(json!({ "permission": "askAll" })).await;
-        assert!(told.unwrap().unsure);
+        rig.configure(json!({ "permission": "askAll" }))
+            .await
+            .unwrap();
+        rig.marks(&["model", "permission"]).await;
         let refused = rig.refused(Agent::Codex, "Y").await;
         assert_eq!(refused, "The user hasn't allowed this in GitDesktop.");
         rig.answer("r1", "Y", "yes").await.unwrap();
         assert!(rig.call(Agent::Codex, "Y").await.is_ok(), "{fails}");
+        // Nor which level.
+        rig.configure(json!({ "permission": "full" }))
+            .await
+            .unwrap();
+        rig.marks(&["model", "permission"]).await;
     }
 }
 
@@ -463,15 +473,20 @@ async fn a_level_that_isnt_confirmed_needs_a_yes_in_the_clis_own_turn_too() {
         .await
         .unwrap();
     rig.script.fail("configure", "no answer");
-    let told = rig.configure(json!({ "model": "m2" })).await.unwrap();
-    assert!(told.unsure);
+    // Nobody knows which model it has, so the mark stays when the first one is picked again.
+    for model in ["m2", "m"] {
+        rig.configure(json!({ "model": model })).await.unwrap();
+        rig.marks(&["model"]).await;
+    }
     clis_own().await;
     assert!(rig.call(Agent::Codex, "X").await.is_ok());
 
     rig.script.mend("configure");
     rig.script.set_applied(Applied::InPart);
-    let told = rig.configure(json!({ "permission": "askAll" })).await;
-    assert!(told.unwrap().unsure);
+    rig.configure(json!({ "permission": "askAll" }))
+        .await
+        .unwrap();
+    rig.marks(&["model", "permission"]).await;
     clis_own().await;
     let refused = rig.refused(Agent::Codex, "Y").await;
     assert_eq!(refused, "The user hasn't allowed this in GitDesktop.");
@@ -479,6 +494,11 @@ async fn a_level_that_isnt_confirmed_needs_a_yes_in_the_clis_own_turn_too() {
     for task in ["Y", "Z"] {
         assert!(rig.call(Agent::Codex, task).await.is_ok(), "{task}");
     }
+    // Nor which level.
+    rig.configure(json!({ "permission": "full" }))
+        .await
+        .unwrap();
+    rig.marks(&["model", "permission"]).await;
 }
 
 /// A yes that wasn't needed is no second one once it is again.
@@ -933,6 +953,119 @@ async fn a_change_in_one_turn_ends_with_it_before_the_clis_own_too() {
     rig.emit(cli_turn(None)).await;
     rig.page.phase(Phase::Running).await;
     assert!(rig.call(Agent::Codex, "X").await.is_err());
+}
+
+/// It is prepared with what the user set for it, whatever becomes of a change from before it.
+#[tokio::test]
+async fn a_change_from_before_a_turn_isnt_its_level() {
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    rig.finish(1).await;
+    rig.script.hold("configure");
+    let first = rig.change(json!({ "permission": "full" }));
+    rig.configured(1).await;
+    let second = rig.change(json!({ "permission": "askAll" }));
+    rig.changed(2, |patch| patch.permission).await;
+    rig.send_and_forget("more");
+    rig.page.phase(Phase::Starting).await;
+    rig.script.release("configure");
+    rig.configured(2).await;
+    assert_eq!(first.await.unwrap().now, ["permission"]);
+    rig.script.fail("configure", "refused");
+    rig.script.release("configure");
+    assert_eq!(second.await.unwrap().next_turn, ["permission"]);
+    assert_eq!(rig.configured(3).await.permission, Permission::AskAll);
+    rig.script.mend("configure");
+    rig.script.release("configure");
+    rig.asked(2).await;
+    let refused = rig.refused(Agent::Codex, "X").await;
+    assert!(refused.contains("didn't ask in GitDesktop"), "{refused}");
+}
+
+/// Nobody asked for such a turn, so a level that waits can only make it stricter.
+#[tokio::test]
+async fn a_level_that_waits_loosens_no_turn_of_the_clis_own() {
+    let to = |level: &str| json!({ "permission": level });
+    for (runs, waits) in [("askAll", "full"), ("full", "askAll")] {
+        let (rig, _) = Rig::with_ours(EDIT).await;
+        rig.configure(to(runs)).await.unwrap();
+        rig.script.set_applied(Applied::NextTurn);
+        rig.configure(to(waits)).await.unwrap();
+        let started = rig.call(Agent::Codex, "X").await;
+        assert_eq!(started.is_ok(), runs == "full");
+        rig.finish(1).await;
+        rig.emit(cli_turn(None)).await;
+        rig.page.phase(Phase::Running).await;
+        let refused = rig.refused(Agent::Codex, "X").await;
+        assert!(refused.contains("didn't ask in GitDesktop"), "{refused}");
+        // It is shown at what it has all the same.
+        let turn = rig.look().await.turns.pop().unwrap();
+        assert_eq!(json!(turn.permission), runs);
+        rig.marks(&["permission"]).await;
+        rig.finish(2).await;
+        rig.started("more").await;
+        let started = rig.call(Agent::Codex, "X").await;
+        assert_eq!(started.is_ok(), waits == "full", "the user's own");
+    }
+}
+
+/// A message's settings can reach the agent after the CLI's own turn has taken its place, and that
+/// turn's record goes on saying the level it began with.
+#[tokio::test]
+async fn a_stricter_level_that_arrives_in_a_turn_of_the_clis_own_counts_there() {
+    let to = |level: &str| json!({ "permission": level });
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    rig.configure(to("full")).await.unwrap();
+    assert!(rig.call(Agent::Codex, "X").await.is_ok());
+    rig.finish(1).await;
+    rig.script.set_applied(Applied::Reopen);
+    rig.configure(to("askAll")).await.unwrap();
+    rig.script.hold("configure");
+    rig.send_and_forget("more");
+    rig.configured(3).await;
+    rig.emit(cli_turn(None)).await;
+    rig.marks(&["permission"]).await;
+    rig.script.set_applied(Applied::Now);
+    rig.script.release("configure");
+    rig.told_last(&[]).await;
+    let turn = rig.look().await.turns.pop().unwrap();
+    let has = (turn.trigger, turn.permission);
+    assert_eq!(has, (Trigger::Agent, Permission::Full));
+    let refused = rig.refused(Agent::Codex, "X").await;
+    assert!(refused.contains("didn't ask in GitDesktop"), "{refused}");
+}
+
+/// Where both let it decide itself, it does.
+#[tokio::test]
+async fn a_turn_of_the_clis_own_asks_others_where_nothing_stricter_waits() {
+    let (rig, _) = Rig::with_ours(EDIT).await;
+    rig.configure(json!({ "permission": "full" }))
+        .await
+        .unwrap();
+    rig.finish(1).await;
+    rig.emit(cli_turn(None)).await;
+    rig.page.phase(Phase::Running).await;
+    assert!(rig.call(Agent::Codex, "X").await.is_ok());
+    rig.script.set_applied(Applied::NextTurn);
+    rig.configure(json!({ "access": "plan" })).await.unwrap();
+    assert!(rig.call(Agent::Codex, "Y").await.is_err());
+}
+
+#[tokio::test]
+async fn whoever_a_turn_of_the_clis_own_asks_has_no_web_that_waits() {
+    for (runs, waits) in [("research", "plan"), ("plan", "research")] {
+        let (rig, _) = Rig::with_ours(PLAN).await;
+        rig.configure(json!({ "access": runs })).await.unwrap();
+        rig.script.set_applied(Applied::NextTurn);
+        rig.configure(json!({ "access": waits })).await.unwrap();
+        rig.finish(1).await;
+        rig.emit(cli_turn(None)).await;
+        rig.page.phase(Phase::Running).await;
+        let shown = rig.show(card("r1", ASK, &input("codex", "X"))).await;
+        assert_eq!(shown.why, asks_text::why(Some(Agent::Codex), false));
+        rig.press(&shown, "yes").await.unwrap();
+        let start = rig.call(Agent::Codex, "X").await.ok().unwrap();
+        assert_eq!(start.access, Access::Plan, "{runs} runs");
+    }
 }
 
 /// The CLI starts a turn of its own first, so ours never ran.

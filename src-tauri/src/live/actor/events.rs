@@ -469,17 +469,14 @@ impl<H: Host> Actor<H> {
         self.held.clear();
         let prompt = plain_prompt(&prompt.unwrap_or_default());
         let mut turn = self.new_turn(new_id(), prompt.clone(), Trigger::Agent);
-        turn.agent = self.agent;
-        if let Some(runs) = &self.applied {
-            // The record may already say what the next turn is to run with.
-            turn.model.clone_from(&runs.model);
-            turn.effort.clone_from(&runs.effort);
-            (turn.access, turn.permission) = (runs.access, runs.permission);
-        }
+        // The record and the driver may already have what waits for the next turn of ours.
+        let has = self.cli_has.clone();
+        let has = has.unwrap_or_else(|| Has::of(&self.session.record));
+        has.write_to(&mut turn);
         self.others.begins();
         let id = turn.id.clone();
         self.record(SessionEvent::TurnStarted { turn })?;
-        let mut running = Running::new(id.clone(), prompt);
+        let mut running = Running::new(id.clone(), prompt, has);
         (running.asked, running.sent, running.heard) = (true, true, true);
         self.goes_on_with(running);
         self.told(&id)?;

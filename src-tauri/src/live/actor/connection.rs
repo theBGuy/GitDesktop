@@ -99,8 +99,8 @@ impl<H: Host> Actor<H> {
                 *settings = self.live_settings(change);
                 let has = self.applied.as_ref().zip(settings.as_ref());
                 if has.is_none_or(|(applied, wanted)| applied.is_surely(wanted)) {
-                    let is_in_force = settings.is_some() && !self.runs_with_older();
-                    self.adjusted(next, is_in_force);
+                    let has_it = settings.is_some();
+                    self.adjusted(next, has_it);
                     continue;
                 }
             }
@@ -129,9 +129,25 @@ impl<H: Host> Actor<H> {
         }
     }
 
-    /// The driver has said that it has these.
-    fn applies(&mut self, settings: TurnSettings, hold: Hold) {
+    /// The driver has said that it has these, now or for the next turn.
+    fn applies(&mut self, settings: TurnSettings) {
+        let hold = Hold::Taken;
         self.applied = Some(Known { settings, hold });
+    }
+
+    /// The turns and the connection that settings reach once the driver is told them. Not a turn
+    /// that isn't with its agent yet: whatever became of a change, that one is started with its
+    /// own.
+    fn told_too(&mut self) -> impl Iterator<Item = &mut Has> {
+        let running = self.turn.iter_mut().filter(|turn| turn.asked);
+        let turns = running.chain(&mut self.behind).map(|turn| &mut turn.has);
+        turns.chain(&mut self.cli_has)
+    }
+
+    fn in_force(&mut self, settings: &TurnSettings) {
+        for has in self.told_too() {
+            has.takes(settings);
+        }
     }
 
     /// It may have taken a part of what it was `told`, so nothing goes on without telling it
@@ -143,42 +159,32 @@ impl<H: Host> Actor<H> {
                 || applied.hold == (Hold::Unsure { permission: true });
             applied.hold = Hold::Unsure { permission };
         }
+        for has in self.told_too() {
+            has.may_have(told);
+        }
     }
 
-    /// Whether nobody can say what the connection's settings are. It counts at rest too: a turn
-    /// that the CLI begins by itself has them.
-    pub(super) fn is_unsure(&self) -> bool {
-        let mut applied = self.applied.iter();
-        applied.any(|applied| matches!(applied.hold, Hold::Unsure { .. }))
-    }
-
-    /// Says since when a change of settings holds: `now`, or from the next turn on.
-    fn adjusted(&self, ask: Ask, now: bool) {
+    /// Every `Ask::Adjust` ends here. Says since when its change holds: now, or from the next
+    /// turn on. `has_it` = the driver has it for now, or had it already for whatever comes next.
+    fn adjusted(&mut self, ask: Ask, has_it: bool) {
         if let Ask::Adjust {
+            change,
             live,
             mut told,
             answer,
             ..
         } = ask
         {
-            let fields = if now {
+            // Not the first one: closing gives up those that wait before the one in its call.
+            self.changing.retain(|one| !Arc::ptr_eq(one, &change));
+            let fields = if has_it && self.is_in_force(&change) {
                 &mut told.now
             } else {
                 &mut told.next_turn
             };
             fields.extend(live);
-            told.unsure = self.is_unsure();
             let _ = answer.send(Ok(told));
         }
-    }
-
-    /// Whether the running turn has other settings than `applied`, as far as anybody can tell.
-    /// One that isn't sent yet brings them along, and one of ours that waits behind the CLI's
-    /// own is the first to have them.
-    fn runs_with_older(&self) -> bool {
-        let runs = self.turn.as_ref().is_some_and(|turn| turn.sent);
-        let has = self.applied.as_ref().map(|applied| applied.hold);
-        runs && (has != Some(Hold::InForce) || self.behind.is_some())
     }
 
     pub(super) fn give_up_asks(&mut self) {
@@ -250,14 +256,14 @@ impl<H: Host> Actor<H> {
             } => {
                 self.connection = Some(connection);
                 self.runs_with(&settings.mcp);
-                self.applies(settings, Hold::InForce);
+                self.applies(settings);
                 self.set_capabilities(capabilities);
                 self.drain()?;
                 self.opened(kind)
             }
             Finished::Opened { result: Err(e), .. } => {
                 self.drain()?;
-                self.events = None;
+                (self.events, self.cli_has) = (None, None);
                 self.forget_launch();
                 self.finish(End::failed(e))
             }
@@ -340,12 +346,12 @@ impl<H: Host> Actor<H> {
 
     pub(super) fn asked(&mut self, ask: Ask, result: AppResult<Said>) -> AppResult<()> {
         match (ask, result) {
-            (Ask::Start { turn_id, .. }, Ok(_)) => {
-                if let Some(applied) = &mut self.applied {
-                    // Taken with the turn, unless something went wrong since.
-                    if applied.hold == Hold::Waits {
-                        applied.hold = Hold::InForce;
-                    }
+            (Ask::Start { turn_id, input }, Ok(_)) => {
+                // Some CLIs take the settings with the turn, and nobody hears from when on they
+                // count. Until the turn is heard, one of the CLI's own may have either, also one
+                // that runs by now.
+                for has in self.told_too() {
+                    has.may_have(&input.settings);
                 }
                 if let Some(turn) = self.turn.as_mut().filter(|turn| turn.id == turn_id) {
                     (turn.sent, turn.on_its_way) = (true, false);
@@ -372,7 +378,14 @@ impl<H: Host> Actor<H> {
                 }
                 Ok(())
             }
-            (Ask::Configure { turn_id, settings }, result) => {
+            (
+                Ask::Configure {
+                    turn_id,
+                    settings,
+                    servers,
+                },
+                result,
+            ) => {
                 // The CLI's own turn may have taken the place of the one this was for. That one
                 // goes on as it is, and ours says its settings again when it comes up.
                 let is_for_it = self.is_current(&turn_id);
@@ -393,11 +406,13 @@ impl<H: Host> Actor<H> {
                     }
                     Ok(Said::Applied(how @ (Applied::Now | Applied::NextTurn))) => {
                         self.runs_with(&settings.mcp);
-                        let hold = match how {
-                            Applied::NextTurn => Hold::Waits,
-                            _ => Hold::InForce,
-                        };
-                        self.applies(settings, hold);
+                        if how == Applied::Now {
+                            self.in_force(&settings);
+                            if let Some(has) = &mut self.cli_has {
+                                has.mcp_servers = Some(servers);
+                            }
+                        }
+                        self.applies(settings);
                         if is_for_it {
                             return self.start();
                         }
@@ -425,12 +440,16 @@ impl<H: Host> Actor<H> {
                 };
                 let now = match result {
                     Ok(Said::Applied(Applied::Now)) => {
-                        self.others.moved_by(change);
-                        self.applies(settings.clone(), Hold::InForce);
+                        // One that isn't with its agent yet is started with its own level.
+                        if self.turn.as_ref().is_some_and(|turn| turn.asked) {
+                            self.others.moved_by(change);
+                        }
+                        self.in_force(settings);
+                        self.applies(settings.clone());
                         true
                     }
                     Ok(Said::Applied(Applied::NextTurn)) => {
-                        self.applies(settings.clone(), Hold::Waits);
+                        self.applies(settings.clone());
                         false
                     }
                     // The turn goes on as it is; the next one starts on a new connection. The
@@ -543,7 +562,9 @@ impl<H: Host> Actor<H> {
         self.forget_launch();
         self.connection = None;
         self.others.has_no_connection();
-        self.applied = None;
+        (self.applied, self.cli_has) = (None, None);
+        // The answer to one is lost when the log fails before it is looked at.
+        self.changing.clear();
         self.events = None;
         self.kept.clear();
         self.undecided = None;

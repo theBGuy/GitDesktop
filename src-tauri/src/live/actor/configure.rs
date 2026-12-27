@@ -14,6 +14,122 @@ const NEXT_TURN: [&str; 7] = [
     "mcpServers",
 ];
 
+/// Some of `NEXT_TURN`, in its order.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Marks([bool; NEXT_TURN.len()]);
+
+impl Marks {
+    pub(super) fn names(self) -> Vec<String> {
+        let marked = NEXT_TURN
+            .iter()
+            .zip(self.0)
+            .filter(|(_, is_marked)| *is_marked);
+        marked.map(|(name, _)| name.to_string()).collect()
+    }
+
+    fn add(&mut self, more: Self) {
+        for (mark, other) in self.0.iter_mut().zip(more.0) {
+            *mark |= other;
+        }
+    }
+}
+
+/// What a turn has of `NEXT_TURN`, as far as anybody can tell.
+#[derive(Clone)]
+pub(super) struct Has {
+    agent: Agent,
+    model: String,
+    effort: String,
+    access: Access,
+    permission: Permission,
+    research_style: Option<ResearchStyle>,
+    /// The record's ids. `None` = it isn't prepared yet, and gets what the record has by then.
+    pub(super) mcp_servers: Option<Vec<String>>,
+    /// What may be something else by now: a change or a start that nobody confirmed was about it.
+    may_differ: Marks,
+}
+
+impl Has {
+    pub(super) fn of(record: &SessionRecord) -> Self {
+        Self {
+            agent: record.agent,
+            model: record.model.clone(),
+            effort: record.effort.clone(),
+            access: record.access,
+            permission: record.permission,
+            research_style: record.research_style,
+            mcp_servers: None,
+            may_differ: Marks::default(),
+        }
+    }
+
+    pub(super) fn write_to(&self, turn: &mut Turn) {
+        turn.agent = self.agent;
+        turn.model.clone_from(&self.model);
+        turn.effort.clone_from(&self.effort);
+        (turn.access, turn.permission) = (self.access, self.permission);
+        turn.research_style = self.research_style;
+    }
+
+    /// The driver says that these are in force.
+    pub(super) fn takes(&mut self, told: &TurnSettings) {
+        self.model.clone_from(&told.model);
+        self.effort.clone_from(&told.effort);
+        (self.access, self.permission) = (told.access, told.permission);
+        self.may_differ = Marks::default();
+    }
+
+    /// The driver was told these, and nobody knows what it has taken.
+    pub(super) fn may_have(&mut self, told: &TurnSettings) {
+        self.may_differ.add(Marks([
+            false,
+            self.model != told.model,
+            self.effort != told.effort,
+            self.permission != told.permission,
+            false,
+            self.access != told.access,
+            false,
+        ]));
+    }
+
+    /// Where it isn't surely what `record` says.
+    fn differs_from(&self, record: &SessionRecord) -> Marks {
+        // Their order means nothing: a tick set again puts its server last.
+        let servers = self.mcp_servers.as_ref().is_some_and(|has| {
+            let next = &record.mcp_servers;
+            has.iter().any(|id| !next.contains(id)) || next.iter().any(|id| !has.contains(id))
+        });
+        let mut marks = Marks([
+            self.agent != record.agent,
+            self.model != record.model,
+            self.effort != record.effort,
+            self.permission != record.permission,
+            self.research_style != record.research_style,
+            self.access != record.access,
+            servers,
+        ]);
+        marks.add(self.may_differ);
+        marks
+    }
+
+    /// Whether it surely has what `change` says of a field a driver can change in a turn; `None`
+    /// = nothing is said of it.
+    fn agrees(&self, change: &SessionPatch, at: usize) -> Option<bool> {
+        let same = match NEXT_TURN[at] {
+            "model" => change.model.as_ref().map(|model| *model == self.model),
+            "effort" => change.effort.as_ref().map(|effort| *effort == self.effort),
+            "permission" => change.permission.map(|level| level == self.permission),
+            "access" => change.access.map(|access| access == self.access),
+            _ => None,
+        };
+        same.map(|same| same && !self.may_differ.0[at])
+    }
+
+    fn surely_has(&self, change: &SessionPatch) -> bool {
+        (0..NEXT_TURN.len()).all(|at| self.agrees(change, at) != Some(false))
+    }
+}
+
 impl<H: Host> Actor<H> {
     /// One at a time and in order: a later change is made on top of an earlier one, which may
     /// wait for what its agent can do. A move reads the settings too, so they wait for each
@@ -125,11 +241,7 @@ impl<H: Host> Actor<H> {
         self.show_next_abilities();
         let later = |field: &String| NEXT_TURN.contains(&field.as_str());
         let (next_turn, now) = fields.into_iter().partition(later);
-        let mut told = ConfigureResult {
-            now,
-            next_turn,
-            unsure: false,
-        };
+        let mut told = ConfigureResult { now, next_turn };
         // A turn that is being prepared keeps what it was started with. One that runs keeps it
         // when its agent is picked again: the page sends a model and an effort along then, which
         // nobody pressed.
@@ -150,11 +262,11 @@ impl<H: Host> Actor<H> {
             Vec::new()
         };
         if live.is_empty() {
-            told.unsure = self.is_unsure();
             let _ = answer.send(Ok(told));
             return;
         }
-        let change = Box::new(only(&live, asked));
+        let change = Arc::new(only(&live, asked));
+        self.changing.push(Arc::clone(&change));
         self.asks.push_back(Ask::Adjust {
             change,
             settings: None,
@@ -162,6 +274,52 @@ impl<H: Host> Actor<H> {
             told,
             answer,
         });
+    }
+
+    /// Whether what a change reaches surely has it now. A turn that isn't with its agent yet
+    /// isn't reached: it brings its own.
+    pub(super) fn is_in_force(&self, change: &SessionPatch) -> bool {
+        let running = self.turn.as_ref().filter(|turn| turn.asked);
+        let reached = running.map(|turn| &turn.has).or(self.cli_has.as_ref());
+        reached.is_some_and(|has| has.surely_has(change))
+    }
+
+    /// Where the running turn doesn't surely have what the record says; between two turns, the
+    /// one that the CLI would begin by itself.
+    fn differs_now(&self) -> Marks {
+        let can_begin = self.connected() && self.capabilities.live;
+        let has = match &self.turn {
+            Some(turn) => Some(&turn.has),
+            None => self.cli_has.as_ref().filter(|_| can_begin),
+        };
+        let record = &self.session.record;
+        has.map(|has| has.differs_from(record)).unwrap_or_default()
+    }
+
+    /// What `differs_now`, without what is only new because its change is still on its way: the
+    /// answer decides that. A field that the record has something else for by now waits for none.
+    fn marks_now(&self) -> Marks {
+        let mut marks = self.differs_now();
+        if self.changing.is_empty() {
+            return marks;
+        }
+        let record = Has::of(&self.session.record);
+        for (at, mark) in marks.0.iter_mut().enumerate() {
+            let mut changes = self.changing.iter().rev();
+            let last = changes.find_map(|change| record.agrees(change, at));
+            *mark &= self.marks.0[at] || last != Some(true);
+        }
+        marks
+    }
+
+    /// Runs after every event of the driver.
+    pub(super) fn show_marks(&mut self) {
+        let marks = self.marks_now();
+        if marks != self.marks {
+            self.marks = marks;
+            let next_turn = marks.names();
+            self.publish(None, &SessionEvent::NextTurnChanged { next_turn });
+        }
     }
 
     fn change_settings(&mut self, input: ConfigurePatch, switches: bool) -> AppResult<()> {
@@ -266,7 +424,6 @@ pub(in crate::live) fn configured_at_rest(
     let told = ConfigureResult {
         now: field_names(&input),
         next_turn: Vec::new(),
-        unsure: false,
     };
     Ok((patch_of(input, session)?, told))
 }

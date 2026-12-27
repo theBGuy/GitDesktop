@@ -564,7 +564,7 @@ async fn a_turn_that_edits_freely_keeps_the_guarded_places() {
     // place is gone all the same.
     let mut asks = fewer.clone();
     asks.permission = Permission::AskAll;
-    assert_eq!(codex.configure(&asks).await.unwrap(), Applied::Now);
+    assert_eq!(codex.configure(&asks).await.unwrap(), Applied::NextTurn);
     let mut unsure = fewer.clone();
     unsure.kept = Kept {
         names: Vec::new(),
@@ -573,13 +573,13 @@ async fn a_turn_that_edits_freely_keeps_the_guarded_places() {
     };
     assert_eq!(codex.configure(&unsure).await.unwrap(), Applied::Reopen);
     std::fs::create_dir(folder.path().join(".husky")).unwrap();
-    assert_eq!(codex.configure(&unsure).await.unwrap(), Applied::Now);
+    assert_eq!(codex.configure(&unsure).await.unwrap(), Applied::NextTurn);
     // What Codex keeps by itself is no difference.
     std::fs::create_dir(folder.path().join(".agents")).unwrap();
     let mut same = freely.clone();
     same.kept = guarded_and_there(folder.path()).await;
     assert_ne!(same.kept, freely.kept);
-    assert_eq!(codex.configure(&same).await.unwrap(), Applied::Now);
+    assert_eq!(codex.configure(&same).await.unwrap(), Applied::NextTurn);
 
     let plan = with(Access::Plan, Permission::EditFreely);
     let (_codex, server) = open(plan, |_| None).await;
@@ -1767,7 +1767,8 @@ async fn when_a_change_of_settings_applies() {
         permission,
         ..start.clone()
     };
-    let cases = |idle: Applied| {
+    let next_turn = Applied::NextTurn;
+    let cases = || {
         let mut moved = start.clone();
         moved.cwd = PathBuf::from("/work/other");
         moved.model = "other".into();
@@ -1778,9 +1779,9 @@ async fn when_a_change_of_settings_applies() {
             ..start.clone()
         };
         [
-            (start.clone(), idle),
-            (moved, idle),
-            (with(Access::Edit, Permission::Full), idle),
+            (start.clone(), next_turn),
+            (moved, next_turn),
+            (with(Access::Edit, Permission::Full), next_turn),
             // Each has its own web search and hooks.
             (with(Access::Plan, Permission::Full), Applied::Reopen),
             (with(Access::Research, Permission::Full), Applied::Reopen),
@@ -1790,7 +1791,8 @@ async fn when_a_change_of_settings_applies() {
             (with(Access::Edit, Permission::Auto), Applied::Reopen),
         ]
     };
-    for (n, (next, applied)) in cases(Applied::Now).into_iter().enumerate() {
+    // Between two turns no less: Codex hears of a change with the turn that starts.
+    for (n, (next, applied)) in cases().into_iter().enumerate() {
         assert_eq!(codex.configure(&next).await.unwrap(), applied, "{n}");
         // A turn on the old servers would be a silent mistake.
         if applied == Applied::Reopen {
@@ -1804,7 +1806,7 @@ async fn when_a_change_of_settings_applies() {
         assert!(codex.configure(&refused).await.is_err());
     }
     codex.start_turn(prompt(start.clone())).await.unwrap();
-    for (n, (next, applied)) in cases(Applied::NextTurn).into_iter().enumerate() {
+    for (n, (next, applied)) in cases().into_iter().enumerate() {
         assert_eq!(codex.configure(&next).await.unwrap(), applied, "{n}");
     }
 
@@ -1819,9 +1821,7 @@ async fn when_a_change_of_settings_applies() {
             assert_eq!(codex.configure(&next).await.unwrap(), Applied::Reopen);
             assert!(codex.start_turn(prompt(next)).await.is_err());
         }
-        let same = codex.configure(&auto).await.unwrap();
-        assert_eq!(same == Applied::NextTurn, running);
-        assert_ne!(same, Applied::Reopen);
+        assert_eq!(codex.configure(&auto).await.unwrap(), Applied::NextTurn);
     }
 }
 
@@ -1830,7 +1830,7 @@ async fn when_a_change_of_settings_applies() {
 #[tokio::test]
 async fn a_stricter_level_waits_for_no_subagent() {
     let (full, asks) = (Permission::Full, Permission::AskAll);
-    let (now, next, reopen) = (Applied::Now, Applied::NextTurn, Applied::Reopen);
+    let (next, reopen) = (Applied::NextTurn, Applied::Reopen);
     let (none, runs, done) = (None, Some(true), Some(false));
     // The subagent, if there is one, and what the change answers in the turn, and once it is
     // over. Within the turn one can still start, so the stricter level is asked for again.
@@ -1839,10 +1839,10 @@ async fn a_stricter_level_waits_for_no_subagent() {
         (full, Permission::EditFreely, runs, reopen, reopen),
         (Permission::EditFreely, asks, runs, reopen, reopen),
         (full, asks, done, reopen, reopen),
-        (full, asks, none, reopen, now),
-        (asks, full, runs, next, now),
-        (asks, full, done, next, now),
-        (asks, asks, runs, next, now),
+        (full, asks, none, reopen, next),
+        (asks, full, runs, next, next),
+        (asks, full, done, next, next),
+        (asks, asks, runs, next, next),
     ] {
         let case = format!("{from:?} to {to:?}, runs {subagent:?}");
         let (mut codex, mut server) = open(at(from), |_| None).await;

@@ -60,6 +60,7 @@ pub(in crate::live) use asks::{Asking, First, Start, ASK, WAIT};
 use asks::{Others, OthersCommand};
 pub(super) use commands::squashed_into;
 pub(super) use configure::{changes_the_row_alone, configured_at_rest, use_start_editing};
+use configure::{Has, Marks};
 use events::is_running;
 pub(crate) use fork::Forked;
 use moves::{moves_on, NativeMove};
@@ -815,6 +816,9 @@ pub(crate) fn spawn<H: Host>(
         connection: None,
         agent: Agent::Unknown,
         applied: None,
+        cli_has: None,
+        changing: Vec::new(),
+        marks: Marks::default(),
         events: None,
         call: None,
         steering: None,
@@ -958,11 +962,13 @@ enum Ask {
         /// The turn these are for.
         turn_id: String,
         settings: TurnSettings,
+        /// `Ready::servers`.
+        servers: Vec<String>,
     },
     /// A change for the turn that runs.
     Adjust {
         /// Only what the user changed now and the driver can change live.
-        change: Box<SessionPatch>,
+        change: Arc<SessionPatch>,
         /// Filled as the call starts, so that two changes in a row can't undo each other.
         settings: Option<TurnSettings>,
         live: Vec<String>,
@@ -1184,6 +1190,8 @@ async fn done(work: &mut Option<Work>) -> Done {
 #[derive(Clone)]
 struct Ready {
     settings: TurnSettings,
+    /// The record's tool servers that `settings` were resolved from.
+    servers: Vec<String>,
     instructions: String,
     /// The agent's memory works in this folder: it is where it was, or it can follow.
     keeps_memory: bool,
@@ -1233,6 +1241,7 @@ struct Running {
     /// When, for one that may go back to the queue.
     sent_at: Option<i64>,
 
+    has: Has,
     ready: Option<Ready>,
     /// The agent's own driver wasn't live, so the per-turn runner takes over.
     one_shot: bool,
@@ -1263,12 +1272,13 @@ struct Running {
 }
 
 impl Running {
-    fn new(id: String, prompt: Prompt) -> Self {
+    fn new(id: String, prompt: Prompt, has: Has) -> Self {
         Self {
             id,
             prompt,
             sent_at: None,
 
+            has,
             ready: None,
             one_shot: false,
             asked: false,
@@ -1306,10 +1316,8 @@ struct Known {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hold {
-    InForce,
-    /// For the next turn, and none of ours has begun since: what runs meanwhile, a turn of the
-    /// CLI's own too, has older settings.
-    Waits,
+    /// The driver took them, for now or for the next turn.
+    Taken,
     /// A change or a start didn't go through, so the driver may have others by now. They are
     /// what a pick is built on, and equal to nothing.
     Unsure {
@@ -1341,6 +1349,7 @@ struct Undecided {
     prompt: Prompt,
     sent_at: Option<i64>,
     by_goal: bool,
+    has: Has,
 }
 
 struct Delta {
@@ -1394,6 +1403,13 @@ struct Actor<H> {
     agent: Agent,
     /// There exactly while there is a connection.
     applied: Option<Known>,
+    /// What a turn has that the CLI begins by itself. There from when a connection begins to open
+    /// until it is closed.
+    cli_has: Option<Has>,
+    /// The changes whose `Ask::Adjust` has no answer yet, in order.
+    changing: Vec<Arc<SessionPatch>>,
+    /// What the pages were last told by `NextTurnChanged`.
+    marks: Marks,
     events: Option<mpsc::Receiver<DriverEvent>>,
     call: Option<CallInFlight>,
     /// The steer that call is about, while its sender waits.
@@ -1921,6 +1937,7 @@ impl<H: Host> Actor<H> {
             self.shown = now;
             self.show_shown_phase();
         }
+        self.show_marks();
     }
 
     fn show_shown_phase(&mut self) {
@@ -1988,6 +2005,7 @@ impl<H: Host> Actor<H> {
             meter: session.meter,
             capabilities: self.capabilities.clone(),
             held_elsewhere: self.elsewhere,
+            next_turn: self.marks.names(),
             seq: session.seq,
         }
     }

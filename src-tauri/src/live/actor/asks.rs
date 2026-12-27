@@ -365,14 +365,20 @@ impl<H: Host> Actor<H> {
 
     // ------------------------------------------------------------- the user's yes
 
-    /// The level the turn runs at now.
+    /// The level the turn asks others at: the one it runs at now. Nobody asked for a turn that
+    /// the CLI began, so there a stricter one that waits counts at once.
     fn level(&self, turn_id: &str) -> Option<(Access, Permission)> {
         let turn = self.turn_record(turn_id)?;
         let (access, permission) = self.others.moved;
-        Some((
+        let runs = (
             access.unwrap_or(turn.access),
             permission.unwrap_or(turn.permission),
-        ))
+        );
+        let record = &self.session.record;
+        Some(match turn.trigger {
+            Trigger::Agent => allowed_by_both(runs, (record.access, record.permission)),
+            _ => runs,
+        })
     }
 
     /// Says on a request for another agent what the user allows with it.
@@ -699,6 +705,22 @@ impl<H: Host> Actor<H> {
             false => Trigger::Queue,
         }
     }
+}
+
+/// A level at which another agent starts without a question, or has the web, only where it does
+/// at both of these.
+fn allowed_by_both(one: (Access, Permission), other: (Access, Permission)) -> (Access, Permission) {
+    // To plan is to have neither.
+    let access = if one.0 == other.0 {
+        one.0
+    } else {
+        Access::Plan
+    };
+    let permission = match one.1 {
+        Permission::Auto | Permission::Full => other.1,
+        asks => asks,
+    };
+    (access, permission)
 }
 
 /// The last thing an agent said in a turn. One that plans can leave a plan and no other word.

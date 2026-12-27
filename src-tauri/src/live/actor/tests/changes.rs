@@ -16,26 +16,17 @@ fn result(now: &[&str], next_turn: &[&str]) -> ConfigureResult {
     ConfigureResult {
         now: names(now),
         next_turn: names(next_turn),
-        unsure: false,
-    }
-}
-
-/// While nobody can say what settings the connection has.
-fn unsure(told: ConfigureResult) -> ConfigureResult {
-    ConfigureResult {
-        unsure: true,
-        ..told
     }
 }
 
 impl Rig {
-    async fn finish(&self, times: usize) {
+    pub(super) async fn finish(&self, times: usize) {
         self.emit(turn_done(Outcome::Done)).await;
         self.page.ended(times).await;
         self.page.phase(Phase::Idle).await;
     }
 
-    async fn configured(&self, times: usize) -> TurnSettings {
+    pub(super) async fn configured(&self, times: usize) -> TurnSettings {
         match self.script.called("configure", times).await {
             Call::Configure { settings } => settings,
             other => panic!("{other:?}"),
@@ -218,11 +209,7 @@ async fn a_live_change_the_driver_cant_make_waits_for_the_next_turn() {
             rig.script.fail("configure", "busy");
         }
         let told = rig.configure(json!({ "permission": "askAll" })).await;
-        let expected = ConfigureResult {
-            unsure: fails,
-            ..result(&[], &["permission"])
-        };
-        assert_eq!(told.unwrap(), expected);
+        assert_eq!(told.unwrap(), result(&[], &["permission"]));
         rig.script.mend("configure");
         assert_eq!(rig.look().await.phase, Phase::Running);
         rig.finish(1).await;
@@ -237,7 +224,7 @@ async fn a_live_change_the_driver_cant_make_waits_for_the_next_turn() {
     }
 }
 
-fn to(level: &str) -> Value {
+pub(super) fn to(level: &str) -> Value {
     json!({ "permission": level })
 }
 
@@ -265,8 +252,8 @@ async fn a_level_that_waits_isnt_told_as_in_force() {
         if ends_first {
             rig.finish(1).await;
         }
-        let expected = if ends_first { &now } else { &later };
-        assert_eq!(rig.configure(to("askAll")).await.unwrap(), *expected);
+        // A turn that the CLI begins next wouldn't have it either.
+        assert_eq!(rig.configure(to("askAll")).await.unwrap(), later);
         if !ends_first {
             rig.finish(1).await;
         }
@@ -311,7 +298,7 @@ async fn a_change_taken_in_part_is_told_as_nothing_in_force() {
     let rig = Rig::new(EDIT).await;
     rig.started("go").await;
     rig.script.set_applied(Applied::InPart);
-    let later = unsure(result(&[], &["permission"]));
+    let later = result(&[], &["permission"]);
     assert_eq!(rig.configure(to("full")).await.unwrap(), later);
     assert_eq!(rig.configure(to("editFreely")).await.unwrap(), later);
     rig.look().await;
@@ -342,13 +329,13 @@ async fn a_pick_after_one_that_went_wrong_reaches_the_driver() {
             rig.script.fail("configure", "no such model");
         }
         let typo = rig.configure(json!({ "model": "typo" })).await.unwrap();
-        assert_eq!(typo, unsure(result(&[], &["model"])));
+        assert_eq!(typo, result(&[], &["model"]));
         rig.script.mend("configure");
         // The level it had isn't known to be there any more, and a refusal doesn't change that.
         rig.script.set_applied(Applied::Reopen);
         for times in [2, 3] {
             let told = rig.configure(to("editFreely")).await.unwrap();
-            assert_eq!(told, unsure(later.clone()));
+            assert_eq!(told, later);
             let had = ("m".to_string(), Permission::EditFreely);
             assert_eq!(seen(&rig.configured(times).await), had);
         }
@@ -367,9 +354,9 @@ async fn a_pick_after_one_that_went_wrong_reaches_the_driver() {
     }
 }
 
-/// The page keeps "from the next turn" then, also when the user goes back to what the turn had.
+/// Also while other things are picked, and when the user goes back to what the turn had.
 #[tokio::test]
-async fn an_answer_says_when_nobody_knows_what_runs() {
+async fn a_level_stays_marked_while_nobody_knows_what_runs() {
     for fails in [true, false] {
         let rig = Rig::new(EDIT).await;
         rig.started("go").await;
@@ -381,28 +368,36 @@ async fn an_answer_says_when_nobody_knows_what_runs() {
             rig.script.fail("configure", "no answer");
         }
         let told = rig.configure(to("full")).await.unwrap();
-        assert_eq!(told, unsure(result(&[], &["permission"])));
+        assert_eq!(told, result(&[], &["permission"]));
         // Nothing of these is the driver's to answer.
-        let told = rig.configure(servers.clone()).await.unwrap();
-        assert_eq!(told, unsure(later.clone()));
+        assert_eq!(rig.configure(servers.clone()).await.unwrap(), later);
+        rig.marks(&["permission", "mcpServers"]).await;
         let told = rig.configure(json!({ "agent": "codex" })).await.unwrap();
-        assert_eq!(told, unsure(result(&[], &["agent"])));
-        rig.configure(json!({ "agent": "claude" })).await.unwrap();
+        assert_eq!(told, result(&[], &["agent"]));
+        let agents = ["agent", "model", "effort"];
+        rig.marks(&[&agents[..], &["permission", "mcpServers"]].concat())
+            .await;
+        let back = json!({ "agent": "claude", "model": "m", "effort": "high" });
+        rig.configure(back).await.unwrap();
+        rig.marks(&["permission", "mcpServers"]).await;
 
         rig.script.mend("configure");
         rig.script.set_applied(Applied::Now);
         let told = rig.configure(to("full")).await.unwrap();
         assert_eq!(told, result(&["permission"], &[]));
         assert_eq!(rig.configure(servers.clone()).await.unwrap(), later);
+        rig.marks(&["mcpServers"]).await;
 
-        // The CLI can begin a turn by itself, so it is said at rest too.
+        // The CLI can begin a turn by itself, so it counts at rest too.
         rig.script.fail("configure", "no answer");
-        let told = rig.configure(to("askAll")).await.unwrap();
-        assert!(told.unsure);
+        rig.configure(to("askAll")).await.unwrap();
         rig.finish(1).await;
-        let told = rig.configure(to("askAll")).await.unwrap();
-        assert_eq!(told, unsure(result(&[], &["permission"])));
-        assert_eq!(rig.configure(servers).await.unwrap(), unsure(later));
+        for level in ["askAll", "full"] {
+            let told = rig.configure(to(level)).await.unwrap();
+            assert_eq!(told, result(&[], &["permission"]));
+            rig.marks(&["permission", "mcpServers"]).await;
+        }
+        assert_eq!(rig.configure(servers).await.unwrap(), later);
     }
 }
 
@@ -410,7 +405,7 @@ async fn an_answer_says_when_nobody_knows_what_runs() {
 /// may have the other one.
 #[tokio::test]
 async fn a_change_at_rest_without_an_answer_is_told_as_one() {
-    let later = unsure(result(&[], &["permission"]));
+    let later = result(&[], &["permission"]);
     let rig = Rig::new(EDIT).await;
     rig.started("go").await;
     rig.finish(1).await;
@@ -447,7 +442,7 @@ async fn a_change_at_rest_without_an_answer_is_told_as_one() {
 async fn a_model_never_undoes_a_level_that_isnt_known() {
     let model = |name: &str| json!({ "model": name });
     let now = result(&["model"], &[]);
-    let later = unsure(result(&[], &["model"]));
+    let later = result(&[], &["model"]);
     let rig = Rig::new(EDIT).await;
     rig.started("go").await;
     // After a model that went wrong, the right one is sent.
@@ -482,7 +477,7 @@ async fn a_failed_way_back_doesnt_make_the_level_known() {
     rig.configure(to("askAll")).await.unwrap();
     rig.configure(to("editFreely")).await.unwrap();
     rig.script.mend("configure");
-    let later = unsure(result(&[], &["model"]));
+    let later = result(&[], &["model"]);
     assert_eq!(rig.configure(model("m2")).await.unwrap(), later);
     rig.look().await;
     assert_eq!(rig.script.names()[2..], ["configure"; 2]);
@@ -555,7 +550,6 @@ async fn a_turn_after_a_refused_start_says_its_settings_again() {
 async fn a_start_never_overtakes_a_change() {
     let now = result(&["permission"], &[]);
     let later = result(&[], &["permission"]);
-    let nobody_knows = unsure(later.clone());
     let reopened = ["close", "open", "startTurn"];
     let (full, freely) = (Permission::Full, Permission::EditFreely);
     // What becomes of the first; what a driver like Claude's says after that; what the two picks
@@ -564,13 +558,13 @@ async fn a_start_never_overtakes_a_change() {
         (
             None,
             Applied::Reopen,
-            [&nobody_knows, &nobody_knows],
+            [&later, &later],
             &[full, freely, freely][..],
         ),
         (
             Some(Applied::InPart),
             Applied::Reopen,
-            [&nobody_knows, &nobody_knows],
+            [&later, &later],
             &[full, freely, freely],
         ),
         (
@@ -662,7 +656,7 @@ async fn a_turn_never_starts_on_a_change_taken_in_part() {
     rig.script.release("configure");
     rig.script.release("configure");
     let told = rig.configure(to("editFreely")).await.unwrap();
-    assert_eq!(told, unsure(result(&[], &["permission"])));
+    assert_eq!(told, result(&[], &["permission"]));
 }
 
 /// Also when the turn wants what the driver had before it: a part of the change may be there.
@@ -683,7 +677,7 @@ async fn a_turn_after_a_failed_change_says_its_settings_again() {
     assert_eq!(rig.script.names()[2..], calls);
 }
 
-fn linear() -> ResolvedMcp {
+pub(super) fn linear() -> ResolvedMcp {
     let server = json!({ "id": "linear", "name": "Linear", "transport": "stdio", "command": "c",
         "args": [], "env": [], "url": "", "headers": [] });
     ResolvedMcp(serde_json::from_value(server).unwrap())

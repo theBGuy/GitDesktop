@@ -231,12 +231,11 @@ impl Codex {
         let reopens = live.kept.is_outdated(next)
             || live.needs_reopen(next, &policy)
             || live.client.read(may_outlive);
+        // Never now, not between two turns either: only `turn/start` tells Codex.
         Ok(if reopens {
             Applied::Reopen
-        } else if live.client.read(|mapper| mapper.running_turn().is_some()) {
-            Applied::NextTurn
         } else {
-            Applied::Now
+            Applied::NextTurn
         })
     }
 

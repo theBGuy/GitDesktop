@@ -82,7 +82,8 @@ impl<H: Host> Actor<H> {
         if let Err(e) = self.record(SessionEvent::TurnStarted { turn }) {
             return Err(tell(answer, e));
         }
-        let mut running = Running::new(id.clone(), prompt);
+        let has = Has::of(&self.session.record);
+        let mut running = Running::new(id.clone(), prompt, has);
         (running.sent_at, running.answer) = (sent_at, answer);
         self.renamed = false;
         self.others.begins();
@@ -469,6 +470,7 @@ impl<H: Host> Actor<H> {
                 match (ready, &mut self.turn) {
                     (Ok(ready), Some(turn)) => {
                         let (keeps, cwd) = (ready.keeps_memory, ready.settings.cwd.clone());
+                        turn.has.mcp_servers = Some(ready.servers.clone());
                         turn.ready = Some(ready);
                         self.bring_memory(&turn_id, keeps, &cwd)?;
                         self.connect()
@@ -683,6 +685,7 @@ impl<H: Host> Actor<H> {
             self.asks.push_back(Ask::Configure {
                 turn_id: turn.id.clone(),
                 settings: ready.settings.clone(),
+                servers: ready.servers.clone(),
             });
         } else if !self.is_closing() {
             let turn_id = turn.id.clone();
@@ -707,6 +710,8 @@ impl<H: Host> Actor<H> {
         self.known_for = (self.agent, ready.settings.access);
         if let Some(turn) = &mut self.turn {
             turn.reuses = false;
+            // Taken now: the CLI can begin a turn of its own before it is open.
+            self.cli_has = Some(turn.has.clone());
         }
         self.events = Some(events);
         self.seen.clear();
@@ -849,6 +854,7 @@ impl<H: Host> Actor<H> {
                 prompt: turn.prompt.clone(),
                 sent_at: turn.sent_at,
                 by_goal: turn.by_goal,
+                has: turn.has.clone(),
             });
         }
         self.log_unlogged()?;
@@ -875,6 +881,7 @@ impl<H: Host> Actor<H> {
             prompt,
             sent_at,
             by_goal,
+            has,
         } = undecided;
         let Some(sent) = self.turn_record(&id).cloned() else {
             return Ok(());
@@ -908,7 +915,7 @@ impl<H: Host> Actor<H> {
         if is_queued {
             self.unqueue(&new)?;
         }
-        let mut running = Running::new(new, prompt);
+        let mut running = Running::new(new, prompt, has);
         (running.asked, running.sent, running.by_goal) = (true, true, by_goal);
         running.sent_at = sent_at;
         if self.turn.is_some() {
@@ -1032,6 +1039,7 @@ impl<H: Host> Actor<H> {
             }
         } else if turn.heard || (turn.sent && matches!(outcome, Outcome::Done | Outcome::Declined))
         {
+            self.brings(&turn.id, turn.has);
             self.told(&turn.id)?;
         }
 
@@ -1125,8 +1133,18 @@ impl<H: Host> Actor<H> {
             return Ok(());
         };
         (turn.heard, turn.told_before) = (true, before);
-        let id = turn.id.clone();
+        let (id, has) = (turn.id.clone(), turn.has.clone());
+        self.brings(&id, has);
         self.told(&id)
+    }
+
+    /// The agent works on what a turn of ours was sent with, so its CLI begins the next one with
+    /// that too. A turn of the CLI's own brings nothing.
+    fn brings(&mut self, turn_id: &str, has: Has) {
+        let turn = self.turn_record(turn_id);
+        if self.cli_has.is_some() && turn.is_some_and(|turn| turn.trigger != Trigger::Agent) {
+            self.cli_has = Some(has);
+        }
     }
 
     /// The agent has this turn in its own memory, and what ours told it of the ones before.
@@ -1262,6 +1280,7 @@ pub(super) async fn prepare<H: Host>(
     };
     Ok(Ready {
         settings,
+        servers: record.mcp_servers.clone(),
         instructions,
         keeps_memory,
         parent_turns,
