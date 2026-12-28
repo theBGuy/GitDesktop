@@ -561,17 +561,25 @@ async fn refuse_worktrees_in_data(folder: &Path, delete_embedded: bool) -> AppRe
     };
     let recorded = |kept: RecordedWorktree| {
         let at = shown_place(&kept.folder);
-        AppError::InvalidArgument(match kept.cut_off_from {
-            None => format!(
+        AppError::InvalidArgument(match kept.state {
+            RecordState::InUse => format!(
                 "Can't remove the submodule while the worktree at {at} keeps its history in the \
                  submodule's repository data — push the commits you need from it, then remove \
                  that worktree first."
             ),
-            Some(repo) => format!(
+            RecordState::CutOff(repo) => format!(
                 "Can't remove the submodule while the worktree at {at} may keep its history in \
                  the submodule's repository data. That worktree's link to its repository is \
-                 broken: run git worktree repair in its repository, which may be the one at {}, \
-                 then try again.",
+                 broken: run git --work-tree=. worktree repair in its repository, which may be \
+                 the one at {}, then try again.",
+                shown_place(&repo)
+            ),
+            RecordState::Away(repo) => format!(
+                "Can't remove the submodule while a locked worktree keeps its history in the \
+                 submodule's repository data, and its files aren't at {at} now. If it was moved, \
+                 run git worktree repair in its folder. If it is gone, run git --work-tree=. \
+                 worktree unlock in the repository at {}. If its drive is away, connect it. Then \
+                 try again.",
                 shown_place(&repo)
             ),
         })
@@ -697,9 +705,21 @@ pub(crate) fn recorded_dot_git(entry: &Path) -> std::io::Result<Option<PathBuf>>
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RecordedWorktree {
     pub(crate) folder: PathBuf,
-    /// The repository that has the record, when no `.git` file leads back to it. A worktree there
-    /// can be another repository's that took the place since, as git gives it the same name.
-    pub(crate) cut_off_from: Option<PathBuf>,
+    pub(crate) state: RecordState,
+}
+
+/// How a worktree and its record stand, with the repository to run git in where that is the way out.
+/// A refusal names `--work-tree=.` for it: without that git can't run in a submodule's data while
+/// the submodule's folder, its `core.worktree`, is gone (measured, git 2.47.3 and 2.51.1).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RecordState {
+    InUse,
+    /// No `.git` file leads back to the record. A worktree there can be another repository's that
+    /// took the place since, as git gives it the same name.
+    CutOff(PathBuf),
+    /// Locked, with no files at its place. Nobody can tell a deleted one from one whose drive is
+    /// away or that was moved by hand, which works on (measured, git 2.47.3 and 2.51.1).
+    Away(PathBuf),
 }
 
 /// What is at the place that a record, a `worktrees/<id>`, names.
@@ -707,9 +727,9 @@ pub(crate) struct RecordedWorktree {
 pub(crate) enum AtPlace {
     /// A `.git` file that leads back to the record.
     InUse,
-    /// A `.git` file that names nothing, or a record of the same name that isn't there. Git keeps
-    /// the record, and `git worktree repair` in its repository mends the file, as after that
-    /// repository was moved (measured, git 2.51.1).
+    /// A `.git` file that names nothing, or a record of the same name that isn't there or doesn't
+    /// name this place. Git keeps the record, and `git worktree repair` in its repository mends the
+    /// file, as after that repository was moved (measured, git 2.47.3 and 2.51.1).
     CutOff,
     /// A repository of its own, or another record's worktree.
     Another,
@@ -726,9 +746,9 @@ pub(crate) fn worktree_of_record(
     let Some(folder) = dot_git.parent().filter(|_| dot_git.ends_with(".git")) else {
         return Ok(None);
     };
-    let is_cut_off = match leads_back(entry, dot_git)? {
-        AtPlace::InUse => false,
-        AtPlace::CutOff => true,
+    let state = match leads_back(entry, dot_git)? {
+        AtPlace::InUse => RecordState::InUse,
+        AtPlace::CutOff => RecordState::CutOff(repository_of(entry)),
         AtPlace::Another => return Ok(None),
         AtPlace::Nothing => {
             let lock = entry.join("locked");
@@ -736,15 +756,16 @@ pub(crate) fn worktree_of_record(
                 return Ok(None);
             }
             // Git keeps this one on purpose. In a folder with files only the `.git` is gone, which
-            // `git worktree repair` makes again. Else its drive can be away.
+            // `git worktree repair` makes again. The mount point of a drive is an empty one.
             let listed = present(std::fs::read_dir(folder), folder)?;
-            listed.is_some_and(|mut files| files.next().is_some())
+            match listed.is_some_and(|mut files| files.next().is_some()) {
+                true => RecordState::CutOff(repository_of(entry)),
+                false => RecordState::Away(repository_of(entry)),
+            }
         }
     };
-    Ok(Some(RecordedWorktree {
-        folder: folder.to_path_buf(),
-        cut_off_from: is_cut_off.then(|| repository_of(entry)),
-    }))
+    let folder = folder.to_path_buf();
+    Ok(Some(RecordedWorktree { folder, state }))
 }
 
 /// The repository that `entry`, a `worktrees/<id>`, is a record of: its git folder, or the
@@ -785,9 +806,24 @@ pub(crate) fn leads_back(entry: &Path, dot_git: &Path) -> std::io::Result<AtPlac
     };
     Ok(match found {
         Some(_) if found == present(std::fs::canonicalize(entry), entry)? => AtPlace::InUse,
-        None if names_a_twin(&back, entry) => AtPlace::CutOff,
-        _ => AtPlace::Another,
+        _ if !names_a_twin(&back, entry) => AtPlace::Another,
+        // A new repository can be where this record's was, with a worktree of the same name.
+        Some(other) if names_back(&other, folder) => AtPlace::Another,
+        _ => AtPlace::CutOff,
     })
+}
+
+/// Whether the record in `other` names `folder`, by text alone: the place that it names can be in a
+/// container's folder, where nothing is looked up. No for one that can't be read or that spells the
+/// place through a link.
+fn names_back(other: &Path, folder: &Path) -> bool {
+    use crate::git::nested_worktree::for_compare;
+    let Ok(Some(dot_git)) = recorded_dot_git(other) else {
+        return false;
+    };
+    let there = dot_git.parent().map(for_compare);
+    let is_there = |own: &Path| there.as_ref() == Some(&for_compare(own));
+    is_there(folder) || std::fs::canonicalize(folder).is_ok_and(|own| is_there(&own))
 }
 
 /// Whether `place`, by its text alone, is a `worktrees/<id>` with the name of `entry`.
@@ -9197,6 +9233,18 @@ mod tests {
         )
     }
 
+    fn data_away_refusal(at: &Path, repo: &Path) -> String {
+        let shown = |at: &Path| resolve_lenient(at).unwrap().display().to_string();
+        format!(
+            "Can't remove the submodule while a locked worktree keeps its history in the \
+             submodule's repository data, and its files aren't at {} now. If it was moved, run git \
+             worktree repair in its folder. If it is gone, run git --work-tree=. worktree unlock \
+             in the repository at {}. If its drive is away, connect it. Then try again.",
+            shown(at),
+            shown(repo)
+        )
+    }
+
     /// A linked submodule's data is its admin dir, which git's `worktree remove` deletes whole
     /// and a later prune does once the folder is cleared: a worktree in there stops Remove
     /// whether the data is kept or deleted, before anything changes. Without it, both land.
@@ -9287,8 +9335,12 @@ mod tests {
                 false,
             );
             let why = removal.await.unwrap_err().to_string();
+            let store = admin.join("modules/nested");
+            let want = data_away_refusal(&outside, &store);
             assert!(why.ends_with(&want), "locked: {why}");
-            git(&nested, &["worktree", "unlock", &outside_s]).await;
+            // The way out that it names.
+            let unlock = ["--work-tree=.", "worktree", "unlock", &outside_s];
+            git(&store.to_string_lossy(), &unlock).await;
             removed(&wt, false, "stale").await;
         }
     }
@@ -9328,7 +9380,8 @@ mod tests {
         let want = format!(
             "Can't remove the submodule while the worktree at {} may keep its history in the \
              submodule's repository data. That worktree's link to its repository is broken: run \
-             git worktree repair in its repository, which may be the one at {}, then try again.",
+             git --work-tree=. worktree repair in its repository, which may be the one at {}, then \
+             try again.",
             shown(&outside),
             shown(&store)
         );
@@ -9337,7 +9390,8 @@ mod tests {
         assert_eq!(listing(&admin), before, "the data is unchanged");
 
         // The way out that it names.
-        git(&store.to_string_lossy(), &["worktree", "repair"]).await;
+        let repair = ["--work-tree=.", "worktree", "repair"];
+        git(&store.to_string_lossy(), &repair).await;
         let head = git(&outside_s, &["log", "-1", "--format=%H"]).await;
         assert_eq!(head.trim(), sha.trim(), "its history is back");
         let want = data_record_refusal(&outside);
@@ -9433,24 +9487,23 @@ mod tests {
             }
             worktree_of_record(&entry, &dot_git).unwrap()
         };
-        let counts = |cut_off_from: Option<&Path>| {
-            Some(RecordedWorktree {
-                folder: away.clone(),
-                cut_off_from: cut_off_from.map(Path::to_path_buf),
-            })
+        let counts = |state: RecordState| {
+            let folder = away.clone();
+            Some(RecordedWorktree { folder, state })
         };
-        let cut_off = || counts(Some(&root.join("moved")));
+        let cut_off = || counts(RecordState::CutOff(root.join("moved")));
+        let is_away = || counts(RecordState::Away(root.join("moved")));
 
         let at = || leads_back(&entry, &dot_git).unwrap();
         assert_eq!((at(), judged(false)), (AtPlace::Nothing, None));
-        assert_eq!(judged(true), counts(None), "locked, an empty folder");
+        assert_eq!(judged(true), is_away(), "locked, an empty folder");
         let draft = away.join("draft.txt");
         std::fs::write(&draft, "").unwrap();
         assert_eq!((at(), judged(false)), (AtPlace::Nothing, None));
         assert_eq!(judged(true), cut_off(), "locked, only the `.git` is gone");
         std::fs::remove_file(&draft).unwrap();
         std::fs::remove_dir(&away).unwrap();
-        assert_eq!(judged(true), counts(None), "locked, no folder");
+        assert_eq!(judged(true), is_away(), "locked, no folder");
         std::fs::create_dir(&away).unwrap();
         std::fs::create_dir(&dot_git).unwrap();
         for is_locked in [false, true] {
@@ -9505,7 +9558,7 @@ mod tests {
         ] {
             std::fs::write(&dot_git, format!("gitdir: {text}\n")).unwrap();
             let want = || match there {
-                AtPlace::InUse => counts(None),
+                AtPlace::InUse => counts(RecordState::InUse),
                 AtPlace::CutOff => cut_off(),
                 _ => None,
             };
@@ -9543,10 +9596,106 @@ mod tests {
         std::fs::remove_file(store.join("HEAD")).unwrap();
         assert_eq!(judged(false), cut_off(), "a damaged repository");
         std::fs::remove_file(&dot_git).unwrap();
-        assert_eq!(judged(true), counts(None), "a damaged one, locked");
+        assert_eq!(judged(true), is_away(), "a damaged one, locked");
     }
 
-    /// Where `git worktree repair` can run.
+    /// Git gives the first worktree called `topic` of every repository the same name, so one there
+    /// can be another's, or this record's own whose `.git` leads to a new repository by now.
+    #[test]
+    fn a_record_of_the_same_name_has_to_name_the_place_as_well() {
+        let dir = temp("record-twin");
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let store = root.join("moved/.git");
+        let entry = store.join("worktrees/topic");
+        let twin = root.join("new/.git/worktrees/topic");
+        let (away, beside) = (root.join("away"), root.join("away2"));
+        for at in [&entry, &twin, &away, &beside] {
+            std::fs::create_dir_all(at).unwrap();
+        }
+        let through = root.join("through");
+        #[cfg(windows)]
+        crate::test_junction::make_junction(&through, &away);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&away, &through).unwrap();
+        let places = |folder: &Path| {
+            let own = format!("{}\n", folder.join(".git").display());
+            std::fs::write(entry.join("gitdir"), own).unwrap();
+            let there = leads_back(&entry, &folder.join(".git")).unwrap();
+            let kept = recorded_worktree(&store).unwrap();
+            match there {
+                AtPlace::Another => assert_eq!(kept, None),
+                _ => {
+                    let state = RecordState::CutOff(root.join("moved"));
+                    let folder = folder.to_path_buf();
+                    assert_eq!(kept, Some(RecordedWorktree { folder, state }));
+                }
+            }
+            there
+        };
+        let points = |at: &Path| {
+            let pointer = format!("gitdir: {}\n", at.display());
+            std::fs::write(away.join(".git"), pointer).unwrap();
+        };
+        points(&twin);
+        assert_eq!(places(&away), AtPlace::CutOff, "no record there");
+        let record = twin.join("gitdir");
+        std::fs::create_dir(&record).unwrap();
+        assert_eq!(places(&away), AtPlace::CutOff, "a folder of that name");
+        std::fs::remove_dir(&record).unwrap();
+
+        let spelled = |at: &Path| at.join(".git").display().to_string();
+        let own = spelled(&away);
+        let folds_case = match cfg!(windows) {
+            true => AtPlace::Another,
+            false => AtPlace::CutOff,
+        };
+        for (case, text, there) in [
+            ("as it is", own.clone(), AtPlace::Another),
+            ("as git writes it", own.replace('\\', "/"), AtPlace::Another),
+            ("in capitals", own.to_uppercase(), folds_case),
+            ("relative", "../../../../away/.git".into(), AtPlace::Another),
+            (
+                "dotted",
+                spelled(&root.join("new/../away")),
+                AtPlace::Another,
+            ),
+            // Only a look would find out that it is the same.
+            ("through a link", spelled(&through), AtPlace::CutOff),
+            ("another place", spelled(&beside), AtPlace::CutOff),
+            (
+                "a missing place",
+                spelled(&root.join("gone")),
+                AtPlace::CutOff,
+            ),
+            ("nothing", String::new(), AtPlace::CutOff),
+        ] {
+            std::fs::write(&record, format!("{text}\n")).unwrap();
+            assert_eq!(places(&away), there, "{case}");
+        }
+
+        // This record can spell the place through the link too.
+        for named in [&away, &through] {
+            std::fs::write(&record, format!("{}\n", spelled(named))).unwrap();
+            assert_eq!(places(&through), AtPlace::Another, "{named:?}");
+        }
+        std::fs::write(&record, format!("{own}\n")).unwrap();
+        if let Some(hold) = unreadable(&record) {
+            let there = places(&away);
+            drop(hold);
+            assert_eq!(there, AtPlace::CutOff, "nobody can read it");
+        }
+        assert_eq!(places(&away), AtPlace::Another, "control");
+        // A record keeps its name, so a pointer to another one is another worktree's.
+        let renamed = twin.with_file_name("topic2");
+        std::fs::rename(&twin, &renamed).unwrap();
+        points(&renamed);
+        for text in [&own, &spelled(&beside)] {
+            std::fs::write(renamed.join("gitdir"), format!("{text}\n")).unwrap();
+            assert_eq!(places(&away), AtPlace::Another, "another name, {text}");
+        }
+    }
+
+    /// Where a refusal tells the user to run git.
     #[test]
     fn the_repository_of_a_record_is_the_folder_around_its_git_folder() {
         for (entry, repo) in [

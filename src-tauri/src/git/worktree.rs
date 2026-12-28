@@ -1802,7 +1802,7 @@ fn parse_worktree_dirs(text: &str) -> Option<WorktreeDirs> {
 /// that worktree). Unix opens with `O_NONBLOCK`, as [`read_lock_file`] does: no git
 /// timeout covers this read, and a FIFO's open otherwise waits for a writer.
 pub(crate) fn registered_path(admin: &Path) -> Option<String> {
-    let recorded = recorded_path(admin).ok()??;
+    let recorded = String::from_utf8(recorded_path(admin).ok()??).ok()?;
     if git_path_is_absolute(&recorded) {
         return Some(recorded);
     }
@@ -1811,9 +1811,9 @@ pub(crate) fn registered_path(admin: &Path) -> Option<String> {
     Some(strip_verbatim(&resolved.to_string_lossy()))
 }
 
-/// [`registered_path`]'s read: the path as it stands in the record, which can be relative to
-/// `admin`. None when the record isn't a regular file, or names nothing.
-pub(crate) fn recorded_path(admin: &Path) -> std::io::Result<Option<String>> {
+/// [`registered_path`]'s read: the path as it stands in the record, in bytes, which can be relative
+/// to `admin`. None when the record isn't a regular file, or names nothing.
+pub(crate) fn recorded_path(admin: &Path) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -1827,16 +1827,17 @@ pub(crate) fn recorded_path(admin: &Path) -> std::io::Result<Option<String>> {
     if !file.metadata()?.is_file() {
         return Ok(None);
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    Ok(registered_path_text(&text).map(str::to_string))
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)?;
+    Ok(registered_path_text(&text).map(<[u8]>::to_vec))
 }
 
 /// [`registered_path`]'s text step: `strbuf_rtrim` (git's `isspace`: space, tab,
 /// LF, CR) then `strbuf_strip_suffix("/.git")`. `None` when nothing is left.
-fn registered_path_text(text: &str) -> Option<&str> {
-    let trimmed = text.trim_end_matches([' ', '\t', '\n', '\r']);
-    let path = trimmed.strip_suffix("/.git").unwrap_or(trimmed);
+fn registered_path_text(text: &[u8]) -> Option<&[u8]> {
+    let last = |b: &u8| !matches!(b, b' ' | b'\t' | b'\n' | b'\r');
+    let trimmed = &text[..=text.iter().rposition(last)?];
+    let path = trimmed.strip_suffix(b"/.git").unwrap_or(trimmed);
     (!path.is_empty()).then_some(path)
 }
 
@@ -5594,11 +5595,59 @@ detached
         fn cut_off(at: &Path, repo: &Path) -> String {
             format!(
                 "Can't remove the worktree while the one at {} may keep its history in Git's data \
-                 for it. That one's link to its repository is broken: run git worktree repair in \
-                 its repository, which may be the one at {}, then try again.",
+                 for it. That one's link to its repository is broken: run git --work-tree=. \
+                 worktree repair in its repository, which may be the one at {}, then try again.",
                 shown(at),
                 shown(repo)
             )
+        }
+
+        /// Nothing needs to be at `at`.
+        fn away(at: &Path, repo: &Path) -> String {
+            let at = crate::git::submodule::resolve_lenient(at).unwrap();
+            format!(
+                "Can't remove the worktree while a locked one keeps its history in Git's data for \
+                 it, and its files aren't at {} now. If it was moved, run git worktree repair in \
+                 its folder. If it is gone, run git --work-tree=. worktree unlock in the repository \
+                 at {}. If its drive is away, connect it. Then try again.",
+                at.display(),
+                shown(repo)
+            )
+        }
+
+        /// The prediction and both removals say `want`, and the worktree stays.
+        async fn refuses_with(repo: &str, wt: &str, want: &str, case: &str) {
+            let told = git_worktree_nested_refusal(repo.into(), wt.into()).await;
+            assert_eq!(text(told.unwrap().expect(case)), want, "{case}");
+            for force in [false, true] {
+                let state = AppState::default();
+                let refused = remove_worktree(&state, repo, wt, None, force, None).await;
+                assert_eq!(
+                    text(refused.expect_err(case)),
+                    want,
+                    "{case}, force {force}"
+                );
+                assert!(Path::new(wt).join("a.txt").is_file(), "{case}");
+                assert!(worktree_is_registered(repo, wt).await, "{case}");
+            }
+        }
+
+        const REPAIR: &str = "--work-tree=. worktree repair";
+        const UNLOCK: &str = "--work-tree=. worktree unlock";
+
+        /// Runs the git command `words` in `at`, which the refusal `told` has to name just so.
+        async fn follow(told: &str, words: &str, at: &str, path: Option<&str>) {
+            let is_told = told.contains(&format!("run git {words} in "));
+            assert!(is_told, "{words}: {told}");
+            run(at, &words.split(' ').chain(path).collect::<Vec<_>>()).await;
+        }
+
+        /// Makes a commit in the worktree at `at` that no branch has, and gives its id.
+        async fn unpushed_in(at: &str) -> String {
+            let id = ["-c", "user.name=T", "-c", "user.email=t@t.local"];
+            let commit = ["commit", "-q", "--allow-empty", "-m", "unpushed"];
+            run(at, &[&id[..], &commit].concat()).await;
+            run(at, &["rev-parse", "HEAD"]).await
         }
 
         async fn refuses(place: Kept) {
@@ -6009,12 +6058,122 @@ detached
                         nested.assert_whole(&format!("{place:?}")).await;
                     }
                 };
-                refuses_with(&cut_off(&nested.kept, &store)).await;
-                run(&store.to_string_lossy(), &["worktree", "repair"]).await;
+                let want = cut_off(&nested.kept, &store);
+                refuses_with(&want).await;
+                follow(&want, REPAIR, &store.to_string_lossy(), None).await;
                 assert_eq!(run(&kept, &["rev-parse", "HEAD"]).await, head, "{place:?}");
                 let status = run(&kept, &["status", "--porcelain"]).await;
                 assert_eq!(status, "A  staged.txt\n?? draft.txt\n", "{place:?}");
                 refuses_with(&nested.refusal(place)).await;
+            }
+        }
+
+        /// It works on in its new folder, and its record goes with the outer one.
+        #[tokio::test]
+        async fn a_locked_one_that_was_moved_by_hand_refuses_after_a_repair_too() {
+            for place in [
+                Kept::GitFolder,
+                Kept::Submodule,
+                Kept::Data,
+                Kept::Elsewhere,
+            ] {
+                let case = &format!("{place:?}");
+                let nested = Nested::new(place).await;
+                let kept = nested.kept.to_string_lossy().into_owned();
+                let head = unpushed_in(&kept).await;
+                run(&nested.of, &["worktree", "lock", &kept]).await;
+                let store = match place {
+                    Kept::GitFolder => PathBuf::from(&nested.of),
+                    _ => admin_dir(&nested.of).await,
+                };
+                let moved = nested.base.path().join("out");
+                std::fs::rename(&nested.kept, &moved).unwrap();
+                let moved_s = moved.to_string_lossy().into_owned();
+                let is_whole = async || {
+                    assert_eq!(run(&moved_s, &["rev-parse", "HEAD"]).await, head, "{case}");
+                    let status = run(&moved_s, &["status", "--porcelain"]).await;
+                    assert_eq!(status, "?? draft.txt\n", "{case}");
+                };
+                let want = away(&nested.kept, &store);
+                refuses_with(&nested.repo, &nested.wt, &want, case).await;
+                is_whole().await;
+                follow(&want, "worktree repair", &moved_s, None).await;
+                let want = keeps_history(&moved);
+                refuses_with(&nested.repo, &nested.wt, &want, case).await;
+                is_whole().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn a_locked_one_that_is_gone_refuses_until_it_is_unlocked() {
+            for place in [
+                Kept::GitFolder,
+                Kept::Submodule,
+                Kept::Data,
+                Kept::Elsewhere,
+            ] {
+                let case = &format!("{place:?}");
+                let nested = Nested::new(place).await;
+                let kept = nested.kept.to_string_lossy().into_owned();
+                run(&nested.of, &["worktree", "lock", &kept]).await;
+                let store = match place {
+                    Kept::GitFolder => PathBuf::from(&nested.of),
+                    _ => admin_dir(&nested.of).await,
+                };
+                std::fs::remove_dir_all(&nested.kept).unwrap();
+                let want = away(&nested.kept, &store);
+                refuses_with(&nested.repo, &nested.wt, &want, case).await;
+                // As the place of a drive that is away.
+                std::fs::create_dir(&nested.kept).unwrap();
+                refuses_with(&nested.repo, &nested.wt, &want, case).await;
+                if place != Kept::Elsewhere {
+                    std::fs::remove_dir(&nested.kept).unwrap();
+                }
+                follow(&want, UNLOCK, &store.to_string_lossy(), Some(&kept)).await;
+                // Git's unforced removal keeps one that has a submodule.
+                goes(&nested.repo, &nested.wt, place != Kept::GitFolder).await;
+            }
+        }
+
+        /// Git can't run in the submodule's data then without the word that the refusals name.
+        #[tokio::test]
+        async fn the_way_out_works_while_the_submodules_folder_is_gone() {
+            let plain_fails = async |store: &str, words: &[&str]| {
+                let ran = run_git(Some(store), words, TEST_GIT_HANG_GUARD).await;
+                let why = ran.err().expect("control: the plain one").to_string();
+                assert!(why.contains("cannot chdir to"), "{words:?}: {why}");
+            };
+            for case in ["locked and gone", "cut off"] {
+                let (base, repo, wt, sub) = with_submodule("nested-sub-gone").await;
+                let store = admin_dir(&sub).await;
+                let store_s = store.to_string_lossy().into_owned();
+                let kept = match case {
+                    "cut off" => base.path().join("far"),
+                    _ => Path::new(&sub).join(APPS_PLACE),
+                };
+                let kept_s = kept.to_string_lossy().into_owned();
+                worktree_at(&sub, &kept).await;
+                let head = unpushed_in(&kept_s).await;
+                if case == "cut off" {
+                    std::fs::write(kept.join(".git"), "").unwrap();
+                    std::fs::remove_dir_all(&sub).unwrap();
+                    let want = cut_off(&kept, &store);
+                    refuses_with(&repo, &wt, &want, case).await;
+                    plain_fails(&store_s, &["worktree", "repair"]).await;
+                    follow(&want, REPAIR, &store_s, None).await;
+                    assert_eq!(run(&kept_s, &["rev-parse", "HEAD"]).await, head);
+                    let status = run(&kept_s, &["status", "--porcelain"]).await;
+                    assert_eq!(status, "?? draft.txt\n");
+                    refuses_with(&repo, &wt, &keeps_history(&kept), case).await;
+                } else {
+                    run(&sub, &["worktree", "lock", &kept_s]).await;
+                    std::fs::remove_dir_all(&sub).unwrap();
+                    let want = away(&kept, &store);
+                    refuses_with(&repo, &wt, &want, case).await;
+                    plain_fails(&store_s, &["worktree", "unlock", &kept_s]).await;
+                    follow(&want, UNLOCK, &store_s, Some(&kept_s)).await;
+                    goes(&repo, &wt, true).await;
+                }
             }
         }
 
@@ -6202,22 +6361,33 @@ detached
             add(&kept);
             std::fs::write(kept.join("draft.txt"), "only here").unwrap();
             let (here, wt) = (here.to_string_lossy(), wt.to_string_lossy());
-            for force in [false, true] {
-                let state = AppState::default();
-                let refused = remove_worktree(&state, &here, &wt, None, force, None).await;
-                let told = text(refused.expect_err("refused"));
-                assert!(
-                    told.contains("inside Git's data for it — remove or move"),
-                    "{told}"
-                );
-                assert!(kept.join("draft.txt").is_file(), "force {force}");
+            for case in ["whole", "locked, without its `.git`"] {
+                if case != "whole" {
+                    let words = ["worktree", "lock"].map(std::ffi::OsStr::new);
+                    git(&[&words[..], &[kept.as_os_str()]].concat());
+                    std::fs::remove_file(kept.join(".git")).unwrap();
+                }
+                for force in [false, true] {
+                    let state = AppState::default();
+                    let refused = remove_worktree(&state, &here, &wt, None, force, None).await;
+                    let told = text(refused.expect_err(case));
+                    assert!(
+                        told.contains("inside Git's data for it — remove or move"),
+                        "{case}: {told}"
+                    );
+                    assert!(kept.join("draft.txt").is_file(), "{case}, force {force}");
+                }
             }
+            let same = |entry: &Path, folder: &Path| {
+                let read = crate::git::junctions::recorded_folder(entry, Path::new("/"));
+                let recorded = read.unwrap().unwrap().canonicalize().unwrap();
+                assert_eq!(recorded, folder.canonicalize().unwrap());
+            };
+            same(&repo.join(".git/worktrees/inner"), &kept);
             // A relative record is read from the entry, whose path has that name in it.
             let entry = repo.join(".git/worktrees/wt");
             std::fs::write(entry.join("gitdir"), "../../../../../wt/.git\n").unwrap();
-            let recorded = crate::git::junctions::recorded_folder(&entry, Path::new("/")).unwrap();
-            let same = recorded.unwrap().canonicalize().unwrap();
-            assert_eq!(same, Path::new(&*wt).canonicalize().unwrap());
+            same(&entry, Path::new(&*wt));
             let told = git_worktree_nested_refusal(here.to_string(), wt.to_string()).await;
             assert!(told.unwrap().is_some(), "with a relative record");
         }
@@ -6282,13 +6452,105 @@ detached
                         assert_eq!(kind.trim(), "commit", "{case}: its history stays");
                     }
                 };
-                refuses_with(&cut_off(&far, &store)).await;
-                run(&store_s, &["worktree", "repair"]).await;
+                let want = cut_off(&far, &store);
+                refuses_with(&want).await;
+                follow(&want, REPAIR, &store_s, None).await;
                 assert_eq!(run(&far_s, &["rev-parse", "HEAD"]).await, head, "{case}");
                 refuses_with(&keeps_history(&far)).await;
                 run(&store_s, &["worktree", "remove", "--force", &far_s]).await;
                 // Git's unforced removal keeps one that has a submodule.
                 goes(&repo, &wt, !is_in_folder).await;
+            }
+        }
+
+        /// The repository that has the record was moved, and something else is where it was. Git in
+        /// the worktree then reads the new one's record of the same name.
+        #[tokio::test]
+        async fn one_elsewhere_whose_repository_was_replaced_refuses_until_it_is_removed() {
+            for case in ["a new repository", "an empty folder"] {
+                let (base, repo, wt) = refusal_fixture("nested-replaced").await;
+                hide(&repo, "/inner").await;
+                let old = base.path().join("old");
+                nested_repo(&old).await;
+                let old_s = old.to_string_lossy().into_owned();
+                let far = base.path().join("far");
+                let far_s = far.to_string_lossy().into_owned();
+                worktree_at(&old_s, &far).await;
+                let head = unpushed_in(&far_s).await;
+
+                let inner = Path::new(&wt).join("inner");
+                let inner_s = inner.to_string_lossy().into_owned();
+                std::fs::rename(&old, &inner).unwrap();
+                let theirs = base.path().join("else/far");
+                let theirs_s = theirs.to_string_lossy().into_owned();
+                match case {
+                    "a new repository" => {
+                        run(&repo, &["clone", "-q", &inner_s, &old_s]).await;
+                        worktree_at(&old_s, &theirs).await;
+                        let now = run(&far_s, &["rev-parse", "HEAD"]).await;
+                        assert_ne!(now, head, "fixture: git reads the new one's");
+                    }
+                    _ => std::fs::create_dir_all(old.join(".git/worktrees/far")).unwrap(),
+                }
+                let want = cut_off(&far, &inner);
+                refuses_with(&repo, &wt, &want, case).await;
+
+                follow(&want, REPAIR, &inner_s, None).await;
+                assert_eq!(run(&far_s, &["rev-parse", "HEAD"]).await, head, "{case}");
+                assert!(far.join("draft.txt").is_file(), "{case}");
+                refuses_with(&repo, &wt, &keeps_history(&far), case).await;
+                run(&inner_s, &["worktree", "remove", "--force", &far_s]).await;
+                goes(&repo, &wt, false).await;
+                if case == "a new repository" {
+                    let status = run(&theirs_s, &["status", "--porcelain"]).await;
+                    assert_eq!(status, "?? draft.txt\n", "the new one's works on");
+                }
+            }
+        }
+
+        /// The place that the record names is that of a worktree whose own record names it too.
+        #[tokio::test]
+        async fn a_record_whose_place_is_anothers_goes() {
+            fn copy_all(from: &Path, to: &Path) {
+                std::fs::create_dir_all(to).unwrap();
+                for one in std::fs::read_dir(from).unwrap() {
+                    let one = one.unwrap();
+                    let to = to.join(one.file_name());
+                    match one.file_type().unwrap().is_dir() {
+                        true => copy_all(&one.path(), &to),
+                        false => drop(std::fs::copy(one.path(), to).unwrap()),
+                    }
+                }
+            }
+            for (case, force) in [
+                ("a copied project", false),
+                ("a copied project", true),
+                ("a place used again", false),
+                ("a place used again", true),
+            ] {
+                let (base, repo, wt) = refusal_fixture("nested-anothers").await;
+                hide(&repo, "/inner").await;
+                let inner = Path::new(&wt).join("inner");
+                let theirs = base.path().join("theirs");
+                nested_repo(&theirs).await;
+                let far = base.path().join("far");
+                match case {
+                    "a copied project" => {
+                        worktree_at(&theirs.to_string_lossy(), &far).await;
+                        copy_all(&theirs, &inner);
+                    }
+                    _ => {
+                        nested_repo(&inner).await;
+                        worktree_at(&inner.to_string_lossy(), &far).await;
+                        std::fs::remove_dir_all(&far).unwrap();
+                        worktree_at(&theirs.to_string_lossy(), &far).await;
+                    }
+                }
+                let record = inner.join(".git/worktrees/far/gitdir");
+                assert!(record.is_file(), "{case}: fixture");
+                goes(&repo, &wt, force).await;
+                let status = run(&far.to_string_lossy(), &["status", "--porcelain"]).await;
+                assert_eq!(status, "?? draft.txt\n", "{case}: it works on");
             }
         }
 
@@ -6319,7 +6581,7 @@ detached
                 let refused = remove_worktree(&state, &repo, &wt, None, force, None).await;
                 assert_eq!(text(refused.expect_err("refused")), want, "force {force}");
             }
-            run(&moved.to_string_lossy(), &["worktree", "repair"]).await;
+            follow(&want, REPAIR, &moved.to_string_lossy(), None).await;
             goes(&repo, &wt, false).await;
             assert_eq!(run(&far_s, &["rev-parse", "HEAD"]).await, head);
             let status = run(&far_s, &["status", "--porcelain"]).await;
@@ -10832,13 +11094,19 @@ detached
 
     #[test]
     fn registered_path_text_trims_like_get_linked_worktree() {
-        assert_eq!(registered_path_text("C:/w d/.git\n"), Some("C:/w d"));
-        assert_eq!(registered_path_text("C:/w d/.git \t\r\n"), Some("C:/w d"));
-        assert_eq!(registered_path_text("../../../w/.git"), Some("../../../w"));
-        assert_eq!(registered_path_text("C:/w"), Some("C:/w"));
-        assert_eq!(registered_path_text("C:/w/.git/.git\n"), Some("C:/w/.git"));
-        assert_eq!(registered_path_text(" \n"), None);
-        assert_eq!(registered_path_text("/.git\n"), None);
+        for (text, want) in [
+            ("C:/w d/.git\n", Some("C:/w d")),
+            ("C:/w d/.git \t\r\n", Some("C:/w d")),
+            ("../../../w/.git", Some("../../../w")),
+            ("C:/w", Some("C:/w")),
+            ("C:/w/.git/.git\n", Some("C:/w/.git")),
+            (" \n", None),
+            ("", None),
+            ("/.git\n", None),
+        ] {
+            let read = registered_path_text(text.as_bytes());
+            assert_eq!(read, want.map(str::as_bytes), "{text:?}");
+        }
     }
 
     /// A `gitdir` FIFO reads as no record rather than blocking the caller, with no

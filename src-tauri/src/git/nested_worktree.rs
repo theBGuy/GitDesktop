@@ -4,10 +4,12 @@
 //! 2.51.1 and 2.56.0). An exclude hides one from git's own check, so every removal looks first
 //! and refuses, forced or not.
 //!
-//! A record counts while git keeps it, unless the place that it names shows it to be another's:
-//! the `.git` file there can have lost the way back, as after the repository was moved. A branch
-//! can carry files called like a record that name any place, so only what is git's own is read as
-//! one ([`is_gits_own`]). What a `.git` names, git itself looks up.
+//! A record counts while git keeps it, a locked one with nothing at its place too, unless that
+//! place shows it to be another's. The `.git` file there can have lost the way back, as after the
+//! repository was moved, or lead to a new repository where the old one was: a record of the same
+//! name there has to name the place as well. A branch can carry files called like a record that name
+//! any place, so only what is git's own is read as one ([`is_gits_own`]). What a `.git` names, git
+//! itself looks up.
 //!
 //! A copy of a worktree that lies in it is none: git's record leads to the worktree around it, and
 //! its `.git` file is at most three seconds older than that record. Anywhere else a `.git` file
@@ -43,15 +45,14 @@
 //! - A worktree in the folder of a repository in there, once the removed one was moved: it is told
 //!   with "remove or move" although its history goes. Its record still names the old place, and its
 //!   `.git` file a missing one, as after a prune.
-//! - A submodule whose own checkout isn't where git looks for it (`core.worktree`): the refusal
-//!   names `git worktree repair`, which can't run there (measured, git 2.51.1).
-//! - A locked worktree whose place in the folder isn't there now is passed over, and its record
-//!   goes along when that is in git's data.
-//! - A locked record whose place in the folder or in git's data is an ordinary folder by now
-//!   refuses until that folder is gone or the record is unlocked.
+//! - A locked record whose place is an ordinary folder by now refuses until it is unlocked. One of
+//!   the repository itself does so only when that folder goes along, and until nothing is in it.
 //! - A repository with a `.git` folder of its own.
 //! - A worktree at a record's place that is of another repository, has the record's name and can't
-//!   find its repository now refuses until it is repaired: nobody can tell whose it is.
+//!   find its repository now refuses until it is repaired: nobody can tell whose it is. So does one
+//!   that was moved there by hand, while its own record names the old place, one whose record spells
+//!   the place through a link, and the checkout of a submodule called `worktrees/<that name>`, which
+//!   has no such record.
 //! - A repository that was copied there with its `.git` folder refuses although no worktree goes
 //!   along, while a record in it is locked and nothing is at its place.
 //! - Copies that refuse although no worktree goes along. Where several count, the innermost is
@@ -95,7 +96,7 @@ use crate::git::junctions::{common_dir, recorded_folder};
 use crate::git::nested_git::{walk, Next};
 use crate::git::submodule::{
     absent, gitfile_place, is_gits_own, is_in_worktrees, leads_back, names_admin_dir, plain_path,
-    recorded_dot_git, resolve_lenient, worktree_of_record, AtPlace, MAX_GITFILE,
+    recorded_dot_git, resolve_lenient, worktree_of_record, AtPlace, RecordState, MAX_GITFILE,
 };
 use crate::git::worktree::{normalize_wt_path, strip_verbatim};
 use crate::live::names::plain_unquoted;
@@ -167,18 +168,10 @@ impl Going {
         let Some(session) = &self.session else {
             return false;
         };
-        let text = |path: &Path| {
-            let path = strip_verbatim(&path.to_string_lossy());
-            let path = match cfg!(windows) {
-                true => normalize_wt_path(&path),
-                false => path,
-            };
-            lexically_normal(Path::new(&path))
-        };
-        let place = text(place);
-        let own = [text(&self.folder), text(&self.at)];
+        let place = for_compare(place);
+        let own = [for_compare(&self.folder), for_compare(&self.at)];
         let is_in = |folder: &PathBuf| place.starts_with(folder);
-        !own.contains(&place) && (own.iter().any(is_in) || is_in(&text(session)))
+        !own.contains(&place) && (own.iter().any(is_in) || is_in(&for_compare(session)))
     }
 
     /// Whether `git_file`, a `.git` file in `above` that names an admin folder, is a copy of that
@@ -230,15 +223,15 @@ impl Going {
         Ok(above != folder && above.starts_with(&folder))
     }
 
-    /// How the worktree that a record puts at `there` goes along, `own` being git's data for the
-    /// removed one. None over a place in the folder where nothing is.
+    /// How the worktree with files at `there` goes along, `own` being git's data for the removed
+    /// one. None for the removed one itself.
     fn place_of(&self, there: &Path, own: &[PathBuf]) -> Option<Place> {
         let at = PathBuf::from(resolved(there));
         if at.starts_with(&self.at) {
-            return (at != self.at && there.is_dir()).then_some(Place::Folder);
+            return (at != self.at).then_some(Place::Folder);
         }
         let is_in = |data: &PathBuf| at.starts_with(resolved(data));
-        Some(match there.is_dir() && own.iter().any(is_in) {
+        Some(match own.iter().any(is_in) {
             true => Place::Data,
             false => Place::Elsewhere,
         })
@@ -255,7 +248,12 @@ impl Going {
             return Ok(None);
         };
         let place = self.place_of(&kept.folder, own);
-        let history = kept.cut_off_from.map_or(History::Goes, History::MayGo);
+        let (place, history) = match kept.state {
+            RecordState::InUse => (place, History::Goes),
+            RecordState::CutOff(repo) => (place, History::MayGo(repo)),
+            // Only its record goes along, wherever its place is.
+            RecordState::Away(repo) => (Some(Place::Elsewhere), History::Away(repo)),
+        };
         Ok(place.map(|place| Found {
             history,
             ..Found::new(place, &kept.folder)
@@ -263,8 +261,8 @@ impl Going {
     }
 
     /// The worktree in what goes that `entry`, a record of the repository itself, names while no
-    /// `.git` file there leads back: the walk sees none in a folder that has lost it. What can't be
-    /// read is the business of another worktree.
+    /// `.git` file there leads back: the walk sees none in a folder that has lost it. One that is
+    /// away has no files to lose. What can't be read is the business of another worktree.
     fn kept_by(&self, entry: &Path, own: &[PathBuf]) -> Option<Found> {
         let found = twice(|| self.recorded_by(entry, own)).ok().flatten()?;
         let is_cut_off = matches!(found.history, History::MayGo(_));
@@ -352,6 +350,8 @@ enum History {
     Stays,
     /// The worktree's record is in what goes.
     Goes,
+    /// The same for a locked one of this repository with no files at its place.
+    Away(PathBuf),
     /// A record of this repository is in what goes. The worktree has lost the way to it, or is
     /// another repository's that took its place.
     MayGo(PathBuf),
@@ -389,13 +389,25 @@ impl Found {
     fn refusal(self) -> AppError {
         let shown = |at: &Path| plain_unquoted(&plain_path(at));
         let at = shown(&self.at);
+        let repository = |repo: &Path| match resolve_lenient(repo) {
+            Some(repo) => shown(&repo),
+            None => shown(repo),
+        };
         if let History::MayGo(repo) = &self.history {
-            let repo = resolve_lenient(repo).unwrap_or_else(|| repo.clone());
             return AppError::InvalidArgument(format!(
                 "Can't remove the worktree while the one at {at} may keep its history in Git's \
-                 data for it. That one's link to its repository is broken: run git worktree \
-                 repair in its repository, which may be the one at {}, then try again.",
-                shown(&repo)
+                 data for it. That one's link to its repository is broken: run git --work-tree=. \
+                 worktree repair in its repository, which may be the one at {}, then try again.",
+                repository(repo)
+            ));
+        }
+        if let History::Away(repo) = &self.history {
+            return AppError::InvalidArgument(format!(
+                "Can't remove the worktree while a locked one keeps its history in Git's data for \
+                 it, and its files aren't at {at} now. If it was moved, run git worktree repair in \
+                 its folder. If it is gone, run git --work-tree=. worktree unlock in the repository \
+                 at {}. If its drive is away, connect it. Then try again.",
+                repository(repo)
             ));
         }
         // Moved out, it would still lose its history.
@@ -492,6 +504,16 @@ fn look_in(root: &Path, place: Place, going: &Going, own: &[PathBuf]) -> Vec<Fou
         Next::Pass
     });
     found.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `path` for a compare by text: `.` and `..` taken out, on Windows without a verbatim prefix and
+/// without letter case. On unix in its own bytes.
+pub(crate) fn for_compare(path: &Path) -> PathBuf {
+    let path = match cfg!(windows) {
+        true => normalize_wt_path(&strip_verbatim(&path.to_string_lossy())).into(),
+        false => path.to_path_buf(),
+    };
+    lexically_normal(&path)
 }
 
 fn is_called_worktrees(folder: &Path) -> bool {
@@ -653,7 +675,7 @@ mod tests {
         ))
     }
 
-    /// The two for one whose record goes along.
+    /// For one whose record goes along.
     fn in_folder_with_record(at: &Path) -> Option<String> {
         Some(format!(
             "Can't remove the worktree while another one is inside its folder — push the commits \
@@ -662,19 +684,23 @@ mod tests {
         ))
     }
 
-    fn in_data_with_record(at: &Path) -> Option<String> {
+    /// Nothing needs to be at `at`.
+    fn away(at: &Path, repo: &Path) -> Option<String> {
         Some(format!(
-            "Can't remove the worktree while another one is inside Git's data for it — push the \
-             commits you need from the one at {}, then remove it first.",
-            shown(at)
+            "Can't remove the worktree while a locked one keeps its history in Git's data for it, \
+             and its files aren't at {} now. If it was moved, run git worktree repair in its \
+             folder. If it is gone, run git --work-tree=. worktree unlock in the repository at {}. \
+             If its drive is away, connect it. Then try again.",
+            resolve_lenient(at).unwrap().display(),
+            shown(repo)
         ))
     }
 
     fn cut_off(at: &Path, repo: &Path) -> Option<String> {
         Some(format!(
             "Can't remove the worktree while the one at {} may keep its history in Git's data for \
-             it. That one's link to its repository is broken: run git worktree repair in its \
-             repository, which may be the one at {}, then try again.",
+             it. That one's link to its repository is broken: run git --work-tree=. worktree \
+             repair in its repository, which may be the one at {}, then try again.",
             shown(at),
             shown(repo)
         ))
@@ -1364,23 +1390,66 @@ mod tests {
         std::fs::remove_dir_all(&far).unwrap();
         assert_eq!(f.told(false), None, "stale");
         put(&admin.join("locked"), "on a drive\n");
-        std::fs::create_dir(&far).unwrap();
-        let want = elsewhere(&far);
-        std::fs::remove_dir(&far).unwrap();
-        assert_eq!(f.told(false), want, "kept on purpose");
-        std::fs::create_dir(&far).unwrap();
-        assert_eq!(f.told(false), want, "a place where nothing is mounted");
-        std::fs::remove_dir(&far).unwrap();
-        // One in the folder goes along only where something is.
-        let inside = f.folder.join("gone");
-        let names = |at: &Path| put(&admin.join("gitdir"), &format!("{}\n", at.display()));
-        names(&inside.join(".git"));
-        assert_eq!(f.told(false), None);
-        std::fs::create_dir(&inside).unwrap();
-        assert_eq!(f.told(false), in_folder_with_record(&inside));
-        names(&f.folder.join(".git"));
+        let names = |at: &Path| {
+            let record = format!("{}\n", at.join(".git").display());
+            put(&admin.join("gitdir"), &record);
+        };
+        for at in [far, f.folder.join("gone"), f.data.join("gone")] {
+            names(&at);
+            assert_eq!(f.told(false), away(&at, &dep), "kept on purpose");
+            std::fs::create_dir(&at).unwrap();
+            let told = f.told(false);
+            assert_eq!(told, away(&at, &dep), "a place where nothing is mounted");
+        }
+        names(&f.folder);
         std::fs::remove_file(f.folder.join(".git")).unwrap();
         assert_eq!(f.told(false), None, "the folder that is removed");
+        std::fs::remove_dir_all(&f.folder).unwrap();
+        assert_eq!(f.told(false), away(&f.folder, &dep), "its folder is gone");
+    }
+
+    /// One with files that go too is more urgent, and of those elsewhere the innermost.
+    #[test]
+    fn one_that_is_away_is_told_among_those_elsewhere() {
+        let f = Fixture::new();
+        let dep = f.data.join("modules/dep");
+        store(&dep);
+        let gone = f.folder.join("deep/er/than/the/others");
+        let admin = dep.join("worktrees/gone");
+        pair(&gone, &admin);
+        put(&admin.join("locked"), "");
+        std::fs::remove_dir_all(f.folder.join("deep")).unwrap();
+        let far = f.base.path().join("far");
+        pair(&far, &dep.join("worktrees/far"));
+        assert_eq!(f.told(false), away(&gone, &dep));
+        let deeper = f.base.path().join("far/very/much/deeper/still/than/that");
+        pair(&deeper, &dep.join("worktrees/deeper"));
+        assert_eq!(f.told(false), elsewhere(&deeper));
+        let topic = f.folder.join("topic");
+        pair(&topic, &f.admins().join("topic"));
+        assert_eq!(f.told(false), in_folder(&topic));
+    }
+
+    /// The place that the other record names can be an agent's.
+    #[test]
+    fn whose_a_place_is_isnt_looked_up_in_a_containers_folder() {
+        let f = Fixture::new();
+        let dep = f.data.join("modules/dep");
+        store(&dep);
+        let far = f.base.path().join("far");
+        let twin = f.base.path().join("new/.git/worktrees/far");
+        pair(&far, &dep.join("worktrees/far"));
+        pair(&far, &twin);
+        for by_text in [false, true] {
+            assert_eq!(f.told(by_text), None, "control: it names the place");
+        }
+        let through = f.folder.join("through");
+        link(&through, &far);
+        let record = format!("{}/.git\n", through.display());
+        put(&twin.join("gitdir"), &record);
+        for by_text in [false, true] {
+            assert_eq!(f.told(by_text), cut_off(&far, &dep), "{by_text}");
+        }
     }
 
     /// A project can track files called like those of a record.
@@ -1642,12 +1711,13 @@ mod tests {
             }
             // Without files in it only its history can go.
             std::fs::remove_file(topic.join("draft.txt")).unwrap();
-            let (empty, gone) = (in_data_with_record(&topic), elsewhere(&topic));
-            assert_eq!(f.told(false), empty.filter(|_| !is_own), "nothing is in it");
-            std::fs::remove_dir(&topic).unwrap();
-            let gone = gone.filter(|_| !is_own);
+            let want = away(&topic, &dep).filter(|_| !is_own);
             for by_text in [false, true] {
-                assert_eq!(f.told(by_text), gone, "it is gone");
+                assert_eq!(f.told(by_text), want, "nothing is in it");
+            }
+            std::fs::remove_dir(&topic).unwrap();
+            for by_text in [false, true] {
+                assert_eq!(f.told(by_text), want, "it is gone");
             }
             std::fs::remove_dir_all(&admin).unwrap();
         }
@@ -1746,7 +1816,9 @@ mod tests {
             let place = going.place_of(there, &[]);
             assert_eq!(place, Some(Place::Elsewhere), "{there:?}");
         }
-        assert_eq!(going.place_of(&folder.join("inner"), &[]), None, "control");
+        let inner = going.place_of(&folder.join("inner"), &[]);
+        assert_eq!(inner, Some(Place::Folder), "control");
+        assert_eq!(going.place_of(&folder, &[]), None);
     }
 
     /// The same on a disk that has both. Windows allows it per folder.

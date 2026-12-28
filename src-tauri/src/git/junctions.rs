@@ -81,11 +81,14 @@ pub(super) async fn common_dir(repo_path: &str) -> AppResult<PathBuf> {
 
 /// The folder of the worktree that `entry`, one in `<common>/worktrees`, records; None when it
 /// names none. That folder can be gone, so a relative record is joined on, never looked up. One
-/// without a drive is on that of `base`, where git runs.
+/// without a drive is on that of `base`, where git runs. On unix its name needn't be text.
 pub(super) fn recorded_folder(entry: &Path, base: &Path) -> std::io::Result<Option<PathBuf>> {
     let Some(recorded) = recorded_path(entry)? else {
         return Ok(None);
     };
+    if cfg!(windows) && std::str::from_utf8(&recorded).is_err() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
     let from = match has_no_drive(&recorded) {
         true => base,
         false => entry,
@@ -95,12 +98,12 @@ pub(super) fn recorded_folder(entry: &Path, base: &Path) -> std::io::Result<Opti
         true => PathBuf::from(strip_verbatim(&from.to_string_lossy())),
         false => from.to_path_buf(),
     };
-    Ok(Some(from.join(recorded)))
+    Ok(Some(place_in(&from, &recorded)))
 }
 
 /// Whether `folder` begins at the root of a drive that it doesn't name.
-fn has_no_drive(folder: &str) -> bool {
-    let is_slash = |at| matches!(folder.as_bytes().get(at), Some(b'/' | b'\\'));
+fn has_no_drive(folder: impl AsRef<[u8]>) -> bool {
+    let is_slash = |at| matches!(folder.as_ref().get(at), Some(b'/' | b'\\'));
     is_slash(0) && !is_slash(1)
 }
 
