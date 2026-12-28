@@ -9,6 +9,7 @@ import { HistoryDetailPane } from "@/features/history/HistoryDetailPane";
 import { TabPanel } from "@/features/repository/TabPanel";
 import { isRendered } from "@/lib/focus-lost";
 import {
+  type CommitParent,
   commitOnRemote,
   forgeCommitComments,
   forgeCommitDiff,
@@ -17,6 +18,7 @@ import {
   gitCommitDetails,
   gitCommitFileDiff,
   gitCommitFiles,
+  gitCommitParents,
   gitCommitRange,
   gitLog,
   gitMergeBase,
@@ -36,22 +38,27 @@ import type {
 import { useAvailableActions } from "@/lib/hotkeys/hotkeys";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
+import { useConfirm } from "@/lib/stores/confirm";
 import { type CommitPicks, picksWithout, useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   commitOnRemote: vi.fn(),
+  commitRemotes: vi.fn(async () => []),
   forgeCommitComments: vi.fn(),
   forgeCommitDiff: vi.fn(),
   forgeStatus: vi.fn(),
+  forgeWebRemotes: vi.fn(async () => []),
   ghCommitAuthorAvatars: vi.fn(),
   gitCommitDetails: vi.fn(),
   gitCommitFileDiff: vi.fn(),
   gitCommitFiles: vi.fn(),
+  gitCommitParents: vi.fn(),
   gitCommitRange: vi.fn(),
   gitLog: vi.fn(),
   gitMergeBase: vi.fn(),
+  gitOpState: vi.fn(async () => ({})),
   gitRangeFileDiff: vi.fn(),
   gitRangeFiles: vi.fn(),
   gitStatus: vi.fn(),
@@ -366,6 +373,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   unmockedCommands.length = 0;
   useFileFilterStore.setState({ texts: {} });
+  useConfirm.setState({ request: null });
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   answer = (ids) => rangeOf(ids);
   rangeFiles = (from, to) => [rangeFile(pathOf(from, to))];
@@ -764,7 +772,90 @@ describe("the commit view under a range", () => {
     expect(menu.closest("[inert]")).toBeNull();
   });
 
-  it("answers no palette action while it is held, or hidden under a range", async () => {
+  it.each([
+    ["Cherry-pick commit", "a commit", 1],
+    ["Cherry-pick commit", "a merge", 2],
+    ["Revert changes in commit", "a commit", 1],
+    ["Revert changes in commit", "a merge", 2],
+  ])(
+    "drops %s on %s when a range takes its place before its parents are read",
+    async (name, _, count) => {
+      const parents = deferred<CommitParent[]>();
+      vi.mocked(gitCommitParents).mockReturnValue(parents.promise);
+      const asked = () =>
+        useConfirm.getState().request !== null ||
+        screen.queryByRole("dialog") !== null;
+      const pane = await mountOn(A);
+      fireEvent.click(screen.getByRole("button", { name: "Commit actions" }));
+      await tick(200);
+      fireEvent.click(screen.getByRole("menuitem", { name }));
+      await flush();
+      expect(gitCommitParents).toHaveBeenCalledTimes(1);
+      pane.show({ hash: B, picks: run(0, 1) });
+      await tick(REST);
+      await flush();
+      expect(painted()).toBe(MANY([A, B]));
+      await act(async () =>
+        parents.resolve(
+          [B, C].slice(0, count).map((hash) => ({ hash, subject: "parent" })),
+        ),
+      );
+      await flush();
+      expect(asked()).toBe(false);
+      pane.show({ hash: A });
+      await flush();
+      expect(painted()).toBe(ONE(A));
+      expect(asked()).toBe(false);
+      // Asked again there, it answers.
+      fireEvent.click(screen.getByRole("button", { name: "Commit actions" }));
+      await tick(200);
+      fireEvent.click(screen.getByRole("menuitem", { name }));
+      await act(() => vi.advanceTimersByTimeAsync(50));
+      expect(asked()).toBe(true);
+      act(() => useConfirm.getState().answer(false));
+    },
+  );
+
+  it.each([
+    ["its tab is hidden", "a commit", 1],
+    ["its tab is hidden", "a merge", 2],
+    ["it is unmounted", "a commit", 1],
+    ["newer picks only hold it", "a commit", 1],
+    ["newer picks only hold it", "a merge", 2],
+  ])(
+    "drops a revert when %s before the parents of %s are read",
+    async (gone, _, count) => {
+      const parents = deferred<CommitParent[]>();
+      vi.mocked(gitCommitParents).mockReturnValue(parents.promise);
+      const pane = await mountOn(A);
+      fireEvent.click(screen.getByRole("button", { name: "Commit actions" }));
+      await tick(200);
+      fireEvent.click(
+        screen.getByRole("menuitem", { name: "Revert changes in commit" }),
+      );
+      await flush();
+      expect(gitCommitParents).toHaveBeenCalledTimes(1);
+      const held = gone === "newer picks only hold it";
+      const mounted = gone !== "it is unmounted";
+      if (held) pane.show({ hash: B, picks: run(0, 1) });
+      else if (mounted) pane.show({ hash: A, active: false });
+      else pane.unmount();
+      await act(async () =>
+        parents.resolve(
+          [B, C].slice(0, count).map((hash) => ({ hash, subject: "parent" })),
+        ),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(50));
+      if (held) expect(painted()).toBe(`held | ${ONE(A)}`);
+      expect(useConfirm.getState().request).toBeNull();
+      if (mounted) pane.show({ hash: A });
+      await act(() => vi.advanceTimersByTimeAsync(50));
+      expect(useConfirm.getState().request).toBeNull();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    },
+  );
+
+  it("offers no View commit action while it is held, or hidden under a range", async () => {
     const pane = await mountOn(A);
     expect(palette()).toBe("true");
     pane.show({ hash: B, picks: run(0, 1) });
@@ -1104,7 +1195,7 @@ describe("from a range to another commit", () => {
     await tick(390);
     expect(painted()).toBe(`held | ${OLD}`);
     // Not said over a view it isn't about.
-    expect(announced()).toBe("3 commits");
+    expect(announced()).toBe("");
     await tick(10);
     expect(announced()).toBe(GAPS(3));
     await act(async () => late.resolve());
@@ -1426,6 +1517,33 @@ describe("what a screen reader hears", () => {
     expect(frame().querySelector("[role=status]")).not.toHaveTextContent(said);
     pane.show({ hash: C });
     expect(announced()).toBe("");
+    observer.disconnect();
+  });
+
+  it("reads another range of the same size as new", async () => {
+    const pane = await mountOn(C);
+    const changes: (string | undefined)[] = [];
+    const observer = new MutationObserver(() => changes.push(announced()));
+    observer.observe(
+      host().querySelector(':scope > [role="status"]') as HTMLElement,
+      { childList: true, characterData: true, subtree: true },
+    );
+    for (const from of [0, 1]) {
+      pane.show({ hash: ROWS[from + 2], picks: run(from, from + 2) });
+      await tick(REST - 10);
+      expect(announced()).toBe("");
+      await tick(1000);
+      expect(painted()).toBe(MANY(ROWS.slice(from, from + 3)));
+    }
+    // A log answer that keeps them, a refresh and a tab switch say nothing more.
+    pane.show({ hash: D, picks: run(1, 3) });
+    act(() => void client.invalidateQueries({ queryKey: ["repo", REPO] }));
+    await tick(1000);
+    pane.show({ hash: D, picks: run(1, 3), active: false });
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    pane.show({ hash: D, picks: run(1, 3) });
+    await tick(1000);
+    expect(changes).toEqual(["3 commits", "", "3 commits"]);
     observer.disconnect();
   });
 

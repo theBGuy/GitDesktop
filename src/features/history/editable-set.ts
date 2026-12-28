@@ -428,18 +428,21 @@ export function notAdjacentSquashHint(
 /** Why squash is held, in display precedence order; null = available. */
 export type SquashHold =
   | "op" // an operation is in progress (checked FIRST)
+  | "not-loaded" // a picked commit isn't in the loaded log
   | "filter-hides-range" // a client filter hides commits inside the range
   | "not-adjacent-unpushed" // non-contiguous, pushed, no base, or merge in range
   | "refreshing"; // the reads don't agree (viewAgrees is false)
 
 /** Squash's gate: the selection must be >1, contiguous in real history (not
- *  the filtered view), entirely unpushed, merge-free above a loaded base, with
- *  the reads agreeing and no operation in progress. Returns a reason code, not
- *  copy, so this module stays free of runtime imports. */
+ *  the filtered view), all of it loaded, entirely unpushed, merge-free above a
+ *  loaded base, with the reads agreeing and no operation in progress. Returns a
+ *  reason code, not copy, so this module stays free of runtime imports. */
 export function squashGate(input: {
   /** Selected positions in HEAD-order real history, ascending (the panel's
    *  `selectedIndices`). */
   selectedIndices: readonly number[];
+  /** A picked commit isn't in the loaded log, so `selectedIndices` lacks it. */
+  notLoaded: boolean;
   /** The loaded log, HEAD-first (CommitSummary satisfies EditableCommit). */
   commits: readonly EditableCommit[];
   /** Hashes currently marked unpushed (the panel's `unpushedHashes`). */
@@ -456,6 +459,7 @@ export function squashGate(input: {
     squashMax - (selectedIndices[0] ?? 0) + 1 === selectedIndices.length;
   const allowed =
     contiguous &&
+    !input.notLoaded &&
     selectedIndices.every((i) => input.unpushed.has(commits[i].hash)) &&
     squashMax + 1 < commits.length &&
     // The replayed range (everything above the base) must be merge-free.
@@ -467,6 +471,7 @@ export function squashGate(input: {
   // while the reads disagree.
   const hold = ((): SquashHold | null => {
     if (input.opInProgress) return "op";
+    if (input.notLoaded) return "not-loaded";
     if (input.filterActive && !contiguous) return "filter-hides-range";
     if (!contiguous) return "not-adjacent-unpushed";
     if (!input.agreed) return "refreshing";

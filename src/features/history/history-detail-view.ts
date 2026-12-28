@@ -16,8 +16,9 @@ export interface PickedCommits {
   unbroken: boolean;
   /** When the user stopped picking, on the monotonic clock; null until then. */
   restedAt: number | null;
-  /** What they come to, once it can be painted. Kept, since it can't change for
-   *  fixed ids: a later re-read never takes the view back off the screen. */
+  /** What they come to, once it can be painted. Kept: a later re-read never takes
+   *  the view back off the screen. For fixed ids only a change to the history
+   *  itself, such as deepening a shallow clone, could change it. */
   answer: CommitRange | null;
 }
 
@@ -44,7 +45,8 @@ export interface PaneState {
    *  under a view that took its place, with nothing of its own to go on from:
    *  for another commit, or for one whose reads failed. */
   round: number;
-  /** What a screen reader was last told about several picked commits. */
+  /** What a screen reader is told about several picked commits: empty while the
+   *  user picks, so the next line is new even when it reads the same. */
   announced: string;
 }
 
@@ -57,7 +59,8 @@ const NO_DIFF: Record<NoDiffReason, string> = {
 
 const SHOWN_INSTEAD = {
   picked: " Showing the last one you picked.",
-  /** Only a click that toggles a commit off leaves it shown and unpicked. */
+  /** The shown commit isn't among the picks: a click toggled it off, or a new log
+   *  answer dropped it. */
   toggledOff: " Showing the last one you clicked.",
   none: "",
 } as const;
@@ -131,10 +134,11 @@ function viewOf(
 }
 
 /** The commit whose details and files the pane waits for, or null when what is
- *  asked for needs no such wait. Only a commit view that left the screen waits,
- *  even for the commit it had: it may have left before that one's reads were in,
- *  and brought back at once it would show the one before. With none mounted and
- *  nothing on screen to keep, a new one starts loading by itself. */
+ *  asked for needs no such wait. One waits while a range is on screen, and while
+ *  nothing is but a commit view is there to come back, even for the commit that
+ *  view had: it may have left before that one's reads were in, and brought back
+ *  at once it would show the one before. With none mounted and nothing on screen
+ *  to keep, a new one starts loading by itself. */
 export function awaitedCommit(
   { picked, view, commitHash }: PaneState,
   hash: string | null,
@@ -206,9 +210,7 @@ export function settlePane(
   })();
   const held = ready === null && view !== null;
   const announced = (() => {
-    if (picked === null) return "";
-    // Nothing is said until the user stops picking.
-    if (picked.restedAt === null) return state.announced;
+    if (picked === null || picked.restedAt === null) return "";
     if (failed) return RANGE_FAILED;
     if (wanted === null || held) return state.announced;
     if (wanted.kind === "commit" || reads.files === "loaded")

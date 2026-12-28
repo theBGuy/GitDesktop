@@ -15,6 +15,8 @@ use crate::git::types::{CommitAuthor, CommitSummary};
 const GROUP_ROWS: usize = 200;
 /// The most authors an answer names; `author_total` counts them all.
 const AUTHOR_ROWS: usize = 3;
+/// What this file decodes; without it a `log` follows `i18n.logOutputEncoding`.
+const UTF8: &str = "--encoding=UTF-8";
 
 /// Commits of one kind in a selection's diff: how many, and the first ones.
 #[derive(Debug, Serialize)]
@@ -46,7 +48,8 @@ pub enum CommitRange {
         selected: CommitGroup,
         /// In the diff without being selected.
         not_selected: CommitGroup,
-        /// Selected, but on a line of work the newest doesn't contain.
+        /// Selected, but not in the diff: the newest doesn't contain it, or `from`
+        /// already does.
         left_out: CommitGroup,
         /// The authors of the commits in the diff, the newest commit's first.
         authors: Vec<CommitAuthor>,
@@ -120,7 +123,7 @@ async fn commit_range(repo: &str, commits: &[String], row_cap: usize) -> AppResu
 
     // Never `--max-count`: a cut walk would call commits missing that are in the diff.
     let tip = commit_rev(newest);
-    let mut args = vec!["log", "--format=%H%x00%an%x00%ae", &tip];
+    let mut args = vec!["log", UTF8, "--format=%H%x00%an%x00%ae", &tip];
     let end = from.as_deref().map(commit_rev);
     if let Some(end) = &end {
         args.extend(["--not", end]);
@@ -201,6 +204,7 @@ async fn first_parent(repo: &str, newest: &str, oldest: &str) -> AppResult<Optio
     let args = [
         "log",
         "--no-walk=unsorted",
+        UTF8,
         "--format=%H%x00%P",
         &newest_rev,
         &oldest_rev,
@@ -225,7 +229,7 @@ async fn summaries(repo: &str, ids: &[&str]) -> AppResult<HashMap<String, Commit
     let input: String = ids.iter().map(|id| commit_rev(id) + "\n").collect();
     let out = run_git_input(
         Some(repo),
-        &["log", "--no-walk=unsorted", "--stdin", LOG_FORMAT],
+        &["log", "--no-walk=unsorted", UTF8, "--stdin", LOG_FORMAT],
         Some(&input),
         DEFAULT_TIMEOUT,
     )
@@ -538,6 +542,26 @@ mod tests {
                 4
             )
         );
+    }
+
+    #[tokio::test]
+    async fn names_and_subjects_are_utf8_whatever_encoding_the_log_is_set_to() {
+        let f = Fixture::new(&[
+            by("début", "Zoë <zoe@x>", &[]),
+            by("café", "Zoë <zoe@x>", &["début"]),
+        ])
+        .await;
+        git(&f.repo, &["config", "i18n.logOutputEncoding", "ISO-8859-1"]).await;
+        let read = f.read("café début", GROUP_ROWS).await.unwrap();
+        assert_eq!(
+            f.told(&read),
+            "..café oldest début selected 2[café début] not 0[] out 0[]"
+        );
+        let CommitRange::Range { newest, .. } = &read else {
+            panic!("a range");
+        };
+        assert_eq!(newest.author, "Zoë");
+        assert_eq!(authors_of(read), (vec!["Zoë <zoe@x>".into()], 1));
     }
 
     #[tokio::test]

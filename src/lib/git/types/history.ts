@@ -38,7 +38,8 @@ export type CommitRange =
       selected: CommitGroup;
       /** In the diff without being selected: a merge brought them in, or a filter hid them. */
       notSelected: CommitGroup;
-      /** Selected, but not in the diff: on a line of work the newest doesn't contain. */
+      /** Selected, but not in the diff: the newest doesn't contain it, or `from`
+       *  already does. */
       leftOut: CommitGroup;
       /** The authors of the commits in the diff, newest commit's first; may be cut at `authorTotal`. */
       authors: { name: string; email: string }[];

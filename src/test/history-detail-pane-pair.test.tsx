@@ -153,11 +153,16 @@ it("never gives the pane one selection's picks with another's commit", () => {
         unbroken: true,
       }),
     );
-  for (const to of [0, 1, 2, 3, 0]) pick(to);
+  for (const to of [0, 1, 2, 3]) pick(to);
+  // From a commit opened with no picks straight to several: a null value never
+  // lags, so picks deferred by themselves would arrive ahead of their commit.
+  act(() => useUiStore.getState().openCommit(ROWS[0]));
+  for (const to of [2, 0]) pick(to);
   act(() => useUiStore.getState().clearSelectedCommit());
   const real = new Set([
     `${REPO} - -`,
     `${REPO} a a`,
+    `${REPO} a -`,
     `${REPO} b ab`,
     `${REPO} c abc`,
     `${REPO} d abcd`,

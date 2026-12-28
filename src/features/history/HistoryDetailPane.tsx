@@ -135,9 +135,10 @@ const FRAME = "flex h-full min-h-0 flex-col";
 
 /**
  * History's detail pane: one commit, several as one diff, or neither. While the
- * user picks several, the view already there stays, dimmed and inert, and
- * nothing is read until they stop. `hash` and `picks` must come from one
- * deferred value, or one selection's picks meet another's commit.
+ * user picks a run, the view already there stays, dimmed and inert, and no range
+ * is read until they stop; picks with a gap go to the store's commit without that
+ * wait. `hash` and `picks` must come from one deferred value, or one selection's
+ * picks meet another's commit.
  */
 export function HistoryDetailPane({
   repoPath,
@@ -200,7 +201,7 @@ export function HistoryDetailPane({
                   repoPath={repoPath}
                   hash={commitHash}
                   filterSurface="history"
-                  interactive={!held}
+                  interactive={!held && showsCommit}
                   round={round}
                 />
               </div>

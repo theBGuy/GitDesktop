@@ -15,6 +15,7 @@ import type { SquashDialog } from "@/features/history/RewriteDialogs";
 import { TabPanel } from "@/features/repository/TabPanel";
 import { copyText } from "@/lib/clipboard";
 import {
+  gitBranches,
   gitCommitDetails,
   gitFindCommitsByPrefix,
   gitLog,
@@ -23,7 +24,7 @@ import {
   gitUndoCommit,
   gitUnpushedMessages,
 } from "@/lib/git/api";
-import type { CommitPrefixMatch, CommitSummary } from "@/lib/git/types";
+import type { Branch, CommitPrefixMatch, CommitSummary } from "@/lib/git/types";
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -42,6 +43,7 @@ vi.mock("@/lib/clipboard", async (importOriginal) => ({
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitBranches: vi.fn(),
   gitLog: vi.fn(),
   gitStatus: vi.fn(),
   gitOpState: vi.fn(),
@@ -141,6 +143,7 @@ beforeEach(() => {
     editPaused: false,
     rebaseStop: null,
   });
+  vi.mocked(gitBranches).mockResolvedValue([]);
   log = history;
   sha = async () => [];
   vi.mocked(gitLog).mockImplementation(async (repo, limit, skip, q) =>
@@ -272,14 +275,17 @@ describe("what a gesture stores", () => {
     ["Ctrl", "Control"],
     ["Cmd", "Meta"],
   ] as const)(
-    "%s+click toggles, and the last one off leaves the anchor",
+    "%s+click toggles: the pane follows the click, then the one pick left, and the last one off leaves the anchor",
     async (_, key) => {
       await renderPanel();
       click(5);
       await toggle(6, key);
       expectPicks([5, 6], 6, 6);
+      await toggle(7, key);
+      await toggle(7, key);
+      expectPicks([5, 6], 7, 7);
       await toggle(5, key);
-      expectPicks([6], 5, 5);
+      expectPicks([6], 5, 6);
       expect(marked()).toEqual(hashes(6));
       await toggle(6, key);
       expectPicks([], 6, 6);
@@ -305,6 +311,43 @@ describe("what a gesture stores", () => {
     await toggle(4);
     await toggle(8);
     expectPicks([4, 8, 12], 8, 8, false);
+  });
+
+  it("walks past a commit the log lists twice, and ranges over it once", async () => {
+    log = (repo) => [0, 1, 2, 3, 2, 3, 4].map((i) => history(repo)[i]);
+    await renderPanel();
+    click(1);
+    for (const i of [2, 3, 4]) {
+      arrow("ArrowDown");
+      expectPicks([i], i, i);
+    }
+    arrow("ArrowUp");
+    expectPicks([3], 3, 3);
+    click(1);
+    for (const i of [2, 3, 4]) {
+      arrow("ArrowDown", true);
+      expect(st().selectedCommitHash).toBe(hashOf(i));
+    }
+    expectPicks([1, 2, 3, 4], 1, 4);
+    expect(marked()).toEqual(hashes(1, 2, 3, 4));
+  });
+
+  it("loads the page after every row it was given, a repeated one counted too", async () => {
+    // The first page's last row comes again at the top of the second.
+    log = () =>
+      Array.from({ length: 450 }, (_, i) =>
+        summary(hashOf(i < 200 ? i : i - 1), "commit"),
+      );
+    await renderPanel();
+    press(/^Load more [(]200 loaded[)]/);
+    await screen.findByRole("button", { name: /^Load more [(]399 loaded[)]/ });
+    press(/^Load more/);
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /^Load more/ })).toBeNull(),
+    );
+    expect(vi.mocked(gitLog).mock.calls.map(([, , skip]) => skip)).toEqual([
+      0, 200, 400,
+    ]);
   });
 
   it("grows one range from a commit opened from outside", async () => {
@@ -369,6 +412,15 @@ async function searchFor(text: string, first: number) {
   });
 }
 
+/** Picks commit `i`, which only Search all history finds, and clears the search. */
+async function pickBeyondLoaded(i: number) {
+  sha = async () => [{ commit: history(A)[i], onBranch: true }];
+  await searchFor(hashOf(i).slice(0, 8), i);
+  click(i);
+  type("");
+  await waitFor(() => expect(row(3)).not.toBeNull());
+}
+
 describe("Search all history", () => {
   it("a click and a Shift+arrow each pick one commit", async () => {
     await renderPanel();
@@ -381,14 +433,24 @@ describe("Search all history", () => {
     expectPicks([8], 8, 8);
   });
 
-  it("a pick beyond the loaded pages sorts after a loaded one, and breaks the run", async () => {
-    sha = async () => [{ commit: history(A)[250], onBranch: true }];
+  it("a right-click on one of several picks leaves that one alone", async () => {
     await renderPanel();
-    await searchFor(hashOf(250).slice(0, 8), 250);
-    click(250);
+    click(2);
+    await toggle(4);
+    await searchFor("keep", 0);
+    expect(marked()).toEqual(hashes(2, 4));
+    fireEvent.contextMenu(drawn(4));
+    expectPicks([4], 4, 4);
+    expect(marked()).toEqual(hashes(4));
+    const picks = st().commitPicks;
+    fireEvent.contextMenu(drawn(4));
+    expect(st().commitPicks).toBe(picks);
+  });
+
+  it("a pick beyond the loaded pages sorts after a loaded one, and breaks the run", async () => {
+    await renderPanel();
+    await pickBeyondLoaded(250);
     expectPicks([250], null, 250);
-    type("");
-    await waitFor(() => expect(row(3)).not.toBeNull());
     await toggle(3);
     expectPicks([3, 250], 3, 3, false);
     await toggle(1);
@@ -396,12 +458,15 @@ describe("Search all history", () => {
   });
 });
 
-/** A new log answer that no longer lists the commits `gone`. */
+/** A new log answer that no longer lists the commits `gone`, one of them drawn
+ *  until it lands. */
 async function relog(client: QueryClient, ...gone: number[]) {
+  const shown = gone.filter((i) => row(i) !== null);
+  expect(shown).not.toEqual([]);
   const left = new Set(hashes(...gone));
   log = (repo) => history(repo).filter((c) => !left.has(c.hash));
   await act(() => client.refetchQueries());
-  await waitFor(() => expect(row(gone[0])).toBeNull());
+  await waitFor(() => expect(shown.map(row)).toEqual(shown.map(() => null)));
 }
 
 describe("a new log answer", () => {
@@ -421,6 +486,105 @@ describe("a new log answer", () => {
       unbroken: true,
     });
     expect(st().interactionEpoch).toBe(epoch);
+  });
+
+  it("leaves a gap that a filter hides by now, when it lists every pick", async () => {
+    const { client } = await renderPanel();
+    click(2);
+    await toggle(4);
+    const picks = st().commitPicks;
+    expect(picks?.unbroken).toBe(false);
+    type("keep");
+    await waitFor(() => expect(row(3)).toBeNull());
+    await relog(client, 6);
+    expect(st().commitPicks).toBe(picks);
+  });
+
+  it("leaves a gap that a filter hides by now, when only the anchor goes", async () => {
+    const { client } = await renderPanel();
+    click(0);
+    await toggle(2);
+    await toggle(4);
+    await toggle(0);
+    expectPicks([2, 4], 0, 0, false);
+    type("keep");
+    await waitFor(() => expect(row(3)).toBeNull());
+    await relog(client, 0);
+    expect(st().commitPicks).toEqual({
+      hashes: hashes(2, 4),
+      anchor: null,
+      unbroken: false,
+    });
+  });
+
+  /** A refresh that answers `next`. */
+  async function answerWith(client: QueryClient, next: CommitSummary[]) {
+    log = () => next;
+    await act(() => client.refetchQueries());
+    await waitFor(() =>
+      expect(document.querySelector("[data-hash]")).toHaveAttribute(
+        "data-hash",
+        next[0].hash,
+      ),
+    );
+  }
+  const onTop = [901, 902, 903].map((i) => summary(hashOf(i), "new"));
+  /** The last rows of the first page and `more` above them, 199 picked last. */
+  function pickLastLoaded(...more: number[]) {
+    const picks = {
+      hashes: hashes(...more, 196, 197, 198, 199),
+      anchor: hashOf(196),
+      unbroken: more.length === 0,
+    };
+    act(() => st().pickCommits(hashOf(199), picks));
+    return picks;
+  }
+
+  it("keeps the picks that new commits on top push off the loaded pages", async () => {
+    const { client } = await renderPanel();
+    const picks = pickLastLoaded();
+    await answerWith(client, [...onTop, ...history(A)]);
+    expect(st().commitPicks).toBe(picks);
+  });
+
+  it("drops picks pushed off the loaded pages once another history is listed", async () => {
+    const { client } = await renderPanel();
+    pickLastLoaded();
+    await answerWith(client, [...onTop, ...history(A)]);
+    await answerWith(client, history(B));
+    expect(st().commitPicks).toBeNull();
+  });
+
+  it("drops every pick it doesn't list when no page follows", async () => {
+    const { client } = await renderPanel();
+    pickLastLoaded();
+    await answerWith(client, [onTop[0], ...history(A).slice(0, 197)]);
+    expect(st().commitPicks).toEqual({
+      hashes: hashes(196),
+      anchor: hashOf(196),
+      unbroken: true,
+    });
+  });
+
+  it("drops every pick when it shares no row with the last one", async () => {
+    const { client } = await renderPanel();
+    pickLastLoaded();
+    await answerWith(client, history(B));
+    expect(st().commitPicks).toBeNull();
+  });
+
+  it("drops the picks rewritten in the middle, and keeps the one pushed off", async () => {
+    const { client } = await renderPanel();
+    pickLastLoaded(190, 191);
+    const rewritten = history(A).map((c, i) =>
+      i === 190 || i === 196 ? summary(hashOf(1000 + i), c.subject) : c,
+    );
+    await answerWith(client, [onTop[0], ...rewritten]);
+    expect(st().commitPicks).toEqual({
+      hashes: hashes(191, 197, 198, 199),
+      anchor: null,
+      unbroken: false,
+    });
   });
 
   it("prunes nothing for another repository's picks", async () => {
@@ -572,6 +736,94 @@ describe("the actions over several picks", () => {
       hashes(2, 5, 8).join("\n"),
       "3 SHAs copied",
     );
+  });
+
+  const item = (name: RegExp) => screen.findByRole("menuitem", { name });
+  const NOT_LOADED = "(one of these commits isn't in the loaded list)";
+  const SIDE = {
+    name: "side",
+    isCurrent: false,
+    archived: false,
+  } as unknown as Branch;
+
+  it("copy a commit found beyond the loaded list too, last", async () => {
+    await renderPanel();
+    await pickBeyondLoaded(250);
+    await toggle(5);
+    await toggle(2);
+    fireEvent.contextMenu(drawn(5));
+    fireEvent.click(await item(/^Copy 3 SHAs$/));
+    expect(copyText).toHaveBeenCalledWith(
+      hashes(2, 5, 250).join("\n"),
+      "3 SHAs copied",
+    );
+  });
+
+  it("hold Cherry-pick and Squash while a picked commit isn't loaded", async () => {
+    fourUnpushed();
+    vi.mocked(gitBranches).mockResolvedValue([SIDE]);
+    await renderPanel();
+    // The loaded two could be squashed by themselves.
+    await pickBeyondLoaded(250);
+    await toggle(1);
+    await toggle(2);
+    fireEvent.contextMenu(drawn(2));
+    for (const name of [
+      /^Cherry-pick 3 commits to branch…/,
+      /^Squash 3 commits…/,
+    ]) {
+      const held = await item(name);
+      expect(held).toHaveAttribute("aria-disabled", "true");
+      expect(held).toHaveTextContent(NOT_LOADED);
+      fireEvent.click(held);
+    }
+    expect(squash).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("name an operation in progress ahead of a commit that isn't loaded", async () => {
+    vi.mocked(gitOpState).mockResolvedValue({
+      merging: true,
+      rebasing: false,
+      cherryPicking: false,
+      reverting: false,
+      editPaused: false,
+      rebaseStop: null,
+    });
+    await renderPanel();
+    await pickBeyondLoaded(250);
+    await toggle(2);
+    fireEvent.contextMenu(drawn(2));
+    for (const name of [
+      /^Cherry-pick 2 commits to branch…/,
+      /^Squash 2 commits…/,
+    ]) {
+      const held = await item(name);
+      expect(held).toHaveTextContent("(finish the operation in Changes first)");
+      expect(held).not.toHaveTextContent(NOT_LOADED);
+    }
+  });
+
+  it("offer Cherry-pick and Squash once the picked commit is loaded", async () => {
+    fourUnpushed();
+    vi.mocked(gitBranches).mockResolvedValue([SIDE]);
+    // The log doesn't list commit 2 at first; the search finds it.
+    log = (repo) => history(repo).filter((_, i) => i !== 2);
+    const { client } = await renderPanel();
+    await pickBeyondLoaded(2);
+    await toggle(1);
+    fireEvent.contextMenu(drawn(1));
+    expect(await item(/^Squash 2 commits…/)).toHaveTextContent(NOT_LOADED);
+    log = history;
+    await act(() => client.refetchQueries());
+    for (const name of [
+      /^Cherry-pick 2 commits to branch…$/,
+      /^Squash 2 commits…$/,
+    ])
+      expect(await item(name)).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(await item(/^Cherry-pick 2 commits to branch…$/));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("2 commits");
   });
 
   it("a squash leaves nothing picked and the anchor to range from", async () => {

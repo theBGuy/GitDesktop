@@ -36,6 +36,7 @@ import {
   gitRangeFiles,
   gitStatus,
 } from "@/lib/git/api";
+import { commitInHistoryOptions } from "@/lib/git/queries";
 import type {
   ChangeKind,
   CommitGroup,
@@ -415,7 +416,11 @@ describe("the lines above the files", () => {
     // Each keeps a floor: its own width, or its id and a few letters.
     const floors = tail.parentElement?.querySelectorAll("[data-text]");
     expect(floors).toHaveLength(2);
-    for (const floor of floors ?? []) expect(floor).toHaveClass("max-w-[13ch]");
+    for (const floor of floors ?? [])
+      expect(floor).toHaveClass(
+        "max-w-[13ch]",
+        "@max-xs/range-note:max-w-[10ch]",
+      );
   });
 });
 
@@ -801,17 +806,22 @@ describe("the file menu", () => {
     vi.mocked(gitMergeBase).mockResolvedValue({ mergeBase, compareRev: HEAD });
     mount(rangeOf());
     await expectOpen("src/a.ts");
-    await waitFor(() => expect(gitMergeBase).toHaveBeenCalled());
-    await settle();
+    // The menu reads at the right-click whether the commit is in this history: the
+    // answer first, then the render that react-query's next task brings it to.
+    const { queryKey } = commitInHistoryOptions(REPO, NEWEST.hash, HEAD);
+    await waitFor(() => expect(client.getQueryData(queryKey)).toBe(shown));
+    await act(() => new Promise((r) => setTimeout(r, 0)));
     fireEvent.contextMenu(
       document.querySelector('[data-path="src/a.ts"]') as Element,
     );
-    await screen.findByRole("menu");
-    await settle();
+    const blame = await screen.findByRole("menuitem", { name: "Blame…" });
+    if (shown)
+      await screen.findByRole("menuitem", { name: "Show in Explorer" });
+    else expect(committedPathKind).not.toHaveBeenCalled();
     expect(
       screen.queryByRole("menuitem", { name: "Show in Explorer" }) !== null,
     ).toBe(shown);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Blame…" }));
+    fireEvent.click(blame);
     expect(
       await screen.findByRole("dialog", { name: "Blame src/a.ts" }),
     ).toHaveTextContent(NEWEST.hash);

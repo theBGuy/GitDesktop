@@ -11,7 +11,8 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { toast } from "sonner";
-import { beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { useFileFilterStore } from "@/components/use-file-list-filter";
 import {
   LAYOUT_COMPOSER_HELD,
   WHITESPACE_COMPOSER_HELD,
@@ -35,13 +36,18 @@ import {
   gitStatus,
   readRepoBranchRules,
 } from "@/lib/git/api";
-import type { ForgeStatus, RepoStatus } from "@/lib/git/types";
+import type {
+  CommitCommentOut,
+  ForgeStatus,
+  RepoStatus,
+} from "@/lib/git/types";
 import { dispatchAction, useAvailableActions } from "@/lib/hotkeys/hotkeys";
 import { loadSettings, saveSettingsPatch } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import type { CommitPicks } from "@/lib/stores/ui";
 import { stubCanvas } from "./canvas-stub";
+import { dropFocus } from "./drop-focus";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -104,6 +110,7 @@ const row = {
 beforeAll(stubCanvas);
 beforeEach(() => {
   vi.clearAllMocks();
+  useFileFilterStore.setState({ texts: {} });
   vi.spyOn(toast, "info").mockReturnValue("");
   vi.mocked(loadSettings).mockResolvedValue(DEFAULT_SETTINGS);
   vi.mocked(forgeStatus).mockResolvedValue({
@@ -232,6 +239,103 @@ it("keeps a comment being written through a range and a commit that is slow to l
   );
 }, 60_000);
 
+/** Opens a comment on the commit's new line 2. The gutter's "+" is there once the
+ *  forge says comments can be posted. */
+async function openLineComment() {
+  const add = await waitFor(() => {
+    const line = document
+      .querySelector('span[data-line-new-num="2"]')
+      ?.closest(".diff-line-num");
+    if (line) fireEvent.mouseOver(line);
+    const el = line?.closest("tr")?.querySelector(".diff-add-widget");
+    expect(el).toBeTruthy();
+    return el as HTMLElement;
+  }, ROWS_WAIT);
+  fireEvent.mouseDown(add);
+  return waitFor(() => {
+    const el = commentBox();
+    expect(el).toBeTruthy();
+    return el as HTMLTextAreaElement;
+  }, ROWS_WAIT);
+}
+
+/** Past the frame an edit waits before it takes focus. */
+const frames = () =>
+  act(
+    () =>
+      new Promise<void>((r) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => r())),
+      ),
+  );
+
+const editBox = () =>
+  screen.queryByRole<HTMLTextAreaElement>("textbox", { name: "Edit comment" });
+
+/** Opens the edit of a comment on the whole commit, in the list below the diff. */
+async function openListedEdit() {
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Comment actions" }, ROWS_WAIT),
+  );
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+  await waitFor(() => expect(editBox()).toHaveFocus());
+  return editBox() as HTMLTextAreaElement;
+}
+
+describe.each([
+  ["a line comment being written", openLineComment, commentBox],
+  ["a listed comment being edited", openListedEdit, editBox],
+] as const)(
+  "%s, when its commit comes back from under a range",
+  (_, open, box) => {
+    async function throughRange(leaveFocus: () => void) {
+      vi.mocked(forgeCommitComments).mockResolvedValue([
+        {
+          id: "1",
+          author: "octo",
+          body: "on the whole commit",
+          createdAt: "2026-11-01T10:00:00Z",
+          viewerDidAuthor: true,
+          path: null,
+          line: null,
+          startLine: null,
+          position: null,
+        } satisfies CommitCommentOut,
+      ]);
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      client.setQueryData(settingsKeys.settings, DEFAULT_SETTINGS);
+      const view = (hash: string, picks: CommitPicks | null) => (
+        <QueryClientProvider client={client}>
+          <button type="button">a row in the list</button>
+          <HistoryDetailPane repoPath="/repo" hash={hash} picks={picks} />
+        </QueryClientProvider>
+      );
+      const { rerender } = render(view(A, null));
+      fireEvent.change(await open(), { target: { value: "kept" } });
+      act(() => listRow().focus());
+      rerender(view(B, { hashes: [B, A], anchor: A, unbroken: true }));
+      await screen.findByRole("button", { name: "2 commits" });
+      act(leaveFocus);
+      rerender(view(A, null));
+      await waitFor(() => expect(box()).toHaveValue("kept"), ROWS_WAIT);
+      await frames();
+    }
+    const listRow = () =>
+      screen.getByRole("button", { name: "a row in the list" });
+
+    it("leaves focus on the list", async () => {
+      await throughRange(() => undefined);
+      expect(listRow()).toHaveFocus();
+    }, 60_000);
+
+    it("takes focus that was lost", async () => {
+      await throughRange(dropFocus);
+      expect(box()).toHaveFocus();
+    }, 60_000);
+  },
+);
+
 it("keeps a line comment being written through a range, and holds what would rebuild its diff", async () => {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -244,23 +348,7 @@ it("keeps a line comment being written through a range, and holds what would reb
     </QueryClientProvider>
   );
   const { rerender } = render(view(A, null));
-  // The gutter's "+" is there once the forge says comments can be posted.
-  const add = await waitFor(() => {
-    const line = document
-      .querySelector('span[data-line-new-num="2"]')
-      ?.closest(".diff-line-num");
-    if (line) fireEvent.mouseOver(line);
-    const el = line?.closest("tr")?.querySelector(".diff-add-widget");
-    expect(el).toBeTruthy();
-    return el as HTMLElement;
-  }, ROWS_WAIT);
-  fireEvent.mouseDown(add);
-  const box = await waitFor(() => {
-    const el = commentBox();
-    expect(el).toBeTruthy();
-    return el as HTMLTextAreaElement;
-  }, ROWS_WAIT);
-  fireEvent.change(box, { target: { value: "kept" } });
+  fireEvent.change(await openLineComment(), { target: { value: "kept" } });
 
   rerender(view(B, { hashes: [B, A], anchor: A, unbroken: true }));
   await screen.findByRole("button", { name: "2 commits" });
@@ -279,4 +367,35 @@ it("keeps a line comment being written through a range, and holds what would reb
 
   rerender(view(A, null));
   await waitFor(() => expect(commentBox()).toHaveValue("kept"), ROWS_WAIT);
+}, 80_000);
+
+it("keeps a commit's first file open, with the line comment on it, when the range's files are filtered to another one", async () => {
+  const files = [PATH, "src/other.txt"].map((path) => ({ ...row, path }));
+  vi.mocked(gitCommitFiles).mockResolvedValue(files);
+  vi.mocked(gitRangeFiles).mockResolvedValue(
+    files.map((f) => ({ ...f, kind: "modified" })),
+  );
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  client.setQueryData(settingsKeys.settings, DEFAULT_SETTINGS);
+  const view = (hash: string, picks: CommitPicks | null) => (
+    <QueryClientProvider client={client}>
+      <HistoryDetailPane repoPath="/repo" hash={hash} picks={picks} />
+    </QueryClientProvider>
+  );
+  const { rerender } = render(view(A, null));
+  fireEvent.change(await openLineComment(), { target: { value: "kept" } });
+  rerender(view(B, { hashes: [B, A], anchor: A, unbroken: true }));
+  await screen.findByRole("button", { name: "2 commits" });
+  fireEvent.change(
+    screen.getByRole("textbox", { name: "Filter changed files" }),
+    { target: { value: "other" } },
+  );
+
+  rerender(view(A, null));
+  await screen.findByText("subject ab");
+  // Past the time another file takes to replace the open one.
+  await act(() => new Promise((r) => setTimeout(r, 600)));
+  expect(commentBox()).toHaveValue("kept");
 }, 80_000);

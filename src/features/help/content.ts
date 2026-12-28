@@ -990,12 +990,12 @@ the last list up, with a line above it saying it couldn't refresh.
   **Raw** stays the default for every file. The toggle appears on the working tree,
   commit details, several commits read as one diff, stashes, an agent session's worktree
   changes, a file's history, and branch compare — on those a deleted file previews
-  its last version instead. A pull request's **Files** tab (and a commit drilled into from
-  its **Commits** tab) offers it once the PR's commits are available locally, after
-  **Checkout** or a fetch that brought them in; those read the new version alone, so a
-  file the PR deletes shows **Nothing to preview**. *Toggle Markdown preview* in the
-  command palette (palette-only by default — bind a key in **Settings → Keyboard**)
-  flips it too.
+  the version from before the diff instead. A pull request's **Files** tab (and a commit
+  drilled into from its **Commits** tab) offers it once the PR's commits are available
+  locally, after **Checkout** or a fetch that brought them in; those read the new version
+  alone, so a file the PR deletes shows **Nothing to preview**. *Toggle Markdown preview*
+  in the command palette (palette-only by default — bind a key in **Settings →
+  Keyboard**) flips it too.
   While a comment you're writing is open in the diff, the toggle waits: finish or close
   the comment first, so its text isn't lost.
 - Very large diffs are capped (with a **Show full diff** escape hatch) so a huge file
@@ -1173,8 +1173,8 @@ brings in commits you didn't select, a line above the files says so and names th
 of them; a second line does the same for any you selected that aren't part of the diff.
 Commits picked with gaps between them ({{key:mod}}-click) have no single diff, and
 neither do commits where the newest doesn't build on the oldest: the pane then shows the
-last one you picked and says why. In **Search all history** you select one commit at a
-time.
+one you clicked or moved to last and says why. In **Search all history** you select one
+commit at a time.
 
 Each commit is dated by when it was written (its author date), so a range you rebase or
 reword keeps the dates it had. When a commit's authored and committed dates are a minute
@@ -1191,21 +1191,21 @@ If the history can't be read, the tab says why and offers **Retry**. A failed re
 ## Searching history
 
 The box above the list filters the commits already loaded by subject, author or SHA.
-{{kbd:focus-filter}} focuses the box, or the file filter from a commit's file list or
-**Raw** diff. When the commit's diff (a Markdown **Preview**, or comments drawn on its
-lines) or the comments listed under it have text to search, press {{kbd:focus-filter}}
-in that **Preview** or in the listed comments, or a second time in the box or the file
-filter, to open find. In either place, the shortcut works in a text box only if it
-uses {{key:mod}} or {{key:alt}} and isn't reserved for editing text. To look past
-those commits, choose **Search all history for "…"** below the list: it searches the
-message of every commit on the branch, and a query of 4 to 64 hex characters also
-finds the commit with that SHA, so a hash pasted from a terminal, a CI log or a review
-comment lands on its commit even when it isn't loaded yet. A short hash that fits
-several commits lists them, up to the 20 newest; a longer hash narrows the list. A
-match that isn't on this branch shows as a line with its short SHA and an **Open
-commit** button; past three such matches, a last line counts the rest. When nothing
-matches, the list says what it checked. If the message search fails and the SHA lookup
-has nothing to show, the list says the search couldn't run, with a **Retry**.
+{{kbd:focus-filter}} focuses the box, or the file filter from the file list or **Raw**
+diff beside it. When the diff (a Markdown **Preview**, or comments drawn on a commit's
+lines) or the comments listed under a commit's diff have text to search, press
+{{kbd:focus-filter}} in that **Preview** or in the listed comments, or a second time in
+the box or the file filter, to open find. In either place, the shortcut works in a text
+box only if it uses {{key:mod}} or {{key:alt}} and isn't reserved for editing text. To
+look past those commits, choose **Search all history for "…"** below the list: it
+searches the message of every commit on the branch, and a query of 4 to 64 hex
+characters also finds the commit with that SHA, so a hash pasted from a terminal, a CI
+log or a review comment lands on its commit even when it isn't loaded yet. A short hash
+that fits several commits lists them, up to the 20 newest; a longer hash narrows the
+list. A match that isn't on this branch shows as a line with its short SHA and an
+**Open commit** button; past three such matches, a last line counts the rest. When
+nothing matches, the list says what it checked. If the message search fails and the SHA
+lookup has nothing to show, the list says the search couldn't run, with a **Retry**.
 Otherwise, when either one fails before it finds anything, a line names the part that
 failed, with a **Retry**, and whatever the other one found stays on screen. A refresh
 that fails over results already on screen keeps them under a line saying so, or under

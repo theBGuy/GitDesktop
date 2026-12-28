@@ -12,11 +12,11 @@ const KEY_SILENCE_MS = 2000;
 const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "AltGraph", "Meta"]);
 
 /**
- * Calls `onRest(waiting)` once the user has stopped picking: no key is down, and
- * `REST_MS` have passed since `waiting` changed or the last key came up. A key
- * alone can't be timed out sooner: its first repeat comes long after `REST_MS`.
- * `onRest` must be stable. The keys are watched all along, since the press that
- * picks lands before `waiting` is set.
+ * Calls `onRest(waiting)` once the user has stopped picking: no key but a modifier
+ * is down, and `REST_MS` have passed since `waiting` changed or the last key came
+ * up. A key alone can't be timed out sooner: its first repeat comes long after
+ * `REST_MS`. `onRest` must be stable. The keys are watched all along, since the
+ * press that picks lands before `waiting` is set.
  */
 export function useSelectionRest<T extends object>(
   waiting: T | null,

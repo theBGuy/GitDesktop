@@ -106,8 +106,8 @@ export function CommitRangeSkeleton() {
 /**
  * Several selected commits as one diff: from the oldest one's first parent to
  * the newest. The header says which commits that is, and a line above the files
- * names those the selection and the diff don't share. Comments, the commit menu
- * and staging belong to one commit, so there are none here.
+ * points out those the selection and the diff don't share. Comments, the commit
+ * menu and staging belong to one commit, so there are none here.
  */
 export function CommitRangeView({
   repoPath,
@@ -466,7 +466,9 @@ function RangeHeader({
 
 function RangeEnd({ commit }: { commit: CommitSummary }) {
   return (
-    <span className="whitespace-nowrap">
+    // One box, not a run of text: Safari 18's line breaker lets an unbreakable
+    // run overflow its row by the width of a space inside it.
+    <span className="inline-block whitespace-nowrap">
       <span className="font-mono text-foreground">
         {shortHash(commit.hash)}
       </span>
@@ -483,7 +485,8 @@ function RangeEnd({ commit }: { commit: CommitSummary }) {
 /** Where the selection and the diff differ, a line each. Every commit named
  *  keeps its id and the start of its subject, so the names and "and N more" add
  *  up at any width: they share the lead's row where there is room to cut them
- *  there, else they take a row of their own once they don't fit whole. */
+ *  there, else they take a row of their own once they don't fit whole. The
+ *  narrowest panes keep less of each subject, so the tail still fits. */
 function RangeNotes({ range }: { range: RangeDiff }) {
   return rangeLines(range).map((line) => (
     <InfoNote key={line.group} className="@container/range-note shrink-0">
@@ -496,7 +499,7 @@ function RangeNotes({ range }: { range: RangeDiff }) {
               {i > 0 ? <span className="whitespace-pre">, </span> : null}
               <FlooredLabel
                 text={`${shortHash(commit.hash)} ${commit.subject}`.trimEnd()}
-                floorClassName="max-w-[13ch]"
+                floorClassName="max-w-[13ch] @max-xs/range-note:max-w-[10ch]"
                 className="text-foreground"
               />
             </Fragment>

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type ReactNode,
   useDeferredValue,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -263,8 +264,10 @@ export function CommitDetailView({
    *  which leaves out the file menus' working-tree items even for a commit the
    *  checked-out history holds. */
   headIsCurrent?: boolean;
-  /** False while a host holds this view inert under a newer selection: `inert`
-   *  doesn't reach the command palette, so its action is withdrawn here. */
+  /** False while a host holds this view inert under a newer selection, or shows
+   *  another in its place: `inert` doesn't reach the command palette, so its
+   *  action is withdrawn here, and a revert or cherry-pick still reading the
+   *  commit's parents is dropped. */
   interactive?: boolean;
   /** Changed by a host that hid this view when it brings it back with nothing of
    *  its own to go on from (another commit, or one whose reads failed): what the
@@ -303,6 +306,13 @@ export function CommitDetailView({
     entity: hash,
     onPick: setSelectedPath,
   });
+  // A host holds this view before it shows another in its place, and that one can
+  // share the filter text. Pinned here, the open file survives a change of it, and
+  // so does a comment being written on the file.
+  const pinOpen = useEffectEvent(() => tree.rail.tree?.pinOpen());
+  useLayoutEffect(() => {
+    if (!interactive) pinOpen();
+  }, [interactive]);
   // See `useFileListFilter` for the `openPath` rules across layout changes.
   // The path is derived, so there's no empty-selection frame while an effect
   // catches up.
@@ -490,9 +500,18 @@ export function CommitDetailView({
   const checkoutCommit = useCheckoutCommit(repoPath);
   const revertCommit = useRevertCommit(repoPath);
   const cherryPick = useCherryPick(repoPath);
-  // The live commit and repo, for the merge route's post-read staleness check.
+  // Read live, for the merge route's post-read staleness check.
   const liveHash = useLatestRef(hash);
   const liveRepo = useLatestRef(repoPath);
+  // Whether the view is on screen as itself: a hidden tab and an unmount clear it
+  // too, which a latest-value ref would miss.
+  const onScreen = useRef(false);
+  useLayoutEffect(() => {
+    onScreen.current = interactive;
+    return () => {
+      onScreen.current = false;
+    };
+  }, [interactive]);
   // A merge commit's revert or cherry-pick, awaiting its mainline parent.
   const [mergePick, setMergePick] = useState<
     (MergePickTarget & { repo: string }) | null
@@ -783,7 +802,8 @@ export function CommitDetailView({
   // a merge opens the mainline-parent dialog, anything else gets the plain
   // confirm. A failed read takes the plain confirm too, since ordinary commits
   // never needed it and a merge then meets git's own error. A commit or repo that
-  // changed during the read runs nothing; the user re-invokes on the new one.
+  // changed during the read, or a view no longer on screen as itself, runs
+  // nothing; the user re-invokes on what is.
   async function routeMergeCommit(op: MergeParentOp): Promise<MergeRoute> {
     const askedIn = repoPath;
     const askedFor = hash;
@@ -795,7 +815,11 @@ export function CommitDetailView({
     } catch {
       parents = null;
     }
-    if (liveRepo.current !== askedIn || liveHash.current !== askedFor)
+    if (
+      !onScreen.current ||
+      liveRepo.current !== askedIn ||
+      liveHash.current !== askedFor
+    )
       return "stale";
     if (parents === null || parents.length < 2) return "plain";
     setMergePick({ hash: askedFor, op, repo: askedIn });

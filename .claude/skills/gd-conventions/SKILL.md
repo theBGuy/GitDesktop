@@ -732,27 +732,35 @@ chords).
   the reveal, so while `revealing` the host paints its loading frame, never
   the stale item, and `active` stays false until a visible commit painted the
   view's item, so that move shows the new item directly instead of holding
-  one the user never saw on screen. File rails (History's commit and
-  file-history panes, Compare, stashes, the agent worktree, a pull request's
-  Files pane and commit drill-in) hold through `FileSlots`, not `useEntityHold`:
-  they are arrowed at keyboard speed, and the diff pane's bound re-arms per
-  target where the entity hold's runs from the hold's start. A change of the
-  entity a host's `keyedPaneView` carries never holds (it is whatever the rail
-  lists files of: a commit, comparison, stash or pull request; file history's
-  entity is its file, so its commit moves hold, and the agent view's is the
-  worktree): the shown slot re-targets in place under its slot id, so a read
-  that keeps previous data serves it there (History's commit view and Compare
-  dim it, never over a held slot). Each slot child paints its own file: it owns
-  that file's read or takes the host's (the pull request Files pane's patch and
-  composer belong to the parent and are handed down), and builds the comment
-  anchors for its own path. It calls `useSlotRead` with the read it shows (a
-  not-pending stand-in for an in-memory patch), so the host's busy and dim
-  follow the shown slot and a previous entity's answer never counts as settled,
-  and passes any line widget through `useSlotWidget`, so a held slot's composer
-  stays as it was. A value only the shown slot's read supplies, kept for when
-  the slot is held, goes through `useSlotRetained` (`heldRetained`): it comes
-  back only to a held slot of the entity and path it was read under, never to a
-  shown or preparing one. `scripts/diff-pane-hold.test.mjs` pins the host roster
+  one the user never saw on screen. History's detail pane
+  (`src/features/history/HistoryDetailPane.tsx`) holds through `HeldFrame`
+  without `useEntityHold` or `useRevealGuard`: its transitions live in
+  `history-detail-view.ts`, its 400 ms run from the moment the user stops
+  picking or from the first commit asked for, whichever came first, and its
+  commit view stays mounted in a hidden `TabPanel` under a range. File rails
+  (History's commit, several-commit and file-history panes, Compare,
+  stashes, the agent worktree, a pull request's Files pane and commit
+  drill-in) hold through `FileSlots`, not `useEntityHold`: they are arrowed
+  at keyboard speed, and the diff pane's bound re-arms per target where the
+  entity hold's runs from the hold's start. A change of the entity a host's
+  `keyedPaneView` carries never holds (it is whatever the rail lists files
+  of: a commit, comparison, stash or pull request; file history's entity is
+  its file, so its commit moves hold, and the agent view's is the worktree):
+  the shown slot re-targets in place under its slot id, so a read that keeps
+  previous data serves it there (History's commit view and Compare dim it,
+  never over a held slot; the several-commit view keys its slot child on the
+  range, so it starts empty there instead). Each slot child paints its own
+  file: it owns that file's read or takes the host's (the pull request Files
+  pane's patch and composer belong to the parent and are handed down), and
+  builds the comment anchors for its own path. It calls `useSlotRead` with
+  the read it shows (a not-pending stand-in for an in-memory patch), so the
+  host's busy and dim follow the shown slot and a previous entity's answer
+  never counts as settled, and passes any line widget through
+  `useSlotWidget`, so a held slot's composer stays as it was. A value only
+  the shown slot's read supplies, kept for when the slot is held, goes
+  through `useSlotRetained` (`heldRetained`): it comes back only to a held
+  slot of the entity and path it was read under, never to a shown or
+  preparing one. `scripts/diff-pane-hold.test.mjs` pins the host roster
   (`SLOT_HOSTS`, closed by the lazy diff wrapper's consumers). A placeholder
   across a key whose response can't prove identity may drive RENDERING only,
   with every interactive or forge consumer gated on `!isPlaceholderData`
@@ -1922,8 +1930,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   The Rust side holds the same line (`url_if_set` in forge/web_links.rs: a remote
   has no URL only when git exits 2, no such remote, or prints the remote's own
   name; any other failure is an Err).
-- **Diff file menus** — a commit's, a comparison's or a pull request's file list
-  wraps its rows in `FileRowActions`
+- **Diff file menus** — a commit's, a run of commits' read as one diff, a
+  comparison's or a pull request's file list wraps its rows in `FileRowActions`
   (`src/features/history/FileRowActions.tsx`). Its **In your working tree**
   group shows only with both props: `workingTree`, true only while the diff
   belongs to the branch checked out here (for a pull request the `checkedOut`
@@ -1931,8 +1939,10 @@ one grep away on the named symbol. Grows via Conventions-sync.
   branch can share a fork head's name), and `rowsOf`, the name of the diff
   the rows list, undefined while they are still another's (a placeholder). A
   commit and a comparison leave `blameRev` undefined then too; a pull request
-  always passes it, since its rows and head come from one read. The path comes
-  from someone's commit, so every click checks it on disk again with
+  always passes it, since its rows and head come from one read, and so do several
+  commits, whose view never draws another range's rows. For those, both
+  `workingTree` and `blameRev` go by the newest commit. The path comes from
+  someone's commit, so every click checks it on disk again with
   `committed_path_kind` (fsops.rs; it follows no link, and errs for a place
   reached through a linked folder), and a failed check opens nothing: both
   routes, `runOpenWorkingFile` with `"refuse"` and `revealWorkingPath`, go
@@ -3099,17 +3109,19 @@ one grep away on the named symbol. Grows via Conventions-sync.
   show, if focus is lost (`focusIsLost`), the labelled field or control that had
   it gets it back. Anything else in a row, and another record's rows that
   arrived meanwhile, leave it to the diff's own group. A line box, a comment
-  edit or a draft edit not redrawn since it opened takes focus itself on every
-  show, whatever had it: the line box through `MarkdownEditor`'s autofocus
-  effect, which a show runs again (in Write mode only), the edits through the
-  one in `src/features/conversations/CommentEditor.tsx`, a frame later. The
-  agent's Changes panel (`src/features/agent/panel/`) differs: its line widget
-  only reports the picked lines and closes at once, so a "+" there opens one
-  more editor and asks nothing. Its editors sit in anchor rows, several at a
-  time, with text and caret in the panel's `store.ts`, and call `useKeptDraft`
-  so the diff counts them. On a show the field that had focus takes it back only
-  if it is lost; their Cancel and save buttons carry no `aria-label`, so focus
-  that was on one goes to the diff's own group.
+  edit or a draft edit not redrawn since it opened takes focus itself as it
+  opens, and at a later show only when nothing else has it (`focusIsFreeFor` in
+  `src/lib/focus-lost.ts`: lost, or on a box around the editor, where the view's
+  own landing puts lost focus first): the line box through `MarkdownEditor`'s
+  autofocus effect, which a show runs again (in Write mode only), the edits
+  through the one in `src/features/conversations/CommentEditor.tsx`, a frame
+  later. The agent's Changes panel (`src/features/agent/panel/`) differs: its
+  line widget only reports the picked lines and closes at once, so a "+" there
+  opens one more editor and asks nothing. Its editors sit in anchor rows,
+  several at a time, with text and caret in the panel's `store.ts`, and call
+  `useKeptDraft` so the diff counts them. On a show the field that had focus
+  takes it back only if it is lost; their Cancel and save buttons carry no
+  `aria-label`, so focus that was on one goes to the diff's own group.
   While an editor holds rows or an arm, the pane draws one held paint, data
   only (the comment above DiffContent's `armHeld`): a `DiffLineAnchor` is a
   placement (side, line, `items`, editor `ids`, compared by value), and its body

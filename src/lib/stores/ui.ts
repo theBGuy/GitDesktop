@@ -93,11 +93,13 @@ export type HistoryDatesHold = "multi-select" | "search";
 
 /** The rows picked in History's list, beside `selectedCommitHash`, the one it shows alone. */
 export interface CommitPicks {
-  /** Full ids in the list's order, newest first. Empty after the last pick was toggled off. */
+  /** Full ids in the list's order, newest first. Empty when no row is picked but a Shift
+   *  step still has an anchor. */
   hashes: readonly string[];
   /** The row a Shift step extends from. */
   anchor: string | null;
-  /** No row shown between the first and the last pick was left out when they were picked. */
+  /** No shown row between the first and the last pick is left out, as last checked by a pick
+   *  or a prune. A check over several with one the loaded log doesn't hold says false. */
   unbroken: boolean;
 }
 
@@ -878,9 +880,10 @@ export interface UiState {
   } | null;
   selectedFile: SelectedFile | null;
   selectedCommitHash: string | null;
-  /** History's picked rows; null while none is, when the list highlights
-   *  `selectedCommitHash`. Every writer of that field keeps this one in step in the
-   *  same set. Not a selection field: Back/Forward and a tab's place never record it. */
+  /** History's picked rows. Null, or without hashes, while none is: the list then
+   *  highlights `selectedCommitHash`. Every writer of that field keeps this one in
+   *  step in the same set. Not a selection field: Back/Forward and a tab's place
+   *  never record it. */
   commitPicks: CommitPicks | null;
   /** Why History's commit detail holds Edit dates: History offers no single
    *  commit to act on. Owned by HistoryPanel's publish effect (null while it

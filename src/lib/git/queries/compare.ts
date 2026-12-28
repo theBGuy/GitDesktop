@@ -119,7 +119,8 @@ export function useBranchFileDiff(
   });
 }
 
-// Commits are immutable, so what a set of them comes to never goes stale.
+// Never stale: for fixed ids only a change to the history itself, such as deepening
+// a shallow clone, can change the answer.
 export function commitRangeOptions(repo: string, commits: readonly string[]) {
   return {
     queryKey: ["repo", repo, "commit-range", ...commits] as const,

@@ -157,6 +157,11 @@ export const EDIT_DATES_OUT_OF_RANGE_HINT =
  *  Edit history, Squash and Cherry-pick to branch all say it. */
 export const OP_IN_PROGRESS_HINT = " (finish the operation in Changes first)";
 
+/** Menu-row reason while a picked commit is one the loaded pages don't hold —
+ *  Squash and Cherry-pick to branch both say it. */
+export const PICK_NOT_LOADED_HINT =
+  " (one of these commits isn't in the loaded list)";
+
 /** A parentless commit has nothing to soft-reset to, so undo deletes the branch
  *  ref instead — the one undo that doesn't just re-stage in place. Scoped to the
  *  branch, never the repository: an orphan branch's first commit takes this path
