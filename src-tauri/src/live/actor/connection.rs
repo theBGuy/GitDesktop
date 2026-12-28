@@ -128,7 +128,7 @@ impl<H: Host> Actor<H> {
                 Ask::Adjust { settings, .. } => settings.as_ref(),
                 _ => None,
             };
-            let tells = tells.map(|settings| (settings.access, settings.permission));
+            let tells = tells.cloned();
             let (cancel, cancelled) = oneshot::channel();
             self.call = Some(CallInFlight {
                 cancel: Some(cancel),
@@ -170,8 +170,13 @@ impl<H: Host> Actor<H> {
                 || applied.hold == (Hold::Unsure { permission: true });
             applied.hold = Hold::Unsure { permission };
         }
+        let mut connection = self.connection.iter();
+        let is_unsure = connection.any(Connection::is_unsure_of_permission);
         for has in self.told_too() {
             has.may_have(told);
+            if is_unsure {
+                has.may_have_another("permission");
+            }
         }
     }
 
@@ -383,6 +388,12 @@ impl<H: Host> Actor<H> {
                 self.may_differ(&input.settings);
                 if input.instructions.is_some() {
                     self.handed = None;
+                    let style = self.turn_record(&turn_id).map(|turn| turn.research_style);
+                    for has in self.told_too() {
+                        if style.is_some_and(|style| style != has.research_style) {
+                            has.may_have_another("researchStyle");
+                        }
+                    }
                 }
                 if self.is_current(&turn_id) {
                     return self.finish(End::failed(e));

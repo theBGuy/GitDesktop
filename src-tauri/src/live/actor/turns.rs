@@ -714,13 +714,20 @@ impl<H: Host> Actor<H> {
             .and_then(|turn| self.turn_record(&turn.id));
         let agent = running.map_or(self.session.record.agent, |turn| turn.agent);
         // A driver that resumes gives the agent no instructions, so it goes on by those it has.
+        let goes_by = self.goes_by(&conversation, agent);
         let opened_for = running.filter(|turn| !self.may_have_others(&conversation, turn));
-        (self.agent, self.handed) = (agent, opened_for.map(mode_of));
+        let handed = opened_for.map(|turn| mode_of(goes_by.unwrap_or(turn)));
+        let style = goes_by.map(|turn| turn.research_style);
+        (self.agent, self.handed) = (agent, handed);
         self.known_for = (self.agent, ready.settings.access);
         if let Some(turn) = &mut self.turn {
             turn.reuses = false;
             // Taken now: the CLI can begin a turn of its own before it is open.
-            self.cli_has = Some(turn.has.clone());
+            let mut has = turn.has.clone();
+            has.research_style = style.unwrap_or(has.research_style);
+            // Codex opens every conversation read-only (`thread_params` in its driver).
+            has.access_comes = agent == Agent::Codex && has.access == Access::Edit;
+            self.cli_has = Some(has);
         }
         self.events = Some(events);
         self.seen.clear();
@@ -754,6 +761,17 @@ impl<H: Host> Actor<H> {
             tells: None,
             future,
         });
+    }
+
+    /// The turn whose instructions a resumed conversation has: the last one of ours that it read.
+    /// A turn the CLI began by itself brought none, whatever its record says.
+    fn goes_by(&self, conversation: &Conversation, agent: Agent) -> Option<&Turn> {
+        conversation.native_id.as_ref()?;
+        let last = conversation.last_turn_id.as_ref()?;
+        let at = self.session.turns.iter().position(|t| t.id == *last)?;
+        let read = &self.session.turns[..=at];
+        let is_ours = |t: &&Turn| !t.hidden && t.trigger != Trigger::Agent && t.agent == agent;
+        read.iter().rfind(is_ours).or(read.last())
     }
 
     /// Whether a turn after the last one `conversation` read may have left it other instructions
@@ -1073,6 +1091,10 @@ impl<H: Host> Actor<H> {
         {
             self.brings(&turn.id, turn.has);
             self.told(&turn.id)?;
+        }
+        if let (Some(has), true) = (&mut self.cli_has, turn.sent && !turn.heard) {
+            // The agent had begun on it by then, so it has what came with it.
+            has.access_comes = false;
         }
 
         if matches!(outcome, Outcome::Failed | Outcome::Interrupted) {

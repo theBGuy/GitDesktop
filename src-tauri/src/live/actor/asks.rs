@@ -367,14 +367,26 @@ impl<H: Host> Actor<H> {
         if !turn.sent {
             return Some(((Access::Plan, Permission::AskAll), false));
         }
-        let told = self.call.as_ref().and_then(|call| call.tells);
-        let (runs, is_sure) = turn.has.sure_level(told);
+        let (runs, is_sure) = turn.has.sure_level(self.tells());
         let record = &self.session.record;
         let level = match self.turn_record(turn_id)?.trigger {
             Trigger::Agent => allowed_by_both(runs, (record.access, record.permission)),
             _ => runs,
         };
         Some((level, is_sure))
+    }
+
+    fn tells(&self) -> Option<&TurnSettings> {
+        self.call.as_ref()?.tells.as_ref()
+    }
+
+    /// Claude is being told another model, with which it can leave Auto (`changes` in its driver
+    /// asks for that again). Whether it has is known once the call is over.
+    fn may_lose_auto(&self) -> bool {
+        let has = self.turn.as_ref().map(|turn| &turn.has);
+        let tells = has.zip(self.tells());
+        self.agent == Agent::Claude
+            && tells.is_some_and(|(has, tells)| has.changes_model_at_auto(tells))
     }
 
     /// Says on a request for another agent what the user allows with it.
@@ -495,9 +507,20 @@ impl<H: Host> Actor<H> {
         let decides_itself = is_sure
             && access == Access::Edit
             && matches!(permission, Permission::Auto | Permission::Full);
+        let may_lose_auto = decides_itself && self.may_lose_auto();
+        // Codex's driver can name a turn that Codex began before our first message after the answer
+        // to that. So until ours is heard, the one that asks may be that one, which has less.
+        let access_comes = self.cli_has.as_ref().is_some_and(|has| has.access_comes);
         // Used up also where none is needed, or it would be left for a second one later.
         let yes = self.others.take_yes(&asking);
-        if yes.is_none() && !decides_itself && !self.others.is_allowed_always() {
+        let is_allowed = yes.is_some() || self.others.is_allowed_always();
+        if !is_allowed && may_lose_auto {
+            return refused(asks_text::MODEL_CHANGES);
+        }
+        if !is_allowed && decides_itself && access_comes {
+            return refused(asks_text::NOT_ALLOWED);
+        }
+        if !is_allowed && !decides_itself {
             return match !self.others.shown.is_empty() || !is_sure {
                 true => refused(asks_text::NOT_ALLOWED),
                 false => refused(&asks_text::never_asked(self.agent)),

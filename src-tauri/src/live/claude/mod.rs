@@ -592,6 +592,12 @@ impl Claude {
         self.live()?.configure(next, CONTROL_LIMIT).await
     }
 
+    /// An empty `doubt` names no other permission that the process may be at.
+    pub fn is_unsure_of_permission(&self) -> bool {
+        let mut doubts = self.live.iter().filter_map(|live| live.doubt.as_ref());
+        doubts.any(|levels| !levels.is_empty())
+    }
+
     pub async fn fork(&mut self, after_native_turn: Option<&str>) -> AppResult<Option<String>> {
         let live = self.live()?;
         // Nobody listens to the process that makes the copy.
@@ -898,7 +904,10 @@ impl Live {
     }
 
     fn may_be_at(&mut self, permission: Permission) {
-        self.doubt.get_or_insert_default().push(permission);
+        let levels = self.doubt.get_or_insert_default();
+        if !levels.contains(&permission) {
+            levels.push(permission);
+        }
     }
 
     /// After a refused permission, whose rules went out ahead of it. When this fails too,
@@ -945,6 +954,13 @@ impl Live {
             match &step {
                 Step::Model(model) => {
                     let answer = self.wire.control(step.request(), limit).await;
+                    let went = !matches!(answer, Err(Unanswered::Refused(_)));
+                    let had = (self.settings.access, self.settings.permission);
+                    if went && had == (Access::Edit, Permission::Auto) {
+                        // Claude can leave Auto with its model. Only a permission that it takes
+                        // after that says where it is, so whatever fails first leaves this doubt.
+                        self.may_be_at(Permission::AskAll);
+                    }
                     answer.map_err(|e| self.failed(e, "Claude Code didn't switch the model"))?;
                     self.settings.model.clone_from(model);
                 }
@@ -955,7 +971,8 @@ impl Live {
                 }
                 Step::Permission(permission, mode) => {
                     match self.set_mode(*permission, mode, limit).await {
-                        Ok(()) => {}
+                        // Without a doubt from before: a process in one gets no steps.
+                        Ok(()) => self.doubt = None,
                         Err(Unanswered::Refused(_)) => {
                             // In a mode nobody asked for, the rules may be all that still asks.
                             if self.doubt.is_none() && !self.has_left_its_level() {
@@ -984,6 +1001,10 @@ impl Live {
                 Step::AskAbout(rules) => {
                     let failed = "Claude Code didn't change what it asks about";
                     let answer = self.ask_about(rules.clone(), limit).await;
+                    if matches!(answer, Err(Unanswered::Refused(_))) {
+                        // The process stays in use after it, also with another model.
+                        self.doubt = None;
+                    }
                     answer.map_err(|e| Stuck::Rules(e.into_error(failed)))?;
                 }
             }

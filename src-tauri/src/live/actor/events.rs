@@ -609,6 +609,10 @@ impl<H: Host> Actor<H> {
         turn.heard &= !asked;
         // The driver gives the new conversation the instructions it holds, which are this turn's.
         self.handed = self.turn_record(&id).map(mode_of);
+        let style = self.turn_record(&id).map(|turn| turn.research_style);
+        if let (Some(has), Some(style)) = (&mut self.cli_has, style) {
+            has.research_style = style;
+        }
         self.note(&id, "fresh", reason)?;
         // The driver holds the prompt until it gets the conversation with it.
         if asked {

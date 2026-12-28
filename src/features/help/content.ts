@@ -5101,6 +5101,9 @@ for several, under **About** and the agent's name, and GitDesktop never moves a 
 a looser level by itself. The settings, rules and hooks from *Research, Plan and Edit*
 count here too.
 
+If you lower the permission, go into or out of **Auto**, or leave Edit, commands Codex
+left running in the background stop when your next turn starts.
+
 ## Answer the agent
 
 When the agent needs an answer, a card opens above the message box, and the session
@@ -5186,7 +5189,7 @@ report what its subagents do. Claude starts them only at Edit.
 installed for a second opinion. The other one reads files, changes nothing and answers in
 the same turn; it is stopped when that turn ends, and its provider sees what it reads.
 With Codex, rules you have set can still let a command run. You allow each start on a
-card, once or for the session, except at **Auto** and **Never asks**.
+card, once or for the session, except when the turn runs at **Auto** or **Never asks**.
 
 - A session can have two such questions open at once and four in a turn, with four at
   once in the whole app. Each has 15 minutes.

@@ -274,6 +274,16 @@ impl Connection {
         each_driver!(self, driver => driver.configure(next).await)
     }
 
+    /// Whether its process may run at another permission than the one it was last known to have.
+    pub fn is_unsure_of_permission(&self) -> bool {
+        match self {
+            Self::Claude(driver) => driver.is_unsure_of_permission(),
+            #[cfg(test)]
+            Self::Fake(driver) => driver.is_unsure_of_permission(),
+            _ => false,
+        }
+    }
+
     /// The new conversation's native id; `None` = this CLI can't fork.
     pub async fn fork(&mut self, after_native_turn: Option<&str>) -> AppResult<Option<String>> {
         each_driver!(self, driver => driver.fork(after_native_turn).await)

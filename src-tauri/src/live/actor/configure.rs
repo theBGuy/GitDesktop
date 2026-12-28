@@ -19,6 +19,23 @@ const NEXT_TURN: [&str; 7] = [
 pub(super) struct Marks([bool; NEXT_TURN.len()]);
 
 impl Marks {
+    fn place(field: &str) -> Option<usize> {
+        let at = NEXT_TURN.iter().position(|name| *name == field);
+        debug_assert!(at.is_some(), "{field} isn't in NEXT_TURN");
+        at
+    }
+
+    /// The named fields that are `true`.
+    pub(super) fn of<const N: usize>(fields: [(&str, bool); N]) -> Self {
+        let mut marks = Self::default();
+        for (field, is_marked) in fields {
+            if let Some(at) = Self::place(field) {
+                marks.0[at] = is_marked;
+            }
+        }
+        marks
+    }
+
     pub(super) fn names(self) -> Vec<String> {
         let marked = NEXT_TURN
             .iter()
@@ -28,8 +45,7 @@ impl Marks {
     }
 
     fn has(self, field: &str) -> bool {
-        let mut fields = NEXT_TURN.iter().zip(self.0);
-        fields.any(|(name, is_marked)| is_marked && *name == field)
+        Self::place(field).is_some_and(|at| self.0[at])
     }
 
     fn add(&mut self, more: Self) {
@@ -45,9 +61,12 @@ pub(super) struct Has {
     agent: Agent,
     model: String,
     effort: String,
-    access: Access,
+    pub(super) access: Access,
     permission: Permission,
-    research_style: Option<ResearchStyle>,
+    pub(super) research_style: Option<ResearchStyle>,
+    /// The conversation was opened with less than `access`, which comes with the first message. A
+    /// turn that the CLI began before that one goes on with less.
+    pub(super) access_comes: bool,
     /// The record's ids, as they were when its preparation began. `None` = that is still to come,
     /// and it gets what the record has by then.
     pub(super) mcp_servers: Option<Vec<String>>,
@@ -64,6 +83,7 @@ impl Has {
             access: record.access,
             permission: record.permission,
             research_style: record.research_style,
+            access_comes: false,
             mcp_servers: None,
             may_differ: Marks::default(),
         }
@@ -77,15 +97,27 @@ impl Has {
         turn.research_style = self.research_style;
     }
 
+    /// What may be something else, for whatever reason.
+    fn unsure(&self) -> Marks {
+        let mut marks = Marks::of([("access", self.access_comes)]);
+        marks.add(self.may_differ);
+        marks
+    }
+
+    /// Whether it is at Auto and is being told another model.
+    pub(super) fn changes_model_at_auto(&self, told: &TurnSettings) -> bool {
+        let is_at_auto = (self.access, self.permission) == (Access::Edit, Permission::Auto);
+        is_at_auto && self.model != told.model
+    }
+
     /// Access and permission, and whether both are sure. One counts as the least there is when it
     /// may be something else by now, or when the agent is just being `told` something else.
-    pub(super) fn sure_level(
-        &self,
-        told: Option<(Access, Permission)>,
-    ) -> ((Access, Permission), bool) {
-        let (access, permission) = told.unwrap_or((self.access, self.permission));
-        let has_access = access == self.access && !self.may_differ.has("access");
-        let has_permission = permission == self.permission && !self.may_differ.has("permission");
+    pub(super) fn sure_level(&self, told: Option<&TurnSettings>) -> ((Access, Permission), bool) {
+        let own = (self.access, self.permission);
+        let (access, permission) = told.map_or(own, |told| (told.access, told.permission));
+        let unsure = self.unsure();
+        let has_access = access == self.access && !unsure.has("access");
+        let has_permission = permission == self.permission && !unsure.has("permission");
         let level = (
             if has_access {
                 self.access
@@ -101,25 +133,27 @@ impl Has {
         (level, has_access && has_permission)
     }
 
-    /// The driver says that these are in force.
+    /// The driver says that these are in force. A style isn't among them.
     pub(super) fn takes(&mut self, told: &TurnSettings) {
         self.model.clone_from(&told.model);
         self.effort.clone_from(&told.effort);
         (self.access, self.permission) = (told.access, told.permission);
-        self.may_differ = Marks::default();
+        let style = self.may_differ.has("researchStyle");
+        self.may_differ = Marks::of([("researchStyle", style)]);
     }
 
     /// The driver was told these, and nobody knows what it has taken.
     pub(super) fn may_have(&mut self, told: &TurnSettings) {
-        self.may_differ.add(Marks([
-            false,
-            self.model != told.model,
-            self.effort != told.effort,
-            self.permission != told.permission,
-            false,
-            self.access != told.access,
-            false,
+        self.may_differ.add(Marks::of([
+            ("model", self.model != told.model),
+            ("effort", self.effort != told.effort),
+            ("permission", self.permission != told.permission),
+            ("access", self.access != told.access),
         ]));
+    }
+
+    pub(super) fn may_have_another(&mut self, field: &str) {
+        self.may_differ.add(Marks::of([(field, true)]));
     }
 
     /// Where it isn't surely what `record` says.
@@ -129,16 +163,19 @@ impl Has {
             let next = &record.mcp_servers;
             has.iter().any(|id| !next.contains(id)) || next.iter().any(|id| !has.contains(id))
         });
-        let mut marks = Marks([
-            self.agent != record.agent,
-            self.model != record.model,
-            self.effort != record.effort,
-            self.permission != record.permission,
-            self.research_style != record.research_style,
-            self.access != record.access,
-            servers,
+        let mut marks = Marks::of([
+            ("agent", self.agent != record.agent),
+            ("model", self.model != record.model),
+            ("effort", self.effort != record.effort),
+            ("permission", self.permission != record.permission),
+            (
+                "researchStyle",
+                self.research_style != record.research_style,
+            ),
+            ("access", self.access != record.access),
+            ("mcpServers", servers),
         ]);
-        marks.add(self.may_differ);
+        marks.add(self.unsure());
         marks
     }
 
@@ -152,7 +189,7 @@ impl Has {
             "access" => change.access.map(|access| access == self.access),
             _ => None,
         };
-        same.map(|same| same && !self.may_differ.0[at])
+        same.map(|same| same && !self.unsure().0[at])
     }
 
     fn surely_has(&self, change: &SessionPatch) -> bool {
@@ -327,10 +364,11 @@ impl<H: Host> Actor<H> {
     }
 
     /// What `differs_now`, without what is only new because its change is still on its way: the
-    /// answer decides that. A field that the record has something else for by now waits for none.
+    /// answer decides that. A field that the record has something else for by now waits for none,
+    /// and what is picked for another agent never goes to this driver.
     fn marks_now(&self) -> Marks {
         let mut marks = self.differs_now();
-        if self.changing.is_empty() {
+        if self.changing.is_empty() || self.agent != self.session.record.agent {
             return marks;
         }
         let record = Has::of(&self.session.record);

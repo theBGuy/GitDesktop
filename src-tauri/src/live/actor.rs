@@ -1042,9 +1042,8 @@ struct CallInFlight {
     /// Gives the call up and closes the connection.
     cancel: Option<oneshot::Sender<()>>,
     closing: bool,
-    /// The access and permission it tells the agent. Until it is over, nobody knows whether they
-    /// are in force already.
-    tells: Option<(Access, Permission)>,
+    /// What it tells the agent. Until it is over, nobody knows whether that is in force already.
+    tells: Option<TurnSettings>,
     future: Pending<Finished>,
 }
 
@@ -1413,9 +1412,9 @@ struct Actor<H> {
     /// What a turn has that the CLI begins by itself. There from when a connection begins to open
     /// until it is closed.
     cli_has: Option<Has>,
-    /// What the instructions were for that the open connection was opened for, or was last handed
-    /// with a start. `None` = no connection, or nobody knows which ones its agent has: a resumed
-    /// conversation is given none, and a refused start may have kept them from it.
+    /// What the instructions are for that the agent goes by: those it was last handed with a start,
+    /// and before the first one those of a new conversation or of what a resumed one has read
+    /// (`goes_by`). `None` = no connection, or nobody knows, as after a refused start with some.
     handed: Option<Mode>,
     /// The changes whose `Ask::Adjust` has no answer yet, in order.
     changing: Vec<Arc<SessionPatch>>,

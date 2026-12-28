@@ -83,8 +83,76 @@ impl Rig {
     }
 
     /// The agent has said something in the turn that runs.
-    async fn heard(&self) {
+    pub(super) async fn heard(&self) {
         self.emit(text(&new_id(), "hm", true)).await;
+    }
+
+    /// A session of `agent`'s, which has read nothing yet.
+    pub(super) async fn of(agent: Agent, shape: Shape) -> Self {
+        let mut rig = Self::new(shape).await;
+        let mut conversations = rig.logged().record.conversations;
+        let own = Conversation {
+            id: new_id(),
+            ..conversations[&Agent::Claude].clone()
+        };
+        rig.script = Script::register(&own.id);
+        conversations.insert(agent, own);
+        let patch = SessionPatch {
+            agent: Some(agent),
+            conversations: Some(conversations),
+            ..SessionPatch::default()
+        };
+        rig.write_as_another(SessionEvent::SessionPatched { patch })
+            .await;
+        rig
+    }
+
+    /// The agent reads a first message, and the connection is closed after its turn.
+    pub(super) async fn reads_one_and_closes(&self) {
+        self.started("one").await;
+        let (id, replaces) = ("c1".to_string(), false);
+        self.emit(DriverEvent::NativeId { id, replaces }).await;
+        self.heard().await;
+        self.finish(1).await;
+        self.close().await;
+    }
+
+    /// Sends the second message, and the CLI begins a turn of its own while the connection for it
+    /// still opens.
+    pub(super) async fn overtaken_while_it_opens(&self) {
+        self.script.hold("open");
+        self.send_and_forget("two");
+        self.script.called("open", 2).await;
+        self.emit(cli_turn(None)).await;
+        self.look().await;
+    }
+
+    /// The connection is open now.
+    pub(super) async fn opens_at_last(&self) {
+        let before = self.page.count("connectionChanged");
+        self.script.release("open");
+        let opened = |event: &SessionEvent| {
+            matches!(event, SessionEvent::ConnectionChanged { .. }).then_some(())
+        };
+        self.page.see("the connection", before + 1, opened).await;
+    }
+
+    /// The user stops the turn before its agent says anything.
+    pub(super) async fn stops_unread(&self, times: usize) {
+        self.handle.stop().await.unwrap();
+        self.emit(turn_done(Outcome::Stopped)).await;
+        self.page.ended(times).await;
+        self.page.phase(Phase::Idle).await;
+    }
+
+    /// Whether the `times`th message brings instructions, and what the last ones were for.
+    async fn brings(&self, times: usize) -> (bool, Option<(Access, Option<ResearchStyle>)>) {
+        let call = self.script.called("startTurn", times).await;
+        let Call::StartTurn { instructions, .. } = call else {
+            unreachable!()
+        };
+        let switched = self.host.world(|world| world.switched_to);
+        (instructions.is_some(), switched)
     }
 
     /// The level of the newest turn, as its record says it.
@@ -1007,6 +1075,27 @@ async fn a_late_answer_is_about_what_was_told_and_not_about_the_record() {
     }
 }
 
+/// What is picked for another agent never goes to this driver, so it waits for no answer.
+#[tokio::test]
+async fn a_level_picked_for_another_agent_is_marked_while_a_change_is_on_its_way() {
+    let agents = ["agent", "model", "effort"];
+    let and_level = [&agents[..], LEVEL].concat();
+    let rig = Rig::new(EDIT).await;
+    rig.started("one").await;
+    rig.script.hold("configure");
+    let change = rig.change(to("full"));
+    rig.configured(1).await;
+    let codex = json!({ "agent": "codex", "permission": "editFreely" });
+    rig.configure(codex).await.unwrap();
+    rig.marks(&agents).await;
+    rig.configure(to("full")).await.unwrap();
+    rig.marks(&and_level).await;
+    rig.script.set_applied(NEXT);
+    rig.script.release("configure");
+    change.await.unwrap();
+    rig.marks(&and_level).await;
+}
+
 /// Only the answer says that a change waits, and a change is mostly in force by then.
 #[tokio::test]
 async fn nothing_new_is_said_of_a_change_that_is_on_its_way() {
@@ -1459,6 +1548,174 @@ async fn a_research_style_reaches_the_agent_after_a_turn_of_its_own() {
     assert_eq!(rig.host.world(|world| world.switched_to), Some(brainstorm));
 }
 
+const RESEARCH: Shape = Shape {
+    mode: WorkspaceMode::None,
+    access: Access::Research,
+};
+
+/// The agent goes on by what it last read, whatever the connection was opened for.
+#[tokio::test]
+async fn a_turn_of_the_clis_own_before_a_message_hides_no_instructions() {
+    let style = |style: &str| json!({ "researchStyle": style });
+    for agent in [Agent::Claude, Agent::Codex] {
+        let rig = Rig::of(agent, RESEARCH).await;
+        rig.configure(style("deep")).await.unwrap();
+        rig.reads_one_and_closes().await;
+        rig.configure(style("brainstorm")).await.unwrap();
+        rig.overtaken_while_it_opens().await;
+        let turn = rig.look().await.turns.pop().unwrap();
+        let has = (turn.trigger, turn.research_style);
+        let deep = Some(ResearchStyle::Deep);
+        assert_eq!(has, (Trigger::Agent, deep), "{agent:?}");
+        rig.marks(&["researchStyle"]).await;
+        rig.opens_at_last().await;
+        rig.emit(turn_done(Outcome::Done)).await;
+        let brainstorm = (Access::Research, Some(ResearchStyle::Brainstorm));
+        assert_eq!(rig.brings(2).await, (true, Some(brainstorm)), "{agent:?}");
+        rig.marks(NONE).await;
+    }
+
+    // It is recorded with the access the connection was opened for, and no style tells more.
+    let rig = Rig::of(Agent::Claude, EDIT).await;
+    rig.configure(json!({ "access": "plan" })).await.unwrap();
+    rig.reads_one_and_closes().await;
+    rig.configure(json!({ "access": "edit" })).await.unwrap();
+    rig.overtaken_while_it_opens().await;
+    rig.opens_at_last().await;
+    rig.emit(turn_done(Outcome::Done)).await;
+    let edit = (Access::Edit, None);
+    assert_eq!(rig.brings(2).await, (true, Some(edit)));
+}
+
+impl Rig {
+    /// The process ends in the CLI's own turn, and the message goes to a new connection.
+    async fn closes_before_the_message(&self) {
+        self.opens_at_last().await;
+        self.script.release("open");
+        self.emit(exited("boom")).await;
+        self.script.called("open", 3).await;
+    }
+}
+
+/// Such a turn is recorded as the connection was opened, also when nobody told its agent of that.
+#[tokio::test]
+async fn a_turn_of_the_clis_own_hides_no_instructions_from_the_next_connection() {
+    let rig = Rig::of(Agent::Claude, EDIT).await;
+    rig.configure(json!({ "access": "plan" })).await.unwrap();
+    rig.reads_one_and_closes().await;
+    rig.configure(json!({ "access": "edit" })).await.unwrap();
+    rig.overtaken_while_it_opens().await;
+    rig.closes_before_the_message().await;
+    let edit = (Access::Edit, None);
+    assert_eq!(rig.brings(2).await, (true, Some(edit)));
+}
+
+/// Here the style on that record is the one the session had before.
+#[tokio::test]
+async fn a_turn_of_the_clis_own_hides_no_instructions_of_an_older_style() {
+    let rig = Rig::of(Agent::Claude, RESEARCH).await;
+    rig.configure(research("brainstorm")).await.unwrap();
+    rig.configure(json!({ "access": "plan" })).await.unwrap();
+    rig.reads_one_and_closes().await;
+    rig.configure(research("deep")).await.unwrap();
+    rig.overtaken_while_it_opens().await;
+    let own = rig.look().await.turns.pop().unwrap();
+    let brainstorm = (Access::Research, Some(ResearchStyle::Brainstorm));
+    assert_eq!((own.access, own.research_style), brainstorm);
+    let picked = json!({ "researchStyle": "brainstorm" });
+    rig.configure(picked).await.unwrap();
+    rig.closes_before_the_message().await;
+    assert_eq!(rig.brings(2).await, (true, Some(brainstorm)));
+}
+
+/// Work in the background wakes the CLI after our turn, and then the connection closes.
+#[tokio::test]
+async fn a_turn_of_the_clis_own_after_ours_repeats_no_instructions() {
+    let rig = Rig::of(Agent::Claude, RESEARCH).await;
+    rig.configure(research("deep")).await.unwrap();
+    rig.started("one").await;
+    let (id, replaces) = ("c1".to_string(), false);
+    rig.emit(DriverEvent::NativeId { id, replaces }).await;
+    rig.heard().await;
+    rig.finish(1).await;
+    rig.emit(cli_turn(None)).await;
+    rig.finish(2).await;
+    rig.close().await;
+    rig.started("two").await;
+    assert_eq!(rig.brings(2).await, (false, None));
+    assert_eq!(rig.opens(), 2);
+    rig.marks(NONE).await;
+}
+
+/// The new conversation has the instructions of the turn it began with, whoever read them.
+#[tokio::test]
+async fn a_conversation_that_starts_over_has_the_style_of_its_turn() {
+    let rig = Rig::of(Agent::Claude, RESEARCH).await;
+    rig.configure(research("deep")).await.unwrap();
+    rig.reads_one_and_closes().await;
+    rig.configure(research("brainstorm")).await.unwrap();
+    let reason = "gone".to_string();
+    let (id, replaces) = ("c2".to_string(), true);
+    let news = [
+        DriverEvent::Fresh { reason },
+        DriverEvent::NativeId { id, replaces },
+    ];
+    rig.script.during("open", news.into());
+    rig.started("two").await;
+    rig.stops_unread(2).await;
+    rig.marks(NONE).await;
+}
+
+#[tokio::test]
+async fn a_style_stays_marked_until_a_message_that_brings_it_is_read() {
+    let style = |style: &str| json!({ "researchStyle": style });
+    let rig = Rig::of(Agent::Claude, RESEARCH).await;
+    rig.configure(style("deep")).await.unwrap();
+    rig.reads_one_and_closes().await;
+    rig.configure(style("brainstorm")).await.unwrap();
+    rig.started("two").await;
+    rig.marks(NONE).await;
+    rig.stops_unread(2).await;
+    rig.marks(&["researchStyle"]).await;
+    rig.started("three").await;
+    let brainstorm = (Access::Research, Some(ResearchStyle::Brainstorm));
+    assert_eq!(rig.brings(3).await, (true, Some(brainstorm)));
+    rig.heard().await;
+    rig.finish(3).await;
+    rig.marks(NONE).await;
+}
+
+/// The driver can have kept what came with it, and no other change takes that back.
+#[tokio::test]
+async fn a_style_that_came_with_a_refused_message_is_marked_until_one_is_read() {
+    let style = |style: &str| json!({ "researchStyle": style });
+    let marked: &[&str] = &["researchStyle"];
+    let rig = Rig::new(RESEARCH).await;
+    rig.configure(style("deep")).await.unwrap();
+    rig.started("one").await;
+    let (id, replaces) = ("c1".to_string(), false);
+    rig.emit(DriverEvent::NativeId { id, replaces }).await;
+    rig.heard().await;
+    rig.finish(1).await;
+    rig.configure(style("brainstorm")).await.unwrap();
+    rig.script.fail("startTurn", "no answer");
+    rig.send_and_forget("two");
+    assert_eq!(rig.page.ended(2).await.0, Outcome::Failed);
+    rig.page.phase(Phase::Idle).await;
+    rig.script.mend("startTurn");
+    rig.marks(marked).await;
+    rig.configure(style("deep")).await.unwrap();
+    rig.marks(marked).await;
+    let told = rig.configure(json!({ "model": "m2" })).await.unwrap();
+    assert_eq!(told.now, ["model"]);
+    rig.marks(marked).await;
+    rig.started("three").await;
+    rig.marks(NONE).await;
+    rig.heard().await;
+    rig.finish(3).await;
+    rig.marks(NONE).await;
+}
+
 /// What the agent is told of its instructions with a message, when each of `picks` was made after
 /// a first turn at Plan.
 async fn instructed_after(picks: &[Value]) -> Option<String> {
@@ -1524,7 +1781,7 @@ enum Between {
 use Between::*;
 
 impl Rig {
-    async fn close(&self) {
+    pub(super) async fn close(&self) {
         self.host.fire(Timer::IdleClose).await;
         self.let_go().await;
     }
@@ -1801,6 +2058,13 @@ async fn a_model_and_an_effort_wait_as_a_level_does() {
         rig.started("sent after").await;
         rig.marks(NONE).await;
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "style isn't in NEXT_TURN")]
+fn a_mark_of_no_known_field_is_a_mistake() {
+    super::super::configure::Marks::of([("style", true)]);
 }
 
 /// Each field has a mark of its own, which only a turn that has it ends.
