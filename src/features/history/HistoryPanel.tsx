@@ -130,7 +130,12 @@ import {
   refuseIfSwitched,
 } from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
-import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
+import {
+  type CommitPicks,
+  type HistoryDatesHold,
+  picksWithout,
+  useUiStore,
+} from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { isAppError } from "@/lib/tauri/invoke";
 import { toastErrorWithNote } from "@/lib/toast";
@@ -536,6 +541,62 @@ function undoMidOpOf(
  *  also ignores the case of other letters (É, é) differs by build. */
 const foldCase = (q: string) => q.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
+/** `picks` with `hash` added, or dropped when it was there, in `commits`' order. A pick
+ *  the loaded pages don't hold is older than every loaded one, so it sorts last. */
+function togglePick(
+  picks: readonly string[],
+  hash: string,
+  commits: CommitSummary[],
+): string[] {
+  if (picks.includes(hash)) return picks.filter((h) => h !== hash);
+  const at = new Map(commits.map((c, i) => [c.hash, i]));
+  const order = (h: string) => at.get(h) ?? commits.length;
+  return [...picks, hash].sort((a, b) => order(a) - order(b));
+}
+
+/** Whether `rows`, the rows shown, leave none out between the first and the last of
+ *  `hashes` (in `commits`' order). A pick a filter hides leaves no shown row out; one
+ *  the loaded log doesn't hold has no known position. */
+function picksUnbroken(
+  hashes: readonly string[],
+  commits: CommitSummary[],
+  rows: CommitSummary[],
+): boolean {
+  if (hashes.length < 2) return true;
+  const at = new Map(commits.map((c, i) => [c.hash, i]));
+  if (hashes.some((h) => !at.has(h))) return false;
+  const first = at.get(hashes[0]) ?? -1;
+  const last = at.get(hashes[hashes.length - 1]) ?? -1;
+  const picked = new Set(hashes);
+  return rows.every((c) => {
+    const i = at.get(c.hash);
+    return i === undefined || i < first || i > last || picked.has(c.hash);
+  });
+}
+
+/** Drops the picks `gone` names. The ones left can have become neighbors, so
+ *  `unbroken` may turn true here, never false. */
+function prunePicks(
+  repoPath: string,
+  gone: (hash: string) => boolean,
+  commits: CommitSummary[],
+  rows: CommitSummary[],
+) {
+  useUiStore.getState().updateCommitPicks(repoPath, (picks) => {
+    const left = picksWithout(picks, gone);
+    if (left === null || left.unbroken) return left;
+    return picksUnbroken(left.hashes, commits, rows)
+      ? { ...left, unbroken: true }
+      : left;
+  });
+}
+
+/** No row picked, the anchor kept: a Shift step still ranges from it. */
+const keepAnchorOnly = (picks: CommitPicks): CommitPicks | null =>
+  picks.anchor === null
+    ? null
+    : { hashes: [], anchor: picks.anchor, unbroken: true };
+
 export function HistoryPanel({ repoPath }: { repoPath: string }) {
   const queryClient = useQueryClient();
   const log = useLog(repoPath);
@@ -547,7 +608,14 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   const opState = useOpState(repoPath);
   const undoCommit = useUndoCommit(repoPath);
   const selectedCommitHash = useUiStore((s) => s.selectedCommitHash);
-  const selectCommit = useUiStore((s) => s.selectCommit);
+  // The picked rows (several to cherry-pick or squash), beside the store's focused
+  // commit, which drives the diff panel.
+  const commitPicks = useUiStore((s) => s.commitPicks);
+  const selected = useMemo(() => new Set(commitPicks?.hashes), [commitPicks]);
+  // A hash, not a row index: the log can gain a top commit mid-interaction.
+  const anchorHash = commitPicks?.anchor ?? null;
+  const pickCommits = useUiStore((s) => s.pickCommits);
+  const updateCommitPicks = useUiStore((s) => s.updateCommitPicks);
   const clearSelectedCommit = useUiStore((s) => s.clearSelectedCommit);
   const commentsGate = useCommitCommentsGate(repoPath);
   const prefetchCommit = usePrefetchCommit(repoPath, commentsGate);
@@ -592,11 +660,6 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   // Both dialogs' descriptions are built at their call sites below.
   const shownBranchHash = useRetained(branchHash);
   const shownTagHash = useRetained(tagHash);
-  // Multi-/range-selection for "cherry-pick to branch". Kept separate from the
-  // ui store's focused commit (which drives the diff panel).
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  // A hash, not a row index: the log can gain a top commit mid-interaction.
-  const [anchorHash, setAnchorHash] = useState<string | null>(null);
   // Hashes to copy, oldest-first, and the chosen destination branch.
   const [pickOnto, setPickOnto] = useState<{
     hashes: string[];
@@ -704,8 +767,9 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     commit: CommitSummary;
   } | null>(null);
   // This panel survives repo switches (mounted unkeyed), so its per-visit
-  // dialogs, menu and selection reset on a new repository visit, before the
-  // visit's first paint; the keyed dialogs and the menu remount on `visitKey`.
+  // dialogs and menu reset on a new repository visit, before the visit's first
+  // paint (the store's landing drops the picks); the keyed dialogs and the menu
+  // remount on `visitKey`.
   const visitKey = useRepoVisitKey(repoPath);
   useRepoVisitReset(repoPath, () => {
     setEditHistoryOpen(null);
@@ -717,27 +781,8 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     setMergePick(null);
     setBranchHash(null);
     setTagHash(null);
-    setSelected(new Set());
-    setAnchorHash(null);
     setMenuTarget(null);
   });
-
-  // The picks yield to a commit set from outside (Blame, Back, Forward), or the diff
-  // would show one commit and the list highlight another. `followed` is the store's
-  // commit as the panel last knew it: a handler that picks around its own sets it.
-  const [followed, setFollowed] = useState(selectedCommitHash);
-  const openedHash = useUiStore((s) => s.pendingCommitReveal);
-  if (followed !== selectedCommitHash) setFollowed(selectedCommitHash);
-  if (
-    // An explicit open counts for the commit the store already held, too.
-    (followed !== selectedCommitHash || openedHash !== null) &&
-    selectedCommitHash !== null &&
-    !selected.has(selectedCommitHash) &&
-    (selected.size > 0 || anchorHash !== null)
-  ) {
-    setSelected(new Set());
-    setAnchorHash(null);
-  }
 
   const searchActive = searchMode && filterText.trim().length > 0;
   // The commit detail's Edit dates holds on what this panel offers: no single
@@ -956,23 +1001,6 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
   // keystroke). Computed before the early returns to satisfy the rules of hooks;
   // harmlessly empty while the log is still loading.
   const commits = useMemo(() => log.data?.pages.flat() ?? [], [log.data]);
-  // The selection and anchor keep no commit a new log answer stopped listing,
-  // whichever route rewrote it, pruned in the render that lands the answer.
-  // Only ids the previous answer listed go: a search hit outside the loaded
-  // pages stays. The prune is an updater, so a visit reset queued earlier in
-  // the same render keeps its cleared selection.
-  const [prunedFor, setPrunedFor] = useState(commits);
-  if (prunedFor !== commits) {
-    setPrunedFor(commits);
-    const listed = new Set(commits.map((c) => c.hash));
-    const dropped = new Set(
-      prunedFor.filter((c) => !listed.has(c.hash)).map((c) => c.hash),
-    );
-    if ([...selected].some((h) => dropped.has(h))) {
-      setSelected((s) => new Set([...s].filter((h) => !dropped.has(h))));
-    }
-    if (anchorHash !== null && dropped.has(anchorHash)) setAnchorHash(null);
-  }
   const searchCommits = useMemo(
     () => search.data?.pages.flat() ?? [],
     [search.data],
@@ -1007,6 +1035,35 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     offBranchNoticeRows.map((c) => c.hash),
   );
   const visibleCommits = searchActive ? searchRows : filteredCommits;
+  // The picks keep no commit a new log answer stopped listing, whichever route
+  // rewrote it. Only ids the previous answer of this visit listed go: a search hit
+  // outside the loaded pages stays. A layout effect, so no frame paints a stale
+  // pick; the ref outlives an <Activity> hide, and only a new mount drops them all.
+  const prunedFor = useRef<{
+    commits: CommitSummary[];
+    repoPath: string;
+    visit: number;
+  } | null>(null);
+  useLayoutEffect(() => {
+    const last = prunedFor.current;
+    prunedFor.current = { commits, repoPath, visit };
+    if (last === null) {
+      updateCommitPicks(repoPath, () => null);
+      return;
+    }
+    if (
+      last.commits === commits ||
+      last.repoPath !== repoPath ||
+      last.visit !== visit
+    )
+      return;
+    const listed = new Set(commits.map((c) => c.hash));
+    const dropped = new Set(
+      last.commits.filter((c) => !listed.has(c.hash)).map((c) => c.hash),
+    );
+    if (dropped.size > 0)
+      prunePicks(repoPath, (h) => dropped.has(h), commits, visibleCommits);
+  }, [commits, visibleCommits, repoPath, visit, updateCommitPicks]);
   // A commit Edit dates rewrote takes focus on its row: the dialog's close
   // lands it when the row is already rendered, else this does once the
   // refetched log shows it. Armed only by a change that closed the dialog,
@@ -1390,22 +1447,18 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     if (useUiStore.getState().repoPath === repoPath) {
       setCommitDraft(details.subject, details.body);
       setRepoTab("changes");
-      // A prune, never selectCommit(null): that bumps and strands a pending
-      // amend's landing.
+      // The picks keep no gone commit, nor an anchor a Shift range would extend
+      // from, also while the store holds another commit.
+      prunePicks(
+        repoPath,
+        (h) => h === lastCommit.hash,
+        commits,
+        visibleCommits,
+      );
+      // A prune, never a pick: that bumps and strands a pending amend's landing.
       if (useUiStore.getState().selectedCommitHash === lastCommit.hash) {
         clearSelectedCommit();
       }
-      // The panel's own multi-selection keeps no gone commit, nor an anchor a
-      // shift-range would extend from. The panel survives a repo switch, so
-      // after one its selection is the new repo's and stays untouched.
-      const undone = lastCommit.hash;
-      setSelected((s) => {
-        if (!s.has(undone)) return s;
-        const next = new Set(s);
-        next.delete(undone);
-        return next;
-      });
-      setAnchorHash((a) => (a === undone ? null : a));
     }
     toast.success(
       `Undid ${lastCommit.hash.slice(0, 7)}${landedIn(undoIn).away} — changes are staged again`,
@@ -1710,12 +1763,20 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     );
   }
 
+  const pickOne = (hash: string, anchor: string | null = hash) =>
+    pickCommits(hash, { hashes: [hash], anchor, unbroken: true });
+
   // Shift-extend the selection to a contiguous range of the rendered (possibly
   // filtered) list — shared by the mouse and keyboard paths. Indices are positions
-  // in `visibleCommits`.
-  function selectRange(from: number, to: number) {
-    const [a, b] = [from, to].sort((x, y) => x - y);
-    setSelected(new Set(visibleCommits.slice(a, b + 1).map((c) => c.hash)));
+  // in `visibleCommits`. The start row stays the anchor, so the next Shift step
+  // extends the range instead of collapsing it to one row.
+  function pickRange(from: number, to: number) {
+    const [a, b] = from < to ? [from, to] : [to, from];
+    pickCommits(visibleCommits[to].hash, {
+      hashes: visibleCommits.slice(a, b + 1).map((c) => c.hash),
+      anchor: visibleCommits[from].hash,
+      unbroken: true,
+    });
   }
 
   // Shift extends from the anchor, else from the row the highlight rule paints
@@ -1727,73 +1788,57 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
         c.hash ===
         (anchorHash ?? (selected.size === 0 ? selectedCommitHash : null)),
     );
-  // A range the fallback started keeps its row as the anchor, so the next Shift
-  // step extends the range instead of collapsing it to one row.
-  const pinFallbackAnchor = (from: number) => {
-    if (anchorHash === null) setAnchorHash(visibleCommits[from].hash);
-  };
 
+  // Every arm keeps the diff panel on the clicked commit, one toggled off included.
   function onRowClick(e: React.MouseEvent, index: number, hash: string) {
-    // Keep the diff panel on the clicked commit regardless of modifiers.
-    selectCommit(hash);
     // Search results aren't contiguous history — single-select only there.
     if (searchActive) {
-      setSelected(new Set([hash]));
-      setAnchorHash(null);
+      pickOne(hash, null);
       return;
     }
     const from = rangeFrom();
     if (e.shiftKey && from !== -1) {
-      selectRange(from, index);
-      pinFallbackAnchor(from);
+      pickRange(from, index);
     } else if (e.ctrlKey || e.metaKey) {
-      const next = new Set(selected);
-      if (next.has(hash)) {
-        next.delete(hash);
-      } else {
-        next.add(hash);
-      }
-      setSelected(next);
-      setAnchorHash(hash);
-      setFollowed(hash);
+      const hashes = togglePick(commitPicks?.hashes ?? [], hash, commits);
+      pickCommits(hash, {
+        hashes,
+        anchor: hash,
+        unbroken: picksUnbroken(hashes, commits, visibleCommits),
+      });
     } else {
-      setSelected(new Set([hash]));
-      setAnchorHash(hash);
+      pickOne(hash);
     }
   }
 
   function onHoverPrefetch(hash: string) {
-    hoverPrefetch(() => prefetchCommit(hash));
+    hoverPrefetch(() => {
+      // Asked when it fires: rows scroll under a resting pointer while Shift+Down
+      // is held, which reads nothing, and the pick can follow the pointer.
+      const { commitPicks: picks } = useUiStore.getState();
+      if (picks !== null && picks.hashes.length > 1) return;
+      void prefetchCommit(hash);
+    });
   }
 
   // Right-clicking a commit outside the selection collapses the selection
   // to it (standard desktop behavior) — the context menu then always
   // describes exactly what it acts on.
   function onRowContextMenu(hash: string) {
-    if (!selected.has(hash)) {
-      setSelected(new Set([hash]));
-      setAnchorHash(hash);
-      selectCommit(hash);
-    }
+    if (!selected.has(hash)) pickOne(hash);
   }
 
   // Arrow keys walk the history selection; Shift extends it from the anchor,
-  // else the highlighted row.
+  // else the highlighted row, but not over search results (see onRowClick).
   const onListKeyDown = listKeyboardNav({
     items: visibleCommits,
     activeIndex: visibleCommits.findIndex((c) => c.hash === selectedCommitHash),
     rowKey: (c) => c.hash,
     rowAttr: "data-hash",
     onActivate: (commit, to, shift) => {
-      selectCommit(commit.hash);
-      const from = rangeFrom();
-      if (shift && from !== -1) {
-        selectRange(from, to);
-        pinFallbackAnchor(from);
-      } else {
-        setSelected(new Set([commit.hash]));
-        setAnchorHash(commit.hash);
-      }
+      const from = shift && !searchActive ? rangeFrom() : -1;
+      if (from !== -1) pickRange(from, to);
+      else pickOne(commit.hash);
     },
   });
 
@@ -2403,11 +2448,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
                 size="xs"
                 className="text-foreground"
                 aria-label={`${OPEN_COMMIT_LABEL} ${c.hash.slice(0, offBranchPrefixLen)}`}
-                onClick={() => {
-                  openCommit(c.hash);
-                  setSelected(new Set());
-                  setAnchorHash(null);
-                }}
+                onClick={() => openCommit(c.hash)}
               >
                 {OPEN_COMMIT_LABEL}
               </Button>
@@ -2552,11 +2593,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           onOpenChange={(open) => {
             if (!open) setSquashCtx((c) => (c === squashCtx ? null : c));
           }}
-          onDone={() => {
-            if (useUiStore.getState().repoPath === repoPath) {
-              setSelected(new Set());
-            }
-          }}
+          onDone={() => updateCommitPicks(repoPath, keepAnchorOnly)}
         />
       )}
 
@@ -2573,11 +2610,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
               setEditHistoryOpen((t) => (t === editHistoryOpen ? null : t));
             }
           }}
-          onDone={() => {
-            if (useUiStore.getState().repoPath === repoPath) {
-              setSelected(new Set());
-            }
-          }}
+          onDone={() => updateCommitPicks(repoPath, keepAnchorOnly)}
         />
       )}
 
@@ -2600,19 +2633,12 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
           return row;
         }}
         onDatesChanged={(oldHash, newHash, closed) => {
-          // The old id is gone: the panel's own selection keeps no trace of it.
           if (useUiStore.getState().repoPath !== repoPath) return;
           landDatesRow.current = closed
             ? { repo: repoPath, hash: newHash }
             : null;
-          setSelected((s) => {
-            if (!s.has(oldHash)) return s;
-            const next = new Set(s);
-            next.delete(oldHash);
-            return next;
-          });
-          setAnchorHash((a) => (a === oldHash ? null : a));
-          setFollowed(useUiStore.getState().selectedCommitHash);
+          // The old id is gone: picks the landing didn't rename drop it.
+          prunePicks(repoPath, (h) => h === oldHash, commits, visibleCommits);
         }}
       />
 
@@ -2686,11 +2712,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
         branches={targetBranches}
         currentBranch={currentBranch}
         onClose={() => setPickOnto((p) => (p === pickOnto ? null : p))}
-        onDone={() => {
-          if (useUiStore.getState().repoPath === repoPath) {
-            setSelected(new Set());
-          }
-        }}
+        onDone={() => updateCommitPicks(repoPath, keepAnchorOnly)}
       />
 
       <MergeParentDialog

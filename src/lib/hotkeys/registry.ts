@@ -526,6 +526,12 @@ export const ACTIONS = [
     defaultBinding: null,
   },
   {
+    id: "list-diff-commits",
+    label: "Show the commits in this diff",
+    category: "Repository",
+    defaultBinding: null,
+  },
+  {
     id: "compare-on-forge",
     label: "Compare on GitHub/GitLab/Bitbucket",
     category: "Repository",

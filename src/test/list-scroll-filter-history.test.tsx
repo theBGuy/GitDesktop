@@ -298,7 +298,11 @@ const type = (value: string) => fireEvent.change(box(), { target: { value } });
 const press = (name: RegExp) =>
   fireEvent.click(screen.getByRole("button", { name }));
 const searchAll = () => press(/^Search all history/);
-const select = (hash: string) => act(() => st().selectCommit(hash));
+/** Sets the store's commit as a restored place does: no pick, and no reveal armed. */
+const select = (hash: string) =>
+  act(() =>
+    useUiStore.setState({ selectedCommitHash: hash, commitPicks: null }),
+  );
 function clickRow(hash: string) {
   const el = row(hash);
   if (!el) throw new Error(`${hash} is not drawn`);
@@ -469,13 +473,13 @@ describe("a commit set from outside the panel", () => {
     expect(highlighted(10)).toBe(false);
   });
 
-  it("keeps the picks that hold it", async () => {
+  it("takes the highlight alone when it is one of several picks", async () => {
     await scrolledTo(300);
     clickRow(hashOf(10));
     await addPick(hashOf(12));
     open(10);
     await rest();
-    expect([highlighted(10), highlighted(12)]).toEqual([true, true]);
+    expect([highlighted(10), highlighted(12)]).toEqual([true, false]);
   });
 
   it("isn't what a commit dropped from the picks is: the others stay", async () => {

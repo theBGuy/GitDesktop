@@ -614,10 +614,14 @@ describe("the commit view", () => {
     const live = useAvailableActions().has("view-commit-on-forge");
     return <output data-testid="palette">{String(live)}</output>;
   }
-  const view = (hash: string) =>
+  const view = (hash: string, interactive?: boolean) =>
     wrap(
       <>
-        <CommitDetailView repoPath={REPO} hash={hash} />
+        <CommitDetailView
+          repoPath={REPO}
+          hash={hash}
+          interactive={interactive}
+        />
         <Palette />
       </>,
     );
@@ -688,6 +692,17 @@ describe("the commit view", () => {
     ]);
     expect(commitRemotes).toHaveBeenCalledTimes(1);
     expect(toast.info).not.toHaveBeenCalled();
+  });
+
+  it("a view its host holds withdraws the palette entry until it is shown again", async () => {
+    const { rerender } = render(view(FIRST));
+    await listed();
+    rerender(view(FIRST, false));
+    await waitFor(() =>
+      expect(screen.getByTestId("palette")).toHaveTextContent("false"),
+    );
+    rerender(view(FIRST));
+    await listed();
   });
 
   it("the palette entry stays on the pressed commit through a switch", async () => {

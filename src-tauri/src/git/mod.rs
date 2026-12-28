@@ -3,6 +3,7 @@ pub mod autostash;
 pub mod blob_sizes;
 pub mod branches;
 pub mod commit;
+pub mod commit_range;
 pub mod compare;
 pub mod config;
 pub mod conflict;

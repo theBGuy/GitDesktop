@@ -1255,19 +1255,19 @@ a breakpoint that gives room back too early overflows above a minimum that fits.
   store contract on `UiState.interactionEpoch`): a late bump retires whatever
   newer action is pending, a repo open included. Automatic corrections and
   prunes write through setters that never bump (`clearSelectedFile`,
-  `advanceSelectedFile`, `clearSelectedCommit`, `defaultCompareBranch` and
-  `clearRemoteSelections`), and a navigator's `beforeSelect` never bumps
-  (`noteUserInteraction` is a no-op there; the navigator already counted the
-  gesture). A continuation that would bump after its await bumps at its
-  request instead, re-checks the epoch and live repo after the await, and
-  lands through a non-bumping write (`useAmendCommit` + `landAmend` is the
-  reference); the guarded post-await writes in the bullet above still bump
-  late, a tracked follow-up. The store's one sanctioned late bump: a held
-  cross-repo navigator's settle-time Settings re-check, up to the warm-up
-  budget after the request and only while Settings' leave guard is
-  registered (it asks about unsaved edits, or holds the move while a save is
-  writing). Review-enforced, not guarded: a regex over effect and
-  continuation bodies would fail open.
+  `advanceSelectedFile`, `clearSelectedCommit`, `landSelectedCommit`,
+  `updateCommitPicks`, `defaultCompareBranch` and `clearRemoteSelections`), and a
+  navigator's `beforeSelect` never bumps (`noteUserInteraction` is a no-op
+  there; the navigator already counted the gesture). A continuation that would
+  bump after its await bumps at its request instead, re-checks the epoch and
+  live repo after the await, and lands through a non-bumping write
+  (`useAmendCommit` + `landAmend` is the reference); the guarded post-await
+  writes in the bullet above still bump late, a tracked follow-up. The store's
+  one sanctioned late bump: a held cross-repo navigator's settle-time Settings
+  re-check, up to the warm-up budget after the request and only while Settings'
+  leave guard is registered (it asks about unsaved edits, or holds the move
+  while a save is writing). Review-enforced, not guarded: a regex over effect
+  and continuation bodies would fail open.
 - A follow-up that needs the DOM from a state flip (focus a just-revealed
   input, re-pin a grown scroll region) never rides a bare
   `requestAnimationFrame` from the event handler: when the state lives in

@@ -99,7 +99,6 @@ import { type CommitParent, headBranchPin } from "@/lib/git/api";
 import { sameDiffContent } from "@/lib/git/diff-content";
 import { splitUnifiedDiff } from "@/lib/git/diff-split";
 import {
-  commitInHistoryOptions,
   commitParentsOptions,
   opStateOptions,
   repoStatusOptions,
@@ -150,11 +149,13 @@ import {
   OP_IN_PROGRESS_HINT,
   revertCommitConfirm,
 } from "./commit-confirms";
+import { MetaLane, MetaSeparator } from "./commit-meta-row";
 import { EditDatesDialog, type EditDatesTarget } from "./EditDatesDialog";
 import { RESOLVE_CONFLICTS_HINT } from "./edit-dates-route";
 import { headAgrees } from "./editable-set";
 import { FileRowActions } from "./FileRowActions";
 import { MergeParentDialog, type MergePickTarget } from "./HistoryDialogs";
+import { useInHeadHistory, useRepoHead } from "./use-head-history";
 import { useAmendWithConfirm } from "./useAmendCommit";
 
 /** Where a revert or cherry-pick from the detail view goes once the commit's
@@ -168,18 +169,6 @@ type MergeRoute = "dialog" | "plain" | "stale";
 function datesDiffer(authored: string, committed: string): boolean {
   if (!parseableDate(authored) || !parseableDate(committed)) return false;
   return Math.abs(Date.parse(committed) - Date.parse(authored)) >= 60_000;
-}
-
-/** A meta-row item's leading separator, hung in the item's left padding. */
-function MetaSeparator({ className }: { className?: string }) {
-  return (
-    <span
-      aria-hidden="true"
-      className={cn("absolute left-0 w-5 text-center", className)}
-    >
-      •
-    </span>
-  );
 }
 
 /** Edit dates' reason off HEAD where History's route isn't live for this
@@ -243,13 +232,17 @@ function commentJumpShows(owed: CommentJump, now: JumpView): boolean {
 /** Unmerged entries with no operation stopped: Edit dates refuses. */
 const selectUnresolved = (s: RepoStatus) => s.entries.some(isConflictedEntry);
 
-/** Module-level so the selector's identity is stable; structural sharing keeps
- *  an equal result stable too, so working-tree edits in the polled status don't
- *  re-render the view. */
-const selectHead = (s: RepoStatus) => ({
-  oid: s.branch?.oid ?? null,
-  name: s.branch?.name ?? null,
-});
+/** The view's loading state, which a host draws too while it reads a commit
+ *  ahead of this view. */
+export function CommitDetailSkeleton() {
+  return (
+    <div className="space-y-3 p-4">
+      <Skeleton className="h-5 w-2/3" />
+      <Skeleton className="h-4 w-1/3" />
+      <Skeleton className="h-32 w-full" />
+    </div>
+  );
+}
 
 export function CommitDetailView({
   repoPath,
@@ -257,6 +250,8 @@ export function CommitDetailView({
   filterSurface = "history",
   landsOnMount = false,
   headIsCurrent = true,
+  interactive = true,
+  round = 0,
 }: {
   repoPath: string;
   hash: string;
@@ -268,9 +263,16 @@ export function CommitDetailView({
    *  which leaves out the file menus' working-tree items even for a commit the
    *  checked-out history holds. */
   headIsCurrent?: boolean;
+  /** False while a host holds this view inert under a newer selection: `inert`
+   *  doesn't reach the command palette, so its action is withdrawn here. */
+  interactive?: boolean;
+  /** Changed by a host that hid this view when it brings it back with nothing of
+   *  its own to go on from (another commit, or one whose reads failed): what the
+   *  view showed before then never stands in for what loads after. */
+  round?: number;
 }) {
-  const details = useCommitDetails(repoPath, hash);
-  const files = useCommitFiles(repoPath, hash);
+  const details = useCommitDetails(repoPath, hash, round);
+  const files = useCommitFiles(repoPath, hash, round);
   // Batch-resolve commit-author avatars (GitHub-only; deduped by react-query).
   useCommitAuthorAvatarIndex(repoPath);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -427,24 +429,17 @@ export function CommitDetailView({
   // Same actions as the history list's right-click menu (minus the
   // dialog-driven ones), surfaced behind a visible ⋯ for discoverability.
   const log = useLog(repoPath);
-  // HEAD's oid (the Amend gate) and branch name (the cherry-pick prompt) alone,
-  // on the shared status entry other observers poll.
-  const head = useQuery({
-    ...repoStatusOptions(repoPath),
-    select: selectHead,
-  }).data;
+  // Its oid gates Amend; its branch name is in the cherry-pick prompt.
+  const head = useRepoHead(repoPath);
   // The commit the file rows belong to; undefined while they are the previous one's.
   const rowsOf =
     files.data !== undefined && !files.isPlaceholderData ? hash : undefined;
-  // Whether the commit is in HEAD's history, which is what makes today's file at
-  // a listed path this branch's file. Read once its own files are listed, so the
-  // answer is usually there by the first right-click, and a commit passed over
-  // before then costs nothing.
-  const headOid = head?.oid ?? null;
-  const inHistory = useQuery({
-    ...commitInHistoryOptions(repoPath, hash, headOid ?? ""),
-    enabled: headIsCurrent && headOid !== null && rowsOf !== undefined,
-  });
+  const inHistory = useInHeadHistory(
+    repoPath,
+    hash,
+    head?.oid ?? null,
+    headIsCurrent && rowsOf !== undefined,
+  );
   const queryClient = useQueryClient();
   const { requestAmend, forcePushDialog } = useAmendWithConfirm(repoPath);
   // HEAD's dates change here; any other commit routes through History's
@@ -459,7 +454,7 @@ export function CommitDetailView({
   useHotkeyAction(
     "view-commit-on-forge",
     () => void openCommitPage(queryClient, repoPath, hash, viewOnHost),
-    viewOnHost.present,
+    viewOnHost.present && interactive,
   );
   const datesRouteLive = useAvailableActions().has("edit-commit-dates");
   const storeSelectedHash = useUiStore((s) => s.selectedCommitHash);
@@ -707,13 +702,7 @@ export function CommitDetailView({
   // Both reads are local ("always" networkMode), so they never park offline;
   // that arm keeps the loading state rather than claim a network wait.
   if (pane === "skeleton" || pane === "offline") {
-    return shell(
-      <div className="space-y-3 p-4">
-        <Skeleton className="h-5 w-2/3" />
-        <Skeleton className="h-4 w-1/3" />
-        <Skeleton className="h-32 w-full" />
-      </div>,
-    );
+    return shell(<CommitDetailSkeleton />);
   }
   if (pane === "error" || !contentArm) {
     const reason = details.isError
@@ -924,190 +913,184 @@ export function CommitDetailView({
               {commit.body}
             </p>
           )}
-          {/* The row wraps by item. Each separator hangs in its item's leading
-            slot and the lane is pulled left by that slot inside a clip box, so a
-            line-starting item's separator never paints and none ends a line.
-            The clip box's 4px pad keeps focus rings inside it. */}
-          <div className="-m-1 overflow-hidden p-1">
-            <div className="-ml-5 flex flex-wrap items-center gap-y-1 text-xs text-muted-foreground">
+          <MetaLane>
+            <span
+              className={cn(
+                "relative flex min-w-0 items-center gap-2 pl-5",
+                PLACEHOLDER_FADE,
+                staleDim,
+              )}
+            >
+              <MetaSeparator />
+              <CommitAuthorAvatar
+                name={commit.author}
+                email={commit.authorEmail}
+              />
               <span
-                className={cn(
-                  "relative flex min-w-0 items-center gap-2 pl-5",
-                  PLACEHOLDER_FADE,
-                  staleDim,
-                )}
+                className="min-w-0 truncate"
+                onMouseEnter={clipTitleFromText}
               >
-                <MetaSeparator />
-                <CommitAuthorAvatar
-                  name={commit.author}
-                  email={commit.authorEmail}
-                />
-                <span
-                  className="min-w-0 truncate"
-                  onMouseEnter={clipTitleFromText}
-                >
-                  {commit.author}
-                </span>
+                {commit.author}
               </span>
-              {parseableDate(commit.date) &&
-                (datesDiffer(commit.date, commit.committerDate) ? (
-                  <div
-                    className={cn(
-                      "relative min-w-0 pl-5",
-                      PLACEHOLDER_FADE,
-                      staleDim,
-                    )}
-                  >
-                    <MetaSeparator />
-                    <div className="overflow-hidden">
-                      <div className="-ml-5 flex flex-wrap gap-y-1">
-                        <span className="relative whitespace-nowrap pl-5">
-                          <MetaSeparator />
-                          authored <RelativeTime date={commit.date} />
-                        </span>
-                        <span className="relative whitespace-nowrap pl-5">
-                          <MetaSeparator />
-                          committed <RelativeTime date={commit.committerDate} />
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <span
-                    className={cn(
-                      "relative shrink-0 whitespace-nowrap pl-5",
-                      PLACEHOLDER_FADE,
-                      staleDim,
-                    )}
-                  >
-                    <MetaSeparator />
-                    <RelativeTime date={commit.date} />
-                  </span>
-                ))}
-              <span className="relative shrink-0 pl-5">
-                <MetaSeparator className={cn(PLACEHOLDER_FADE, staleDim)} />
-                <button
-                  type="button"
-                  className="inline-flex items-center gap-1 font-mono hover:text-foreground"
-                  onClick={copyHash}
-                  title="Copy full hash"
-                >
-                  {hash.slice(0, 7)}
-                  <CopyIcon className="size-3" />
-                </button>
-              </span>
-              <div className="ml-auto flex shrink-0 items-center gap-2 pl-2">
-                <DiffStat
-                  added={totalAdded}
-                  deleted={totalDeleted}
+            </span>
+            {parseableDate(commit.date) &&
+              (datesDiffer(commit.date, commit.committerDate) ? (
+                <div
                   className={cn(
-                    "flex items-center gap-2",
+                    "relative min-w-0 pl-5",
                     PLACEHOLDER_FADE,
                     staleDim,
                   )}
-                />
-                <DropdownMenu onOpenChange={setActionsOpen}>
-                  <DropdownMenuTrigger
-                    ref={actionsTriggerRef}
-                    onKeyDown={ignoreHeldEnter}
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label="Commit actions"
-                      />
-                    }
-                  >
-                    <DotsThreeVerticalIcon />
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent className="min-w-56" align="end">
-                    <DropdownMenuItem
-                      className={MENU_HELD_ROW_CLASS}
-                      disabled={!isHead}
-                      onClick={() => requestAmend(hash)}
-                    >
-                      Amend commit…
-                      {(() => {
-                        // Only HEAD can be amended; until the log and status agree
-                        // on it, the row waits rather than claiming out of reach.
-                        // A log that failed with nothing loaded (and isn't retrying)
-                        // isn't refreshing.
-                        if (isHead) return null;
-                        if (log.data === undefined && refreshFailed(log))
-                          return AMEND_HOLD_HINT["log-unread"];
-                        if (
-                          logTop === undefined ||
-                          isLatest ||
-                          hash === head?.oid
-                        )
-                          return AMEND_HOLD_HINT.refreshing;
-                        return AMEND_HOLD_HINT["not-latest"];
-                      })()}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      className={MENU_HELD_ROW_CLASS}
-                      disabled={
-                        datesHeld ||
-                        selectionHold !== null ||
-                        (!isHead && !datesViaHistory)
-                      }
-                      onClick={openEditDates}
-                    >
-                      Edit dates…
-                      {(() => {
-                        // The operation first, as History orders it; then
-                        // History's selection, then Amend's own log and HEAD
-                        // holds, then the route's.
-                        switch (true) {
-                          case opInProgress:
-                            return OP_IN_PROGRESS_HINT;
-                          case unresolved:
-                            return RESOLVE_CONFLICTS_HINT;
-                          case selectionHold !== null:
-                            return HISTORY_DATES_HOLD_HINT[selectionHold];
-                          case isHead || datesViaHistory:
-                            return null;
-                          case log.data === undefined && refreshFailed(log):
-                            return AMEND_HOLD_HINT["log-unread"];
-                          case logTop === undefined ||
-                            isLatest ||
-                            hash === head?.oid:
-                            return AMEND_HOLD_HINT.refreshing;
-                          case storeSelectedHash === hash &&
-                            inHistoryTab &&
-                            !datesRouteLive:
-                            return EDIT_DATES_HISTORY_ROW_HINT;
-                          default:
-                            return EDIT_DATES_ELSEWHERE_HINT;
-                        }
-                      })()}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={doCheckoutCommit}>
-                      Checkout commit
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={doRevertCommit}>
-                      Revert changes in commit
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={doCherryPick}>
-                      Cherry-pick commit
-                    </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      onClick={() => copyText(hash, "SHA copied")}
-                    >
-                      Copy SHA
-                    </DropdownMenuItem>
-                    <ViewCommitItem
-                      item={DropdownMenuItem}
-                      repoPath={repoPath}
-                      sha={hash}
-                      viewOnHost={viewOnHost}
+                >
+                  <MetaSeparator />
+                  <div className="overflow-hidden">
+                    <div className="-ml-5 flex flex-wrap gap-y-1">
+                      <span className="relative whitespace-nowrap pl-5">
+                        <MetaSeparator />
+                        authored <RelativeTime date={commit.date} />
+                      </span>
+                      <span className="relative whitespace-nowrap pl-5">
+                        <MetaSeparator />
+                        committed <RelativeTime date={commit.committerDate} />
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <span
+                  className={cn(
+                    "relative shrink-0 whitespace-nowrap pl-5",
+                    PLACEHOLDER_FADE,
+                    staleDim,
+                  )}
+                >
+                  <MetaSeparator />
+                  <RelativeTime date={commit.date} />
+                </span>
+              ))}
+            <span className="relative shrink-0 pl-5">
+              <MetaSeparator className={cn(PLACEHOLDER_FADE, staleDim)} />
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 font-mono hover:text-foreground"
+                onClick={copyHash}
+                title="Copy full hash"
+              >
+                {hash.slice(0, 7)}
+                <CopyIcon className="size-3" />
+              </button>
+            </span>
+            <div className="ml-auto flex shrink-0 items-center gap-2 pl-2">
+              <DiffStat
+                added={totalAdded}
+                deleted={totalDeleted}
+                className={cn(
+                  "flex items-center gap-2",
+                  PLACEHOLDER_FADE,
+                  staleDim,
+                )}
+              />
+              <DropdownMenu onOpenChange={setActionsOpen}>
+                <DropdownMenuTrigger
+                  ref={actionsTriggerRef}
+                  onKeyDown={ignoreHeldEnter}
+                  render={
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label="Commit actions"
                     />
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              </div>
+                  }
+                >
+                  <DotsThreeVerticalIcon />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent className="min-w-56" align="end">
+                  <DropdownMenuItem
+                    className={MENU_HELD_ROW_CLASS}
+                    disabled={!isHead}
+                    onClick={() => requestAmend(hash)}
+                  >
+                    Amend commit…
+                    {(() => {
+                      // Only HEAD can be amended; until the log and status agree
+                      // on it, the row waits rather than claiming out of reach.
+                      // A log that failed with nothing loaded (and isn't retrying)
+                      // isn't refreshing.
+                      if (isHead) return null;
+                      if (log.data === undefined && refreshFailed(log))
+                        return AMEND_HOLD_HINT["log-unread"];
+                      if (
+                        logTop === undefined ||
+                        isLatest ||
+                        hash === head?.oid
+                      )
+                        return AMEND_HOLD_HINT.refreshing;
+                      return AMEND_HOLD_HINT["not-latest"];
+                    })()}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    className={MENU_HELD_ROW_CLASS}
+                    disabled={
+                      datesHeld ||
+                      selectionHold !== null ||
+                      (!isHead && !datesViaHistory)
+                    }
+                    onClick={openEditDates}
+                  >
+                    Edit dates…
+                    {(() => {
+                      // The operation first, as History orders it; then
+                      // History's selection, then Amend's own log and HEAD
+                      // holds, then the route's.
+                      switch (true) {
+                        case opInProgress:
+                          return OP_IN_PROGRESS_HINT;
+                        case unresolved:
+                          return RESOLVE_CONFLICTS_HINT;
+                        case selectionHold !== null:
+                          return HISTORY_DATES_HOLD_HINT[selectionHold];
+                        case isHead || datesViaHistory:
+                          return null;
+                        case log.data === undefined && refreshFailed(log):
+                          return AMEND_HOLD_HINT["log-unread"];
+                        case logTop === undefined ||
+                          isLatest ||
+                          hash === head?.oid:
+                          return AMEND_HOLD_HINT.refreshing;
+                        case storeSelectedHash === hash &&
+                          inHistoryTab &&
+                          !datesRouteLive:
+                          return EDIT_DATES_HISTORY_ROW_HINT;
+                        default:
+                          return EDIT_DATES_ELSEWHERE_HINT;
+                      }
+                    })()}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={doCheckoutCommit}>
+                    Checkout commit
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={doRevertCommit}>
+                    Revert changes in commit
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={doCherryPick}>
+                    Cherry-pick commit
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    onClick={() => copyText(hash, "SHA copied")}
+                  >
+                    Copy SHA
+                  </DropdownMenuItem>
+                  <ViewCommitItem
+                    item={DropdownMenuItem}
+                    repoPath={repoPath}
+                    sha={hash}
+                    viewOnHost={viewOnHost}
+                  />
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
-          </div>
+          </MetaLane>
           {/* Inert as well as faded while the details are a placeholder: these
             are CLICKABLE links mined from the previous commit's message, kept
             only to hold their space. `empty:hidden` drops the wrapper when no
@@ -1154,7 +1137,7 @@ export function CommitDetailView({
                 <FileRowActions
                   repoPath={repoPath}
                   blameRev={rowsOf}
-                  workingTree={headIsCurrent && inHistory.data === true}
+                  workingTree={headIsCurrent && inHistory}
                   rowsOf={rowsOf}
                   onKeyDown={onFilesKeyDown}
                 >
@@ -1207,7 +1190,10 @@ export function CommitDetailView({
               <FileSlots slots={diffSlots} target={diffTarget}>
                 {(view) =>
                   view.kind === "file" ? (
+                    // A new round's slot starts empty: re-targeted in place, its
+                    // read would serve the diff from before the view was hidden.
                     <CommitFileDiffSlot
+                      key={round}
                       repoPath={repoPath}
                       hash={hash}
                       renderedHash={renderedHash}

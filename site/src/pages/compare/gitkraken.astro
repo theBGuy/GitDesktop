@@ -260,8 +260,8 @@ const groups: Group[] = [
         label: "Read several commits as one diff",
         them: { state: "yes", note: "a run of consecutive commits" },
         gd: {
-          state: "no",
-          note: "one commit at a time; the Compare tab shows a whole branch against another",
+          state: "yes",
+          note: "a run of commits in History; points out any that a merge brings in",
         },
       },
       {
@@ -504,9 +504,8 @@ const faqs = [
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
           <span class="mt-px select-none text-add" aria-hidden="true">+</span>
           <span>
-            <span class="text-ink">Small daily conveniences.</span> In GitKraken you
-            can search the code in a diff and read several commits as one diff.
-            GitDesktop does neither today.
+            <span class="text-ink">Searching the code in a diff.</span>
+            GitKraken can do it. GitDesktop doesn't today.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
