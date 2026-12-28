@@ -372,7 +372,9 @@ function checkPinCallSites(text) {
     reviewStart.count !== 1 ||
     reviewStart.text !== collapse(REVIEW_START)
   )
-    problems.push("agent_review must spawn stream_agent once, in &repo_path");
+    problems.push(
+      "agent_review must spawn stream_agent once, in start, which is repo_path when the run has no folder of its own",
+    );
   // stream_agent's 12th parameter is the child's environment.
   if (reviewSpawn.length === 1 && reviewSpawn[0]?.[11] !== "&extra_env")
     problems.push(
@@ -1909,27 +1911,27 @@ test("P11: the resolver's dir is each run's --dir and spawn cwd", () => {
     [
       "stdin_text,\n        start,\n        timeout,",
       "stdin_text,\n        &other_path,\n        timeout,",
-      "agent_review must spawn stream_agent once, in &repo_path",
+      "agent_review must spawn stream_agent once, in start, which is repo_path when the run has no folder of its own",
     ],
     [
       "stdin_text,\n        start,\n        timeout,",
       "stdin_text,\n        &repo_path,\n        timeout,",
-      "agent_review must spawn stream_agent once, in &repo_path",
+      "agent_review must spawn stream_agent once, in start, which is repo_path when the run has no folder of its own",
     ],
     [
       "Some(away) => away.as_text()?,\n        None => repo_path.as_str(),\n    };",
       "Some(_) => repo_path.as_str(),\n        None => repo_path.as_str(),\n    };",
-      "agent_review must spawn stream_agent once, in &repo_path",
+      "agent_review must spawn stream_agent once, in start, which is repo_path when the run has no folder of its own",
     ],
     [
       "Some(away) => away.as_text()?,\n        None => repo_path.as_str(),\n    };",
       "Some(away) => away.as_text()?,\n        None => other_path.as_str(),\n    };",
-      "agent_review must spawn stream_agent once, in &repo_path",
+      "agent_review must spawn stream_agent once, in start, which is repo_path when the run has no folder of its own",
     ],
     [
       "None => repo_path.as_str(),\n    };",
       "None => repo_path.as_str(),\n    };\n    let start = other_path.as_str();",
-      "agent_review must spawn stream_agent once, in &repo_path",
+      "agent_review must spawn stream_agent once, in start, which is repo_path when the run has no folder of its own",
     ],
     [
       "stdin_text,\n        started_in.unwrap_or(&worktree_path),\n        SESSION_TIMEOUT,",

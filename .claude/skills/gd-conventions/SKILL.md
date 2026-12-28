@@ -2901,12 +2901,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   with no head stops with `REVIEW_HEAD_UNKNOWN` before anything is spawned
   (`streamAi` stops an HTTP review's tool loop the same way, and `startReview`
   stops an agentic or repository-reading run before its diff read).
-- **Where a one-shot Codex run starts** — a review or a generated text with
-  Codex goes through `agent_review`, which asks `codex_settings_in_the_way`
-  (`src-tauri/src/agent/outside.rs`) first, since a project's own Codex settings
-  don't count in one. Where some are in the way, a review reads a worktree without
-  `.codex` (`git_review_worktree` with `withoutCodex`) and any other text starts in
-  an empty folder of ours. Agent sessions keep the project's settings.
+- **Where a one-shot Codex run starts** — a project's own Codex settings don't
+  count in a review or a generated text with Codex. For a review the page asks
+  `git_review_worktree` with `withoutCodex`: the checkout is read in place only
+  when it is at the commit and `codex_settings_in_the_way`
+  (`src-tauri/src/agent/outside.rs`) finds none there; otherwise the review
+  gets a worktree without `.codex`. `agent_review` asks the same question of
+  the folder it is given: a review that still has settings there ends with a
+  message, and any other text then starts in an empty folder of ours.
+  `CODEX_ROOT_AT_GIT` holds Codex to the rule that question follows. Agent
+  sessions keep the project's settings.
 - **One review, one commit** — a review reads its head before its diff
   and takes its diff, fork point, workspace and saved record from that
   commit: `startReview` reads it with `readReviewAt` and pins the view's

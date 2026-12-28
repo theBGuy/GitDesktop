@@ -5747,6 +5747,8 @@ fn codex_review_args(
     }
     args.push("-c".into());
     args.push(CODEX_HOOKS_OFF.into());
+    args.push("-c".into());
+    args.push(CODEX_ROOT_AT_GIT.into());
     if let Some(setting) = sandbox {
         args.push("-c".into());
         args.push(setting.into());
@@ -6591,7 +6593,7 @@ async fn stream_agent(
     )
     .await;
     // A permit stored before this check ends the run before anything is spawned, for every
-    // caller; one stored later is the select's cancel arm's.
+    // caller; one stored later is the second check's or the select's cancel arm's.
     if turn_cancel_fired(&cancel) {
         return Ok(None);
     }
@@ -6640,6 +6642,11 @@ async fn stream_agent(
     // session is the user's own work in the project and keeps the project's settings.
     if kind == AgentKind::Codex && kill_tree_on_exit {
         refuse_codex_settings(cwd)?;
+    }
+    // Asked again, since the looks at the disk above can take long enough on a slow drive for a
+    // Stop, which would otherwise still start the program.
+    if turn_cancel_fired(&cancel) {
+        return Ok(None);
     }
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
@@ -7339,6 +7346,10 @@ const CODEX_OFFLINE: &str = "sandbox_workspace_write.network_access=false";
 /// Codex runs a repository's own hooks outside its sandbox once the user has reviewed them. They
 /// have no part in reading. The user's own hooks go off with them.
 const CODEX_HOOKS_OFF: &str = "features.hooks=false";
+/// Codex then finds a project's root as `codex_settings_in_the_way` does, whatever markers the
+/// user has set, so nothing above the repository counts. Only a managed configuration wins over
+/// it. Single quotes, since Codex refuses to start on a value whose quotes got lost.
+const CODEX_ROOT_AT_GIT: &str = "project_root_markers=['.git']";
 
 /// Runs one turn of a write-capable agent session: the CLI implements
 /// `user_prompt` full-auto inside `worktree_path` (a throwaway worktree — the
@@ -22525,12 +22536,14 @@ mod session_core_tests {
             "-c",
             "features.hooks=false",
             "-c",
+            "project_root_markers=['.git']",
+            "-c",
             "model_reasoning_effort=\"high\"",
             "-",
         ]);
         assert_eq!(review, wanted);
         let mut with_it = wanted.clone();
-        with_it.splice(12..12, args(&["-c", "windows.sandbox=\"unelevated\""]));
+        with_it.splice(14..14, args(&["-c", "windows.sandbox=\"unelevated\""]));
         let review = codex_review_args("m", "REPO", "high", Some(CODEX_UNELEVATED), false);
         assert_eq!(review, with_it);
         // Outside every repository Codex starts only with this one more argument.
@@ -22539,6 +22552,17 @@ mod session_core_tests {
         let review = codex_review_args("m", "REPO", "high", Some(CODEX_UNELEVATED), true);
         assert_eq!(review, outside);
         assert_eq!(review[9..11], args(&["--json", "--skip-git-repo-check"]));
+    }
+
+    /// A session is the user's own work in the project and keeps the markers the user has set.
+    #[test]
+    fn no_codex_session_is_held_to_gits_root() {
+        for bits in 0..16 {
+            let [resume, container, read_only, web] = [1, 2, 4, 8].map(|bit| bits & bit != 0);
+            let run = codex_session_args("m", resume, container, Some("t"), "low", read_only, web);
+            let held = run.iter().any(|arg| arg.contains("project_root_markers"));
+            assert!(!held, "{run:?}");
+        }
     }
 
     /// The Store's PowerShell comes first on this `PATH`.
@@ -22703,7 +22727,7 @@ mod session_core_tests {
     fn stream_agent_hands_codex_its_path() {
         const ENDED: &str = "if turn_cancel_fired(&cancel) { return Ok(None); }";
         const ASKED: &str = "asked once, with the run's own arguments and whether it is contained";
-        const STOP: &str = "one check for a Stop, after the look and before the start";
+        const STOP: &str = "a check for a Stop after the look, and one right before the start";
         const ARGS: &str = "the arguments handed on after that";
         const SET: &str = "the PATH set after the caller's pairs";
         let check = |scan: &Scan| {
@@ -22727,13 +22751,19 @@ mod session_core_tests {
             let set = "if let Some(path) = codex_path { cmd.env(\"PATH\", path); }";
             let set = scan.stmts().filter(|stmt| stmt.is(set));
             let spawned = scan.methods("spawn");
+            let stmts = scan.stmts();
+            let start = stmts.filter(|stmt| stmt.src().starts_with("let mut child = cmd.spawn()"));
+            let ahead = start.first().and_then(|start| stmts.before(&start).last());
             first_failing(&[
                 (
                     asked.len() == 1 && kept.len() == 1 && asked.expect_one().args_are(&given),
                     ASKED,
                 ),
                 (
-                    stop.len() == 1 && scan.ordered(&[&waits, &asked, &ended, &spawned]),
+                    stop.len() == 2
+                        && ended.len() == 2
+                        && scan.ordered(&[&waits, &asked, &ended, &spawned])
+                        && ahead.is_some_and(|ahead| ahead.is(ENDED)),
                     STOP,
                 ),
                 (passed.len() == 1 && scan.ordered(&[&asked, &passed]), ARGS),
@@ -22757,9 +22787,13 @@ mod session_core_tests {
         let look = scan.calls("codex_shell").expect_one().at();
         let look = scan.stmts().filter(|stmt| stmt.at().contains(&look.start));
         let look = look.expect_one();
-        let ended = scan.stmts().filter(|stmt| stmt.is(ENDED)).expect_one();
+        let checks = scan.stmts().filter(|stmt| stmt.is(ENDED));
+        let last = checks.last().expect("the check before the start");
+        let without = spliced(&open, last.at(), "");
+        flips(&check, &scan, &without, "no check before the start", STOP);
+        let ended = checks.expect_first();
         let gone = spliced(&open, ended.at(), "");
-        flips(&check, &scan, &gone, "no check for a Stop", STOP);
+        flips(&check, &scan, &gone, "no check after the look", STOP);
         let late = format!("{}\n    {}", ended.src(), look.src());
         let late = spliced(&gone, look.at(), &late);
         flips(&check, &scan, &late, "the look after the check", STOP);
@@ -22893,17 +22927,23 @@ mod session_core_tests {
         }
     }
 
-    /// Looked at again right before the start, so what changed during the setup counts too.
+    /// Looked at again right before the start, so what changed during the setup counts too. Only
+    /// the check for a Stop comes between, and it takes no time.
     #[test]
     fn the_last_look_for_codexs_settings_is_right_before_the_start() {
-        const LAST: &str = "the look is the statement ahead of the start";
+        const LAST: &str = "the look, the check for a Stop and the start, with nothing between";
+        const ENDED: &str = "if turn_cancel_fired(&cancel) { return Ok(None); }";
         let check = |scan: &Scan| {
             let look = "if kind == AgentKind::Codex && kill_tree_on_exit {
                 refuse_codex_settings(cwd)?; }";
             let stmts = scan.stmts();
             let start = stmts.filter(|stmt| stmt.src().starts_with("let mut child = cmd.spawn()"));
-            let ahead = start.first().and_then(|start| stmts.before(&start).last());
-            first_failing(&[(ahead.is_some_and(|ahead| ahead.is(look)), LAST)])
+            let stop = start.first().and_then(|start| stmts.before(&start).last());
+            let ahead = stop.and_then(|stop| stmts.before(&stop).last());
+            first_failing(&[(
+                stop.is_some_and(|stop| stop.is(ENDED)) && ahead.is_some_and(|at| at.is(look)),
+                LAST,
+            )])
         };
         let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "stream_agent");
         assert_eq!(check(&scan), Ok(()));
@@ -22925,6 +22965,11 @@ mod session_core_tests {
             1,
         );
         flips(&check, &scan, &early, "ahead of the slow steps", LAST);
+        let checks = scan.stmts().filter(|stmt| stmt.is(ENDED));
+        let stop = checks.last().expect("the check before the start");
+        let swapped = format!("{}\n{}", stop.src(), look.src());
+        let swapped = spliced(&open, look.at().start..stop.at().end, &swapped);
+        flips(&check, &scan, &swapped, "the look after the check", LAST);
     }
 
     /// The arguments are the CLI's own in both, so only the core tells the two apart.
@@ -23741,6 +23786,10 @@ mod repo_program_tests {
             for folder in ["repo", "npm", "own"] {
                 std::fs::create_dir(tree.0.path().join(folder)).expect("fixture folder");
             }
+            // A root of its own, so no look for a project's settings leaves the tree.
+            let git = tree.0.path().join("repo").join(".git");
+            std::fs::create_dir(&git).expect("git dir");
+            std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
             for file in repo {
                 std::fs::write(tree.0.path().join("repo").join(file), "inert").expect("a file");
             }

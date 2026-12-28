@@ -13,7 +13,10 @@ import {
   providerKind,
   runAgentReview,
 } from "./agent";
-import { ALWAYS_READS_REPO } from "./agent-capabilities";
+import {
+  ALWAYS_READS_REPO,
+  REVIEWS_WITHOUT_PROJECT_CODEX,
+} from "./agent-capabilities";
 import { createAiClient, ModelRefusalError, runAgenticStream } from "./client";
 import { createRunCleaner, foldersKnown } from "./own-folders";
 import { isCliProvider } from "./providers";
@@ -93,7 +96,7 @@ export const REVIEW_HEAD_UNKNOWN =
 /** Ends the system prompt of a Codex review that runs in a worktree, where the
  *  missing `.codex` would otherwise read as a deletion by the change. */
 const CODEX_FOLDER_LEFT_OUT =
-  "If this repository has a `.codex` folder at its top, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff.";
+  "If this repository has a `.codex` folder at its top, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff. If the diff names a file there as cut or left out for length, `git show HEAD:<path>` prints it as the change leaves it, unless the change deletes it.";
 
 /** Whether a CLI run reads the repository: the user's repository-access setting, or
  *  an agent that always does. False for a provider with no agent kind. Decides review
@@ -155,7 +158,7 @@ export async function runCliStream({
   // already at that commit and is read in place, uncommitted edits included.
   // A Codex review uses the user's own settings alone, so its worktree has no
   // `.codex`, and a checkout with one in the way is never read in place.
-  const withoutCodex = kind === "codex";
+  const withoutCodex = REVIEWS_WITHOUT_PROJECT_CODEX[kind];
   let cwd = repoPath;
   let worktree: string | null = null;
   if (readsRepo && headSha) {

@@ -506,7 +506,7 @@ describe("a Codex review and the project's .codex folder", () => {
     vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
     await streamWith(codexOff, HEAD, true);
     expect(runArgs()?.systemPrompt).toBe(
-      "s\n\nIf this repository has a `.codex` folder at its top, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff.",
+      "s\n\nIf this repository has a `.codex` folder at its top, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff. If the diff names a file there as cut or left out for length, `git show HEAD:<path>` prints it as the change leaves it, unless the change deletes it.",
     );
   });
 

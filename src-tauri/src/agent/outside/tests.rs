@@ -521,6 +521,17 @@ fn project(folder: &Path) -> PathBuf {
     folder.to_path_buf()
 }
 
+/// Whether a walk up from a folder of `world` without a repository of its own can end in one of
+/// the computer's, whose settings aren't the test's to know.
+fn is_in_a_repository(world: &World) -> bool {
+    let mut above = world.root.path().ancestors();
+    let found = above.any(|at| at.join(".git").exists());
+    if found {
+        println!("not checked: the temporary folder is in a repository");
+    }
+    found
+}
+
 fn link(at: &Path, to: &Path) {
     #[cfg(windows)]
     crate::test_junction::make_junction(at, to);
@@ -593,9 +604,7 @@ fn the_projects_root_is_the_one_codex_finds() {
         std::fs::remove_file(inner.join(".git")).expect("link");
     }
     std::fs::remove_dir_all(repo.join(".git")).expect("git dir");
-    let mut above = world.root.path().ancestors();
-    if above.any(|at| at.join(".git").exists()) {
-        println!("not checked: the temporary folder is in a repository");
+    if is_in_a_repository(&world) {
         return;
     }
     assert!(!codex_settings_in_the_way(&inner), "no root above");
@@ -633,7 +642,10 @@ fn a_root_that_cant_be_told_counts_as_in_the_way() {
     link(&head, &head);
     assert!(codex_settings_in_the_way(&repo), "HEAD");
     std::fs::remove_file(&head).expect("link");
-    assert!(!codex_settings_in_the_way(&repo), "control");
+    assert!(
+        is_in_a_repository(&world) || !codex_settings_in_the_way(&repo),
+        "control"
+    );
 }
 
 // ------------------------------------------------------------ where Codex starts
@@ -673,7 +685,7 @@ async fn codex_starts_in_an_empty_folder_where_its_settings_are() {
     assert!(name.is_some_and(|name| name.starts_with("gitdesktop-codex-") && is_of_a_run(name)));
     assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 0);
     assert_eq!(away.as_text().ok(), folder.to_str());
-    assert!(!codex_settings_in_the_way(&folder));
+    assert!(is_in_a_repository(&world) || !codex_settings_in_the_way(&folder));
     away.remove().await;
     assert!(!folder.exists());
     // A run that ends early only drops it.
@@ -845,8 +857,34 @@ fn codexs_instructions_are_cut_at_its_own_limit() {
     let whole = codex_told_in("", &files).expect("instructions");
     assert!(!whole.contains(CUT), "one of them fits");
     let told = codex_told_in("a", &files).expect("instructions");
-    assert!(told.len() <= 32 * 1024 && told.len() > 32 * 1024 - 10);
-    assert!(told.ends_with(&format!("aaaaaaaa\n{CUT}")));
+    assert_eq!(told.len(), 32 * 1024, "the last line in part");
+    assert!(told.ends_with(&format!("a\n{CUT}")));
+    // With the limit passed at the root, nothing below it counts.
+    let long = half.repeat(2);
+    let told = |below: &[u8]| {
+        let files: [(&str, &[u8]); 2] = [("AGENTS.md", long.as_bytes()), ("a/AGENTS.md", below)];
+        codex_told_in("a", &files).expect("instructions")
+    };
+    let alone = codex_told_in("", &[("AGENTS.md", long.as_bytes())]);
+    assert!(alone.as_ref().is_some_and(|told| told.ends_with(CUT)));
+    for below in ["", "below", long.as_str()] {
+        assert!(alone.as_ref() == Some(&told(below.as_bytes())));
+    }
+}
+
+/// Codex itself cuts inside a line too.
+#[test]
+fn one_long_line_of_codexs_instructions_is_cut_where_the_limit_is() {
+    let room = CODEXS_BYTES - OWN.len() - CUT.len() - 1;
+    // Three starts, so the limit falls on each byte of a character of three.
+    for start in ["", "a", "aa"] {
+        let line = start.to_string() + &"\u{20AC}".repeat(CODEXS_BYTES);
+        let told = codex_told_in("", &[("AGENTS.md", line.as_bytes())]).expect("instructions");
+        let whole = (room - start.len()) / 3;
+        let part = start.to_string() + &"\u{20AC}".repeat(whole);
+        assert!(told == format!("{OWN}{part}\n{CUT}"), "{start:?}");
+        assert!(told.len() <= CODEXS_BYTES && told.len() > CODEXS_BYTES - 3);
+    }
 }
 
 #[cfg(unix)]

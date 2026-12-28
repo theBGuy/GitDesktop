@@ -1836,7 +1836,7 @@ pub async fn git_review_worktree(
     review_worktree(state.inner(), repo_path, sha, without_codex, take_codex_out).await
 }
 
-const CODEX_STAYED: &str = "GitDesktop couldn't take the project's own Codex settings (the .codex folder) out of the review's copy. Close programs that have files in it open, then try again.";
+const CODEX_STAYED: &str = "GitDesktop couldn't make sure that the review's copy is free of the project's own Codex settings (the .codex folder). Close programs that have files in it open, then try again.";
 
 /// Takes `.codex` out of a worktree of ours. Only the look afterwards says whether that worked.
 async fn take_codex_out(worktree: std::path::PathBuf) -> AppResult<()> {
@@ -3429,6 +3429,7 @@ mod tests {
             run(&repo, &["commit", "-qm", "settings"]).await;
             made.push(run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string());
         }
+        assert_ne!(made[0], made[1], "control: two commits");
         run(&repo, &["checkout", "-q", "-"]).await;
         assert!(!settings.exists(), "control: the checkout has none");
         let theirs2 = made.pop().unwrap();
@@ -3811,7 +3812,7 @@ mod tests {
         };
         let (repo_path, sha) = (repo.clone(), theirs.clone());
         let ended = review_worktree(&state, repo_path, sha, Some(true), everywhere).await;
-        assert_eq!(ended.unwrap_err().to_string(), "GitDesktop couldn't take the project's own Codex settings (the .codex folder) out of the review's copy. Close programs that have files in it open, then try again.");
+        assert_eq!(ended.unwrap_err().to_string(), "GitDesktop couldn't make sure that the review's copy is free of the project's own Codex settings (the .codex folder). Close programs that have files in it open, then try again.");
         let tried = tried.into_inner().unwrap();
         assert_eq!(tried.len(), 2, "{tried:?}");
         assert_eq!(tried[0], kept);

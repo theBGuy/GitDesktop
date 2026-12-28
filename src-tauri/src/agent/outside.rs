@@ -26,7 +26,7 @@ const IN_A_REPOSITORY: &str = "GitDesktop can't start Copilot for reading: every
 const UNTOLD: &str = "Copilot ran without this repository's own instructions, such as AGENTS.md, because GitDesktop couldn't write them to the folder Copilot starts in.";
 
 const CODEX_UNPREPARED: &str = "GitDesktop couldn't make an empty folder for Codex to start in, so it didn't start. Check that GitDesktop's data folder can be written to, then try again.";
-const CODEX_IN_A_REPOSITORY: &str = "GitDesktop starts Codex outside this project because of the project's own Codex settings (the .codex folder), but found no folder outside every Git repository that it could use.";
+const CODEX_IN_A_REPOSITORY: &str = "Codex didn't start, because GitDesktop found the project's own Codex settings (the .codex folder) or couldn't check for them, and found no folder outside every Git repository to start Codex in instead.";
 const CODEX_UNTOLD: &str = "Codex ran without this repository's own instructions, such as AGENTS.md, because GitDesktop couldn't write them to the folder Codex starts in.";
 const CODEX_FOUND: &str = "Codex didn't start, because GitDesktop found the project's own Codex settings (the .codex folder) where it was about to start, or couldn't check for them. Try again.";
 
@@ -458,6 +458,7 @@ pub(crate) async fn codex_settings_off_thread(folder: &Path) -> bool {
 
 /// The folders Codex looks in for a project's settings when it starts in `folder`: that one
 /// first, then each above it up to the project's root. Without a root it is `folder` alone.
+/// One-shot runs are held to this rule by `CODEX_ROOT_AT_GIT` in their arguments.
 fn codexs_way(folder: &Path) -> std::io::Result<Vec<&Path>> {
     let mut way = Vec::new();
     for at in folder.ancestors() {
@@ -722,29 +723,35 @@ fn own_instructions(repo: &Path) -> Option<String> {
             break;
         }
     }
-    joined(&texts, OWN_BYTES)
+    joined(&texts, OWN_BYTES, false)
 }
 
 /// The instructions Codex takes from a repository, for a start in `repo`: of each folder on its
-/// way, from the project's root down, `AGENTS.override.md`, else `AGENTS.md`. Other names a user
-/// has set in Codex aren't read, since GitDesktop doesn't parse Codex's settings.
+/// way, from the project's root down, `AGENTS.override.md`, else `AGENTS.md`, until the limit is
+/// passed. Other names a user has set in Codex aren't read, since GitDesktop doesn't parse
+/// Codex's settings.
 fn codexs_instructions(repo: &Path) -> Option<String> {
     let repo = repo.canonicalize().ok()?;
     let way = codexs_way(&repo).unwrap_or_else(|_| vec![&repo]);
     let root = way.last()?;
-    let texts = way.iter().rev().filter_map(|folder| {
+    let mut texts: Vec<String> = Vec::new();
+    for folder in way.iter().rev() {
         let first = folder.join("AGENTS.override.md");
         let file = match first.is_file() {
             true => first,
             false => folder.join(INSTRUCTIONS[0]),
         };
-        instruction_text(root, &file).filter(|text| !text.is_empty())
-    });
-    joined(&texts.collect::<Vec<_>>(), CODEXS_BYTES)
+        texts.extend(instruction_text(root, &file).filter(|text| !text.is_empty()));
+        if texts.iter().map(String::len).sum::<usize>() > CODEXS_BYTES {
+            break;
+        }
+    }
+    joined(&texts, CODEXS_BYTES, true)
 }
 
 /// `texts` below our heading, cut at a line where they would pass `limit` bytes in all.
-fn joined(texts: &[String], limit: usize) -> Option<String> {
+/// `in_a_line`: what still fits of that line stays, as Codex itself cuts.
+fn joined(texts: &[String], limit: usize, in_a_line: bool) -> Option<String> {
     if texts.is_empty() {
         return None;
     }
@@ -755,6 +762,12 @@ fn joined(texts: &[String], limit: usize) -> Option<String> {
     }
     for line in all.split_inclusive('\n') {
         if own.len() + line.len() + CUT.len() > limit {
+            let room = limit.saturating_sub(own.len() + CUT.len() + 1);
+            let part = &line[..line.floor_char_boundary(room)];
+            if in_a_line && !part.is_empty() {
+                own.push_str(part);
+                own.push('\n');
+            }
             own.push_str(CUT);
             break;
         }
