@@ -4976,8 +4976,10 @@ along before you start an agent in one you don't trust.
 At Edit you choose the place:
 
 - **New worktree** is a copy of the repository in a folder of its own, on its own branch
-  (\`gd/session/…\`). It starts from the branch named beside it. Your files stay as they
-  are, and the agent's changes are committed there after each turn.
+  (\`gd/session/…\`). It starts from the branch, pull request or session named beside
+  it. Your files stay as they are, and the agent's changes are committed there after
+  each turn. When a branch picker is shown beside it, typing while the picker is closed
+  opens it and searches.
 - **Current checkout** edits the files you have open. There is no extra branch, and
   nothing is committed to yours: the changes are on the **Changes** tab, for you to look
   through and commit. To show what each turn changed, GitDesktop keeps hidden snapshots

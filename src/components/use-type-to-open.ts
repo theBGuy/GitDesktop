@@ -13,6 +13,12 @@ type BaseUIKeyEvent<T> = KeyboardEvent<T> & {
   preventBaseUIHandler: () => void;
 };
 
+/** Whether a `key` value is typed text, not a key's name. Length alone can't
+ *  tell: macOS gives a letter outside the Basic Multilingual Plane, or two
+ *  letters made by one key, whole. Every key name is ASCII, so two ASCII
+ *  characters made by one key read as a name. */
+const isTypedText = (key: string) => key.length === 1 || /[^ -~]/.test(key);
+
 /**
  * Typing for a single-choice combobox whose search box sits in its popup: a
  * character typed on the closed button opens the list and lands in the search
@@ -85,7 +91,7 @@ export function useTypeToOpen({
         // A held Enter does nothing on the button either: the guard on a landing
         // ends at any fresh key.
         ignoreHeldEnter(e);
-        if (open || e.key.length !== 1 || e.key === " ") return;
+        if (open || !isTypedText(e.key) || e.key === " ") return;
         if (hasChordModifier(e)) return;
         // Ahead of the input-method test: Base UI's typeahead has none.
         e.preventBaseUIHandler();

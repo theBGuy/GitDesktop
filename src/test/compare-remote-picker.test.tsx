@@ -371,8 +371,10 @@ describe("Compare picker add-upstream action row", () => {
       add.resolve();
     };
     document.addEventListener("keydown", onKeyDown, true);
+    onTestFinished(() =>
+      document.removeEventListener("keydown", onKeyDown, true),
+    );
     await user.keyboard("{Enter>20/}");
-    document.removeEventListener("keydown", onKeyDown, true);
     await act(() => new Promise((r) => setTimeout(r, 50)));
     expect(gitRemoteAdd).toHaveBeenCalledTimes(1);
     // Once focus is on the button it stays: a reopened list would take it.
@@ -828,10 +830,10 @@ describe("a Compare list that fades out", () => {
       drawn.push(within(list).queryAllByRole("option").length),
     );
     watch.observe(list, { childList: true, subtree: true });
+    onTestFinished(() => watch.disconnect());
     const exit = holdExitAnimations();
     await user.keyboard(keys);
     await settle();
-    watch.disconnect();
     expect(trigger()).toHaveAttribute("aria-expanded", "false");
     expect(useUiStore.getState().compareBranch).toBe(pick);
     expect(within(list).getAllByRole("option")).toHaveLength(2);

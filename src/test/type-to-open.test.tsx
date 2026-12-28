@@ -197,6 +197,34 @@ describe("a character on the closed button", () => {
     expect(onPick).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["a letter outside the Basic Multilingual Plane", [0x10428]],
+    ["two letters made by one key, lam and alef", [0x0644, 0x0627]],
+  ])("opens the list for %s", async (_, codePoints) => {
+    await draw();
+    const key = String.fromCodePoint(...codePoints);
+    // True: not prevented, so a browser types it into the search box.
+    expect(fireEvent.keyDown(trigger(), { key })).toBe(true);
+    expectOpen();
+    expect(box()).toHaveFocus();
+    await settle();
+    expect(box()).toHaveFocus();
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it.each(["Unidentified", "Dead", "F2"])(
+    "opens nothing for %s, a key's name",
+    async (key) => {
+      await draw();
+      expect(fireEvent.keyDown(trigger(), { key })).toBe(true);
+      await settle();
+      expectClosed();
+      expect(onOpen).not.toHaveBeenCalled();
+      expect(onPick).not.toHaveBeenCalled();
+      expect(trigger()).toHaveFocus();
+    },
+  );
+
   it("opens once for a held letter, and types its repeats into the search box", async () => {
     const user = await draw();
     await user.keyboard("{z>4/}");

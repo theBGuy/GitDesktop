@@ -203,13 +203,12 @@ const CORPUS = loadCorpus(
 const COMPARE = "src/features/compare/CompareBranchCombobox.tsx";
 const LABELS = "src/features/conversations/LabelPicker.tsx";
 
-/** The problems after `from` became `to` once in `rel`, the rest untouched. */
+/** The problems after `from` became `to` once in `rel`, the one file scanned. */
 function mutate(rel, from, to) {
   const real = CORPUS.get(rel);
   assert.ok(real, `${rel} missing`);
   assert.equal(real.split(from).length, 2, `${rel}: one ${from}`);
-  return scan(new Map([...CORPUS, [rel, real.replace(from, () => to)]]))
-    .problems;
+  return scan(new Map([[rel, real.replace(from, () => to)]])).problems;
 }
 
 test("every single-choice combobox trigger wires useTypeToOpen", () => {
@@ -323,10 +322,6 @@ test("mutation: a module path that names its file hides nothing", () => {
 test("mutation: a multi-select root that loses `multiple` fails", () => {
   const got = mutate(LABELS, "\n      multiple\n", "\n");
   assert.ok(got.length > 0);
-  assert.ok(
-    got.every((line) => line.startsWith(LABELS)),
-    got.join("\n"),
-  );
 });
 
 const NEW = "src/features/zz/New.tsx";
