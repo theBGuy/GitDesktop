@@ -134,13 +134,12 @@ function BasePick({
     .map((one) => one.name);
   return (
     <Combobox
+      {...typeToOpen.root}
       items={names}
       value={value}
       onValueChange={(picked: string | null) => {
         if (picked) onPick(picked);
       }}
-      open={open}
-      onOpenChange={setOpen}
     >
       <ComboboxTrigger
         {...typeToOpen.trigger}

@@ -469,12 +469,15 @@ describe("Compare picker colliding local row", () => {
     const user = userEvent.setup();
     await typeOnClosedTrigger(user, "refs/");
     expect(filterInput()).toHaveValue("refs/");
-    expect(screen.getByRole("option", { name: /^refs/ })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
+    const row = screen.getByRole("option", { name: /^refs/ });
+    expect(row).toHaveAttribute("aria-disabled", "true");
     expect(useUiStore.getState().compareBranch).toBe("main");
-    await user.keyboard("{ArrowDown}{Enter}");
+    await user.keyboard("{ArrowDown}");
+    await waitFor(() => expect(row).toHaveAttribute("data-highlighted"));
+    await user.keyboard("{Enter}");
+    await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+    expect(trigger()).toHaveAttribute("aria-expanded", "true");
+    expect(row).toHaveAttribute("data-highlighted");
     expect(useUiStore.getState().compareBranch).toBe("main");
     expect(gitFetchRemote).not.toHaveBeenCalled();
   });

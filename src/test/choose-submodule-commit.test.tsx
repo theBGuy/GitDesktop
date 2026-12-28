@@ -1049,6 +1049,8 @@ describe("the commit list", () => {
     renderHarness("list");
     await openPicker();
     const button = await screen.findByRole("button", { name: "Load more" });
+    // Focus moved by script doesn't stand the dialog's own entry focus down.
+    await waitFor(() => expect(search()).toHaveFocus());
     button.focus();
     const hold = watchHeldEnter(button, () =>
       next.resolve(page(rowsFrom(50), { hasMore: true })),
@@ -3962,26 +3964,40 @@ describe("typing on the closed ref picker", () => {
       vi.mocked(gitSubmoduleCommits).mock.calls.map((call) => call[2]),
     ),
   ];
+  const listed = () =>
+    within(screen.getByRole("listbox", { name: "Branches and tags" }))
+      .getAllByRole("option")
+      .map((row) => row.textContent);
 
   it.each([
-    { list: "unchanged", after: null, key: "a" },
+    {
+      list: "unchanged",
+      after: null,
+      key: "b",
+      shown: ["beta"],
+    },
     {
       list: "joined by a newer branch",
       after: ["newest", "main", "beta", "alpha", "delta"],
       key: "a",
+      shown: ["origin/main", "main", "beta", "alpha", "delta"],
     },
     {
       list: "missing a deleted branch",
       after: ["main", "alpha", "delta"],
       key: "d",
+      shown: ["delta"],
     },
   ])(
     "searches a list $list under focus, and switches nothing",
-    async ({ after, key }) => {
+    async ({ after, key, shown }) => {
       vi.mocked(gitSubmoduleRefs).mockResolvedValue(
         localRefs(["main", "beta", "alpha", "delta"]),
       );
       const { client, user } = await pickerWithRows();
+      // The dialog focuses the commit search a frame after it opens, and only a
+      // key or a press stands that down, so focus moved by script waits for it.
+      await waitFor(() => expect(search()).toHaveFocus());
       act(() => refTrigger().focus());
       await settle();
       if (after) {
@@ -4002,14 +4018,14 @@ describe("typing on the closed ref picker", () => {
       expect(refTrigger()).toHaveAttribute("aria-expanded", "true");
       expect(filter()).toHaveFocus();
       expect(filter()).toHaveValue(key);
+      expect(listed()).toEqual(shown);
       // The whole list again: the change under focus reached the picker.
       await user.clear(filter());
       await settle();
-      const listed = ["newest", "main", "beta", "alpha", "delta"].filter(
-        (name) =>
-          screen.queryByRole("option", { name: new RegExp(`^${name}`) }),
-      );
-      expect(listed).toEqual(after ?? ["main", "beta", "alpha", "delta"]);
+      expect(listed()).toEqual([
+        "origin/main",
+        ...(after ?? ["main", "beta", "alpha", "delta"]),
+      ]);
     },
   );
 

@@ -172,22 +172,46 @@ describe("Base branch picker, typing on the closed picker", () => {
   const trigger = () =>
     screen.getByRole("combobox", { name: "Base", hidden: true });
   const search = () => screen.getByPlaceholderText("Filter branches…");
+  /** Each row's branch name, without its marks, in the order drawn. */
+  const listed = () =>
+    screen
+      .getAllByRole("option")
+      .map((row) => row.querySelector("span")?.firstChild?.textContent);
 
   it.each([
-    { list: "unchanged", after: null, key: "a" },
+    {
+      list: "unchanged",
+      after: null,
+      key: "a",
+      shown: ["feat", "main", "beta", "alpha", "delta"],
+      whole: ["feat", "main", "beta", "alpha", "delta", "origin/topic"],
+    },
     {
       list: "joined by a newer branch",
       after: ["newest", "main", "beta", "alpha", "delta"],
       key: "a",
+      shown: ["feat", "main", "beta", "alpha", "delta"],
+      // The default branch is listed ahead of a newer one.
+      whole: [
+        "feat",
+        "main",
+        "newest",
+        "beta",
+        "alpha",
+        "delta",
+        "origin/topic",
+      ],
     },
     {
       list: "missing a deleted branch",
       after: ["main", "alpha", "delta"],
       key: "d",
+      shown: ["delta"],
+      whole: ["feat", "main", "alpha", "delta", "origin/topic"],
     },
   ])(
     "searches a list $list under focus, and picks nothing",
-    async ({ after, key }) => {
+    async ({ after, key, shown, whole }) => {
       vi.mocked(gitBranches).mockResolvedValue(
         listOf(["main", "beta", "alpha", "delta"]),
       );
@@ -214,14 +238,11 @@ describe("Base branch picker, typing on the closed picker", () => {
       expect(trigger()).toHaveAttribute("aria-expanded", "true");
       expect(search()).toHaveFocus();
       expect(search()).toHaveValue(key);
+      expect(listed()).toEqual(shown);
       // The whole list again: the change under focus reached the picker.
       await user.clear(search());
       await settle();
-      const listed = ["newest", "main", "beta", "alpha", "delta"].filter(
-        (name) =>
-          screen.queryByRole("option", { name: new RegExp(`^${name}`) }),
-      );
-      expect(listed).toEqual(after ?? ["main", "beta", "alpha", "delta"]);
+      expect(listed()).toEqual(whole);
     },
   );
 

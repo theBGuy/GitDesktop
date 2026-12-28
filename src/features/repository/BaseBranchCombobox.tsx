@@ -193,11 +193,10 @@ export function BaseBranchCombobox({
 
   return (
     <Combobox
+      {...typeToOpen.root}
       items={groups}
       value={value}
       onValueChange={(name) => name && onValueChange(name, remoteSet.has(name))}
-      open={pickerOpen}
-      onOpenChange={setPickerOpen}
     >
       <ComboboxTrigger
         {...typeToOpen.trigger}

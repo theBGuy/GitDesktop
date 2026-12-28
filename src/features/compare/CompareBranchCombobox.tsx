@@ -1,3 +1,4 @@
+import type { Combobox as ComboboxPrimitive } from "@base-ui/react/combobox";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -93,6 +94,7 @@ export function CompareBranchCombobox({
   onValueChange,
   open,
   onOpenChange,
+  actionsRef,
   triggerRef,
   popupRef,
   placeholder,
@@ -115,6 +117,9 @@ export function CompareBranchCombobox({
    *  below (BranchSwitcher's `open`-gated queries). */
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** For a close or an opening the caller makes: setting `open` alone leaves
+   *  Base UI on the old search and lit row while the list fades. */
+  actionsRef?: RefObject<ComboboxPrimitive.Root.Actions | null>;
   triggerRef?: RefObject<HTMLButtonElement | null>;
   /** The popup node, for the caller's focus rescue. */
   popupRef?: Ref<HTMLDivElement>;
@@ -127,7 +132,12 @@ export function CompareBranchCombobox({
    *  refresh, so the filter searched them. */
   remoteSearched: boolean;
 }) {
-  const typeToOpen = useTypeToOpen({ open, onOpenChange, triggerRef });
+  const typeToOpen = useTypeToOpen({
+    open,
+    onOpenChange,
+    triggerRef,
+    actionsRef,
+  });
   // Ahead/behind vs the CURRENT branch (the compare base), fetched only while
   // open. Keyed under `currentName` so switching branches re-derives.
   const divergence = useBranchDivergence(repoPath, currentName, open);
@@ -211,6 +221,7 @@ export function CompareBranchCombobox({
 
   return (
     <Combobox
+      {...typeToOpen.root}
       items={groups}
       value={value === null ? null : compareItemOf(value)}
       // The action row's label is what the filter matches, so typing "remote"
@@ -245,8 +256,6 @@ export function CompareBranchCombobox({
         }
         onValueChange(stored);
       }}
-      open={open}
-      onOpenChange={onOpenChange}
     >
       <ComboboxTrigger
         {...typeToOpen.trigger}

@@ -1449,6 +1449,7 @@ export function ChooseSubmoduleCommit({
           <div ref={listRescue.retryRef} className="min-w-0 space-y-2">
             <div className="flex min-w-0 items-center gap-2">
               <Combobox
+                {...refTypeToOpen.root}
                 items={groups}
                 value={rev}
                 itemToStringLabel={(item: string) =>
@@ -1456,7 +1457,7 @@ export function ChooseSubmoduleCommit({
                 }
                 // Refused here too: Base UI's own typeahead on the closed
                 // button, which useTypeToOpen keeps from running, sets a value
-                // without asking onOpenChange.
+                // without asking canOpen.
                 onValueChange={(next: string | null, details) => {
                   if (next === null || next === rev) return;
                   if (refPickHeld()) {
@@ -1465,17 +1466,9 @@ export function ChooseSubmoduleCommit({
                   }
                   setPickedRev(next);
                 }}
-                open={refPickerOpen}
-                onOpenChange={(next: boolean, details) => {
-                  if (next && refPickHeld()) {
-                    details.cancel();
-                    return;
-                  }
-                  setRefPickerOpen(next);
-                }}
               >
                 {/* Held, not disabled: the trigger keeps its pointer events so its
-                    own title shows the reason, and onOpenChange refuses the open. */}
+                    own title shows the reason, and canOpen refuses the open. */}
                 <ComboboxTrigger
                   {...refTypeToOpen.trigger}
                   aria-label="Commits from"

@@ -1388,9 +1388,9 @@ the branch has one more open request; the palette action opens the one shown.
   you're checked out on. When creating, the **Base it on** picker is a searchable list
   grouped into **Local** and **Remote** branches, so you can start from *any* branch — not
   just the one you're on. Typing while the picker is closed opens it and searches.
-  Basing on a remote branch (e.g. \`origin/epic/…\`) starts from the
-  remote tip and leaves the new branch with **no upstream**, so its first push publishes it
-  under its own name — pairs with pushing a branch without switching to it (below).
+  Basing on a remote branch (e.g. \`origin/epic/…\`) starts from the remote tip and
+  leaves the new branch with **no upstream**, so its first push publishes it under its own
+  name — pairs with pushing a branch without switching to it (below).
   Renaming changes only the local name unless you tick the dialog's **Also rename on
   _remote_** box. The box appears for a branch that tracks a branch of the same name on
   one of the repository's remotes and starts unticked when you open the dialog (reopened
@@ -1731,8 +1731,8 @@ The **Compare** tab (in the **More ▾** menu by default, or {{kbd:tab-compare}}
 pick a base branch, local or on a remote, and see what the current branch adds: the
 commits ahead and behind, and the full three-dot diff a PR would show. The base-branch
 picker is searchable (type to filter; typing while it is closed opens it and searches)
-and lists your **Local** branches, then a **Remote**
-group with every remote's branches: \`upstream\` first, then \`origin\`, then any others.
+and lists your **Local** branches, then a **Remote** group with every remote's
+branches: \`upstream\` first, then \`origin\`, then any others.
 It hides archived branches, and shows which local branches live in other worktrees plus,
 when one has diverged, how far it is ahead of and behind your current branch. A local
 branch named like a remote branch (such as \`origin/x\`) is listed as well as that remote

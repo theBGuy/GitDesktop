@@ -291,22 +291,31 @@ describe("typing on the closed branch picker", () => {
     return { user: userEvent.setup(), trigger, onPick, setNames };
   }
   const search = () => screen.getByPlaceholderText("Filter branches…");
+  const listed = () =>
+    screen.getAllByRole("option").map((row) => row.textContent);
 
   it.each([
-    { list: "unchanged", after: null, key: "a" },
+    {
+      list: "unchanged",
+      after: null,
+      key: "b",
+      shown: ["beta"],
+    },
     {
       list: "joined by a newer branch",
       after: ["newest", "main", "beta", "alpha", "delta"],
       key: "a",
+      shown: ["main", "beta", "alpha", "delta"],
     },
     {
       list: "missing a deleted branch",
       after: ["main", "alpha", "delta"],
       key: "d",
+      shown: ["delta"],
     },
   ])(
     "searches a list $list under focus, and picks nothing",
-    async ({ after, key }) => {
+    async ({ after, key, shown }) => {
       const names = ["main", "beta", "alpha", "delta"];
       const { user, trigger, onPick, setNames } = await draw(names);
       if (after) {
@@ -319,14 +328,11 @@ describe("typing on the closed branch picker", () => {
       expect(trigger).toHaveAttribute("aria-expanded", "true");
       expect(search()).toHaveFocus();
       expect(search()).toHaveValue(key);
+      expect(listed()).toEqual(shown);
       // The whole list again: the change under focus reached the picker.
       await user.clear(search());
       await settle();
-      const listed = ["newest", "main", "beta", "alpha", "delta"].filter(
-        (name) =>
-          screen.queryByRole("option", { name: new RegExp(`^${name}`) }),
-      );
-      expect(listed).toEqual(after ?? ["main", "beta", "alpha", "delta"]);
+      expect(listed()).toEqual(after ?? ["main", "beta", "alpha", "delta"]);
     },
   );
 
