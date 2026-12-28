@@ -47,7 +47,8 @@ pub(crate) use files::Source;
 pub(crate) use host::{store_prefix, LiveHost};
 pub(crate) use life::DiscardOutcome;
 use list::List;
-use schedules::{plain, Schedules};
+pub(super) use schedules::plain;
+use schedules::Schedules;
 use standing::Standing;
 
 /// How often the list looks at what other windows did.

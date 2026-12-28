@@ -638,6 +638,15 @@ function CheckingPlaceholder({ paused }: { paused: boolean }) {
   );
 }
 
+/** Scrolls the whole row around `el` into view, or `el` itself outside the
+ *  list: a row's text runs on below its checkbox. Never call it from a focus
+ *  handler, since a press focuses first and the row would move off the pointer. */
+function scrollRowIntoView(el: Element | null) {
+  (el?.closest("[data-cleanup-row]") ?? el)?.scrollIntoView({
+    block: "nearest",
+  });
+}
+
 /** The check mark a pressed criterion shows, or the space it keeps when not. */
 function ChipMark({ on }: { on: boolean }) {
   return on ? (
@@ -1699,7 +1708,7 @@ export function CleanupBranchesDialog({
         rowEls[0] ??
         cancelRef.current;
       target?.focus();
-      target?.scrollIntoView({ block: "nearest" });
+      scrollRowIntoView(target);
       return true;
     };
     if (settle()) return;
@@ -2533,7 +2542,12 @@ export function CleanupBranchesDialog({
                     <div
                       ref={rowsHostRef}
                       className="-mx-1 max-h-[45vh] space-y-0.5 overflow-x-hidden overflow-y-auto px-1 py-2"
-                      onKeyDown={nav.onRowKeyDown}
+                      onKeyDown={(e) => {
+                        nav.onRowKeyDown(e);
+                        // By key: a checkbox prevents its own Space as well.
+                        if (e.key === "ArrowDown" || e.key === "ArrowUp")
+                          scrollRowIntoView(document.activeElement);
+                      }}
                     >
                       {rows.map((c, index) => {
                         const name = c.branch.name;
@@ -2588,6 +2602,7 @@ export function CleanupBranchesDialog({
                         return (
                           <div
                             key={name}
+                            data-cleanup-row=""
                             className={cn(
                               "rounded-none px-1.5 py-1.5 text-xs transition-colors",
                               hold === null
@@ -2672,11 +2687,12 @@ export function CleanupBranchesDialog({
                                 {holdReason}
                               </div>
                             ) : null}
+                            {/* Never clipped: it can say what to do first, and a
+                                tooltip would tell only a mouse the rest. */}
                             {err ? (
                               <div
                                 id={errId}
-                                className="truncate pl-6 text-[11px] text-destructive"
-                                onMouseEnter={clipTitleFromText}
+                                className="pl-6 text-[11px] text-pretty wrap-anywhere text-destructive"
                               >
                                 {`Couldn't ${mode}: ${err}`}
                               </div>

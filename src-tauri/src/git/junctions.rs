@@ -41,6 +41,18 @@
 //!   of a worktree with tracked files below such a link is refused. On a network share a link can
 //!   never be put back ("Access is denied").
 
+use std::path::{Path, PathBuf};
+
+use crate::error::AppResult;
+use crate::git::runner::{run_git_raw, WORKTREE_OP_TIMEOUT};
+use crate::git::submodule::place_in;
+use crate::git::worktree::{recorded_path, strip_verbatim};
+
+#[cfg(not(windows))]
+pub(crate) use elsewhere::{leads_to_a_clone, Removal};
+#[cfg(windows)]
+pub(crate) use on_windows::{delete_links_of_entries, leads_to_a_clone, Removal};
+
 /// What git's own check says of an unforced `worktree remove`, asked before anything was touched.
 /// After [`Self::Refuses`], which holds git's stderr for it, no `worktree remove` runs: without a
 /// link its only reason to refuse can be gone, and with every link in place it would delete through
@@ -52,10 +64,48 @@ pub(crate) enum Check {
     Unknown,
 }
 
-#[cfg(not(windows))]
-pub(crate) use elsewhere::{leads_to_a_clone, Removal};
-#[cfg(windows)]
-pub(crate) use on_windows::{delete_links_of_entries, leads_to_a_clone, Removal};
+/// Git's common folder, of the repository that git finds at `repo_path`. Asked without
+/// `--path-format`, which a git before 2.31 prints back as a line of its own. On unix a folder's
+/// name needn't be text.
+pub(super) async fn common_dir(repo_path: &str) -> AppResult<PathBuf> {
+    let args = ["rev-parse", "--git-common-dir"];
+    let asked = Box::pin(run_git_raw(Some(repo_path), &args, WORKTREE_OP_TIMEOUT)).await?;
+    let said = asked.exit_verdict()?.stdout;
+    let line = said.strip_suffix(b"\n").unwrap_or(&said);
+    let line = match cfg!(windows) {
+        true => line.strip_suffix(b"\r").unwrap_or(line),
+        false => line,
+    };
+    Ok(place_in(Path::new(repo_path), line))
+}
+
+/// The folder of the worktree that `entry`, one in `<common>/worktrees`, records; None when it
+/// names none. That folder can be gone, so a relative record is joined on, never looked up. One
+/// without a drive is on that of `base`, where git runs. On unix its name needn't be text.
+pub(super) fn recorded_folder(entry: &Path, base: &Path) -> std::io::Result<Option<PathBuf>> {
+    let Some(recorded) = recorded_path(entry)? else {
+        return Ok(None);
+    };
+    if cfg!(windows) && std::str::from_utf8(&recorded).is_err() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let from = match has_no_drive(&recorded) {
+        true => base,
+        false => entry,
+    };
+    // A verbatim path would keep each `..` as a name.
+    let from = match cfg!(windows) {
+        true => PathBuf::from(strip_verbatim(&from.to_string_lossy())),
+        false => from.to_path_buf(),
+    };
+    Ok(Some(place_in(&from, &recorded)))
+}
+
+/// Whether `folder` begins at the root of a drive that it doesn't name.
+fn has_no_drive(folder: impl AsRef<[u8]>) -> bool {
+    let is_slash = |at| matches!(folder.as_ref().get(at), Some(b'/' | b'\\'));
+    is_slash(0) && !is_slash(1)
+}
 
 /// Git deletes a link as a link here, so there is nothing to look for and nothing to do.
 #[cfg(not(windows))]
@@ -149,7 +199,9 @@ mod on_windows {
 
     use crate::error::{AppError, AppResult};
     use crate::git::runner::{ending_with_its_tree, run_git_raw, GitOutput, WORKTREE_OP_TIMEOUT};
-    use crate::git::worktree::{recorded_path, spelled_out, strip_verbatim};
+    use crate::git::worktree::{spelled_out, strip_verbatim};
+
+    use super::{common_dir, has_no_drive, recorded_folder};
 
     /// winnt.h's `IO_REPARSE_TAG_MOUNT_POINT`: a junction, or a volume mounted on a folder.
     const JUNCTION_TAG: [u8; 4] = 0xA000_0003_u32.to_le_bytes();
@@ -540,15 +592,6 @@ mod on_windows {
         ended.map_err(|e| AppError::Command(format!("Looking for links in {folder} failed: {e}")))
     }
 
-    /// Git's common folder, of the repository that git finds at `repo_path`. Asked without
-    /// `--path-format`, which a git before 2.31 prints back as a line of its own.
-    async fn common_dir(repo_path: &str) -> AppResult<PathBuf> {
-        let args = ["rev-parse", "--git-common-dir"];
-        let asked = Box::pin(run_git_raw(Some(repo_path), &args, WORKTREE_OP_TIMEOUT)).await?;
-        let said = asked.exit_verdict()?.stdout_lossy();
-        Ok(Path::new(repo_path).join(said.trim_end_matches(['\r', '\n'])))
-    }
-
     /// The entries in the common folder's `worktrees`, git's data for one linked worktree each.
     /// None when there is no such folder. A failure comes with its place.
     fn entries_in(disk: &Disk, common: &Path) -> Result<Vec<PathBuf>, (PathBuf, io::Error)> {
@@ -566,28 +609,17 @@ mod on_windows {
         }
     }
 
-    /// Whether `entry`'s record names the worktree `there`, a [`spelled_out`] path. The folder can
-    /// be gone, so a relative record is spelled out as well, never looked up. One without a drive
-    /// is on that of `base`, as in [`Removal::look_on`]. A record that can't be read is in doubt this
-    /// worktree's: the links in there come back in any case.
+    /// Whether `entry`'s record names the worktree `there`, a [`spelled_out`] path. A record that
+    /// can't be read is in doubt this worktree's: the links in there come back in any case.
     fn is_entry_of(entry: &Path, base: &Path, there: &str) -> bool {
-        let recorded = match recorded_path(entry) {
-            Ok(Some(recorded)) => recorded,
-            Ok(None) => return false,
-            Err(_) => {
-                return std::fs::metadata(entry.join("gitdir")).map_or_else(
-                    |e| e.kind() != io::ErrorKind::NotFound,
-                    |there| there.is_file(),
-                );
-            }
-        };
-        let from = match has_no_drive(&recorded) {
-            true => base,
-            false => entry,
-        };
-        // A verbatim path would keep each `..` as a name.
-        let from = PathBuf::from(strip_verbatim(&from.to_string_lossy()));
-        spelled_out(&from.join(recorded).to_string_lossy()) == there
+        match recorded_folder(entry, base) {
+            Ok(Some(recorded)) => spelled_out(&recorded.to_string_lossy()) == there,
+            Ok(None) => false,
+            Err(_) => std::fs::metadata(entry.join("gitdir")).map_or_else(
+                |e| e.kind() != io::ErrorKind::NotFound,
+                |there| there.is_file(),
+            ),
+        }
     }
 
     /// Deletes the links in the entries `ids` of `<common>/worktrees`, those that git is about to
@@ -941,12 +973,6 @@ mod on_windows {
     /// a link leads to, and with each `..` taken from the spelling alone, as Windows does.
     fn as_given(folder: &Path) -> Option<PathBuf> {
         Some(crate::fsops::verbatim_path(folder)?.components().collect())
-    }
-
-    /// Whether `folder` begins at the root of a drive that it doesn't name.
-    fn has_no_drive(folder: &str) -> bool {
-        let is_slash = |at| matches!(folder.as_bytes().get(at), Some(b'/' | b'\\'));
-        is_slash(0) && !is_slash(1)
     }
 
     /// Whether `folder`, a submodule's, is a junction to a folder with a `.git` directory. Git

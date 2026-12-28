@@ -26,12 +26,13 @@ const WRITES: [&str; 15] = [
     "remove",
     "relocate",
 ];
-const READS: [&str; 7] = [
+const READS: [&str; 8] = [
     "open",
     "recount",
     "close",
     "has_work",
     "ignored",
+    "nested_refusal",
     "search",
     "set_aside",
 ];
@@ -104,7 +105,7 @@ fn the_page_calls_every_command_by_its_name_and_arguments() {
         .iter()
         .filter(|end| page.contains(end.as_str()))
         .count();
-    assert_eq!(called, 28 + ends);
+    assert_eq!(called, 29 + ends);
     let all = page.matches("(\"agent_").count();
     assert_eq!(all, called, "the page calls a command that isn't there");
 }

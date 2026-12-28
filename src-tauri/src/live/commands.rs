@@ -185,6 +185,15 @@ pub async fn agent_session_ignored(sessions: Sessions<'_>, id: String) -> AppRes
     Box::pin(sessions.ignored(&id)).await
 }
 
+/// The refusal of a Keep or Discard while another worktree would go with the session's own.
+#[tauri::command]
+pub async fn agent_session_nested_refusal(
+    sessions: Sessions<'_>,
+    id: String,
+) -> AppResult<Option<AppError>> {
+    Box::pin(sessions.nested_refusal(&id)).await
+}
+
 #[tauri::command]
 pub async fn agent_session_resume(sessions: Sessions<'_>, id: String) -> AppResult<()> {
     Box::pin(sessions.resume(&id)).await
