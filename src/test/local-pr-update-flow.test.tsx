@@ -68,6 +68,7 @@ import type {
 import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
 import {
+  LOCAL_PR_MERGED_REFUSAL,
   type LocalPr,
   listLocalPrs,
   type PendingUpdate,
@@ -747,7 +748,9 @@ describe("LocalPrView: the stash prompt after Update branch", () => {
     vi.mocked(gitMergeAutostash).mockReturnValue(compound.promise);
     await act(async () => read.resolve(records[0]));
     await settle();
-    expect(vi.mocked(gitMergeAutostash).mock.calls).toEqual([[REPO, "main"]]);
+    expect(vi.mocked(gitMergeAutostash).mock.calls).toEqual([
+      [REPO, "main", "feat"],
+    ]);
     held();
     await act(async () => compound.resolve({ kind: "reapplied" }));
     await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
@@ -808,38 +811,48 @@ describe("LocalPrView: the stash prompt after Update branch", () => {
     ]);
   });
 
-  it("another branch checked out under the open prompt stashes nothing and says why", async () => {
-    const view = await prompted();
-    // The page's own poll is under way, begun before the checkout changed.
-    const poll = deferred<RepoStatus>();
-    vi.mocked(gitStatus).mockReturnValueOnce(poll.promise);
-    act(() => {
-      void view.client.refetchQueries({ queryKey: repoKeys.status(REPO) });
-    });
-    const old = repoStatus;
-    repoStatus = statusOn("other", true);
-    await userEvent.click(promptConfirm());
-    await act(async () => poll.resolve(old));
-    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
-    expect(toastError).toHaveBeenCalledWith(
-      expect.objectContaining({
-        message: "feat is no longer checked out, so nothing was updated.",
-      }),
-    );
-    expect(gitMergeAutostash).not.toHaveBeenCalled();
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  });
+  /** The backend's refusal of a run into a branch that isn't checked out any more. */
+  const NOT_CHECKED_OUT = {
+    kind: "command",
+    message: "feat is no longer checked out, so nothing was updated.",
+  };
 
-  it("a checkout that can't be read stashes nothing and shows its own error", async () => {
+  it("another branch checked out under the open prompt is refused by the run, which closes the prompt and frees the button", async () => {
     await prompted();
-    const unread = new Error("status failed");
-    vi.mocked(gitStatus).mockRejectedValue(unread);
+    const run = deferred<never>();
+    vi.mocked(gitMergeAutostash).mockReturnValue(run.promise);
     await userEvent.click(promptConfirm());
     await waitFor(() =>
-      expect(vi.mocked(toastError).mock.calls).toEqual([[unread]]),
+      expect(vi.mocked(gitMergeAutostash).mock.calls).toEqual([
+        [REPO, "main", "feat"],
+      ]),
     );
-    expect(gitMergeAutostash).not.toHaveBeenCalled();
+    await settle();
+    await act(async () => run.reject(NOT_CHECKED_OUT));
+    await waitFor(() =>
+      expect(vi.mocked(toastError).mock.calls).toEqual([[NOT_CHECKED_OUT]]),
+    );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() =>
+      expect(updateButton()).not.toHaveAttribute("aria-disabled"),
+    );
+    expect(gitMergeAutostash).toHaveBeenCalledTimes(1);
+  });
+
+  it("the same refusal names its repository once the user has left it", async () => {
+    await prompted();
+    const run = deferred<never>();
+    vi.mocked(gitMergeAutostash).mockReturnValue(run.promise);
+    await userEvent.click(promptConfirm());
+    await waitFor(() => expect(gitMergeAutostash).toHaveBeenCalledTimes(1));
+    act(() => useUiStore.setState({ repoPath: OTHER_REPO }));
+    await act(async () => run.reject(NOT_CHECKED_OUT));
+    await waitFor(() =>
+      expect(vi.mocked(toastErrorWithNote).mock.calls).toEqual([
+        [NOT_CHECKED_OUT, "In repo"],
+      ]),
+    );
+    expect(toastError).not.toHaveBeenCalled();
   });
 
   describe("a repository switch while the compound runs", () => {
@@ -897,8 +910,8 @@ describe("LocalPrView: the stash prompt after Update branch", () => {
       await userEvent.click(promptConfirm());
       await waitFor(() =>
         expect(vi.mocked(gitMergeAutostash).mock.calls).toEqual([
-          [REPO, "main"],
-          [OTHER_REPO, "main"],
+          [REPO, "main", "feat"],
+          [OTHER_REPO, "main", "feat"],
         ]),
       );
       expect(toast.info).not.toHaveBeenCalled();
@@ -966,7 +979,7 @@ describe("LocalPrView: the stash prompt after Update branch", () => {
       await refusedUpdate();
       await waitFor(() =>
         expect(vi.mocked(gitMergeAutostash).mock.calls).toEqual([
-          [REPO, "main"],
+          [REPO, "main", "feat"],
         ]),
       );
       expect(readLocalPrFromDisk).toHaveBeenCalledTimes(2);
@@ -1697,6 +1710,7 @@ describe("LocalPrView: resolving conflicts before approval", () => {
     );
     const compound = deferred<{ kind: "reapplied" }>();
     vi.mocked(gitMergeAutostash).mockReturnValue(compound.promise);
+    records = [makePr(), makePr({ id: "b", title: "Other", head: "feat-2" })];
     const user = userEvent.setup();
     const view = renderView();
     await findStrip("This branch is 3 commits behind main.");
@@ -1706,9 +1720,12 @@ describe("LocalPrView: resolving conflicts before approval", () => {
       await screen.findByRole("button", { name: /Stash and reapply/ }),
     );
     await waitFor(() =>
-      expect(gitMergeAutostash).toHaveBeenCalledWith(REPO, "main"),
+      expect(gitMergeAutostash).toHaveBeenCalledWith(REPO, "main", "feat"),
     );
-    // The remounted view's slot and recovery observer start empty.
+    // The remounted view's slot and recovery observer start empty. The compound names the
+    // branch it merges into, so another one checked out meanwhile frees nothing.
+    repoStatus = statusOn("feat-2", false);
+    view.client.setQueryData(repoKeys.status(REPO), repoStatus);
     view.remount();
     await findStrip("Updating feat from main…");
     await settle();
@@ -1716,6 +1733,13 @@ describe("LocalPrView: resolving conflicts before approval", () => {
     const held = screen.getByRole("button", { name: "Update branch" });
     expect(held).toHaveAttribute("aria-disabled", "true");
     expect(held).toHaveAccessibleDescription("Updating this branch…");
+    // The other pull request's branch is the one checked out, but not the one updated.
+    view.showPr("b");
+    await findStrip("This branch is 3 commits behind main.");
+    await settle();
+    expect(
+      screen.getByRole("button", { name: "Update branch" }),
+    ).not.toHaveAccessibleDescription("Updating this branch…");
     await act(async () => compound.resolve({ kind: "reapplied" }));
   });
 
@@ -3902,6 +3926,13 @@ describe("LocalPrView: where focus lands when its dialogs close", () => {
     );
     const cancel = within(dialog).getByRole("button", { name: "Cancel" });
     await waitFor(() => expect(cancel).not.toHaveAttribute("aria-disabled"));
+    // The page has read the merged record by now, so Publish says why it holds.
+    const publish = within(dialog).getByRole("button", { name: /^Publish to/ });
+    expect(publish).toHaveAttribute("aria-disabled", "true");
+    expect(publish).toHaveAccessibleDescription(
+      LOCAL_PR_MERGED_REFUSAL.publish,
+    );
+    expect(publish).toHaveFocus();
     return cancel;
   }
 

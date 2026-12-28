@@ -397,28 +397,77 @@ pub(crate) async fn stash_pull_fallthrough(
 }
 
 /// Merge `branch` into the current one with the uncommitted changes stashed across
-/// the merge and reapplied afterwards. Plain `--no-edit` merges only.
+/// the merge and reapplied afterwards. Plain `--no-edit` merges only. `into` names the
+/// branch the merge has to land in: with another one checked out, nothing is stashed or merged.
 #[tauri::command]
 pub async fn git_merge_autostash(
     state: State<'_, AppState>,
     repo_path: String,
     branch: String,
+    into: Option<String>,
 ) -> AppResult<AutostashOutcome> {
-    git_merge_autostash_core(&state, repo_path, branch).await
+    merge_autostash(&state, repo_path, branch, into.as_deref()).await
 }
 
+/// Refuses unless `into` is the branch checked out here, judged as a local pull request's
+/// update judges its head: by its stored spelling, then [`is_current_branch`]. A detached or
+/// unborn HEAD has no branch checked out. A HEAD on another capitalization is refused as the
+/// update refuses it: a merge there would rename or twin the stored branch.
+///
+/// [`is_current_branch`]: crate::git::ops::is_current_branch
+async fn refuse_unless_checked_out(repo_path: &str, into: &str) -> AppResult<()> {
+    use crate::git::branches::{
+        current_branch_name, head_is_unborn, other_spelling_message, stored_branch_spelling,
+        writes_through_another_spelling,
+    };
+    let stored = stored_branch_spelling(repo_path, into).await?;
+    if let Some(current) = current_branch_name(repo_path).await? {
+        if crate::git::ops::is_current_branch(repo_path, &current, &stored).await?
+            && !head_is_unborn(repo_path).await?
+        {
+            if writes_through_another_spelling(&current, &stored, true) {
+                return Err(AppError::Command(other_spelling_message(
+                    repo_path, &current, &stored,
+                )));
+            }
+            return Ok(());
+        }
+    }
+    Err(AppError::Command(format!(
+        "{into} is no longer checked out, so nothing was updated."
+    )))
+}
+
+/// [`merge_autostash`] into whichever branch is checked out.
+#[cfg(test)]
 pub(crate) async fn git_merge_autostash_core(
     state: &AppState,
     repo_path: String,
     branch: String,
 ) -> AppResult<AutostashOutcome> {
+    merge_autostash(state, repo_path, branch, None).await
+}
+
+async fn merge_autostash(
+    state: &AppState,
+    repo_path: String,
+    branch: String,
+    into: Option<&str>,
+) -> AppResult<AutostashOutcome> {
     validate_ref_name(&branch)?;
+    if let Some(into) = into {
+        crate::git::branches::validate_branch_name(into)?;
+    }
 
     let domain = state.working_tree_lock(&repo_path).await;
     let _guard = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a merge").await?;
     crate::git::ops::refuse_mid_op(&repo_path).await?;
     let network = state.network_lock(&repo_path).await;
     let _net_guard = acquire_repo_lock(&network, NETWORK_LOCK_WAIT_TIMEOUT, "a merge").await?;
+    // Ahead of every check below, whose refusals speak about the branch checked out.
+    if let Some(into) = into {
+        refuse_unless_checked_out(&repo_path, into).await?;
+    }
     let rev = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
     let refuses_unrelated =
         match ignored_guard::target_commit(&repo_path, &rev, DEFAULT_TIMEOUT, "Merge").await? {
@@ -442,6 +491,10 @@ pub(crate) async fn git_merge_autostash_core(
             None => false,
         };
 
+    // Again right before the stash: a program outside the app doesn't take the locks above.
+    if let Some(into) = into {
+        refuse_unless_checked_out(&repo_path, into).await?;
+    }
     stashed_compound(&repo_path, "merge", "merge", || async {
         // Read AFTER the push: it can mint `refs/stash`, which a bare `stash` resolves
         // to before refs/heads, so only the post-push read sees that ambiguity.
@@ -500,7 +553,7 @@ pub(crate) async fn git_rebase_autostash_core(
     // `core.editor=true` mirrors it so git never blocks on an editor.
     let op = match pinned {
         None => {
-            // Read after the push, as in `git_merge_autostash_core`.
+            // Read after the push, as in `merge_autostash`.
             let rev = crate::git::branches::branch_first_rev(&repo_path, &branch).await;
             run_git_raw(
                 Some(&repo_path),
@@ -557,7 +610,7 @@ pub(crate) async fn git_rebase_onto_autostash_core(
     crate::git::ops::refuse_mid_op(&repo_path).await?;
 
     let stashed = autostash_push(&repo_path).await?;
-    // Read after the push, as in `git_merge_autostash_core`.
+    // Read after the push, as in `merge_autostash`.
     let new_base = crate::git::branches::branch_first_rev(&repo_path, &new_base).await;
     let old_base = crate::git::branches::branch_first_rev(&repo_path, &old_base).await;
     // Inlined for the same reason as `git_rebase_autostash_core` above.
@@ -4255,7 +4308,7 @@ mod tests {
         let autostash = production_cut(include_str!("autostash.rs"));
         let pull_guard = production_cut(include_str!("pull_guard.rs"));
         let sites = [
-            ("autostash.rs", &autostash, "git_merge_autostash_core"),
+            ("autostash.rs", &autostash, "merge_autostash"),
             ("pull_guard.rs", &pull_guard, "merge_pinned_autostash"),
             ("pull_guard.rs", &pull_guard, "merge_fetched"),
         ];
@@ -4507,6 +4560,205 @@ mod tests {
         let state = AppState::default();
         let merged = git_merge_autostash_core(&state, f.repo.clone(), "incoming".into()).await;
         f.assert_refused("Merge", merged, "stashed merge").await;
+    }
+
+    /// `fut`'s output with every argv it spawned.
+    async fn spawn_logged<T>(fut: impl std::future::Future<Output = T>) -> (T, Vec<Vec<String>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let sink = seen.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            let argv = args.iter().map(|a| a.to_string()).collect();
+            sink.lock().unwrap().push(argv);
+        });
+        let out = crate::git::runner::GIT_SPAWN_LOG.scope(hook, fut).await;
+        let log = seen.lock().unwrap().clone();
+        (out, log)
+    }
+
+    #[track_caller]
+    fn assert_not_checked_out(merged: &AppResult<AutostashOutcome>, into: &str) {
+        let expected = format!("{into} is no longer checked out, so nothing was updated.");
+        assert!(
+            matches!(merged, Err(AppError::Command(m)) if *m == expected),
+            "{merged:?}"
+        );
+    }
+
+    /// The merge lands in the branch it names, or with none named in whichever is checked
+    /// out, by the same git runs less the two looks at the checkout.
+    #[tokio::test]
+    async fn merge_autostash_lands_in_the_branch_it_names() {
+        let (dir, repo) = setup_with_feat("merge-into").await;
+        let start = rev(&repo, "HEAD").await;
+        let feat = rev(&repo, "refs/heads/feat").await;
+        let (looked, look) = spawn_logged(refuse_unless_checked_out(&repo, "main")).await;
+        looked.unwrap();
+        assert!(!look.is_empty(), "fixture: the look is logged");
+
+        let mut runs = Vec::new();
+        let mut names = vec![None, Some("main")];
+        if crate::git::branches::tests::is_aliased(&repo, "MAIN").await {
+            names.push(Some("MAIN"));
+        }
+        for into in names {
+            git(&repo, &["reset", "-q", "--hard", &start]).await;
+            write(dir.path(), "b.txt", "mine\n");
+            let state = AppState::default();
+            let merge = merge_autostash(&state, repo.clone(), "feat".into(), into);
+            let (outcome, log) = spawn_logged(merge).await;
+            assert!(
+                matches!(outcome, Ok(AutostashOutcome::Reapplied)),
+                "{into:?}: {outcome:?}"
+            );
+            assert_eq!(rev(&repo, "refs/heads/main").await, feat, "{into:?}");
+            assert_eq!(read(dir.path(), "b.txt"), "mine\n", "{into:?}");
+            runs.push(log);
+        }
+        let looks = |log: &[Vec<String>]| -> Vec<usize> {
+            (0..log.len())
+                .filter(|&at| log[at..].starts_with(&look))
+                .collect()
+        };
+        assert_eq!(looks(&runs[0]), Vec::<usize>::new());
+        let at = looks(&runs[1]);
+        assert_eq!(at.len(), 2, "{:?}", runs[1]);
+        let mut rest = runs[1].clone();
+        for at in at.into_iter().rev() {
+            rest.drain(at..at + look.len());
+        }
+        assert_eq!(rest, runs[0]);
+    }
+
+    /// Another branch, a detached HEAD or an unborn one is refused by the name asked for,
+    /// with nothing stashed, merged or moved.
+    #[tokio::test]
+    async fn merge_autostash_refuses_a_branch_that_is_not_checked_out() {
+        for at in ["other", "detached", "unborn"] {
+            let (dir, repo) = setup_with_feat("merge-not-into").await;
+            let (args, into) = match at {
+                "other" => (["switch", "-q", "-c", "other"], "main"),
+                "detached" => (["switch", "-q", "--detach", "main"], "main"),
+                _ => (["symbolic-ref", "HEAD", "refs/heads/unborn", ""], "unborn"),
+            };
+            let args: Vec<&str> = args.into_iter().filter(|a| !a.is_empty()).collect();
+            git(&repo, &args).await;
+            write(dir.path(), "b.txt", "mine\n");
+            let before = repo_snapshot(&repo).await;
+            let state = AppState::default();
+            let merged = merge_autostash(&state, repo.clone(), "feat".into(), Some(into)).await;
+            assert_eq!(repo_snapshot(&repo).await, before, "{at}");
+            assert!(stash_list(&repo).await.is_empty(), "{at}");
+            assert_eq!(read(dir.path(), "b.txt"), "mine\n", "{at}");
+            assert_not_checked_out(&merged, into);
+        }
+    }
+
+    /// A HEAD on another capitalization of the branch asked for is refused as the update
+    /// refuses it, with nothing stashed and both names as they were.
+    #[tokio::test]
+    async fn merge_autostash_refuses_a_checkout_on_another_capitalization() {
+        let (dir, repo) = setup_with_feat("merge-into-case").await;
+        git(&repo, &["branch", "Feature"]).await;
+        if !crate::git::branches::tests::is_aliased(&repo, "feature").await {
+            return;
+        }
+        git(&repo, &["switch", "-q", "feature"]).await;
+        let head = git(&repo, &["symbolic-ref", "HEAD"]).await;
+        assert_eq!(head.trim(), "refs/heads/feature", "fixture");
+        write(dir.path(), "b.txt", "mine\n");
+        let before = repo_snapshot(&repo).await;
+        let state = AppState::default();
+        let merged = merge_autostash(&state, repo.clone(), "feat".into(), Some("Feature")).await;
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert!(stash_list(&repo).await.is_empty());
+        let expected = crate::git::branches::other_spelling_message(&repo, "feature", "Feature");
+        assert!(
+            matches!(&merged, Err(AppError::Command(m)) if *m == expected),
+            "{merged:?}"
+        );
+    }
+
+    /// The wrong branch is said before a refusal that speaks about the one checked out.
+    #[tokio::test]
+    async fn merge_autostash_names_the_wrong_branch_before_its_ignored_files() {
+        use crate::git::ignored_guard::tests::{Fixture, Shape};
+        let f = Fixture::new(Shape::IgnoredFile, true).await;
+        git(&f.repo, &["branch", "elsewhere"]).await;
+        let (state, into) = (AppState::default(), Some("elsewhere"));
+        let merged = merge_autostash(&state, f.repo.clone(), "incoming".into(), into).await;
+        assert_not_checked_out(&merged, "elsewhere");
+    }
+
+    /// A checkout that changes while the merge waits for the working tree is refused.
+    #[tokio::test]
+    async fn merge_autostash_looks_at_the_checkout_after_its_wait() {
+        let (dir, repo) = setup_with_feat("merge-into-wait").await;
+        git(&repo, &["branch", "other"]).await;
+        write(dir.path(), "b.txt", "mine\n");
+        let state = AppState::default();
+        let domain = state.working_tree_lock(&repo).await;
+        let held = acquire_repo_lock(&domain, LOCK_WAIT_TIMEOUT, "a test").await;
+        let held = held.unwrap();
+        let users = || std::sync::Arc::strong_count(&domain.lock());
+        let idle = users();
+
+        let merge = merge_autostash(&state, repo.clone(), "feat".into(), Some("main"));
+        let switch_while_waiting = async {
+            while users() == idle {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            git(&repo, &["switch", "-q", "other"]).await;
+            let before = repo_snapshot(&repo).await;
+            drop(held);
+            before
+        };
+        let both = async { tokio::join!(merge, switch_while_waiting) };
+        let (merged, before) = tokio::time::timeout(TEST_GIT_HANG_GUARD, both)
+            .await
+            .expect("the merge reaches its wait");
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert_not_checked_out(&merged, "main");
+    }
+
+    /// Another program that switches the checkout under the locks, after the first look, is
+    /// seen before anything is stashed.
+    #[tokio::test]
+    async fn merge_autostash_looks_at_the_checkout_again_before_its_stash() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (dir, repo) = setup_with_feat("merge-into-again").await;
+        git(&repo, &["branch", "other"]).await;
+        write(dir.path(), "b.txt", "mine\n");
+        let (looked, look) = spawn_logged(refuse_unless_checked_out(&repo, "main")).await;
+        looked.unwrap();
+        // The switch comes just before the git run after the one that ends the first look.
+        let last = look.last().unwrap().clone();
+        let (step, at) = (std::sync::Arc::new(AtomicUsize::new(0)), repo.clone());
+        let seen = step.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            if seen.load(Ordering::SeqCst) == 1 {
+                let switched = std::process::Command::new("git")
+                    .test_git_env()
+                    .args(["-C", &at, "switch", "-q", "other"])
+                    .status();
+                assert!(switched.unwrap().success());
+                seen.store(2, Ordering::SeqCst);
+            } else if args == last && seen.load(Ordering::SeqCst) == 0 {
+                seen.store(1, Ordering::SeqCst);
+            }
+        });
+        let start = rev(&repo, "HEAD").await;
+        let state = AppState::default();
+        let merge = merge_autostash(&state, repo.clone(), "feat".into(), Some("main"));
+        let merged = crate::git::runner::GIT_SPAWN_LOG.scope(hook, merge).await;
+        assert_eq!(step.load(Ordering::SeqCst), 2, "fixture: it switched");
+        assert_not_checked_out(&merged, "main");
+        assert!(stash_list(&repo).await.is_empty());
+        assert_eq!(read(dir.path(), "b.txt"), "mine\n");
+        let head = git(&repo, &["symbolic-ref", "HEAD"]).await;
+        assert_eq!(head.trim(), "refs/heads/other");
+        for branch in ["main", "other"] {
+            assert_eq!(rev(&repo, branch).await, start, "{branch} unmoved");
+        }
     }
 
     #[tokio::test]

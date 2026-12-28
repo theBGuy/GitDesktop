@@ -1,5 +1,6 @@
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -12,10 +13,10 @@ use crate::git::commit::{
 use crate::git::history::validate_hash;
 use crate::git::ignored_guard::{self, ignored_files_in_the_way};
 use crate::git::runner::{
-    acquire_repo_lock, holder_label, run_git, run_git_mutating, run_git_mutating_raw, run_git_raw,
-    run_git_raw_env, run_git_raw_index_retry, run_git_raw_input, subcommand_of,
-    with_config_write_lock, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT, NETWORK_LOCK_WAIT_TIMEOUT,
-    NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    acquire_repo_lock, blames_index_lock, holder_label, run_git, run_git_mutating,
+    run_git_mutating_raw, run_git_raw, run_git_raw_env, run_git_raw_index_retry, run_git_raw_input,
+    subcommand_of, with_config_write_lock, GitOutput, DEFAULT_TIMEOUT, INDEX_LOCK_RETRY_DELAY,
+    LOCK_WAIT_TIMEOUT, NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
 use crate::git::types::{
     CommitDate, FileDiff, RebaseStop, RepoOpState, RewriteStep, StashEntry, TagInfo,
@@ -6017,11 +6018,98 @@ async fn fence_admits(
     }
 }
 
-/// [`finalize_base`]'s refusal for a base that moved: its remedy is a re-run of the merge.
+/// A checkout a fast-forward runs in: the write moves whatever its HEAD is on.
+struct HeldCheckout<'a> {
+    dir: &'a str,
+    /// Where the branch and HEAD have to be, and the refusal when they aren't.
+    tip: &'a str,
+    moved: fn(&str) -> String,
+}
+
+impl HeldCheckout<'_> {
+    /// Refuses unless this checkout holds `branch`, by a spelling a write through its HEAD
+    /// keeps, with the branch and that HEAD both at `tip`.
+    async fn still_holds(&self, branch: &str) -> AppResult<()> {
+        use crate::git::branches::{
+            current_branch_name, head_commit, holds_branch, other_spelling_message,
+            spelling_reaches_branch, writes_through_another_spelling,
+        };
+        let moved = || AppError::Command((self.moved)(branch));
+        let Some(now) = current_branch_name(self.dir).await? else {
+            return Err(moved());
+        };
+        if !holds_branch(self.dir, &now, branch).await
+            || !spelling_reaches_branch(self.dir, &now, branch).await?
+            || branch_tip(self.dir, branch).await? != self.tip
+        {
+            return Err(moved());
+        }
+        let head = head_commit(self.dir).await?;
+        if writes_through_another_spelling(&now, branch, head.is_some()) {
+            return Err(AppError::Command(other_spelling_message(
+                self.dir, &now, branch,
+            )));
+        }
+        if head.as_deref() != Some(self.tip) {
+            return Err(moved());
+        }
+        Ok(())
+    }
+}
+
+/// What a [`fenced_write`] moves: `branch` to `new_sha`, through the HEAD of `through`, or
+/// with `None` by naming the ref and its old value.
+struct BranchWrite<'a> {
+    repo_path: &'a str,
+    branch: &'a str,
+    new_sha: &'a str,
+    through: Option<HeldCheckout<'a>>,
+}
+
+/// One git write of [`finalize_branch`]; `None` when `fence` says the target already landed,
+/// with nothing written by this try. Tried once more over another program's index.lock, as
+/// [`run_git_raw_index_retry`] does, but the fence is asked right before EACH try: what it
+/// answers for can change during the wait. So can the checkout, since `git switch` moves HEAD
+/// just after it lets that lock go. It is read ahead of the second ask, and its refusal
+/// waits for the answer: a landing in this very checkout moves its HEAD too.
+async fn fenced_write(
+    fence: Option<WriteFence<'_>>,
+    write: BranchWrite<'_>,
+    args: &[&str],
+    timeout: Duration,
+) -> AppResult<Option<GitOutput>> {
+    let BranchWrite {
+        repo_path,
+        branch,
+        new_sha,
+        through,
+    } = write;
+    let dir = through.as_ref().map_or(repo_path, |checkout| checkout.dir);
+    let mut retried = false;
+    loop {
+        let held = match &through {
+            Some(checkout) if retried => checkout.still_holds(branch).await,
+            _ => Ok(()),
+        };
+        if !fence_admits(fence, repo_path, branch, new_sha).await? {
+            return Ok(None);
+        }
+        held?;
+        let out = run_git_raw(Some(dir), args, timeout).await?;
+        if retried || out.code == 0 || !blames_index_lock(&out.stderr) {
+            return Ok(Some(out));
+        }
+        retried = true;
+        tokio::time::sleep(INDEX_LOCK_RETRY_DELAY).await;
+    }
+}
+
+/// [`finalize_base`]'s refusal for a base that moved, or whose checkout switched away: its
+/// remedy is a re-run of the merge.
 fn merge_target_moved(base: &str) -> String {
     format!(
-        "{base} moved while this merge was being prepared, so advancing it would discard \
-         that change. {base} is unchanged — re-run the merge from its current tip."
+        "{base} moved, or its checkout switched to another branch, while this merge was being \
+         prepared, so nothing was merged. Re-run the merge from {base}'s current tip."
     )
 }
 
@@ -6147,7 +6235,11 @@ async fn refuse_other_spelling_checkout(
 ///
 /// [`holds_branch`]: crate::git::branches::holds_branch
 /// [`spelling_reaches_branch`]: crate::git::branches::spelling_reaches_branch
-async fn is_current_branch(repo_path: &str, current: &str, branch: &str) -> AppResult<bool> {
+pub(crate) async fn is_current_branch(
+    repo_path: &str,
+    current: &str,
+    branch: &str,
+) -> AppResult<bool> {
     use crate::git::branches::{holds_branch, spelling_reaches_branch};
     Ok(current != "HEAD"
         && holds_branch(repo_path, current, branch).await
@@ -6159,7 +6251,8 @@ async fn is_current_branch(repo_path: &str, current: &str, branch: &str) -> AppR
 /// moved, or whose checkout switched away, and `verb` ends the in-operation refusal, so
 /// each flow names its own remedy in its start gate's words. Takes the working-tree locks
 /// it needs itself, so a caller must hold none of them. `fence` is checked after every
-/// cleanup, lock wait and preflight, right before the one git write that moves `branch`.
+/// cleanup, lock wait and preflight, right before each try of the one git write that moves
+/// `branch` ([`fenced_write`]).
 #[allow(clippy::too_many_arguments)]
 async fn finalize_branch(
     state: &AppState,
@@ -6269,15 +6362,25 @@ async fn finalize_branch(
                 return Err(ignored_guard::finalize_refusal(branch, None, &paths));
             }
         }
-        if !fence_admits(fence, repo_path, branch, new_sha).await? {
-            return Ok(());
-        }
-        let out = run_git_raw_index_retry(
-            repo_path,
+        let Some(out) = fenced_write(
+            fence,
+            BranchWrite {
+                repo_path,
+                branch,
+                new_sha,
+                through: Some(HeldCheckout {
+                    dir: repo_path,
+                    tip: &tip_now,
+                    moved,
+                }),
+            },
             &["merge", "--ff-only", "--no-overwrite-ignore", new_sha],
             WORKTREE_OP_TIMEOUT,
         )
-        .await?;
+        .await?
+        else {
+            return Ok(());
+        };
         if out.code != 0 {
             return Err(AppError::Git {
                 code: out.code,
@@ -6357,24 +6460,12 @@ async fn finalize_branch(
         // still holds the branch, the branch is still at `tip_now`, its spelling is one a
         // write through its HEAD keeps, and that HEAD, which the fast-forward moves, is at
         // `tip_now`.
-        let Some(now) = current_branch_name(&worktree).await? else {
-            return Err(AppError::Command(moved(branch)));
+        let held = HeldCheckout {
+            dir: &worktree,
+            tip: &tip_now,
+            moved,
         };
-        if !holds_branch(&worktree, &now, branch).await
-            || !spelling_reaches_branch(&worktree, &now, branch).await?
-            || branch_tip(&worktree, branch).await? != tip_now
-        {
-            return Err(AppError::Command(moved(branch)));
-        }
-        let head = crate::git::branches::head_commit(&worktree).await?;
-        if crate::git::branches::writes_through_another_spelling(&now, branch, head.is_some()) {
-            return Err(AppError::Command(
-                crate::git::branches::other_spelling_message(&worktree, &now, branch),
-            ));
-        }
-        if head.as_deref() != Some(tip_now.as_str()) {
-            return Err(AppError::Command(moved(branch)));
-        }
+        held.still_holds(branch).await?;
         // Read before the merge: a never-fast-forward strategy overrides `--ff-only`.
         let advances =
             match ignored_guard::fast_forward_relation(&worktree, "HEAD", new_sha, DEFAULT_TIMEOUT)
@@ -6410,15 +6501,21 @@ async fn finalize_branch(
                 ));
             }
         }
-        if !fence_admits(fence, repo_path, branch, new_sha).await? {
-            return Ok(());
-        }
-        let out = run_git_raw_index_retry(
-            &worktree,
+        let Some(out) = fenced_write(
+            fence,
+            BranchWrite {
+                repo_path,
+                branch,
+                new_sha,
+                through: Some(held),
+            },
             &["merge", "--ff-only", "--no-overwrite-ignore", new_sha],
             WORKTREE_OP_TIMEOUT,
         )
-        .await?;
+        .await?
+        else {
+            return Ok(());
+        };
         if out.code != 0 {
             return Err(AppError::Command(format!(
                 "{branch} is checked out at {worktree}; couldn't fast-forward it there \
@@ -6459,13 +6556,22 @@ async fn finalize_branch(
     if worktree_holding(&listed, repo_path, branch).await.is_some() {
         return Err(AppError::Command(checked_out_meanwhile(branch)));
     }
-    if !fence_admits(fence, repo_path, branch, new_sha).await? {
+    let Some(out) = fenced_write(
+        fence,
+        BranchWrite {
+            repo_path,
+            branch,
+            new_sha,
+            through: None,
+        },
+        &args,
+        DEFAULT_TIMEOUT,
+    )
+    .await?
+    else {
         return Ok(());
-    }
-    let written = run_git_raw_index_retry(repo_path, &args, DEFAULT_TIMEOUT)
-        .await
-        .and_then(check_code);
-    written.map_err(|e| match e {
+    };
+    check_code(out).map_err(|e| match e {
         // Only a CAS mismatch means `branch` moved — git says `is at <sha> but
         // expected <sha>` (measured, 2.51.1). "cannot lock ref" alone does NOT
         // discriminate: a stale .lock file and a permissions failure say it too,
@@ -27221,7 +27327,7 @@ mod tests {
         ),
         (
             "autostash.rs",
-            "git_merge_autostash_core",
+            "merge_autostash",
             1,
             "WORKTREE_OP_TIMEOUT",
             "",
@@ -27393,6 +27499,18 @@ mod tests {
         for (file, text) in files {
             assert_eq!(merge_budget_violations(file, text), Vec::<String>::new());
         }
+        // `finalize_branch`'s rows prove the budget it hands `fenced_write`, whose one run
+        // must take it.
+        let row: [RunRow; 1] = [("fenced_write", "run_git_raw", None, &["timeout"])];
+        let fenced =
+            |text: &str| run_row_violations(&crate::source_scan::index("ops.rs", text), &row);
+        assert_eq!(fenced(&ops), Vec::<String>::new());
+        let run = "run_git_raw(Some(dir), args, timeout)";
+        assert_eq!(ops.matches(run).count(), 1, "the fenced run");
+        assert_eq!(
+            fenced(&ops.replace(run, "run_git_raw(Some(dir), args, DEFAULT_TIMEOUT)")),
+            ["fenced_write: `run_git_raw` budgets [DEFAULT_TIMEOUT], expected [timeout]"]
+        );
         // Moves the first `WORKTREE_OP_TIMEOUT` past `marker` inside fn `func` to
         // `DEFAULT_TIMEOUT`; a marker rather than a whole line survives a rewrap.
         let respelled = |text: &str, func: &str, marker: &str| {
@@ -27405,13 +27523,7 @@ mod tests {
         let floors = [
             ("ops.rs", &ops, "git_merge_core", "&args,", 1),
             ("ops.rs", &ops, "finalize_branch", "\"--ff-only\"", 1),
-            (
-                "ops.rs",
-                &ops,
-                "finalize_branch",
-                "&worktree,\n            &[\"merge\"",
-                2,
-            ),
+            ("ops.rs", &ops, "finalize_branch", "through: Some(held)", 2),
             ("ops.rs", &ops, "merge_local_pr", "\"--squash\"", 1),
             ("ops.rs", &ops, "merge_local_pr", "\"--no-ff\"", 2),
             ("ops.rs", &ops, "update_local_pr_head", "&subject", 1),
@@ -27429,7 +27541,7 @@ mod tests {
             (
                 "autostash.rs",
                 &autostash,
-                "git_merge_autostash_core",
+                "merge_autostash",
                 "\"merge\"",
                 1,
             ),
@@ -27476,7 +27588,7 @@ mod tests {
             vec![
                 "f merge argv 1: unlisted, run on `DEFAULT_TIMEOUT`",
                 "f merge argv 2: unlisted, run on `NETWORK_TIMEOUT`",
-                "git_merge_autostash_core merge argv 1: listed, not found",
+                "merge_autostash merge argv 1: listed, not found",
             ]
         );
     }
@@ -31574,8 +31686,8 @@ mod tests {
     fn local_pr_update_moved_sentences_are_pinned() {
         assert_eq!(
             merge_target_moved("main"),
-            "main moved while this merge was being prepared, so advancing it would discard \
-             that change. main is unchanged — re-run the merge from its current tip."
+            "main moved, or its checkout switched to another branch, while this merge was being \
+             prepared, so nothing was merged. Re-run the merge from main's current tip."
         );
         assert_eq!(
             update_moved_at_start("feat"),
@@ -41537,10 +41649,7 @@ mod tests {
         let AppError::Command(message) = err else {
             panic!("{err:?}")
         };
-        assert!(
-            message.starts_with("local moved while this merge was being prepared"),
-            "{message}"
-        );
+        assert_eq!(message, merge_target_moved("local"));
         f.assert_intact().await;
         assert_eq!(
             run(&f.repo, &["rev-parse", "refs/heads/other"]).await,
@@ -43249,6 +43358,191 @@ mod tests {
             changed_after_approval("feature")
         );
         assert_eq!(f.base_now().await, f.base_tip, "base unmoved");
+    }
+
+    type Spawned = std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+    /// A spawn log and every argv it saw. The first `--ff-only` try finds another program's
+    /// index.lock in `git_dir`; just before the git run after it, whichever that is, the
+    /// lock goes and `then` runs. So nothing rests on how long the retry waits.
+    fn lock_the_first_try(
+        git_dir: &Path,
+        then: impl Fn() + Send + Sync + 'static,
+    ) -> (std::sync::Arc<impl Fn(&[&str]) + Send + Sync>, Spawned) {
+        let spawned = Spawned::default();
+        let (seen, lock) = (spawned.clone(), git_dir.join("index.lock"));
+        let log = std::sync::Arc::new(move |args: &[&str]| {
+            let mut seen = seen.lock().unwrap();
+            let after_the_first = seen.last().is_some_and(|argv| is_fast_forward(argv));
+            if after_the_first && fast_forwards(&seen).len() == 1 {
+                std::fs::remove_file(&lock).unwrap();
+                then();
+            }
+            seen.push(args.iter().map(|a| a.to_string()).collect());
+            if fast_forwards(&seen) == [seen.len() - 1] {
+                std::fs::write(&lock, "").unwrap();
+            }
+        });
+        (log, spawned)
+    }
+
+    fn is_fast_forward(argv: &[String]) -> bool {
+        argv.iter().any(|a| a == "--ff-only")
+    }
+
+    /// Where the `--ff-only` tries stand in `spawned`.
+    fn fast_forwards(spawned: &[Vec<String>]) -> Vec<usize> {
+        let at = spawned.iter().enumerate();
+        at.filter(|(_, argv)| is_fast_forward(argv))
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    /// Another program's git run in `dir`, from inside a spawn log, which can't await.
+    fn git_meanwhile(dir: &str, args: &[&str]) {
+        let ran = std::process::Command::new("git")
+            .test_git_env()
+            .args(["-C", dir])
+            .args(args)
+            .status();
+        assert!(ran.unwrap().success(), "{args:?}");
+    }
+
+    /// What another program does between the two tries of a fast-forward.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        /// `feature` moves past its approved commit.
+        HeadMoves,
+        /// The checkout the write runs in switches to a new branch at the same commit.
+        Switches,
+        /// The checked-out base goes back a commit, which a fast-forward would undo.
+        BaseMoves,
+    }
+
+    /// The base's fast-forward meets another program's index.lock, in the main checkout and
+    /// in a linked worktree that holds the base. A head, a base or a checkout that moved by
+    /// the second try refuses the merge with nothing written; otherwise it lands.
+    #[tokio::test]
+    async fn merge_local_pr_looks_again_before_a_second_try() {
+        use Meanwhile::{BaseMoves, HeadMoves, Nothing, Switches};
+        for (linked, meanwhile) in [
+            (false, HeadMoves),
+            (true, HeadMoves),
+            (false, Switches),
+            (true, Switches),
+            (false, BaseMoves),
+            (true, BaseMoves),
+            (false, Nothing),
+            (true, Nothing),
+        ] {
+            let case = format!("linked: {linked}, {meanwhile:?}");
+            let f = ApprovedMerge::new("lpm-second-try").await;
+            let late = f.late_commit().await;
+            let holder = if linked {
+                let path = f.trace("linked");
+                git(&f.repo, &["worktree", "add", "-q", &path, &f.base]).await;
+                path
+            } else {
+                git(&f.repo, &["switch", "-q", &f.base]).await;
+                f.repo.clone()
+            };
+            let at = holder.clone();
+            let then = move || match meanwhile {
+                Nothing => {}
+                HeadMoves => git_meanwhile(&at, &["update-ref", "refs/heads/feature", &late]),
+                Switches => git_meanwhile(&at, &["switch", "-q", "-c", "away"]),
+                BaseMoves => git_meanwhile(&at, &["reset", "-q", "--hard", "HEAD~1"]),
+            };
+            let (log, spawned) = lock_the_first_try(&git_dir_of(&holder).await, then);
+
+            let merge = f.merge("feature", "merge", &f.approved);
+            let merged = crate::git::runner::GIT_SPAWN_LOG.scope(log, merge).await;
+            let merged = merged.map(|out| out.status).map_err(command_message);
+            let spawned = spawned.lock().unwrap().clone();
+            let tries = fast_forwards(&spawned);
+            if meanwhile == Switches {
+                let away = rev(&f.repo, "away").await;
+                assert_eq!(away, f.base_tip, "{case}: the new branch is unmoved");
+            }
+            let refusal = match meanwhile {
+                Nothing => None,
+                HeadMoves => Some(changed_after_approval("feature")),
+                Switches | BaseMoves => Some(merge_target_moved(&f.base)),
+            };
+            if refusal.is_some() {
+                let left = match meanwhile {
+                    BaseMoves => rev(&f.repo, &format!("{}~1", f.base_tip)).await,
+                    _ => f.base_tip.clone(),
+                };
+                assert_eq!(f.base_now().await, left, "{case}: base as it was left");
+                assert_eq!(tries.len(), 1, "{case}");
+            } else {
+                let second = rev(&f.repo, &format!("{}^2", f.base)).await;
+                assert_eq!(second, f.approved, "{case}");
+                assert_eq!(tries.len(), 2, "{case}");
+                let ask = &spawned[tries[1] - 1];
+                assert!(
+                    ask.iter().any(|a| a == "refs/heads/feature"),
+                    "{case}: the approval is the last read before the write: {ask:?}"
+                );
+            }
+            let expected = refusal.clone().map_or(Ok("merged".to_string()), Err);
+            assert_eq!(merged, expected, "{case}");
+            let entries = crate::oplog::git_oplog_list(f.repo.clone()).await.unwrap();
+            let entries: Vec<_> = entries
+                .iter()
+                .filter(|e| e.op == MERGE_LOCAL_PR_OP)
+                .map(|e| (e.status.as_str(), e.error.clone()))
+                .collect();
+            let status = if refusal.is_some() { "failed" } else { "done" };
+            assert_eq!(entries, [(status, refusal)], "{case}");
+            assert_eq!(rev(&holder, "HEAD").await, f.base_now().await, "{case}");
+            assert_eq!(git(&holder, &["status", "--porcelain"]).await, "", "{case}");
+            assert_eq!(resolve_worktree_count(&f.repo).await, 0, "{case}");
+            let leaves = std::fs::read_dir(f.root()).unwrap().count();
+            assert_eq!(leaves, 0, "{case}: no resolve worktree is left on disk");
+            if linked {
+                git(&f.repo, &["worktree", "remove", "--force", &holder]).await;
+            }
+        }
+    }
+
+    /// A finish whose first try met an index.lock and whose merge another finish landed
+    /// before the second one: a success that writes nothing more.
+    #[tokio::test]
+    async fn finalize_branch_ends_at_a_landing_its_second_ask_finds() {
+        let m = recorded_local_merge("lpr-second-ask", false).await;
+        let start = rev(&m.repo, &m.base).await;
+        seed_claim(&m.repo, &m.op, "finish", 0);
+        let closed = swapped_journal(&m.repo, &m.op, "closed");
+        let store = crate::oplog::store_path(&m.repo).unwrap();
+        let (repo, landing) = (m.repo.clone(), m.landing.clone());
+        let base_ref = git(&m.repo, &["symbolic-ref", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let (lock, spawned) = lock_the_first_try(&git_dir_of(&m.repo).await, move || {
+            git_meanwhile(&repo, &["update-ref", &base_ref, &landing]);
+        });
+        // Closed as the first try starts, after the first ask renewed the claim.
+        let log = std::sync::Arc::new(move |args: &[&str]| {
+            if args.contains(&"--ff-only") {
+                std::fs::write(&store, &closed).unwrap();
+            }
+            lock(args);
+        });
+
+        let fence = merge_fence(&m.repo, &m.op, &m.base);
+        let (repo, base) = (m.repo.as_str(), m.base.as_str());
+        let into = (repo, base, m.landing.as_str(), base);
+        let finalize = finalize_into(into, Some(&start), Some(WriteFence::Claim(&fence)));
+        let done = crate::git::runner::GIT_SPAWN_LOG.scope(log, finalize).await;
+        done.map_err(command_message).unwrap();
+        let tries = fast_forwards(&spawned.lock().unwrap());
+        assert_eq!(tries.len(), 1, "no second write");
+        assert_eq!(rev(&m.repo, &m.base).await, m.landing);
+        assert_eq!(journal_entry(&m.repo, &m.op).await.status, "failed");
     }
 
     /// A tag with the head's name neither lends it an approval nor hides the branch's own.

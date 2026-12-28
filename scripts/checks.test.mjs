@@ -3790,7 +3790,7 @@ test("unguarded-binding-dispatcher allowlists the non-rebindable dispatchers", (
   ]);
 });
 
-test("raw-local-approval-read flags every member-read spelling", () => {
+test("raw-local-approval-read flags every dot-access spelling", () => {
   assert.deepEqual(rawLocalApproval("const a = pr.approved;"), [1]);
   assert.deepEqual(rawLocalApproval("const a = find(id)?.approved ?? 0;"), [1]);
   assert.deepEqual(rawLocalApproval("const a = pr . approved;"), [1]);
@@ -3807,7 +3807,7 @@ test("raw-local-approval-read passes the rule's own spellings", () => {
     "const w = { ...cur, approved: true, approvedCommit: commit };",
     "const r = { ...approved };",
     "// pr.approved in a comment is no read",
-    // The documented blind spots: neither is a member read.
+    // The documented blind spots: reads the check can't see.
     "const { approved } = pr;",
     'const a = pr["approved"];',
   ]) {

@@ -134,7 +134,7 @@ describe("a stash-and-reapply request with a check of its own", () => {
     expect(recovery.pending).toBe(true);
     stop();
     expect(seen).not.toContain(false);
-    expect(gitMergeAutostash).toHaveBeenCalledWith(REPO, "main");
+    expect(gitMergeAutostash).toHaveBeenCalledWith(REPO, "main", undefined);
     await act(async () => compound.resolve(REAPPLIED));
     await waitFor(() => expect(recovery.pending).toBe(false));
     expect(toast.success).toHaveBeenCalledWith("Updated and reapplied.");
@@ -260,7 +260,11 @@ describe("a stash-and-reapply request with a check of its own", () => {
     expect(button(CONFIRM)).not.toHaveAttribute("aria-disabled", "true");
     await press(CONFIRM);
     await waitFor(() =>
-      expect(gitMergeAutostash).toHaveBeenLastCalledWith(OTHER_REPO, "main"),
+      expect(gitMergeAutostash).toHaveBeenLastCalledWith(
+        OTHER_REPO,
+        "main",
+        undefined,
+      ),
     );
     show(REPO);
     expect(recovery.pending).toBe(true);

@@ -25,7 +25,7 @@ import { notifyRepoChanged } from "@/lib/stores/notifications";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
-import { errorToastAction, toastError, toastErrorWithNote } from "@/lib/toast";
+import { errorToastAction, toastErrorWithNote } from "@/lib/toast";
 import { PROMOTION_BLOCKS_CHECKOUT } from "./checkout-copy";
 import {
   StashReapplyDialog,
@@ -144,7 +144,8 @@ export function reportAutostashOutcome(
 /** Which compound to run once the user confirms. */
 export type StashReapplyRun =
   | { op: "pull"; mode: PullMode }
-  | { op: "merge"; ref: string }
+  // `into`, when given, is the branch the backend requires checked out.
+  | { op: "merge"; ref: string; into?: string }
   // `pin` is the confirmed Rebase's, re-checked by the backend when the
   // compound starts, before its stash.
   | { op: "rebase"; ref: string; pin?: RebasePin }
@@ -281,7 +282,7 @@ export function useStashReapplyRecovery(repoPath: string) {
       case "pull":
         return pullAutostash.mutateAsync(run.mode);
       case "merge":
-        return mergeAutostash.mutateAsync(run.ref);
+        return mergeAutostash.mutateAsync({ branch: run.ref, into: run.into });
       case "rebase":
         return rebaseAutostash.mutateAsync({ branch: run.ref, pin: run.pin });
       case "rebaseOnto":
@@ -349,7 +350,7 @@ export function useStashReapplyRecovery(repoPath: string) {
         detailPreposition: req.detailPreposition,
       });
     } catch (e) {
-      if (!req.onUnhandledError?.(e)) toastError(e);
+      if (!req.onUnhandledError?.(e)) toastErrorFrom(repoPath, e);
     } finally {
       clearOwnPrompt(req);
     }

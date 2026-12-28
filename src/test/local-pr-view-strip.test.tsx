@@ -20,11 +20,15 @@ import { EMPTY_BRANCH_RULES } from "@/lib/branch-rules/types";
 import {
   forgeStatus,
   gitBranchAheadCount,
+  gitBranchDiffFiles,
+  gitBranchFileDiff,
   gitCompareBranches,
   gitConflictPreview,
   gitDefaultBranch,
+  gitFileBase64,
   gitLocalPrHeadTip,
   gitMergeAutostash,
+  gitMergeBase,
   gitStatus,
   gitUpdateBranchFrom,
 } from "@/lib/git/api";
@@ -54,6 +58,7 @@ import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
+import { stubCanvas } from "./canvas-stub";
 import { HEAD_TIP, named } from "./fixtures/local-pr-approval";
 import { unmockedCommands } from "./setup";
 
@@ -87,6 +92,9 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   // A merge staged from outside the view stays in flight.
   gitMergeLocalPr: vi.fn(() => new Promise(() => undefined)),
   gitBranchDiffFiles: vi.fn(async () => []),
+  gitBranchFileDiff: vi.fn(),
+  gitFileBase64: vi.fn(async () => null),
+  readRepoSyntax: vi.fn(async () => null),
   // The Files tab's fork-point read and the Review tab's key read.
   gitMergeBase: vi.fn(() => new Promise(() => undefined)),
   getSecret: vi.fn(async () => null),
@@ -893,7 +901,7 @@ describe("LocalPrView merge strip", () => {
       await screen.findByRole("button", { name: /Stash and reapply/ }),
     );
     await waitFor(() =>
-      expect(gitMergeAutostash).toHaveBeenCalledWith(REPO, "main"),
+      expect(gitMergeAutostash).toHaveBeenCalledWith(REPO, "main", "feature"),
     );
     await findStrip("Updating feature from main…");
     const previewRead = deferred<MergePreview>();
@@ -1562,12 +1570,616 @@ describe("LocalPrView approval for one commit", () => {
     await settle();
     expect(client.isFetching({ queryKey: PAIR })).toBe(3);
     expect(toggle()).toEqual({ pressed: false, held: null });
+    // The press asks git itself, and never waits for the refresh under way.
+    tipIs(1);
+    vi.mocked(gitBranchAheadCount).mockResolvedValue(0);
     await userEvent.click(await readyApprove());
     await waitFor(() =>
       expect(storedApproval()).toEqual({
         approved: true,
         approvedCommit: commit(1).hash,
       }),
+    );
+  });
+
+  const NOT_OPEN =
+    "This pull request is no longer open, so it wasn't approved.";
+
+  it.each<[string, Partial<LocalPr>]>([
+    ["closed", { status: "closed" }],
+    ["merged", { status: "merged", mergedAt: "2026-01-02T00:00:00Z" }],
+    ["closed and moved", { status: "closed", base: "stable" }],
+  ])(
+    "an approval over a record another window %s stores nothing and says why",
+    async (_name, over) => {
+      await open();
+      const approve = await readyApprove();
+      const stored = makePr(over);
+      records = [stored];
+      await userEvent.click(approve);
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      expect(toastError).toHaveBeenCalledWith(
+        expect.objectContaining({ message: NOT_OPEN }),
+      );
+      expect(records[0]).toBe(stored);
+    },
+  );
+
+  it.each([
+    ["a paused merge", PAUSED],
+    ["an unfinished resolution", UNFINISHED],
+  ])(
+    "an approval over a record another window gave %s is stored",
+    async (_name, over) => {
+      await open();
+      const approve = await readyApprove();
+      records = [makePr(over)];
+      await userEvent.click(approve);
+      await waitFor(() =>
+        expect(storedApproval()).toEqual({
+          approved: true,
+          approvedCommit: HEAD_TIP,
+        }),
+      );
+      await settle();
+      expect(records[0]).toMatchObject(over);
+      expect(toastError).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a withdrawal over a record another window closed still clears", async () => {
+    await open({ approved: true });
+    records = [makePr({ approved: true, status: "closed" })];
+    await userEvent.click(
+      within(footer()).getByRole("button", { name: "Approved" }),
+    );
+    await waitFor(() => expect(records[0].approved).toBe(false));
+    await settle();
+    expect(records[0].status).toBe("closed");
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  describe("pressing Approve over an empty list", () => {
+    const LIST_CHANGED =
+      "This pull request's commits changed meanwhile, so it wasn't approved. Check them, then approve.";
+    const AWAY =
+      "You switched repositories before the approval was saved — feature wasn't approved";
+    const press = () =>
+      userEvent.click(
+        within(footer()).getByRole("button", { name: "Approve" }),
+      );
+
+    /** The page over an empty list whose commit the base held, pressed once; the
+     *  press's own question is left open. */
+    async function pressed() {
+      tipIs(1);
+      const view = await open();
+      const answer = deferred<number>();
+      vi.mocked(gitBranchAheadCount).mockReturnValueOnce(answer.promise);
+      const asked = counted().length;
+      await press();
+      await settle();
+      expect(counted().slice(asked)).toEqual([byId(1)]);
+      expect(toggle()).toEqual({ pressed: false, held: "Saving…" });
+      return { ...view, answer };
+    }
+
+    it("stores nothing once the base lost the commit, though the page's own refresh still runs, and lists it", async () => {
+      tipIs(1);
+      const { client } = await open();
+      // Refreshes that began before the base moved back.
+      const oldList = deferred<BranchComparison>();
+      const oldCount = deferred<number>();
+      vi.mocked(gitCompareBranches).mockReturnValueOnce(oldList.promise);
+      vi.mocked(gitBranchAheadCount).mockReturnValueOnce(oldCount.promise);
+      await branchMoved(client);
+      await settle();
+      expect(client.isFetching({ queryKey: PAIR })).toBe(2);
+      vi.mocked(gitBranchAheadCount).mockResolvedValue(1);
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+      await press();
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      expect(toastError).toHaveBeenCalledWith(
+        expect.objectContaining({ message: LIST_CHANGED }),
+      );
+      expect(updateLocalPr).not.toHaveBeenCalled();
+      await act(async () => {
+        oldList.resolve(listing());
+        oldCount.resolve(0);
+      });
+      await settle();
+      expect(toggle()).toEqual({ pressed: false, held: null });
+      await userEvent.click(screen.getByRole("button", { name: /^Commits/ }));
+      expect(screen.getByText("commit 1")).toBeInTheDocument();
+      // The commit has been shown, so the next press approves it and asks nothing.
+      const asked = counted().length;
+      await press();
+      await waitFor(() =>
+        expect(storedApproval()).toEqual({
+          approved: true,
+          approvedCommit: commit(1).hash,
+        }),
+      );
+      expect(counted()).toHaveLength(asked);
+    });
+
+    it("a count that can't be read shows its own error, stores nothing and is asked again by the page", async () => {
+      const { answer } = await pressed();
+      const busy = new Error("busy");
+      const asked = counted().length;
+      await act(async () => answer.reject(busy));
+      await settle();
+      expect(vi.mocked(toastError).mock.calls).toEqual([[busy]]);
+      expect(updateLocalPr).not.toHaveBeenCalled();
+      expect(counted()).toHaveLength(asked + 1);
+      expect(toggle()).toEqual({ pressed: false, held: null });
+    });
+
+    it("a second press while git is asked does nothing", async () => {
+      const { answer } = await pressed();
+      const asked = counted().length;
+      await press();
+      await settle();
+      expect(counted()).toHaveLength(asked);
+      await act(async () => answer.resolve(0));
+      await waitFor(() => expect(records[0].approved).toBe(true));
+      expect(updateLocalPr).toHaveBeenCalledTimes(1);
+      expect(storedApproval().approvedCommit).toBe(commit(1).hash);
+    });
+
+    it("another pull request opened while git is asked leaves the approval with its own", async () => {
+      const { answer, showPr } = await pressed();
+      const other = makePr({ id: "b", title: "PR B", head: "other" });
+      records = [...records, other];
+      showPr("b");
+      await settle();
+      await act(async () => answer.resolve(0));
+      await waitFor(() => expect(records[0].approved).toBe(true));
+      expect(storedApproval().approvedCommit).toBe(commit(1).hash);
+      expect(records[1]).toBe(other);
+      expect(toastError).not.toHaveBeenCalled();
+    });
+
+    it("the same is refused when the base lost the commit", async () => {
+      const { answer, showPr } = await pressed();
+      showPr("b");
+      await settle();
+      await act(async () => answer.resolve(1));
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      expect(updateLocalPr).not.toHaveBeenCalled();
+    });
+
+    it("a refusal for a pull request no longer shown reads nothing of it until it is back", async () => {
+      const { client, answer, showPr } = await pressed();
+      /** The reads of the departed pair: its list, its tip and its prediction. */
+      const ofPair = () => [
+        vi
+          .mocked(gitCompareBranches)
+          .mock.calls.filter(([, , head]) => head === "feature").length,
+        headReads(),
+        vi
+          .mocked(gitConflictPreview)
+          .mock.calls.filter(([, , head]) => head === "feature").length,
+      ];
+      // A refresh that began before the base moved back and outlasts the visit.
+      const old = deferred<BranchComparison>();
+      vi.mocked(gitCompareBranches).mockReturnValueOnce(old.promise);
+      await act(async () => {
+        void client.invalidateQueries({ queryKey: PAIR, exact: true });
+      });
+      records = [...records, makePr({ id: "b", title: "PR B", head: "other" })];
+      await act(() => client.invalidateQueries({ queryKey: localPrKey(REPO) }));
+      showPr("b");
+      await screen.findByRole("heading", { name: /PR B/ });
+      await settle();
+      const left = ofPair();
+      await act(async () => answer.resolve(1));
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      await settle();
+      expect(ofPair()).toEqual(left);
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+      showPr("a");
+      await screen.findByRole("heading", { name: /PR A/ });
+      await act(async () => old.resolve(listing()));
+      await settle();
+      expect(ofPair()).toEqual(left.map((n) => n + 1));
+      await userEvent.click(screen.getByRole("button", { name: /^Commits/ }));
+      expect(screen.getByText("commit 1")).toBeInTheDocument();
+    });
+
+    it.each<[string, string, () => void]>([
+      [
+        "left",
+        `${AWAY} in repo.`,
+        () => useUiStore.setState({ repoPath: "C:/other" }),
+      ],
+      [
+        "left and opened again",
+        `${AWAY}.`,
+        () => {
+          const { repoVisit } = useUiStore.getState();
+          useUiStore.setState({
+            repoPath: "C:/other",
+            repoVisit: repoVisit + 1,
+          });
+          useUiStore.setState({ repoPath: REPO, repoVisit: repoVisit + 2 });
+        },
+      ],
+    ])(
+      "a repository that was %s while git is asked stores nothing and says so",
+      async (_name, notice, leave) => {
+        const { answer } = await pressed();
+        act(leave);
+        await act(async () => answer.resolve(0));
+        await waitFor(() =>
+          expect(vi.mocked(toast.info).mock.calls).toEqual([[notice]]),
+        );
+        await settle();
+        expect(updateLocalPr).not.toHaveBeenCalled();
+        expect(toastError).not.toHaveBeenCalled();
+      },
+    );
+
+    it("a pull request closed while git is asked keeps its close and takes no approval", async () => {
+      const { answer } = await pressed();
+      await userEvent.click(screen.getByRole("button", { name: "Close" }));
+      await waitFor(() => expect(records[0].status).toBe("closed"));
+      const closed = records[0];
+      await act(async () => answer.resolve(0));
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      expect(toastError).toHaveBeenCalledWith(
+        expect.objectContaining({ message: NOT_OPEN }),
+      );
+      expect(records[0]).toBe(closed);
+      expect(closed.approved).toBe(false);
+    });
+
+    it("a withdrawal over an empty list asks git nothing", async () => {
+      tipIs(1);
+      await open({ approved: true, approvedCommit: commit(1).hash });
+      const asked = counted().length;
+      await userEvent.click(
+        within(footer()).getByRole("button", { name: "Approved" }),
+      );
+      await waitFor(() => expect(records[0].approved).toBe(false));
+      expect(counted()).toHaveLength(asked);
+    });
+  });
+
+  describe("the re-read with the Files tab open", () => {
+    const FILE = { path: "a.txt", added: 1, deleted: 0, isBinary: false };
+    const reads = () =>
+      [
+        gitBranchDiffFiles,
+        gitBranchFileDiff,
+        gitMergeBase,
+        gitConflictPreview,
+      ].map((read) => vi.mocked(read as () => unknown).mock.calls.length);
+
+    beforeEach(() => {
+      vi.mocked(gitBranchDiffFiles).mockResolvedValue([FILE]);
+      vi.mocked(gitBranchFileDiff).mockResolvedValue({
+        filePath: FILE.path,
+        isBinary: false,
+        isTruncated: false,
+        text: "",
+      });
+      vi.mocked(gitMergeBase).mockResolvedValue({
+        mergeBase: BASE_TIP,
+        compareRev: "feature",
+      });
+    });
+    afterEach(() => {
+      vi.mocked(gitBranchDiffFiles).mockResolvedValue([]);
+      vi.mocked(gitMergeBase).mockImplementation(never);
+      vi.mocked(gitFileBase64).mockResolvedValue(null);
+    });
+
+    /** Why the footer's Approve is held: this tab has no composer with another. */
+    const held = () =>
+      heldBy(within(footer()).getByRole("button", { name: "Approve" }));
+
+    async function onFiles() {
+      await open();
+      await userEvent.click(screen.getByRole("button", { name: /^Files/ }));
+      await waitFor(() => expect(gitBranchFileDiff).toHaveBeenCalled());
+      await settle();
+      return reads();
+    }
+
+    it.each([
+      ["the tip", { tip: 1, list: [2, 1] }],
+      ["the list", { tip: 2, list: [1] }],
+    ])(
+      "reads the files, the open diff, the merge base and the prediction again once %s shows the new commit",
+      async (_name, { tip, list }) => {
+        fakeRereads();
+        tipIs(tip);
+        vi.mocked(gitCompareBranches).mockResolvedValue(listing(...list));
+        const before = await onFiles();
+        expect(held()).toBe(CHECKING);
+        tipIs(2);
+        vi.mocked(gitCompareBranches).mockResolvedValue(listing(2, 1));
+        await nextReread();
+        expect(held()).toBeNull();
+        expect(reads()).toEqual(before.map((n) => n + 1));
+        await nextReread();
+        expect(reads()).toEqual(before.map((n) => n + 1));
+      },
+    );
+
+    it("reads them again when a refused press finds the empty list filled under the same tip", async () => {
+      tipIs(1);
+      vi.mocked(gitBranchDiffFiles).mockResolvedValue([]);
+      await open();
+      await userEvent.click(screen.getByRole("button", { name: /^Files/ }));
+      await settle();
+      const before = reads();
+      // An empty pair has no file to read.
+      expect(before[1]).toBe(0);
+      expect(held()).toBeNull();
+      vi.mocked(gitBranchDiffFiles).mockResolvedValue([FILE]);
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+      vi.mocked(gitBranchAheadCount).mockResolvedValue(1);
+      await userEvent.click(
+        within(footer()).getByRole("button", { name: "Approve" }),
+      );
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      expect(updateLocalPr).not.toHaveBeenCalled();
+      await waitFor(() => expect(reads()).toEqual(before.map((n) => n + 1)));
+      await settle();
+      expect(reads()).toEqual(before.map((n) => n + 1));
+    });
+
+    it("starts no run over one a slow list still holds, and the next one once it is over", async () => {
+      fakeRereads();
+      tipIs(2);
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+      const before = await onFiles();
+      const tips = headReads();
+      const lists = vi.mocked(gitCompareBranches).mock.calls.length;
+      const slow = deferred<BranchComparison>();
+      vi.mocked(gitCompareBranches).mockReturnValueOnce(slow.promise);
+      for (let i = 0; i < 3; i++) await nextReread();
+      expect(headReads()).toBe(tips + 1);
+      expect(reads()).toEqual(before);
+      // Every start counts, one that the next cancels included.
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(3, 2, 1));
+      await act(async () => slow.resolve(listing(3, 2, 1)));
+      await settle();
+      expect(reads()).toEqual(before.map((n) => n + 1));
+      // The list and the tip still disagree.
+      await nextReread();
+      expect(gitCompareBranches).toHaveBeenCalledTimes(lists + 2);
+      expect(headReads()).toBe(tips + 2);
+      expect(reads()).toEqual(before.map((n) => n + 1));
+    });
+
+    it("starts one run and one round of diff reads when the tip answers at once and the list takes longer than two ticks", async () => {
+      fakeRereads();
+      tipIs(2);
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+      const before = await onFiles();
+      const tips = headReads();
+      const slow = deferred<BranchComparison>();
+      vi.mocked(gitCompareBranches).mockReturnValue(slow.promise);
+      tipIs(3);
+      for (let i = 0; i < 3; i++) await nextReread();
+      expect(headReads()).toBe(tips + 1);
+      expect(reads()).toEqual(before);
+      await act(async () => slow.resolve(listing(3, 2, 1)));
+      await settle();
+      expect(held()).toBeNull();
+      expect(reads()).toEqual(before.map((n) => n + 1));
+    });
+
+    it("a run for one pair neither holds nor frees another pair's", async () => {
+      fakeRereads();
+      vi.mocked(gitLocalPrHeadTip).mockResolvedValue(commit(2).hash);
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+      const slowA = deferred<BranchComparison>();
+      const slowB = deferred<BranchComparison>();
+      records = [makePr(), makePr({ id: "b", title: "PR B", head: "other" })];
+      const { showPr } = renderView();
+      await screen.findByRole("heading", { name: /PR A/ });
+      await settle();
+      vi.mocked(gitCompareBranches).mockReturnValueOnce(slowA.promise);
+      await nextReread();
+      showPr("b");
+      await screen.findByRole("heading", { name: /PR B/ });
+      await settle();
+      const tipsOfB = () =>
+        vi
+          .mocked(gitLocalPrHeadTip)
+          .mock.calls.filter(([, branch]) => branch === "other").length;
+      const tips = tipsOfB();
+      vi.mocked(gitCompareBranches).mockReturnValueOnce(slowB.promise);
+      await nextReread();
+      expect(tipsOfB()).toBe(tips + 1);
+      await act(async () => slowA.resolve(listing(1)));
+      await nextReread();
+      expect(tipsOfB()).toBe(tips + 1);
+      await act(async () => slowB.resolve(listing(1)));
+      await nextReread();
+      expect(tipsOfB()).toBe(tips + 2);
+    });
+
+    it.each([
+      ["file list", 0, gitBranchDiffFiles],
+      ["open diff", 1, gitBranchFileDiff],
+      ["merge base", 2, gitMergeBase],
+      ["prediction", 3, gitConflictPreview],
+    ] as const)(
+      "drops a first read of the %s that began before the move, with no error on the way",
+      async (name, at, read) => {
+        fakeRereads();
+        tipIs(2);
+        vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+        const old = deferred<unknown>();
+        const next = deferred<unknown>();
+        const once = vi.mocked(read as () => Promise<unknown>);
+        const answer = await once.getMockImplementation()?.();
+        once.mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise);
+        const { client } = await open();
+        await userEvent.click(screen.getByRole("button", { name: /^Files/ }));
+        await settle();
+        const before = reads()[at];
+        // The rail is folded in jsdom, so the header's count stands for the list.
+        const listed = () => screen.queryByText("1 file");
+        const statuses = () =>
+          client
+            .getQueryCache()
+            .findAll({ queryKey: ["repo", REPO] })
+            .map((q) => q.state.status);
+        vi.mocked(gitCompareBranches).mockResolvedValue(listing(2, 1));
+        await nextReread();
+        expect(reads()[at]).toBe(before + 1);
+        // The dropped read left its place as it was before any answer.
+        expect(statuses()).not.toContain("error");
+        expect(screen.queryByText(/Couldn't|No changed files/)).toBeNull();
+        expect(listed() === null).toBe(name === "file list");
+        await act(async () => old.resolve({ stale: true }));
+        await settle();
+        await act(async () => next.resolve(answer));
+        await settle();
+        expect(
+          JSON.stringify(client.getQueriesData({ queryKey: ["repo", REPO] })),
+        ).not.toContain("stale");
+        expect(statuses()).not.toContain("error");
+        expect(listed()).not.toBeNull();
+        expect(toastError).not.toHaveBeenCalled();
+      },
+    );
+
+    it("whoever waits for a dropped read gets the new answer", async () => {
+      fakeRereads();
+      tipIs(2);
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+      const { client } = await open();
+      const old = deferred<MergePreview>();
+      const next = deferred<MergePreview>();
+      vi.mocked(gitConflictPreview)
+        .mockReturnValueOnce(old.promise)
+        .mockReturnValueOnce(next.promise);
+      const waited = vi.fn();
+      act(() => {
+        void client
+          .refetchQueries({ queryKey: conflictPreviewKey(REPO) })
+          .then(waited);
+      });
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(2, 1));
+      await nextReread();
+      expect(gitConflictPreview).toHaveBeenCalledTimes(3);
+      expect(waited).not.toHaveBeenCalled();
+      await act(async () => next.resolve(preview("clean")));
+      await waitFor(() => expect(waited).toHaveBeenCalledTimes(1));
+    });
+
+    it("reads them once when the first answers come after both reads had failed", async () => {
+      fakeRereads();
+      vi.mocked(gitLocalPrHeadTip).mockRejectedValue(new Error("busy"));
+      vi.mocked(gitCompareBranches).mockRejectedValue(new Error("busy"));
+      const before = await onFiles();
+      await nextReread();
+      expect(reads()).toEqual(before);
+      tipIs(1);
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+      await nextReread();
+      expect(held()).toBeNull();
+      expect(reads()).toEqual(before.map((n) => n + 1));
+      await nextReread();
+      expect(reads()).toEqual(before.map((n) => n + 1));
+    });
+
+    it("reads them again when the list empties under the same tip", async () => {
+      fakeRereads();
+      tipIs(2);
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+      const before = await onFiles();
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing());
+      await nextReread();
+      await waitFor(() => expect(held()).toBeNull());
+      expect(reads()).toEqual(before.map((n) => n + 1));
+    });
+
+    it("fills the open diff from the file at the new commit", async () => {
+      stubCanvas();
+      fakeRereads();
+      tipIs(1);
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(2, 1));
+      const adding = (line: string) => ({
+        filePath: FILE.path,
+        isBinary: false,
+        isTruncated: false,
+        text: [
+          "diff --git a/a.txt b/a.txt",
+          "index 1111111..2222222 100644",
+          "--- a/a.txt",
+          "+++ b/a.txt",
+          "@@ -1 +1,2 @@",
+          " base",
+          `+${line}`,
+          "",
+        ].join("\n"),
+      });
+      const texts: Record<string, string> = {
+        [BASE_TIP]: "base\n",
+        feature: "base\nfirst\n",
+      };
+      vi.mocked(gitFileBase64).mockImplementation(async (_repo, rev) => ({
+        base64: btoa(texts[rev ?? ""]),
+        mime: null,
+        tooLarge: false,
+        size: texts[rev ?? ""].length,
+      }));
+      vi.mocked(gitBranchFileDiff).mockResolvedValue(adding("first"));
+      await onFiles();
+      const readsOfHead = () =>
+        vi
+          .mocked(gitFileBase64)
+          .mock.calls.filter(([, rev]) => rev === "feature").length;
+      const drawn = () =>
+        document.querySelector(".diff-tailwindcss-wrapper")?.textContent;
+      // The diff's chunk loads on first use.
+      const cold = { timeout: 15_000 };
+      await waitFor(() => expect(drawn()).toContain("first"), cold);
+      const before = readsOfHead();
+      tipIs(2);
+      texts.feature = "base\nsecond\n";
+      vi.mocked(gitBranchFileDiff).mockResolvedValue(adding("second"));
+      await nextReread();
+      await waitFor(() => expect(drawn()).toContain("second"), cold);
+      expect(drawn()).not.toContain("first");
+      expect(readsOfHead()).toBe(before + 1);
+    }, 40_000);
+
+    it("reads none of them again while the head stands still", async () => {
+      fakeRereads();
+      tipIs(2);
+      vi.mocked(gitCompareBranches).mockResolvedValue(listing(1));
+      const before = await onFiles();
+      const lists = vi.mocked(gitCompareBranches).mock.calls.length;
+      await nextReread();
+      expect(gitCompareBranches).toHaveBeenCalledTimes(lists + 1);
+      expect(reads()).toEqual(before);
+    });
+
+    it.each([
+      ["with commits", [1]],
+      ["empty", []],
+    ])(
+      "reads none of them again when a failed tip read comes back over a list that is %s",
+      async (_name, list) => {
+        fakeRereads();
+        vi.mocked(gitLocalPrHeadTip).mockRejectedValue(new Error("busy"));
+        vi.mocked(gitCompareBranches).mockResolvedValue(listing(...list));
+        const before = await onFiles();
+        expect(held()).toBe(TIP_FAILED);
+        tipIs(1);
+        await nextReread();
+        await waitFor(() => expect(held()).toBeNull());
+        expect(reads()).toEqual(before);
+      },
     );
   });
 

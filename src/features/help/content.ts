@@ -3326,6 +3326,13 @@ above the buttons names the commit that was approved, and **Merge** waits until 
 **Approve** again. An approval from an older GitDesktop version doesn't name a commit, so
 it asks for a new one too.
 
+A local PR can change elsewhere while you have it open, in another GitDesktop
+window{{ai}} or through the MCP server{{/ai}}. **Merge**, **Publish**, **Update branch**
+and **Resolve conflicts** look at it once more before they start. If it was closed,
+merged or deleted, if one of its branches was renamed, or if a merge or a conflict
+resolution of it is unfinished, nothing changes and a message says why. **Close** stops
+over unfinished work and over a merged PR too.
+
 **Resolve conflicts** needs no approval. It merges the base into the PR's branch in an
 isolated worktree and opens the conflict editor (see *Syncing & conflicts*); **Finish
 update** moves the PR's branch to the resolved merge, and the PR stays open, ready to
@@ -3345,7 +3352,8 @@ your branch and working tree are left untouched, so you don't need a clean tree 
 you're merging into the branch you're currently on). The PR view opens a **resolve
 surface** with the conflicted files and the in-app conflict editor (see *Syncing &
 conflicts*); once every conflict is resolved, **Finish merge** commits and marks the PR
-merged, or **Abort** throws the merge away. **Finish merge** and **Finish update** both
+merged, or **Abort** throws the merge away. **Finish merge** asks for no new approval: it
+lands what you approved, with your resolution. **Finish merge** and **Finish update** both
 stop when that worktree has changes that aren't staged, and name the files and the folder.
 
 **Managing the record** lives on the PR's list row, not the footer (which approves,

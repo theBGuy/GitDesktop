@@ -96,13 +96,16 @@ import {
   MERGE_LANDED_UNRECORDED_NOTE,
   MERGE_UPDATE_ABORT_FAILED_NOTE,
   MERGE_UPDATE_UNFINISHED_MESSAGE,
+  type MergeAutostashVars,
   type MergeRefusal,
   pendingWriteMatching,
   pendingWriteOfKind,
+  readLocalPrTipAhead,
   refuseWhileBranchPushes,
   refuseWhilePushRuns,
   repoKeys,
   repoStatusOptions,
+  rereadLocalPrPair,
   useBranchDiffFiles,
   useCompareBranches,
   useConflictPreview,
@@ -144,9 +147,9 @@ import {
   type LocalPrActHold,
   localPrActHold,
   localPrActRefusal,
-  localPrBranchesMoved,
   openPendingUpdate,
   readLocalPrFromDisk,
+  UPDATE_UNFINISHED_REASON,
 } from "@/lib/pulls/local";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import {
@@ -329,8 +332,6 @@ const MERGE_DIRTY_TREE =
 const RESOLVE_DIRTY_HEAD =
   "Commit or stash your changes to update the current branch";
 const UPDATE_PREPARING_REASON = "Preparing to resolve conflicts…";
-const UPDATE_UNFINISHED_REASON =
-  "Finish or discard the unfinished conflict resolution first";
 
 /** Each refusal's toast once the newcomer's worktree is discarded, and its note when
  *  that discard fails or leaves the worktree. */
@@ -390,23 +391,40 @@ async function recordTakesUpdate(
   return false;
 }
 
-/** Whether the head an update moves in place is still the branch checked out, which is what
- *  the stash run merges into. When it isn't, that is said here. A failed read rejects with
- *  its own error. */
-async function headStillCheckedOut(
+const APPROVE_LIST_CHANGED =
+  "This pull request's commits changed meanwhile, so it wasn't approved. Check them, then approve.";
+
+/** Whether the base still holds `commit`, so that an empty list hides nothing from the
+ *  approval it is pressed for. When it doesn't, when git can't say, or once the user has
+ *  left the repository, that is said here. */
+async function emptyListStillTrue(
   queryClient: QueryClient,
-  { repo, head }: UpdateTarget,
+  { repo, base, head }: { repo: string; base: string; head: string },
+  commit: string,
 ): Promise<boolean> {
-  const options = repoStatusOptions(repo);
-  // A poll under way may have begun before the checkout changed, and a fetch would join it.
-  await queryClient.cancelQueries({ queryKey: options.queryKey, exact: true });
-  const status = await queryClient.fetchQuery({ ...options, staleTime: 0 });
-  if (status.branch?.name === head) return true;
-  toastErrorFrom(
-    repo,
-    new Error(`${head} is no longer checked out, so nothing was updated.`),
-  );
-  return false;
+  const visit = useUiStore.getState().repoVisit;
+  // A refresh under way may have begun before the base moved, so it is started over.
+  const refuse = (e: unknown) => {
+    void rereadLocalPrPair(queryClient, { repo, base, head }, commit, {
+      cancelRefetch: true,
+    });
+    toastErrorFrom(repo, e);
+    return false;
+  };
+  let ahead: number;
+  try {
+    ahead = await readLocalPrTipAhead(repo, base, commit);
+  } catch (e) {
+    return refuse(e);
+  }
+  const unapproved = `${head} wasn't approved`;
+  const when = "before the approval was saved";
+  if (refuseIfSwitched(repo, unapproved, when)) return false;
+  if (useUiStore.getState().repoVisit !== visit) {
+    notifyRepoChanged(repo, unapproved, when);
+    return false;
+  }
+  return ahead === 0 || refuse(new Error(APPROVE_LIST_CHANGED));
 }
 
 /** Why the stored record refuses to close: closing makes the cleanup discard an unfinished
@@ -925,14 +943,16 @@ export function LocalPrView({
     recoveringFor.id === pr?.id &&
     (recoveringFor.ran || recovery.pending);
   // A remounted view's slot and observer start empty, so the compound itself is
-  // also matched in the cache: it merges this base into the checked-out head.
+  // also matched in the cache: it merges this base into this head, or, naming none,
+  // into the branch checked out.
   const recoveryCompoundRunning =
     pr !== undefined &&
-    headIsCurrent &&
     pendingWriteMatching(
       autostashWrites,
       "merge",
-      (ref: unknown) => ref === pr.base,
+      ({ branch, into }: MergeAutostashVars) =>
+        branch === pr.base &&
+        (into === undefined ? headIsCurrent : into === pr.head),
     ) !== undefined;
   const recoveryRead =
     recoveringFor?.ran && !recovery.pending ? recoveringFor : null;
@@ -1299,14 +1319,20 @@ export function LocalPrView({
     // An absolute value read at click, not a flip of whatever is stored, and not
     // optimistic: Merge's gate must rest on the stored record.
     let mutate: ApprovalWriteVars["mutate"] = clearApproval;
-    let moved = (_record: LocalPr) => false;
+    let hold = null as "not-open" | "moved" | null;
+    let overEmptyList: string | null = null;
     if (!approvalPressed) {
       if (approveAt.kind === "held") return;
       const { commit } = approveAt;
       // The commit was shown against these two branches: over a record another window
-      // moved to others, it would approve what this page never listed.
-      moved = (record) => localPrBranchesMoved(record, pr);
-      mutate = (cur) => (moved(cur) ? cur : setApproval(cur, commit));
+      // moved to others, it would approve what this page never listed. Unfinished work
+      // is no reason to refuse: the merge itself waits for it.
+      mutate = (cur) => {
+        const now = localPrActHold(cur, pr);
+        hold = now === "not-open" || now === "moved" ? now : null;
+        return hold === null ? setApproval(cur, commit) : cur;
+      };
+      if (headInBase) overEmptyList = commit;
     }
     const mine = { repo: repoPath, id: pr.id };
     setApproveSavingFor(mine);
@@ -1317,14 +1343,25 @@ export function LocalPrView({
       setsApproval: !approvalPressed,
     };
     try {
-      const written = await update.mutateAsync(vars);
-      if (moved(written))
+      // An empty list names no commit, and what the page rests on can be an older answer
+      // whose refresh is still running.
+      if (
+        overEmptyList !== null &&
+        !(await emptyListStillTrue(
+          queryClient,
+          { repo: mine.repo, base: pr.base, head: pr.head },
+          overEmptyList,
+        ))
+      )
+        return;
+      await update.mutateAsync(vars);
+      if (hold !== null)
         toastErrorFrom(
           mine.repo,
-          new Error(localPrActRefusal("moved", "approve")),
+          new Error(localPrActRefusal(hold, "approve")),
         );
     } catch (e) {
-      toastError(e);
+      toastErrorFrom(mine.repo, e);
     } finally {
       setApproveSavingFor((cur) => (cur === mine ? null : cur));
     }
@@ -1579,12 +1616,9 @@ export function LocalPrView({
           detail: pr.base,
           reappliedMessage: `Updated from ${pr.base} and reapplied your changes.`,
           plainMessage: `Updated ${pr.head} from ${pr.base}`,
-          run: { op: "merge", ref: pr.base },
-          // The prompt can stay open while another window changes the record, or a terminal
-          // the branch checked out.
-          mayStillRun: async () =>
-            (await recordTakesUpdate(queryClient, moved)) &&
-            headStillCheckedOut(queryClient, moved),
+          run: { op: "merge", ref: pr.base, into: pr.head },
+          // The prompt can stay open while another window changes the record.
+          mayStillRun: () => recordTakesUpdate(queryClient, moved),
         })
       ) {
         setRecoveringIn((cur) => ({

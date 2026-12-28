@@ -52,6 +52,7 @@ import {
   type LocalPrActHold,
   localPrActHold,
   localPrActRefusal,
+  UPDATE_UNFINISHED_REASON,
 } from "@/lib/pulls/local";
 import { prRef } from "@/lib/pulls/pr-state";
 import { useUpdateLocalPr } from "@/lib/pulls/queries";
@@ -174,6 +175,21 @@ export function PromoteLocalPrDialog({
   // Publish pushes and opens a PR, so it holds offline rather than park — a
   // parked create would keep the run's slot set, locking Cancel until reconnect.
   const offlineHold = useOfflineHold();
+  // A refused publish leaves the dialog open over a record that may never take another. This
+  // dialog's own run closes the record itself, so it holds nothing until that run is over.
+  const recordHold = (() => {
+    switch (ownPub === null ? localPrActHold(pr, pr) : null) {
+      case null:
+        return undefined;
+      case "not-open":
+        return pr.status === "merged"
+          ? LOCAL_PR_MERGED_REFUSAL.publish
+          : localPrActRefusal("not-open", "publish");
+      default:
+        return UPDATE_UNFINISHED_REASON;
+    }
+  })();
+  const shownRecordHold = useRetained(recordHold, open);
   // Why Cancel and Publish hold during this dialog's own run: a create that parks
   // anyway (the connection dropped after the press) says it is waiting, not running.
   const pendingReason =
@@ -512,6 +528,8 @@ export function PromoteLocalPrDialog({
     switch (true) {
       case shownPending:
         return shownPendingReason;
+      case shownRecordHold !== undefined:
+        return shownRecordHold;
       case shownHeadKeptLocal:
         return keptLocalPromoteReason(pr.head);
       // The lane hint describes its own hold (aria-describedby below), and
@@ -528,6 +546,7 @@ export function PromoteLocalPrDialog({
   })();
   const publishBlocked =
     shownPending ||
+    shownRecordHold !== undefined ||
     shownHeadKeptLocal ||
     shownOtherPublishing ||
     shownCreatingElsewhere ||
@@ -539,7 +558,8 @@ export function PromoteLocalPrDialog({
   });
   // A kept-local head is a hold the user must act on, so its reason is visible
   // text (and the button's description) rather than a hover title alone.
-  const keptLocalLine = shownHeadKeptLocal && !shownPending;
+  const keptLocalLine =
+    shownHeadKeptLocal && !shownPending && shownRecordHold === undefined;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

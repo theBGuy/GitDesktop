@@ -107,8 +107,18 @@ export const gitPullAutostash = async (
   return outcome;
 };
 
-export const gitMergeAutostash = (repoPath: string, branch: string) =>
-  invoke<AutostashOutcome>("git_merge_autostash", { repoPath, branch });
+/** `into` names the branch that has to be checked out: with another one there it rejects and
+ *  stashes nothing. Without it the merge goes into whatever is checked out. */
+export const gitMergeAutostash = (
+  repoPath: string,
+  branch: string,
+  into?: string,
+) =>
+  invoke<AutostashOutcome>("git_merge_autostash", {
+    repoPath,
+    branch,
+    into: into ?? null,
+  });
 
 // The key is always sent, as `gitRebase` sends it.
 export const gitRebaseAutostash = (

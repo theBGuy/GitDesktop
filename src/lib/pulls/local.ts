@@ -179,6 +179,11 @@ export function localPrActHold(
   }
 }
 
+/** Why the controls that would end an open pull request, and Update branch, hold while a
+ *  conflict resolution of it is unfinished. */
+export const UPDATE_UNFINISHED_REASON =
+  "Finish or discard the unfinished conflict resolution first";
+
 export type LocalPrAct = "merge" | "approve" | "publish" | "update" | "close";
 
 const ACT_HOLD_WHY: Record<LocalPrActHold, string> = {
@@ -257,14 +262,20 @@ export async function reloadLocalPrs(): Promise<void> {
 
 /** The record as the file holds it now, for a check right before an action that rests on
  *  it: another window or the MCP server may have changed it. Changes no record, though it can
- *  move a damaged store file aside; a missing or empty file answers what memory last read. */
+ *  move a damaged store file aside; a missing or empty file answers what memory last read.
+ *  Read under the store lock, since another window's save leaves the file empty for a moment
+ *  and memory would then answer for it. */
 export async function readLocalPrFromDisk(
   repo: string,
   id: string,
 ): Promise<LocalPr | undefined> {
   return serialize(async () => {
-    await reloadRaw();
-    return (await listLocalPrs(repo)).find((p) => p.id === id);
+    const identity = await repoIdentity(repo);
+    return withAppStoreLock(STORE_FILE, async () => {
+      await reloadRaw();
+      const all = await listUnder(await getStore(), repo, identity);
+      return all.find((p) => p.id === id);
+    });
   });
 }
 
@@ -275,7 +286,16 @@ const withLabels = (p: LocalPr): LocalPr => ({ ...p, labels: p.labels ?? [] });
  *  a worktree-created PR shows up before the next mutation folds it. Never writes. */
 export async function listLocalPrs(repo: string): Promise<LocalPr[]> {
   const store = await getStore();
-  const id = await repoIdentity(repo);
+  return listUnder(store, repo, await repoIdentity(repo));
+}
+
+type LocalPrStore = Awaited<ReturnType<typeof getStore>>;
+
+async function listUnder(
+  store: LocalPrStore,
+  repo: string,
+  id: string,
+): Promise<LocalPr[]> {
   const primary = (await store.get<LocalPr[]>(id)) ?? [];
   const legacy = id === repo ? [] : ((await store.get<LocalPr[]>(repo)) ?? []);
   // Tolerate PRs saved before the labels field existed.
@@ -347,7 +367,8 @@ export async function createLocalPr(
  *  disk first, so a concurrent external MCP write to the SAME PR (e.g. a comment the
  *  server appended while the GUI was open) is merged against — not clobbered by — a
  *  stale in-memory snapshot. `mutate` receives the current record and returns the next
- *  one: append to `cur.comments`, or set a field. Throws if the PR no longer exists. */
+ *  one: append to `cur.comments`, or set a field. Returning that very record saves nothing.
+ *  Throws if the PR no longer exists. */
 export async function updateLocalPr(
   repo: string,
   id: string,
@@ -366,10 +387,12 @@ export async function updateLocalPr(
           throw new Error(
             `no local PR with id ${id} — it may have been deleted or belong to a different repository`,
           );
+        const updated = mutate(all[idx]);
+        if (updated === all[idx]) return updated;
         const next = [...all];
-        next[idx] = mutate(all[idx]);
+        next[idx] = updated;
         await writeAll(key, next);
-        return next[idx];
+        return updated;
       });
     });
   });

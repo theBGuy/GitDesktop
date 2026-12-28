@@ -5,7 +5,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import {
   approvalIsSet,
   approvalState,
@@ -27,7 +27,7 @@ import { errorMessage } from "@/lib/tauri/invoke";
 import * as api from "../api";
 import { normPath } from "../path";
 import { commitRev } from "../ref-name";
-import type { RemoteLens } from "../types";
+import type { BranchComparison, RemoteLens } from "../types";
 import { repoKeys } from "./core";
 import { useMutationCacheSnapshot, useRepoMutation } from "./internal";
 import { prChecksRecheck } from "./pr-actions";
@@ -128,10 +128,33 @@ export function useLocalPrHeadTip(
   });
 }
 
-/** How many commits `tip`, a full id, holds that the branch `base` lacks: what an empty
- *  commits list can't say about a tip read apart from it. A base that names no commit fails
- *  the read. Null reads nothing. An answer, or a read still running, is dropped with its last
- *  reader, since the base can move before the branch is back on that tip. */
+/** Asks git how many commits `tip`, a full id, holds that the branch `base` lacks. A base
+ *  that names no commit fails the read.
+ *  A press that needs the answer as of now calls this itself: through the cache, a run its
+ *  last reader leaves is reverted, and react-query then hands out the older answer. */
+export async function readLocalPrTipAhead(
+  repo: string,
+  base: string,
+  tip: string,
+  signal?: AbortSignal,
+): Promise<number> {
+  // Between two commits, never by a name: git reads even `refs/heads/x` as another branch
+  // when `x` is missing and a branch has that whole name. The tip command reads the exact
+  // branch, as the merge does.
+  const baseTip = headTipOf(await api.gitLocalPrHeadTip(repo, base));
+  if (baseTip.kind !== "at")
+    throw new Error(`Couldn't read ${base}'s latest commit.`);
+  signal?.throwIfAborted();
+  return api.gitBranchAheadCount(
+    repo,
+    commitRev(baseTip.commit),
+    commitRev(tip),
+  );
+}
+
+/** {@link readLocalPrTipAhead} for the page: what an empty commits list can't say about a
+ *  tip read apart from it. Null reads nothing. An answer, or a read still running, is dropped
+ *  with its last reader, since the base can move before the branch is back on that tip. */
 export function useLocalPrTipAhead(
   repo: string,
   base: string | null,
@@ -140,18 +163,12 @@ export function useLocalPrTipAhead(
 ) {
   return useQuery({
     queryKey: localPrTipAheadKey(repo, base ?? "", head ?? "", tip ?? ""),
-    // Between two commits, never by a name: git reads even `refs/heads/x` as another branch
-    // when `x` is missing and a branch has that whole name. The tip command reads the exact
-    // branch, as the merge does.
     queryFn: async ({ signal }) => {
-      const baseTip = headTipOf(await api.gitLocalPrHeadTip(repo, base ?? ""));
-      if (baseTip.kind !== "at")
-        throw new Error(`Couldn't read ${base}'s latest commit.`);
-      signal.throwIfAborted();
-      const count = await api.gitBranchAheadCount(
+      const count = await readLocalPrTipAhead(
         repo,
-        commitRev(baseTip.commit),
-        commitRev(tip ?? ""),
+        base ?? "",
+        tip ?? "",
+        signal,
       );
       // Reading the signal is what makes react-query cancel this run with its last reader;
       // otherwise a later visit to the tip joins it and takes its old answer.
@@ -164,12 +181,90 @@ export function useLocalPrTipAhead(
   });
 }
 
+/** The commits the page knows a head by: its tip, and the newest one listed ("" for an empty
+ *  list). Null is one that no read has answered. */
+type ShownHead = { tip: string | null; newest: string | null };
+
+/** Whether the diffs between the two looks have to be read again: the head is on another
+ *  commit, or the list went from empty to filled or back, which the base alone can cause and
+ *  which changes the diff just the same. A read with no answer in `was` is compared with the
+ *  other one's; with neither, the first answer counts as a move, and so does a first list
+ *  answer that is empty over a known tip, since the files can be from before it. */
+function headMoved(was: ShownHead, now: ShownHead): boolean {
+  if (was.tip === null && was.newest === null)
+    return now.tip !== null || now.newest !== null;
+  const differs = (a: string | null, b: string | null) =>
+    a !== null && b !== null && a !== b;
+  return (
+    differs(was.tip ?? (was.newest || null), now.tip) ||
+    differs(was.newest ?? was.tip, now.newest)
+  );
+}
+
+/** Marks the queries stale and reads the shown ones again, dropping any run under way:
+ *  react-query cancels only a re-read by itself and joins a first read, which can have begun
+ *  before the branch moved. Silent, so whoever waits for a dropped run gets the new answer,
+ *  where somebody shows the query: one that nobody shows isn't read again. */
+function readAfresh(
+  queryClient: QueryClient,
+  filters: { queryKey: readonly unknown[]; exact?: boolean },
+): Promise<void> {
+  void queryClient.cancelQueries(filters, { silent: true });
+  return queryClient.invalidateQueries(filters);
+}
+
+/** Re-reads what approving rests on: the commits list, the head's tip and an empty list's
+ *  check of `tip`. When {@link headMoved} says so, the files, their diffs, the open file's
+ *  text, the merge base and the conflict prediction are read again right after: Approve can
+ *  open before they land.
+ *  Of a pair nobody shows any more, its own reads are only marked stale. */
+export async function rereadLocalPrPair(
+  queryClient: QueryClient,
+  { repo, base, head }: { repo: string; base: string; head: string },
+  tip: string | null,
+  options: { cancelRefetch: boolean },
+): Promise<void> {
+  const listKey = repoKeys.compare(repo, base, head);
+  const tipKey = localPrHeadTipKey(repo, base, head);
+  const shownHead = (): ShownHead => {
+    const at = queryClient.getQueryData<ReturnType<typeof headTipOf>>(tipKey);
+    const listed = queryClient.getQueryData<BranchComparison>(listKey);
+    return {
+      tip: at?.kind === "at" ? at.commit : null,
+      newest: listed === undefined ? null : (listed.ahead[0]?.hash ?? ""),
+    };
+  };
+  const before = shownHead();
+  const isShown =
+    queryClient.getQueryCache().find({ queryKey: listKey })?.isActive() ??
+    false;
+  await Promise.all(
+    [listKey, tipKey, localPrTipAheadKey(repo, base, head, tip ?? "")].map(
+      (queryKey) =>
+        options.cancelRefetch
+          ? readAfresh(queryClient, { queryKey, exact: true })
+          : queryClient.invalidateQueries({ queryKey, exact: true }, options),
+    ),
+  );
+  // With nobody reading the pair, no answer can show a move.
+  if (isShown && !headMoved(before, shownHead())) return;
+  await Promise.all(
+    [
+      repoKeys.branchDiffFiles(repo, base, head),
+      // Without its last part the key covers every file's diff.
+      repoKeys.branchFileDiff(repo, base, head, "").slice(0, -1),
+      repoKeys.compareFileText(repo),
+      repoKeys.mergeBase(repo, base, head),
+      conflictPreviewQueryKey(repo, base, head),
+    ].map((queryKey) => readAfresh(queryClient, { queryKey })),
+  );
+}
+
 const LOCAL_PR_REREAD_MS = 5000;
 
-/** Re-reads the commits list, the head's tip and an empty list's check of `tip` while
- *  `waiting`: only a window focus, coming back to the tab or a repository write would
- *  otherwise. An effect, not a `refetchInterval`: the condition needs every answer. It rests
- *  while the window is hidden. */
+/** Runs {@link rereadLocalPrPair} while `waiting`: only a window focus, coming back to the tab
+ *  or a repository write would re-read otherwise. An effect, not a `refetchInterval`: the
+ *  condition needs every answer. It rests while the window is hidden. */
 export function useRereadLocalPrPair(
   repo: string,
   base: string | null,
@@ -178,19 +273,20 @@ export function useRereadLocalPrPair(
   waiting: boolean,
 ) {
   const queryClient = useQueryClient();
+  // The pairs with a run under way. Runs that overlap compare with the same first look, so
+  // each would start the diff reads over. Kept across the effect's restarts, since a run's
+  // own answer changes `tip`.
+  const running = useRef(new Set<string>());
   useEffect(() => {
     if (!waiting || base === null || head === null) return;
+    const pairs = running.current;
+    const pair = JSON.stringify([repo, base, head]);
     const timer = setInterval(() => {
-      if (document.hidden) return;
-      for (const queryKey of [
-        repoKeys.compare(repo, base, head),
-        localPrHeadTipKey(repo, base, head),
-        localPrTipAheadKey(repo, base, head, tip ?? ""),
-      ])
-        void queryClient.refetchQueries(
-          { queryKey, exact: true },
-          { cancelRefetch: false },
-        );
+      if (document.hidden || pairs.has(pair)) return;
+      pairs.add(pair);
+      void rereadLocalPrPair(queryClient, { repo, base, head }, tip, {
+        cancelRefetch: false,
+      }).finally(() => pairs.delete(pair));
     }, LOCAL_PR_REREAD_MS);
     return () => clearInterval(timer);
   }, [queryClient, repo, base, head, tip, waiting]);
