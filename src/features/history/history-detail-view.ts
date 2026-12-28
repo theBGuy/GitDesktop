@@ -13,7 +13,7 @@ export interface PickedCommits {
   /** Full ids, newest first. */
   hashes: readonly string[];
   /** See `CommitPicks.unbroken`. */
-  unbroken: boolean;
+  unbroken: CommitPicks["unbroken"];
   /** When the user stopped picking, on the monotonic clock; null until then. */
   restedAt: number | null;
   /** What they come to, as last read, once it could be painted: the view stays up
@@ -50,10 +50,11 @@ export interface PaneState {
   announced: string;
 }
 
-type NoDiffReason = "gaps" | "unrelated";
+type NoDiffReason = "gaps" | "notLoaded" | "unrelated";
 
 const NO_DIFF: Record<NoDiffReason, string> = {
   gaps: "there are others between them.",
+  notLoaded: "one of them isn't in the loaded list.",
   unrelated: "the newest doesn't build on the oldest.",
 };
 
@@ -121,7 +122,11 @@ function viewOf(
     return {
       kind: "commit",
       hash,
-      note: noDiffNote("gaps", picked.hashes, hash),
+      note: noDiffNote(
+        picked.unbroken === null ? "notLoaded" : "gaps",
+        picked.hashes,
+        hash,
+      ),
     };
   if (picked.answer === null) return null;
   if (picked.answer.kind === "unrelated")

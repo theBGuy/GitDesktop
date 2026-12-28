@@ -99,11 +99,11 @@ export interface CommitPicks {
   hashes: readonly string[];
   /** The row a Shift step extends from. */
   anchor: string | null;
-  /** No row shown between the first and the last was left out when they were picked;
-   *  a pick over several with one the loaded log doesn't hold stores false. A prune or a
-   *  new log answer only turns it true: once the log holds them all with no other row
-   *  between. */
-  unbroken: boolean;
+  /** Whether no row between the first and the last was left out: false over one that was,
+   *  null while that isn't known, since the loaded log doesn't hold a pick and shows no such
+   *  row between the others. A pick judges the rows shown; a prune or a new log answer
+   *  judges the whole loaded log, and never takes back true. */
+  unbroken: boolean | null;
 }
 
 /** `picks` without the commits `gone` names: the same object when it names none of

@@ -224,7 +224,7 @@ function expectPicks(
   at: number[],
   anchor: number | null,
   shown: number,
-  unbroken = true,
+  unbroken: boolean | null = true,
 ) {
   expect(st().commitPicks).toEqual({
     hashes: hashes(...at),
@@ -447,14 +447,27 @@ describe("Search all history", () => {
     expect(st().commitPicks).toBe(picks);
   });
 
-  it("a pick beyond the loaded pages sorts after a loaded one, and breaks the run", async () => {
+  it("a pick beyond the loaded pages sorts after a loaded one, with its gap not known until the others have one", async () => {
     await renderPanel();
     await pickBeyondLoaded(250);
     expectPicks([250], null, 250);
     await toggle(3);
-    expectPicks([3, 250], 3, 3, false);
-    await toggle(1);
-    expectPicks([1, 3, 250], 1, 1, false);
+    expectPicks([3, 250], 3, 3, null);
+    await toggle(2);
+    expectPicks([2, 3, 250], 2, 2, null);
+    await toggle(0);
+    expectPicks([0, 2, 3, 250], 0, 0, false);
+    await toggle(0);
+    expectPicks([2, 3, 250], 0, 0, null);
+  });
+
+  it("a pick a filter hides is still a loaded one", async () => {
+    await renderPanel();
+    click(1);
+    type("keep");
+    await waitFor(() => expect(row(1)).toBeNull());
+    await toggle(4);
+    expectPicks([1, 4], 4, 4, false);
   });
 });
 
@@ -641,7 +654,7 @@ describe("a new log answer", () => {
     await answerWith(client, [onTop[0], ...history(A)]);
     expect(st().commitPicks).toBe(picks);
     await toggle(2);
-    expectPicks([901, 0, 250], 2, 2, false);
+    expectPicks([901, 0, 250], 2, 2, null);
   });
 
   it("a click that takes one of three out puts the two left in its order", async () => {
@@ -737,7 +750,7 @@ describe("a new log answer", () => {
   /** Picks commits `a` and `b` as a Ctrl+click on `a` leaves them while `b` is past
    *  the loaded page. */
   function pickAcrossPage(a: number, b: number) {
-    const picks = { hashes: hashes(a, b), anchor: hashOf(a), unbroken: false };
+    const picks = { hashes: hashes(a, b), anchor: hashOf(a), unbroken: null };
     act(() => st().pickCommits(hashOf(a), picks));
     return picks;
   }
@@ -749,7 +762,7 @@ describe("a new log answer", () => {
     type(hashOf(199));
     await waitFor(() => expect(row(199)).not.toBeNull());
     await toggle(199);
-    expectPicks([199, 200], 199, 199, false);
+    expectPicks([199, 200], 199, 199, null);
     type("");
     const epoch = st().interactionEpoch;
     await loadRest();
@@ -757,25 +770,58 @@ describe("a new log answer", () => {
     expect(st().interactionEpoch).toBe(epoch);
   });
 
-  it("keeps the gap to one with a row left out before it", async () => {
+  it("finds the gap to one with a row left out before it", async () => {
     await renderPanel();
-    const picks = pickAcrossPage(199, 201);
+    pickAcrossPage(199, 201);
+    const epoch = st().interactionEpoch;
+    await loadRest();
+    expectPicks([199, 201], 199, 199, false);
+    expect(st().interactionEpoch).toBe(epoch);
+  });
+
+  it("keeps them as they are while no page brings it", async () => {
+    await renderPanel();
+    const picks = pickAcrossPage(199, 901);
     await loadRest();
     expect(st().commitPicks).toBe(picks);
   });
 
-  it("keeps the gap to one while a filter hides the row left out", async () => {
+  it("forgets a gap that a dropped pick made, with another still not loaded", async () => {
+    const { client } = await renderPanel();
+    // Stored out of the log's order: only their places in it count.
+    pickStored(6, 250, 4);
+    await relog(client, 6);
+    expect(st().commitPicks).toEqual({
+      hashes: hashes(250, 4),
+      anchor: null,
+      unbroken: null,
+    });
+  });
+
+  it("judges the loaded ones by their place in the log, not by the stored order", async () => {
+    const { client } = await renderPanel();
+    const picks = {
+      hashes: hashes(6, 4, 250),
+      anchor: null,
+      unbroken: null,
+    };
+    act(() => st().pickCommits(hashOf(4), picks));
+    await relog(client, 9);
+    expect(st().commitPicks).toEqual({ ...picks, unbroken: false });
+  });
+
+  it("finds the gap to one while a filter hides the row left out", async () => {
     await renderPanel();
     type("keep");
     await waitFor(() => expect(row(3)).toBeNull());
-    const picks = pickAcrossPage(198, 200);
+    pickAcrossPage(198, 200);
     await loadRest();
-    expect(st().commitPicks).toBe(picks);
+    expectPicks([198, 200], 198, 198, false);
   });
 
-  it("keeps a gap between commits the new repository's log doesn't hold", async () => {
+  it("leaves commits the new repository's log doesn't hold, their gap not known", async () => {
     await renderPanel();
-    const picks = { hashes: hashes(4, 5), anchor: hashOf(4), unbroken: false };
+    const picks = { hashes: hashes(4, 5), anchor: hashOf(4), unbroken: null };
     act(() => {
       st().openRepo({ root: B, name: "b" });
       st().setRepoTab("history");

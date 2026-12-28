@@ -1173,8 +1173,9 @@ brings in commits you didn't select, a line above the files says so and names th
 of them; a second line does the same for any you selected that aren't part of the diff.
 Commits picked with gaps between them ({{key:mod}}-click) have no single diff, and
 neither do commits where the newest doesn't build on the oldest: the pane then shows the
-one you clicked or moved to last and says why. In **Search all history** you select one
-commit at a time.
+one you clicked or moved to last and says why. A selected commit that the list hasn't
+loaded yet can join a diff once **Load more** brings it in. In **Search all history** you
+select one commit at a time.
 
 Each commit is dated by when it was written (its author date), so a range you rebase or
 reword keeps the dates it had. When a commit's authored and committed dates are a minute

@@ -96,6 +96,7 @@ import {
 import { presentError } from "@/lib/error-summary";
 import { useFocusHandoff } from "@/lib/focus-handoff";
 import { focusIsLost } from "@/lib/focus-lost";
+import { FOCUS_RESCUE_ATTR } from "@/lib/focus-rescue";
 import { type CommitParent, headBranchPin } from "@/lib/git/api";
 import { sameDiffContent } from "@/lib/git/diff-content";
 import { splitUnifiedDiff } from "@/lib/git/diff-split";
@@ -264,9 +265,10 @@ export function CommitDetailView({
    *  checked-out history holds. */
   headIsCurrent?: boolean;
   /** False while a host holds this view inert under a newer selection, or shows
-   *  another in its place: `inert` doesn't reach the command palette, so its
-   *  action is withdrawn here, and a revert or cherry-pick still reading the
-   *  commit's parents is dropped. */
+   *  another in its place: `inert` doesn't reach a portaled popup or the command
+   *  palette, so the actions menu closes and the palette's action is withdrawn
+   *  here, and a revert or cherry-pick still reading the commit's parents is
+   *  dropped. */
   interactive?: boolean;
   /** Changed by a host that hid this view when it brings it back with nothing of
    *  its own to go on from (another commit, or one whose reads failed): what the
@@ -625,6 +627,17 @@ export function CommitDetailView({
     mountLanded.current = true;
     if (landsOnMount && focusIsLost()) landFocus(focusHost.current);
   }, [landsOnMount]);
+  // The actions menu closed with the view, whose trigger can't take focus back:
+  // it goes to the host that holds the view, unless the user already moved it.
+  const landOutside = () => {
+    const inMenu = document.activeElement?.closest('[role="menu"]') != null;
+    if (!inMenu && !focusIsLost()) return false;
+    return (
+      focusHost.current?.parentElement?.closest<HTMLElement>(
+        `[${FOCUS_RESCUE_ATTR}]`,
+      ) ?? true
+    );
+  };
   // True exactly when the early returns below fall through to the content; they
   // keep their own pane comparisons, which the detail-pane retention scan reads.
   const commit = details.data;
@@ -690,6 +703,9 @@ export function CommitDetailView({
     pane !== "error" &&
     !!commit &&
     !!fileList;
+  // The actions menu closes with the view, and with the content it is drawn in,
+  // which unmounts it without a word. In render, so it never reopens by itself.
+  if (actionsOpen && !(interactive && contentArm)) setActionsOpen(false);
   const errorArm = pane !== "skeleton" && pane !== "offline" && !contentArm;
   // The status counts only while its list is on screen: the skeleton and error
   // arms render none, though the files read may have settled under them.
@@ -1006,7 +1022,7 @@ export function CommitDetailView({
                   staleDim,
                 )}
               />
-              <DropdownMenu onOpenChange={setActionsOpen}>
+              <DropdownMenu open={actionsOpen} onOpenChange={setActionsOpen}>
                 <DropdownMenuTrigger
                   ref={actionsTriggerRef}
                   onKeyDown={ignoreHeldEnter}
@@ -1020,7 +1036,11 @@ export function CommitDetailView({
                 >
                   <DotsThreeVerticalIcon />
                 </DropdownMenuTrigger>
-                <DropdownMenuContent className="min-w-56" align="end">
+                <DropdownMenuContent
+                  className="min-w-56"
+                  align="end"
+                  finalFocus={interactive ? undefined : landOutside}
+                >
                   <DropdownMenuItem
                     className={MENU_HELD_ROW_CLASS}
                     disabled={!isHead}

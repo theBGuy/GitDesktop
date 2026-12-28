@@ -4,8 +4,14 @@ import { HeldFrame, heldParentProps } from "@/components/held-frame";
 import { InfoNote } from "@/components/info-note";
 import { usePanelActive } from "@/components/panel-portal";
 import { Button } from "@/components/ui/button";
-import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
-import { refreshFailed } from "@/features/conversations/remote-section-state";
+import {
+  DegradedListNotice,
+  useRetryFocusRescue,
+} from "@/features/conversations/ConversationListPanel";
+import {
+  detailNoticeMessage,
+  refreshFailed,
+} from "@/features/conversations/remote-section-state";
 import { DiffPlaceholder } from "@/features/diff/DiffPlaceholder";
 import { TabPanel } from "@/features/repository/TabPanel";
 import { ENTITY_HOLD_BOUND_MS } from "@/lib/entity-hold";
@@ -163,6 +169,20 @@ export function HistoryDetailPane({
   const paint = paintOf(pane);
   const showsCommit = paint === "commit";
   const note = (view?.kind === "commit" ? view : loading)?.note ?? null;
+  // Over a commit the answer was "unrelated". A held view's own read is gone: this
+  // one is for the newer picks. Mounted under every commit view, since a live region
+  // announces only text that arrives after it.
+  const readNotice = (
+    <SelectionReadNotice
+      failed={
+        !held &&
+        view?.kind === "commit" &&
+        read.data !== undefined &&
+        refreshFailed(read)
+      }
+      onRetry={() => void read.refetch()}
+    />
+  );
 
   const { hostRef, retryRef } = useRetryFocusRescue(paint === "failed");
   const host = useRef<HTMLDivElement | null>(null);
@@ -196,6 +216,7 @@ export function HistoryDetailPane({
           <TabPanel active={isPanelActive && showsCommit}>
             <HeldFrame holding={held && showsCommit} className={FRAME}>
               {showsCommit ? <NoDiffNote note={note} /> : null}
+              {readNotice}
               <div className="min-h-0 flex-1">
                 <CommitDetailView
                   repoPath={repoPath}
@@ -241,6 +262,7 @@ export function HistoryDetailPane({
             {view?.kind === "commit" ? (
               <>
                 <NoDiffNote note={note} />
+                {readNotice}
                 <div className="min-h-0 flex-1">
                   <DiffPlaceholder
                     icon={GitCommitIcon}
@@ -253,6 +275,7 @@ export function HistoryDetailPane({
               <CommitRangeView
                 repoPath={repoPath}
                 range={view.range}
+                rangeRead={held ? null : read}
                 filterSurface="history"
                 interactive={!held}
               />
@@ -261,6 +284,29 @@ export function HistoryDetailPane({
         )}
       </div>
     </div>
+  );
+}
+
+/** Says that what the picked commits come to couldn't be read again. */
+function SelectionReadNotice({
+  failed,
+  onRetry,
+}: {
+  failed: boolean;
+  onRetry: () => void;
+}) {
+  return (
+    <DegradedListNotice
+      noun="this selection"
+      degraded={failed}
+      message={detailNoticeMessage({
+        noun: "selection",
+        isError: failed,
+        stale: false,
+      })}
+      onRetry={failed ? onRetry : undefined}
+      className="shrink-0 border-b px-4 py-1.5"
+    />
   );
 }
 

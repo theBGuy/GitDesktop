@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useFileFilterStore } from "@/components/use-file-list-filter";
+import { CommitDetailView } from "@/features/history/CommitDetailView";
 import { HistoryDetailPane } from "@/features/history/HistoryDetailPane";
 import { TabPanel } from "@/features/repository/TabPanel";
 import { isRendered } from "@/lib/focus-lost";
@@ -22,11 +23,13 @@ import {
   gitCommitRange,
   gitLog,
   gitMergeBase,
+  gitOpState,
   gitRangeFileDiff,
   gitRangeFiles,
   gitStatus,
   readRepoBranchRules,
 } from "@/lib/git/api";
+import { commitRangeOptions } from "@/lib/git/queries";
 import type {
   CommitRange,
   CommitSummary,
@@ -159,6 +162,14 @@ const gapped = (...hashes: string[]): CommitPicks => ({
   unbroken: false,
 });
 
+/** Two picks, one of them past the loaded log. */
+const notLoaded = (...hashes: string[]): CommitPicks => ({
+  ...gapped(...hashes),
+  unbroken: null,
+});
+
+const NOT_LOADED = (n: number) =>
+  `No single diff for these ${n} commits: one of them isn't in the loaded list. Showing the last one you picked.`;
 const GAPS = (n: number, last = " Showing the last one you picked.") =>
   `No single diff for these ${n} commits: there are others between them.${last}`;
 const UNRELATED = (n: number) =>
@@ -715,13 +726,169 @@ describe("a painted range read again", () => {
     expect(announced()).toBe(UNRELATED(2));
   });
 
-  it("keeps the old answer when the read fails", async () => {
-    await mountOnRange(0, 1);
+  const retries = () =>
+    visible("button").filter((el) => el.textContent === "Retry");
+  /** The failed-refresh lines on screen. */
+  const notices = () =>
+    visible('[role="status"]')
+      .map((el) => el.textContent ?? "")
+      .filter((text) => text.includes("Couldn't refresh"));
+  const stale = (noun: string) =>
+    `Couldn't refresh this ${noun} — showing the last loaded version.`;
+  /** Mounted on two commits, shown as what `answer` says, whose next reads fail. */
+  const PAINTS = [
+    ["a range", "diff", (): CommitRange => rangeOf([A, B]), MANY([A, B])],
+    [
+      "unrelated commits",
+      "selection",
+      (): CommitRange => ({ kind: "unrelated" }),
+      `${UNRELATED(2)} | ${ONE(B)}`,
+    ],
+  ] as const;
+  async function mountPainted(first: () => CommitRange, on: string) {
+    answer = first;
+    const pane = await mountOn(B);
+    pane.show({ hash: B, picks: run(0, 1) });
+    await tick(REST);
+    await flush();
+    expect(painted()).toBe(on);
+    expect(notices()).toEqual([]);
+    clearReads();
+    watch();
     answer = () => Promise.reject(new Error("no"));
+    return pane;
+  }
+
+  describe.each(PAINTS)("failing over %s", (_, noun, first, on) => {
+    it("keeps them with one notice, whose Retry takes a changed answer", async () => {
+      await mountPainted(first, on);
+      const region = visible('[role="status"]');
+      refresh();
+      await tick(1000);
+      expect(reads().range).toBe(1);
+      expect(frames).toEqual([on]);
+      expect(notices()).toEqual([stale(noun)]);
+      // Announced: the text arrived in a region that was already there.
+      expect(
+        region.filter((el) => el.isConnected).map((el) => el.textContent),
+      ).toContain(stale(noun));
+
+      const next = deferred<CommitRange>();
+      answer = () => next.promise;
+      const [retry, ...more] = retries();
+      expect(more).toEqual([]);
+      act(() => retry.focus());
+      fireEvent.click(retry);
+      await flush();
+      expect(reads().range).toBe(2);
+      expect(notices()).toEqual([]);
+      expect(retries()).toEqual([]);
+      expect(host().contains(document.activeElement)).toBe(true);
+      expect(painted()).toBe(on);
+      await act(async () => next.resolve(rangeOf([A, B], { from: PARENT })));
+      await flush();
+      expect(painted()).toBe(from(PARENT));
+      expect(notices()).toEqual([]);
+      expect(host().contains(document.activeElement)).toBe(true);
+    });
+
+    it("says it again when the retry fails, and nothing once a read succeeds", async () => {
+      await mountPainted(first, on);
+      refresh();
+      await tick(1000);
+      fireEvent.click(retries()[0]);
+      await tick(1000);
+      expect(notices()).toEqual([stale(noun)]);
+      answer = first;
+      refresh();
+      await tick(1000);
+      expect(notices()).toEqual([]);
+      expect(frames).toEqual([on]);
+    });
+
+    it("says nothing once newer picks hold the view, whatever their read does", async () => {
+      const pane = await mountPainted(first, on);
+      refresh();
+      await tick(1000);
+      expect(notices()).toHaveLength(1);
+      // Read before, so there is an answer; its files alone are still out.
+      client.setQueryData(
+        commitRangeOptions(REPO, [A, B, C]).queryKey,
+        rangeOf([A, B, C]),
+      );
+      rangeFiles = (start, to) =>
+        start.slice(1) === C.slice(1)
+          ? new Promise<never>(() => undefined)
+          : [rangeFile(pathOf(start, to))];
+      pane.show({ hash: C, picks: run(0, 2) });
+      expect(painted()).toBe(`held | ${on}`);
+      expect(notices()).toEqual([]);
+      await tick(REST);
+      refresh();
+      await tick(100);
+      expect(painted()).toBe(`held | ${on}`);
+      expect(notices()).toEqual([]);
+    });
+  });
+
+  it("gives one notice when the range and its files both fail, and Retry reads both", async () => {
+    await mountPainted(...(PAINTS[0].slice(2) as [() => CommitRange, string]));
+    rangeFiles = () => Promise.reject(new Error("no"));
     refresh();
     await tick(1000);
-    expect(reads().range).toBe(1);
+    expect(reads()).toMatchObject({ range: 1, rangeFiles: 1 });
     expect(frames).toEqual([MANY([A, B])]);
+    expect(notices()).toEqual([stale("diff")]);
+    expect(retries()).toHaveLength(1);
+    const list = deferred<RangeFile[]>();
+    rangeFiles = () => list.promise;
+    answer = (ids) => rangeOf(ids);
+    fireEvent.click(retries()[0]);
+    await flush();
+    expect(reads()).toMatchObject({ range: 2, rangeFiles: 2 });
+    // One read is back, the other still out: nothing is settled yet.
+    expect(notices()).toEqual([]);
+    await act(async () => list.resolve([rangeFile("src/new.ts")]));
+    await flush();
+    expect(notices()).toEqual([]);
+    expect(painted()).toBe("2 commits | src/new.ts");
+  });
+
+  it("reads only what failed", async () => {
+    await mountPainted(...(PAINTS[0].slice(2) as [() => CommitRange, string]));
+    refresh();
+    await tick(1000);
+    expect(reads()).toMatchObject({ range: 1, rangeFiles: 1 });
+    fireEvent.click(retries()[0]);
+    await flush();
+    expect(reads()).toMatchObject({ range: 2, rangeFiles: 1 });
+  });
+
+  it("keeps the failure screen of a file list that never loaded, whatever the range's read does", async () => {
+    rangeFiles = () => Promise.reject({ kind: "git", message: "no tree" });
+    const pane = await mountOn(A);
+    pane.show({ hash: B, picks: run(0, 1) });
+    await tick(REST);
+    await flush();
+    expect(painted()).toBe("failed");
+    watch();
+    const again = deferred<CommitRange>();
+    answer = () => again.promise;
+    act(
+      () =>
+        void client.refetchQueries({
+          queryKey: commitRangeOptions(REPO, [A, B]).queryKey,
+        }),
+    );
+    await tick(300);
+    await act(async () => again.reject(new Error("no")));
+    await tick(300);
+    expect(frames).toEqual(["failed"]);
+    expect(notices()).toEqual([]);
+    clearReads();
+    fireEvent.click(retries()[0]);
+    await flush();
+    expect(reads()).toMatchObject({ range: 1, rangeFiles: 1 });
   });
 
   it("never lands on newer picks that wait for theirs", async () => {
@@ -751,6 +918,34 @@ describe("picks with no single diff", () => {
     await tick(1000);
     expect(painted()).toBe(`${GAPS(3)} | ${ONE(D)}`);
     expect(reads()).toMatchObject({ range: 0, rangeFiles: 0 });
+  });
+
+  it("says a pick isn't loaded, on screen and aloud, and reads no range", async () => {
+    const pane = await mountOn(B);
+    pane.show({ hash: D, picks: notLoaded(D, F) });
+    expect(painted()).toContain(NOT_LOADED(2));
+    await tick(1000);
+    expect(painted()).toBe(`${NOT_LOADED(2)} | ${ONE(D)}`);
+    expect(announced()).toBe(NOT_LOADED(2));
+    expect(reads()).toMatchObject({ range: 0, rangeFiles: 0 });
+  });
+
+  it("says the gap once the pick is loaded behind one, and shows the range once it is beside the other", async () => {
+    const pane = await mountOn(D);
+    pane.show({ hash: D, picks: notLoaded(D, F) });
+    await tick(1000);
+    pane.show({ hash: D, picks: gapped(D, F) });
+    expect(painted()).toBe(`${GAPS(2)} | ${ONE(D)}`);
+    await tick(REST);
+    expect(announced()).toBe(GAPS(2));
+    pane.show({ hash: D, picks: notLoaded(D, E) });
+    await tick(1000);
+    expect(announced()).toBe(NOT_LOADED(2));
+    pane.show({ hash: D, picks: run(3, 4) });
+    await tick(REST);
+    await flush();
+    expect(painted()).toBe(MANY([D, E]));
+    expect(announced()).toBe("2 commits");
   });
 
   it("says clicked, not picked, for a commit toggled off", async () => {
@@ -1004,6 +1199,173 @@ describe("the commit view under a range", () => {
     pane.show({ hash: B });
     await flush();
     expect(palette()).toBe("true");
+  });
+});
+
+describe("the commit's actions menu", () => {
+  const menu = () => screen.queryByRole("menu");
+  const trigger = () => screen.getByRole("button", { name: "Commit actions" });
+  /** Opened with the keyboard, the first item lit. */
+  async function openMenu() {
+    act(() => trigger().focus());
+    fireEvent.keyDown(trigger(), { key: "ArrowDown", code: "ArrowDown" });
+    release("ArrowDown");
+    await tick(200);
+    expect(menu()).toBeVisible();
+    expect(menu()?.contains(document.activeElement)).toBe(true);
+  }
+  /** Two picks with one not loaded, over the commit; loading it closes the gap. */
+  async function openOverNote() {
+    const pane = await mountOn(B);
+    pane.show({ hash: B, picks: notLoaded(A, B) });
+    await tick(1000);
+    await openMenu();
+    return pane;
+  }
+
+  it("closes at the start of a hold, with focus on the pane, and stays closed after it", async () => {
+    const pane = await openOverNote();
+    const items = screen.getAllByRole("menuitem");
+    pane.show({ hash: B, picks: run(0, 1) });
+    expect(painted()).toContain("held");
+    await tick(50);
+    expect(menu()).toBeNull();
+    expect(items.some((el) => el.isConnected)).toBe(false);
+    expect(document.activeElement).toBe(host());
+    // The picks go back to one commit, which ends the hold at once.
+    pane.show({ hash: B, picks: { hashes: [B], anchor: B, unbroken: true } });
+    await tick(1000);
+    expect(painted()).toBe(ONE(B));
+    expect(menu()).toBeNull();
+    expect(trigger()).toHaveAttribute("aria-expanded", "false");
+    expect(useConfirm.getState().request).toBeNull();
+  });
+
+  it("stays closed through a range and back, and reads no operation for it", async () => {
+    const pane = await openOverNote();
+    expect(gitOpState).toHaveBeenCalled();
+    vi.mocked(gitOpState).mockClear();
+    pane.show({ hash: B, picks: run(0, 1) });
+    await tick(REST);
+    await flush();
+    expect(painted()).toBe(MANY([A, B]));
+    expect(document.activeElement).toBe(host());
+    pane.show({ hash: B });
+    act(() => void client.invalidateQueries({ queryKey: ["repo", REPO] }));
+    await tick(1000);
+    expect(painted()).toBe(ONE(B));
+    expect(menu()).toBeNull();
+    expect(gitOpState).not.toHaveBeenCalled();
+  });
+
+  it("closes when a range takes the commit's place with no hold between", async () => {
+    answer = () => ({ kind: "unrelated" });
+    const pane = await mountOn(B);
+    pane.show({ hash: B, picks: run(0, 1) });
+    await tick(REST);
+    await flush();
+    expect(painted()).toContain(UNRELATED(2));
+    await openMenu();
+    watch();
+    answer = (ids) => rangeOf(ids);
+    act(() => void client.invalidateQueries({ queryKey: ["repo", REPO] }));
+    await tick(300);
+    expect(frames).toEqual([`${UNRELATED(2)} | ${ONE(B)}`, MANY([A, B])]);
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(host());
+  });
+
+  it("leaves focus where the user put it meanwhile", async () => {
+    const pane = await openOverNote();
+    const row = screen.getByText("a row in the list");
+    act(() => row.focus());
+    pane.show({ hash: B, picks: run(0, 1) });
+    await tick(50);
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(row);
+  });
+
+  it("stays open through a refresh that changes nothing", async () => {
+    const pane = await openOverNote();
+    const lit = document.activeElement;
+    act(() => void client.invalidateQueries({ queryKey: ["repo", REPO] }));
+    pane.show({ hash: B, picks: notLoaded(A, B) });
+    await tick(1000);
+    expect(menu()).toBeVisible();
+    expect(document.activeElement).toBe(lit);
+  });
+
+  it("gives focus back to its button when the user closes it", async () => {
+    await openOverNote();
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: "Escape",
+    });
+    await tick(200);
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(trigger());
+  });
+
+  /** The host of the commit view, which its content's arms share. */
+  const viewHost = () =>
+    Array.from(
+      document.querySelectorAll<HTMLElement>("[data-focus-rescue]"),
+    ).at(-1);
+  /** The commit view as Compare hosts it: `interactive` left out. */
+  async function mountView() {
+    const view = (repo: string, hash: string) => (
+      <QueryClientProvider client={client}>
+        <CommitDetailView repoPath={repo} hash={hash} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view(REPO, A));
+    await act(() => vi.advanceTimersByTimeAsync(50));
+    await openMenu();
+    return (repo: string, hash: string) => rerender(view(repo, hash));
+  }
+
+  it("stays closed when another repository's commit loads in the view's place", async () => {
+    const show = await mountView();
+    const slow = deferred<void>();
+    detailsGate[C] = slow.promise;
+    act(() => useUiStore.setState((s) => ({ repoVisit: s.repoVisit + 1 })));
+    show(OTHER_REPO, C);
+    await tick(200);
+    expect(screen.queryByRole("button", { name: "Commit actions" })).toBeNull();
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(viewHost());
+    await act(async () => slow.resolve());
+    await tick(300);
+    expect(trigger()).toHaveAttribute("aria-expanded", "false");
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(viewHost());
+  });
+
+  it("stays closed when Retry brings back a commit that failed to load", async () => {
+    const show = await mountView();
+    detailsGate[C] = Promise.reject(new Error("no"));
+    show(REPO, C);
+    await tick(200);
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(viewHost());
+    delete detailsGate[C];
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await tick(300);
+    expect(trigger()).toHaveAttribute("aria-expanded", "false");
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(viewHost());
+  });
+
+  it("stays closed when the pane moves to another repository's commit", async () => {
+    const pane = await mountOn(A);
+    await openMenu();
+    act(() => useUiStore.setState((s) => ({ repoVisit: s.repoVisit + 1 })));
+    pane.show({ hash: C, repo: OTHER_REPO });
+    expect(painted()).toBe("loading a commit");
+    await tick(500);
+    expect(painted()).toBe(ONE(C));
+    expect(trigger()).toHaveAttribute("aria-expanded", "false");
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(viewHost());
   });
 });
 

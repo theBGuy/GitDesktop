@@ -81,6 +81,42 @@ import { type RangeDiff, rangeFileRevs } from "./commit-range-revs";
 import { FileRowActions } from "./FileRowActions";
 import { useInHeadHistory, useRepoHead } from "./use-head-history";
 
+/** The read a shown range came from. */
+export interface RangeRead {
+  isError: boolean;
+  isFetching: boolean;
+  isPaused: boolean;
+  refetch: () => unknown;
+}
+
+/** The range's file list with the read of the range itself joined in, so the two
+ *  share one notice and one Retry, which reads again whatever failed. With no list
+ *  loaded the screen says how that read went, never the range's. */
+function useRangeContent(
+  repoPath: string,
+  range: RangeDiff,
+  rangeRead: RangeRead | null,
+) {
+  const list = useRangeFiles(repoPath, range.from, range.to, {
+    enabled: true,
+    poll: false,
+  });
+  const joined = list.data === undefined ? null : rangeRead;
+  return {
+    data: list.data,
+    error: list.error,
+    isPending: list.isPending,
+    isPlaceholderData: list.isPlaceholderData,
+    isError: list.isError || joined?.isError === true,
+    isFetching: list.isFetching || joined?.isFetching === true,
+    isPaused: list.isPaused || joined?.isPaused === true,
+    refetch: () => {
+      if (list.isError) void list.refetch();
+      if (rangeRead?.isError) void rangeRead.refetch();
+    },
+  };
+}
+
 /** The range view's loading frame, which its host draws too while it waits for
  *  what the selected commits come to. */
 export function CommitRangeSkeleton() {
@@ -112,11 +148,15 @@ export function CommitRangeSkeleton() {
 export function CommitRangeView({
   repoPath,
   range,
+  rangeRead = null,
   filterSurface,
   interactive,
 }: {
   repoPath: string;
   range: RangeDiff;
+  /** The read `range` came from, whose failed refresh the view says; null while
+   *  the host's read is for a newer selection. */
+  rangeRead?: RangeRead | null;
   /** The host pane whose file-filter text this view shares. */
   filterSurface: FileFilterSurface;
   /** False while the host holds the view inert under a newer selection: `inert`
@@ -124,10 +164,7 @@ export function CommitRangeView({
    *  closes and its action is withdrawn here. */
   interactive: boolean;
 }) {
-  const files = useRangeFiles(repoPath, range.from, range.to, {
-    enabled: true,
-    poll: false,
-  });
+  const files = useRangeContent(repoPath, range, rangeRead);
   useCommitAuthorAvatarIndex(repoPath);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [listOpen, setListOpen] = useState(false);

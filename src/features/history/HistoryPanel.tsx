@@ -568,36 +568,40 @@ function togglePick(
   return inLogOrder(next, commits);
 }
 
-/** Whether `rows`, the rows shown, leave none out between the first and the last of
- *  `hashes` (in `commits`' order). A pick a filter hides leaves no shown row out; one
- *  the loaded log doesn't hold has no known position. */
+/** Whether `rows` leave none out between the first and the last of `hashes`, in
+ *  `commits`' order: see {@link CommitPicks.unbroken}. A pick a filter hides leaves no
+ *  shown row out; one the loaded log doesn't hold has no known place, so the others are
+ *  judged by theirs, and the answer is null when they show no gap. */
 function picksUnbroken(
   hashes: readonly string[],
   commits: CommitSummary[],
   rows: CommitSummary[],
-): boolean {
+): boolean | null {
   if (hashes.length < 2) return true;
   const at = new Map(commits.map((c, i) => [c.hash, i]));
-  if (hashes.some((h) => !at.has(h))) return false;
-  const first = at.get(hashes[0]) ?? -1;
-  const last = at.get(hashes[hashes.length - 1]) ?? -1;
+  const places = hashes.flatMap((h) => at.get(h) ?? []);
+  const first = Math.min(...places);
+  const last = Math.max(...places);
   const picked = new Set(hashes);
-  return rows.every((c) => {
+  const leftOut = rows.some((c) => {
     const i = at.get(c.hash);
-    return i === undefined || i < first || i > last || picked.has(c.hash);
+    return i !== undefined && i > first && i < last && !picked.has(c.hash);
   });
+  if (leftOut) return false;
+  return places.length === hashes.length ? true : null;
 }
 
-/** `picks` in `commits`' order, their gap closed when no other row is between them: the
- *  same object when neither changes, or while `commits` doesn't hold them all. Judged over
- *  the whole loaded log, never the rows shown: a filter may hide the row left out. */
+/** `picks` in `commits`' order, unless it doesn't hold them all, with `unbroken` judged
+ *  again: the same object when neither changes. Judged over the whole loaded log, never
+ *  the rows shown: a filter may hide the row left out. */
 function judgedAgain(
   picks: CommitPicks,
   commits: CommitSummary[],
 ): CommitPicks {
   const loaded = new Set(commits.map((c) => c.hash));
-  if (!picks.hashes.every((h) => loaded.has(h))) return picks;
-  const hashes = inLogOrder(picks.hashes, commits);
+  const hashes = picks.hashes.every((h) => loaded.has(h))
+    ? inLogOrder(picks.hashes, commits)
+    : picks.hashes;
   const unbroken = picks.unbroken || picksUnbroken(hashes, commits, commits);
   return unbroken === picks.unbroken &&
     hashes.every((h, i) => h === picks.hashes[i])
