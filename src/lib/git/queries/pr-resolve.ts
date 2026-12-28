@@ -300,6 +300,8 @@ export type LocalPrMergeVars = {
   strategy: api.MergeStrategy;
   /** The approved commit the page showed: the only one this merge may land. */
   approvedCommit: string;
+  /** The page said that this merge writes no commit, so one that would is refused. */
+  alreadyMergedOnly: boolean;
 };
 /** A record write that failed after git had already acted, with its error. Git's
  *  outcome stands, so the mutation resolves with it, never rejecting as if git
@@ -388,6 +390,7 @@ export function useMergeLocalPr(repo: string, recordKey?: readonly unknown[]) {
           args.message,
           args.strategy,
           args.approvedCommit,
+          args.alreadyMergedOnly,
         );
       } catch (e) {
         await rereadShown();

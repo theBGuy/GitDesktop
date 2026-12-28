@@ -2194,6 +2194,7 @@ describe("LocalPrView: the merge dialog", () => {
             message: "m",
             strategy: "merge",
             approvedCommit: HEAD_TIP,
+            alreadyMergedOnly: false,
           })
         }
       >
@@ -2262,6 +2263,7 @@ describe("LocalPrView: the merge dialog", () => {
           message,
           "merge",
           HEAD_TIP,
+          false,
         ),
       );
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -2292,6 +2294,7 @@ describe("LocalPrView: the merge dialog", () => {
           message,
           strategy,
           HEAD_TIP,
+          false,
         ),
       );
       expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
@@ -2313,6 +2316,7 @@ describe("LocalPrView: the merge dialog", () => {
         "New title\n\nBody text",
         "merge",
         HEAD_TIP,
+        false,
       ),
     );
   });
@@ -2338,6 +2342,7 @@ describe("LocalPrView: the merge dialog", () => {
         "PR A\n\nBody",
         "rebase",
         HEAD_TIP,
+        false,
       ),
     );
   });
@@ -2539,10 +2544,56 @@ describe("LocalPrView: the merge dialog", () => {
       expect(records[0].status).toBe("merged");
       expect(records[0].pendingMerge ?? null).toBeNull();
       expect(gitMergeLocalPr).toHaveBeenCalledTimes(1);
+      // The dialog said that no commit is written, so none may be.
+      expect(vi.mocked(gitMergeLocalPr).mock.calls[0].at(-1)).toBe(true);
       expect(toastErrorWithNote).not.toHaveBeenCalled();
       expect(toastError).not.toHaveBeenCalled();
     },
   );
+
+  it("a base moved back under a dialog that writes no commit refuses, shows the ordinary plan, and the next press sends it", async () => {
+    const user = userEvent.setup();
+    const refusal =
+      "main no longer holds feat's commits, so nothing was merged. Check them, then merge.";
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(2));
+    vi.mocked(gitMergeLocalPr).mockImplementationOnce(async () => {
+      vi.mocked(gitCompareBranches).mockResolvedValue({
+        ahead: [{ ...commit(9), hash: HEAD_TIP }],
+        behind: [],
+      });
+      vi.mocked(gitBranchAheadCount).mockResolvedValue(1);
+      throw { kind: "command", message: refusal };
+    });
+    records = [makePr({ approved: true, body: "Body" })];
+    renderView();
+    const dialog = await openAlreadyMergedDialog(user);
+    expect(await within(dialog).findByText(ALREADY_LINE)).toBeInTheDocument();
+    await user.click(await mergeConfirm());
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert.textContent).toBe(refusal);
+    expect(vi.mocked(toastError).mock.calls).toEqual([
+      [{ kind: "command", message: refusal }],
+    ]);
+    expect(within(dialog).queryByText(ALREADY_LINE)).toBeNull();
+    expect(within(dialog).getByText("PR A")).toBeVisible();
+    expect(
+      within(dialog).getByRole("button", { name: "Edit commit message" }),
+    ).toBeInTheDocument();
+    await settle();
+    expect(dialog).toHaveAttribute("data-open");
+    expect(records[0].status).toBe("open");
+
+    vi.mocked(gitMergeLocalPr).mockResolvedValue(MERGED);
+    const confirm = await mergeConfirm();
+    expect(confirm).not.toHaveAttribute("aria-disabled", "true");
+    await user.click(confirm);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(vi.mocked(gitMergeLocalPr).mock.calls).toEqual([
+      [REPO, "main", "feat", "PR A\n\nBody", "merge", HEAD_TIP, true],
+      [REPO, "main", "feat", "PR A\n\nBody", "merge", HEAD_TIP, false],
+    ]);
+  });
 
   // Control: key the focus swap on the update takeover alone; red: both rows.
   it.each(["Finish merge", "Abort"])(
@@ -3293,6 +3344,7 @@ describe("LocalPrView: a merge lands only the approved commit", () => {
       "PR A",
       "merge",
       HEAD_TIP,
+      false,
     ]);
   });
 
@@ -3577,8 +3629,11 @@ describe("LocalPrView: a merge lands only the approved commit", () => {
     expect(toastError).not.toHaveBeenCalled();
     await act(async () => count.resolve(1));
     await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
-    // The new answer is the one the page shows.
-    for (const approve of screen.getAllByRole("button", { name: "Approve" }))
+    // The new answer is the one the page shows, behind the dialog that stays for it.
+    for (const approve of screen.getAllByRole("button", {
+      name: "Approve",
+      hidden: true,
+    }))
       expect(approve).toHaveAccessibleDescription(
         "Checking feat for new commits…",
       );

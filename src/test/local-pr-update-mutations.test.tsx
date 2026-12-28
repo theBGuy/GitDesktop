@@ -762,6 +762,7 @@ describe("useMergeLocalPr", () => {
             message: "m",
             strategy: "merge",
             approvedCommit: APPROVED_COMMIT,
+            alreadyMergedOnly: false,
           }),
         ).rejects.toThrow(refusal),
       );
@@ -796,6 +797,7 @@ describe("useMergeLocalPr", () => {
         message: "m",
         strategy: "squash",
         approvedCommit: APPROVED_COMMIT,
+        alreadyMergedOnly: false,
       });
     });
     expect(result).toMatchObject({
@@ -829,6 +831,7 @@ describe("useMergeLocalPr", () => {
         message: "m",
         strategy: "merge",
         approvedCommit: APPROVED_COMMIT,
+        alreadyMergedOnly: false,
       });
     });
     expect(records.get("pr-1")?.pendingMerge).toMatchObject({
@@ -867,6 +870,7 @@ describe("useMergeLocalPr", () => {
           message: "m",
           strategy: "merge",
           approvedCommit: APPROVED_COMMIT,
+          alreadyMergedOnly: false,
         })
         .then(
           () => undefined,
@@ -908,6 +912,7 @@ describe("useMergeLocalPr", () => {
           message: "m",
           strategy: "merge",
           approvedCommit: APPROVED_COMMIT,
+          alreadyMergedOnly: false,
         })
         .then(
           () => undefined,

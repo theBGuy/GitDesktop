@@ -193,6 +193,7 @@ const stageMerge = (repo: string, base: string, head: string) => {
     message: "Merge",
     strategy: "merge",
     approvedCommit: HEAD_TIP,
+    alreadyMergedOnly: false,
   });
 };
 

@@ -3323,8 +3323,8 @@ pull request merged without writing a commit.
 An approval is for one commit. When the PR's branch moves to another one, after a new
 commit, an amend, a rebase or **Update branch**, the approval no longer counts: a line
 above the buttons names the commit that was approved, and **Merge** waits until you press
-**Approve** again. An approval from an older GitDesktop version doesn't name a commit, so
-it asks for a new one too.
+**Approve** again or the branch is back on that commit. An approval from an older
+GitDesktop version doesn't name a commit, so it asks for a new one too.
 
 A local PR can change elsewhere while you have it open, in another GitDesktop
 window{{ai}} or through the MCP server{{/ai}}. **Merge**, **Publish**, **Update branch**
@@ -5365,7 +5365,9 @@ ones a teammate can commit (they point \`GITDESKTOP_BIN\` at their own launcher,
 \`gitdesktop-mcp\` on their PATH), and **Allow write tools** adds \`--allow-write\` so an agent
 can also **create**, **comment on**, set the **status** of, and **approve** *this repo's*
 local PRs — and create, comment on, and set the status of its **local issues** — GitDesktop's
-own app-data review artifacts (nothing is pushed).
+own app-data review artifacts (nothing is pushed). An agent that approves can name the
+commit it reviewed: it is refused when the branch is on another one, or when the PR isn't
+open.
 
 To make the bare launcher command actually resolve in a terminal (so the **Shareable
 entry** works with no hardcoded path and no \`GITDESKTOP_BIN\`), use the **Command-line

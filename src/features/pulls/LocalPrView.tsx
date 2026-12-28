@@ -154,6 +154,7 @@ import {
 import type { PrSection } from "@/lib/pulls/pr-section";
 import {
   LOCAL_PR_RECORD_WRITES_FAMILY,
+  LocalPrWriteDeclined,
   localPrKey,
   useLocalPrs,
   useUpdateLocalPr,
@@ -368,6 +369,7 @@ type ApprovalWriteVars = {
   id: string;
   mutate: (pr: LocalPr) => LocalPr;
   setsApproval: boolean;
+  check?: () => Promise<boolean>;
 };
 
 /** The branch Update branch moves and what it merges, as they were at the press. */
@@ -1320,7 +1322,7 @@ export function LocalPrView({
     // optimistic: Merge's gate must rest on the stored record.
     let mutate: ApprovalWriteVars["mutate"] = clearApproval;
     let hold = null as "not-open" | "moved" | null;
-    let overEmptyList: string | null = null;
+    let check: ApprovalWriteVars["check"];
     if (!approvalPressed) {
       if (approveAt.kind === "held") return;
       const { commit } = approveAt;
@@ -1332,7 +1334,16 @@ export function LocalPrView({
         hold = now === "not-open" || now === "moved" ? now : null;
         return hold === null ? setApproval(cur, commit) : cur;
       };
-      if (headInBase) overEmptyList = commit;
+      // An empty list names no commit, and what the page rests on can be an older answer
+      // whose refresh is still running. Asked inside the write, so Approve stays held for it
+      // when this view is left and opened again.
+      if (headInBase)
+        check = () =>
+          emptyListStillTrue(
+            queryClient,
+            { repo: repoPath, base: pr.base, head: pr.head },
+            commit,
+          );
     }
     const mine = { repo: repoPath, id: pr.id };
     setApproveSavingFor(mine);
@@ -1341,19 +1352,9 @@ export function LocalPrView({
       id: pr.id,
       mutate,
       setsApproval: !approvalPressed,
+      check,
     };
     try {
-      // An empty list names no commit, and what the page rests on can be an older answer
-      // whose refresh is still running.
-      if (
-        overEmptyList !== null &&
-        !(await emptyListStillTrue(
-          queryClient,
-          { repo: mine.repo, base: pr.base, head: pr.head },
-          overEmptyList,
-        ))
-      )
-        return;
       await update.mutateAsync(vars);
       if (hold !== null)
         toastErrorFrom(
@@ -1361,7 +1362,7 @@ export function LocalPrView({
           new Error(localPrActRefusal(hold, "approve")),
         );
     } catch (e) {
-      toastErrorFrom(mine.repo, e);
+      if (!(e instanceof LocalPrWriteDeclined)) toastErrorFrom(mine.repo, e);
     } finally {
       setApproveSavingFor((cur) => (cur === mine ? null : cur));
     }
@@ -1471,6 +1472,7 @@ export function LocalPrView({
   async function doMerge(
     strategy: MergeStrategy,
     message: string,
+    alreadyMergedOnly: boolean,
   ): Promise<LocalMergeResult> {
     // Any local merge in flight refuses another: they share the refs it advances.
     if (!pr || runningMerge || preparing || activeUpdate)
@@ -1497,6 +1499,7 @@ export function LocalPrView({
         message,
         strategy,
         approvedCommit: approval.commit,
+        alreadyMergedOnly,
       });
       if (
         (outcome.status === "merged" || outcome.status === "already-merged") &&
@@ -1949,6 +1952,10 @@ export function LocalPrView({
     );
     const custom = squashMessage ?? mergeMessage;
     const edited = custom !== undefined;
+    // What the dialog says at this press: the base can move back before git is asked.
+    const { plan } = mergeDraft;
+    const alreadyMergedOnly =
+      plan.state === "ready" && plan.defaults.reason === "alreadyMerged";
     const session = mergeSession;
     setMergeFailure(null);
     // An untouched message is the one local merges have always written.
@@ -1958,7 +1965,7 @@ export function LocalPrView({
     setMergeRunFor(mine);
     let result: LocalMergeResult;
     try {
-      result = await doMerge(mergeStrategy, text);
+      result = await doMerge(mergeStrategy, text, alreadyMergedOnly);
     } finally {
       setMergeRunFor((cur) => (cur === mine ? null : cur));
     }
@@ -1968,7 +1975,9 @@ export function LocalPrView({
         // Nothing was attempted: the user retries from where they are.
         return;
       case "failed":
-        if (edited) {
+        // An edit is kept to retry with. A merge refused because it would write a commit
+        // after all has the ordinary plan to show next.
+        if (edited || alreadyMergedOnly) {
           if (live) setMergeFailure({ session, text: result.text });
           return;
         }

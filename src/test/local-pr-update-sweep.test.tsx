@@ -579,6 +579,7 @@ describe("the worktree sweep", () => {
           message: "m",
           strategy: "merge",
           approvedCommit: HEAD_TIP,
+          alreadyMergedOnly: false,
         })
         .then((result) => {
           recordAtSettle = storeOf(REPO).get("open");

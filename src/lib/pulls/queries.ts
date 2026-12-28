@@ -84,12 +84,25 @@ export function useCreateLocalPr(repo: string) {
   );
 }
 
+/** What a record write rejects with when its own `check` said no, which has said why
+ *  itself: a caller that passes a check reports nothing for it. */
+export class LocalPrWriteDeclined extends Error {}
+
+/** `check` runs first, and a no writes nothing. As part of the write it is covered by the
+ *  holds that read the write from the mutation cache, which outlive the view that started it. */
 export function useUpdateLocalPr(repo: string) {
   return useLocalPrMutation(
     repo,
     "update",
-    ({ id, mutate }: { id: string; mutate: (pr: LocalPr) => LocalPr }) =>
-      updateLocalPr(repo, id, mutate),
+    async (write: {
+      id: string;
+      mutate: (pr: LocalPr) => LocalPr;
+      check?: () => Promise<boolean>;
+    }) => {
+      if (write.check && !(await write.check()))
+        throw new LocalPrWriteDeclined();
+      return updateLocalPr(repo, write.id, write.mutate);
+    },
   );
 }
 

@@ -718,13 +718,27 @@ pub async fn set_status(repo: &str, id: &str, status: &str) -> AppResult<Value> 
 }
 
 /// Approve the PR with `id` under `repo` for `commit`, the full id its branch `head` was read
-/// at. The record's `head` is compared again under the store lock, so a branch renamed since
-/// that read is never approved with the old name's commit. Returns the updated record.
+/// at. Only an open PR is approved, since a closed one would keep the approval when it is
+/// reopened; a record whose `status` is no text counts as open, as in
+/// [`collect_held_branches`]. The status and `head` are read under the store lock, so
+/// neither a PR closed since that read nor a branch renamed since is approved. Returns the
+/// updated record.
 pub async fn approve(repo: &str, id: &str, head: &str, commit: &str) -> AppResult<Value> {
     let (head, commit) = (head.to_string(), commit.to_string());
     let renamed =
         format!("local PR {id} is on another branch now, so it wasn't approved. Try again.");
+    let named = format!("local PR {id}");
     mutate_pr(repo, id, move |pr| {
+        let status = pr.get("status").and_then(Value::as_str);
+        if let Some(status) = status.filter(|status| *status != "open") {
+            let reopen = match status {
+                "closed" => " Reopen it first.",
+                _ => "",
+            };
+            return Err(AppError::Command(format!(
+                "{named} is {status}, so it wasn't approved.{reopen}"
+            )));
+        }
         if pr.get("head").and_then(Value::as_str) != Some(head.as_str()) {
             return Err(AppError::Command(renamed));
         }
@@ -985,6 +999,62 @@ pub(crate) mod tests {
 
         assert_eq!(withdraw_approval(repo, "pr-1").await.unwrap(), plain);
         assert_eq!(get(repo, "pr-1").unwrap(), plain);
+    }
+
+    /// Only an open PR is approved, and a refused one is left as it was. A record without a
+    /// status counts as open, and an approval is withdrawn whatever the status.
+    // The serializing guard spans the awaits, as in the round-trip test above.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn approve_takes_only_an_open_pr_and_withdrawing_takes_any() {
+        let _serialized = store_dir_lock();
+        let (tmp, _unused) = tmp_store();
+        let _override = StoreDirOverride::set(tmp.path());
+        let repo = "C:/local-prs/approve-status/.git";
+        let commit = "a1".repeat(20);
+        for (status, refusal) in [
+            (Some("open"), None),
+            (None, None),
+            (
+                Some("closed"),
+                Some("local PR pr-1 is closed, so it wasn't approved. Reopen it first."),
+            ),
+            (
+                Some("merged"),
+                Some("local PR pr-1 is merged, so it wasn't approved."),
+            ),
+            (
+                Some("Open"),
+                Some("local PR pr-1 is Open, so it wasn't approved."),
+            ),
+        ] {
+            let mut plain = json!({ "id": "pr-1", "head": "feat", "approved": false });
+            if let Some(status) = status {
+                plain["status"] = json!(status);
+            }
+            let mut approved = plain.clone();
+            approved["approved"] = json!(true);
+            approved["approvedCommit"] = json!(commit);
+            let write = |record: &Value| {
+                let store = Map::from_iter([(repo.to_string(), json!([record]))]);
+                write_store(&store_path().unwrap(), &store).unwrap();
+            };
+
+            write(&plain);
+            let answered = approve(repo, "pr-1", "feat", &commit).await;
+            let answered = answered.map_err(|err| err.to_string());
+            let expected = match refusal {
+                None => Ok(approved.clone()),
+                Some(refusal) => Err(AppError::Command(refusal.to_string()).to_string()),
+            };
+            assert_eq!(answered, expected, "{status:?}");
+            let left = if refusal.is_none() { &approved } else { &plain };
+            assert_eq!(&get(repo, "pr-1").unwrap(), left, "{status:?}");
+
+            write(&approved);
+            let withdrawn = withdraw_approval(repo, "pr-1").await.unwrap();
+            assert_eq!(withdrawn, plain, "{status:?}");
+        }
     }
 
     // The serializing guard spans the awaits, as in the round-trip test above.

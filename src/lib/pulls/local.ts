@@ -7,8 +7,11 @@ import {
 import {
   memoizedStoreLoader,
   reloadToleratingEmptyStore,
+  type StoreFile,
 } from "@/lib/plugin-store";
+import type { RollbackableStore } from "@/lib/plugin-store-rollback";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
+import { approvalIsSet, clearApproval } from "./approval";
 
 export interface LocalPrComment {
   id: string;
@@ -230,7 +233,9 @@ export function localPrActRefusal(
 // Personal app-data, keyed by the repo's worktree-stable identity — never written
 // into the repo itself.
 const STORE_FILE = "local-prs.json";
-const getStore = memoizedStoreLoader(STORE_FILE);
+const getStore = memoizedStoreLoader(STORE_FILE, async (store, read) => {
+  if ("found" in read && read.found === "rewritten") await noteRestored(store);
+});
 
 // Serialize every read-modify-write on this store (and the reconcile reload) through
 // one in-process queue: two overlapping mutations would both reload the same disk
@@ -247,35 +252,121 @@ function serialize<T>(op: () => Promise<T>): Promise<T> {
   return run;
 }
 
-async function reloadRaw(): Promise<void> {
-  await reloadToleratingEmptyStore(await getStore());
+/** The approvals that memory put, or may put, into the file. Memory may stand in for a file
+ *  that is gone or damaged, but not for its approvals: another window can have been withdrawing
+ *  one as it stopped. Kept until a save has taken them back, so the next look makes up for a
+ *  save that failed and for what its rollback brought back. */
+const restored = new Set<string>();
+const approvalOf = (pr: LocalPr) =>
+  JSON.stringify([pr.id, approvalIsSet(pr), pr.approvedCommit]);
+
+/** The records under one key. The store is untrusted JSON, and one odd entry in another
+ *  repository must not stop a write here. */
+const isRecord = (pr: unknown): pr is LocalPr =>
+  typeof pr === "object" && pr !== null;
+
+async function noteRestored(
+  store: Pick<RollbackableStore, "entries">,
+): Promise<void> {
+  for (const [, list] of await store.entries<unknown>())
+    if (Array.isArray(list))
+      for (const pr of list.filter(isRecord))
+        if (clearApproval(pr) !== pr) restored.add(approvalOf(pr));
+}
+
+async function reloadRaw(): Promise<StoreFile> {
+  const store = await getStore();
+  const found = await reloadToleratingEmptyStore(store);
+  if (found === "rewritten") await noteRestored(store);
+  return found;
+}
+
+/** The first step of a write: takes back the approvals {@link restored} names, all of
+ *  memory's over an empty or missing file, under every key, since a save writes them all. */
+async function clearUnproven(
+  store: LocalPrStore,
+  found: StoreFile,
+): Promise<void> {
+  if (found === "empty" || found === "missing") await noteRestored(store);
+  if (restored.size === 0) return;
+  for (const [key, list] of await store.entries<unknown>()) {
+    if (!Array.isArray(list)) continue;
+    const next = list.map((pr) =>
+      isRecord(pr) && restored.has(approvalOf(pr)) ? clearApproval(pr) : pr,
+    );
+    if (next.some((pr, i) => pr !== list[i])) await store.set(key, next);
+  }
+  await store.save();
+  restored.clear();
 }
 
 /** Re-read `local-prs.json` from disk into the in-memory store. The MCP server
  *  (with `--allow-write`) can mutate this file externally; without a reload the
  *  next GUI mutation's save would clobber those writes.
  *  `ignoreDefaults` fully matches the store to disk (so external deletes drop).
- *  Serialized so it can't land between another mutation's set and its flush. */
+ *  Serialized so it can't land between another mutation's set and its flush.
+ *  Takes the store lock only where there are approvals to take back ({@link restored}). An
+ *  empty or missing file leaves memory as it is, under the lock too, which may not have been
+ *  had: another window may be saving. */
 export async function reloadLocalPrs(): Promise<void> {
-  return serialize(reloadRaw);
+  await serialize(async () => {
+    await reloadRaw();
+    if (restored.size > 0)
+      await withAppStoreLock(STORE_FILE, async () => {
+        const found = await reloadRaw();
+        if (found === "empty" || found === "missing") return;
+        const store = await getStore();
+        return writeWithRollback(store, async () => {
+          await clearUnproven(store, found);
+        });
+      });
+  });
 }
 
+const RECORD_UNREADABLE =
+  "This pull request's saved record couldn't be read, so nothing was merged or updated. Try again. If that doesn't help, approve it again first.";
+
+/** The most looks at a file without a record in it, and the pause between two. The store lock
+ *  is held meanwhile, so both stay small. */
+const RECORD_LOOKS = 3;
+const RECORD_LOOK_PAUSE_MS = 50;
+
 /** The record as the file holds it now, for a check right before an action that rests on
- *  it: another window or the MCP server may have changed it. Changes no record, though it can
- *  move a damaged store file aside; a missing or empty file answers what memory last read.
- *  Read under the store lock, since another window's save leaves the file empty for a moment
- *  and memory would then answer for it. */
+ *  it: another window or the MCP server may have changed it. Changes nothing in a
+ *  file it can read but approvals that are {@link restored}. A damaged one is moved aside, and
+ *  what memory held is saved in its place without its approvals; that look rejects, and the
+ *  next one answers from the new file.
+ *  A file that stays empty or missing rejects too, since a stored pull request always has one;
+ *  the next write of a record makes the file again.
+ *  Read under the store lock, since another window's save leaves the file empty for a moment;
+ *  where the lock couldn't be taken, the further looks are for that moment. */
 export async function readLocalPrFromDisk(
   repo: string,
   id: string,
 ): Promise<LocalPr | undefined> {
   return serialize(async () => {
     const identity = await repoIdentity(repo);
-    return withAppStoreLock(STORE_FILE, async () => {
-      await reloadRaw();
-      const all = await listUnder(await getStore(), repo, identity);
-      return all.find((p) => p.id === id);
+    const { found, all } = await withAppStoreLock(STORE_FILE, async () => {
+      let found = await reloadRaw();
+      for (let look = 1; found === "empty" || found === "missing"; look++) {
+        if (look === RECORD_LOOKS) throw new Error(RECORD_UNREADABLE);
+        await new Promise((r) => setTimeout(r, RECORD_LOOK_PAUSE_MS));
+        found = await reloadRaw();
+      }
+      const store = await getStore();
+      const read = async () => ({
+        found,
+        all: await listUnder(store, repo, identity),
+      });
+      if (restored.size === 0) return read();
+      return writeWithRollback(store, async () => {
+        await clearUnproven(store, found);
+        return read();
+      });
     });
+    // Not inside the write, which would be rolled back for it.
+    if (found === "rewritten") throw new Error(RECORD_UNREADABLE);
+    return all.find((p) => p.id === id);
   });
 }
 
@@ -339,9 +430,10 @@ export async function createLocalPr(
     const identity = await repoIdentity(repo);
     return withAppStoreLock(STORE_FILE, async () => {
       // Fresh disk state first, so we don't drop a concurrent external MCP write.
-      await reloadRaw();
+      const found = await reloadRaw();
       const store = await getStore();
       return writeWithRollback(store, async () => {
+        await clearUnproven(store, found);
         const key = await keyFor(repo, identity);
         const pr: LocalPr = {
           id: crypto.randomUUID(),
@@ -367,8 +459,9 @@ export async function createLocalPr(
  *  disk first, so a concurrent external MCP write to the SAME PR (e.g. a comment the
  *  server appended while the GUI was open) is merged against — not clobbered by — a
  *  stale in-memory snapshot. `mutate` receives the current record and returns the next
- *  one: append to `cur.comments`, or set a field. Returning that very record saves nothing.
- *  Throws if the PR no longer exists. */
+ *  one: append to `cur.comments`, or set a field. Returning that very record
+ *  writes no record change, though records still under an old key are moved. Throws if the PR
+ *  no longer exists. */
 export async function updateLocalPr(
   repo: string,
   id: string,
@@ -377,9 +470,10 @@ export async function updateLocalPr(
   return serialize(async () => {
     const identity = await repoIdentity(repo);
     return withAppStoreLock(STORE_FILE, async () => {
-      await reloadRaw();
+      const found = await reloadRaw();
       const store = await getStore();
       return writeWithRollback(store, async () => {
+        await clearUnproven(store, found);
         const key = await keyFor(repo, identity);
         const all = await readByKey(key);
         const idx = all.findIndex((p) => p.id === id);
@@ -403,9 +497,10 @@ export async function deleteLocalPr(repo: string, id: string): Promise<void> {
     const identity = await repoIdentity(repo);
     await withAppStoreLock(STORE_FILE, async () => {
       // Fresh disk state first, so we don't drop a concurrent external MCP write.
-      await reloadRaw();
+      const found = await reloadRaw();
       const store = await getStore();
       return writeWithRollback(store, async () => {
+        await clearUnproven(store, found);
         const key = await keyFor(repo, identity);
         const all = await readByKey(key);
         await writeAll(

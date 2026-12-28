@@ -1,4 +1,10 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
+import { gitMergeLocalPr } from "@/lib/git/api";
+import { useMergeLocalPr } from "@/lib/git/queries";
+import type { StoreFile } from "@/lib/plugin-store";
 import {
   APPROVAL_HOLD_TEXT,
   type ApprovalState,
@@ -22,12 +28,19 @@ import { type LocalPr, readLocalPrFromDisk } from "@/lib/pulls/local";
 const store = vi.hoisted(() => ({
   memory: [] as unknown[],
   file: [] as unknown[],
+  /** What a re-read says it found; only "read" takes the file's records. */
+  found: "read" as StoreFile,
+}));
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  gitMergeLocalPr: vi.fn(),
 }));
 vi.mock("@/lib/plugin-store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/plugin-store")>()),
   memoizedStoreLoader: () => async () => ({ get: async () => store.memory }),
   reloadToleratingEmptyStore: async () => {
-    store.memory = store.file;
+    if (store.found === "read") store.memory = store.file;
+    return store.found;
   },
 }));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
@@ -302,6 +315,44 @@ describe("readLocalPrFromDisk", () => {
     store.file = [pr({ id: "b" })];
     expect(await readLocalPrFromDisk("C:/repo", "a")).toBeUndefined();
   });
+
+  it.each<StoreFile>(["empty", "missing"])(
+    "an approval only memory holds over a file that is %s starts no merge",
+    async (found) => {
+      vi.mocked(gitMergeLocalPr).mockReset();
+      vi.mocked(gitMergeLocalPr).mockRejectedValue(new Error("reached git"));
+      const client = new QueryClient();
+      const { result } = renderHook(() => useMergeLocalPr("C:/repo"), {
+        wrapper: ({ children }: { children: ReactNode }) =>
+          createElement(QueryClientProvider, { client }, children),
+      });
+      const run = () =>
+        act(() =>
+          result.current
+            .mutateAsync({
+              id: "a",
+              base: "main",
+              head: "feature",
+              message: "m",
+              strategy: "merge",
+              approvedCommit: A,
+              alreadyMergedOnly: false,
+            })
+            .then(
+              () => "merged",
+              (e: Error) => e.message,
+            ),
+        );
+      const approved = [pr({ approved: true, approvedCommit: A })];
+      Object.assign(store, { memory: approved, file: approved, found });
+      expect(await run()).toMatch(/saved record couldn't be read/);
+      expect(gitMergeLocalPr).not.toHaveBeenCalled();
+      // The same record in a readable file is taken to git.
+      store.found = "read";
+      expect(await run()).toBe("reached git");
+      client.clear();
+    },
+  );
 });
 
 describe("writing an approval", () => {

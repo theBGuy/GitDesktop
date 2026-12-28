@@ -234,6 +234,7 @@ function WriteProbe() {
       message: "m",
       strategy: "merge" as const,
       approvedCommit: HEAD_TIP,
+      alreadyMergedOnly: false,
     };
     void merge.mutateAsync(vars).catch(() => undefined);
   };
@@ -1727,6 +1728,72 @@ describe("LocalPrView approval for one commit", () => {
       expect(storedApproval().approvedCommit).toBe(commit(1).hash);
     });
 
+    /** {@link pressed}, then the view left and opened again before git answers. */
+    async function pressedAndLeft() {
+      const view = await pressed();
+      records = [...records, makePr({ id: "b", title: "PR B", head: "other" })];
+      await act(() =>
+        view.client.invalidateQueries({ queryKey: localPrKey(REPO) }),
+      );
+      view.remount();
+      await screen.findByRole("heading", { name: /PR A/ });
+      await settle();
+      expect(toggle()).toEqual({ pressed: false, held: "Saving…" });
+      return view;
+    }
+
+    it("the view left and opened again keeps Approve held, and one press lands once", async () => {
+      const { answer } = await pressedAndLeft();
+      const asked = counted().length;
+      await press();
+      await settle();
+      expect(counted()).toHaveLength(asked);
+      expect(updateLocalPr).not.toHaveBeenCalled();
+      await act(async () => answer.resolve(0));
+      await waitFor(() => expect(records[0].approved).toBe(true));
+      await settle();
+      expect(updateLocalPr).toHaveBeenCalledTimes(1);
+      expect(toggle()).toEqual({ pressed: true, held: null });
+      expect(toastError).not.toHaveBeenCalled();
+    });
+
+    it("another pull request is approved while the first one's question is open", async () => {
+      const { answer, showPr } = await pressedAndLeft();
+      showPr("b");
+      await screen.findByRole("heading", { name: /PR B/ });
+      await userEvent.click(await readyApprove());
+      await waitFor(() => expect(records[1].approved).toBe(true));
+      expect(records[0].approved).toBe(false);
+      showPr("a");
+      await screen.findByRole("heading", { name: /PR A/ });
+      await settle();
+      expect(toggle()).toEqual({ pressed: false, held: "Saving…" });
+      await act(async () => answer.resolve(0));
+      await waitFor(() => expect(records[0].approved).toBe(true));
+    });
+
+    type Answer = ReturnType<typeof deferred<number>>;
+    it.each<[string, (answer: Answer) => void, string]>([
+      ["a refusal", (answer) => answer.resolve(1), LIST_CHANGED],
+      ["a failed count", (answer) => answer.reject(new Error("busy")), "busy"],
+    ])(
+      "%s after the view was left is said once and frees the button",
+      async (_name, end, message) => {
+        const { answer } = await pressedAndLeft();
+        await act(async () => end(answer));
+        await waitFor(() =>
+          expect(toggle()).toEqual({ pressed: false, held: null }),
+        );
+        await settle();
+        expect(vi.mocked(toastError).mock.calls).toEqual([
+          [expect.objectContaining({ message })],
+        ]);
+        expect(updateLocalPr).not.toHaveBeenCalled();
+        await press();
+        await waitFor(() => expect(records[0].approved).toBe(true));
+      },
+    );
+
     it("another pull request opened while git is asked leaves the approval with its own", async () => {
       const { answer, showPr } = await pressed();
       const other = makePr({ id: "b", title: "PR B", head: "other" });
@@ -1820,11 +1887,13 @@ describe("LocalPrView approval for one commit", () => {
       },
     );
 
-    it("a pull request closed while git is asked keeps its close and takes no approval", async () => {
+    it("a pull request another window closed while git is asked keeps its close and takes no approval", async () => {
       const { answer } = await pressed();
-      await userEvent.click(screen.getByRole("button", { name: "Close" }));
-      await waitFor(() => expect(records[0].status).toBe("closed"));
-      const closed = records[0];
+      // Close and Merge here wait for the approval, like for every write of the record.
+      for (const name of ["Close", "Merge"])
+        expect(heldBy(screen.getByRole("button", { name }))).toBe("Saving…");
+      const closed = makePr({ status: "closed" });
+      records = [closed];
       await act(async () => answer.resolve(0));
       await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
       expect(toastError).toHaveBeenCalledWith(

@@ -201,7 +201,8 @@ impl GitDesktopMcp {
                        on another commit (a new commit, an amend, a rebase). Pass `commit`, the \
                        full id of the commit you reviewed, to be refused when the branch is on \
                        another one. Refuses when the head branch doesn't exist; withdrawing needs \
-                       no branch. Returns the updated record as JSON.",
+                       no branch. Refuses to approve a local PR that is closed or merged. Returns \
+                       the updated record as JSON.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn approve_local_pr(
@@ -860,6 +861,60 @@ mod tests {
             assert!(err.to_string().contains(expected), "tag: {tagged}: {err}");
         }
         assert_eq!(store_bytes(), before);
+    }
+
+    /// Changes the only record's status, as another program would, from inside a spawn log,
+    /// which can't await.
+    fn restatus(from: &str, to: &str) {
+        let text = String::from_utf8(store_bytes()).unwrap();
+        let [from, to] = [from, to].map(|status| format!("\"status\": \"{status}\""));
+        assert_eq!(text.matches(&from).count(), 1, "{text}");
+        let path = crate::local_prs::store_path().unwrap();
+        std::fs::write(path, text.replace(&from, &to)).unwrap();
+    }
+
+    /// A PR closed or merged before the call, or while its branch is being read, is not
+    /// approved, and its approval can still be withdrawn.
+    // Holds the local-PR store's serializing guard across awaits: the store resolves
+    // through a process-wide override (each `#[tokio::test]` owns a current-thread runtime).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn approve_local_pr_refuses_a_pr_that_is_not_open() {
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        for (status, reopen) in [("closed", " Reopen it first."), ("merged", "")] {
+            let store_dir = tempfile::tempdir().unwrap();
+            let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+            let (_dir, repo, id) = repo_with_open_pr().await;
+            let unapproved = stored(&repo, &id).await;
+            let refusal = format!("local PR {id} is {status}, so it wasn't approved.{reopen}");
+            let acted = std::sync::Arc::new(std::sync::Mutex::new(false));
+            let done = acted.clone();
+            let log = std::sync::Arc::new(move |args: &[&str]| {
+                let mut done = done.lock().unwrap();
+                if !*done && args.iter().any(|a| a.contains("refs/heads/feat")) {
+                    restatus("open", status);
+                    *done = true;
+                }
+            });
+            let meanwhile = approve(&repo, &id, true, None);
+            let meanwhile = crate::git::runner::GIT_SPAWN_LOG
+                .scope(log, meanwhile)
+                .await;
+            assert!(*acted.lock().unwrap(), "fixture: the branch was read");
+            let already = approve(&repo, &id, true, None).await;
+            for answered in [meanwhile, already] {
+                let err = answered.expect_err("not open").to_string();
+                assert!(err.ends_with(&refusal), "{err}");
+            }
+            restatus(status, "open");
+            assert_eq!(stored(&repo, &id).await, unapproved, "{status}");
+
+            approve(&repo, &id, true, None).await.unwrap();
+            restatus("open", status);
+            approve(&repo, &id, false, None).await.unwrap();
+            restatus(status, "open");
+            assert_eq!(stored(&repo, &id).await, unapproved, "{status}");
+        }
     }
 
     /// What the server answers `approve_local_pr` with `arguments`, sent over a pipe as a

@@ -1251,7 +1251,10 @@ pub(crate) mod approval_fixtures {
     ) -> AppResult<LocalPrMergeOutcome> {
         let tip = crate::git::branches::branch_tip_sha(repo_path, head).await;
         let tip = tip.ok().flatten().unwrap_or_else(|| "0".repeat(40));
-        merge_local_pr(state, repo_path, base, head, message, strategy, &tip, root).await
+        merge_local_pr(
+            state, repo_path, base, head, message, strategy, &tip, None, root,
+        )
+        .await
     }
 
     /// `finalize_base` with nothing to ask before the base moves.
@@ -6068,10 +6071,11 @@ struct BranchWrite<'a> {
 
 /// One git write of [`finalize_branch`]; `None` when `fence` says the target already landed,
 /// with nothing written by this try. Tried once more over another program's index.lock, as
-/// [`run_git_raw_index_retry`] does, but the fence is asked right before EACH try: what it
-/// answers for can change during the wait. So can the checkout, since `git switch` moves HEAD
-/// just after it lets that lock go. It is read ahead of the second ask, and its refusal
-/// waits for the answer: a landing in this very checkout moves its HEAD too.
+/// [`run_git_raw_index_retry`] does, but the checkout and the fence are asked right before
+/// EACH try: what they answer for can change during the caller's preflight and during the
+/// wait. The checkout is read first, and its refusal waits for the fence's answer: a landing
+/// in this very checkout moves its HEAD too. A switch between that read and git's own start
+/// is not seen.
 async fn fenced_write(
     fence: Option<WriteFence<'_>>,
     write: BranchWrite<'_>,
@@ -6088,8 +6092,8 @@ async fn fenced_write(
     let mut retried = false;
     loop {
         let held = match &through {
-            Some(checkout) if retried => checkout.still_holds(branch).await,
-            _ => Ok(()),
+            Some(checkout) => checkout.still_holds(branch).await,
+            None => Ok(()),
         };
         if !fence_admits(fence, repo_path, branch, new_sha).await? {
             return Ok(None);
@@ -6250,9 +6254,9 @@ pub(crate) async fn is_current_branch(
 /// its branch update advances its head. `moved` words the refusal for a target that
 /// moved, or whose checkout switched away, and `verb` ends the in-operation refusal, so
 /// each flow names its own remedy in its start gate's words. Takes the working-tree locks
-/// it needs itself, so a caller must hold none of them. `fence` is checked after every
-/// cleanup, lock wait and preflight, right before each try of the one git write that moves
-/// `branch` ([`fenced_write`]).
+/// it needs itself, so a caller must hold none of them. After every cleanup, lock wait and
+/// preflight, right before each try of the one git write that moves `branch`, the checkout a
+/// fast-forward runs in is read again and `fence` is asked ([`fenced_write`]).
 #[allow(clippy::too_many_arguments)]
 async fn finalize_branch(
     state: &AppState,
@@ -6459,7 +6463,8 @@ async fn finalize_branch(
         // The holder was found outside its lock, so under this hold it is re-checked: it
         // still holds the branch, the branch is still at `tip_now`, its spelling is one a
         // write through its HEAD keeps, and that HEAD, which the fast-forward moves, is at
-        // `tip_now`.
+        // `tip_now`. Asked ahead of the preflight too, so a holder that switched away gets
+        // this refusal and not one of the preflight's.
         let held = HeldCheckout {
             dir: &worktree,
             tip: &tip_now,
@@ -6598,10 +6603,12 @@ async fn finalize_branch(
 /// (`finalize_base`), the worktree torn down, `status: "merged"`. Conflict ⇒ the
 /// worktree is kept and returned so the frontend drives resolution there, then
 /// calls `git_finish_local_pr_merge` / `git_abort_local_pr_merge`. An approved commit
-/// `base` already contains ⇒ `status: "already-merged"`, with nothing written. A clean main
-/// tree is required ONLY when `base` IS the current branch (advancing it
-/// unavoidably touches the tree).
+/// `base` already contains ⇒ `status: "already-merged"`, with nothing written; with
+/// `already_merged_only` every other base is refused, since the user was told that no commit
+/// is written. A clean main tree is required ONLY when `base` IS the current branch
+/// (advancing it unavoidably touches the tree).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn git_merge_local_pr(
     state: State<'_, AppState>,
     repo_path: String,
@@ -6610,6 +6617,7 @@ pub async fn git_merge_local_pr(
     message: String,
     strategy: String,
     approved_commit: String,
+    already_merged_only: Option<bool>,
 ) -> AppResult<LocalPrMergeOutcome> {
     let identity = state.repo_identity_cached(&repo_path).await?;
     let root = identity_worktree_root_dir(&identity)?;
@@ -6621,6 +6629,7 @@ pub async fn git_merge_local_pr(
         &message,
         &strategy,
         &approved_commit,
+        already_merged_only,
         &root,
     )
     .await
@@ -6669,6 +6678,7 @@ pub(crate) async fn merge_local_pr(
     message: &str,
     strategy: &str,
     approved_commit: &str,
+    already_merged_only: Option<bool>,
     root: &Path,
 ) -> AppResult<LocalPrMergeOutcome> {
     // Both names become refs, so both take the branch-name gate, which refuses refspec
@@ -6711,12 +6721,22 @@ pub(crate) async fn merge_local_pr(
     // An approved commit the base already contains leaves nothing to merge, so it is answered
     // before any other gate or write: no entry, worktree or commit. The base is read as an
     // exact ref, so neither a tag, a case twin nor a `refs/heads/…`-named branch answers for
-    // it; a missing ref or a failed read takes the ordinary route.
-    let exact_base = crate::git::branches::exact_branch_tip(repo_path, &stored_base).await;
-    if let Ok(Some(exact_base)) = exact_base {
+    // it. A missing ref or a failed read takes the ordinary route; with `already_merged_only`
+    // a missing ref is a no, and a failed read is refused as unread.
+    let mut unread = None;
+    let exact_base = crate::git::branches::exact_branch_tip(repo_path, &stored_base)
+        .await
+        .unwrap_or_else(|error| {
+            unread = Some(error);
+            None
+        });
+    if let Some(exact_base) = exact_base {
         if is_ancestor(repo_path, &approved, &exact_base)
             .await
-            .unwrap_or(false)
+            .unwrap_or_else(|error| {
+                unread = Some(error);
+                false
+            })
         {
             // The page marks the PR merged on this answer, so a commit that landed on
             // `head` during the reads above must not get it.
@@ -6731,6 +6751,18 @@ pub(crate) async fn merge_local_pr(
                 journal_repo: repo_path.to_string(),
             });
         }
+    }
+    if already_merged_only == Some(true) {
+        return Err(AppError::Command(match unread {
+            Some(error) => format!(
+                "Couldn't check whether {base} still holds {head}'s commits, so nothing was \
+                 merged.\nTry again.\n{error}"
+            ),
+            None => format!(
+                "{base} no longer holds {head}'s commits, so nothing was merged. \
+                 Check them, then merge."
+            ),
+        }));
     }
 
     // Only advancing the CURRENT branch touches the main tree — gate that one
@@ -43137,13 +43169,142 @@ mod tests {
             strategy: &str,
             approved: &str,
         ) -> AppResult<LocalPrMergeOutcome> {
+            self.merge_if(head, strategy, approved, None).await
+        }
+
+        /// [`Self::merge`] with the command's `already_merged_only`.
+        async fn merge_if(
+            &self,
+            head: &str,
+            strategy: &str,
+            approved: &str,
+            only: Option<bool>,
+        ) -> AppResult<LocalPrMergeOutcome> {
             let (state, repo, base) = (&self.state, self.repo.as_str(), self.base.as_str());
             let root = self.root();
-            super::merge_local_pr(state, repo, base, head, "m", strategy, approved, &root).await
+            super::merge_local_pr(
+                state, repo, base, head, "m", strategy, approved, only, &root,
+            )
+            .await
+        }
+
+        /// Checks the base out, in a linked worktree or in the main checkout, and answers
+        /// that checkout.
+        async fn hold_base(&self, linked: bool) -> String {
+            if !linked {
+                git(&self.repo, &["switch", "-q", &self.base]).await;
+                return self.repo.clone();
+            }
+            let path = self.trace("linked");
+            git(&self.repo, &["worktree", "add", "-q", &path, &self.base]).await;
+            path
         }
 
         async fn base_now(&self) -> String {
             rev(&self.repo, &self.base).await
+        }
+    }
+
+    /// The refusal of a merge of `feature` that was announced as writing no commit.
+    fn no_longer_holds(base: &str) -> String {
+        format!(
+            "{base} no longer holds feature's commits, so nothing was merged. Check them, then \
+             merge."
+        )
+    }
+
+    /// A merge announced as writing no commit is refused once the base went back, ahead of
+    /// the clean-tree gate and with nothing written; while the base holds the approved
+    /// commit it is answered, and without the flag the merge runs.
+    #[tokio::test]
+    async fn merge_local_pr_announced_as_already_merged_never_merges() {
+        for (strategy, absent) in [
+            ("merge", None),
+            ("squash", Some(false)),
+            ("rebase", Some(false)),
+        ] {
+            let f = ApprovedMerge::new("lpm-already-only").await;
+            let run = |only| f.merge_if("feature", strategy, &f.approved, only);
+            git(&f.repo, &["switch", "-q", &f.base]).await;
+            git(&f.repo, &["merge", "--no-ff", "-m", "by hand", "feature"]).await;
+            let held = run(Some(true)).await.unwrap();
+            assert_eq!(held.status, "already-merged", "{strategy}");
+
+            git(&f.repo, &["reset", "-q", "--hard", &f.base_tip]).await;
+            std::fs::write(f.dir.path().join("b.txt"), "dirty\n").unwrap();
+            let before = repo_snapshot(&f.repo).await;
+            let refused = run(Some(true)).await.map(|out| out.status);
+            let refused = command_message(refused.unwrap_err());
+            assert_eq!(refused, no_longer_holds(&f.base), "{strategy}");
+            assert_eq!(repo_snapshot(&f.repo).await, before, "{strategy}");
+            assert_nothing_started(&f.repo, &f.root(), MERGE_LOCAL_PR_OP).await;
+
+            git(&f.repo, &["checkout", "-q", "--", "b.txt"]).await;
+            let merged = run(absent).await.unwrap();
+            assert_eq!(merged.status, "merged", "{strategy}");
+            assert_ne!(f.base_now().await, f.base_tip, "{strategy}: it merged");
+        }
+    }
+
+    /// One of the two reads of what the base holds fails: a merge announced as writing no
+    /// commit is refused without the claim that the base lost the commits, which it still
+    /// has, and any other merge takes the ordinary route.
+    #[tokio::test]
+    async fn merge_local_pr_says_when_it_cannot_check_what_the_base_holds() {
+        const TIP: &str = "--format=%(refname)%00%(objectname)";
+        // The read that fails, counted: the base's stored spelling and its twin check read
+        // the same tip first.
+        for (read, nth, only) in [
+            (TIP, 3, Some(true)),
+            ("--is-ancestor", 1, Some(true)),
+            (TIP, 3, None),
+            ("--is-ancestor", 1, None),
+        ] {
+            let case = format!("{read}, {only:?}");
+            let f = ApprovedMerge::new("lpm-already-unread").await;
+            git(&f.repo, &["switch", "-q", &f.base]).await;
+            git(&f.repo, &["merge", "--no-ff", "-m", "by hand", "feature"]).await;
+            git(&f.repo, &["switch", "-q", "work"]).await;
+            let before = repo_snapshot(&f.repo).await;
+            let config = f.dir.path().join(".git").join("config");
+            let good = std::fs::read_to_string(&config).unwrap();
+            let reads = std::sync::Arc::new(std::sync::Mutex::new(0));
+            let (seen, at, text) = (reads.clone(), config.clone(), good.clone());
+            let full = ["rev-parse", "--symbolic-full-name", &f.base];
+            let base_ref = git(&f.repo, &full).await.trim().to_string();
+            let names = [base_ref, f.approved.clone()];
+            // That read meets a config git can't parse; the run after it doesn't.
+            let log = std::sync::Arc::new(move |args: &[&str]| {
+                let mut reads = seen.lock().unwrap();
+                if *reads == nth {
+                    std::fs::write(&at, &text).unwrap();
+                }
+                if args.contains(&read) && names.iter().any(|n| args.contains(&n.as_str())) {
+                    *reads += 1;
+                    if *reads == nth {
+                        std::fs::write(&at, format!("{text}[broken\n")).unwrap();
+                    }
+                }
+            });
+
+            let merge = f.merge_if("feature", "merge", &f.approved, only);
+            let merged = crate::git::runner::GIT_SPAWN_LOG.scope(log, merge).await;
+            std::fs::write(&config, &good).unwrap();
+            assert!(*reads.lock().unwrap() >= nth, "{case}: fixture: it failed");
+            if only.is_none() {
+                assert_eq!(merged.unwrap().status, "merged", "{case}");
+                continue;
+            }
+            let message = command_message(merged.map(|out| out.status).unwrap_err());
+            let lead = format!(
+                "Couldn't check whether {} still holds feature's commits, so nothing was \
+                 merged.\nTry again.\n",
+                f.base
+            );
+            let cause = message.strip_prefix(&lead);
+            assert!(cause.is_some_and(|c| !c.is_empty()), "{case}: {message}");
+            assert_eq!(repo_snapshot(&f.repo).await, before, "{case}");
+            assert_nothing_started(&f.repo, &f.root(), MERGE_LOCAL_PR_OP).await;
         }
     }
 
@@ -43408,7 +43569,7 @@ mod tests {
         assert!(ran.unwrap().success(), "{args:?}");
     }
 
-    /// What another program does between the two tries of a fast-forward.
+    /// What another program does while a fast-forward is prepared, or between its two tries.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Meanwhile {
         Nothing,
@@ -43418,6 +43579,69 @@ mod tests {
         Switches,
         /// The checked-out base goes back a commit, which a fast-forward would undo.
         BaseMoves,
+    }
+
+    impl Meanwhile {
+        /// Does it in the checkout `at`; `late` is where `feature` moves to.
+        fn run_in(self, at: &str, late: &str) {
+            match self {
+                Self::Nothing => {}
+                Self::HeadMoves => git_meanwhile(at, &["update-ref", "refs/heads/feature", late]),
+                Self::Switches => git_meanwhile(at, &["switch", "-q", "-c", "away"]),
+                Self::BaseMoves => git_meanwhile(at, &["reset", "-q", "--hard", "HEAD~1"]),
+            }
+        }
+    }
+
+    /// The checkout that holds the base switches away, or its base goes back, while the
+    /// ignored-file check runs, and no index.lock is ever met: the fast-forward isn't tried,
+    /// in the main checkout or in a linked worktree.
+    #[tokio::test]
+    async fn merge_local_pr_looks_at_the_checkout_again_before_its_first_try() {
+        use Meanwhile::{BaseMoves, Switches};
+        for (linked, meanwhile) in [
+            (false, Switches),
+            (true, Switches),
+            (false, BaseMoves),
+            (true, BaseMoves),
+        ] {
+            let case = format!("linked: {linked}, {meanwhile:?}");
+            let f = ApprovedMerge::new("lpm-first-try").await;
+            let holder = f.hold_base(linked).await;
+            let spawned = Spawned::default();
+            let (seen, at) = (spawned.clone(), holder.clone());
+            // The check's listing of what the merge changes; nothing else here runs one.
+            let log = std::sync::Arc::new(move |args: &[&str]| {
+                if args.contains(&"--diff-filter=d") {
+                    meanwhile.run_in(&at, "");
+                }
+                let argv = args.iter().map(|a| a.to_string()).collect();
+                seen.lock().unwrap().push(argv);
+            });
+
+            let merge = f.merge("feature", "merge", &f.approved);
+            let merged = crate::git::runner::GIT_SPAWN_LOG.scope(log, merge).await;
+            let merged = merged.map(|out| out.status).map_err(command_message);
+            assert_eq!(merged, Err(merge_target_moved(&f.base)), "{case}");
+            let spawned = spawned.lock().unwrap().clone();
+            let checks = spawned.iter().flatten().filter(|a| *a == "--diff-filter=d");
+            assert_eq!(checks.count(), 1, "{case}: fixture: it acted once");
+            assert!(fast_forwards(&spawned).is_empty(), "{case}");
+            let left = if meanwhile == Switches {
+                let away = rev(&f.repo, "away").await;
+                assert_eq!(away, f.base_tip, "{case}: the new branch is unmoved");
+                f.base_tip.clone()
+            } else {
+                rev(&f.repo, &format!("{}~1", f.base_tip)).await
+            };
+            assert_eq!(f.base_now().await, left, "{case}: base as it was left");
+            assert_eq!(rev(&holder, "HEAD").await, left, "{case}");
+            assert_eq!(git(&holder, &["status", "--porcelain"]).await, "", "{case}");
+            assert_eq!(resolve_worktree_count(&f.repo).await, 0, "{case}");
+            if linked {
+                git(&f.repo, &["worktree", "remove", "--force", &holder]).await;
+            }
+        }
     }
 
     /// The base's fast-forward meets another program's index.lock, in the main checkout and
@@ -43439,21 +43663,9 @@ mod tests {
             let case = format!("linked: {linked}, {meanwhile:?}");
             let f = ApprovedMerge::new("lpm-second-try").await;
             let late = f.late_commit().await;
-            let holder = if linked {
-                let path = f.trace("linked");
-                git(&f.repo, &["worktree", "add", "-q", &path, &f.base]).await;
-                path
-            } else {
-                git(&f.repo, &["switch", "-q", &f.base]).await;
-                f.repo.clone()
-            };
+            let holder = f.hold_base(linked).await;
             let at = holder.clone();
-            let then = move || match meanwhile {
-                Nothing => {}
-                HeadMoves => git_meanwhile(&at, &["update-ref", "refs/heads/feature", &late]),
-                Switches => git_meanwhile(&at, &["switch", "-q", "-c", "away"]),
-                BaseMoves => git_meanwhile(&at, &["reset", "-q", "--hard", "HEAD~1"]),
-            };
+            let then = move || meanwhile.run_in(&at, &late);
             let (log, spawned) = lock_the_first_try(&git_dir_of(&holder).await, then);
 
             let merge = f.merge("feature", "merge", &f.approved);
@@ -43558,7 +43770,8 @@ mod tests {
         let merge = |approved: String| {
             let (state, repo, base, root) = (&state, &repo, &base, &root);
             async move {
-                super::merge_local_pr(state, repo, base, "feature", "m", "merge", &approved, root)
+                let (head, how) = ("feature", "merge");
+                super::merge_local_pr(state, repo, base, head, "m", how, &approved, None, root)
                     .await
                     .map(|out| out.status)
             }
@@ -43626,8 +43839,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("create temp dir");
         let (repo, root) = (dir.path().to_string_lossy(), dir.path().join("root"));
         let (state, id) = (AppState::default(), "a".repeat(40));
-        let merged =
-            super::merge_local_pr(&state, &repo, "main", "feature", "m", "merge", &id, &root).await;
+        let merged = super::merge_local_pr(
+            &state, &repo, "main", "feature", "m", "merge", &id, None, &root,
+        )
+        .await;
         let message = command_message(merged.map(|out| out.status).unwrap_err());
         let lead = "Couldn't read feature's latest commit, so nothing was merged.\nTry again.\n";
         let cause = message.strip_prefix(lead);
@@ -43831,7 +44046,7 @@ mod tests {
         let root = root_holder.path().join("root");
         let state = AppState::default();
         let result = super::merge_local_pr(
-            &state, &repo, &base, "feature", "m", "squash", &tagged, &root,
+            &state, &repo, &base, "feature", "m", "squash", &tagged, None, &root,
         )
         .await;
         assert_eq!(
@@ -44094,6 +44309,13 @@ mod tests {
         let root_holder = tempfile::tempdir().expect("create temp dir");
         let root = root_holder.path().join("root");
         let state = AppState::default();
+        let (base, only) = ("zbase", Some(true));
+        let refused = super::merge_local_pr(
+            &state, &repo, base, "feature", "m", "merge", &head, only, &root,
+        )
+        .await;
+        assert_eq!(merge_refusal(refused), no_longer_holds(base));
+        assert_nothing_started(&repo, &root, MERGE_LOCAL_PR_OP).await;
         let result = merge_local_pr(&state, &repo, "zbase", "feature", "m", "merge", &root).await;
         if let Ok(out) = &result {
             assert_ne!(out.status, "already-merged");
