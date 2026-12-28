@@ -900,6 +900,11 @@ export const capabilities: Capability[] = [
   {
     group: "Keyboard & Markdown",
     label:
+      "Type on a closed branch picker to open it and search — in Compare, in the New branch dialog, and for a submodule's commit",
+  },
+  {
+    group: "Keyboard & Markdown",
+    label:
       "Back & Forward — keys or mouse side buttons, across repositories after a board card or notification, and back to what a repository tab showed before",
   },
   {

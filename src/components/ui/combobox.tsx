@@ -62,6 +62,17 @@ function typeSpace(onKeyDown?: ComboboxInputKeyDown): ComboboxInputKeyDown {
   };
 }
 
+type ArrowButtonKeyDown = NonNullable<
+  React.ComponentProps<typeof InputGroupButton>["onKeyDown"]
+>;
+
+/** No character on the arrow button reaches Base UI, whose typeahead would pick a
+ *  row with the list closed, by labels recorded when the button took focus. Space
+ *  too: a label can start with one, and the browser still clicks the button. */
+const ignoreCharacter: ArrowButtonKeyDown = (event) => {
+  if (event.key.length === 1) event.preventBaseUIHandler();
+};
+
 function ComboboxInput({
   className,
   children,
@@ -87,6 +98,11 @@ function ComboboxInput({
             size="icon-xs"
             variant="ghost"
             render={<ComboboxTrigger />}
+            aria-label="Show options"
+            // Button gives what it renders a `tabIndex` of 0, which would
+            // replace the -1 Base UI sets on a trigger beside its input.
+            tabIndex={-1}
+            onKeyDown={ignoreCharacter}
             data-slot="input-group-button"
             className="group-has-data-[slot=combobox-clear]/input-group:hidden data-pressed:bg-transparent"
             disabled={disabled}

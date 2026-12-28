@@ -2177,6 +2177,21 @@ one grep away on the named symbol. Grows via Conventions-sync.
   holds keeps its place with `LABEL_NOT_LOADED_REASON` as its description:
   unchecked it is held (`aria-disabled`, still in arrow order, picks nothing),
   checked it can be unchecked and is held after.
+- **Typing on a closed picker** — a single-choice Combobox whose search box sits
+  in its popup spreads `root`, `trigger` and `input` from `useTypeToOpen`
+  (`src/components/use-type-to-open.ts`) on its root, trigger and search box;
+  `root` holds its `open` and `onOpenChange`. A character typed on the closed
+  button then opens the list and searches, where Base UI's own typeahead would
+  pick a row blind. Any other opening through `root` first ends a fade still
+  running, since Base UI keeps the lit index until the list unmounts. A close
+  hands focus straight to the button only while the search box holds it; Tab or
+  a press elsewhere keeps its target. A picker that can be held passes
+  `canOpen`. A caller that sets `open` itself (`ComparePanel`) hands the hook
+  its `actionsRef`, calls Base UI's own `close` through it to close, which ends
+  the old search as Escape does, and `unmount` before it opens; no guard checks
+  either. `scripts/type-to-open-adopters.test.mjs` fails a single-choice trigger
+  tag outside the vendored folder without all three spreads, or with a prop of
+  its own that the hook sets.
 - **Settings dirty compare** — a settings form holding a list the forge
   normalises (topics) compares its draft through `settingsDirty`
   (`src/features/repo-settings/settings-dirty.ts`), never through a raw

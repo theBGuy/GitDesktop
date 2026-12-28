@@ -37,6 +37,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import { useTypeToOpen } from "@/components/use-type-to-open";
 import {
   DegradedListNotice,
   useRetryFocusRescue,
@@ -890,6 +891,17 @@ export function ChooseSubmoduleCommit({
         })
       : null;
   const showList = unusableText === null && !refsFailed;
+  const refPickHeld = () =>
+    pickPending || isSubmodulePickPending(queryClient, repoPath, path);
+  const [refPickerOpen, setRefPickerOpen] = useState(false);
+  // Base UI fires no close when its root unmounts, so a picker open as the list
+  // goes would mount open when it returns.
+  if (!showList && refPickerOpen) setRefPickerOpen(false);
+  const refTypeToOpen = useTypeToOpen({
+    open: refPickerOpen,
+    onOpenChange: setRefPickerOpen,
+    canOpen: () => !refPickHeld(),
+  });
   // A note describes the highlighted row, so it never outlives the list.
   const noteApplies = showList && highlighted !== null;
   const settledNote: Note | null = (() => {
@@ -1437,36 +1449,28 @@ export function ChooseSubmoduleCommit({
           <div ref={listRescue.retryRef} className="min-w-0 space-y-2">
             <div className="flex min-w-0 items-center gap-2">
               <Combobox
+                {...refTypeToOpen.root}
                 items={groups}
                 value={rev}
                 itemToStringLabel={(item: string) =>
                   refEntries.get(item)?.ref.name ?? item
                 }
-                // Typeahead on the closed trigger commits a match blind; every
-                // item is a ref, so a commit can only switch the list.
+                // Refused here too: Base UI's own typeahead on the closed
+                // button, which useTypeToOpen keeps from running, sets a value
+                // without asking canOpen.
                 onValueChange={(next: string | null, details) => {
                   if (next === null || next === rev) return;
-                  if (
-                    pickPending ||
-                    isSubmodulePickPending(queryClient, repoPath, path)
-                  ) {
+                  if (refPickHeld()) {
                     details.cancel();
                     return;
                   }
                   setPickedRev(next);
                 }}
-                onOpenChange={(next: boolean, details) => {
-                  if (
-                    next &&
-                    (pickPending ||
-                      isSubmodulePickPending(queryClient, repoPath, path))
-                  )
-                    details.cancel();
-                }}
               >
                 {/* Held, not disabled: the trigger keeps its pointer events so its
-                    own title shows the reason, and onOpenChange refuses the open. */}
+                    own title shows the reason, and canOpen refuses the open. */}
                 <ComboboxTrigger
+                  {...refTypeToOpen.trigger}
                   aria-label="Commits from"
                   aria-disabled={refHeld || undefined}
                   aria-describedby={refHold.describedBy}
@@ -1505,6 +1509,7 @@ export function ChooseSubmoduleCommit({
                 )}
                 <ComboboxContent>
                   <ComboboxInput
+                    {...refTypeToOpen.input}
                     showTrigger={false}
                     placeholder="Filter branches and tags…"
                   />

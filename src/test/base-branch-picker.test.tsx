@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { BaseBranchCombobox } from "@/features/repository/BaseBranchCombobox";
 import { gitBranches, gitRemoteBranches } from "@/lib/git/api";
 import type { Branch, RemoteBranch } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
+import { holdExitAnimations } from "./hold-exit-animations";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
@@ -160,6 +161,117 @@ describe("Base branch picker, Space in an empty search", () => {
       ).toHaveAttribute("aria-expanded", "true");
     },
   );
+});
+
+describe("Base branch picker, typing on the closed picker", () => {
+  const settle = () => act(() => new Promise((r) => setTimeout(r, 50)));
+  const listOf = (names: string[]) => [
+    branch("feat", day(20), true),
+    ...names.map((name, index) => branch(name, day(19 - index))),
+  ];
+  const trigger = () =>
+    screen.getByRole("combobox", { name: "Base", hidden: true });
+  const search = () => screen.getByPlaceholderText("Filter branches…");
+  /** Each row's branch name, without its marks, in the order drawn. */
+  const listed = () =>
+    screen
+      .getAllByRole("option")
+      .map((row) => row.querySelector("span")?.firstChild?.textContent);
+
+  it.each([
+    {
+      list: "unchanged",
+      after: null,
+      key: "a",
+      shown: ["feat", "main", "beta", "alpha", "delta"],
+      whole: ["feat", "main", "beta", "alpha", "delta", "origin/topic"],
+    },
+    {
+      list: "joined by a newer branch",
+      after: ["newest", "main", "beta", "alpha", "delta"],
+      key: "a",
+      shown: ["feat", "main", "beta", "alpha", "delta"],
+      // The default branch is listed ahead of a newer one.
+      whole: [
+        "feat",
+        "main",
+        "newest",
+        "beta",
+        "alpha",
+        "delta",
+        "origin/topic",
+      ],
+    },
+    {
+      list: "missing a deleted branch",
+      after: ["main", "alpha", "delta"],
+      key: "d",
+      shown: ["delta"],
+      whole: ["feat", "main", "alpha", "delta", "origin/topic"],
+    },
+  ])(
+    "searches a list $list under focus, and picks nothing",
+    async ({ after, key, shown, whole }) => {
+      vi.mocked(gitBranches).mockResolvedValue(
+        listOf(["main", "beta", "alpha", "delta"]),
+      );
+      const onValueChange = vi.fn();
+      const user = userEvent.setup();
+      const client = renderPicker("main", { value: "main", onValueChange });
+      await waitFor(() => expect(client.isFetching()).toBe(0));
+      act(() => trigger().focus());
+      await settle();
+      if (after) {
+        const reads = vi.mocked(gitBranches).mock.calls.length;
+        vi.mocked(gitBranches).mockResolvedValue(listOf(after));
+        void client.invalidateQueries();
+        await waitFor(() =>
+          expect(vi.mocked(gitBranches).mock.calls.length).toBeGreaterThan(
+            reads,
+          ),
+        );
+        await settle();
+      }
+      await user.keyboard(key);
+      await settle();
+      expect(onValueChange).not.toHaveBeenCalled();
+      expect(trigger()).toHaveAttribute("aria-expanded", "true");
+      expect(search()).toHaveFocus();
+      expect(search()).toHaveValue(key);
+      expect(listed()).toEqual(shown);
+      // The whole list again: the change under focus reached the picker.
+      await user.clear(search());
+      await settle();
+      expect(listed()).toEqual(whole);
+    },
+  );
+
+  it("starts a new search, first match first, for a letter typed while the list fades out", async () => {
+    vi.mocked(gitBranches).mockResolvedValue(
+      listOf(["main", "beta", "domain"]),
+    );
+    const onValueChange = vi.fn();
+    const user = userEvent.setup();
+    const client = renderPicker("main", { value: "domain", onValueChange });
+    await waitFor(() => expect(client.isFetching()).toBe(0));
+    await user.click(trigger());
+    await waitFor(() => expect(search()).toHaveFocus());
+    await settle();
+    await user.keyboard("dom");
+    await settle();
+    const exit = holdExitAnimations();
+    await user.keyboard("{Escape}");
+    await user.keyboard("i");
+    await settle();
+    expect(search()).toHaveValue("i");
+    await user.keyboard("{ArrowDown}");
+    const rows = screen.getAllByRole("option");
+    expect(rows[0]).toHaveAccessibleName(/^main/);
+    expect(rows[0]).toHaveAttribute("data-highlighted");
+    expect(rows[1]).toHaveAccessibleName(/^domain/);
+    expect(onValueChange).not.toHaveBeenCalled();
+    await act(async () => exit.release());
+  });
 });
 
 describe("Base branch picker row names", () => {
