@@ -907,6 +907,7 @@ describe("a click that opens nothing gives the command it beat its turn", () => 
     h.answers.set(`git_check_folder ${GAMMA}`, () => ({
       kind: "ready",
       name: "gamma",
+      folder: GAMMA,
       hasFiles: true,
       hasReadme: false,
       hasGitignore: false,

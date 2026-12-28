@@ -251,6 +251,7 @@ pub fn run() {
             git::repo::path_is_dir,
             git::repo::clone_repo,
             git::repo::create_repo,
+            git::repo::check_new_repository,
             git::init_folder::git_check_folder,
             git::init_folder::git_init_folder,
             git::init_folder::git_commit_identity,

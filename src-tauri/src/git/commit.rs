@@ -178,7 +178,7 @@ pub async fn git_global_default_branch() -> AppResult<String> {
 #[tauri::command]
 pub async fn git_set_global_default_branch(branch: String) -> AppResult<()> {
     let branch = branch.trim();
-    crate::git::branches::validate_ref_name(branch)?;
+    crate::git::branches::validate_branch_name(branch)?;
     run_git(
         None,
         &["config", "--global", "init.defaultBranch", branch],
@@ -2038,6 +2038,18 @@ mod tests {
             .await
             .unwrap()
             .stdout_lossy()
+    }
+
+    /// The next `git init` anywhere takes this name, and git makes a branch `@` without a word.
+    #[tokio::test]
+    async fn a_default_branch_that_reads_as_a_revision_is_refused() {
+        for bad in ["@", " @ ", "a~1", "a^", "a..b", "a@{1}", "a b", "-x", ""] {
+            let set = git_set_global_default_branch(bad.into()).await;
+            assert!(
+                matches!(&set, Err(AppError::InvalidArgument(_))),
+                "{bad:?}: {set:?}"
+            );
+        }
     }
 
     /// The author of an agent session's snapshot is GitDesktop, nobody's co-author.

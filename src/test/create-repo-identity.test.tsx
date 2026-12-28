@@ -36,6 +36,7 @@ const ask = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  checkNewRepository: vi.fn(),
   createRepo: vi.fn(),
   validateRepo: vi.fn(),
   gitCommitIdentity: (path: string | null, author: CommitAuthor | null) =>
@@ -89,6 +90,7 @@ function held<T>() {
 }
 
 const { own: identityOf, given: usable } = ask;
+const look = vi.mocked(api.checkNewRepository);
 const createRepo = vi.mocked(api.createRepo);
 const saveGlobal = vi.mocked(api.gitSetGlobalIdentity);
 const readGlobal = vi.mocked(api.gitGlobalIdentity);
@@ -172,6 +174,7 @@ beforeEach(() => {
     return name === "," ? NOBODY : KNOWN;
   });
   vi.mocked(revealFocusLanding).mockReset();
+  look.mockReset().mockResolvedValue(undefined);
   createRepo.mockReset().mockResolvedValue(made());
   saveGlobal.mockReset().mockResolvedValue(undefined);
   readGlobal.mockReset().mockResolvedValue({ name: "", email: "" });
@@ -216,6 +219,7 @@ describe("somebody Git has a name for", () => {
         },
       ],
     ]);
+    expect(look).not.toHaveBeenCalled();
     expect(saveGlobal).not.toHaveBeenCalled();
     expect(vi.mocked(toast.success).mock.calls).toEqual([["Created harbor"]]);
     expect(failed).not.toHaveBeenCalled();
@@ -282,6 +286,68 @@ describe("no name or email anywhere", () => {
     await waitFor(() => expect(createRepo).toHaveBeenCalledTimes(1));
     expect(createRepo.mock.calls[0][0].identity).toBeNull();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("has the create looked at after the name and before the save", async () => {
+    const user = userEvent.setup();
+    const looking = held<undefined>();
+    look.mockReturnValueOnce(looking.promise);
+    mount();
+    await openDialog();
+    fillPlace();
+    fill(box("Description"), " tides ");
+    fillAuthor();
+    await user.click(submit());
+    await waitFor(() => expect(look).toHaveBeenCalledTimes(1));
+    expect(usable).toHaveBeenCalledTimes(1);
+    await flush();
+    expect(saveGlobal).not.toHaveBeenCalled();
+    expect(createRepo).not.toHaveBeenCalled();
+    looking.resolve(undefined);
+    await waitFor(() => expect(createRepo).toHaveBeenCalledTimes(1));
+    const [options] = createRepo.mock.calls[0];
+    expect(options).toMatchObject({ description: "tides", identity: null });
+    expect(look.mock.calls).toEqual([
+      [
+        {
+          ...options,
+          identity: { name: "Sam Doe", email: "sam@example.com" },
+        },
+      ],
+    ]);
+    const order = [usable, look, saveGlobal, createRepo].map(
+      (call) => call.mock.invocationCallOrder[0],
+    );
+    expect(order).toEqual(order.toSorted((a, b) => a - b));
+  });
+
+  it("saves and makes nothing when the create would be refused, and can be pressed again", async () => {
+    const user = userEvent.setup();
+    look.mockRejectedValueOnce({
+      kind: "invalidArgument",
+      message: "invalid argument: /code/harbor already exists and is not empty",
+    });
+    mount();
+    await openDialog();
+    fillPlace();
+    fillAuthor();
+    await user.click(submit());
+    await waitFor(() =>
+      expect(failed.mock.calls.map(([text]) => text)).toEqual([
+        "/code/harbor already exists and is not empty",
+      ]),
+    );
+    await waitFor(() =>
+      expect(submit()).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(saveGlobal).not.toHaveBeenCalled();
+    expect(createRepo).not.toHaveBeenCalled();
+    expect(box("Name")).toHaveValue("harbor");
+    expect(box("Your name")).toHaveValue("  Sam Doe ");
+    expect(box("Your email")).toHaveValue(" sam@example.com ");
+    await user.click(submit());
+    await waitFor(() => expect(createRepo).toHaveBeenCalledTimes(1));
+    expect(saveGlobal).toHaveBeenCalledTimes(1);
   });
 
   it("makes nothing when the save fails", async () => {
@@ -457,6 +523,7 @@ describe("a config that names authors per folder", () => {
       name: "Sam Doe",
       email: "sam@example.com",
     });
+    expect(look).not.toHaveBeenCalled();
     expect(saveGlobal).not.toHaveBeenCalled();
   });
 

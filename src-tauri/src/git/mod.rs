@@ -22,6 +22,7 @@ pub mod promote_marker;
 pub mod pull_guard;
 pub mod remote;
 pub mod repo;
+mod repositories_inside;
 pub mod runner;
 pub mod stage;
 pub mod stats;

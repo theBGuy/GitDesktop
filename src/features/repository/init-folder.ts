@@ -31,6 +31,8 @@ export interface FolderOffer {
   id: number;
   path: string;
   name: string;
+  /** Where `path` led when the user was asked. */
+  folder: string;
   hasFiles: boolean;
   hasReadme: boolean;
   hasGitignore: boolean;
@@ -304,17 +306,26 @@ async function finishMade(
     });
 }
 
+/** The path is a link that was pointed elsewhere since the offer, to `folder`. */
+function sayMoved(offer: FolderOffer, folder: string): void {
+  toast.error(`${offer.name} leads to another folder now`, {
+    description: `Nothing was made. It now leads to ${folder}. If that's the folder you want, open it again.`,
+    duration: REFUSAL_TOAST_MS,
+  });
+}
+
 /** Makes `offer`'s folder a repository and answers its request, whether or not the dialog
  *  is still open by then. A failure leaves an open dialog up for another try. Does nothing
  *  for an offer that was answered or is being made already. */
 export async function makeRepository(
   offer: FolderOffer,
-  choices: Omit<InitFolderOptions, "path">,
+  choices: Omit<InitFolderOptions, "path" | "folder">,
 ): Promise<void> {
   if (shownOffer() !== offer || making.has(offer)) return;
   making.add(offer);
   try {
-    const outcome = await gitInitFolder({ path: offer.path, ...choices });
+    const { path, folder } = offer;
+    const outcome = await gitInitFolder({ path, folder, ...choices });
     if (outcome.kind === "created") {
       await finishMade(offer, outcome.root, outcome.unwritten);
       return;
@@ -325,7 +336,8 @@ export async function makeRepository(
       return;
     }
     finish(offer, null);
-    sayRefused(offer.path, check);
+    if (check.kind === "ready") sayMoved(offer, check.folder);
+    else sayRefused(path, check);
   } catch (e) {
     if (shownOffer() !== offer) offer.answer(null);
     toastError(e);

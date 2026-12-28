@@ -116,6 +116,7 @@ const nameOf = (path: string) => path.split(/[\\/]/).at(-1) ?? path;
 const ready = (path: string, over: Partial<Ready> = {}): Ready => ({
   kind: "ready",
   name: nameOf(path),
+  folder: path,
   hasFiles: true,
   hasReadme: false,
   hasGitignore: false,
@@ -291,6 +292,7 @@ describe.each(SOURCES)("a folder named by the %s", (source) => {
       [
         {
           path: FOLDER,
+          folder: FOLDER,
           defaultBranch: "trunk",
           readme: false,
           gitignore: null,
@@ -414,7 +416,7 @@ describe("what the repository is made with", () => {
 
 describe("the dialog", () => {
   const FILES =
-    " Your files stay as they are and show up in Changes. Nothing is committed until you commit.";
+    " Your files stay as they are and show up in Changes, except the ones Git ignores. Nothing is committed until you commit.";
   const BRANCH = 'It starts on the "trunk" branch (change in Settings).';
 
   it.each([
@@ -450,6 +452,60 @@ describe("the dialog", () => {
     if (!has.hasReadme) expect(readme()).not.toBeChecked();
     if (!has.hasGitignore)
       expect(inside.getByRole("combobox")).toHaveTextContent("None");
+  });
+
+  it("scrolls the path and the choices between a title and buttons that stay", async () => {
+    const long = `C:\\${"x".repeat(197)}`;
+    mount()(long, "picker");
+    const popup = await dialog(long);
+    expect(popup).toHaveClass("flex", "flex-col", "max-h-[85vh]");
+    const body = readme().closest<HTMLElement>(".overflow-y-auto");
+    expect(body).toHaveClass("min-h-0", "flex-1");
+    expect(body?.closest("form")).toHaveClass("flex", "min-h-0", "flex-col");
+    expect(body).not.toContainElement(within(popup).getByRole("heading"));
+    expect(within(popup).getByRole("heading")).toHaveClass("pr-8");
+    expect(body).toContainElement(within(popup).getByText(/isn't a Git/));
+    for (const name of [/Create repository$/, "Cancel", "Close"])
+      expect(body).not.toContainElement(button(name));
+    // Tab reaches the fields inside, which scroll it.
+    expect(body).not.toHaveAttribute("tabindex");
+  });
+
+  it("lets a keyboard scroll it when no field is inside", async () => {
+    h.check.mockResolvedValueOnce(
+      ready(FOLDER, { hasReadme: true, hasGitignore: true }),
+    );
+    mount()(FOLDER, "picker");
+    const popup = await dialog();
+    const body = within(popup).getByRole("group", {
+      name: `Make "${nameOf(FOLDER)}" a repository?`,
+    });
+    expect(body).toHaveClass("overflow-y-auto");
+    expect(body).toHaveAttribute("tabindex", "0");
+    expect(body).toContainElement(within(popup).getByText(/isn't a Git/));
+  });
+
+  it.each([
+    {
+      has: { hasReadme: false, hasGitignore: false },
+      first: "the README box",
+      find: () => readme(),
+    },
+    {
+      has: { hasReadme: true, hasGitignore: false },
+      first: "the select",
+      find: () => screen.getByRole("combobox", { name: /Git ignore/ }),
+    },
+    {
+      has: { hasReadme: true, hasGitignore: true },
+      first: "Cancel",
+      find: () => button("Cancel"),
+    },
+  ])("opens with the focus on $first", async ({ has, find }) => {
+    h.check.mockResolvedValueOnce(ready(FOLDER, has));
+    mount()(FOLDER, "picker");
+    await dialog();
+    await waitFor(() => expect(find()).toHaveFocus());
   });
 
   it("wraps a path with nowhere to break", async () => {
@@ -534,6 +590,23 @@ describe("a request that something else overtakes", () => {
     await waitFor(() => expect(h.init).toHaveBeenCalled());
     expect(h.init.mock.calls.map(([o]) => [o.path, o.readme])).toEqual([
       [SECOND, false],
+    ]);
+  });
+
+  it("sends the folder of the offer pressed, not of an earlier one for the path", async () => {
+    const open = mount();
+    h.check
+      .mockResolvedValueOnce(ready(FOLDER, { folder: "D:\\first" }))
+      .mockResolvedValueOnce(ready(FOLDER, { folder: "D:\\second" }));
+    const first = watch(open(FOLDER, "picker"));
+    await dialog();
+    const second = watch(open(FOLDER, "picker"));
+    await settlesTo(first, false);
+    await dialog();
+    await press(createButton());
+    await settlesTo(second, true);
+    expect(h.init.mock.calls.map(([o]) => [o.path, o.folder])).toEqual([
+      [FOLDER, "D:\\second"],
     ]);
   });
 
@@ -790,6 +863,30 @@ describe("how making it can end otherwise", () => {
         {
           description:
             "It's a whole drive. Choose a folder on it to make a repository.",
+          ...TEN_SECONDS,
+        },
+      ],
+    ]);
+  });
+
+  it("closes when the path leads to another folder by then", async () => {
+    h.init.mockResolvedValueOnce({
+      kind: "refused",
+      check: ready(FOLDER, { folder: "D:\\elsewhere" }),
+    });
+    const seen = watch(mount()(FOLDER, "picker"));
+    await dialog();
+    await userEvent.dblClick(createButton());
+    await settlesTo(seen, false);
+    await noDialog();
+    expect(h.init).toHaveBeenCalledTimes(1);
+    expect(opened()).toEqual([]);
+    expect(errors()).toEqual([
+      [
+        "café notes leads to another folder now",
+        {
+          description:
+            "Nothing was made. It now leads to D:\\elsewhere. If that's the folder you want, open it again.",
           ...TEN_SECONDS,
         },
       ],

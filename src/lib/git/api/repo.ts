@@ -66,17 +66,25 @@ export interface CreatedRepo {
 export const createRepo = (options: CreateRepoOptions) =>
   invoke<CreatedRepo>("create_repo", { options });
 
+/** Rejects what `createRepo` would refuse before it makes anything, with the same
+ *  errors. Writes nothing. */
+export const checkNewRepository = (options: CreateRepoOptions) =>
+  invoke<void>("check_new_repository", { options });
+
 /** What a folder that isn't a repository is, and what stands in the way of making it one.
+ *  `folder`: where the path leads, with links resolved.
  *  `hasFiles`: Git would list something there; empty folders and ignored files don't count.
  *  `above` in `home`: it holds the home folder. In `broken`: the refused `.git` is in a
  *  folder above, and `at` is a resolved path, so never compare it with the path asked about;
  *  `ownerThere`: the repository `worktreeOf` names still exists.
  *  `damagedBare`: laid out like a bare repository, but Git can't read it.
- *  `openable`: Git can open each repository inside; false once one is bare or damaged. */
+ *  `openable`: every repository inside is a plain, whole one; false once one is bare,
+ *  damaged, a linked worktree or a submodule. */
 export type FolderCheck =
   | {
       kind: "ready";
       name: string;
+      folder: string;
       hasFiles: boolean;
       hasReadme: boolean;
       hasGitignore: boolean;
@@ -105,6 +113,8 @@ export type FolderCheck =
 
 export interface InitFolderOptions {
   path: string;
+  /** The `folder` of the check the user was shown. */
+  folder: string;
   defaultBranch: string;
   readme: boolean;
   gitignore: string | null;
@@ -119,7 +129,8 @@ export type InitFolderOutcome =
 export const gitCheckFolder = (path: string) =>
   invoke<FolderCheck>("git_check_folder", { path });
 
-/** Makes the folder a repository, unless a fresh check answers anything but `ready`. The
+/** Makes the folder a repository, unless a fresh check answers anything but `ready`, or
+ *  `path` leads elsewhere than `folder` by then: that refusal's check is `ready`. The
  *  files in it stay uncommitted. */
 export const gitInitFolder = (options: InitFolderOptions) =>
   invoke<InitFolderOutcome>("git_init_folder", { options });

@@ -53,6 +53,8 @@ const AUTOCRLF_ITEMS: Record<string, string> = Object.fromEntries(
   AUTOCRLF_OPTIONS.map((o) => [o.value, o.label]),
 );
 
+const IDENTITY_FIELDS = ["name", "email"] as const;
+
 /**
  * Global git identity (config --global user.name/email). Lives in gitconfig,
  * not app settings, so it applies immediately with its own Save — same
@@ -66,10 +68,11 @@ export function GitIdentitySection() {
     defaultValues: { name: "", email: "" },
     onSubmit: async ({ value }) => {
       try {
-        await setIdentity.mutateAsync({
-          name: value.name.trim(),
-          email: value.email.trim(),
-        });
+        const saved = { name: value.name.trim(), email: value.email.trim() };
+        await setIdentity.mutateAsync(saved);
+        // Not one the user typed in while this ran.
+        for (const key of IDENTITY_FIELDS)
+          if (form.getFieldValue(key) === value[key]) settle(key, saved[key]);
         toast.success("Git identity updated");
       } catch (e) {
         toastError(e);
@@ -77,13 +80,24 @@ export function GitIdentitySection() {
     },
   });
 
-  // Seed once the saved identity arrives. keepDefaultValues: otherwise the
-  // per-render options sync clobbers the seeded values (untouched form).
-  const seed = useEffectEvent((name: string, email: string) =>
-    form.reset({ name, email }, { keepDefaultValues: true }),
-  );
+  /** Shows a saved value in a field, which counts as untouched from then on. */
+  function settle(key: (typeof IDENTITY_FIELDS)[number], value: string) {
+    // Takes the field's error too: a submit ahead of the first read leaves one.
+    form.resetField(key);
+    form.setFieldValue(key, value, {
+      dontUpdateMeta: true,
+      dontValidate: true,
+    });
+  }
+
+  // What the user typed stays, however late the saved identity arrives: a deep link
+  // puts the focus in Name before it is read.
+  const seed = useEffectEvent((saved: { name: string; email: string }) => {
+    for (const key of IDENTITY_FIELDS)
+      if (!form.getFieldMeta(key)?.isDirty) settle(key, saved[key]);
+  });
   useEffect(() => {
-    if (identity.data) seed(identity.data.name, identity.data.email);
+    if (identity.data) seed(identity.data);
   }, [identity.data]);
 
   const nameId = useId();
@@ -184,7 +198,8 @@ export function GitSection() {
   });
 
   // Seed once git config arrives. "" (unset) is a valid value, so guard on
-  // `!== undefined`, not truthiness. keepDefaultValues: see GitIdentitySection.
+  // `!== undefined`, not truthiness. keepDefaultValues: otherwise the per-render
+  // options sync clobbers the seeded value (untouched form).
   const seed = useEffectEvent((branch: string) =>
     form.reset({ defaultBranch: branch }, { keepDefaultValues: true }),
   );
@@ -333,7 +348,7 @@ export function RepoIdentitySection({ repoPath }: { repoPath: string }) {
 
   // Reseed when the override (or the repo) changes. local.data is always an
   // object once loaded — empty strings mean "no override". keepDefaultValues:
-  // see GitIdentitySection.
+  // see GitSection.
   const seed = useEffectEvent((name: string, email: string) =>
     form.reset({ name, email }, { keepDefaultValues: true }),
   );

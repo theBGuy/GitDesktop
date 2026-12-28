@@ -30,6 +30,10 @@ export function useSetGlobalIdentity() {
       api.gitSetGlobalIdentity(args.name, args.email),
     // Local git-config write — never park it offline.
     networkMode: "always",
+    // An invalidation joins a first read that has no data yet, so the one after the save
+    // would take that read's old answer.
+    onMutate: () =>
+      queryClient.cancelQueries({ queryKey: ["global-identity"] }),
     onSettled: () => {
       // Any repository without an identity of its own takes the global one. Not awaited:
       // a create waits for this save, and it doesn't rest on these reads.

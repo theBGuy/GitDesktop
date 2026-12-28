@@ -103,6 +103,7 @@ beforeEach(() => {
   h.check.mockReset().mockResolvedValue({
     kind: "ready",
     name: "café notes",
+    folder: FOLDER,
     hasFiles: true,
     hasReadme: false,
     hasGitignore: false,

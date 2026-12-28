@@ -601,6 +601,13 @@ pub async fn create_repo(
     create_repo_core(&state, options).await
 }
 
+/// Refuses what [`create_repo`] would refuse before it makes anything, with the same errors, and
+/// writes nothing.
+#[tauri::command]
+pub async fn check_new_repository(options: CreateRepoOptions) -> AppResult<()> {
+    prepare_repo(&options).await.map(|_| ())
+}
+
 /// An `Err` means nothing was made, but for the new, empty folder, which a retry takes as
 /// it is, and what a failed `git init` leaves, which its error names. Once the repository
 /// exists, a failure is its `setup_error`.
@@ -1292,6 +1299,12 @@ mod create_repo_tests {
             made
         }
 
+        /// Runs the check that comes before a create, as the page does.
+        async fn check(&self, options: CreateRepoOptions) -> AppResult<()> {
+            let asked = check_new_repository(options);
+            TEST_GLOBAL_CONFIG.scope(self.global.clone(), asked).await
+        }
+
         async fn git(&self, args: &[&str]) -> String {
             let out = run_git_raw(self.root.to_str(), args, TEST_GIT_HANG_GUARD).await;
             out.unwrap().stdout_lossy().trim().to_string()
@@ -1408,7 +1421,7 @@ mod create_repo_tests {
             .await;
         assert!(!fx.root.exists(), "{made:?}");
         assert!(matches!(&made, Err(AppError::Git { .. })), "{made:?}");
-        for branch in ["a..b", "end.lock", "-x", "a b", "gd/session/x"] {
+        for branch in ["a..b", "end.lock", "@", "a~1", "-x", "a b", "gd/session/x"] {
             let made = fx
                 .create(CreateRepoOptions {
                     default_branch: branch.into(),
@@ -1421,6 +1434,42 @@ mod create_repo_tests {
                 "{branch}: {made:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_check_gives_the_errors_of_the_create_and_makes_nothing() {
+        let fx = fx(NOBODY);
+        let good = || CreateRepoOptions {
+            identity: author("Ann", "ann@example.invalid"),
+            ..fx.options()
+        };
+        let taken = fx.parent.join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("a.txt"), "x").unwrap();
+        type Change = fn(&mut CreateRepoOptions);
+        let changes: [(&str, Change); 5] = [
+            ("is not empty", |o| o.name = "taken".into()),
+            ("invalid repository name", |o| o.name = "a/b".into()),
+            ("invalid branch name", |o| o.default_branch = "@".into()),
+            ("tell me who you are", |o| o.identity = None),
+            ("disallowed characters", |o| {
+                o.identity = author(",", "a@example.invalid");
+            }),
+        ];
+        for (words, change) in changes {
+            let bad = || {
+                let mut options = good();
+                change(&mut options);
+                options
+            };
+            let checked = fx.check(bad()).await.unwrap_err().to_string();
+            assert!(checked.contains(words), "{words}: {checked}");
+            let made = fx.create(bad()).await.unwrap_err().to_string();
+            assert_eq!(checked, made, "{words}");
+        }
+        fx.check(good()).await.unwrap();
+        assert!(!fx.root.exists());
+        assert!(fx.create(good()).await.unwrap().setup_error.is_none());
     }
 
     fn is_occupied<T>(made: &AppResult<T>) -> bool {

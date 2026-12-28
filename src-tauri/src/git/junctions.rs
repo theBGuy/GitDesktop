@@ -126,6 +126,8 @@ mod elsewhere {
 }
 
 #[cfg(windows)]
+pub(super) use on_windows::is_junction;
+#[cfg(windows)]
 mod on_windows {
     use std::collections::HashSet;
     use std::fs::{DirEntry, File};
@@ -994,7 +996,7 @@ mod on_windows {
     }
 
     /// Whether the link at `path` is a junction. In doubt it is.
-    fn is_junction(path: &Path) -> bool {
+    pub(in crate::git) fn is_junction(path: &Path) -> bool {
         match open_itself(path, FILE_READ_ATTRIBUTES).and_then(|link| junction_data(&link)) {
             Ok(data) => data.is_some(),
             Err(e) => e.kind() != io::ErrorKind::NotFound,

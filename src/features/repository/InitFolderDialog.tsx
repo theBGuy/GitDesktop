@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { type RefObject, useId, useRef, useState } from "react";
 import { ignoreHeldEnter } from "@/components/confirm-swap-focus";
+import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -31,16 +32,22 @@ const GITIGNORE_ITEMS: Record<string, string> = {
   ...Object.fromEntries(GITIGNORE_TEMPLATES.map((name) => [name, name])),
 };
 
+/** Whether the form has a field: one for each file the folder lacks. */
+const hasFields = (offer: FolderOffer) =>
+  !offer.hasReadme || !offer.hasGitignore;
+
 /** The one host of `useInitFolder`'s offer, mounted once in App. The answered offer stays
  *  drawn through the exit animation, so its text doesn't blank while the dialog fades. */
 export function InitFolderDialog() {
   const offer = useInitFolder((s) => s.offer);
-  // The branch `git init` uses, from global git config; "main" when unset.
+  // The branch `git init` uses, from global git config; "main" when unset. The dialog
+  // names the branch it will use.
   const globalDefaultBranch = useGlobalDefaultBranch();
   const defaultBranch = (globalDefaultBranch.data ?? "").trim() || "main";
   const [shown, setShown] = useState<FolderOffer | null>(null);
   if (offer !== null && shown !== offer) setShown(offer);
   const view = offer ?? shown;
+  const cancelRef = useRef<HTMLButtonElement>(null);
 
   return (
     <Dialog
@@ -49,7 +56,12 @@ export function InitFolderDialog() {
         if (!open) dismissOffer();
       }}
     >
-      <DialogContent>
+      <DialogContent
+        className="flex max-h-[85vh] flex-col"
+        // Without a field the scroller is the first tab stop, and its ring would frame
+        // the whole text.
+        initialFocus={view === null || hasFields(view) ? undefined : cancelRef}
+      >
         {view === null ? null : (
           // Keyed on the offer: the popup stays mounted when one replaces another, and
           // the form must not inherit its choices.
@@ -57,6 +69,7 @@ export function InitFolderDialog() {
             key={view.id}
             offer={view}
             defaultBranch={defaultBranch}
+            cancelRef={cancelRef}
           />
         )}
       </DialogContent>
@@ -67,9 +80,11 @@ export function InitFolderDialog() {
 function InitFolderForm({
   offer,
   defaultBranch,
+  cancelRef,
 }: {
   offer: FolderOffer;
   defaultBranch: string;
+  cancelRef: RefObject<HTMLButtonElement | null>;
 }) {
   const form = useAppForm({
     defaultValues: { readme: false, gitignore: NONE },
@@ -87,6 +102,7 @@ function InitFolderForm({
     },
   });
   const createHold = useDraftCreateHold(form);
+  const titleId = useId();
 
   // Held with a reason while it runs, so the button keeps the focus its press
   // left on it.
@@ -98,7 +114,7 @@ function InitFolderForm({
 
   return (
     <form
-      className="space-y-4"
+      className="flex min-h-0 min-w-0 flex-col gap-4"
       onKeyDown={ignoreHeldEnter}
       onSubmit={(e) => {
         e.preventDefault();
@@ -107,41 +123,68 @@ function InitFolderForm({
         form.handleSubmit();
       }}
     >
-      <DialogHeader>
-        <DialogTitle className="pr-8 wrap-anywhere">
-          Make "{offer.name}" a repository?
-        </DialogTitle>
-        <DialogDescription render={<div />} className="space-y-1 wrap-anywhere">
-          <p>
-            {offer.path} isn't a Git repository yet.
-            {offer.hasFiles
-              ? " Your files stay as they are and show up in Changes. Nothing is committed until you commit."
-              : null}
-          </p>
-          <p>It starts on the "{defaultBranch}" branch (change in Settings).</p>
-        </DialogDescription>
-      </DialogHeader>
-      {offer.hasReadme ? null : (
-        <form.AppField name="readme">
-          {(field) => (
-            <field.CheckboxField
-              label="Add a README"
-              className="flex cursor-pointer items-center gap-2 text-xs"
-            />
+      <div className="flex min-h-0 flex-1 flex-col gap-1">
+        <DialogHeader>
+          <DialogTitle id={titleId} className="pr-8 wrap-anywhere">
+            Make "{offer.name}" a repository?
+          </DialogTitle>
+        </DialogHeader>
+        {/* The title and the buttons stay in view; the path is the part that can grow. */}
+        <div
+          // With no field inside, a tab stop: WebKit can't focus a scroller by itself.
+          {...(hasFields(offer)
+            ? null
+            : { role: "group", "aria-labelledby": titleId, tabIndex: 0 })}
+          className={cn(
+            DIALOG_SCROLL,
+            "min-h-0 flex-1 space-y-4 outline-none focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset",
           )}
-        </form.AppField>
-      )}
-      {offer.hasGitignore ? null : (
-        <div className="grid grid-cols-2 gap-4">
-          <form.AppField name="gitignore">
-            {(field) => (
-              <field.SelectField label="Git ignore" items={GITIGNORE_ITEMS} />
-            )}
-          </form.AppField>
+        >
+          <DialogDescription
+            render={<div />}
+            className="space-y-1 wrap-anywhere"
+          >
+            <p>
+              {offer.path} isn't a Git repository yet.
+              {offer.hasFiles
+                ? " Your files stay as they are and show up in Changes, except the ones Git ignores. Nothing is committed until you commit."
+                : null}
+            </p>
+            <p>
+              It starts on the "{defaultBranch}" branch (change in Settings).
+            </p>
+          </DialogDescription>
+          {offer.hasReadme ? null : (
+            <form.AppField name="readme">
+              {(field) => (
+                <field.CheckboxField
+                  label="Add a README"
+                  className="flex cursor-pointer items-center gap-2 text-xs"
+                />
+              )}
+            </form.AppField>
+          )}
+          {offer.hasGitignore ? null : (
+            <div className="grid grid-cols-2 gap-4">
+              <form.AppField name="gitignore">
+                {(field) => (
+                  <field.SelectField
+                    label="Git ignore"
+                    items={GITIGNORE_ITEMS}
+                  />
+                )}
+              </form.AppField>
+            </div>
+          )}
         </div>
-      )}
+      </div>
       <DialogFooter>
-        <Button type="button" variant="outline" onClick={dismissOffer}>
+        <Button
+          ref={cancelRef}
+          type="button"
+          variant="outline"
+          onClick={dismissOffer}
+        >
           Cancel
         </Button>
         <form.AppForm>

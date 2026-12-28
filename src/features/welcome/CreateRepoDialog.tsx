@@ -38,6 +38,8 @@ import { required, useAppForm, withForm } from "@/lib/form";
 import {
   type CommitIdentity,
   type CreatedRepo,
+  type CreateRepoOptions,
+  checkNewRepository,
   createRepo,
   gitCommitIdentity,
   validateRepo,
@@ -235,8 +237,18 @@ export function CreateRepoDialog({
             setPinned({ perFolder: true, folder });
         }
         const savesGlobally = asked !== null && !asked.perFolder;
-        // Asked before the save, which would leave a refused name in the user's config,
-        // and without the folder: git would fail on a repository name it can't use as a
+        const options: CreateRepoOptions = {
+          name: value.name.trim(),
+          description: value.description.trim(),
+          parentDir: value.parentDir.trim(),
+          initReadme: value.initReadme,
+          gitignore: value.gitignore === NONE ? null : value.gitignore,
+          license: value.license === NONE ? null : value.license,
+          defaultBranch,
+          identity: writesAuthor ? author : null,
+        };
+        // Asked ahead of everything else, since this refusal belongs on the field, and
+        // without the folder: git would fail on a repository name it can't use as a
         // path, ahead of the create's own words for it.
         if (savesGlobally || writesAuthor) {
           const usable = await gitCommitIdentity(null, author);
@@ -252,18 +264,14 @@ export function CreateRepoDialog({
             return;
           }
         }
-        // Ahead of the create, so a save that fails leaves nothing made.
-        if (savesGlobally) await saveGlobalIdentity(author);
-        const created = await createRepo({
-          name: value.name.trim(),
-          description: value.description.trim(),
-          parentDir: value.parentDir.trim(),
-          initReadme: value.initReadme,
-          gitignore: value.gitignore === NONE ? null : value.gitignore,
-          license: value.license === NONE ? null : value.license,
-          defaultBranch,
-          identity: writesAuthor ? author : null,
-        });
+        // The look is ahead of the save, so a create the look refuses leaves no name in
+        // the user's config; the save is ahead of the create, so one that fails leaves
+        // nothing made.
+        if (savesGlobally) {
+          await checkNewRepository({ ...options, identity: author });
+          await saveGlobalIdentity(author);
+        }
+        const created = await createRepo(options);
         await openCreated(created, value, place, run.gen);
       } catch (e) {
         const asksNow =

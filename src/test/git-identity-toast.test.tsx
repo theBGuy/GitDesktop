@@ -11,7 +11,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toaster } from "@/components/ui/sonner";
 import { ErrorDialog } from "@/features/errors/ErrorDialog";
 import { GitIdentitySection } from "@/features/settings/GitSection";
@@ -67,6 +67,8 @@ const HINT = "Add them in Settings.";
 const st = () => useUiStore.getState();
 const scrollIntoView = vi.fn();
 const nameField = () => screen.getByRole("textbox", { name: "Name" });
+const emailField = () => screen.getByRole("textbox", { name: "Email" });
+const saveButton = () => screen.getByRole("button", { name: "Save identity" });
 
 /** The field stays mounted, so a focus return to it can always land. */
 function Host() {
@@ -92,6 +94,10 @@ function mount(ui = <Host />) {
 Element.prototype.setPointerCapture ??= () => undefined;
 
 beforeEach(() => {
+  vi.mocked(api.gitGlobalIdentity)
+    .mockReset()
+    .mockResolvedValue({ name: "", email: "" });
+  vi.mocked(api.gitSetGlobalIdentity).mockReset().mockResolvedValue(undefined);
   vi.mocked(loadSettings).mockResolvedValue(structuredClone(DEFAULT_SETTINGS));
   Element.prototype.scrollIntoView = scrollIntoView;
   useUiStore.setState(useUiStore.getInitialState(), true);
@@ -356,4 +362,144 @@ it("stays put without the anchor", async () => {
   await act(() => new Promise((r) => setTimeout(r, 40)));
   expect(scrollIntoView).not.toHaveBeenCalled();
   expect(nameField()).not.toHaveFocus();
+});
+
+describe("the Git identity form", () => {
+  type Identity = { name: string; email: string };
+  const SAM = { name: "Sam", email: "sam@example.com" };
+  const read = vi.mocked(api.gitGlobalIdentity);
+  const save = vi.mocked(api.gitSetGlobalIdentity);
+  function held<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+  const shows = ({ name, email }: Identity) =>
+    waitFor(() => {
+      expect(nameField()).toHaveValue(name);
+      expect(emailField()).toHaveValue(email);
+    });
+  /** The form over a saved identity that `change` replaces, as another program would. */
+  function mountOver(first: Identity) {
+    let saved = first;
+    read.mockImplementation(async () => saved);
+    save.mockImplementation(async (name, email) => {
+      saved = { name, email };
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={client}>
+        <GitIdentitySection />
+        <Toaster />
+      </QueryClientProvider>,
+    );
+    const change = async (next: Identity) => {
+      saved = next;
+      await act(() => client.invalidateQueries());
+    };
+    return { change, client };
+  }
+
+  it("keeps a name typed before the saved identity is read, and fills the email", async () => {
+    const reading = held<Identity>();
+    read.mockReset().mockReturnValue(reading.promise);
+    mount(<GitIdentitySection />);
+    await userEvent.type(nameField(), "Samantha");
+    reading.resolve(SAM);
+    await shows({ ...SAM, name: "Samantha" });
+    expect(saveButton()).toBeEnabled();
+  });
+
+  it("takes a press's errors away when the saved identity arrives", async () => {
+    const reading = held<Identity>();
+    read.mockReset().mockReturnValue(reading.promise);
+    mount(<GitIdentitySection />);
+    await userEvent.click(saveButton());
+    await waitFor(() => expect(saveButton()).toBeDisabled());
+    reading.resolve(SAM);
+    await shows(SAM);
+    expect(saveButton()).toBeEnabled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it("shows what was saved, and a later change of it", async () => {
+    const { change } = mountOver(SAM);
+    await shows(SAM);
+    fireEvent.change(nameField(), { target: { value: "  Sam Doe " } });
+    await userEvent.click(saveButton());
+    await shows({ ...SAM, name: "Sam Doe" });
+    expect(save.mock.calls).toEqual([["Sam Doe", SAM.email]]);
+    const LEE = { name: "Lee", email: "lee@example.com" };
+    await change(LEE);
+    await shows(LEE);
+  });
+
+  it("trims the field even when the saved identity stays the same", async () => {
+    mountOver(SAM);
+    await shows(SAM);
+    fireEvent.change(nameField(), { target: { value: " Sam " } });
+    await userEvent.click(saveButton());
+    await shows(SAM);
+  });
+
+  it("keeps what was typed while the save ran", async () => {
+    const { change } = mountOver(SAM);
+    await shows(SAM);
+    const saving = held<undefined>();
+    save.mockReturnValueOnce(saving.promise);
+    fireEvent.change(nameField(), { target: { value: " Sam Doe " } });
+    await userEvent.click(saveButton());
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    fireEvent.change(emailField(), { target: { value: "new@example.com" } });
+    saving.resolve(undefined);
+    await shows({ name: "Sam Doe", email: "new@example.com" });
+    await change({ name: "Lee", email: "lee@example.com" });
+    await shows({ name: "Lee", email: "new@example.com" });
+  });
+
+  it("keeps the text of a save that fails", async () => {
+    mountOver(SAM);
+    await shows(SAM);
+    save.mockRejectedValueOnce(new Error("could not lock config file"));
+    fireEvent.change(nameField(), { target: { value: " Sam Doe " } });
+    await userEvent.click(saveButton());
+    await screen.findByText("could not lock config file");
+    await shows({ ...SAM, name: " Sam Doe " });
+  });
+
+  it("shows what was saved while the first read still ran", async () => {
+    const reading = held<Identity>();
+    read.mockReturnValueOnce(reading.promise).mockResolvedValue(SAM);
+    mount(<GitIdentitySection />);
+    fireEvent.change(nameField(), { target: { value: SAM.name } });
+    fireEvent.change(emailField(), { target: { value: SAM.email } });
+    await userEvent.click(saveButton());
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    // Read from the config as it was before the save.
+    reading.resolve({ name: "", email: "" });
+    await waitFor(() => expect(saveButton()).toBeEnabled());
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    await shows(SAM);
+  });
+
+  it("leaves another read that is under way running through a save", async () => {
+    const { client } = mountOver(SAM);
+    await shows(SAM);
+    const reading = held<string>();
+    const other = ["global-default-branch"];
+    void client.prefetchQuery({
+      queryKey: other,
+      queryFn: () => reading.promise,
+    });
+    fireEvent.change(nameField(), { target: { value: " Sam Doe " } });
+    await userEvent.click(saveButton());
+    await shows({ ...SAM, name: "Sam Doe" });
+    expect(client.isFetching({ queryKey: other })).toBe(1);
+    reading.resolve("trunk");
+    await waitFor(() => expect(client.getQueryData(other)).toBe("trunk"));
+  });
 });

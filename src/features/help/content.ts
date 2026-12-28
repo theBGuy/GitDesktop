@@ -120,14 +120,14 @@ message offers to open the new one.
 
 Open a folder that isn't a repository yet, drop it on the window, or name it with
 \`gitdesktop open\`, and GitDesktop offers to make it one. Press **Create repository** and
-it opens with your files in **Changes**, uncommitted, so you choose what goes in the
-first commit. The dialog can also add a README and a \`.gitignore\`, unless the folder
-already has them.
+it opens with your files in **Changes**, uncommitted, except the ones Git ignores, so you
+choose what goes in the first commit. The dialog can also add a README and a
+\`.gitignore\`, unless the folder already has them.
 
-There's no offer for a folder that holds other repositories (ones a \`.gitignore\` leaves
-out don't count), your home folder, a whole drive, or a folder whose repository Git can't
-read. A message says which it is.{{ai}} On the Agent screen, dropping a folder doesn't
-bring up the offer, since a drop there adds files to your message.{{/ai}}
+There's no offer for a folder that holds other repositories (ones Git ignores don't
+count), your home folder, a whole drive, or a folder whose repository Git can't read. A
+message says which it is.{{ai}} On the Agent screen, dropping a folder doesn't bring up
+the offer, since a drop there adds files to your message.{{/ai}}
 
 ## Finding your way around
 

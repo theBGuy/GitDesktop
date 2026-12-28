@@ -236,7 +236,7 @@ const REFSPEC_ALLOWLIST = [
     file: "git/init_folder.rs",
     fn: "first_branch",
     rationale:
-      "read-only `check-ref-format` of a new repository's first branch (never a refspec); validates with validate_ref_name at fn entry",
+      "read-only `check-ref-format` of a new repository's first branch (never a refspec); validates with validate_branch_name at fn entry",
   },
   {
     file: "git/ops.rs",
