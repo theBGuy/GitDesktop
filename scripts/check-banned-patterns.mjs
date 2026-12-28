@@ -6273,6 +6273,9 @@ export const CHECKS = [
       // Close-side teardown only: answers its own prompt and clears a ref when
       // `open` is false; a repeat is a no-op and nothing runs while open.
       "src/features/pulls/SubmitReviewDialog.tsx",
+      // Close-side only: returns focus from the search box to its button, a
+      // no-op while open or with focus elsewhere.
+      "src/components/use-type-to-open.ts",
     ],
     message:
       "an open-transition reset must ride useSeedOnOpen (src/lib/use-seed-on-open.ts) — a hidden <Activity> tab re-mounts its effects on show, so a bare `useEffect(() => { if (open) seed(); }, [open])` re-fires and wipes the user's draft; a data-arrival or otherwise idempotent seed needs an allowlist entry with rationale",

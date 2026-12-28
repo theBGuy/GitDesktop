@@ -25,9 +25,16 @@ fn main() {
         return;
     }
     // The same holds for the small server through which a session's agent asks another one.
-    // Its CLI starts it with a key; without one the word is a folder's name.
-    if gitdesktop_lib::is_helper_start(&args) {
+    // Its CLI starts it with a key; without one the word is a folder's name. It reads the
+    // arguments itself, and a launch that holds a link must start nothing else.
+    if !matches!(parsed.launch, Launch::Link { .. }) && gitdesktop_lib::is_helper_start(&args) {
         gitdesktop_lib::run_agents_server();
+        return;
+    }
+    // An uninstaller's start: it must show nothing, and the app may still run beside it.
+    #[cfg(windows)]
+    if gitdesktop_lib::launch_args::is_give_back(&args) {
+        gitdesktop_lib::give_links_back();
         return;
     }
     if let Some(code) = gitdesktop_lib::answer_terminal(&parsed) {

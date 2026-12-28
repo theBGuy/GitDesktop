@@ -185,12 +185,20 @@ export function isTypeaheadTarget(target: EventTarget | null): boolean {
   );
 }
 
-/** Whether a binding is the kind of keystroke a typeahead surface consumes — a
- *  printable character. Named keys (f1, f5, …) are not typeahead input, so a
+/** Whether a `key` value is typed text, not a key's name. Length alone can't
+ *  tell: macOS gives a letter outside the Basic Multilingual Plane, or two
+ *  letters made by one key, whole. Every key name is ASCII, so two ASCII
+ *  characters made by one key read as a name. */
+export function isTypedText(key: string): boolean {
+  return key.length === 1 || /[^ -~]/.test(key);
+}
+
+/** Whether a binding is the kind of keystroke a typeahead surface consumes:
+ *  typed text or Space. Named keys (f1, f5, …) are not typeahead input, so a
  *  registered one still has to reach the listener's preventDefault. */
 export function isTypeaheadKey(binding: string): boolean {
   const key = bindingKey(binding);
-  return key.length === 1 || key === "space";
+  return isTypedText(key) || key === "space";
 }
 
 /** Native text-editing combos a hotkey must never shadow while typing. */

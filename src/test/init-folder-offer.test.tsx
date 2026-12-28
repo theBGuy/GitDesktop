@@ -333,6 +333,24 @@ describe.each(SOURCES)("a folder named by the %s", (source) => {
     noToast();
   });
 
+  it("waits for the request's last wait before it switches", async () => {
+    const last = deferred<undefined>();
+    const beforeSwitch = vi.fn(async () => {
+      await last.promise;
+    });
+    const claim =
+      source === "terminal" ? terminalClaim().claim : claimRepoOpen();
+    const seen = watch(mount()(FOLDER, source, claim, { beforeSwitch }));
+    await dialog();
+    await press(createButton());
+    await waitFor(() => expect(beforeSwitch).toHaveBeenCalledTimes(1));
+    await flush();
+    expect(h.openRepo).not.toHaveBeenCalled();
+    last.resolve(undefined);
+    await settlesTo(seen, true);
+    expect(opened()).toEqual([MADE.root]);
+  });
+
   it("is only named when the request no longer stands", async () => {
     const checked = deferred<FolderCheck>();
     h.check.mockImplementationOnce(() => checked.promise);

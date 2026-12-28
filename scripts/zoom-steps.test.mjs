@@ -401,7 +401,7 @@ function actionElements(text) {
 /** One whole row: the element must be exactly this, so a spread, a computed or
  *  shorthand key, a non-literal value or leftover syntax fails the match. */
 const ROW_RE =
-  /^\{\s*id:\s*"([^"]+)",\s*label:\s*"([^"]+)",\s*category:\s*"([^"]+)",\s*defaultBinding:\s*(null|"[^"]*"),?\s*\}$/;
+  /^\{\s*id:\s*"([^"]+)",\s*label:\s*("[^"]+"|'[^']+'),\s*category:\s*"([^"]+)",\s*defaultBinding:\s*(null|"[^"]*"),?\s*\}$/;
 
 const ROW_SHAPE =
   'write each action inline as { id: "…", label: "…", category: "…", defaultBinding: null | "…" } so this guard can read it';
@@ -426,7 +426,7 @@ function actionRows(text) {
     } else if (m) {
       rows.push({
         id: m[1],
-        label: m[2],
+        label: m[2].slice(1, -1),
         category: m[3],
         defaultBinding: m[4] === "null" ? null : m[4].slice(1, -1),
       });

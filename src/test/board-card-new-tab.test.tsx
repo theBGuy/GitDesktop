@@ -44,7 +44,7 @@ import type {
   ProjectFieldDef,
   ProjectViewDef,
 } from "@/lib/git/types";
-import type { LocalLandingTarget, LocalMatch } from "@/lib/local-landing/match";
+import type { LocalMatch, LocalResolveTarget } from "@/lib/local-landing/match";
 import {
   type LocalLanding,
   type LocalLandingOptions,
@@ -155,7 +155,7 @@ const selectIssueWithAlign = vi.fn();
 const setRepoTab = vi.fn();
 
 interface Pending {
-  target: LocalLandingTarget;
+  target: LocalResolveTarget;
   candidates: readonly LocalMatch[];
   opts: LocalLandingOptions;
   settle: (landing: LocalLanding) => Promise<void>;

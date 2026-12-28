@@ -11,11 +11,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
+use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use super::claude::Asker;
 use super::contract::{Access, Agent, Capabilities, Conversation, Isolation, SessionRecord};
 use super::driver::{DriverKind, Launch, ResolvedMcp, TurnSettings};
+use super::process::{LineProcess, Lines, ProcessHandle};
 use super::{acp, claude, codex, one_shot, opencode};
 use crate::agent::outside::{Away, Places};
 use crate::agent::{
@@ -156,13 +158,7 @@ pub(crate) async fn launch(
             )?;
             for_claude(program, cwd, file.as_deref())
         }
-        AgentKind::Codex => {
-            let path = std::env::var("PATH")
-                .ok()
-                .filter(|_| cfg!(windows))
-                .and_then(|path| codex_path(&path, &|file| file.symlink_metadata().is_ok()));
-            for_codex(program, cwd, path, temp.as_deref())
-        }
+        AgentKind::Codex => for_codex(program, cwd, look_up_codex_path().await, temp.as_deref()),
         AgentKind::Opencode => plain(program, &opencode_start(&local_data(app)?, id)?),
         AgentKind::Copilot => {
             let own = copilots_servers(app, &program, cwd, settings.access == Access::Edit).await?;
@@ -676,6 +672,153 @@ pub(super) fn without_picked(own: Vec<String>, picked: &[ResolvedMcp]) -> Vec<St
         .collect()
 }
 
+// ------------------------------------------------- Codex: the sandbox of a review
+
+/// The `-c` value that selects the Windows sandbox which needs no admin and can't start the
+/// Store's PowerShell.
+pub(crate) const CODEX_UNELEVATED: &str = "windows.sandbox=\"unelevated\"";
+
+/// How long a review waits for the user's mode: the look at `PATH`, then Codex's start and its
+/// answers.
+const SANDBOX_LIMIT: Duration = Duration::from_secs(5);
+/// How long any one look at `PATH` may take.
+const PATH_LOOK_LIMIT: Duration = Duration::from_secs(5);
+/// How long Codex may then take to exit once its input has ended.
+const SANDBOX_EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// The Windows sandbox setting a Codex review passes: the user's own mode where it can't start the
+/// Store's PowerShell, which the run's `PATH` then has to leave out. `None` = the run stays as it is.
+pub(crate) async fn codex_sandbox_setting(program: &Path, cwd: &Path) -> Option<&'static str> {
+    let launch = plain(program.to_path_buf(), cwd);
+    let look = look_up_codex_path();
+    sandbox_setting(look, &launch, SANDBOX_LIMIT, SANDBOX_EXIT_GRACE).await
+}
+
+/// At the limit the look at `PATH` or the question is dropped, and the question's process tree
+/// with it.
+async fn sandbox_setting(
+    look: impl Future<Output = Option<CodexPath>>,
+    launch: &Launch,
+    limit: Duration,
+    grace: Duration,
+) -> Option<&'static str> {
+    let asked = async {
+        // With no `PATH` to change the answer changes nothing, so the run doesn't wait for it.
+        look.await?;
+        codex_settings(launch, grace).await
+    };
+    let answers = tokio::time::timeout(limit, asked).await.ok().flatten()?;
+    answers
+        .iter()
+        .all(is_unelevated)
+        .then_some(CODEX_UNELEVATED)
+}
+
+/// Whether a result of `config/read` names the unelevated sandbox, read in Codex's own order. No
+/// mode is a no: a review reads other people's code, and in that sandbox a command can go online,
+/// so GitDesktop doesn't turn it on by itself. The rest of the result can hold secrets, so nothing
+/// else is looked at.
+fn is_unelevated(result: &Value) -> bool {
+    // An older Codex answers with the top-level settings, and its selected profile can name
+    // another mode.
+    if !result["config"]["profile"].is_null() {
+        return false;
+    }
+    let on = |switch: &str| result["config"]["features"][switch] == true;
+    match &result["config"]["windows"]["sandbox"] {
+        Value::String(mode) if !mode.is_empty() => mode == "unelevated",
+        Value::Null | Value::String(_) => {
+            !on("elevated_windows_sandbox")
+                && (on("experimental_windows_sandbox") || on("enable_experimental_windows_sandbox"))
+        }
+        _ => false,
+    }
+}
+
+/// What `config_reads` got from a process of its own. One that answered or refused gets `grace`
+/// to end by itself, since a kill could cut into a file it is writing. Nobody waits for it.
+async fn codex_settings(launch: &Launch, grace: Duration) -> Option<[Value; 2]> {
+    let started = LineProcess::spawn(launch, &launch.cwd, ["app-server"]).await;
+    let (process, mut lines) = started.ok()?;
+    let handle = process.handle();
+    let answers = config_reads(&handle, &mut lines, &launch.cwd).await;
+    tokio::spawn(async move {
+        handle.close_stdin();
+        // One whose output nobody reads may never get to its end.
+        let read_on = async {
+            while lines.next().await.is_some() {}
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = handle.wait(grace) => {}
+            () = read_on => {}
+        }
+        drop(process);
+    });
+    answers
+}
+
+/// The results of `config/read` for the run's folder and for none, which leaves out every
+/// repository's settings. A repository under review can bring some of its own, and what those name
+/// isn't the user's choice.
+async fn config_reads(handle: &ProcessHandle, lines: &mut Lines, cwd: &Path) -> Option<[Value; 2]> {
+    let hello = json!({
+        "clientInfo": {
+            "name": "gitdesktop",
+            "title": "GitDesktop",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "capabilities": { "experimentalApi": true, "requestAttestation": false },
+    });
+    let hello = json!({ "id": 1, "method": "initialize", "params": hello });
+    result_of(handle, lines, 1, &[hello]).await?;
+    let ready = json!({ "method": "initialized" });
+    let read =
+        |id: u64, params: Value| json!({ "id": id, "method": "config/read", "params": params });
+    let here = read(2, json!({ "cwd": cwd, "includeLayers": false }));
+    let here = result_of(handle, lines, 2, &[ready, here]).await?;
+    let anywhere = read(3, json!({ "includeLayers": false }));
+    let anywhere = result_of(handle, lines, 3, &[anywhere]).await?;
+    Some([here, anywhere])
+}
+
+/// Sends `messages` and returns the result for `id`. `None` = it was refused, or the process has
+/// stopped listening or talking. It reads while it writes: a CLI whose output is full takes no
+/// line either.
+async fn result_of(
+    handle: &ProcessHandle,
+    lines: &mut Lines,
+    id: u64,
+    messages: &[Value],
+) -> Option<Value> {
+    let write = async {
+        for message in messages {
+            if handle.write_line(&message.to_string()).await.is_err() {
+                return;
+            }
+        }
+        std::future::pending().await
+    };
+    let read = async {
+        while let Some(line) = lines.next().await {
+            let Ok(mut message) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if message.get("id") == Some(&json!(id)) && message.get("method").is_none() {
+                if message.get("error").is_some() {
+                    return None;
+                }
+                return message.get_mut("result").map(Value::take);
+            }
+        }
+        None
+    };
+    tokio::select! {
+        () = write => None,
+        result = read => result,
+    }
+}
+
 // ------------------------------------------------------- Codex: PATH and folders
 
 /// Codex's own `PATH`, and the full one to give its commands back.
@@ -764,18 +907,43 @@ fn path_setting(full: &str, program: &Path) -> Option<String> {
     } else {
         SETTING_CHARS
     };
-    (setting.chars().count() <= most).then_some(setting)
+    (setting.encode_utf16().count() <= most).then_some(setting)
+}
+
+/// What `codex_path` says of this computer's `PATH`. Only Windows has a Store.
+fn own_codex_path() -> Option<CodexPath> {
+    let path = std::env::var("PATH").ok().filter(|_| cfg!(windows))?;
+    codex_path(&path, &|file| file.symlink_metadata().is_ok())
+}
+
+/// `own_codex_path` off this thread, since a folder of `PATH` can be on a drive that is gone. A
+/// look that fails or passes its limit changes nothing.
+async fn look_up_codex_path() -> Option<CodexPath> {
+    let look = tokio::task::spawn_blocking(own_codex_path);
+    let looked = tokio::time::timeout(PATH_LOOK_LIMIT, look).await;
+    looked.ok()?.ok()?
+}
+
+/// The arguments and the `PATH` that a Codex run in the unelevated sandbox needs when its first
+/// `pwsh` is the Store's. Empty and `None` off Windows, or when there is nothing to change.
+pub(crate) async fn codex_shell_path(program: &Path) -> (Vec<String>, Option<String>) {
+    shell_path_for(look_up_codex_path().await, program)
+}
+
+fn shell_path_for(path: Option<CodexPath>, program: &Path) -> (Vec<String>, Option<String>) {
+    let Some(CodexPath { short, full }) = path else {
+        return (Vec::new(), None);
+    };
+    let args = path_setting(&full, program)
+        .map(|setting| vec!["-c".to_string(), setting])
+        .unwrap_or_default();
+    (args, Some(short))
 }
 
 fn for_codex(program: PathBuf, cwd: &Path, path: Option<CodexPath>, temp: Option<&Path>) -> Launch {
-    let mut args = Vec::new();
+    let (args, path) = shell_path_for(path, &program);
     let mut env = temp.map(temp_variables).unwrap_or_default();
-    if let Some(CodexPath { short, full }) = path {
-        if let Some(setting) = path_setting(&full, &program) {
-            args.extend(["-c".to_string(), setting]);
-        }
-        env.push(("PATH".into(), short));
-    }
+    env.extend(path.map(|path| ("PATH".to_string(), path)));
     Launch {
         args,
         env,

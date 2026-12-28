@@ -134,11 +134,20 @@ export function useRebaseOntoAutostash(repo: string) {
   );
 }
 
-export function useSwitchAutostash(repo: string) {
+/** `noGuess`: see `gitSwitchAutostash`. */
+export function useSwitchAutostash(repo: string, opts?: { noGuess: boolean }) {
   return useRepoMutation(
     repo,
     (args: { name: string; remote: string | null; reapply: boolean }) =>
-      api.gitSwitchAutostash(repo, args.name, args.remote, args.reapply),
+      opts
+        ? api.gitSwitchAutostash(
+            repo,
+            args.name,
+            args.remote,
+            args.reapply,
+            opts,
+          )
+        : api.gitSwitchAutostash(repo, args.name, args.remote, args.reapply),
     {
       // Local git write — never park it offline.
       networkMode: "always",

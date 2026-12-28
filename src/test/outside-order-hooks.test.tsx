@@ -11,6 +11,7 @@ import {
   openTaskRun,
 } from "@/features/activity/open-notification";
 import { useAgentStore } from "@/features/agent/store";
+import { useLinkQuestion } from "@/features/launch/link-question";
 import { useLaunchRequests } from "@/features/launch/useLaunchRequests";
 import { useNotificationClicks } from "@/features/notifications/useNotificationClicks";
 import { useInitFolder } from "@/features/repository/init-folder";
@@ -19,7 +20,7 @@ import {
   reserveRepoOpenOrder,
 } from "@/features/repository/useOpenRepoByPath";
 import { openAutomationResult } from "@/lib/automations/results";
-import type { LaunchRequest } from "@/lib/git/api";
+import type { LaunchRequest, LinkRequest } from "@/lib/git/api";
 import { LEAVE_PROMPT_ATTR } from "@/lib/hotkeys/open-modal";
 import { emitNotification } from "@/lib/notifications/emit";
 import { __resetRepoTabsForTests } from "@/lib/repo-tabs/store";
@@ -1469,5 +1470,286 @@ describe("how a click ends decides whether the command opens", () => {
     await flush();
     expect(openedGamma()).toBe(false);
     expect(info.mock.calls).toEqual([[UNKNOWN]]);
+  });
+});
+
+describe("a link against a notification click", () => {
+  const LINK: LinkRequest = {
+    kind: "link",
+    host: "github.com",
+    owner: "acme",
+    name: "gamma",
+    url: "https://github.com/acme/gamma",
+    pr: null,
+    branch: null,
+    filepath: null,
+  };
+  const ORIGIN = `repo_origin_path ${GAMMA}`;
+  beforeEach(() => {
+    settings.recentRepos = settings.recentRepos.map((r) =>
+      r.path === GAMMA ? { ...r, host: "github.com", owner: "acme" } : r,
+    );
+    h.answers.set(ORIGIN, () => ({
+      host: "github.com",
+      authority: "github.com",
+      path: "acme/gamma",
+      provider: "github",
+    }));
+  });
+
+  it("alone switches to its repository", async () => {
+    await mount();
+    await typed(later(), LINK);
+    await lands(GAMMA);
+    expect(onClone).not.toHaveBeenCalled();
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["click", "click"],
+    ["click", "link"],
+    ["link", "click"],
+    ["link", "link"],
+  ])(
+    "with both waiting for the app to start, the newer %s wins when the %s's take answers first",
+    async (newer, first) => {
+      const [older, last] = [later(), later()];
+      pushClick(newer === "click" ? last : older);
+      slot = { askedAt: newer === "click" ? older : last, request: LINK };
+      const answered = hold(
+        first === "click"
+          ? "take_launch_request"
+          : "os_notification_take_clicks",
+      );
+      const view = await mount(false);
+      view.rerender(tree(true));
+      await flush();
+      await answered();
+      const winner = newer === "click" ? BETA : GAMMA;
+      await lands(winner);
+      await flush();
+      expect(repos()).toEqual([winner]);
+      expect(onClone).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
+    },
+  );
+
+  it("in a running app, a click newer than a link still being looked up wins", async () => {
+    await mount();
+    const read = hold(ORIGIN);
+    await typed(later(), LINK);
+    await clicked(later());
+    await lands(BETA);
+    await read();
+    expect(repos()).toEqual([BETA]);
+    expect(onClone).not.toHaveBeenCalled();
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it("in a running app, a link newer than a click still resolving wins, though its take answers last", async () => {
+    await mount();
+    const folderChecked = hold(`validate_repo ${BETA}`);
+    await clicked(later());
+    const taken = hold("take_launch_request");
+    await typed(later(), LINK);
+    await folderChecked();
+    expect(seen).toEqual([]);
+    await taken();
+    await lands(GAMMA);
+    expect(repos()).toEqual([GAMMA]);
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it("a link newer than a click whose event came later wins", async () => {
+    await mount();
+    const [older, newer] = [later(), later()];
+    const taken = hold("take_launch_request");
+    await typed(newer, LINK);
+    await clicked(older);
+    await taken();
+    await lands(GAMMA);
+    await flush();
+    expect(repos()).toEqual([GAMMA]);
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["15 seconds old opens", 15_000, [GAMMA]],
+    ["a moment older doesn't", 15_001, []],
+  ])(
+    "a click that opens nothing gives the link it beat its turn: one %s",
+    async (_n, age, opened) => {
+      await mount();
+      const listed = holdUnknown();
+      const read = hold(ORIGIN);
+      const askedAt = later();
+      await typed(askedAt, LINK);
+      await clicked(later(), unknown());
+      vi.setSystemTime(askedAt + age);
+      await listed();
+      await waitFor(() => expect(info).toHaveBeenCalledTimes(1));
+      await read();
+      await flush();
+      expect(repos()).toEqual(opened);
+      expect(onClone).not.toHaveBeenCalled();
+      expect(info).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("a click that opens nothing doesn't land a link again", async () => {
+    unlistGamma();
+    await mount();
+    await typed(later(), LINK);
+    expect(onClone).toHaveBeenCalledTimes(1);
+    await refused();
+    await flush();
+    expect(onClone).toHaveBeenCalledTimes(1);
+  });
+
+  describe("opens no dialog while a newer click is still being taken", () => {
+    /** The link, up to the read that decides about its dialog, and the click's take. */
+    async function deciding(read: string, branch: string | null = null) {
+      await mount();
+      const decided = hold(read);
+      await typed(later(), { ...LINK, branch });
+      const taken = hold("os_notification_take_clicks");
+      return { decided, taken };
+    }
+    const asked = () => useLinkQuestion.getState().question;
+    // Ahead of the store's own reset, whose change would end it with a notice.
+    afterEach(() =>
+      act(() =>
+        useLinkQuestion.setState(useLinkQuestion.getInitialState(), true),
+      ),
+    );
+    beforeEach(() => {
+      h.answers.set(`git_status ${GAMMA}`, () => ({
+        branch: { name: "main", detached: false, oid: "abcdef0123" },
+        entries: [],
+      }));
+    });
+
+    it("the Clone dialog: the click lands", async () => {
+      h.answers.set(ORIGIN, () => null);
+      const { decided, taken } = await deciding(ORIGIN);
+      await clicked(later());
+      await decided();
+      expect(onClone).not.toHaveBeenCalled();
+      await taken();
+      await lands(BETA);
+      expect(onClone).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
+    });
+
+    it("the Clone dialog: it comes once the take brought nothing", async () => {
+      h.answers.set(ORIGIN, () => null);
+      const { decided, taken } = await deciding(ORIGIN);
+      emit("os-notification-click");
+      await decided();
+      expect(onClone).not.toHaveBeenCalled();
+      await taken();
+      expect(onClone).toHaveBeenCalledTimes(1);
+    });
+
+    it("the branch question: the click lands", async () => {
+      const { decided, taken } = await deciding(
+        `git_status ${GAMMA}`,
+        "feat/a",
+      );
+      await lands(GAMMA);
+      await clicked(later());
+      const asks = vi.fn();
+      const stop = useLinkQuestion.subscribe(asks);
+      await decided();
+      await taken();
+      await lands(BETA);
+      stop();
+      expect(asks).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["the Clone dialog", ORIGIN, null],
+      ["the branch question", `git_status ${GAMMA}`, "feat/a"],
+    ])(
+      "%s: a click that came during the wait lands",
+      async (_n, read, branch) => {
+        if (branch === null) h.answers.set(ORIGIN, () => null);
+        await mount();
+        const decided = hold(read);
+        await typed(later(), { ...LINK, branch });
+        const taken = hold("take_launch_request");
+        emit("launch-request");
+        await decided();
+        await clicked(later());
+        const asks = vi.fn();
+        const stop = useLinkQuestion.subscribe(asks);
+        await taken();
+        await lands(BETA);
+        stop();
+        expect(asks).not.toHaveBeenCalled();
+        expect(onClone).not.toHaveBeenCalled();
+        expect(info).not.toHaveBeenCalled();
+      },
+    );
+
+    it("the branch question: it comes once the take brought nothing", async () => {
+      const { decided, taken } = await deciding(
+        `git_status ${GAMMA}`,
+        "feat/a",
+      );
+      emit("os-notification-click");
+      await decided();
+      expect(asked()).toBeNull();
+      await taken();
+      expect(asked()).toMatchObject({ repoPath: GAMMA, branch: "feat/a" });
+    });
+  });
+
+  it.each([
+    ["a newer link lands, and it alone asks about", LINK, GAMMA],
+    ["an empty take lets it go on, and it asks about", null, BETA],
+  ])(
+    "a terminal's open waits for a take in flight: %s unsaved Settings",
+    async (_n, newer, repo) => {
+      await mount();
+      const resumes: (() => void)[] = [];
+      let prompt: HTMLElement | undefined;
+      act(() => {
+        st().openSettings();
+        st().setSettingsLeaveGuard((resume) => {
+          resumes.push(resume);
+          prompt = openDialog(LEAVE_PROMPT_ATTR);
+        });
+      });
+      const warmed = hold(`warm ${BETA}`);
+      await typed(later(), { kind: "open", path: BETA });
+      const taken = hold("take_launch_request");
+      if (newer === null) emit("launch-request");
+      else await typed(later(), newer);
+      await warmed();
+      expect(resumes).toEqual([]);
+      await taken();
+      await waitFor(() => expect(resumes).toHaveLength(1));
+      act(() => {
+        prompt?.remove();
+        st().setSettingsLeaveGuard(null);
+        resumes[0]();
+      });
+      await lands(repo);
+      expect(resumes).toHaveLength(1);
+      expect(repos()).not.toContain(repo === BETA ? GAMMA : BETA);
+      expect(info).not.toHaveBeenCalled();
+    },
+  );
+
+  it("a refused link shows its line and beats no click", async () => {
+    await mount();
+    const folderChecked = hold(`validate_repo ${BETA}`);
+    await clicked(later());
+    await typed(later(), { kind: "linkRefused", reason: "unsupported" });
+    expect(info).toHaveBeenCalledTimes(1);
+    await folderChecked();
+    await lands(BETA);
   });
 });

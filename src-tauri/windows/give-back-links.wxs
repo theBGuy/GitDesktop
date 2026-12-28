@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- Empty: Tauri's template can only refer to a group, and that brings in this fragment. -->
+    <ComponentGroup Id="GiveBackLinksFragment" />
+
+    <!-- Does what hooks.nsh does. The registration is the user's, so it runs as the user. -->
+    <CustomAction
+        Id="GiveBackLinks"
+        FileKey="Path"
+        ExeCommand="--give-back-links"
+        Execute="deferred"
+        Impersonate="yes"
+        Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="GiveBackLinks" Before="RemoveFiles">
+        (REMOVE = "ALL") AND NOT UPGRADINGPRODUCTCODE
+      </Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

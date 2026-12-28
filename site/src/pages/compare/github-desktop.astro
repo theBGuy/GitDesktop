@@ -237,8 +237,8 @@ const groups: Group[] = [
           note: 'type "github" in a terminal (on a Mac, install the command from the app menu first), or press "Open with GitHub Desktop" on github.com',
         },
         gd: {
-          state: "partial",
-          note: '"gitdesktop open" in a terminal, once you add the command in Settings (the Linux .deb and .rpm include it); no button on github.com',
+          state: "yes",
+          note: '"gitdesktop open" in a terminal, once you add the command in Settings (the Linux .deb and .rpm include it); the "Open with GitHub Desktop" button on github.com (on Linux, "Checkout with GitHub Desktop" on pull requests), once you turn on these links in Settings',
         },
       },
       {
@@ -549,9 +549,8 @@ const faqs = [
           <span class="mt-px select-none text-add" aria-hidden="true">+</span>
           <span>
             <span class="text-ink">Small daily conveniences.</span> In GitHub
-            Desktop you can search the code in a diff, read several commits as
-            one diff, and open a repository from a button on github.com.
-            GitDesktop does none of those today.
+            Desktop you can search the code in a diff and read several commits
+            as one diff. GitDesktop does neither today.
           </span>
         </li>
         <li class="flex items-start gap-2.5 leading-relaxed text-body">
