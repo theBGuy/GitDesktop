@@ -60,6 +60,13 @@ pub(crate) fn plain_unquoted(name: &str) -> String {
     name.chars().map(plain).collect()
 }
 
+/// [`plain`] for a path between double quotes in a command that somebody pastes into a terminal:
+/// `$` and the backtick can start another command there, and a curly quote ends the path in
+/// PowerShell. The sentence tells the place itself elsewhere, without this change.
+pub(crate) fn in_command(name: &str) -> String {
+    plain(name).replace(['$', '`', '\u{201c}', '\u{201d}', '\u{201e}'], "?")
+}
+
 /// Why git can't save `names`, without the full stop.
 pub(crate) fn why_unsaved(names: &[String]) -> String {
     let is_kept = |name: &String| name.split('/').any(is_device);
@@ -150,6 +157,18 @@ mod tests {
         let name = "a\"b\n\u{202e}\u{61c}\u{2066}\u{7f}?.txt";
         assert_eq!(plain(name), "a?b??????.txt");
         assert_eq!(plain_unquoted(name), "a\"b??????.txt");
+    }
+
+    #[test]
+    fn a_command_has_nothing_of_a_name_that_a_shell_acts_on() {
+        for path in [r"C:\Users\a b\wt.1\(x) & 'y'", "/home/a b/wt.1/(x) & 'y'"] {
+            assert_eq!(in_command(path), path);
+        }
+        for odd in [
+            '"', '$', '`', '\u{201c}', '\u{201d}', '\u{201e}', '\n', '\u{1b}',
+        ] {
+            assert_eq!(in_command(&format!("a{odd}b")), "a?b", "{odd:?}");
+        }
     }
 
     #[test]

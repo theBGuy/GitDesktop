@@ -5602,16 +5602,17 @@ detached
             )
         }
 
-        /// Nothing needs to be at `at`.
+        /// `at`: as git's record has it.
         fn away(at: &Path, repo: &Path) -> String {
-            let at = crate::git::submodule::resolve_lenient(at).unwrap();
             format!(
                 "Can't remove the worktree while a locked one keeps its history in Git's data for \
                  it, and its files aren't at {} now. If it was moved, run git worktree repair in \
-                 its folder. If it is gone, run git --work-tree=. worktree unlock in the repository \
-                 at {}. If its drive is away, connect it. Then try again.",
+                 its folder. If it is gone, push the commits you need from the repository at {}, \
+                 then run git --work-tree=. worktree unlock \"{}\" there. If its drive is away, \
+                 connect it. Then try again.",
                 at.display(),
-                shown(repo)
+                shown(repo),
+                at.display()
             )
         }
 
@@ -5635,10 +5636,16 @@ detached
         const REPAIR: &str = "--work-tree=. worktree repair";
         const UNLOCK: &str = "--work-tree=. worktree unlock";
 
-        /// Runs the git command `words` in `at`, which the refusal `told` has to name just so.
-        async fn follow(told: &str, words: &str, at: &str, path: Option<&str>) {
-            let is_told = told.contains(&format!("run git {words} in "));
-            assert!(is_told, "{words}: {told}");
+        /// Runs the git command `words` in `at`, which the refusal `told` has to name just so, with
+        /// the path that `told` gives to it, if any.
+        async fn follow(told: &str, words: &str, at: &str) {
+            let rest = told.split_once(&format!("run git {words} "));
+            let (_, rest) = rest.unwrap_or_else(|| panic!("{words}: {told}"));
+            let quoted = rest
+                .strip_prefix('"')
+                .and_then(|it| it.split_once("\" there. "));
+            let path = quoted.map(|(path, _)| path);
+            assert!(path.is_some() || rest.starts_with("in "), "{words}: {told}");
             run(at, &words.split(' ').chain(path).collect::<Vec<_>>()).await;
         }
 
@@ -6060,7 +6067,7 @@ detached
                 };
                 let want = cut_off(&nested.kept, &store);
                 refuses_with(&want).await;
-                follow(&want, REPAIR, &store.to_string_lossy(), None).await;
+                follow(&want, REPAIR, &store.to_string_lossy()).await;
                 assert_eq!(run(&kept, &["rev-parse", "HEAD"]).await, head, "{place:?}");
                 let status = run(&kept, &["status", "--porcelain"]).await;
                 assert_eq!(status, "A  staged.txt\n?? draft.txt\n", "{place:?}");
@@ -6086,6 +6093,7 @@ detached
                     Kept::GitFolder => PathBuf::from(&nested.of),
                     _ => admin_dir(&nested.of).await,
                 };
+                let recorded = dunce::canonicalize(&nested.kept).unwrap();
                 let moved = nested.base.path().join("out");
                 std::fs::rename(&nested.kept, &moved).unwrap();
                 let moved_s = moved.to_string_lossy().into_owned();
@@ -6094,10 +6102,10 @@ detached
                     let status = run(&moved_s, &["status", "--porcelain"]).await;
                     assert_eq!(status, "?? draft.txt\n", "{case}");
                 };
-                let want = away(&nested.kept, &store);
+                let want = away(&recorded, &store);
                 refuses_with(&nested.repo, &nested.wt, &want, case).await;
                 is_whole().await;
-                follow(&want, "worktree repair", &moved_s, None).await;
+                follow(&want, "worktree repair", &moved_s).await;
                 let want = keeps_history(&moved);
                 refuses_with(&nested.repo, &nested.wt, &want, case).await;
                 is_whole().await;
@@ -6120,8 +6128,9 @@ detached
                     Kept::GitFolder => PathBuf::from(&nested.of),
                     _ => admin_dir(&nested.of).await,
                 };
+                let recorded = dunce::canonicalize(&nested.kept).unwrap();
                 std::fs::remove_dir_all(&nested.kept).unwrap();
-                let want = away(&nested.kept, &store);
+                let want = away(&recorded, &store);
                 refuses_with(&nested.repo, &nested.wt, &want, case).await;
                 // As the place of a drive that is away.
                 std::fs::create_dir(&nested.kept).unwrap();
@@ -6129,7 +6138,7 @@ detached
                 if place != Kept::Elsewhere {
                     std::fs::remove_dir(&nested.kept).unwrap();
                 }
-                follow(&want, UNLOCK, &store.to_string_lossy(), Some(&kept)).await;
+                follow(&want, UNLOCK, &store.to_string_lossy()).await;
                 // Git's unforced removal keeps one that has a submodule.
                 goes(&nested.repo, &nested.wt, place != Kept::GitFolder).await;
             }
@@ -6160,20 +6169,56 @@ detached
                     let want = cut_off(&kept, &store);
                     refuses_with(&repo, &wt, &want, case).await;
                     plain_fails(&store_s, &["worktree", "repair"]).await;
-                    follow(&want, REPAIR, &store_s, None).await;
+                    follow(&want, REPAIR, &store_s).await;
                     assert_eq!(run(&kept_s, &["rev-parse", "HEAD"]).await, head);
                     let status = run(&kept_s, &["status", "--porcelain"]).await;
                     assert_eq!(status, "?? draft.txt\n");
                     refuses_with(&repo, &wt, &keeps_history(&kept), case).await;
                 } else {
                     run(&sub, &["worktree", "lock", &kept_s]).await;
+                    let recorded = dunce::canonicalize(&kept).unwrap();
                     std::fs::remove_dir_all(&sub).unwrap();
-                    let want = away(&kept, &store);
+                    let want = away(&recorded, &store);
                     refuses_with(&repo, &wt, &want, case).await;
                     plain_fails(&store_s, &["worktree", "unlock", &kept_s]).await;
-                    follow(&want, UNLOCK, &store_s, Some(&kept_s)).await;
+                    follow(&want, UNLOCK, &store_s).await;
                     goes(&repo, &wt, true).await;
                 }
+            }
+        }
+
+        /// Then its place resolves to another one than git has on record.
+        #[tokio::test]
+        async fn a_locked_one_that_is_gone_below_a_new_link_is_told_as_git_has_it() {
+            for force in [false, true] {
+                let (base, repo, wt) = refusal_fixture("nested-relinked").await;
+                hide(&repo, "/inner").await;
+                let inner = Path::new(&wt).join("inner");
+                nested_repo(&inner).await;
+                let inner_s = inner.to_string_lossy().into_owned();
+                let top = base.path().join("top");
+                let kept = top.join("deep/far");
+                worktree_at(&inner_s, &kept).await;
+                run(&inner_s, &["worktree", "lock", &kept.to_string_lossy()]).await;
+                let recorded = dunce::canonicalize(&kept).unwrap();
+
+                let moved = base.path().join("moved");
+                std::fs::rename(&top, &moved).unwrap();
+                #[cfg(windows)]
+                crate::test_junction::make_junction(&top, &moved);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&moved, &top).unwrap();
+                std::fs::remove_dir_all(moved.join("deep")).unwrap();
+                let resolved = crate::git::submodule::resolve_lenient(&recorded).unwrap();
+                assert!(
+                    resolved.ends_with("moved/deep/far"),
+                    "control: {resolved:?}"
+                );
+
+                let want = away(&recorded, &inner);
+                refuses_with(&repo, &wt, &want, "below a link").await;
+                follow(&want, UNLOCK, &inner_s).await;
+                goes(&repo, &wt, force).await;
             }
         }
 
@@ -6454,7 +6499,7 @@ detached
                 };
                 let want = cut_off(&far, &store);
                 refuses_with(&want).await;
-                follow(&want, REPAIR, &store_s, None).await;
+                follow(&want, REPAIR, &store_s).await;
                 assert_eq!(run(&far_s, &["rev-parse", "HEAD"]).await, head, "{case}");
                 refuses_with(&keeps_history(&far)).await;
                 run(&store_s, &["worktree", "remove", "--force", &far_s]).await;
@@ -6495,7 +6540,7 @@ detached
                 let want = cut_off(&far, &inner);
                 refuses_with(&repo, &wt, &want, case).await;
 
-                follow(&want, REPAIR, &inner_s, None).await;
+                follow(&want, REPAIR, &inner_s).await;
                 assert_eq!(run(&far_s, &["rev-parse", "HEAD"]).await, head, "{case}");
                 assert!(far.join("draft.txt").is_file(), "{case}");
                 refuses_with(&repo, &wt, &keeps_history(&far), case).await;
@@ -6581,7 +6626,7 @@ detached
                 let refused = remove_worktree(&state, &repo, &wt, None, force, None).await;
                 assert_eq!(text(refused.expect_err("refused")), want, "force {force}");
             }
-            follow(&want, REPAIR, &moved.to_string_lossy(), None).await;
+            follow(&want, REPAIR, &moved.to_string_lossy()).await;
             goes(&repo, &wt, false).await;
             assert_eq!(run(&far_s, &["rev-parse", "HEAD"]).await, head);
             let status = run(&far_s, &["status", "--porcelain"]).await;

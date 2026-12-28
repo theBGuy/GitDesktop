@@ -99,7 +99,7 @@ use crate::git::submodule::{
     recorded_dot_git, resolve_lenient, worktree_of_record, AtPlace, RecordState, MAX_GITFILE,
 };
 use crate::git::worktree::{normalize_wt_path, strip_verbatim};
-use crate::live::names::plain_unquoted;
+use crate::live::names::{in_command, plain_unquoted};
 use crate::state::lexically_normal;
 
 /// Another program can hold a file for a moment.
@@ -248,15 +248,24 @@ impl Going {
             return Ok(None);
         };
         let place = self.place_of(&kept.folder, own);
+        let as_recorded = kept.as_recorded();
         let (place, history) = match kept.state {
             RecordState::InUse => (place, History::Goes),
             RecordState::CutOff(repo) => (place, History::MayGo(repo)),
             // Only its record goes along, wherever its place is.
             RecordState::Away(repo) => (Some(Place::Elsewhere), History::Away(repo)),
         };
-        Ok(place.map(|place| Found {
-            history,
-            ..Found::new(place, &kept.folder)
+        Ok(place.map(|place| {
+            let found = Found::new(place, &kept.folder);
+            let at = match history {
+                History::Away(_) => as_recorded,
+                _ => found.at,
+            };
+            Found {
+                at,
+                history,
+                ..found
+            }
         }))
     }
 
@@ -405,9 +414,11 @@ impl Found {
             return AppError::InvalidArgument(format!(
                 "Can't remove the worktree while a locked one keeps its history in Git's data for \
                  it, and its files aren't at {at} now. If it was moved, run git worktree repair in \
-                 its folder. If it is gone, run git --work-tree=. worktree unlock in the repository \
-                 at {}. If its drive is away, connect it. Then try again.",
-                repository(repo)
+                 its folder. If it is gone, push the commits you need from the repository at {}, \
+                 then run git --work-tree=. worktree unlock \"{}\" there. If its drive is away, \
+                 connect it. Then try again.",
+                repository(repo),
+                in_command(&plain_path(&self.at))
             ));
         }
         // Moved out, it would still lose its history.
@@ -684,15 +695,18 @@ mod tests {
         ))
     }
 
-    /// Nothing needs to be at `at`.
+    /// `at`: as git's record has it.
     fn away(at: &Path, repo: &Path) -> Option<String> {
+        let at: PathBuf = at.components().collect();
         Some(format!(
             "Can't remove the worktree while a locked one keeps its history in Git's data for it, \
              and its files aren't at {} now. If it was moved, run git worktree repair in its \
-             folder. If it is gone, run git --work-tree=. worktree unlock in the repository at {}. \
-             If its drive is away, connect it. Then try again.",
-            resolve_lenient(at).unwrap().display(),
-            shown(repo)
+             folder. If it is gone, push the commits you need from the repository at {}, then run \
+             git --work-tree=. worktree unlock \"{}\" there. If its drive is away, connect it. Then \
+             try again.",
+            at.display(),
+            shown(repo),
+            at.display()
         ))
     }
 
@@ -1406,6 +1420,29 @@ mod tests {
         assert_eq!(f.told(false), None, "the folder that is removed");
         std::fs::remove_dir_all(&f.folder).unwrap();
         assert_eq!(f.told(false), away(&f.folder, &dep), "its folder is gone");
+    }
+
+    #[test]
+    fn a_place_with_a_dollar_is_told_with_its_own_name_and_not_in_the_command() {
+        let f = Fixture::new();
+        let far = f.base.path().join("far $HOME");
+        let dep = f.data.join("modules/dep");
+        let admin = dep.join("worktrees/far");
+        store(&dep);
+        pair(&far, &admin);
+        put(&admin.join("locked"), "");
+        std::fs::remove_dir_all(&far).unwrap();
+        let told = f.told(false).unwrap();
+        assert!(told.contains("far $HOME now. "), "{told}");
+        assert!(told.contains("far ?HOME\" there. "), "{told}");
+        let want = |at: &Path| away(at, &dep).map(|text| text.replace("$HOME\"", "?HOME\""));
+        assert_eq!(Some(told), want(&far));
+
+        // A relative one is joined onto the record, which is found resolved.
+        let up = "../".repeat(8);
+        put(&admin.join("gitdir"), &format!("{up}far $HOME/.git\n"));
+        let base = dunce::canonicalize(f.base.path()).unwrap();
+        assert_eq!(f.told(false), want(&base.join("far $HOME")));
     }
 
     /// One with files that go too is more urgent, and of those elsewhere the innermost.

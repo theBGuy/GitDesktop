@@ -560,7 +560,10 @@ async fn refuse_worktrees_in_data(folder: &Path, delete_embedded: bool) -> AppRe
         ))
     };
     let recorded = |kept: RecordedWorktree| {
-        let at = shown_place(&kept.folder);
+        let at = match kept.state {
+            RecordState::Away(_) => plain_path(&kept.as_recorded()),
+            _ => shown_place(&kept.folder),
+        };
         AppError::InvalidArgument(match kept.state {
             RecordState::InUse => format!(
                 "Can't remove the submodule while the worktree at {at} keeps its history in the \
@@ -577,10 +580,11 @@ async fn refuse_worktrees_in_data(folder: &Path, delete_embedded: bool) -> AppRe
             RecordState::Away(repo) => format!(
                 "Can't remove the submodule while a locked worktree keeps its history in the \
                  submodule's repository data, and its files aren't at {at} now. If it was moved, \
-                 run git worktree repair in its folder. If it is gone, run git --work-tree=. \
-                 worktree unlock in the repository at {}. If its drive is away, connect it. Then \
-                 try again.",
-                shown_place(&repo)
+                 run git worktree repair in its folder. If it is gone, push the commits you need \
+                 from the repository at {}, then run git --work-tree=. worktree unlock \"{}\" \
+                 there. If its drive is away, connect it. Then try again.",
+                shown_place(&repo),
+                crate::live::names::in_command(&at)
             ),
         })
     };
@@ -706,6 +710,15 @@ pub(crate) fn recorded_dot_git(entry: &Path) -> std::io::Result<Option<PathBuf>>
 pub(crate) struct RecordedWorktree {
     pub(crate) folder: PathBuf,
     pub(crate) state: RecordState,
+}
+
+impl RecordedWorktree {
+    /// Its place in the record's own spelling, never resolved, for one that is away: git finds a
+    /// worktree whose folder is gone by the text of its record alone (measured, git 2.47.3 and
+    /// 2.51.1).
+    pub(crate) fn as_recorded(&self) -> PathBuf {
+        crate::state::lexically_normal(&self.folder)
+    }
 }
 
 /// How a worktree and its record stand, with the repository to run git in where that is the way out.
@@ -9233,15 +9246,17 @@ mod tests {
         )
     }
 
+    /// `at`: as git's record has it.
     fn data_away_refusal(at: &Path, repo: &Path) -> String {
-        let shown = |at: &Path| resolve_lenient(at).unwrap().display().to_string();
         format!(
             "Can't remove the submodule while a locked worktree keeps its history in the \
              submodule's repository data, and its files aren't at {} now. If it was moved, run git \
-             worktree repair in its folder. If it is gone, run git --work-tree=. worktree unlock \
-             in the repository at {}. If its drive is away, connect it. Then try again.",
-            shown(at),
-            shown(repo)
+             worktree repair in its folder. If it is gone, push the commits you need from the \
+             repository at {}, then run git --work-tree=. worktree unlock \"{}\" there. If its \
+             drive is away, connect it. Then try again.",
+            at.display(),
+            dunce::canonicalize(repo).unwrap().display(),
+            at.display()
         )
     }
 
@@ -9324,6 +9339,7 @@ mod tests {
             assert_eq!(head.trim(), sha.trim(), "its history stays");
 
             git(&nested, &["worktree", "lock", &outside_s]).await;
+            let recorded = dunce::canonicalize(&outside).unwrap();
             std::fs::remove_dir_all(&outside).unwrap();
             let state = AppState::default();
             let removal = git_submodule_remove_core(
@@ -9336,10 +9352,15 @@ mod tests {
             );
             let why = removal.await.unwrap_err().to_string();
             let store = admin.join("modules/nested");
-            let want = data_away_refusal(&outside, &store);
+            let want = data_away_refusal(&recorded, &store);
             assert!(why.ends_with(&want), "locked: {why}");
             // The way out that it names.
-            let unlock = ["--work-tree=.", "worktree", "unlock", &outside_s];
+            let words = "--work-tree=. worktree unlock";
+            let (_, rest) = why
+                .split_once(&format!("run git {words} \""))
+                .expect("told");
+            let (path, _) = rest.split_once("\" there. ").expect("told");
+            let unlock: Vec<_> = words.split(' ').chain([path]).collect();
             git(&store.to_string_lossy(), &unlock).await;
             removed(&wt, false, "stale").await;
         }
