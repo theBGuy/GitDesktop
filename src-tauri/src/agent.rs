@@ -7082,8 +7082,8 @@ pub async fn agent_review(
         }
         _ => None,
     };
-    // Every later mention of where the run starts is this one, so none can name the repository
-    // while there is a folder outside it.
+    // Codex's arguments and the folder the process starts in both come from this one, so neither
+    // can name the repository while there is a folder outside it.
     let start = match &away {
         Some(away) => away.as_text()?,
         None => repo_path.as_str(),
@@ -7098,9 +7098,9 @@ pub async fn agent_review(
     // Per-review MCP config exposing EXACTLY one server — GitDesktop itself,
     // read-only against `repo_path`. Written under `<app_data>/mcp` keyed by
     // `review_id`, same lifecycle as sessions; removed after the run on every path.
-    // Codex is excluded: host `codex exec` cancels every MCP tool call that the server
-    // doesn't mark as read-only (stdin EOF → "declined", upstream), and its reviews
-    // self-explore anyway. Antigravity takes no MCP config from GitDesktop.
+    // Codex is excluded: host `codex exec` cancels every MCP tool call it would ask about
+    // (stdin EOF → "declined", upstream), and its reviews self-explore anyway. Antigravity
+    // takes no MCP config from GitDesktop.
     let self_mcp_wanted = mcp_self && !matches!(kind, AgentKind::Codex | AgentKind::Antigravity);
     let self_specs = if self_mcp_wanted {
         vec![crate::mcp::self_server_spec(&repo_path)?]
@@ -7559,9 +7559,9 @@ pub(crate) async fn agent_session(
     //  - Copilot: host `--additional-mcp-config @<path>`; container = the auto-loaded
     //    `~/.copilot/mcp-config.json` in the mounted home. No allowlist needed.
     //  - opencode: the `OPENCODE_CONFIG` env var (host spawn env / container `-e`).
-    //  - Codex: container ONLY (host Codex cancels every MCP tool call that the server
-    //    doesn't mark as read-only — stdin EOF → "declined", upstream), stdio servers
-    //    only, via `~/.codex/config.toml`.
+    //  - Codex: container ONLY (host Codex cancels every MCP tool call it would ask
+    //    about — stdin EOF → "declined", upstream), stdio servers only, via
+    //    `~/.codex/config.toml`.
     // Host configs are written here; container ones in the container branch below.
     let mut mcp_config_path: Option<String> = None;
     if !mcp_specs.is_empty() {

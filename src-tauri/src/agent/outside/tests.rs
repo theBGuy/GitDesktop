@@ -870,10 +870,16 @@ fn codex_runs_without_the_instructions_and_says_so() {
     let world = World::new();
     let repo = world.with_codex_settings();
     let away = world.codex(world.places()).expect("folder");
-    std::fs::remove_dir(away.path()).expect("folder");
+    // Only the file can't be written: Codex can still start in the folder.
+    let taken = away.path().join("AGENTS.md");
+    std::fs::create_dir(&taken).expect("folder");
     assert_eq!(away.add_instructions(&repo), None, "nothing to miss");
     std::fs::write(repo.join("AGENTS.md"), "one").expect("file");
     assert_eq!(away.add_instructions(&repo).as_deref(), Some(CODEX_UNTOLD));
+    assert!(
+        away.path().is_dir() && taken.is_dir(),
+        "the start folder stays"
+    );
 }
 
 // ------------------------------------------------------------ arguments and text
@@ -1177,6 +1183,16 @@ fn instructions_over_the_limit_are_cut_at_a_line() {
     assert!(told.starts_with(&a) && told.contains(&b) && told.ends_with("\ncccccccc\n"));
     let one_line = "a".repeat(OWN_BYTES);
     assert_eq!(before_the_cut(&[("AGENTS.md", one_line.as_bytes())]), "");
+    // Up to the limit itself nothing is cut. The line end after the text counts too.
+    let room = OWN_BYTES - OWN.len() - 1;
+    let full = (room - 1) / 9;
+    let exact = lines("a", full) + &"b".repeat(room - 9 * full);
+    let whole = told_with(&[("AGENTS.md", exact.as_bytes())]);
+    assert_eq!(whole.as_ref().map(String::len), Some(OWN_BYTES));
+    assert!(whole == own(&exact), "it isn't cut");
+    let over = exact + "b";
+    let told = before_the_cut(&[("AGENTS.md", over.as_bytes())]);
+    assert_eq!(told, lines("a", fits));
 }
 
 #[tokio::test]

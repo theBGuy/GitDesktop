@@ -92,8 +92,8 @@ export const REVIEW_HEAD_UNKNOWN =
 
 /** Ends the system prompt of a Codex review that runs in a worktree, where the
  *  missing `.codex` would otherwise read as a deletion by the change. */
-export const CODEX_FOLDER_LEFT_OUT =
-  "If this repository has a `.codex` folder, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff.";
+const CODEX_FOLDER_LEFT_OUT =
+  "If this repository has a `.codex` folder at its top, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff.";
 
 /** Whether a CLI run reads the repository: the user's repository-access setting, or
  *  an agent that always does. False for a provider with no agent kind. Decides review

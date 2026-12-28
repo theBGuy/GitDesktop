@@ -10,7 +10,6 @@ import { createAiClient, runAgenticStream } from "@/lib/ai/client";
 import { FORGE_DIFF_READ_LIMIT_BYTES } from "@/lib/ai/forge-diff-limit";
 import { filterDiffByAiIgnore } from "@/lib/ai/ignore";
 import {
-  CODEX_FOLDER_LEFT_OUT,
   REVIEW_HEAD_UNAVAILABLE,
   REVIEW_HEAD_UNKNOWN,
   runCliStream,
@@ -495,8 +494,10 @@ describe("a Codex review and the project's .codex folder", () => {
     async (provider) => {
       vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
       await streamWith({ ...antigravityOn, provider }, HEAD, true);
-      expect(gitReviewWorktree).toHaveBeenCalledTimes(1);
-      expect(vi.mocked(gitReviewWorktree).mock.calls[0]).toHaveLength(2);
+      // The whole call list, so a third argument fails too.
+      expect(vi.mocked(gitReviewWorktree).mock.calls).toStrictEqual([
+        ["/r", HEAD],
+      ]);
       expect(runArgs()?.systemPrompt).toBe("s");
     },
   );
@@ -504,7 +505,9 @@ describe("a Codex review and the project's .codex folder", () => {
   it("a Codex review in a worktree is told last that the folder was left out", async () => {
     vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
     await streamWith(codexOff, HEAD, true);
-    expect(runArgs()?.systemPrompt).toBe(`s\n\n${CODEX_FOLDER_LEFT_OUT}`);
+    expect(runArgs()?.systemPrompt).toBe(
+      "s\n\nIf this repository has a `.codex` folder at its top, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff.",
+    );
   });
 
   it("a Codex review in the user's checkout is told nothing about it", async () => {

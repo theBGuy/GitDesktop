@@ -1886,7 +1886,7 @@ where
             // One that keeps its `.codex` is left as it is: the next review's forcing checkout
             // puts it in order.
             if prepare_persistent_review_worktree(state, &repo_path, &persistent, &sha).await
-                && (!without_codex || take_out(persistent).await.is_ok())
+                && (!without_codex || take_out(path_str.clone().into()).await.is_ok())
             {
                 return Ok(Some(path_str));
             }
@@ -3599,6 +3599,8 @@ mod tests {
             if put == Put::Commit {
                 run(&repo, &["add", ".codex"]).await;
                 run(&repo, &["commit", "-qm", "settings"]).await;
+                let held = run(&repo, &["ls-tree", "-r", "--name-only", "HEAD"]).await;
+                assert!(held.contains(".codex/config.toml"), "control: {held}");
             }
             let sha = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
             let before = everything_in(&top);
@@ -3621,6 +3623,67 @@ mod tests {
             }
         }
         assert!(elsewhere.join("config.toml").is_file());
+    }
+
+    /// The same from a linked worktree of the user's. It lies inside the main checkout, so only
+    /// its own `.git` file keeps the main checkout's settings off its way.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_codex_review_from_a_linked_worktree_goes_by_that_worktrees_settings() {
+        let (base, repo) = seed_repo("codex-linked").await;
+        let top = std::path::Path::new(&repo).to_path_buf();
+        std::fs::write(top.join("file.txt"), "x\n").unwrap();
+        run(&repo, &["add", "-A"]).await;
+        run(&repo, &["commit", "-qm", "seed"]).await;
+        let linked = top.join("trees").join("linked");
+        let opened = linked.to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "-q", "--detach", &opened]).await;
+        std::fs::write(linked.join("own.txt"), "own\n").unwrap();
+        run(&opened, &["add", "-A"]).await;
+        run(&opened, &["commit", "-qm", "own"]).await;
+        let sha = run(&opened, &["rev-parse", "HEAD"])
+            .await
+            .trim()
+            .to_string();
+        let mains = run(&repo, &["rev-parse", "HEAD"]).await.trim().to_string();
+        assert_ne!(sha, mains, "control: a commit of its own");
+        // An edit of the user's that isn't committed.
+        std::fs::write(linked.join("own.txt"), "edited\n").unwrap();
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+
+        for (settings, leaves) in [(linked.join(".codex"), true), (top.join(".codex"), false)] {
+            let what = settings.display();
+            std::fs::create_dir(&settings).unwrap();
+            std::fs::write(settings.join("config.toml"), "x = 1\n").unwrap();
+            // The linked worktree is below `top`, so this is both checkouts.
+            let before = everything_in(&top);
+            let made = for_codex(&state, &opened, &sha).await.unwrap();
+            assert_eq!(made.is_some(), leaves, "{what}");
+            if let Some(made) = made {
+                let at = std::path::Path::new(&made);
+                assert_eq!(at, root.join(PERSISTENT_REVIEW_DIR), "one of ours");
+                assert_eq!(run(&made, &["rev-parse", "HEAD"]).await.trim(), sha);
+                assert!(!is_there(&at.join(".codex")));
+                assert_eq!(std::fs::read(at.join("own.txt")).unwrap(), b"own\n");
+                let_go(&state, &opened, &made).await;
+            }
+            assert_eq!(everything_in(&top), before, "{what}");
+            for (checkout, at) in [(&opened, &sha), (&repo, &mains)] {
+                let head = run(checkout, &["rev-parse", "HEAD"]).await;
+                assert_eq!(head.trim(), at, "{what}");
+            }
+            let listed = run(&repo, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV).await;
+            let mut lines = listed.lines();
+            assert!(
+                lines.any(|line| line.ends_with("/trees/linked")),
+                "{listed}"
+            );
+            std::fs::remove_dir_all(&settings).unwrap();
+        }
     }
 
     #[tokio::test]

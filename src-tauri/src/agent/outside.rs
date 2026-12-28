@@ -26,7 +26,7 @@ const IN_A_REPOSITORY: &str = "GitDesktop can't start Copilot for reading: every
 const UNTOLD: &str = "Copilot ran without this repository's own instructions, such as AGENTS.md, because GitDesktop couldn't write them to the folder Copilot starts in.";
 
 const CODEX_UNPREPARED: &str = "GitDesktop couldn't make an empty folder for Codex to start in, so it didn't start. Check that GitDesktop's data folder can be written to, then try again.";
-const CODEX_IN_A_REPOSITORY: &str = "This project has its own Codex settings, so Codex has to start outside it, and every folder it could start in is inside a Git repository.";
+const CODEX_IN_A_REPOSITORY: &str = "GitDesktop starts Codex outside this project because of the project's own Codex settings (the .codex folder), but found no folder outside every Git repository that it could use.";
 const CODEX_UNTOLD: &str = "Codex ran without this repository's own instructions, such as AGENTS.md, because GitDesktop couldn't write them to the folder Codex starts in.";
 const CODEX_FOUND: &str = "Codex didn't start, because GitDesktop found the project's own Codex settings (the .codex folder) where it was about to start, or couldn't check for them. Try again.";
 
@@ -433,8 +433,9 @@ impl Drop for Away {
 
 /// Whether Codex would load settings of the repository when it starts in `folder`, asked of the
 /// disk as it is now. It can walk the path as given or as links resolve it, so either counts, and
-/// so does what can't be looked at. A repository in the home folder counts Codex's own `~/.codex`
-/// too: that costs a run its place there, and nothing is missed.
+/// so does a `.codex`, `.git` or `HEAD` that can't be looked at. A path that can't be resolved is
+/// looked along as given alone. A repository in the home folder counts Codex's own `~/.codex` too:
+/// that costs a run its place there, and nothing is missed.
 pub(crate) fn codex_settings_in_the_way(folder: &Path) -> bool {
     let is_there = |at: &&Path| {
         let looked = at.join(".codex").symlink_metadata();
@@ -455,8 +456,8 @@ pub(crate) async fn codex_settings_off_thread(folder: &Path) -> bool {
     look.await.unwrap_or(true)
 }
 
-/// The folders Codex looks in for a project's files when it starts in `folder`: that one first,
-/// then each above it up to the project's root. Without a root it is `folder` alone.
+/// The folders Codex looks in for a project's settings when it starts in `folder`: that one
+/// first, then each above it up to the project's root. Without a root it is `folder` alone.
 fn codexs_way(folder: &Path) -> std::io::Result<Vec<&Path>> {
     let mut way = Vec::new();
     for at in folder.ancestors() {
@@ -724,8 +725,9 @@ fn own_instructions(repo: &Path) -> Option<String> {
     joined(&texts, OWN_BYTES)
 }
 
-/// The files Codex takes its instructions from in a repository, for a start in `repo`: at most
-/// one of each folder on its way, from the project's root down.
+/// The instructions Codex takes from a repository, for a start in `repo`: of each folder on its
+/// way, from the project's root down, `AGENTS.override.md`, else `AGENTS.md`. Other names a user
+/// has set in Codex aren't read, since GitDesktop doesn't parse Codex's settings.
 fn codexs_instructions(repo: &Path) -> Option<String> {
     let repo = repo.canonicalize().ok()?;
     let way = codexs_way(&repo).unwrap_or_else(|_| vec![&repo]);
@@ -748,6 +750,9 @@ fn joined(texts: &[String], limit: usize) -> Option<String> {
     }
     let mut own = String::from(OWN);
     let all = texts.join("\n\n") + "\n";
+    if own.len() + all.len() <= limit {
+        return Some(own + &all);
+    }
     for line in all.split_inclusive('\n') {
         if own.len() + line.len() + CUT.len() > limit {
             own.push_str(CUT);
