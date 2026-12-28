@@ -60,6 +60,13 @@ pub(crate) fn refuse_session_branch_name(name: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// The refusal of a switch that takes only a local branch, once `name` isn't one.
+pub(crate) fn no_longer_local(name: &str) -> AppError {
+    AppError::InvalidArgument(format!(
+        "\"{name}\" is no longer a local branch, so nothing was checked out. Try again to look for it on the remote."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

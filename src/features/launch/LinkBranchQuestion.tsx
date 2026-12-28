@@ -90,6 +90,10 @@ const CHECKING_OUT: Progress = { ...SWITCHING, state: "writing" };
 
 type Target = { name: string; remote: string | null };
 
+/** A local branch can be gone since it was listed, and git would make it from the one
+ *  remote that has the name, a fork's too, without `isSameRemote` being asked. */
+const NO_GUESS = { noGuess: true };
+
 /**
  * Asks before a link's branch is checked out, then switches to it as the branch menu
  * does, uncommitted changes included. Mounted once, in App.
@@ -120,9 +124,12 @@ function Asked({
   const queryClient = useQueryClient();
   const settings = useSettings();
   const { mutateAsync: savePatch } = useSaveSettingsPatch();
-  const { mutateAsync: checkOutLocal } = useCheckoutBranch(repoPath);
+  const { mutateAsync: checkOutLocal } = useCheckoutBranch(repoPath, NO_GUESS);
   const { mutateAsync: checkOutRemote } = useCheckoutRemoteBranch(repoPath);
-  const { mutateAsync: switchAutostash } = useSwitchAutostash(repoPath);
+  const { mutateAsync: switchAutostash } = useSwitchAutostash(
+    repoPath,
+    NO_GUESS,
+  );
   const openWorktree = useOpenWorktree();
   const isAsking = isOpen && stage === "asking";
   const isAskingAboutChanges = isOpen && stage === "changes";

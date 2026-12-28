@@ -205,15 +205,19 @@ export function useOpenRecordedRepo() {
       // does `stillValid`, which it asks as the switch applies.
       // `recordAs` is the row recents records when it isn't the one opened.
       // `tab: "pick"` (a tab pick or new-tab open) never re-points a tab.
+      // `beforeSwitch` is one more wait of the caller's: after the ones here, and right
+      // before `stillCurrent` is asked.
       {
         recordAs,
         tab,
+        beforeSwitch,
         ...base
       }: {
         onApplied?: () => void;
         stillValid?: (epochAtRequest: number) => boolean;
         recordAs?: RepoInfo;
         tab?: "pick";
+        beforeSwitch?: () => Promise<void>;
       } = {},
     ): Promise<boolean> => {
       const warmed = warmRepoShell(queryClient, info.root);
@@ -230,9 +234,10 @@ export function useOpenRecordedRepo() {
         () => undefined,
       );
       await warmed;
-      // Only a plan adds a turn: with none, the switch follows the warm-up at
-      // once, so a claim queued behind the warm-up can't overtake it.
+      // Only a plan or `beforeSwitch` adds a turn: with neither, the switch follows
+      // the warm-up at once, so a claim queued behind the warm-up can't overtake it.
       if (plan !== null) await plan.settled;
+      if (beforeSwitch !== undefined) await beforeSwitch();
       if (!stillCurrent()) return false;
       // The landing reads the plan live, so an entry or a departure read that
       // answers after this settle still counts.
@@ -340,6 +345,7 @@ export function useOpenRepoByPath() {
         recordAs?: RepoInfo;
         tab?: "pick";
         onApplied?: (opened: RepoInfo) => void;
+        beforeSwitch?: () => Promise<void>;
       },
     ) =>
       openRecorded(info, stillCurrent, {
@@ -435,6 +441,7 @@ export function useOpenRepoByPath() {
         preferMain?: boolean;
         tab?: "pick";
         onApplied?: (opened: RepoInfo) => void;
+        beforeSwitch?: () => Promise<void>;
       },
     ): Promise<boolean> => {
       // Pinned at the request: every later step compares against the repo that
@@ -477,12 +484,14 @@ export function useOpenRepoByPath() {
                 recordAs: info,
                 tab: opts?.tab,
                 onApplied: opts?.onApplied,
+                beforeSwitch: opts?.beforeSwitch,
               });
           }
         }
         return await recordOpenAndTrack(info, source, stillCurrent, {
           tab: opts?.tab,
           onApplied: opts?.onApplied,
+          beforeSwitch: opts?.beforeSwitch,
         });
       } catch (e) {
         if (isAppError(e) && e.kind === "notARepo") {

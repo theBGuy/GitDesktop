@@ -1690,6 +1690,43 @@ describe("a link against a notification click", () => {
     });
   });
 
+  it.each([
+    ["a newer link lands, and it alone asks about", LINK, GAMMA],
+    ["an empty take lets it go on, and it asks about", null, BETA],
+  ])(
+    "a terminal's open waits for a take in flight: %s unsaved Settings",
+    async (_n, newer, repo) => {
+      await mount();
+      const resumes: (() => void)[] = [];
+      let prompt: HTMLElement | undefined;
+      act(() => {
+        st().openSettings();
+        st().setSettingsLeaveGuard((resume) => {
+          resumes.push(resume);
+          prompt = openDialog(LEAVE_PROMPT_ATTR);
+        });
+      });
+      const warmed = hold(`warm ${BETA}`);
+      await typed(later(), { kind: "open", path: BETA });
+      const taken = hold("take_launch_request");
+      if (newer === null) emit("launch-request");
+      else await typed(later(), newer);
+      await warmed();
+      expect(resumes).toEqual([]);
+      await taken();
+      await waitFor(() => expect(resumes).toHaveLength(1));
+      act(() => {
+        prompt?.remove();
+        st().setSettingsLeaveGuard(null);
+        resumes[0]();
+      });
+      await lands(repo);
+      expect(resumes).toHaveLength(1);
+      expect(repos()).not.toContain(repo === BETA ? GAMMA : BETA);
+      expect(info).not.toHaveBeenCalled();
+    },
+  );
+
   it("a refused link shows its line and beats no click", async () => {
     await mount();
     const folderChecked = hold(`validate_repo ${BETA}`);

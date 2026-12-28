@@ -213,6 +213,7 @@ async function openFromTerminal(
   if (stillCurrent !== null)
     await openByPath(path, "terminal", stillCurrent, {
       onApplied: (opened) => announceApp(`Opened ${opened.name}.`),
+      beforeSwitch: outsideTakesAnswered,
     });
   forget(command);
   const refusal = refused();

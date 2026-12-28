@@ -1234,6 +1234,118 @@ describe("a repository not found here, while a newer request is still being take
   });
 });
 
+describe("a repository found here, while a newer request is still being taken", () => {
+  const GADGETS = link({
+    name: "gadgets",
+    url: "https://github.com/acme/gadgets",
+  });
+  let resumes: (() => void)[];
+  /** Settings is open with unsaved edits, and asks about them at each move away. */
+  async function editing() {
+    settings.recentRepos = [row(WIDGETS), row(SECOND, { repoName: "gadgets" })];
+    remotes[SECOND] = { origin: origin("acme/gadgets") };
+    await mount();
+    resumes = [];
+    act(() => {
+      st().openSettings();
+      st().setSettingsLeaveGuard((go) => {
+        resumes.push(go);
+        openDialog(LEAVE_PROMPT_ATTR);
+      });
+    });
+  }
+  /** Answers the one question that came, which lets that move go on. */
+  async function leave() {
+    expect(resumes).toHaveLength(1);
+    act(() => {
+      for (const el of document.querySelectorAll("body > [data-slot]"))
+        el.remove();
+      st().setSettingsLeaveGuard(null);
+      resumes[0]();
+    });
+    await flush();
+  }
+  const CASES: [string, LinkRequest, () => void, object][] = [
+    [
+      "a pull request",
+      link({ pr: 12 }),
+      () => undefined,
+      { repoPath: WIDGETS, selectedPr: { kind: "remote", id: "12" } },
+    ],
+    [
+      "the open repository",
+      link(),
+      () => show(WIDGETS),
+      { repoPath: WIDGETS, view: "repo" },
+    ],
+    [
+      "another repository",
+      link(),
+      () => undefined,
+      { repoPath: WIDGETS, view: "repo" },
+    ],
+  ];
+  /** The older link's lookup is held, and then the take of a newer one. */
+  async function looking(request: LinkRequest, start: () => void) {
+    start();
+    await editing();
+    const read = hold(`repo_origin_path ${WIDGETS}`);
+    await pressed(request);
+    expect(commands).toContain("repo_origin_path");
+    const taken = hold("take_launch_request");
+    return { read, taken };
+  }
+
+  it.each(CASES)(
+    "asks nothing about Settings, and the newer link does: %s",
+    async (_n, request, start) => {
+      const { read, taken } = await looking(request, start);
+      await pressed(GADGETS);
+      await read();
+      expect(resumes).toEqual([]);
+      await taken();
+      await leave();
+      expect(st()).toMatchObject({ repoPath: SECOND, view: "repo" });
+      expect(shown()).toEqual([]);
+    },
+  );
+
+  it.each(CASES)(
+    "asks once that take brought nothing: %s",
+    async (_n, request, start, landed) => {
+      const { read, taken } = await looking(request, start);
+      act(() => h.emit?.());
+      await read();
+      expect(resumes).toEqual([]);
+      await taken();
+      await leave();
+      expect(st()).toMatchObject(landed);
+      expect(shown()).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["lands instead", GADGETS, SECOND],
+    ["brought nothing", null, WIDGETS],
+  ])(
+    "waits for one that comes in only during the warm-up, which %s",
+    async (_n, newer, repo) => {
+      await editing();
+      const warmed = hold(`warm ${WIDGETS}`);
+      await pressed();
+      const taken = hold("take_launch_request");
+      if (newer === null) act(() => h.emit?.());
+      else await pressed(newer);
+      await warmed();
+      expect(resumes).toEqual([]);
+      await taken();
+      await leave();
+      expect(st()).toMatchObject({ repoPath: repo, view: "repo" });
+      expect(shown()).toEqual([]);
+    },
+  );
+});
+
 describe("the lookup's time", () => {
   /** Lands a link directly, on a clock the case moves. */
   function start(request: LinkRequest, stillCurrent = () => true) {

@@ -1716,18 +1716,20 @@ one grep away on the named symbol. Grows via Conventions-sync.
   opened, a button that acts (Switch, Clone, the changes dialog's) takes no
   press in the first 700 ms (`early-press.ts`), and a link that brings another
   repository or pull request on screen moves focus out of a text field
-  (`link-focus.ts`), so typing never goes on in the other one. A dialog that a
-  link opens by itself waits for `outsideTakesAnswered` first and then asks
-  everything again, or it would refuse a newer request still being taken.
-  `LinkBranchQuestion` copies BranchSwitcher's switch, so a change to its
-  refusals, its hint or its stash strings goes in both; before each fetch or
-  checkout from a remote it also asks git whether that remote is still the one
-  the question came with (`remoteStillNames`). The setting claims the
-  link type only on the user's press, never at a start, and turning it off
-  removes only what is ours (`github_links.rs`). The Windows uninstallers run
-  the app with `--give-back-links` for the same (`src-tauri/windows/`), but
-  never during an update, which would leave the setting on with nothing
-  registered.
+  (`link-focus.ts`), so typing never goes on in the other one. Before a link
+  by itself opens a dialog or moves the app, and before a terminal's open
+  switches, it waits for `outsideTakesAnswered` and then asks its checks again:
+  that dialog, or Settings' question about unsaved edits, would refuse a newer
+  request still being taken. `LinkBranchQuestion` copies BranchSwitcher's
+  switch, so a change to its refusals, its hint or its stash strings goes in
+  both. On top of that, before each fetch or checkout from a remote it asks git
+  whether that remote is still the one the question came with
+  (`remoteStillNames`), and it switches to a local branch with `noGuess`, or git
+  could make a missing one from another remote. The setting claims the link type
+  only on the user's press, never at a start, and turning it off removes only
+  what is ours (`github_links.rs`). The Windows uninstallers run the app with
+  `--give-back-links` for the same (`src-tauri/windows/`), but never during an
+  update, which would leave the setting on with nothing registered.
 - **Repository tabs** — the kept list lives in `src/lib/repo-tabs/store.ts`
   (`repo-tabs.json`): one ordered list keyed by repository identity, each
   entry naming the main checkout or, where none is known (a bare repository, or

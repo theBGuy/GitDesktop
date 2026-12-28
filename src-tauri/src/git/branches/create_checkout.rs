@@ -1,28 +1,42 @@
 use super::*;
 
+/// Switch to `name`. Where there is no such local branch, git makes one from a remote's
+/// branch of that name, unless `no_guess` is set: then only a local branch counts.
 #[tauri::command]
 pub async fn git_checkout_branch(
     state: State<'_, AppState>,
     repo_path: String,
     name: String,
+    no_guess: Option<bool>,
 ) -> AppResult<()> {
-    git_checkout_branch_core(&state, repo_path, name).await
+    checkout_branch(&state, repo_path, name, no_guess.unwrap_or(false)).await
 }
 
+/// [`git_checkout_branch`] as it is without `no_guess`.
 pub(crate) async fn git_checkout_branch_core(
     state: &AppState,
     repo_path: String,
     name: String,
 ) -> AppResult<()> {
+    checkout_branch(state, repo_path, name, false).await
+}
+
+async fn checkout_branch(
+    state: &AppState,
+    repo_path: String,
+    name: String,
+    no_guess: bool,
+) -> AppResult<()> {
     validate_ref_name(&name)?;
-    let session_name = is_session_branch_name(&name);
-    // Refuse only guess-creation so existing session-named branches stay reachable.
-    if session_name && !branch_exists_exact(&repo_path, &name).await? {
+    // Session names refuse only guess-creation, so existing branches stay reachable.
+    let no_guess = no_guess || is_session_branch_name(&name);
+    if no_guess && !branch_exists_exact(&repo_path, &name).await? {
         refuse_session_branch_name(&name)?;
+        return Err(no_longer_local(&name));
     }
     crate::git::update_marker::refuse_if_branch_updating(state, &repo_path, &name).await?;
     let mut args = vec!["switch"];
-    if session_name {
+    if no_guess {
         // The existence check runs outside the lock; a concurrent delete must
         // not re-open guess-creation at the switch.
         args.push("--no-guess");
@@ -1614,6 +1628,114 @@ mod tests {
             .await
             .is_empty());
         assert_eq!(run(&repo, &["symbolic-ref", "HEAD"]).await, head);
+    }
+
+    /// A repository whose remote `fork` has `feat/a`, and `feat/a` itself when `local`.
+    async fn fork_has_the_branch(tag: &str, local: bool) -> (tempfile::TempDir, String) {
+        let (g, base) = temp_base(tag);
+        let repo = base.to_string_lossy().into_owned();
+        init_repo(&repo, "r.txt").await;
+        for remote in ["origin", "fork"] {
+            run(&repo, &["remote", "add", remote, &repo]).await;
+        }
+        run(&repo, &["update-ref", "refs/remotes/fork/feat/a", "HEAD"]).await;
+        if local {
+            run(&repo, &["branch", "--no-track", "feat/a"]).await;
+        }
+        (g, repo)
+    }
+
+    /// HEAD, every ref and the config: all that a guess changes.
+    async fn head_refs_and_config(repo: &str) -> [String; 3] {
+        let config = std::path::Path::new(repo).join(".git/config");
+        [
+            run(repo, &["symbolic-ref", "HEAD"]).await,
+            run(repo, &["for-each-ref"]).await,
+            std::fs::read_to_string(config).unwrap(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn checkout_guesses_from_a_remote_unless_told_not_to() {
+        let state = AppState::default();
+        let (_g, repo) = fork_has_the_branch("checkout-no-guess", false).await;
+        let before = head_refs_and_config(&repo).await;
+        let refused = super::checkout_branch(&state, repo.clone(), "feat/a".into(), true).await;
+        assert!(
+            matches!(&refused, Err(AppError::InvalidArgument(message)) if message ==
+                "\"feat/a\" is no longer a local branch, so nothing was checked out. Try again to look for it on the remote."),
+            "{refused:?}"
+        );
+        assert_eq!(head_refs_and_config(&repo).await, before);
+
+        super::git_checkout_branch_core(&state, repo.clone(), "feat/a".into())
+            .await
+            .expect("today's guess");
+        assert_eq!(
+            run(&repo, &["symbolic-ref", "HEAD"]).await.trim(),
+            "refs/heads/feat/a"
+        );
+        assert_eq!(
+            run(&repo, &["config", "branch.feat/a.remote"]).await.trim(),
+            "fork"
+        );
+    }
+
+    /// The branch goes once we have looked: from then on only git can refuse the guess.
+    #[tokio::test]
+    async fn checkout_without_guessing_holds_when_the_branch_goes_before_the_switch() {
+        let (_g, repo) = fork_has_the_branch("checkout-no-guess-late", true).await;
+        let loose = std::path::Path::new(&repo).join(".git/refs/heads/feat/a");
+        let hook = Arc::new(move |args: &[&str]| {
+            if args.first() == Some(&"switch") {
+                std::fs::remove_file(&loose).unwrap();
+            }
+        });
+        let head = run(&repo, &["symbolic-ref", "HEAD"]).await;
+        let state = AppState::default();
+        let switch = super::checkout_branch(&state, repo.clone(), "feat/a".into(), true);
+        let refused = GIT_SPAWN_LOG.scope(hook, switch).await;
+        assert!(
+            matches!(&refused, Err(AppError::Git { stderr, .. })
+                if stderr.contains("invalid reference: feat/a")),
+            "{refused:?}"
+        );
+        assert_eq!(run(&repo, &["symbolic-ref", "HEAD"]).await, head);
+        assert_eq!(run(&repo, &["for-each-ref", "refs/heads/feat"]).await, "");
+    }
+
+    #[tokio::test]
+    async fn checkout_without_guessing_switches_to_a_local_branch_with_its_changes() {
+        for dirty in [false, true] {
+            let (_g, repo) = fork_has_the_branch("checkout-no-guess-local", true).await;
+            let file = std::path::Path::new(&repo).join("r.txt");
+            if dirty {
+                std::fs::write(&file, "mine\n").unwrap();
+            }
+            let text = std::fs::read(&file).unwrap();
+            super::checkout_branch(&AppState::default(), repo.clone(), "feat/a".into(), true)
+                .await
+                .unwrap();
+            assert_eq!(
+                run(&repo, &["symbolic-ref", "HEAD"]).await.trim(),
+                "refs/heads/feat/a"
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), text);
+        }
+    }
+
+    /// The reserved name is the better reason, so it comes first.
+    #[tokio::test]
+    async fn checkout_without_guessing_keeps_the_session_name_refusal() {
+        let (_g, repo) = fork_has_the_branch("checkout-no-guess-session", false).await;
+        let state = AppState::default();
+        let refused = super::checkout_branch(&state, repo, "gd/session/x".into(), true).await;
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            super::refuse_session_branch_name("gd/session/x")
+                .unwrap_err()
+                .to_string()
+        );
     }
 
     #[tokio::test]

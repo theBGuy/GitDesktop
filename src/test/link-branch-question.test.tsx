@@ -843,7 +843,10 @@ describe("Switch", () => {
     await press("Switch");
     await isOver();
     expect(wrote()).toEqual([
-      ["git_checkout_branch", { repoPath: WIDGETS, name: "feat/a" }],
+      [
+        "git_checkout_branch",
+        { repoPath: WIDGETS, name: "feat/a", noGuess: true },
+      ],
     ]);
     expect(spoken()).toEqual(["Opened widgets.", "Switched to feat/a."]);
     expect(said(info)).toEqual([]);
@@ -1105,6 +1108,66 @@ describe("Switch", () => {
         "A worktree is being promoted to your main workspace. Try again once it finishes.",
       ]);
       expect(button("Switch")).toBeEnabled();
+    },
+  );
+});
+
+describe("a local branch that is gone by the time of the switch", () => {
+  const GONE =
+    '"feat/a" is no longer a local branch, so nothing was checked out. Try again to look for it on the remote.';
+  const refused = {
+    kind: "invalidArgument",
+    message: `invalid argument: ${GONE}`,
+  };
+
+  it("stays in the question, whose next press looks on the remote", async () => {
+    onRemote = ["origin/feat/a"];
+    await asked();
+    failures.set("git_checkout_branch", refused);
+    await press("Switch");
+    expect(statusLine()).toHaveTextContent(GONE);
+    expectOpen(question);
+    expect(said(error)).toEqual([]);
+    local = ["main"];
+    calls = [];
+    await press("Switch");
+    await gone(question);
+    expect(
+      calls
+        .filter(([cmd, args]) => WRITES.includes(cmd) || "fresh" in args)
+        .map(([cmd]) => cmd),
+    ).toEqual([
+      "repo_origin_path",
+      "git_fetch_remote",
+      "repo_origin_path",
+      "git_checkout_remote_branch",
+    ]);
+    expect(ran("git_checkout_remote_branch")[0][1]).toEqual({
+      repoPath: WIDGETS,
+      remote: "origin",
+      name: "feat/a",
+    });
+  });
+
+  it.each([
+    ["Bring changes", "git_checkout_branch", {}],
+    [
+      "Stash and switch",
+      "git_switch_autostash",
+      { remote: null, reapply: false },
+    ],
+  ])(
+    "ends the question from the changes dialog: %s",
+    async (name, cmd, more) => {
+      await askedAboutChanges();
+      failures.set(cmd, refused);
+      await press(name);
+      await gone(changes);
+      expect(wrote()).toEqual([
+        [cmd, { repoPath: WIDGETS, name: "feat/a", noGuess: true, ...more }],
+      ]);
+      expect(said(error)).toEqual([GONE]);
+      expect(useLinkQuestion.getState().question).toBeNull();
     },
   );
 });
@@ -1522,7 +1585,13 @@ describe("uncommitted changes", () => {
     expect(ran("git_switch_autostash")).toEqual([
       [
         "git_switch_autostash",
-        { repoPath: WIDGETS, name: "feat/a", remote: null, reapply: true },
+        {
+          repoPath: WIDGETS,
+          name: "feat/a",
+          remote: null,
+          reapply: true,
+          noGuess: true,
+        },
       ],
     ]);
     expect(said(success)).toEqual([

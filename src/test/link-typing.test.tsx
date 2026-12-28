@@ -4,13 +4,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { leaveTextField } from "@/features/launch/link-focus";
 import { RepositoryView } from "@/features/repository/RepositoryView";
 import { CloneRepoDialog } from "@/features/welcome/CloneRepoDialog";
 import type { LinkRequest } from "@/lib/git/api";
 import { useUiStore } from "@/lib/stores/ui";
-import { installTransport } from "@/lib/transport";
+import { getTransport, installTransport } from "@/lib/transport";
 
 /** A module whose every export is an inert component or hook. */
 const { late, stub } = vi.hoisted(() => ({
@@ -181,6 +181,11 @@ it.each([
     let report = () => undefined as void;
     late.report = new Promise<void>((r) => {
       report = r;
+    });
+    const before = getTransport();
+    onTestFinished(() => {
+      installTransport(before);
+      vi.restoreAllMocks();
     });
     installTransport({
       invoke: ((cmd: string) => {

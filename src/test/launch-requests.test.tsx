@@ -169,7 +169,10 @@ describe("taking a request", () => {
         "C:\\my repos\\café\\",
         "terminal",
         expect.any(Function),
-        { onApplied: expect.any(Function) },
+        {
+          onApplied: expect.any(Function),
+          beforeSwitch: expect.any(Function),
+        },
       ],
     ]);
     expect(toasts()).toEqual([]);

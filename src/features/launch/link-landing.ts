@@ -243,15 +243,21 @@ export async function landLink(
         );
   // Before the proof is read: a clone can be proven for a link that has ended since.
   if (isOver() || landing.kind === "superseded") return;
-  if (landing.kind === "browser") {
+  if (
+    landing.kind === "browser" &&
+    pr !== null &&
+    proof.match?.side === "upstream"
+  ) {
     // The Clone dialog would offer a repository the user already reaches.
-    if (pr !== null && proof.match?.side === "upstream") {
-      if (isNewest()) showLinkUpstreamUnread(repository.repoFullName, pr);
-      return;
-    }
-    // A newer request can still be on its way in, and the dialog would refuse it.
-    await outsideTakesAnswered();
-    if (!isOver()) onClone({ source: link.url, parentDir: null, link });
+    if (isNewest()) showLinkUpstreamUnread(repository.repoFullName, pr);
+    return;
+  }
+  // A newer request can still be on its way in, and a dialog would refuse it: the Clone
+  // dialog, or Settings' question about unsaved edits, which any landing can bring up.
+  await outsideTakesAnswered();
+  if (isOver()) return;
+  if (landing.kind === "browser") {
+    onClone({ source: link.url, parentDir: null, link });
     return;
   }
 
@@ -313,6 +319,8 @@ export async function landLink(
   await openRecorded({ root: repoPath, name: repoName }, stillCurrent, {
     onApplied,
     stillValid,
+    // Once more: one can come in while the open warms up.
+    beforeSwitch: outsideTakesAnswered,
   });
   sayRefusal();
 }
