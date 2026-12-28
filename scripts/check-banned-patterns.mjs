@@ -6662,8 +6662,8 @@ export const CHECKS = [
     // Tests read the stored record to assert what a write left on it.
     appliesTo: (file) => !file.startsWith("src/test/"),
     scan: perFile(RAW_LOCAL_APPROVAL_RE),
-    // The rule itself: `approvalIsSet` is the one reader of the stored mark.
-    // Losing that read turns this entry stale.
+    // The rule itself: `approvalIsSet` reads the stored mark, and `clearApproval`
+    // tidies whatever stands there. Losing both reads turns this entry stale.
     allowlist: ["src/lib/pulls/approval.ts"],
     expectScanned: {
       atLeast: 500,

@@ -14,6 +14,8 @@ import {
 } from "@/lib/pulls/approval";
 import {
   type LocalPr,
+  localPrActHold,
+  localPrActRefusal,
   openPendingUpdate,
   type PendingMerge,
   type PendingUpdate,
@@ -24,6 +26,7 @@ import {
 import { errorMessage } from "@/lib/tauri/invoke";
 import * as api from "../api";
 import { normPath } from "../path";
+import { commitRev } from "../ref-name";
 import type { RemoteLens } from "../types";
 import { repoKeys } from "./core";
 import { useMutationCacheSnapshot, useRepoMutation } from "./internal";
@@ -67,39 +70,42 @@ function setPendingMerge(cur: LocalPr, merge: PendingMerge): LocalPr {
     : cur;
 }
 
-/** Why a merge never starts: what the stored record says at the press. */
-export type LocalMergeStartRefusal = "gone" | "not-open" | "not-approved";
+const MERGE_NOT_APPROVED =
+  "This pull request's approval changed meanwhile, so nothing was merged. Check it, then merge.";
 
-export const LOCAL_MERGE_REFUSED: Record<LocalMergeStartRefusal, string> = {
-  gone: "This pull request no longer exists, so nothing was merged.",
-  "not-open": "This pull request is no longer open, so nothing was merged.",
-  "not-approved":
-    "This pull request's approval changed meanwhile, so nothing was merged. Check it, then merge.",
-};
-
-/** Whether the record on disk still takes a merge of `approvedCommit`: the page's copy
- *  can miss a close or a withdrawn approval from another window or the MCP server. */
+/** Why the record on disk no longer takes this merge, in words, or null. A conflict
+ *  resolution another window holds refuses it before git runs: a clean merge would mark the
+ *  record merged, and the cleanup after that discards the resolution. */
 async function localMergeRefusal(
   repo: string,
-  id: string,
-  approvedCommit: string,
-): Promise<LocalMergeStartRefusal | null> {
-  const record = await readLocalPrFromDisk(repo, id);
-  if (record === undefined) return "gone";
-  if (record.status !== "open") return "not-open";
-  const { kind } = approvalState(record, {
-    kind: "at",
-    commit: approvedCommit,
-  });
-  return kind === "current" ? null : "not-approved";
+  merge: LocalPrMergeVars,
+): Promise<string | null> {
+  const record = await readLocalPrFromDisk(repo, merge.id);
+  const hold = localPrActHold(record, merge);
+  if (hold !== null) return localPrActRefusal(hold, "merge");
+  const approved =
+    record !== undefined &&
+    approvalState(record, { kind: "at", commit: merge.approvedCommit }).kind ===
+      "current";
+  return approved ? null : MERGE_NOT_APPROVED;
 }
 
 const HEAD_TIP_KEY = "head-tip";
+const TIP_AHEAD_KEY = "tip-ahead";
 
-/** The head's tip read, under the pair's comparison key: whatever refreshes the commits
- *  list refreshes the tip in the same call. */
+/** The head's tip read, under the pair's comparison key: an invalidation of that key takes
+ *  the tip with it, while an exact-key refetch has to name both. */
 export const localPrHeadTipKey = (repo: string, base: string, head: string) =>
   [...repoKeys.compare(repo, base, head), HEAD_TIP_KEY] as const;
+
+/** {@link useLocalPrTipAhead}'s read, under the comparison key like the tip's. It carries
+ *  the tip, so an answer for one tip is never read as another's. */
+const localPrTipAheadKey = (
+  repo: string,
+  base: string,
+  head: string,
+  tip: string,
+) => [...repoKeys.compare(repo, base, head), TIP_AHEAD_KEY, tip] as const;
 
 const TIP_READ_FAILED: ReturnType<typeof headTipOf> = { kind: "failed" };
 
@@ -122,16 +128,53 @@ export function useLocalPrHeadTip(
   });
 }
 
+/** How many commits `tip`, a full id, holds that the branch `base` lacks: what an empty
+ *  commits list can't say about a tip read apart from it. A base that names no commit fails
+ *  the read. Null reads nothing. An answer, or a read still running, is dropped with its last
+ *  reader, since the base can move before the branch is back on that tip. */
+export function useLocalPrTipAhead(
+  repo: string,
+  base: string | null,
+  head: string | null,
+  tip: string | null,
+) {
+  return useQuery({
+    queryKey: localPrTipAheadKey(repo, base ?? "", head ?? "", tip ?? ""),
+    // Between two commits, never by a name: git reads even `refs/heads/x` as another branch
+    // when `x` is missing and a branch has that whole name. The tip command reads the exact
+    // branch, as the merge does.
+    queryFn: async ({ signal }) => {
+      const baseTip = headTipOf(await api.gitLocalPrHeadTip(repo, base ?? ""));
+      if (baseTip.kind !== "at")
+        throw new Error(`Couldn't read ${base}'s latest commit.`);
+      signal.throwIfAborted();
+      const count = await api.gitBranchAheadCount(
+        repo,
+        commitRev(baseTip.commit),
+        commitRev(tip ?? ""),
+      );
+      // Reading the signal is what makes react-query cancel this run with its last reader;
+      // otherwise a later visit to the tip joins it and takes its old answer.
+      signal.throwIfAborted();
+      return count;
+    },
+    enabled: base !== null && head !== null && base !== head && tip !== null,
+    networkMode: "always",
+    gcTime: 0,
+  });
+}
+
 const LOCAL_PR_REREAD_MS = 5000;
 
-/** Re-reads the commits list and the head's tip while `waiting`, since nothing else
- *  re-reads one that failed or fell a commit behind the other. An effect, not a
- *  `refetchInterval`: the condition needs both answers. Like the status poll, it
- *  rests while the window is hidden. */
+/** Re-reads the commits list, the head's tip and an empty list's check of `tip` while
+ *  `waiting`: only a window focus, coming back to the tab or a repository write would
+ *  otherwise. An effect, not a `refetchInterval`: the condition needs every answer. It rests
+ *  while the window is hidden. */
 export function useRereadLocalPrPair(
   repo: string,
   base: string | null,
   head: string | null,
+  tip: string | null,
   waiting: boolean,
 ) {
   const queryClient = useQueryClient();
@@ -142,6 +185,7 @@ export function useRereadLocalPrPair(
       for (const queryKey of [
         repoKeys.compare(repo, base, head),
         localPrHeadTipKey(repo, base, head),
+        localPrTipAheadKey(repo, base, head, tip ?? ""),
       ])
         void queryClient.refetchQueries(
           { queryKey, exact: true },
@@ -149,7 +193,7 @@ export function useRereadLocalPrPair(
         );
     }, LOCAL_PR_REREAD_MS);
     return () => clearInterval(timer);
-  }, [queryClient, repo, base, head, waiting]);
+  }, [queryClient, repo, base, head, tip, waiting]);
 }
 
 export type LocalPrMergeVars = {
@@ -215,14 +259,18 @@ export function useMergeLocalPr(repo: string, recordKey?: readonly unknown[]) {
             .invalidateQueries({ queryKey: recordKey })
             .catch(() => undefined);
       };
-      // The record, the commits list and the head's tip, whose key is spelled inline
-      // because the networkMode guard classifies no key helper here. A read already
-      // running may have begun before the branch moved, so it is cancelled, not joined.
+      // The keys are spelled inline: the networkMode guard classifies no key helper here. A
+      // running re-read may have begun before the branch moved, so it is cancelled; react-query
+      // cancels only a re-read of something already loaded, and joins a first read.
       const rereadShown = async () => {
         const pair = repoKeys.compare(repo, args.base, args.head);
         await Promise.all([
           reread(),
-          ...[pair, [...pair, HEAD_TIP_KEY]].map((queryKey) =>
+          ...[
+            pair,
+            [...pair, HEAD_TIP_KEY],
+            [...pair, TIP_AHEAD_KEY, args.approvedCommit],
+          ].map((queryKey) =>
             queryClient.refetchQueries(
               { queryKey, exact: true, type: "all" },
               { cancelRefetch: true },
@@ -230,14 +278,10 @@ export function useMergeLocalPr(repo: string, recordKey?: readonly unknown[]) {
           ),
         ]);
       };
-      const refusal = await localMergeRefusal(
-        repo,
-        args.id,
-        args.approvedCommit,
-      );
+      const refusal = await localMergeRefusal(repo, args);
       if (refusal !== null) {
         await rereadShown();
-        throw new Error(LOCAL_MERGE_REFUSED[refusal]);
+        throw new Error(refusal);
       }
       let outcome: api.LocalPrMergeOutcome;
       try {
@@ -807,16 +851,19 @@ async function setApprovalClearedAfterUpdate(
 // mutation stays pending, and every hold that reads it stays up, until the list on
 // screen shows the write. Callers add no invalidation of their own. Inside a
 // mutationFn the only bare callees are `api.*`, `updateLocalPr`, this module's `set*`
-// helpers (`setPendingUpdate`, `setApprovalClearedAfterUpdate`) and the start's local
-// closures (`rejournal`, `reread`): the networkMode guard classifies the first three
-// and passes closures a mutationFn declares.
+// helpers (`setPendingUpdate`, `setApprovalClearedAfterUpdate`), the approval helpers
+// `approvalIsSet` and `clearApproval`, the start's check of the stored record
+// (`readLocalPrFromDisk`, `localPrActHold`, `localPrActRefusal`), and its local closures
+// (`rejournal`, `reread`): the networkMode guard classifies all but the closures, which it
+// passes.
 
 /** Starts resolving a local PR's predicted conflicts: merges `base` INTO `head` in an
  *  isolated worktree. A clean merge moves `head` at once and clears the approval; a
  *  conflicted one is recorded as the PR's `pendingUpdate`, unless the fresh record is
  *  no longer open, already has one or has a paused merge, in which case the new
  *  worktree is discarded and the start rejects. The command waits out any
- *  resolve-worktree sweep in flight ({@link resolveSweeps}). */
+ *  resolve-worktree sweep in flight ({@link resolveSweeps}). The stored record is checked
+ *  right before it: one that no longer takes the update rejects the start. */
 export function useStartLocalPrUpdate(
   repo: string,
   recordKey: readonly unknown[],
@@ -841,6 +888,14 @@ export function useStartLocalPrUpdate(
       // A sweep mid-run holds a keep-list read before this start: it would remove
       // the new worktree or close its entry.
       await resolveSweeps.settled();
+      const record = await readLocalPrFromDisk(repo, id);
+      const hold = localPrActHold(record, { base, head });
+      if (hold !== null) {
+        await queryClient
+          .invalidateQueries({ queryKey: recordKey })
+          .catch(() => undefined);
+        throw new Error(localPrActRefusal(hold, "update"));
+      }
       const outcome = await api
         .gitUpdateLocalPrHead(repo, base, head)
         .catch(async (e: unknown) => {

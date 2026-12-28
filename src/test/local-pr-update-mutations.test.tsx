@@ -29,6 +29,7 @@ import {
   LOCAL_PR_WRITES_KEY,
   type LocalPrUpdateDiscardVars,
   type LocalPrUpdateFinishVars,
+  resolveSweeps,
   UPDATE_MERGE_PAUSED_MESSAGE,
   useDiscardLocalPrUpdate,
   useFinishLocalPrUpdate,
@@ -138,6 +139,18 @@ const update = (over: Partial<PendingUpdate> = {}): PendingUpdate => ({
   startedAt: "2026-11-02T00:00:00.000Z",
   ...over,
 });
+
+/** Another window's merge, paused on conflicts. */
+const PAUSED_MERGE: LocalPr["pendingMerge"] = {
+  base: "main",
+  head: "feat",
+  strategy: "merge",
+  message: "m",
+  worktreePath: "C:/data/worktrees/id/gd-resolve-ba9876543210",
+  worktreeId: "ba9876543210",
+  opId: "op-m",
+  startedAt: "2026-11-02T00:00:00.000Z",
+};
 
 const conflicts = (
   over: Partial<LocalPrUpdateOutcome> = {},
@@ -288,6 +301,94 @@ describe("openPendingUpdate", () => {
 });
 
 describe("useStartLocalPrUpdate", () => {
+  const START = { id: "pr-1", base: "main", head: "feat" };
+  const MOVED =
+    "This pull request's branches changed meanwhile, so nothing was updated. Check them, then try again.";
+
+  it.each<[string, LocalPr | null, string]>([
+    ["names another base", pr({ base: "stable" }), MOVED],
+    ["names another head", pr({ head: "feat-2" }), MOVED],
+    [
+      "is gone",
+      null,
+      "This pull request no longer exists, so nothing was updated.",
+    ],
+    [
+      "is closed",
+      pr({ status: "closed" }),
+      "This pull request is no longer open, so nothing was updated.",
+    ],
+    [
+      "has a paused merge",
+      pr({ pendingMerge: PAUSED_MERGE }),
+      "This pull request has a paused merge, so nothing was updated. Finish or abort it first.",
+    ],
+    [
+      "has an unfinished resolution",
+      pr({ pendingUpdate: update({ worktreeId: "ba9876543210" }) }),
+      "This pull request has an unfinished conflict resolution, so nothing was updated. Finish or discard it first.",
+    ],
+  ])(
+    "a record that %s runs no git command, and rejects once the list shows it",
+    async (_name, stored, refusal) => {
+      vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(updated);
+      const view = await mount(useStartLocalPrUpdate);
+      if (stored) records.set("pr-1", stored);
+      else records.clear();
+      const gate = deferred<void>();
+      listGate = gate.promise;
+      const settled = vi.fn();
+      act(() => {
+        view.result.current.hook.mutateAsync(START).catch(settled);
+      });
+      await waitFor(() => expect(listReads).toBe(2));
+      expect(settled).not.toHaveBeenCalled();
+      await act(async () => gate.resolve());
+      await waitFor(() => expect(settled).toHaveBeenCalledTimes(1));
+      expect(settled.mock.calls[0][0].message).toBe(refusal);
+      expect(view.result.current.list.data).toEqual(stored ? [stored] : []);
+      expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
+      expect(gitDiscardLocalPrUpdate).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+    },
+  );
+
+  it("reads the record after the sweep and before the command", async () => {
+    const order: string[] = [];
+    const sweep = deferred<void>();
+    vi.mocked(readLocalPrFromDisk).mockImplementation(async (_repo, id) => {
+      order.push("record");
+      return records.get(id);
+    });
+    vi.mocked(gitUpdateLocalPrHead).mockImplementation(async () => {
+      order.push("command");
+      return updated;
+    });
+    const view = await mount(useStartLocalPrUpdate);
+    resolveSweeps.track(REPO, sweep.promise);
+    let run!: Promise<unknown>;
+    act(() => {
+      run = view.result.current.hook.mutateAsync(START);
+    });
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(order).toEqual([]);
+    await act(async () => {
+      sweep.resolve();
+      await run;
+    });
+    expect(order).toEqual(["record", "command"]);
+  });
+
+  it("a failed record read rejects with its own error and runs nothing", async () => {
+    const unread = new Error("store unreadable");
+    vi.mocked(readLocalPrFromDisk).mockRejectedValue(unread);
+    const view = await mount(useStartLocalPrUpdate);
+    await act(() =>
+      expect(view.result.current.hook.mutateAsync(START)).rejects.toBe(unread),
+    );
+    expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
+  });
+
   it("records a conflicted start with the outcome's ids and nothing else", async () => {
     records.set("pr-1", pr({ approved: true, labels: ["keep"] }));
     vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(conflicts());
@@ -332,8 +433,11 @@ describe("useStartLocalPrUpdate", () => {
   ])(
     "discards its own worktree when the fresh record %s",
     async (_name, fresh, sentence) => {
-      records.set("pr-1", fresh);
-      vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(conflicts());
+      // Another window writes it while the command runs.
+      vi.mocked(gitUpdateLocalPrHead).mockImplementation(async () => {
+        records.set("pr-1", fresh);
+        return conflicts();
+      });
       const view = await mount(useStartLocalPrUpdate);
       await act(async () => {
         await expect(
@@ -485,8 +589,10 @@ describe("useStartLocalPrUpdate", () => {
     "says the refused update was $outcome, not discarded, when the fresh record $name",
     async ({ fresh, discarded, outcome, ...said }) => {
       const record = fresh();
-      records.set("pr-1", record);
-      vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(conflicts());
+      vi.mocked(gitUpdateLocalPrHead).mockImplementation(async () => {
+        records.set("pr-1", record);
+        return conflicts();
+      });
       if (outcome === "kept")
         vi.mocked(gitDiscardLocalPrUpdate).mockRejectedValue(
           new Error("worktree busy"),
@@ -625,6 +731,49 @@ describe("useMergeLocalPr", () => {
       pr({ approved: true, approvedCommit: APPROVED_COMMIT }),
     );
   });
+
+  it.each<[string, Partial<LocalPr>, string]>([
+    [
+      "unfinished resolution",
+      { pendingUpdate: update() },
+      "This pull request has an unfinished conflict resolution, so nothing was merged. Finish or discard it first.",
+    ],
+    [
+      "paused merge",
+      { pendingMerge: PAUSED_MERGE },
+      "This pull request has a paused merge, so nothing was merged. Finish or abort it first.",
+    ],
+  ])(
+    "another window's %s on disk keeps the merge from git, and the record as it was",
+    async (_name, over, refusal) => {
+      const held = pr({
+        approved: true,
+        approvedCommit: APPROVED_COMMIT,
+        ...over,
+      });
+      const view = await mount(useMergeLocalPr);
+      records.set("pr-1", held);
+      await act(() =>
+        expect(
+          view.result.current.hook.mutateAsync({
+            id: "pr-1",
+            base: "main",
+            head: "feat",
+            message: "m",
+            strategy: "merge",
+            approvedCommit: APPROVED_COMMIT,
+          }),
+        ).rejects.toThrow(refusal),
+      );
+      expect(gitMergeLocalPr).not.toHaveBeenCalled();
+      expect(gitAbortLocalPrMerge).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+      expect(records.get("pr-1")).toBe(held);
+      await waitFor(() =>
+        expect(view.result.current.list.data).toEqual([held]),
+      );
+    },
+  );
 
   it("marks the record merged when the head was already in the base", async () => {
     const outcome: LocalPrMergeOutcome = {

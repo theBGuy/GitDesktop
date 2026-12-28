@@ -52,7 +52,10 @@ struct SetLocalPrStatusArgs {
     status: String,
 }
 
+// A misspelled `commit` has to be an error: dropped, it would approve whatever commit the
+// branch is on.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ApproveLocalPrArgs {
     /// The local PR's id.
     id: String,
@@ -174,8 +177,9 @@ impl GitDesktopMcp {
     #[tool(
         description = "Set a local PR's status to \"open\" or \"closed\" (by id). \"merged\" is \
                        rejected — merging a local PR happens in GitDesktop (a git operation this \
-                       server never performs). Refuses a local PR that is already merged. Returns \
-                       the updated record as JSON.",
+                       server never performs). Refuses a local PR that is already merged, and \
+                       won't close an open one while it has a paused merge or an unfinished \
+                       conflict resolution in GitDesktop. Returns the updated record as JSON.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn set_local_pr_status(
@@ -391,10 +395,9 @@ fn filter_by_status(
 /// any app-data write.
 ///
 /// Local branches ONLY — a remote-tracking ref (`origin/main`) is deliberately
-/// rejected: the GUI's local-PR paths assume local branches (the create dialog only
-/// offers local names, and `git_merge_local_pr` does `git switch <base>` + cherry-pick,
-/// which errors or DWIM-creates a branch for a remote-tracking ref), so a record with
-/// a remote-tracking ref would be a latent trap at merge time.
+/// rejected: the GUI's create dialog only offers local names, and `git_merge_local_pr`
+/// reads both names under `refs/heads/` (`base` is the branch it moves, `head` the one an
+/// approval is checked against), so a record naming a remote-tracking ref could never merge.
 async fn verify_branch(repo: &str, branch: &str) -> Result<String, McpError> {
     ensure_not_flag(branch, "branch")?;
     // The branch-name gate, not the shared ref gate: it rejects refspec
@@ -859,6 +862,110 @@ mod tests {
         assert_eq!(store_bytes(), before);
     }
 
+    /// What the server answers `approve_local_pr` with `arguments`, sent over a pipe as a
+    /// client sends them: the record, or the refusal, which for arguments that don't decode is
+    /// a result marked as an error.
+    async fn approve_over_the_wire(
+        repo: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        use rmcp::ServiceExt;
+        use serde_json::{json, Value};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let h = GitDesktopMcp::with_options(repo.to_string(), true, false, false, false);
+        let served = tokio::spawn(async move {
+            let service = h.serve(theirs).await.unwrap();
+            let _ = service.waiting().await;
+        });
+        let mut ours = BufReader::new(ours);
+        let hello = json!({
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": { "name": "test", "version": "0" },
+        });
+        let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        let call = json!({ "name": "approve_local_pr", "arguments": arguments });
+        let mut answer = Value::Null;
+        for (id, method, params) in [(0, "initialize", hello), (1, "tools/call", call)] {
+            let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            let mut lines = format!("{request}\n");
+            if id == 1 {
+                lines = format!("{ready}\n{lines}");
+            }
+            ours.write_all(lines.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            let read = tokio::time::timeout(TEST_GIT_HANG_GUARD, ours.read_line(&mut line));
+            read.await.expect("it answers").unwrap();
+            answer = serde_json::from_str(&line).unwrap();
+            assert_eq!(answer["id"], id, "{answer}");
+        }
+        drop(ours);
+        let ended = tokio::time::timeout(TEST_GIT_HANG_GUARD, served);
+        ended.await.expect("it ends with its client").unwrap();
+        if let Some(message) = answer["error"]["message"].as_str() {
+            return Err(message.to_string());
+        }
+        let text = answer["result"]["content"][0]["text"].as_str();
+        let text = text.unwrap_or_else(|| panic!("{answer}"));
+        if answer["result"]["isError"] == true {
+            return Err(text.to_string());
+        }
+        Ok(serde_json::from_str(text).unwrap())
+    }
+
+    /// A field the tool doesn't know is refused, never an approval of whatever the branch is
+    /// on; a null `commit`, which strict clients send for an optional field, is no commit.
+    // Holds the local-PR store's serializing guard across awaits: the store resolves
+    // through a process-wide override (each `#[tokio::test]` owns a current-thread runtime).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn approve_local_pr_refuses_a_field_it_does_not_know() {
+        use serde_json::json;
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_dir, repo, id) = repo_with_open_pr().await;
+        let (tip, parent) = (rev(&repo, "feat").await, rev(&repo, "feat~1").await);
+        let before = store_bytes();
+        for field in ["approvedCommit", "sha", "Commit"] {
+            let mut arguments = json!({ "id": id, "approved": true });
+            arguments[field] = json!(parent);
+            let answered = approve_over_the_wire(&repo, arguments).await;
+            assert_eq!(store_bytes(), before, "{field}");
+            let err = answered.expect_err("an unknown field");
+            let expected = format!("unknown field `{field}`");
+            assert!(err.contains(&expected), "{err}");
+        }
+        for arguments in [
+            json!({ "id": id, "approved": true }),
+            json!({ "id": id, "approved": true, "commit": null }),
+            json!({ "id": id, "approved": true, "commit": tip }),
+        ] {
+            let answered = approve_over_the_wire(&repo, arguments.clone()).await;
+            let answered = answered.unwrap_or_else(|e| panic!("{arguments}: {e}"));
+            assert_eq!(answered["approved"], true, "{arguments}");
+            assert_eq!(answered["approvedCommit"], tip.as_str(), "{arguments}");
+            approve(&repo, &id, false, None).await.unwrap();
+        }
+    }
+
+    /// The schema an agent reads names the three fields, takes no other and leaves `commit`
+    /// optional and nullable.
+    #[test]
+    fn approve_local_pr_schema_takes_no_other_field() {
+        use serde_json::json;
+        let tools = GitDesktopMcp::write_local_router().list_all();
+        let tool = tools.iter().find(|t| t.name == "approve_local_pr");
+        let tool = tool.expect("approve_local_pr is listed");
+        let schema = serde_json::Value::Object((*tool.input_schema).clone());
+        assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
+        assert_eq!(schema["required"], json!(["id", "approved"]), "{schema}");
+        let commit = &schema["properties"]["commit"]["type"];
+        assert_eq!(*commit, json!(["string", "null"]), "{schema}");
+        let fields = schema["properties"].as_object().unwrap();
+        assert_eq!(fields.len(), 3, "{schema}");
+    }
+
     // Holds the local-PR store's serializing guard across awaits: the store resolves
     // through a process-wide override (each `#[tokio::test]` owns a current-thread runtime).
     #[allow(clippy::await_holding_lock)]
@@ -905,6 +1012,54 @@ mod tests {
             let expected = "local PR pr-1 is already merged, so its status can't change";
             assert!(err.to_string().contains(expected), "{status}: {err}");
             assert_eq!(store_bytes(), before, "{status}");
+        }
+    }
+
+    /// Closing would cost the user a conflict resolution or hide a paused merge behind a
+    /// closed record, so the tool refuses and the record is left as it was.
+    // Holds the local-PR store's serializing guard across awaits: the store resolves
+    // through a process-wide override (each `#[tokio::test]` owns a current-thread runtime).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn set_local_pr_status_keeps_unfinished_work_open() {
+        use serde_json::json;
+        let _serialized = crate::local_prs::tests::store_dir_lock();
+        let store_dir = tempfile::tempdir().unwrap();
+        let _override = crate::local_prs::tests::StoreDirOverride::set(store_dir.path());
+        let (_dir, repo) = repo_with_feat().await;
+        let h = GitDesktopMcp::with_options(repo.clone(), true, false, false, false);
+        let close = || {
+            h.set_local_pr_status(Parameters(SetLocalPrStatusArgs {
+                id: "pr-1".into(),
+                status: "closed".into(),
+            }))
+        };
+        let update = crate::local_prs::tests::pending_update();
+        for (field, value, expected) in [
+            (
+                "pendingMerge",
+                json!({ "worktreePath": "C:/t/gd-resolve-1" }),
+                "local PR pr-1 has a paused merge in GitDesktop, so it wasn't closed. Finish or abort it there first.",
+            ),
+            (
+                "pendingUpdate",
+                update,
+                "local PR pr-1 has an unfinished conflict resolution in GitDesktop, so it wasn't closed. Finish or discard it there first.",
+            ),
+        ] {
+            let mut held = json!({ "status": "open", "id": "pr-1", "head": "feat" });
+            held[field] = value;
+            write_record(&repo, &held.to_string()).await;
+            let before = store_bytes();
+            let answered = close().await;
+            assert_eq!(store_bytes(), before, "{field}");
+            let err = answered.expect_err("the work is unfinished");
+            assert!(err.to_string().contains(expected), "{field}: {err}");
+
+            held[field] = json!({});
+            write_record(&repo, &held.to_string()).await;
+            let closed = record(close().await).unwrap();
+            assert_eq!(closed["status"], "closed", "{field}");
         }
     }
 

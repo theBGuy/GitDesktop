@@ -29,11 +29,13 @@ import { EMPTY_BRANCH_RULES } from "@/lib/branch-rules/types";
 import { presentError } from "@/lib/error-summary";
 import {
   gitAbortLocalPrMerge,
+  gitBranchAheadCount,
   gitCompareBranches,
   gitConflictPreview,
   gitDefaultBranch,
   gitDiscardLocalPrUpdate,
   gitFinishLocalPrMerge,
+  gitFinishLocalPrUpdate,
   gitLocalPrHeadTip,
   gitMergeAutostash,
   gitMergeLocalPr,
@@ -108,6 +110,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitUpdateLocalPrHead: vi.fn(),
   gitDiscardLocalPrUpdate: vi.fn(),
   gitLocalPrHeadTip: vi.fn(),
+  gitBranchAheadCount: vi.fn(),
+  gitFinishLocalPrUpdate: vi.fn(),
   gitMergeLocalPr: vi.fn(),
   gitAbortLocalPrMerge: vi.fn(),
   gitFinishLocalPrMerge: vi.fn(),
@@ -358,6 +362,7 @@ beforeEach(() => {
     records.find((p) => p.id === id),
   );
   vi.mocked(gitLocalPrHeadTip).mockResolvedValue(HEAD_TIP);
+  vi.mocked(gitBranchAheadCount).mockResolvedValue(0);
   vi.mocked(loadBranchRules).mockResolvedValue(EMPTY_BRANCH_RULES);
   vi.mocked(loadSharedBranchRules).mockResolvedValue(EMPTY_BRANCH_RULES);
   vi.mocked(gitConflictPreview).mockResolvedValue(
@@ -461,6 +466,37 @@ describe("LocalPrView: Update branch while a push runs", () => {
     expect(gitUpdateBranchFrom).not.toHaveBeenCalled();
   });
 
+  it("a push that starts while the record is read holds the update", async () => {
+    const view = await offerUpdate("main");
+    const read = deferred<LocalPr | undefined>();
+    vi.mocked(readLocalPrFromDisk).mockReturnValue(read.promise);
+    await userEvent.click(stripButton("Update branch"));
+    await startPush(view.client, "feat");
+    expect(toast.info).not.toHaveBeenCalled();
+    await act(async () => read.resolve(records[0]));
+    await waitFor(() =>
+      expect(toast.info).toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE),
+    );
+    expect(gitUpdateBranchFrom).not.toHaveBeenCalled();
+  });
+
+  it("a head checked out while the record is read is held by any push", async () => {
+    const view = await offerUpdate("main");
+    const read = deferred<LocalPr | undefined>();
+    vi.mocked(readLocalPrFromDisk).mockReturnValue(read.promise);
+    await startPush(view.client, "other");
+    await userEvent.click(stripButton("Update branch"));
+    await waitFor(() => expect(readLocalPrFromDisk).toHaveBeenCalled());
+    act(() => {
+      view.client.setQueryData(repoKeys.status(REPO), statusOn("feat", false));
+    });
+    await act(async () => read.resolve(records[0]));
+    await waitFor(() =>
+      expect(toast.info).toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE),
+    );
+    expect(gitUpdateBranchFrom).not.toHaveBeenCalled();
+  });
+
   it("an unrelated push leaves a head that isn't checked out free", async () => {
     const view = await offerUpdate("main");
     await startPush(view.client, "other");
@@ -499,6 +535,477 @@ describe("LocalPrView: Update branch while a push runs", () => {
       expect(gitUpdateBranchFrom).toHaveBeenCalledWith(REPO, "feat", "main"),
     );
     expect(toast.info).not.toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE);
+  });
+});
+
+describe("LocalPrView: the stash prompt after Update branch", () => {
+  const PAUSED_MERGE: LocalPr["pendingMerge"] = {
+    ...UPDATE,
+    strategy: "merge",
+    message: "m",
+  };
+  const promptConfirm = () =>
+    screen.getByRole("button", { name: /Stash and reapply$/ });
+  const updateButton = () =>
+    screen.getByRole("button", { name: "Update branch" });
+
+  beforeEach(() => {
+    repoStatus = statusOn("feat", true);
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(3));
+    vi.mocked(gitUpdateBranchFrom).mockRejectedValue(
+      new Error(
+        "error: Your local changes to the following files would be overwritten by merge: a.txt",
+      ),
+    );
+    vi.mocked(gitMergeAutostash).mockResolvedValue({
+      kind: "reapplied",
+    } as Awaited<ReturnType<typeof gitMergeAutostash>>);
+  });
+
+  /** Presses Update branch over a dirty tree, which git refuses. */
+  async function refusedUpdate() {
+    const view = renderView();
+    await findStrip("This branch is 3 commits behind main.");
+    await settle();
+    await userEvent.click(updateButton());
+    return view;
+  }
+
+  /** The same, up to the open prompt. */
+  async function prompted() {
+    const view = await refusedUpdate();
+    await screen.findByRole("dialog");
+    expect(readLocalPrFromDisk).toHaveBeenCalledTimes(1);
+    return view;
+  }
+
+  /** Every way the record can stop taking the update, and the refusal's words. */
+  const changes: [string, LocalPr[], string][] = [
+    [
+      "was given another base",
+      [makePr({ base: "stable" })],
+      "This pull request's branches changed meanwhile, so nothing was updated. Check them, then try again.",
+    ],
+    [
+      "was given another head",
+      [makePr({ head: "feat-2" })],
+      "This pull request's branches changed meanwhile, so nothing was updated. Check them, then try again.",
+    ],
+    [
+      "was closed",
+      [makePr({ status: "closed" })],
+      "This pull request is no longer open, so nothing was updated.",
+    ],
+    [
+      "was deleted",
+      [],
+      "This pull request no longer exists, so nothing was updated.",
+    ],
+    [
+      "was given a paused merge",
+      [makePr({ pendingMerge: PAUSED_MERGE })],
+      "This pull request has a paused merge, so nothing was updated. Finish or abort it first.",
+    ],
+    [
+      "was given an unfinished resolution",
+      [makePr({ pendingUpdate: { ...UPDATE } })],
+      "This pull request has an unfinished conflict resolution, so nothing was updated. Finish or discard it first.",
+    ],
+  ];
+
+  it.each(changes)(
+    "a record that %s under the open prompt stashes nothing and says why",
+    async (_name, now, refusal) => {
+      const view = await prompted();
+      records = now;
+      const reads = vi.mocked(listLocalPrs).mock.calls.length;
+      await userEvent.click(promptConfirm());
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      expect(toastError).toHaveBeenCalledWith(
+        expect.objectContaining({ message: refusal }),
+      );
+      expect(vi.mocked(listLocalPrs).mock.calls.length).toBeGreaterThan(reads);
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(gitMergeAutostash).not.toHaveBeenCalled();
+      expect(gitUpdateBranchFrom).toHaveBeenCalledTimes(1);
+      expect(records).toBe(now);
+      // The refused run left nothing held behind it.
+      await view.arrive([makePr()]);
+      await waitFor(() =>
+        expect(updateButton()).not.toHaveAttribute("aria-disabled"),
+      );
+    },
+  );
+
+  it("a failed read stashes nothing, shows its own error and frees the button", async () => {
+    await prompted();
+    const unread = new Error("store unreadable");
+    vi.mocked(readLocalPrFromDisk).mockRejectedValue(unread);
+    await userEvent.click(promptConfirm());
+    await waitFor(() =>
+      expect(vi.mocked(toastError).mock.calls).toEqual([[unread]]),
+    );
+    expect(gitMergeAutostash).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() =>
+      expect(updateButton()).not.toHaveAttribute("aria-disabled"),
+    );
+  });
+
+  it("a repository switch during the read stashes nothing", async () => {
+    await prompted();
+    const read = deferred<LocalPr | undefined>();
+    vi.mocked(readLocalPrFromDisk).mockReturnValue(read.promise);
+    await userEvent.click(promptConfirm());
+    act(() => useUiStore.setState({ repoPath: OTHER_REPO }));
+    expect(toast.info).not.toHaveBeenCalled();
+    await act(async () => read.resolve(records[0]));
+    await waitFor(() =>
+      expect(toast.info).toHaveBeenCalledWith(
+        "Didn't update — it was for another repository. Switch back to it and try again.",
+      ),
+    );
+    expect(gitMergeAutostash).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("a push that starts during the read keeps the prompt up, and the next Confirm runs once it is over", async () => {
+    const view = await prompted();
+    const read = deferred<LocalPr | undefined>();
+    vi.mocked(readLocalPrFromDisk).mockReturnValue(read.promise);
+    await userEvent.click(promptConfirm());
+    // Held for a moment without a native disable, which drops focus in a browser.
+    expect(promptConfirm()).toHaveAttribute("aria-disabled", "true");
+    expect(promptConfirm()).toBeEnabled();
+    render(
+      <QueryClientProvider client={view.client}>
+        <PushHarness branch="other" path={REPO} />
+      </QueryClientProvider>,
+    );
+    await settle();
+    await act(async () =>
+      screen
+        .getByRole("button", { name: `start other in ${REPO}`, hidden: true })
+        .click(),
+    );
+    await settle();
+    expect(toast.info).not.toHaveBeenCalled();
+    await act(async () => read.resolve(records[0]));
+    await waitFor(() =>
+      expect(toast.info).toHaveBeenCalledWith(BRANCH_PUSH_ACTIVE_MESSAGE),
+    );
+    expect(gitMergeAutostash).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog")).toHaveAttribute("data-open");
+    expect(promptConfirm()).not.toHaveAttribute("aria-disabled", "true");
+    expect(promptConfirm()).toHaveFocus();
+
+    // The held Confirm ran nothing, so this run still holds the strip until its reads
+    // answer.
+    await act(async () => view.client.getMutationCache().clear());
+    await settle();
+    const never = new Promise<never>(() => undefined);
+    const compound = deferred<{ kind: "reapplied" }>();
+    vi.mocked(gitMergeAutostash).mockReturnValue(compound.promise);
+    await act(async () => promptConfirm().click());
+    await settle();
+    expect(gitMergeAutostash).toHaveBeenCalledTimes(1);
+    vi.mocked(gitConflictPreview).mockReturnValue(never);
+    vi.mocked(gitCompareBranches).mockReturnValue(never);
+    await act(async () => compound.resolve({ kind: "reapplied" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await settle();
+    expect(updateButton()).toHaveAttribute("aria-disabled", "true");
+    expect(updateButton()).toHaveAccessibleDescription("Updating this branch…");
+  });
+
+  it("an unchanged record stashes and merges once, held from the read to the strip's answer", async () => {
+    await prompted();
+    const read = deferred<LocalPr | undefined>();
+    vi.mocked(readLocalPrFromDisk).mockReturnValue(read.promise);
+    const held = () => {
+      const button = screen.getByRole("button", {
+        name: "Update branch",
+        hidden: true,
+      });
+      expect(button).toHaveAttribute("aria-disabled", "true");
+      expect(button).toHaveAccessibleDescription("Updating this branch…");
+    };
+    const confirm = promptConfirm();
+    await act(async () => {
+      confirm.click();
+      confirm.click();
+    });
+    expect(promptConfirm()).toHaveAttribute("aria-disabled", "true");
+    held();
+    expect(readLocalPrFromDisk).toHaveBeenCalledTimes(2);
+    const previewRead = deferred<MergePreview>();
+    const compareRead = deferred<BranchComparison>();
+    vi.mocked(gitConflictPreview).mockReturnValue(previewRead.promise);
+    vi.mocked(gitCompareBranches).mockReturnValue(compareRead.promise);
+    const compound = deferred<{ kind: "reapplied" }>();
+    vi.mocked(gitMergeAutostash).mockReturnValue(compound.promise);
+    await act(async () => read.resolve(records[0]));
+    await settle();
+    expect(vi.mocked(gitMergeAutostash).mock.calls).toEqual([[REPO, "main"]]);
+    held();
+    await act(async () => compound.resolve({ kind: "reapplied" }));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    await settle();
+    held();
+    await act(async () => {
+      previewRead.resolve(preview("clean"));
+      compareRead.resolve(behindBy(0));
+    });
+    await findStrip("No conflicts with main.");
+  });
+
+  /** Leaves for the other repository and comes back, the view gone by then: its hooks
+   *  rendered the other one last. */
+  function awayAndBack(view: ReturnType<typeof renderView>) {
+    const { repoVisit } = useUiStore.getState();
+    act(() =>
+      useUiStore.setState({ repoPath: OTHER_REPO, repoVisit: repoVisit + 1 }),
+    );
+    view.showRepo(OTHER_REPO);
+    view.unmount();
+    act(() =>
+      useUiStore.setState({ repoPath: REPO, repoVisit: repoVisit + 2 }),
+    );
+  }
+
+  it("away and back during the check stashes nothing", async () => {
+    const view = await prompted();
+    const read = deferred<LocalPr | undefined>();
+    vi.mocked(readLocalPrFromDisk).mockReturnValue(read.promise);
+    await userEvent.click(promptConfirm());
+    awayAndBack(view);
+    await act(async () => read.resolve(records[0]));
+    await settle();
+    expect(gitMergeAutostash).not.toHaveBeenCalled();
+    expect(vi.mocked(toast.info).mock.calls).toEqual([
+      [
+        "You switched repositories before the update started — nothing was changed.",
+      ],
+    ]);
+  });
+
+  it("away and back while Update branch reads the record updates nothing", async () => {
+    const view = renderView();
+    await findStrip("This branch is 3 commits behind main.");
+    await settle();
+    const read = deferred<LocalPr | undefined>();
+    vi.mocked(readLocalPrFromDisk).mockReturnValue(read.promise);
+    await userEvent.click(updateButton());
+    awayAndBack(view);
+    await act(async () => read.resolve(records[0]));
+    await settle();
+    expect(gitUpdateBranchFrom).not.toHaveBeenCalled();
+    expect(vi.mocked(toast.info).mock.calls).toEqual([
+      [
+        "You switched repositories before the update started — feat wasn't updated.",
+      ],
+    ]);
+  });
+
+  it("another branch checked out under the open prompt stashes nothing and says why", async () => {
+    const view = await prompted();
+    // The page's own poll is under way, begun before the checkout changed.
+    const poll = deferred<RepoStatus>();
+    vi.mocked(gitStatus).mockReturnValueOnce(poll.promise);
+    act(() => {
+      void view.client.refetchQueries({ queryKey: repoKeys.status(REPO) });
+    });
+    const old = repoStatus;
+    repoStatus = statusOn("other", true);
+    await userEvent.click(promptConfirm());
+    await act(async () => poll.resolve(old));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: "feat is no longer checked out, so nothing was updated.",
+      }),
+    );
+    expect(gitMergeAutostash).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("a checkout that can't be read stashes nothing and shows its own error", async () => {
+    await prompted();
+    const unread = new Error("status failed");
+    vi.mocked(gitStatus).mockRejectedValue(unread);
+    await userEvent.click(promptConfirm());
+    await waitFor(() =>
+      expect(vi.mocked(toastError).mock.calls).toEqual([[unread]]),
+    );
+    expect(gitMergeAutostash).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  describe("a repository switch while the compound runs", () => {
+    type Compound = ReturnType<typeof deferred<{ kind: "reapplied" }>>;
+    const compounds: Record<string, Compound> = {};
+    const reads = (repo: string) =>
+      [gitConflictPreview, gitCompareBranches].map(
+        (read) =>
+          vi
+            .mocked(read as (repo: string) => unknown)
+            .mock.calls.filter(([r]) => r === repo).length,
+      );
+    const heldAsUpdating = () => {
+      expect(updateButton()).toHaveAttribute("aria-disabled", "true");
+      expect(updateButton()).toHaveAccessibleDescription(
+        "Updating this branch…",
+      );
+    };
+
+    /** Leaves REPO for a pull request of the other repository, with REPO's compound
+     *  running and its prompt dismissed. */
+    async function leftRunning() {
+      for (const repo of [REPO, OTHER_REPO])
+        compounds[repo] = deferred<{ kind: "reapplied" }>();
+      vi.mocked(gitMergeAutostash).mockImplementation(
+        (repo) => compounds[repo].promise,
+      );
+      vi.mocked(listLocalPrs).mockImplementation(async (repo) =>
+        repo === REPO ? records : [makePr({ title: "PR elsewhere" })],
+      );
+      const view = await prompted();
+      await userEvent.click(promptConfirm());
+      await waitFor(() => expect(gitMergeAutostash).toHaveBeenCalledTimes(1));
+      await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      const go = async (repo: string, title: RegExp) => {
+        act(() => useUiStore.setState({ repoPath: repo }));
+        view.showRepo(repo);
+        await screen.findByRole("heading", { name: title });
+        await findStrip(/main/);
+        await settle();
+      };
+      heldAsUpdating();
+      const before = reads(REPO);
+      await go(OTHER_REPO, /PR elsewhere/);
+      return { before, back: () => go(REPO, /PR A/) };
+    }
+
+    it("leaves the other repository's buttons and its own prompt free", async () => {
+      const { before } = await leftRunning();
+      expect(updateButton()).not.toHaveAttribute("aria-disabled");
+      await userEvent.click(updateButton());
+      await screen.findByRole("dialog");
+      expect(promptConfirm()).not.toHaveAttribute("aria-disabled", "true");
+      await userEvent.click(promptConfirm());
+      await waitFor(() =>
+        expect(vi.mocked(gitMergeAutostash).mock.calls).toEqual([
+          [REPO, "main"],
+          [OTHER_REPO, "main"],
+        ]),
+      );
+      expect(toast.info).not.toHaveBeenCalled();
+      // The first one's strip is not read again while its run goes on out of sight.
+      expect(reads(REPO)).toEqual(before);
+    });
+
+    it.each(["still running", "over by then"])(
+      "reads the strip again once back, the run %s",
+      async (when) => {
+        const { before, back } = await leftRunning();
+        // The other repository's own run must not take the first one's hold.
+        await userEvent.click(updateButton());
+        await screen.findByRole("dialog");
+        await userEvent.click(promptConfirm());
+        await act(async () =>
+          compounds[OTHER_REPO].resolve({ kind: "reapplied" }),
+        );
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        await settle();
+        expect(reads(REPO)).toEqual(before);
+        const previewRead = deferred<MergePreview>();
+        const compareRead = deferred<BranchComparison>();
+        const finish = () =>
+          act(async () => compounds[REPO].resolve({ kind: "reapplied" }));
+        const answerLater = () => {
+          vi.mocked(gitConflictPreview).mockReturnValue(previewRead.promise);
+          vi.mocked(gitCompareBranches).mockReturnValue(compareRead.promise);
+        };
+        if (when === "over by then") {
+          await finish();
+          await settle();
+          answerLater();
+          await back();
+        } else {
+          await back();
+          heldAsUpdating();
+          answerLater();
+          await finish();
+        }
+        await settle();
+        heldAsUpdating();
+        await act(async () => {
+          previewRead.resolve(preview("clean"));
+          compareRead.resolve(behindBy(0));
+        });
+        await findStrip("No conflicts with main.");
+        await settle();
+        expect(screen.queryByRole("button", { name: "Update branch" })).toBe(
+          null,
+        );
+      },
+    );
+  });
+
+  describe("with Always stash saved", () => {
+    beforeEach(() => {
+      vi.mocked(loadSettings).mockResolvedValue({
+        ...DEFAULT_SETTINGS,
+        autoStashOnPull: true,
+      });
+    });
+
+    it("reads the record again before it stashes and merges", async () => {
+      await refusedUpdate();
+      await waitFor(() =>
+        expect(vi.mocked(gitMergeAutostash).mock.calls).toEqual([
+          [REPO, "main"],
+        ]),
+      );
+      expect(readLocalPrFromDisk).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      await settle();
+    });
+
+    it("a refusal that comes after away and back stashes nothing and shows itself", async () => {
+      const refusal = deferred<never>();
+      vi.mocked(gitUpdateBranchFrom).mockReturnValue(refusal.promise);
+      const view = await refusedUpdate();
+      await waitFor(() => expect(gitUpdateBranchFrom).toHaveBeenCalledTimes(1));
+      awayAndBack(view);
+      const dirty = new Error(
+        "error: Your local changes to the following files would be overwritten by merge: a.txt",
+      );
+      await act(async () => refusal.reject(dirty));
+      await settle();
+      expect(gitMergeAutostash).not.toHaveBeenCalled();
+      expect(vi.mocked(toastError).mock.calls).toEqual([[dirty]]);
+    });
+
+    it("a record renamed while git refused stashes nothing and says why", async () => {
+      vi.mocked(gitUpdateBranchFrom).mockImplementation(async () => {
+        records = [makePr({ base: "stable" })];
+        throw new Error(
+          "error: Your local changes to the following files would be overwritten by merge: a.txt",
+        );
+      });
+      await refusedUpdate();
+      await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+      expect(toastError).toHaveBeenCalledWith(
+        expect.objectContaining({ message: changes[0][2] }),
+      );
+      expect(gitMergeAutostash).not.toHaveBeenCalled();
+      await waitFor(() =>
+        expect(updateButton()).not.toHaveAttribute("aria-disabled"),
+      );
+    });
   });
 });
 
@@ -578,6 +1085,32 @@ describe("LocalPrView: resolving conflicts before approval", () => {
     act(() => void dispatchAction("pr-resolve-conflicts"));
     await settle();
     expect(gitUpdateLocalPrHead).toHaveBeenCalledTimes(1);
+  });
+
+  it("a start over a record whose base changed says why, and the next one takes the new base", async () => {
+    const user = userEvent.setup();
+    renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    records = [makePr({ base: "stable" })];
+    await user.click(stripButton("Resolve conflicts"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    expect(toastError).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message:
+          "This pull request's branches changed meanwhile, so nothing was updated. Check them, then try again.",
+      }),
+    );
+    expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(stripButton("Resolve conflicts")).not.toHaveAttribute(
+        "aria-disabled",
+      ),
+    );
+    await user.click(stripButton("Resolve conflicts"));
+    await waitFor(() =>
+      expect(gitUpdateLocalPrHead).toHaveBeenCalledWith(REPO, "stable", "feat"),
+    );
   });
 
   it("a conflicted start opens the editor once the list shows it, focus on the sink", async () => {
@@ -681,6 +1214,94 @@ describe("LocalPrView: resolving conflicts before approval", () => {
       expect(toast.success).toHaveBeenCalledWith("Updated feat from main"),
     );
     await findStrip("No conflicts with main.");
+  });
+
+  describe("a landed update names the cleared approval only if the page still counted it", () => {
+    type User = ReturnType<typeof userEvent.setup>;
+    const CLEARED =
+      "Updated feat from main. Approval cleared because the branch changed.";
+    const routes: Record<
+      string,
+      (user: User, approval: Partial<LocalPr>) => Promise<void>
+    > = {
+      "a clean start": async (user, approval) => {
+        vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(updatedOutcome);
+        records = [makePr(approval)];
+        renderView();
+        await findStrip(/will conflict/);
+        await settle();
+        await user.click(stripButton("Resolve conflicts"));
+      },
+      "Finish update": async (user, approval) => {
+        vi.mocked(gitStatus).mockResolvedValue(repoStatus);
+        vi.mocked(gitFinishLocalPrUpdate).mockResolvedValue(updatedOutcome);
+        records = [makePr({ ...approval, pendingUpdate: { ...UPDATE } })];
+        renderView();
+        await screen.findAllByText(/^All conflicts resolved/);
+        await settle();
+        await user.click(screen.getByRole("button", { name: "Finish update" }));
+      },
+      "the strip's discard of a landed update": async (user, approval) => {
+        useConfirm.setState({ ask: async () => true });
+        vi.mocked(gitDiscardLocalPrUpdate).mockResolvedValue({
+          status: "updated",
+        });
+        records = [makePr(approval)];
+        const view = renderView();
+        await findStrip(/will conflict/);
+        await view.arrive([
+          makePr({ ...approval, pendingUpdate: { ...UPDATE } }),
+        ]);
+        await findStrip(RESUME);
+        await settle();
+        await user.click(stripButton("Discard"));
+      },
+      "the editor's discard of a landed update": async (user, approval) => {
+        useConfirm.setState({ ask: async () => true });
+        vi.mocked(gitDiscardLocalPrUpdate).mockResolvedValue({
+          status: "updated",
+        });
+        records = [makePr({ ...approval, pendingUpdate: { ...UPDATE } })];
+        renderView();
+        await screen.findByRole("button", { name: "Finish update" });
+        await settle();
+        await user.click(screen.getByRole("button", { name: "Discard" }));
+      },
+    };
+    const approvals: [string, Partial<LocalPr>, string][] = [
+      ["a current", { approved: true }, CLEARED],
+      [
+        "a changed",
+        { approved: true, approvedCommit: "f".repeat(40) },
+        "Updated feat from main",
+      ],
+      [
+        "an unnamed",
+        { approved: true, approvedCommit: undefined },
+        "Updated feat from main",
+      ],
+    ];
+    it.each(
+      Object.entries(routes).flatMap(([route, run]) =>
+        approvals.map(([approval, stored, said]) => ({
+          route,
+          run,
+          approval,
+          stored,
+          said,
+        })),
+      ),
+    )("$route over $approval approval", async ({ run, stored, said }) => {
+      await run(userEvent.setup(), stored);
+      await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+      expect(toast.success).toHaveBeenCalledWith(said);
+      // The record loses its approval whatever the page said.
+      expect(JSON.parse(JSON.stringify(records[0]))).not.toHaveProperty(
+        "approvedCommit",
+      );
+      expect(records[0].approved).toBe(false);
+      await settle();
+    });
   });
 
   it("a failed start toasts and leaves the strip offering Resolve again", async () => {
@@ -798,6 +1419,23 @@ describe("LocalPrView: resolving conflicts before approval", () => {
     expect((await screen.findByText(/Finishing updates/)).textContent).toBe(
       HEADER,
     );
+  });
+
+  it("a start that fails after a repository switch names that repository", async () => {
+    const command = deferred<LocalPrUpdateOutcome>();
+    vi.mocked(gitUpdateLocalPrHead).mockReturnValue(command.promise);
+    const view = renderView();
+    await findStrip(/will conflict/);
+    await settle();
+    await userEvent.click(stripButton("Resolve conflicts"));
+    act(() => useUiStore.setState({ repoPath: OTHER_REPO }));
+    view.showRepo(OTHER_REPO);
+    const refused = new Error("refused");
+    await act(async () => command.reject(refused));
+    await waitFor(() =>
+      expect(toastErrorWithNote).toHaveBeenCalledWith(refused, "In repo"),
+    );
+    expect(toastError).not.toHaveBeenCalled();
   });
 
   it("a start that settles after a repository switch names that repository", async () => {
@@ -1947,6 +2585,96 @@ describe("LocalPrView: the merge dialog", () => {
     expect(within(dialog).queryByText(ALREADY_LINE)).toBeNull();
   });
 
+  /** The count behind an empty list, by what it says. */
+  const counts: [string, () => Promise<number>, boolean][] = [
+    ["zero", async () => 0, true],
+    ["above zero", async () => 1, false],
+    ["unread", () => new Promise(() => undefined), false],
+    ["failed", () => Promise.reject(new Error("busy")), false],
+  ];
+
+  it.each(counts)(
+    "an empty list whose count is %s plans a merge without a commit only when it is zero",
+    async (_name, answer, proven) => {
+      vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+      vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(2));
+      // The dialog opens before the count answers: above zero holds Merge.
+      const gate = deferred<void>();
+      vi.mocked(gitBranchAheadCount).mockImplementation(async () => {
+        await gate.promise;
+        return answer();
+      });
+      records = [makePr({ approved: true })];
+      renderView();
+      const dialog = await openAlreadyMergedDialog(userEvent.setup());
+      const edit = () =>
+        within(dialog).queryByRole("button", { name: "Edit commit message" });
+      expect(edit()).toBeInTheDocument();
+      expect(within(dialog).queryByText(ALREADY_LINE)).toBeNull();
+      await act(async () => gate.resolve());
+      await settle();
+      if (proven) {
+        expect(within(dialog).getByText(ALREADY_LINE)).toBeInTheDocument();
+        expect(edit()).toBeNull();
+      } else {
+        expect(edit()).toBeInTheDocument();
+        expect(within(dialog).queryByText(ALREADY_LINE)).toBeNull();
+      }
+    },
+  );
+
+  it("re-reads that already have their answer leave an open dialog's plan", async () => {
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(2));
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    const dialog = await openAlreadyMergedDialog(userEvent.setup());
+    expect(await within(dialog).findByText(ALREADY_LINE)).toBeInTheDocument();
+    const calls = vi.mocked(gitBranchAheadCount).mock.calls.length;
+    vi.mocked(gitCompareBranches).mockReturnValue(new Promise(() => undefined));
+    vi.mocked(gitLocalPrHeadTip).mockImplementation((_repo, branch) =>
+      branch === "main"
+        ? Promise.resolve(HEAD_TIP)
+        : new Promise(() => undefined),
+    );
+    vi.mocked(gitBranchAheadCount).mockReturnValue(
+      new Promise(() => undefined),
+    );
+    await act(async () => {
+      void view.client.invalidateQueries({
+        queryKey: repoKeys.compare(REPO, "main", "feat"),
+      });
+    });
+    await settle();
+    expect(gitBranchAheadCount).toHaveBeenCalledTimes(calls + 1);
+    expect(within(dialog).getByText(ALREADY_LINE)).toBeInTheDocument();
+  });
+
+  it.each(counts)(
+    "a dirty tree under an empty list whose count is %s is exempt only when it is zero",
+    async (name, answer, proven) => {
+      repoStatus = statusOn("main", true);
+      vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+      vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(2));
+      vi.mocked(gitBranchAheadCount).mockImplementation(answer);
+      records = [makePr({ approved: true })];
+      renderView();
+      await findStrip("This branch is 2 commits behind main.");
+      await settle();
+      const button = screen.getByRole("button", { name: "Merge" });
+      if (proven) {
+        expect(button).toBeEnabled();
+        expect(button).not.toHaveAttribute("aria-disabled");
+        return;
+      }
+      expect(button).toHaveAttribute("aria-disabled", "true");
+      // A count above zero contradicts the list, which is said first.
+      expect(button).toHaveAccessibleDescription(
+        name === "above zero" ? "Checking feat for new commits…" : MERGE_DIRTY,
+      );
+    },
+  );
+
   it("a head already in the current base merges over a dirty tree", async () => {
     const user = userEvent.setup();
     repoStatus = statusOn("main", true);
@@ -1967,6 +2695,76 @@ describe("LocalPrView: the merge dialog", () => {
     expect(await within(dialog).findByText(ALREADY_LINE)).toBeInTheDocument();
     await user.click(await mergeConfirm());
     await waitFor(() => expect(gitMergeLocalPr).toHaveBeenCalledTimes(1));
+  });
+
+  /** Every state the popup passes through from here on its way out, the closing one
+   *  included. */
+  function watchLine(dialog: HTMLElement) {
+    const seen: { closing: boolean; line: boolean }[] = [];
+    const watch = new MutationObserver(() =>
+      seen.push({
+        closing: dialog.hasAttribute("data-closed"),
+        line: dialog.textContent?.includes(ALREADY_LINE) ?? false,
+      }),
+    );
+    watch.observe(dialog, {
+      attributes: true,
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    return () => {
+      watch.disconnect();
+      expect(seen.some((s) => s.closing)).toBe(true);
+      expect(seen.filter((s) => !s.line)).toEqual([]);
+    };
+  }
+
+  it("an already-merged merge keeps its line until the dialog is gone", async () => {
+    const user = userEvent.setup();
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(2));
+    vi.mocked(gitMergeLocalPr).mockResolvedValue(ALREADY);
+    records = [makePr({ approved: true })];
+    renderView();
+    const dialog = await openAlreadyMergedDialog(user);
+    expect(await within(dialog).findByText(ALREADY_LINE)).toBeInTheDocument();
+    const keptLine = watchLine(dialog);
+    await user.click(await mergeConfirm());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(records[0].status).toBe("merged");
+    keptLine();
+  });
+
+  it("a cancelled one keeps its line when a refresh settles during the close", async () => {
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(2));
+    records = [makePr({ approved: true })];
+    const view = renderView();
+    const dialog = await openAlreadyMergedDialog(userEvent.setup());
+    expect(await within(dialog).findByText(ALREADY_LINE)).toBeInTheDocument();
+    const keptLine = watchLine(dialog);
+    // The popup counts as animating until it is let go, so the refresh lands in its fade.
+    const fade = deferred<void>();
+    const animations = vi
+      .spyOn(dialog, "getAnimations")
+      .mockReturnValue([{ finished: fade.promise } as unknown as Animation]);
+    await act(async () =>
+      within(dialog).getByRole("button", { name: "Cancel" }).click(),
+    );
+    act(() => {
+      view.client.setQueryData(repoKeys.compare(REPO, "main", "feat"), {
+        ahead: [{ ...commit(9), hash: HEAD_TIP }],
+        behind: [],
+      });
+    });
+    await settle();
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveAttribute("data-closed");
+    animations.mockReturnValue([]);
+    await act(async () => fade.resolve());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    keptLine();
   });
 
   it("a head ahead of the current base stays held by a dirty tree", async () => {
@@ -2448,7 +3246,10 @@ describe("LocalPrView: a merge lands only the approved commit", () => {
   const readCounts = () => ({
     records: vi.mocked(listLocalPrs).mock.calls.length,
     comparisons: vi.mocked(gitCompareBranches).mock.calls.length,
-    tips: vi.mocked(gitLocalPrHeadTip).mock.calls.length,
+    // The head's own: an empty list's check reads the base's tip through the same command.
+    tips: vi
+      .mocked(gitLocalPrHeadTip)
+      .mock.calls.filter(([, branch]) => branch === "feat").length,
   });
 
   it("sends the approved commit as git spells it, however the record does", async () => {
@@ -2500,6 +3301,33 @@ describe("LocalPrView: a merge lands only the approved commit", () => {
         expect(
           screen.getByText("This local pull request no longer exists"),
         ).toBeInTheDocument(),
+    },
+    {
+      disk: "held by another window's paused merge",
+      now: () => [
+        makePr({
+          approved: true,
+          pendingMerge: { ...UPDATE, strategy: "merge", message: "m" },
+        }),
+      ],
+      refusal:
+        "This pull request has a paused merge, so nothing was merged. Finish or abort it first.",
+      keepsEdit: false,
+      shows: () =>
+        expect(
+          screen.getByRole("group", { name: "Conflict editor", hidden: true }),
+        ).toBeInTheDocument(),
+    },
+    {
+      disk: "held by another window's unfinished resolution",
+      now: () => [makePr({ approved: true, pendingUpdate: { ...UPDATE } })],
+      refusal:
+        "This pull request has an unfinished conflict resolution, so nothing was merged. Finish or discard it first.",
+      keepsEdit: true,
+      shows: () => {
+        expect(merge()).toHaveAccessibleDescription(UNFINISHED);
+        expect(gitDiscardLocalPrUpdate).not.toHaveBeenCalled();
+      },
     },
     {
       disk: "unapproved",
@@ -2568,6 +3396,48 @@ describe("LocalPrView: a merge lands only the approved commit", () => {
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       shows();
       expect(records).toEqual(now());
+    },
+  );
+
+  it.each<[string, Partial<LocalPr>]>([
+    ["base", { base: "stable" }],
+    ["head", { head: "feat-2" }],
+    ["base, its approval withdrawn too,", { base: "stable", approved: false }],
+  ])(
+    "a record whose %s changed on disk refuses the merge and keeps an edited message",
+    async (_name, over) => {
+      const user = userEvent.setup();
+      records = [makePr({ approved: true })];
+      const view = renderView();
+      const dialog = await openMerge(user, true);
+      records = [makePr({ approved: true, ...over })];
+      const refetch = vi.spyOn(view.client, "refetchQueries");
+      await user.click(await mergeConfirm());
+      const refusal =
+        "This pull request's branches changed meanwhile, so nothing was merged. Check them, then merge.";
+      const alert = await within(dialog).findByRole("alert");
+      expect(alert.querySelector("p")?.textContent).toBe(refusal);
+      expect(toastError).toHaveBeenCalledTimes(1);
+      expect(toastError).toHaveBeenCalledWith(
+        expect.objectContaining({ message: refusal }),
+      );
+      expect(gitMergeLocalPr).not.toHaveBeenCalled();
+      for (const queryKey of [PAIR, [...PAIR, "head-tip"]])
+        expect(refetch).toHaveBeenCalledWith(
+          { queryKey, exact: true, type: "all" },
+          { cancelRefetch: true },
+        );
+      expect(
+        within(dialog).getByRole("textbox", { name: "Commit title" }),
+      ).toHaveValue("PR A edited");
+      // The page follows the record: both branches of the pull request as stored now.
+      await waitFor(() =>
+        expect(gitCompareBranches).toHaveBeenLastCalledWith(
+          REPO,
+          records[0].base,
+          records[0].head,
+        ),
+      );
     },
   );
 
@@ -2640,10 +3510,53 @@ describe("LocalPrView: a merge lands only the approved commit", () => {
     const refetch = vi.spyOn(view.client, "refetchQueries");
     await user.click(await mergeConfirm());
     await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
-    for (const queryKey of [PAIR, [...PAIR, "head-tip"]])
+    for (const queryKey of [
+      PAIR,
+      [...PAIR, "head-tip"],
+      [...PAIR, "tip-ahead", HEAD_TIP],
+    ])
       expect(refetch).toHaveBeenCalledWith(
         { queryKey, exact: true, type: "all" },
         { cancelRefetch: true },
+      );
+  });
+
+  it("a refusal re-reads the count an empty list on screen rests on", async () => {
+    vi.mocked(gitConflictPreview).mockResolvedValue(preview("clean"));
+    vi.mocked(gitCompareBranches).mockResolvedValue(behindBy(2));
+    records = [makePr({ approved: true })];
+    renderView();
+    await findStrip("This branch is 2 commits behind main.");
+    await userEvent.click(screen.getByRole("button", { name: "Merge" }));
+    await userEvent.click(
+      await screen.findByRole("menuitem", { name: "Create a merge commit" }),
+    );
+    records = [makePr()];
+    const before = {
+      ...readCounts(),
+      counts: vi.mocked(gitBranchAheadCount).mock.calls.length,
+    };
+    const count = deferred<number>();
+    vi.mocked(gitBranchAheadCount).mockReturnValue(count.promise);
+    await userEvent.click(await mergeConfirm());
+    await settle();
+    // Once each: the settle's own re-read of the repository has not run yet.
+    expect({
+      ...readCounts(),
+      counts: vi.mocked(gitBranchAheadCount).mock.calls.length,
+    }).toEqual({
+      records: before.records + 1,
+      comparisons: before.comparisons + 1,
+      tips: before.tips + 1,
+      counts: before.counts + 1,
+    });
+    expect(toastError).not.toHaveBeenCalled();
+    await act(async () => count.resolve(1));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    // The new answer is the one the page shows.
+    for (const approve of screen.getAllByRole("button", { name: "Approve" }))
+      expect(approve).toHaveAccessibleDescription(
+        "Checking feat for new commits…",
       );
   });
 
@@ -2762,6 +3675,7 @@ describe("LocalPrView: a merge lands only the approved commit", () => {
     renderView();
     await findStrip("This branch is 3 commits behind main.");
     await waitFor(() => expect(merge()).not.toHaveAttribute("aria-disabled"));
+    expect(merge()).toBeEnabled();
     const tip = deferred<string | null>();
     vi.mocked(gitLocalPrHeadTip).mockReturnValue(tip.promise);
     vi.mocked(gitCompareBranches).mockResolvedValue({
@@ -2796,6 +3710,47 @@ describe("LocalPrView: a merge lands only the approved commit", () => {
     await findStrip(/will conflict/);
     await waitFor(() => expect(merge()).toHaveAccessibleDescription(CHANGED));
     expect(strip()?.textContent).not.toMatch(NOTE);
+  });
+});
+
+describe("LocalPrView: a refusal that comes after a repository switch names its repository", () => {
+  it.each<[string, Partial<LocalPr>, string]>([
+    [
+      "Approve",
+      { head: "feat-2" },
+      "This pull request's branches changed meanwhile, so it wasn't approved. Check them, then approve.",
+    ],
+    [
+      "Close",
+      { pendingUpdate: { ...UPDATE } },
+      "This pull request has an unfinished conflict resolution, so it wasn't closed. Finish or discard it first.",
+    ],
+    [
+      "Close",
+      { status: "merged" },
+      "This pull request was merged, so it can't be closed.",
+    ],
+  ])("%s over %o", async (name, over, message) => {
+    const view = renderView();
+    await findStrip(/will conflict/);
+    const press = () => screen.getAllByRole("button", { name })[0];
+    await waitFor(() => expect(press()).not.toHaveAttribute("aria-disabled"));
+    const write = deferred<void>();
+    vi.mocked(updateLocalPr).mockImplementation(async (_repo, _id, mutate) => {
+      await write.promise;
+      return mutate(makePr(over));
+    });
+    await userEvent.click(press());
+    await waitFor(() => expect(updateLocalPr).toHaveBeenCalledTimes(1));
+    act(() => useUiStore.setState({ repoPath: OTHER_REPO }));
+    view.showRepo(OTHER_REPO);
+    await act(async () => write.resolve());
+    await waitFor(() =>
+      expect(vi.mocked(toastErrorWithNote).mock.calls).toEqual([
+        [expect.objectContaining({ message }), "In repo"],
+      ]),
+    );
+    expect(toastError).not.toHaveBeenCalled();
   });
 });
 
@@ -2901,6 +3856,23 @@ describe("LocalPrView: where focus lands when its dialogs close", () => {
     },
   );
 
+  it("the merge dialog, closed over a record deleted meanwhile, lands on the view", async () => {
+    const user = userEvent.setup();
+    renderView();
+    await findStrip(/will conflict/);
+    const before = landing();
+    await openMerge(user);
+    records = [];
+    await user.click(await mergeConfirm());
+    await closed();
+    expect(gitMergeLocalPr).not.toHaveBeenCalled();
+    expect(
+      screen.getByText("This local pull request no longer exists"),
+    ).toBeInTheDocument();
+    expect(landing()).toBe(before);
+    expect(landing()).toHaveFocus();
+  });
+
   it("a successful merge lands on the view", async () => {
     const user = userEvent.setup();
     vi.mocked(gitMergeLocalPr).mockResolvedValue(MERGED);
@@ -2946,6 +3918,46 @@ describe("LocalPrView: where focus lands when its dialogs close", () => {
       expect(landing()).toHaveFocus();
     },
   );
+
+  it("a Publish refused over a paused merge stays closed once the takeover ends", async () => {
+    const user = userEvent.setup();
+    const view = renderView();
+    const dialog = await openPublish(user);
+    records = [
+      makePr({
+        approved: true,
+        pendingMerge: { ...UPDATE, strategy: "merge", message: "m" },
+      }),
+    ];
+    await user.click(
+      within(dialog).getByRole("button", { name: /^Publish to/ }),
+    );
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    await screen.findByText(/^Resolving conflicts/);
+    await view.arrive([makePr({ approved: true })]);
+    await findStrip(/will conflict/);
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("a Publish dialog whose record is unread for a moment stays closed once it is back", async () => {
+    const user = userEvent.setup();
+    const view = renderView();
+    await openPublish(user);
+    const read = deferred<LocalPr[]>();
+    vi.mocked(listLocalPrs).mockReturnValueOnce(read.promise);
+    await act(async () => {
+      void view.client.resetQueries({ queryKey: localPrKey(REPO) });
+    });
+    await settle();
+    expect(
+      screen.queryByRole("heading", { name: /PR A/, hidden: true }),
+    ).toBeNull();
+    await act(async () => read.resolve(records));
+    await findStrip(/will conflict/);
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
 
   const closers: [string, (user: User) => Promise<void>][] = [
     [

@@ -2094,9 +2094,9 @@ branches with commits of their own, {{ai}}agent session branches, {{/ai}}and bra
 track no remote branch, or one with another name, stay where they are, and no file changes. So
 a bookmark made with \`git branch before-x origin/main\` keeps its place. The branch of an
 open **local PR** stays on the commit you approved, so you can merge it, and a local PR's
-branch and its base stay while a merge or update of it is paused on conflicts. If the branch
-of a closed local PR moves, its approval is cleared, so you approve it again after reopening
-it.
+branch and base stay while a merge or update of it is paused on conflicts. When this moves
+the branch of a local PR that isn't merged, its approval is cleared, so you approve it
+again, after reopening it if it's closed.
 
 A branch you reset to an older commit counts as behind. A branch it can't move safely stays
 behind and is tried again the next time this runs. Where Git keeps a reflog for the branch,

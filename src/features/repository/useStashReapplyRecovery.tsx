@@ -1,5 +1,5 @@
 import { type QueryClient, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { isDirtyTreeRefusal, presentError } from "@/lib/error-summary";
 import type {
@@ -19,7 +19,9 @@ import {
 } from "@/lib/git/queries";
 import type { Branch, RebasePin } from "@/lib/git/types";
 import { refuseWhileOffline } from "@/lib/offline-writes";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useSaveSettings, useSettings } from "@/lib/settings/queries";
+import { notifyRepoChanged } from "@/lib/stores/notifications";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
@@ -166,6 +168,10 @@ export interface StashReapplyRequest {
    *  run, so it must confirm back even where the ordinary path stays silent. */
   plainMessage: string;
   run: StashReapplyRun;
+  /** Asked once the run is wanted and before anything is stashed: whether it may still go
+   *  on, since a prompt can stay open while what it rests on changes. False means the owner
+   *  has already said why; a rejection is shown as the error it is. */
+  mayStillRun?: () => Promise<boolean>;
   /** Last look at an error this recovery's own run threw, before it becomes a
    *  plain toast. Returning true means the caller took it and will present it
    *  itself — the retried command can raise its own structured refusals (a
@@ -237,17 +243,38 @@ export function useStashReapplyRecovery(repoPath: string) {
     return true;
   }
 
+  /** The same for a repository that is live again but was left since `visit`: the hooks may
+   *  have taken the other one's options last, and keep them once this surface is gone. */
+  function refuseLaterVisit(visit: number, req: StashReapplyRequest) {
+    if (useUiStore.getState().repoVisit === visit) return false;
+    const when = `before the ${req.operationLabel} started`;
+    notifyRepoChanged(repoPath, "nothing was changed", when);
+    return true;
+  }
+
   /** A settled run clears only its own prompt: another may have been raised
    *  while it ran. */
   const clearOwnPrompt = (req: StashReapplyRequest) =>
     setPrompt((cur) => (cur?.request === req ? null : cur));
 
-  const pending =
+  // Each request whose own check is being asked, or whose run follows it, with its
+  // repository: held to the end of that run, so `pending` has no gap between the two and a
+  // run left behind holds only the repository it is in.
+  const [checking, setChecking] = useState<
+    readonly { request: StashReapplyRequest; repo: string }[]
+  >([]);
+  // The same requests for a press that comes before the render. A Cancel takes its own out:
+  // it stops a run that hasn't started, while one that has goes on.
+  const checkingRef = useRef(new Map<StashReapplyRequest, string>());
+  const checkingIn = (repo: string) => checking.some((c) => c.repo === repo);
+
+  const running =
     pullAutostash.isPending ||
     mergeAutostash.isPending ||
     rebaseAutostash.isPending ||
     rebaseOntoAutostash.isPending ||
     pullDecidedAutostash.isPending;
+  const pending = checkingIn(repoPath) || running;
 
   function runCompound(run: StashReapplyRun): Promise<AutostashOutcome> {
     switch (run.op) {
@@ -267,15 +294,33 @@ export function useStashReapplyRecovery(repoPath: string) {
     }
   }
 
+  /** Whether `req`'s own check lets it run. A Cancel during the check answers no. */
+  async function passesOwnCheck(
+    req: StashReapplyRequest,
+    mayStillRun: () => Promise<boolean>,
+  ) {
+    try {
+      if ((await mayStillRun()) && checkingRef.current.has(req)) return true;
+    } catch (e) {
+      toastErrorFrom(repoPath, e);
+    }
+    clearOwnPrompt(req);
+    return false;
+  }
+
   // Awaited, not per-call callbacks: a host can lose its effects mid-compound
   // (the pull-request selection or the repo tab changes), and react-query drops
   // per-call callbacks once the observer has no listeners — the report of a
   // recovery the user explicitly asked for would never arrive, stash included.
   async function runRecovery(req: StashReapplyRequest) {
+    const visit = useUiStore.getState().repoVisit;
+    // Ahead of every check below, so none of them answers from before the wait.
+    if (req.mayStillRun && !(await passesOwnCheck(req, req.mayStillRun)))
+      return;
     // Every compound funnels through here, whether confirmed or auto-run, so the
     // repo check sits here too: the compounds run through hooks bound to the
     // LIVE repo, and this closure's repo is the one the request was raised in.
-    if (refuseOutsideRepo(repoPath, req)) {
+    if (refuseOutsideRepo(repoPath, req) || refuseLaterVisit(visit, req)) {
       clearOwnPrompt(req);
       return;
     }
@@ -310,6 +355,20 @@ export function useStashReapplyRecovery(repoPath: string) {
     }
   }
 
+  function startRecovery(req: StashReapplyRequest) {
+    if (!req.mayStillRun) {
+      void runRecovery(req);
+      return;
+    }
+    checkingRef.current.set(req, repoPath);
+    setChecking((cur) => [...cur, { request: req, repo: repoPath }]);
+    // Two requests can overlap, so a settled one ends its own hold alone.
+    void runRecovery(req).finally(() => {
+      checkingRef.current.delete(req);
+      setChecking((cur) => cur.filter((c) => c.request !== req));
+    });
+  }
+
   /** Start the recovery for an already-classified refusal. */
   function begin(req: StashReapplyRequest) {
     // A caller reaching here after an await may have outlived its repo: no
@@ -317,7 +376,7 @@ export function useStashReapplyRecovery(repoPath: string) {
     if (refuseOutsideRepo(repoPath, req)) return;
     // Fire-and-forget: `handleError` is a synchronous guard expression for its
     // callers, so the compound can't be awaited from here.
-    if (settings.data?.autoStashOnPull) void runRecovery(req);
+    if (settings.data?.autoStashOnPull) startRecovery(req);
     else setPrompt({ request: req, repo: repoPath });
   }
 
@@ -335,6 +394,7 @@ export function useStashReapplyRecovery(repoPath: string) {
   function confirm(always: boolean) {
     if (!prompt) return;
     const { request, repo } = prompt;
+    if ([...checkingRef.current.values()].includes(repo)) return;
     if (refuseOutsideRepo(repo, request)) {
       setPrompt(null);
       return;
@@ -346,13 +406,16 @@ export function useStashReapplyRecovery(repoPath: string) {
         .mutateAsync({ ...settings.data, autoStashOnPull: true })
         .catch(() => undefined);
     }
-    void runRecovery(request);
+    startRecovery(request);
   }
 
   return {
     handleError,
     begin,
+    /** A run, or the check in front of it, is under way: the surface holds its acts. */
     pending,
+    /** The compound itself is under way, so the working tree and a branch may move. */
+    running,
     dialog: (
       <StashReapplyDialog
         target={
@@ -364,9 +427,17 @@ export function useStashReapplyRecovery(repoPath: string) {
               } satisfies StashReapplyTarget)
             : null
         }
-        onCancel={() => setPrompt(null)}
+        onCancel={() => {
+          if (prompt) checkingRef.current.delete(prompt.request);
+          setPrompt(null);
+        }}
         onConfirm={confirm}
-        pending={pending}
+        // A prompt left open by a repository switch reads as its own repository's.
+        pending={
+          prompt === null || prompt.repo === repoPath
+            ? pending
+            : checkingIn(prompt.repo)
+        }
       />
     ),
   };

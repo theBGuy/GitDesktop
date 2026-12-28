@@ -11,7 +11,7 @@ import {
   TagIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import {
   type ReactNode,
   useEffect,
@@ -102,6 +102,7 @@ import {
   refuseWhileBranchPushes,
   refuseWhilePushRuns,
   repoKeys,
+  repoStatusOptions,
   useBranchDiffFiles,
   useCompareBranches,
   useConflictPreview,
@@ -109,6 +110,7 @@ import {
   useDiscardLocalPrUpdate,
   useForgeStatus,
   useLocalPrHeadTip,
+  useLocalPrTipAhead,
   useMergeLocalPr,
   usePendingLocalPrWrites,
   usePendingRepoWrites,
@@ -117,7 +119,7 @@ import {
   useStartLocalPrUpdate,
   useUpdateBranchFrom,
 } from "@/lib/git/queries";
-import { providerLabel } from "@/lib/git/types";
+import { providerLabel, type RepoStatus } from "@/lib/git/types";
 import { useHotkeyAction } from "@/lib/hotkeys/hotkeys";
 import { useGenerateChordHint } from "@/lib/hotkeys/useGenerateChord";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
@@ -139,7 +141,12 @@ import {
 import {
   LOCAL_PR_MERGED_REFUSAL,
   type LocalPr,
+  type LocalPrActHold,
+  localPrActHold,
+  localPrActRefusal,
+  localPrBranchesMoved,
   openPendingUpdate,
+  readLocalPrFromDisk,
 } from "@/lib/pulls/local";
 import type { PrSection } from "@/lib/pulls/pr-section";
 import {
@@ -151,13 +158,19 @@ import {
 import { useAiEnabled } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
 import { useConflictResolve } from "@/lib/stores/conflict-resolve";
-import { landedIn, originNoteFor } from "@/lib/stores/notifications";
+import {
+  landedIn,
+  notifyRepoChanged,
+  originNoteFor,
+  refuseIfSwitched,
+} from "@/lib/stores/notifications";
 import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
 import { isUnread } from "@/lib/unread-store";
 import { useLatestRef } from "@/lib/use-latest-ref";
+import { useRetained } from "@/lib/use-retained";
 import { useToastClearance } from "@/lib/use-toast-clearance";
 import { cn } from "@/lib/utils";
 import {
@@ -356,6 +369,55 @@ type ApprovalWriteVars = {
   setsApproval: boolean;
 };
 
+/** The branch Update branch moves and what it merges, as they were at the press. */
+type UpdateTarget = { repo: string; id: string; base: string; head: string };
+
+/** Whether the stored record still takes this update. When it doesn't, the list is re-read
+ *  and the refusal said here. A failed read rejects with its own error. */
+async function recordTakesUpdate(
+  queryClient: QueryClient,
+  target: UpdateTarget,
+): Promise<boolean> {
+  const hold = localPrActHold(
+    await readLocalPrFromDisk(target.repo, target.id),
+    target,
+  );
+  if (hold === null) return true;
+  await queryClient
+    .invalidateQueries({ queryKey: localPrKey(target.repo) })
+    .catch(() => undefined);
+  toastErrorFrom(target.repo, new Error(localPrActRefusal(hold, "update")));
+  return false;
+}
+
+/** Whether the head an update moves in place is still the branch checked out, which is what
+ *  the stash run merges into. When it isn't, that is said here. A failed read rejects with
+ *  its own error. */
+async function headStillCheckedOut(
+  queryClient: QueryClient,
+  { repo, head }: UpdateTarget,
+): Promise<boolean> {
+  const options = repoStatusOptions(repo);
+  // A poll under way may have begun before the checkout changed, and a fetch would join it.
+  await queryClient.cancelQueries({ queryKey: options.queryKey, exact: true });
+  const status = await queryClient.fetchQuery({ ...options, staleTime: 0 });
+  if (status.branch?.name === head) return true;
+  toastErrorFrom(
+    repo,
+    new Error(`${head} is no longer checked out, so nothing was updated.`),
+  );
+  return false;
+}
+
+/** Why the stored record refuses to close: closing makes the cleanup discard an unfinished
+ *  conflict resolution, another window's too. A record already closed takes another close. */
+function closeHoldOf(
+  record: LocalPr,
+): Extract<LocalPrActHold, "merging" | "updating"> | null {
+  const hold = localPrActHold(record, record);
+  return hold === "merging" || hold === "updating" ? hold : null;
+}
+
 /** The one approval toggle, rendered in the composer and the footer so the two
  *  mounts cannot drift. */
 function ApproveToggle({
@@ -534,16 +596,14 @@ export function LocalPrView({
     id: string;
   } | null>(null);
   // The same hold when Update branch's dirty-tree refusal went to the stash-and-reapply
-  // recovery: from the moment its compound runs (`ran`, seen through `recovery.pending`,
+  // recovery: from the moment its compound runs (`ran`, seen through `recovery.running`,
   // since the recovery runs it unawaited) until the strip's reads answer after it. A
-  // prompt dismissed without running leaves it inert.
-  const [recoveringFor, setRecoveringFor] = useState<{
-    repo: string;
-    id: string;
-    base: string;
-    head: string;
-    ran: boolean;
-  } | null>(null);
+  // prompt that ran nothing, dismissed or refused, leaves it inert. One slot per
+  // repository: this view survives a switch between two, and each one's run goes on.
+  const [recoveringIn, setRecoveringIn] = useState<
+    Record<string, (UpdateTarget & { ran: boolean }) | undefined>
+  >({});
+  const recoveringFor = recoveringIn[repoPath];
   // The same hold after a conflict resolution moved the head (a clean start, a
   // finish, a discard that had landed): set as the write answers, cleared once the
   // strip's reads answer for the new tip.
@@ -608,10 +668,8 @@ export function LocalPrView({
     pr?.base ?? null,
     pr?.head ?? null,
   );
-  // Only a comparison whose last read answered says the head is in the base: a
-  // pending or failed read keeps the strategy's own row, even over an older answer.
-  const headInBase =
-    comparison.status === "success" && comparison.data.ahead.length === 0;
+  // The rows on screen, which a failed refresh leaves standing.
+  const listEmpty = comparison.data?.ahead.length === 0;
   // An approval is for one commit, so what it is worth rests on the head's tip alone;
   // the commits list only gates the acts of approving and merging.
   const headTipRead = useLocalPrHeadTip(
@@ -627,29 +685,59 @@ export function LocalPrView({
   // Held through the read's own retries: a comparison that never answered goes back
   // to pending on each, which would flip every reader between failed and checking.
   const comparisonFailed = failedSinceLastSuccess(comparison);
+  const tipCommit = headTip.kind === "at" ? headTip.commit : null;
+  // Asked of git only under an empty list, also after a failed refresh: a listed one names
+  // the commit it ends in.
+  const tipAhead = useLocalPrTipAhead(
+    repoPath,
+    pr?.base ?? null,
+    pr?.head ?? null,
+    pr?.status === "open" && listEmpty ? tipCommit : null,
+  );
+  const tipAheadFailed = failedSinceLastSuccess(tipAhead);
   const shownCommits: ShownCommits = (() => {
     switch (true) {
-      // This comparison never runs, and has no commits to show.
+      // This comparison never runs, and a branch holds its own tip.
       case pr !== undefined && pr.base === pr.head:
-        return { kind: "answered", newest: null };
+        return { kind: "empty", tipInBase: "yes" };
       case comparisonFailed:
-        return { kind: "failed" };
-      case comparison.status === "success":
         return {
-          kind: "answered",
-          newest: comparison.data.ahead[0]?.hash ?? null,
+          kind: "failed",
+          newest: comparison.data?.ahead[0]?.hash ?? null,
+          tipAhead: !tipAheadFailed && (tipAhead.data ?? 0) > 0,
         };
+      case comparison.status === "success": {
+        const newest = comparison.data.ahead[0]?.hash;
+        if (newest !== undefined) return { kind: "listed", newest };
+        if (tipAheadFailed) return { kind: "empty", tipInBase: "failed" };
+        if (tipAhead.data === undefined)
+          return { kind: "empty", tipInBase: "checking" };
+        return { kind: "empty", tipInBase: tipAhead.data === 0 ? "yes" : "no" };
+      }
       default:
         return { kind: "pending" };
     }
   })();
+  // The merge writes no commit only when git says the base holds the tip: an empty list can
+  // be older than the tip, so a count that is above zero, unread or failed proves nothing.
+  const headInBase =
+    listEmpty &&
+    shownCommits.kind === "empty" &&
+    shownCommits.tipInBase === "yes";
   useRereadLocalPrPair(
     repoPath,
     pr?.base ?? null,
     pr?.head ?? null,
+    tipCommit,
     pr?.status === "open" && approveNeedsReread(headTip, shownCommits),
   );
-  const localMergePlan = localMergePlanFor(pr, mergeStrategy, headInBase);
+  // The dialog shows its plan until it has faded out, whatever closed it, so the answer is
+  // followed only while the dialog and the record, which the count needs, are both open.
+  const planHeadInBase = useRetained(
+    headInBase,
+    mergeOpen && pr?.status === "open",
+  );
+  const localMergePlan = localMergePlanFor(pr, mergeStrategy, planHeadInBase);
   const mergeDraft = useMergeMessageDraft(localMergePlan);
   // A different PR must never inherit this one's drill-in, half-typed label, or
   // open delete/promote/edit/merge dialogs — a render-time state adjustment, not
@@ -786,6 +874,9 @@ export function LocalPrView({
     setMergeFailure(null);
     mergeDraft.reset();
   }
+  // The takeover and the missing record unmount the Publish dialog too. A record no longer
+  // open doesn't close it: a running publish closes the record first and needs its dialog.
+  if (promoteOpen && (takeover || pr === undefined)) setPromoteOpen(false);
   const headIsCurrent =
     pr !== undefined && status.data?.branch?.name === pr.head;
   const headDirty = headIsCurrent && hasTrackedChanges;
@@ -824,10 +915,13 @@ export function LocalPrView({
   // update-from, and the branch switcher runs the same write.
   const thisUpdateSettling =
     updateSettlingFor?.repo === repoPath && updateSettlingFor.id === pr?.id;
-  if (recoveringFor !== null && !recoveringFor.ran && recovery.pending)
-    setRecoveringFor({ ...recoveringFor, ran: true });
+  if (recoveringFor && !recoveringFor.ran && recovery.running)
+    setRecoveringIn((cur) => ({
+      ...cur,
+      [repoPath]: { ...recoveringFor, ran: true },
+    }));
   const recoverySettling =
-    recoveringFor?.repo === repoPath &&
+    recoveringFor !== undefined &&
     recoveringFor.id === pr?.id &&
     (recoveringFor.ran || recovery.pending);
   // A remounted view's slot and observer start empty, so the compound itself is
@@ -845,7 +939,11 @@ export function LocalPrView({
   const settleRecovery = useEffectEvent(
     (target: NonNullable<typeof recoveringFor>) => {
       void refetchStripReads(target).finally(() =>
-        setRecoveringFor((cur) => (cur === target ? null : cur)),
+        setRecoveringIn((cur) =>
+          cur[target.repo] === target
+            ? { ...cur, [target.repo]: undefined }
+            : cur,
+        ),
       );
     },
   );
@@ -1064,6 +1162,18 @@ export function LocalPrView({
     liveCanLinkIssuesRef.current = canLinkIssues;
   }, [canLinkIssues]);
 
+  // Focus's landing on either side of a takeover, named for where it is. The first child of
+  // every root below, so one element outlives the swap between them.
+  const viewSink = (
+    <span
+      ref={viewSinkRef}
+      tabIndex={-1}
+      role="group"
+      aria-label={takeover ? "Conflict editor" : "Pull request"}
+      className="sr-only"
+    />
+  );
+
   if (!pr) {
     // The same element as the loaded view's root, so it catches the focus of a Retry
     // whatever that finds.
@@ -1073,6 +1183,7 @@ export function LocalPrView({
         data-focus-rescue=""
         className="flex h-full flex-col outline-none"
       >
+        {viewSink}
         {isUnread(prs) ? (
           <div className="p-4">
             <LoadFailed
@@ -1122,11 +1233,7 @@ export function LocalPrView({
     ) !== undefined;
   // The commit a press approves: this render's, never one read at the press, since a
   // commit the user hasn't seen must not be approved.
-  const approveAt = approveGate(
-    headTip,
-    shownCommits,
-    comparison.isFetching || headTipRead.isFetching,
-  );
+  const approveAt = approveGate(headTip, shownCommits);
   // Withdrawing waits for no read: only the saving and merging holds stop it.
   const approveHeldReason = (() => {
     switch (true) {
@@ -1191,12 +1298,15 @@ export function LocalPrView({
     if (!pr || approveHeld) return;
     // An absolute value read at click, not a flip of whatever is stored, and not
     // optimistic: Merge's gate must rest on the stored record.
-    let mutate: ApprovalWriteVars["mutate"];
-    if (approvalPressed) mutate = clearApproval;
-    else {
+    let mutate: ApprovalWriteVars["mutate"] = clearApproval;
+    let moved = (_record: LocalPr) => false;
+    if (!approvalPressed) {
       if (approveAt.kind === "held") return;
       const { commit } = approveAt;
-      mutate = (cur) => setApproval(cur, commit);
+      // The commit was shown against these two branches: over a record another window
+      // moved to others, it would approve what this page never listed.
+      moved = (record) => localPrBranchesMoved(record, pr);
+      mutate = (cur) => (moved(cur) ? cur : setApproval(cur, commit));
     }
     const mine = { repo: repoPath, id: pr.id };
     setApproveSavingFor(mine);
@@ -1207,7 +1317,12 @@ export function LocalPrView({
       setsApproval: !approvalPressed,
     };
     try {
-      await update.mutateAsync(vars);
+      const written = await update.mutateAsync(vars);
+      if (moved(written))
+        toastErrorFrom(
+          mine.repo,
+          new Error(localPrActRefusal("moved", "approve")),
+        );
     } catch (e) {
       toastError(e);
     } finally {
@@ -1220,8 +1335,10 @@ export function LocalPrView({
 
   /** Close/Reopen, carrying any typed note. The note is appended in the SAME
    *  record mutation as the status flip, so the store can never persist one
-   *  without the other; the draft clears only once that write lands. A record
-   *  merged meanwhile is left as it is, and the draft stays. */
+   *  without the other; the draft clears only once that write lands, and only if it
+   *  is still the note that was sent. A record merged meanwhile is left as it is, and
+   *  so is one whose unfinished conflict resolution a close would discard; the draft
+   *  then stays. */
   async function setStatus(next: "open" | "closed") {
     // Appending the note makes this non-idempotent, and the mutate callback
     // re-reads the record from disk — so a second click lands after the first
@@ -1231,11 +1348,13 @@ export function LocalPrView({
     const note = comment.trim();
     const mine = { repo: repoPath, id: pr.id };
     setStatusSavingFor(mine);
+    let hold = null as ReturnType<typeof closeHoldOf>;
     try {
       const written = await update.mutateAsync({
         id: pr.id,
-        mutate: (cur) =>
-          cur.status === "merged"
+        mutate: (cur) => {
+          hold = next === "closed" ? closeHoldOf(cur) : null;
+          return cur.status === "merged" || hold !== null
             ? cur
             : {
                 ...cur,
@@ -1252,14 +1371,19 @@ export function LocalPrView({
                 status: next,
                 closedAt:
                   next === "closed" ? new Date().toISOString() : undefined,
-              },
+              };
+        },
       });
       if (written.status === "merged") {
         const refusal = next === "closed" ? "close" : "reopen";
-        toastError(new Error(LOCAL_PR_MERGED_REFUSAL[refusal]));
+        toastErrorFrom(mine.repo, new Error(LOCAL_PR_MERGED_REFUSAL[refusal]));
         return;
       }
-      setComment("");
+      if (hold !== null) {
+        toastErrorFrom(mine.repo, new Error(localPrActRefusal(hold, "close")));
+        return;
+      }
+      setComment((prev) => (prev.trim() === note ? "" : prev));
     } catch (e) {
       // Nothing was written, the note included — say so rather than leave a
       // silent no-op behind a button that promised to post it.
@@ -1391,26 +1515,48 @@ export function LocalPrView({
    *  rejection; dropping it on teardown would withdraw the offer entirely. */
   async function doUpdateBranch() {
     if (!pr || !canUpdateBranch) return;
-    if (promotionBlocksCheckout(repoPath)) {
-      toast.info(PROMOTION_BLOCKS_CHECKOUT);
-      return;
-    }
-    // An in-place update (head is the current branch) also queues on the
-    // network lock behind any push of this checkout, as BranchSwitcher's does.
-    // An unread status may be on the head, so it holds too; a detached HEAD
-    // updates off that lock.
-    const current = status.data?.branch?.name ?? null;
-    const mayBeInPlace = status.data === undefined || pr.head === current;
-    if (
-      refuseWhileBranchPushes(queryClient, repoPath, pr.head, current) ||
-      (mayBeInPlace && refuseWhilePushRuns(queryClient, repoPath))
-    ) {
-      return;
-    }
+    /** The checkout's status as last read, never this render's: the update waits. */
+    const statusNow = () =>
+      queryClient.getQueryData<RepoStatus>(
+        repoStatusOptions(repoPath).queryKey,
+      );
+    /** Whether a promotion or a push holds the update right now, saying which. */
+    const blockedNow = () => {
+      if (promotionBlocksCheckout(repoPath)) {
+        toast.info(PROMOTION_BLOCKS_CHECKOUT);
+        return true;
+      }
+      // An in-place update (head is the current branch) also queues on the
+      // network lock behind any push of this checkout, as BranchSwitcher's does.
+      // An unread status may be on the head, so it holds too; a detached HEAD
+      // updates off that lock.
+      const checkout = statusNow();
+      const current = checkout?.branch?.name ?? null;
+      const mayBeInPlace = checkout === undefined || pr.head === current;
+      return (
+        refuseWhileBranchPushes(queryClient, repoPath, pr.head, current) ||
+        (mayBeInPlace && refuseWhilePushRuns(queryClient, repoPath))
+      );
+    };
+    if (blockedNow()) return;
+    const visit = useUiStore.getState().repoVisit;
+    /** Away and back is a switch too: the mutation hooks may have taken the other
+     *  repository's options last, and keep them once this view is gone. */
+    const visitOver = () => useUiStore.getState().repoVisit !== visit;
     const mine = { repo: repoPath, id: pr.id };
-    const moved = { repo: repoPath, base: pr.base, head: pr.head };
+    const moved: UpdateTarget = { ...mine, base: pr.base, head: pr.head };
     setUpdateSettlingFor(mine);
     try {
+      if (!(await recordTakesUpdate(queryClient, moved))) return;
+      // The read gave the user time to switch, and a promotion or a push time to start.
+      const unmoved = `${moved.head} wasn't updated`;
+      const when = "before the update started";
+      if (refuseIfSwitched(mine.repo, unmoved, when)) return;
+      if (visitOver()) {
+        notifyRepoChanged(mine.repo, unmoved, when);
+        return;
+      }
+      if (blockedNow()) return;
       const outcome = await updateBranchFrom.mutateAsync({
         branch: pr.head,
         base: pr.base,
@@ -1426,19 +1572,28 @@ export function LocalPrView({
       // over uncommitted changes — the throwaway worktree path is always
       // clean. Anything else toasts.
       if (
-        status.data?.branch?.name === pr.head &&
+        !visitOver() &&
+        statusNow()?.branch?.name === pr.head &&
         recovery.handleError(e, {
           operationLabel: "update",
           detail: pr.base,
           reappliedMessage: `Updated from ${pr.base} and reapplied your changes.`,
           plainMessage: `Updated ${pr.head} from ${pr.base}`,
           run: { op: "merge", ref: pr.base },
+          // The prompt can stay open while another window changes the record, or a terminal
+          // the branch checked out.
+          mayStillRun: async () =>
+            (await recordTakesUpdate(queryClient, moved)) &&
+            headStillCheckedOut(queryClient, moved),
         })
       ) {
-        setRecoveringFor({ ...moved, id: mine.id, ran: false });
+        setRecoveringIn((cur) => ({
+          ...cur,
+          [moved.repo]: { ...moved, ran: false },
+        }));
         return;
       }
-      toastError(e);
+      toastErrorFrom(mine.repo, e);
     } finally {
       setUpdateSettlingFor((cur) => (cur === mine ? null : cur));
     }
@@ -1507,7 +1662,13 @@ export function LocalPrView({
       return;
     }
     useUiStore.getState().noteUserInteraction();
-    const started = { repo: repoPath, id: pr.id, base: pr.base, head: pr.head };
+    const started = {
+      repo: repoPath,
+      id: pr.id,
+      base: pr.base,
+      head: pr.head,
+      approvalAtStake: approvalPressed,
+    };
     const epoch = useUiStore.getState().interactionEpoch;
     const slot = { repo: started.repo, id: started.id };
     setStartingFor(slot);
@@ -1524,7 +1685,7 @@ export function LocalPrView({
           updatedToast(
             started.head,
             started.base,
-            result.approvalCleared,
+            started.approvalAtStake && result.approvalCleared,
             away,
           ),
         );
@@ -1544,7 +1705,7 @@ export function LocalPrView({
             : cur,
         );
     } catch (e) {
-      toastError(e);
+      toastErrorFrom(started.repo, e);
     } finally {
       setStartingFor((cur) => (cur === slot ? null : cur));
     }
@@ -1576,6 +1737,7 @@ export function LocalPrView({
       repo: repoPath,
       id: pr.id,
       head: pr.head,
+      approvalAtStake: approvalPressed,
     };
     const moved = { repo: repoPath, id: pr.id, base: pr.base, head: pr.head };
     if (!(await useConfirm.getState().ask(DISCARD_UPDATE_CONFIRM))) return;
@@ -1595,6 +1757,7 @@ export function LocalPrView({
           result,
           target.head,
           target.base,
+          target.approvalAtStake,
           landedIn(target.repo).away,
         ),
       );
@@ -1609,17 +1772,6 @@ export function LocalPrView({
     void conflictPreview.refetch();
     if (comparison.isError) void comparison.refetch();
   }
-
-  // Focus's landing on either side of a takeover, named for where it is.
-  const viewSink = (
-    <span
-      ref={viewSinkRef}
-      tabIndex={-1}
-      role="group"
-      aria-label={takeover ? "Conflict editor" : "Pull request"}
-      className="sr-only"
-    />
-  );
 
   // A paused merge (into the base) or a paused update (base into head) takes over
   // the whole PR view: the work lives in an isolated worktree, and

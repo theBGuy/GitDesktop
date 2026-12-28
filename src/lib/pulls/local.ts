@@ -101,7 +101,9 @@ export interface LocalPr {
   pendingUpdate?: PendingUpdate;
 }
 
-/** Why a write refuses a record another window or the MCP server merged meanwhile. */
+/** Why a write refuses a record marked merged meanwhile, by another window's merge or by the
+ *  check for branches merged outside the app (./reconcile). The MCP server can't merge a
+ *  local pull request. */
 export const LOCAL_PR_MERGED_REFUSAL: Record<
   "close" | "reopen" | "publish",
   string
@@ -111,6 +113,19 @@ export const LOCAL_PR_MERGED_REFUSAL: Record<
   publish: "This pull request was merged, so it can't be published.",
 };
 
+/** Whether `record` names other branches than `shown`, the ones an act was started with.
+ *  An open record follows a rename made in GitDesktop or through its MCP server, and a new
+ *  branch can take the old name. A rename in a terminal changes neither the record nor the
+ *  page. */
+export function localPrBranchesMoved(
+  record: Pick<LocalPr, "base" | "head">,
+  shown: Pick<LocalPr, "base" | "head">,
+): boolean {
+  return record.base !== shown.base || record.head !== shown.head;
+}
+
+// An agent's close reads the same seven: the list of this name in
+// `src-tauri/src/local_prs.rs`. Change both.
 const PENDING_UPDATE_FIELDS = [
   "base",
   "head",
@@ -136,6 +151,75 @@ export function openPendingUpdate(
   )
     ? (raw as PendingUpdate)
     : undefined;
+}
+
+/** Why the stored record no longer takes an act the page started. */
+export type LocalPrActHold =
+  "gone" | "not-open" | "moved" | "merging" | "updating";
+
+/** The first reason `record`, as stored now, no longer takes an act started with `shown`'s
+ *  branches, or null when it does: the holds the page puts on its own copy, which another
+ *  window or the MCP server can have outdated. A malformed pending field holds nothing. */
+export function localPrActHold(
+  record: LocalPr | undefined,
+  shown: Pick<LocalPr, "base" | "head">,
+): LocalPrActHold | null {
+  if (record === undefined) return "gone";
+  switch (true) {
+    case record.status !== "open":
+      return "not-open";
+    case localPrBranchesMoved(record, shown):
+      return "moved";
+    case !!record.pendingMerge?.worktreePath:
+      return "merging";
+    case openPendingUpdate(record) !== undefined:
+      return "updating";
+    default:
+      return null;
+  }
+}
+
+export type LocalPrAct = "merge" | "approve" | "publish" | "update" | "close";
+
+const ACT_HOLD_WHY: Record<LocalPrActHold, string> = {
+  gone: "This pull request no longer exists",
+  "not-open": "This pull request is no longer open",
+  moved: "This pull request's branches changed meanwhile",
+  merging: "This pull request has a paused merge",
+  updating: "This pull request has an unfinished conflict resolution",
+};
+
+const ACT_OUTCOME: Record<LocalPrAct, string> = {
+  merge: "nothing was merged",
+  approve: "it wasn't approved",
+  publish: "it wasn't published",
+  update: "nothing was updated",
+  close: "it wasn't closed",
+};
+
+const MOVED_REMEDY: Record<Exclude<LocalPrAct, "close">, string> = {
+  merge: " Check them, then merge.",
+  approve: " Check them, then approve.",
+  publish: " Check them, then publish.",
+  update: " Check them, then try again.",
+};
+
+const HOLD_REMEDY: Record<Exclude<LocalPrActHold, "moved">, string> = {
+  gone: "",
+  "not-open": "",
+  merging: " Finish or abort it first.",
+  updating: " Finish or discard it first.",
+};
+
+/** What a refused act says. Close never asks about the branches, so it has no words for
+ *  `moved`. */
+export function localPrActRefusal(
+  ...[hold, act]:
+    | [hold: Exclude<LocalPrActHold, "moved">, act: LocalPrAct]
+    | [hold: LocalPrActHold, act: Exclude<LocalPrAct, "close">]
+): string {
+  const remedy = hold === "moved" ? MOVED_REMEDY[act] : HOLD_REMEDY[hold];
+  return `${ACT_HOLD_WHY[hold]}, so ${ACT_OUTCOME[act]}.${remedy}`;
 }
 
 // Personal app-data, keyed by the repo's worktree-stable identity — never written
@@ -172,7 +256,8 @@ export async function reloadLocalPrs(): Promise<void> {
 }
 
 /** The record as the file holds it now, for a check right before an action that rests on
- *  it: another window or the MCP server may have changed it. Writes nothing. */
+ *  it: another window or the MCP server may have changed it. Changes no record, though it can
+ *  move a damaged store file aside; a missing or empty file answers what memory last read. */
 export async function readLocalPrFromDisk(
   repo: string,
   id: string,

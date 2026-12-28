@@ -401,7 +401,7 @@ describe("ResolveConflictsView, update mode", () => {
       written.push(next);
       return next;
     });
-    renderEditor({ pr: makePr({ approved: true }) });
+    renderEditor({ pr: makePr({ approved: true }), approvalAtStake: true });
     await waitFor(() =>
       expect(finishButton()).not.toHaveAttribute("aria-disabled"),
     );
@@ -496,7 +496,7 @@ describe("ResolveConflictsView, update mode", () => {
       written.push(next);
       return next;
     });
-    renderEditor({ pr: makePr({ approved: true }) });
+    renderEditor({ pr: makePr({ approved: true }), approvalAtStake: true });
     await screen.findByText(/^Merging/);
     await user.click(screen.getByRole("button", { name: "Discard" }));
     await waitFor(() =>

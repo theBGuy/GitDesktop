@@ -43,6 +43,14 @@ const CHECKING: HeadTip = { kind: "checking" };
 const FAILED: HeadTip = { kind: "failed" };
 const MISSING: HeadTip = { kind: "missing" };
 const at = (commit: string): HeadTip => ({ kind: "at", commit });
+const empty = (
+  tipInBase: Extract<ShownCommits, { kind: "empty" }>["tipInBase"],
+): ShownCommits => ({ kind: "empty", tipInBase });
+const failed = (newest: string | null, tipAhead = false): ShownCommits => ({
+  kind: "failed",
+  newest,
+  tipAhead,
+});
 
 function pr(over: Record<string, unknown> = {}): LocalPr {
   return {
@@ -81,13 +89,12 @@ describe("approvalState", () => {
     ["a false mark", { approved: false }, at(A), { kind: "none" }],
     ["a null mark", { approved: null }, at(A), { kind: "none" }],
     ["a missing mark", { approved: undefined }, at(A), { kind: "none" }],
-    [
-      'a "false" mark',
-      { approved: "false" },
-      at(A),
-      { kind: "current", commit: A },
-    ],
-    ["a 0 mark", { approved: 0 }, at(A), { kind: "current", commit: A }],
+    ['a "false" mark', { approved: "false" }, at(A), { kind: "none" }],
+    ['a "true" mark', { approved: "true" }, at(A), { kind: "none" }],
+    ["an empty mark", { approved: "" }, at(A), { kind: "none" }],
+    ["a 0 mark", { approved: 0 }, at(A), { kind: "none" }],
+    ["a 1 mark", { approved: 1 }, at(A), { kind: "none" }],
+    ["an object mark", { approved: {} }, at(A), { kind: "none" }],
     ["a tip not read yet", {}, CHECKING, { kind: "checking", commit: A }],
     [
       "a failed tip read",
@@ -160,103 +167,131 @@ describe("approvalState", () => {
 });
 
 describe("approveGate", () => {
-  const listed = (newest: string | null): ShownCommits => ({
-    kind: "answered",
-    newest,
-  });
+  const listed = (newest: string): ShownCommits => ({ kind: "listed", newest });
   const held = (why: ApproveHold) => ({ kind: "held", why });
   const allow = (commit: string) => ({ kind: "allow", commit });
 
-  it.each<[string, HeadTip, ShownCommits, boolean, object]>([
-    ["a tip not read yet", CHECKING, listed(A), false, held("checking")],
-    ["a failed tip read", FAILED, listed(A), false, held("tip-failed")],
-    ["a missing branch", MISSING, listed(A), false, held("missing")],
+  it.each<[string, HeadTip, ShownCommits, object]>([
+    ["a tip not read yet", CHECKING, listed(A), held("checking")],
+    ["a failed tip read", FAILED, listed(A), held("tip-failed")],
+    ["a missing branch", MISSING, listed(A), held("missing")],
     [
       "a failed tip read over a failed list",
       FAILED,
-      { kind: "failed" },
-      false,
+      failed(A),
       held("tip-failed"),
     ],
-    ["a pending list", at(A), { kind: "pending" }, true, held("checking")],
-    ["a failed list", at(A), { kind: "failed" }, false, held("list-failed")],
+    [
+      "a tip not read yet over an empty list",
+      CHECKING,
+      empty("yes"),
+      held("checking"),
+    ],
+    ["a pending list", at(A), { kind: "pending" }, held("checking")],
+    ["a failed list", at(A), failed(null), held("list-failed")],
+    ["a failed list at the tip", at(A), failed(A), held("list-failed")],
+    ["a failed list elsewhere", at(A), failed(B), held("list-failed")],
+    [
+      "a failed empty list whose tip the base lacks",
+      at(A),
+      failed(null, true),
+      held("list-failed"),
+    ],
     [
       "a list whose newest commit is not the tip",
       at(A),
       listed(B),
-      false,
       held("checking"),
     ],
-    [
-      "a list whose newest commit is the tip",
-      at(A),
-      listed(A),
-      false,
-      allow(A),
-    ],
-    [
-      "a list with commits under a read in flight",
-      at(A),
-      listed(A),
-      true,
-      allow(A),
-    ],
+    ["a list whose newest commit is the tip", at(A), listed(A), allow(A)],
     [
       "a list that spells the tip in uppercase",
       at(A),
       listed(A.toUpperCase()),
-      false,
       allow(A),
     ],
+    ["an empty list whose tip the base holds", at(A), empty("yes"), allow(A)],
+    // The list can be behind the tip, or be another ref's: a branch named
+    // `refs/tags/x` beside a tag `x` lists the tag's commits.
     [
-      "an empty list under a read in flight",
+      "an empty list whose tip the base lacks",
       at(A),
-      listed(null),
-      true,
+      empty("no"),
       held("checking"),
     ],
-    ["an empty list at rest", at(A), listed(null), false, allow(A)],
-  ])("over %s", (_name, tip, shown, readInFlight, gate) => {
-    expect(approveGate(tip, shown, readInFlight)).toEqual(gate);
+    [
+      "an empty list whose tip is not looked up yet",
+      at(A),
+      empty("checking"),
+      held("checking"),
+    ],
+    [
+      "an empty list whose tip couldn't be looked up",
+      at(A),
+      empty("failed"),
+      held("list-failed"),
+    ],
+  ])("over %s", (_name, tip, shown, gate) => {
+    expect(approveGate(tip, shown)).toEqual(gate);
   });
 });
 
 describe("the tip against the list", () => {
-  const PENDING: ShownCommits = { kind: "pending" };
-  const LIST_FAILED: ShownCommits = { kind: "failed" };
-  const EMPTY: ShownCommits = { kind: "answered", newest: null };
-  const ENDS_IN_TIP: ShownCommits = {
-    kind: "answered",
-    newest: A.toUpperCase(),
+  const lists: Record<string, ShownCommits> = {
+    pending: { kind: "pending" },
+    failed: failed(null),
+    "failed, at the tip": failed(A.toUpperCase()),
+    "failed, elsewhere": failed(B),
+    "failed, empty, tip not in the base": failed(null, true),
+    "at the tip": { kind: "listed", newest: A.toUpperCase() },
+    elsewhere: { kind: "listed", newest: B },
+    "empty, unchecked": empty("checking"),
+    "empty, check failed": empty("failed"),
+    "empty, tip in the base": empty("yes"),
+    "empty, tip not in the base": empty("no"),
   };
-  const ENDS_ELSEWHERE: ShownCommits = { kind: "answered", newest: B };
-  const lists = [PENDING, LIST_FAILED, EMPTY, ENDS_IN_TIP, ENDS_ELSEWHERE];
+  /** The lists `holds` answers true for. */
+  const where = (holds: (shown: ShownCommits) => boolean) =>
+    Object.keys(lists).filter((name) => holds(lists[name]));
 
-  it.each<[string, HeadTip, boolean[]]>([
-    ["a tip not read yet", CHECKING, [false, false, false, false, false]],
-    ["a failed tip read", FAILED, [true, true, true, true, true]],
-    ["a missing branch", MISSING, [false, false, false, false, false]],
-    ["a known tip", at(A), [false, true, false, false, true]],
-  ])(
-    "asks for a re-read over %s, for a list that is pending, failed, empty, at the tip, elsewhere",
-    (_name, tip, want) => {
-      expect(lists.map((shown) => approveNeedsReread(tip, shown))).toEqual(
-        want,
-      );
-    },
-  );
+  it.each<[string, HeadTip, string[]]>([
+    ["a tip not read yet", CHECKING, []],
+    ["a failed tip read", FAILED, Object.keys(lists)],
+    ["a missing branch", MISSING, []],
+    [
+      "a known tip",
+      at(A),
+      [
+        "failed",
+        "failed, at the tip",
+        "failed, elsewhere",
+        "failed, empty, tip not in the base",
+        "elsewhere",
+        "empty, check failed",
+        "empty, tip not in the base",
+      ],
+    ],
+  ])("asks for a re-read over %s", (_name, tip, want) => {
+    expect(where((shown) => approveNeedsReread(tip, shown))).toEqual(want);
+  });
 
-  it.each<[string, HeadTip, boolean[]]>([
-    ["a tip not read yet", CHECKING, [false, false, false, false, false]],
-    ["a failed tip read", FAILED, [false, false, false, false, false]],
-    ["a missing branch", MISSING, [false, false, false, false, false]],
-    ["a known tip", at(A), [false, false, false, false, true]],
-  ])(
-    "sees another commit over %s, for a list that is pending, failed, empty, at the tip, elsewhere",
-    (_name, tip, want) => {
-      expect(lists.map((shown) => listEndsElsewhere(tip, shown))).toEqual(want);
-    },
-  );
+  it.each<[string, HeadTip, string[]]>([
+    ["a tip not read yet", CHECKING, []],
+    ["a failed tip read", FAILED, []],
+    ["a missing branch", MISSING, []],
+    [
+      "a known tip",
+      at(A),
+      [
+        "failed, elsewhere",
+        "failed, empty, tip not in the base",
+        "elsewhere",
+        "empty, tip not in the base",
+      ],
+    ],
+  ])("sees a contradiction over %s", (_name, tip, want) => {
+    expect(where((shown) => listEndsElsewhere(tip, shown))).toEqual(want);
+  });
 });
 
 describe("readLocalPrFromDisk", () => {
@@ -286,7 +321,11 @@ describe("writing an approval", () => {
   it.each([
     ["a named approval", { approved: true, approvedCommit: A }],
     ["an unnamed approval", { approved: true }],
-    ["an odd mark", { approved: "false" }],
+    ['a "false" mark', { approved: "false" }],
+    ["a 0 mark", { approved: 0 }],
+    ["a 1 mark", { approved: 1 }],
+    ["an empty mark", { approved: "" }],
+    ["an object mark", { approved: {} }],
     ["a commit left behind", { approvedCommit: A }],
   ])("removes %s from the stored record", (_name, over) => {
     const cleared = clearApproval(pr(over));

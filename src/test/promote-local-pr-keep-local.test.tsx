@@ -558,6 +558,176 @@ describe("PromoteLocalPrDialog over a record merged meanwhile", () => {
   });
 });
 
+describe("PromoteLocalPrDialog over a record changed meanwhile", () => {
+  const PENDING = {
+    base: PR.base,
+    head: PR.head,
+    worktreePath: "C:/data/gd-resolve-0123456789ab",
+    worktreeId: "0123456789ab",
+    opId: "op-1",
+    startedAt: "2026-11-02T00:00:00Z",
+  };
+  const PAUSED: Partial<LocalPr> = {
+    pendingMerge: { ...PENDING, strategy: "merge", message: "m" },
+  };
+  const UNFINISHED: Partial<LocalPr> = {
+    pendingUpdate: { ...PENDING, journalRepo: REPO },
+  };
+  const NOT_OPEN =
+    "This pull request is no longer open, so it wasn't published.";
+  const MOVED =
+    "This pull request's branches changed meanwhile, so it wasn't published. Check them, then publish.";
+  /** The stored record, which each write reads fresh. */
+  let disk: LocalPr;
+
+  beforeEach(() => {
+    vi.mocked(gitBranches).mockResolvedValue(
+      ["main", "stable", "feat", "feat-2"].map((name) => row(name, false)),
+    );
+    vi.mocked(updateLocalPr).mockImplementation(async (_repo, _id, mutate) => {
+      disk = mutate(disk);
+      return disk;
+    });
+    forgePrCreate.mockResolvedValue({
+      number: 7,
+      url: "https://github.com/me/project/pull/7",
+    });
+  });
+
+  /** The dialog over `PR` as the page last read it; `reread` hands it the stored one. */
+  async function openOverOld() {
+    const onOpenChange = vi.fn();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const ui = (pr: LocalPr) => (
+      <QueryClientProvider client={client}>
+        <PromoteLocalPrDialog
+          repoPath={REPO}
+          pr={pr}
+          open
+          onOpenChange={onOpenChange}
+        />
+      </QueryClientProvider>
+    );
+    const error = vi.spyOn(toast, "error").mockImplementation(() => "");
+    const { rerender } = render(ui(PR));
+    await waitFor(() => expect(gitBranches).toHaveBeenCalled());
+    return { error, onOpenChange, reread: () => rerender(ui(disk)) };
+  }
+
+  it.each<[string, Partial<LocalPr>]>([
+    ["base", { base: "stable" }],
+    ["head", { head: "feat-2" }],
+  ])(
+    "a changed %s stores and pushes nothing, and the next press publishes the new names",
+    async (_name, over) => {
+      const user = userEvent.setup();
+      const moved: LocalPr = { ...PR, ...over };
+      disk = moved;
+      const before = JSON.stringify(disk);
+      const { error, onOpenChange, reread } = await openOverOld();
+      await user.click(publishButton());
+      await waitFor(() => expect(error).toHaveBeenCalledTimes(1));
+      expect(error.mock.calls[0][0]).toBe(MOVED);
+      expect(disk).toBe(moved);
+      expect(JSON.stringify(disk)).toBe(before);
+      expect(updateLocalPr).toHaveBeenCalledTimes(1);
+      expect(forgePrCreate).not.toHaveBeenCalled();
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(usePrCreateStore.getState().byRepo).toEqual({});
+
+      reread();
+      await waitFor(() =>
+        expect(publishButton()).not.toHaveAttribute("aria-disabled"),
+      );
+      vi.spyOn(toast, "success").mockImplementation(() => "");
+      await user.click(publishButton());
+      await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+      // The repository, the base, then the head.
+      expect(forgePrCreate.mock.calls[0].slice(1, 3)).toEqual([
+        moved.base,
+        moved.head,
+      ]);
+      await waitFor(() => expect(disk.comments).toHaveLength(1));
+      expect(disk.status).toBe("closed");
+      expect(error).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each<[string, Partial<LocalPr>, string]>([
+    ["is closed", { status: "closed" }, NOT_OPEN],
+    [
+      "has a paused merge",
+      PAUSED,
+      "This pull request has a paused merge, so it wasn't published. Finish or abort it first.",
+    ],
+    [
+      "has an unfinished resolution",
+      UNFINISHED,
+      "This pull request has an unfinished conflict resolution, so it wasn't published. Finish or discard it first.",
+    ],
+  ])(
+    "a record that %s stores and pushes nothing, and says why",
+    async (_name, over, refusal) => {
+      const stored: LocalPr = { ...PR, ...over };
+      disk = stored;
+      const { error, onOpenChange } = await openOverOld();
+      await userEvent.click(publishButton());
+      await waitFor(() => expect(error).toHaveBeenCalledTimes(1));
+      expect(error.mock.calls[0][0]).toBe(refusal);
+      expect(disk).toBe(stored);
+      expect(updateLocalPr).toHaveBeenCalledTimes(1);
+      expect(forgePrCreate).not.toHaveBeenCalled();
+      expect(forgePrComment).not.toHaveBeenCalled();
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(usePrCreateStore.getState().byRepo).toEqual({});
+      await waitFor(() =>
+        expect(publishButton()).not.toHaveAttribute("aria-disabled"),
+      );
+    },
+  );
+
+  it("a refusal after a repository switch names the one it was for", async () => {
+    disk = { ...PR, status: "closed" };
+    let land!: () => void;
+    const write = new Promise<void>((resolve) => {
+      land = resolve;
+    });
+    vi.mocked(updateLocalPr).mockImplementation(async (_repo, _id, mutate) => {
+      await write;
+      return mutate(disk);
+    });
+    const { error } = await openOverOld();
+    await userEvent.click(publishButton());
+    useUiStore.setState({ repoPath: "C:/other" });
+    await act(async () => land());
+    await waitFor(() => expect(error).toHaveBeenCalledTimes(1));
+    expect(error.mock.calls[0]).toEqual([
+      NOT_OPEN,
+      expect.objectContaining({ description: "In repo" }),
+    ]);
+  });
+
+  it("a record that was merged as well keeps the merged refusal", async () => {
+    const merged: LocalPr = {
+      ...PR,
+      ...PAUSED,
+      base: "stable",
+      status: "merged",
+    };
+    disk = merged;
+    const { error } = await openOverOld();
+    await userEvent.click(publishButton());
+    await waitFor(() => expect(error).toHaveBeenCalledTimes(1));
+    expect(error.mock.calls[0][0]).toBe(
+      "This pull request was merged, so it can't be published.",
+    );
+    expect(disk).toBe(merged);
+    expect(forgePrCreate).not.toHaveBeenCalled();
+  });
+});
+
 describe("PromoteLocalPrDialog on GitLab names the merge request !N", () => {
   const url = "https://gitlab.com/me/project/-/merge_requests/12";
 

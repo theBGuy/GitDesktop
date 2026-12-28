@@ -44,8 +44,15 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { withCrossNameGuidance } from "@/lib/pulls/cross-name-create";
-import { LOCAL_PR_MERGED_REFUSAL, type LocalPr } from "@/lib/pulls/local";
+import {
+  LOCAL_PR_MERGED_REFUSAL,
+  type LocalPr,
+  type LocalPrActHold,
+  localPrActHold,
+  localPrActRefusal,
+} from "@/lib/pulls/local";
 import { prRef } from "@/lib/pulls/pr-state";
 import { useUpdateLocalPr } from "@/lib/pulls/queries";
 import { useSetRepoLens } from "@/lib/repo-lens/queries";
@@ -202,15 +209,21 @@ export function PromoteLocalPrDialog({
   // The local writes promotion makes, one per step. Each is a functional update,
   // so a concurrent MCP edit to the same record survives it.
 
-  /** Rejects over a record merged meanwhile, which it leaves as it is. */
+  /** Rejects over a record that no longer takes this publish, or whose branches are not the
+   *  ones it sends, and leaves it as it is. The answer is kept from inside the write: a
+   *  record it closed would read as no longer open. */
   async function closeLocal(closedAt: string) {
+    let hold = null as LocalPrActHold | null;
     const written = await update.mutateAsync({
       id: pr.id,
-      mutate: (cur) =>
-        cur.status === "merged" ? cur : { ...cur, status: "closed", closedAt },
+      mutate: (cur) => {
+        hold = localPrActHold(cur, pr);
+        return hold === null ? { ...cur, status: "closed", closedAt } : cur;
+      },
     });
     if (written.status === "merged")
       throw new Error(LOCAL_PR_MERGED_REFUSAL.publish);
+    if (hold !== null) throw new Error(localPrActRefusal(hold, "publish"));
   }
 
   function linkLocal(body: string) {
@@ -395,7 +408,7 @@ export function PromoteLocalPrDialog({
         // dialog open either way (a may-have-landed error says to check before
         // retrying). A failed local close attempted no create: nothing to undo.
         if (closedAt === null) {
-          toastError(guided);
+          toastErrorFrom(repoPath, guided);
           return;
         }
         // Reopened BEFORE the toast, so the retry-capable dialog sits over a

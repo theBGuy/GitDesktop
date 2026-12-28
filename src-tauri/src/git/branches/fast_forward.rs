@@ -46,7 +46,7 @@ pub async fn git_fast_forward_behind(
 pub struct FastForwardAnswer {
     /// How many branches git reported moved.
     moved: u32,
-    /// The local PR store changed on disk, so the interface has to read it again.
+    /// A local PR lost its approval mark in the store, so the interface has to read it again.
     approvals_cleared: bool,
 }
 
@@ -55,7 +55,7 @@ pub struct FastForwardAnswer {
 pub(crate) struct FastForwardReport {
     /// The names of the branches that moved, in ref order.
     pub(crate) moved: Vec<String>,
-    /// A local PR on one of them lost its approval, whatever commit that was for.
+    /// A local PR on one of them lost its approval mark, whatever commit that was for.
     pub(crate) approvals_cleared: bool,
     /// Another operation held a lock, git's own on an index included, or the folder is another
     /// repository's now, so whatever hadn't moved by then was left.

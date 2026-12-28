@@ -7,9 +7,9 @@ import type { RebasePin } from "../types";
 /** With `fastForwardBehind` on, moves each local branch that is only behind the
  *  remote branch of its own name that it tracks up to it. A move clears the
  *  approval of the local pull requests on the branch, which are then read again:
- *  Merge starts from the cached one. Always resolves: it follows a fetch or pull
- *  that already succeeded, and a failure here must not make that one read as
- *  failed. */
+ *  an open page shows the cached one until then. Always resolves: it follows a
+ *  fetch or pull that already succeeded, and a failure here must not make that
+ *  one read as failed. */
 export const gitFastForwardBehind = async (repoPath: string): Promise<void> => {
   try {
     const { fastForwardBehind } = await loadSettings();

@@ -2714,15 +2714,16 @@ one grep away on the named symbol. Grows via Conventions-sync.
   strands across worktrees, races another writer (a second app instance, or
   the MCP server for a store it writes) or orphans on relocate.
 - **A local pull request's approval is for one commit** — it counts only while
-  `approved` is set, `approvedCommit` is a full object id, and the head branch
-  is on that commit. `src/lib/pulls/approval.ts` and `approved_commit` in
-  `src-tauri/src/local_prs.rs` hold the same rule: change both. The page (by
-  `git_local_pr_head_tip`), the merge and the MCP approve read the head's
-  commit through `branch_tip_sha`; the hold after a fetch compares the commit
-  its own listing gave. The page reads the approval through `approvalState`
-  and clears it with `clearApproval`, which takes the commit away with the
-  mark. `merge_local_pr` lands the approved commit itself and looks at the
-  branch again right before the base moves. Guard: `raw-local-approval-read`.
+  `approved` is exactly `true`, `approvedCommit` is a full object id, and the
+  head branch is on that commit. `src/lib/pulls/approval.ts` and
+  `approved_commit` in `src-tauri/src/local_prs.rs` hold the same rule: change
+  both. The page (by `git_local_pr_head_tip`), the merge and the MCP approve
+  read the head's commit through `branch_tip_sha`; the hold after a fetch
+  compares the commit its own listing gave. The page reads the approval
+  through `approvalState` and clears it with `clearApproval`, which takes the
+  commit away with the mark. `merge_local_pr` lands the approved commit itself
+  and looks at the branch again right before the base moves. Guard:
+  `raw-local-approval-read`.
 - **Settings writes seed the cache** — component-started settings writes go
   through the `src/lib/settings/queries.ts` hooks, and any new settings
   `useMutation` spreads `...settingsSeedCallbacks(queryClient,

@@ -5958,18 +5958,19 @@ impl ClaimFence<'_> {
     }
 }
 
-/// The approval a local PR's merge runs under: `head` must still be at `commit`, a full
-/// lowercase id. An approval is for one commit, so any other tip withdraws it.
+/// The approval a local PR's merge runs under: it counts only while `head` is at `commit`, a
+/// full lowercase id. At any other tip the merge is refused, and the refusal leaves the stored
+/// approval as it is.
 struct HeadApproval<'a> {
     head: &'a str,
     commit: &'a str,
 }
 
 impl HeadApproval<'_> {
-    /// Asked before the merge starts and again by [`finalize_branch`] right before the base
-    /// moves; the `Err` is the refusal. [`git_local_pr_head_tip`] reads the same way, so the
-    /// page and the merge judge one tip. It takes no git lock, so it may run inside a
-    /// working-tree hold.
+    /// Asked before the merge starts, before an `already-merged` answer, and by
+    /// [`finalize_branch`] right before the base moves; the `Err` is the refusal.
+    /// [`git_local_pr_head_tip`] reads the same way, so the page and the merge judge one tip.
+    /// It takes no git lock, so it may run inside a working-tree hold.
     async fn still_holds(&self, repo_path: &str) -> AppResult<()> {
         let head = self.head;
         let refusal = match crate::git::branches::branch_tip_sha(repo_path, head).await {
@@ -5991,8 +5992,8 @@ impl HeadApproval<'_> {
 }
 
 /// What [`finalize_branch`] asks right before it moves a branch: a finish its claim, a
-/// merge's start its approval. A finish asks no approval, since it lands the approved
-/// commit with the user's own resolution, which a refusal would throw away.
+/// merge's start its approval. A finish asks no approval: approving again can't change what
+/// that merge holds, so a refusal would leave the user's resolution with no way to land.
 #[derive(Clone, Copy)]
 enum WriteFence<'a> {
     Claim(&'a ClaimFence<'a>),
@@ -6528,8 +6529,9 @@ pub async fn git_local_pr_head_tip(repo_path: String, head: String) -> AppResult
 }
 
 /// What the merge names `approved` by in its resolve worktree: a ref only that worktree has,
-/// `refs/worktree/<head>`, so a conflict marker reads `worktree/<head>` instead of an id. git
-/// looks that name up before any tag or branch, and it is used only once it reads back as
+/// `refs/worktree/<head>`, so the branch, not an id, shows in a conflict marker and in the
+/// name of a file git moves aside for a folder (`bar~worktree_feat_x` for `feat/x`). git
+/// looks it up before any tag or branch, and it is used only once it reads back as
 /// `approved`; otherwise (a path too long for the ref) the commit itself is named.
 async fn approved_merge_rev(worktree_path: &str, head: &str, approved: &str) -> String {
     let (full_ref, name) = (format!("refs/worktree/{head}"), format!("worktree/{head}"));
@@ -6563,8 +6565,6 @@ pub(crate) async fn merge_local_pr(
     approved_commit: &str,
     root: &Path,
 ) -> AppResult<LocalPrMergeOutcome> {
-    use crate::git::runner::run_git;
-
     // Both names become refs, so both take the branch-name gate, which refuses refspec
     // metacharacters AND rev-expression syntax: `base` is the `refs/heads/<base>` that
     // finalize_base advances (`main~1` would resolve to an ancestor), `head` the exact
@@ -6739,37 +6739,26 @@ pub(crate) async fn merge_local_pr(
 
     match result {
         Ok(()) => {
-            // Clean: the worktree HEAD is the merged commit.
-            let new_sha = run_git(
-                Some(&worktree_path),
-                &["rev-parse", "HEAD"],
-                DEFAULT_TIMEOUT,
-            )
-            .await?
-            .stdout_lossy()
-            .trim()
-            .to_string();
-            // The tip is still in scope here — no need to recover it.
-            if let Err(err) = finalize_base(
-                state,
-                repo_path,
-                &stored_base,
-                &new_sha,
-                &current,
-                Some(&base_tip),
-                Some(WriteFence::Approval(&approval)),
-            )
-            .await
-            {
-                // base couldn't be advanced (e.g. checked out elsewhere, the ff-only
-                // failed, or the approval no longer holds) — clean up the worktree and
-                // surface the cause.
-                remove_resolve_worktree(state, repo_path, &worktree_path).await;
-                crate::oplog::finish(repo_path, &op_id, Some(err.to_string())).await;
-                return Err(err);
+            // One block, so a result that can't be read settles as a refused base move does.
+            let landed = async {
+                let new_sha = worktree_head(&worktree_path).await?;
+                finalize_base(
+                    state,
+                    repo_path,
+                    &stored_base,
+                    &new_sha,
+                    &current,
+                    Some(&base_tip),
+                    Some(WriteFence::Approval(&approval)),
+                )
+                .await
             }
+            .await;
+            // The journal first: a crash before the removal leaves an entry that tells the truth.
+            let error = landed.as_ref().err().map(ToString::to_string);
+            crate::oplog::finish(repo_path, &op_id, error).await;
             remove_resolve_worktree(state, repo_path, &worktree_path).await;
-            crate::oplog::finish(repo_path, &op_id, None).await;
+            landed?;
             Ok(LocalPrMergeOutcome {
                 status: "merged".to_string(),
                 conflicts: Vec::new(),
@@ -6812,8 +6801,8 @@ pub(crate) async fn merge_local_pr(
             } else {
                 // Genuine (non-conflict) failure: tear the worktree down (the main
                 // tree and base were never touched) and propagate.
-                remove_resolve_worktree(state, repo_path, &worktree_path).await;
                 crate::oplog::finish(repo_path, &op_id, Some(err.to_string())).await;
+                remove_resolve_worktree(state, repo_path, &worktree_path).await;
                 match err {
                     AppError::Git { code, stderr } => Err(AppError::Git {
                         code,
@@ -8608,8 +8597,8 @@ pub(crate) async fn update_local_pr_head(
             journal_repo: repo_path.to_string(),
         });
     }
-    remove_resolve_worktree(state, repo_path, &worktree_path).await;
     crate::oplog::finish(repo_path, &journal_id, Some(err.to_string())).await;
+    remove_resolve_worktree(state, repo_path, &worktree_path).await;
     Err(match err {
         AppError::Git { code, stderr } => AppError::Git {
             code,
@@ -43078,34 +43067,78 @@ mod tests {
         listed.lines().map(str::to_string).collect()
     }
 
+    /// A `post-checkout` body that puts a file where the merge's label ref needs a folder.
+    const BLOCK_LABEL: &str = "at=$(git rev-parse --absolute-git-dir) && \
+                               mkdir -p \"$at/refs\" && \
+                               echo x > \"$at/refs/worktree\" || exit 1";
+
     /// `feature` is on a later commit for as long as the strategy runs, and back on the
     /// approved one before and after it, so both looks at it pass: what lands is the
-    /// approved commit, never what the name reads meanwhile.
+    /// approved commit, never what the name reads meanwhile, also where the label's ref
+    /// can't be written and git is handed the fallback.
     #[tokio::test]
     async fn merge_local_pr_lands_the_approved_commit_while_the_head_moves_and_returns() {
-        for strategy in ["merge", "squash", "rebase"] {
+        for (strategy, unlabelled) in [
+            ("merge", false),
+            ("squash", false),
+            ("rebase", false),
+            ("merge", true),
+            ("squash", true),
+        ] {
+            let case = format!("{strategy}, unlabelled: {unlabelled}");
             let f = ApprovedMerge::new("lpm-moves-and-returns").await;
             let late = f.late_commit().await;
-            install_update_hook(&f.repo, "post-checkout", &point_feature(&f, &late, "moved"));
-            let back = point_feature(&f, &f.approved, "back");
+            let mut away = point_feature(&f, &late, "moved");
+            let mut back = point_feature(&f, &f.approved, "back");
+            if unlabelled {
+                away = format!("{BLOCK_LABEL}\n{away}");
+                let blocked = "[ -f \"$(git rev-parse --absolute-git-dir)/refs/worktree\" ]";
+                back = format!("{blocked} || exit 1\n{back}");
+            }
+            install_update_hook(&f.repo, "post-checkout", &away);
             install_update_hook(&f.repo, "post-merge", &back);
             install_update_hook(&f.repo, "post-commit", &back);
 
             let out = f.merge("feature", strategy, &f.approved).await;
-            let out = out.unwrap_or_else(|e| panic!("{strategy}: {e}"));
-            assert_eq!(out.status, "merged", "{strategy}");
+            let out = out.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(out.status, "merged", "{case}");
             for seen in ["moved", "back"] {
                 let seen = Path::new(&f.trace(seen)).exists();
-                assert!(seen, "{strategy}: fixture: both hooks ran");
+                assert!(seen, "{case}: fixture: both hooks ran");
             }
             let files = base_files(&f).await;
-            assert!(files.contains(&"f.txt".to_string()), "{strategy}");
-            assert!(!files.contains(&"late.txt".to_string()), "{strategy}");
+            assert!(files.contains(&"f.txt".to_string()), "{case}");
+            assert!(!files.contains(&"late.txt".to_string()), "{case}");
             if strategy == "merge" {
                 let second = rev(&f.repo, &format!("{}^2", f.base)).await;
-                assert_eq!(second, f.approved);
+                assert_eq!(second, f.approved, "{case}");
             }
         }
+    }
+
+    /// A clean merge whose result can't be read is a failed merge like any other: the base is
+    /// unmoved, the resolve worktree is gone and the entry is closed with the error.
+    #[tokio::test]
+    async fn merge_local_pr_cleans_up_a_merge_whose_result_cannot_be_read() {
+        let f = ApprovedMerge::new("lpm-unread-result").await;
+        // After the merge commit is made, HEAD names a branch that isn't there.
+        let lose = "git symbolic-ref HEAD refs/heads/gone";
+        install_update_hook(&f.repo, "post-merge", lose);
+
+        let merged = f.merge("feature", "merge", &f.approved).await;
+        let err = merged.map(|out| out.status).unwrap_err();
+        assert!(matches!(err, AppError::Git { code: 128, .. }), "{err:?}");
+        assert_eq!(f.base_now().await, f.base_tip, "base unmoved");
+        assert_eq!(resolve_worktree_count(&f.repo).await, 0);
+        let leaves = std::fs::read_dir(f.root()).unwrap().count();
+        assert_eq!(leaves, 0, "no resolve worktree is left on disk");
+        let entries = crate::oplog::git_oplog_list(f.repo.clone()).await.unwrap();
+        let entries: Vec<_> = entries
+            .iter()
+            .filter(|e| e.op == MERGE_LOCAL_PR_OP)
+            .map(|e| (e.status.as_str(), e.error.clone()))
+            .collect();
+        assert_eq!(entries, [("failed", Some(err.to_string()))]);
     }
 
     /// A commit that lands on `feature` once the merge has started and stays: the approved
@@ -43370,6 +43403,69 @@ mod tests {
         assert_nothing_started(&f.repo, &f.root(), MERGE_LOCAL_PR_OP).await;
     }
 
+    /// Only reads run between the merge's first look at the approval and its `already-merged`
+    /// answer, so no hook can move the head there, and the second look is pinned by its place.
+    #[test]
+    fn merge_local_pr_looks_at_the_approval_again_right_before_already_merged() {
+        use crate::source_scan::{
+            first_failing, flips, open_text, spliced, Kind, Node, Nodes, Scan,
+        };
+        const LOOK: &str = "approval.still_holds(repo_path).await?;";
+        const ANSWER: &str = "one `already-merged` answer, returned under the containment test";
+        const AGAIN: &str = "a look at the approval between that test and that answer";
+        /// The `if` that tests containment, and its body's returns that say `already-merged`.
+        fn answers(scan: &Scan) -> Option<(Node<'_>, Nodes<'_>)> {
+            let said = scan.lits().filter(|l| l.value() == Some("already-merged"));
+            let tested = scan.nodes().kind(Kind::If).filter(|i| {
+                i.cond()
+                    .is_some_and(|c| !scan.calls("is_ancestor").within(&c).is_empty())
+            });
+            let test = tested.first()?;
+            let answers = test.stmts().filter(|s| {
+                !said.within(s).is_empty() && s.expr().is_some_and(|e| e.kind() == Kind::Return)
+            });
+            (tested.len() == 1 && said.len() == 1).then_some((test, answers))
+        }
+        fn looks_again(scan: &Scan) -> Result<(), String> {
+            let found = answers(scan).and_then(|(test, answers)| Some((test, answers.first()?)));
+            let looks = found.as_ref().map(|(test, answer)| {
+                let looks = test.stmts().filter(|s| s.is(LOOK));
+                looks.before(answer).len()
+            });
+            first_failing(&[
+                (found.is_some(), ANSWER),
+                (looks.is_some_and(|looks| looks > 0), AGAIN),
+            ])
+        }
+
+        let ops = production_half(include_str!("ops.rs"));
+        let scan = Scan::of_fn("ops.rs", &ops, "merge_local_pr");
+        assert_eq!(looks_again(&scan), Ok(()));
+
+        let open = open_text(&scan);
+        let (test, answers) = answers(&scan).expect("the answer");
+        let look = test.stmts().filter(|s| s.is(LOOK)).expect_one().at();
+        let (test, answer) = (test.at(), answers.expect_one().at());
+        let without = spliced(&open, look.clone(), "");
+        let after = answer.end - look.len();
+        let dropped = "let _ = approval.still_holds(repo_path).await;";
+        let sometimes = format!("if approved.is_empty() {{ {LOOK} }}");
+        for (what, mutant) in [
+            ("removed", without.clone()),
+            ("after the answer", spliced(&without, after..after, LOOK)),
+            (
+                "ahead of the test",
+                spliced(&without, test.start..test.start, LOOK),
+            ),
+            ("its refusal dropped", spliced(&open, look.clone(), dropped)),
+            ("under a condition", spliced(&open, look, &sometimes)),
+        ] {
+            flips(&looks_again, &scan, &mutant, what, AGAIN);
+        }
+        let respelled = open.replacen("\"already-merged\"", "\"merged\"", 1);
+        flips(&looks_again, &scan, &respelled, "no such answer", ANSWER);
+    }
+
     /// A conflict's marker names the PR's branch, though git was handed one fixed commit, and
     /// a tag spelled like that label changes neither.
     #[tokio::test]
@@ -43405,15 +43501,13 @@ mod tests {
     #[tokio::test]
     async fn merge_local_pr_names_the_commit_where_its_label_cannot_be_written() {
         let f = ApprovedMerge::new("lpm-no-label").await;
-        let block = "at=$(git rev-parse --absolute-git-dir) && mkdir -p \"$at/refs\" && \
-                     echo x > \"$at/refs/worktree\" || exit 1";
         let wt = f.trace("wt");
         git(&f.repo, &["worktree", "add", "--detach", &wt]).await;
         let labelled = approved_merge_rev(&wt, "feature", &f.approved).await;
         assert_eq!(labelled, "worktree/feature");
         git(&f.repo, &["worktree", "remove", "--force", &wt]).await;
 
-        install_update_hook(&f.repo, "post-checkout", block);
+        install_update_hook(&f.repo, "post-checkout", BLOCK_LABEL);
         git(&f.repo, &["worktree", "add", "--detach", &wt]).await;
         let named = approved_merge_rev(&wt, "feature", &f.approved).await;
         assert_eq!(named, format!("{}^{{commit}}", f.approved));
