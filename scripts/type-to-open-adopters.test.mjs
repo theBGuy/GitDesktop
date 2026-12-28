@@ -200,6 +200,7 @@ const CORPUS = loadCorpus(
       !rel.startsWith("src/test/"),
   ),
 );
+const SCANNED = scan(CORPUS);
 const COMPARE = "src/features/compare/CompareBranchCombobox.tsx";
 const LABELS = "src/features/conversations/LabelPicker.tsx";
 
@@ -212,11 +213,11 @@ function mutate(rel, from, to) {
 }
 
 test("every single-choice combobox trigger wires useTypeToOpen", () => {
-  assert.deepEqual(scan(CORPUS).problems, []);
+  assert.deepEqual(SCANNED.problems, []);
 });
 
 test("the scan sees pickers of both kinds, and the hook is where it says", () => {
-  const { kinds } = scan(CORPUS);
+  const { kinds } = SCANNED;
   assert.ok(kinds.single.includes(COMPARE), kinds.single.join(", "));
   assert.ok(kinds.multiple.includes(LABELS), kinds.multiple.join(", "));
   const [[, hook] = []] = [...srcEntries(ROOT, (rel) => rel === HOOK)];
@@ -239,7 +240,7 @@ test("mutation: a root, trigger or input without the hook's spread fails", () =>
 });
 
 test("mutation: every picker's root needs the hook's spread", () => {
-  for (const rel of scan(CORPUS).kinds.single) {
+  for (const rel of SCANNED.kinds.single) {
     const [spread] = /\{\.\.\.\w+\.root\}/.exec(CORPUS.get(rel)) ?? [];
     assert.ok(spread, rel);
     const got = mutate(rel, spread, "");

@@ -7,17 +7,15 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { focusGuarded, ignoreHeldEnter } from "@/components/confirm-swap-focus";
-import { hasChordModifier, isImeKeydown } from "@/lib/hotkeys/binding";
+import {
+  hasChordModifier,
+  isImeKeydown,
+  isTypedText,
+} from "@/lib/hotkeys/binding";
 
 type BaseUIKeyEvent<T> = KeyboardEvent<T> & {
   preventBaseUIHandler: () => void;
 };
-
-/** Whether a `key` value is typed text, not a key's name. Length alone can't
- *  tell: macOS gives a letter outside the Basic Multilingual Plane, or two
- *  letters made by one key, whole. Every key name is ASCII, so two ASCII
- *  characters made by one key read as a name. */
-const isTypedText = (key: string) => key.length === 1 || /[^ -~]/.test(key);
 
 /**
  * Typing for a single-choice combobox whose search box sits in its popup: a
