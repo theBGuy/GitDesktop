@@ -1568,7 +1568,7 @@ fn holds_parts(dir: &Path) -> std::io::Result<bool> {
 }
 
 /// A dir's `HEAD` as git's `validate_headref` reads it (setup.c 2.56.1 :350-400).
-enum Head {
+pub(in crate::git) enum Head {
     /// Nothing there: git's `lstat` fails.
     Absent,
     /// The ref link or ref file [`is_git_dir`] describes.
@@ -1582,7 +1582,7 @@ enum Head {
 }
 
 /// The [`Head`] of `dir`; Err when a lookup or read fails other than as absent.
-fn head_kind(dir: &Path) -> std::io::Result<Head> {
+pub(in crate::git) fn head_kind(dir: &Path) -> std::io::Result<Head> {
     use std::io::Read;
     let head = dir.join("HEAD");
     let meta = match std::fs::symlink_metadata(&head) {

@@ -2587,13 +2587,19 @@ mod config_tests {
 
     /// Every repository-local name git itself clears is removed, except
     /// `GIT_CONFIG_COUNT` (`TEST_GIT_ENV` sets it, so an inherited count never holds), and
-    /// so is the template dir.
+    /// so are the template dir and the names that outrank a test's own author and committer.
     #[test]
     fn removed_env_covers_gits_local_repo_env() {
         for name in GIT_LOCAL_REPO_ENV
             .into_iter()
             .filter(|n| *n != "GIT_CONFIG_COUNT")
-            .chain(["GIT_TEMPLATE_DIR"])
+            .chain([
+                "GIT_TEMPLATE_DIR",
+                "GIT_AUTHOR_NAME",
+                "GIT_AUTHOR_EMAIL",
+                "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL",
+            ])
         {
             assert!(
                 TEST_GIT_ENV_REMOVED.contains(&name),

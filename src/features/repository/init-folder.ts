@@ -81,7 +81,12 @@ function describeBroken({
   isFile,
   missingTarget,
   worktreeOf,
+  ownerThere,
 }: CheckOf<"broken">): string {
+  if (worktreeOf !== null && ownerThere)
+    return above
+      ? `The folder above it, ${at}, was a worktree of ${worktreeOf}, but that repository no longer lists it. Open that repository instead.`
+      : `It was a worktree of ${worktreeOf}, but that repository no longer lists it. Open that repository instead.`;
   if (worktreeOf !== null)
     return above
       ? `The folder above it, ${at}, is a worktree of a repository that is no longer at ${worktreeOf}. If that repository moved, run git worktree repair in its new folder.`
@@ -138,6 +143,8 @@ const REFUSALS: {
       : "It's your home folder. Choose a folder inside it to make a repository.",
   drive: () =>
     "It's a whole drive. Choose a folder on it to make a repository.",
+  damagedBare: () =>
+    "It looks like a bare Git repository that Git can't read. It may be damaged.",
   broken: describeBroken,
   holdsRepositories: describeRepositories,
 };

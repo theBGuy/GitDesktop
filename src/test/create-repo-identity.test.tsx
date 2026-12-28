@@ -13,24 +13,40 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { revealFocusLanding } from "@/components/confirm-swap-focus";
 import { openFinishedRepo } from "@/features/repository/useOpenRepoByPath";
 import { CreateRepoDialog } from "@/features/welcome/CreateRepoDialog";
 import type { CommitIdentity, CreatedRepo } from "@/lib/git/api";
 import * as api from "@/lib/git/api";
+import type { CommitAuthor } from "@/lib/git/types";
 import type { AppError } from "@/lib/tauri/invoke";
 
 vi.mock("sonner", async (importOriginal) => ({
   ...(await importOriginal<typeof import("sonner")>()),
   toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }),
 }));
+const ask = vi.hoisted(() => ({
+  /** Whether Git has an author of its own. */
+  own: vi.fn<(path: string | null) => Promise<CommitIdentity>>(),
+  /** Whether Git can use the author given. */
+  given:
+    vi.fn<
+      (path: string | null, author: CommitAuthor) => Promise<CommitIdentity>
+    >(),
+}));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   createRepo: vi.fn(),
   validateRepo: vi.fn(),
-  gitCommitIdentity: vi.fn(),
+  gitCommitIdentity: (path: string | null, author: CommitAuthor | null) =>
+    author === null ? ask.own(path) : ask.given(path, author),
   gitGlobalIdentity: vi.fn(),
   gitSetGlobalIdentity: vi.fn(),
   gitGlobalDefaultBranch: vi.fn(),
+}));
+vi.mock("@/components/confirm-swap-focus", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/confirm-swap-focus")>()),
+  revealFocusLanding: vi.fn(),
 }));
 vi.mock("@/features/repository/useOpenRepoByPath", () => ({
   openFinishedRepo: vi.fn(),
@@ -72,7 +88,7 @@ function held<T>() {
   return { promise, resolve, reject };
 }
 
-const identityOf = vi.mocked(api.gitCommitIdentity);
+const { own: identityOf, given: usable } = ask;
 const createRepo = vi.mocked(api.createRepo);
 const saveGlobal = vi.mocked(api.gitSetGlobalIdentity);
 const readGlobal = vi.mocked(api.gitGlobalIdentity);
@@ -85,6 +101,7 @@ const made = (setupError: AppError | null = null): CreatedRepo => ({
 const foldersAsked = () =>
   identityOf.mock.calls.map(([path]) => path).filter((path) => path !== null);
 
+let client: QueryClient;
 let setOpen: (open: boolean) => void;
 function Host() {
   const [open, set] = useState(false);
@@ -104,7 +121,7 @@ const submit = () => screen.getByRole("button", { name: /Create repository/ });
 const readme = () => screen.getByRole("checkbox");
 
 function mount() {
-  const client = new QueryClient({
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   render(
@@ -149,6 +166,12 @@ function watchAdded() {
 
 beforeEach(() => {
   identityOf.mockReset().mockResolvedValue(KNOWN);
+  usable.mockReset().mockImplementation(async (_path, { name }) => {
+    // Later than the press, as Git answers: what the press set is on screen first.
+    await new Promise((r) => setTimeout(r, 20));
+    return name === "," ? NOBODY : KNOWN;
+  });
+  vi.mocked(revealFocusLanding).mockReset();
   createRepo.mockReset().mockResolvedValue(made());
   saveGlobal.mockReset().mockResolvedValue(undefined);
   readGlobal.mockReset().mockResolvedValue({ name: "", email: "" });
@@ -595,6 +618,60 @@ describe("an answer belongs to the folder it is about", () => {
     expect(foldersAsked()).toEqual([]);
   });
 
+  /** Presses for /work/harbor before the dialog has asked about it by itself. */
+  async function pressAhead(user: ReturnType<typeof userEvent.setup>) {
+    await openWithFields();
+    const about = held<CommitIdentity>();
+    identityOf.mockImplementation(async (path) =>
+      path === "/work/harbor" ? about.promise : BY_FOLDER,
+    );
+    fill(box("Local path"), "/work");
+    await user.click(submit());
+    await waitFor(() => expect(foldersAsked()).toContain("/work/harbor"));
+    return about;
+  }
+
+  it("keeps the fields asked for by a press made ahead, for the rest of the draft", async () => {
+    const user = userEvent.setup();
+    createRepo.mockRejectedValueOnce(new Error("not empty"));
+    const about = await pressAhead(user);
+    about.resolve(BY_FOLDER);
+    await waitFor(() => expect(failed).toHaveBeenCalledTimes(1));
+    const input = box("Your name");
+    // The dialog asks about the folder itself by then, so a refetch reaches the screen.
+    await pause(350);
+    const before = foldersAsked().length;
+    identityOf.mockImplementation(async (path) =>
+      path === "/work/harbor" ? KNOWN : BY_FOLDER,
+    );
+    await act(() =>
+      client.refetchQueries({ queryKey: ["commit-identity", "/work/harbor"] }),
+    );
+    expect(foldersAsked().length).toBeGreaterThan(before);
+    await flush();
+    expect(field("Your name")).toBe(input);
+  });
+
+  it("shows nothing on a reopened dialog from a press made ahead", async () => {
+    const user = userEvent.setup();
+    const about = await pressAhead(user);
+    await closeDialog();
+    await openDialog();
+    about.resolve(BY_FOLDER);
+    await waitFor(() => expect(createRepo).toHaveBeenCalledTimes(1));
+    identityOf.mockImplementation(async (path) =>
+      path === "/work/harbor" ? KNOWN : BY_FOLDER,
+    );
+    // Past the typing delay, or the folder left behind would still count as typed.
+    await pause(350);
+    const added = watchAdded();
+    fill(box("Name"), "harbor");
+    fill(box("Local path"), "/work");
+    await pause(350);
+    expect(added()).toEqual([]);
+    expect(field("Your name")).toBeNull();
+  });
+
   it("drops a refusal's ask with its folder, and toasts when the draft left it mid-run", async () => {
     const user = userEvent.setup();
     identityOf.mockImplementation(async (path) =>
@@ -616,6 +693,269 @@ describe("an answer belongs to the folder it is about", () => {
     await waitFor(() => expect(failed).toHaveBeenCalledTimes(1));
     expect(field("Your name")).toBeNull();
   });
+});
+
+describe("a typed name Git can't use", () => {
+  const REFUSAL =
+    "Git can't use this name: it has only punctuation that Git leaves out.";
+  const COMMA = { name: ",", email: "sam@example.com" };
+  const SAVED = { name: "Sam Doe", email: "sam@example.com" };
+  const typeComma = () => {
+    fillAuthor();
+    fill(box("Your name"), " , ");
+  };
+  const nothingDone = () => {
+    expect(saveGlobal).not.toHaveBeenCalled();
+    expect(createRepo).not.toHaveBeenCalled();
+  };
+  const noError = () => {
+    expect(box("Your name")).not.toHaveAttribute("aria-invalid");
+    expect(box("Your name")).not.toHaveAccessibleDescription();
+    expect(screen.queryByText(REFUSAL)).toBeNull();
+  };
+  const isRefused = () => {
+    expect(box("Your name")).toHaveAttribute("aria-invalid", "true");
+    expect(box("Your name")).toHaveAccessibleDescription(REFUSAL);
+    expect(submit()).toHaveAttribute("aria-disabled", "true");
+    expect(submit()).toHaveAccessibleDescription(REFUSAL);
+  };
+  const toasted = () =>
+    expect(failed.mock.calls).toEqual([
+      [
+        "Git can't use your name",
+        {
+          description:
+            '"," has only punctuation that Git leaves out. Nothing was created.',
+          duration: 8000,
+        },
+      ],
+    ]);
+  async function openOn(answer: CommitIdentity) {
+    identityOf.mockResolvedValue(answer);
+    mount();
+    await openDialog();
+    fillPlace();
+    await waitFor(() => expect(field("Your name")).not.toBeNull());
+    typeComma();
+  }
+
+  it.each([
+    ["globally", NOBODY],
+    ["in the repository", BY_FOLDER],
+  ] as const)(
+    "is refused on its field before anything is saved %s, until it is changed",
+    async (_where, answer) => {
+      const user = userEvent.setup();
+      await openOn(answer);
+      noError();
+      await user.click(submit());
+      await waitFor(() => expect(box("Your name")).toHaveFocus());
+      isRefused();
+      expect(usable.mock.calls).toEqual([[null, COMMA]]);
+      // jsdom has no layout: this shows only that the error is asked into view too.
+      const [[shown], ...more] = vi.mocked(revealFocusLanding).mock.calls;
+      expect(more).toEqual([]);
+      expect(shown).toContainElement(box("Your name"));
+      expect(shown).toHaveTextContent(REFUSAL);
+      expect(shown).not.toContainElement(box("Your email"));
+      nothingDone();
+      await user.keyboard("{Enter}");
+      await flush();
+      expect(usable).toHaveBeenCalledTimes(1);
+      nothingDone();
+      expect(failed).not.toHaveBeenCalled();
+      fill(box("Your name"), "Sam Doe");
+      noError();
+      expect(submit()).not.toHaveAttribute("aria-disabled", "true");
+      await user.click(submit());
+      await waitFor(() => expect(createRepo).toHaveBeenCalledTimes(1));
+      const global = answer === NOBODY;
+      expect(saveGlobal.mock.calls).toEqual(
+        global ? [["Sam Doe", "sam@example.com"]] : [],
+      );
+      expect(createRepo.mock.calls[0][0].identity).toEqual(
+        global ? null : SAVED,
+      );
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    },
+  );
+
+  it("asks again about the same name in the next draft", async () => {
+    const user = userEvent.setup();
+    await openOn(NOBODY);
+    await user.click(submit());
+    await waitFor(() => isRefused());
+    await closeDialog();
+    await openDialog();
+    fillPlace();
+    typeComma();
+    noError();
+    expect(submit()).not.toHaveAttribute("aria-disabled", "true");
+    await user.click(submit());
+    await waitFor(() => isRefused());
+    expect(usable).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["globally", NOBODY],
+    ["in the repository", BY_FOLDER],
+  ] as const)(
+    "leaves a repository name that can't be used to the create's own words (%s)",
+    async (_where, answer) => {
+      const user = userEvent.setup();
+      identityOf.mockResolvedValue(answer);
+      // Git fails on the path itself when it is asked about such a folder.
+      usable.mockImplementation(async (path) => {
+        if (path !== null)
+          throw {
+            kind: "git",
+            code: 128,
+            message: `fatal: unable to access '${path}/.git/config'`,
+          };
+        return KNOWN;
+      });
+      createRepo.mockRejectedValueOnce({
+        kind: "invalidArgument",
+        message: "invalid argument: invalid repository name: what: next",
+      });
+      mount();
+      await openDialog();
+      fillPlace("what: next");
+      await waitFor(() => expect(field("Your name")).not.toBeNull());
+      fillAuthor();
+      await user.click(submit());
+      await waitFor(() =>
+        expect(failed.mock.calls.map(([text]) => text)).toEqual([
+          "Invalid repository name: what: next",
+        ]),
+      );
+    },
+  );
+
+  it("holds nothing once the commit is planned no more, and still stands in another folder", async () => {
+    const user = userEvent.setup();
+    await openOn(NOBODY);
+    await user.click(submit());
+    await waitFor(() => isRefused());
+    fill(box("Local path"), "/work");
+    isRefused();
+    await user.click(readme());
+    expect(screen.queryByText(REFUSAL)).toBeNull();
+    expect(submit()).not.toHaveAttribute("aria-disabled", "true");
+    await user.click(readme());
+    isRefused();
+    await user.click(readme());
+    await user.click(submit());
+    await waitFor(() => expect(createRepo).toHaveBeenCalledTimes(1));
+    expect(usable).toHaveBeenCalledTimes(1);
+    expect(saveGlobal).not.toHaveBeenCalled();
+  });
+
+  it("toasts when the question itself fails, with nothing saved or made", async () => {
+    const user = userEvent.setup();
+    await openOn(NOBODY);
+    usable.mockRejectedValueOnce(new Error("no git"));
+    await user.click(submit());
+    await waitFor(() =>
+      expect(failed.mock.calls.map(([text]) => text)).toEqual(["no git"]),
+    );
+    nothingDone();
+    noError();
+    expect(submit()).not.toHaveAttribute("aria-disabled", "true");
+  });
+
+  /** Presses, and holds Git's answer about the name. */
+  async function pressAndHold(answer: CommitIdentity = NOBODY) {
+    const user = userEvent.setup();
+    const asking = held<CommitIdentity>();
+    await openOn(answer);
+    usable.mockReturnValueOnce(asking.promise);
+    await user.click(submit());
+    await waitFor(() => expect(usable).toHaveBeenCalledTimes(1));
+    return { user, asking };
+  }
+
+  it("is told in a toast when the dialog closed while it was asked", async () => {
+    const { asking } = await pressAndHold();
+    await closeDialog();
+    asking.resolve(NOBODY);
+    await waitFor(() => toasted());
+    nothingDone();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("is told in a toast, and leaves a dialog reopened since alone", async () => {
+    const { asking } = await pressAndHold();
+    await closeDialog();
+    await openDialog();
+    typeComma();
+    act(() => box("Name").focus());
+    asking.resolve(NOBODY);
+    await flush();
+    noError();
+    expect(box("Name")).toHaveFocus();
+    nothingDone();
+    toasted();
+  });
+
+  it("is told in a toast when nothing is to be committed any more", async () => {
+    const { user, asking } = await pressAndHold();
+    await user.click(readme());
+    asking.resolve(NOBODY);
+    await waitFor(() => toasted());
+    nothingDone();
+    expect(field("Your name")).toBeNull();
+    // The same name is still refused once the fields are back.
+    await user.click(readme());
+    isRefused();
+  });
+
+  it("is told in a toast when the draft names another folder by then", async () => {
+    const { asking } = await pressAndHold(BY_FOLDER);
+    identityOf.mockImplementation(async (path) =>
+      path === "/work/harbor" ? KNOWN : BY_FOLDER,
+    );
+    fill(box("Local path"), "/work");
+    await waitFor(() => expect(field("Your name")).toBeNull());
+    asking.resolve(NOBODY);
+    await waitFor(() => toasted());
+    nothingDone();
+  });
+
+  it("is told in a toast, with the focus left alone, when the name was changed while it was asked", async () => {
+    const { asking } = await pressAndHold();
+    fill(box("Your name"), "Sam Doe");
+    act(() => box("Your email").focus());
+    asking.resolve(NOBODY);
+    await flush();
+    noError();
+    expect(box("Your email")).toHaveFocus();
+    expect(submit()).not.toHaveAttribute("aria-disabled", "true");
+    nothingDone();
+    toasted();
+  });
+});
+
+it("has every repository read its author again after a global save", async () => {
+  const user = userEvent.setup();
+  identityOf.mockResolvedValue(NOBODY);
+  mount();
+  const keys = [
+    ["repo", "/a", "user-identity"],
+    ["repo", "/b", "user-identity"],
+    ["repo", "/a", "status"],
+  ];
+  for (const key of keys) client.setQueryData(key, {});
+  await openDialog();
+  fillPlace();
+  fillAuthor();
+  await user.click(submit());
+  await waitFor(() => expect(createRepo).toHaveBeenCalledTimes(1));
+  expect(keys.map((key) => client.getQueryState(key)?.isInvalidated)).toEqual([
+    true,
+    true,
+    false,
+  ]);
 });
 
 it("scrolls the fields between a header and buttons that stay", async () => {
@@ -721,6 +1061,7 @@ describe("Git refuses although nobody was asked", () => {
     },
   );
 
+  // Git took the name when asked, so this is a refusal the question couldn't foresee.
   it("toasts when the fields were showing, and keeps them", async () => {
     const user = userEvent.setup();
     identityOf.mockResolvedValue(NOBODY);
@@ -733,6 +1074,7 @@ describe("Git refuses although nobody was asked", () => {
     await waitFor(() => identityToast());
     expect(foldersAsked()).toEqual([]);
     expect(box("Your name")).toHaveValue("  Sam Doe ");
+    expect(box("Your name")).not.toHaveAttribute("aria-invalid");
   });
 
   it("toasts when nothing is to be committed any more", async () => {
@@ -752,7 +1094,7 @@ describe("Git refuses although nobody was asked", () => {
 
 describe("a repository that was made, but not all of it", () => {
   it.each([
-    [true, "Created harbor without its first commit"],
+    [true, "Created harbor, but its first commit didn't finish"],
     [false, "Created harbor, but its description wasn't saved"],
   ])(
     "opens, with a toast in place of the success one (commit planned: %s)",

@@ -7,13 +7,16 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Toaster } from "@/components/ui/sonner";
+import { ErrorDialog } from "@/features/errors/ErrorDialog";
 import { GitIdentitySection } from "@/features/settings/GitSection";
 import { SettingsScreen } from "@/features/settings/SettingsScreen";
+import { presentError } from "@/lib/error-summary";
 import * as api from "@/lib/git/api";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
@@ -137,12 +140,12 @@ it("offers the same button on a composed toast of that one error, and keeps a ca
   mount();
   act(() => {
     toastComposedError({
-      title: "Created harbor without its first commit",
+      title: "Created harbor, but its first commit didn't finish",
       errors: [gitError(REFUSAL)],
       description: TITLE,
     });
   });
-  await screen.findByText("Created harbor without its first commit");
+  await screen.findByText("Created harbor, but its first commit didn't finish");
   expect(screen.getByRole("button", { name: "Open Settings" })).toBeVisible();
   act(() => toastErrorWithNote(gitError(REFUSAL), "In harbor."));
   expect(await screen.findByText("In harbor.")).toBeInTheDocument();
@@ -156,7 +159,7 @@ it.each([
     "composed",
     () =>
       toastComposedError({
-        title: "Created harbor without its first commit",
+        title: "Created harbor, but its first commit didn't finish",
         errors: [WITH_HOOK],
       }),
   ],
@@ -174,26 +177,102 @@ it.each([
   },
 );
 
-it("keeps one button beside a composed toast's View", async () => {
-  mount();
+it("puts Details beside a composed toast's View, and Open Settings in the dialog", async () => {
+  mount(
+    <>
+      <Host />
+      <ErrorDialog />
+    </>,
+  );
   act(
     () =>
       void toastComposedError({
         title: "Created it",
-        errors: [gitError(REFUSAL)],
+        errors: [WITH_HOOK],
         view: { url: "https://example.com", open: () => undefined },
       }),
   );
   await screen.findByRole("button", { name: "View" });
-  expect(screen.getByRole("button", { name: "Open Settings" })).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Details" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Open Settings" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Details" }));
+  const dialog = within(await screen.findByRole("dialog"));
+  expect(dialog.getByText(/and the hook's own words/)).toBeVisible();
+  const footer = dialog.getByRole("button", { name: "Copy" }).parentElement;
+  expect(
+    within(footer as HTMLElement)
+      .getAllByRole("button")
+      .map((b) => b.textContent?.trim()),
+  ).toEqual(["View", "Open Settings", "Close", "Copy"]);
+  await waitFor(() => {
+    expect(document.activeElement?.textContent).toBe("Close");
+    expect(footer).toContainElement(document.activeElement as HTMLElement);
+  });
 });
+
+it("has no Open Settings in the dialog of an error that names no fix", async () => {
+  mount(<ErrorDialog />);
+  act(() => useErrorDialog.getState().open(presentError(gitError("a\nb"))));
+  await screen.findByRole("dialog");
+  expect(screen.queryByRole("button", { name: "Open Settings" })).toBeNull();
+});
+
+/** Holds every close animation, as a browser does for a tenth of a second. */
+function holdClosing() {
+  let end!: () => void;
+  const finished = new Promise<void>((r) => {
+    end = r;
+  });
+  const running = vi
+    .spyOn(Element.prototype, "getAnimations")
+    .mockImplementation(function (this: Element) {
+      return this.closest('[data-slot="dialog-content"]')
+        ? ([{ finished, pending: false, playState: "running" }] as never)
+        : [];
+    });
+  return () => {
+    running.mockRestore();
+    end();
+  };
+}
+
+it.each([
+  ["at once", false],
+  ["after the landing", true],
+])(
+  "leads from the dialog to the Name field, and focus stays there (dialog gone %s)",
+  async (_when, animated) => {
+    const user = userEvent.setup();
+    mount(
+      <>
+        <Host />
+        <ErrorDialog />
+      </>,
+    );
+    await user.click(screen.getByRole("textbox", { name: "Commit title" }));
+    act(() => toastError(WITH_HOOK));
+    await user.click(await screen.findByRole("button", { name: "Details" }));
+    const dialog = await screen.findByRole("dialog");
+    const button = within(dialog).getByRole("button", {
+      name: "Open Settings",
+    });
+    act(() => button.focus());
+    const release = animated ? holdClosing() : () => undefined;
+    await user.keyboard("{Enter}");
+    expect(useErrorDialog.getState().presentation).toBeNull();
+    await waitFor(() => expect(nameField()).toHaveFocus());
+    expect(dialog.isConnected).toBe(animated);
+    release();
+    await waitFor(() => expect(dialog.isConnected).toBe(false));
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(nameField()).toHaveFocus();
+  },
+);
 
 it("says so when the name is set but Git can't use it", async () => {
   mount();
   act(() =>
     toastError(
-      gitError("fatal: name consists only of disallowed characters: ..."),
+      gitError("fatal: name consists only of disallowed characters: ,"),
     ),
   );
   expect(
@@ -201,7 +280,7 @@ it("says so when the name is set but Git can't use it", async () => {
   ).toBeInTheDocument();
   expect(
     screen.getByText(
-      "It needs at least one letter or number. Change it in Settings.",
+      "It's blank or has only punctuation that Git leaves out. Change it in Settings.",
     ),
   ).toBeInTheDocument();
   expect(

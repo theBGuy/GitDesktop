@@ -80,9 +80,9 @@ wherever you are in the app, except while a dialog is open:
   \`owner/name\`, or browse and clone your **GitHub**, **GitLab**, or **Bitbucket**
   repos from their tabs.
 - **Create repository** ({{kbd:new-repository}}) — start a new repo with an optional
-  README, \`.gitignore\`, and license. If Git has no name and email yet, the dialog asks
-  for them, since every commit carries both. They're saved for all your repositories, or
-  for the new one alone when your Git settings pick a name by folder.
+  README, \`.gitignore\`, and license. If Git has no name and email for the first
+  commit, the dialog asks for them. They're saved for all your repositories, or for the
+  new one alone when your Git settings pick a name by folder.
 
 On macOS, the menu bar mirrors these: **File → New / Open / Clone Repository…** plus
 an **Open Recent** list of your last ten repos, with **Settings…** in the **GitDesktop**
@@ -125,9 +125,9 @@ first commit. The dialog can also add a README and a \`.gitignore\`, unless the 
 already has them.
 
 There's no offer for a folder that holds other repositories (ones a \`.gitignore\` leaves
-out don't count), your home folder, a whole drive, or a folder whose \`.git\` Git can't
-use. A message says which it is. On the Agent screen, a dropped folder that isn't a
-repository is attached to your message instead.
+out don't count), your home folder, a whole drive, or a folder whose repository Git can't
+read. A message says which it is.{{ai}} On the Agent screen, dropping a folder doesn't
+bring up the offer, since a drop there adds files to your message.{{/ai}}
 
 ## Finding your way around
 

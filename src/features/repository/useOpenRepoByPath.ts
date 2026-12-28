@@ -120,6 +120,18 @@ function departureOf(stillCurrent: () => boolean): DepartureCell {
   );
 }
 
+/** A held claim that also needs `mayLand`, asked first: a terminal's claim remembers an
+ *  open dialog as its own refusal and reports it. The departing tab stays the one
+ *  captured at the claim. */
+function narrowClaim(
+  stillCurrent: () => boolean,
+  mayLand: () => boolean,
+): () => boolean {
+  const narrowed = () => mayLand() && stillCurrent();
+  claimedDepartures.set(narrowed, departureOf(stillCurrent));
+  return narrowed;
+}
+
 /** Notes the latest open without claiming one; the check fails once a newer
  *  open or any navigation arrives. */
 export const repoOpenWatermark = openClaims.watermark;
@@ -289,10 +301,10 @@ export function offerFinishedRepo(
 /**
  * Ends an open whose folder Git calls no repository: offers to make it one
  * ({@link offerToInit}), then opens the result through `open` with the request's own
- * claim. The claim is passed on as it is, since its departing tab is stored against the
- * function itself. A repository made here that isn't opened, because something newer was
- * asked for or another dialog is open, is recorded in recents all the same and named in
- * a toast that offers Open. Resolves whether the switch was requested.
+ * claim; for a repository made here, no dialog may be open either when the switch is
+ * requested. One made here that isn't opened, because something newer was asked for or a
+ * dialog is open, is recorded in recents all the same and named in a toast that offers
+ * Open. Resolves whether the switch was requested.
  */
 export async function openOrOfferInit(
   path: string,
@@ -304,11 +316,12 @@ export async function openOrOfferInit(
   if (answer === null) return false;
   const { info, made } = answer;
   if (!made) return await open(info, stillCurrent);
-  // Asked here because only a terminal's claim looks at dialogs, and a switch can close
-  // one the user opened meanwhile, with their text in it.
-  let opened = false;
-  if (anyOpenModal()) await openRecorded(info, () => false);
-  else opened = await open(info, stillCurrent);
+  // Asked at the landing, since a dialog can open during the recents write and the
+  // warm-up, and the switch would close it with the user's text in it.
+  const opened = await open(
+    info,
+    narrowClaim(stillCurrent, () => !anyOpenModal()),
+  );
   if (opened) toast.success(`Created ${info.name}`);
   else offerFinishedRepo(openRecorded, info, "Created");
   return opened;

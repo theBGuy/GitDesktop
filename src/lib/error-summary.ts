@@ -21,7 +21,7 @@ export interface ErrorPresentation {
   long: boolean;
   /** The next-step line a toast shows under the summary. */
   hint?: string;
-  /** Where the user can put the cause right. The toast's button goes there. */
+  /** Where the user can put the cause right. The toast and Details lead there. */
   fix?: "git-identity";
   /** The composed toast's View target, carried so Details can still offer it:
    *  the toast is dismissed the moment Details opens. Never set by `presentError`. */
@@ -1113,7 +1113,7 @@ const IDENTITY_COPY = {
   },
   unusable: {
     summary: "Git can't use your name",
-    hint: "It needs at least one letter or number. Change it in Settings.",
+    hint: "It's blank or has only punctuation that Git leaves out. Change it in Settings.",
   },
 };
 

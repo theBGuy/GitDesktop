@@ -602,6 +602,31 @@ describe("a request that something else overtakes", () => {
     expect(successes()).toEqual([OFFERS_OPEN]);
   });
 
+  it.each(SOURCES)(
+    "stays put when a dialog opens during the recents write (%s)",
+    async (source) => {
+      const writing = deferred<void>();
+      h.addRecent.mockImplementationOnce(() => writing.promise);
+      const terminal = source === "terminal" ? terminalClaim() : null;
+      const claim = terminal?.claim ?? claimRepoOpen();
+      const seen = watch(mount()(FOLDER, source, claim));
+      await dialog();
+      await press(createButton());
+      await waitFor(() => expect(recorded()).toEqual(MADE_ONCE));
+      await noDialog();
+      otherDialog();
+      writing.resolve();
+      await settlesTo(seen, false);
+      expect(opened()).toEqual([]);
+      expect(recorded()).toEqual(MADE_ONCE);
+      expect(successes()).toEqual([OFFERS_OPEN]);
+      expect(errors()).toEqual([]);
+      // Asked for the offer alone: a refusal here would have the terminal say so too.
+      if (terminal !== null)
+        expect(terminal.seen).toEqual({ asked: 1, refused: false });
+    },
+  );
+
   // The path is set without a navigation, which would retire the claim: this shows only
   // which tab a claim that still stands departs from.
   it("opens from the tab on screen at the request, not at the end", async () => {
@@ -810,6 +835,7 @@ describe("a folder that gets no offer", () => {
     isFile: false,
     missingTarget: null,
     worktreeOf: null,
+    ownerThere: false,
   } as const;
 
   it.each<[string, FolderCheck, string]>([
@@ -837,6 +863,32 @@ describe("a folder that gets no offer", () => {
         worktreeOf: "C:\\code\\shop",
       },
       "It's a worktree of a repository that is no longer at C:\\code\\shop. If that repository moved, run git worktree repair in its new folder.",
+    ],
+    [
+      "a worktree its repository dropped",
+      {
+        ...broken,
+        isFile: true,
+        worktreeOf: "C:\\code\\shop",
+        ownerThere: true,
+      },
+      "It was a worktree of C:\\code\\shop, but that repository no longer lists it. Open that repository instead.",
+    ],
+    [
+      "above: a worktree its repository dropped",
+      {
+        ...broken,
+        above: true,
+        isFile: true,
+        worktreeOf: "C:\\code\\shop",
+        ownerThere: true,
+      },
+      "The folder above it, C:\\my files, was a worktree of C:\\code\\shop, but that repository no longer lists it. Open that repository instead.",
+    ],
+    [
+      "a damaged bare repository",
+      { kind: "damagedBare" },
+      "It looks like a bare Git repository that Git can't read. It may be damaged.",
     ],
     [
       "a lost target",

@@ -635,6 +635,13 @@ chords).
   `presentError(e).summary` from `@/lib/error-summary`, never a raw
   `errorMessage(e)`, which keeps the Rust error-kind lead (`invalid argument: …`)
   and every line of a multi-line message.
+- An error whose cause the user can put right in Settings names it as `fix` in
+  `presentError`; a toast about that one error and its `ErrorDialog` then offer
+  Open Settings, one about several errors doesn't (`composedErrorPresentation`
+  keeps no `fix`). It opens through `src/lib/settings-opener.ts`, since
+  `toast.ts` can't import the ui store. An open of a folder the user named that
+  Git calls no repository ends in `openOrOfferInit`, never a toast of its own (a
+  Recents row keeps Locate and Remove, a submodule its own toast).
 - A caption over a GROUP of controls rides `LabeledGroup`
   (`src/components/form/labeled-group.tsx`), which ties the group to it via
   `role="group"` + `aria-labelledby` — a `<Label>` that associates with nothing

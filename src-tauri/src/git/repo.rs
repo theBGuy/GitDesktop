@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tauri::State;
@@ -605,6 +605,13 @@ pub async fn create_repo(
 /// it is, and what a failed `git init` leaves, which its error names. Once the repository
 /// exists, a failure is its `setup_error`.
 async fn create_repo_core(state: &AppState, options: CreateRepoOptions) -> AppResult<CreatedRepo> {
+    let (root, branch) = prepare_repo(&options).await?;
+    make_repo(state, &root, &branch, &options).await
+}
+
+/// Where the repository goes and its first branch, once everything that can be refused
+/// before anything exists has been asked.
+async fn prepare_repo(options: &CreateRepoOptions) -> AppResult<(PathBuf, String)> {
     let name = options.name.trim();
     if name.is_empty() || name.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*']) {
         return Err(AppError::InvalidArgument(format!(
@@ -614,16 +621,7 @@ async fn create_repo_core(state: &AppState, options: CreateRepoOptions) -> AppRe
     let branch = first_branch(&options.default_branch).await?;
 
     let root = Path::new(&options.parent_dir).join(name);
-    let occupied = root.exists()
-        && std::fs::read_dir(&root)
-            .map(|mut d| d.next().is_some())
-            .unwrap_or(true);
-    if occupied {
-        return Err(AppError::InvalidArgument(format!(
-            "{} already exists and is not empty",
-            root.display()
-        )));
-    }
+    refuse_occupied(&root)?;
     let root_str = root.to_string_lossy().into_owned();
 
     // The first commit would fail without an author, so that is asked before anything exists.
@@ -645,16 +643,42 @@ async fn create_repo_core(state: &AppState, options: CreateRepoOptions) -> AppRe
             return Err(refusal);
         }
     }
+    Ok((root, branch))
+}
 
-    tokio::fs::create_dir_all(&root)
+/// Makes what [`prepare_repo`] allowed. The folder is looked at again, since the author was
+/// asked in between and the chosen files are written over whatever is there.
+async fn make_repo(
+    state: &AppState,
+    root: &Path,
+    branch: &str,
+    options: &CreateRepoOptions,
+) -> AppResult<CreatedRepo> {
+    refuse_occupied(root)?;
+    tokio::fs::create_dir_all(root)
         .await
         .map_err(AppError::Io)?;
-    init_repository(&root_str, &branch).await?;
-    let setup = set_up_repo(state, &root, name, &options).await;
+    let root_str = root.to_string_lossy().into_owned();
+    init_repository(&root_str, branch).await?;
+    let setup = set_up_repo(state, root, options.name.trim(), options).await;
     Ok(CreatedRepo {
         root: root_str,
         setup_error: setup.err(),
     })
+}
+
+fn refuse_occupied(root: &Path) -> AppResult<()> {
+    let occupied = root.exists()
+        && std::fs::read_dir(root)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(true);
+    if occupied {
+        return Err(AppError::InvalidArgument(format!(
+            "{} already exists and is not empty",
+            root.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Everything after `git init`: the author, the description, the chosen files and the first
@@ -1217,7 +1241,6 @@ mod create_repo_tests {
     use super::validate_repo_tests::outside_any_repo;
     use super::*;
     use crate::git::runner::{TEST_GIT_HANG_GUARD, TEST_GLOBAL_CONFIG};
-    use std::path::PathBuf;
 
     /// `useConfigOnly`: without it git makes up `user@host` on a machine whose name has a dot.
     const NOBODY: &str = "[user]\n\tuseConfigOnly = true\n";
@@ -1400,6 +1423,60 @@ mod create_repo_tests {
         }
     }
 
+    fn is_occupied<T>(made: &AppResult<T>) -> bool {
+        matches!(made, Err(AppError::InvalidArgument(m))
+            if m.ends_with("new already exists and is not empty"))
+    }
+
+    #[tokio::test]
+    async fn an_occupied_folder_is_refused_before_the_author_is_asked() {
+        let fx = fx(NOBODY);
+        std::fs::create_dir(&fx.root).unwrap();
+        // An empty one is taken as it is, so the author is what is missing.
+        let made = fx.create(fx.options()).await;
+        assert!(matches!(&made, Err(AppError::Git { .. })), "{made:?}");
+        std::fs::write(fx.root.join("README.md"), "mine").unwrap();
+        let made = fx.create(fx.options()).await;
+        assert!(is_occupied(&made), "{made:?}");
+    }
+
+    /// The file arrives after the first look at the folder, which comes before the question.
+    #[tokio::test]
+    async fn a_file_that_appears_while_the_author_is_asked_is_kept() {
+        let fx = fx(SAM);
+        let (state, options) = (AppState::default(), fx.options());
+        let made = TEST_GLOBAL_CONFIG
+            .scope(fx.global.clone(), async {
+                let (root, branch) = prepare_repo(&options).await.unwrap();
+                std::fs::create_dir(&root).unwrap();
+                std::fs::write(root.join("README.md"), "mine").unwrap();
+                make_repo(&state, &root, &branch, &options).await
+            })
+            .await;
+        assert!(is_occupied(&made), "{made:?}");
+        let kept = std::fs::read_to_string(fx.root.join("README.md")).unwrap();
+        assert_eq!(kept, "mine");
+        assert!(!fx.root.join(".git").exists());
+    }
+
+    /// The name given is fine, but the commit would take the config's committer.
+    #[tokio::test]
+    async fn a_committer_git_cannot_use_makes_nothing_whatever_name_is_given() {
+        let fx = fx("[user]\n\tuseConfigOnly = true\n[committer]\n\tname = ,\n");
+        let made = fx
+            .create(CreateRepoOptions {
+                identity: author("Sam", "sam@example.invalid"),
+                ..fx.options()
+            })
+            .await;
+        assert!(!fx.root.exists(), "{made:?}");
+        assert!(
+            matches!(&made, Err(AppError::Git { stderr, .. })
+                if stderr.starts_with("fatal: name consists only of disallowed characters")),
+            "{made:?}"
+        );
+    }
+
     /// The files are staged and the author saved, so only the commit is left to do.
     #[tokio::test]
     async fn a_commit_that_fails_is_reported_beside_the_repository() {
@@ -1439,10 +1516,11 @@ mod create_repo_tests {
         assert_eq!(failed["setupError"]["message"], "no");
         let options: CreateRepoOptions = serde_json::from_value(serde_json::json!({
             "name": "n", "description": "", "parentDir": "p", "initReadme": false,
-            "gitignore": null, "license": null, "defaultBranch": "main",
+            "gitignore": "Rust", "license": null, "defaultBranch": "main",
             "identity": {"name": "Ann", "email": "a@example.invalid"}
         }))
         .unwrap();
+        assert_eq!(options.gitignore.as_deref(), Some("Rust"));
         assert_eq!(options.identity.unwrap().name, "Ann");
     }
 }

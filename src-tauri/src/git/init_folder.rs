@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, AppResult};
 use crate::git::repo::{validate_repo, GITIGNORE_TEMPLATES};
 use crate::git::runner::{run_git, run_git_raw, DEFAULT_TIMEOUT};
+use crate::git::submodule::{head_kind, Head};
+use crate::git::types::{CommitAuthor, RepoInfo};
 use crate::git::worktree::{same_wt_path, strip_verbatim};
 
 /// What the look for repositories inside may take, git's listing and our own looks together.
@@ -29,6 +31,7 @@ const NAMED: usize = 3;
     rename_all_fields = "camelCase"
 )]
 pub enum FolderCheck {
+    /// `has_files`: Git would list something here. Empty folders and ignored files don't count.
     Ready {
         name: String,
         has_files: bool,
@@ -48,13 +51,17 @@ pub enum FolderCheck {
     Drive,
     /// A `.git` that Git refuses, in the folder `at`: this one, or one above it (`above`).
     /// `at` is a resolved path, so comparing it with the path asked about proves nothing.
+    /// `owner_there`: the repository of `worktree_of` is still where it was.
     Broken {
         at: String,
         above: bool,
         is_file: bool,
         missing_target: Option<String>,
         worktree_of: Option<String>,
+        owner_there: bool,
     },
+    /// A bare repository that Git doesn't take for one, since part of it is gone.
+    DamagedBare,
     /// `openable`: Git can open each of them; false once one is bare or damaged.
     HoldsRepositories {
         names: Vec<String>,
@@ -120,11 +127,23 @@ pub async fn git_init_folder(options: InitFolderOptions) -> AppResult<InitFolder
 }
 
 /// Whether Git can name the author and committer of a commit in `repo_path`, which need not
-/// exist yet. `None` asks for no repository in particular.
+/// exist yet. `None` asks for no repository in particular. With an `author`, whether Git can
+/// use that name and email, whatever name the config holds; nothing is written.
 #[tauri::command]
-pub async fn git_commit_identity(repo_path: Option<String>) -> AppResult<CommitIdentity> {
+pub async fn git_commit_identity(
+    repo_path: Option<String>,
+    author: Option<CommitAuthor>,
+) -> AppResult<CommitIdentity> {
     let git_dir = identity_git_dir(repo_path.as_deref()).await?;
-    Ok(match identity_refusal(&git_dir, None).await? {
+    let refusal = match &author {
+        None => identity_refusal(&git_dir, None).await?,
+        Some(author) => {
+            let (name, email) = (author.name.trim(), author.email.trim());
+            let given = ["user", "author", "committer"].map(|section| (section, name, email));
+            refusal_with(&git_dir, &given).await?
+        }
+    };
+    Ok(match refusal {
         None => CommitIdentity::Known,
         Some(_) => CommitIdentity::Unknown {
             per_folder: names_authors_per_folder(&git_dir).await,
@@ -155,26 +174,39 @@ fn is_there(path: &Path) -> io::Result<bool> {
 }
 
 /// `path` with every link resolved, spelled the way Git and the user do.
-fn resolved(path: &Path) -> io::Result<PathBuf> {
+fn resolved(path: &Path) -> AppResult<PathBuf> {
     let real = dunce::canonicalize(path)?;
-    if !cfg!(windows) {
+    let verbatim = real.to_str().filter(|text| text.starts_with(r"\\?\"));
+    let Some(verbatim) = verbatim.filter(|_| cfg!(windows)) else {
         return Ok(real);
+    };
+    // `dunce` keeps the lead for a network folder, a long path, and a name only that form can
+    // hold ("project."). For the last, Git goes to another folder ("project") however it is
+    // given the path (measured, git 2.51.1).
+    let plain = PathBuf::from(strip_verbatim(verbatim));
+    if !std::fs::canonicalize(&plain).is_ok_and(|found| found == real) {
+        return Err(AppError::Command(format!(
+            "GitDesktop can't work in {}, because Git can't open a folder of that name.",
+            plain.display()
+        )));
     }
-    Ok(match real.to_str() {
-        // A network folder keeps its verbatim lead through `dunce`.
-        Some(text) => PathBuf::from(strip_verbatim(text)),
-        None => real,
-    })
+    Ok(plain)
 }
 
 async fn check_folder(path: &str, home: Option<PathBuf>) -> AppResult<FolderCheck> {
+    Ok(look_at(path, home).await?.0)
+}
+
+/// What the folder at `path` is, and the resolved folder that answer is about. Whatever
+/// follows works there: a link at `path` can lead elsewhere by the time the look is over.
+async fn look_at(path: &str, home: Option<PathBuf>) -> AppResult<(FolderCheck, PathBuf)> {
+    let given = PathBuf::from(path);
     match tokio::fs::metadata(path).await {
         Ok(found) if found.is_dir() => {}
-        Ok(_) => return Ok(FolderCheck::NotAFolder),
-        Err(e) if is_absent(&e) => return Ok(FolderCheck::Missing),
+        Ok(_) => return Ok((FolderCheck::NotAFolder, given)),
+        Err(e) if is_absent(&e) => return Ok((FolderCheck::Missing, given)),
         Err(e) => return Err(AppError::Io(e)),
     }
-    let given = PathBuf::from(path);
     let (folder, home) = blocking(move || {
         let folder = resolved(&given)?;
         // A home that can't be resolved can't be this folder or lie in it.
@@ -184,6 +216,11 @@ async fn check_folder(path: &str, home: Option<PathBuf>) -> AppResult<FolderChec
         Ok((folder, up))
     })
     .await?;
+    Ok((judge(&folder, home).await?, folder))
+}
+
+/// What the resolved `folder` is. `home`: how many folders above the home folder it lies.
+async fn judge(folder: &Path, home: Option<usize>) -> AppResult<FolderCheck> {
     let Some(path) = folder.to_str() else {
         return Err(AppError::Command(format!(
             "GitDesktop can't work in {}, because its name isn't valid text.",
@@ -208,16 +245,18 @@ async fn check_folder(path: &str, home: Option<PathBuf>) -> AppResult<FolderChec
         if !blocking(move || Ok(is_there(&dot_git)?)).await? {
             continue;
         }
-        // An ancestor Git accepts is one it chose not to reach (a mount boundary).
-        let refused =
-            up == 0 || matches!(validate_repo(shown(dir)).await, Err(AppError::NotARepo(_)));
-        if refused {
+        if up == 0 || is_refused(validate_repo(shown(dir)).await)? {
             let dir = dir.to_path_buf();
             return blocking(move || Ok(broken(&dir, up > 0))).await;
         }
     }
+    // Git answered otherwise for a whole one. A folder inside a damaged one isn't noticed.
+    let itself = folder.to_path_buf();
+    if blocking(move || Ok(is_bare_repository(&itself)?)).await? {
+        return Ok(FolderCheck::DamagedBare);
+    }
     let scratch = tempfile::tempdir()?;
-    let found = repositories_inside(&folder, scratch.path(), SCAN_BUDGET).await?;
+    let found = repositories_inside(folder, scratch.path(), SCAN_BUDGET).await?;
     if !found.names.is_empty() {
         return Ok(FolderCheck::HoldsRepositories {
             total: found.names.len(),
@@ -225,14 +264,24 @@ async fn check_folder(path: &str, home: Option<PathBuf>) -> AppResult<FolderChec
             openable: found.openable,
         });
     }
-    blocking(move || Ok(ready(&folder)?)).await
+    let folder = folder.to_path_buf();
+    blocking(move || Ok(ready(&folder, found.has_files)?)).await
 }
 
-fn ready(folder: &Path) -> io::Result<FolderCheck> {
-    let (mut has_files, mut has_readme, mut has_gitignore) = (false, false, false);
+/// Whether `answer` about an ancestor that holds a `.git` says it is damaged. One Git accepts,
+/// or refuses in other words, is one it chose not to reach (a mount boundary).
+fn is_refused(answer: AppResult<RepoInfo>) -> AppResult<bool> {
+    match answer {
+        Err(AppError::NotARepo(_)) => Ok(true),
+        Err(unasked @ (AppError::Timeout(_) | AppError::Io(_))) => Err(unasked),
+        _ => Ok(false),
+    }
+}
+
+fn ready(folder: &Path, has_files: bool) -> io::Result<FolderCheck> {
+    let (mut has_readme, mut has_gitignore) = (false, false);
     for entry in std::fs::read_dir(folder)? {
         let name = entry?.file_name().to_string_lossy().to_lowercase();
-        has_files = true;
         has_readme |= name == "readme" || name.starts_with("readme.");
         has_gitignore |= name == ".gitignore";
     }
@@ -260,11 +309,13 @@ fn broken(dir: &Path, above: bool) -> FolderCheck {
         .map(|target| dir.join(path_of(target)))
         .filter(|target| std::fs::metadata(target).is_err_and(|e| is_absent(&e)))
         .map(|target| tidied(&target));
+    let owner = missing.as_deref().and_then(worktree_owner);
     FolderCheck::Broken {
         at: shown(dir),
         above,
         is_file,
-        worktree_of: missing.as_deref().and_then(worktree_owner).map(shown),
+        worktree_of: owner.map(shown),
+        owner_there: owner.is_some_and(|main| is_there(&main.join(".git")).unwrap_or(false)),
         missing_target: missing.as_deref().map(shown),
     }
 }
@@ -317,6 +368,8 @@ struct Inside {
     /// Nearest first, then by name, with `/` between their parts.
     names: Vec<String>,
     openable: bool,
+    /// Git listed something, our own folder left out.
+    has_files: bool,
 }
 
 /// The repositories inside `folder` that Git would meet in an `add` of it, `.gitignore`
@@ -398,12 +451,12 @@ fn refuse_unread(folder: &Path, stderr: &str) -> AppResult<()> {
 /// - an entry ending in `/`, a repository git would take in whole;
 /// - a folder on the way to an entry that holds a `.git`, which git refused, or it would
 ///   have listed the folder with a slash. It never lists a `.git` itself;
-/// - the folder of a listed `HEAD` beside an `objects` or `refs` folder, a bare repository.
-///   Those are looked for on disk, since git lists no empty folder.
+/// - the folder of a listed `HEAD` or `config` that is a bare repository on disk, since git
+///   lists no empty folder and either file can be lost or ignored.
 ///
 /// One inside another counts once. A damaged repository with nothing beside its `.git` isn't
-/// seen: git would take nothing from it either. Fails once `budget` has
-/// passed since `started`.
+/// seen: git would take nothing from it either. Stops with an error when `budget` has passed
+/// since `started` while entries are left.
 fn look_inside(
     folder: &Path,
     scratch: &Path,
@@ -421,6 +474,7 @@ fn look_inside(
     let mut asked: HashSet<&[u8]> = HashSet::new();
     // Each with whether git can open it.
     let mut found: HashMap<&[u8], bool> = HashMap::new();
+    let mut has_files = false;
     for entry in listing.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
         if started.elapsed() >= budget {
             return Err(out_of_time(folder, budget));
@@ -431,6 +485,7 @@ fn look_inside(
         {
             continue;
         }
+        has_files = true;
         let inner = entry.strip_suffix(b"/");
         if let Some(repository) = inner {
             found.insert(repository, true);
@@ -446,9 +501,11 @@ fn look_inside(
             }
             below = dir;
         }
-        if let Some(dir) = parent(entry).filter(|dir| entry[dir.len()..] == *b"/HEAD") {
-            let at = base.join(path_of(dir));
-            if inner.is_none() && (is_folder(&at.join("objects"))? || is_folder(&at.join("refs"))?)
+        let tells = |dir: &&[u8]| matches!(&entry[dir.len()..], b"/HEAD" | b"/config");
+        if let Some(dir) = parent(entry).filter(tells) {
+            if inner.is_none()
+                && !found.contains_key(dir)
+                && is_bare_repository(&base.join(path_of(dir)))?
             {
                 found.insert(dir, false);
             }
@@ -472,7 +529,43 @@ fn look_inside(
             .iter()
             .map(|(at, _)| String::from_utf8_lossy(at).into_owned())
             .collect(),
+        has_files,
     })
+}
+
+/// Whether the folder `at` is a bare repository, whole or with a part lost. Either `HEAD` reads
+/// as one to git and `objects` or `refs` is a folder, or both are folders and `config` is a
+/// repository's. The names alone prove nothing: `docs/HEAD` can lie beside `docs/refs`.
+///
+/// Not covered: two of the three parts lost, `HEAD` and `config` both ignored, and a folder
+/// inside a damaged one.
+fn is_bare_repository(at: &Path) -> io::Result<bool> {
+    let objects = is_folder(&at.join("objects"))?;
+    let refs = is_folder(&at.join("refs"))?;
+    if !objects && !refs {
+        return Ok(false);
+    }
+    if matches!(head_kind(at)?, Head::Valid) {
+        return Ok(true);
+    }
+    Ok(objects && refs && is_repository_config(&at.join("config"))?)
+}
+
+/// Whether `path` is a file naming `repositoryformatversion`, which git writes into the config
+/// of every repository it makes.
+fn is_repository_config(path: &Path) -> io::Result<bool> {
+    if !found_at(path)?.is_some_and(|found| found.is_file()) {
+        return Ok(false);
+    }
+    let mut text = Vec::new();
+    match std::fs::File::open(path).and_then(|file| file.take(4096).read_to_end(&mut text)) {
+        Ok(_) => {
+            let text = String::from_utf8_lossy(&text).to_ascii_lowercase();
+            Ok(text.contains("repositoryformatversion"))
+        }
+        Err(e) if is_absent(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The folder part of a path git listed, `None` at the top.
@@ -481,9 +574,14 @@ fn parent(at: &[u8]) -> Option<&[u8]> {
 }
 
 fn is_folder(path: &Path) -> io::Result<bool> {
+    Ok(found_at(path)?.is_some_and(|found| found.is_dir()))
+}
+
+/// What `path` leads to, `None` when nothing is there.
+fn found_at(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
     match std::fs::metadata(path) {
-        Ok(found) => Ok(found.is_dir()),
-        Err(e) if is_absent(&e) => Ok(false),
+        Ok(found) => Ok(Some(found)),
+        Err(e) if is_absent(&e) => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -505,11 +603,10 @@ async fn init_folder(
             AppError::InvalidArgument(format!("unknown .gitignore template: {name}"))
         })?),
     };
-    let name = match check_folder(&options.path, home).await? {
-        FolderCheck::Ready { name, .. } => name,
-        check => return Ok(InitFolderOutcome::Refused { check }),
+    let (name, folder) = match look_at(&options.path, home).await? {
+        (FolderCheck::Ready { name, .. }, folder) => (name, folder),
+        (check, _) => return Ok(InitFolderOutcome::Refused { check }),
     };
-    init_repository(&options.path, &branch).await?;
     let mut files = Vec::new();
     if options.readme {
         files.push(("README.md", format!("# {name}\n")));
@@ -517,12 +614,27 @@ async fn init_folder(
     if let Some(template) = gitignore {
         files.push((".gitignore", template.to_string()));
     }
-    let folder = PathBuf::from(&options.path);
-    let unwritten = blocking(move || Ok(write_chosen(&folder, &files))).await?;
-    Ok(InitFolderOutcome::Created {
-        root: options.path,
-        unwritten,
+    make_repository(folder, options.path, &branch, files).await
+}
+
+/// Makes the repository in `folder`, the one the check looked at. The answer is `given`, the path
+/// the user knows it by, unless that leads elsewhere by now: the page opens what it is told.
+async fn make_repository(
+    folder: PathBuf,
+    given: String,
+    branch: &str,
+    files: Vec<(&'static str, String)>,
+) -> AppResult<InitFolderOutcome> {
+    init_repository(&shown(&folder), branch).await?;
+    blocking(move || {
+        let unwritten = write_chosen(&folder, &files);
+        let same = resolved(Path::new(&given)).is_ok_and(|now| now == folder);
+        Ok(InitFolderOutcome::Created {
+            root: if same { given } else { shown(&folder) },
+            unwritten,
+        })
     })
+    .await
 }
 
 /// Writes the chosen files into `folder`, each whether or not another failed, and answers
@@ -584,7 +696,9 @@ pub(super) async fn init_repository(folder: &str, branch: &str) -> AppResult<()>
         return Ok(());
     };
     let dot_git = Path::new(folder).join(".git");
-    if !blocking(move || Ok(is_there(&dot_git)?)).await? {
+    // Git's reason is the one to tell when the look fails as well.
+    let left = blocking(move || Ok(is_there(&dot_git)?)).await;
+    if !left.unwrap_or(false) {
         return Err(error);
     }
     Err(AppError::Command(format!(
@@ -637,13 +751,27 @@ pub(super) async fn identity_refusal(
     git_dir: &str,
     given: Option<(&str, &str)>,
 ) -> AppResult<Option<AppError>> {
+    let given = given.map(|(name, email)| ("user", name, email));
+    refusal_with(git_dir, given.as_slice()).await
+}
+
+/// [`identity_refusal`], with each `(section, name, email)` of `given` over what the config says.
+/// `author` and `committer` win over `user`, as they do in the config.
+async fn refusal_with(git_dir: &str, given: &[(&str, &str, &str)]) -> AppResult<Option<AppError>> {
     let git_dir = format!("--git-dir={git_dir}");
-    let given =
-        given.map(|(name, email)| (format!("user.name={name}"), format!("user.email={email}")));
+    let given: Vec<String> = given
+        .iter()
+        .flat_map(|(section, name, email)| {
+            [
+                format!("{section}.name={name}"),
+                format!("{section}.email={email}"),
+            ]
+        })
+        .collect();
     for who in ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"] {
         let mut args = Vec::new();
-        if let Some((name, email)) = &given {
-            args.extend(["-c", name, "-c", email]);
+        for setting in &given {
+            args.extend(["-c", setting]);
         }
         args.extend([git_dir.as_str(), "var", who]);
         let out = run_git_raw(None, &args, DEFAULT_TIMEOUT).await?;
@@ -922,6 +1050,7 @@ mod tests {
             is_file: false,
             missing_target: None,
             worktree_of: None,
+            owner_there: false,
         };
         assert_eq!(p.check(&p.folder).await, broken(false));
         let below = p.folder.join("a").join("b");
@@ -944,6 +1073,7 @@ mod tests {
             is_file: true,
             missing_target: Some(s(target)),
             worktree_of: worktree_of.map(s),
+            owner_there: false,
         };
         // Git writes forward slashes, and relative ones under `worktree.useRelativePaths`.
         let spelled = s(&entry).replace('\\', "/");
@@ -966,8 +1096,99 @@ mod tests {
                 is_file: true,
                 missing_target: None,
                 worktree_of: None,
+                owner_there: false,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_pruned_worktree_says_whether_its_repository_is_there() {
+        let p = place();
+        let main = p.root.join("main");
+        repo(&main).await;
+        commit(&main).await;
+        git(&main, &["worktree", "add", "-q", "--detach", &s(&p.folder)]).await;
+        let aside = p.root.join("aside");
+        std::fs::rename(&p.folder, &aside).unwrap();
+        git(&main, &["worktree", "prune"]).await;
+        std::fs::rename(&aside, &p.folder).unwrap();
+        let broken = |owner_there| FolderCheck::Broken {
+            at: s(&p.folder),
+            above: false,
+            is_file: true,
+            missing_target: Some(s(&main.join(".git").join("worktrees").join("folder"))),
+            worktree_of: Some(s(&main)),
+            owner_there,
+        };
+        assert_eq!(p.check(&p.folder).await, broken(true));
+        std::fs::rename(&main, &aside).unwrap();
+        assert_eq!(p.check(&p.folder).await, broken(false));
+    }
+
+    #[test]
+    fn an_ancestor_that_could_not_be_asked_is_an_error() {
+        let refusal = |error| is_refused(Err(error));
+        assert!(refusal(AppError::NotARepo("x".into())).unwrap());
+        let words = AppError::Git {
+            code: 128,
+            stderr: "fatal: other".into(),
+        };
+        assert!(!refusal(words).unwrap());
+        let found = RepoInfo {
+            root: "r".into(),
+            name: "r".into(),
+        };
+        assert!(!is_refused(Ok(found)).unwrap());
+        let late = refusal(AppError::Timeout(30));
+        assert!(matches!(late, Err(AppError::Timeout(30))), "{late:?}");
+        let io = refusal(AppError::Io(io::Error::other("x")));
+        assert!(matches!(io, Err(AppError::Io(_))), "{io:?}");
+    }
+
+    /// Git would work in `project` instead, whose answers prove nothing about `project.`.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_folder_only_the_verbatim_form_can_name_is_refused() {
+        let p = place();
+        let plain = p.root.join("project");
+        let dotted = PathBuf::from(format!(r"\\?\{}\project.", s(&p.root)));
+        for dir in [&plain, &dotted, &dotted.join("below")] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        write(plain.join("other.txt"), "x");
+        let with = InitFolderOptions {
+            path: s(&dotted),
+            readme: true,
+            ..p.options()
+        };
+        let made = p.init(with).await.map(|_| ());
+        let checked = check_folder(&s(&dotted), None).await.map(|_| ());
+        for refused in [made, checked] {
+            let sentence = format!(
+                "GitDesktop can't work in {}\\project., because Git can't open a folder of that \
+                 name.",
+                s(&p.root)
+            );
+            match refused {
+                Err(AppError::Command(message)) => assert_eq!(message, sentence),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+        let below = check_folder(&s(&dotted.join("below")), None).await;
+        assert!(matches!(below, Err(AppError::Command(_))), "{below:?}");
+        for dir in [plain, dotted] {
+            assert!(!is_there(&dir.join(".git")).unwrap(), "{}", dir.display());
+            assert!(!is_there(&dir.join("README.md")).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_long_path_resolves_to_its_plain_spelling() {
+        let p = place();
+        let long = (0..5).fold(p.folder.clone(), |at, _| at.join("n".repeat(50)));
+        std::fs::create_dir_all(&long).unwrap();
+        assert!(s(&long).len() > 260);
+        assert_eq!(resolved(&long).unwrap(), long);
     }
 
     #[test]
@@ -1019,6 +1240,113 @@ mod tests {
         // One Git can open beside one it can't.
         repo(&p.folder.join("good")).await;
         assert_eq!(p.held().await, holds(&["good", "a/b/deep.git"], false));
+    }
+
+    /// Makes a bare repository at `at` and takes `part` out of it.
+    async fn bare_without(at: &Path, part: &str) {
+        bare(at).await;
+        let gone = at.join(part);
+        if gone.is_dir() {
+            std::fs::remove_dir_all(&gone).unwrap();
+        } else {
+            std::fs::remove_file(&gone).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bare_repository_with_a_part_lost_is_found_and_look_alikes_are_not() {
+        let p = place();
+        let store = p.folder.join("store.git");
+        for part in ["HEAD", "refs", "objects"] {
+            bare_without(&store, part).await;
+            assert_eq!(p.held().await, holds(&["store.git"], false), "{part}");
+            std::fs::remove_dir_all(&store).unwrap();
+        }
+        bare(&store).await;
+        write(p.folder.join(".gitignore"), "HEAD\n");
+        assert_eq!(p.held().await, holds(&["store.git"], false));
+        std::fs::remove_dir_all(&store).unwrap();
+        std::fs::remove_file(p.folder.join(".gitignore")).unwrap();
+
+        // Without a `config`, `HEAD` alone tells, spelled in any way git reads.
+        bare_without(&store, "config").await;
+        assert_eq!(p.held().await, holds(&["store.git"], false));
+        write(store.join("HEAD"), "ref:\trefs/heads/main\n");
+        assert_eq!(p.held().await, holds(&["store.git"], false));
+        std::fs::remove_dir_all(&store).unwrap();
+
+        write(p.folder.join("docs/HEAD"), "Introduction\n");
+        write(p.folder.join("docs/refs/list.md"), "x");
+        write(
+            p.folder.join("app/config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        );
+        std::fs::create_dir(p.folder.join("app/objects")).unwrap();
+        write(p.folder.join("assets/config"), "mode=development\n");
+        std::fs::create_dir(p.folder.join("assets/objects")).unwrap();
+        std::fs::create_dir(p.folder.join("assets/refs")).unwrap();
+        let check = p.check(&p.folder).await;
+        assert!(is_ready(&check), "{check:?}");
+    }
+
+    /// Old repositories have a link for a `HEAD`. Windows makes no such link without rights.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_is_a_head_only_when_it_leads_to_a_ref() {
+        let p = place();
+        std::fs::create_dir_all(p.folder.join("docs/refs")).unwrap();
+        let head = p.folder.join("docs/HEAD");
+        std::os::unix::fs::symlink("guide.md", &head).unwrap();
+        let check = p.check(&p.folder).await;
+        assert!(is_ready(&check), "{check:?}");
+        std::fs::remove_file(&head).unwrap();
+        std::os::unix::fs::symlink("refs/heads/main", &head).unwrap();
+        assert_eq!(p.held().await, holds(&["docs"], false));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_bare_repository_is_named_and_left_as_it_is() {
+        let p = place();
+        for part in ["refs", "objects", "HEAD"] {
+            bare_without(&p.folder, part).await;
+            let damaged = FolderCheck::DamagedBare;
+            assert_eq!(p.check(&p.folder).await, damaged, "{part}");
+            let made = p
+                .init(InitFolderOptions {
+                    readme: true,
+                    ..p.options()
+                })
+                .await;
+            assert_eq!(made.unwrap(), InitFolderOutcome::Refused { check: damaged });
+            for name in [".git", "README.md"] {
+                assert!(!p.folder.join(name).exists(), "{part}: {name}");
+            }
+            std::fs::remove_dir_all(&p.folder).unwrap();
+        }
+    }
+
+    /// The page says that the files here show up in Changes.
+    #[tokio::test]
+    async fn only_what_git_would_list_counts_as_files() {
+        let p = place();
+        let has_files = |check: FolderCheck| match check {
+            FolderCheck::Ready { has_files, .. } => has_files,
+            other => panic!("expected ready, got {other:?}"),
+        };
+        std::fs::create_dir_all(p.folder.join("a/b")).unwrap();
+        assert!(!has_files(p.check(&p.folder).await));
+        write(p.folder.join("a/x.log"), "x");
+        write(p.root.join("ignored"), "*.log\n");
+        let config = format!(
+            "[core]\n\texcludesFile = {}\n",
+            slashed(&p.root.join("ignored"))
+        );
+        let ignored = with_global(&p, &config, p.check(&p.folder)).await;
+        assert!(!has_files(ignored));
+        assert!(has_files(p.check(&p.folder).await));
+        // The `.gitignore` that leaves the rest out is listed itself.
+        write(p.folder.join(".gitignore"), "*.log\n");
+        assert!(has_files(p.check(&p.folder).await));
     }
 
     #[tokio::test]
@@ -1073,13 +1401,21 @@ mod tests {
     #[tokio::test]
     async fn our_own_git_dir_is_not_counted() {
         let p = place();
-        repo(&p.folder.join("mine")).await;
         let scratch = p.folder.join("tmp/scratch");
         std::fs::create_dir_all(&scratch).unwrap();
+        let found = repositories_inside(&p.folder, &scratch, SCAN_BUDGET).await;
+        let nothing = Inside {
+            names: vec![],
+            openable: true,
+            has_files: false,
+        };
+        assert_eq!(found.unwrap(), nothing);
+        repo(&p.folder.join("mine")).await;
         let found = repositories_inside(&p.folder, &scratch, SCAN_BUDGET).await;
         let mine = Inside {
             names: vec!["mine".into()],
             openable: true,
+            has_files: true,
         };
         assert_eq!(found.unwrap(), mine);
     }
@@ -1209,6 +1545,57 @@ mod tests {
         assert_eq!(head.trim(), "refs/heads/main");
     }
 
+    #[tokio::test]
+    async fn a_link_gets_the_repository_in_the_folder_it_leads_to() {
+        let p = place();
+        let alias = p.root.join("alias");
+        link(&alias, &p.folder);
+        let made = p
+            .init(InitFolderOptions {
+                path: s(&alias),
+                readme: true,
+                gitignore: Some("Go".into()),
+                ..p.options()
+            })
+            .await
+            .unwrap();
+        let created = InitFolderOutcome::Created {
+            root: s(&alias),
+            unwritten: None,
+        };
+        assert_eq!(made, created);
+        assert!(p.folder.join(".git/HEAD").is_file());
+        assert!(p.folder.join(".gitignore").is_file());
+        let readme = std::fs::read_to_string(p.folder.join("README.md")).unwrap();
+        assert_eq!(readme, "# folder\n");
+    }
+
+    #[tokio::test]
+    async fn a_link_that_leads_elsewhere_after_the_check_changes_nothing() {
+        let p = place();
+        let (alias, other) = (p.root.join("alias"), p.root.join("other"));
+        std::fs::create_dir(&other).unwrap();
+        link(&alias, &p.folder);
+        let (check, folder) = look_at(&s(&alias), None).await.unwrap();
+        assert!(is_ready(&check), "{check:?}");
+        #[cfg(windows)]
+        std::fs::remove_dir(&alias).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(&alias).unwrap();
+        link(&alias, &other);
+        let files = vec![("README.md", "x".to_string())];
+        let made = make_repository(folder, s(&alias), "main", files).await;
+        // The alias would open the other folder.
+        let created = InitFolderOutcome::Created {
+            root: s(&p.folder),
+            unwritten: None,
+        };
+        assert_eq!(made.unwrap(), created);
+        assert!(p.folder.join(".git/HEAD").is_file());
+        assert!(p.folder.join("README.md").is_file());
+        assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+    }
+
     /// The check runs again inside the command, so what came in between is refused.
     #[tokio::test]
     async fn a_folder_that_is_not_ready_any_more_is_refused_untouched() {
@@ -1292,6 +1679,21 @@ mod tests {
         );
     }
 
+    /// Windows refuses to look at a name with `<` in it, and says so in other words than for a
+    /// program that is to start there.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_init_that_fails_keeps_gits_reason_when_the_look_fails_too() {
+        let p = place();
+        let at = s(&p.root.join("a<b"));
+        let look = is_there(&Path::new(&at).join(".git")).unwrap_err();
+        let init = run_git(Some(&at), &["init"], TEST_GIT_HANG_GUARD).await;
+        let git_s_own = init.err().unwrap().to_string();
+        assert_ne!(git_s_own, AppError::Io(look).to_string());
+        let made = init_repository(&at, "main").await;
+        assert_eq!(made.unwrap_err().to_string(), git_s_own);
+    }
+
     #[test]
     fn files_that_cannot_be_written_are_named_in_one_line() {
         let p = place();
@@ -1332,7 +1734,7 @@ mod tests {
     }
 
     async fn asked(p: &Place, config: &str, at: Option<&Path>) -> AppResult<CommitIdentity> {
-        with_global(p, config, git_commit_identity(at.map(s))).await
+        with_global(p, config, git_commit_identity(at.map(s), None)).await
     }
 
     #[tokio::test]
@@ -1356,6 +1758,62 @@ mod tests {
         git(&p.folder, &["config", "user.email", "own@example.invalid"]).await;
         let own = asked(&p, NOBODY, Some(&p.folder)).await;
         assert_eq!(own.unwrap(), CommitIdentity::Known);
+    }
+
+    #[tokio::test]
+    async fn a_given_author_is_judged_by_git_and_saved_nowhere() {
+        let p = place();
+        let new = p.folder.join("new");
+        for (name, expected) in [
+            ("Sam", CommitIdentity::Known),
+            (" Sam ", CommitIdentity::Known),
+            ("...", CommitIdentity::Known),
+            ("!", CommitIdentity::Known),
+            (",", NOT_NAMED),
+            ("<>", NOT_NAMED),
+        ] {
+            for at in [Some(&p.folder), Some(&new), None] {
+                let author = CommitAuthor {
+                    name: name.into(),
+                    email: "sam@example.invalid".into(),
+                };
+                let question = git_commit_identity(at.map(|at| s(at)), Some(author));
+                let answer = with_global(&p, NOBODY, question).await;
+                assert_eq!(answer.unwrap(), expected, "{name} {at:?}");
+                let global = std::fs::read_to_string(p.root.join("global.config")).unwrap();
+                assert_eq!(global, NOBODY, "{name} {at:?}");
+                let made = std::fs::read_dir(&p.folder).unwrap().count();
+                assert_eq!(made, 0, "{name} {at:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_given_author_is_judged_apart_from_the_names_in_the_config() {
+        let p = place();
+        let bad = |role: &str| format!("{NOBODY}[{role}]\n\tname = ,\n");
+        let good = format!("{NOBODY}[author]\n\tname = Ann\n[committer]\n\tname = Ann\n");
+        for (config, name, expected) in [
+            (bad("author"), "Sam", CommitIdentity::Known),
+            (bad("committer"), "Sam", CommitIdentity::Known),
+            (good, ",", NOT_NAMED),
+        ] {
+            let author = CommitAuthor {
+                name: name.into(),
+                email: "sam@example.invalid".into(),
+            };
+            let question = git_commit_identity(None, Some(author));
+            let answer = with_global(&p, &config, question).await;
+            assert_eq!(answer.unwrap(), expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_author_without_a_committer_is_not_enough() {
+        let p = place();
+        let config = format!("{NOBODY}[author]\n\tname = Sam\n\temail = sam@example.invalid\n");
+        let answer = asked(&p, &config, Some(&p.folder)).await;
+        assert_eq!(answer.unwrap(), NOT_NAMED);
     }
 
     #[tokio::test]
@@ -1483,11 +1941,13 @@ mod tests {
                 above: false,
                 is_file: true,
                 missing_target: Some("t".into()),
-                worktree_of: None,
+                worktree_of: Some("w".into()),
+                owner_there: true,
             }),
             json!({"kind": "broken", "at": "a", "above": false, "isFile": true,
-                "missingTarget": "t", "worktreeOf": null})
+                "missingTarget": "t", "worktreeOf": "w", "ownerThere": true})
         );
+        assert_eq!(of(FolderCheck::DamagedBare), json!({"kind": "damagedBare"}));
         assert_eq!(
             of(FolderCheck::HoldsRepositories {
                 names: vec!["a".into()],
@@ -1520,12 +1980,13 @@ mod tests {
             json!({"kind": "unknown", "perFolder": true})
         );
         let options: InitFolderOptions = serde_json::from_value(json!({
-            "path": "p", "defaultBranch": "main", "readme": true, "gitignore": null
+            "path": "p", "defaultBranch": "main", "readme": true, "gitignore": "Rust"
         }))
         .unwrap();
         assert_eq!(
             (options.default_branch.as_str(), options.readme),
             ("main", true)
         );
+        assert_eq!(options.gitignore.as_deref(), Some("Rust"));
     }
 }

@@ -17,7 +17,7 @@ export function useGlobalIdentity() {
 export const commitIdentityOptions = (repoPath: string | null) =>
   queryOptions({
     queryKey: ["commit-identity", repoPath] as const,
-    queryFn: () => api.gitCommitIdentity(repoPath),
+    queryFn: () => api.gitCommitIdentity(repoPath, null),
     networkMode: "always",
     // The config can change outside the app at any time, so an old answer proves nothing.
     staleTime: 0,
@@ -30,11 +30,18 @@ export function useSetGlobalIdentity() {
       api.gitSetGlobalIdentity(args.name, args.email),
     // Local git-config write — never park it offline.
     networkMode: "always",
-    onSettled: () =>
-      Promise.all([
+    onSettled: () => {
+      // Any repository without an identity of its own takes the global one. Not awaited:
+      // a create waits for this save, and it doesn't rest on these reads.
+      void queryClient.invalidateQueries({
+        predicate: ({ queryKey }) =>
+          queryKey[0] === "repo" && queryKey[2] === "user-identity",
+      });
+      return Promise.all([
         queryClient.invalidateQueries({ queryKey: ["global-identity"] }),
         queryClient.invalidateQueries({ queryKey: ["commit-identity"] }),
-      ]),
+      ]);
+    },
   });
 }
 

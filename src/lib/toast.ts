@@ -22,8 +22,9 @@ function detailsAction(presentation: ErrorPresentation) {
   };
 }
 
-/** Details for the cancel slot of a toast whose own button leads to the `fix`: the
- *  raw text can hold more than the cause (a hook's output, a paused operation). */
+/** Details for the cancel slot when the error names a `fix`: the raw text can hold more
+ *  than the cause (a hook's output, a paused operation), and the dialog leads to the fix
+ *  as well. */
 function detailsBesideFix(presentation: ErrorPresentation) {
   return presentation.fix ? detailsAction(presentation) : undefined;
 }
@@ -32,9 +33,9 @@ function detailsBesideFix(presentation: ErrorPresentation) {
  * The toast action for a presented error: long errors (multi-line stderr, forge
  * dumps) get Details, which opens the ErrorDialog with the full raw text; short
  * ones get Copy, since the full text is one line by construction. An error that
- * names its `fix` leads there instead, and a caller with a free cancel slot puts
- * Details in it. Shared by every surface that surfaces raw tool output, so the
- * affordance can't drift.
+ * names its `fix` leads there instead, and Details takes the toast's cancel slot,
+ * also when another action holds the main one. Shared by every surface that
+ * surfaces raw tool output, so the affordance can't drift.
  */
 export function errorToastAction(presentation: ErrorPresentation) {
   if (presentation.fix === "git-identity")
@@ -77,8 +78,9 @@ export function toastErrorWithNote(e: unknown, note: string) {
  * A failure toast whose title composes app prose around one or more raw errors
  * ("Created issue #12, but adding it to a project failed: …"). The error's own
  * action (`errorToastAction`) rides the cancel slot when `view` holds the action,
- * else it IS the action, with Details in the cancel slot when it leads to a fix;
- * the dialog content is `composedErrorPresentation`'s.
+ * else it IS the action. An error that names a `fix` has Details in the cancel slot
+ * either way, since the dialog leads to the fix as well.
+ * The dialog content is `composedErrorPresentation`'s.
  * sonner's cancel slot always dismisses the toast, so `view` also rides into the
  * dialog as its `link` — Details must never cost the user the View route.
  * Returns the toast's id, for a caller that dismisses it once the failure is made good.
@@ -117,7 +119,7 @@ export function toastComposedError(opts: {
     action: view
       ? { label: view.label ?? "View", onClick: () => void view.open(view.url) }
       : own,
-    cancel: link ? own : detailsBesideFix(presentation),
+    cancel: detailsBesideFix(presentation) ?? (link ? own : undefined),
   });
 }
 

@@ -67,8 +67,11 @@ export const createRepo = (options: CreateRepoOptions) =>
   invoke<CreatedRepo>("create_repo", { options });
 
 /** What a folder that isn't a repository is, and what stands in the way of making it one.
+ *  `hasFiles`: Git would list something there; empty folders and ignored files don't count.
  *  `above` in `home`: it holds the home folder. In `broken`: the refused `.git` is in a
- *  folder above, and `at` is a resolved path, so never compare it with the path asked about.
+ *  folder above, and `at` is a resolved path, so never compare it with the path asked about;
+ *  `ownerThere`: the repository `worktreeOf` names still exists.
+ *  `damagedBare`: laid out like a bare repository, but Git can't read it.
  *  `openable`: Git can open each repository inside; false once one is bare or damaged. */
 export type FolderCheck =
   | {
@@ -90,7 +93,9 @@ export type FolderCheck =
       isFile: boolean;
       missingTarget: string | null;
       worktreeOf: string | null;
+      ownerThere: boolean;
     }
+  | { kind: "damagedBare" }
   | {
       kind: "holdsRepositories";
       names: string[];
@@ -124,8 +129,13 @@ export const gitInitFolder = (options: InitFolderOptions) =>
 export type CommitIdentity =
   { kind: "known" } | { kind: "unknown"; perFolder: boolean };
 
-export const gitCommitIdentity = (repoPath: string | null) =>
-  invoke<CommitIdentity>("git_commit_identity", { repoPath });
+/** Without an `author`: whether Git has a name and email of its own for a commit there.
+ *  With one: whether Git can use that name and email, whatever the folder or the config
+ *  says, so it takes no `repoPath`. */
+export const gitCommitIdentity = (
+  repoPath: string | null,
+  author: CommitAuthor | null,
+) => invoke<CommitIdentity>("git_commit_identity", { repoPath, author });
 
 /** Moves a repository folder to the OS recycle bin. */
 export const deleteRepoFolder = (path: string) =>

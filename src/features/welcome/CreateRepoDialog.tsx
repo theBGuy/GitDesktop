@@ -10,7 +10,11 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
-import { ignoreHeldEnter, landFocus } from "@/components/confirm-swap-focus";
+import {
+  ignoreHeldEnter,
+  landFocus,
+  revealFocusLanding,
+} from "@/components/confirm-swap-focus";
 import { DIALOG_SCROLL } from "@/components/dialog-scroll";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,6 +25,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { useRetryFocusRescue } from "@/features/conversations/ConversationListPanel";
 import {
   openFinishedRepo,
@@ -33,6 +39,7 @@ import {
   type CommitIdentity,
   type CreatedRepo,
   createRepo,
+  gitCommitIdentity,
   validateRepo,
 } from "@/lib/git/api";
 import {
@@ -108,12 +115,21 @@ function askOf(
 const counts = (ask: AuthorAsk, draft: Draft) =>
   !ask.perFolder || ask.folder === folderToCome(draft);
 
+const NAME_REFUSED =
+  "Git can't use this name: it has only punctuation that Git leaves out.";
+
 /** The name and email Git lacks. Mounted only while they are asked for. */
 const AuthorFields = withForm({
   defaultValues: DEFAULTS,
-  props: { perFolder: false, nameId: "" },
-  render: function AuthorFieldsRender({ form, perFolder, nameId }) {
+  props: { perFolder: false, nameId: "", nameRefused: false },
+  render: function AuthorFieldsRender({
+    form,
+    perFolder,
+    nameId,
+    nameRefused,
+  }) {
     const textId = useId();
+    const refusalId = useId();
     const { data: saved } = useGlobalIdentity();
 
     // What the user typed stays, however late the saved values arrive.
@@ -140,11 +156,25 @@ const AuthorFields = withForm({
         <div className="grid grid-cols-2 gap-4">
           <form.AppField name="authorName">
             {(field) => (
-              <field.TextField
-                id={nameId}
-                label="Your name"
-                placeholder="Your name"
-              />
+              // Laid out here because TextField draws no error.
+              <div className="space-y-2">
+                <Label htmlFor={nameId}>Your name</Label>
+                <Input
+                  id={nameId}
+                  placeholder="Your name"
+                  autoComplete="off"
+                  aria-invalid={nameRefused || undefined}
+                  aria-describedby={nameRefused ? refusalId : undefined}
+                  value={field.state.value}
+                  onChange={(e) => field.handleChange(e.target.value)}
+                  onBlur={field.handleBlur}
+                />
+                {nameRefused ? (
+                  <p id={refusalId} className="text-[11px] text-destructive">
+                    {NAME_REFUSED}
+                  </p>
+                ) : null}
+              </div>
             )}
           </form.AppField>
           <form.AppField name="authorEmail">
@@ -204,8 +234,26 @@ export function CreateRepoDialog({
           if (ask && createHold.holds(run.gen))
             setPinned({ perFolder: true, folder });
         }
+        const savesGlobally = asked !== null && !asked.perFolder;
+        // Asked before the save, which would leave a refused name in the user's config,
+        // and without the folder: git would fail on a repository name it can't use as a
+        // path, ahead of the create's own words for it.
+        if (savesGlobally || writesAuthor) {
+          const usable = await gitCommitIdentity(null, author);
+          if (usable.kind === "unknown") {
+            const ask: AuthorAsk = savesGlobally
+              ? { perFolder: false, folder: null }
+              : { perFolder: true, folder };
+            if (!refuseOnField(author.name, ask, run.gen))
+              toast.error("Git can't use your name", {
+                description: `"${author.name}" has only punctuation that Git leaves out. Nothing was created.`,
+                duration: 8000,
+              });
+            return;
+          }
+        }
         // Ahead of the create, so a save that fails leaves nothing made.
-        if (asked && !asked.perFolder) await saveGlobalIdentity(author);
+        if (savesGlobally) await saveGlobalIdentity(author);
         const created = await createRepo({
           name: value.name.trim(),
           description: value.description.trim(),
@@ -255,7 +303,7 @@ export function CreateRepoDialog({
       if (setupError)
         toastComposedError({
           title: plansFirstCommit(made)
-            ? `Created ${name} without its first commit`
+            ? `Created ${name}, but its first commit didn't finish`
             : `Created ${name}, but its description wasn't saved`,
           errors: [setupError],
           description: presentError(setupError).summary,
@@ -294,10 +342,28 @@ export function CreateRepoDialog({
     return true;
   }
 
+  /** Puts Git's refusal of `name` on its field. False when the field can't show it, so
+   *  the caller says it: the dialog closed, or the draft moved on since the press. */
+  function refuseOnField(name: string, ask: AuthorAsk, gen: number): boolean {
+    if (!ownsDialog(gen)) return false;
+    const now = form.state.values;
+    const shows =
+      plansFirstCommit(now) &&
+      counts(ask, now) &&
+      now.authorName.trim() === name;
+    landOnAuthorName.current = shows;
+    setRefusedName(name);
+    return shows;
+  }
+
   const general = useQuery({ ...commitIdentityOptions(null), enabled: open });
   // How this draft's last press found the fields, or how a refusal asked for them:
   // they stay that way for the rest of the draft, or while it names that folder.
   const [pinned, setPinned] = useState<AuthorAsk | null>(null);
+  // The name Git refused. Its error stands while the field holds that name, whatever
+  // folder the draft names: the answer is about the name and email alone, and git takes
+  // any email.
+  const [refusedName, setRefusedName] = useState<string | null>(null);
   // An answer from before this opening may be out of date, and fields shown to
   // somebody who has a name since are worse than a wait for the new read.
   const [opening, setOpening] = useState({ open: false, leftOver: 0 });
@@ -306,7 +372,10 @@ export function CreateRepoDialog({
       open,
       leftOver: open ? general.dataUpdatedAt : opening.leftOver,
     });
-    if (open) setPinned(null);
+    if (open) {
+      setPinned(null);
+      setRefusedName(null);
+    }
   }
   const everywhere =
     general.dataUpdatedAt > opening.leftOver ? general.data : undefined;
@@ -345,12 +414,19 @@ export function CreateRepoDialog({
   const lacksAuthor = (values: Draft) =>
     authorAsked !== null &&
     !(values.authorName.trim() && values.authorEmail.trim());
+  const holdsRefusedName = (values: Draft) =>
+    authorAsked !== null && values.authorName.trim() === refusedName;
 
   useLayoutEffect(() => {
     if (pinned === null || !landOnAuthorName.current) return;
     landOnAuthorName.current = false;
-    landFocus(document.getElementById(authorNameId));
-  }, [pinned, authorNameId]);
+    const input = document.getElementById(authorNameId);
+    landFocus(input);
+    // The landing shows the field alone, and in a short window its error is below the
+    // part of the form in view.
+    if (refusedName !== null && input?.parentElement)
+      revealFocusLanding(input.parentElement);
+  }, [pinned, refusedName, authorNameId]);
   // An answer can take the fields away under the user (the folder's own name, a config
   // changed outside), so focus inside them goes to the dialog, never the page.
   const { hostRef, retryRef } = useRetryFocusRescue(authorAsked !== null);
@@ -362,14 +438,22 @@ export function CreateRepoDialog({
   useSeedOnOpen(open, seedOnOpen);
 
   const authorMissing = lacksAuthor(draft);
+  const nameRefused = holdsRefusedName(draft);
   // Held with a reason while it runs, so the button keeps the focus its press
   // left on it.
   const { blockedReason, reasonId, wrapperTitle, describedBy } =
     useDisabledReason({
-      disabled: createHold.running || authorMissing,
-      reason: createHold.running
-        ? "Creating the repository…"
-        : "Enter your name and email first.",
+      disabled: createHold.running || authorMissing || nameRefused,
+      reason: (() => {
+        switch (true) {
+          case createHold.running:
+            return "Creating the repository…";
+          case authorMissing:
+            return "Enter your name and email first.";
+          default:
+            return NAME_REFUSED;
+        }
+      })(),
     });
 
   async function pickParentDir() {
@@ -395,7 +479,12 @@ export function CreateRepoDialog({
           onSubmit={(e) => {
             e.preventDefault();
             // Form-core doesn't refuse a submit while one runs.
-            if (createHold.isRunning() || lacksAuthor(form.state.values))
+            const { values } = form.state;
+            if (
+              createHold.isRunning() ||
+              lacksAuthor(values) ||
+              holdsRefusedName(values)
+            )
               return;
             form.handleSubmit();
           }}
@@ -474,6 +563,7 @@ export function CreateRepoDialog({
                   form={form}
                   perFolder={authorAsked.perFolder}
                   nameId={authorNameId}
+                  nameRefused={nameRefused}
                 />
               </div>
             ) : null}
@@ -496,7 +586,7 @@ export function CreateRepoDialog({
               >
                 <form.SubmitButton
                   focusableWhenDisabled={!!blockedReason}
-                  disabled={createHold.running || authorMissing}
+                  disabled={createHold.running || authorMissing || nameRefused}
                   pending={createHold.running}
                   aria-describedby={describedBy}
                   className={ARIA_DISABLED_CLASS}

@@ -2622,13 +2622,13 @@ test("a commit git can't name an author for leads to Settings", () => {
 test("a name git can't use gets its own words", () => {
   for (const text of [
     "fatal: empty ident name (for <me@host>) not allowed",
-    "fatal: name consists only of disallowed characters: ...",
+    "fatal: name consists only of disallowed characters: ,",
   ]) {
     assert.equal(isIdentityUnknown(gitError(text)), true, text);
     assert.deepEqual(presentError(gitError(text)), {
       label: "Git error",
       summary: "Git can't use your name",
-      hint: "It needs at least one letter or number. Change it in Settings.",
+      hint: "It's blank or has only punctuation that Git leaves out. Change it in Settings.",
       fix: "git-identity",
       fullText: text,
       long: true,
