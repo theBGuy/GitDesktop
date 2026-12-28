@@ -4,11 +4,18 @@
 //! and the listing starts only when there are none. No `.git` file is opened for that: it is
 //! enough that one is there.
 //!
-//! `check-ignore` tells which of them git leaves out. It opens no nested `.git`, and its answers are
-//! the listing's for a rule on a junction, below one and inside its target (measured, git 2.51.1).
-//! They aren't for a name that Windows changes at a path's end: it looks up another entry there, so
-//! a folder above is asked about instead. It would go through a junction named `.gitignore`, so
-//! such a one counts before anything is asked.
+//! The look goes level by level: it reads the folders of one, asks git once which of the folders
+//! and junctions in them are ignored, and goes into the others alone. So nothing below an ignored
+//! folder is read, as the listing enters none. Two kinds of rule don't keep the look out, since git
+//! can't be asked there: one on a folder whose name Windows changes (`tool `), and one on what lies
+//! below it while a symbolic link `tool` is beside it.
+//!
+//! `check-ignore` opens no nested `.git`, and its answers are the listing's for a rule on a
+//! junction, below one and inside its target (measured, git 2.51.1). They aren't for a name that
+//! Windows changes at a path's end: it looks up another entry there, so a folder above is asked
+//! about instead. For the names in a folder git reads the `.gitignore` there and those above, and
+//! goes through a junction of that name. Each of these folders has been read by then, and such a
+//! junction in one ends the look: git must not be asked about names before their folder was read.
 //!
 //! The listing goes through a junction as through a folder, and lists a symbolic link as a file. So
 //! junctions are gone through in rounds, each once it is known that git doesn't ignore it and that
@@ -24,12 +31,13 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::error::{AppError, AppResult};
-use crate::git::init_folder::{blocking, in_a_circle, is_bare_repository, is_there, nearness};
-use crate::git::nested_git::{walk, Next};
+use crate::git::init_folder::{
+    blocking, in_a_circle, is_bare_repository, is_there, linked_rules, nearness,
+};
 use crate::git::runner::run_git_raw_input_bytes;
 use crate::git::submodule::{head_kind, Head};
 
@@ -42,6 +50,9 @@ pub(super) const LISTING: [&str; 5] = [
     "core.untrackedCache=false",
 ];
 
+/// Reading a folder waits for the disk more than for a processor.
+const READERS: usize = 8;
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Found {
     /// The folder's path below the one looked through, as git spells it.
@@ -51,10 +62,20 @@ pub(super) struct Found {
     pub(super) is_whole: bool,
 }
 
+/// A folder of a level, with nothing in it looked up yet.
 struct Noted {
     path: PathBuf,
-    /// Not gone into yet, and nothing in it looked up.
+    /// Not known yet to be one that can be gone into.
     is_junction: bool,
+}
+
+#[derive(Default)]
+struct Level {
+    found: Vec<Found>,
+    /// Those that can be gone into, once nothing is found without them.
+    junctions: Vec<PathBuf>,
+    /// What lies in the folders gone into. Git hasn't been asked about it.
+    inside: Vec<Noted>,
 }
 
 /// The repositories below the resolved `folder` that git doesn't ignore, in no particular order:
@@ -66,39 +87,30 @@ pub(super) async fn repositories_below(
     git_dir: &str,
     until: Instant,
 ) -> AppResult<Vec<Found>> {
-    let mut open = HashSet::new();
+    let as_folder = |path| Noted {
+        path,
+        is_junction: false,
+    };
+    let (mut found, mut junctions) = (Vec::new(), Vec::new());
+    let mut level = vec![as_folder(folder.to_path_buf())];
     loop {
         let (root, own) = (folder.to_path_buf(), PathBuf::from(git_dir));
-        let looked = blocking(move || Ok((look_through(&root, &own, &open, until)?, open)));
-        let mut noted;
-        (noted, open) = looked.await?;
-        if noted.is_empty() {
-            return Ok(Vec::new());
+        let mut read = blocking(move || read_level(&root, &own, &level, until)).await?;
+        found.append(&mut read.found);
+        junctions.append(&mut read.junctions);
+        level = read.inside;
+        refuse_linked_rules(folder, &level)?;
+        let ignored = ignored(folder, git_dir, &level, until).await?;
+        level.retain(|one| asked(folder, &one.path).is_none_or(|at| !ignored.contains(&at)));
+        if !level.is_empty() {
+            continue;
         }
-        let rules = noted.iter().filter(|one| is_opened_for_rules(one));
-        let rules = rules.map(|one| Found {
-            at: below(folder, &one.path),
-            is_whole: false,
-        });
-        let rules: Vec<_> = rules.collect();
-        if !rules.is_empty() {
-            return Ok(rules);
-        }
-        let ignored = ignored(folder, git_dir, &noted, until).await?;
-        noted.retain(|one| asked(folder, &one.path).is_none_or(|at| !ignored.contains(&at)));
-        let root = folder.to_path_buf();
-        let told = blocking(move || {
-            let (found, next) = told_apart(&root, noted, until)?;
-            if found.is_empty() {
-                refuse_a_circle(&root, &next, until)?;
-            }
-            Ok((found, next))
-        });
-        let (found, next) = told.await?;
-        if !found.is_empty() || next.is_empty() {
+        if !found.is_empty() || junctions.is_empty() {
             return Ok(found);
         }
-        open.extend(next);
+        let (root, next) = (folder.to_path_buf(), std::mem::take(&mut junctions));
+        let next = blocking(move || refuse_a_circle(&root, &next, until).map(|()| next));
+        level = next.await?.into_iter().map(as_folder).collect();
     }
 }
 
@@ -109,56 +121,93 @@ fn in_time(until: Instant) -> AppResult<()> {
     }
 }
 
-/// Every repository and every junction below `root`; it goes into the junctions in `open` alone.
-fn look_through(
+/// Goes into every folder of `level`, none of which git ignores. Several threads do, so the order
+/// of what it answers can differ.
+fn read_level(root: &Path, own: &Path, level: &[Noted], until: Instant) -> AppResult<Level> {
+    let own = std::fs::canonicalize(own)?;
+    let next = AtomicUsize::new(0);
+    let reader = || {
+        let mut read = Level::default();
+        while let Some(one) = level.get(next.fetch_add(1, Ordering::Relaxed)) {
+            go_into(root, &own, one, until, &mut read)?;
+        }
+        Ok::<_, AppError>(read)
+    };
+    let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let readers = processors.min(READERS).min(level.len());
+    std::thread::scope(|scope| {
+        // One that can't start leaves its part to the others.
+        let start = |_| std::thread::Builder::new().spawn_scoped(scope, reader).ok();
+        let others: Vec<_> = (1..readers).filter_map(start).collect();
+        let mut read = reader()?;
+        for other in others {
+            let other = other.join();
+            let mut other = other.unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+            read.found.append(&mut other.found);
+            read.junctions.append(&mut other.junctions);
+            read.inside.append(&mut other.inside);
+        }
+        Ok(read)
+    })
+}
+
+/// Adds `one` to the repositories or the junctions of `read`, or what lies in it to `inside`. What
+/// can't be listed is passed over: git says itself that it can't open such a folder.
+fn go_into(
     root: &Path,
     own: &Path,
-    open: &HashSet<PathBuf>,
+    one: &Noted,
     until: Instant,
-) -> AppResult<Vec<Noted>> {
-    let own = std::fs::canonicalize(own)?;
+    read: &mut Level,
+) -> AppResult<()> {
+    // For each folder too: one without entries would be read on after the time is up.
+    in_time(until)?;
+    let path = &one.path;
+    let found = |is_whole| Found {
+        at: below(root, path),
+        is_whole,
+    };
+    if one.is_junction {
+        match junctions::stays_here(path) {
+            true => read.junctions.push(path.clone()),
+            false => read.found.push(found(false)),
+        }
+        return Ok(());
+    }
     // By name first: Windows takes `tool ` at a path's end to the entry `tool` beside it.
-    let is_own = |path: &Path| {
+    let is_own = || {
         path.file_name() == own.file_name()
             && std::fs::canonicalize(path).is_ok_and(|real| real == own)
     };
-    let noted = Mutex::new(Vec::new());
-    let note = |path, is_junction| {
-        let mut noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
-        noted.push(Noted { path, is_junction });
-        Next::Pass
-    };
-    let went_through = walk(root, Some(until), &|folder, one| {
-        let path = one.path();
-        let Ok(kind) = one.file_type() else {
-            return Next::Pass;
-        };
-        // One that `root` itself got meanwhile is looked for before the `git init`.
-        if folder == root && one.file_name() == ".git" {
-            return Next::Pass;
-        }
-        if !open.contains(&path) {
-            if junctions::is_asked_about_first(&path, kind) {
-                return note(path, true);
-            }
-            if !kind.is_dir() {
-                return Next::Pass;
+    let is_root = path == root;
+    if !is_root {
+        match is_repository(path) {
+            Ok(false) => {}
+            Ok(true) if is_own() => return Ok(()),
+            // On Windows git could still go through a link there that we may not read.
+            Err(_) if cfg!(not(windows)) && std::fs::read_dir(path).is_err() => return Ok(()),
+            Ok(true) | Err(_) => {
+                read.found.push(found(is_whole(path).unwrap_or(false)));
+                return Ok(());
             }
         }
-        match is_repository(&path) {
-            Ok(false) => Next::Enter,
-            Ok(true) if is_own(&path) => Next::Pass,
-            // Git says itself that it can't open such a folder. On Windows it could still go through
-            // a link there that we may not read.
-            Err(_) if cfg!(not(windows)) && std::fs::read_dir(&path).is_err() => Next::Pass,
-            Ok(true) | Err(_) => note(path, false),
-        }
-    });
-    if !went_through {
-        return Err(AppError::Timeout(0));
     }
-    in_time(until)?;
-    Ok(noted.into_inner().unwrap_or_else(PoisonError::into_inner))
+    for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+        in_time(until)?;
+        // One that `root` itself got meanwhile is looked for before the `git init`.
+        if is_root && entry.file_name() == ".git" {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let is_junction = junctions::is_asked_about_first(&path, kind);
+        if is_junction || kind.is_dir() {
+            read.inside.push(Noted { path, is_junction });
+        }
+    }
+    Ok(())
 }
 
 /// Only what is in `at` is looked up, never `at` itself: Windows drops a dot or a space at the end
@@ -167,18 +216,33 @@ fn is_repository(at: &Path) -> io::Result<bool> {
     Ok(is_there(&at.join(".git"))? || is_bare_repository(at)?)
 }
 
-/// Whether git goes through `one` to read a folder's rules. It refuses a symbolic link there.
-fn is_opened_for_rules(one: &Noted) -> bool {
-    let name = one.path.file_name();
-    one.is_junction && name.is_some_and(|name| name.eq_ignore_ascii_case(".gitignore"))
+/// An error when `inside`, which git hasn't been asked about, holds a junction that git would go
+/// through to read a folder's rules. It refuses a symbolic link there.
+fn refuse_linked_rules(folder: &Path, inside: &[Noted]) -> AppResult<()> {
+    let is_rules = |one: &&Noted| {
+        let name = one.path.file_name();
+        one.is_junction && name.is_some_and(|name| name.eq_ignore_ascii_case(".gitignore"))
+    };
+    let rules = inside.iter().filter(is_rules);
+    let ways = rules.map(|one| below(folder, &one.path));
+    match ways.min_by_key(|at| nearness(at)) {
+        Some(nearest) => Err(linked_rules(folder, &nearest)),
+        None => Ok(()),
+    }
 }
 
 /// What `check-ignore` is asked about for `path`: itself, or the nearest folder above it that git
 /// looks up under its own name, since git enters nothing below an ignored one. `None` without any.
 /// The lead keeps a name that starts with `:` from being read as one of git's own words.
+///
+/// `None` too below a folder `tool ` beside a symbolic link `tool`: git takes the way for one
+/// through the link and ends the whole run. So no rule for what lies below there is honoured.
 fn asked(folder: &Path, path: &Path) -> Option<Vec<u8>> {
     let mut up_to_folder = path.ancestors().take_while(|at| *at != folder);
     let at = up_to_folder.find(|at| keeps_its_name(at))?;
+    if up_to_folder.any(|above| !keeps_its_name(above) && junctions::is_beside_a_link(above)) {
+        return None;
+    }
     Some([b"./", below(folder, at).as_slice()].concat())
 }
 
@@ -240,27 +304,6 @@ async fn ignored(
     Ok(ignored.map(<[u8]>::to_vec).collect())
 }
 
-/// The repositories among `noted`, and the junctions that can be gone into.
-fn told_apart(
-    root: &Path,
-    noted: Vec<Noted>,
-    until: Instant,
-) -> AppResult<(Vec<Found>, Vec<PathBuf>)> {
-    let (mut found, mut open) = (Vec::new(), Vec::new());
-    for Noted { path, is_junction } in noted {
-        in_time(until)?;
-        if is_junction && junctions::stays_here(&path) {
-            open.push(path);
-            continue;
-        }
-        found.push(Found {
-            at: below(root, &path),
-            is_whole: !is_junction && is_whole(&path).unwrap_or(false),
-        });
-    }
-    Ok((found, open))
-}
-
 /// An error when one of `junctions`, which can all be gone into, leads to a place on its own way
 /// below `root`, or to `root`. One that nobody may list is none: git doesn't go in there either, and
 /// Windows keeps some (`AppData\Local\Application Data`).
@@ -307,6 +350,10 @@ mod junctions {
         false
     }
 
+    pub(super) fn is_beside_a_link(_: &Path) -> bool {
+        false
+    }
+
     pub(super) fn stays_here(_: &Path) -> bool {
         false
     }
@@ -346,6 +393,12 @@ mod junctions {
                 Ok(_) => is_junction(&there),
                 Err(e) => !is_absent(&e),
             }
+    }
+
+    /// Whether a symbolic link lies where Windows looks for `path`, a folder whose name it changes.
+    /// Nothing behind that link is looked up.
+    pub(super) fn is_beside_a_link(path: &Path) -> bool {
+        path.symlink_metadata().is_ok_and(|at| at.is_symlink()) && !is_junction(path)
     }
 
     /// Whether no symbolic link lies on the way that git takes into `path`. Each part is asked about
@@ -503,6 +556,8 @@ mod tests {
         }
     }
 
+    const DEEP: [&[u8]; 2] = [b"way/a/b/sub", b"way/c/sub"];
+
     #[tokio::test]
     async fn what_is_found_is_what_git_would_list() {
         let f = fixture().await;
@@ -532,6 +587,31 @@ mod tests {
             };
             let named: &[&[u8]] = if is_named { &[b"way/sub"] } else { &[] };
             f.names(rule, ruled, named).await;
+        }
+        // Rules that take effect on the way to a repository.
+        for (rules, named) in [
+            (&[(".gitignore", "/way/\n")][..], &[][..]),
+            (&[(".gitignore", "/way/a/\n")], &[&b"way/c/sub"[..]]),
+            (&[(".gitignore", "/way/\n!/way/a/b/sub/\n")], &[]),
+            (&[(".gitignore", "/way/a/*\n!/way/a/b/\n")], &DEEP),
+            (&[(".gitignore", "*\n!*/\n")], &DEEP),
+            (&[(".gitignore", "*\n!/way/\n")], &[]),
+            (&[("way/.gitignore", "/a/\n")], &[b"way/c/sub"]),
+            (&[("way/a/.gitignore", "b\n")], &[b"way/c/sub"]),
+            (&[("way/a/b/.gitignore", "*\n")], &[b"way/c/sub"]),
+            (
+                &[(".gitignore", "b/\n"), ("way/a/.gitignore", "!b/\n")],
+                &DEEP,
+            ),
+        ] {
+            let ruled = |folder: &Path, _: &Path| {
+                whole(&folder.join("way/a/b/sub"));
+                whole(&folder.join("way/c/sub"));
+                for (at, rule) in rules {
+                    write(&folder.join(at), rule);
+                }
+            };
+            f.names(&format!("{rules:?}"), ruled, named).await;
         }
         let brackets = |at: &Path, _: &Path| {
             whole(&at.join("a[b]"));
@@ -590,6 +670,73 @@ mod tests {
         let one = [f.folder.join("one")];
         let look = refuse_a_circle(&f.folder, &one, Instant::now());
         assert!(matches!(look, Err(AppError::Timeout(_))), "{look:?}");
+    }
+
+    /// Folders without an entry are each a step as well.
+    #[test]
+    fn no_folder_is_read_once_the_time_is_up() {
+        let (_dir, root) = outside_any_repo();
+        let (own, empty) = (root.join("own"), root.join("empty"));
+        std::fs::create_dir(&own).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        for is_junction in [false, true] {
+            let path = empty.clone();
+            let level = [Noted { path, is_junction }];
+            assert!(read_level(&root, &own, &level, in_good_time()).is_ok());
+            let late = read_level(&root, &own, &level, Instant::now());
+            assert!(matches!(late, Err(AppError::Timeout(_))));
+        }
+    }
+
+    /// How long the folder takes to read isn't known, so the time is narrowed down until it is up
+    /// halfway through.
+    #[test]
+    fn a_folder_is_not_read_on_once_the_time_is_up() {
+        const ENTRIES: usize = 1_000;
+        let (_dir, root) = outside_any_repo();
+        for one in 0..ENTRIES {
+            std::fs::create_dir(root.join(one.to_string())).unwrap();
+        }
+        let one = Noted {
+            path: root.clone(),
+            is_junction: false,
+        };
+        let mut time = std::time::Duration::from_millis(1);
+        let stops_halfway = (0..1_000).any(|_| {
+            let mut read = Level::default();
+            match go_into(&root, &root, &one, Instant::now() + time, &mut read) {
+                Ok(()) => time /= 2,
+                Err(AppError::Timeout(_)) if read.inside.is_empty() => time *= 2,
+                Err(AppError::Timeout(_)) => return read.inside.len() < ENTRIES,
+                Err(other) => panic!("{other:?}"),
+            }
+            false
+        });
+        assert!(stops_halfway);
+    }
+
+    /// Git reads no rules from it, and nothing leads away.
+    #[tokio::test]
+    async fn a_folder_named_gitignore_is_a_folder() {
+        let f = fixture().await;
+        let make = |at: &Path, _: &Path| {
+            write(&at.join(".gitignore/a.txt"), "x");
+            whole(&at.join("a/.gitignore/sub"));
+        };
+        f.names("such folders", make, &[b"a/.gitignore/sub"]).await;
+    }
+
+    /// More in both directions than a pipe holds. Each name that got lost would be found.
+    #[tokio::test]
+    async fn a_level_of_very_many_folders_is_asked_about_whole() {
+        let f = fixture().await;
+        let long = "x".repeat(120);
+        for one in 0..1_500 {
+            write(&f.folder.join(format!("{one}{long}/.git")), "x");
+        }
+        write(&f.folder.join("tool/.git"), "x");
+        write(&f.folder.join(".gitignore"), format!("*{long}/\n"));
+        assert_eq!(f.found().await, [b"tool"]);
     }
 
     #[tokio::test]
@@ -667,6 +814,22 @@ mod tests {
                 let named: &[&[u8]] = if is_named { &[b"way/sub"] } else { &[] };
                 f.names(rule, make, named).await;
             }
+            for (at, rule, named) in [
+                (".gitignore", "", &DEEP[..]),
+                (".gitignore", "/way/a/\n", &[b"way/c/sub"]),
+                (".gitignore", "*\n!*/\n", &DEEP),
+                (".gitignore", "/way/\n!/way/a/b/sub/\n", &[]),
+                ("way/.gitignore", "/a/\n", &[b"way/c/sub"]),
+                ("way/a/.gitignore", "b/\n", &[b"way/c/sub"]),
+            ] {
+                let make = |folder: &Path, outside: &Path| {
+                    whole(&outside.join("a/b/sub"));
+                    whole(&outside.join("c/sub"));
+                    make_junction(&folder.join("way"), outside);
+                    write(&folder.join(at), rule);
+                };
+                f.names(&format!("{at}: {rule}"), make, named).await;
+            }
             let itself = |at: &Path, outside: &Path| {
                 whole(outside);
                 make_junction(&at.join("way"), outside);
@@ -741,6 +904,22 @@ mod tests {
                 write(&at.join(".gitignore"), "/m/\n");
             };
             f.names("below an ignored folder", below_one, &[]).await;
+            // Git has to see that each folder on the way is one.
+            let above = |at: &Path, outside: &Path| {
+                for name in ["tool ", "tool...", "aux"] {
+                    points(&at.join(name).join("a/b"), outside);
+                }
+                write(&at.join(".gitignore"), FOLDERS_COUNT);
+            };
+            let named: [&[u8]; 3] = [b"aux/a/b", b"tool /a/b", b"tool.../a/b"];
+            f.names("above others", above, &named).await;
+            // It reads no rules in a folder of such a name.
+            let ruled_above = |at: &Path, outside: &Path| {
+                above(at, outside);
+                write(&at.join("tool /.gitignore"), "a/\n");
+                write(&at.join(".gitignore"), "/aux/a/\n");
+            };
+            f.names("rules above", ruled_above, &named[1..]).await;
             // Git opens `n` for `n.`, which no rule leaves out.
             let beside = |at: &Path, outside: &Path| {
                 points(&at.join("n"), outside);
@@ -748,6 +927,56 @@ mod tests {
                 write(&at.join(".gitignore"), "/n/\n");
             };
             f.names("a folder beside", beside, &[b"n."]).await;
+            let above_beside = |at: &Path, outside: &Path| {
+                points(&at.join("n/a/b"), outside);
+                std::fs::create_dir(literal(&at.join("n."))).unwrap();
+                write(&at.join(".gitignore"), "/n/\n");
+            };
+            f.names("below a folder beside", above_beside, &[b"n./a/b"])
+                .await;
+        }
+
+        /// Asked about what lies below such a folder, git ends its run: "beyond a symbolic link".
+        #[tokio::test]
+        async fn a_folder_beside_a_link_of_its_plain_name_is_gone_into_unasked() {
+            let f = fixture().await;
+            let linked = f.root.join("linked");
+            whole(&linked.join("sub"));
+            let probe = f.root.join("probe");
+            if !made_symlink(&probe, &linked) {
+                return;
+            }
+            let point = |at: &Path| {
+                let to = linked.join("sub/.git");
+                write(&at.join(".git"), format!("gitdir: {}\n", to.display()));
+            };
+            for name in ["tool ", "tool..."] {
+                let plain = |at: &Path, _: &Path| {
+                    write(&at.join(name).join("sub/deep/a.txt"), "x");
+                    assert!(made_symlink(&at.join("tool"), &linked));
+                };
+                f.names(name, plain, &[]).await;
+                for sub in ["sub", "sub/deep"] {
+                    let held = |at: &Path, outside: &Path| {
+                        plain(at, outside);
+                        point(&at.join(name).join(sub));
+                    };
+                    let named = format!("{name}/{sub}");
+                    f.names(&named, held, &[named.as_bytes()]).await;
+                }
+                // The price: git would leave this one out.
+                write(&f.folder.join(".gitignore"), "sub/\n");
+                let named = format!("{name}/sub/deep");
+                assert_eq!(f.found().await, [named.as_bytes()]);
+                assert_eq!(f.listed().await, Vec::<Vec<u8>>::new());
+                // Git doesn't mind a junction there.
+                let beside_a_junction = |at: &Path, outside: &Path| {
+                    point(&at.join(name).join("sub"));
+                    make_junction(&at.join("tool"), outside);
+                    write(&at.join(".gitignore"), "sub/\n");
+                };
+                f.names("a junction", beside_a_junction, &[]).await;
+            }
         }
 
         /// The verbatim form stands for a Windows that leaves `aux` alone at the end of a whole path.

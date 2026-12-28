@@ -431,6 +431,16 @@ pub(super) fn in_a_circle(folder: &Path, way: &[u8]) -> AppError {
     ))
 }
 
+/// Git reads a folder's rules through such a link, so it can't be asked what it would leave out.
+pub(super) fn linked_rules(folder: &Path, way: &[u8]) -> AppError {
+    AppError::Command(format!(
+        "In {}, {} is a link to a folder, so GitDesktop can't tell what Git would leave out. Put a \
+         file there instead, then try again.",
+        shown(folder),
+        String::from_utf8_lossy(way)
+    ))
+}
+
 /// Large folders of dependencies on a slow disk can take that long: the user needs a way on.
 fn out_of_time(folder: &Path, budget: Duration) -> AppError {
     AppError::Command(format!(
@@ -523,37 +533,44 @@ pub(super) fn is_bare_repository(at: &Path) -> io::Result<bool> {
     Ok(objects && refs && is_repository_config(&at.join("config"))?)
 }
 
-/// Whether `path` is a file that sets `repositoryformatversion`, which git writes into the
-/// config of every repository it makes.
+/// Whether `path` is a file that sets `core.repositoryformatversion`, which git writes into the
+/// config of every repository it makes. A link counts unread: it can lead away from this computer,
+/// and taking a damaged repository for none would put a new one over it.
 fn is_repository_config(path: &Path) -> io::Result<bool> {
-    if !found_at(path)?.is_some_and(|found| found.is_file()) {
-        return Ok(false);
+    match found_at(path)? {
+        Some(found) if found.is_symlink() => return Ok(true),
+        Some(found) if found.is_file() => {}
+        _ => return Ok(false),
     }
     let mut text = Vec::new();
     let opened = std::fs::File::open(path);
     match opened.and_then(|file| file.take(CONFIG_SIZE).read_to_end(&mut text)) {
-        Ok(_) => Ok(text.split(|b| *b == b'\n').any(sets_format_version)),
+        Ok(_) => Ok(sets_format_version(&text)),
         Err(e) if is_absent(&e) => Ok(false),
         Err(e) => Err(e),
     }
 }
 
-/// Whether a line of a config sets `repositoryformatversion`; git takes a section and a key on
-/// one line, and the key in any letter case.
-fn sets_format_version(line: &[u8]) -> bool {
+/// Whether the text of a config sets `repositoryformatversion` in its section `core`. Git takes
+/// sections and a key on one line, both in any letter case, and passes over a byte order mark.
+fn sets_format_version(text: &[u8]) -> bool {
     const KEY: &[u8] = b"repositoryformatversion";
-    let mut line = line.trim_ascii_start();
-    if line.starts_with(b"[") {
-        let Some(end) = line.iter().position(|b| *b == b']') else {
+    let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+    let mut is_core = false;
+    text.split(|b| *b == b'\n').any(|line| {
+        let mut line = line.trim_ascii_start();
+        while let Some(header) = line.strip_prefix(b"[") {
+            let end = header.iter().position(|b| *b == b']');
+            let (section, rest) = header.split_at(end.unwrap_or(header.len()));
+            is_core = section.eq_ignore_ascii_case(b"core");
+            line = rest.get(1..).unwrap_or_default().trim_ascii_start();
+        }
+        let Some((key, rest)) = line.split_at_checked(KEY.len()) else {
             return false;
         };
-        line = line[end + 1..].trim_ascii_start();
-    }
-    let Some((key, rest)) = line.split_at_checked(KEY.len()) else {
-        return false;
-    };
-    let ends = |next: &u8| *next == b'=' || next.is_ascii_whitespace();
-    key.eq_ignore_ascii_case(KEY) && rest.first().is_none_or(ends)
+        let ends = |next: &u8| *next == b'=' || next.is_ascii_whitespace();
+        is_core && key.eq_ignore_ascii_case(KEY) && rest.first().is_none_or(ends)
+    })
 }
 
 /// Whether a folder is at `path`, or a link: git takes a repository with linked parts.
@@ -685,9 +702,11 @@ pub(super) async fn first_branch(name: &str) -> AppResult<String> {
     Ok(name.to_string())
 }
 
-/// `git init` in `folder`, which holds no `.git` yet. One that fails can leave a `.git`
-/// behind, which the next try would take for a damaged repository, so the error names it.
-/// Nothing is deleted: the folder can be the user's own.
+/// `git init` in `folder`, which held no `.git` at the last look. One that fails can leave a
+/// `.git` behind, which the next try would take for a damaged repository, so the error names it.
+/// Another program can have made it since that look, so nothing is deleted and the error says so.
+/// The place isn't taken with a folder of our own first: git hides a `.git` on Windows only when it
+/// makes it itself.
 pub(super) async fn init_repository(folder: &str, branch: &str) -> AppResult<()> {
     let Err(error) = run_git(Some(folder), &["init", "-b", branch], DEFAULT_TIMEOUT).await else {
         return Ok(());
@@ -699,8 +718,8 @@ pub(super) async fn init_repository(folder: &str, branch: &str) -> AppResult<()>
         return Err(error);
     }
     Err(AppError::Command(format!(
-        "Git couldn't finish making the repository and left a .git folder in {folder} that \
-         wasn't there before. Delete that .git folder before you try again.\n{error}"
+        "Git couldn't finish making the repository, and {folder} holds a .git folder now. If no \
+         other program made it, delete that .git folder before you try again.\n{error}"
     )))
 }
 
@@ -1352,6 +1371,24 @@ mod tests {
             ("[repositoryformatversion\n".into(), false),
             ("mode=development\n".into(), false),
             (String::new(), false),
+            (
+                "\u{feff}[core]\n\trepositoryformatversion = 0\n".into(),
+                true,
+            ),
+            ("[a] [core] repositoryformatversion = 0\n".into(), true),
+            (format!("[application]\n\tname = x\n{plain}"), true),
+            (plain.replace("core", "application"), false),
+            (plain.replace("core", "core \"x\""), false),
+            (plain.replace("core", "core.x"), false),
+            ("[application] repositoryformatversion = 0\n".into(), false),
+            (
+                "[core]\n\tbare = true\n[application]\n\trepositoryformatversion = 0\n".into(),
+                false,
+            ),
+            (
+                "[core]\n[application] x = 1\n\trepositoryformatversion = 0\n".into(),
+                false,
+            ),
         ] {
             write(config.clone(), &text);
             let end = &text[text.len().saturating_sub(60)..];
@@ -1377,18 +1414,31 @@ mod tests {
         }
     }
 
-    /// Windows makes no such link to a file without rights.
-    #[cfg(unix)]
-    #[test]
-    fn a_link_in_place_of_a_config_is_none() {
+    /// It isn't read, so what the file behind it says makes no difference.
+    #[tokio::test]
+    async fn a_link_in_place_of_a_config_counts() {
         let p = place();
-        write(
-            p.root.join("real"),
-            "[core]\n\trepositoryformatversion = 0\n",
-        );
-        assert!(is_repository_config(&p.root.join("real")).unwrap());
-        link(&p.root.join("config"), &p.root.join("real"));
-        assert!(!is_repository_config(&p.root.join("config")).unwrap());
+        let real = p.root.join("real");
+        write(real.clone(), "mode=development\n");
+        assert!(!is_repository_config(&real).unwrap());
+        let store = p.folder.join("store.git");
+        std::fs::create_dir_all(store.join("objects")).unwrap();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&real, store.join("config"));
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&real, store.join("config"));
+        if made.is_err() {
+            eprintln!("no right to make a symbolic link");
+            return;
+        }
+        // Two of the parts together.
+        let check = p.check(&p.folder).await;
+        assert!(is_ready(&check), "{check:?}");
+        std::fs::create_dir(store.join("refs")).unwrap();
+        assert_eq!(p.held().await, holds(&["store.git"], false));
+        assert_eq!(p.check(&store).await, FolderCheck::DamagedBare);
+        std::fs::remove_file(&real).unwrap();
+        assert_eq!(p.held().await, holds(&["store.git"], false));
     }
 
     /// Old repositories have a link for a `HEAD`. Windows makes no such link without rights.
@@ -1608,7 +1658,7 @@ mod tests {
         let scratch = p.root.join("scratch");
         std::fs::create_dir(&scratch).unwrap();
         for verb in ["init", "ls-files", "check-ignore"] {
-            // What is ignored is asked only when a repository is there.
+            // What is ignored is asked only when a folder is there.
             if verb == "check-ignore" {
                 leading_away(&p.folder.join("tool"));
             }
@@ -1635,6 +1685,12 @@ mod tests {
 
     fn has_run(runs: &[Vec<String>], verb: &str) -> bool {
         runs.iter().flatten().any(|arg| arg == verb)
+    }
+
+    /// How often git was asked what it ignores.
+    fn times_asked(runs: &[Vec<String>]) -> usize {
+        let asks = |run: &&Vec<String>| run.iter().any(|arg| arg == "check-ignore");
+        runs.iter().filter(asks).count()
     }
 
     fn has_listed(runs: &[Vec<String>]) -> bool {
@@ -1866,6 +1922,48 @@ mod tests {
         p._dir.close().unwrap();
     }
 
+    /// Git may not list it either, but would still open what a link named `.git` there leads to.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_looked_into_counts() {
+        /// The temp folder can't be removed while these are denied.
+        struct Denied(Vec<PathBuf>);
+        impl Denied {
+            fn add(&mut self, at: PathBuf, right: &str) {
+                let deny = ["/deny", &format!("*S-1-1-0:({right})")];
+                let done = std::process::Command::new("icacls")
+                    .arg(&at)
+                    .args(deny)
+                    .output();
+                self.0.push(at);
+                let done = done.unwrap();
+                assert!(done.status.success(), "{done:?}");
+            }
+        }
+        impl Drop for Denied {
+            fn drop(&mut self) {
+                for at in self.0.iter().rev() {
+                    let _ = std::process::Command::new("icacls")
+                        .arg(at)
+                        .args(["/remove:d", "*S-1-1-0"])
+                        .output();
+                }
+            }
+        }
+        let p = place();
+        let at = p.folder.join("x");
+        write(at.join(".git"), "x");
+        write(at.join("a.txt"), "x");
+        let mut denied = Denied(Vec::new());
+        denied.add(at.join(".git"), "RA");
+        denied.add(at.clone(), "RD");
+        assert!(is_there(&at.join(".git")).is_err());
+        assert!(std::fs::read_dir(&at).is_err());
+        assert_eq!(held_unlisted(&p).await, holds(&["x"], false));
+        drop(denied);
+        p._dir.close().unwrap();
+    }
+
     /// Git goes on into every folder under these rules, but `check-ignore` can't tell that these are
     /// folders: Windows takes `aux` to a device, and `n.` to the link beside it.
     #[cfg(windows)]
@@ -1896,13 +1994,91 @@ mod tests {
     /// Git goes through it to read the rules, for `check-ignore` as for the listing.
     #[cfg(windows)]
     #[tokio::test]
-    async fn a_junction_in_place_of_a_gitignore_counts_before_git_is_asked() {
-        for name in [".gitignore", "a/.GitIgnore"] {
+    async fn a_junction_in_place_of_a_gitignore_ends_the_look_before_git_reads_it() {
+        // `asked`: how often git is asked before the folder with that junction is read. A `way` is a
+        // junction to a folder with one in it.
+        for (ways, asked) in [
+            (&[".gitignore"][..], 0),
+            (&["a/.GitIgnore"], 1),
+            (&["b/.gitignore", "a/.gitignore"], 1),
+            (&["a/b/.gitignore", "b/.gitignore"], 1),
+            (&["way/.gitignore"], 3),
+            (&["a/way/.gitignore", "way/.gitignore"], 3),
+        ] {
             let p = place();
-            std::fs::create_dir(p.folder.join("a")).unwrap();
-            repo(&p.folder.join("tool")).await;
-            link(&p.folder.join(name), &p.home);
-            assert_eq!(held_unasked(&p).await, holds(&[name], false));
+            let outside = p.root.join("outside");
+            for at in [
+                outside.join("x"),
+                p.folder.join("a/b/c"),
+                p.folder.join("b/c"),
+            ] {
+                std::fs::create_dir_all(at).unwrap();
+            }
+            link(&outside.join(".gitignore"), &p.home);
+            for way in ways {
+                match way.strip_suffix("way/.gitignore") {
+                    Some(above) => link(&p.folder.join(above).join("way"), &outside),
+                    None => {
+                        repo(&p.folder.join("tool")).await;
+                        link(&p.folder.join(way), &p.home);
+                    }
+                }
+            }
+            let nearest = ways.iter().min_by_key(|way| nearness(way.as_bytes()));
+            let words = format!(
+                "In {}, {} is a link to a folder, so GitDesktop can't tell what Git would leave \
+                 out. Put a file there instead, then try again.",
+                s(&p.folder),
+                nearest.unwrap()
+            );
+            let at = s(&p.folder);
+            let look = check_folder(&at, Some(p.home.clone()));
+            let (check, runs) = logged(|_| (), look).await;
+            assert_eq!(check.unwrap_err().to_string(), words, "{ways:?}");
+            assert_eq!(times_asked(&runs), asked, "{ways:?}");
+            assert!(!has_listed(&runs), "{runs:?}");
+            let (made, runs) = logged(|_| (), p.init(p.options())).await;
+            assert_eq!(made.unwrap_err().to_string(), words, "{ways:?}");
+            assert!(!has_listed(&runs), "{runs:?}");
+            assert!(!p.folder.join(".git").exists());
+        }
+    }
+
+    /// Git reads no rules in a folder that it doesn't go into.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_junction_in_place_of_an_ignored_gitignore_is_not_seen() {
+        let p = place();
+        std::fs::create_dir_all(p.folder.join("vendor/x")).unwrap();
+        link(&p.folder.join("vendor/.gitignore"), &p.home);
+        write(p.folder.join(".gitignore"), "/vendor/\n");
+        let check = p.check(&p.folder).await;
+        assert!(is_ready(&check), "{check:?}");
+    }
+
+    /// Once for each level that holds a folder which isn't below an ignored one.
+    #[tokio::test]
+    async fn git_is_asked_once_a_level_and_never_below_an_ignored_folder() {
+        for (tree, rule, asked) in [
+            (&["a.txt"][..], "", 0),
+            (&["src/x/a.txt"], "", 2),
+            (&["src/x/a.txt", "lib/y/a.txt"], "", 2),
+            (
+                &["node_modules/1/2/3/4/5/6/7/8/9/10/a.txt", "src/x/a.txt"],
+                "node_modules/\n",
+                2,
+            ),
+            (&["vendor/tool/.git/HEAD"], "/vendor/\n", 1),
+            (&["a/vendor/tool/.git/HEAD"], "vendor/\n", 2),
+        ] {
+            let p = place();
+            for at in tree {
+                write(p.folder.join(at), "ref: refs/heads/main\n");
+            }
+            write(p.folder.join(".gitignore"), rule);
+            let (check, runs) = logged(|_| (), p.check(&p.folder)).await;
+            assert!(is_ready(&check), "{tree:?}: {check:?}");
+            assert_eq!(times_asked(&runs), asked, "{tree:?}");
         }
     }
 
@@ -2281,8 +2457,8 @@ mod tests {
         assert_eq!(
             first,
             format!(
-                "Git couldn't finish making the repository and left a .git folder in {} that \
-                 wasn't there before. Delete that .git folder before you try again.",
+                "Git couldn't finish making the repository, and {} holds a .git folder now. If no \
+                 other program made it, delete that .git folder before you try again.",
                 s(&p.folder)
             )
         );

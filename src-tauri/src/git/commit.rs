@@ -4,8 +4,9 @@ use crate::error::{AppError, AppResult};
 use crate::git::history::{parse_commit_log, LOG_FORMAT};
 use crate::git::runner::{
     acquire_repo_lock, blames_index_lock, holder_label, run_git, run_git_config_write_held,
-    run_git_raw, run_git_raw_index_retry, run_git_raw_input, with_config_write_lock, GitOutput,
-    DEFAULT_TIMEOUT, INDEX_LOCK_RETRY_DELAY, LOCK_WAIT_TIMEOUT, WORKTREE_OP_TIMEOUT,
+    run_git_raw, run_git_raw_env, run_git_raw_index_retry, run_git_raw_input,
+    with_config_write_lock, GitOutput, DEFAULT_TIMEOUT, INDEX_LOCK_RETRY_DELAY, LOCK_WAIT_TIMEOUT,
+    WORKTREE_OP_TIMEOUT,
 };
 use crate::git::types::{AmendRace, CommitAuthor, CommitResult, CommitSummary};
 use crate::state::AppState;
@@ -177,15 +178,17 @@ pub async fn git_global_default_branch() -> AppResult<String> {
 /// repositories, so GitDesktop and a command-line `git init` agree.
 #[tauri::command]
 pub async fn git_set_global_default_branch(branch: String) -> AppResult<()> {
-    let branch = branch.trim();
-    crate::git::branches::validate_branch_name(branch)?;
-    run_git(
-        None,
-        &["config", "--global", "init.defaultBranch", branch],
-        DEFAULT_TIMEOUT,
-    )
-    .await?;
-    Ok(())
+    set_global_default_branch(&branch, &[]).await
+}
+
+/// Refuses what a create would refuse for its first branch. `envs`: a test's own global config.
+async fn set_global_default_branch(branch: &str, envs: &[(&str, &str)]) -> AppResult<()> {
+    // A blank name first: `first_branch` takes `main` for it.
+    crate::git::branches::validate_branch_name(branch.trim())?;
+    let branch = crate::git::init_folder::first_branch(branch).await?;
+    let args = ["config", "--global", "init.defaultBranch", &branch];
+    let set = run_git_raw_env(None, &args, envs, DEFAULT_TIMEOUT).await?;
+    set.exit_verdict().map(|_| ())
 }
 
 /// Distinct commit authors across all refs, most recent first — co-author
@@ -2038,6 +2041,28 @@ mod tests {
             .await
             .unwrap()
             .stdout_lossy()
+    }
+
+    #[tokio::test]
+    async fn a_default_branch_is_refused_as_a_first_branch_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("global.config");
+        let before = "[user]\n\tname = Sam\n";
+        std::fs::write(&file, before).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let own = [("GIT_CONFIG_GLOBAL", path.as_str())];
+        for bad in ["end.lock", "a//b", "gd/session/x", "GD/Session/x", "", "  "] {
+            let set = set_global_default_branch(bad, &own).await;
+            assert!(
+                matches!(&set, Err(AppError::InvalidArgument(_))),
+                "{bad:?}: {set:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "{bad:?}");
+        }
+        set_global_default_branch(" feat/x ", &own).await.unwrap();
+        let read = ["config", "--global", "--get", "init.defaultBranch"];
+        let saved = run_git_raw_env(None, &read, &own, TEST_GIT_HANG_GUARD).await;
+        assert_eq!(saved.unwrap().stdout_lossy(), "feat/x\n");
     }
 
     /// The next `git init` anywhere takes this name, and git makes a branch `@` without a word.

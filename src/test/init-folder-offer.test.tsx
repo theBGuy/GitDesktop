@@ -270,12 +270,15 @@ afterEach(() => {
 
 describe.each(SOURCES)("a folder named by the %s", (source) => {
   /** Opens FOLDER with a claim of the source's own kind. */
-  function request() {
+  function request(beforeSwitch?: () => Promise<void>) {
     const open = mount();
     const onApplied = vi.fn();
     const terminal = source === "terminal" ? terminalClaim() : null;
     const seen = watch(
-      open(FOLDER, source, terminal?.claim ?? claimRepoOpen(), { onApplied }),
+      open(FOLDER, source, terminal?.claim ?? claimRepoOpen(), {
+        onApplied,
+        beforeSwitch,
+      }),
     );
     return { seen, onApplied, terminal };
   }
@@ -333,20 +336,52 @@ describe.each(SOURCES)("a folder named by the %s", (source) => {
     noToast();
   });
 
-  it("waits for the request's last wait before it switches", async () => {
-    const last = deferred<undefined>();
-    const beforeSwitch = vi.fn(async () => {
-      await last.promise;
-    });
-    const claim =
-      source === "terminal" ? terminalClaim().claim : claimRepoOpen();
-    const seen = watch(mount()(FOLDER, source, claim, { beforeSwitch }));
-    await dialog();
-    await press(createButton());
+  it("waits for the request's last wait before it is offered", async () => {
+    const last = deferred<void>();
+    const beforeSwitch = vi.fn(() => last.promise);
+    const { seen, terminal } = request(beforeSwitch);
     await waitFor(() => expect(beforeSwitch).toHaveBeenCalledTimes(1));
     await flush();
+    expect(h.check).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(terminal?.seen.asked ?? 0).toBe(0);
+    last.resolve();
+    await dialog();
+    expect(terminal?.seen ?? { asked: 1, refused: false }).toEqual({
+      asked: 1,
+      refused: false,
+    });
+    expect(seen.settled).toBe(false);
+    noToast();
+  });
+
+  it("is only named when a newer request comes during that wait", async () => {
+    const last = deferred<void>();
+    const beforeSwitch = vi.fn(() => last.promise);
+    const { seen } = request(beforeSwitch);
+    await waitFor(() => expect(beforeSwitch).toHaveBeenCalledTimes(1));
+    claimRepoOpen();
+    last.resolve();
+    await settlesTo(seen, false);
+    await flush();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(errors()).toEqual([PLAIN]);
+    expect(beforeSwitch).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for the request's last wait before it switches", async () => {
+    const last = deferred<void>();
+    const beforeSwitch = vi
+      .fn(() => last.promise)
+      .mockResolvedValueOnce(undefined);
+    const { seen } = request(beforeSwitch);
+    await dialog();
+    expect(beforeSwitch).toHaveBeenCalledTimes(1);
+    await press(createButton());
+    await waitFor(() => expect(beforeSwitch).toHaveBeenCalledTimes(2));
+    await flush();
     expect(h.openRepo).not.toHaveBeenCalled();
-    last.resolve(undefined);
+    last.resolve();
     await settlesTo(seen, true);
     expect(opened()).toEqual([MADE.root]);
   });

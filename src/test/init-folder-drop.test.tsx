@@ -143,7 +143,7 @@ it.each([
   expect(errors()).toEqual([]);
 });
 
-it("is attached on the Agent screen, and never checked", async () => {
+it("goes to the message box on the Agent screen, and is never checked", async () => {
   useUiStore.setState({
     view: "repo",
     repoTab: "agent",

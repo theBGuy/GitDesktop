@@ -643,7 +643,7 @@ export const capabilities: Capability[] = [
   {
     group: "Repository & workspace",
     label:
-      "Make a folder a repository — open, drop or name a folder that isn't one yet and start there, with your files uncommitted in Changes and a README or .gitignore if you want one",
+      "Make a folder a repository — open, drop or name a folder that isn't one yet and start there, with nothing committed yet and a README or .gitignore if you want one",
     ai: false,
   },
   {

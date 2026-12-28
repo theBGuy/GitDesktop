@@ -1,10 +1,15 @@
 // Create repository asks for the name and email Git lacks: when the fields show, where
 // their values go, and what a failure after the press leaves on screen.
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useQuery,
+} from "@tanstack/react-query";
 import {
   act,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
@@ -18,6 +23,18 @@ import { openFinishedRepo } from "@/features/repository/useOpenRepoByPath";
 import { CreateRepoDialog } from "@/features/welcome/CreateRepoDialog";
 import type { CommitIdentity, CreatedRepo } from "@/lib/git/api";
 import * as api from "@/lib/git/api";
+import {
+  commitIdentityOptions,
+  useGlobalAutocrlf,
+  useGlobalDefaultBranch,
+  useGlobalIdentity,
+  useLocalIdentity,
+  useSetGlobalAutocrlf,
+  useSetGlobalDefaultBranch,
+  useSetGlobalIdentity,
+  useSetLocalIdentity,
+  useUserIdentity,
+} from "@/lib/git/queries";
 import type { CommitAuthor } from "@/lib/git/types";
 import type { AppError } from "@/lib/tauri/invoke";
 
@@ -43,7 +60,13 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
     author === null ? ask.own(path) : ask.given(path, author),
   gitGlobalIdentity: vi.fn(),
   gitSetGlobalIdentity: vi.fn(),
+  gitUserIdentity: vi.fn(),
+  gitLocalIdentity: vi.fn(),
+  gitSetLocalIdentity: vi.fn(),
   gitGlobalDefaultBranch: vi.fn(),
+  gitSetGlobalDefaultBranch: vi.fn(),
+  gitGlobalAutocrlf: vi.fn(),
+  gitSetGlobalAutocrlf: vi.fn(),
 }));
 vi.mock("@/components/confirm-swap-focus", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/components/confirm-swap-focus")>()),
@@ -94,6 +117,7 @@ const look = vi.mocked(api.checkNewRepository);
 const createRepo = vi.mocked(api.createRepo);
 const saveGlobal = vi.mocked(api.gitSetGlobalIdentity);
 const readGlobal = vi.mocked(api.gitGlobalIdentity);
+const readUser = vi.mocked(api.gitUserIdentity);
 const failed = vi.mocked(toast.error);
 
 const made = (setupError: AppError | null = null): CreatedRepo => ({
@@ -178,6 +202,7 @@ beforeEach(() => {
   createRepo.mockReset().mockResolvedValue(made());
   saveGlobal.mockReset().mockResolvedValue(undefined);
   readGlobal.mockReset().mockResolvedValue({ name: "", email: "" });
+  readUser.mockReset().mockResolvedValue({ name: "", email: "" });
   vi.mocked(api.gitGlobalDefaultBranch).mockReset().mockResolvedValue("main");
   vi.mocked(api.validateRepo)
     .mockReset()
@@ -881,7 +906,9 @@ describe("a typed name Git can't use", () => {
           };
         return KNOWN;
       });
-      createRepo.mockRejectedValueOnce({
+      const global = answer === NOBODY;
+      // The look a global save waits for refuses with the create's own words.
+      (global ? look : createRepo).mockRejectedValueOnce({
         kind: "invalidArgument",
         message: "invalid argument: invalid repository name: what: next",
       });
@@ -896,6 +923,10 @@ describe("a typed name Git can't use", () => {
           "Invalid repository name: what: next",
         ]),
       );
+      await flush();
+      expect(look).toHaveBeenCalledTimes(global ? 1 : 0);
+      expect(saveGlobal).not.toHaveBeenCalled();
+      expect(createRepo).toHaveBeenCalledTimes(global ? 0 : 1);
     },
   );
 
@@ -1023,6 +1054,148 @@ it("has every repository read its author again after a global save", async () =>
     true,
     false,
   ]);
+});
+
+describe("first reads around a save of Git's settings", () => {
+  const SAM = { name: "Sam Doe", email: "sam@example.com" };
+  const OLD = { name: "", email: "" };
+  const readAll = () => {
+    const user = useUserIdentity("/a");
+    const global = useGlobalIdentity();
+    const commit = useQuery(commitIdentityOptions(null));
+    return [user.data, global.data, commit.data];
+  };
+  const hook = <T,>(use: () => T) =>
+    renderHook(use, {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+  beforeEach(() => {
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  });
+
+  it.each([
+    { began: "before", ended: "after" },
+    { began: "during", ended: "after" },
+    { began: "before", ended: "during" },
+  ])(
+    "of the author are asked again when they began $began a global save and end $ended it",
+    async ({ began, ended }) => {
+      const identity = held<typeof OLD>();
+      const answer = held<CommitIdentity>();
+      readUser.mockResolvedValue(SAM).mockReturnValueOnce(identity.promise);
+      readGlobal.mockResolvedValue(SAM).mockReturnValueOnce(identity.promise);
+      identityOf.mockResolvedValue(KNOWN).mockReturnValueOnce(answer.promise);
+      const saving = held<undefined>();
+      saveGlobal.mockReturnValue(saving.promise);
+      const answerOld = () => {
+        identity.resolve(OLD);
+        answer.resolve(NOBODY);
+      };
+      const save = hook(useSetGlobalIdentity);
+      let reads = began === "before" ? hook(readAll) : null;
+      let saved = false;
+      await act(async () => {
+        void save.result.current.mutateAsync(SAM).then(() => {
+          saved = true;
+        });
+      });
+      reads ??= hook(readAll);
+      if (ended === "during") answerOld();
+      await flush();
+      expect(saved).toBe(false);
+      saving.resolve(undefined);
+      await flush();
+      answerOld();
+      await flush();
+      expect(reads.result.current).toEqual([SAM, SAM, KNOWN]);
+      expect(saved).toBe(true);
+      for (const read of [readUser, readGlobal, identityOf])
+        expect(read).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  /** Holds the first answer of `read`; the next ones are `now`. */
+  function holdFirst<T>(
+    read: { mockReset: () => unknown } & {
+      mockResolvedValue: (value: T) => {
+        mockReturnValueOnce: (value: Promise<T>) => unknown;
+      };
+    },
+    old: T,
+    now: T,
+  ) {
+    const first = held<T>();
+    read.mockReset();
+    read.mockResolvedValue(now).mockReturnValueOnce(first.promise);
+    return () => first.resolve(old);
+  }
+
+  it.each([
+    {
+      what: "a repository's own author",
+      hold: () => [
+        holdFirst(vi.mocked(api.gitLocalIdentity), OLD, SAM),
+        holdFirst(readUser, OLD, SAM),
+      ],
+      reads: [api.gitLocalIdentity, api.gitUserIdentity],
+      useReads: () => [useLocalIdentity("/a").data, useUserIdentity("/a").data],
+      useSave: () => {
+        const { mutateAsync } = useSetLocalIdentity("/a");
+        return () => mutateAsync(SAM);
+      },
+      now: [SAM, SAM],
+    },
+    {
+      what: "the default branch",
+      hold: () => [
+        holdFirst(vi.mocked(api.gitGlobalDefaultBranch), "main", "trunk"),
+      ],
+      reads: [api.gitGlobalDefaultBranch],
+      useReads: () => [useGlobalDefaultBranch().data],
+      useSave: () => {
+        const { mutateAsync } = useSetGlobalDefaultBranch();
+        return () => mutateAsync("trunk");
+      },
+      now: ["trunk"],
+    },
+    {
+      what: "the line endings",
+      hold: () => [holdFirst(vi.mocked(api.gitGlobalAutocrlf), "", "input")],
+      reads: [api.gitGlobalAutocrlf],
+      useReads: () => [useGlobalAutocrlf().data],
+      useSave: () => {
+        const { mutateAsync } = useSetGlobalAutocrlf();
+        return () => mutateAsync("input");
+      },
+      now: ["input"],
+    },
+  ])(
+    "of $what are asked again after a save of it",
+    async ({ hold, reads, useReads, useSave, now }) => {
+      const answers = hold();
+      const shown = hook<unknown[]>(useReads);
+      const save = hook(useSave);
+      await act(async () => {
+        void save.result.current();
+      });
+      await flush();
+      for (const answerOld of answers) answerOld();
+      await flush();
+      expect(shown.result.current).toEqual(now);
+      for (const read of reads) expect(read).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("of a repository's author don't hold a global save up", async () => {
+    const read = held<typeof OLD>();
+    readUser.mockReturnValue(read.promise);
+    hook(() => useUserIdentity("/a"));
+    const save = hook(useSetGlobalIdentity);
+    await act(() => save.result.current.mutateAsync(SAM));
+    expect(readUser).toHaveBeenCalledTimes(2);
+  });
 });
 
 it("scrolls the fields between a header and buttons that stay", async () => {

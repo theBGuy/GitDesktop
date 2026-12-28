@@ -32,10 +32,10 @@ const view = () => ({
 
 /**
  * Opens a git repository by dropping its folder onto the window, and offers to make
- * one of a folder that isn't; on the Agent screen, anything but a repository goes to
- * the message box as attached files. Subscribes
- * once; reads the latest open tail via a ref so the native drag-drop handler
- * isn't re-registered on every render.
+ * one of a folder that isn't; the Agent screen hands anything but a repository to the
+ * message box, which takes files and refuses a folder. Subscribes once; reads the latest
+ * open tail via a ref so the native drag-drop handler isn't re-registered on every
+ * render.
  */
 export function useRepoDrop() {
   const openRecorded = useOpenRecordedRepo();

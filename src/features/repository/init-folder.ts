@@ -242,11 +242,13 @@ function mayOffer(
  * What to do with a folder Git calls no repository: offers to make it one, or says why
  * it can't. Resolves the repository to open, or null when there is none; never rejects.
  * `isCurrent` is the request's claim, asked once at most and only while no offer is on
- * screen.
+ * screen. `lastWait`, which must not reject, runs right before the offer: one shown ahead
+ * of it would refuse a newer request still on its way.
  */
 export async function offerToInit(
   path: string,
   isCurrent: () => boolean,
+  lastWait?: () => Promise<void>,
 ): Promise<FolderAnswer | null> {
   let check: FolderCheck;
   try {
@@ -266,6 +268,8 @@ export async function offerToInit(
     return null;
   }
   const { kind: _ready, ...folder } = check;
+  if (lastWait !== undefined) await lastWait();
+  // Nothing may be awaited between this and `show`, or its answer is out of date.
   if (!mayOffer(path, check, isCurrent)) return null;
   return new Promise((answer) => {
     offersMade += 1;

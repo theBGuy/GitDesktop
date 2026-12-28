@@ -17,7 +17,6 @@
 //! repositories side by side, 0.4 s for 1,000 `.git` files inside each other.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::DirEntry;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -178,7 +177,7 @@ fn first_to_network(root: &Path, look: Look, limit: Duration) -> Found {
 fn look_through(root: &Path, limit: Duration) -> Found {
     let parents = Parents::of(root);
     let found = Mutex::new(None);
-    let went_through = walk_gits(root, Instant::now() + limit, &|dot_git| {
+    let went_through = walk(root, Instant::now() + limit, &|dot_git| {
         // The walk came here through folders alone.
         parents.are_no_links(dot_git.parent());
         let leaves = leaves(&dot_git, &parents);
@@ -201,41 +200,9 @@ fn locked<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Gives `each` every `.git` in the folders below `root`, whatever it is, until it answers
-/// `false` or the time is `until`; then the answer is `false`. None of them is entered, and no
-/// link is followed, as git follows none.
-fn walk_gits(root: &Path, until: Instant, each: &(dyn Fn(PathBuf) -> bool + Sync)) -> bool {
-    walk(root, Some(until), &|folder, one| {
-        if one.file_name().eq_ignore_ascii_case(".git") {
-            // Git's own: the caller names its git folder itself.
-            return match folder == root || each(one.path()) {
-                true => Next::Pass,
-                false => Next::Stop,
-            };
-        }
-        match one.file_type().is_ok_and(|kind| kind.is_dir()) {
-            true => Next::Enter,
-            false => Next::Pass,
-        }
-    })
-}
-
-/// What a [`walk`] does after an entry.
-pub(super) enum Next {
-    /// Goes into it. Only for a folder: a link would be followed.
-    Enter,
-    Pass,
-    Stop,
-}
-
-/// Gives `each` every entry of `root` and of the folders that it lets the walk enter, each with
-/// the folder it is in, until it answers [`Next::Stop`] or the time is `until`; then the answer
-/// is `false`. Several threads walk, so the order can differ. What can't be listed is passed
-/// over: git can't list it either.
-pub(super) fn walk(
-    root: &Path,
-    until: Option<Instant>,
-    each: &(dyn Fn(&Path, &DirEntry) -> Next + Sync),
-) -> bool {
+/// `false` or the time is `until`; then the answer is `false`. No link is followed, as git
+/// follows none, and what can't be listed git can't list either.
+fn walk(root: &Path, until: Instant, each: &(dyn Fn(PathBuf) -> bool + Sync)) -> bool {
     struct Work {
         todo: Vec<PathBuf>,
         busy: usize,
@@ -266,13 +233,15 @@ pub(super) fn walk(
             let mut folders = Vec::new();
             let mut entries = std::fs::read_dir(&folder).into_iter().flatten().flatten();
             let goes_on = entries.all(|one| {
-                if until.is_some_and(|until| Instant::now() >= until) {
+                if Instant::now() >= until {
                     return false;
                 }
-                match each(&folder, &one) {
-                    Next::Enter => folders.push(one.path()),
-                    Next::Pass => {}
-                    Next::Stop => return false,
+                if one.file_name().eq_ignore_ascii_case(".git") {
+                    // Git's own: the caller names its git folder itself.
+                    return folder == root || each(one.path());
+                }
+                if one.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    folders.push(one.path());
                 }
                 true
             });
@@ -677,7 +646,7 @@ mod tests {
         let listed = |root: &Path| {
             let found = Mutex::new(Vec::new());
             let later = Instant::now() + Duration::from_secs(600);
-            assert!(walk_gits(root, later, &|one| {
+            assert!(walk(root, later, &|one| {
                 locked(&found).push(one);
                 true
             }));

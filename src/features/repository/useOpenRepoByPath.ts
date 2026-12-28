@@ -305,15 +305,17 @@ export async function openFinishedRepo(
  * claim; for a repository made here, no dialog may be open either when the switch is
  * requested. One made here that isn't opened, because something newer was asked for or a
  * dialog is open, is recorded in recents all the same and named in a toast that offers
- * Open. Resolves whether the switch was requested.
+ * Open. `lastWait` runs right before the offer shows; one ahead of the switch is up to
+ * `open`. Resolves whether the switch was requested.
  */
 export async function openOrOfferInit(
   path: string,
   stillCurrent: () => boolean,
   openRecorded: ReturnType<typeof useOpenRecordedRepo>,
   open: (info: RepoInfo, stillCurrent: () => boolean) => Promise<boolean>,
+  lastWait?: () => Promise<void>,
 ): Promise<boolean> {
-  const answer = await offerToInit(path, stillCurrent);
+  const answer = await offerToInit(path, stillCurrent, lastWait);
   if (answer === null) return false;
   const { info, made } = answer;
   if (!made) return await open(info, stillCurrent);
@@ -482,6 +484,8 @@ export function useOpenRepoByPath() {
       stillCurrent: () => boolean = claimRepoOpen(),
       // true = the Shift escape / "Open in main workspace": never redirect.
       // `onApplied` gets the repository opened, only once the switch lands.
+      // `beforeSwitch` runs before the switch, and before an offer to make the folder
+      // a repository as well.
       opts?: {
         preferMain?: boolean;
         tab?: "pick";
@@ -553,6 +557,7 @@ export function useOpenRepoByPath() {
                   onApplied: opts?.onApplied,
                   beforeSwitch: opts?.beforeSwitch,
                 }),
+              opts?.beforeSwitch,
             );
           } else {
             toast.error(`${path} is no longer a git repository.`, {
