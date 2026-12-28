@@ -568,6 +568,20 @@ export function useMarkConflictResolved(repo: string) {
  *  rev names never change, unlike HEAD, the index (`:0`) or a branch name. */
 const IMMUTABLE_REV = /^(?:[0-9a-f]{40}|[0-9a-f]{64})(?:[~^]\d*)*$/;
 
+/** The working tree, HEAD and the index keep the keys that the lists of what a write
+ *  changes name, and an immutable rev needs no refresh. Any other rev is a name that can
+ *  move, whose text belongs with the comparisons. */
+function fileAtRevKey(repo: string, rev: string | null, file: string) {
+  if (
+    rev === null ||
+    rev === "HEAD" ||
+    rev.startsWith(":") ||
+    IMMUTABLE_REV.test(rev)
+  )
+    return ["repo", repo, "file-b64", rev ?? "worktree", file] as const;
+  return [...repoKeys.compareFileText(repo), rev, file] as const;
+}
+
 /** One file's bytes at a rev (null = the working tree). Shared by the diff
  *  panes' reads and the markdown image loader's `fetchQuery`, so both run under
  *  the same options. `probeSize` stays out of the key: either mode answers a
@@ -581,7 +595,7 @@ export function fileAtRevOptions(
   opts?: { probeSize?: boolean },
 ) {
   return {
-    queryKey: ["repo", repo, "file-b64", rev ?? "worktree", file] as const,
+    queryKey: fileAtRevKey(repo, rev, file),
     queryFn: () => api.gitFileBase64(repo, rev, file, opts?.probeSize ?? false),
     networkMode: "always" as const,
     staleTime: rev !== null && IMMUTABLE_REV.test(rev) ? Infinity : 0,

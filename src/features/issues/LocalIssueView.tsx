@@ -77,7 +77,7 @@ import {
 } from "@/lib/issues/queries";
 import { useJiraLink, useJiraPermissions } from "@/lib/jira/queries";
 import { ACT_PENDING_REASON } from "@/lib/offline-writes";
-import { useRepoVisitKey } from "@/lib/stores/repo-visit";
+import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { isUnread } from "@/lib/unread-store";
@@ -166,6 +166,8 @@ export function LocalIssueView({
     setPromoteOpen(false);
     edit.setOpen(false);
   }
+  // Another checkout of the repository shows the same issue id, and would show the dialog.
+  useRepoVisitReset(repoPath, () => setPromoteOpen(false));
 
   const threadActive =
     selectedIssue?.kind === "local" && selectedIssue.id === id && !!issue;
@@ -627,7 +629,10 @@ export function LocalIssueView({
         )}
       </div>
 
+      {/* Keyed: a run goes on after a switch, and its later writes would otherwise start with
+          the other repository's options. */}
       <PromoteLocalIssueDialog
+        key={visitKey}
         repoPath={repoPath}
         issue={issue}
         open={promoteOpen}

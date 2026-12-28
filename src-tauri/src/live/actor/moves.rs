@@ -6,6 +6,7 @@ use super::fork::start_of_edits;
 use super::turns::was_asked;
 use super::*;
 use crate::agent_sandbox::NO_CHECKOUT;
+use crate::live::manager::plain;
 
 /// What an agent does with its own memory of a conversation that isn't open.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -235,8 +236,8 @@ impl<H: Host> Actor<H> {
                 _ => Err(AppError::Command("the session can't be read".into())),
             };
             if let Err(e) = gone {
-                let path = &made.path;
-                text = format!("{text}\nThe worktree made for it is still at {path}: {e}");
+                let (path, why) = (&made.path, plain(&e));
+                text = format!("{text}\nThe worktree made for it is still at {path}: {why}");
             }
             let _ = answer.send(Err(AppError::Command(text)));
         });

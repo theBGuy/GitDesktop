@@ -2,7 +2,7 @@
 // `invoke` or builds a `Channel`.
 import { Channel } from "@tauri-apps/api/core";
 import type { BranchCleanup } from "@/lib/git/worktree";
-import { invoke } from "@/lib/tauri/invoke";
+import { type AppError, invoke } from "@/lib/tauri/invoke";
 import type {
   Access,
   Agent,
@@ -227,6 +227,11 @@ export const sessionSetAside = (id: string) =>
  *  Relative to the worktree, a folder with a closing `/`. */
 export const sessionIgnored = (id: string) =>
   invoke<IgnoredFiles>("agent_session_ignored", { id });
+
+/** The refusal of a Keep or Discard while another worktree would go with the session's own.
+ *  Null too when the folder at its path isn't the session's, which stays. */
+export const sessionNestedRefusal = (id: string) =>
+  invoke<AppError | null>("agent_session_nested_refusal", { id });
 
 /** Points every session of a moved repository at its new folder. Answers the ids it
  *  couldn't change, because another window holds them. */

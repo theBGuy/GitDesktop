@@ -18,6 +18,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from "vitest";
 import {
@@ -498,6 +499,12 @@ function rowsPainted(name: string, run: () => void) {
     painted: box !== null,
     verdict: row !== null && within(row).queryByText(/^in$/) !== null,
   };
+}
+/** The elements scrolled into view from here on, as the spy's contexts. */
+function spyOnScroll() {
+  const seen = vi.spyOn(Element.prototype, "scrollIntoView");
+  onTestFinished(() => seen.mockRestore());
+  return seen;
 }
 const isChecked = (name: string) =>
   boxOf(name).getAttribute("aria-checked") === "true";
@@ -1497,6 +1504,57 @@ describe("keyboard", () => {
     act(() => boxOf("y-idle").focus());
     await user.keyboard("{ArrowDown}");
     expect(document.activeElement).toBe(boxOf("y-idle"));
+  });
+
+  it("scrolls the whole row, its failure text included, into view on an arrow key", async () => {
+    const { user } = renderDialog({
+      repoPath: "C:/repos/scroll-failed",
+      branches: [branch("sf-a", OLD), branch("sf-b", OLD)],
+    });
+    await user.click(screen.getByRole("button", { name: /^delete$/i }));
+    await landVerdicts({ "sf-a": "clean", "sf-b": "clean" });
+    await waitFor(() => expect(isChecked("sf-b")).toBe(true));
+    vi.mocked(gitDeleteBranch).mockRejectedValue(new Error("branch is busy"));
+    await user.click(primary());
+    const confirm = await screen.findByRole("dialog", {
+      name: "Delete branches?",
+    });
+    await user.click(
+      within(confirm).getByRole("button", { name: "Delete 2 branches" }),
+    );
+    await waitFor(() =>
+      expect(screen.getAllByText(/^Couldn't delete: /)).toHaveLength(2),
+    );
+    act(() => boxOf("sf-a").focus());
+
+    const seen = spyOnScroll();
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(boxOf("sf-b"));
+    const shown = seen.mock.contexts.at(-1);
+    expect(shown).toBe(rowOf("sf-b"));
+    expect(shown).toHaveTextContent("Couldn't delete: branch is busy");
+    await user.keyboard("{ArrowUp}");
+    expect(seen.mock.contexts.at(-1)).toBe(rowOf("sf-a"));
+
+    // Space toggles the row where it is.
+    seen.mockClear();
+    await user.keyboard(" ");
+    expect(isChecked("sf-a")).toBe(false);
+    expect(seen).not.toHaveBeenCalled();
+  });
+
+  it("scrolls nothing on a mouse press", async () => {
+    const { user } = renderDialog({
+      repoPath: "C:/repos/scroll-press",
+      branches: [branch("sp-a", OLD), branch("sp-b", OLD)],
+    });
+    await waitFor(() => expect(listed()).toHaveLength(2));
+    const seen = spyOnScroll();
+    const was = isChecked("sp-b");
+    await user.click(boxOf("sp-b"));
+    expect(document.activeElement).toBe(boxOf("sp-b"));
+    expect(isChecked("sp-b")).toBe(!was);
+    expect(seen).not.toHaveBeenCalled();
   });
 });
 
@@ -4481,8 +4539,10 @@ describe("Delete pins each branch to the tip this list read", () => {
     await waitFor(() => expect(isChecked("lf-m")).toBe(true));
     await confirmDelete(view.user);
     await primaryHoldsFocus();
+    const seen = spyOnScroll();
     await moveHeld(held, "lf-m");
     await waitFor(() => expect(document.activeElement).toBe(boxOf("lf-m")));
+    expect(seen.mock.contexts).toEqual([rowOf("lf-m")]);
     expect(document.activeElement).not.toBe(primary());
     expect(isChecked("lf-m")).toBe(false);
   });
@@ -4552,16 +4612,15 @@ describe("Delete pins each branch to the tip this list read", () => {
     await waitFor(() => expect(held).toHaveLength(1));
     // The branch list re-reads without it while its delete runs.
     act(() => view.rerender({ branches: [] }));
+    const seen = spyOnScroll();
     await moveHeld(held, "lf-gone");
     await waitFor(() => expect(listed()).toEqual([]));
-    await waitFor(() =>
-      expect(document.activeElement).toBe(
-        within(mainDialog()).getByRole("button", {
-          name: "Cancel",
-          hidden: true,
-        }),
-      ),
-    );
+    const cancel = within(mainDialog()).getByRole("button", {
+      name: "Cancel",
+      hidden: true,
+    });
+    await waitFor(() => expect(document.activeElement).toBe(cancel));
+    expect(seen.mock.contexts).toEqual([cancel]);
   });
 
   it("never takes focus the user moved elsewhere during the batch", async () => {

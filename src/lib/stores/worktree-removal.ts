@@ -37,6 +37,7 @@ import {
   type UserWorktree,
   type WorktreeRemoveOutcome,
   type WorktreeRemoveRefusal,
+  worktreeNestedRefusal,
   worktreeRemoveRefusal,
   worktreeRemoveRefusalError,
 } from "@/lib/git/worktree";
@@ -474,8 +475,24 @@ async function archiveAfterRemoval(repoPath: string, branch: string) {
   }
 }
 
-/** The refusal git's unforced `worktree remove`, run against `repoPath`, is
- *  CERTAIN to answer the linked worktree at `path` with, built from the backend's
+/** The backend's refusal to remove the worktree at `path`, forced or not, while
+ *  another worktree would go with its folder: kind `invalidArgument`, naming the
+ *  other one's path, so no word test may read it. Null when nothing is in the way
+ *  and on doubt (the backend refuses by itself). Never rejects. */
+export async function nestedWorktreeRefusal(
+  repoPath: string,
+  path: string,
+): Promise<AppError | null> {
+  try {
+    return await worktreeNestedRefusal(repoPath, path);
+  } catch {
+    return null;
+  }
+}
+
+/** The refusal an unforced removal, run against `repoPath`, is CERTAIN to answer
+ *  the linked worktree at `path` with: {@link nestedWorktreeRefusal} first, since
+ *  the backend looks before git runs, then git's own, built from the backend's
  *  read of git's lock, submodule and status checks; null on doubt (a failed read,
  *  another repository's worktree included, or an axis git checks first that
  *  couldn't be read, a lock's reason included). Never rejects. */
@@ -483,6 +500,8 @@ export async function certainRemoveRefusal(
   repoPath: string,
   path: string,
 ): Promise<AppError | null> {
+  const nested = await nestedWorktreeRefusal(repoPath, path);
+  if (nested) return nested;
   let read: WorktreeRemoveRefusal;
   try {
     read = await worktreeRemoveRefusal(repoPath, path);
@@ -510,12 +529,14 @@ async function run({
   branch: string | null;
   archiveWhenDone: boolean;
 }) {
-  // An unforced removal git is certain to refuse never runs and stops nothing:
-  // git's own refusal answers it, so a wrong read costs a prompt, never a
-  // deletion while something runs inside. A forced removal, or any doubt, stops
-  // first. A failed release never reaches the listener: its classifier reads
-  // git's refusal text.
-  const refusal = force ? null : await certainRemoveRefusal(repoPath, path);
+  // A removal that is certain to be refused never runs and stops nothing: the
+  // refusal answers it, so a wrong read costs a prompt, never a deletion while
+  // something runs inside. Force overrides git's refusals, not the one over
+  // another worktree inside. Any doubt stops first. A failed release never
+  // reaches the listener: its classifier reads git's refusal text.
+  const refusal = force
+    ? await nestedWorktreeRefusal(repoPath, path)
+    : await certainRemoveRefusal(repoPath, path);
   let failure: { error: unknown } | null = refusal && { error: refusal };
   if (!refusal) {
     let release: FolderRelease;
@@ -601,7 +622,8 @@ async function removeWorktreeFreeingBranch(
     return await forgetIfRemoved(await attempt());
   } catch (e) {
     // Every `invalidArgument` rethrows: the remove path raises that kind only for
-    // its own input checks (a malformed or branchless pin), which a retry repeats.
+    // its own checks (a malformed or branchless pin, another worktree inside the
+    // folder), which a retry repeats.
     // git's Windows "Invalid argument" delete failure is a transient folder hold
     // that arrives as kind `git`, so the message match below still retries it.
     if (isAppError(e) && e.kind === "invalidArgument") throw e;
@@ -678,8 +700,8 @@ async function runPromote(
     markedKey = activeKey;
     // Free the branch: remove the worktree but KEEP the branch (null) — we
     // check it out in main next. force=false: the dialog refused a dirty or
-    // locked worktree when it opened, but git's refusal is read again here, at
-    // fire time, and a certain one answers in git's words, stopping nothing.
+    // locked worktree when it opened, but the refusal is read again here, at
+    // fire time, and a certain one answers in its own words, stopping nothing.
     const refusal = await certainRemoveRefusal(mainPath, worktreePath);
     if (refusal) throw refusal;
     await removeWorktreeFreeingBranch(mainPath, worktreePath, null);
@@ -970,8 +992,11 @@ function reasonFromError(e: unknown): string {
 /** A Clean up branches row's reason for a removal git refused or that failed.
  *  Without force git refuses a locked or dirty worktree. Locked is matched on
  *  git's own refusal ("cannot remove a locked working tree", git 2.51), and
- *  first, since git echoes the lock's free-text reason after it. */
+ *  first, since git echoes the lock's free-text reason after it. The app's own
+ *  refusals skip the word tests: {@link nestedWorktreeRefusal}'s names another
+ *  folder, which can hold any word. */
 function cleanupRemovalFailure(e: unknown, path: string): string {
+  if (isAppError(e) && e.kind === "invalidArgument") return reasonFromError(e);
   const msg = removalErrorText(e, path);
   if (/cannot remove a locked working tree/i.test(msg))
     return CLEANUP_LOCKED_REASON;
@@ -1029,11 +1054,15 @@ export async function removeWorktreeForCleanup(
     const fresh = await fireTimeWorktreeRefusal(repoPath, path, branch);
     if (fresh.reason !== null) return { ok: false, reason: fresh.reason };
     // A certain refusal stops nothing and never runs the removal. A pinned
-    // delete's prediction first answers as the backend's pin check would, and
-    // a pin it can't compare is doubt.
+    // delete's prediction of git's refusal first answers as the backend's pin
+    // check would, and a pin it can't compare is doubt; the refusal over another
+    // worktree inside (the one `invalidArgument`) comes before that check.
     let refusal = await certainRemoveRefusal(repoPath, path);
     const pinned =
-      refusal && then === "delete" && expectedTip !== undefined
+      refusal &&
+      refusal.kind !== "invalidArgument" &&
+      then === "delete" &&
+      expectedTip !== undefined
         ? pinCheckBeforeRemoval(path, branch, expectedTip, fresh.head)
         : null;
     if (pinned === "doubt") refusal = null;

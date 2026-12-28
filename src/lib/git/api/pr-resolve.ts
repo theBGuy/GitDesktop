@@ -24,12 +24,17 @@ export interface LocalPrMergeOutcome {
   journalRepo: string;
 }
 
+/** Merges `approvedCommit`, a full object id, and refuses when `head` is on another
+ *  commit. With `alreadyMergedOnly` it writes no commit: it refuses unless `base` already
+ *  holds the approved one. */
 export const gitMergeLocalPr = (
   repoPath: string,
   base: string,
   head: string,
   message: string,
   strategy: MergeStrategy,
+  approvedCommit: string,
+  alreadyMergedOnly: boolean,
 ) =>
   invoke<LocalPrMergeOutcome>("git_merge_local_pr", {
     repoPath,
@@ -37,7 +42,14 @@ export const gitMergeLocalPr = (
     head,
     message,
     strategy,
+    approvedCommit,
+    alreadyMergedOnly,
   });
+
+/** The commit the local branch `head` is on, read the way the merge reads it; null when
+ *  there is no such branch. Rejects when git can't answer. */
+export const gitLocalPrHeadTip = (repoPath: string, head: string) =>
+  invoke<string | null>("git_local_pr_head_tip", { repoPath, head });
 
 /** Commits a paused local-PR merge once its conflicts are resolved (staged) in the
  *  worktree at `worktreePath`. May itself return `conflicts` again for a multi-step

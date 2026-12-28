@@ -165,6 +165,9 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   }),
   gitConflictPreview: vi.fn(),
   gitCompareBranches: vi.fn(),
+  // The approval's tip read; answered, since cases here wait out every refetch.
+  gitLocalPrHeadTip: vi.fn(async () => "e".repeat(40)),
+  gitBranchAheadCount: vi.fn(async () => 0),
   gitBranchDiffFiles: vi.fn(async () => []),
   gitMergeBase: vi.fn(() => new Promise(() => undefined)),
   gitFindRemotePrResolve: vi.fn(),

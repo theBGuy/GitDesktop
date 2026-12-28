@@ -215,7 +215,7 @@ export const capabilities: Capability[] = [
   {
     group: "Branches & history",
     label:
-      "Include worktree-held branches in a cleanup, removing each clean, unlocked worktree first",
+      "Include worktree-held branches in a cleanup, removing each clean, unlocked worktree first unless it holds another one",
   },
   {
     group: "Branches & history",
@@ -317,6 +317,11 @@ export const capabilities: Capability[] = [
     group: "Pull requests & review",
     label:
       "Resolve a local PR's conflicts before it's approved, in an isolated worktree",
+  },
+  {
+    group: "Pull requests & review",
+    label:
+      "A local PR's approval is for one commit, so Merge waits when the branch moves on",
   },
   {
     group: "Pull requests & review",

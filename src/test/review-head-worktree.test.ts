@@ -437,7 +437,7 @@ describe("which CLI runs prepare the reviewed commit", () => {
   it("a Codex review with repository access off runs in the prepared worktree", async () => {
     vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
     await streamWith(codexOff, HEAD, true);
-    expect(gitReviewWorktree).toHaveBeenCalledWith("/r", HEAD);
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r", HEAD, true);
     expect(runDir()).toBe("/wt");
     expect(vi.mocked(runAgentReview).mock.calls[0]?.[0].repoAware).toBe(false);
     expect(gitRemoveWorktree).toHaveBeenCalledWith("/r", "/wt");
@@ -477,6 +477,53 @@ describe("which CLI runs prepare the reviewed commit", () => {
     await streamWith(claudeOff, HEAD, true);
     expect(runDir()).toBe("/r");
     expect(gitReviewWorktree).not.toHaveBeenCalled();
+  });
+});
+
+describe("a Codex review and the project's .codex folder", () => {
+  /** The arguments the one agent run was started with. */
+  const runArgs = () => vi.mocked(runAgentReview).mock.calls[0]?.[0];
+
+  it.each([
+    "claude-cli",
+    "copilot-cli",
+    "opencode-cli",
+    "antigravity-cli",
+  ] as const)(
+    "a %s review asks for the reviewed commit alone, and its instructions stay as they are",
+    async (provider) => {
+      vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+      await streamWith({ ...antigravityOn, provider }, HEAD, true);
+      // The whole call list, so a third argument fails too.
+      expect(vi.mocked(gitReviewWorktree).mock.calls).toStrictEqual([
+        ["/r", HEAD],
+      ]);
+      expect(runArgs()?.systemPrompt).toBe("s");
+    },
+  );
+
+  it("a Codex review in a worktree is told last that the folder was left out", async () => {
+    vi.mocked(gitReviewWorktree).mockResolvedValue("/wt");
+    await streamWith(codexOff, HEAD, true);
+    expect(runArgs()?.systemPrompt).toBe(
+      "s\n\nIf this repository has a `.codex` folder at its top, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff. If the diff names a file there as cut or left out for length, `git show HEAD:<path>` prints it as the change leaves it, unless the change deletes it.",
+    );
+  });
+
+  it("a Codex review in the user's checkout is told nothing about it", async () => {
+    vi.mocked(gitReviewWorktree).mockResolvedValue(null);
+    await streamWith(codexOff, HEAD, true);
+    expect(runDir()).toBe("/r");
+    expect(runArgs()?.systemPrompt).toBe("s");
+  });
+
+  it.each([
+    ["with a head", HEAD, true],
+    ["without one", undefined, false],
+  ])("a run %s says whether it reviews a commit", async (_, head, atCommit) => {
+    vi.mocked(gitReviewWorktree).mockResolvedValue(null);
+    await streamWith(codexOff, head);
+    expect(runArgs()?.atCommit).toBe(atCommit);
   });
 });
 
@@ -569,7 +616,7 @@ describe("the review panel, which reads the head itself", () => {
     expect(run.phase).toBe("done");
     expect(forgePrView).toHaveBeenCalledTimes(1);
     expect(forgePrView).toHaveBeenCalledWith("/r-remote", 9, "upstream");
-    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-remote", TIP);
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-remote", TIP, true);
     expect((await saved())?.headSha).toBe(TIP);
   });
 
@@ -705,7 +752,7 @@ describe("a review's commit snapshot", () => {
       `${TIP}^{commit}`,
       200000,
     );
-    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-snap-local", TIP);
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-snap-local", TIP, true);
     expect((await saved())?.headSha).toBe(TIP);
   });
 
@@ -774,7 +821,7 @@ describe("a review's commit snapshot", () => {
     const run = await review(remoteTarget, codexOff, remoteContext);
     expect(run.phase).toBe("done");
     expect(diffHeads()).toEqual([NEXT, LAST]);
-    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-snap", LAST);
+    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-snap", LAST, true);
     expect((await saved())?.headSha).toBe(LAST);
   });
 

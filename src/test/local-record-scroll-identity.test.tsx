@@ -44,6 +44,8 @@ vi.mock("@/lib/settings/api", async (importOriginal) => ({
 }));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  // The approval's tip read; never answered.
+  gitLocalPrHeadTip: vi.fn(() => new Promise(() => undefined)),
   gitConflictPreview: vi.fn(),
   gitCompareBranches: vi.fn(),
   gitDefaultBranch: vi.fn(),

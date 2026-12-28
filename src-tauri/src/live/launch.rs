@@ -688,8 +688,11 @@ const SANDBOX_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// The Windows sandbox setting a Codex review passes: the user's own mode where it can't start the
 /// Store's PowerShell, which the run's `PATH` then has to leave out. `None` = the run stays as it is.
-pub(crate) async fn codex_sandbox_setting(program: &Path, cwd: &Path) -> Option<&'static str> {
-    let launch = plain(program.to_path_buf(), cwd);
+pub(crate) async fn codex_sandbox_setting(program: &Path) -> Option<&'static str> {
+    // A one-shot run counts the user's own settings alone, so Codex is asked away from every
+    // project, in the Windows folder, where only administrators write.
+    let windows = std::env::var_os("SystemRoot").filter(|folder| !folder.is_empty())?;
+    let launch = plain(program.to_path_buf(), Path::new(&windows));
     let look = look_up_codex_path();
     sandbox_setting(look, &launch, SANDBOX_LIMIT, SANDBOX_EXIT_GRACE).await
 }
@@ -758,9 +761,8 @@ async fn codex_settings(launch: &Launch, grace: Duration) -> Option<[Value; 2]> 
     answers
 }
 
-/// The results of `config/read` for the run's folder and for none, which leaves out every
-/// repository's settings. A repository under review can bring some of its own, and what those name
-/// isn't the user's choice.
+/// The results of `config/read` for `cwd` and for no folder, which leaves out every
+/// repository's settings: a mode that only a repository names isn't the user's choice.
 async fn config_reads(handle: &ProcessHandle, lines: &mut Lines, cwd: &Path) -> Option<[Value; 2]> {
     let hello = json!({
         "clientInfo": {
@@ -919,6 +921,9 @@ fn own_codex_path() -> Option<CodexPath> {
 /// `own_codex_path` off this thread, since a folder of `PATH` can be on a drive that is gone. A
 /// look that fails or passes its limit changes nothing.
 async fn look_up_codex_path() -> Option<CodexPath> {
+    if !cfg!(windows) {
+        return None;
+    }
     let look = tokio::task::spawn_blocking(own_codex_path);
     let looked = tokio::time::timeout(PATH_LOOK_LIMIT, look).await;
     looked.ok()?.ok()?

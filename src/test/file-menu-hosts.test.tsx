@@ -30,6 +30,8 @@ import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  // The approval's tip read; never answered.
+  gitLocalPrHeadTip: vi.fn(() => new Promise(() => undefined)),
   commitOnRemote: vi.fn(async () => false),
   forgeCommitComments: vi.fn(async () => []),
   forgeCommitFirstParent: vi.fn(async () => null),

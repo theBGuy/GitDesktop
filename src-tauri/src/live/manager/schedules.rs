@@ -73,7 +73,7 @@ fn still_works() -> AppError {
 
 /// The words of an error without what names its kind. Other errors can be told inside one, so
 /// the text is what counts.
-pub(super) fn plain(error: &AppError) -> String {
+pub(in crate::live) fn plain(error: &AppError) -> String {
     let text = error.to_string();
     let mut words = text.as_str();
     for kind in ["invalid argument: ", "io error: ", "keychain error: "] {

@@ -142,6 +142,8 @@ export const fakeApi: Record<string, unknown> = {
     fake
       .ignored(id)
       .then((found) => ({ key: found.names.join("|"), ...found })),
+  /** Nothing is in the way unless a test file has its own. */
+  sessionNestedRefusal: async () => null,
   watchSessions(emit: (event: SummaryEvent) => void) {
     const { refuseWatch } = fake;
     fake.refuseWatch = undefined;

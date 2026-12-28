@@ -1149,19 +1149,28 @@ fn a_review_asks_with_its_own_path_and_limits() {
     use crate::source_scan::{first_failing, flips, open_text, Scan};
     const ASKED: &str = "one question, with the look at PATH to come, the limit, then the grace";
     const LOOK: &str = "the look handed over before it has begun";
-    const STARTED: &str = "the program itself, in the repository";
+    const STARTED: &str = "the program itself, in the Windows folder";
+    const ALONE: &str = "handed the program and no folder";
     let check = |scan: &Scan| {
         let asked = scan.calls("sandbox_setting");
         let given = ["look", "&launch", "SANDBOX_LIMIT", "SANDBOX_EXIT_GRACE"];
         let look = "let look = look_up_codex_path();";
-        let launch = "let launch = plain(program.to_path_buf(), cwd);";
+        let windows = r#"let windows = std::env::var_os("SystemRoot")
+            .filter(|folder| !folder.is_empty())?;"#;
+        let launch = "let launch = plain(program.to_path_buf(), Path::new(&windows));";
+        let has = |code: &str| scan.stmts().iter().any(|stmt| stmt.is(code));
+        let handed = scan.ast().items.iter().map(|item| match item {
+            syn::Item::Fn(own) => own.sig.inputs.len(),
+            _ => 0,
+        });
         first_failing(&[
             (
                 asked.len() == 1 && asked.expect_one().args_are(&given),
                 ASKED,
             ),
-            (scan.stmts().iter().any(|stmt| stmt.is(look)), LOOK),
-            (scan.stmts().iter().any(|stmt| stmt.is(launch)), STARTED),
+            (has(look), LOOK),
+            (has(windows) && has(launch), STARTED),
+            (handed.eq([1]), ALONE),
         ])
     };
     let source = include_str!("../launch.rs");
@@ -1181,10 +1190,16 @@ fn a_review_asks_with_its_own_path_and_limits() {
         ),
         ("look_up_codex_path()", "std::future::ready(None)", LOOK),
         (
-            "plain(program.to_path_buf(), cwd)",
-            "plain(program.to_path_buf(), program)",
+            "Path::new(&windows)",
+            "&std::env::current_dir().ok()?",
             STARTED,
         ),
+        (
+            ".filter(|folder| !folder.is_empty())?",
+            ".unwrap_or_default()",
+            STARTED,
+        ),
+        ("(program: &Path)", "(program: &Path, cwd: &Path)", ALONE),
     ] {
         flips(&check, &scan, &open.replacen(from, to, 1), to, clause);
     }
@@ -1232,6 +1247,7 @@ fn codexs_path_is_looked_up_on_this_computer() {
     const HANDED: &str = "this computer's answer handed on for this program";
     const ASIDE: &str = "off the async thread, a failure read as nothing to change";
     const LIMITED: &str = "given up at its own limit";
+    const WINDOWS: &str = "no task off Windows";
     const ONLY: &str = "looked up in that helper alone";
     const READ: &str = "its PATH, on Windows alone";
     const LOOKED: &str = "a look that doesn't follow the Store's link";
@@ -1265,10 +1281,14 @@ fn codexs_path_is_looked_up_on_this_computer() {
         let look = "let look = tokio::task::spawn_blocking(own_codex_path);";
         let limited = "let looked = tokio::time::timeout(PATH_LOOK_LIMIT, look).await;";
         let answer = "looked.ok()?.ok()?";
+        let elsewhere = "if !cfg!(windows) { return None; }";
+        let asked = stmts.iter().nth(1);
         first_failing(&[
-            (stmts.len() == 3, WHOLE),
+            (stmts.expect_first().is(elsewhere), WINDOWS),
+            (stmts.len() == 4, WHOLE),
             (
-                stmts.expect_first().is(look) && stmts.last().is_some_and(|stmt| stmt.is(answer)),
+                asked.is_some_and(|stmt| stmt.is(look))
+                    && stmts.last().is_some_and(|stmt| stmt.is(answer)),
                 ASIDE,
             ),
             (stmts.filter(|stmt| stmt.is(limited)).len() == 1, LIMITED),
@@ -1291,6 +1311,12 @@ fn codexs_path_is_looked_up_on_this_computer() {
         ),
         ("PATH_LOOK_LIMIT", "SANDBOX_EXIT_GRACE", LIMITED),
         ("let look", "return own_codex_path(); let look", WHOLE),
+        (
+            "if !cfg!(windows) {\n        return None;\n    }",
+            "",
+            WINDOWS,
+        ),
+        ("!cfg!(windows)", "cfg!(windows)", WINDOWS),
     ] {
         flips(&check, &scan, &open.replacen(from, to, 1), to, clause);
     }

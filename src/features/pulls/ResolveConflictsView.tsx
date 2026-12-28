@@ -85,8 +85,9 @@ export const DISCARD_UPDATE_CONFIRM = {
 export const UPDATE_WORKTREE_UNREADABLE =
   "This update's worktree can't be read. Discard this update, then choose Resolve conflicts to start again.";
 
-/** The one sentence a finished update toasts. `away` is `landedIn(repo).away`, placed
- *  inside the first sentence. */
+/** The one sentence a finished update toasts, `landedIn(repo).away` inside its first part.
+ *  `approvalCleared` is the write's answer AND that the page still counted the approval at
+ *  the press, since the write also clears a mark the page no longer showed. */
 export const updatedToast = (
   head: string,
   base: string,
@@ -104,15 +105,17 @@ export const updateConflictsToast = (
 ) =>
   `Updating ${head} from ${base}${away} has conflicts — resolve them to finish`;
 
-/** What a settled discard toasts: an update that had already landed reads as a finish. */
+/** What a settled discard toasts: an update that had already landed reads as a finish.
+ *  `approvalAtStake`: whether the page still counted the approval at the press. */
 export const discardSettledToast = (
   result: LocalPrDiscardResult,
   head: string,
   base: string,
+  approvalAtStake: boolean,
   away: string,
 ) =>
   result.status === "updated"
-    ? updatedToast(head, base, result.approvalCleared, away)
+    ? updatedToast(head, base, approvalAtStake && result.approvalCleared, away)
     : `Update discarded${away}`;
 
 /** A merge abort that could not remove the worktree: nothing was discarded. */
@@ -163,11 +166,11 @@ const MODE_COPY: Record<
     ),
     discardLabel: "Discard",
     finishLabel: "Finish update",
-    doneLine: (head, approved) => (
+    doneLine: (head, approvalAtStake) => (
       <>
         All conflicts resolved. Finish update to apply the merge to{" "}
         <span className={CONFLICT_BRANCH_CLASS}>{head}</span>
-        {approved ? "; this clears the PR's approval." : "."}
+        {approvalAtStake ? "; this clears the PR's approval." : "."}
       </>
     ),
     confirm: DISCARD_UPDATE_CONFIRM,
@@ -211,6 +214,7 @@ export function ResolveConflictsView({
   repoPath,
   pr,
   mode,
+  approvalAtStake,
   finishHeldReason,
   onBack,
   onHeadMoved,
@@ -218,6 +222,9 @@ export function ResolveConflictsView({
   repoPath: string;
   pr: LocalPr;
   mode: ResolveMode;
+  /** The PR shows as approved, so an update's done line and its toast say that finishing
+   *  clears it. */
+  approvalAtStake: boolean;
   /** Holds Finish with this reason (update mode: a dirty checked-out head). */
   finishHeldReason?: string;
   /** Back to PR (update mode): leaves the editor, discarding nothing. */
@@ -236,6 +243,10 @@ export function ResolveConflictsView({
   const update = openPendingUpdate(pr);
   const pending = mode === "merge" ? merge : update;
   const copy = MODE_COPY[mode];
+  // The paused merge's own head: the record's can change under it. Not for an
+  // update, whose incoming side is the base.
+  const incomingBranch =
+    mode === "merge" ? (merge?.head ?? pr.head) : undefined;
   const worktreePath = pending?.worktreePath ?? "";
   const status = useRepoStatus(worktreePath);
   const queryClient = useQueryClient();
@@ -348,7 +359,7 @@ export function ResolveConflictsView({
   // the branch Finish moves; the base is the one the update merged.
   const headingHead = pr.head;
   const headingBase = mode === "update" && update ? update.base : pr.base;
-  const doneLine = copy.doneLine(headingHead, pr.approved);
+  const doneLine = copy.doneLine(headingHead, approvalAtStake);
   const unreadableLine = (
     <div className="p-3 text-xs text-muted-foreground">
       {UPDATE_WORKTREE_UNREADABLE}
@@ -383,6 +394,7 @@ export function ResolveConflictsView({
           id: pr.id,
           head: pr.head,
           base: update.base,
+          approvalAtStake,
         };
         const result = await finishUpdate.mutateAsync({
           id: started.id,
@@ -398,7 +410,7 @@ export function ResolveConflictsView({
           updatedToast(
             started.head,
             started.base,
-            result.approvalCleared,
+            started.approvalAtStake && result.approvalCleared,
             landedIn(started.repo).away,
           ),
         );
@@ -449,6 +461,7 @@ export function ResolveConflictsView({
           id: pr.id,
           head: pr.head,
           base: update.base,
+          approvalAtStake,
         };
         const result = await discardUpdate.mutateAsync({
           id: target.id,
@@ -465,6 +478,7 @@ export function ResolveConflictsView({
             result,
             target.head,
             target.base,
+            target.approvalAtStake,
             landedIn(target.repo).away,
           ),
         );
@@ -677,6 +691,7 @@ export function ResolveConflictsView({
                       repoPath={worktreePath}
                       path={selectedPath}
                       focusSink={paneSinkRef}
+                      incomingBranch={incomingBranch}
                     />
                   );
               }

@@ -39,6 +39,7 @@ import {
   useTaskRunStore,
 } from "@/lib/stores/taskRun";
 import { useUiStore } from "@/lib/stores/ui";
+import type { AppError } from "@/lib/tauri/invoke";
 import { forgetSpy, releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
@@ -58,16 +59,20 @@ const h = vi.hoisted(() => ({
       submodules: false,
     }),
   ),
+  // The look for another worktree inside: none unless a case says so.
+  nested: vi.fn(
+    async (_args?: Record<string, unknown>): Promise<AppError | null> => null,
+  ),
 }));
 vi.mock("@/lib/tauri/invoke", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/tauri/invoke")>();
   return {
     ...actual,
-    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) =>
-      cmd === "git_worktree_remove_refusal"
-        ? h.refusal(args)
-        : actual.invoke(cmd, args),
-    ),
+    invoke: vi.fn((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "git_worktree_nested_refusal") return h.nested(args);
+      if (cmd === "git_worktree_remove_refusal") return h.refusal(args);
+      return actual.invoke(cmd, args);
+    }),
   };
 });
 // `isWindows` is read once at import, and jsdom's empty platform reads as
@@ -226,6 +231,9 @@ const ANY_LINE = /is still running in this (worktree|folder)/;
 beforeEach(() => {
   unmockedCommands.length = 0;
   platformIs.windows = true;
+  // A queued answer a failing case left unspent never reaches the next case.
+  h.nested.mockReset();
+  h.nested.mockResolvedValue(null);
   vi.mocked(gitBranches).mockResolvedValue([]);
   vi.mocked(gitDefaultBranch).mockResolvedValue("main");
   vi.mocked(gitOpState).mockResolvedValue(QUIET_OP_STATE);
@@ -462,6 +470,89 @@ describe("DeleteWorktreeDialog names the refusal git gave", () => {
     expect(screen.getByText(LOCKED_LINE("in use"))).toBeInTheDocument();
     expect(screen.queryByText(DIRTY_LINE)).toBeNull();
   });
+});
+
+describe("DeleteWorktreeDialog over another worktree inside the folder", () => {
+  const sentenceFor = (inner: string) =>
+    `Can't remove the worktree while another one is inside its folder — remove or move the one at ${inner} first.`;
+  const nestedAt = (inner: string): AppError => ({
+    kind: "invalidArgument",
+    message: `invalid argument: ${sentenceFor(inner)}`,
+  });
+  const openOn = (isLocked: boolean) => {
+    const onClose = vi.fn();
+    renderWithClient(
+      <DeleteWorktreeDialog
+        repoPath={MAIN}
+        worktree={{ ...worktree(WT), isLocked }}
+        onClose={onClose}
+      />,
+    );
+    return onClose;
+  };
+
+  // Each folder name is a word the dialog reads git's refusals by.
+  const FOLDERS = ["feat", "force-push", "locked-tools", "untracked-x"];
+
+  it.each(FOLDERS)(
+    "names %s, stops nothing and offers no force",
+    async (folder) => {
+      const user = userEvent.setup();
+      const inner = `${WT}/.claude/worktrees/${folder}`;
+      h.nested.mockResolvedValueOnce(nestedAt(inner));
+      const onClose = openOn(false);
+      await user.click(await screen.findByRole("button", { name: "Remove" }));
+      await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+      expect(vi.mocked(toast.error).mock.calls[0][0]).toBe(sentenceFor(inner));
+      expect(h.nested).toHaveBeenCalledExactlyOnceWith({
+        repoPath: MAIN,
+        path: WT,
+      });
+      expect(removeWorktree).not.toHaveBeenCalled();
+      expect(pruneWorktrees).not.toHaveBeenCalled();
+      expect(releaseFolder).not.toHaveBeenCalled();
+      expect(screen.queryByRole("button", { name: "Force remove" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Remove" })).toBeEnabled();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses a forced removal too, and leaves the dialog usable", async () => {
+    const user = userEvent.setup();
+    const inner = `${WT}/.claude/worktrees/feat`;
+    h.nested.mockResolvedValueOnce(nestedAt(inner));
+    const onClose = openOn(true);
+    await user.click(
+      await screen.findByRole("button", { name: "Force remove" }),
+    );
+    await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+    expect(vi.mocked(toast.error).mock.calls[0][0]).toBe(sentenceFor(inner));
+    expect(removeWorktree).not.toHaveBeenCalled();
+    expect(pruneWorktrees).not.toHaveBeenCalled();
+    expect(releaseFolder).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Force remove" })).toBeEnabled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [false, "Remove"],
+    [true, "Force remove"],
+  ])(
+    "shows the backend's own refusal the same, asked once (forced: %s)",
+    async (isLocked, button) => {
+      const user = userEvent.setup();
+      const inner = `${WT}/.claude/worktrees/force-push`;
+      vi.mocked(removeWorktree).mockRejectedValueOnce(nestedAt(inner));
+      const onClose = openOn(isLocked);
+      await user.click(await screen.findByRole("button", { name: button }));
+      await waitFor(() => expect(toast.error).toHaveBeenCalledOnce());
+      expect(vi.mocked(toast.error).mock.calls[0][0]).toBe(sentenceFor(inner));
+      expect(removeWorktree).toHaveBeenCalledOnce();
+      expect(pruneWorktrees).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: button })).toBeEnabled();
+      expect(onClose).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("PromoteWorktreeDialog names each task the promote stops", () => {

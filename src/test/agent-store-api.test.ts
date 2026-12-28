@@ -161,6 +161,11 @@ const COMMANDS: [string, Record<string, unknown>, () => unknown][] = [
   ["agent_session_set_aside", { id: "s1" }, () => api.sessionSetAside("s1")],
   ["agent_session_ignored", { id: "s1" }, () => api.sessionIgnored("s1")],
   [
+    "agent_session_nested_refusal",
+    { id: "s1" },
+    () => api.sessionNestedRefusal("s1"),
+  ],
+  [
     "agent_sessions_relocate",
     { from: "C:/a", to: "C:/b" },
     () => api.relocateSessions("C:/a", "C:/b"),
@@ -213,7 +218,7 @@ describe("the command set", () => {
       (one) => typeof one === "function",
     );
     expect(functions).toHaveLength(COMMANDS.length);
-    expect(new Set(calls.map(({ cmd }) => cmd)).size).toBe(31);
+    expect(new Set(calls.map(({ cmd }) => cmd)).size).toBe(32);
   });
 
   it("sends pasted bytes as numbers", () => {

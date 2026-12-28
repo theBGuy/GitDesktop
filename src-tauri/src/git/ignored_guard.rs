@@ -2382,7 +2382,7 @@ pub(crate) mod tests {
         ("ops.rs", "git_merge_core", false),
         ("pr_checkout.rs", "plain_checkout_core", false),
         ("pr_checkout.rs", "sync_held", false),
-        ("autostash.rs", "git_merge_autostash_core", false),
+        ("autostash.rs", "merge_autostash", false),
     ];
 
     /// Every production function holding an `ignored_files_in_the_way` call is a

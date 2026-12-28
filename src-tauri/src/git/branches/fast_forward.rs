@@ -46,7 +46,7 @@ pub async fn git_fast_forward_behind(
 pub struct FastForwardAnswer {
     /// How many branches git reported moved.
     moved: u32,
-    /// The local PR store changed on disk, so the interface has to read it again.
+    /// A local PR lost its approval mark in the store, so the interface has to read it again.
     approvals_cleared: bool,
 }
 
@@ -55,7 +55,7 @@ pub struct FastForwardAnswer {
 pub(crate) struct FastForwardReport {
     /// The names of the branches that moved, in ref order.
     pub(crate) moved: Vec<String>,
-    /// A local PR on one of them lost its approval, which had covered the older commit.
+    /// A local PR on one of them lost its approval mark, whatever commit that was for.
     pub(crate) approvals_cleared: bool,
     /// Another operation held a lock, git's own on an index included, or the folder is another
     /// repository's now, so whatever hadn't moved by then was left.
@@ -462,10 +462,11 @@ async fn move_together(
     }))
 }
 
-/// Clears the approval of each local PR on a branch that has just moved, since one written
-/// after [`free_branches`] looked, or on a closed PR, held nothing and names no commit. The
-/// same [`is_in_use`] over the same aliases and keys as the hold, so it takes exactly the
-/// heads that would have held the branch. A failure only reaches the log: the move is made.
+/// Clears the approval of each local PR on a branch that has just moved, whatever commit it
+/// names: one for another commit, one written after [`free_branches`] looked and a closed
+/// PR's all held nothing. The same [`is_in_use`] over the same aliases and keys as the hold,
+/// so no head the hold would match is missed. A failure only reaches the log: the move is
+/// made.
 async fn clear_approvals_on(
     moved: Vec<String>,
     aliases: Vec<(String, String)>,
@@ -511,16 +512,22 @@ async fn free_branches(repo: &Repo<'_>, mut behind: Vec<BehindBranch>) -> AppRes
     }
     let first = list_worktree_records(repo.path).await?;
     let checkouts: Vec<_> = first.iter().map(|record| record.path.clone()).collect();
-    // The branches an approved or paused local PR depends on. Only its own record names
-    // them: the paused worktree is detached, so neither list nor marker does.
+    // The branches a paused local PR depends on, wherever they are, and an approved one's head
+    // while it is on the approved commit. Only the record names them: the paused worktree is
+    // detached, so neither list nor marker does.
     let mut repos = vec![repo.identity.clone(), repo.path.to_string()];
     repos.extend(checkouts.iter().cloned());
     let held = crate::local_prs::held_branches(repos.clone()).await?;
     // An unfinished journal entry moves its branch later, pinned to the tip it started from.
     let start_tips = crate::oplog::unfinished_start_tips(checkouts).await?;
-    behind.retain(|branch| {
-        !is_in_use(branch.name(), &held, &aliases) && !start_tips.contains(&branch.old)
-    });
+    let is_held = |branch: &BehindBranch| {
+        is_in_use(branch.name(), &held.paused, &aliases)
+            || held.approved.iter().any(|(head, commit)| {
+                *commit == branch.old
+                    && is_in_use(branch.name(), std::slice::from_ref(head), &aliases)
+            })
+    };
+    behind.retain(|branch| !is_held(branch) && !start_tips.contains(&branch.old));
     let mut behind = without_updating(repo.roots.clone(), behind, aliases.clone()).await?;
     let Some(used) = names_in_use(repo.path, first).await? else {
         return Ok(None);
@@ -1395,7 +1402,7 @@ mod tests {
             f.behind(name).await;
         }
         let c1 = f.c[1].as_str();
-        let pr = json!({ "status": "open", "head": "review", "base": "main", "approved": true });
+        let pr = json!({ "status": "open", "head": "review", "base": "main", "approved": true, "approvedCommit": c1 });
         let approved = json!({ f.repo.as_str(): [pr] });
         let marked = f.stores.marker_root.join("gd-update-late-alias");
         for by_marker in [false, true] {
@@ -2211,11 +2218,12 @@ mod tests {
         }
     }
 
-    /// An approved local PR holds its head and a paused one its head and base, filed under
-    /// the repository's identity, an old checkout path or the path the run was given. A
-    /// paused merge holds them in a closed one too; otherwise one that is closed or merged
-    /// holds nothing, as does one neither approved nor paused or another repository's. The
-    /// closed one loses its approval when its branch moves.
+    /// A local PR approved at the commit its branch is on holds that head, through a symbolic
+    /// branch too, and a paused one its head and base, filed under the repository's identity,
+    /// an old checkout path or the path the run was given. A paused merge holds them in a
+    /// closed one too; otherwise one that is closed or merged holds nothing, as does one
+    /// neither approved nor paused, one approved at another commit or at none, or another
+    /// repository's. An unmerged one that held nothing loses its approval with the move.
     #[tokio::test]
     async fn a_branch_a_local_pr_depends_on_stays() {
         let f = Fixture::new("ff-local-prs").await;
@@ -2237,44 +2245,78 @@ mod tests {
             "from-linked",
             "merge-base",
             "merge-head",
+            "target",
             "update-base",
             "update-head",
         ];
-        let free = ["approved-base", "closed", "foreign", "merged", "unapproved"];
+        let free = [
+            "approved-base",
+            "closed",
+            "foreign",
+            "merged",
+            "outdated",
+            "unapproved",
+            "unnamed",
+        ];
         for name in held.iter().chain(&free) {
             f.behind(name).await;
         }
+        let alias = ["symbolic-ref", "refs/heads/alias", "refs/heads/target"];
+        run(&f.repo, &alias).await;
         let identity = crate::git::repo::repo_identity(&f.repo).await.unwrap();
-        let pr = |status: &str, head: &str, base: &str, approved: bool| json!({ "status": status, "head": head, "base": base, "approved": approved });
+        let none = json!({ "approved": false });
+        let unnamed = json!({ "approved": true });
+        let outdated = json!({ "approved": true, "approvedCommit": f.c[0] });
+        let here = json!({ "approved": true, "approvedCommit": f.c[1] });
+        let pr = |status: &str, head: &str, base: &str, approval: &serde_json::Value| {
+            let mut pr = approval.clone();
+            for (field, value) in [("status", status), ("head", head), ("base", base)] {
+                pr[field] = json!(value);
+            }
+            pr
+        };
         let paused = |field: &str, status: &str, head: &str, base: &str| {
-            let mut pr = pr(status, head, base, false);
+            let mut pr = pr(status, head, base, &none);
             pr[field] = json!({ "head": head, "base": base });
             pr
         };
-        let store = |approved: bool| {
+        let store = |approval: &serde_json::Value| {
             json!({
                 identity.as_str(): [
-                    pr("open", "approved", "approved-base", approved),
-                    pr("open", "CASED", "main", true),
-                    pr("open", "unapproved", "main", false),
-                    pr("closed", "closed", "closed", true),
-                    pr("merged", "merged", "merged", true),
+                    pr("open", "approved", "approved-base", approval),
+                    pr("open", "outdated", "main", &outdated),
+                    pr("open", "unnamed", "main", &unnamed),
+                    pr("open", "CASED", "main", &here),
+                    pr("open", "alias", "main", &here),
+                    pr("open", "unapproved", "main", &none),
+                    pr("closed", "closed", "closed", &here),
+                    pr("merged", "merged", "merged", &here),
                     paused("pendingMerge", "open", "merge-head", "merge-base"),
                     paused("pendingMerge", "closed", "closed-head", "closed-base"),
                     paused("pendingUpdate", "open", "update-head", "update-base"),
                     paused("pendingUpdate", "closed", "closed", "closed"),
                 ],
-                linked.as_str(): [pr("open", "from-linked", "main", true)],
-                inside.as_str(): [pr("open", "from-inside", "main", true)],
-                "C:/another/.git": [pr("open", "foreign", "main", true)],
+                linked.as_str(): [pr("open", "from-linked", "main", &here)],
+                inside.as_str(): [pr("open", "from-inside", "main", &here)],
+                "C:/another/.git": [pr("open", "foreign", "main", &here)],
             })
         };
-        f.stores.write_prs(store(true));
+        f.stores.write_prs(store(&here));
         assert_eq!(go_in(&inside).await.unwrap(), cleared(&free));
+        let mut after = store(&here);
+        for (row, head, status) in [
+            (1, "outdated", "open"),
+            (2, "unnamed", "open"),
+            (6, "closed", "closed"),
+        ] {
+            let base = if head == "closed" { "closed" } else { "main" };
+            after[identity.as_str()][row] = pr(status, head, base, &none);
+        }
+        assert_eq!(f.stores.read_prs(), after);
         for name in held {
             assert_eq!(f.tip(name).await, f.c[1], "{name}");
         }
-        f.stores.write_prs(store(false));
+        f.stores.write_prs(store(&none));
         assert_eq!(go_in(&inside).await.unwrap(), moved(&["approved"]));
         f.stores.write_prs(json!({ identity.as_str(): "junk" }));
         let err = f.go().await.unwrap_err().to_string();
@@ -2290,7 +2332,14 @@ mod tests {
         for name in ["moving", "plain"] {
             f.behind(name).await;
         }
-        let pr = |approved: bool| json!({ f.repo.as_str(): [{ "status": "open", "head": "plain", "base": "main", "approved": approved }] });
+        let pr = |approved: bool| {
+            let mut pr =
+                json!({ "status": "open", "head": "plain", "base": "main", "approved": approved });
+            if approved {
+                pr["approvedCommit"] = json!(f.c[1]);
+            }
+            json!({ f.repo.as_str(): [pr] })
+        };
         for refused in [false, true] {
             for name in ["moving", "plain"] {
                 run(&f.repo, &["update-ref", &local_ref(name), &f.c[1]]).await;
@@ -2339,7 +2388,13 @@ mod tests {
         let alias = ["symbolic-ref", "refs/heads/alias", "refs/heads/target"];
         run(&f.repo, &alias).await;
         let identity = crate::git::repo::repo_identity(&f.repo).await.unwrap();
-        let pr = |status: &str, head: &str, approved: bool| json!({ "status": status, "head": head, "base": "b", "approved": approved, "closedAt": "2026-01-01T00:00:00.000Z", "comments": [{ "id": "c", "body": "text" }], "later": { "kept": [1] } });
+        let pr = |status: &str, head: &str, approved: bool| {
+            let mut pr = json!({ "status": status, "head": head, "base": "b", "approved": approved, "closedAt": "2026-01-01T00:00:00.000Z", "comments": [{ "id": "c", "body": "text" }], "later": { "kept": [1] } });
+            if approved {
+                pr["approvedCommit"] = json!(f.c[1]);
+            }
+            pr
+        };
         let store = |approved: bool| {
             json!({
                 identity.as_str(): [

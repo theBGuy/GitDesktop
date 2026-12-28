@@ -293,9 +293,46 @@ const cases = [
   },
 ];
 
-for (const scenario of cases) {
+const keptCase = {
+  name: "failed reload restores the snapshot as kept maps it and writes that in the tail save",
+  async run(implementation) {
+    const store = new FakeStore();
+    const error = new Error("save failed once");
+    store.saveError = error;
+    store.saveErrorOnce = true;
+    store.reloadError = new Error("unreadable disk");
+    const kept = (entries) =>
+      entries.map(([key, value]) => [
+        key,
+        key === "settings" ? { ...value, theme: "none" } : value,
+      ]);
+    await assert.rejects(
+      implementation(
+        store,
+        async () => {
+          await mutate(store);
+          store.disk.clear();
+          await store.save();
+        },
+        kept,
+      ),
+      (e) => e === error,
+    );
+    await assertRestored(store, new Map(kept([...seed()])));
+    assert.equal(store.saveCalls, 2);
+  },
+};
+
+for (const scenario of [...cases, keptCase]) {
   test(scenario.name, () => scenario.run(writeWithRollback));
 }
+
+test(`mutation control: an ignored argument fails ${keptCase.name}`, async () => {
+  await assert.rejects(
+    keptCase.run((store, write) => writeWithRollback(store, write)),
+    { name: "AssertionError" },
+  );
+});
 
 const withoutRollback = async (_store, write) => {
   const out = await write();

@@ -7,9 +7,9 @@ import type { RebasePin } from "../types";
 /** With `fastForwardBehind` on, moves each local branch that is only behind the
  *  remote branch of its own name that it tracks up to it. A move clears the
  *  approval of the local pull requests on the branch, which are then read again:
- *  Merge starts from the cached one. Always resolves: it follows a fetch or pull
- *  that already succeeded, and a failure here must not make that one read as
- *  failed. */
+ *  an open page shows the cached one until then. Always resolves: it follows a
+ *  fetch or pull that already succeeded, and a failure here must not make that
+ *  one read as failed. */
 export const gitFastForwardBehind = async (repoPath: string): Promise<void> => {
   try {
     const { fastForwardBehind } = await loadSettings();
@@ -113,8 +113,18 @@ export const gitPullAutostash = async (
   return outcome;
 };
 
-export const gitMergeAutostash = (repoPath: string, branch: string) =>
-  invoke<AutostashOutcome>("git_merge_autostash", { repoPath, branch });
+/** `into` names the branch that has to be checked out: with another one there it rejects and
+ *  stashes nothing. Without it the merge goes into whatever is checked out. */
+export const gitMergeAutostash = (
+  repoPath: string,
+  branch: string,
+  into?: string,
+) =>
+  invoke<AutostashOutcome>("git_merge_autostash", {
+    repoPath,
+    branch,
+    into: into ?? null,
+  });
 
 // The key is always sent, as `gitRebase` sends it.
 export const gitRebaseAutostash = (

@@ -44,15 +44,27 @@ pub(crate) fn is_thrown_away(name: &str) -> bool {
 /// A name somebody else chose, so that it can't break a sentence, turn it around or end its
 /// quotes.
 pub(crate) fn plain(name: &str) -> String {
+    plain_unquoted(name).replace('"', "?")
+}
+
+/// [`plain`] for a sentence without quotes around the name. A quote in it stays: with a `?` it
+/// can be another file's name.
+pub(crate) fn plain_unquoted(name: &str) -> String {
     let plain = |c: char| match c {
         '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
             '?'
         }
-        '"' => '?',
         c if c.is_control() => '?',
         c => c,
     };
     name.chars().map(plain).collect()
+}
+
+/// [`plain`] for a path between double quotes in a command that somebody pastes into a terminal:
+/// `$` and the backtick can start another command there, and a curly quote ends the path in
+/// PowerShell. The sentence tells the place itself elsewhere, without this change.
+pub(crate) fn in_command(name: &str) -> String {
+    plain(name).replace(['$', '`', '\u{201c}', '\u{201d}', '\u{201e}'], "?")
 }
 
 /// Why git can't save `names`, without the full stop.
@@ -137,6 +149,25 @@ mod tests {
             ("nul/a.txt", false),
         ] {
             assert_eq!(is_thrown_away(name), is_thrown && cfg!(windows), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_name_without_quotes_around_it_keeps_its_own() {
+        let name = "a\"b\n\u{202e}\u{61c}\u{2066}\u{7f}?.txt";
+        assert_eq!(plain(name), "a?b??????.txt");
+        assert_eq!(plain_unquoted(name), "a\"b??????.txt");
+    }
+
+    #[test]
+    fn a_command_has_nothing_of_a_name_that_a_shell_acts_on() {
+        for path in [r"C:\Users\a b\wt.1\(x) & 'y'", "/home/a b/wt.1/(x) & 'y'"] {
+            assert_eq!(in_command(path), path);
+        }
+        for odd in [
+            '"', '$', '`', '\u{201c}', '\u{201d}', '\u{201e}', '\n', '\u{1b}',
+        ] {
+            assert_eq!(in_command(&format!("a{odd}b")), "a?b", "{odd:?}");
         }
     }
 

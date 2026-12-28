@@ -716,6 +716,11 @@ fn container_folder(path: &Path) -> Option<(SessionFolder, Record)> {
     Some((folder, record))
 }
 
+/// The session's folder that `path` is in, once a container has used it.
+pub(crate) fn container_root(path: &Path) -> Option<PathBuf> {
+    container_folder(path).map(|(folder, _)| PathBuf::from(folder.root))
+}
+
 /// Whether `path` is in a session's folder that a container has used.
 pub(crate) fn is_container(path: impl AsRef<Path>) -> bool {
     container_folder(path.as_ref()).is_some()

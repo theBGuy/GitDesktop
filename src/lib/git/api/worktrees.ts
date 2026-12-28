@@ -5,9 +5,19 @@ import { invoke } from "@/lib/tauri/invoke";
  *  worktree per repository, or a throwaway mint when that one is unavailable.
  *  Null only when the checkout is already at that commit (caller uses the repo
  *  root); rejects when the commit can't be prepared (object not local, or the
- *  checkout failed), and the caller stops the review. */
-export const gitReviewWorktree = (repoPath: string, sha: string) =>
-  invoke<string | null>("git_review_worktree", { repoPath, sha });
+ *  checkout failed), and the caller stops the review. `withoutCodex` leaves the
+ *  project's `.codex` out of the worktree, and answers null only when none is in
+ *  the way in the checkout either. */
+export const gitReviewWorktree = (
+  repoPath: string,
+  sha: string,
+  withoutCodex?: boolean,
+) =>
+  invoke<string | null>("git_review_worktree", {
+    repoPath,
+    sha,
+    withoutCodex,
+  });
 
 /** Releases the review workspace: the reused per-repo worktree is unclaimed, a
  *  throwaway mint is removed. Best-effort, idempotent. */

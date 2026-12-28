@@ -7,6 +7,7 @@ use super::standing::{users_of, Edits, Need};
 use super::*;
 use crate::git::branches::{current_branch_name, exact_branch_tip};
 use crate::git::container_worktree::set_aside_for;
+use crate::git::nested_worktree::{refusal_of, refuse_nested};
 use crate::git::worktree::{
     canonical_wt_path, delete_session_branch, is_about_rights, let_change, no_access,
     refuse_off_session_branch, remove_worktree_after, undo_cut_off_squash, Answered, BranchCleanup,
@@ -377,9 +378,9 @@ impl<O: Outside> Manager<O> {
         match self.host().drop_worktree(repo_path, made).await {
             Ok(()) => error,
             Err(e) => {
-                let path = &made.path;
+                let (path, why) = (&made.path, plain(&e));
                 AppError::Command(format!(
-                    "{error}\nThe worktree made for it is still at {path}: {e}"
+                    "{error}\nThe worktree made for it is still at {path}: {why}"
                 ))
             }
         }
@@ -617,6 +618,8 @@ impl<O: Outside> Manager<O> {
             // any. Without a base nobody can.
             let squashes = squash && !base.is_empty();
             nothing_is_lost(path, branch, squashes).await?;
+            // The removal looks too, but by then the commits are one.
+            refuse_nested(&record.repo_path, path).await?;
             if squashes {
                 let message = checkpoint::subject(&lent.first_prompt, "Agent session");
                 let made = self.host().squash(path, branch, base, &message).await?;
@@ -1100,12 +1103,12 @@ impl<O: Outside> Manager<O> {
         if !is_the_sessions(folder, was_begun).await? {
             return Ok(self.leave_folder(record).await);
         }
+        refuse_what_goes_along(repo_path, path).await?;
         // A full disk mustn't keep anybody from deleting.
         let _ = self.begins(handle, record, RemovingBy::Discard).await;
         if !Path::new(repo_path).is_dir() {
             // With its repository gone the folder is only a folder, and no git can remove it.
-            self.is_as_told(handle, record, told).await?;
-            delete_folder(path).await?;
+            self.delete_without_git(handle, record, told).await?;
             return Ok(BranchCleanup::NotRequested.into());
         }
         // Not again once files are gone: the folder is no longer what the user was told of.
@@ -1115,9 +1118,8 @@ impl<O: Outside> Manager<O> {
             if is_worktree.is_ok_and(|is_worktree| !is_worktree) {
                 // Git refuses one without a `.git` or a HEAD, even by force. Once the folder is
                 // gone it takes any off its list, a locked one too.
-                self.is_as_told(handle, record, told).await?;
+                self.delete_without_git(handle, record, told).await?;
                 is_compared.store(true, Ordering::Relaxed);
-                delete_folder(path).await?;
             }
         }
         // Git removes only a worktree that is linked to it. One it doesn't know is deleted as
@@ -1128,8 +1130,10 @@ impl<O: Outside> Manager<O> {
         let has_begun = AtomicBool::new(was_begun);
         let is_anothers = AtomicBool::new(false);
         let is_refused = AtomicBool::new(false);
+        let has_looked = AtomicBool::new(false);
         let remove = || {
             let last_look = Box::pin(async {
+                has_looked.store(true, Ordering::Relaxed);
                 if !is_the_sessions(folder, has_begun.load(Ordering::Relaxed)).await? {
                     is_anothers.store(true, Ordering::Relaxed);
                     return Err(not_the_sessions(folder.path));
@@ -1155,8 +1159,18 @@ impl<O: Outside> Manager<O> {
             // No second try: that one would open folders and delete.
             return removed.map(|removed| removed.branch_cleanup.into());
         }
+        if removed.as_ref().is_err_and(|e| !is_over_nested(e))
+            && !has_looked.load(Ordering::Relaxed)
+            && !is_compared.load(Ordering::Relaxed)
+        {
+            // Git couldn't say whether another worktree goes along, which ends the removal before
+            // the last look. What that one refuses is told first.
+            self.is_as_told(handle, record, told).await?;
+        }
         let is_anothers = || is_anothers.load(Ordering::Relaxed);
-        if removed.is_err() && !is_anothers() && lets_change(path).await {
+        // Nor over another worktree in there, whose folders that would open too.
+        let may_help = |e: &AppError| !is_anothers() && !is_over_nested(e);
+        if removed.as_ref().is_err_and(may_help) && lets_change(path).await {
             removed = remove().await;
         }
         if is_anothers() {
@@ -1165,13 +1179,48 @@ impl<O: Outside> Manager<O> {
         }
         match (removed, linked) {
             (Ok(removed), _) => Ok(removed.branch_cleanup.into()),
+            (Err(e), _) if is_over_nested(&e) => {
+                // Only what was compared can be gone in part.
+                if !is_compared.load(Ordering::Relaxed) {
+                    self.mark_as_before(handle, record).await;
+                }
+                Err(e)
+            }
             (Err(_), Err(unlinked)) => Err(unlinked),
             (Err(e), Ok(())) => Err(e),
         }
     }
 
-    /// Refuses when more would go than the user was `told` of. Nothing was deleted then, so the
-    /// mark of this discard goes, and one that was there before it is as it was.
+    /// Deletes a session's folder that git can't remove. Refuses like `is_as_told`, and over
+    /// another worktree in it.
+    async fn delete_without_git(
+        &self,
+        handle: &Handle,
+        record: &SessionRecord,
+        told: Option<&ToldGone>,
+    ) -> AppResult<()> {
+        let path = &record.workspace.path;
+        self.is_as_told(handle, record, told).await?;
+        // Last, since comparing can take a minute.
+        if let Err(refused) = refuse_what_goes_along(&record.repo_path, path).await {
+            self.mark_as_before(handle, record).await;
+            return Err(refused);
+        }
+        delete_folder(path).await
+    }
+
+    /// For a discard that is refused before it deleted anything: its own mark goes, and one that
+    /// was there before it is as it was.
+    async fn mark_as_before(&self, handle: &Handle, record: &SessionRecord) {
+        let before = SessionPatch {
+            removing_since: Some(record.removing_since),
+            removing_by: Some(record.removing_by),
+            ..SessionPatch::default()
+        };
+        let _ = self.note(handle, &record.id, before, None).await;
+    }
+
+    /// Refuses when more would go than the user was `told` of. Nothing was deleted then.
     async fn is_as_told(
         &self,
         handle: &Handle,
@@ -1183,12 +1232,7 @@ impl<O: Outside> Manager<O> {
         };
         let compared = goes_as_told(record, told).await;
         if compared.is_err() {
-            let before = SessionPatch {
-                removing_since: Some(record.removing_since),
-                removing_by: Some(record.removing_by),
-                ..SessionPatch::default()
-            };
-            let _ = self.note(handle, &record.id, before, None).await;
+            self.mark_as_before(handle, record).await;
         }
         compared
     }
@@ -1210,18 +1254,29 @@ impl<O: Outside> Manager<O> {
     /// folder.
     pub(crate) async fn ignored(&self, id: &str) -> AppResult<Ignored> {
         let summary = self.standing(id).await?.summary;
-        let workspace = &summary.workspace;
-        if workspace.mode != WorkspaceMode::Worktree {
+        let Some(folder) = own_worktree(&summary) else {
             return Ok(Ignored::default());
-        }
-        let folder = Folder {
-            repo_path: &summary.repo_path,
-            path: &workspace.path,
-            branch: &workspace.branch,
-            was_built: false,
         };
         let was_begun = summary.removing_since.is_some();
         ignored::look(folder, was_begun, QUESTION_WAITS).await
+    }
+
+    /// What a Discard refuses over: another worktree that would go with the session's folder.
+    /// None too where that one stays, since it isn't the session's.
+    pub(crate) async fn nested_refusal(&self, id: &str) -> AppResult<Option<AppError>> {
+        let summary = self.standing(id).await?.summary;
+        let was_begun = summary.removing_since.is_some();
+        let Some(folder) = own_worktree(&summary) else {
+            return Ok(None);
+        };
+        if !is_the_sessions(folder, was_begun).await? {
+            return Ok(None);
+        }
+        match refuse_what_goes_along(folder.repo_path, folder.path).await {
+            Ok(()) => Ok(None),
+            Err(e) if is_over_nested(&e) => Ok(Some(e)),
+            Err(e) => Err(e),
+        }
     }
 
     /// The folders with what was set aside for a session: whole repositories of the agent's
@@ -1508,6 +1563,8 @@ fn with_one_commit(error: AppError) -> AppError {
             ..
         } => error,
         AppError::AgentSession { code, message } => refusal(code, &told(&message)),
+        // Its text alone: the kind would be said in front of it.
+        AppError::InvalidArgument(why) => AppError::InvalidArgument(told(&why)),
         AppError::Git { code, .. } => AppError::Git {
             code,
             stderr: told(&error.to_string()),
@@ -1576,6 +1633,17 @@ fn folder_of(record: &SessionRecord) -> Folder<'_> {
     }
 }
 
+/// The worktree a session has of its own.
+fn own_worktree(summary: &SessionSummary) -> Option<Folder<'_>> {
+    let workspace = &summary.workspace;
+    (workspace.mode == WorkspaceMode::Worktree).then_some(Folder {
+        repo_path: &summary.repo_path,
+        path: &workspace.path,
+        branch: &workspace.branch,
+        was_built: false,
+    })
+}
+
 /// A session whose folder is no longer on its way anywhere.
 fn unmarked() -> SessionPatch {
     SessionPatch {
@@ -1590,6 +1658,22 @@ async fn lets_change(folder: &str) -> bool {
     let folder = PathBuf::from(folder);
     let opened = blocking(move || Ok(let_change(&folder))).await;
     opened.unwrap_or(false)
+}
+
+/// Refuses a Discard over another worktree that would go with the folder at `path`. A repository
+/// git can't read is no reason to stop one: then only the folder is looked at.
+async fn refuse_what_goes_along(repo_path: &str, path: &str) -> AppResult<()> {
+    match refusal_of(repo_path, path).await {
+        Ok(refusal) => refusal.map_or(Ok(()), Err),
+        // An empty path is no folder, so only the one at `path` is looked at.
+        Err(_) => refuse_nested("", path).await,
+    }
+}
+
+/// Whether `refuse_what_goes_along` or `remove_worktree_after` refused over another worktree: they
+/// give this kind for nothing else, the second one when it is called without a pin.
+fn is_over_nested(error: &AppError) -> bool {
+    matches!(error, AppError::InvalidArgument(_))
 }
 
 async fn delete_folder(path: &str) -> AppResult<()> {

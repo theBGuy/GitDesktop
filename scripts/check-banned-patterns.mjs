@@ -3716,6 +3716,10 @@ const LOOSE_SUBMIT_CHORD_RE = new RegExp(
 // (`...defaultBinding`) is no member read; strings are scanned as written.
 const RAW_DEFAULT_BINDING_RE = /(?<!\.\.)\.\s*defaultBinding(?![\w$])/g;
 
+// A member read of a local pull request record's `approved` mark, in the same
+// spellings. `approvedCommit` is another name, and a spread is no member read.
+const RAW_LOCAL_APPROVAL_RE = /(?<!\.\.)\.\s*approved(?![\w$])/g;
+
 // A horizontal-arrow key handler: `ArrowLeft`/`ArrowRight` named as a key (a
 // quoted string or an object key, never an `…Icon` import) in a file that
 // consumes an event, with no chord test anywhere in the file. Coarse per file,
@@ -6655,6 +6659,21 @@ export const CHECKS = [
     expectScanned: { atLeast: 500, hint: "every .ts/.tsx under src/" },
     message:
       "an action's default differs per platform (MAC_DEFAULT_BINDINGS in src/lib/hotkeys/registry.ts), so a `.defaultBinding` member read gives the wrong key on macOS: read a default through `defaultBindingOf` and resolve an override against it through `effectiveBindings` (src/lib/hotkeys/default-binding.ts), and a test that needs one platform's default calls `resolveDefaultBinding(action, mac)`. This check cannot see a destructured read (`const { defaultBinding } = action`) or a bracket read (`action[\"defaultBinding\"]`); both stay review concerns, never a way around it",
+  },
+  {
+    name: "raw-local-approval-read",
+    // Tests read the stored record to assert what a write left on it.
+    appliesTo: (file) => !file.startsWith("src/test/"),
+    scan: perFile(RAW_LOCAL_APPROVAL_RE),
+    // The rule itself: `approvalIsSet` reads the stored mark, and `clearApproval`
+    // tidies whatever stands there. Losing both reads turns this entry stale.
+    allowlist: ["src/lib/pulls/approval.ts"],
+    expectScanned: {
+      atLeast: 500,
+      hint: "every .ts/.tsx under src/ except src/test/",
+    },
+    message:
+      "a local pull request's approval is for one commit, so its `approved` mark alone says nothing: read what the approval is worth through `approvalState` (src/lib/pulls/approval.ts), or `approvalIsSet` where only the stored mark is meant. It matches the name on any object, so an unrelated `.approved` takes another name. This check cannot see a destructured read (`const { approved } = pr`) or a bracket read (`pr[\"approved\"]`); both stay review concerns, never a way around it",
   },
   {
     name: "chorded-arrow-handler",

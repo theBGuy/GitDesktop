@@ -10,6 +10,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Spinner } from "@/components/ui/spinner";
+import {
+  ARIA_DISABLED_CLASS,
+  heldButtonRender,
+} from "@/lib/use-disabled-reason";
 import { useSeedOnOpen } from "@/lib/use-seed-on-open";
 
 /** What the pending recovery is for: the lower-case operation word used in the
@@ -84,9 +88,14 @@ export function StashReapplyDialog({
           <Button variant="outline" onClick={onCancel}>
             Cancel
           </Button>
+          {/* Focusable while busy: a refused run can leave the prompt open, and a native
+              disable would have dropped its focus to the page. */}
           <Button
             ref={confirmRef}
             disabled={pending}
+            focusableWhenDisabled
+            className={ARIA_DISABLED_CLASS}
+            render={heldButtonRender(pending)}
             onClick={() => onConfirm(always)}
           >
             {pending && <Spinner data-icon="inline-start" />}

@@ -29,6 +29,7 @@ import {
   type LocalPr,
   listLocalPrs,
   type PendingUpdate,
+  readLocalPrFromDisk,
 } from "@/lib/pulls/local";
 import { localPrKey } from "@/lib/pulls/queries";
 import { unmockedCommands } from "./setup";
@@ -42,6 +43,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
   listLocalPrs: vi.fn(),
+  readLocalPrFromDisk: vi.fn(),
 }));
 
 const REPO = "C:/repos/demo";
@@ -95,6 +97,7 @@ beforeEach(() => {
   vi.mocked(gitOplogCheck).mockReset();
   vi.mocked(gitOplogList).mockReset();
   vi.mocked(listLocalPrs).mockReset();
+  vi.mocked(readLocalPrFromDisk).mockReset().mockResolvedValue(pr());
   vi.mocked(gitUpdateLocalPrHead).mockReset();
 });
 

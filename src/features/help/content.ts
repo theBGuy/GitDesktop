@@ -1873,12 +1873,15 @@ sits in the collapsed "Archived" section, and filter text can hide the rest.
   branch other than the default one that isn't already archived — the dialog says so when
   it is). If you check the branch out again before the removal finishes, it stays
   unarchived. A worktree with uncommitted changes, or a locked one, asks before
-  force-removing. Removing a worktree can take a few minutes, and you can
-  close the dialog and carry on: the removal keeps a line at the top of the repository view
-  until it finishes, its row here reads **Removing…**, and the actions held while it runs
-  say *removal in progress*. It runs to completion once started, so there's nothing to
-  cancel. The main workspace, and whichever worktree you're currently in, can't be renamed
-  or deleted — switch away first. A locked worktree can't be renamed until you unlock it.
+  force-removing. One that has another worktree in its folder, or that holds another
+  worktree's Git data, isn't removed, by force either: the message names that other one
+  and says what to do with it first. Removing a worktree can take a few minutes, and you
+  can close the dialog and carry on: the removal keeps a line at the top of the repository
+  view until it finishes, its row here reads **Removing…**, and the actions held while it
+  runs say *removal in progress*. It runs to completion once started, so there's nothing
+  to cancel. The main workspace, and whichever worktree you're currently in, can't be
+  renamed or deleted — switch away first. A locked worktree can't be renamed until you
+  unlock it.
 - **Promote to main workspace** brings a worktree's branch into your main checkout: it
   removes the worktree (a branch can't be checked out in two at once) and checks that branch
   out in the main workspace. The worktree must be clean first; any uncommitted work in the
@@ -2132,9 +2135,10 @@ The branch you have checked out waits for **Pull**. Branches checked out in any 
 branches with commits of their own, {{ai}}agent session branches, {{/ai}}and branches that
 track no remote branch, or one with another name, stay where they are, and no file changes. So
 a bookmark made with \`git branch before-x origin/main\` keeps its place. The branch of an
-open, approved **local PR** stays, so you merge what you approved, and a local PR's branch and
-its base stay while a merge or update of it is paused on conflicts. If the branch of a closed
-local PR moves, its approval is cleared, so you approve it again after reopening it.
+open **local PR** stays on the commit you approved, so you can merge it, and a local PR's
+branch and base stay while a merge or update of it is paused on conflicts. When this moves
+the branch of a local PR that isn't merged, its approval is cleared, so you approve it
+again, after reopening it if it's closed.
 
 A branch you reset to an older commit counts as behind. A branch it can't move safely stays
 behind and is tried again the next time this runs. Where Git keeps a reflog for the branch,
@@ -3358,6 +3362,19 @@ it, and **Rebase and merge** says there is no merge message to edit. When the pu
 request's branch is already part of its base, the dialog says so, and merging marks the
 pull request merged without writing a commit.
 
+An approval is for one commit. When the PR's branch moves to another one, after a new
+commit, an amend, a rebase or **Update branch**, the approval no longer counts: a line
+above the buttons names the commit that was approved, and **Merge** waits until you press
+**Approve** again or the branch is back on that commit. An approval from an older
+GitDesktop version doesn't name a commit, so it asks for a new one too.
+
+A local PR can change elsewhere while you have it open, in another GitDesktop
+window{{ai}} or through the MCP server{{/ai}}. **Merge**, **Publish**, **Update branch**
+and **Resolve conflicts** look at it once more before they start. If it was closed,
+merged or deleted, if one of its branches was renamed, or if a merge or a conflict
+resolution of it is unfinished, nothing changes and a message says why. **Close** stops
+over unfinished work and over a merged PR too.
+
 **Resolve conflicts** needs no approval. It merges the base into the PR's branch in an
 isolated worktree and opens the conflict editor (see *Syncing & conflicts*); **Finish
 update** moves the PR's branch to the resolved merge, and the PR stays open, ready to
@@ -3377,7 +3394,8 @@ your branch and working tree are left untouched, so you don't need a clean tree 
 you're merging into the branch you're currently on). The PR view opens a **resolve
 surface** with the conflicted files and the in-app conflict editor (see *Syncing &
 conflicts*); once every conflict is resolved, **Finish merge** commits and marks the PR
-merged, or **Abort** throws the merge away. **Finish merge** and **Finish update** both
+merged, or **Abort** throws the merge away. **Finish merge** asks for no new approval: it
+lands what you approved, with your resolution. **Finish merge** and **Finish update** both
 stop when that worktree has changes that aren't staged, and name the files and the folder.
 
 **Managing the record** lives on the PR's list row, not the footer (which approves,
@@ -3507,7 +3525,9 @@ the diff again, and the review stops with a message if it still can't confirm it
 few reads aren't pinned to that commit: the tools that read the pull request itself
 (its diff, details and comments) read it as it is on the forge while the review
 runs; a CLI agent review that reads your repository runs in your checkout when it is
-already at the reviewed commit, so uncommitted edits there are part of what it reads;
+already at the reviewed commit, so uncommitted edits there are part of what it reads
+(a Codex review in a project with a \`.codex\` folder reads a copy of that commit
+instead);
 a review you start from the panel that doesn't read your repository can read the
 diff unchecked when its pull request's full head commit can't be read; and so can an
 automated review whose event names no head commit, when a read of the pull request fails
@@ -3534,10 +3554,15 @@ and pricier than a one-shot review; and small local models (some Ollama models) 
 support tool calling — the review fails with a clear message suggesting you turn agentic
 off or pick another model. (Codex reviews read the repository whether or not agentic
 review is on: the reviewed commit, checked out for them when your checkout is at
-another commit. They can't attach the GitDesktop tools, so with agentic review on they
-get the file-exploration framing without the PR tools.) On Windows, Codex can open files
-in a review only with a Windows sandbox chosen in its own settings (\`sandbox\` under
-\`[windows]\` in its \`config.toml\`). Without one, it works from the diff it was given.
+another commit or has a \`.codex\` folder. They can't attach the GitDesktop tools, so with
+agentic review on they get the file-exploration framing without the PR tools.) A Codex
+review uses your own Codex settings, not the project's: GitDesktop leaves the \`.codex\`
+folder out of the copy Codex reads. An MCP server you want in reviews goes into your own
+Codex settings, and a review can call only the tools that Codex runs without asking,
+such as those the server marks as read-only. Agent sessions with Codex still use the
+project's settings. On Windows, Codex can open files in a review only with a Windows
+sandbox chosen in its own settings (\`sandbox\` under \`[windows]\` in its
+\`config.toml\`). Without one, it works from the diff it was given.
 An agentic **Antigravity** review gets no GitDesktop tools either: it runs from
 an empty folder outside your repository and reads the repository's files by path, and
 can read any other file your user account can read the same way, without editing files,
@@ -5259,6 +5284,8 @@ can't change to Antigravity.
 - **Discard** deletes the session, its worktree and its branch, unless the branch gained
   commits from somewhere else. It names the ignored files that go too. A session in your
   current checkout leaves its changes in your files, and has no **Keep**.
+  In a session's own worktree, **Keep** and **Discard** both stop when another worktree is
+  in that folder, or has its Git data there, and say what to do with that one first.
 - A kept session offers **Create PR** (a local pull request from its branch, proposed for
   the branch the session started from) and **Delete**, which removes the conversation and
   leaves the branch. **Resume** builds the worktree again so you can go on. The row shows
@@ -5269,8 +5296,8 @@ can't change to Antigravity.
   that would delete edits, or ignored files you could miss, it names them and stops. Move
   them somewhere else, then resume again.
 
-Discard and Delete ask first. A session shows its **cost** where the agent reports one:
-Codex, Copilot and Antigravity don't.
+Discard and Delete ask before they delete anything. A session shows its **cost** where
+the agent reports one: Codex, Copilot and Antigravity don't.
 
 When a turn fails, or you stop it, the edits it made are committed as after any other
 turn. If Git refuses that commit, the edits stay in the worktree and are listed under
@@ -5393,7 +5420,9 @@ ones a teammate can commit (they point \`GITDESKTOP_BIN\` at their own launcher,
 \`gitdesktop-mcp\` on their PATH), and **Allow write tools** adds \`--allow-write\` so an agent
 can also **create**, **comment on**, set the **status** of, and **approve** *this repo's*
 local PRs — and create, comment on, and set the status of its **local issues** — GitDesktop's
-own app-data review artifacts (nothing is pushed).
+own app-data review artifacts (nothing is pushed). An agent that approves can name the
+commit it reviewed: it is refused when the branch is on another one, or when the PR isn't
+open.
 
 To make the bare launcher command actually resolve in a terminal (so the **Shareable
 entry** works with no hardcoded path and no \`GITDESKTOP_BIN\`), use the **Command-line
@@ -5534,6 +5563,9 @@ Bring your own model:
   HTTP provider and draws on your plan's quota; the agent only completes the prepared
   prompt and never explores the repo on the generation path. Codex is the exception: it
   has no prompt-only mode, so it may still read files in the repo (read-only sandbox).
+  In a project with a \`.codex\` folder it starts in an empty folder outside the project,
+  with the prompt GitDesktop prepared and the project's \`AGENTS.md\` files, or
+  \`AGENTS.override.md\` where a folder has one, up to 32 KiB in all.
   GitDesktop runs opencode 1.x and 2.x (2.x from 2.2.0,
   tested with opencode 2.2.0 to 2.3.2), and an opencode it can't run is named, with the
   version it reports, in **Settings → AI**, the PR review panel, and **Settings → About**
@@ -5821,10 +5853,12 @@ tab menu (its place by default), or from the command palette ({{kbd:command-pale
   (such as uncommitted changes, a lock, a submodule inside, or, for a submodule, a merge
   or rebase in progress in the repository holding it), the task keeps running; when the
   app can't tell, it stops the task first. A forced remove, where the dialog offers one,
-  stops it first too.{{ai}}
+  stops it first too, unless it can't go ahead because another worktree is in the folder
+  or, when you remove a worktree, has its Git data there.{{ai}}
   Keeping or discarding an agent session stops a task running in its worktree first. A
   **Keep** that is certain to be refused leaves the task running, for example when it
-  would lose edits or when the worktree is on another branch.{{/ai}}
+  would lose edits or when the worktree is on another branch, and so does a **Discard**
+  while another worktree is in the session's folder or has its Git data there.{{/ai}}
 - **Which file it runs.** A task pointed at a script in the repo names the **exact file**
   it resolved in this repository, in the confirmation and again in the running task's
   header, and says so when that file isn't there.
