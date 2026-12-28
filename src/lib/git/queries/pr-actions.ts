@@ -4,34 +4,46 @@ import {
   type QueryKey,
   QueryObserver,
   queryOptions,
+  skipToken,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
 import { useCallback, useEffect } from "react";
 import { dropDraftsByReviewIds } from "@/lib/pulls/pending-review-threads";
+import { REPO_SHELL_WARM_STALE_MS } from "@/lib/query-cache-times";
 import { cascadedStackNumbers, patchRowState } from "@/lib/remote-state-filter";
 import { useMutation } from "@/lib/started-mutation";
 import * as api from "../api";
 import {
-  type CheckoutFlavor,
+  type CheckoutPlanRead,
   type CheckoutRoute,
+  checkoutPlanRead,
   checkoutRoute,
+  planIsFor,
 } from "../checkout-route";
 import type {
+  BranchHead,
   ForgeProvider,
   ForgeUserRef,
   GitLabMrMergeState,
   IssueDetails,
   MergeMessage,
+  PrCheckoutPlan,
   PrDetails,
   PrInfo,
   PrListPage,
+  PrPlanHead,
   PrThreadOut,
   RemoteLens,
+  RepoStatus,
   ReviewThreadsOut,
 } from "../types";
 import { ghAccountsOptions } from "./accounts";
-import { invalidateRepoAfterWrite, repoKeys } from "./core";
+import {
+  invalidateRepoAfterWrite,
+  keepPreviousDataForKeyAxes,
+  repoKeys,
+} from "./core";
 import {
   invalidateProjectBoards,
   useMutationCacheSnapshot,
@@ -1238,21 +1250,20 @@ export function useUnminimizeComment(repo: string) {
 
 /** Check out a PR's head locally. A working-tree write, so the view holds every PR's
  *  checkout while any one runs; the variables still name the PR (`number` + `lens`)
- *  it is for, so only that PR's view claims it as its own. */
+ *  it is for, so only that PR's view claims it as its own. Resolves to the local
+ *  branch it landed on. */
 export function useCheckoutPr(repo: string) {
   const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (args: {
-      number: number;
-      lens: RemoteLens;
-      provider: ForgeProvider | null | undefined;
-      route?: CheckoutRoute;
-    }) =>
-      (args.route ??
-        resolveCheckoutRoute(queryClient, "plain", args.provider)) === "gh"
-        ? api.ghPrCheckout(repo, args.number, args.lens)
-        : api.nativePrCheckout(repo, args.number, args.lens),
+    async (args: { number: number; lens: RemoteLens }) => {
+      const landed = await api.nativePrCheckout(repo, args.number, args.lens);
+      // Part of the write: until the status names the new branch, the plan for the old
+      // one still agrees with it and would offer this checkout again. A failed read
+      // doesn't reject here.
+      await queryClient.invalidateQueries({ queryKey: repoKeys.status(repo) });
+      return landed;
+    },
     { identity: prWriteKey("checkout", repo) },
   );
 }
@@ -1276,8 +1287,7 @@ export function useCheckoutPrWorktree(repo: string) {
       expectedHead?: string;
     }) => {
       const route =
-        args.route ??
-        resolveCheckoutRoute(queryClient, "worktree", args.provider);
+        args.route ?? resolveCheckoutRoute(queryClient, args.provider);
       return route === "gh"
         ? api.ghPrCheckoutWorktree(
             repo,
@@ -1300,17 +1310,134 @@ export function useCheckoutPrWorktree(repo: string) {
   );
 }
 
-/** The engine a checkout press takes, decided from the cache alone: a fetch
- *  here could park offline and wedge the press. The worktree flavor reads the gh
- *  version the popover's opening prefetched; nothing cached routes native. */
+/** The pull request a checkout plan is asked for. */
+export interface PrPlanTarget extends PrPlanHead {
+  number: number;
+  lens: RemoteLens;
+}
+
+/** How often a plan that names another branch than the status is asked for again. */
+const MAX_PLAN_REASKS = 5;
+
+const prCheckoutPlanKey = (repo: string) =>
+  [...repoKeys.status(repo), "pr-checkout-plan"] as const;
+
+/** Where Checkout of a PR would land. The key MUST stay a child of the status key: a
+ *  commit, a checkout or a push refreshes that key as a prefix, and each can change
+ *  this answer. `branch` is in the key only, so that a switch asks again. */
+export function prCheckoutPlanOptions(
+  repo: string,
+  pr: PrPlanTarget,
+  branch: Pick<BranchHead, "name" | "upstream"> | undefined,
+) {
+  const { number, lens, ...head } = pr;
+  return {
+    queryKey: [
+      ...prCheckoutPlanKey(repo),
+      number,
+      lens,
+      head.headRefName,
+      head.crossRepository,
+      head.headRepositoryOwner,
+      head.headRepository,
+      head.originRepository,
+      branch?.name ?? null,
+      branch?.upstream ?? null,
+    ] as const,
+    queryFn: () => api.gitPrCheckoutPlan(repo, number, lens, head),
+    networkMode: "always" as const,
+    staleTime: REPO_SHELL_WARM_STALE_MS,
+  };
+}
+
+interface CountedPlan {
+  plan: PrCheckoutPlan;
+  /** How many answers in a row, this one included, named another branch. */
+  apart: number;
+}
+
+/** The plan for `pr` on the branch the status names; null asks nothing yet. The last
+ *  answer stays through a refetch and an upstream change, and `checkoutPlanRead` drops
+ *  one that names another branch. That one is asked for again up to
+ *  {@link MAX_PLAN_REASKS} times and then counts as failed, as it does at once while
+ *  the status can't be read. */
+export function usePrCheckoutPlan(
+  repo: string,
+  pr: PrPlanTarget | null,
+  status: {
+    data: RepoStatus | undefined;
+    isError: boolean;
+    errorUpdatedAt: number;
+  },
+): CheckoutPlanRead {
+  const branch = status.data?.branch;
+  const options =
+    pr !== null && branch !== undefined
+      ? prCheckoutPlanOptions(repo, pr, branch)
+      : undefined;
+  const queryKey: QueryKey = options?.queryKey ?? prCheckoutPlanKey(repo);
+  const read = useQuery({
+    queryKey,
+    // Counted in the cache entry, so each set of inputs has its own count and an
+    // answer that agrees clears it.
+    queryFn:
+      options !== undefined && branch !== undefined
+        ? async ({ client }): Promise<CountedPlan> => {
+            const plan = await options.queryFn();
+            const last = client.getQueryData<CountedPlan>(queryKey);
+            return {
+              plan,
+              apart: planIsFor(plan, branch) ? 0 : (last?.apart ?? 0) + 1,
+            };
+          }
+        : skipToken,
+    networkMode: "always",
+    staleTime: options?.staleTime,
+    placeholderData: keepPreviousDataForKeyAxes(repo, [
+      [3, "pr-checkout-plan"],
+      [4, pr?.number],
+      [5, pr?.lens],
+      [6, pr?.headRefName],
+      [7, pr?.crossRepository],
+      [8, pr?.headRepositoryOwner],
+      [9, pr?.headRepository],
+      [10, pr?.originRepository],
+    ]),
+    refetchInterval: ({ state }) =>
+      state.data !== undefined &&
+      state.data.apart > 0 &&
+      state.data.apart <= MAX_PLAN_REASKS &&
+      state.status !== "error" &&
+      !status.isError
+        ? 1000
+        : false,
+  });
+  // Never over a placeholder: these inputs' own answer is still on its way.
+  const gaveUp =
+    read.data !== undefined &&
+    !read.isPlaceholderData &&
+    (status.isError || read.data.apart > MAX_PLAN_REASKS);
+  // By `errorUpdatedAt` too: a retry with nothing loaded turns `isError` off again,
+  // and Checkout would be held for as long as it runs.
+  const failed =
+    status.data === undefined
+      ? status.errorUpdatedAt > 0
+      : gaveUp ||
+        read.isError ||
+        (read.data === undefined && read.errorUpdatedAt > 0);
+  return checkoutPlanRead(read.data?.plan, failed, branch);
+}
+
+/** The engine a worktree checkout takes, decided from the cache alone: a fetch here
+ *  could park offline and wedge the press. It reads the gh version the popover's
+ *  opening prefetched; nothing cached routes native. */
 export function resolveCheckoutRoute(
   queryClient: QueryClient,
-  flavor: CheckoutFlavor,
   provider: ForgeProvider | null | undefined,
 ): CheckoutRoute {
   const version =
-    flavor === "worktree" && provider === "github"
+    provider === "github"
       ? queryClient.getQueryData(ghAccountsOptions().queryKey)?.version
       : undefined;
-  return checkoutRoute(flavor, provider, version);
+  return checkoutRoute(provider, version);
 }

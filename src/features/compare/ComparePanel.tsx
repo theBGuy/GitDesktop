@@ -1,3 +1,4 @@
+import type { Combobox as ComboboxPrimitive } from "@base-ui/react/combobox";
 import {
   ArrowSquareOutIcon,
   FilesIcon,
@@ -18,6 +19,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { focusGuarded } from "@/components/confirm-swap-focus";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
 import { ListRowSkeletons } from "@/components/list-row-skeleton";
 import { RelativeTime } from "@/components/relative-time";
@@ -261,6 +263,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
   const [prOpen, setPrOpen] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const pickerTrigger = useRef<HTMLButtonElement>(null);
+  const pickerActions = useRef<ComboboxPrimitive.Root.Actions>(null);
   // Read after an await, where the render's `pickerOpen` is stale.
   const pickerOpenNow = useRef(false);
   const pickerOpenGen = useRef(0);
@@ -757,9 +760,11 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
   }
 
   // The user's own press: focus the trigger first so the popup's close returns
-  // focus there rather than to this action, which the new pick unmounts.
+  // focus there rather than to this action, which the new pick unmounts. The
+  // unmount ends a fade still running, which could light another row.
   function pickAnotherBranch() {
     pickerTrigger.current?.focus();
+    pickerActions.current?.unmount();
     changePickerOpen(true);
   }
 
@@ -770,10 +775,11 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
     const { ok } = await offer.addUpstream();
     if (!ok || useUiStore.getState().repoPath !== addIn) return;
     // The row unmounts once the remote lands and the popup would highlight the
-    // next one, so a repeated Enter would pick an unrelated branch.
+    // next one, so a second press of Enter would pick an unrelated branch. Closed
+    // by Base UI, so a reopen during the fade starts afresh, as after Escape.
     if (pickerOpenNow.current) {
-      pickerTrigger.current?.focus();
-      changePickerOpen(false);
+      focusGuarded(pickerTrigger.current);
+      pickerActions.current?.close();
     }
     void fetcher.fire({
       repo: addIn,
@@ -1192,6 +1198,7 @@ export function ComparePanel({ repoPath }: { repoPath: string }) {
             onValueChange={pickCompare}
             open={pickerOpen}
             onOpenChange={changePickerOpen}
+            actionsRef={pickerActions}
             triggerRef={pickerTrigger}
             popupRef={popupNode}
             placeholder={noPick ? NO_PICK_COPY : null}

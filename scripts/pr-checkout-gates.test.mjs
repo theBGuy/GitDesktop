@@ -1,15 +1,14 @@
 // RemotePrView's three checkout gates (the palette action, the loading frame's
 // held split control, the loaded header's split control) render on every
 // provider, so each keys on `canCheckout`, never the GitHub-shaped `canWrite`.
-// No test renders RemotePrView, so this pin is the only thing that catches a
-// gate drifting. Each gate is found by its own anchor, must occur once, and its
-// whole condition must equal the expected one (whitespace-collapsed), so an
-// added or dropped conjunct fails. The production wiring rides the same rule:
+// The tests that render RemotePrView don't reach every conjunct, so this pin
+// catches one drifting. Each gate is found by its own anchor, must occur once,
+// and its whole condition must equal the expected one (whitespace-collapsed), so
+// an added or dropped conjunct fails. The production wiring rides the same rule:
 // the plain checkout's mutation variables and the routing props the loaded
-// header hands PrWorktreeCheckout, since no test drives either from this view.
+// header hands PrWorktreeCheckout.
 // So do the plain checkout's offline guards (the fire-time refusal ahead of its
-// mutation and the button's held state) and the default-branch fact the
-// checked-out chip reads.
+// mutation and the button's held state).
 // Not covered: a gate moved behind an intermediate variable.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -26,30 +25,24 @@ const SOURCE = readFileSync(
 
 const EXPECTED = {
   palette:
-    'isSelectedPr && !detailsStale && loadedViewPainted && pr?.state === "OPEN" && canCheckout',
+    'isSelectedPr && !detailsStale && loadedViewPainted && pr?.state === "OPEN" && canCheckout && checkoutPlan.state !== "pending"',
   frame: "rowOpen && canCheckout",
   loaded: "isOpen && canCheckout",
-  checkoutVars: "{ number, lens, provider }",
+  checkoutVars: "{ number, lens }",
   "prop provider": "provider",
-  "prop crossRepository": "pr.crossRepository",
-  "prop headRepositoryOwner": "pr.headRepositoryOwner",
+  "prop worktreeBranch": "landing?.worktreeBranch ?? null",
   "prop prNoun": "prNoun",
+  "prop planReason": "planReason",
   checkoutOffline: "refuseWhileOffline()",
   "checkout disabled":
-    "runningCheckout !== undefined || detailsPlaceholder || !!offlineHold",
-  "checkout reason": "checkoutRunning ?? staleReason ?? offlineHold",
-  defaultBranchName:
-    '(lens === "origin" ? defaultBranch.data : undefined) ?? null',
+    "runningCheckout !== undefined || detailsPlaceholder || !!offlineHold || planReason !== undefined",
+  "checkout reason":
+    "checkoutRunning ?? staleReason ?? offlineHold ?? planReason",
 };
 
 const CHECKOUT_BUTTON_PROPS = ["disabled", "reason"];
 
-const ROUTING_PROPS = [
-  "provider",
-  "crossRepository",
-  "headRepositoryOwner",
-  "prNoun",
-];
+const ROUTING_PROPS = ["provider", "worktreeBranch", "prNoun", "planReason"];
 
 const normalize = (s) => s.replace(/\s+/g, " ").trim().replace(/,$/, "").trim();
 
@@ -149,22 +142,6 @@ function gateConditions(raw) {
         );
       }
   }
-  for (const m of masked.matchAll(/(?<![\w$.])defaultBranchName:\s*/g)) {
-    const start = m.index + m[0].length;
-    let depth = 0;
-    let end = -1;
-    for (let i = start; i < masked.length && end < 0; i++) {
-      const c = masked[i];
-      if (c === "(" || c === "[" || c === "{") depth++;
-      else if (c === ")" || c === "]" || c === "}") {
-        if (depth === 0) end = i;
-        else depth--;
-      } else if (c === "," && depth === 0) end = i;
-    }
-    found.defaultBranchName.push(
-      end < 0 ? "<unreadable value>" : raw.slice(start, end),
-    );
-  }
   return found;
 }
 
@@ -221,21 +198,26 @@ test("a gate with a dropped conjunct goes red", () => {
     /isSelectedPr &&\s*!detailsStale &&\s*loadedViewPainted/,
     () => "isSelectedPr && loadedViewPainted",
   );
+  assertCaught(
+    "palette",
+    /canCheckout &&\s*checkoutPlan\.state !== "pending"/,
+    () => "canCheckout",
+  );
   assertCaught("frame", /rowOpen && canCheckout/, () => "canCheckout");
   assertCaught("loaded", /isOpen && canCheckout/, () => "canCheckout");
 });
 
 test("the production checkout wiring is exactly its expected expression", () => {
-  // A handler that drops the real provider, or never passes one, goes red.
+  // A handler that drops the lens, or passes a fixed one, goes red.
   assertCaught(
     "checkoutVars",
-    /checkout\.mutateAsync\(\{ number, lens, provider \}\)/,
-    () => "checkout.mutateAsync({ number, lens, provider: undefined })",
+    /checkout\.mutateAsync\(\{ number, lens \}\)/,
+    () => 'checkout.mutateAsync({ number, lens: "origin" })',
   );
   assertCaught(
     "checkoutVars",
-    /checkout\.mutateAsync\(\{ number, lens, provider \}\)/,
-    () => "checkout.mutateAsync({ number, lens })",
+    /checkout\.mutateAsync\(\{ number, lens \}\)/,
+    () => "checkout.mutateAsync({ number })",
   );
   for (const prop of ROUTING_PROPS)
     assertCaught(
@@ -245,30 +227,30 @@ test("the production checkout wiring is exactly its expected expression", () => 
     );
 });
 
-test("the plain checkout's offline guards and default-branch fact are pinned", () => {
+test("the plain checkout's offline guards and held state are pinned", () => {
   const refusal =
-    /\n\s*if \(refuseWhileOffline\(\)\) return;(?=\s*try \{\s*await checkout\.mutateAsync)/;
+    /\n\s*if \(refuseWhileOffline\(\)\) return;(?=\s*try \{\s*const landed = await checkout\.mutateAsync)/;
   assertCaught("checkoutOffline", refusal, () => "");
   // A refusal moved after the mutation no longer guards it.
   assertCaught(
     "checkoutOffline",
-    /(\n\s*if \(refuseWhileOffline\(\)\) return;)(\s*try \{\s*await checkout\.mutateAsync\([^)]*\);)/,
+    /(\n\s*if \(refuseWhileOffline\(\)\) return;)(\s*try \{\s*const landed = await checkout\.mutateAsync\([^)]*\);)/,
     (_s, guard, call) => `${call}${guard}`,
   );
   assertCaught(
     "checkout disabled",
-    /detailsPlaceholder \|\|\s*!!offlineHold(?=\s*\}\s*reason=\{checkoutRunning)/,
-    () => "detailsPlaceholder",
+    /!!offlineHold \|\|\s*planReason !== undefined/,
+    () => "planReason !== undefined",
+  );
+  assertCaught(
+    "checkout disabled",
+    /!!offlineHold \|\|\s*planReason !== undefined/,
+    () => "!!offlineHold",
   );
   assertCaught(
     "checkout reason",
-    /reason=\{checkoutRunning \?\? staleReason \?\? offlineHold\}/,
-    () => "reason={checkoutRunning ?? staleReason}",
-  );
-  assertCaught(
-    "defaultBranchName",
-    /\(lens === "origin" \? defaultBranch\.data : undefined\) \?\? null/,
-    () => "pr.baseRefName",
+    /checkoutRunning \?\? staleReason \?\? offlineHold \?\? planReason/,
+    () => "checkoutRunning ?? staleReason ?? planReason",
   );
 });
 

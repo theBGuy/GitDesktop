@@ -142,8 +142,53 @@ Grep the file after regenerating it:
 grep -n '"anchor"' src/components/ui/combobox.tsx
 ```
 
-No match means the anchor delta is gone. That file carries the panel-portal
-delta too, so check both of its markers.
+No match means the anchor delta is gone. That file carries the panel-portal,
+Space and arrow button deltas too, so check all four of its markers.
+
+## Space types in a search box
+
+A fourth delta, sharing no code with the three above. In a search box with no
+text, Base UI spends Space on picking the highlighted row, or on nothing when
+no row is highlighted. In this app Enter picks and Space always types.
+
+- **`combobox.tsx`** — `ComboboxInput` and `ComboboxChipsInput` both pass
+  `onKeyDown={typeSpace(onKeyDown)}` after `{...props}`: a caller's own
+  handler still runs, first, but cannot replace it. `typeSpace` calls
+  `preventBaseUIHandler()` on Space and never `preventDefault()`, which would
+  stop the space from being typed.
+
+Grep the file after regenerating it:
+
+```sh
+grep -n 'onKeyDown={typeSpace(onKeyDown)}' src/components/ui/combobox.tsx
+```
+
+It must print two lines, one for each input.
+
+## The arrow button picks nothing by letter
+
+A fifth delta, sharing no code with the four above. A search field's arrow
+button opens and closes its list. Base UI keeps that button out of the Tab
+order, but the vendored `Button` it renders through gives it a `tabIndex` of 0.
+A letter typed on it then picks a row with the list closed.
+
+- **`combobox.tsx`** — the arrow button in `ComboboxInput` takes
+  `tabIndex={-1}`, `onKeyDown={ignoreCharacter}` and
+  `aria-label="Show options"`. Touch and scripts can still focus the button, so
+  `ignoreCharacter` calls `preventBaseUIHandler()` for every character, Space
+  included: the browser still clicks the button for Space. `ComboboxTrigger`
+  itself is unchanged: a picker with its search box in the popup needs the Tab
+  stop.
+
+Grep the file after regenerating it:
+
+```sh
+grep -nF -e 'tabIndex={-1}' -e 'onKeyDown={ignoreCharacter}' \
+  -e 'aria-label="Show options"' src/components/ui/combobox.tsx
+```
+
+It must print three lines, one for each part.
+`src/test/combobox-arrow-button.test.tsx` fails when any of them is missing.
 
 ## Check before re-applying
 

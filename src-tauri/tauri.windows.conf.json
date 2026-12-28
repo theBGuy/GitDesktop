@@ -7,6 +7,10 @@
     "windows": {
       "nsis": {
         "installerHooks": "windows/hooks.nsh"
+      },
+      "wix": {
+        "fragmentPaths": ["windows/give-back-links.wxs"],
+        "componentGroupRefs": ["GiveBackLinksFragment"]
       }
     }
   }

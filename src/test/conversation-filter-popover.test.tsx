@@ -124,9 +124,49 @@ function holdExitAnimations() {
   };
 }
 
+/** Holds every animation frame asked for until `release`. Lets the frames
+ *  already asked for run first, since one of them would also run what Base UI
+ *  adds to its shared queue. */
+let releaseFrames: (() => void) | null = null;
+async function holdFrames() {
+  await act(
+    () =>
+      new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+  );
+  const held = new Map<number, FrameRequestCallback>();
+  let lastId = 0;
+  const request = vi
+    .spyOn(globalThis, "requestAnimationFrame")
+    .mockImplementation((callback) => {
+      lastId -= 1;
+      held.set(lastId, callback);
+      return lastId;
+    });
+  const realCancel = globalThis.cancelAnimationFrame;
+  const cancel = vi
+    .spyOn(globalThis, "cancelAnimationFrame")
+    .mockImplementation((id) => {
+      if (!held.delete(id)) realCancel(id);
+    });
+  releaseFrames = () => {
+    request.mockRestore();
+    cancel.mockRestore();
+    for (const callback of held.values()) callback(performance.now());
+  };
+  return {
+    release: () =>
+      act(async () => {
+        releaseFrames?.();
+        releaseFrames = null;
+      }),
+  };
+}
+
 afterEach(() => {
   releaseExit?.();
   releaseExit = null;
+  releaseFrames?.();
+  releaseFrames = null;
 });
 
 type How = "Enter" | "ArrowDown" | "pointer";
@@ -239,7 +279,7 @@ describe("filter popover, highlight on open", () => {
     );
   });
 
-  it("a reopen during the exit animation keeps the order and the last pressed row highlighted", async () => {
+  it("a reopen during the exit animation keeps the order and highlights the row still selected", async () => {
     const { user } = setup({ labels: ["enhancement"] });
     await openBy(user, "pointer");
     await user.click(screen.getByRole("option", { name: /^bug/ }));
@@ -258,12 +298,14 @@ describe("filter popover, highlight on open", () => {
     await waitFor(() =>
       expect(trigger()).toHaveAttribute("aria-expanded", "true"),
     );
-    await waitFor(() => expect(highlighted()).not.toBeNull());
-    // Base UI restores the highlight to the last pressed row by its index.
-    expect(
-      highlighted(),
-      "the highlight is still on the last pressed row",
-    ).toBe("enhancement");
+    // A reopen starts from the first selected row, not the last pressed one
+    // ("enhancement", turned off above): the row a reopen after a full close
+    // highlights too, as the test before this one shows.
+    await waitFor(() =>
+      expect(highlighted(), "the highlight is on the row still selected").toBe(
+        "bug",
+      ),
+    );
     expect(rowNames()).toEqual(["alice", "bob", "enhancement", "bug", "docs"]);
     await exit.finish();
   });
@@ -1031,6 +1073,28 @@ describe("filter popover, closing with a query typed", () => {
     await exit.finish();
     expectStillOpen();
     expect(searchInput()).toHaveValue("enha");
+  });
+
+  it("an arrow key right after a key typed during the exit animation moves the highlight", async () => {
+    const { user } = setup();
+    await openAndType(user, "enh");
+    const exit = holdExitAnimations();
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(trigger()).toHaveAttribute("aria-expanded", "false"),
+    );
+    const frames = await holdFrames();
+    await user.keyboard("a");
+    expectStillOpen();
+    expect(highlighted()).toBe("enhancement");
+    await user.keyboard("{ArrowDown}");
+    expect(highlighted()).toBe('Filter by label "enha"');
+    await frames.release();
+    expect(highlighted(), "the held frames leave it there").toBe(
+      'Filter by label "enha"',
+    );
+    await exit.finish();
+    expectStillOpen();
   });
 
   it("a key typed during the exit animation keeps the selected-first order of the open it interrupts", async () => {

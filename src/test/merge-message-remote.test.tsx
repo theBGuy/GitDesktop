@@ -117,6 +117,13 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitBranches: vi.fn(async () => []),
   gitDefaultBranch: vi.fn(async () => "main"),
   gitRemotes: vi.fn(async () => ["origin"]),
+  gitPrCheckoutPlan: vi.fn(async () => ({
+    current: "main",
+    landsOn: "feat",
+    checkedOut: false,
+    currentIsNamedLikeIt: false,
+    worktreeBranch: "feat",
+  })),
   gitStatus: vi.fn(async () => ({
     branch: {
       name: "main",
@@ -1380,7 +1387,7 @@ describe.each([
       undefined,
       [`Auto-merge enabled for #7${away} — merges when the pipeline passes`],
     ],
-    ["checkout", undefined, [`Checked out feat${away}`]],
+    ["checkout", "alice/feat", [`Checked out alice/feat${away}`]],
   ] as const)("a landed %s answered %j", async (route, answer, line) => {
     if (route === "checkout") withCheckout();
     await run(route, { resolve: answer });

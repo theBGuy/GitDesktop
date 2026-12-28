@@ -32,13 +32,19 @@ import {
   forgePrView,
   forgeStatus,
   gitFindRemotePrResolve,
+  gitPrCheckoutPlan,
   gitRemotes,
   gitRemoteUrl,
   gitReplaceFileLines,
   gitStatus,
 } from "@/lib/git/api";
 import { prContentRevsOptions } from "@/lib/git/queries";
-import type { ForgeStatus, PrDetails, ReviewThreadOut } from "@/lib/git/types";
+import type {
+  ForgeStatus,
+  PrCheckoutPlan,
+  PrDetails,
+  ReviewThreadOut,
+} from "@/lib/git/types";
 import type { ReviewDraft } from "@/lib/pulls/review-drafts";
 import { loadRepoLens } from "@/lib/repo-lens/store";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
@@ -136,6 +142,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
     throw new Error("not read");
   }),
   gitFindRemotePrResolve: vi.fn(),
+  gitPrCheckoutPlan: vi.fn(),
   gitMergeRemotePr: mergeRemotePr,
   gitReplaceFileLines: vi.fn(async () => ({
     staged: true,
@@ -329,6 +336,11 @@ let lists: Record<number, string[]> = {};
 /** Per-number overrides of the details read (a held answer, a capped list). */
 let views: Record<number, () => Promise<PrDetails>> = {};
 
+/** HEAD as the checkout plan's stand-in reads it, and what it answers beyond the
+ *  plain rule: a fork lands on `<owner>/<head>`, anything else on the head. */
+let planOn: string | null = "main";
+let planOver: Partial<PrCheckoutPlan> = {};
+
 /** Paths whose patch section is binary (and whose counts are 0/0). */
 let binaries = new Set<string>();
 
@@ -434,6 +446,23 @@ beforeEach(() => {
     threadsTruncated: false,
   });
   vi.mocked(gitFindRemotePrResolve).mockResolvedValue(null);
+  planOn = "main";
+  planOver = {};
+  vi.mocked(gitPrCheckoutPlan).mockImplementation(
+    async (_repo, _number, _lens, head) => {
+      const prefixed = `${head.headRepositoryOwner}/${head.headRefName}`;
+      const landsOn = head.crossRepository ? prefixed : head.headRefName;
+      return {
+        current: planOn,
+        landsOn,
+        checkedOut: planOn === landsOn,
+        currentIsNamedLikeIt:
+          planOn === head.headRefName || planOn === prefixed,
+        worktreeBranch: landsOn,
+        ...planOver,
+      };
+    },
+  );
   mergeRemotePr.mockRejectedValue(new Error("not merged"));
   vi.mocked(forgeGlMrMergeState).mockResolvedValue({
     autoMergeEnabled: false,
@@ -921,11 +950,13 @@ describe("Pull request Files tab file filter", () => {
 });
 
 describe("Pull request file menus' working-tree items", () => {
-  const onBranch = (name: string, upstream: object = {}) =>
+  const onBranch = (name: string) => {
+    planOn = name;
     vi.mocked(gitStatus).mockResolvedValue({
-      branch: { name, detached: false, oid: SHA, ...upstream },
+      branch: { name, detached: false, oid: SHA, upstream: null },
       entries: [],
     } as unknown as Awaited<ReturnType<typeof gitStatus>>);
+  };
   const openMenuOn = async (path: string) => {
     fireEvent.contextMenu(
       rail().querySelector(`[data-path="${path}"]`) as HTMLElement,
@@ -1014,27 +1045,20 @@ describe("Pull request file menus' working-tree items", () => {
 
   it.each([
     [
-      "the user's own branch on origin",
-      {
-        upstream: "origin/feat",
-        upstreamRemote: "origin",
-        upstreamBranch: "feat",
-      },
-      "Your branch feat isn't this pull request's. Check out the pull request in a worktree to apply.",
+      "is the user's own",
+      {},
+      "Your branch feat isn't this pull request's. Check out alice/feat to apply.",
     ],
-    [
-      "gh's checkout of it",
-      { upstream: null, upstreamRemote: null, upstreamBranch: null },
-      null,
-    ],
+    ["is an earlier checkout's", { landsOn: "feat", checkedOut: true }, null],
   ])(
-    "a fork's head name on %s: the chip shows either way, the file menu and Apply only take the pull request's",
-    async (_name, upstream, applyHold) => {
+    "a fork's head name that %s: the chip, the file menu and Apply go by the plan",
+    async (_name, over, applyHold) => {
       vi.mocked(forgeStatus).mockResolvedValue({
         ...GITLAB,
         provider: "github",
       } as ForgeStatus);
-      onBranch("feat", upstream);
+      planOver = over;
+      onBranch("feat");
       lists[7] = ["src/a.ts"];
       views[7] = async () =>
         pr(7, { crossRepository: true, headRepositoryOwner: "alice" });
@@ -1045,9 +1069,20 @@ describe("Pull request file menus' working-tree items", () => {
       const user = userEvent.setup();
       mount();
       const apply = await screen.findByRole("button", { name: "Apply" });
-      await waitFor(() => expect(chip()).not.toBeNull());
-      expect(screen.queryByRole("button", { name: "Checkout" })).toBeNull();
-      // The way out the hold names: the caret stays beside the chip.
+      const checkout = () => screen.queryByRole("button", { name: "Checkout" });
+      // The side that shows is awaited first: neither has settled until it does.
+      if (applyHold === null) {
+        await waitFor(() => expect(chip()).not.toBeNull());
+        expect(checkout()).toBeNull();
+      } else {
+        // The way out the hold names. The loading frame's is disabled.
+        await waitFor(() => expect(checkout()).toBeEnabled());
+        await waitFor(() =>
+          expect(checkout()).not.toHaveAttribute("aria-disabled", "true"),
+        );
+        expect(chip()).toBeNull();
+      }
+      // The caret stays beside whichever half shows.
       expect(
         screen.getByRole("button", { name: /^Checkout options for/ }),
       ).toBeEnabled();
@@ -1110,7 +1145,11 @@ describe("Pull request file menus' working-tree items", () => {
         ...GITLAB,
         provider: "github",
       } as ForgeStatus);
-      await pressAfter(() => onBranch("alice/feat"));
+      planOver = { landsOn: "feat", checkedOut: true };
+      await pressAfter(() => {
+        planOver = {};
+        onBranch("alice/feat");
+      });
       expect(vi.mocked(gitReplaceFileLines).mock.calls).toEqual([
         expect.arrayContaining([REPO, "alice/feat", "src/a.ts"]),
       ]);
@@ -1130,6 +1169,48 @@ describe("Pull request file menus' working-tree items", () => {
         expect(
           screen.getByRole("button", { name: "Apply" }),
         ).toHaveAccessibleDescription("Check out feat to apply."),
+      );
+    }, 30_000);
+
+    it("writes nothing once the plan no longer says it is checked out", async () => {
+      const own =
+        "Your branch feat isn't this merge request's. Check out base/feat to apply.";
+      await pressAfter(() => {
+        planOver = {
+          landsOn: "base/feat",
+          checkedOut: false,
+          currentIsNamedLikeIt: true,
+        };
+      });
+      expect(gitReplaceFileLines).not.toHaveBeenCalled();
+      expect(toastError).toHaveBeenCalledExactlyOnceWith(new Error(own));
+      // The same refusal has the page ask again, so the button follows.
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "Apply" }),
+        ).toHaveAccessibleDescription(own),
+      );
+    }, 30_000);
+
+    it("writes nothing when the plan can't be read", async () => {
+      await pressAfter(() =>
+        vi.mocked(gitPrCheckoutPlan).mockRejectedValue(new Error("no plan")),
+      );
+      expect(gitReplaceFileLines).not.toHaveBeenCalled();
+      expect(toastError).toHaveBeenCalledExactlyOnceWith(
+        new Error(
+          "Couldn't check whether your branch feat is this merge request's.",
+        ),
+      );
+    }, 30_000);
+
+    it("writes nothing when the two reads name different branches", async () => {
+      await pressAfter(() => {
+        planOver = { current: "main" };
+      });
+      expect(gitReplaceFileLines).not.toHaveBeenCalled();
+      expect(toastError).toHaveBeenCalledExactlyOnceWith(
+        new Error("The checked-out branch just changed. Press Apply again."),
       );
     }, 30_000);
 
@@ -1200,67 +1281,6 @@ describe("Pull request file menus' working-tree items", () => {
       expect(toastError).not.toHaveBeenCalled();
     }, 30_000);
   });
-
-  it.each([
-    [
-      "another owner's head",
-      "me/repo",
-      "me",
-      "Your branch feat isn't this pull request's. Check out the pull request in a worktree to apply.",
-    ],
-    [
-      "another owner's head, by the URL while the status names no repository",
-      null,
-      "me",
-      "Your branch feat isn't this pull request's. Check out the pull request in a worktree to apply.",
-    ],
-    [
-      "the user's own head, though origin's URL holds the owner's old name",
-      "alice/repo",
-      "alice-old",
-      null,
-    ],
-  ])(
-    "through upstream, origin's owner tells whose the branch is: %s",
-    async (_name, repo, urlOwner, applyHold) => {
-      vi.mocked(forgeStatus).mockResolvedValue({
-        ...GITLAB,
-        provider: "github",
-        repo,
-      } as ForgeStatus);
-      onBranch("feat", {
-        upstream: "origin/feat",
-        upstreamRemote: "origin",
-        upstreamBranch: "feat",
-      });
-      lists[7] = ["src/a.ts"];
-      views[7] = async () =>
-        pr(7, { crossRepository: true, headRepositoryOwner: "alice" });
-      vi.mocked(forgePrReviewThreads).mockResolvedValue({
-        threads: [SUGGESTION],
-        threadsTruncated: false,
-      });
-      vi.mocked(loadRepoLens).mockResolvedValue("upstream");
-      vi.mocked(gitRemotes).mockResolvedValue(["origin", "upstream"]);
-      vi.mocked(gitRemoteUrl).mockImplementation(async (_repo, name) =>
-        name === "origin"
-          ? `https://github.com/${urlOwner}/repo.git`
-          : "https://github.com/owner/repo.git",
-      );
-      mount();
-      const apply = await screen.findByRole("button", { name: "Apply" });
-      await waitFor(() =>
-        expect(gitRemoteUrl).toHaveBeenCalledWith(REPO, "origin"),
-      );
-      await act(() => new Promise((r) => setTimeout(r, 20)));
-      if (applyHold !== null)
-        await waitFor(() =>
-          expect(apply).toHaveAccessibleDescription(applyHold),
-        );
-      else expect(apply).not.toHaveAttribute("aria-disabled", "true");
-    },
-    30_000,
-  );
 
   it("another pull request's placeholder rows get none, even once the shown one's land under the open menu", async () => {
     onBranch("feat");

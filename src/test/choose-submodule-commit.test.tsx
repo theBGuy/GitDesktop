@@ -52,6 +52,7 @@ import { useUiStore } from "@/lib/stores/ui";
 import { toastError } from "@/lib/toast";
 import { useOnline } from "@/lib/use-online";
 import { watchHeldEnter } from "./held-enter";
+import { holdExitAnimations } from "./hold-exit-animations";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/hotkeys/binding", async (importOriginal) => ({
@@ -1048,6 +1049,8 @@ describe("the commit list", () => {
     renderHarness("list");
     await openPicker();
     const button = await screen.findByRole("button", { name: "Load more" });
+    // Focus moved by script doesn't stand the dialog's own entry focus down.
+    await waitFor(() => expect(search()).toHaveFocus());
     button.focus();
     const hold = watchHeldEnter(button, () =>
       next.resolve(page(rowsFrom(50), { hasMore: true })),
@@ -3923,7 +3926,6 @@ describe("the held ref trigger", () => {
       screen.queryByRole("listbox", { name: "Branches and tags" });
     await user.click(trigger);
     expect(popup(), "click").toBe(null);
-    // The letter first: a key typed into a running typeahead would join it.
     for (const key of ["m", "{Enter}", " ", "{ArrowDown}"]) {
       act(() => trigger.focus());
       await user.keyboard(key);
@@ -3934,17 +3936,156 @@ describe("the held ref trigger", () => {
     }
     expect(gitSubmoduleCommits).not.toHaveBeenCalled();
 
-    // Settled, the same gestures work: the typeahead letter switches the ref.
+    // Settled, the same gestures work: a letter opens the list and searches.
     await act(async () => pending.resolve({ kind: "changed" }));
     await waitFor(() =>
       expect(trigger).not.toHaveAttribute("aria-disabled", "true"),
     );
-    // The trigger's typeahead string resets 750 ms after its last key (Base UI
-    // 1.9's useTypeahead `resetMs`); before that this "m" would join it.
-    await new Promise((r) => setTimeout(r, 800));
     act(() => trigger.focus());
     await user.keyboard("m");
-    await waitFor(() => expect(trigger).toHaveTextContent(/^main/));
+    expect(popup()).not.toBe(null);
+    const filter = screen.getByPlaceholderText("Filter branches and tags…");
+    expect(filter).toHaveFocus();
+    expect(filter).toHaveValue("m");
+    expect(trigger).toHaveTextContent("origin/main");
+  });
+});
+
+describe("typing on the closed ref picker", () => {
+  const settle = () => act(() => new Promise((r) => setTimeout(r, 50)));
+  const localRefs = (names: string[]) =>
+    refsOf({ branches: names.map((name) => ref(`refs/heads/${name}`, name)) });
+  const refTrigger = () =>
+    screen.getByRole("combobox", { name: "Commits from", hidden: true });
+  const filter = () => screen.getByPlaceholderText("Filter branches and tags…");
+  /** The refs whose commits were read. */
+  const listedRefs = () => [
+    ...new Set(
+      vi.mocked(gitSubmoduleCommits).mock.calls.map((call) => call[2]),
+    ),
+  ];
+  const listed = () =>
+    within(screen.getByRole("listbox", { name: "Branches and tags" }))
+      .getAllByRole("option")
+      .map((row) => row.textContent);
+
+  it.each([
+    {
+      list: "unchanged",
+      after: null,
+      key: "b",
+      shown: ["beta"],
+    },
+    {
+      list: "joined by a newer branch",
+      after: ["newest", "main", "beta", "alpha", "delta"],
+      key: "a",
+      shown: ["origin/main", "main", "beta", "alpha", "delta"],
+    },
+    {
+      list: "missing a deleted branch",
+      after: ["main", "alpha", "delta"],
+      key: "d",
+      shown: ["delta"],
+    },
+  ])(
+    "searches a list $list under focus, and switches nothing",
+    async ({ after, key, shown }) => {
+      vi.mocked(gitSubmoduleRefs).mockResolvedValue(
+        localRefs(["main", "beta", "alpha", "delta"]),
+      );
+      const { client, user } = await pickerWithRows();
+      // The dialog focuses the commit search a frame after it opens, and only a
+      // key or a press stands that down, so focus moved by script waits for it.
+      await waitFor(() => expect(search()).toHaveFocus());
+      act(() => refTrigger().focus());
+      await settle();
+      if (after) {
+        const reads = vi.mocked(gitSubmoduleRefs).mock.calls.length;
+        vi.mocked(gitSubmoduleRefs).mockResolvedValue(localRefs(after));
+        void client.invalidateQueries();
+        await waitFor(() =>
+          expect(vi.mocked(gitSubmoduleRefs).mock.calls.length).toBeGreaterThan(
+            reads,
+          ),
+        );
+        await settle();
+      }
+      await user.keyboard(key);
+      await settle();
+      expect(refTrigger()).toHaveTextContent("origin/main");
+      expect(listedRefs()).toEqual(["refs/remotes/origin/main"]);
+      expect(refTrigger()).toHaveAttribute("aria-expanded", "true");
+      expect(filter()).toHaveFocus();
+      expect(filter()).toHaveValue(key);
+      expect(listed()).toEqual(shown);
+      // The whole list again: the change under focus reached the picker.
+      await user.clear(filter());
+      await settle();
+      expect(listed()).toEqual([
+        "origin/main",
+        ...(after ?? ["main", "beta", "alpha", "delta"]),
+      ]);
+    },
+  );
+
+  it("starts a new search, first match first, for a letter typed while the list fades out", async () => {
+    vi.mocked(gitSubmoduleRefs).mockResolvedValue(
+      localRefs(["main", "domain"]),
+    );
+    const { user } = await pickerWithRows();
+    await user.click(refTrigger());
+    await user.click(await screen.findByRole("option", { name: "domain" }));
+    await waitFor(() => expect(refTrigger()).toHaveTextContent("domain"));
+    await user.click(refTrigger());
+    await waitFor(() => expect(filter()).toHaveFocus());
+    await settle();
+    await user.keyboard("dom");
+    await settle();
+    const exit = holdExitAnimations();
+    await user.keyboard("{Escape}");
+    await user.keyboard("i");
+    await settle();
+    expect(filter()).toHaveValue("i");
+    await user.keyboard("{ArrowDown}");
+    const rows = within(
+      screen.getByRole("listbox", { name: "Branches and tags" }),
+    ).getAllByRole("option");
+    // The default ref is pinned first.
+    expect(rows.map((one) => one.textContent)).toEqual([
+      "origin/main",
+      "main",
+      "domain",
+    ]);
+    expect(rows[0]).toHaveAttribute("data-highlighted");
+    expect(refTrigger()).toHaveTextContent("domain");
+    await act(async () => exit.release());
+  });
+
+  it("comes back closed when the list it was open over went away and returned", async () => {
+    const { client, user } = await pickerWithRows();
+    await user.click(refTrigger());
+    await waitFor(() => expect(filter()).toHaveFocus());
+    vi.mocked(gitSubmoduleRefs).mockResolvedValue(
+      refsOf({
+        checkout: "notInitialized",
+        branches: [],
+        remoteBranches: [],
+      }),
+    );
+    void client.invalidateQueries();
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(
+      screen.queryByRole("combobox", { name: "Commits from", hidden: true }),
+    ).toBe(null);
+    vi.mocked(gitSubmoduleRefs).mockResolvedValue(refsOf());
+    await user.click(retry);
+    await waitFor(() => expect(refTrigger()).toBeInTheDocument());
+    await settle();
+    expect(refTrigger()).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("listbox", { name: "Branches and tags" })).toBe(
+      null,
+    );
   });
 });
 

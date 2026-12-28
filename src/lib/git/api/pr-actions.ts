@@ -7,6 +7,8 @@ import type {
   GitLabMrMergeState,
   MergeMessage,
   MergeMessageDefaults,
+  PrCheckoutPlan,
+  PrPlanHead,
   PrTask,
   RemoteLens,
 } from "../types";
@@ -300,12 +302,6 @@ export const forgeCiRunApprove = (
     lens: lens ?? null,
   });
 
-export const ghPrCheckout = (
-  repoPath: string,
-  number: number,
-  lens: RemoteLens,
-) => invoke<void>("gh_pr_checkout", { repoPath, number, lens });
-
 /** Check out a PR's head into its own worktree at `path`; a re-run on the PR's
  *  existing worktree fast-forwards it. `force` resets that worktree to the PR and
  *  carries `expectedHead`, the HEAD the divergence refusal measured, so a
@@ -327,12 +323,24 @@ export const ghPrCheckoutWorktree = (
     expectedHead: expectedHead ?? null,
   });
 
-/** The app's own engine for `ghPrCheckout`, for hosts gh can't serve. */
+/** Checks out a PR's head in place, on every forge. Resolves to the local branch it
+ *  landed on, which only the backend can name: it never moves a branch of the user's
+ *  own that has the head's name. */
 export const nativePrCheckout = (
   repoPath: string,
   number: number,
   lens: RemoteLens,
-) => invoke<void>("native_pr_checkout", { repoPath, number, lens });
+) => invoke<string>("native_pr_checkout", { repoPath, number, lens });
+
+/** Where `nativePrCheckout` would land, from local reads alone: nothing is fetched and
+ *  nothing is written. */
+export const gitPrCheckoutPlan = (
+  repoPath: string,
+  number: number,
+  lens: RemoteLens,
+  head: PrPlanHead,
+) =>
+  invoke<PrCheckoutPlan>("pr_checkout_plan", { repoPath, number, lens, head });
 
 /** The app's own engine for `ghPrCheckoutWorktree`: the same arguments, the
  *  same fast-forward re-run and the same divergence refusal. */

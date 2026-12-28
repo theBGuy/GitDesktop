@@ -1527,6 +1527,7 @@ name = "gitdesktop"
 version = "0.18.1"
 dependencies = [
  "base64 0.23.1",
+ "block2",
  "chrono",
  "dirs",
  "dunce",
@@ -1536,6 +1537,9 @@ dependencies = [
  "libc",
  "mac-notification-sys",
  "notify-rust",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "os_info",
  "portable-pty",
  "proc-macro2",

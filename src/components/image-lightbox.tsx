@@ -119,8 +119,8 @@ export function fileNameFromSrc(src: string): string {
 /**
  * Fullscreen viewer for one or more images, with a fit/100% toggle and
  * (for a set) prev/next navigation. Hosts render it nested in their own React
- * tree — Base UI suppresses a parent dialog's Escape only for a nested one, so
- * a sibling-mounted instance would close the surface underneath it too.
+ * tree: beside a parent dialog instead, an Escape pressed while focus is still
+ * in that dialog would close it and leave the viewer open.
  */
 export function ImageLightbox({
   images,

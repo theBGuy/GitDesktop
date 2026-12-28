@@ -158,7 +158,7 @@ function stripLandingQueue(
   });
 }
 
-/** Base UI 1.9.0's close reasons for a user's dismissal of a menu
+/** Base UI 1.10.0's close reasons for a user's dismissal of a menu
  *  (`internals/reason-parts.mjs`). */
 const DISMISS_REASONS: ReadonlySet<string> = new Set([
   "escape-key",

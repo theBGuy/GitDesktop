@@ -184,7 +184,7 @@ describe("the command palette returns focus to its opener", () => {
     // moves to Search. Without suppression it would return to that button.
     // Base UI permits focus return on a nested popup's outside press or a
     // virtual press, and otherwise only where focus() reads `preventScroll`
-    // (FloatingFocusManager, 1.9.0). The return still depends on finalFocus,
+    // (FloatingFocusManager, 1.10.0). The return still depends on finalFocus,
     // the target and the active element. This press is top-level and, under
     // jsdom, never virtual, so the spy reads the option to permit the return.
     baseUiReturn.off = false;

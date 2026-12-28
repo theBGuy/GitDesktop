@@ -963,10 +963,10 @@ export function ImagePanes({
           </p>
         )}
       </ImageStage>
-      {/* Nested here rather than at a shared host: Base UI suppresses a parent
-          dialog's Escape only for a dialog inside its React tree, and these
-          panes render inside StashesDialog on one of their routes. Outside the
-          stage: a press in the viewer bubbles through React to its parents. */}
+      {/* Nested here, since these panes render inside StashesDialog on one of
+          their routes: from a shared host, an Escape pressed while focus is
+          still in that dialog would close it and leave the viewer open. Outside
+          the stage: a press in the viewer bubbles through React to its parents. */}
       <ImageLightbox
         images={images}
         index={viewing ?? 0}

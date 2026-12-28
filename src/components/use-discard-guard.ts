@@ -104,7 +104,7 @@ const COPY = {
 >;
 
 // A controlled modal with no DialogTrigger closes only for these (Base UI
-// 1.9.0); every other reason is app-made and passes straight through. Not
+// 1.10.0); every other reason is app-made and passes straight through. Not
 // `isUserDismissal`, which also counts focus-out.
 const USER_REASONS: ReadonlySet<string> = new Set([
   "escape-key",

@@ -17,8 +17,8 @@ use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::launch_args::{
-    hand_over_args, help_text, now, parse, read_record, resolve, version_line, Launch, Record,
-    HELP_HINT,
+    hand_over_args, help_text, link_args, now, parse, read_record, resolve, version_line, Launch,
+    Record, HELP_HINT,
 };
 
 /// The server can't run from here: it would hold the installed exe open, which blocks
@@ -92,6 +92,8 @@ fn decide(
             return refuse(format!("{}\n{HELP_HINT}", unusable.message()), 2)
         }
         Launch::Start => Vec::new(),
+        // Unread: the app says what is wrong with a link.
+        Launch::Link { address } => link_args(address.as_deref()),
         Launch::Open { .. } | Launch::Clone { .. } => match resolve(&parsed, caller_dir) {
             Ok(resolved) => hand_over_args(&resolved, asked_at),
             Err(message) => return refuse(message, 1),
@@ -361,6 +363,39 @@ mod tests {
             installed.decide(&["clone", "owner/name"]),
             hands_over("clone", "owner/name")
         );
+    }
+
+    #[test]
+    fn a_link_goes_to_the_app_as_it_came() {
+        let installed = Installed::new();
+        let starts = |words: &[&str]| Outcome::Start {
+            app: installed.app.clone(),
+            args: args(words),
+        };
+        let address = "x-github-client://openRepo/https://evil.example/a b&c?pr=%zz\"";
+        for words in [&[address][..], &["--open-link", address]] {
+            assert_eq!(
+                installed.decide(words),
+                starts(&["--open-link", address]),
+                "{words:?}"
+            );
+        }
+        for words in [
+            &["--open-link"][..],
+            &["--open-link", address, "--help"],
+            &["mcp", address],
+            &["open", "none", address],
+        ] {
+            assert_eq!(
+                installed.decide(words),
+                starts(&["--open-link"]),
+                "{words:?}"
+            );
+        }
+        installed.record("");
+        let lost =
+            "This command has lost track of GitDesktop. Open GitDesktop once, then try again.";
+        assert_eq!(installed.decide(&[address]), says(lost, true, 1));
     }
 
     #[test]

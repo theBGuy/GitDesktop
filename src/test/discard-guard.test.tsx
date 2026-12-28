@@ -489,36 +489,72 @@ describe("repeat closes", () => {
     expect(closedWith(onOpenChange)).toHaveLength(0);
   });
 
-  // Control: drop the `useConfirm.getState().request !== null` arm; the host's
-  // Escape asks over the other caller's prompt.
-  it("an Escape while another caller's prompt is up never asks", async () => {
+  /** The host with "x" typed, under a prompt another caller asked. */
+  async function underOtherPrompt() {
     const onReason = vi.fn();
-    const { user } = renderHost({ onReason });
+    const { user, onOpenChange } = renderHost({ onReason });
     await openHost(user);
     await user.type(body(), "x");
+    const answered = vi.fn();
     act(() => {
-      void useConfirm.getState().ask({
-        title: "Other prompt",
-        body: "Someone else's.",
-        confirmLabel: "Go",
-        scope: "app",
-      });
+      void useConfirm
+        .getState()
+        .ask({
+          title: "Other prompt",
+          body: "Someone else's.",
+          confirmLabel: "Go",
+          scope: "app",
+        })
+        .then(answered);
     });
     await screen.findByRole("dialog", { name: "Other prompt" });
     const other = useConfirm.getState().request;
+    expect(other).not.toBeNull();
     const ask = vi.spyOn(useConfirm.getState(), "ask");
-    let otherWasLive = false;
-    onReason.mockImplementation(() => {
-      otherWasLive = useConfirm.getState().request === other;
-    });
+    return { onReason, onOpenChange, answered, other, ask };
+  }
+
+  // Focus on nothing sends the key to the page, where only the layer opened
+  // last answers it.
+  it("an Escape on the page answers another caller's prompt, never the host under it", async () => {
+    const { onReason, onOpenChange, answered, ask } = await underOtherPrompt();
     act(() => {
       (document.activeElement as HTMLElement | null)?.blur();
     });
+    expect(document.activeElement).toBe(document.body);
     fireEvent.keyDown(document.body, { key: "Escape" });
-    expect(onReason).toHaveBeenCalledWith("escape-key");
-    expect(otherWasLive).toBe(true);
-    expect(ask).not.toHaveBeenCalled();
+    await waitFor(() => expect(answered).toHaveBeenCalledWith(false));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Other prompt", hidden: true }),
+      ).toBeNull(),
+    );
+    expect(onReason).not.toHaveBeenCalled();
+    expect(closedWith(onOpenChange)).toHaveLength(0);
     expect(hostDialog()).not.toBeNull();
+    expect(body().value).toBe("x");
+    expect(ask).not.toHaveBeenCalled();
+    expect(useConfirm.getState().request).toBeNull();
+  });
+
+  // A press can beat the prompt's focus move, so the key lands in the host's
+  // own field and reaches the host. Control: drop the
+  // `useConfirm.getState().request !== null` arm; the host asks over the prompt.
+  it("an Escape in the host's field while another caller's prompt is up never asks", async () => {
+    const { onReason, onOpenChange, answered, other, ask } =
+      await underOtherPrompt();
+    let notPrevented = true;
+    act(() => {
+      notPrevented = fireEvent.keyDown(body(), { key: "Escape" });
+    });
+    expect(onReason.mock.calls).toEqual([["escape-key"]]);
+    expect(notPrevented, "the close was vetoed").toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+    expect(useConfirm.getState().request).toBe(other);
+    expect(answered).not.toHaveBeenCalled();
+    expect(closedWith(onOpenChange)).toHaveLength(0);
+    expect(hostDialog()).not.toBeNull();
+    expect(body().value).toBe("x");
   });
 });
 

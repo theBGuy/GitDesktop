@@ -580,6 +580,8 @@ pub(crate) async fn git_rebase_onto_autostash_core(
 /// Switch branches with the uncommitted changes stashed across the switch, and
 /// reapplied on the far side when `reapply` is set. `remote` checks out a
 /// remote-only branch as a tracking branch, mirroring `git_checkout_remote_branch`.
+/// Without it git makes a missing branch from a remote's branch of that name, unless
+/// `no_guess` is set: then only a local branch counts.
 #[tauri::command]
 pub async fn git_switch_autostash(
     state: State<'_, AppState>,
@@ -587,16 +589,19 @@ pub async fn git_switch_autostash(
     name: String,
     remote: Option<String>,
     reapply: bool,
+    no_guess: Option<bool>,
 ) -> AppResult<AutostashOutcome> {
-    git_switch_autostash_core(&state, repo_path, name, remote, reapply).await
+    let no_guess = no_guess.unwrap_or(false);
+    switch_autostash(&state, repo_path, name, remote, reapply, no_guess).await
 }
 
-pub(crate) async fn git_switch_autostash_core(
+async fn switch_autostash(
     state: &AppState,
     repo_path: String,
     name: String,
     remote: Option<String>,
     reapply: bool,
+    no_guess: bool,
 ) -> AppResult<AutostashOutcome> {
     validate_ref_name(&name)?;
     let session_name = crate::git::branches::is_session_branch_name(&name);
@@ -624,6 +629,8 @@ pub(crate) async fn git_switch_autostash_core(
         // Ahead of the stash for the same reason; the check under the mutex below is the
         // authoritative one.
         crate::git::branches::refuse_new_name_twin(&repo_path, &name, None).await?;
+    } else if no_guess && !crate::git::branches::branch_exists_exact(&repo_path, &name).await? {
+        return Err(crate::git::branches::no_longer_local(&name));
     }
 
     let stashed = autostash_push(&repo_path).await?;
@@ -659,9 +666,9 @@ pub(crate) async fn git_switch_autostash_core(
         }
         None => {
             let mut args = vec!["switch"];
-            if session_name {
-                // The existence check runs outside the lock; a concurrent delete
-                // must not re-open guess-creation at the switch.
+            if session_name || no_guess {
+                // A delete after the existence check, by another program too, must not
+                // re-open guess-creation at the switch.
                 args.push("--no-guess");
             }
             args.push(&name);
@@ -2232,6 +2239,145 @@ mod tests {
     }
 
     // ---- switch -----------------------------------------------------------
+
+    /// [`git_switch_autostash`] as it is without `no_guess`.
+    async fn git_switch_autostash_core(
+        state: &AppState,
+        repo_path: String,
+        name: String,
+        remote: Option<String>,
+        reapply: bool,
+    ) -> AppResult<AutostashOutcome> {
+        switch_autostash(state, repo_path, name, remote, reapply, false).await
+    }
+
+    async fn switch_without_guessing(repo: &str, name: &str) -> AppResult<AutostashOutcome> {
+        let state = AppState::default();
+        switch_autostash(&state, repo.into(), name.into(), None, true, true).await
+    }
+
+    /// A repository with a change in `b.txt` whose remote `fork` has `feat/a`, and
+    /// `feat/a` itself when `local`.
+    async fn fork_has_the_branch(marker: &str, local: bool) -> (tempfile::TempDir, String) {
+        let (dir, repo) = setup_repo(marker).await;
+        for remote in ["origin", "fork"] {
+            git(&repo, &["remote", "add", remote, &repo]).await;
+        }
+        git(&repo, &["update-ref", "refs/remotes/fork/feat/a", "HEAD"]).await;
+        if local {
+            git(&repo, &["branch", "--no-track", "feat/a"]).await;
+        }
+        write(dir.path(), "b.txt", "mine\n");
+        (dir, repo)
+    }
+
+    #[tokio::test]
+    async fn switch_autostash_guesses_from_a_remote_unless_told_not_to() {
+        let (dir, repo) = fork_has_the_branch("switch-no-guess", false).await;
+        let before = repo_snapshot(&repo).await;
+        let config = read(dir.path(), ".git/config");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            sink.lock().unwrap().push(args.join(" "));
+        });
+        let refused = crate::git::runner::GIT_SPAWN_LOG
+            .scope(hook, switch_without_guessing(&repo, "feat/a"))
+            .await;
+        assert!(
+            matches!(&refused, Err(AppError::InvalidArgument(message)) if message ==
+                "\"feat/a\" is no longer a local branch, so nothing was checked out. Try again to look for it on the remote."),
+            "{refused:?}"
+        );
+        assert_eq!(repo_snapshot(&repo).await, before);
+        assert_eq!(read(dir.path(), ".git/config"), config);
+        assert_eq!(read(dir.path(), "b.txt"), "mine\n");
+        assert_eq!(stash_list(&repo).await, "");
+        let spawned = seen.lock().unwrap().clone();
+        assert!(
+            !spawned.iter().any(|args| args.starts_with("stash")),
+            "nothing is stashed and popped for nothing: {spawned:?}"
+        );
+
+        let state = AppState::default();
+        let guessed = git_switch_autostash_core(&state, repo.clone(), "feat/a".into(), None, true)
+            .await
+            .expect("today's guess");
+        assert!(
+            matches!(guessed, AutostashOutcome::Reapplied),
+            "{guessed:?}"
+        );
+        assert_eq!(head_branch(&repo).await, "feat/a");
+        assert_eq!(
+            git(&repo, &["config", "branch.feat/a.remote"]).await.trim(),
+            "fork"
+        );
+    }
+
+    /// The branch goes once we have looked: from then on only git can refuse the guess, and
+    /// the stashed changes come back.
+    #[tokio::test]
+    async fn switch_autostash_without_guessing_holds_when_the_branch_goes_before_the_switch() {
+        let (dir, repo) = fork_has_the_branch("switch-no-guess-late", true).await;
+        let loose = dir.path().join(".git/refs/heads/feat/a");
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            if args.first() == Some(&"switch") {
+                std::fs::remove_file(&loose).unwrap();
+            }
+        });
+        let outcome = crate::git::runner::GIT_SPAWN_LOG
+            .scope(hook, switch_without_guessing(&repo, "feat/a"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&outcome, AutostashOutcome::OpFailedRestored { stderr }
+                if stderr.contains("invalid reference: feat/a")),
+            "{outcome:?}"
+        );
+        assert_eq!(head_branch(&repo).await, "main");
+        assert_eq!(git(&repo, &["for-each-ref", "refs/heads/feat"]).await, "");
+        assert_eq!(read(dir.path(), "b.txt"), "mine\n");
+        assert_eq!(stash_list(&repo).await, "");
+    }
+
+    #[tokio::test]
+    async fn switch_autostash_without_guessing_switches_to_a_local_branch() {
+        for dirty in [true, false] {
+            let (dir, repo) = fork_has_the_branch("switch-no-guess-local", true).await;
+            if !dirty {
+                write(dir.path(), "b.txt", "b0\n");
+            }
+            let text = read(dir.path(), "b.txt");
+            switch_without_guessing(&repo, "feat/a").await.unwrap();
+            assert_eq!(head_branch(&repo).await, "feat/a");
+            assert_eq!(read(dir.path(), "b.txt"), text);
+            assert_eq!(stash_list(&repo).await, "");
+        }
+    }
+
+    /// A named remote is no guess, so the option changes nothing there; a reserved name keeps
+    /// its own reason.
+    #[tokio::test]
+    async fn switch_autostash_without_guessing_leaves_the_other_ways_alone() {
+        let (_dir, repo) = fork_has_the_branch("switch-no-guess-remote", false).await;
+        let state = AppState::default();
+        let remote = Some("fork".to_owned());
+        let outcome =
+            switch_autostash(&state, repo.clone(), "feat/a".into(), remote, true, true).await;
+        assert!(
+            matches!(outcome, Ok(AutostashOutcome::Reapplied)),
+            "{outcome:?}"
+        );
+        assert_eq!(head_branch(&repo).await, "feat/a");
+
+        let refused = switch_without_guessing(&repo, "gd/session/x").await;
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            crate::git::branches::refuse_session_branch_name("gd/session/x")
+                .unwrap_err()
+                .to_string()
+        );
+    }
 
     #[tokio::test]
     async fn switch_autostash_reapplies_on_the_target_branch() {
@@ -4135,7 +4281,7 @@ mod tests {
         "stashed_compound",
         "git_rebase_autostash_core",
         "git_rebase_onto_autostash_core",
-        "git_switch_autostash_core",
+        "switch_autostash",
     ];
 
     /// Every production `autostash_push` call outside [`STASH_PUSH_CALLERS`], and every

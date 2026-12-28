@@ -104,10 +104,41 @@ profile (\`~/.zshrc\` on a Mac), then open a new terminal.
 If GitDesktop is already running, its window takes the request. If a dialog is open
 there, a message asks you to close it and run the command again. If you also click a
 notification that takes you to a repository around the same time, whichever you did last
-decides what opens. If the notification's repository can't be opened, a command run in
-the last 15 seconds still goes ahead, unless you've gone somewhere else in the app since.
-The Linux .deb and .rpm packages already include the command. *Set up the terminal
-command* in the command palette goes straight to the setting.
+decides what opens. If the notification's repository can't be opened, a command or a link
+from the last 15 seconds that was still waiting goes ahead, unless you've gone somewhere
+else in the app since. The Linux .deb and .rpm packages already include the command. *Set
+up the terminal command* in the command palette goes straight to the setting.
+
+GitHub's **Open with GitHub Desktop** button can open GitDesktop instead. Press **Turn
+on** beside **"Open with GitHub Desktop" links** in **Settings → General** (no admin
+rights needed). From then on:
+
+- A link to a repository opens it here. If it isn't in your repository list, the Clone
+  dialog opens filled in, and nothing is cloned until you press **Clone**.
+- A link to a pull request opens the pull request. GitHub calls that button
+  **Checkout with GitHub Desktop**.
+- A link to a branch asks before it switches, and fetches the branch if you don't have
+  it yet. The button in GitHub's **Code** menu names the branch its page shows, so with
+  another one checked out, GitDesktop asks there too.
+- A link to a file asks about its branch first if it names another one, then offers
+  **Show in folder**. GitDesktop never opens the file itself.
+
+This works for github.com and for GitHub Enterprise hosts you're signed in to with
+\`gh\`. Any web page can send such a link, so GitDesktop checks every part of it and
+refuses one it can't use, with a message. If a dialog is open, a message asks you to
+close it and open the link again. GitHub offers a download in place of the link while
+you're signed out there, and may do so if you've never used GitHub Desktop. On Linux,
+GitHub shows the button only on pull requests.
+
+One app has these links at a time, and the setting says so when it isn't GitDesktop.
+On macOS and Linux, GitHub Desktop takes them back each time it starts; **Use GitDesktop
+again** switches them over. Windows may ask which app to use: choose GitDesktop, and
+tell Windows to always use it. If another app keeps them there, **Open Windows Settings**
+beside the setting takes you to Default apps. Go by protocol (on Windows 11, by link
+type), find X-GITHUB-CLIENT, and choose GitDesktop. **Turn off** gives the links back to
+the app that had them. On macOS and Linux, press it before you uninstall GitDesktop; on
+Windows, uninstalling does it for your account. *Set up "Open with GitHub Desktop"
+links* in the command palette goes straight to the setting.
 
 GitDesktop opens a cloned or newly created repository when it's ready. If you've opened
 another repository in the meantime, or another dialog is open, you stay there, and a
@@ -359,6 +390,7 @@ what's inside.
   to review and stage in **Changes**.
 - **Choose commit…** (on a row's ⋮) lists the history of a branch or tag inside the
   submodule; search the commit messages, or paste a commit id to reach any other commit.
+  Typing while the branch and tag picker is closed opens it and searches.
   Arrow keys move through the commits, and {{key:enter}} on one, or **Check out and
   stage**, checks it out in the submodule and stages the new pointer together. Before you
   apply, it checks whether the commit would overwrite local changes or files in its way,
@@ -932,7 +964,7 @@ the last list up, with a line above it saying it couldn't refresh.
   signed you in to it). A non-image binary file with unstaged changes (in your
   working tree or an agent session's) also offers **Open with default program** (a file
   your system would run instead is refused) and **Show in Explorer**; for a deleted one,
-  **Show in Explorer** opens the nearest folder that still exists. When a non-image
+  **Show in Explorer** shows the nearest folder that still exists. When a non-image
   binary file and a symbolic link trade places, in either direction, local diffs show
   both the binary side's size line and the link's text. A pull request's **Files** and
   **Commits** tabs do the same for any binary file, an image included (with the size
@@ -1386,9 +1418,10 @@ the branch has one more open request; the palette action opens the one shown.
   deleting that worktree); **Unarchive** has no such limit — it works even on the branch
   you're checked out on. When creating, the **Base it on** picker is a searchable list
   grouped into **Local** and **Remote** branches, so you can start from *any* branch — not
-  just the one you're on. Basing on a remote branch (e.g. \`origin/epic/…\`) starts from the
-  remote tip and leaves the new branch with **no upstream**, so its first push publishes it
-  under its own name — pairs with pushing a branch without switching to it (below).
+  just the one you're on. Typing while the picker is closed opens it and searches.
+  Basing on a remote branch (e.g. \`origin/epic/…\`) starts from the remote tip and
+  leaves the new branch with **no upstream**, so its first push publishes it under its own
+  name — pairs with pushing a branch without switching to it (below).
   Renaming changes only the local name unless you tick the dialog's **Also rename on
   _remote_** box. The box appears for a branch that tracks a branch of the same name on
   one of the repository's remotes and starts unticked when you open the dialog (reopened
@@ -1728,8 +1761,9 @@ orphaned changes, or dismiss the notice.
 The **Compare** tab (in the **More ▾** menu by default, or {{kbd:tab-compare}}) lets you
 pick a base branch, local or on a remote, and see what the current branch adds: the
 commits ahead and behind, and the full three-dot diff a PR would show. The base-branch
-picker is searchable (type to filter) and lists your **Local** branches, then a **Remote**
-group with every remote's branches: \`upstream\` first, then \`origin\`, then any others.
+picker is searchable (type to filter; typing while it is closed opens it and searches)
+and lists your **Local** branches, then a **Remote** group with every remote's
+branches: \`upstream\` first, then \`origin\`, then any others.
 It hides archived branches, and shows which local branches live in other worktrees plus,
 when one has diverged, how far it is ahead of and behind your current branch. A local
 branch named like a remote branch (such as \`origin/x\`) is listed as well as that remote
@@ -2320,38 +2354,67 @@ merges cleanly says so under its header, and **Resolve conflicts** settles it wi
 leaving the app — see *Conflicts with the base branch* below.
 
 **Checkout** switches your current folder to the pull request's branch, on GitHub, GitLab
-(for a merge request) and Bitbucket alike. To review a pull request without touching your
-current branch or uncommitted files, open the caret beside **Checkout** and pick **Check
-out in a worktree…** (or run *Check out pull request in a worktree…* from the command
-palette), which works on all three forges too. The popover suggests a folder inside the
-repository, \`.gitdesktop/worktrees/pr-<number>\`, which is kept out of \`git status\`
-for you (when the main repository is bare, it suggests a folder beside it instead); the
-**Full path** line under the folder field shows exactly where it will land.
+(for a merge request) and Bitbucket alike. A pull request from someone else's
+fork lands on a branch named after the fork's owner, \`<owner>/<branch>\`
+(\`<group>/<project>/<branch>\` on GitLab), so a branch of your own with the same name
+stays where it is. When an earlier **Checkout** already made a branch for the pull
+request, that one is used again. If it now tracks a published copy of itself or another
+branch on \`origin\`, or has a push remote of its own that GitDesktop can't match to the
+repository the pull request comes from, **Checkout** asks you to rename it first. A pull
+request from the repository itself takes the \`<owner>/<branch>\` form too when your
+branch of the same name belongs to another remote, because it tracks that name there or
+is set to push there; on GitLab and Bitbucket, **Checkout** asks you to rename yours
+instead. Under **Upstream**, the parent repository's own pull request takes that form
+whenever you have a branch of the same name that isn't the pull request's.
+
+When a fork's pull request is to your GitHub repository and you commit on the branch
+**Checkout** made for it in your current folder, **Push** (labeled **Publish branch**
+while the branch has no upstream) offers to send those commits to the fork, as
+*Maintaining a pull request from a fork* below describes. If the fork is one of your
+remotes, **Push** may stop instead and ask you to choose where to push from the Push
+menu. If your Git settings name one remote for every branch's pushes, it may stop and say
+which setting is in the way. This doesn't cover a pull request checked out in a worktree,
+or a fork's pull request opened under **Upstream**: for those, **Push** may refuse and say
+why.
+
+To review a pull request without touching your current branch or uncommitted files,
+open the caret beside **Checkout** and pick **Check out in a worktree…** (or run
+*Check out pull request in a worktree…* from the command palette), which works
+on all three forges too. The popover suggests a folder inside the repository,
+\`.gitdesktop/worktrees/pr-<number>\`, which is kept out of \`git status\` for you (when
+the main repository is bare, it suggests a folder beside it instead); the **Full path**
+line under the folder field shows exactly where it will land.
 Edit it, or **Browse** for a different parent folder, then **Check out**. Nothing is
 created until you confirm. When the pull request's branch already has a
 worktree, the popover offers **Open worktree** and **Update to PR** (**Update to MR** on
-GitLab) instead, along with **Check out into a new folder…**. A fork's pull request checked out this way
-lands on a branch named after the fork's owner (\`<owner>/<branch>\`), so it never
-collides with your own branch of the same name. On GitHub and Bitbucket the popover
-recognizes the fork's worktree by that name when you come back. On GitLab the owner is the
-fork project's full path, and the branch reads \`<group>/<project>/<branch>\`; the merge
-request's details don't carry that path, so for a merge request from a fork the popover
-shows the folder form again, and **Worktrees…** lists the worktree it made. On GitHub and
-GitLab, when the fork's owner can no longer be read, the plain branch name is used instead
-and the popover can't recognize that worktree when you come back (**Worktrees…** still
-lists it); on Bitbucket, a pull request whose source repository is gone can't be checked
-out at all. For a pull request from this repository or from a fork whose owner is known,
-**Check out into a new folder…** creates
-a separate worktree whenever the pull request's branch isn't checked out yet (when it is,
+GitLab) instead, along with **Check out into a new folder…**. A fork's pull request
+checked out this way lands on a branch named after the fork's owner
+(\`<owner>/<branch>\`), so it never collides with your own branch of the same name. A pull
+request from the repository itself, or the parent repository's own under **Upstream**,
+takes that form in the same cases as with **Checkout**. When a branch has to be renamed
+first, for the reasons given there, a new checkout or an update stops and says so, as
+**Checkout** does. On GitHub and Bitbucket the popover recognizes such a worktree by
+that branch when you come back, and doesn't take a worktree of your own for it because
+the branch names match. On GitLab the owner is the fork project's full path, and the
+branch reads \`<group>/<project>/<branch>\`; the merge request's details don't carry
+that path, so for a merge request from a fork the popover shows the folder form again,
+and **Worktrees…** lists the worktree it made. On GitHub and GitLab, when the fork's
+owner can no longer be read, the plain branch name is used instead and the popover can't
+recognize that worktree when you come back (**Worktrees…** still lists it); on
+Bitbucket, a pull request whose source repository is gone can't be checked out at all.
+When the branch doesn't have to be renamed first, **Check out into a new folder…**
+creates a separate worktree for a pull request from this repository or from a fork whose
+owner is known, as long as the pull request's branch isn't checked out yet (when it is,
 the message names the worktree that already has it). A fork whose owner can no longer be
-read can't be checked out while a local branch has its plain name, and nothing is changed
-when that's refused. A worktree that already contains the pull request's tip reports
-"Worktree already up to date." and is left as it is. If the two histories have diverged,
-updating asks first (**Reset this worktree to the PR?**, or **…the MR?** on GitLab),
-listing the commits that resetting would discard (the newest 20, with a note when there
-are more), and noting when its uncommitted changes would go too. When GitDesktop can
-locate the worktree's folder, the success message offers **Open worktree**, which
-switches to it right away. The new worktree shows up in **Worktrees…** like any other.
+read can't be checked out while a local branch has its plain name, and nothing is
+changed when that's refused. A worktree that already contains the pull request's tip
+reports "Worktree already up to date." and is left as it is. If the two histories have
+diverged, updating asks first (**Reset this worktree to the PR?**, or **…the MR?** on
+GitLab), listing the commits that resetting would discard (the newest 20, with a note
+when there are more), and noting when its uncommitted changes would go too. When
+GitDesktop can locate the worktree's folder, the success message offers **Open
+worktree**, which switches to it right away. The new worktree shows up in **Worktrees…**
+like any other.
 
 Every pull request gets a **Projects** picker alongside its **labels**, **assignees**, and
 **reviewers**, closed and merged ones included (a board keeps its finished items in a Done
@@ -2906,18 +2969,21 @@ change straight to your **working tree**, first verifying that you haven't switc
 branches and that the target lines still match what the reviewer saw (it refuses if the
 file has drifted), and preserving the file's line endings and BOM. It **stages** the file
 only when it had no other local changes; otherwise it applies unstaged and tells you why.
-Apply is disabled with an explanation when the thread is **outdated**, when a branch other
-than the PR's head is checked out, when you're on a branch of your own on \`origin\` that
-only shares the PR's branch name, or when GitDesktop couldn't check whose branch it is. A
-fork's pull request checked out as \`owner/branch\` counts as the head on GitHub and
-Bitbucket; a fork's merge request checked out from GitLab counts as another branch. In the
-**Files** tab, the same threads are anchored **under their exact line** in the diff (both
-unified and split), so you read each comment next to the code it's about; outdated or
-unanchored threads stay in the Conversation tab instead. From either place you can
-**reply** in-thread, **resolve / unresolve** (where the provider allows it), **edit or
-delete your own** thread comments, **quote** a
-comment into the main composer, and **copy** the whole thread — path, line range, the
-diff excerpt, and every reply — as Markdown.
+Apply is disabled with an explanation when the thread is **outdated**, when the
+branch you're on isn't the one **Checkout** uses for the PR (even if it has the
+PR's branch name), or when GitDesktop couldn't check that. For a fork's pull
+request on GitHub and Bitbucket, the one it uses is usually \`owner/branch\`. When
+the fork's owner can't be read, which is every fork on GitLab, a branch with the
+plain name counts unless it tracks that name on \`origin\`. Under **Upstream** it
+counts there too, since \`origin\` can be the fork itself. On Bitbucket no branch counts
+once the source repository is gone. On GitLab, a branch **Checkout** named after the
+fork's project counts as another branch. In the **Files** tab, the same threads are
+anchored **under their exact line** in the diff (both unified and split), so you read
+each comment next to the code it's about; outdated or unanchored threads stay in the
+Conversation tab instead. From either place you can **reply** in-thread, **resolve /
+unresolve** (where the provider allows it), **edit or delete your own** thread comments,
+**quote** a comment into the main composer, and **copy** the whole thread — path, line
+range, the diff excerpt, and every reply — as Markdown.
 
 ## Compose your own review
 
@@ -3464,7 +3530,9 @@ support tool calling — the review fails with a clear message suggesting you tu
 off or pick another model. (Codex reviews read the repository whether or not agentic
 review is on: the reviewed commit, checked out for them when your checkout is at
 another commit. They can't attach the GitDesktop tools, so with agentic review on they
-get the file-exploration framing without the PR tools.)
+get the file-exploration framing without the PR tools.) On Windows, Codex can open files
+in a review only with a Windows sandbox chosen in its own settings (\`sandbox\` under
+\`[windows]\` in its \`config.toml\`). Without one, it works from the diff it was given.
 An agentic **Antigravity** review gets no GitDesktop tools either: it runs from
 an empty folder outside your repository and reads the repository's files by path, and
 can read any other file your user account can read the same way, without editing files,
@@ -4941,8 +5009,10 @@ along before you start an agent in one you don't trust.
 At Edit you choose the place:
 
 - **New worktree** is a copy of the repository in a folder of its own, on its own branch
-  (\`gd/session/…\`). It starts from the branch named beside it. Your files stay as they
-  are, and the agent's changes are committed there after each turn.
+  (\`gd/session/…\`). It starts from the branch, pull request or session named beside
+  it. Your files stay as they are, and the agent's changes are committed there after
+  each turn. When a branch picker is shown beside it, typing while the picker is closed
+  opens it and searches.
 - **Current checkout** edits the files you have open. There is no extra branch, and
   nothing is committed to yours: the changes are on the **Changes** tab, for you to look
   through and commit. To show what each turn changed, GitDesktop keeps hidden snapshots
@@ -5388,14 +5458,14 @@ The server also exposes GitDesktop's own **AI generation recipes** (always on, n
 \`generate_commit_message\`, \`generate_pr_description\`, and \`generate_branch_name\` each hand
 the agent the *same* fully assembled context and prompt the in-app feature builds — the
 staged or branch diff (with the same low-value-file budgeting), recent commit subjects as a
-style reference, your repo and global instructions, and \`.aiignore\` filtering. They refuse
-while your settings can't be read, or were lost and not checked yet, so files you keep from
-AI aren't handed over. The tools don't call a model; the agent completes the returned
-prompt with its own inference, so you
-can trigger GitDesktop's generation from any client. The same three recipes are also exposed
-as native **MCP prompts** (\`commit-message\`, \`pr-description\`, \`branch-name\`) — the
-slash-command-like primitive many clients surface — each handing your model the assembled
-prompt to complete.
+style reference, and your repo and global instructions, with your AI-ignore patterns
+(global and \`.gitdesktop/aiignore\`) applied. They refuse while your settings can't be
+read, or were lost and not checked yet, so files you keep from AI aren't handed over. The
+tools don't call a model; the agent completes the returned prompt with its own inference,
+so you can trigger GitDesktop's generation from any client. The same three recipes are
+also exposed as native **MCP prompts** (\`commit-message\`, \`pr-description\`,
+\`branch-name\`) — the slash-command-like primitive many clients surface — each handing
+your model the assembled prompt to complete.
 
 New to MCP? **Browse** opens the official Model Context Protocol registry right in that
 panel — search it and add a server in a click; it arrives **disabled** for you to review
@@ -5457,7 +5527,8 @@ Bring your own model:
   PR descriptions, and the rest): pick one under the AI provider or review model in
   Settings. Generation runs the CLI per request, so it's noticeably slower than an
   HTTP provider and draws on your plan's quota; the agent only completes the prepared
-  prompt and never explores the repo on the generation path.
+  prompt and never explores the repo on the generation path. Codex is the exception: it
+  has no prompt-only mode, so it may still read files in the repo (read-only sandbox).
   GitDesktop runs opencode 1.x and 2.x (2.x from 2.2.0,
   tested with opencode 2.2.0 to 2.3.2), and an opencode it can't run is named, with the
   version it reports, in **Settings → AI**, the PR review panel, and **Settings → About**
@@ -5520,16 +5591,18 @@ runs and a toast tells you when the description is ready; **View** reopens it on
 - **AI-ignore patterns** keep sensitive or noisy files (lockfiles, vendored folders) out
   of the AI's context while still committing them normally — global in Settings, or
   per-repo via \`.gitdesktop/aiignore\`. A model that reads your repository itself isn't
-  limited by them — like every Codex review, or one with **Agentic review** on (see
-  *Pull requests*). They're \`.gitignore\` patterns: \`secrets.env\` hides that file at
-  any depth, \`/secrets.env\` only the copy at the repo root, \`node_modules\` or
-  \`vendor/\` a folder wherever it sits, and \`docs/*.log\` just that folder's logs. A
-  \`!\` line puts back something a broader pattern hid — to spare a file inside an
-  excluded folder, exclude the folder's *contents* (\`vendor/*\`, not \`vendor/\`), since
-  git never re-includes below an excluded directory. Your global patterns are applied
-  last, so a repo's committed file can never re-expose what you excluded yourself.
+  limited by them: an agent session, a review with **Agentic review** on (see *Pull
+  requests*), or Codex, which can read files for a draft too. They're \`.gitignore\`
+  patterns: \`secrets.env\` hides that file at any depth, \`/secrets.env\` only the copy
+  at the repo root, \`node_modules\` or \`vendor/\` a folder wherever it sits, and
+  \`docs/*.log\` just that folder's logs. A \`!\` line puts back something a broader
+  pattern hid — to spare a file inside an excluded folder, exclude the folder's
+  *contents* (\`vendor/*\`, not \`vendor/\`), since git never re-includes below an
+  excluded directory. Your global patterns are applied last, so a repo's committed file
+  can never re-expose what you excluded yourself.
   While patterns are set, any part of a diff whose file can't be identified is kept
-  from AI too, so nothing reaches a model without being checked against them.
+  from AI too, so outside an agentic review GitDesktop puts no part of a diff into a
+  draft or review prompt without checking it against them.
   No need to hand-edit the file: {{secondaryclick}} a changed file → *Exclude from AI*
   (the file, its folder, or its file type — or a multi-selection) appends to
   \`.gitdesktop/aiignore\`, creating it if needed — an anchored line (\`/src/config.ts\`,
@@ -5541,7 +5614,8 @@ runs and a toast tells you when the description is ready; **View** reopens it on
   are always kept from AI, in their own always-hidden row. Rule-hidden files are
   labelled with the rule that decided them and whether it came from **Repo**
   (\`.gitdesktop/aiignore\`) or **Global** (Settings). Untracked files your
-  \`.gitignore\` already hides aren't listed, since they never reach an AI feature.
+  \`.gitignore\` already hides aren't listed, since the diffs GitDesktop sends never
+  include them.
   Above the list are your rules in evaluation order with how many files each one
   hides; click a rule to narrow the list to its own matches. A \`!\` line that
   decides nothing is flagged right there, and where an earlier rule excludes the
@@ -5965,9 +6039,10 @@ Sections:
   overridable per PR; pairs with *Review draft PRs when created* so a draft's automated
   first review waits until it's marked ready), **fetch link previews** (the title,
   description, and image behind a link in a rendered body; off leaves the card showing
-  the destination alone), and privacy options. If changes made offline are still waiting
-  to send, quitting from the tray or closing the window with the tray option off asks
-  before discarding them.
+  the destination alone), **open GitHub's "Open with GitHub Desktop" links** (off by
+  default; see *Getting started*), and privacy options. If changes made offline are still
+  waiting to send, quitting from the tray or closing the window with the tray option off
+  asks before discarding them.
 - **Appearance** — pick a theme: **System** (follows your OS's light/dark setting),
   **Light**, **Dark**, or **Slate** (a softer, blue-gray dark). Applies as you pick it,
   and *Cycle theme* in the command palette steps through them. **Interface zoom**

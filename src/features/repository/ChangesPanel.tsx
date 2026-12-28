@@ -1256,7 +1256,8 @@ export function ChangesPanel({
   // A popup's hold on the focused row ends once focus lands on a live control
   // outside the list and every popup. <body> releases nothing, nor does a Base
   // UI focus guard (a tabbable span, `data-base-ui-focus-guard` in
-  // @base-ui/react 1.9.0's utils/FocusGuard.js, that focus passes through).
+  // @base-ui/react 1.10.0's utils/popups/focus/FocusGuard.mjs, that focus
+  // passes through).
   const holdingFocusedRow = focusedRowKey !== null;
   useEffect(() => {
     if (!holdingFocusedRow) return;

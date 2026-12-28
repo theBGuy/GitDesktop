@@ -1,11 +1,12 @@
 // Import-free on purpose, so both request hooks and the two readers can share it.
 //
 // Which of two requests from outside the app (a notification click, a terminal
-// command) the user made last. They reach the webview through different takes, in
-// either order, so only their moments tell; milliseconds since the Unix epoch.
+// command or a link) the user made last. They reach the webview through different takes,
+// in either order, so only their moments tell; milliseconds since the Unix epoch.
 
 let newest = 0;
 let clickTakes: Promise<void> = Promise.resolve();
+let launchTakes: Promise<void> = Promise.resolve();
 let aside: { by: number; release: (click: SpentClick) => void } | null = null;
 let spent: SpentClick | null = null;
 
@@ -46,8 +47,8 @@ export function overtakenBy(at: number): number | null {
 /** Whether a request from outside made after `at` was noted. */
 export const isOvertaken = (at: number): boolean => overtakenBy(at) !== null;
 
-/** Sets a terminal command aside until the click made at `by`, which beat it, has
- *  ended: `release` runs only if that click opened nothing, which it may have done
+/** Sets a terminal command or a link aside until the click made at `by`, which beat it,
+ *  has ended: `release` runs only if that click opened nothing, which it may have done
  *  already. Replaces the one set aside before. */
 export function setAside(
   by: number,
@@ -57,8 +58,8 @@ export function setAside(
   releaseAside();
 }
 
-/** Reports a click that opened nothing. Only the command it beat is released: a click
- *  refused much later must not bring back an old one. */
+/** Reports a click that opened nothing. Only the terminal command or link it beat is
+ *  released: a click refused much later must not bring back an old one. */
 export function noteSpentClick(click: SpentClick): void {
   spent = click;
   releaseAside();
@@ -89,4 +90,26 @@ export async function clickTakesAnswered(): Promise<void> {
     answered = clickTakes;
     await answered;
   } while (answered !== clickTakes);
+}
+
+/** Notes the launch hook's take chain, for {@link launchTakesAnswered}. */
+export function trackLaunchTakes(takes: Promise<void>): void {
+  launchTakes = takes;
+}
+
+/** Resolves once no launch take is in flight, those tracked during the wait included. */
+export async function launchTakesAnswered(): Promise<void> {
+  let answered: Promise<void>;
+  do {
+    answered = launchTakes;
+    await answered;
+  } while (answered !== launchTakes);
+}
+
+/** Resolves once nothing from outside is still being taken. Launch takes last: each ends
+ *  by waiting for the click takes, but not the other way round. A launch take starts its
+ *  landings without waiting for them, so a landing may wait here for that very take. */
+export async function outsideTakesAnswered(): Promise<void> {
+  await clickTakesAnswered();
+  await launchTakesAnswered();
 }

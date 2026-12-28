@@ -234,9 +234,9 @@ fn register_activator(id: Uuid, on_click: OnClick) -> windows_core::Result<()> {
 }
 
 /// Whether `args`, without the program's name, are those Windows starts the closed app with
-/// for a click.
+/// for a click. Only the first counts: a link's sender can add words behind it.
 fn started_by_a_click(args: impl IntoIterator<Item = OsString>) -> bool {
-    args.into_iter().any(|arg| arg == START_ARG)
+    args.into_iter().next().is_some_and(|arg| arg == START_ARG)
 }
 
 pub(super) fn start(app: &AppHandle) {
@@ -552,7 +552,8 @@ mod tests {
     fn only_the_argument_windows_adds_means_a_click_started_the_app() {
         let started = |words: &[&str]| started_by_a_click(words.iter().map(OsString::from));
         assert!(started(&["--from-notification", "-Embedding"]));
-        for words in [&[][..], &["-Embedding"], &["open", "x"]] {
+        let in_a_link = [crate::launch_args::LINK_MARKER, "x", "--from-notification"];
+        for words in [&[][..], &["-Embedding"], &["open", "x"], &in_a_link] {
             assert!(!started(words), "{words:?}");
         }
     }

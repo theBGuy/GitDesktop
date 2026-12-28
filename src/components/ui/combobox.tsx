@@ -49,12 +49,37 @@ function ComboboxClear({ className, ...props }: ComboboxPrimitive.Clear.Props) {
   );
 }
 
+type ComboboxInputKeyDown = NonNullable<
+  ComboboxPrimitive.Input.Props["onKeyDown"]
+>;
+
+/** Space always types: in an empty box Base UI spends it on picking the
+ *  highlighted row, or on nothing. The caller's own handler runs first. */
+function typeSpace(onKeyDown?: ComboboxInputKeyDown): ComboboxInputKeyDown {
+  return (event) => {
+    onKeyDown?.(event);
+    if (event.key === " ") event.preventBaseUIHandler();
+  };
+}
+
+type ArrowButtonKeyDown = NonNullable<
+  React.ComponentProps<typeof InputGroupButton>["onKeyDown"]
+>;
+
+/** No character on the arrow button reaches Base UI, whose typeahead would pick a
+ *  row with the list closed, by labels recorded when the button took focus. Space
+ *  too: a label can start with one, and the browser still clicks the button. */
+const ignoreCharacter: ArrowButtonKeyDown = (event) => {
+  if (event.key.length === 1) event.preventBaseUIHandler();
+};
+
 function ComboboxInput({
   className,
   children,
   disabled = false,
   showTrigger = true,
   showClear = false,
+  onKeyDown,
   ...props
 }: ComboboxPrimitive.Input.Props & {
   showTrigger?: boolean;
@@ -65,6 +90,7 @@ function ComboboxInput({
       <ComboboxPrimitive.Input
         render={<InputGroupInput disabled={disabled} />}
         {...props}
+        onKeyDown={typeSpace(onKeyDown)}
       />
       <InputGroupAddon align="inline-end">
         {showTrigger && (
@@ -72,6 +98,11 @@ function ComboboxInput({
             size="icon-xs"
             variant="ghost"
             render={<ComboboxTrigger />}
+            aria-label="Show options"
+            // Button gives what it renders a `tabIndex` of 0, which would
+            // replace the -1 Base UI sets on a trigger beside its input.
+            tabIndex={-1}
+            onKeyDown={ignoreCharacter}
             data-slot="input-group-button"
             className="group-has-data-[slot=combobox-clear]/input-group:hidden data-pressed:bg-transparent"
             disabled={disabled}
@@ -266,6 +297,7 @@ function ComboboxChip({
 
 function ComboboxChipsInput({
   className,
+  onKeyDown,
   ...props
 }: ComboboxPrimitive.Input.Props) {
   return (
@@ -273,6 +305,7 @@ function ComboboxChipsInput({
       data-slot="combobox-chip-input"
       className={cn("min-w-16 flex-1 outline-none", className)}
       {...props}
+      onKeyDown={typeSpace(onKeyDown)}
     />
   );
 }
