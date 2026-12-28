@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, AppResult};
 use crate::git::repo::{validate_repo, GITIGNORE_TEMPLATES};
 use crate::git::repositories_inside::{repositories_below, Found, LISTING};
-use crate::git::runner::{run_git, run_git_raw, run_git_raw_env, DEFAULT_TIMEOUT};
+use crate::git::runner::{run_git, run_git_raw, run_git_raw_env, GitOutput, DEFAULT_TIMEOUT};
 use crate::git::submodule::{head_kind, Head};
 use crate::git::types::{CommitAuthor, RepoInfo};
 use crate::git::worktree::{same_wt_path, strip_verbatim};
@@ -441,6 +441,15 @@ pub(super) fn linked_rules(folder: &Path, way: &[u8]) -> AppError {
     ))
 }
 
+/// The rest of the folder stays unknown, and a repository could be in it.
+pub(super) fn broken_off(folder: &Path, error: &io::Error) -> AppError {
+    AppError::Command(format!(
+        "GitDesktop couldn't read all of {}, so it can't tell whether a repository is in it. Try \
+         again.\n{error}",
+        shown(folder)
+    ))
+}
+
 /// Large folders of dependencies on a slow disk can take that long: the user needs a way on.
 fn out_of_time(folder: &Path, budget: Duration) -> AppError {
     AppError::Command(format!(
@@ -534,8 +543,9 @@ pub(super) fn is_bare_repository(at: &Path) -> io::Result<bool> {
 }
 
 /// Whether `path` is a file that sets `core.repositoryformatversion`, which git writes into the
-/// config of every repository it makes. A link counts unread: it can lead away from this computer,
-/// and taking a damaged repository for none would put a new one over it.
+/// config of every repository it makes. What can't be told counts, since a new repository must not
+/// go over a damaged one: a link, which can lead away from this computer and isn't read, and a file
+/// of [`CONFIG_SIZE`] or more.
 fn is_repository_config(path: &Path) -> io::Result<bool> {
     match found_at(path)? {
         Some(found) if found.is_symlink() => return Ok(true),
@@ -545,23 +555,29 @@ fn is_repository_config(path: &Path) -> io::Result<bool> {
     let mut text = Vec::new();
     let opened = std::fs::File::open(path);
     match opened.and_then(|file| file.take(CONFIG_SIZE).read_to_end(&mut text)) {
-        Ok(_) => Ok(sets_format_version(&text)),
+        Ok(read) => Ok(read as u64 >= CONFIG_SIZE || sets_format_version(&text)),
         Err(e) if is_absent(&e) => Ok(false),
         Err(e) => Err(e),
     }
 }
 
-/// Whether the text of a config sets `repositoryformatversion` in its section `core`. Git takes
-/// sections and a key on one line, both in any letter case, and passes over a byte order mark.
+/// Whether the text of a config sets `repositoryformatversion` in its section `core`: yes whenever
+/// git reads it there, while a yes too many is harmless. Git takes sections and a key on one line,
+/// both in any letter case, and passes over a byte order mark. Where a value can go on over the next
+/// line, which could look like a section, the key counts anywhere.
 fn sets_format_version(text: &[u8]) -> bool {
     const KEY: &[u8] = b"repositoryformatversion";
     let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
+    let mut lines = text.split(|b| *b == b'\n');
+    if lines.any(|line| line.trim_ascii_end().ends_with(b"\\")) {
+        let mut places = text.windows(KEY.len());
+        return places.any(|place| place.eq_ignore_ascii_case(KEY));
+    }
     let mut is_core = false;
     text.split(|b| *b == b'\n').any(|line| {
         let mut line = line.trim_ascii_start();
         while let Some(header) = line.strip_prefix(b"[") {
-            let end = header.iter().position(|b| *b == b']');
-            let (section, rest) = header.split_at(end.unwrap_or(header.len()));
+            let (section, rest) = header.split_at(header_end(header));
             is_core = section.eq_ignore_ascii_case(b"core");
             line = rest.get(1..).unwrap_or_default().trim_ascii_start();
         }
@@ -571,6 +587,22 @@ fn sets_format_version(text: &[u8]) -> bool {
         let ends = |next: &u8| *next == b'=' || next.is_ascii_whitespace();
         is_core && key.eq_ignore_ascii_case(KEY) && rest.first().is_none_or(ends)
     })
+}
+
+/// Where the `]` that ends a section's header is. The quoted part of its name can hold others.
+fn header_end(header: &[u8]) -> usize {
+    let (mut is_quoted, mut is_escaped) = (false, false);
+    let end = header.iter().position(|b| {
+        let is_plain = !std::mem::take(&mut is_escaped);
+        match b {
+            b']' => return !is_quoted,
+            b'"' if is_plain => is_quoted = !is_quoted,
+            b'\\' => is_escaped = is_plain,
+            _ => {}
+        }
+        false
+    });
+    end.unwrap_or(header.len())
 }
 
 /// Whether a folder is at `path`, or a link: git takes a repository with linked parts.
@@ -606,15 +638,22 @@ async fn init_folder(
         })?),
     };
     let (check, folder) = look_at(&options.path, home.clone()).await?;
-    let name = match &check {
-        FolderCheck::Ready { folder, name, .. } if *folder == options.folder => name.clone(),
+    let (name, has_readme, has_gitignore) = match &check {
+        FolderCheck::Ready {
+            folder,
+            name,
+            has_readme,
+            has_gitignore,
+            ..
+        } if *folder == options.folder => (name.clone(), *has_readme, *has_gitignore),
         _ => return Ok(InitFolderOutcome::Refused { check }),
     };
+    // One that the folder got since the user chose is kept instead, under any of its names.
     let mut files = Vec::new();
-    if options.readme {
+    if options.readme && !has_readme {
         files.push(("README.md", format!("# {name}\n")));
     }
-    if let Some(template) = gitignore {
+    if let Some(template) = gitignore.filter(|_| !has_gitignore) {
         files.push((".gitignore", template.to_string()));
     }
     make_repository(folder, home, options.path, &branch, files).await
@@ -622,6 +661,9 @@ async fn init_folder(
 
 /// Makes the repository in `folder`, the one the check looked at. The answer is `given`, the path
 /// the user knows it by, unless that leads elsewhere by now: the page opens what it is told.
+///
+/// When another program made one there first, or `folder` itself leads elsewhere by now, no file is
+/// written and a fresh check is the answer.
 async fn make_repository(
     folder: PathBuf,
     home: Option<PathBuf>,
@@ -630,15 +672,23 @@ async fn make_repository(
     files: Vec<(&'static str, String)>,
 ) -> AppResult<InitFolderOutcome> {
     // The check's scan comes after its look for a `.git` and can take a minute, time enough for
-    // another program to make one. `git init` would run over it.
-    let dot_git = folder.join(".git");
-    if blocking(move || Ok(is_there(&dot_git)?)).await? {
-        let check = check_folder(&shown(&folder), home).await?;
-        if !matches!(check, FolderCheck::Ready { .. }) {
+    // another program to make one, or to put a link in the folder's place.
+    let agreed = folder.clone();
+    let is_as_checked = blocking(move || {
+        let is_itself = resolved(&agreed).is_ok_and(|now| now == agreed);
+        Ok(is_itself && !is_there(&agreed.join(".git"))?)
+    });
+    let path = shown(&folder);
+    if !is_as_checked.await? {
+        let check = check_folder(&path, home.clone()).await?;
+        if !matches!(&check, FolderCheck::Ready { folder, .. } if *folder == path) {
             return Ok(InitFolderOutcome::Refused { check });
         }
     }
-    init_repository(&shown(&folder), branch).await?;
+    if init_repository(&path, branch).await? == Initialized::Existing {
+        let check = check_folder(&path, home).await?;
+        return Ok(InitFolderOutcome::Refused { check });
+    }
     blocking(move || {
         let unwritten = write_chosen(&folder, &files);
         let same = resolved(Path::new(&given)).is_ok_and(|now| now == folder);
@@ -702,14 +752,35 @@ pub(super) async fn first_branch(name: &str) -> AppResult<String> {
     Ok(name.to_string())
 }
 
-/// `git init` in `folder`, which held no `.git` at the last look. One that fails can leave a
-/// `.git` behind, which the next try would take for a damaged repository, so the error names it.
-/// Another program can have made it since that look, so nothing is deleted and the error says so.
-/// The place isn't taken with a folder of our own first: git hides a `.git` on Windows only when it
-/// makes it itself.
-pub(super) async fn init_repository(folder: &str, branch: &str) -> AppResult<()> {
-    let Err(error) = run_git(Some(folder), &["init", "-b", branch], DEFAULT_TIMEOUT).await else {
-        return Ok(());
+/// What a `git init` that succeeded found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Initialized {
+    New,
+    /// Another program's repository. Git keeps its HEAD, commits and branches, but adds the parts it
+    /// lacks, the user's template hooks too, and can set config values anew. Nothing of ours belongs
+    /// in it.
+    Existing,
+}
+
+/// `git init` in `folder`, which held no `.git` at the last look. The place isn't taken with a folder
+/// of our own first, since git hides a `.git` on Windows only when it makes it itself. So another
+/// program's repository made since is told by git's answer, and only once it has a `HEAD`. With a
+/// `HEAD` in the user's template git gives that answer every time, and none is told.
+///
+/// A run that fails can leave a `.git` behind, which the next try would take for a damaged
+/// repository, so the error names it. It can be the other program's: nothing is deleted, and the
+/// error says so.
+pub(super) async fn init_repository(folder: &str, branch: &str) -> AppResult<Initialized> {
+    let made = run_git(Some(folder), &["init", "-b", branch], DEFAULT_TIMEOUT).await;
+    let error = match made {
+        Ok(said) if is_reinitialized(&said) => {
+            return Ok(match says_so_of_a_new_one(folder, branch).await {
+                true => Initialized::New,
+                false => Initialized::Existing,
+            });
+        }
+        Ok(_) => return Ok(Initialized::New),
+        Err(error) => error,
     };
     let dot_git = Path::new(folder).join(".git");
     // Git's reason is the one to tell when the look fails as well.
@@ -721,6 +792,25 @@ pub(super) async fn init_repository(folder: &str, branch: &str) -> AppResult<()>
         "Git couldn't finish making the repository, and {folder} holds a .git folder now. If no \
          other program made it, delete that .git folder before you try again.\n{error}"
     )))
+}
+
+fn is_reinitialized(said: &GitOutput) -> bool {
+    // "existing shared" for one with `core.sharedRepository`.
+    said.stdout.starts_with(b"Reinitialized existing ")
+}
+
+/// Whether git calls a repository in an empty folder of ours an existing one too: it copies the
+/// user's template before it looks for a `HEAD` (measured, git 2.51.1). It runs in `folder`, where
+/// it writes nothing, since a relative template path starts there. A run that fails tells nothing,
+/// so it is a no, on which nothing is written.
+async fn says_so_of_a_new_one(folder: &str, branch: &str) -> bool {
+    let Ok(empty) = tempfile::tempdir() else {
+        return false;
+    };
+    let git_dir = format!("--git-dir={}", shown(&empty.path().join(".git")));
+    let args = [&git_dir, "init", "-b", branch];
+    let made = run_git(Some(folder), &args, DEFAULT_TIMEOUT).await;
+    made.is_ok_and(|said| is_reinitialized(&said))
 }
 
 /// The git dir to ask about a commit in `repo_path`, which need not exist. Git honours an
@@ -931,6 +1021,15 @@ mod tests {
         #[cfg(unix)]
         std::fs::remove_file(at).unwrap();
         link(at, to);
+    }
+
+    /// The names of what lies in `folder`, in order.
+    fn names_in(folder: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(folder).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<String> = names.collect();
+        names.sort();
+        names
     }
 
     /// Runs `work` and answers the argument lists of the git runs it made, too. `before` is told
@@ -1355,6 +1454,9 @@ mod tests {
         let long = "# about this repository\n".repeat(220);
         assert!(long.len() > 5000);
         let plain = "[core]\n\trepositoryformatversion = 0\n";
+        let goes_on =
+            "[core]\nbare = true\ndescription = x\\\n[application]\nrepositoryformatversion = 0\n";
+        let limit = usize::try_from(CONFIG_SIZE).unwrap();
         for (text, expected) in [
             (plain.to_string(), true),
             (format!("{long}{plain}"), true),
@@ -1389,6 +1491,35 @@ mod tests {
                 "[core]\n[application] x = 1\n\trepositoryformatversion = 0\n".into(),
                 false,
             ),
+            // Git reads on in the value there, so the section is still `core`.
+            (goes_on.into(), true),
+            (goes_on.replace('\n', "\r\n"), true),
+            (goes_on.replace("repositoryf", "RepositoryF"), true),
+            (goes_on.replace("repositoryformatversion", "name"), false),
+            // No value goes on after two, but the text of the key is there.
+            (
+                "[core]\n\tworktree = C:\\\\x\\\\\n[a]\n\trepositoryformatversion = 0\n".into(),
+                true,
+            ),
+            (
+                "[core]\n\tworktree = C:\\\\x\\\\\n[a]\n\tb = 0\n".into(),
+                false,
+            ),
+            (
+                "[a \"]\"] [core] repositoryformatversion = 0\n".into(),
+                true,
+            ),
+            (
+                "[a \"\\\\\"] [core]\nrepositoryformatversion = 0\n".into(),
+                true,
+            ),
+            (
+                "[a \"\\\"][core]\"]\nrepositoryformatversion = 0\n".into(),
+                false,
+            ),
+            ("#".repeat(limit - 1), false),
+            ("#".repeat(limit), true),
+            ("#".repeat(limit + 1), true),
         ] {
             write(config.clone(), &text);
             let end = &text[text.len().saturating_sub(60)..];
@@ -2263,6 +2394,28 @@ mod tests {
         assert_eq!(head.trim(), "refs/heads/main");
     }
 
+    /// They came after the dialog offered both.
+    #[tokio::test]
+    async fn a_chosen_file_is_left_out_where_the_folder_has_one_by_now() {
+        let p = place();
+        write(p.folder.join("README.rst"), "mine\n");
+        // Another file than `.gitignore` where names keep their case.
+        write(p.folder.join(".GITIGNORE"), "x\n");
+        let made = p
+            .init(InitFolderOptions {
+                readme: true,
+                gitignore: Some("Go".into()),
+                ..p.options()
+            })
+            .await;
+        let created = InitFolderOutcome::Created {
+            root: s(&p.folder),
+            unwritten: None,
+        };
+        assert_eq!(made.unwrap(), created);
+        assert_eq!(names_in(&p.folder), [".GITIGNORE", ".git", "README.rst"]);
+    }
+
     #[tokio::test]
     async fn a_link_gets_the_repository_in_the_folder_it_leads_to() {
         let p = place();
@@ -2347,6 +2500,101 @@ mod tests {
             matches!(made, InitFolderOutcome::Created { .. }),
             "{made:?}"
         );
+    }
+
+    /// Git runs an init over it and says so. Our files would be changes in it.
+    #[tokio::test]
+    async fn a_repository_made_as_the_init_starts_is_left_alone() {
+        let p = place();
+        let theirs = p.root.join("theirs");
+        repo(&theirs).await;
+        let (from, to) = (theirs.join(".git"), p.folder.join(".git"));
+        let options = InitFolderOptions {
+            readme: true,
+            gitignore: Some("Go".into()),
+            ..p.options()
+        };
+        let before = move |args: &[&str]| {
+            if args.starts_with(&["init", "-b"]) {
+                std::fs::rename(&from, &to).unwrap();
+            }
+        };
+        let (made, _) = logged(before, p.init(options)).await;
+        let root = s(&p.folder);
+        let check = FolderCheck::Repository { root };
+        assert_eq!(made.unwrap(), InitFolderOutcome::Refused { check });
+        assert_eq!(names_in(&p.folder), [".git"]);
+        let head = std::fs::read_to_string(p.folder.join(".git/HEAD")).unwrap();
+        assert_eq!(head, "ref: refs/heads/main\n");
+    }
+
+    /// Git copies the `HEAD` first and then takes the repository for one that was there.
+    #[tokio::test]
+    async fn a_head_in_the_users_template_makes_no_existing_repository() {
+        for is_relative in [false, true] {
+            let p = place();
+            write(p.root.join("template/HEAD"), "ref: refs/heads/main\n");
+            let template = match is_relative {
+                true => "../template".into(),
+                false => slashed(&p.root.join("template")),
+            };
+            let config = format!("[init]\n\ttemplateDir = {template}\n");
+            let init = p.init(InitFolderOptions {
+                readme: true,
+                gitignore: Some("Go".into()),
+                ..p.options()
+            });
+            let created = InitFolderOutcome::Created {
+                root: s(&p.folder),
+                unwritten: None,
+            };
+            let made = with_global(&p, &config, init).await.unwrap();
+            assert_eq!(made, created, "{template}");
+            assert_eq!(names_in(&p.folder), [".git", ".gitignore", "README.md"]);
+        }
+    }
+
+    /// The template goes bad after the first run, so the second one tells nothing.
+    #[tokio::test]
+    async fn an_existing_repository_stays_one_when_the_second_run_fails() {
+        let p = place();
+        let theirs = p.root.join("theirs");
+        repo(&theirs).await;
+        let template = p.root.join("template");
+        std::fs::create_dir(&template).unwrap();
+        let config = format!("[init]\n\ttemplateDir = {}\n", slashed(&template));
+        let (from, to) = (theirs.join(".git"), p.folder.join(".git"));
+        let before = move |args: &[&str]| match args.starts_with(&["init", "-b"]) {
+            true => std::fs::rename(&from, &to).unwrap(),
+            false => write(template.join("config"), "rubbish [[[\n"),
+        };
+        let folder = s(&p.folder);
+        let init = with_global(&p, &config, init_repository(&folder, "trunk"));
+        let (made, _) = logged(before, init).await;
+        assert!(p.root.join("template/config").is_file());
+        assert_eq!(made.unwrap(), Initialized::Existing);
+    }
+
+    #[tokio::test]
+    async fn a_folder_replaced_by_a_link_after_the_check_is_asked_about_again() {
+        let p = place();
+        let other = p.root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        let (check, folder) = look_at(&s(&p.folder), None).await.unwrap();
+        assert!(is_ready(&check), "{check:?}");
+        std::fs::remove_dir(&p.folder).unwrap();
+        link(&p.folder, &other);
+        let files = vec![("README.md", "x".to_string())];
+        let made = make_repository(folder, None, s(&p.folder), "main", files).await;
+        let check = FolderCheck::Ready {
+            folder: s(&other),
+            name: "other".into(),
+            has_files: false,
+            has_readme: false,
+            has_gitignore: false,
+        };
+        assert_eq!(made.unwrap(), InitFolderOutcome::Refused { check });
+        assert_eq!(names_in(&other), [""; 0]);
     }
 
     #[tokio::test]
@@ -2466,9 +2714,37 @@ mod tests {
         // One that leaves nothing stays git's own error.
         let gone = init_repository(&s(&p.root.join("gone")), "main").await;
         assert!(
-            !matches!(gone, Err(AppError::Command(_)) | Ok(())),
+            !matches!(gone, Err(AppError::Command(_)) | Ok(_)),
             "{gone:?}"
         );
+    }
+
+    /// Whose it is can't be told then, so the way on depends on that.
+    #[tokio::test]
+    async fn an_init_that_fails_over_another_programs_repository_does_not_claim_it() {
+        let p = place();
+        write(p.root.join("template/config"), "rubbish [[[\n");
+        let template = s(&p.root.join("template")).replace('\\', "/");
+        let config = format!("[init]\n\ttemplateDir = {template}\n");
+        let head = p.folder.join(".git/HEAD");
+        let theirs = head.clone();
+        let before = move |args: &[&str]| {
+            if args.starts_with(&["init", "-b"]) {
+                write(theirs.clone(), "ref: refs/heads/theirs\n");
+            }
+        };
+        let init = p.init(InitFolderOptions {
+            readme: true,
+            ..p.options()
+        });
+        let (made, _) = logged(before, with_global(&p, &config, init)).await;
+        let message = made.unwrap_err().to_string();
+        let condition = "If no other program made it, delete that .git folder";
+        assert!(message.contains(condition), "{message}");
+        assert!(message.contains("fatal: bad config line 1"), "{message}");
+        let kept = std::fs::read_to_string(head).unwrap();
+        assert_eq!(kept, "ref: refs/heads/theirs\n");
+        assert_eq!(names_in(&p.folder), [".git"]);
     }
 
     /// Windows refuses to look at a name with `<` in it, and says so in other words than for a

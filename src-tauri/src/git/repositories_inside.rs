@@ -29,6 +29,7 @@
 //! stands for a network folder, where the user is signed in already.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::FileType;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,7 +37,8 @@ use std::time::Instant;
 
 use crate::error::{AppError, AppResult};
 use crate::git::init_folder::{
-    blocking, in_a_circle, is_bare_repository, is_there, linked_rules, nearness,
+    blocking, broken_off, in_a_circle, is_absent, is_bare_repository, is_there, linked_rules,
+    nearness,
 };
 use crate::git::runner::run_git_raw_input_bytes;
 use crate::git::submodule::{head_kind, Head};
@@ -152,7 +154,7 @@ fn read_level(root: &Path, own: &Path, level: &[Noted], until: Instant) -> AppRe
 }
 
 /// Adds `one` to the repositories or the junctions of `read`, or what lies in it to `inside`. What
-/// can't be listed is passed over: git says itself that it can't open such a folder.
+/// can't be opened is passed over: git says itself that it can't open such a folder.
 fn go_into(
     root: &Path,
     own: &Path,
@@ -179,8 +181,7 @@ fn go_into(
         path.file_name() == own.file_name()
             && std::fs::canonicalize(path).is_ok_and(|real| real == own)
     };
-    let is_root = path == root;
-    if !is_root {
+    if path != root {
         match is_repository(path) {
             Ok(false) => {}
             Ok(true) if is_own() => return Ok(()),
@@ -192,19 +193,35 @@ fn go_into(
             }
         }
     }
-    for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+    let entries = std::fs::read_dir(path).into_iter().flatten();
+    let entries = entries.map(|entry| entry.map(|entry| (entry.path(), entry.file_type())));
+    note(path, path == root, entries, until, &mut read.inside)
+}
+
+/// Adds the folders and junctions of `entries`, the listing of `folder`, to `inside`. One that breaks
+/// off is an error: what is missing of it could hold a repository.
+fn note(
+    folder: &Path,
+    is_root: bool,
+    entries: impl Iterator<Item = io::Result<(PathBuf, io::Result<FileType>)>>,
+    until: Instant,
+    inside: &mut Vec<Noted>,
+) -> AppResult<()> {
+    for entry in entries {
         in_time(until)?;
-        // One that `root` itself got meanwhile is looked for before the `git init`.
-        if is_root && entry.file_name() == ".git" {
+        let (path, kind) = entry.map_err(|e| broken_off(folder, &e))?;
+        // One that the root itself got meanwhile is looked for before the `git init`.
+        if is_root && path.ends_with(".git") {
             continue;
         }
-        let Ok(kind) = entry.file_type() else {
-            continue;
+        let kind = match kind {
+            Ok(kind) => kind,
+            Err(e) if is_absent(&e) => continue,
+            Err(e) => return Err(broken_off(folder, &e)),
         };
-        let path = entry.path();
         let is_junction = junctions::is_asked_about_first(&path, kind);
         if is_junction || kind.is_dir() {
-            read.inside.push(Noted { path, is_junction });
+            inside.push(Noted { path, is_junction });
         }
     }
     Ok(())
@@ -713,6 +730,35 @@ mod tests {
             false
         });
         assert!(stops_halfway);
+    }
+
+    #[test]
+    fn a_listing_that_breaks_off_is_an_error() {
+        let (_dir, root) = outside_any_repo();
+        std::fs::create_dir(root.join("a")).unwrap();
+        let kind = std::fs::metadata(&root).unwrap().file_type();
+        let looked = |entries: Vec<io::Result<(&str, io::Result<FileType>)>>| {
+            let entries = entries.into_iter();
+            let entries = entries.map(|one| one.map(|(name, kind)| (root.join(name), kind)));
+            let mut inside = Vec::new();
+            let looked = note(&root, true, entries, in_good_time(), &mut inside);
+            looked.map(|()| inside.len()).map_err(|e| e.to_string())
+        };
+        let lost = || io::Error::other("the drive is gone");
+        let expected = AppError::Command(format!(
+            "GitDesktop couldn't read all of {}, so it can't tell whether a repository is in it. \
+             Try again.\nthe drive is gone",
+            root.display()
+        ));
+        let expected = Err(expected.to_string());
+        assert_eq!(looked(vec![Ok(("a", Ok(kind))), Err(lost())]), expected);
+        assert_eq!(looked(vec![Ok(("a", Err(lost())))]), expected);
+        // One that is gone by now holds nothing.
+        let gone = || io::Error::from(io::ErrorKind::NotFound);
+        assert_eq!(
+            looked(vec![Ok(("b", Err(gone()))), Ok(("a", Ok(kind)))]),
+            Ok(1)
+        );
     }
 
     /// Git reads no rules from it, and nothing leads away.

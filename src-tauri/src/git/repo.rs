@@ -6,6 +6,7 @@ use tauri::State;
 use crate::error::{AppError, AppResult};
 use crate::git::init_folder::{
     first_branch, gitignore_template, identity_git_dir, identity_refusal, init_repository,
+    Initialized,
 };
 use crate::git::runner::{
     run_git, run_git_raw, DEFAULT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
@@ -680,8 +681,9 @@ pub async fn check_new_repository(options: CreateRepoOptions) -> AppResult<()> {
 }
 
 /// An `Err` means nothing was made, but for the new, empty folder, which a retry takes as
-/// it is, and what a failed `git init` leaves, which its error names. Once the repository
-/// exists, a failure is its `setup_error`.
+/// it is, and what a failed `git init` leaves, which its error names. A repository that another
+/// program made there first is an `Err` too, and gets nothing of ours. Once our own exists, a
+/// failure is its `setup_error`.
 async fn create_repo_core(state: &AppState, options: CreateRepoOptions) -> AppResult<CreatedRepo> {
     let (root, branch) = prepare_repo(&options).await?;
     make_repo(state, &root, &branch, &options).await
@@ -737,7 +739,9 @@ async fn make_repo(
         .await
         .map_err(AppError::Io)?;
     let root_str = root.to_string_lossy().into_owned();
-    init_repository(&root_str, branch).await?;
+    if init_repository(&root_str, branch).await? == Initialized::Existing {
+        return Err(occupied(root));
+    }
     let setup = set_up_repo(state, root, options.name.trim(), options).await;
     Ok(CreatedRepo {
         root: root_str,
@@ -746,17 +750,21 @@ async fn make_repo(
 }
 
 fn refuse_occupied(root: &Path) -> AppResult<()> {
-    let occupied = root.exists()
+    let is_occupied = root.exists()
         && std::fs::read_dir(root)
             .map(|mut d| d.next().is_some())
             .unwrap_or(true);
-    if occupied {
-        return Err(AppError::InvalidArgument(format!(
-            "{} already exists and is not empty",
-            root.display()
-        )));
+    if is_occupied {
+        return Err(occupied(root));
     }
     Ok(())
+}
+
+fn occupied(root: &Path) -> AppError {
+    AppError::InvalidArgument(format!(
+        "{} already exists and is not empty",
+        root.display()
+    ))
 }
 
 /// Everything after `git init`: the author, the description, the chosen files and the first
@@ -1318,7 +1326,7 @@ pub(super) mod validate_repo_tests {
 mod create_repo_tests {
     use super::validate_repo_tests::outside_any_repo;
     use super::*;
-    use crate::git::runner::{TEST_GIT_HANG_GUARD, TEST_GLOBAL_CONFIG};
+    use crate::git::runner::{GIT_SPAWN_LOG, TEST_GIT_HANG_GUARD, TEST_GLOBAL_CONFIG};
 
     /// `useConfigOnly`: without it git makes up `user@host` on a machine whose name has a dot.
     const NOBODY: &str = "[user]\n\tuseConfigOnly = true\n";
@@ -1329,11 +1337,11 @@ mod create_repo_tests {
         parent: PathBuf,
         global: PathBuf,
         root: PathBuf,
-        config: &'static str,
+        config: String,
     }
 
     /// Where a repository named `new` is to be made, with `config` as the global Git config.
-    fn fx(config: &'static str) -> Fx {
+    fn fx(config: &str) -> Fx {
         let (dir, parent) = outside_any_repo();
         let global = parent.join("global.config");
         std::fs::write(&global, config).unwrap();
@@ -1342,7 +1350,7 @@ mod create_repo_tests {
             root: parent.join("new"),
             parent,
             global,
-            config,
+            config: config.into(),
         }
     }
 
@@ -1577,6 +1585,70 @@ mod create_repo_tests {
         let kept = std::fs::read_to_string(fx.root.join("README.md")).unwrap();
         assert_eq!(kept, "mine");
         assert!(!fx.root.join(".git").exists());
+    }
+
+    /// Git copies the `HEAD` first and then takes the repository for one that was there.
+    #[tokio::test]
+    async fn a_head_in_the_users_template_makes_no_existing_repository() {
+        for is_relative in [false, true] {
+            let mut fx = fx(SAM);
+            let template = fx.parent.join("template");
+            std::fs::create_dir(&template).unwrap();
+            std::fs::write(template.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            let template = match is_relative {
+                true => "../template".into(),
+                false => template.to_string_lossy().replace('\\', "/"),
+            };
+            let line = format!("[init]\n\ttemplateDir = {template}\n");
+            fx.config.push_str(&line);
+            std::fs::write(&fx.global, &fx.config).unwrap();
+            let options = CreateRepoOptions {
+                gitignore: Some("Go".into()),
+                ..fx.options()
+            };
+            let made = fx.create(options).await;
+            let made = made.unwrap_or_else(|e| panic!("{template}: {e}"));
+            assert!(made.setup_error.is_none(), "{:?}", made.setup_error);
+            let files = fx.git(&["ls-tree", "--name-only", "HEAD"]).await;
+            assert_eq!(files, ".gitignore\nREADME.md");
+            assert_eq!(
+                fx.git(&["log", "--format=%an %s"]).await,
+                "Sam Initial commit"
+            );
+        }
+    }
+
+    /// Git runs an init over it and says so, after our last look at the folder.
+    #[tokio::test]
+    async fn a_repository_made_as_the_init_starts_is_left_alone() {
+        let fx = fx(SAM);
+        let theirs = fx.parent.join("theirs");
+        let args = ["init", "-q", "-b", "main", "theirs"];
+        let init = run_git_raw(fx.parent.to_str(), &args, TEST_GIT_HANG_GUARD).await;
+        assert_eq!(init.unwrap().code, 0);
+        let config = std::fs::read_to_string(theirs.join(".git/config")).unwrap();
+        let (from, to) = (theirs.join(".git"), fx.root.join(".git"));
+        let hook = move |args: &[&str]| {
+            if args.starts_with(&["init", "-b"]) {
+                std::fs::rename(&from, &to).unwrap();
+            }
+        };
+        let create = fx.create(CreateRepoOptions {
+            description: "ours".into(),
+            gitignore: Some("Go".into()),
+            license: Some("MIT".into()),
+            identity: author("Ann", "ann@example.invalid"),
+            ..fx.options()
+        });
+        let made = GIT_SPAWN_LOG.scope(std::sync::Arc::new(hook), create).await;
+        assert!(is_occupied(&made), "{made:?}");
+        let names = std::fs::read_dir(&fx.root).unwrap();
+        let names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, [".git"]);
+        assert_eq!(fx.git(&["rev-list", "--all"]).await, "");
+        let read = |name| std::fs::read_to_string(fx.root.join(".git").join(name)).unwrap();
+        assert_eq!(read("HEAD"), "ref: refs/heads/main\n");
+        assert_eq!(read("config"), config);
     }
 
     /// The name given is fine, but the commit would take the config's committer.
