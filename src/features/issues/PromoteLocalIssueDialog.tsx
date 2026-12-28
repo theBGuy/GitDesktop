@@ -36,10 +36,11 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useSetRepoLens } from "@/lib/repo-lens/queries";
 import { landedIn } from "@/lib/stores/notifications";
 import { useUiStore } from "@/lib/stores/ui";
-import { toastComposedError, toastError } from "@/lib/toast";
+import { toastComposedError } from "@/lib/toast";
 import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
 
@@ -147,7 +148,8 @@ export function PromoteLocalIssueDialog({
 
   // The promote in flight: its destination and carried comment count, which its
   // dialog keeps showing while the shared toggles change or its back-link lands,
-  // and its repo and issue, since the host reuses this dialog across local issues.
+  // and its repo and issue, since the host reuses this dialog across the local issues
+  // of one repository; a switch remounts it.
   const [pendingPub, setPendingPub] = useState<{
     to: Destination;
     repo: string;
@@ -161,8 +163,8 @@ export function PromoteLocalIssueDialog({
       ? pendingPub
       : null;
   const ownPendingTo = ownPub?.to ?? null;
-  // Any other issue's dialog holds only its Publish. Repo-blind on purpose: one
-  // slot tracks one run, and the hold copy stays true wherever it shows.
+  // Any other issue's dialog holds only its Publish. One slot tracks one run, and a
+  // repository switch drops it with the dialog.
   const otherPublishing = pendingPub !== null && ownPub === null;
   // Both destinations hold offline rather than park: the local issue closes
   // before the create, so a parked create lost to an app quit would strand it
@@ -227,9 +229,7 @@ export function PromoteLocalIssueDialog({
     creatableTypes.length === 0;
 
   async function promoteForge() {
-    // The host offers Publish only on an open issue; this is what a failed
-    // create restores, and `closedAt` stays null until the local close landed.
-    const prior = { status: issue.status, closedAt: issue.closedAt };
+    // Null until the local close landed.
     let closedAt: string | null = null;
     // Once the remote issue exists, later steps (the back-link, comment
     // carry-over) failing must NOT re-arm the submit — retrying would open a
@@ -306,7 +306,7 @@ export function PromoteLocalIssueDialog({
       if (created === null) {
         // The create call rejected and no remote issue is known to exist: keep
         // the dialog open either way (a may-have-landed error says to check).
-        await failBeforeCreate(e, closedAt, prior, `${remoteLabel} issue`);
+        await failBeforeCreate(e, closedAt, `${remoteLabel} issue`);
         return;
       }
       // The remote issue already exists and the local issue is already closed.
@@ -332,7 +332,6 @@ export function PromoteLocalIssueDialog({
     // Same retry-safety invariant as the forge path, tracked independently per
     // destination: once the Jira issue exists, a failure in a later step must
     // disclose rather than re-run (a retry would create a duplicate).
-    const prior = { status: issue.status, closedAt: issue.closedAt };
     let closedAt: string | null = null;
     let created: { key: string; url: string } | null = null;
     let failedStep = "linking the local issue";
@@ -354,9 +353,8 @@ export function PromoteLocalIssueDialog({
       }
       // Same one read as the forge path: the toast names its repo either way, the
       // selection and close only land while that repo and this local issue are
-      // the ones on screen. The pinned `useJiraCreateIssue` means this
-      // continuation outlives the detach a switch causes, so it has to answer
-      // for where it ended up.
+      // the ones on screen. This continuation outlives the remount a switch
+      // causes, so it has to answer for where it ended up.
       const { live, away } = landedIn(repoPath);
       toast.success(`Created ${key}${away}`, {
         description: url,
@@ -368,7 +366,7 @@ export function PromoteLocalIssueDialog({
       }
     } catch (e) {
       if (created === null) {
-        await failBeforeCreate(e, closedAt, prior, "Jira issue");
+        await failBeforeCreate(e, closedAt, "Jira issue");
         return;
       }
       // Same subject-and-repo close as the forge path.
@@ -387,11 +385,19 @@ export function PromoteLocalIssueDialog({
   // The provider-agnostic local writes both destinations make, one per step.
   // Each is a functional update, so a concurrent MCP edit to the same record
   // survives it.
-  function closeLocal(closedAt: string) {
-    return update.mutateAsync({
+  /** Rejects over an issue that is no longer open, and leaves it as it is. Decided inside
+   *  the write: another checkout's page can still list the issue as open. */
+  async function closeLocal(closedAt: string) {
+    let isRefused = false;
+    await update.mutateAsync({
       id: issue.id,
-      mutate: (cur) => ({ ...cur, status: "closed", closedAt }),
+      mutate: (cur) => {
+        isRefused = cur.status !== "open";
+        return isRefused ? cur : { ...cur, status: "closed", closedAt };
+      },
     });
+    if (isRefused)
+      throw new Error("This issue is no longer open, so it wasn't published.");
   }
 
   function linkLocal(body: string) {
@@ -414,14 +420,14 @@ export function PromoteLocalIssueDialog({
   /** The failure path of a create call that rejected, with no remote item known
    *  to exist (the dialog stays open either way): undoes
    *  {@link closeLocal} BEFORE toasting, so the retry-capable dialog sits over a
-   *  record that reads open again. The undo touches only status/closedAt, and
-   *  only while the record still carries this flow's close: anything else
-   *  changed it since, and that change wins. A null `closedAt` means the close
-   *  itself failed and no create was attempted. */
+   *  record that reads open again. That is what the close found: the rendered
+   *  issue can be another checkout's older state. The undo touches only
+   *  status/closedAt, and only while the record still carries this flow's close:
+   *  anything else changed it since, and that change wins. A null `closedAt`
+   *  means the close itself failed and no create was attempted. */
   async function failBeforeCreate(
     e: unknown,
     closedAt: string | null,
-    prior: Pick<LocalIssue, "status" | "closedAt">,
     noun: string,
   ) {
     if (closedAt !== null) {
@@ -430,7 +436,7 @@ export function PromoteLocalIssueDialog({
           id: issue.id,
           mutate: (cur) =>
             cur.status === "closed" && cur.closedAt === closedAt
-              ? { ...cur, status: prior.status, closedAt: prior.closedAt }
+              ? { ...cur, status: "open", closedAt: undefined }
               : cur,
         });
       } catch (reopenError) {
@@ -446,7 +452,7 @@ export function PromoteLocalIssueDialog({
         return;
       }
     }
-    toastError(e);
+    toastErrorFrom(repoPath, e);
   }
 
   async function promote() {

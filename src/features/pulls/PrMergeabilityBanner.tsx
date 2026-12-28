@@ -940,7 +940,8 @@ export function LocalPrMergeStrip({
   behindBy: number;
   /** Predicted conflicting paths; may be empty on a conflict. */
   conflictFiles: string[];
-  /** The PR is approved: the not-offered conflict line drops its "Approve" step. */
+  /** The Approve control reads as pressed: the not-offered conflict line drops its
+   *  "Approve" step. */
   approved: boolean;
   offerUpdate: boolean;
   offerResolve: boolean;

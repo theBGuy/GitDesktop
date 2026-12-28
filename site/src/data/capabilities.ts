@@ -321,6 +321,11 @@ export const capabilities: Capability[] = [
   {
     group: "Pull requests & review",
     label:
+      "A local PR's approval is for one commit, so Merge waits when the branch moves on",
+  },
+  {
+    group: "Pull requests & review",
+    label:
       "See when a pull request won't merge cleanly — and resolve the conflicts in-app, in an isolated worktree",
   },
   {

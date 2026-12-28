@@ -172,6 +172,7 @@ function renderEditor(props: Props = {}) {
         repoPath={REPO}
         pr={makePr()}
         mode="update"
+        approvalAtStake={false}
         {...props}
       />
     </QueryClientProvider>,
@@ -285,7 +286,17 @@ describe("ResolveConflictsView, update mode", () => {
     expect(finishButton()).not.toHaveAttribute("aria-disabled");
     clean.unmount();
 
-    renderEditor({ pr: makePr({ approved: true }) });
+    // The stored mark alone can be an approval that no longer counts.
+    const stale = renderEditor({ pr: makePr({ approved: true }) });
+    await waitFor(() =>
+      expect(
+        screen.getAllByText((_t, el) => el?.textContent === done),
+      ).not.toHaveLength(0),
+    );
+    expect(document.body).not.toHaveTextContent("clears the PR's approval");
+    stale.unmount();
+
+    renderEditor({ approvalAtStake: true });
     const approvedLine =
       "All conflicts resolved. Finish update to apply the merge to feat; this clears the PR's approval.";
     await waitFor(() =>
@@ -390,7 +401,7 @@ describe("ResolveConflictsView, update mode", () => {
       written.push(next);
       return next;
     });
-    renderEditor({ pr: makePr({ approved: true }) });
+    renderEditor({ pr: makePr({ approved: true }), approvalAtStake: true });
     await waitFor(() =>
       expect(finishButton()).not.toHaveAttribute("aria-disabled"),
     );
@@ -485,7 +496,7 @@ describe("ResolveConflictsView, update mode", () => {
       written.push(next);
       return next;
     });
-    renderEditor({ pr: makePr({ approved: true }) });
+    renderEditor({ pr: makePr({ approved: true }), approvalAtStake: true });
     await screen.findByText(/^Merging/);
     await user.click(screen.getByRole("button", { name: "Discard" }));
     await waitFor(() =>
@@ -725,7 +736,12 @@ describe("ResolveConflictsView, merge mode (parity)", () => {
     const pr = makePr({ pendingUpdate: undefined, pendingMerge: MERGE });
     const view = (repoPath: string) => (
       <QueryClientProvider client={client}>
-        <ResolveConflictsView repoPath={repoPath} pr={pr} mode="merge" />
+        <ResolveConflictsView
+          repoPath={repoPath}
+          pr={pr}
+          mode="merge"
+          approvalAtStake={false}
+        />
       </QueryClientProvider>
     );
     const { rerender } = render(view(REPO));
@@ -888,7 +904,12 @@ describe("ResolveConflictsView, merge mode (parity)", () => {
     const pr = makePr({ pendingUpdate: undefined, pendingMerge: MERGE });
     const view = (repoPath: string) => (
       <QueryClientProvider client={client}>
-        <ResolveConflictsView repoPath={repoPath} pr={pr} mode="merge" />
+        <ResolveConflictsView
+          repoPath={repoPath}
+          pr={pr}
+          mode="merge"
+          approvalAtStake={false}
+        />
       </QueryClientProvider>
     );
     const { rerender } = render(view(REPO));
@@ -1125,7 +1146,12 @@ describe("ResolveConflictsView's Finish while the moved branch pushes", () => {
     render(
       <QueryClientProvider client={client}>
         <PushHarness branch={branch} path={path} />
-        <ResolveConflictsView repoPath={REPO} pr={MODES[mode].pr} mode={mode} />
+        <ResolveConflictsView
+          repoPath={REPO}
+          pr={MODES[mode].pr}
+          mode={mode}
+          approvalAtStake={false}
+        />
       </QueryClientProvider>,
     );
     // The identity must land first: a push filed without it is path-keyed.

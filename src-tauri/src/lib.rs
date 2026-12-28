@@ -419,6 +419,7 @@ pub fn run() {
             git::ops::git_op_abort,
             git::ops::git_op_continue,
             git::ops::git_merge_local_pr,
+            git::ops::git_local_pr_head_tip,
             git::ops::git_finish_local_pr_merge,
             git::ops::git_abort_local_pr_merge,
             git::ops::git_update_local_pr_head,

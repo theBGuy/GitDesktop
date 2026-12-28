@@ -101,6 +101,20 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitUpdateBranchFrom: vi.fn(),
   validateRepo: vi.fn(),
 }));
+const HEAD_TIP = "e".repeat(40);
+/** The branches of the last staged merge, which its record must name too. */
+const staged = vi.hoisted(() => ({ base: "", head: "" }));
+// The merge reads its record before the command, which never answers here.
+vi.mock("@/lib/pulls/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  readLocalPrFromDisk: async (_repo: string, id: string) => ({
+    id,
+    ...staged,
+    status: "open",
+    approved: true,
+    approvedCommit: HEAD_TIP,
+  }),
+}));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
   beginPromoteWindow: vi.fn(),
@@ -175,14 +189,18 @@ function stageWrite<V>(
 const stageUpdate = (repo: string, branch: string) =>
   stageWrite(useUpdateBranchFrom, repo, { branch, base: "main" });
 
-const stageMerge = (repo: string, base: string, head: string) =>
-  stageWrite(useMergeLocalPr, repo, {
+const stageMerge = (repo: string, base: string, head: string) => {
+  Object.assign(staged, { base, head });
+  return stageWrite(useMergeLocalPr, repo, {
     id: "pr-1",
     base,
     head,
     message: "Merge",
     strategy: "merge",
+    approvedCommit: HEAD_TIP,
+    alreadyMergedOnly: false,
   });
+};
 
 const stageFinish = (repo: string, base: string) =>
   stageWrite(useFinishLocalPrMerge, repo, {

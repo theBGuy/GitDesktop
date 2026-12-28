@@ -91,7 +91,9 @@ vi.mock("@/lib/settings/queries", async (importOriginal) => ({
 }));
 // The per-file editors are their own surfaces; this file pins the shell around them.
 vi.mock("@/features/repository/ConflictFileView", () => ({
-  ConflictFileView: () => <p>file editor</p>,
+  ConflictFileView: ({ incomingBranch }: { incomingBranch?: string }) => (
+    <p data-incoming-branch={incomingBranch}>file editor</p>
+  ),
 }));
 vi.mock("@/features/repository/ConflictResolveView", () => ({
   ConflictResolveView: () => <p>ai editor</p>,
@@ -238,21 +240,40 @@ const mergePr = (): LocalPr => {
 };
 
 const VIEWS: Record<
-  "local" | "localApproved" | "localMerge" | "remote",
+  "local" | "localApproved" | "localMerge" | "localMergeRenamed" | "remote",
   () => ReactNode
 > = {
   local: () => (
-    <ResolveConflictsView repoPath={REPO} pr={localPr()} mode="update" />
+    <ResolveConflictsView
+      repoPath={REPO}
+      pr={localPr()}
+      mode="update"
+      approvalAtStake={false}
+    />
   ),
   localApproved: () => (
     <ResolveConflictsView
       repoPath={REPO}
-      pr={{ ...localPr(), approved: true }}
+      pr={localPr()}
       mode="update"
+      approvalAtStake
     />
   ),
   localMerge: () => (
-    <ResolveConflictsView repoPath={REPO} pr={mergePr()} mode="merge" />
+    <ResolveConflictsView
+      repoPath={REPO}
+      pr={mergePr()}
+      mode="merge"
+      approvalAtStake={false}
+    />
+  ),
+  localMergeRenamed: () => (
+    <ResolveConflictsView
+      repoPath={REPO}
+      pr={{ ...mergePr(), head: "renamed-head" }}
+      mode="merge"
+      approvalAtStake={false}
+    />
   ),
   // Listed as a harness in scripts/publish-hold-routes.test.mjs's RESOLVE_HOST.
   remote: () => (
@@ -687,6 +708,21 @@ describe("local conflict view only", () => {
     expect(block.textContent).toBe(
       `All conflicts resolved. Finish update to apply the merge to ${LONG_BRANCH}${tail}`,
     );
+  });
+
+  it.each([
+    ["the merged branch in merge mode", "localMerge", LONG_BRANCH],
+    [
+      "the paused merge's own head over the record's",
+      "localMergeRenamed",
+      LONG_BRANCH,
+    ],
+    ["nothing in update mode", "local", null],
+  ] as const)("names the incoming side: %s", (_case, kind, branch) => {
+    renderView(kind);
+    expect(
+      screen.getByText("file editor").getAttribute("data-incoming-branch"),
+    ).toBe(branch);
   });
 
   it("keeps the merge heading's branch names on its one truncated line", () => {

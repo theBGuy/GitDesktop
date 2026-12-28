@@ -10,12 +10,18 @@ export interface RollbackableStore {
 /** Raw reload must reject missing files so the pre-write snapshot can restore them.
  * The caller holds the lock until rollback settles, even if snapshot restore fails.
  * The original rejection passes through unchanged because callers' error handlers
- * match on that rejection object. */
+ * match on that rejection object.
+ * `kept` maps the snapshot before it is kept, for values that memory only stood in for,
+ * which a rollback must never write back. It must not throw. */
 export async function writeWithRollback<T>(
   store: RollbackableStore,
   write: () => Promise<T>,
+  kept?: (
+    entries: Array<[key: string, value: unknown]>,
+  ) => Array<[key: string, value: unknown]>,
 ): Promise<T> {
-  const snapshot = await store.entries();
+  const entries = await store.entries<unknown>();
+  const snapshot = kept ? kept(entries) : entries;
   try {
     return await write();
   } catch (error) {

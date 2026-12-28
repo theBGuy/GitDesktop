@@ -29,6 +29,7 @@ import {
   LOCAL_PR_WRITES_KEY,
   type LocalPrUpdateDiscardVars,
   type LocalPrUpdateFinishVars,
+  resolveSweeps,
   UPDATE_MERGE_PAUSED_MESSAGE,
   useDiscardLocalPrUpdate,
   useFinishLocalPrUpdate,
@@ -41,6 +42,7 @@ import {
   type LocalPr,
   openPendingUpdate,
   type PendingUpdate,
+  readLocalPrFromDisk,
   updateLocalPr,
 } from "@/lib/pulls/local";
 import { localPrKey } from "@/lib/pulls/queries";
@@ -62,6 +64,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 }));
 vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  readLocalPrFromDisk: vi.fn(),
   updateLocalPr: vi.fn(),
 }));
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
@@ -85,6 +88,32 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
+
+const APPROVED_COMMIT = "d".repeat(40);
+
+/** Stored approvals, and what a write that moved the head reports about each. */
+const APPROVALS = [
+  {
+    approval: "an approval that names its commit",
+    stored: { approved: true, approvedCommit: APPROVED_COMMIT },
+    cleared: true,
+  },
+  {
+    approval: "an approval that names no commit",
+    stored: { approved: true },
+    cleared: true,
+  },
+  { approval: "no approval", stored: { approved: false }, cleared: false },
+  {
+    approval: "no approval but a commit left behind",
+    stored: { approved: false, approvedCommit: APPROVED_COMMIT },
+    cleared: false,
+  },
+];
+
+/** The record as the store writes it: JSON drops an undefined field. */
+const stored = (record: LocalPr | undefined) =>
+  JSON.parse(JSON.stringify(record)) as LocalPr;
 
 const pr = (over: Partial<LocalPr> = {}): LocalPr => ({
   id: "pr-1",
@@ -110,6 +139,18 @@ const update = (over: Partial<PendingUpdate> = {}): PendingUpdate => ({
   startedAt: "2026-11-02T00:00:00.000Z",
   ...over,
 });
+
+/** Another window's merge, paused on conflicts. */
+const PAUSED_MERGE: LocalPr["pendingMerge"] = {
+  base: "main",
+  head: "feat",
+  strategy: "merge",
+  message: "m",
+  worktreePath: "C:/data/worktrees/id/gd-resolve-ba9876543210",
+  worktreeId: "ba9876543210",
+  opId: "op-m",
+  startedAt: "2026-11-02T00:00:00.000Z",
+};
 
 const conflicts = (
   over: Partial<LocalPrUpdateOutcome> = {},
@@ -191,6 +232,32 @@ async function mount<T>(useHook: (repo: string, key: typeof RECORD_KEY) => T) {
   return view;
 }
 
+const APPROVED = pr({ approved: true, approvedCommit: APPROVED_COMMIT });
+
+/** Runs `act` over a record read that takes the approval back and rejects: that error comes
+ *  only once the list was read again, whatever became of that read. */
+async function rejectsOnceListed(
+  run: () => Promise<unknown>,
+  listError?: Error,
+) {
+  const unread = new Error("record unreadable");
+  vi.mocked(readLocalPrFromDisk).mockImplementation(async (_repo, id) => {
+    records.set(id, pr());
+    throw unread;
+  });
+  const gate = deferred<void>();
+  listGate = gate.promise;
+  const settled = vi.fn();
+  act(() => {
+    run().catch(settled);
+  });
+  await waitFor(() => expect(listReads).toBe(2));
+  expect(settled).not.toHaveBeenCalled();
+  await act(async () => (listError ? gate.reject(listError) : gate.resolve()));
+  await waitFor(() => expect(settled).toHaveBeenCalledTimes(1));
+  expect(settled.mock.calls[0][0]).toBe(unread);
+}
+
 const pendingUpdateWrites = () =>
   qc
     .getMutationCache()
@@ -217,6 +284,9 @@ beforeEach(() => {
   vi.mocked(gitDiscardLocalPrUpdate).mockReset();
   vi.mocked(gitDiscardLocalPrUpdate).mockResolvedValue({ status: "discarded" });
   vi.mocked(gitMergeLocalPr).mockReset();
+  vi.mocked(readLocalPrFromDisk).mockImplementation(async (_repo, id) =>
+    records.get(id),
+  );
   vi.mocked(gitAbortLocalPrMerge).mockReset();
 });
 
@@ -257,6 +327,102 @@ describe("openPendingUpdate", () => {
 });
 
 describe("useStartLocalPrUpdate", () => {
+  const START = { id: "pr-1", base: "main", head: "feat" };
+  const MOVED =
+    "This pull request's branches changed meanwhile, so nothing was updated. Check them, then try again.";
+
+  it.each<[string, LocalPr | null, string]>([
+    ["names another base", pr({ base: "stable" }), MOVED],
+    ["names another head", pr({ head: "feat-2" }), MOVED],
+    [
+      "is gone",
+      null,
+      "This pull request no longer exists, so nothing was updated.",
+    ],
+    [
+      "is closed",
+      pr({ status: "closed" }),
+      "This pull request is no longer open, so nothing was updated.",
+    ],
+    [
+      "has a paused merge",
+      pr({ pendingMerge: PAUSED_MERGE }),
+      "This pull request has a paused merge, so nothing was updated. Finish or abort it first.",
+    ],
+    [
+      "has an unfinished resolution",
+      pr({ pendingUpdate: update({ worktreeId: "ba9876543210" }) }),
+      "This pull request has an unfinished conflict resolution, so nothing was updated. Finish or discard it first.",
+    ],
+  ])(
+    "a record that %s runs no git command, and rejects once the list shows it",
+    async (_name, stored, refusal) => {
+      vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(updated);
+      const view = await mount(useStartLocalPrUpdate);
+      if (stored) records.set("pr-1", stored);
+      else records.clear();
+      const gate = deferred<void>();
+      listGate = gate.promise;
+      const settled = vi.fn();
+      act(() => {
+        view.result.current.hook.mutateAsync(START).catch(settled);
+      });
+      await waitFor(() => expect(listReads).toBe(2));
+      expect(settled).not.toHaveBeenCalled();
+      await act(async () => gate.resolve());
+      await waitFor(() => expect(settled).toHaveBeenCalledTimes(1));
+      expect(settled.mock.calls[0][0].message).toBe(refusal);
+      expect(view.result.current.list.data).toEqual(stored ? [stored] : []);
+      expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
+      expect(gitDiscardLocalPrUpdate).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+    },
+  );
+
+  it("reads the record after the sweep and before the command", async () => {
+    const order: string[] = [];
+    const sweep = deferred<void>();
+    vi.mocked(readLocalPrFromDisk).mockImplementation(async (_repo, id) => {
+      order.push("record");
+      return records.get(id);
+    });
+    vi.mocked(gitUpdateLocalPrHead).mockImplementation(async () => {
+      order.push("command");
+      return updated;
+    });
+    const view = await mount(useStartLocalPrUpdate);
+    resolveSweeps.track(REPO, sweep.promise);
+    let run!: Promise<unknown>;
+    act(() => {
+      run = view.result.current.hook.mutateAsync(START);
+    });
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(order).toEqual([]);
+    await act(async () => {
+      sweep.resolve();
+      await run;
+    });
+    expect(order).toEqual(["record", "command"]);
+  });
+
+  it("a failed record read runs nothing, and rejects with its own error once the list shows what it left", async () => {
+    records.set("pr-1", APPROVED);
+    const view = await mount(useStartLocalPrUpdate);
+    expect(view.result.current.list.data).toEqual([APPROVED]);
+    await rejectsOnceListed(() => view.result.current.hook.mutateAsync(START));
+    expect(view.result.current.list.data).toEqual([pr()]);
+    expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
+  });
+
+  it("a failed re-read of the list leaves the record read's error", async () => {
+    const view = await mount(useStartLocalPrUpdate);
+    await rejectsOnceListed(
+      () => view.result.current.hook.mutateAsync(START),
+      new Error("list unreadable"),
+    );
+    expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
+  });
+
   it("records a conflicted start with the outcome's ids and nothing else", async () => {
     records.set("pr-1", pr({ approved: true, labels: ["keep"] }));
     vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(conflicts());
@@ -301,8 +467,11 @@ describe("useStartLocalPrUpdate", () => {
   ])(
     "discards its own worktree when the fresh record %s",
     async (_name, fresh, sentence) => {
-      records.set("pr-1", fresh);
-      vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(conflicts());
+      // Another window writes it while the command runs.
+      vi.mocked(gitUpdateLocalPrHead).mockImplementation(async () => {
+        records.set("pr-1", fresh);
+        return conflicts();
+      });
       const view = await mount(useStartLocalPrUpdate);
       await act(async () => {
         await expect(
@@ -454,8 +623,10 @@ describe("useStartLocalPrUpdate", () => {
     "says the refused update was $outcome, not discarded, when the fresh record $name",
     async ({ fresh, discarded, outcome, ...said }) => {
       const record = fresh();
-      records.set("pr-1", record);
-      vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(conflicts());
+      vi.mocked(gitUpdateLocalPrHead).mockImplementation(async () => {
+        records.set("pr-1", record);
+        return conflicts();
+      });
       if (outcome === "kept")
         vi.mocked(gitDiscardLocalPrUpdate).mockRejectedValue(
           new Error("worktree busy"),
@@ -505,6 +676,27 @@ describe("useStartLocalPrUpdate", () => {
     expect(records.get("pr-1")?.approved).toBe(false);
     expect(records.get("pr-1")?.pendingUpdate).toBeUndefined();
   });
+
+  it.each(APPROVALS)(
+    "a clean start removes the approved commit over $approval",
+    async ({ stored: approval, cleared }) => {
+      records.set("pr-1", pr(approval));
+      vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(updated);
+      const view = await mount(useStartLocalPrUpdate);
+      let result: unknown;
+      await act(async () => {
+        result = await view.result.current.hook.mutateAsync({
+          id: "pr-1",
+          base: "main",
+          head: "feat",
+        });
+      });
+      expect(result).toMatchObject({ approvalCleared: cleared });
+      const written = stored(records.get("pr-1"));
+      expect(written.approved).toBe(false);
+      expect(written).not.toHaveProperty("approvedCommit");
+    },
+  );
 
   it("leaves an unapproved record as the same object on a clean start", async () => {
     vi.mocked(gitUpdateLocalPrHead).mockResolvedValue(updated);
@@ -567,6 +759,76 @@ describe("useStartLocalPrUpdate", () => {
 });
 
 describe("useMergeLocalPr", () => {
+  beforeEach(() => {
+    records.set(
+      "pr-1",
+      pr({ approved: true, approvedCommit: APPROVED_COMMIT }),
+    );
+  });
+
+  it.each<[string, Partial<LocalPr>, string]>([
+    [
+      "unfinished resolution",
+      { pendingUpdate: update() },
+      "This pull request has an unfinished conflict resolution, so nothing was merged. Finish or discard it first.",
+    ],
+    [
+      "paused merge",
+      { pendingMerge: PAUSED_MERGE },
+      "This pull request has a paused merge, so nothing was merged. Finish or abort it first.",
+    ],
+  ])(
+    "another window's %s on disk keeps the merge from git, and the record as it was",
+    async (_name, over, refusal) => {
+      const held = pr({
+        approved: true,
+        approvedCommit: APPROVED_COMMIT,
+        ...over,
+      });
+      const view = await mount(useMergeLocalPr);
+      records.set("pr-1", held);
+      await act(() =>
+        expect(
+          view.result.current.hook.mutateAsync({
+            id: "pr-1",
+            base: "main",
+            head: "feat",
+            message: "m",
+            strategy: "merge",
+            approvedCommit: APPROVED_COMMIT,
+            alreadyMergedOnly: false,
+          }),
+        ).rejects.toThrow(refusal),
+      );
+      expect(gitMergeLocalPr).not.toHaveBeenCalled();
+      expect(gitAbortLocalPrMerge).not.toHaveBeenCalled();
+      expect(writes).toEqual([]);
+      expect(records.get("pr-1")).toBe(held);
+      await waitFor(() =>
+        expect(view.result.current.list.data).toEqual([held]),
+      );
+    },
+  );
+
+  it("a failed record read keeps the merge from git, and rejects with its own error once the list shows what it left", async () => {
+    const view = await mount(useMergeLocalPr);
+    expect(view.result.current.list.data).toEqual([APPROVED]);
+    await rejectsOnceListed(() =>
+      view.result.current.hook.mutateAsync({
+        id: "pr-1",
+        base: "main",
+        head: "feat",
+        message: "m",
+        strategy: "merge",
+        approvedCommit: APPROVED_COMMIT,
+        alreadyMergedOnly: false,
+      }),
+    );
+    expect(view.result.current.list.data).toEqual([pr()]);
+    expect(gitMergeLocalPr).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+  });
+
   it("marks the record merged when the head was already in the base", async () => {
     const outcome: LocalPrMergeOutcome = {
       status: "already-merged",
@@ -587,6 +849,8 @@ describe("useMergeLocalPr", () => {
         head: "feat",
         message: "m",
         strategy: "squash",
+        approvedCommit: APPROVED_COMMIT,
+        alreadyMergedOnly: false,
       });
     });
     expect(result).toMatchObject({
@@ -619,6 +883,8 @@ describe("useMergeLocalPr", () => {
         head: "feat",
         message: "m",
         strategy: "merge",
+        approvedCommit: APPROVED_COMMIT,
+        alreadyMergedOnly: false,
       });
     });
     expect(records.get("pr-1")?.pendingMerge).toMatchObject({
@@ -656,6 +922,8 @@ describe("useMergeLocalPr", () => {
           head: "feat",
           message: "m",
           strategy: "merge",
+          approvedCommit: APPROVED_COMMIT,
+          alreadyMergedOnly: false,
         })
         .then(
           () => undefined,
@@ -696,6 +964,8 @@ describe("useMergeLocalPr", () => {
           head: "feat",
           message: "m",
           strategy: "merge",
+          approvedCommit: APPROVED_COMMIT,
+          alreadyMergedOnly: false,
         })
         .then(
           () => undefined,
@@ -737,6 +1007,24 @@ describe("useFinishLocalPrUpdate", () => {
     expect(written?.status).toBe("open");
     expect(written).not.toHaveProperty("mergedAt");
   });
+
+  it.each(APPROVALS)(
+    "a finish removes the approved commit over $approval",
+    async ({ stored: approval, cleared }) => {
+      records.set("pr-1", pr({ ...approval, pendingUpdate: update() }));
+      vi.mocked(gitFinishLocalPrUpdate).mockResolvedValue(updated);
+      const view = await mount(useFinishLocalPrUpdate);
+      let result: unknown;
+      await act(async () => {
+        result = await view.result.current.hook.mutateAsync(finishVars);
+      });
+      expect(result).toEqual({ status: "updated", approvalCleared: cleared });
+      const written = stored(records.get("pr-1"));
+      expect(written.approved).toBe(false);
+      expect(written).not.toHaveProperty("approvedCommit");
+      expect(written).not.toHaveProperty("pendingUpdate");
+    },
+  );
 
   it("keeps a field that names another worktree", async () => {
     const other = update({ worktreeId: "fedcba987654" });
@@ -815,14 +1103,42 @@ describe("useDiscardLocalPrUpdate", () => {
   });
 
   it("clears the field and keeps the approval on a plain discard", async () => {
-    records.set("pr-1", pr({ approved: true, pendingUpdate: update() }));
+    records.set(
+      "pr-1",
+      pr({
+        approved: true,
+        approvedCommit: APPROVED_COMMIT,
+        pendingUpdate: update(),
+      }),
+    );
     const view = await mount(useDiscardLocalPrUpdate);
     await act(async () => {
       await view.result.current.hook.mutateAsync(discardVars());
     });
     expect(records.get("pr-1")?.pendingUpdate).toBeUndefined();
     expect(records.get("pr-1")?.approved).toBe(true);
+    expect(records.get("pr-1")?.approvedCommit).toBe(APPROVED_COMMIT);
   });
+
+  it.each(APPROVALS)(
+    "a discard that had landed removes the approved commit over $approval",
+    async ({ stored: approval, cleared }) => {
+      records.set("pr-1", pr({ ...approval, pendingUpdate: update() }));
+      vi.mocked(gitDiscardLocalPrUpdate).mockResolvedValue({
+        status: "updated",
+      });
+      const view = await mount(useDiscardLocalPrUpdate);
+      let result: unknown;
+      await act(async () => {
+        result = await view.result.current.hook.mutateAsync(discardVars());
+      });
+      expect(result).toEqual({ status: "updated", approvalCleared: cleared });
+      const written = stored(records.get("pr-1"));
+      expect(written.approved).toBe(false);
+      expect(written).not.toHaveProperty("approvedCommit");
+      expect(written).not.toHaveProperty("pendingUpdate");
+    },
+  );
 
   it("clears the approval when the update had in fact landed", async () => {
     records.set("pr-1", pr({ approved: true, pendingUpdate: update() }));

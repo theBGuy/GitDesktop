@@ -415,7 +415,7 @@ describe("the pane's painted report, arm by arm", () => {
     );
     act(() => {
       void pane.client.invalidateQueries({
-        queryKey: ["repo", "/repo", "file-b64"],
+        queryKey: ["repo", "/repo", "compare"],
       });
     });
     pane.rerender({ ...props, data: diff("n.txt", SHORT_NEXT) });

@@ -95,6 +95,8 @@ vi.mock("@/lib/git/api", async (original) => ({
     return { topic: "a".repeat(40) };
   },
   gitRemotes: async () => ["origin"],
+  // A local PR's approval reads its head's tip; never answered.
+  gitLocalPrHeadTip: () => new Promise(() => undefined),
   forgePrReviewSubmit: h.submit,
 }));
 // Each case is a new start of the app: no store is open yet.

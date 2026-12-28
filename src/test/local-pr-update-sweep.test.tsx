@@ -34,10 +34,12 @@ import {
   listLocalPrs,
   openPendingUpdate,
   type PendingUpdate,
+  readLocalPrFromDisk,
   reloadLocalPrs,
   updateLocalPr,
 } from "@/lib/pulls/local";
 import { localPrKey } from "@/lib/pulls/queries";
+import { HEAD_TIP } from "./fixtures/local-pr-approval";
 import { unmockedCommands } from "./setup";
 
 vi.mock("@/lib/git/api", async (importOriginal) => ({
@@ -51,6 +53,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 vi.mock("@/lib/pulls/local", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
   listLocalPrs: vi.fn(),
+  readLocalPrFromDisk: vi.fn(),
   reloadLocalPrs: vi.fn(),
   updateLocalPr: vi.fn(),
 }));
@@ -127,6 +130,9 @@ const storeOf = (repo: string) => {
   }
   return store;
 };
+/** A linked checkout and the main one share one record set (identity keying). */
+const sharedStore = (repo: string) =>
+  storeOf(repo === SIBLING_CHECKOUT ? REPO : repo);
 const setList = (repo: string, prs: LocalPr[]) =>
   stores.set(repo, new Map(prs.map((p) => [p.id, p])));
 
@@ -167,8 +173,7 @@ beforeEach(() => {
   });
   vi.mocked(updateLocalPr).mockReset();
   vi.mocked(updateLocalPr).mockImplementation(async (repo, id, mutate) => {
-    // A linked checkout and the main one share one record set (identity keying).
-    const store = storeOf(repo === SIBLING_CHECKOUT ? REPO : repo);
+    const store = sharedStore(repo);
     const cur = store.get(id);
     if (!cur) throw new Error(`no local PR with id ${id}`);
     const next = mutate(cur);
@@ -183,6 +188,9 @@ beforeEach(() => {
   vi.mocked(gitDiscardLocalPrUpdate).mockResolvedValue({ status: "discarded" });
   vi.mocked(gitUpdateLocalPrHead).mockReset();
   vi.mocked(gitMergeLocalPr).mockReset();
+  vi.mocked(readLocalPrFromDisk).mockImplementation(async (repo, id) =>
+    sharedStore(repo).get(id),
+  );
 });
 
 afterEach(() => {
@@ -542,7 +550,7 @@ describe("the worktree sweep", () => {
   });
 
   it("runs an into-base merge dispatched mid-sweep after the pass, and sweeps again only once it settles", async () => {
-    setList(REPO, [pr("open")]);
+    setList(REPO, [pr("open", { approved: true, approvedCommit: HEAD_TIP })]);
     const cleanup = deferred<void>();
     vi.mocked(gitCleanupOrphanedResolveWorktrees).mockReturnValueOnce(
       cleanup.promise,
@@ -570,6 +578,8 @@ describe("the worktree sweep", () => {
           head: "head-open",
           message: "m",
           strategy: "merge",
+          approvedCommit: HEAD_TIP,
+          alreadyMergedOnly: false,
         })
         .then((result) => {
           recordAtSettle = storeOf(REPO).get("open");

@@ -106,6 +106,11 @@ export const repoKeys = {
     ["repo", repo, "compare", base, compare, "diff", file] as const,
   mergeBase: (repo: string, base: string, compare: string) =>
     ["repo", repo, "compare", base, compare, "merge-base"] as const,
+  // Prefix of each file's bytes at a name that can move, then the name and the file: under
+  // "compare", so what refreshes a comparison refreshes its open file's text, with a colon,
+  // which git refuses in a branch name, where the others hold the base branch.
+  compareFileText: (repo: string) =>
+    ["repo", repo, "compare", "file:text"] as const,
   objectsPresent: (repo: string, oidsKey: string) =>
     ["repo", repo, "objects-present", oidsKey] as const,
   // Family PREFIXES for the forge list queries: hooks append their axes onto these

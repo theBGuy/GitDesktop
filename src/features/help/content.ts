@@ -2130,9 +2130,10 @@ The branch you have checked out waits for **Pull**. Branches checked out in any 
 branches with commits of their own, {{ai}}agent session branches, {{/ai}}and branches that
 track no remote branch, or one with another name, stay where they are, and no file changes. So
 a bookmark made with \`git branch before-x origin/main\` keeps its place. The branch of an
-open, approved **local PR** stays, so you merge what you approved, and a local PR's branch and
-its base stay while a merge or update of it is paused on conflicts. If the branch of a closed
-local PR moves, its approval is cleared, so you approve it again after reopening it.
+open **local PR** stays on the commit you approved, so you can merge it, and a local PR's
+branch and base stay while a merge or update of it is paused on conflicts. When this moves
+the branch of a local PR that isn't merged, its approval is cleared, so you approve it
+again, after reopening it if it's closed.
 
 A branch you reset to an older commit counts as behind. A branch it can't move safely stays
 behind and is tried again the next time this runs. Where Git keeps a reflog for the branch,
@@ -3356,6 +3357,19 @@ it, and **Rebase and merge** says there is no merge message to edit. When the pu
 request's branch is already part of its base, the dialog says so, and merging marks the
 pull request merged without writing a commit.
 
+An approval is for one commit. When the PR's branch moves to another one, after a new
+commit, an amend, a rebase or **Update branch**, the approval no longer counts: a line
+above the buttons names the commit that was approved, and **Merge** waits until you press
+**Approve** again or the branch is back on that commit. An approval from an older
+GitDesktop version doesn't name a commit, so it asks for a new one too.
+
+A local PR can change elsewhere while you have it open, in another GitDesktop
+window{{ai}} or through the MCP server{{/ai}}. **Merge**, **Publish**, **Update branch**
+and **Resolve conflicts** look at it once more before they start. If it was closed,
+merged or deleted, if one of its branches was renamed, or if a merge or a conflict
+resolution of it is unfinished, nothing changes and a message says why. **Close** stops
+over unfinished work and over a merged PR too.
+
 **Resolve conflicts** needs no approval. It merges the base into the PR's branch in an
 isolated worktree and opens the conflict editor (see *Syncing & conflicts*); **Finish
 update** moves the PR's branch to the resolved merge, and the PR stays open, ready to
@@ -3375,7 +3389,8 @@ your branch and working tree are left untouched, so you don't need a clean tree 
 you're merging into the branch you're currently on). The PR view opens a **resolve
 surface** with the conflicted files and the in-app conflict editor (see *Syncing &
 conflicts*); once every conflict is resolved, **Finish merge** commits and marks the PR
-merged, or **Abort** throws the merge away. **Finish merge** and **Finish update** both
+merged, or **Abort** throws the merge away. **Finish merge** asks for no new approval: it
+lands what you approved, with your resolution. **Finish merge** and **Finish update** both
 stop when that worktree has changes that aren't staged, and name the files and the folder.
 
 **Managing the record** lives on the PR's list row, not the footer (which approves,
@@ -5400,7 +5415,9 @@ ones a teammate can commit (they point \`GITDESKTOP_BIN\` at their own launcher,
 \`gitdesktop-mcp\` on their PATH), and **Allow write tools** adds \`--allow-write\` so an agent
 can also **create**, **comment on**, set the **status** of, and **approve** *this repo's*
 local PRs — and create, comment on, and set the status of its **local issues** — GitDesktop's
-own app-data review artifacts (nothing is pushed).
+own app-data review artifacts (nothing is pushed). An agent that approves can name the
+commit it reviewed: it is refused when the branch is on another one, or when the PR isn't
+open.
 
 To make the bare launcher command actually resolve in a terminal (so the **Shareable
 entry** works with no hardcoded path and no \`GITDESKTOP_BIN\`), use the **Command-line

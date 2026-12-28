@@ -94,14 +94,17 @@ export function usePullAutostash(repo: string) {
 }
 
 /** Filter family of the stash → merge → reapply compound's mutation key
- *  (`[family, "merge", repo]`, the merged-in branch riding the variables), so a
+ *  (`[family, "merge", repo]`, its branches riding the variables), so a
  *  remounted view can hold on a compound its own observer never saw. */
 export const AUTOSTASH_WRITES_FAMILY = "git-autostash";
+
+/** `into` as {@link api.gitMergeAutostash} takes it. */
+export type MergeAutostashVars = { branch: string; into?: string };
 
 export function useMergeAutostash(repo: string) {
   return useRepoMutation(
     repo,
-    (branch: string) => api.gitMergeAutostash(repo, branch),
+    (v: MergeAutostashVars) => api.gitMergeAutostash(repo, v.branch, v.into),
     {
       // Local git write — never park it offline.
       networkMode: "always",

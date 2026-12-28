@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import { DisabledReasonButton } from "@/components/disabled-reason-button";
@@ -44,8 +44,16 @@ import {
   useOfflineHold,
 } from "@/lib/offline-writes";
 import { openExternalUrl } from "@/lib/open-external-url";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { withCrossNameGuidance } from "@/lib/pulls/cross-name-create";
-import type { LocalPr } from "@/lib/pulls/local";
+import {
+  LOCAL_PR_MERGED_REFUSAL,
+  type LocalPr,
+  type LocalPrActHold,
+  localPrActHold,
+  localPrActRefusal,
+  UPDATE_UNFINISHED_REASON,
+} from "@/lib/pulls/local";
 import { prRef } from "@/lib/pulls/pr-state";
 import { useUpdateLocalPr } from "@/lib/pulls/queries";
 import { useSetRepoLens } from "@/lib/repo-lens/queries";
@@ -96,12 +104,18 @@ export function PromoteLocalPrDialog({
   pr,
   open,
   onOpenChange,
+  finalFocus,
 }: {
   repoPath: string;
   pr: LocalPr;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Where focus lands when the dialog closes (Base UI's `finalFocus`), given
+   *  the dialog's popup; absent = the default return to the element that
+   *  opened it. */
+  finalFocus?: (popup: HTMLElement | null) => boolean;
 }) {
+  const popupRef = useRef<HTMLDivElement | null>(null);
   const createPr = useCreatePr(repoPath);
   const update = useUpdateLocalPr(repoPath);
   const queryClient = useQueryClient();
@@ -119,9 +133,10 @@ export function PromoteLocalPrDialog({
   const prNoun = isGitLab ? "merge request" : "pull request";
   const [draft, setDraft] = useState(false);
   // The publish in flight, set for its whole run (comment carry included): its
-  // repo and local PR, since the host reuses this dialog across local PRs, and
-  // the comment count it carries, which the dialog keeps showing while its
-  // back-link lands. Any other PR's dialog holds only its Publish.
+  // repo and local PR, since the host reuses this dialog across the local PRs of
+  // one repository (a switch remounts it), and the comment count it carries, which
+  // the dialog keeps showing while its back-link lands. Any other PR's dialog
+  // holds only its Publish.
   const [pendingPub, setPendingPub] = useState<{
     repo: string;
     prId: string;
@@ -133,8 +148,7 @@ export function PromoteLocalPrDialog({
     pendingPub.prId === pr.id
       ? pendingPub
       : null;
-  // Repo-blind on purpose: one slot tracks one run, and the hold copy stays true
-  // wherever it shows.
+  // One slot tracks one run, and a repository switch drops it with the dialog.
   const otherPublishing = pendingPub !== null && ownPub === null;
   // Shares the PR-create lane with CreatePrDialog: both push the same head and
   // open a PR for it, so either one holding the lane blocks the other (and
@@ -144,10 +158,10 @@ export function PromoteLocalPrDialog({
   // which a guard-released hold does not. `ownPub === null` narrows it to the
   // RE-ENTRY case: promote claims the lane synchronously, so a phase is also
   // present during this dialog's own run, where the own slot is what to show.
-  // A repo switch normally unmounts the host view and drops the slot, so a
+  // A repo switch remounts this dialog (the host keys it) and drops the slot, so a
   // return mid-publish is expected to land here: the lane holds Publish with
-  // Cancel live and no own spinner, and the paused copy can't show (the pinned
-  // create's observer detached).
+  // Cancel live and no own spinner, and the paused copy can't show (the run's
+  // create belongs to the old instance).
   const lanePhase = usePrCreatePhase(repoPath, pr.head);
   const creatingElsewhere = lanePhase !== null && ownPub === null;
   const laneHint = creatingElsewhere
@@ -161,6 +175,21 @@ export function PromoteLocalPrDialog({
   // Publish pushes and opens a PR, so it holds offline rather than park — a
   // parked create would keep the run's slot set, locking Cancel until reconnect.
   const offlineHold = useOfflineHold();
+  // A refused publish leaves the dialog open over a record that may never take another. This
+  // dialog's own run closes the record itself, so it holds nothing until that run is over.
+  const recordHold = (() => {
+    switch (ownPub === null ? localPrActHold(pr, pr) : null) {
+      case null:
+        return undefined;
+      case "not-open":
+        return pr.status === "merged"
+          ? LOCAL_PR_MERGED_REFUSAL.publish
+          : localPrActRefusal("not-open", "publish");
+      default:
+        return UPDATE_UNFINISHED_REASON;
+    }
+  })();
+  const shownRecordHold = useRetained(recordHold, open);
   // Why Cancel and Publish hold during this dialog's own run: a create that parks
   // anyway (the connection dropped after the press) says it is waiting, not running.
   const pendingReason =
@@ -195,11 +224,25 @@ export function PromoteLocalPrDialog({
 
   // The local writes promotion makes, one per step. Each is a functional update,
   // so a concurrent MCP edit to the same record survives it.
-  function closeLocal(closedAt: string) {
-    return update.mutateAsync({
+
+  /** Rejects over a record that no longer takes this publish, or whose branches are not the
+   *  ones it sends, and leaves it as it is. The answer is kept from inside the write: a
+   *  record it closed would read as no longer open. */
+  async function closeLocal(closedAt: string) {
+    let hold = null as LocalPrActHold | null;
+    const written = await update.mutateAsync({
       id: pr.id,
-      mutate: (cur) => ({ ...cur, status: "closed", closedAt }),
+      mutate: (cur) => {
+        hold = localPrActHold(cur, pr);
+        return hold === null ? { ...cur, status: "closed", closedAt } : cur;
+      },
+      // The create that follows sends the branch out, so this write rests on the file, read in
+      // the same step. The others lead to nothing outside, and may go by memory.
+      fromFile: true,
     });
+    if (written.status === "merged")
+      throw new Error(LOCAL_PR_MERGED_REFUSAL.publish);
+    if (hold !== null) throw new Error(localPrActRefusal(hold, "publish"));
   }
 
   function linkLocal(body: string) {
@@ -384,7 +427,7 @@ export function PromoteLocalPrDialog({
         // dialog open either way (a may-have-landed error says to check before
         // retrying). A failed local close attempted no create: nothing to undo.
         if (closedAt === null) {
-          toastError(guided);
+          toastErrorFrom(repoPath, guided);
           return;
         }
         // Reopened BEFORE the toast, so the retry-capable dialog sits over a
@@ -488,6 +531,8 @@ export function PromoteLocalPrDialog({
     switch (true) {
       case shownPending:
         return shownPendingReason;
+      case shownRecordHold !== undefined:
+        return shownRecordHold;
       case shownHeadKeptLocal:
         return keptLocalPromoteReason(pr.head);
       // The lane hint describes its own hold (aria-describedby below), and
@@ -504,6 +549,7 @@ export function PromoteLocalPrDialog({
   })();
   const publishBlocked =
     shownPending ||
+    shownRecordHold !== undefined ||
     shownHeadKeptLocal ||
     shownOtherPublishing ||
     shownCreatingElsewhere ||
@@ -515,11 +561,15 @@ export function PromoteLocalPrDialog({
   });
   // A kept-local head is a hold the user must act on, so its reason is visible
   // text (and the button's description) rather than a hover title alone.
-  const keptLocalLine = shownHeadKeptLocal && !shownPending;
+  const keptLocalLine =
+    shownHeadKeptLocal && !shownPending && shownRecordHold === undefined;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent
+        ref={popupRef}
+        finalFocus={finalFocus && (() => finalFocus(popupRef.current))}
+      >
         <DialogHeader>
           <DialogTitle className="pr-8">
             Publish this pull request to {remoteLabel}?
