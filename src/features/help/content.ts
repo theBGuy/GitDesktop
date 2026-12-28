@@ -3468,7 +3468,8 @@ the diff again, and the review stops with a message if it still can't confirm it
 few reads aren't pinned to that commit: the tools that read the pull request itself
 (its diff, details and comments) read it as it is on the forge while the review
 runs; a CLI agent review that reads your repository runs in your checkout when it is
-already at the reviewed commit, so uncommitted edits there are part of what it reads;
+already at the reviewed commit, so uncommitted edits there are part of what it reads
+(a Codex review in a project with a \`.codex\` folder reads a copy of that commit instead);
 a review you start from the panel that doesn't read your repository can read the
 diff unchecked when its pull request's full head commit can't be read; and so can an
 automated review whose event names no head commit, when a read of the pull request fails
@@ -3495,10 +3496,13 @@ and pricier than a one-shot review; and small local models (some Ollama models) 
 support tool calling — the review fails with a clear message suggesting you turn agentic
 off or pick another model. (Codex reviews read the repository whether or not agentic
 review is on: the reviewed commit, checked out for them when your checkout is at
-another commit. They can't attach the GitDesktop tools, so with agentic review on they
-get the file-exploration framing without the PR tools.) On Windows, Codex can open files
-in a review only with a Windows sandbox chosen in its own settings (\`sandbox\` under
-\`[windows]\` in its \`config.toml\`). Without one, it works from the diff it was given.
+another commit or has a \`.codex\` folder. They can't attach the GitDesktop tools, so with
+agentic review on they get the file-exploration framing without the PR tools.) A Codex
+review uses your own Codex settings, not the project's: GitDesktop leaves the \`.codex\`
+folder out of the copy Codex reads. An MCP server you want in reviews goes into your own
+Codex settings. On Windows, Codex can open files in a review only with a Windows sandbox
+chosen in its own settings (\`sandbox\` under \`[windows]\` in its \`config.toml\`). Without
+one, it works from the diff it was given.
 An agentic **Antigravity** review gets no GitDesktop tools either: it runs from
 an empty folder outside your repository and reads the repository's files by path, and
 can read any other file your user account can read the same way, without editing files,
@@ -5493,6 +5497,8 @@ Bring your own model:
   HTTP provider and draws on your plan's quota; the agent only completes the prepared
   prompt and never explores the repo on the generation path. Codex is the exception: it
   has no prompt-only mode, so it may still read files in the repo (read-only sandbox).
+  In a project with a \`.codex\` folder it starts in an empty folder outside the project,
+  with the prompt GitDesktop prepared and the project's own instructions.
   GitDesktop runs opencode 1.x and 2.x (2.x from 2.2.0,
   tested with opencode 2.2.0 to 2.3.2), and an opencode it can't run is named, with the
   version it reports, in **Settings → AI**, the PR review panel, and **Settings → About**

@@ -60,11 +60,11 @@ impl World {
 fn a_run_starts_where_nothing_of_a_repository_is() {
     let world = World::new();
     let repo = world.at("repo");
-    let make = |folder: &Path| empty_folder(folder, &repo, no_git_entry, false);
+    let make = |folder: &Path| empty_folder(&COPILOT, folder, &repo, no_git_entry, false);
     let fresh = world.at("one").join("a").join("b");
     make(&fresh).expect("made with its parents");
     make(&fresh).expect("and good again while it is empty");
-    let other = empty_folder(&fresh, &repo, no_git_entry, true);
+    let other = empty_folder(&COPILOT, &fresh, &repo, no_git_entry, true);
     assert_eq!(
         text_of(other.unwrap_err()),
         UNPREPARED,
@@ -91,7 +91,13 @@ fn a_run_starts_where_nothing_of_a_repository_is() {
     for folder in [repo.clone(), repo.join("below")] {
         assert_eq!(text_of(make(&folder).unwrap_err()), IN_A_REPOSITORY);
     }
-    let above = empty_folder(&holds_it, &holds_it.join("gone"), no_git_entry, false);
+    let above = empty_folder(
+        &COPILOT,
+        &holds_it,
+        &holds_it.join("gone"),
+        no_git_entry,
+        false,
+    );
     assert_eq!(text_of(above.unwrap_err()), IN_A_REPOSITORY);
 }
 
@@ -100,11 +106,17 @@ fn a_repository_above_the_folder_refuses_it() {
     let world = World::new();
     let folder = world.at("one").join("a");
     std::fs::create_dir(world.root.path().join(".git")).expect("git dir");
-    let made = empty_folder(&folder, Path::new("elsewhere"), git_entry_on_disk, false);
+    let made = empty_folder(
+        &COPILOT,
+        &folder,
+        Path::new("elsewhere"),
+        git_entry_on_disk,
+        false,
+    );
     assert_eq!(text_of(made.unwrap_err()), IN_A_REPOSITORY);
     assert!(!folder.exists(), "refused before anything is made");
     let unsure = |_: &Path| Err(ErrorKind::PermissionDenied.into());
-    let made = empty_folder(&folder, Path::new("elsewhere"), unsure, false);
+    let made = empty_folder(&COPILOT, &folder, Path::new("elsewhere"), unsure, false);
     assert_eq!(text_of(made.unwrap_err()), UNPREPARED);
 }
 
@@ -114,7 +126,7 @@ fn a_link_isnt_a_folder_of_our_own() {
     let world = World::new();
     let link = world.at("link");
     std::os::unix::fs::symlink(world.at("two"), &link).expect("link");
-    let made = empty_folder(&link, &world.at("repo"), no_git_entry, false);
+    let made = empty_folder(&COPILOT, &link, &world.at("repo"), no_git_entry, false);
     assert_eq!(text_of(made.unwrap_err()), UNPREPARED);
 }
 
@@ -225,7 +237,7 @@ fn the_folder_in_the_last_place_is_the_users_alone() {
     assert_eq!(handed.len(), 2, "control: {handed:?}");
     for above in [world.at("two"), open] {
         let folder = above.join("a");
-        empty_folder(&folder, &world.at("repo"), no_git_entry, true).expect("made");
+        empty_folder(&COPILOT, &folder, &world.at("repo"), no_git_entry, true).expect("made");
         let only = show(&folder);
         assert_eq!(only.len(), 1, "one entry: {only:?}");
         assert!(only[0].ends_with(":(OI)(CI)(F)"), "{only:?}");
@@ -328,7 +340,7 @@ fn a_start_clears_away_what_a_crash_left() {
     let world = World::new();
     let repo = world.at("repo");
     let empty = world.at("one").join("copilot-empty");
-    let of_a_run = || format!("{RUN}{}", uuid::Uuid::new_v4().simple());
+    let of_a_run = || format!("{}{}", COPILOT.run, uuid::Uuid::new_v4().simple());
     let old = [empty.join(of_a_run()), world.at("two").join(of_a_run())];
     std::fs::create_dir_all(old[0].join("inside")).expect("folder");
     std::fs::create_dir(&old[1]).expect("folder");
@@ -498,6 +510,370 @@ fn a_trusted_folder_is_found_however_it_is_spelled() {
             "{trusted}"
         );
     }
+}
+
+// ------------------------------------------------------------ Codex's settings
+
+/// `folder` as the root of a project.
+fn project(folder: &Path) -> PathBuf {
+    std::fs::create_dir_all(folder.join(".git")).expect("git dir");
+    std::fs::write(folder.join(".git").join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+    folder.to_path_buf()
+}
+
+fn link(at: &Path, to: &Path) {
+    #[cfg(windows)]
+    crate::test_junction::make_junction(at, to);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, at).expect("link");
+}
+
+#[test]
+fn codexs_settings_count_on_the_way_up_to_the_projects_root_only() {
+    let world = World::new();
+    let repo = project(&world.at("repo"));
+    let start = repo.join("a").join("b");
+    std::fs::create_dir_all(&start).expect("folder");
+    for (settings, counts) in [
+        (repo.join(".codex"), true),
+        (repo.join("a").join(".codex"), true),
+        (start.join(".codex"), true),
+        (repo.join("beside").join(".codex"), false),
+        (repo.join("a").join("beside").join(".codex"), false),
+        (start.join("below").join(".codex"), false),
+        (world.at(".codex"), false),
+    ] {
+        assert!(!codex_settings_in_the_way(&start), "control");
+        std::fs::create_dir_all(&settings).expect("settings");
+        let found = codex_settings_in_the_way(&start);
+        assert_eq!(found, counts, "{}", settings.display());
+        std::fs::remove_dir(&settings).expect("settings");
+    }
+}
+
+/// What it leads to doesn't matter, nor whether that is there.
+#[test]
+fn whatever_is_named_like_codexs_settings_counts() {
+    let world = World::new();
+    let repo = project(&world.at("repo"));
+    let settings = repo.join(".codex");
+    std::fs::write(&settings, "x").expect("file");
+    assert!(codex_settings_in_the_way(&repo), "a file");
+    std::fs::remove_file(&settings).expect("file");
+    assert!(!codex_settings_in_the_way(&repo));
+    link(&settings, &world.at("one"));
+    assert!(codex_settings_in_the_way(&repo), "a link");
+    std::fs::remove_dir(world.at("one")).expect("target");
+    assert!(codex_settings_in_the_way(&repo), "one that leads nowhere");
+}
+
+/// A `.git` folder without a `HEAD` isn't a repository to Codex, a `.git` file is one, and
+/// without any above it there is only the folder itself.
+#[test]
+fn the_projects_root_is_the_one_codex_finds() {
+    let world = World::new();
+    let repo = project(&world.at("repo"));
+    let inner = repo.join("inner");
+    std::fs::create_dir_all(inner.join(".git")).expect("no repository");
+    std::fs::create_dir(repo.join(".codex")).expect("settings");
+    assert!(codex_settings_in_the_way(&inner), "passed over");
+    std::fs::write(inner.join(".git").join("HEAD"), "x").expect("HEAD");
+    assert!(!codex_settings_in_the_way(&inner), "a root of its own");
+    std::fs::remove_dir_all(inner.join(".git")).expect("git dir");
+    std::fs::write(inner.join(".git"), "gitdir: elsewhere\n").expect("git file");
+    assert!(!codex_settings_in_the_way(&inner), "so is a worktree");
+    std::fs::remove_file(inner.join(".git")).expect("git file");
+    #[cfg(unix)]
+    {
+        link(&inner.join(".git"), Path::new("/dev/null"));
+        assert!(
+            !codex_settings_in_the_way(&inner),
+            "neither file nor folder"
+        );
+        std::fs::remove_file(inner.join(".git")).expect("link");
+    }
+    std::fs::remove_dir_all(repo.join(".git")).expect("git dir");
+    let mut above = world.root.path().ancestors();
+    if above.any(|at| at.join(".git").exists()) {
+        println!("not checked: the temporary folder is in a repository");
+        return;
+    }
+    assert!(!codex_settings_in_the_way(&inner), "no root above");
+    std::fs::create_dir(inner.join(".codex")).expect("settings");
+    assert!(codex_settings_in_the_way(&inner), "the folder itself");
+}
+
+/// Codex can walk up from either spelling of its folder.
+#[test]
+fn both_spellings_of_a_linked_folder_are_looked_along() {
+    let world = World::new();
+    let (repo, other) = (project(&world.at("repo")), project(&world.at("one")));
+    std::fs::create_dir(repo.join("inner")).expect("folder");
+    link(&other.join("linked"), &repo.join("inner"));
+    let start = other.join("linked");
+    for settings in [repo.join(".codex"), other.join(".codex")] {
+        assert!(!codex_settings_in_the_way(&start), "control");
+        std::fs::create_dir(&settings).expect("settings");
+        assert!(codex_settings_in_the_way(&start), "{}", settings.display());
+        std::fs::remove_dir(&settings).expect("settings");
+    }
+}
+
+/// A link that leads to itself can't be looked behind.
+#[cfg(unix)]
+#[test]
+fn a_root_that_cant_be_told_counts_as_in_the_way() {
+    let world = World::new();
+    let repo = world.at("repo");
+    link(&repo.join(".git"), &repo.join(".git"));
+    assert!(codex_settings_in_the_way(&repo), ".git");
+    std::fs::remove_file(repo.join(".git")).expect("link");
+    std::fs::create_dir(repo.join(".git")).expect("git dir");
+    let head = repo.join(".git").join("HEAD");
+    link(&head, &head);
+    assert!(codex_settings_in_the_way(&repo), "HEAD");
+    std::fs::remove_file(&head).expect("link");
+    assert!(!codex_settings_in_the_way(&repo), "control");
+}
+
+// ------------------------------------------------------------ where Codex starts
+
+impl World {
+    /// The repository with Codex settings of its own.
+    fn with_codex_settings(&self) -> PathBuf {
+        let repo = project(&self.at("repo"));
+        std::fs::create_dir(repo.join(".codex")).expect("settings");
+        repo
+    }
+
+    fn codex(&self, places: Places) -> AppResult<Away> {
+        let away = codex_place(|| Ok(places), &self.at("repo"), false);
+        away.map(|away| away.expect("a folder of its own"))
+    }
+}
+
+#[test]
+fn codex_starts_in_a_repository_without_settings_for_it() {
+    let world = World::new();
+    let repo = project(&world.at("repo"));
+    for at_commit in [false, true] {
+        let place = codex_place(|| panic!("no folder is needed"), &repo, at_commit);
+        assert!(place.expect("starts").is_none(), "{at_commit}");
+    }
+}
+
+#[tokio::test]
+async fn codex_starts_in_an_empty_folder_where_its_settings_are() {
+    let world = World::new();
+    let repo = world.with_codex_settings();
+    let away = world.codex(world.places()).expect("a folder");
+    let folder = away.path().to_path_buf();
+    assert_eq!(folder.parent(), Some(&*world.at("one").join("codex-empty")));
+    let name = folder.file_name().and_then(|name| name.to_str());
+    assert!(name.is_some_and(|name| name.starts_with("gitdesktop-codex-") && is_of_a_run(name)));
+    assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 0);
+    assert_eq!(away.as_text().ok(), folder.to_str());
+    assert!(!codex_settings_in_the_way(&folder));
+    away.remove().await;
+    assert!(!folder.exists());
+    // A run that ends early only drops it.
+    let away = world.codex(world.places()).expect("a folder");
+    let folder = away.path().to_path_buf();
+    drop(away);
+    assert!(!folder.exists());
+    assert!(
+        repo.join(".codex").is_dir(),
+        "nothing goes from the repository"
+    );
+}
+
+/// Its prompt says that the repository's files are there.
+#[test]
+fn a_review_that_was_prepared_doesnt_start_elsewhere() {
+    let world = World::new();
+    let repo = world.with_codex_settings();
+    let place = codex_place(|| panic!("no folder is made"), &repo, true);
+    assert_eq!(text_of(place.unwrap_err()), CODEX_FOUND);
+}
+
+/// In neither place, whatever is wrong with Copilot's files.
+#[test]
+fn nothing_of_copilots_is_asked_for_codex() {
+    let world = World::new();
+    world.with_codex_settings();
+    let away = |second: bool| {
+        let mut places = world.places();
+        if second {
+            places.probe = |entry| match entry.parent().is_some_and(|at| at.ends_with("one")) {
+                true => Ok(()),
+                false => no_git_entry(entry),
+            };
+        }
+        let away = world.codex(places).expect("a folder");
+        let place = if second { "two" } else { "one" };
+        assert!(away.path().starts_with(world.at(place)), "{place}");
+    };
+    world.trusts("config.json", &[world.root.path()]);
+    away(false);
+    away(true);
+    std::fs::write(world.at("copilot").join("config.json"), "{ not json").expect("config");
+    away(false);
+    away(true);
+    let mut places = world.places();
+    places.copilot = None;
+    assert!(world.codex(places).is_ok());
+}
+
+#[test]
+fn a_codex_run_without_a_folder_says_why_in_its_own_words() {
+    let world = World::new();
+    let repo = world.with_codex_settings();
+    let mut places = world.places();
+    places.probe = |_| Ok(());
+    let nowhere = world.codex(places).unwrap_err();
+    assert_eq!(text_of(nowhere), CODEX_IN_A_REPOSITORY);
+    let mut places = world.places();
+    let file = world.at("file");
+    std::fs::write(&file, "x").expect("file");
+    (places.data, places.second) = (file.join("data"), file.join("second"));
+    let unmade = world.codex(places).unwrap_err();
+    assert_eq!(text_of(unmade), CODEX_UNPREPARED);
+    let none = codex_place(|| Err(unprepared(())), &repo, false);
+    assert_eq!(text_of(none.unwrap_err()), CODEX_UNPREPARED);
+}
+
+/// A folder whose name isn't Unicode can't be an argument.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_codex_cant_be_told_refuses_the_run() {
+    use std::os::unix::ffi::OsStrExt;
+    let world = World::new();
+    world.with_codex_settings();
+    let mut places = world.places();
+    places.data = world.at("one").join(std::ffi::OsStr::from_bytes(b"\xFF"));
+    let away = world.codex(places).expect("a folder");
+    assert_eq!(text_of(away.as_text().unwrap_err()), CODEX_UNPREPARED);
+}
+
+/// Whichever of the two starts next, the old folders of both go.
+#[test]
+fn a_start_clears_away_what_a_crash_left_of_either() {
+    let world = World::new();
+    world.with_codex_settings();
+    let old = || {
+        let names = [("copilot-empty", &COPILOT), ("codex-empty", &CODEX)];
+        let folders = names.map(|(data, program)| {
+            let name = || format!("{}{}", program.run, uuid::Uuid::new_v4().simple());
+            let own = world.at("one").join(data).join(name());
+            std::fs::create_dir_all(own.join("inside")).expect("folder");
+            let shared = [world.at("two").join(name()), world.at("two").join(name())];
+            std::fs::create_dir(&shared[0]).expect("folder");
+            std::fs::create_dir_all(shared[1].join("inside")).expect("folder");
+            (own, shared)
+        });
+        // A project of the user's whose name begins the same way.
+        std::fs::create_dir_all(world.at("two").join("gitdesktop-codex-demo")).expect("folder");
+        folders
+    };
+    for codex in [true, false] {
+        let folders = old();
+        let mut places = world.places();
+        places.now += LEFT_BEHIND + Duration::from_secs(600);
+        let away = match codex {
+            true => world.codex(places),
+            false => Away::open(&places, &world.at("repo"), true),
+        };
+        drop(away.expect("a folder"));
+        for (own, [empty, full]) in folders {
+            assert!(!own.exists(), "{codex}: {}", own.display());
+            assert!(!empty.exists(), "{codex}: {}", empty.display());
+            assert!(
+                full.exists(),
+                "{codex}: another account's can hold anything"
+            );
+        }
+        assert!(world.at("two").join("gitdesktop-codex-demo").exists());
+    }
+}
+
+/// What Codex finds in the empty folder when it would have started in `repo`, a folder of the
+/// repository with `files`.
+fn codex_told_in(repo: &str, files: &[(&str, &[u8])]) -> Option<String> {
+    let world = World::new();
+    world.with_codex_settings();
+    let start = world.at("repo").join(repo);
+    std::fs::create_dir_all(&start).expect("folder");
+    for (name, bytes) in files {
+        let file = world.at("repo").join(name);
+        std::fs::create_dir_all(file.parent().expect("folder")).expect("folder");
+        std::fs::write(file, bytes).expect("file");
+    }
+    let away = codex_place(|| Ok(world.places()), &start, false);
+    let away = away.expect("starts").expect("a folder of its own");
+    assert_eq!(away.add_instructions(&start), None);
+    std::fs::read_to_string(away.path().join("AGENTS.md")).ok()
+}
+
+#[test]
+fn codex_is_told_what_it_would_have_read_itself() {
+    let files: [(&str, &[u8]); 9] = [
+        ("AGENTS.md", b"root"),
+        ("a/AGENTS.md", b"passed over"),
+        ("a/AGENTS.override.md", b"a\r\nfirst"),
+        ("a/b/AGENTS.md", b"b"),
+        ("a/b/c/AGENTS.md", b"below"),
+        ("beside/AGENTS.md", b"beside"),
+        ("CLAUDE.md", b"for another agent"),
+        ("GEMINI.md", b"for another agent"),
+        (".github/copilot-instructions.md", b"for another agent"),
+    ];
+    assert_eq!(codex_told_in("a/b", &files), own("root\n\na\nfirst\n\nb"));
+    assert_eq!(codex_told_in("", &files), own("root"));
+    assert_eq!(codex_told_in("", &files[6..]), None);
+    // A folder of that name isn't a file to read.
+    let folder: [(&str, &[u8]); 2] = [("AGENTS.override.md/x", b"no"), ("AGENTS.md", b"root")];
+    assert_eq!(codex_told_in("", &folder), own("root"));
+}
+
+#[test]
+fn codexs_instructions_are_cut_at_its_own_limit() {
+    let half = format!("{}\n", "a".repeat(8)).repeat(2_500);
+    let files: [(&str, &[u8]); 2] = [
+        ("AGENTS.md", half.as_bytes()),
+        ("a/AGENTS.md", half.as_bytes()),
+    ];
+    let whole = codex_told_in("", &files).expect("instructions");
+    assert!(!whole.contains(CUT), "one of them fits");
+    let told = codex_told_in("a", &files).expect("instructions");
+    assert!(told.len() <= 32 * 1024 && told.len() > 32 * 1024 - 10);
+    assert!(told.ends_with(&format!("aaaaaaaa\n{CUT}")));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_repository_isnt_read_for_codex() {
+    let world = World::new();
+    let repo = world.with_codex_settings();
+    let read = |to: PathBuf| {
+        std::fs::write(&to, "one").expect("file");
+        link(&repo.join("AGENTS.md"), &to);
+        let told = codexs_instructions(&repo);
+        std::fs::remove_file(repo.join("AGENTS.md")).expect("link");
+        told
+    };
+    assert_eq!(read(repo.join("docs.md")), own("one"), "control");
+    assert_eq!(read(world.at("two").join("AGENTS.md")), None);
+}
+
+#[test]
+fn codex_runs_without_the_instructions_and_says_so() {
+    let world = World::new();
+    let repo = world.with_codex_settings();
+    let away = world.codex(world.places()).expect("folder");
+    std::fs::remove_dir(away.path()).expect("folder");
+    assert_eq!(away.add_instructions(&repo), None, "nothing to miss");
+    std::fs::write(repo.join("AGENTS.md"), "one").expect("file");
+    assert_eq!(away.add_instructions(&repo).as_deref(), Some(CODEX_UNTOLD));
 }
 
 // ------------------------------------------------------------ arguments and text
@@ -875,7 +1251,7 @@ fn every_host_run_that_only_reads_starts_outside() {
     const ASKED: &str = "an older Copilot is found out before a folder is made";
     let source = include_str!("../../agent.rs");
     let session = "let away = if host_copilot && read_only { let places = outside::Places::of(&app)?; let repo = Path::new(&worktree_path); Some(outside::Away::open(&places, repo, true)?) } else { None };";
-    let review = "let away = match kind { AgentKind::Copilot => { let places = outside::Places::of(&app)?; let repo = Path::new(&repo_path); Some(outside::Away::open(&places, repo, repo_aware)?) } _ => None, };";
+    let review = "let away = match kind { AgentKind::Copilot => { let places = outside::Places::of(&app)?; let repo = Path::new(&repo_path); Some(outside::Away::open(&places, repo, repo_aware)?) } AgentKind::Codex => { let places = || outside::Places::of(&app); let repo = Path::new(&repo_path); outside::codex_place(places, repo, at_commit.unwrap_or(false))? } _ => None, };";
     let told = "let told_its_folder = host_copilot && resume && outside::is_told_its_folder(None, read_only).await?;";
     for (name, opened, repo, resumed, reads) in [
         (
@@ -888,7 +1264,17 @@ fn every_host_run_that_only_reads_starts_outside() {
         ("agent_review", review, "&repo_path", "false", "repo_aware"),
     ] {
         let live = name == "agent_session";
-        let started = format!("started_in.unwrap_or({repo})");
+        // A review takes the folder once, for its arguments too, and a session here.
+        let (cwd, started) = match live {
+            true => (
+                "started_in.unwrap_or(&worktree_path)",
+                "let started_in = away.as_ref().and_then(|away| away.path().to_str());",
+            ),
+            false => (
+                "start",
+                "let start = match &away { Some(away) => away.as_text()?, None => repo_path.as_str(), };",
+            ),
+        };
         let check = |scan: &Scan| {
             let stmts = scan.stmts();
             let made = stmts.iter().find(|stmt| stmt.is(opened));
@@ -906,16 +1292,17 @@ fn every_host_run_that_only_reads_starts_outside() {
                 ),
                 (
                     given.len() == 1
-                        && given
-                            .expect_one()
-                            .args_are(&["&mut args", "away.as_ref()", repo, resumed]),
+                        && given.expect_one().args_are(&[
+                            "&mut args",
+                            "away.as_ref()",
+                            repo,
+                            resumed,
+                        ]),
                     GIVEN,
                 ),
                 (
-                    last.is_some_and(|run| run.arg(5).is_some_and(|cwd| cwd.is(&started)))
-                        && scan.stmts().iter().any(|stmt| {
-                            stmt.is("let started_in = away.as_ref().and_then(|away| away.path().to_str());")
-                        }),
+                    last.is_some_and(|run| run.arg(5).is_some_and(|given| given.is(cwd)))
+                        && scan.stmts().iter().any(|stmt| stmt.is(started)),
                     STARTED,
                 ),
                 (
@@ -923,7 +1310,8 @@ fn every_host_run_that_only_reads_starts_outside() {
                     TOLD,
                 ),
                 (
-                    !live || matches!((&asked, &made), (Some(asked), Some(made)) if asked.at().start < made.at().start),
+                    !live
+                        || matches!((&asked, &made), (Some(asked), Some(made)) if asked.at().start < made.at().start),
                     ASKED,
                 ),
             ])
@@ -936,6 +1324,11 @@ fn every_host_run_that_only_reads_starts_outside() {
         } else {
             ("repo, repo_aware)", "repo, true)")
         };
+        let starts = if live {
+            ("started_in.unwrap_or(", "None.unwrap_or(")
+        } else {
+            ("Some(away) => away.as_text()?", "Some(_) => &repo_path")
+        };
         for (from, to, what, clause) in [
             (
                 "Some(outside::Away::open(",
@@ -945,12 +1338,7 @@ fn every_host_run_that_only_reads_starts_outside() {
             ),
             (adds.0, adds.1, "the wrong kind of run", OPENED),
             ("away.as_ref(),", "None,", "no arguments", GIVEN),
-            (
-                "started_in.unwrap_or(",
-                "None.unwrap_or(",
-                "in the repository",
-                STARTED,
-            ),
+            (starts.0, starts.1, "in the repository", STARTED),
             ("outside::repository_text(", "other_text(", "no text", TOLD),
             (
                 "if away.is_some() {",

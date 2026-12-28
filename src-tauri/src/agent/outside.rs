@@ -1,6 +1,7 @@
-//! Copilot while it only reads. Started inside a repository it trusts, it runs that
-//! repository's hooks and MCP servers whatever its flags say, so it starts in an empty folder
-//! outside every repository and reads the repository by path. Measured on 1.0.105.
+//! Runs that start in an empty folder outside every repository. Copilot while it only reads:
+//! started inside a repository it trusts, it runs that repository's hooks and MCP servers
+//! whatever its flags say (measured on 1.0.105), so it reads the repository by path. And a
+//! one-shot run of Codex, where the repository brings Codex settings of its own.
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
@@ -24,34 +25,86 @@ const TOO_OLD_TO_CONTINUE: &str = "This version of Copilot can't continue a conv
 const IN_A_REPOSITORY: &str = "GitDesktop can't start Copilot for reading: every folder it could start in is inside a Git repository, and Copilot would run that repository's hooks.";
 const UNTOLD: &str = "Copilot ran without this repository's own instructions, such as AGENTS.md, because GitDesktop couldn't write them to the folder Copilot starts in.";
 
+const CODEX_UNPREPARED: &str = "GitDesktop couldn't make an empty folder for Codex to start in, so it didn't start. Check that GitDesktop's data folder can be written to, then try again.";
+const CODEX_IN_A_REPOSITORY: &str = "This project has its own Codex settings, so Codex has to start outside it, and every folder it could start in is inside a Git repository.";
+const CODEX_UNTOLD: &str = "Codex ran without this repository's own instructions, such as AGENTS.md, because GitDesktop couldn't write them to the folder Codex starts in.";
+const CODEX_FOUND: &str = "Codex didn't start, because GitDesktop found the project's own Codex settings (the .codex folder) where it was about to start, or couldn't check for them. Try again.";
+
+/// What differs between the programs that start in an empty folder.
+#[derive(Debug)]
+struct Program {
+    /// How the folders of its one-shot runs begin.
+    run: &'static str,
+    /// Where those are below our data folder.
+    data: &'static str,
+    unprepared: &'static str,
+    in_a_repository: &'static str,
+    untold: &'static str,
+    /// The text of the files it takes its instructions from in a repository.
+    instructions: fn(&Path) -> Option<String>,
+}
+
+static COPILOT: Program = Program {
+    run: "gitdesktop-copilot-",
+    data: "copilot-empty",
+    unprepared: UNPREPARED,
+    in_a_repository: IN_A_REPOSITORY,
+    untold: UNTOLD,
+    instructions: own_instructions,
+};
+static CODEX: Program = Program {
+    run: "gitdesktop-codex-",
+    data: "codex-empty",
+    unprepared: CODEX_UNPREPARED,
+    in_a_repository: CODEX_IN_A_REPOSITORY,
+    untold: CODEX_UNTOLD,
+    instructions: codexs_instructions,
+};
+
+impl Program {
+    fn unprepared(&self) -> AppError {
+        AppError::Command(self.unprepared.into())
+    }
+
+    fn in_a_repository(&self) -> AppError {
+        AppError::Command(self.in_a_repository.into())
+    }
+}
+
 fn unprepared<E>(_: E) -> AppError {
     AppError::Command(UNPREPARED.into())
 }
 
-/// Makes `folder`, for its owner alone, and checks that Copilot finds nothing in it: it is
+/// Makes `folder`, for its owner alone, and checks that `program` finds nothing in it: it is
 /// empty, no folder above it is a repository, and `repo` lies neither above nor below it.
 /// `anew`: one that is there already is refused, since where others can write it may be theirs.
-fn empty_folder(folder: &Path, repo: &Path, probe: GitEntryProbe, anew: bool) -> AppResult<()> {
+fn empty_folder(
+    program: &Program,
+    folder: &Path,
+    repo: &Path,
+    probe: GitEntryProbe,
+    anew: bool,
+) -> AppResult<()> {
     for above in folder.ancestors() {
         match probe(&above.join(".git")) {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(unprepared(e)),
-            Ok(()) => return Err(AppError::Command(IN_A_REPOSITORY.into())),
+            Err(_) => return Err(program.unprepared()),
+            Ok(()) => return Err(program.in_a_repository()),
         }
     }
     match make_private(folder, anew) {
         Err(e) if e.kind() == ErrorKind::AlreadyExists && !anew => {}
-        made => made.map_err(unprepared)?,
+        made => made.map_err(|_| program.unprepared())?,
     }
     let real = std::fs::symlink_metadata(folder).is_ok_and(|found| found.is_dir());
     let empty = std::fs::read_dir(folder).is_ok_and(|mut found| found.next().is_none());
     if !real || !empty {
-        return Err(AppError::Command(UNPREPARED.into()));
+        return Err(program.unprepared());
     }
     let resolved = |path: &Path| spelled(&path.canonicalize().unwrap_or_else(|_| path.into()));
     let (folder, repo) = (resolved(folder), resolved(repo));
     if holds(&folder, &repo) || holds(&repo, &folder) {
-        return Err(AppError::Command(IN_A_REPOSITORY.into()));
+        return Err(program.in_a_repository());
     }
     Ok(())
 }
@@ -132,11 +185,10 @@ fn holds(folder: &str, path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// The folders of one-shot runs, which a later run may clear away once they are old.
-const RUN: &str = "gitdesktop-copilot-";
+/// How old the folder of a one-shot run is before a later run may clear it away.
 const LEFT_BEHIND: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Where Copilot may start while it only reads.
+/// Where a run may start in an empty folder.
 #[derive(Debug, Clone)]
 pub(crate) struct Places {
     data: PathBuf,
@@ -215,13 +267,36 @@ impl Places {
         repo: &Path,
         adds_repo: bool,
     ) -> AppResult<PathBuf> {
-        clear_old(&self.data.join("copilot-empty"), self.now, |old| {
-            std::fs::remove_dir_all(old)
-        });
-        clear_old(&self.second, self.now, |old| std::fs::remove_dir(old));
+        self.clear_old_runs();
         let trusted = || trusted_folders(self.copilot.as_deref());
         // One that can't be read refuses the run whichever place it would have got.
         let known = adds_repo.then(trusted).transpose()?;
+        self.first_of(&COPILOT, folders, repo, |anew| match (&known, anew) {
+            (Some(trusted), _) => Ok(trusted.clone()),
+            (None, true) => trusted(),
+            (None, false) => Ok(Vec::new()),
+        })
+    }
+
+    /// Those of either program, whichever starts now.
+    fn clear_old_runs(&self) {
+        for program in [&COPILOT, &CODEX] {
+            clear_old(&self.data.join(program.data), self.now, |old| {
+                std::fs::remove_dir_all(old)
+            });
+        }
+        clear_old(&self.second, self.now, |old| std::fs::remove_dir(old));
+    }
+
+    /// The first of `folders` that `program` can start in, made anew. `trusted` names the folders
+    /// it must not lie in, asked for each with whether it is outside our own data folder.
+    fn first_of(
+        &self,
+        program: &Program,
+        folders: [PathBuf; 2],
+        repo: &Path,
+        trusted: impl Fn(bool) -> AppResult<Vec<PathBuf>>,
+    ) -> AppResult<PathBuf> {
         let mut failed = None;
         for folder in folders {
             let anew = !folder.starts_with(&self.data);
@@ -231,12 +306,8 @@ impl Places {
                 true => std::fs::remove_dir(&folder),
                 false => std::fs::remove_dir_all(&folder),
             };
-            let trusted = match (&known, anew) {
-                (Some(trusted), _) => trusted.clone(),
-                (None, true) => trusted()?,
-                (None, false) => Vec::new(),
-            };
-            if let Err(error) = empty_folder(&folder, repo, self.probe, anew) {
+            let trusted = trusted(anew)?;
+            if let Err(error) = empty_folder(program, &folder, repo, self.probe, anew) {
                 failed = failed.or(Some(error));
             } else if is_trusted(&trusted, &folder) {
                 let _ = std::fs::remove_dir(&folder);
@@ -246,14 +317,25 @@ impl Places {
                 return Ok(folder);
             }
         }
-        Err(failed.unwrap_or_else(|| unprepared(())))
+        Err(failed.unwrap_or_else(|| program.unprepared()))
+    }
+
+    /// Both folders of a new one-shot run, best first.
+    fn of_a_run(&self, program: &Program) -> [PathBuf; 2] {
+        let name = format!("{}{}", program.run, uuid::Uuid::new_v4().simple());
+        [
+            self.data.join(program.data).join(&name),
+            self.second.join(&name),
+        ]
     }
 }
 
-/// Whether `name` is one [`Away::open`] gives, to the last character: a project of the user's
-/// can begin with the same words.
+/// Whether `name` is one [`Places::of_a_run`] gives, to the last character: a project of the
+/// user's can begin with the same words.
 fn is_of_a_run(name: &str) -> bool {
-    name.strip_prefix(RUN).is_some_and(|id| {
+    let mut programs = [&COPILOT, &CODEX].into_iter();
+    let id = programs.find_map(|program| name.strip_prefix(program.run));
+    id.is_some_and(|id| {
         uuid::Uuid::try_parse(id).is_ok_and(|read| {
             read.get_version() == Some(uuid::Version::Random) && read.simple().to_string() == id
         })
@@ -281,21 +363,31 @@ fn clear_old(parent: &Path, now: SystemTime, remove: impl Fn(&Path) -> std::io::
 /// An empty folder for one run, gone when the run is.
 #[derive(Debug)]
 pub(crate) struct Away {
+    program: &'static Program,
     folder: Option<PathBuf>,
     adds_repo: bool,
 }
 
 impl Away {
-    /// `adds_repo`: the run opens the repository's files, so it gets the repository's path.
+    /// One for Copilot. `adds_repo`: the run opens the repository's files, so it gets the
+    /// repository's path.
     pub(crate) fn open(places: &Places, repo: &Path, adds_repo: bool) -> AppResult<Self> {
-        let name = format!("{RUN}{}", uuid::Uuid::new_v4().simple());
-        let folders = [
-            places.data.join("copilot-empty").join(&name),
-            places.second.join(&name),
-        ];
+        let folders = places.of_a_run(&COPILOT);
         Ok(Self {
+            program: &COPILOT,
             folder: Some(places.start_in(folders, repo, adds_repo)?),
             adds_repo,
+        })
+    }
+
+    /// One for Codex. What Copilot trusts isn't asked, so its files can't stop this run.
+    fn for_codex(places: &Places, repo: &Path) -> AppResult<Self> {
+        places.clear_old_runs();
+        let folders = places.of_a_run(&CODEX);
+        Ok(Self {
+            program: &CODEX,
+            folder: Some(places.first_of(&CODEX, folders, repo, |_| Ok(Vec::new()))?),
+            adds_repo: false,
         })
     }
 
@@ -303,17 +395,23 @@ impl Away {
         self.folder.as_deref().unwrap_or(Path::new(""))
     }
 
+    /// The folder as arguments spell it. One they can't spell refuses the run.
+    pub(super) fn as_text(&self) -> AppResult<&str> {
+        let folder = self.path().to_str();
+        folder.ok_or_else(|| self.program.unprepared())
+    }
+
     /// Puts the repository's own instructions in the folder, for a run that doesn't open the
     /// repository's files. A failure only costs the instructions: the text to show is returned.
     pub(super) fn add_instructions(&self, repo: &Path) -> Option<String> {
-        let own = (!self.adds_repo).then(|| own_instructions(repo))??;
+        let own = (!self.adds_repo).then(|| (self.program.instructions)(repo))??;
         let file = self.path().join(INSTRUCTIONS[0]);
         let mut anew = std::fs::File::options();
         let made = anew.write(true).create_new(true).open(&file);
         let written = made.and_then(|mut made| made.write_all(own.as_bytes()));
         written.err().map(|_| {
             let _ = std::fs::remove_file(&file);
-            UNTOLD.to_string()
+            self.program.untold.to_string()
         })
     }
 
@@ -331,6 +429,82 @@ impl Drop for Away {
             let _ = std::fs::remove_dir_all(folder);
         }
     }
+}
+
+/// Whether Codex would load settings of the repository when it starts in `folder`, asked of the
+/// disk as it is now. It can walk the path as given or as links resolve it, so either counts, and
+/// so does what can't be looked at. A repository in the home folder counts Codex's own `~/.codex`
+/// too: that costs a run its place there, and nothing is missed.
+pub(crate) fn codex_settings_in_the_way(folder: &Path) -> bool {
+    let is_there = |at: &&Path| {
+        let looked = at.join(".codex").symlink_metadata();
+        !matches!(looked, Err(e) if e.kind() == ErrorKind::NotFound)
+    };
+    let resolved = folder.canonicalize().ok();
+    let mut spellings = [Some(folder), resolved.as_deref()].into_iter().flatten();
+    spellings.any(|folder| match codexs_way(folder) {
+        Ok(way) => way.iter().any(is_there),
+        Err(_) => true,
+    })
+}
+
+/// [`codex_settings_in_the_way`] off this thread. A look that fails there counts as in the way.
+pub(crate) async fn codex_settings_off_thread(folder: &Path) -> bool {
+    let folder = folder.to_path_buf();
+    let look = tokio::task::spawn_blocking(move || codex_settings_in_the_way(&folder));
+    look.await.unwrap_or(true)
+}
+
+/// The folders Codex looks in for a project's files when it starts in `folder`: that one first,
+/// then each above it up to the project's root. Without a root it is `folder` alone.
+fn codexs_way(folder: &Path) -> std::io::Result<Vec<&Path>> {
+    let mut way = Vec::new();
+    for at in folder.ancestors() {
+        way.push(at);
+        if is_codexs_root(at)? {
+            return Ok(way);
+        }
+    }
+    Ok(vec![folder])
+}
+
+/// Codex passes over a `.git` folder without a `HEAD` in it, and takes a `.git` of any other
+/// kind. It follows links to both.
+fn is_codexs_root(folder: &Path) -> std::io::Result<bool> {
+    let found = |path: &Path| match std::fs::metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        looked => looked.map(Some),
+    };
+    let git = folder.join(".git");
+    Ok(match found(&git)? {
+        Some(entry) if entry.is_dir() => found(&git.join("HEAD"))?.is_some(),
+        Some(_) => true,
+        None => false,
+    })
+}
+
+/// Why a one-shot run of Codex ends when settings are where it was about to start, or can't be
+/// looked for there.
+pub(super) fn codex_settings_found() -> AppError {
+    AppError::Command(CODEX_FOUND.into())
+}
+
+/// The empty folder a one-shot run of Codex starts in, or `None` to start in `repo`. `at_commit`:
+/// `repo` was prepared at the commit under review and the prompt says that its files are there,
+/// so with settings in the way that run doesn't start at all.
+pub(super) fn codex_place(
+    places: impl FnOnce() -> AppResult<Places>,
+    repo: &Path,
+    at_commit: bool,
+) -> AppResult<Option<Away>> {
+    if !codex_settings_in_the_way(repo) {
+        return Ok(None);
+    }
+    if at_commit {
+        return Err(codex_settings_found());
+    }
+    let places = places().map_err(|_| CODEX.unprepared())?;
+    Away::for_codex(&places, repo).map(Some)
 }
 
 /// The folders Copilot trusts, by its own files. One that can't be read is an error: what it
@@ -453,7 +627,7 @@ pub(super) fn arguments(
     told: bool,
 ) -> AppResult<()> {
     let folder = match away {
-        Some(away) => away.path().to_str().ok_or_else(|| unprepared(()))?,
+        Some(away) => away.as_text()?,
         None => repo,
     };
     if told {
@@ -517,6 +691,8 @@ const OWN: &str = "# The repository's own instructions\n\nThe people who work on
 const CUT: &str = "[Cut here: the repository's instructions go on after this.]\n";
 /// The most of them a run gets, in bytes.
 const OWN_BYTES: usize = 64 * 1024;
+/// What Codex itself loads of a project's instructions by default. A user can set another limit.
+const CODEXS_BYTES: usize = 32 * 1024;
 /// How much of one file is read: enough to fill the limit in UTF-16 and with CRLF too.
 const READ_BYTES: u64 = 8 * OWN_BYTES as u64;
 
@@ -545,13 +721,35 @@ fn own_instructions(repo: &Path) -> Option<String> {
             break;
         }
     }
+    joined(&texts, OWN_BYTES)
+}
+
+/// The files Codex takes its instructions from in a repository, for a start in `repo`: at most
+/// one of each folder on its way, from the project's root down.
+fn codexs_instructions(repo: &Path) -> Option<String> {
+    let repo = repo.canonicalize().ok()?;
+    let way = codexs_way(&repo).unwrap_or_else(|_| vec![&repo]);
+    let root = way.last()?;
+    let texts = way.iter().rev().filter_map(|folder| {
+        let first = folder.join("AGENTS.override.md");
+        let file = match first.is_file() {
+            true => first,
+            false => folder.join(INSTRUCTIONS[0]),
+        };
+        instruction_text(root, &file).filter(|text| !text.is_empty())
+    });
+    joined(&texts.collect::<Vec<_>>(), CODEXS_BYTES)
+}
+
+/// `texts` below our heading, cut at a line where they would pass `limit` bytes in all.
+fn joined(texts: &[String], limit: usize) -> Option<String> {
     if texts.is_empty() {
         return None;
     }
     let mut own = String::from(OWN);
     let all = texts.join("\n\n") + "\n";
     for line in all.split_inclusive('\n') {
-        if own.len() + line.len() + CUT.len() > OWN_BYTES {
+        if own.len() + line.len() + CUT.len() > limit {
             own.push_str(CUT);
             break;
         }

@@ -2108,7 +2108,7 @@ pub(crate) const NOTICE_SIGN_INS_COPIED: &str = "signInsCopied";
 const NOTICE_SIGN_INS_NOT_COPIED: &str = "signInsNotCopied";
 const NOTICE_NO_SIGN_INS: &str = "noSignIns";
 
-/// Code of the notice that Copilot runs without the repository's own instructions.
+/// Code of the notice that a run starts without the repository's own instructions.
 const NOTICE_NO_INSTRUCTIONS: &str = "instructionsMissing";
 
 /// Code of the notice that a permission rule blocked an Antigravity step.
@@ -2444,6 +2444,15 @@ fn refuse_repo_programs(cwd: &str) -> AppResult<()> {
     match crate::repo_programs::opencode_refusal(Path::new(cwd)) {
         Some(refusal) => Err(AppError::Command(refusal)),
         None => Ok(()),
+    }
+}
+
+/// Refuses a one-shot start of Codex in `cwd` while it would load settings of the repository
+/// there.
+fn refuse_codex_settings(cwd: &str) -> AppResult<()> {
+    match outside::codex_settings_in_the_way(Path::new(cwd)) {
+        true => Err(outside::codex_settings_found()),
+        false => Ok(()),
     }
 }
 
@@ -5708,16 +5717,18 @@ fn clip_target(s: &str) -> String {
 /// stdin via the `-` sentinel.
 ///
 /// `sandbox` is the `-c` value that selects a Windows sandbox, `None` to leave
-/// that to the user's own settings.
+/// that to the user's own settings. `outside`: `folder` is an empty one of ours,
+/// and outside a repository Codex starts only when it is told not to check.
 fn codex_review_args(
     model: &str,
-    repo_path: &str,
+    folder: &str,
     effort: &str,
     sandbox: Option<&str>,
+    outside: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--cd".into(),
-        repo_path.into(),
+        folder.into(),
         "--ask-for-approval".into(),
         // It never prompts, and the read-only sandbox denies every write. Windows's `unelevated`
         // one holds back file changes alone, so some commands may go online there anyway.
@@ -5731,6 +5742,9 @@ fn codex_review_args(
     }
     args.push("exec".into());
     args.push("--json".into());
+    if outside {
+        args.push("--skip-git-repo-check".into());
+    }
     args.push("-c".into());
     args.push(CODEX_HOOKS_OFF.into());
     if let Some(setting) = sandbox {
@@ -6622,6 +6636,11 @@ async fn stream_agent(
     if host_opencode {
         refuse_repo_programs(cwd)?;
     }
+    // Looked at again right before the start, so what changed during the setup counts too. A
+    // session is the user's own work in the project and keeps the project's settings.
+    if kind == AgentKind::Codex && kill_tree_on_exit {
+        refuse_codex_settings(cwd)?;
+    }
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == ErrorKind::NotFound {
             AppError::Command(format!("{} CLI not found.", kind.label()))
@@ -6974,6 +6993,10 @@ pub async fn agent_review(
     // An append-only caller's ask for the answer alone: an Antigravity run then sends no
     // `delta`, only its terminal `done`. Absent = false; the other CLIs ignore it.
     whole_answer: Option<bool>,
+    // Whether the caller prepared `repo_path` at the commit it reviews. A Codex run then never
+    // starts anywhere else: with the repository's Codex settings there it ends with an error.
+    // Absent = false; the other CLIs ignore it.
+    at_commit: Option<bool>,
     review_id: String,
     on_event: Channel<ReviewEvent>,
 ) -> AppResult<ReviewOutcome> {
@@ -7044,15 +7067,26 @@ pub async fn agent_review(
         .map(|terminal| recorder.outcome(terminal));
     }
 
-    // Copilot starts in a folder of its own. Made before anything is written, so a refusal
-    // leaves no file behind.
+    // Copilot starts in a folder of its own, and so does Codex where the repository brings
+    // settings for it. Made before anything is written, so a refusal leaves no file behind.
     let away = match kind {
         AgentKind::Copilot => {
             let places = outside::Places::of(&app)?;
             let repo = Path::new(&repo_path);
             Some(outside::Away::open(&places, repo, repo_aware)?)
         }
+        AgentKind::Codex => {
+            let places = || outside::Places::of(&app);
+            let repo = Path::new(&repo_path);
+            outside::codex_place(places, repo, at_commit.unwrap_or(false))?
+        }
         _ => None,
+    };
+    // Every later mention of where the run starts is this one, so none can name the repository
+    // while there is a folder outside it.
+    let start = match &away {
+        Some(away) => away.as_text()?,
+        None => repo_path.as_str(),
     };
     let repo = Path::new(&repo_path);
     let missing = away.as_ref().and_then(|away| away.add_instructions(repo));
@@ -7064,9 +7098,9 @@ pub async fn agent_review(
     // Per-review MCP config exposing EXACTLY one server — GitDesktop itself,
     // read-only against `repo_path`. Written under `<app_data>/mcp` keyed by
     // `review_id`, same lifecycle as sessions; removed after the run on every path.
-    // Codex is excluded: host `codex exec` cancels every MCP tool call (stdin EOF →
-    // "declined", upstream), and its reviews self-explore anyway. Antigravity takes no
-    // MCP config from GitDesktop.
+    // Codex is excluded: host `codex exec` cancels every MCP tool call that the server
+    // doesn't mark as read-only (stdin EOF → "declined", upstream), and its reviews
+    // self-explore anyway. Antigravity takes no MCP config from GitDesktop.
     let self_mcp_wanted = mcp_self && !matches!(kind, AgentKind::Codex | AgentKind::Antigravity);
     let self_specs = if self_mcp_wanted {
         vec![crate::mcp::self_server_spec(&repo_path)?]
@@ -7087,7 +7121,7 @@ pub async fn agent_review(
     };
     // The answer isn't kept, since the user can change the mode between two runs.
     let codex_sandbox = if kind == AgentKind::Codex && cfg!(windows) {
-        Box::pin(crate::live::launch::codex_sandbox_setting(&binary, repo)).await
+        Box::pin(crate::live::launch::codex_sandbox_setting(&binary)).await
     } else {
         None
     };
@@ -7134,7 +7168,7 @@ pub async fn agent_review(
             )
         }
         AgentKind::Codex => (
-            codex_review_args(&model, &repo_path, &effort, codex_sandbox),
+            codex_review_args(&model, start, &effort, codex_sandbox, away.is_some()),
             format!("{system_prompt}\n\n{user_prompt}"),
         ),
         // Copilot takes the prompt as an argument, not stdin (see copilot_review_args).
@@ -7194,14 +7228,13 @@ pub async fn agent_review(
         repo_aware || self_mcp_wanted || matches!(kind, AgentKind::Codex),
         timeout_secs,
     );
-    let started_in = away.as_ref().and_then(|away| away.path().to_str());
     let result = stream_agent(
         cancel.notify.clone(),
         kind,
         &binary,
         args,
         stdin_text,
-        started_in.unwrap_or(&repo_path),
+        start,
         timeout,
         "review",
         timeout_configurable.unwrap_or(false),
@@ -7526,8 +7559,9 @@ pub(crate) async fn agent_session(
     //  - Copilot: host `--additional-mcp-config @<path>`; container = the auto-loaded
     //    `~/.copilot/mcp-config.json` in the mounted home. No allowlist needed.
     //  - opencode: the `OPENCODE_CONFIG` env var (host spawn env / container `-e`).
-    //  - Codex: container ONLY (host Codex cancels every MCP tool call — stdin EOF →
-    //    "declined", upstream), stdio servers only, via `~/.codex/config.toml`.
+    //  - Codex: container ONLY (host Codex cancels every MCP tool call that the server
+    //    doesn't mark as read-only — stdin EOF → "declined", upstream), stdio servers
+    //    only, via `~/.codex/config.toml`.
     // Host configs are written here; container ones in the container branch below.
     let mut mcp_config_path: Option<String> = None;
     if !mcp_specs.is_empty() {
@@ -22476,7 +22510,7 @@ mod session_core_tests {
                 }
             }
         }
-        let review = codex_review_args("m", "REPO", "high", None);
+        let review = codex_review_args("m", "REPO", "high", None, false);
         let wanted = args(&[
             "--cd",
             "REPO",
@@ -22497,8 +22531,14 @@ mod session_core_tests {
         assert_eq!(review, wanted);
         let mut with_it = wanted.clone();
         with_it.splice(12..12, args(&["-c", "windows.sandbox=\"unelevated\""]));
-        let review = codex_review_args("m", "REPO", "high", Some(CODEX_UNELEVATED));
+        let review = codex_review_args("m", "REPO", "high", Some(CODEX_UNELEVATED), false);
         assert_eq!(review, with_it);
+        // Outside every repository Codex starts only with this one more argument.
+        let mut outside = with_it;
+        outside.insert(10, "--skip-git-repo-check".into());
+        let review = codex_review_args("m", "REPO", "high", Some(CODEX_UNELEVATED), true);
+        assert_eq!(review, outside);
+        assert_eq!(review[9..11], args(&["--json", "--skip-git-repo-check"]));
     }
 
     /// The Store's PowerShell comes first on this `PATH`.
@@ -22527,11 +22567,11 @@ mod session_core_tests {
 
     #[tokio::test]
     async fn a_codex_review_gets_the_path_pair_with_the_unelevated_sandbox_only() {
-        let run = codex_review_args("m", "REPO", "high", Some(CODEX_UNELEVATED));
+        let run = codex_review_args("m", "REPO", "high", Some(CODEX_UNELEVATED), false);
         assert_eq!(started_here(run.clone()).await, with_pair(&run));
-        let other = codex_review_args("m", "REPO", "high", None);
+        let other = codex_review_args("m", "REPO", "high", None, false);
         assert_eq!(started_here(other.clone()).await, (other, None));
-        let folder = codex_review_args("", CODEX_UNELEVATED, "", None);
+        let folder = codex_review_args("", CODEX_UNELEVATED, "", None, false);
         assert_eq!(
             started_here(folder.clone()).await,
             (folder, None),
@@ -22557,7 +22597,7 @@ mod session_core_tests {
 
     #[tokio::test]
     async fn a_path_that_stays_changes_nothing() {
-        let run = codex_review_args("m", "REPO", "", Some(CODEX_UNELEVATED));
+        let run = codex_review_args("m", "REPO", "", Some(CODEX_UNELEVATED), false);
         let mut same = run.clone();
         let stays = std::future::ready((Vec::new(), None));
         let path = codex_shell(AgentKind::Codex, false, &mut same, stays).await;
@@ -22574,7 +22614,7 @@ mod session_core_tests {
     async fn a_codex_in_a_container_gets_no_path_pair() {
         for read_only in [false, true] {
             let inner = codex_session_args("m", false, true, None, "", read_only, false);
-            let sandboxed = codex_review_args("m", "/workspace", "", Some(CODEX_UNELEVATED));
+            let sandboxed = codex_review_args("m", "/workspace", "", Some(CODEX_UNELEVATED), false);
             for inner in [inner, sandboxed] {
                 let run = [args(&["run", "--rm", "image", "codex"]), inner].concat();
                 let mut same = run.clone();
@@ -22587,7 +22627,7 @@ mod session_core_tests {
 
     #[tokio::test]
     async fn no_other_agent_gets_codexs_path() {
-        let run = codex_review_args("m", "REPO", "", Some(CODEX_UNELEVATED));
+        let run = codex_review_args("m", "REPO", "", Some(CODEX_UNELEVATED), false);
         for kind in [
             AgentKind::Claude,
             AgentKind::Copilot,
@@ -22602,19 +22642,25 @@ mod session_core_tests {
 
     #[test]
     fn a_review_asks_codex_once_and_only_on_windows() {
-        const ASKED: &str = "one question, to the program that runs, about this repository";
+        const ASKED: &str = "one question, to the program that runs";
         const ONLY: &str = "asked for Codex on Windows alone, off the stack";
         const PASSED: &str = "the answer in the arguments";
         let check = |scan: &Scan| {
             let asked = scan.calls("codex_sandbox_setting");
             let kept = "let codex_sandbox = if kind == AgentKind::Codex && cfg!(windows) {
-                Box::pin(crate::live::launch::codex_sandbox_setting(&binary, repo)).await
+                Box::pin(crate::live::launch::codex_sandbox_setting(&binary)).await
             } else { None };";
             let run = scan.calls("codex_review_args");
-            let given = ["&model", "&repo_path", "&effort", "codex_sandbox"];
+            let given = [
+                "&model",
+                "start",
+                "&effort",
+                "codex_sandbox",
+                "away.is_some()",
+            ];
             first_failing(&[
                 (
-                    asked.len() == 1 && asked.expect_one().args_are(&["&binary", "repo"]),
+                    asked.len() == 1 && asked.expect_one().args_are(&["&binary"]),
                     ASKED,
                 ),
                 (scan.stmts().iter().any(|stmt| stmt.is(kept)), ONLY),
@@ -22625,7 +22671,16 @@ mod session_core_tests {
         assert_eq!(check(&scan), Ok(()));
         let open = open_text(&scan);
         for (from, to, clause) in [
-            ("setting(&binary, repo)", "setting(&binary, cwd)", ASKED),
+            (
+                "setting(&binary)",
+                "setting(&binary, Path::new(start))",
+                ASKED,
+            ),
+            (
+                "setting(&binary)",
+                "setting(&binary, Path::new(&repo_path))",
+                ASKED,
+            ),
             (
                 "AgentKind::Codex && cfg!(windows)",
                 "AgentKind::Codex",
@@ -22636,7 +22691,9 @@ mod session_core_tests {
                 "cfg!(windows)",
                 ONLY,
             ),
-            ("&effort, codex_sandbox)", "&effort, None)", PASSED),
+            ("&effort, codex_sandbox,", "&effort, None,", PASSED),
+            ("(&model, start,", "(&model, &repo_path,", PASSED),
+            ("away.is_some())", "true)", PASSED),
         ] {
             flips(&check, &scan, &open.replacen(from, to, 1), to, clause);
         }
@@ -22706,6 +22763,168 @@ mod session_core_tests {
         let late = format!("{}\n    {}", ended.src(), look.src());
         let late = spliced(&gone, look.at(), &late);
         flips(&check, &scan, &late, "the look after the check", STOP);
+    }
+
+    /// The core needs the app, so where it starts Codex is read from its source.
+    #[test]
+    fn a_codex_review_starts_in_the_place_chosen_for_it() {
+        const CHOSEN: &str = "one choice for Codex, with whether the caller prepared the folder";
+        const ONCE: &str = "the start read from that choice once, right after it";
+        const BEFORE: &str = "chosen before Codex is asked about its sandbox";
+        const STARTED: &str = "the run starts there";
+        let check = |scan: &Scan| {
+            let chosen = scan.calls("codex_place");
+            let given = ["places", "repo", "at_commit.unwrap_or(false)"];
+            let arm = "AgentKind::Codex => { let places = || outside::Places::of(&app);
+                let repo = Path::new(&repo_path);
+                outside::codex_place(places, repo, at_commit.unwrap_or(false))? }";
+            let arms = scan.nodes().kind(Kind::Arm).filter(|node| node.is(arm));
+            let start = "let start = match &away { Some(away) => away.as_text()?,
+                None => repo_path.as_str(), };";
+            let stmts = scan.stmts();
+            let start = stmts.filter(|stmt| stmt.is(start));
+            let away = stmts.filter(|stmt| stmt.src().starts_with("let away = match kind {"));
+            let next = away.first().and_then(|away| stmts.after(&away).first());
+            let run = scan.calls("stream_agent").last();
+            first_failing(&[
+                (
+                    chosen.len() == 1 && chosen.expect_one().args_are(&given) && arms.len() == 1,
+                    CHOSEN,
+                ),
+                (
+                    matches!((start.first(), next), (Some(start), Some(next)) if start.at() == next.at())
+                        && scan.methods("as_text").len() == 1,
+                    ONCE,
+                ),
+                (
+                    scan.ordered(&[&start, &scan.calls("codex_sandbox_setting")]),
+                    BEFORE,
+                ),
+                (
+                    run.is_some_and(|run| run.arg(5).is_some_and(|cwd| cwd.is("start"))),
+                    STARTED,
+                ),
+            ])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_review");
+        assert_eq!(check(&scan), Ok(()));
+        let open = open_text(&scan);
+        for (from, to, clause) in [
+            ("at_commit.unwrap_or(false)", "false", CHOSEN),
+            ("AgentKind::Codex => {", "AgentKind::Claude => {", CHOSEN),
+            (
+                "away.as_text()?",
+                "away.as_text().unwrap_or(&repo_path)",
+                ONCE,
+            ),
+        ] {
+            flips(&check, &scan, &open.replacen(from, to, 1), to, clause);
+        }
+        let stmt = |head: &str| {
+            let found = scan.stmts().filter(|stmt| stmt.src().starts_with(head));
+            found.expect_one().at()
+        };
+        let (start, asked) = (stmt("let start ="), stmt("let codex_sandbox ="));
+        let late = format!("{}\n{}", &open[asked.clone()], &open[start.clone()]);
+        let late = spliced(&spliced(&open, asked, &late), start, "");
+        flips(&check, &scan, &late, "a start that is read late", ONCE);
+        let chosen = stmt("let away = match kind {").start;
+        let ahead = "crate::live::launch::codex_sandbox_setting(&binary).await;\n    ";
+        let early = spliced(&open, chosen..chosen, ahead);
+        flips(&check, &scan, &early, "a question ahead of it", BEFORE);
+        let given = scan.calls("stream_agent").expect_one().arg(5).unwrap().at();
+        let there = spliced(&open, given, "&repo_path");
+        flips(&check, &scan, &there, "in the repository", STARTED);
+    }
+
+    /// A program that leaves `ran.txt` in the folder it starts in.
+    async fn starts_in(folder: &Path, kind: AgentKind, one_shot: bool) -> (AppResult<()>, bool) {
+        let (bin, run) = if cfg!(windows) {
+            ("cmd", args(&["/C", "echo x>ran.txt"]))
+        } else {
+            ("sh", args(&["-c", "echo x > ran.txt"]))
+        };
+        let ended = stream_agent(
+            Arc::new(Notify::new()),
+            kind,
+            Path::new(bin),
+            run,
+            String::new(),
+            folder.to_str().expect("utf-8 temp dir"),
+            Duration::from_secs(60),
+            "review",
+            false,
+            None,
+            one_shot,
+            &[],
+            &Ignore,
+            None,
+            None,
+        )
+        .await;
+        let ran = std::fs::remove_file(folder.join("ran.txt")).is_ok();
+        (ended.map(|_| ()), ran)
+    }
+
+    #[tokio::test]
+    async fn a_one_shot_codex_never_starts_where_settings_of_the_repository_are() {
+        let repo = tempfile::tempdir().expect("temp dir");
+        let inner = repo.path().join("inner");
+        std::fs::create_dir_all(&inner).expect("folder");
+        std::fs::create_dir(repo.path().join(".git")).expect("git dir");
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        let (ended, ran) = starts_in(&inner, AgentKind::Codex, true).await;
+        assert!(ended.is_ok() && ran, "nothing is in the way: {ended:?}");
+        std::fs::create_dir(repo.path().join(".codex")).expect("settings");
+        for folder in [&inner, repo.path()] {
+            let (ended, ran) = starts_in(folder, AgentKind::Codex, true).await;
+            assert_eq!(ended.unwrap_err().to_string(), "Codex didn't start, because GitDesktop found the project's own Codex settings (the .codex folder) where it was about to start, or couldn't check for them. Try again.");
+            assert!(!ran, "{}", folder.display());
+        }
+        // A session keeps the project's settings, and no other agent reads them.
+        for (kind, one_shot) in [
+            (AgentKind::Codex, false),
+            (AgentKind::Claude, true),
+            (AgentKind::Copilot, true),
+            (AgentKind::Opencode, true),
+        ] {
+            let (ended, ran) = starts_in(&inner, kind, one_shot).await;
+            assert!(ended.is_ok() && ran, "{kind:?} {one_shot}: {ended:?}");
+        }
+    }
+
+    /// Looked at again right before the start, so what changed during the setup counts too.
+    #[test]
+    fn the_last_look_for_codexs_settings_is_right_before_the_start() {
+        const LAST: &str = "the look is the statement ahead of the start";
+        let check = |scan: &Scan| {
+            let look = "if kind == AgentKind::Codex && kill_tree_on_exit {
+                refuse_codex_settings(cwd)?; }";
+            let stmts = scan.stmts();
+            let start = stmts.filter(|stmt| stmt.src().starts_with("let mut child = cmd.spawn()"));
+            let ahead = start.first().and_then(|start| stmts.before(&start).last());
+            first_failing(&[(ahead.is_some_and(|ahead| ahead.is(look)), LAST)])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "stream_agent");
+        assert_eq!(check(&scan), Ok(()));
+        let open = open_text(&scan);
+        for (from, to) in [
+            ("refuse_codex_settings(cwd)?;", ""),
+            ("AgentKind::Codex && kill_tree_on_exit", "AgentKind::Codex"),
+        ] {
+            flips(&check, &scan, &open.replacen(from, to, 1), from, LAST);
+        }
+        let look = scan
+            .stmts()
+            .filter(|stmt| stmt.src().contains("refuse_codex_settings"));
+        let look = look.expect_one();
+        let gone = spliced(&open, look.at(), "");
+        let early = gone.replacen(
+            "let codex_path =",
+            &format!("{}\nlet codex_path =", look.src()),
+            1,
+        );
+        flips(&check, &scan, &early, "ahead of the slow steps", LAST);
     }
 
     /// The arguments are the CLI's own in both, so only the core tells the two apart.

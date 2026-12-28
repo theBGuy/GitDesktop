@@ -27,9 +27,9 @@ export interface CliStreamOpts {
   /** Working directory the CLI agent runs in (also its repo-aware root). */
   repoPath: string;
   /** Commit under review. When the run reads the repository (`cliReadsRepo`) and
-   *  this isn't the active checkout, the agent runs in a detached review worktree
-   *  pinned at this commit, so it reads the reviewed files instead of the user's
-   *  current branch. Released when the run settles. */
+   *  the checkout is at another commit, or for Codex has a `.codex` in the way, the
+   *  agent runs in a detached review worktree pinned at this commit. Released when
+   *  the run settles. */
   headSha?: string;
   /** Review callers set this: a run that reads the repository with no `headSha`
    *  stops before anything is prepared or spawned, instead of reading the live
@@ -90,6 +90,11 @@ export const REVIEW_HEAD_UNAVAILABLE =
 export const REVIEW_HEAD_UNKNOWN =
   "Couldn't tell which commit this review reads, so it didn't run.";
 
+/** Ends the system prompt of a Codex review that runs in a worktree, where the
+ *  missing `.codex` would otherwise read as a deletion by the change. */
+export const CODEX_FOLDER_LEFT_OUT =
+  "If this repository has a `.codex` folder, GitDesktop left it out of this copy on purpose, so `git status` can list its files as deleted. That is not part of the change under review. Judge changes to `.codex` from the diff.";
+
 /** Whether a CLI run reads the repository: the user's repository-access setting, or
  *  an agent that always does. False for a provider with no agent kind. Decides review
  *  preparation and the head requirement; what the backend is told stays the
@@ -145,12 +150,12 @@ export async function runCliStream({
   // a run: stop before anything is prepared or spawned.
   if (isCancelled?.()) return;
 
-  // A run that reads the repository, by the user's setting or because its agent
-  // always does, runs in a detached review worktree pinned at the reviewed commit,
-  // so it reads that commit's files, never the user's current branch. The backend
-  // hands out one reused per-repo worktree, and a throwaway mint when another
-  // review already holds it. Null means the checkout is already at that commit,
-  // and the run then reads that checkout in place, uncommitted edits included.
+  // A run that reads the repository gets a detached worktree at the reviewed
+  // commit, so it never reads the user's current branch. Null means the checkout is
+  // already at that commit and is read in place, uncommitted edits included.
+  // A Codex review uses the user's own settings alone, so its worktree has no
+  // `.codex`, and a checkout with one in the way is never read in place.
+  const withoutCodex = kind === "codex";
   let cwd = repoPath;
   let worktree: string | null = null;
   if (readsRepo && headSha) {
@@ -160,7 +165,9 @@ export async function runCliStream({
     await gitFetchObjects(repoPath, [headSha]).catch(() => undefined);
     if (isCancelled?.()) return;
     try {
-      worktree = await gitReviewWorktree(repoPath, headSha);
+      worktree = withoutCodex
+        ? await gitReviewWorktree(repoPath, headSha, true)
+        : await gitReviewWorktree(repoPath, headSha);
     } catch (e) {
       // A run in the live checkout would read its files as the reviewed commit's,
       // so stop before any spawn.
@@ -218,9 +225,13 @@ export async function runCliStream({
         binPath: ai.cliPath?.trim() || null,
         model: ai.model,
         effort: effort ?? "",
-        systemPrompt: system,
+        systemPrompt:
+          withoutCodex && worktree
+            ? `${system}\n\n${CODEX_FOLDER_LEFT_OUT}`
+            : system,
         userPrompt: prompt,
         repoPath: cwd,
+        atCommit: Boolean(headSha),
         repoAware: Boolean(ai.cliRepoAware),
         mcpSelf: Boolean(mcpSelf),
         timeoutSecs: timeoutSecs ?? null,

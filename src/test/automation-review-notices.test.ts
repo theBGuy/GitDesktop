@@ -73,7 +73,11 @@ const h = vi.hoisted(() => ({
   ai: {} as AiSettings,
   notices: [] as string[],
   commands: [] as string[],
+  /** The arguments of each command, in the order of `commands`. */
+  commandArgs: [] as (Record<string, unknown> | undefined)[],
   strays: [] as string[],
+  /** Whether `git_review_worktree` is answered; otherwise a call is a stray. */
+  answersWorktree: false,
   localBodies: [] as string[],
   realRunCliStream: null as null | ((...a: never[]) => Promise<void>),
   realRunAgentReview: null as null | ((...a: never[]) => Promise<unknown>),
@@ -192,8 +196,9 @@ vi.mock("@/lib/stores/reviews", async (importOriginal) => ({
 // The runner calls the claim commands directly, so there is no api function to mock.
 vi.mock("@/lib/tauri/invoke", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/tauri/invoke")>()),
-  invoke: async (cmd: string) => {
+  invoke: async (cmd: string, args?: Record<string, unknown>) => {
     h.commands.push(cmd);
+    h.commandArgs.push(args);
     switch (cmd) {
       case "claim_automation_run":
         return true;
@@ -203,6 +208,7 @@ vi.mock("@/lib/tauri/invoke", async (importOriginal) => ({
       case "agent_review":
         return h.agentReviewReply;
       default:
+        if (cmd === "git_review_worktree" && h.answersWorktree) return null;
         h.strays.push(cmd);
         throw new Error(`unexpected command ${cmd}`);
     }
@@ -380,6 +386,7 @@ beforeEach(() => {
   } as AiSettings;
   h.notices = [FIRST, SECOND, FIRST];
   h.commands = [];
+  h.commandArgs = [];
   h.localBodies = [];
   h.filteredText = null;
   h.loadSettings.mockReset();
@@ -830,7 +837,11 @@ describe("an automated review that reads the repository", () => {
       openEvent("/r-open-forge", { type: "remote", number: 12 }),
     );
     await settled();
-    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-forge", PR_HEAD);
+    expect(gitReviewWorktree).toHaveBeenCalledWith(
+      "/r-open-forge",
+      PR_HEAD,
+      true,
+    );
     remoteBody();
     await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
     expect(savedRecord().headSha).toBe(PR_HEAD);
@@ -907,6 +918,7 @@ describe("an automated review that reads the repository", () => {
     expect(gitReviewWorktree).toHaveBeenCalledWith(
       "/r-open-event-head",
       eventHead,
+      true,
     );
     remoteBody();
     await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
@@ -939,7 +951,11 @@ describe("an automated review that reads the repository", () => {
     vi.mocked(forgePrView).mockImplementation(async () => PR_VIEW);
     triggerAutomations(event);
     await settled();
-    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-rerun", PR_HEAD);
+    expect(gitReviewWorktree).toHaveBeenCalledWith(
+      "/r-open-rerun",
+      PR_HEAD,
+      true,
+    );
     remoteBody();
     expect(event).toEqual(before);
   });
@@ -1257,7 +1273,11 @@ describe("an automated review that reads the repository", () => {
         expect.objectContaining({ head: PR_HEAD, baseRef: "main" }),
       );
       expect(forgePrDiff).not.toHaveBeenCalled();
-      expect(gitReviewWorktree).toHaveBeenCalledWith("/r-sync-short", PR_HEAD);
+      expect(gitReviewWorktree).toHaveBeenCalledWith(
+        "/r-sync-short",
+        PR_HEAD,
+        true,
+      );
       remoteBody();
       await vi.waitFor(() => expect(saveReview).toHaveBeenCalled());
       expect(savedRecord().headSha).toBe(SHORT_HEAD);
@@ -1279,6 +1299,7 @@ describe("an automated review that reads the repository", () => {
       expect(gitReviewWorktree).toHaveBeenCalledWith(
         "/r-sync-lagging",
         PR_HEAD,
+        true,
       );
     });
 
@@ -1466,7 +1487,11 @@ describe("an automated review that reads the repository", () => {
         "origin",
         expect.objectContaining({ head: PR_HEAD }),
       );
-      expect(gitReviewWorktree).toHaveBeenCalledWith("/r-sync-upper", PR_HEAD);
+      expect(gitReviewWorktree).toHaveBeenCalledWith(
+        "/r-sync-upper",
+        PR_HEAD,
+        true,
+      );
     });
 
     it("a pr-sync cancelled during its head check's wait reads nothing more", async () => {
@@ -1560,6 +1585,7 @@ describe("an automated review that reads the repository", () => {
     expect(gitReviewWorktree).toHaveBeenCalledWith(
       "/r-open-local-head",
       LOCAL_HEAD,
+      true,
     );
   });
 
@@ -1591,7 +1617,11 @@ describe("an automated review that reads the repository", () => {
       `${LOCAL_HEAD}^{commit}`,
       200_000,
     );
-    expect(gitReviewWorktree).toHaveBeenCalledWith("/r-open-local", LOCAL_HEAD);
+    expect(gitReviewWorktree).toHaveBeenCalledWith(
+      "/r-open-local",
+      LOCAL_HEAD,
+      true,
+    );
     expect(h.localBodies).toHaveLength(1);
   });
 
@@ -1938,6 +1968,53 @@ describe("an automated review whose channel lost a warning", () => {
       "AI review posted on #12 with warnings",
     );
     expect(savedRecord().notices).toEqual([FIRST]);
+  });
+});
+
+describe("the arguments a review's commands are sent", () => {
+  beforeEach(() => {
+    h.answersWorktree = true;
+  });
+  afterEach(() => {
+    h.answersWorktree = false;
+  });
+
+  /** The arguments of the last command, as they cross to the backend. */
+  const sent = () => JSON.parse(JSON.stringify(h.commandArgs.at(-1)));
+
+  it("the worktree command names withoutCodex only when it is asked for", async () => {
+    const { gitReviewWorktree: real } =
+      await vi.importActual<typeof import("@/lib/git/api")>("@/lib/git/api");
+    await real("/r", PR_HEAD);
+    expect(sent()).toEqual({ repoPath: "/r", sha: PR_HEAD });
+    await real("/r", PR_HEAD, true);
+    expect(sent()).toEqual({
+      repoPath: "/r",
+      sha: PR_HEAD,
+      withoutCodex: true,
+    });
+  });
+
+  it.each([
+    [true, true],
+    [undefined, false],
+  ])("a run whose atCommit is %s sends %s", async (atCommit, wire) => {
+    const run = h.realRunAgentReview as unknown as typeof runAgentReview;
+    await run({
+      kind: "codex",
+      binPath: null,
+      model: "",
+      effort: "",
+      systemPrompt: "s",
+      userPrompt: "p",
+      repoPath: "/r",
+      atCommit,
+      repoAware: false,
+      reviewId: "id",
+      onEvent: () => undefined,
+    });
+    expect(h.commands).toEqual(["agent_review"]);
+    expect(sent().atCommit).toBe(wire);
   });
 });
 
