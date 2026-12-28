@@ -9,7 +9,6 @@ import {
   reloadToleratingEmptyStore,
   type StoreFile,
 } from "@/lib/plugin-store";
-import type { RollbackableStore } from "@/lib/plugin-store-rollback";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
 import { approvalIsSet, clearApproval } from "./approval";
 
@@ -234,7 +233,9 @@ export function localPrActRefusal(
 // into the repo itself.
 const STORE_FILE = "local-prs.json";
 const getStore = memoizedStoreLoader(STORE_FILE, async (store, read) => {
-  if ("found" in read && read.found === "rewritten") await noteRestored(store);
+  // Not "set-aside": an open holds nothing to save, so that file is another window's.
+  if ("found" in read && read.found === "rewritten")
+    noteRestored(await store.entries());
 });
 
 // Serialize every read-modify-write on this store (and the reconcile reload) through
@@ -252,10 +253,9 @@ function serialize<T>(op: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/** The approvals that memory put, or may put, into the file. Memory may stand in for a file
- *  that is gone or damaged, but not for its approvals: another window can have been withdrawing
- *  one as it stopped. Kept until a save has taken them back, so the next look makes up for a
- *  save that failed and for what its rollback brought back. */
+/** The approvals that memory put, or may put, into the file, until a save has taken them back.
+ *  Memory may stand in for a file that is gone or damaged, but not for its approvals: another
+ *  window can have been withdrawing one as it stopped. */
 const restored = new Set<string>();
 const approvalOf = (pr: LocalPr) =>
   JSON.stringify([pr.id, approvalIsSet(pr), pr.approvedCommit]);
@@ -265,36 +265,70 @@ const approvalOf = (pr: LocalPr) =>
 const isRecord = (pr: unknown): pr is LocalPr =>
   typeof pr === "object" && pr !== null;
 
-async function noteRestored(
-  store: Pick<RollbackableStore, "entries">,
-): Promise<void> {
-  for (const [, list] of await store.entries<unknown>())
+function noteRestored(held: Array<[key: string, value: unknown]>): void {
+  for (const [, list] of held)
     if (Array.isArray(list))
       for (const pr of list.filter(isRecord))
         if (clearApproval(pr) !== pr) restored.add(approvalOf(pr));
 }
 
-async function reloadRaw(): Promise<StoreFile> {
+/** Whether the file may hold what memory held. "set-aside" can be that too: the step also
+ *  saves memory over the name of another process's whole save, and its answer doesn't say so. */
+const isMemorySaved = (found: StoreFile) =>
+  found === "rewritten" || found === "set-aside";
+
+const RECORD_UNREADABLE =
+  "This pull request's saved record couldn't be read, so nothing was merged, updated or published. Try again. If that doesn't help, press Approve, which saves the record again.";
+
+/** The most looks at a file without a record in it, and the pause between two. The store lock
+ *  is held meanwhile, so both stay small. */
+const RECORD_LOOKS = 3;
+const RECORD_LOOK_PAUSE_MS = 50;
+
+/** What the values are read for: to show them, to write them back changed, or for an act that
+ *  rests on the record the file holds. */
+type ReadFor = "list" | "write" | "act";
+
+/** Names the approvals that memory may have put into the file, or will with the write that
+ *  follows. They come from BEFORE the re-read, so that one which only another window's newer
+ *  file holds is spared. An act rejects over a file that stays empty or missing. */
+async function reloadRaw(readFor: ReadFor): Promise<StoreFile> {
   const store = await getStore();
-  const found = await reloadToleratingEmptyStore(store);
-  if (found === "rewritten") await noteRestored(store);
-  return found;
+  for (let look = 1; ; look++) {
+    const held = await store.entries<unknown>();
+    const found = await reloadToleratingEmptyStore(store);
+    const isGone = found === "empty" || found === "missing";
+    if (isMemorySaved(found) || (isGone && readFor === "write"))
+      noteRestored(held);
+    if (!isGone || readFor !== "act") return found;
+    if (look === RECORD_LOOKS) throw new Error(RECORD_UNREADABLE);
+    await new Promise((r) => setTimeout(r, RECORD_LOOK_PAUSE_MS));
+  }
 }
 
-/** The first step of a write: takes back the approvals {@link restored} names, all of
- *  memory's over an empty or missing file, under every key, since a save writes them all. */
-async function clearUnproven(
-  store: LocalPrStore,
-  found: StoreFile,
-): Promise<void> {
-  if (found === "empty" || found === "missing") await noteRestored(store);
+/** What one key holds, without the approvals {@link restored} names; the very same value when
+ *  it has none of them. */
+function withoutRestored(list: unknown): unknown {
+  if (!Array.isArray(list)) return list;
+  const next = list.map((pr) =>
+    isRecord(pr) && restored.has(approvalOf(pr)) ? clearApproval(pr) : pr,
+  );
+  return next.some((pr, i) => pr !== list[i]) ? next : list;
+}
+
+/** What a rollback may put back: the snapshot is taken before {@link clearUnproven} runs. */
+const keptOnRollback = (
+  entries: Array<[string, unknown]>,
+): Array<[string, unknown]> =>
+  entries.map(([key, list]) => [key, withoutRestored(list)]);
+
+/** The first step of a write: takes back the approvals {@link restored} names, under every
+ *  key, since a save writes them all. */
+async function clearUnproven(store: LocalPrStore): Promise<void> {
   if (restored.size === 0) return;
   for (const [key, list] of await store.entries<unknown>()) {
-    if (!Array.isArray(list)) continue;
-    const next = list.map((pr) =>
-      isRecord(pr) && restored.has(approvalOf(pr)) ? clearApproval(pr) : pr,
-    );
-    if (next.some((pr, i) => pr !== list[i])) await store.set(key, next);
+    const next = withoutRestored(list);
+    if (next !== list) await store.set(key, next);
   }
   await store.save();
   restored.clear();
@@ -310,32 +344,28 @@ async function clearUnproven(
  *  had: another window may be saving. */
 export async function reloadLocalPrs(): Promise<void> {
   await serialize(async () => {
-    await reloadRaw();
+    await reloadRaw("list");
     if (restored.size > 0)
       await withAppStoreLock(STORE_FILE, async () => {
-        const found = await reloadRaw();
+        const found = await reloadRaw("list");
         if (found === "empty" || found === "missing") return;
         const store = await getStore();
-        return writeWithRollback(store, async () => {
-          await clearUnproven(store, found);
-        });
+        return writeWithRollback(
+          store,
+          async () => {
+            await clearUnproven(store);
+          },
+          keptOnRollback,
+        );
       });
   });
 }
 
-const RECORD_UNREADABLE =
-  "This pull request's saved record couldn't be read, so nothing was merged or updated. Try again. If that doesn't help, approve it again first.";
-
-/** The most looks at a file without a record in it, and the pause between two. The store lock
- *  is held meanwhile, so both stay small. */
-const RECORD_LOOKS = 3;
-const RECORD_LOOK_PAUSE_MS = 50;
-
 /** The record as the file holds it now, for a check right before an action that rests on
  *  it: another window or the MCP server may have changed it. Changes nothing in a
  *  file it can read but approvals that are {@link restored}. A damaged one is moved aside, and
- *  what memory held is saved in its place without its approvals; that look rejects, and the
- *  next one answers from the new file.
+ *  the file in its place may hold what memory did; its approvals are taken back, that look
+ *  rejects, and the next one answers from the new file.
  *  A file that stays empty or missing rejects too, since a stored pull request always has one;
  *  the next write of a record makes the file again.
  *  Read under the store lock, since another window's save leaves the file empty for a moment;
@@ -347,25 +377,24 @@ export async function readLocalPrFromDisk(
   return serialize(async () => {
     const identity = await repoIdentity(repo);
     const { found, all } = await withAppStoreLock(STORE_FILE, async () => {
-      let found = await reloadRaw();
-      for (let look = 1; found === "empty" || found === "missing"; look++) {
-        if (look === RECORD_LOOKS) throw new Error(RECORD_UNREADABLE);
-        await new Promise((r) => setTimeout(r, RECORD_LOOK_PAUSE_MS));
-        found = await reloadRaw();
-      }
+      const found = await reloadRaw("act");
       const store = await getStore();
       const read = async () => ({
         found,
         all: await listUnder(store, repo, identity),
       });
       if (restored.size === 0) return read();
-      return writeWithRollback(store, async () => {
-        await clearUnproven(store, found);
-        return read();
-      });
+      return writeWithRollback(
+        store,
+        async () => {
+          await clearUnproven(store);
+          return read();
+        },
+        keptOnRollback,
+      );
     });
     // Not inside the write, which would be rolled back for it.
-    if (found === "rewritten") throw new Error(RECORD_UNREADABLE);
+    if (isMemorySaved(found)) throw new Error(RECORD_UNREADABLE);
     return all.find((p) => p.id === id);
   });
 }
@@ -430,27 +459,31 @@ export async function createLocalPr(
     const identity = await repoIdentity(repo);
     return withAppStoreLock(STORE_FILE, async () => {
       // Fresh disk state first, so we don't drop a concurrent external MCP write.
-      const found = await reloadRaw();
+      await reloadRaw("write");
       const store = await getStore();
-      return writeWithRollback(store, async () => {
-        await clearUnproven(store, found);
-        const key = await keyFor(repo, identity);
-        const pr: LocalPr = {
-          id: crypto.randomUUID(),
-          title: input.title,
-          body: input.body,
-          base: input.base,
-          head: input.head,
-          status: "open",
-          approved: false,
-          labels: [],
-          comments: [],
-          createdAt: new Date().toISOString(),
-        };
-        const all = await readByKey(key);
-        await writeAll(key, [pr, ...all]);
-        return pr;
-      });
+      return writeWithRollback(
+        store,
+        async () => {
+          await clearUnproven(store);
+          const key = await keyFor(repo, identity);
+          const pr: LocalPr = {
+            id: crypto.randomUUID(),
+            title: input.title,
+            body: input.body,
+            base: input.base,
+            head: input.head,
+            status: "open",
+            approved: false,
+            labels: [],
+            comments: [],
+            createdAt: new Date().toISOString(),
+          };
+          const all = await readByKey(key);
+          await writeAll(key, [pr, ...all]);
+          return pr;
+        },
+        keptOnRollback,
+      );
     });
   });
 }
@@ -461,34 +494,45 @@ export async function createLocalPr(
  *  stale in-memory snapshot. `mutate` receives the current record and returns the next
  *  one: append to `cur.comments`, or set a field. Returning that very record
  *  writes no record change, though records still under an old key are moved. Throws if the PR
- *  no longer exists. */
+ *  no longer exists.
+ *  `fromFile`: the write rests on a record the file holds, never on memory's. Where
+ *  {@link readLocalPrFromDisk} would reject, so does it, without a call of `mutate`. */
 export async function updateLocalPr(
   repo: string,
   id: string,
   mutate: (pr: LocalPr) => LocalPr,
+  { fromFile = false }: { fromFile?: boolean } = {},
 ): Promise<LocalPr> {
   return serialize(async () => {
     const identity = await repoIdentity(repo);
-    return withAppStoreLock(STORE_FILE, async () => {
-      const found = await reloadRaw();
+    const written = await withAppStoreLock(STORE_FILE, async () => {
+      const found = await reloadRaw(fromFile ? "act" : "write");
       const store = await getStore();
-      return writeWithRollback(store, async () => {
-        await clearUnproven(store, found);
-        const key = await keyFor(repo, identity);
-        const all = await readByKey(key);
-        const idx = all.findIndex((p) => p.id === id);
-        if (idx === -1)
-          throw new Error(
-            `no local PR with id ${id} — it may have been deleted or belong to a different repository`,
-          );
-        const updated = mutate(all[idx]);
-        if (updated === all[idx]) return updated;
-        const next = [...all];
-        next[idx] = updated;
-        await writeAll(key, next);
-        return updated;
-      });
+      return writeWithRollback(
+        store,
+        async () => {
+          await clearUnproven(store);
+          if (fromFile && isMemorySaved(found)) return null;
+          const key = await keyFor(repo, identity);
+          const all = await readByKey(key);
+          const idx = all.findIndex((p) => p.id === id);
+          if (idx === -1)
+            throw new Error(
+              `no local PR with id ${id} — it may have been deleted or belong to a different repository`,
+            );
+          const updated = mutate(all[idx]);
+          if (updated === all[idx]) return updated;
+          const next = [...all];
+          next[idx] = updated;
+          await writeAll(key, next);
+          return updated;
+        },
+        keptOnRollback,
+      );
     });
+    // Not inside the write, which would be rolled back for it.
+    if (written === null) throw new Error(RECORD_UNREADABLE);
+    return written;
   });
 }
 
@@ -497,17 +541,21 @@ export async function deleteLocalPr(repo: string, id: string): Promise<void> {
     const identity = await repoIdentity(repo);
     await withAppStoreLock(STORE_FILE, async () => {
       // Fresh disk state first, so we don't drop a concurrent external MCP write.
-      const found = await reloadRaw();
+      await reloadRaw("write");
       const store = await getStore();
-      return writeWithRollback(store, async () => {
-        await clearUnproven(store, found);
-        const key = await keyFor(repo, identity);
-        const all = await readByKey(key);
-        await writeAll(
-          key,
-          all.filter((p) => p.id !== id),
-        );
-      });
+      return writeWithRollback(
+        store,
+        async () => {
+          await clearUnproven(store);
+          const key = await keyFor(repo, identity);
+          const all = await readByKey(key);
+          await writeAll(
+            key,
+            all.filter((p) => p.id !== id),
+          );
+        },
+        keptOnRollback,
+      );
     });
   });
 }

@@ -37,7 +37,10 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
 }));
 vi.mock("@/lib/plugin-store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/plugin-store")>()),
-  memoizedStoreLoader: () => async () => ({ get: async () => store.memory }),
+  memoizedStoreLoader: () => async () => ({
+    get: async () => store.memory,
+    entries: async () => [["C:/repo", store.memory]],
+  }),
   reloadToleratingEmptyStore: async () => {
     if (store.found === "read") store.memory = store.file;
     return store.found;

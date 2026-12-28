@@ -79,10 +79,15 @@ import { localPrKey } from "@/lib/pulls/queries";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
+import { usePrCreateStore } from "@/lib/stores/pr-create";
 import { useUiStore } from "@/lib/stores/ui";
 import { toastError, toastErrorWithNote } from "@/lib/toast";
 import { HEAD_TIP, named } from "./fixtures/local-pr-approval";
 import { unmockedCommands } from "./setup";
+
+// The create's push api is spied, never imported: only useCreatePr may name it
+// (scripts/publish-hold-routes.test.mjs).
+const forgePrCreate = vi.hoisted(() => vi.fn());
 
 vi.mock("sonner", () => ({
   toast: {
@@ -126,8 +131,15 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitBranches: vi.fn(() => new Promise(() => undefined)),
   // The forge probe never answers: a local PR needs none of it.
   forgeStatus: vi.fn(() => new Promise(() => undefined)),
+  forgePrCreate,
   // A push started by PushHarness stays pending for the whole test.
   gitPush: vi.fn(() => new Promise(() => undefined)),
+}));
+vi.mock("@/lib/notifications/pr-create-failed", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@/lib/notifications/pr-create-failed")
+  >()),
+  notifyPrCreateFailed: vi.fn(),
 }));
 // usePush keys on the repository identity; it answers without a backend.
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
@@ -295,7 +307,7 @@ function renderView(id = "a") {
       select(pid);
       result.rerender(ui(pid, REPO));
     },
-    showRepo: (repo: string) => result.rerender(ui(id, repo)),
+    showRepo: (repo: string, pid = id) => result.rerender(ui(pid, repo)),
     /** Unmounts the view and mounts it again over the same cache, as a local ->
      *  remote -> local hop does. */
     remount: () => {
@@ -643,10 +655,12 @@ describe("LocalPrView: the stash prompt after Update branch", () => {
     await prompted();
     const unread = new Error("store unreadable");
     vi.mocked(readLocalPrFromDisk).mockRejectedValue(unread);
+    const reads = vi.mocked(listLocalPrs).mock.calls.length;
     await userEvent.click(promptConfirm());
     await waitFor(() =>
       expect(vi.mocked(toastError).mock.calls).toEqual([[unread]]),
     );
+    expect(vi.mocked(listLocalPrs).mock.calls.length).toBeGreaterThan(reads);
     expect(gitMergeAutostash).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await waitFor(() =>
@@ -4123,4 +4137,147 @@ describe("LocalPrView: where focus lands when its dialogs close", () => {
       expect(landing()).not.toHaveFocus();
     },
   );
+});
+
+describe("LocalPrView, Publish across a repository switch", () => {
+  const OTHER = makePr({ id: "b", title: "PR in the other repository" });
+  let stores: Record<string, LocalPr>;
+
+  beforeEach(() => {
+    stores = { [REPO]: makePr(), [OTHER_REPO]: OTHER };
+    usePrCreateStore.setState({ byRepo: {} });
+    vi.mocked(listLocalPrs).mockImplementation(async (repo) => [stores[repo]]);
+    vi.mocked(updateLocalPr).mockImplementation(async (repo, id, mutate) => {
+      // As the store: a write for a record of another repository finds none.
+      if (stores[repo].id !== id) throw new Error(`no local PR with id ${id}`);
+      stores[repo] = mutate(stores[repo]);
+      return stores[repo];
+    });
+    forgePrCreate.mockReset();
+  });
+
+  const publishButtons = () =>
+    screen.getAllByRole("button", { name: /Publish to / });
+  async function openPublish() {
+    await userEvent.click(
+      await screen.findByRole("button", { name: /^Publish to / }),
+    );
+    return screen.findByRole("dialog");
+  }
+  const confirmPublish = (dialog: HTMLElement) =>
+    userEvent.click(
+      within(dialog).getByRole("button", { name: /Publish to / }),
+    );
+  /** Moves the page to the other repository's own pull request, as the app does: the same
+   *  view, with other props. */
+  async function switchAway(view: ReturnType<typeof renderView>) {
+    // Read already, so no loading page stands between the two and unmounts the dialog.
+    view.client.setQueryData(localPrKey(OTHER_REPO), [stores[OTHER_REPO]]);
+    act(() =>
+      useUiStore.setState({
+        repoPath: OTHER_REPO,
+        selectedPr: { kind: "local", id: "b" },
+      }),
+    );
+    view.showRepo(OTHER_REPO, "b");
+    await screen.findByRole("heading", { name: /PR in the other repository/ });
+  }
+
+  it("a close that lands after the switch goes on in the repository it was pressed in", async () => {
+    const close = deferred<void>();
+    const real = vi.mocked(updateLocalPr).getMockImplementation();
+    vi.mocked(updateLocalPr).mockImplementationOnce(async (...args) => {
+      await close.promise;
+      return real?.(...args) as Promise<LocalPr>;
+    });
+    forgePrCreate.mockResolvedValue({ number: 7, url: "https://x.test/7" });
+    const view = renderView();
+    await confirmPublish(await openPublish());
+    await waitFor(() => expect(updateLocalPr).toHaveBeenCalledTimes(1));
+    await switchAway(view);
+    // The other repository's own Publish dialog, which the run must leave alone.
+    const dialog = await openPublish();
+    await act(async () => close.resolve());
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(forgePrCreate.mock.calls[0][0]).toBe(REPO);
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    expect(stores[REPO].status).toBe("closed");
+    expect(stores[REPO].comments.map((c) => c.body)).toEqual([
+      expect.stringContaining("https://x.test/7"),
+    ]);
+    expect(stores[OTHER_REPO]).toBe(OTHER);
+    expect(dialog).toBeInTheDocument();
+    expect(
+      within(dialog).getByRole("button", { name: /Publish to / }),
+    ).not.toHaveAttribute("aria-disabled");
+    expect(useUiStore.getState().selectedPr).toEqual({
+      kind: "local",
+      id: "b",
+    });
+  });
+
+  it("a create that fails after the switch opens the record it closed again", async () => {
+    const create = deferred<never>();
+    forgePrCreate.mockReturnValue(create.promise);
+    const view = renderView();
+    await confirmPublish(await openPublish());
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    expect(stores[REPO].status).toBe("closed");
+    await switchAway(view);
+    await act(async () => create.reject({ kind: "gh", message: "HTTP 500" }));
+    await waitFor(() => expect(toastErrorWithNote).toHaveBeenCalledTimes(1));
+    expect(stores[REPO].status).toBe("open");
+    expect(stores[OTHER_REPO]).toBe(OTHER);
+  });
+
+  it("a create that lands after the switch links the record it closed", async () => {
+    const create = deferred<{ number: number; url: string }>();
+    forgePrCreate.mockReturnValue(create.promise);
+    const view = renderView();
+    await confirmPublish(await openPublish());
+    await waitFor(() => expect(forgePrCreate).toHaveBeenCalledTimes(1));
+    await switchAway(view);
+    await act(async () =>
+      create.resolve({ number: 7, url: "https://x.test/7" }),
+    );
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    expect(stores[REPO].comments.map((c) => c.body)).toEqual([
+      expect.stringContaining("https://x.test/7"),
+    ]);
+    expect(stores[OTHER_REPO]).toBe(OTHER);
+  });
+
+  it("a dialog that is open at the switch goes, and leaves the page usable and focused", async () => {
+    const view = renderView();
+    await openPublish();
+    await switchAway(view);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await settle();
+    expect(publishButtons()).toHaveLength(1);
+    expect(document.querySelector("[inert], [data-base-ui-inert]")).toBeNull();
+    expect(publishButtons()[0]).toHaveFocus();
+    // Nothing of the old dialog holds the new one.
+    const dialog = await openPublish();
+    expect(
+      within(dialog).getByRole("button", { name: /Publish to / }),
+    ).not.toHaveAttribute("aria-disabled");
+  });
+
+  it("a dialog that is open goes at a switch to another checkout of the same pull request, and opens fresh there", async () => {
+    // Both checkouts list the record: a sibling worktree shares its id.
+    stores[OTHER_REPO] = stores[REPO];
+    const view = renderView();
+    const draft = (dialog: HTMLElement) =>
+      within(dialog).getByRole("checkbox", { name: "Create as draft" });
+    const first = draft(await openPublish());
+    await userEvent.click(first);
+    expect(first).toBeChecked();
+    view.client.setQueryData(localPrKey(OTHER_REPO), [stores[OTHER_REPO]]);
+    act(() => useUiStore.setState({ repoPath: OTHER_REPO }));
+    view.showRepo(OTHER_REPO);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await settle();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(draft(await openPublish())).not.toBeChecked();
+  });
 });

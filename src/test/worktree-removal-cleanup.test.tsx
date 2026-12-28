@@ -47,7 +47,6 @@ import {
   useWorktreeRemovalStore,
   type WorktreeRemoval,
 } from "@/lib/stores/worktree-removal";
-import { HEAD_TIP } from "./fixtures/local-pr-approval";
 import { forgetSpy, releaseHandle } from "./folder-release-handle";
 import { unmockedCommands } from "./setup";
 
@@ -97,6 +96,7 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitUpdateBranchFrom: vi.fn(),
   validateRepo: vi.fn(),
 }));
+const HEAD_TIP = "e".repeat(40);
 /** The branches of the last staged merge, which its record must name too. */
 const staged = vi.hoisted(() => ({ base: "", head: "" }));
 // The merge reads its record before the command, which never answers here.

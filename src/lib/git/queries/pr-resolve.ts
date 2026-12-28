@@ -376,7 +376,13 @@ export function useMergeLocalPr(repo: string, recordKey?: readonly unknown[]) {
           ),
         ]);
       };
-      const refusal = await localMergeRefusal(repo, args);
+      const refusal = await localMergeRefusal(repo, args).catch(
+        async (e: unknown) => {
+          // The look can have taken back the approval on screen.
+          await rereadShown();
+          throw e;
+        },
+      );
       if (refusal !== null) {
         await rereadShown();
         throw new Error(refusal);
@@ -953,8 +959,8 @@ async function setApprovalClearedAfterUpdate(
 // helpers (`setPendingUpdate`, `setApprovalClearedAfterUpdate`), the approval helpers
 // `approvalIsSet` and `clearApproval`, the start's check of the stored record
 // (`readLocalPrFromDisk`, `localPrActHold`, `localPrActRefusal`), and its local closures
-// (`rejournal`, `reread`): the networkMode guard classifies all but the closures, which it
-// passes.
+// (`rejournal`, `relist`, `reread`): the networkMode guard classifies all but the
+// closures, which it passes.
 
 /** Starts resolving a local PR's predicted conflicts: merges `base` INTO `head` in an
  *  isolated worktree. A clean merge moves `head` at once and clears the approval; a
@@ -987,12 +993,20 @@ export function useStartLocalPrUpdate(
       // A sweep mid-run holds a keep-list read before this start: it would remove
       // the new worktree or close its entry.
       await resolveSweeps.settled();
-      const record = await readLocalPrFromDisk(repo, id);
-      const hold = localPrActHold(record, { base, head });
-      if (hold !== null) {
-        await queryClient
+      const relist = () =>
+        queryClient
           .invalidateQueries({ queryKey: recordKey })
           .catch(() => undefined);
+      const record = await readLocalPrFromDisk(repo, id).catch(
+        async (e: unknown) => {
+          // The look can have taken back the approval on screen.
+          await relist();
+          throw e;
+        },
+      );
+      const hold = localPrActHold(record, { base, head });
+      if (hold !== null) {
+        await relist();
         throw new Error(localPrActRefusal(hold, "update"));
       }
       const outcome = await api
@@ -1003,9 +1017,7 @@ export function useStartLocalPrUpdate(
         });
       const reread = (preview: boolean) =>
         Promise.all([
-          queryClient
-            .invalidateQueries({ queryKey: recordKey })
-            .catch(() => undefined),
+          relist(),
           preview
             ? queryClient
                 .invalidateQueries({ queryKey: previewKey })

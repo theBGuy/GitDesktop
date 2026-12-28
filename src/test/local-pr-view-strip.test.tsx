@@ -844,12 +844,25 @@ describe("LocalPrView merge strip", () => {
       await waitFor(() => expect(gitUpdateBranchFrom).toHaveBeenCalledTimes(1));
     });
 
-    it("a failed record read updates nothing and frees the button", async () => {
+    it("a failed record read updates nothing, shows the record it left, says why and frees the button", async () => {
+      records = [makePr({ approved: true, approvedCommit: HEAD_TIP })];
       await offered();
+      const listed = () =>
+        view().client.getQueryData<LocalPr[]>(localPrKey(REPO))?.[0].approved;
+      expect(listed()).toBe(true);
       const unread = new Error("store unreadable");
-      vi.mocked(readLocalPrFromDisk).mockRejectedValue(unread);
+      vi.mocked(readLocalPrFromDisk).mockImplementation(async () => {
+        records = [makePr({ approved: false })];
+        throw unread;
+      });
+      const reread = deferred<LocalPr[]>();
+      vi.mocked(listLocalPrs).mockReturnValueOnce(reread.promise);
       await userEvent.click(updateButton());
+      await settle();
+      expect(toastError).not.toHaveBeenCalled();
+      await act(async () => reread.resolve(records));
       await waitFor(() => expect(toastError).toHaveBeenCalledWith(unread));
+      expect(listed()).toBe(false);
       expect(gitUpdateBranchFrom).not.toHaveBeenCalled();
       await waitFor(() =>
         expect(updateButton()).not.toHaveAttribute("aria-disabled"),

@@ -329,6 +329,10 @@ describe("PromoteLocalPrDialog opening the pull request it created", () => {
       }),
     );
     expect(useUiStore.getState().pendingPrAlign).toBe(true);
+    // The close rests on the file; the link back is an ordinary write.
+    expect(
+      vi.mocked(updateLocalPr).mock.calls.map(([, , , how]) => how?.fromFile),
+    ).toEqual([true, undefined]);
   });
 });
 

@@ -6,6 +6,10 @@
 //   vi.mock("@/lib/tauri/invoke", async (original) =>
 //     (await import("./fixtures/settings-disk")).withStoreStep(await original()));
 
+/** How one save of the plugin's ends. It empties the file before it fills it, so one that fails
+ *  can leave nothing or a part behind. */
+export type SaveEnd = "works" | "fails" | "empties" | "cuts";
+
 interface Disk {
   /** What the file holds; null = there is none. */
   text: string | null;
@@ -29,6 +33,9 @@ interface Disk {
   saveWait: Promise<unknown> | null;
   /** Every save of the plugin's rejects. */
   isSaveFailing: boolean;
+  /** How the plugin's next saves end, the first one first. Without one, a save goes as the
+   *  fields above say. */
+  nextSaves: SaveEnd[];
   /** The plugin can't say how many keys it has in memory. */
   isLengthFailing: boolean;
   /** Runs once the plugin has its answer for a key, which waits for a promise this gives. */
@@ -83,6 +90,7 @@ const file = (): Disk => ({
   wait: null,
   saveWait: null,
   isSaveFailing: false,
+  nextSaves: [],
   isLengthFailing: false,
   onGet: null,
   writes: [],
@@ -135,11 +143,20 @@ export function resetDisk() {
 /** A store that holds only the mark holds nothing of the user's. */
 const hasValues = ({ memory }: Disk) =>
   Object.keys(memory).some((key) => key !== "unchecked" && key !== "keptAt");
+const DISK_FULL = "There is not enough space on the disk.";
 const save = (one: Disk) => {
-  if (one.isSaveFailing) throw "There is not enough space on the disk.";
+  if (one.isSaveFailing) throw DISK_FULL;
   if (one.isAway) throw MISSING;
   one.text = JSON.stringify(one.memory);
 };
+/** The plugin's save, which `nextSaves` can have fail. */
+function pluginSave(one: Disk) {
+  const end = one.nextSaves.shift() ?? "works";
+  if (end === "works") return save(one);
+  if (end === "empties") one.text = "";
+  if (end === "cuts") one.text = JSON.stringify(one.memory).slice(0, -3);
+  throw DISK_FULL;
+}
 function stateOf({ text }: Disk) {
   if (text === null) return "missing";
   if (text === "") return "empty";
@@ -350,7 +367,7 @@ export const withStoreStep = (
         return;
       case "plugin:store|save":
         await one.saveWait;
-        if (isBacked) save(one);
+        if (isBacked) pluginSave(one);
         return;
       case "plugin:resources|close":
         one.isOpen = false;

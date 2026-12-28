@@ -376,19 +376,25 @@ type ApprovalWriteVars = {
 type UpdateTarget = { repo: string; id: string; base: string; head: string };
 
 /** Whether the stored record still takes this update. When it doesn't, the list is re-read
- *  and the refusal said here. A failed read rejects with its own error. */
+ *  and the refusal said here. A failed read rejects with its own error, after a re-read too:
+ *  the look can have taken back the approval on screen. */
 async function recordTakesUpdate(
   queryClient: QueryClient,
   target: UpdateTarget,
 ): Promise<boolean> {
-  const hold = localPrActHold(
-    await readLocalPrFromDisk(target.repo, target.id),
-    target,
+  const relist = () =>
+    queryClient
+      .invalidateQueries({ queryKey: localPrKey(target.repo) })
+      .catch(() => undefined);
+  const record = await readLocalPrFromDisk(target.repo, target.id).catch(
+    async (e: unknown) => {
+      await relist();
+      throw e;
+    },
   );
+  const hold = localPrActHold(record, target);
   if (hold === null) return true;
-  await queryClient
-    .invalidateQueries({ queryKey: localPrKey(target.repo) })
-    .catch(() => undefined);
+  await relist();
   toastErrorFrom(target.repo, new Error(localPrActRefusal(hold, "update")));
   return false;
 }
@@ -761,8 +767,8 @@ export function LocalPrView({
   const mergeDraft = useMergeMessageDraft(localMergePlan);
   // A different PR must never inherit this one's drill-in, half-typed label, or
   // open delete/promote/edit/merge dialogs — a render-time state adjustment, not
-  // an effect. The merge session also belongs to its checkout's visit: a
-  // sibling worktree shows the same record id.
+  // an effect. The merge session and an open Publish dialog also belong to their
+  // checkout's visit: a sibling worktree shows the same record id.
   const resetMerge = () => {
     setMergeOpen(false);
     setMergeSession(null);
@@ -779,7 +785,10 @@ export function LocalPrView({
     edit.setOpen(false);
     resetMerge();
   }
-  useRepoVisitReset(repoPath, resetMerge);
+  useRepoVisitReset(repoPath, () => {
+    setPromoteOpen(false);
+    resetMerge();
+  });
   const prGen = useGeneratePrDescription(repoPath);
   // The edit dialog's in-flight generation belongs to the PR it was started on; the
   // cancel is imperative, so it rides an effect rather than the block above.
@@ -2619,7 +2628,10 @@ export function LocalPrView({
         )}
       </div>
 
+      {/* Keyed: a run goes on after a switch, and its later writes would otherwise start with
+          the other repository's options. */}
       <PromoteLocalPrDialog
+        key={visitKey}
         repoPath={repoPath}
         pr={pr}
         open={promoteOpen}

@@ -133,9 +133,10 @@ export function PromoteLocalPrDialog({
   const prNoun = isGitLab ? "merge request" : "pull request";
   const [draft, setDraft] = useState(false);
   // The publish in flight, set for its whole run (comment carry included): its
-  // repo and local PR, since the host reuses this dialog across local PRs, and
-  // the comment count it carries, which the dialog keeps showing while its
-  // back-link lands. Any other PR's dialog holds only its Publish.
+  // repo and local PR, since the host reuses this dialog across the local PRs of
+  // one repository (a switch remounts it), and the comment count it carries, which
+  // the dialog keeps showing while its back-link lands. Any other PR's dialog
+  // holds only its Publish.
   const [pendingPub, setPendingPub] = useState<{
     repo: string;
     prId: string;
@@ -147,8 +148,7 @@ export function PromoteLocalPrDialog({
     pendingPub.prId === pr.id
       ? pendingPub
       : null;
-  // Repo-blind on purpose: one slot tracks one run, and the hold copy stays true
-  // wherever it shows.
+  // One slot tracks one run, and a repository switch drops it with the dialog.
   const otherPublishing = pendingPub !== null && ownPub === null;
   // Shares the PR-create lane with CreatePrDialog: both push the same head and
   // open a PR for it, so either one holding the lane blocks the other (and
@@ -158,10 +158,10 @@ export function PromoteLocalPrDialog({
   // which a guard-released hold does not. `ownPub === null` narrows it to the
   // RE-ENTRY case: promote claims the lane synchronously, so a phase is also
   // present during this dialog's own run, where the own slot is what to show.
-  // A repo switch normally unmounts the host view and drops the slot, so a
+  // A repo switch remounts this dialog (the host keys it) and drops the slot, so a
   // return mid-publish is expected to land here: the lane holds Publish with
-  // Cancel live and no own spinner, and the paused copy can't show (the pinned
-  // create's observer detached).
+  // Cancel live and no own spinner, and the paused copy can't show (the run's
+  // create belongs to the old instance).
   const lanePhase = usePrCreatePhase(repoPath, pr.head);
   const creatingElsewhere = lanePhase !== null && ownPub === null;
   const laneHint = creatingElsewhere
@@ -236,6 +236,9 @@ export function PromoteLocalPrDialog({
         hold = localPrActHold(cur, pr);
         return hold === null ? { ...cur, status: "closed", closedAt } : cur;
       },
+      // The create that follows sends the branch out, so this write rests on the file, read in
+      // the same step. The others lead to nothing outside, and may go by memory.
+      fromFile: true,
     });
     if (written.status === "merged")
       throw new Error(LOCAL_PR_MERGED_REFUSAL.publish);

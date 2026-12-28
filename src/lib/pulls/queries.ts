@@ -89,7 +89,8 @@ export function useCreateLocalPr(repo: string) {
 export class LocalPrWriteDeclined extends Error {}
 
 /** `check` runs first, and a no writes nothing. As part of the write it is covered by the
- *  holds that read the write from the mutation cache, which outlive the view that started it. */
+ *  holds that read the write from the mutation cache, which outlive the view that started it.
+ *  `fromFile` is {@link updateLocalPr}'s. */
 export function useUpdateLocalPr(repo: string) {
   return useLocalPrMutation(
     repo,
@@ -98,10 +99,13 @@ export function useUpdateLocalPr(repo: string) {
       id: string;
       mutate: (pr: LocalPr) => LocalPr;
       check?: () => Promise<boolean>;
+      fromFile?: boolean;
     }) => {
       if (write.check && !(await write.check()))
         throw new LocalPrWriteDeclined();
-      return updateLocalPr(repo, write.id, write.mutate);
+      return updateLocalPr(repo, write.id, write.mutate, {
+        fromFile: write.fromFile,
+      });
     },
   );
 }

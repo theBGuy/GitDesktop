@@ -232,6 +232,32 @@ async function mount<T>(useHook: (repo: string, key: typeof RECORD_KEY) => T) {
   return view;
 }
 
+const APPROVED = pr({ approved: true, approvedCommit: APPROVED_COMMIT });
+
+/** Runs `act` over a record read that takes the approval back and rejects: that error comes
+ *  only once the list was read again, whatever became of that read. */
+async function rejectsOnceListed(
+  run: () => Promise<unknown>,
+  listError?: Error,
+) {
+  const unread = new Error("record unreadable");
+  vi.mocked(readLocalPrFromDisk).mockImplementation(async (_repo, id) => {
+    records.set(id, pr());
+    throw unread;
+  });
+  const gate = deferred<void>();
+  listGate = gate.promise;
+  const settled = vi.fn();
+  act(() => {
+    run().catch(settled);
+  });
+  await waitFor(() => expect(listReads).toBe(2));
+  expect(settled).not.toHaveBeenCalled();
+  await act(async () => (listError ? gate.reject(listError) : gate.resolve()));
+  await waitFor(() => expect(settled).toHaveBeenCalledTimes(1));
+  expect(settled.mock.calls[0][0]).toBe(unread);
+}
+
 const pendingUpdateWrites = () =>
   qc
     .getMutationCache()
@@ -379,12 +405,20 @@ describe("useStartLocalPrUpdate", () => {
     expect(order).toEqual(["record", "command"]);
   });
 
-  it("a failed record read rejects with its own error and runs nothing", async () => {
-    const unread = new Error("store unreadable");
-    vi.mocked(readLocalPrFromDisk).mockRejectedValue(unread);
+  it("a failed record read runs nothing, and rejects with its own error once the list shows what it left", async () => {
+    records.set("pr-1", APPROVED);
     const view = await mount(useStartLocalPrUpdate);
-    await act(() =>
-      expect(view.result.current.hook.mutateAsync(START)).rejects.toBe(unread),
+    expect(view.result.current.list.data).toEqual([APPROVED]);
+    await rejectsOnceListed(() => view.result.current.hook.mutateAsync(START));
+    expect(view.result.current.list.data).toEqual([pr()]);
+    expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
+  });
+
+  it("a failed re-read of the list leaves the record read's error", async () => {
+    const view = await mount(useStartLocalPrUpdate);
+    await rejectsOnceListed(
+      () => view.result.current.hook.mutateAsync(START),
+      new Error("list unreadable"),
     );
     expect(gitUpdateLocalPrHead).not.toHaveBeenCalled();
   });
@@ -775,6 +809,25 @@ describe("useMergeLocalPr", () => {
       );
     },
   );
+
+  it("a failed record read keeps the merge from git, and rejects with its own error once the list shows what it left", async () => {
+    const view = await mount(useMergeLocalPr);
+    expect(view.result.current.list.data).toEqual([APPROVED]);
+    await rejectsOnceListed(() =>
+      view.result.current.hook.mutateAsync({
+        id: "pr-1",
+        base: "main",
+        head: "feat",
+        message: "m",
+        strategy: "merge",
+        approvedCommit: APPROVED_COMMIT,
+        alreadyMergedOnly: false,
+      }),
+    );
+    expect(view.result.current.list.data).toEqual([pr()]);
+    expect(gitMergeLocalPr).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+  });
 
   it("marks the record merged when the head was already in the base", async () => {
     const outcome: LocalPrMergeOutcome = {
