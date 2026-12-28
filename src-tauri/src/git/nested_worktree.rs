@@ -4,6 +4,11 @@
 //! 2.51.1 and 2.56.0). An exclude hides one from git's own check, so every removal looks first
 //! and refuses, forced or not.
 //!
+//! A record counts while git keeps it, unless the place that it names shows it to be another's:
+//! the `.git` file there can have lost the way back, as after the repository was moved. A branch
+//! can carry files called like a record that name any place, so only what is git's own is read as
+//! one ([`is_gits_own`]). What a `.git` names, git itself looks up.
+//!
 //! A copy of a worktree that lies in it is none: git's record leads to the worktree around it, and
 //! its `.git` file is at most three seconds older than that record. Anywhere else a `.git` file
 //! whose record leads to another worktree counts, since git gives the name of a record that it
@@ -24,15 +29,31 @@
 //!   folder is missing or the `.git` file is in a container's folder.
 //! - A `.git` that is a link to a folder, and any link in a container's folder.
 //! - A folder that can't be listed is passed over.
-//! - A locked worktree of the repository itself that is in git's data and has lost its `.git`.
-//! - An unlocked worktree in the folder that has lost its `.git` goes along.
+//! - A worktree elsewhere of a repository in a checkout that goes, when its git folder isn't
+//!   called `.git` and lies in no folder whose `.git` file names it: a bare one, or one made with
+//!   `--separate-git-dir` whose git folder is beside its checkout.
+//! - A worktree whose record names a place not called `.git`: git 2.43 wrote such a one for a worktree
+//!   whose `.git` is a link, by `worktree repair <path>`.
+//! - Files of a checkout in git's folder that has lost its `.git`: those called like a record are
+//!   read as one.
+//! - A worktree elsewhere of any repository in a container's folder.
+//! - An unlocked worktree in the folder or in git's data that has lost its `.git` goes along. Of a
+//!   repository elsewhere, or in a container's folder, so does a locked one, and one whose `.git`
+//!   file names nothing.
+//! - A worktree in the folder of a repository in there, once the removed one was moved: it is told
+//!   with "remove or move" although its history goes. Its record still names the old place, and its
+//!   `.git` file a missing one, as after a prune.
+//! - A submodule whose own checkout isn't where git looks for it (`core.worktree`): the refusal
+//!   names `git worktree repair`, which can't run there (measured, git 2.51.1).
 //! - A locked worktree whose place in the folder isn't there now is passed over, and its record
 //!   goes along when that is in git's data.
-//! - A locked record whose place in the folder is an ordinary folder by now refuses until that
-//!   folder is gone or the record is unlocked.
+//! - A locked record whose place in the folder or in git's data is an ordinary folder by now
+//!   refuses until that folder is gone or the record is unlocked.
 //! - A repository with a `.git` folder of its own.
-//! - A whole repository that was checked in as ordinary files or copied there, with a locked
-//!   record in it, refuses although no worktree goes along.
+//! - A worktree at a record's place that is of another repository, has the record's name and can't
+//!   find its repository now refuses until it is repaired: nobody can tell whose it is.
+//! - A repository that was copied there with its `.git` folder refuses although no worktree goes
+//!   along, while a record in it is locked and nothing is at its place.
 //! - Copies that refuse although no worktree goes along. Where several count, the innermost is
 //!   told first, which can be such a copy:
 //!   - one that doesn't lie in its original: nobody can tell it from a worktree that was copied
@@ -73,8 +94,8 @@ use crate::git::container_worktree::{container_root, resolved};
 use crate::git::junctions::{common_dir, recorded_folder};
 use crate::git::nested_git::{walk, Next};
 use crate::git::submodule::{
-    absent, gitfile_place, is_in_a_store, is_in_worktrees, leads_back, names_admin_dir, plain_path,
-    recorded_dot_git, resolve_lenient, worktree_of_record, MAX_GITFILE,
+    absent, gitfile_place, is_gits_own, is_in_worktrees, leads_back, names_admin_dir, plain_path,
+    recorded_dot_git, resolve_lenient, worktree_of_record, AtPlace, MAX_GITFILE,
 };
 use crate::git::worktree::{normalize_wt_path, strip_verbatim};
 use crate::live::names::plain_unquoted;
@@ -201,7 +222,7 @@ impl Going {
         let Some(dot_git) = dot_git else {
             return Ok(false);
         };
-        let is_in_use = leads_back(admin, &dot_git)? == Some(true);
+        let is_in_use = leads_back(admin, &dot_git)? == AtPlace::InUse;
         let Some(folder) = dot_git.parent().filter(|_| is_in_use) else {
             return Ok(false);
         };
@@ -209,45 +230,47 @@ impl Going {
         Ok(above != folder && above.starts_with(&folder))
     }
 
-    /// How the worktree that a record puts at `there` goes along. None over a place in the folder
-    /// where nothing is.
-    fn place_of(&self, there: &Path) -> Option<Place> {
+    /// How the worktree that a record puts at `there` goes along, `own` being git's data for the
+    /// removed one. None over a place in the folder where nothing is.
+    fn place_of(&self, there: &Path, own: &[PathBuf]) -> Option<Place> {
         let at = PathBuf::from(resolved(there));
-        match at.starts_with(&self.at) {
-            false => Some(Place::Elsewhere),
-            true => (at != self.at && there.is_dir()).then_some(Place::Folder),
+        if at.starts_with(&self.at) {
+            return (at != self.at && there.is_dir()).then_some(Place::Folder);
         }
+        let is_in = |data: &PathBuf| at.starts_with(resolved(data));
+        Some(match there.is_dir() && own.iter().any(is_in) {
+            true => Place::Data,
+            false => Place::Elsewhere,
+        })
     }
 
     /// The worktree that `entry`, a record in what goes, names.
-    fn recorded_by(&self, entry: &Path) -> io::Result<Option<Found>> {
+    fn recorded_by(&self, entry: &Path, own: &[PathBuf]) -> io::Result<Option<Found>> {
         let dot_git = recorded_dot_git(entry)?;
         // The walk of the folder judges what is in there.
         let Some(dot_git) = dot_git.filter(|dot_git| !self.may_be_an_agents(dot_git)) else {
             return Ok(None);
         };
-        let there = worktree_of_record(entry, &dot_git)?;
-        Ok(there.and_then(|there| Some(Found::new(self.place_of(&there)?, &there))))
+        let Some(kept) = worktree_of_record(entry, &dot_git)? else {
+            return Ok(None);
+        };
+        let place = self.place_of(&kept.folder, own);
+        let history = kept.cut_off_from.map_or(History::Goes, History::MayGo);
+        Ok(place.map(|place| Found {
+            history,
+            ..Found::new(place, &kept.folder)
+        }))
     }
 
-    /// The worktree in the folder that `entry`, a record of the repository itself, names once it
-    /// has lost its `.git`: a locked one, which the walk doesn't see. What can't be read is the
-    /// business of another worktree.
-    fn kept_by(&self, entry: &Path) -> Option<Found> {
-        let kept = twice(|| {
-            let found = self.recorded_by(entry)?;
-            let Some(found) = found.filter(|found| found.place == Place::Folder) else {
-                return Ok(None);
-            };
-            match found.at.join(".git").symlink_metadata() {
-                Ok(_) => return Ok(None),
-                Err(e) if absent(&e) => {}
-                Err(e) => return Err(e),
-            }
-            let mut in_it = std::fs::read_dir(&found.at)?;
-            Ok(in_it.next().is_some().then_some(found))
-        });
-        kept.ok().flatten()
+    /// The worktree in what goes that `entry`, a record of the repository itself, names while no
+    /// `.git` file there leads back: the walk sees none in a folder that has lost it. What can't be
+    /// read is the business of another worktree.
+    fn kept_by(&self, entry: &Path, own: &[PathBuf]) -> Option<Found> {
+        let found = twice(|| self.recorded_by(entry, own)).ok().flatten()?;
+        let is_cut_off = matches!(found.history, History::MayGo(_));
+        // That record stays.
+        let history = History::Stays;
+        (is_cut_off && found.place != Place::Elsewhere).then_some(Found { history, ..found })
     }
 }
 
@@ -266,7 +289,8 @@ fn is_older(git_file: &Path, admin: &Path) -> io::Result<bool> {
 struct Records {
     /// Git's data for the worktree that is removed: each one whose record names its folder.
     own: Vec<PathBuf>,
-    /// Each one whose record names a place in the folder, none for one that a container has used.
+    /// Each other one whose record names a place in that data or in the folder. None in one that
+    /// a container has used.
     inside: Vec<PathBuf>,
 }
 
@@ -285,6 +309,7 @@ impl Records {
         };
         let folder = spelled(&going.folder);
         let mut records = Self::default();
+        let mut others = Vec::new();
         let entries = std::fs::read_dir(common.join("worktrees"));
         for entry in entries.into_iter().flatten().flatten() {
             let entry = entry.path();
@@ -297,12 +322,16 @@ impl Records {
             let Some(recorded) = recorded.map(|recorded| spelled(&recorded)) else {
                 continue;
             };
-            if recorded == folder {
-                records.own.push(entry);
-            } else if going.session.is_none() && recorded.starts_with(&folder) {
-                records.inside.push(entry);
+            match recorded == folder {
+                true => records.own.push(entry),
+                false => others.push((entry, recorded)),
             }
         }
+        let mut inside: Vec<_> = records.own.iter().map(|own| spelled(own)).collect();
+        // No container sees git's data.
+        inside.extend(going.session.is_none().then_some(folder));
+        others.retain(|(_, recorded)| inside.iter().any(|place| recorded.starts_with(place)));
+        records.inside = others.into_iter().map(|(entry, _)| entry).collect();
         records
     }
 }
@@ -316,10 +345,23 @@ enum Place {
     Unreadable,
 }
 
+/// What becomes of the history of a worktree that goes along. Of two answers for one the later
+/// here is told.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum History {
+    Stays,
+    /// The worktree's record is in what goes.
+    Goes,
+    /// A record of this repository is in what goes. The worktree has lost the way to it, or is
+    /// another repository's that took its place.
+    MayGo(PathBuf),
+}
+
 #[derive(Debug)]
 struct Found {
     place: Place,
     at: PathBuf,
+    history: History,
     /// For [`Place::Unreadable`].
     why: String,
 }
@@ -329,6 +371,7 @@ impl Found {
         Self {
             place,
             at: resolve_lenient(at).unwrap_or_else(|| at.to_path_buf()),
+            history: History::Stays,
             why: String::new(),
         }
     }
@@ -344,15 +387,29 @@ impl Found {
     }
 
     fn refusal(self) -> AppError {
-        let at = plain_unquoted(&plain_path(&self.at));
+        let shown = |at: &Path| plain_unquoted(&plain_path(at));
+        let at = shown(&self.at);
+        if let History::MayGo(repo) = &self.history {
+            let repo = resolve_lenient(repo).unwrap_or_else(|| repo.clone());
+            return AppError::InvalidArgument(format!(
+                "Can't remove the worktree while the one at {at} may keep its history in Git's \
+                 data for it. That one's link to its repository is broken: run git worktree \
+                 repair in its repository, which may be the one at {}, then try again.",
+                shown(&repo)
+            ));
+        }
+        // Moved out, it would still lose its history.
+        let what_first = match self.history {
+            History::Stays => format!("remove or move the one at {at} first"),
+            _ => format!("push the commits you need from the one at {at}, then remove it first"),
+        };
         AppError::InvalidArgument(match self.place {
             Place::Folder => format!(
-                "Can't remove the worktree while another one is inside its folder — remove or \
-                 move the one at {at} first."
+                "Can't remove the worktree while another one is inside its folder — {what_first}."
             ),
             Place::Data => format!(
                 "Can't remove the worktree while another one is inside Git's data for it — \
-                 remove or move the one at {at} first."
+                 {what_first}."
             ),
             Place::Elsewhere => format!(
                 "Can't remove the worktree while the one at {at} keeps its history in Git's data \
@@ -368,30 +425,32 @@ impl Found {
 }
 
 /// The one to tell of. The walk meets them in any order, and the innermost is the one that can
-/// be removed.
+/// be removed. It meets one apart from its record, so what each says of the history counts.
 fn first_of(found: Vec<Found>) -> Option<Found> {
     let depth = |one: &Found| Reverse(one.at.components().count());
     let key = |one: &Found| (one.place, depth(one), one.at.clone());
-    found.into_iter().min_by_key(key)
+    let at = found.iter().min_by_key(|one| key(one))?.at.clone();
+    let same = found.iter().filter(|one| one.at == at);
+    let history = same.map(|one| one.history.clone()).max()?;
+    let first = found.into_iter().min_by_key(key)?;
+    Some(Found { history, ..first })
 }
 
 /// The refusal for what goes along with the folder and its records.
 fn look(going: &Going, records: &Records) -> Option<AppError> {
-    let mut found = look_in(&going.root, Place::Folder, going);
-    for entry in &records.own {
-        found.extend(look_in(entry, Place::Data, going));
+    let own = &records.own;
+    let mut found = look_in(&going.root, Place::Folder, going, own);
+    for entry in own {
+        found.extend(look_in(entry, Place::Data, going, own));
     }
-    found.extend(
-        records
-            .inside
-            .iter()
-            .filter_map(|entry| going.kept_by(entry)),
-    );
+    let inside = records.inside.iter();
+    found.extend(inside.filter_map(|entry| going.kept_by(entry, own)));
     first_of(found).map(Found::refusal)
 }
 
-/// Every worktree in `root`, and every one whose record is in `root`.
-fn look_in(root: &Path, place: Place, going: &Going) -> Vec<Found> {
+/// Every worktree in `root`, and every one whose record is in `root`. `own`: git's data for the
+/// removed one.
+fn look_in(root: &Path, place: Place, going: &Going, own: &[PathBuf]) -> Vec<Found> {
     // No container sees git's data.
     let by_text = going.session.is_some() && place == Place::Folder;
     let found = Mutex::new(Vec::new());
@@ -402,14 +461,11 @@ fn look_in(root: &Path, place: Place, going: &Going) -> Vec<Found> {
         };
         let at = one.path();
         if kind.is_dir() {
-            if !by_text && is_called_worktrees(above) && may_hold_record(&at) {
-                match twice(|| going.recorded_by(&at)) {
+            let may_be_one = !by_text && is_called_worktrees(above) && may_hold_record(&at);
+            if may_be_one && is_gits_own(&at, root, place == Place::Data) {
+                match twice(|| going.recorded_by(&at, own)) {
                     Ok(one) => one.into_iter().for_each(&add),
-                    Err(e) if is_in_a_store(&at) => {
-                        add(Found::unreadable(&at.join("gitdir"), &e));
-                    }
-                    // A project's own file can name a place that nobody may look up.
-                    Err(_) => {}
+                    Err(e) => add(Found::unreadable(&at.join("gitdir"), &e)),
                 }
             }
             // A `.git` folder too: a worktree can be in there.
@@ -443,12 +499,13 @@ fn is_called_worktrees(folder: &Path) -> bool {
     name.is_some_and(|name| name.eq_ignore_ascii_case("worktrees"))
 }
 
-/// Whether `entry` can hold git's record of a worktree: not when a folder has the record's name,
-/// nor when nobody may look into `entry`, which counts like a folder that can't be listed.
+/// Whether `entry` can hold git's record of a worktree: not when nothing or a folder has the
+/// record's name, nor when nobody may look into `entry`, which counts like a folder that can't be
+/// listed.
 fn may_hold_record(entry: &Path) -> bool {
     match entry.join("gitdir").symlink_metadata() {
         Ok(there) => !there.is_dir(),
-        Err(e) => e.kind() != io::ErrorKind::PermissionDenied,
+        Err(e) => !absent(&e) && e.kind() != io::ErrorKind::PermissionDenied,
     }
 }
 
@@ -596,6 +653,33 @@ mod tests {
         ))
     }
 
+    /// The two for one whose record goes along.
+    fn in_folder_with_record(at: &Path) -> Option<String> {
+        Some(format!(
+            "Can't remove the worktree while another one is inside its folder — push the commits \
+             you need from the one at {}, then remove it first.",
+            shown(at)
+        ))
+    }
+
+    fn in_data_with_record(at: &Path) -> Option<String> {
+        Some(format!(
+            "Can't remove the worktree while another one is inside Git's data for it — push the \
+             commits you need from the one at {}, then remove it first.",
+            shown(at)
+        ))
+    }
+
+    fn cut_off(at: &Path, repo: &Path) -> Option<String> {
+        Some(format!(
+            "Can't remove the worktree while the one at {} may keep its history in Git's data for \
+             it. That one's link to its repository is broken: run git worktree repair in its \
+             repository, which may be the one at {}, then try again.",
+            shown(at),
+            shown(repo)
+        ))
+    }
+
     fn elsewhere(at: &Path) -> Option<String> {
         Some(format!(
             "Can't remove the worktree while the one at {} keeps its history in Git's data for \
@@ -703,7 +787,7 @@ mod tests {
     #[test]
     fn a_folder_that_can_hold_no_record_doesnt_refuse() {
         let f = Fixture::new();
-        let entry = f.folder.join("worktrees/x");
+        let entry = f.folder.join("inner/.git/worktrees/x");
         put(&entry.join("gitdir/a.txt"), "a\n");
         assert_eq!(f.told(false), None);
         #[cfg(unix)]
@@ -805,12 +889,14 @@ mod tests {
             }
             let by_record = |by_text| {
                 let going = going(&f.folder, by_text);
-                let found = look_in(&f.data, Place::Data, &going);
+                let own = [f.data.clone()];
+                let found = look_in(&f.data, Place::Data, &going, &own);
                 said(first_of(found).map(Found::refusal))
             };
-            assert_eq!(by_record(false), in_folder(&inner), "on the host");
+            let want = in_folder_with_record(&inner);
+            assert_eq!(by_record(false), want, "on the host");
             assert_eq!(by_record(true), None, "in a container");
-            assert_eq!(f.told(false), in_folder(&inner));
+            assert_eq!(f.told(false), want);
             assert_eq!(f.told(true), None, "the text names no worktree");
         }
 
@@ -889,7 +975,8 @@ mod tests {
         put(&inner.join(".git"), &pointer);
         let around = f.base.path().join("around");
         link(&around, &f.folder);
-        assert_eq!(f.told_over(&around, false), in_folder(&inner), "control");
+        let want = in_folder_with_record(&inner);
+        assert_eq!(f.told_over(&around, false), want, "control");
         assert_eq!(f.told_over(&around, true), None);
         assert_eq!(f.records(&going(&around, true)).own.len(), 1);
     }
@@ -979,7 +1066,7 @@ mod tests {
             );
             assert_eq!(
                 leads_back(&admin, &spelled.join(".git")).unwrap(),
-                Some(true)
+                AtPlace::InUse
             );
             assert_eq!(f.told(false), in_folder(&inner), "{spelled:?}");
         }
@@ -1096,32 +1183,34 @@ mod tests {
         std::fs::create_dir_all(shut.join("far")).unwrap();
         let around = f.base.path().join("loop");
         link(&around, &around);
-        let record = f.folder.join("worktrees/a/gitdir");
+        let own = f.folder.join("worktrees/a/gitdir");
+        let record = f.folder.join("inner/.git/worktrees/a/gitdir");
         let was = shut.metadata().unwrap().permissions();
         std::fs::set_permissions(&shut, PermissionsExt::from_mode(0o000)).unwrap();
         let is_shut = shut.join("far").metadata().is_err();
         let mut told = Vec::new();
         for place in [&around, &shut] {
-            put(&record, &format!("{}/far/.git\n", place.display()));
-            told.push((f.told(false), {
-                store(&f.folder);
+            let both = [&own, &record].map(|at| {
+                put(at, &format!("{}/far/.git\n", place.display()));
                 let told = f.told(false);
-                std::fs::remove_file(f.folder.join("HEAD")).unwrap();
+                std::fs::remove_file(at).unwrap();
                 told
-            }));
+            });
+            told.push(both);
         }
         std::fs::set_permissions(&shut, was).unwrap();
         if !is_shut {
             eprintln!("skipped: permissions don't stop this user");
             told.pop();
         }
-        for (as_files, in_a_store) in told {
+        put(&record, "");
+        for [as_files, of_gits] in told {
             assert_eq!(as_files, None);
             let want = format!(
                 "Can't remove the worktree: {} couldn't be read",
                 shown(&record)
             );
-            assert!(in_a_store.is_some_and(|told| told.starts_with(&want)));
+            assert!(of_gits.is_some_and(|told| told.starts_with(&want)));
         }
     }
 
@@ -1186,7 +1275,7 @@ mod tests {
         assert_eq!(f.told(false), None, "it leads nowhere");
         store(&f.base.path().join("repo/.git"));
         put(&admin.join("locked"), "");
-        assert_eq!(f.told(false), None, "nor does it for a locked one");
+        assert_eq!(f.told(false), in_folder(&topic), "a locked one has lost it");
     }
 
     #[tokio::test]
@@ -1288,7 +1377,7 @@ mod tests {
         names(&inside.join(".git"));
         assert_eq!(f.told(false), None);
         std::fs::create_dir(&inside).unwrap();
-        assert_eq!(f.told(false), in_folder(&inside));
+        assert_eq!(f.told(false), in_folder_with_record(&inside));
         names(&f.folder.join(".git"));
         std::fs::remove_file(f.folder.join(".git")).unwrap();
         assert_eq!(f.told(false), None, "the folder that is removed");
@@ -1306,18 +1395,262 @@ mod tests {
             );
             put(&at.join("locked"), "");
         };
-        let entry = f.folder.join("worktrees/x");
-        place(&entry, ".git");
-        assert_eq!(f.told(false), None, "no store around it");
-        put(&f.folder.join("HEAD"), "");
-        put(&f.folder.join("objects"), "a file\n");
-        assert_eq!(f.told(false), None, "half a store");
-        std::fs::remove_file(f.folder.join("objects")).unwrap();
-        std::fs::create_dir(f.folder.join("objects")).unwrap();
+        place(&f.folder.join("worktrees/x"), ".git");
+        assert_eq!(f.told(false), None, "no git folder around it");
+        let entry = f.folder.join("inner/.git/worktrees/x");
         place(&entry, "readme");
         assert_eq!(f.told(false), None, "not the place of a worktree");
         place(&entry, ".git");
         assert!(f.told(false).is_some(), "control");
+    }
+
+    /// The place is that of a worktree whose `.git` leads back, so a look at it would tell of it.
+    #[test]
+    fn a_projects_own_files_called_like_a_record_arent_followed() {
+        let f = Fixture::new();
+        let far = f.base.path().join("far");
+        let absolute = far.join(".git").display().to_string().replace('\\', "/");
+        let own = ["docs", "docs/.gitted", ".github"];
+        for (around, is_gits) in own.map(|own| (own, false)).into_iter().chain([
+            ("a/.git", true),
+            ("b/.GIT", true),
+            ("c/.git/modules/x", true),
+        ]) {
+            let around = f.folder.join(around);
+            let entry = around.join("worktrees/a");
+            let ups = entry.strip_prefix(f.base.path()).unwrap().iter().count();
+            let mut places = vec![absolute.clone(), format!("{}far/.git", "../".repeat(ups))];
+            // As a path on the network begins, but it leads to the same folder.
+            places.extend(cfg!(windows).then(|| format!("//?/{absolute}")));
+            for place in places {
+                for step in ["alone", "a store around it", "locked"] {
+                    pair(&far, &entry);
+                    put(&entry.join("gitdir"), &format!("{place}\n"));
+                    match step {
+                        "alone" => {}
+                        "locked" => put(&entry.join("locked"), ""),
+                        _ => store(&around),
+                    }
+                    let want = elsewhere(&far).filter(|_| is_gits);
+                    assert_eq!(f.told(false), want, "{around:?}, {place}, {step}");
+                }
+                std::fs::remove_dir_all(&around).unwrap();
+            }
+        }
+    }
+
+    /// Git's folder can hold a checkout, whose files a branch writes. The refusal is over that one,
+    /// so only the findings show a look at another place.
+    #[test]
+    fn files_of_a_checkout_in_gits_folder_arent_followed() {
+        let f = Fixture::new();
+        let far = f.base.path().join("far");
+        let vendor = f.folder.join("vendor/.git");
+        let dep = f.data.join("modules/dep");
+        let placed = ".gitdesktop/worktrees/topic";
+        for (root, place, store, checkout) in [
+            (&f.folder, Place::Folder, &vendor, vendor.join(placed)),
+            (&f.data, Place::Data, &dep, dep.join(placed)),
+            (&f.data, Place::Data, &f.data, f.data.join("inner")),
+        ] {
+            for kind in ["a file", "a folder"] {
+                let git = checkout.join(".git");
+                match kind {
+                    "a file" => pair(&checkout, &store.join("worktrees/topic")),
+                    _ => std::fs::create_dir_all(git).unwrap(),
+                }
+                let is_followed = |entry: &Path| {
+                    pair(&far, entry);
+                    let going = going(&f.folder, false);
+                    let root = root.canonicalize().unwrap();
+                    let found = look_in(&root, place, &going, std::slice::from_ref(&f.data));
+                    std::fs::remove_file(entry.join("gitdir")).unwrap();
+                    let far = dunce::canonicalize(&far).unwrap();
+                    found.iter().any(|one| one.at == far)
+                };
+                let own = checkout.join("docs/worktrees/a");
+                assert!(!is_followed(&own), "{own:?}, {kind}");
+                assert!(!is_followed(&checkout), "{checkout:?} itself, {kind}");
+                for record in ["worktrees/far", "modules/x/worktrees/far"] {
+                    let record = store.join(record);
+                    assert!(is_followed(&record), "{record:?}, {kind}");
+                }
+                std::fs::remove_dir_all(&checkout).unwrap();
+            }
+        }
+    }
+
+    /// The way up from an entry ends at what is removed.
+    #[test]
+    fn what_is_around_the_removed_folder_doesnt_tell_whose_a_record_is() {
+        let f = Fixture::new();
+        let far = f.base.path().join("far");
+        // The app's own place for one, in a git folder. It has lost its `.git`.
+        let folder = f.base.path().join("repo/.git/.gitdesktop/worktrees/topic");
+        put(&folder.join("a.txt"), "a\n");
+        pair(&far, &folder.join("docs/worktrees/a"));
+        assert_eq!(f.told_over(&folder, false), None);
+        // Git's data in a folder of another name.
+        let bare = f.base.path().join("bare");
+        let data = bare.join("worktrees/wt");
+        pair(&f.folder, &data);
+        pair(&far, &data.join("modules/dep/worktrees/far"));
+        let going = going(&f.folder, false);
+        let records = Records::of(&bare, &bare, &going);
+        assert_eq!(said(look(&going, &records)), elsewhere(&far));
+    }
+
+    /// Git keeps these records, and a repair mends the way to them.
+    #[test]
+    fn one_that_doesnt_find_its_record_is_told_with_the_repository() {
+        let f = Fixture::new();
+        let far = f.base.path().join("far");
+        let lost = "gitdir: ../old/.git/worktrees/far\n";
+        let inner = f.folder.join("inner");
+        let dep = f.data.join("modules/dep");
+        for (around, repo, by_text) in [
+            (inner.join(".git"), &inner, false),
+            (dep.clone(), &dep, false),
+            (dep.clone(), &dep, true),
+        ] {
+            store(&around);
+            pair(&far, &around.join("worktrees/far"));
+            assert_eq!(f.told(by_text), elsewhere(&far), "control");
+            for pointer in [lost, ""] {
+                put(&far.join(".git"), pointer);
+                assert_eq!(f.told(by_text), cut_off(&far, repo), "{pointer:?}");
+            }
+            std::fs::remove_dir_all(&around).unwrap();
+            assert_eq!(f.told(by_text), None, "without the record");
+        }
+
+        // In what goes, where the walk finds it by the name of its record, or not at all.
+        store(&dep);
+        for topic in [f.folder.join("far"), f.data.join("far")] {
+            pair(&topic, &dep.join("worktrees/far"));
+            for pointer in [lost, ""] {
+                put(&topic.join(".git"), pointer);
+                assert_eq!(
+                    f.told(false),
+                    cut_off(&topic, &dep),
+                    "{topic:?}, {pointer:?}"
+                );
+            }
+            std::fs::remove_dir_all(&topic).unwrap();
+        }
+        std::fs::remove_dir_all(&dep).unwrap();
+
+        // One of the repository itself keeps its history, not its files.
+        for topic in [f.folder.join("far"), f.data.join("far")] {
+            let is_in_folder = topic.starts_with(&f.folder);
+            for pointer in [lost, ""] {
+                pair(&topic, &f.admins().join("far"));
+                assert!(f.told(false).is_some(), "control");
+                put(&topic.join(".git"), pointer);
+                let want = match is_in_folder {
+                    true => in_folder(&topic),
+                    false => in_data(&topic),
+                };
+                assert_eq!(f.told(false), want, "{topic:?}, {pointer:?}");
+            }
+            std::fs::remove_dir_all(&topic).unwrap();
+        }
+
+        // Nor does it make what lies in it a copy.
+        let build = f.folder.join("build");
+        copy_to(&build, &f.folder);
+        assert_eq!(f.told(false), None, "control");
+        put(&f.folder.join(".git"), "gitdir: ../old/.git/worktrees/wt\n");
+        assert_eq!(f.told(false), in_folder(&build));
+    }
+
+    /// The walk meets a worktree and its record apart, in any order.
+    #[test]
+    fn what_becomes_of_the_history_is_told_from_every_finding() {
+        let repo = |name: &str| History::MayGo(PathBuf::from(name));
+        let (here, far) = ("wt/a/deep", "far/very/much/deeper");
+        let another = (Place::Elsewhere, far, repo("z"));
+        for (of_it, want) in [
+            (vec![(Place::Folder, History::Stays)], History::Stays),
+            (
+                vec![
+                    (Place::Folder, History::Stays),
+                    (Place::Folder, History::Goes),
+                ],
+                History::Goes,
+            ),
+            (
+                vec![
+                    (Place::Data, History::Stays),
+                    (Place::Elsewhere, History::Goes),
+                ],
+                History::Goes,
+            ),
+            (
+                vec![
+                    (Place::Folder, repo("a")),
+                    (Place::Folder, History::Stays),
+                    (Place::Folder, History::Goes),
+                ],
+                repo("a"),
+            ),
+        ] {
+            let mut all: Vec<_> = of_it
+                .iter()
+                .map(|(place, it)| (*place, here, it.clone()))
+                .collect();
+            all.push(another.clone());
+            for _ in 0..all.len() {
+                all.rotate_left(1);
+                for _ in 0..2 {
+                    all.reverse();
+                    let found = all.iter().map(|(place, at, history)| Found {
+                        history: history.clone(),
+                        ..Found::new(*place, Path::new(at))
+                    });
+                    let first = first_of(found.collect()).unwrap();
+                    assert_eq!((&*first.at, &first.history), (Path::new(here), &want));
+                }
+            }
+        }
+    }
+
+    /// The same in git's data, which no container sees.
+    #[test]
+    fn a_locked_one_in_gits_data_counts_without_its_git_file() {
+        let f = Fixture::new();
+        store(&f.base.path().join("repo/.git"));
+        let dep = f.data.join("modules/dep");
+        store(&dep);
+        let topic = f.data.join("deep/topic");
+        for admins in [f.admins(), dep.join("worktrees")] {
+            let is_own = admins == f.admins();
+            let admin = admins.join("topic");
+            pair(&topic, &admin);
+            put(&topic.join("draft.txt"), "a\n");
+            std::fs::remove_file(topic.join(".git")).unwrap();
+            for by_text in [false, true] {
+                assert_eq!(f.told(by_text), None, "git calls it stale");
+            }
+            put(&admin.join("locked"), "");
+            let told = match is_own {
+                true => in_data(&topic),
+                false => cut_off(&topic, &dep),
+            };
+            for by_text in [false, true] {
+                assert_eq!(f.told(by_text), told, "{by_text}");
+            }
+            // Without files in it only its history can go.
+            std::fs::remove_file(topic.join("draft.txt")).unwrap();
+            let (empty, gone) = (in_data_with_record(&topic), elsewhere(&topic));
+            assert_eq!(f.told(false), empty.filter(|_| !is_own), "nothing is in it");
+            std::fs::remove_dir(&topic).unwrap();
+            let gone = gone.filter(|_| !is_own);
+            for by_text in [false, true] {
+                assert_eq!(f.told(by_text), gone, "it is gone");
+            }
+            std::fs::remove_dir_all(&admin).unwrap();
+        }
     }
 
     /// Worktrees of the repository itself, whose records are in no data that goes.
@@ -1410,9 +1743,10 @@ mod tests {
         let going = going(&folder, false);
         let twin = folder.with_file_name("OUTER");
         for there in [&twin, &twin.join("inner")] {
-            assert_eq!(going.place_of(there), Some(Place::Elsewhere), "{there:?}");
+            let place = going.place_of(there, &[]);
+            assert_eq!(place, Some(Place::Elsewhere), "{there:?}");
         }
-        assert_eq!(going.place_of(&folder.join("inner")), None, "control");
+        assert_eq!(going.place_of(&folder.join("inner"), &[]), None, "control");
     }
 
     /// The same on a disk that has both. Windows allows it per folder.

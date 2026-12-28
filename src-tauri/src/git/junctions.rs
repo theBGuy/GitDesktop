@@ -45,6 +45,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::AppResult;
 use crate::git::runner::{run_git_raw, WORKTREE_OP_TIMEOUT};
+use crate::git::submodule::place_in;
 use crate::git::worktree::{recorded_path, strip_verbatim};
 
 #[cfg(not(windows))]
@@ -64,12 +65,18 @@ pub(crate) enum Check {
 }
 
 /// Git's common folder, of the repository that git finds at `repo_path`. Asked without
-/// `--path-format`, which a git before 2.31 prints back as a line of its own.
+/// `--path-format`, which a git before 2.31 prints back as a line of its own. On unix a folder's
+/// name needn't be text.
 pub(super) async fn common_dir(repo_path: &str) -> AppResult<PathBuf> {
     let args = ["rev-parse", "--git-common-dir"];
     let asked = Box::pin(run_git_raw(Some(repo_path), &args, WORKTREE_OP_TIMEOUT)).await?;
-    let said = asked.exit_verdict()?.stdout_lossy();
-    Ok(Path::new(repo_path).join(said.trim_end_matches(['\r', '\n'])))
+    let said = asked.exit_verdict()?.stdout;
+    let line = said.strip_suffix(b"\n").unwrap_or(&said);
+    let line = match cfg!(windows) {
+        true => line.strip_suffix(b"\r").unwrap_or(line),
+        false => line,
+    };
+    Ok(place_in(Path::new(repo_path), line))
 }
 
 /// The folder of the worktree that `entry`, one in `<common>/worktrees`, records; None when it
@@ -84,7 +91,10 @@ pub(super) fn recorded_folder(entry: &Path, base: &Path) -> std::io::Result<Opti
         false => entry,
     };
     // A verbatim path would keep each `..` as a name.
-    let from = PathBuf::from(strip_verbatim(&from.to_string_lossy()));
+    let from = match cfg!(windows) {
+        true => PathBuf::from(strip_verbatim(&from.to_string_lossy())),
+        false => from.to_path_buf(),
+    };
     Ok(Some(from.join(recorded)))
 }
 

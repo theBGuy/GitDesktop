@@ -215,7 +215,7 @@ export const capabilities: Capability[] = [
   {
     group: "Branches & history",
     label:
-      "Include worktree-held branches in a cleanup, removing each clean, unlocked worktree first",
+      "Include worktree-held branches in a cleanup, removing each clean, unlocked worktree first unless it holds another one",
   },
   {
     group: "Branches & history",
