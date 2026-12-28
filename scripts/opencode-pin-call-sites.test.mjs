@@ -244,6 +244,9 @@ const MCP_NAMES =
   "let mcp_names: Vec<&str> = mcp_specs.iter().map(|s| s.name.as_str()).collect()";
 /** The host OPENCODE_CONFIG's one declaration; only the per-CLI writes assign it. */
 const MCP_CONFIG_PATH = "let mut mcp_config_path: Option<String> = None";
+/** Where agent_review starts its run: the repo, unless the run has a folder of its own. */
+const REVIEW_START =
+  "let start = match &away { Some(away) => away.as_text()?, None => repo_path.as_str(), }";
 /** agent_review's OPENCODE_CONFIG: bound once, never `mut`. */
 const REVIEW_CONFIG_PATH = "let mcp_config_path: Option<String> =";
 /** Every self-MCP server's name, so the review's pin admits each one's tools. */
@@ -360,12 +363,18 @@ function checkPinCallSites(text) {
       `agent_review must pass opencode_review_args repo_aware, got ${reviewDir[0]?.[1] ?? "nothing"}`,
     );
   const reviewSpawn = callsIn(masked, review, "stream_agent");
-  // Only a Copilot run is started elsewhere (agent/outside.rs), so for opencode it is the repo.
+  // Only a Copilot or Codex run gets a folder of its own, so for opencode `start` is the
+  // repo: `let away` answers None for it, which agent/outside/tests.rs pins.
+  const reviewStart = letStatement(masked, review, "start");
   if (
     reviewSpawn.length !== 1 ||
-    reviewSpawn[0]?.[5] !== "started_in.unwrap_or(&repo_path)"
+    reviewSpawn[0]?.[5] !== "start" ||
+    reviewStart.count !== 1 ||
+    reviewStart.text !== collapse(REVIEW_START)
   )
-    problems.push("agent_review must spawn stream_agent once, in &repo_path");
+    problems.push(
+      "agent_review must spawn stream_agent once, in start, which is repo_path when the run has no folder of its own",
+    );
   // stream_agent's 12th parameter is the child's environment.
   if (reviewSpawn.length === 1 && reviewSpawn[0]?.[11] !== "&extra_env")
     problems.push(
@@ -1900,9 +1909,29 @@ test("P11: the resolver's dir is each run's --dir and spawn cwd", () => {
       "agent_review must pass opencode_review_args &repo_path once",
     ],
     [
-      "stdin_text,\n        started_in.unwrap_or(&repo_path),\n        timeout,",
+      "stdin_text,\n        start,\n        timeout,",
       "stdin_text,\n        &other_path,\n        timeout,",
-      "agent_review must spawn stream_agent once, in &repo_path",
+      "agent_review must spawn stream_agent once, in start, which is repo_path when the run has no folder of its own",
+    ],
+    [
+      "stdin_text,\n        start,\n        timeout,",
+      "stdin_text,\n        &repo_path,\n        timeout,",
+      "agent_review must spawn stream_agent once, in start, which is repo_path when the run has no folder of its own",
+    ],
+    [
+      "Some(away) => away.as_text()?,\n        None => repo_path.as_str(),\n    };",
+      "Some(_) => repo_path.as_str(),\n        None => repo_path.as_str(),\n    };",
+      "agent_review must spawn stream_agent once, in start, which is repo_path when the run has no folder of its own",
+    ],
+    [
+      "Some(away) => away.as_text()?,\n        None => repo_path.as_str(),\n    };",
+      "Some(away) => away.as_text()?,\n        None => other_path.as_str(),\n    };",
+      "agent_review must spawn stream_agent once, in start, which is repo_path when the run has no folder of its own",
+    ],
+    [
+      "None => repo_path.as_str(),\n    };",
+      "None => repo_path.as_str(),\n    };\n    let start = other_path.as_str();",
+      "agent_review must spawn stream_agent once, in start, which is repo_path when the run has no folder of its own",
     ],
     [
       "stdin_text,\n        started_in.unwrap_or(&worktree_path),\n        SESSION_TIMEOUT,",
