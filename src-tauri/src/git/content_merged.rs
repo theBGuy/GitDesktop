@@ -5,10 +5,9 @@
 //! A guarded run merges a tip into a commit and is clean when merge-tree exits 0
 //! writing exactly that commit's tree, with one merge base, no merge driver,
 //! `merge.default` or `merge.renormalize` (read at the open, and per verdict after a
-//! content merge, when only a driver that a merged path names counts) and no
-//! content-merged `merge=union` path. Another tree or a conflict reads `changes`; a
-//! clean run missing a guard, or any failed git step, `unknown`; a gated key or an
-//! unreadable config at the open yields no base and no verdict, only a
+//! content merge) and no content-merged `merge=union` path. Another tree or a conflict
+//! reads `changes`; a clean run missing a guard, or any failed git step, `unknown`; a
+//! gated key or an unreadable config at the open yields no base and no verdict, only a
 //! [`ContentCheckOff`] reason the dialog names.
 //!
 //! Three routes, each fully guarded: (1) the tip into the base tip; (2) the landed
@@ -261,12 +260,12 @@ async fn remote_side(repo_path: &str, default_branch: &str) -> AppResult<Option<
 }
 
 /// Config keys that can put a merge other than git's text merge in play: any
-/// `merge.<name>.driver` (an empty name is legal), `merge.default`, or
+/// `merge.<name>.driver`, an empty name included, `merge.default`, or
 /// `merge.renormalize`, each with any value (parsing git's boolean spellings risks a
 /// missed one). Renormalize re-runs all three
 /// stages through a virtual check-out and check-in, so a filter that drops a branch's
-/// line writes the base tree. Stricter on purpose than [`merge_attr_names_driver`],
-/// which demotes only the paths that name a driver or the built-in `union`.
+/// line writes the base tree. Stricter on purpose than [`merge_attr_has_union`], which
+/// demotes only the built-in `union`.
 const MERGE_DRIVER_KEYS: &str = r"^merge\.(.*\.driver|default|renormalize)$";
 
 /// The key class a `--get-regexp --name-only` [`MERGE_DRIVER_KEYS`] listing names, by
@@ -288,9 +287,11 @@ fn merge_keys_off_reason(names: &str) -> ContentCheckOff {
     }
 }
 
-/// The configured [`MERGE_DRIVER_KEYS`], one per line, in any scope git reads here;
-/// empty when there are none, None when the read failed.
-async fn merge_key_listing(repo_path: &str) -> Option<String> {
+/// Which [`MERGE_DRIVER_KEYS`] key class is configured, in any scope git reads here;
+/// None when none is. merge-tree runs such a driver and trusts its result, so one that
+/// keeps a side writes the base tree with the branch's edit dropped. A failed read
+/// counts as one ([`ContentCheckOff::ConfigUnreadable`]).
+async fn merge_driver_off_reason(repo_path: &str) -> Option<ContentCheckOff> {
     let out = run_git_raw(
         Some(repo_path),
         &["config", "--get-regexp", "--name-only", MERGE_DRIVER_KEYS],
@@ -299,32 +300,14 @@ async fn merge_key_listing(repo_path: &str) -> Option<String> {
     .await;
     // Exit 1 is git config's "no key matched"; 0 listed one.
     match out {
-        Ok(out) if out.code == 1 => Some(String::new()),
-        Ok(out) if out.code == 0 => Some(out.stdout_lossy()),
-        _ => None,
+        Ok(out) if out.code == 1 => None,
+        Ok(out) if out.code == 0 => Some(merge_keys_off_reason(&out.stdout_lossy())),
+        _ => Some(ContentCheckOff::ConfigUnreadable),
     }
 }
 
-/// Which [`MERGE_DRIVER_KEYS`] key class is configured; None when none is. merge-tree
-/// runs such a driver and trusts its result, so one that keeps a side writes the base
-/// tree with the branch's edit dropped. A failed read counts as one
-/// ([`ContentCheckOff::ConfigUnreadable`]).
-async fn merge_driver_off_reason(repo_path: &str) -> Option<ContentCheckOff> {
-    match merge_key_listing(repo_path).await {
-        Some(names) if names.is_empty() => None,
-        Some(names) => Some(merge_keys_off_reason(&names)),
-        None => Some(ContentCheckOff::ConfigUnreadable),
-    }
-}
-
-/// The `<name>` of each `merge.<name>.driver` in a [`merge_key_listing`]. None when it
-/// holds another key: `merge.default` and `merge.renormalize` reach files that name no
-/// driver.
-fn listed_drivers(names: &str) -> Option<Vec<&str>> {
-    names
-        .lines()
-        .map(|key| key.strip_prefix("merge.")?.strip_suffix(".driver"))
-        .collect()
+async fn merge_driver_configured(repo_path: &str) -> bool {
+    merge_driver_off_reason(repo_path).await.is_some()
 }
 
 /// The base the cleanup dialog's verdicts compare against, resolved once per open, or
@@ -460,11 +443,11 @@ pub(crate) fn conflict_messages(stdout: &[u8]) -> String {
 }
 
 /// Reads `check-attr -z` triples (`path NUL attr NUL value NUL`) for `merge`: true
-/// when any value is `union` or one of `drivers`, matched by case as git does. `binary`
-/// and an unset attribute select git's binary merge, which reports a conflict (one side
-/// kept as the tentative result), so merge-tree exits 1; any other name is git's text
-/// merge. None on an unreadable stream.
-fn merge_attr_names_driver(stdout: &str, drivers: &[&str]) -> Option<bool> {
+/// when any value is `union`. `binary` and an unset attribute select git's binary merge,
+/// which reports a conflict (one side kept as the tentative result), so merge-tree exits 1
+/// and the verdict is changes; any other name is git's text merge unless a driver is
+/// configured ([`MERGE_DRIVER_KEYS`]). None on an unreadable stream.
+fn merge_attr_has_union(stdout: &str) -> Option<bool> {
     let mut tokens: Vec<&str> = stdout.split('\0').collect();
     // `-z` terminates every token, so the split's last element is empty.
     if tokens.last() == Some(&"") {
@@ -473,14 +456,14 @@ fn merge_attr_names_driver(stdout: &str, drivers: &[&str]) -> Option<bool> {
     if !tokens.len().is_multiple_of(3) {
         return None;
     }
-    let mut named = false;
+    let mut union = false;
     for triple in tokens.as_chunks::<3>().0 {
         if triple[1] != "merge" {
             return None;
         }
-        named |= triple[2] == "union" || drivers.contains(&triple[2]);
+        union |= triple[2] == "union";
     }
-    Some(named)
+    Some(union)
 }
 
 /// The one merge base of `a` and `b`; None when they have several or the read fails.
@@ -502,25 +485,19 @@ async fn sole_merge_base(repo_path: &str, a: &str, b: &str) -> Option<String> {
     }
 }
 
-/// A clean merge-tree run stands only if git's text merge did each content merge. With
-/// any, a merged path whose `merge` attribute is `union` or names a configured driver
-/// demotes it, as do `merge.default`, `merge.renormalize` and any unreadable step; a
-/// driver no merged path names never ran. Paths reach check-attr through stdin, never argv.
-/// The caller makes sure of the one merge base (see [`sole_merge_base`]).
-pub(crate) async fn clean_unless_driver_merged(
-    repo_path: &str,
-    merge_tree_stdout: &[u8],
-) -> ContentVerdict {
+/// A clean merge-tree run stands only if git's text merge did each content merge:
+/// with any, a driver key configured since the base read or a `union` path demotes
+/// it, as does any unreadable step. Paths reach check-attr through stdin, never argv.
+async fn clean_unless_driver_merged(repo_path: &str, merge_tree_stdout: &[u8]) -> ContentVerdict {
     let Some(paths) = auto_merged_paths(merge_tree_stdout) else {
         return ContentVerdict::Unknown;
     };
     if paths.is_empty() {
         return ContentVerdict::Clean;
     }
-    let keys = merge_key_listing(repo_path).await;
-    let Some(drivers) = keys.as_deref().and_then(listed_drivers) else {
+    if merge_driver_configured(repo_path).await {
         return ContentVerdict::Unknown;
-    };
+    }
     let stdin: Vec<u8> = paths
         .iter()
         .flat_map(|path| path.iter().copied().chain([0]))
@@ -533,10 +510,7 @@ pub(crate) async fn clean_unless_driver_merged(
     )
     .await
     {
-        Ok(out)
-            if out.code == 0
-                && merge_attr_names_driver(&out.stdout_lossy(), &drivers) == Some(false) =>
-        {
+        Ok(out) if out.code == 0 && merge_attr_has_union(&out.stdout_lossy()) == Some(false) => {
             ContentVerdict::Clean
         }
         _ => ContentVerdict::Unknown,
@@ -1448,8 +1422,6 @@ mod tests {
 
         git(&repo, &["config", "merge..driver", "true"]).await;
         expect_gated(&repo, &a, ContentCheckOff::MergeDriver).await;
-        let listing = merge_key_listing(&repo).await.expect("a readable config");
-        assert!(listing.lines().any(|k| k == "merge..driver"), "{listing}");
     }
 
     #[tokio::test]
@@ -1491,7 +1463,7 @@ mod tests {
             .unwrap();
         assert!(got.base.is_none(), "{got:?}");
         assert_eq!(got.off_reason, Some(ContentCheckOff::ConfigUnreadable));
-        assert_eq!(merge_key_listing(&repo).await, None);
+        assert!(merge_driver_configured(&repo).await);
     }
 
     #[test]
@@ -1865,48 +1837,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_attr_names_only_union_or_a_configured_driver() {
-        let read = |values: &[&str]| {
-            let stream: String = values.iter().map(|v| format!("p\0merge\0{v}\0")).collect();
-            merge_attr_names_driver(&stream, &["ours", "a.b"])
-        };
-        assert_eq!(read(&[]), Some(false));
-        for value in [
-            "unspecified",
-            "set",
-            "unset",
-            "text",
-            "binary",
-            "lfs",
-            "Ours",
-        ] {
-            assert_eq!(read(&[value]), Some(false), "{value}");
-        }
-        for value in ["union", "ours", "a.b"] {
-            assert_eq!(read(&["unspecified", value, "lfs"]), Some(true), "{value}");
-        }
-        // `merge=` with nothing after it names the driver without a name.
-        let empty = "p\0merge\0\0";
-        assert_eq!(merge_attr_names_driver(empty, &["ours"]), Some(false));
-        assert_eq!(merge_attr_names_driver(empty, &["ours", ""]), Some(true));
-        assert_eq!(merge_attr_names_driver("p\0merge\0", &[]), None);
-        assert_eq!(merge_attr_names_driver("p\0diff\0union\0", &[]), None);
-    }
-
-    /// The two keys that reach files naming no driver leave no list to match against.
-    #[test]
-    fn listed_drivers_reads_the_names_and_refuses_the_other_keys() {
-        assert_eq!(listed_drivers(""), Some(vec![]));
-        assert_eq!(
-            listed_drivers("merge.ours.driver\nmerge.A b.c.driver\nmerge..driver\n"),
-            Some(vec!["ours", "A b.c", ""])
-        );
-        for key in ["merge.default", "merge.renormalize"] {
-            assert_eq!(listed_drivers(&format!("merge.x.driver\n{key}\n")), None);
-        }
-    }
-
-    #[test]
     fn conflict_messages_reads_only_the_conflicts() {
         let tree = "d".repeat(40);
         let read = |tail: &str| conflict_messages(format!("{tree}\0{tail}").as_bytes());
@@ -1916,6 +1846,22 @@ mod tests {
         );
         assert_eq!(read("\0"), "");
         assert_eq!(read("\x001\0f\0CONFLICT(y)\0two"), "", "unreadable");
+    }
+
+    #[test]
+    fn merge_attr_reads_only_union() {
+        let read = |values: &[&str]| {
+            let stream: String = values.iter().map(|v| format!("p\0merge\0{v}\0")).collect();
+            merge_attr_has_union(&stream)
+        };
+        assert_eq!(read(&[]), Some(false));
+        assert_eq!(
+            read(&["set", "unset", "unspecified", "text", "binary", "lfs"]),
+            Some(false)
+        );
+        assert_eq!(read(&["unspecified", "union"]), Some(true));
+        assert_eq!(merge_attr_has_union("p\0merge\0"), None);
+        assert_eq!(merge_attr_has_union("p\0diff\0union\0"), None);
     }
 
     #[test]

@@ -1540,13 +1540,12 @@ the branch has one more open request; the palette action opens the one shown.
   and switch. Tick **Reapply after switching** on that prompt to have the stashed changes
   put back for you once the switch lands, with what you had staged still staged; leave it
   unticked and they stay in the stash until you pop them. If bringing changes along
-  doesn't work, the prompt returns suggesting
-  **Stash and switch**, with **Bring changes** set aside and its reason on hover, and
-  **Reapply after switching** already ticked for that switch (an untick you made yourself
-  stands). Your saved choice changes only when you tick or untick it yourself. If reapplying
-  them hits conflicts, the files appear in **Changes** to resolve and the stash is kept as a
-  backup, which the banner usually offers to drop or keep once they're resolved
-  (see *Stash and reapply*).
+  doesn't work, the prompt returns suggesting **Stash and switch**, with **Bring changes**
+  set aside and its reason on hover, and **Reapply after switching** already ticked for
+  that switch (an untick you made yourself stands). Your saved choice changes only when
+  you tick or untick it yourself. If reapplying them hits conflicts, the files appear in
+  **Changes** to resolve and the stash is kept as a backup, which the banner usually
+  offers to drop or keep once they're resolved (see *Stash and reapply*).
 - {{Secondaryclick}} a branch to **merge**, **squash and merge**, **rebase**, or **update it
   from the default branch** ({{kbd:update-from-default}}) — the last *without* checking it
   out. The update brings in the newest base: when your local default branch is behind its
@@ -2028,11 +2027,11 @@ also holds what you had staged. Once every conflict is resolved, the banner offe
 **Drop backup stash…**, which asks first, or **Keep it**, which leaves the stash in
 **View stashes**; the command palette offers both too. There's no offer when GitDesktop
 can't be sure that everything came back, for example because an untracked file was in the
-way: the stash may then hold the only copy. The offer lasts until you
-switch repositories or restart, until a newer stash is left on top of the backup, or until you
-apply a stash yourself; the stash itself stays in **View stashes** either way. If some can't
-go back (say the pull brought in a file with the same name), all of them stay safely in the
-stash. The same recovery covers **Update from upstream**, updating the branch you're on from
+way: the stash may then hold the only copy. The offer lasts until you switch repositories
+or restart, until a newer stash is left on top of the backup, or until you apply a stash
+yourself; the stash itself stays in **View stashes** either way. If some can't go back
+(say the pull brought in a file with the same name), all of them stay safely in the stash.
+The same recovery covers **Update from upstream**, updating the branch you're on from
 another branch, **merging** a branch into the one you're on, and **rebasing** (the branch
 menu's **Rebase** and **Change base…** alike). A **squash**, **no-fast-forward**, or
 strategy merge reports the refusal instead: the recovery redoes the merge plainly, so
@@ -2184,10 +2183,9 @@ remain (a rebase paused for an edit or a break, or stopped after an exec step or
 another reason, says so instead), with **Abort** and a finish control named for the
 operation (**Finish merge**, **Continue rebase**, **Continue cherry-pick**,
 **Continue revert**). Conflicts from reapplying your stashed changes get the same banner
-without **Abort** or a finish control, since nothing is left in progress: resolve the files,
-and after a **Stash and reapply** the banner then usually offers to drop or keep the backup
-stash.
-Select a conflicted file (the \`!\` badge) to open the **conflict
+without **Abort** or a finish control, since nothing is left in progress: resolve the
+files, and after a **Stash and reapply** the banner then usually offers to drop or keep
+the backup stash. Select a conflicted file (the \`!\` badge) to open the **conflict
 editor**: each conflict region shows **Current (ours)** over **Incoming (theirs)** with
 **Accept current**, **Accept incoming**, or **Both**, and the header adds whole-file
 **Accept all current** / **Accept all incoming** and **Open in editor**. Those whole-file

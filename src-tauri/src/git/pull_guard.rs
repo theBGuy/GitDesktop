@@ -395,7 +395,7 @@ async fn update_submodules(repo: &str, step: &str, recurse: bool) -> AppResult<(
 /// there the failure IS the result and is never swallowed.
 ///
 /// The `ReapplyConflicted` arm is defensive rather than common: with the index left
-/// unmerged by the conflicted pop, `git submodule update` skips the submodules it would
+/// unmerged by the conflicted reapply, `git submodule update` skips the submodules it would
 /// have to CLONE and exits 0 (measured, git 2.51.1.windows.1), so it often has nothing to
 /// fail at.
 /// It can still act — and so still fail — on an already-cloned submodule whose new

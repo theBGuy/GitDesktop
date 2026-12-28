@@ -58,7 +58,8 @@ export const gitPull = async (repoPath: string, mode: PullMode = "ffOnly") => {
 
 /**
  * What a stash → run → reapply compound did. Each command below stashes
- * (including untracked files), runs its operation, then pops — reporting which
+ * (including untracked files), runs its operation, then puts its own stash entry
+ * back — reporting which
  * of those steps landed rather than collapsing to a bare success/failure, so
  * the UI can say where the user's changes ended up.
  *
@@ -68,9 +69,9 @@ export const gitPull = async (repoPath: string, mode: PullMode = "ffOnly") => {
 export type AutostashOutcome =
   /** Tree was clean at stash time; the operation ran plainly. */
   | { kind: "nothingStashed" }
-  /** Switch with `reapply: false` — stash kept deliberately, no pop attempted. */
+  /** Switch with `reapply: false` — stash kept deliberately, nothing put back. */
   | { kind: "stashedOnly" }
-  /** stash → run → pop, all clean. */
+  /** stash → run → reapply, all clean. */
   | { kind: "reapplied" }
   /** The changes are back, but their staged versions are only in the kept stash. */
   | { kind: "reappliedWithoutStaging"; stderr: string }
@@ -78,8 +79,8 @@ export type AutostashOutcome =
    *  `conflicted` = it left unmerged paths to resolve; false = nothing to
    *  resolve, though the tracked changes can be back. `stashSha` = the kept
    *  backup entry's full object id; null unless the put-back left conflicts,
-   *  brought every untracked file back, and `refs/stash` read the same id before
-   *  and after it. `holdsStaged` = the entry holds versions that were staged,
+   *  brought every untracked file back, and the entry is on top of the list
+   *  afterwards. `holdsStaged` = the entry holds versions that were staged,
    *  whether or not `stashSha` names it; false when it couldn't be read. */
   | {
       kind: "reapplyConflicted";
@@ -92,7 +93,7 @@ export type AutostashOutcome =
   | { kind: "opFailedRestored"; stderr: string }
   /** The operation failed and the stash is kept. `inProgress` = it left
    *  in-progress state, so ConflictBanner offers Continue/Abort; false = the
-   *  changes couldn't be put back instead, and there is no banner. */
+   *  changes couldn't be put back in full, and there is no banner. */
   | { kind: "opFailedStashKept"; stderr: string; inProgress: boolean };
 
 /** Whether the operation inside a compound succeeded: a failed one resolves with

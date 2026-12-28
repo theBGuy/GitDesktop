@@ -77,7 +77,7 @@ it("says the changes are back and where their staged versions are", () => {
 it.each([
   withoutStaging(CONFLICTS),
   withoutStaging(
-    "Git couldn't merge the staged versions of your changes, so they were left in the stash.\nThe likely reason is a merge driver or another merge setting in your Git config or attributes.",
+    "Git couldn't merge the staged versions of your changes, so they were left in the stash.\nGit gave no reason.",
   ),
   withoutStaging(
     "Git couldn't merge the staged versions of your changes, so they were left in the stash.\nusage: git merge-tree <base-tree> <branch1> <branch2>",
@@ -103,7 +103,7 @@ it.each([
   ),
   stopped(
     false,
-    "The stash entry with your changes is gone: another program removed it while this ran.\nLook for it under Lost stashes in Recover lost work.",
+    "GitDesktop couldn't tell which entry in the stash list holds your changes, so it didn't put them back.\nAnother program stashed something at the same moment.",
   ),
   {
     kind: "opFailedStashKept",

@@ -3,27 +3,34 @@
 //!
 //! Each command acquires the repo's WORKING-TREE lock ONCE and uses only the
 //! lock-free runners while holding it — `run_git_mutating` re-acquires the same
-//! non-reentrant mutex and deadlocks (precedent: `git_stash_paths_core`). The inner
-//! steps therefore lose `run_git_mutating`'s one-shot index.lock retry, the same
-//! trade-off that compound accepts; only staging the changes again keeps it. The pull compound runs its transfer FIRST, under
-//! the network domain alone (`git::pull_guard`), and takes the working tree only for
-//! the local half — so staging stays available across a transfer. Its bare
-//! fall-through keeps the older shape, taking the NETWORK lock inside the
-//! working-tree hold; that nesting direction is the only one allowed (see
-//! `run_git_mutating`).
+//! non-reentrant mutex and deadlocks (precedent: `git_stash_paths_core`). The stash
+//! push and the operation therefore lose `run_git_mutating`'s one-shot index.lock
+//! retry, the same trade-off that compound accepts. So does the apply: git writes the index
+//! several times in one, and a second run over a first that got further would leave
+//! everything staged and count as clean. Reading and writing what is staged keep it
+//! (`run_git_raw_index_retry`). The pull compound runs its transfer FIRST, under the
+//! network domain alone (`git::pull_guard`), and takes the working tree only for the local
+//! half — so staging stays available across a transfer. Its bare fall-through keeps the
+//! older shape, taking the NETWORK lock inside the working-tree hold; that nesting
+//! direction is the only one allowed (see `run_git_mutating`).
+//!
+//! Other worktrees and programs share the stash list, so from the push on our own entry goes
+//! by its id, never by its place in the list.
+
+use std::collections::{HashMap, HashSet};
 
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
 use crate::git::branches::{finish_tracking_setup, validate_ref_name, TrackedBy};
-use crate::git::content_merged::{clean_unless_driver_merged, conflict_messages, ContentVerdict};
+use crate::git::content_merged::conflict_messages;
 use crate::git::ignored_guard::{self, ignored_files_in_the_way};
 use crate::git::ops::RebasePin;
 use crate::git::remote::run_git_with_creds_once;
 use crate::git::runner::{
-    acquire_repo_lock, run_git, run_git_raw, run_git_raw_index_retry, with_config_write_lock,
-    GitOutput, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT, NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT,
-    WORKTREE_OP_TIMEOUT,
+    acquire_repo_lock, run_git, run_git_raw, run_git_raw_env, run_git_raw_index_retry,
+    with_config_write_lock, worktree_toplevel, GitOutput, DEFAULT_TIMEOUT, LOCK_WAIT_TIMEOUT,
+    NETWORK_LOCK_WAIT_TIMEOUT, NETWORK_TIMEOUT, WORKTREE_OP_TIMEOUT,
 };
 use crate::state::AppState;
 
@@ -41,28 +48,29 @@ pub enum AutostashOutcome {
     NothingStashed,
     /// Stash pushed, reapply not requested (switch with reapply=false).
     StashedOnly,
-    /// stash → op → pop, all clean.
+    /// stash → op → reapply, all clean.
     Reapplied,
     /// Op succeeded and the changes are back in the working tree, but their staged
     /// versions are not: the kept stash holds them. `stderr` says why.
     ReappliedWithoutStaging { stderr: String },
-    /// Op succeeded; the put-back failed. The stash entry is kept, unless another program
-    /// removed it. `conflicted` tells a merge conflict (unmerged paths in the changes list)
-    /// from an end with nothing to resolve: git refused outright, or put the tracked changes
-    /// back and then stopped at an untracked file in the way.
+    /// Op succeeded; the put-back failed. The stash entry is kept. `conflicted` tells a
+    /// merge conflict (unmerged paths in the changes list) from an end with nothing to
+    /// resolve: git refused outright, or put the tracked changes back and then stopped at an
+    /// untracked file in the way. False also when the run, or a read around it, failed, or the
+    /// entry isn't known.
     ReapplyConflicted {
         stderr: String,
         conflicted: bool,
         /// Full hex object id (40, or 64 in SHA-256 repos) of the kept backup stash
         /// entry. None unless the put-back left conflicts, brought every untracked file
-        /// back, and `refs/stash` read the same id before and after it; the UI then
-        /// keeps its marker-less behavior.
+        /// back, and the entry is on top of the list afterwards; the UI then keeps its
+        /// marker-less behavior.
         stash_sha: Option<String>,
         /// The entry holds versions that were staged, whether or not `stash_sha` names it.
         /// False when the entry couldn't be read.
         holds_staged: bool,
     },
-    /// Op failed with no in-progress state; the stash was popped back cleanly.
+    /// Op failed with no in-progress state; the changes were put back cleanly.
     OpFailedRestored { stderr: String },
     /// Op failed leaving in-progress state (e.g. rebase conflict), OR the changes couldn't
     /// be put back in full — stash kept either way. `in_progress` says which: only the
@@ -71,19 +79,19 @@ pub enum AutostashOutcome {
 }
 
 /// `git stash push --include-untracked` (parity with `git_stash_all_core`,
-/// reserved-name exclusions included). `false` when git found nothing to stash.
+/// reserved-name exclusions included). None when git found nothing to stash.
 ///
 /// Excluding the Windows-reserved untracked names is what keeps the parity: git
 /// would otherwise write the entry and then fail removing the unreachable file,
 /// aborting the compound around an orphan stash. When they are the ONLY changes
-/// the exclusion leaves nothing to save, and `false` is the right answer here —
+/// the exclusion leaves nothing to save, and None is the right answer here —
 /// the compound runs its op unstashed, exactly as it would on a clean tree.
 /// Stash-ALL refuses on that same answer instead; only it is a user-chosen "put
 /// my work away" whose silence would be a lie.
 ///
 /// `pub(crate)` for `git::pull_guard`, whose decided-pull compound is this
 /// module's shape run from another entry point.
-pub(crate) async fn autostash_push(repo: &str) -> AppResult<bool> {
+pub(crate) async fn autostash_push(repo: &str) -> AppResult<Option<OwnEntry>> {
     let excludes = crate::git::ops::reserved_stash_excludes(repo).await?;
     let mut args: Vec<&str> = vec!["stash", "push", "--include-untracked"];
     if !excludes.is_empty() {
@@ -91,7 +99,28 @@ pub(crate) async fn autostash_push(repo: &str) -> AppResult<bool> {
         args.extend(excludes.iter().map(String::as_str));
     }
     let out = run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?;
-    Ok(!crate::git::ops::stash_saved_nothing(&out.stdout_lossy()))
+    if crate::git::ops::stash_saved_nothing(&out.stdout_lossy()) {
+        return Ok(None);
+    }
+    Ok(Some(own_entry(repo).await))
+}
+
+/// The id of the entry a compound made, or the text that says why it isn't known.
+pub(crate) type OwnEntry = Result<String, String>;
+
+/// The entry just pushed: the one on top, unless it was made on another commit than HEAD,
+/// which ours was. Another worktree or program can have stashed something since; an entry it
+/// made on this very commit can't be told from ours.
+async fn own_entry(repo: &str) -> OwnEntry {
+    let args = ["rev-parse", "refs/stash", "refs/stash^1", "HEAD"];
+    let why = match run_git(Some(repo), &args, DEFAULT_TIMEOUT).await {
+        Ok(out) => match out.stdout_lossy().lines().collect::<Vec<_>>()[..] {
+            [id, base, head] if base == head => return Ok(id.to_string()),
+            _ => STASHED_MEANWHILE.to_string(),
+        },
+        Err(err) => err.to_string(),
+    };
+    Err(format!("{STASH_NOT_IDENTIFIED}\n{why}"))
 }
 
 /// The refusal [`stashed_compound`] reports when its stash changed what git config reads.
@@ -128,18 +157,13 @@ where
 {
     let before = config_dump(repo).await?;
     let stashed = autostash_push(repo).await?;
-    if stashed && !matches!(config_dump(repo).await, Ok(after) if after == before) {
-        return Ok(put_back_after_failure(repo, stash_changes_config(what)).await);
+    if let Some(own) = &stashed {
+        if !matches!(config_dump(repo).await, Ok(after) if after == before) {
+            let outcome = put_back_after_failure(repo, own, stash_changes_config(what)).await;
+            return Ok(keep_listed(repo, own, outcome).await);
+        }
     }
     settle(repo, op_name, stashed, true, run().await).await
-}
-
-/// The pop for an entry that holds nothing staged. Raw so a conflicted pop (exit 1) can be
-/// classified rather than propagated. `--no-index` because git 2.52's `stash.index` would
-/// otherwise turn a plain pop into an `--index` one.
-async fn autostash_pop(repo: &str) -> AppResult<GitOutput> {
-    let args = ["stash", "pop", "--no-index"];
-    run_git_raw(Some(repo), &args, DEFAULT_TIMEOUT).await
 }
 
 /// Why the staged versions stay in the stash when something else is staged or open here.
@@ -153,23 +177,29 @@ const STAGING_NOT_TRIED: &str = "The staged versions of your changes were left i
 const STAGING_CONFLICTS: &str = "The staged versions of your changes conflict with the new \
      commits and were left in the stash.";
 
-/// Leads git's own message, or [`STAGING_MERGE_REASON`] when it gave none.
+/// Leads the error, or [`NO_REASON`] when there was none.
 const STAGING_NOT_MERGED: &str =
     "Git couldn't merge the staged versions of your changes, so they were left in the stash.";
 
-const STAGING_MERGE_REASON: &str = "The likely reason is a merge driver or another merge \
-     setting in your Git config or attributes.";
+const NO_REASON: &str = "Git gave no reason.";
 
 /// Leads git's own message.
 const STAGING_NOT_WRITTEN: &str =
     "Git couldn't stage your changes again, so their staged versions were left in the stash.";
 
-/// The last line of a put-back that stopped with staged versions in the entry.
+/// Follows git's report of a put-back that stopped with staged versions in the entry.
 const STAGED_IN_STASH: &str = "The stash holds what you had staged.";
 
-/// The second line names the list `git_orphaned_stashes` fills as the Stashes dialog does.
-const STASH_ENTRY_GONE: &str = "The stash entry with your changes is gone: another program \
-     removed it while this ran.\nLook for it under Lost stashes in Recover lost work.";
+/// Leads [`STASHED_MEANWHILE`] or git's error.
+const STASH_NOT_IDENTIFIED: &str = "GitDesktop couldn't tell which entry in the stash list \
+     holds your changes, so it didn't put them back.";
+
+const STASHED_MEANWHILE: &str = "Another program stashed something at the same moment.";
+
+/// Leads git's error. The list it names is the one `git_orphaned_stashes` fills, as the
+/// Stashes dialog calls it.
+const STASH_NOT_LISTED: &str = "Your changes are no longer in the stash list, and Git couldn't \
+     store them there again. Look for them under Lost stashes in Recover lost work.";
 
 /// git's report that a put-back left out untracked files of the entry. The runner pins
 /// `LC_ALL=C`.
@@ -179,24 +209,20 @@ const UNTRACKED_NOT_RESTORED: &str = "could not restore untracked files from sta
 enum StagedHalf {
     /// Nothing: its index is its base commit's tree.
     Empty,
-    /// The tree the index has to hold.
-    Tree(String),
+    /// `tree` is what the index has to hold, `head` HEAD's tree when it was worked out.
+    Tree { head: String, tree: String },
     /// Versions that can't be staged here, and why.
     Left(String),
 }
 
-/// The top entry, by id: `refs/stash` is shared with other worktrees and programs, and the
-/// staged versions must come from the very entry the files come from.
 struct StashEntry {
     id: String,
     staged: StagedHalf,
 }
 
-/// Reads the top entry. Touches neither the working tree nor what is staged.
-async fn top_entry(repo: &str) -> AppResult<StashEntry> {
-    let Some(id) = stash_tip(repo).await? else {
-        return Err(AppError::Command(STASH_ENTRY_GONE.into()));
-    };
+/// Reads the entry with this id, listed or not. Touches neither the working tree nor what is
+/// staged.
+async fn read_entry(repo: &str, id: &str) -> AppResult<StashEntry> {
     let base_tree = format!("{id}^1^{{tree}}");
     let index_tree = format!("{id}^2^{{tree}}");
     let args = ["rev-parse", &base_tree, &index_tree, "HEAD^{tree}"];
@@ -205,61 +231,76 @@ async fn top_entry(repo: &str) -> AppResult<StashEntry> {
         .stdout_lossy();
     let staged = match text.lines().collect::<Vec<_>>()[..] {
         [base, index, _] if base == index => StagedHalf::Empty,
-        [base, index, head] => staged_half(repo, &id, base, index, head).await,
+        [base, index, head] => staged_half(repo, id, base, index, head).await,
         _ => {
             return Err(AppError::Command(format!(
                 "couldn't read the stash's trees from {text:?}"
             )))
         }
     };
-    Ok(StashEntry { id, staged })
+    Ok(StashEntry {
+        id: id.to_string(),
+        staged,
+    })
+}
+
+/// The tree of what is staged now.
+async fn write_tree(repo: &str) -> AppResult<String> {
+    let out = run_git_raw_index_retry(repo, &["write-tree"], DEFAULT_TIMEOUT).await?;
+    Ok(out.exit_verdict()?.stdout_lossy().trim().to_string())
 }
 
 /// The staged versions of entry `id` over the tree `head`, all of them or none. Only into an
 /// index that holds nothing else and outside an open operation, whose staged result they
 /// would replace. `base`, `index` and `head` are tree ids.
 async fn staged_half(repo: &str, id: &str, base: &str, index: &str, head: &str) -> StagedHalf {
-    // Strict: a git dir that can't be read must not pass for "nothing open".
-    match crate::git::ops::op_state_strict(repo).await {
-        Ok(state) if !state.mid_op() => {}
-        Ok(_) => return StagedHalf::Left(STAGING_NOT_TRIED.to_string()),
-        Err(err) => return not_merged(&err.to_string()),
+    if let Err(why) = no_open_operation(repo).await {
+        return StagedHalf::Left(why);
     }
-    match run_git(Some(repo), &["write-tree"], DEFAULT_TIMEOUT).await {
-        Ok(out) if out.stdout_lossy().trim() == head => {}
+    match write_tree(repo).await {
+        Ok(staged) if staged == head => {}
         Ok(_) => return StagedHalf::Left(STAGING_NOT_TRIED.to_string()),
-        Err(err) => return not_merged(&err.to_string()),
+        Err(err) => return StagedHalf::Left(not_merged(&err.to_string())),
     }
     if head == base {
-        return StagedHalf::Tree(index.to_string());
+        return StagedHalf::Tree {
+            head: head.to_string(),
+            tree: index.to_string(),
+        };
     }
     merge_staged(repo, id, head).await
 }
 
-fn not_merged(detail: &str) -> StagedHalf {
-    StagedHalf::Left(format!("{STAGING_NOT_MERGED}\n{detail}"))
+/// Err is the text that says why nothing may be staged here.
+async fn no_open_operation(repo: &str) -> Result<(), String> {
+    // Strict: a git dir that can't be read must not pass for "nothing open".
+    match crate::git::ops::op_state_strict(repo).await {
+        Ok(state) if !state.mid_op() => Ok(()),
+        Ok(_) => Err(STAGING_NOT_TRIED.to_string()),
+        Err(err) => Err(not_merged(&err.to_string())),
+    }
+}
+
+fn not_merged(detail: &str) -> String {
+    format!("{STAGING_NOT_MERGED}\n{detail}")
 }
 
 /// Why merge-tree left no tree to use and named no file. git explains a conflict that
 /// belongs to no file (a renamed folder split in two) only in its messages on stdout.
 fn unmerged_reason(out: &GitOutput) -> String {
-    let conflicts = if out.code == 1 {
-        conflict_messages(&out.stdout)
-    } else {
-        String::new()
-    };
+    let conflicts = conflict_messages(&out.stdout);
     match (conflicts.as_str(), out.stderr.trim()) {
-        ("", "") => STAGING_MERGE_REASON.to_string(),
+        ("", "") => NO_REASON.to_string(),
         ("", stderr) => stderr.to_string(),
         _ => conflicts,
     }
 }
 
-/// The entry's index merged into the tree `head`. The commit made here, `head` on the
-/// entry's base, gives merge-tree that base as the one merge base: `--merge-base` needs git
-/// 2.40, `--write-tree` only 2.38. Its identity is given, since the user may have none set.
-async fn merge_staged(repo: &str, id: &str, head: &str) -> StagedHalf {
-    let (base, index) = (format!("{id}^1"), format!("{id}^2"));
+/// A commit of the tree `head` on entry `id`'s base, which makes that base the one merge
+/// base with every part of the entry: `--merge-base` needs git 2.40, `--write-tree` only
+/// 2.38. Its identity is given, since the user may have none set.
+async fn head_on_the_base(repo: &str, id: &str, head: &str) -> AppResult<String> {
+    let base = format!("{id}^1");
     let args = [
         "-c",
         "user.name=GitDesktop",
@@ -272,15 +313,58 @@ async fn merge_staged(repo: &str, id: &str, head: &str) -> StagedHalf {
         "-m",
         "GitDesktop: the commits under a stash",
     ];
-    let ours = match run_git(Some(repo), &args, DEFAULT_TIMEOUT).await {
-        Ok(out) => out.stdout_lossy().trim().to_string(),
-        Err(err) => return not_merged(&err.to_string()),
-    };
-    // Renormalizing can turn an edit against a deleted file into a clean delete, with no
-    // message for the driver check below to read.
+    let out = run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?;
+    Ok(out.stdout_lossy().trim().to_string())
+}
+
+/// `settings` for git's environment, numbered on from the `inherited` ones there.
+fn config_env(inherited: usize, settings: &[(&str, &str)]) -> Vec<(String, String)> {
+    let count = (inherited + settings.len()).to_string();
+    let mut env = vec![("GIT_CONFIG_COUNT".to_string(), count)];
+    for (n, (key, value)) in (inherited..).zip(settings) {
+        env.push((format!("GIT_CONFIG_KEY_{n}"), key.to_string()));
+        env.push((format!("GIT_CONFIG_VALUE_{n}"), value.to_string()));
+    }
+    env
+}
+
+/// Settings that leave no file to a merge driver or a union merge, which exit 0 too and can
+/// drop or mix the staged side: git reports a conflict where one would decide, and merges
+/// the other files as text. In the environment, because `-c` ends a key at its first `=` and
+/// a driver's name can hold one.
+async fn text_merge_env(repo: &str) -> AppResult<Vec<(String, String)>> {
     let args = [
-        "-c",
-        "merge.renormalize=false",
+        "config",
+        "--get-regexp",
+        "--name-only",
+        r"^merge\..*\.driver$",
+    ];
+    let listed = run_git_raw(Some(repo), &args, DEFAULT_TIMEOUT).await?;
+    // Exit 1: no key matched.
+    let listed = match listed.code {
+        1 => Vec::new(),
+        _ => listed.exit_verdict()?.stdout,
+    };
+    // A key decoded lossily would name another driver and leave this one in place.
+    let drivers = String::from_utf8(listed)
+        .map_err(|err| AppError::Command(format!("couldn't read the merge drivers: {err}")))?;
+    let mut settings = vec![
+        // Renormalizing can turn an edit against a deleted file into a clean delete.
+        ("merge.renormalize", "false"),
+        ("merge.default", "text"),
+        ("merge.union.driver", "exit 1"),
+    ];
+    settings.extend(drivers.lines().map(|key| (key, "exit 1")));
+    let inherited = std::env::var("GIT_CONFIG_COUNT").unwrap_or_default();
+    Ok(config_env(inherited.trim().parse().unwrap_or(0), &settings))
+}
+
+/// The entry's index merged into the tree `head`, as merge-tree answers it.
+async fn merge_index(repo: &str, id: &str, head: &str) -> AppResult<GitOutput> {
+    let (ours, index) = (head_on_the_base(repo, id, head).await?, format!("{id}^2"));
+    let env = text_merge_env(repo).await?;
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let args = [
         "merge-tree",
         "--write-tree",
         "--name-only",
@@ -289,64 +373,137 @@ async fn merge_staged(repo: &str, id: &str, head: &str) -> StagedHalf {
         &ours,
         &index,
     ];
-    let merged = match run_git_raw(Some(repo), &args, DEFAULT_TIMEOUT).await {
+    run_git_raw_env(Some(repo), &args, &env, DEFAULT_TIMEOUT).await
+}
+
+async fn merge_staged(repo: &str, id: &str, head: &str) -> StagedHalf {
+    let merged = match merge_index(repo, id, head).await {
         Ok(out) => out,
-        Err(err) => return not_merged(&err.to_string()),
+        Err(err) => return StagedHalf::Left(not_merged(&err.to_string())),
     };
     // The written tree, the conflicted names, an empty token, then git's messages.
     let text = merged.stdout_lossy();
     let mut tokens = text.split('\0');
     let tree = tokens.next().unwrap_or_default();
     let names: Vec<&str> = tokens.take_while(|name| !name.is_empty()).collect();
-    // These exit 0 too: a union merge mixes both sides, and a custom driver can drop the
-    // staged one.
-    if merged.code == 0
-        && is_full_object_id(tree)
-        && clean_unless_driver_merged(repo, &merged.stdout).await == ContentVerdict::Clean
-    {
-        return StagedHalf::Tree(tree.to_string());
+    if merged.code == 0 && is_full_object_id(tree) {
+        return StagedHalf::Tree {
+            head: head.to_string(),
+            tree: tree.to_string(),
+        };
     }
     if merged.code == 1 && !names.is_empty() {
         return StagedHalf::Left(format!("{STAGING_CONFLICTS}\n{}", names.join("\n")));
     }
-    not_merged(&unmerged_reason(&merged))
+    StagedHalf::Left(not_merged(&unmerged_reason(&merged)))
 }
 
-/// Puts `entry` back, answering `Reapplied`, `ReappliedWithoutStaging` or
-/// `ReapplyConflicted`. An entry with staged versions is applied by id and dropped only once
-/// they are staged again, so every other end keeps it.
-async fn put_back(repo: &str, entry: StashEntry) -> AutostashOutcome {
-    let run = match entry.staged {
-        StagedHalf::Empty => autostash_pop(repo).await,
-        StagedHalf::Tree(_) | StagedHalf::Left(_) => {
-            let args = ["stash", "apply", "--no-index", &entry.id];
-            run_git_raw(Some(repo), &args, DEFAULT_TIMEOUT).await
-        }
-    };
-    if !matches!(&run, Ok(out) if out.code == 0) {
-        return stopped_put_back(repo, &entry, run).await;
+/// The paths that differ between two trees, each with git's raw record of the change. Without
+/// `--ignore-submodules=none` a submodule the config ignores would be left out.
+async fn tree_changes(repo: &str, from: &str, to: &str) -> AppResult<HashMap<Vec<u8>, Vec<u8>>> {
+    let args = [
+        "diff-tree",
+        "-r",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "-z",
+        from,
+        to,
+    ];
+    let out = run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?;
+    let tokens: Vec<&[u8]> = out.stdout.split(|byte| *byte == 0).collect();
+    let pairs = tokens.as_chunks::<2>().0.iter();
+    let by_path = pairs.map(|[record, path]| (path.to_vec(), record.to_vec()));
+    Ok(by_path.collect())
+}
+
+/// Whether `staged` holds, beyond `head`, only what git's plain apply of entry `id` stages by
+/// itself: the entry's new files, in their working version, and the commit of a submodule the
+/// config ignores. All three are tree ids, `tree` the staged versions to come.
+async fn holds_only_the_apply(
+    repo: &str,
+    id: &str,
+    head: &str,
+    staged: &str,
+    tree: &str,
+) -> AppResult<bool> {
+    if staged == head {
+        return Ok(true);
     }
-    let tree = match entry.staged {
-        StagedHalf::Empty => return AutostashOutcome::Reapplied,
-        StagedHalf::Left(stderr) => return AutostashOutcome::ReappliedWithoutStaging { stderr },
-        StagedHalf::Tree(tree) => tree,
-    };
+    let mut found = tree_changes(repo, head, staged).await?;
+    let ours = tree_changes(repo, head, tree).await?;
+    found.retain(|path, record| ours.get(path) != Some(record));
+    if found.is_empty() {
+        return Ok(true);
+    }
+    let is_new = |record: &Vec<u8>| record.ends_with(b"A");
+    let mut found_and_ours = found.iter().map(|(path, record)| (record, ours.get(path)));
+    if !found_and_ours.all(|(record, our)| is_new(record) && our.is_some_and(is_new)) {
+        return Ok(false);
+    }
+    // Merged as the apply merges it: the new commits can have changed or moved the file that a
+    // new one was renamed from.
+    let over = head_on_the_base(repo, id, head).await?;
+    let args = ["merge-tree", "--write-tree", "--no-messages", &over, id];
+    let applied = run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?;
+    let applied = tree_changes(repo, head, applied.stdout_lossy().trim()).await?;
+    let mut found = found.iter();
+    Ok(found.all(|(path, record)| applied.get(path) == Some(record)))
+}
+
+/// Makes `tree` the staged versions after a clean apply of entry `id` over HEAD's tree
+/// `head`. When something else is staged that they would replace, an operation is open, or git
+/// fails, what is staged stays as it is and the error is the text that says why.
+async fn stage_again(repo: &str, id: &str, head: &str, tree: &str) -> Result<(), String> {
+    let failed = |err: AppError| format!("{STAGING_NOT_WRITTEN}\n{err}");
+    let staged = write_tree(repo).await.map_err(failed)?;
+    let ours = holds_only_the_apply(repo, id, head, &staged, tree).await;
+    if !ours.map_err(failed)? {
+        return Err(STAGING_NOT_TRIED.to_string());
+    }
+    // Another program can have opened one since the entry was read.
+    no_open_operation(repo).await?;
+    // From `staged` to `tree`, checked and written under one index lock: git keeps an entry
+    // another program staged since where `tree` has no change, and refuses where it has one.
     // `-m` keeps the index's file times, or the next status would read every file again;
     // `-i` skips the check that refuses files edited since they were staged. Under
     // `submodule.recurse` git would also check a submodule's own checkout, which no stash
     // holds, and refuse one with edits.
-    let args = ["read-tree", "--no-recurse-submodules", "-m", "-i", &tree];
-    // With the files back, another program's `git status` can hold the index lock just now.
-    let staged = run_git_raw_index_retry(repo, &args, DEFAULT_TIMEOUT).await;
-    if let Err(err) = staged.and_then(GitOutput::exit_verdict) {
-        return AutostashOutcome::ReappliedWithoutStaging {
-            stderr: format!("{STAGING_NOT_WRITTEN}\n{err}"),
-        };
+    let args = [
+        "read-tree",
+        "--no-recurse-submodules",
+        "-m",
+        "-i",
+        &staged,
+        tree,
+    ];
+    let written = run_git_raw_index_retry(repo, &args, DEFAULT_TIMEOUT).await;
+    written.and_then(GitOutput::exit_verdict).map_err(failed)?;
+    Ok(())
+}
+
+/// Puts `entry` back, answering `Reapplied`, `ReappliedWithoutStaging` or
+/// `ReapplyConflicted`. The entry is dropped only once its staged versions are staged again,
+/// so every other end keeps it. `--no-index` because git 2.52's `stash.index` would otherwise
+/// turn a plain apply into an `--index` one.
+async fn put_back(repo: &str, entry: StashEntry) -> AutostashOutcome {
+    let args = ["stash", "apply", "--no-index", &entry.id];
+    let run = run_git_raw(Some(repo), &args, DEFAULT_TIMEOUT).await;
+    if !matches!(&run, Ok(out) if out.code == 0) {
+        return stopped_put_back(repo, &entry, run).await;
+    }
+    let staged = match entry.staged {
+        StagedHalf::Empty => Ok(()),
+        StagedHalf::Left(why) => Err(why),
+        StagedHalf::Tree { head, tree } => stage_again(repo, &entry.id, &head, &tree).await,
+    };
+    if let Err(stderr) = staged {
+        return AutostashOutcome::ReappliedWithoutStaging { stderr };
     }
     // Everything is back whatever the drop answers; an entry left behind is a spare copy.
     let id = &entry.id;
     match drop_stash_at_any_depth(repo, id).await {
-        Ok(StashDropOutcome::Dropped) => {}
+        Ok(StashDropOutcome::Dropped | StashDropOutcome::Gone) => {}
         Ok(StashDropOutcome::RestoreFailed { dropped_sha }) => eprintln!(
             "gitdesktop: dropping stash {id} took {dropped_sha} instead, which wasn't stored back"
         ),
@@ -356,7 +513,51 @@ async fn put_back(repo: &str, entry: StashEntry) -> AutostashOutcome {
     AutostashOutcome::Reapplied
 }
 
-/// Classifies a pop or apply of `entry` that didn't exit 0.
+/// Whether every untracked file of entry `id` is on disk, and untracked there: a tracked one of
+/// that name came with the new commits, and a folder isn't the file. A read that fails is no.
+async fn untracked_are_back(repo: &str, id: &str) -> bool {
+    let parents = format!("{id}^@");
+    let Ok(parents) = run_git(Some(repo), &["rev-parse", &parents], DEFAULT_TIMEOUT).await else {
+        return false;
+    };
+    let parents = parents.stdout_lossy();
+    // The third parent holds the untracked files. `--include-untracked` makes it even when
+    // there were none, with an empty tree; an entry stashed without that option has two.
+    let untracked = match parents.lines().collect::<Vec<_>>()[..] {
+        [_, _] => return true,
+        [_, _, untracked] => untracked,
+        _ => return false,
+    };
+    let args = [
+        "ls-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        "--full-tree",
+        untracked,
+    ];
+    let Ok(top) = worktree_toplevel(repo).await else {
+        return false;
+    };
+    let (Ok(names), Ok(tracked)) = (
+        run_git(Some(&top), &args, DEFAULT_TIMEOUT).await,
+        run_git(Some(&top), &["ls-files", "-z"], DEFAULT_TIMEOUT).await,
+    ) else {
+        return false;
+    };
+    let tracked = tracked.stdout_lossy();
+    let tracked: HashSet<&str> = tracked.split('\0').collect();
+    let top = std::path::Path::new(&top);
+    // A name that isn't UTF-8 decodes to one that isn't there, so it counts as missing.
+    let names = names.stdout_lossy();
+    let mut names = names.split('\0').filter(|name| !name.is_empty());
+    names.all(|name| {
+        let on_disk = top.join(name).symlink_metadata();
+        !tracked.contains(name) && on_disk.is_ok_and(|found| !found.is_dir())
+    })
+}
+
+/// Classifies an apply of `entry` that didn't exit 0.
 async fn stopped_put_back(
     repo: &str,
     entry: &StashEntry,
@@ -367,13 +568,14 @@ async fn stopped_put_back(
     // answers the same way.
     let conflicted = crate::git::ops::has_unmerged(repo).await.unwrap_or(false);
     // The UI offers to drop a named backup, so one that is the only copy of an untracked
-    // file stays unnamed. git restores those last, and only exit 1 proves it got that far:
-    // `rerere` can die (128) once the conflicts are written.
+    // file stays unnamed. From git 2.35 on, exit 1 means that git got as far as the untracked
+    // files (`rerere` can die earlier, with 128); an older git skips them after a conflict
+    // without a word, so they are looked up on disk.
     let untracked_back = matches!(
         &run,
         Ok(out) if out.code == 1 && !out.stderr.contains(UNTRACKED_NOT_RESTORED)
     );
-    let stash_sha = if conflicted && untracked_back {
+    let stash_sha = if conflicted && untracked_back && untracked_are_back(repo, &entry.id).await {
         kept_backup_sha(&entry.id, stash_tip(repo).await)
     } else {
         None
@@ -398,34 +600,76 @@ async fn stopped_put_back(
     }
 }
 
-/// Puts the top entry back after an operation that failed or never ran, `stderr` being why:
+/// Stores our entry back in the list when another program dropped it while this ran, so that
+/// an `outcome` that says the stash is kept is true.
+async fn keep_listed(
+    repo: &str,
+    own: &OwnEntry,
+    mut outcome: AutostashOutcome,
+) -> AutostashOutcome {
+    let (AutostashOutcome::ReappliedWithoutStaging { stderr }
+    | AutostashOutcome::ReapplyConflicted { stderr, .. }
+    | AutostashOutcome::OpFailedStashKept { stderr, .. }) = &mut outcome
+    else {
+        return outcome;
+    };
+    if let Ok(id) = own {
+        if let Err(err) = store_if_unlisted(repo, id).await {
+            stderr.push_str(&format!("\n{STASH_NOT_LISTED}\n{err}"));
+        }
+    }
+    outcome
+}
+
+/// A list that can't be read doesn't say that the entry left it, so nothing is stored then.
+async fn store_if_unlisted(repo: &str, id: &str) -> AppResult<()> {
+    if !matches!(stash_slot_of(repo, id).await, Ok(None)) {
+        return Ok(());
+    }
+    let args = ["log", "-1", "--no-show-signature", "--format=%s", id];
+    let subject = run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?;
+    let subject = subject.stdout_lossy();
+    let args = ["stash", "store", "-m", subject.trim(), id];
+    run_git(Some(repo), &args, DEFAULT_TIMEOUT).await?;
+    Ok(())
+}
+
+/// Puts our entry back after an operation that failed or never ran, `stderr` being why:
 /// `OpFailedRestored` once everything is back, staged versions included, else
 /// `OpFailedStashKept`. Touches nothing when the staged versions can't come back, or when the
-/// entry can't be read.
-async fn put_back_after_failure(repo: &str, stderr: String) -> AutostashOutcome {
-    let kept = |stderr| AutostashOutcome::OpFailedStashKept {
-        stderr,
+/// entry isn't known or can't be read.
+async fn put_back_after_failure(repo: &str, own: &OwnEntry, stderr: String) -> AutostashOutcome {
+    // The toast suggests a pop, which loses the staged versions or is refused, so the reason
+    // always follows the operation's own text.
+    let kept = |why: &str| AutostashOutcome::OpFailedStashKept {
+        stderr: format!("{stderr}\n{why}"),
         in_progress: false,
     };
-    let entry = match top_entry(repo).await {
-        Ok(entry) if matches!(entry.staged, StagedHalf::Left(_)) => return kept(stderr),
-        Ok(entry) => entry,
-        Err(err) => return kept(format!("{stderr}\n{err}")),
+    let id = match own {
+        Ok(id) => id,
+        Err(why) => return kept(why),
     };
+    let entry = match read_entry(repo, id).await {
+        Ok(entry) => entry,
+        Err(err) => return kept(&err.to_string()),
+    };
+    if let StagedHalf::Left(why) = &entry.staged {
+        return kept(why);
+    }
     match put_back(repo, entry).await {
         AutostashOutcome::Reapplied => AutostashOutcome::OpFailedRestored { stderr },
-        // The files are back, so git refuses the pop the toast suggests: the reason has to
-        // be there.
-        AutostashOutcome::ReappliedWithoutStaging { stderr: why } => {
-            kept(format!("{stderr}\n{why}"))
-        }
-        _ => kept(stderr),
+        AutostashOutcome::ReappliedWithoutStaging { stderr: why }
+        | AutostashOutcome::ReapplyConflicted { stderr: why, .. } => kept(&why),
+        // `put_back` answers nothing else.
+        other => other,
     }
 }
 
 /// Turns the inner op's result into an outcome, unwinding the autostash when it can
-/// be unwound safely. Never errors on a failed pop — the retained stash is the
+/// be unwound safely. Never errors on a failed put-back — the retained stash is the
 /// user's safety net, and reporting it is the whole point of the outcome enum.
+///
+/// `stashed` is [`autostash_push`]'s answer.
 ///
 /// `op_name` is the paused operation the no-stash arm reports — `classify_failure`'s
 /// closed set, spelled as the matching plain core spells it.
@@ -435,14 +679,14 @@ async fn put_back_after_failure(repo: &str, stderr: String) -> AutostashOutcome 
 pub(crate) async fn settle(
     repo: &str,
     op_name: &str,
-    stashed: bool,
+    stashed: Option<OwnEntry>,
     reapply: bool,
     op: AppResult<GitOutput>,
 ) -> AppResult<AutostashOutcome> {
     // Nothing was stashed, so there is nothing to unwind: behave like the plain
     // command, structured error included — the same failure must not report as a
     // conflict through one entry point and as prose through the other.
-    if !stashed {
+    let Some(own) = stashed else {
         let out = op?;
         if out.code != 0 {
             // The baseline is empty because every compound refuses mid-op BEFORE
@@ -462,7 +706,7 @@ pub(crate) async fn settle(
             .await);
         }
         return Ok(AutostashOutcome::NothingStashed);
-    }
+    };
 
     let failure = match &op {
         Ok(out) if out.code == 0 => None,
@@ -474,38 +718,39 @@ pub(crate) async fn settle(
         Err(err) => Some(err.to_string()),
     };
 
-    if let Some(stderr) = failure {
-        // Popping onto an in-progress merge/rebase would tangle the stash with
-        // conflicts the user still has to resolve — keep it instead.
+    let outcome = if let Some(stderr) = failure {
+        // Putting the changes back onto an in-progress merge/rebase would tangle them with
+        // conflicts the user still has to resolve — keep the stash instead.
         if crate::git::ops::op_in_progress(repo).await {
-            return Ok(AutostashOutcome::OpFailedStashKept {
+            AutostashOutcome::OpFailedStashKept {
                 stderr,
                 in_progress: true,
-            });
+            }
+        } else {
+            put_back_after_failure(repo, &own, stderr).await
         }
-        return Ok(put_back_after_failure(repo, stderr).await);
-    }
-
-    if !reapply {
-        return Ok(AutostashOutcome::StashedOnly);
-    }
-    Ok(match top_entry(repo).await {
-        Ok(entry) => put_back(repo, entry).await,
-        Err(err) => AutostashOutcome::ReapplyConflicted {
-            stderr: err.to_string(),
-            conflicted: false,
-            stash_sha: None,
-            holds_staged: false,
-        },
-    })
+    } else if !reapply {
+        AutostashOutcome::StashedOnly
+    } else {
+        let entry = match &own {
+            Ok(id) => read_entry(repo, id).await.map_err(|err| err.to_string()),
+            Err(why) => Err(why.clone()),
+        };
+        match entry {
+            Ok(entry) => put_back(repo, entry).await,
+            Err(stderr) => AutostashOutcome::ReapplyConflicted {
+                stderr,
+                conflicted: false,
+                stash_sha: None,
+                holds_staged: false,
+            },
+        }
+    };
+    Ok(keep_listed(repo, &own, outcome).await)
 }
 
-/// The backup a conflicted put-back kept: `id`, read before it, only while the tip still
-/// names it. git can't pop by object id, so a push landing before the pop would make it
-/// reapply (and keep) THAT entry. The working-tree lock stops only this process's writers on
-/// this checkout; an MCP server, a sibling worktree or external git could push, and a second
-/// such write before this read could still fool it. A failed or missing read answers None
-/// (no drop offer).
+/// The backup a conflicted put-back kept: `id`, only while the tip names it, since the banner
+/// can drop the top entry alone. A failed or missing read answers None (no drop offer).
 fn kept_backup_sha(id: &str, tip: AppResult<Option<String>>) -> Option<String> {
     tip.ok().flatten().filter(|tip| tip == id)
 }
@@ -886,7 +1131,7 @@ async fn switch_autostash(
     let stashed = autostash_push(&repo_path).await?;
     let op = match &tracking {
         // A tracking switch writes the config, so it holds the config-write mutex and
-        // finishes a lost tracking setup BEFORE `settle` pops onto the half-switched tree.
+        // finishes a lost tracking setup BEFORE `settle` reapplies onto the half-switched tree.
         Some(tracking) => {
             let (repo, name) = (repo_path.as_str(), name.as_str());
             with_config_write_lock(repo, |held| async move {
@@ -897,7 +1142,7 @@ async fn switch_autostash(
                 let by = TrackedBy::ExplicitTrack;
                 let finished =
                     finish_tracking_setup(&held, repo, out, name, tracking, by, true).await?;
-                // `settle` reads a failure as "HEAD never moved" and pops onto whatever
+                // `settle` reads a failure as "HEAD never moved" and reapplies onto whatever
                 // is checked out, so a landed switch whose upstream lost again reports
                 // as the switch it is; the miss is logged, not surfaced.
                 if finished.switched && finished.out.code != 0 {
@@ -1803,7 +2048,10 @@ mod tests {
         else {
             panic!("expected the config refusal, stash kept: {outcome:?}");
         };
-        assert_eq!(stderr, &stash_changes_config("merge"));
+        let why = stderr.strip_prefix(&stash_changes_config("merge"));
+        let why = why.expect("the refusal leads");
+        assert!(why.starts_with('\n') && why.contains("mm.txt"), "{stderr}");
+        assert_eq!(why.lines().last(), Some(STAGED_IN_STASH));
     }
 
     #[tokio::test]
@@ -4155,7 +4403,7 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_backup_sha_needs_the_tip_unmoved_across_the_pop() {
+    fn a_kept_backup_sha_needs_the_entry_on_top() {
         let (a, b) = ("a".repeat(40), "b".repeat(40));
         assert_eq!(kept_backup_sha(&a, Ok(Some(a.clone()))), Some(a.clone()));
         assert_eq!(
@@ -4266,7 +4514,9 @@ mod tests {
         )
         .await;
 
-        let outcome = settle(&repo, "merge", true, true, op).await.unwrap();
+        let outcome = settle(&repo, "merge", top_as_own(&repo).await, true, op)
+            .await
+            .unwrap();
         assert!(
             matches!(
                 outcome,
@@ -4277,7 +4527,10 @@ mod tests {
             ),
             "{outcome:?}"
         );
-        assert!(!stderr_of(&outcome).is_empty());
+        // The operation's own text, then why the changes couldn't go back.
+        let (op, why) = stderr_of(&outcome).split_once('\n').expect("both reasons");
+        assert!(op.contains("nope"), "{outcome:?}");
+        assert!(why.contains("b.txt"), "{outcome:?}");
         assert!(!stash_list(&repo).await.is_empty());
         assert_eq!(read(dir.path(), "b.txt"), "blocking\n");
     }
@@ -4292,7 +4545,9 @@ mod tests {
         write(dir.path(), "u.txt", "other\n");
         let op = run_git_raw(Some(&repo), &["rev-parse", "HEAD"], TEST_GIT_HANG_GUARD).await;
 
-        let outcome = settle(&repo, "merge", true, true, op).await.unwrap();
+        let outcome = settle(&repo, "merge", top_as_own(&repo).await, true, op)
+            .await
+            .unwrap();
         assert!(
             matches!(
                 outcome,
@@ -4328,6 +4583,17 @@ mod tests {
         assert_eq!(&mixed_state(repo).await, before, "{outcome:?}");
         assert_eq!(git(repo, &["show", ":mm.txt"]).await, "staged\n");
         assert!(stash_list(repo).await.is_empty(), "{outcome:?}");
+    }
+
+    /// Stashes as a compound does and answers the entry's id.
+    async fn push_own(repo: &str) -> String {
+        let own = autostash_push(repo).await.unwrap();
+        own.expect("something to stash").expect("our own entry")
+    }
+
+    /// The entry on top, as a compound names the one it made.
+    async fn top_as_own(repo: &str) -> Option<OwnEntry> {
+        Some(Ok(rev(repo, "refs/stash").await))
     }
 
     fn assert_restored(outcome: &AutostashOutcome) {
@@ -4383,6 +4649,24 @@ mod tests {
             git(repo, &["write-tree"]).await,
             git(repo, &["rev-parse", "HEAD^{tree}"]).await
         );
+    }
+
+    /// The text of a stash kept after a failed operation that left nothing open.
+    fn kept_after_failure(outcome: &AutostashOutcome) -> &str {
+        match outcome {
+            AutostashOutcome::OpFailedStashKept {
+                stderr,
+                in_progress: false,
+            } => stderr,
+            other => panic!("expected the stash kept: {other:?}"),
+        }
+    }
+
+    /// The index without `a.txt`, which `feat` changes.
+    async fn index_but_a(repo: &str) -> Vec<String> {
+        let index = git(repo, &["ls-files", "-s"]).await;
+        let kept = index.lines().filter(|line| !line.ends_with("\ta.txt"));
+        kept.map(String::from).collect()
     }
 
     fn without_staging(outcome: &AutostashOutcome) -> &str {
@@ -4506,6 +4790,44 @@ mod tests {
         assert_in_full(&outcome);
         assert_eq!(read(dir.path(), "a.txt"), "feat\n");
         assert_mixed_back(&repo, &before, &outcome).await;
+    }
+
+    /// Every kind of staged change beside its unstaged half: in part, undone in the file,
+    /// a new file edited again, a delete, a rename and a mode.
+    #[tokio::test]
+    async fn every_kind_of_staged_change_comes_back_byte_for_byte() {
+        for target in ["feat", "nope"] {
+            let (dir, repo) = setup_repo("every-kind").await;
+            write(dir.path(), "c.txt", "c\n");
+            write(dir.path(), "d.txt", &nine("1", "3", "9"));
+            git(&repo, &["add", "c.txt", "d.txt"]).await;
+            commit_mixed_base(&repo).await;
+            git(&repo, &["switch", "-qc", "feat"]).await;
+            write(dir.path(), "a.txt", "feat\n");
+            commit_all(&repo, "feat").await;
+            git(&repo, &["switch", "-q", "main"]).await;
+            edit_mixed(&repo).await;
+            write(dir.path(), "new.txt", "new\nedited\n");
+            write(dir.path(), "c.txt", "staged then undone\n");
+            git(&repo, &["add", "c.txt"]).await;
+            write(dir.path(), "c.txt", "c\n");
+            git(&repo, &["mv", "d.txt", "e.txt"]).await;
+            git(&repo, &["update-index", "--chmod=+x", "b.txt"]).await;
+            let status = git(&repo, &["status", "--porcelain=v1", "-z"]).await;
+            let index = index_but_a(&repo).await;
+
+            let outcome = switch_to(&repo, target).await;
+            if target == "feat" {
+                assert_in_full(&outcome);
+            } else {
+                assert_restored(&outcome);
+            }
+            assert_eq!(index_but_a(&repo).await, index, "{target}");
+            let after = git(&repo, &["status", "--porcelain=v1", "-z"]).await;
+            assert_eq!(after, status, "{target}");
+            assert_eq!(read(dir.path(), "new.txt"), "new\nedited\n");
+            assert!(stash_list(&repo).await.is_empty(), "{target}");
+        }
     }
 
     /// `stage_mixed`'s own commit makes the merge a true one, and `ORIG_HEAD` still names
@@ -4697,8 +5019,8 @@ mod tests {
     }
 
     /// [`setup_nine`] with both sides' first line changed, `f.txt` under `merge=<attribute>`
-    /// and `driver` configured under that name, then switched to `feat`: a merge that exits 0
-    /// never decides the staged version. Answers the working file.
+    /// and `driver` configured under that name, then switched to `feat`: such a merge never
+    /// decides the staged version, and the file is named. Answers the working file.
     async fn switch_under_a_driver(attribute: &str, driver: Option<&str>) -> String {
         let theirs = nine("theirs", "3", "9");
         let (dir, repo) = setup_nine("staged-driver", &theirs).await;
@@ -4712,7 +5034,7 @@ mod tests {
         let outcome = switch_to(&repo, "feat").await;
         assert_eq!(
             without_staging(&outcome),
-            format!("{STAGING_NOT_MERGED}\n{STAGING_MERGE_REASON}")
+            format!("{STAGING_CONFLICTS}\nf.txt")
         );
         assert_index_is_head(&repo).await;
         assert_kept_staged(&repo, "f.txt", &nine("staged", "3", "9")).await;
@@ -4730,15 +5052,48 @@ mod tests {
     /// as well, so the kept stash is the only place that still has the user's edits.
     #[tokio::test]
     async fn a_merge_driver_never_decides_the_staged_version() {
-        let file = switch_under_a_driver("ours-only", Some("true")).await;
-        assert_eq!(file, nine("theirs", "3", "9"));
+        // git takes any name: one with `=` in it, and none at all under a bare `merge=`.
+        for name in ["ours-only", "Ours.a", "a=b", ""] {
+            let file = switch_under_a_driver(name, Some("true")).await;
+            assert_eq!(file, nine("theirs", "3", "9"), "{name:?}");
+        }
     }
 
-    /// `[merge ""]` is a driver too, for a file under `merge=` with nothing after it.
+    /// A driver with a name and no command stops git, whose own message is the reason.
     #[tokio::test]
-    async fn a_merge_driver_without_a_name_never_decides_the_staged_version() {
-        let file = switch_under_a_driver("", Some("true")).await;
-        assert_eq!(file, nine("theirs", "3", "9"));
+    async fn a_merge_driver_without_a_command_carries_gits_own_message() {
+        let (dir, repo) = setup_nine("driver-no-command", &nine("theirs", "3", "9")).await;
+        git(&repo, &["config", "merge.empty.name", "no command"]).await;
+        let id = push_own(&repo).await;
+        git(&repo, &["switch", "-q", "feat"]).await;
+        let info = dir.path().join(".git").join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        write(&info, "attributes", "f.txt merge=empty\n");
+
+        let StagedHalf::Left(text) = read_entry(&repo, &id).await.unwrap().staged else {
+            panic!("expected the staged versions left in the stash");
+        };
+        let (lead, why) = text.split_once('\n').expect("two lines");
+        assert_eq!(lead, STAGING_NOT_MERGED);
+        assert!(why.contains("empty"), "{text}");
+    }
+
+    /// The settings the app itself was started with stay in front of ours.
+    #[test]
+    fn config_env_numbers_on_from_the_inherited_settings() {
+        let read = |inherited| {
+            let env = config_env(inherited, &[("a.b", "1"), ("c.d=e.f", "2")]);
+            let pairs = env.iter().map(|(name, value)| format!("{name}={value}"));
+            pairs.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(
+            read(0),
+            "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=a.b GIT_CONFIG_VALUE_0=1 GIT_CONFIG_KEY_1=c.d=e.f GIT_CONFIG_VALUE_1=2"
+        );
+        assert_eq!(
+            read(3),
+            "GIT_CONFIG_COUNT=5 GIT_CONFIG_KEY_3=a.b GIT_CONFIG_VALUE_3=1 GIT_CONFIG_KEY_4=c.d=e.f GIT_CONFIG_VALUE_4=2"
+        );
     }
 
     /// The clean filter drops the staged line, so under `merge.renormalize` the staged version
@@ -4774,8 +5129,8 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_operation_state_leaves_the_staged_versions() {
         let (_dir, repo) = setup_mixed_fork("unreadable-op-state").await;
-        assert!(autostash_push(&repo).await.unwrap());
-        let read = crate::git::ops::with_git_dir_probe_fault(top_entry(&repo));
+        let id = push_own(&repo).await;
+        let read = crate::git::ops::with_git_dir_probe_fault(read_entry(&repo, &id));
         let StagedHalf::Left(text) = read.await.unwrap().staged else {
             panic!("expected the staged versions left in the stash");
         };
@@ -4783,24 +5138,27 @@ mod tests {
         assert_eq!(lead, STAGING_NOT_MERGED);
         assert!(why.contains("couldn't resolve the git dir"), "{text}");
         // The fault alone did it.
-        let entry = top_entry(&repo).await.unwrap();
-        assert!(matches!(entry.staged, StagedHalf::Tree(_)));
+        let entry = read_entry(&repo, &id).await.unwrap();
+        assert!(matches!(entry.staged, StagedHalf::Tree { .. }));
     }
 
     /// Many people configure `merge.ours.driver` globally: it runs only for a file whose
-    /// `merge` attribute names it.
+    /// `merge` attribute names it. Under `merge.default=union` git's text merge does the staged
+    /// versions.
     #[tokio::test]
-    async fn a_driver_no_file_names_leaves_the_staged_version_alone() {
-        let (dir, repo) = setup_nine("unnamed-driver", &nine("1", "theirs", "9")).await;
-        git(&repo, &["config", "merge.ours.driver", "true"]).await;
-        let outcome = switch_to(&repo, "feat").await;
-        assert_in_full(&outcome);
-        assert_eq!(
-            git(&repo, &["show", ":f.txt"]).await,
-            nine("staged", "theirs", "9")
-        );
-        assert_eq!(read(dir.path(), "f.txt"), nine("staged", "theirs", "work"));
-        assert!(stash_list(&repo).await.is_empty());
+    async fn a_merge_setting_no_file_names_leaves_the_staged_version_alone() {
+        for (key, value) in [("merge.ours.driver", "true"), ("merge.default", "union")] {
+            let (dir, repo) = setup_nine("unnamed-driver", &nine("1", "theirs", "9")).await;
+            git(&repo, &["config", key, value]).await;
+            let outcome = switch_to(&repo, "feat").await;
+            assert_in_full(&outcome);
+            assert_eq!(
+                git(&repo, &["show", ":f.txt"]).await,
+                nine("staged", "theirs", "9")
+            );
+            assert_eq!(read(dir.path(), "f.txt"), nine("staged", "theirs", "work"));
+            assert!(stash_list(&repo).await.is_empty(), "{key}");
+        }
     }
 
     /// The staged half splits a folder in two and `feat` adds a file to it: git calls that a
@@ -4821,25 +5179,23 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("z")).unwrap();
         git(&repo, &["mv", "z/b", "y/b"]).await;
         git(&repo, &["mv", "z/c", "w/c"]).await;
-        assert!(autostash_push(&repo).await.unwrap());
+        let id = push_own(&repo).await;
         git(&repo, &["switch", "-q", "feat"]).await;
 
-        let entry = top_entry(&repo).await.unwrap();
+        let entry = read_entry(&repo, &id).await.unwrap();
         let StagedHalf::Left(text) = entry.staged else {
             panic!("expected the staged versions left in the stash");
         };
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "{text}");
-        assert_eq!(lines[0], STAGING_NOT_MERGED);
-        assert!(
-            lines[1].starts_with("CONFLICT (directory rename split): "),
-            "{text}"
-        );
+        // git's wording is its own, so only what it is about is pinned.
+        let (lead, why) = text.split_once('\n').expect("two lines");
+        assert_eq!(lead, STAGING_NOT_MERGED);
+        assert_ne!(why, NO_REASON);
+        assert!(why.split_whitespace().any(|word| word == "z"), "{text}");
     }
 
     /// The bytes are git 2.51.1's for a folder renamed two ways.
     #[test]
-    fn an_unmerged_reason_is_gits_message_then_its_stderr_then_ours() {
+    fn an_unmerged_reason_is_gits_message_then_its_stderr() {
         let out = |code: i32, tail: &str, stderr: &str| GitOutput {
             code,
             stdout: format!("{}\0{tail}", "d".repeat(40)).into_bytes(),
@@ -4850,8 +5206,8 @@ mod tests {
             unmerged_reason(&out(1, split, "")),
             "CONFLICT (directory rename split): Unclear where to rename z to; it was renamed to multiple other directories, with no destination getting a majority of the files."
         );
-        let clean = "\x001\0f.txt\0Auto-merging\0Auto-merging f.txt\n\0";
-        assert_eq!(unmerged_reason(&out(0, clean, "")), STAGING_MERGE_REASON);
+        let merging = "\x001\0f.txt\0Auto-merging\0Auto-merging f.txt\n\0";
+        assert_eq!(unmerged_reason(&out(1, merging, "")), NO_REASON);
         assert_eq!(
             unmerged_reason(&out(129, "", "usage: git merge-tree\n")),
             "usage: git merge-tree"
@@ -4911,6 +5267,9 @@ mod tests {
             assert_eq!(stderr.contains(STAGED_IN_STASH), staged, "{stderr}");
             assert_eq!(*holds_staged, staged);
             assert_eq!(read(dir.path(), "loose.txt"), "theirs\n");
+            // git before 2.35 has no such line, and the new branch's file is no copy of ours.
+            let id = rev(&repo, "refs/stash").await;
+            assert!(!untracked_are_back(&repo, &id).await);
             assert_eq!(stash_list(&repo).await.lines().count(), 1);
             assert_eq!(
                 git(&repo, &["show", "refs/stash^3:loose.txt"]).await,
@@ -4937,7 +5296,7 @@ mod tests {
             write(dir.path(), "loose.txt", "mine\n");
             let lock = dir.path().join(".git").join("MERGE_RR.lock");
             let plant = move |args: &[&str]| {
-                if args.starts_with(&["stash", "apply"]) || args.starts_with(&["stash", "pop"]) {
+                if args.starts_with(&["stash", "apply"]) {
                     std::fs::write(&lock, "").unwrap();
                 }
             };
@@ -4964,34 +5323,327 @@ mod tests {
         }
     }
 
-    /// Another program's lock is gone by the time the staged versions are written again.
+    /// git before 2.35 leaves the untracked files out after a conflict and doesn't say so, so
+    /// only a file that is on disk makes the backup a spare one, and a folder isn't the file.
     #[tokio::test]
-    async fn a_passing_index_lock_costs_no_staged_version() {
-        let (dir, repo) = setup_mixed_fork("index-lock-passes").await;
-        let before = mixed_state(&repo).await;
-        let lock = dir.path().join(".git").join("index.lock");
-        let runs = std::sync::atomic::AtomicUsize::new(0);
-        let plant = move |args: &[&str]| {
-            if args[0] != "read-tree" {
-                return;
+    async fn a_missing_untracked_file_offers_no_drop() {
+        for (staged, removed, folder) in [
+            (true, true, false),
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let (dir, repo) = setup_repo("untracked-missing").await;
+            git(&repo, &["switch", "-qc", "feat"]).await;
+            write(dir.path(), "a.txt", "theirs\n");
+            commit_all(&repo, "feat").await;
+            git(&repo, &["switch", "-q", "main"]).await;
+            write(dir.path(), "a.txt", "mine\n");
+            if staged {
+                git(&repo, &["add", "a.txt"]).await;
             }
-            // Held for the first run, released as the second one starts.
-            match runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                0 => std::fs::write(&lock, "").unwrap(),
-                _ => std::fs::remove_file(&lock).unwrap(),
+            for folder in ["other", "new folder"] {
+                std::fs::create_dir(dir.path().join(folder)).unwrap();
+                write(&dir.path().join(folder), "é.txt", "mine\n");
             }
-        };
-        let (outcome, spawned) = logged(plant, switch_to(&repo, "feat")).await;
-        assert_in_full(&outcome);
-        assert_mixed_back(&repo, &before, &outcome).await;
-        let writes = spawned.iter().filter(|argv| argv[0] == "read-tree");
-        assert_eq!(writes.count(), 2);
+            let file = dir.path().join("new folder").join("é.txt");
+            let put_back = std::sync::atomic::AtomicBool::new(false);
+            let plant = move |args: &[&str]| {
+                let after = put_back.load(std::sync::atomic::Ordering::SeqCst);
+                if after && removed && file.is_file() {
+                    std::fs::remove_file(&file).unwrap();
+                    if folder {
+                        std::fs::create_dir(&file).unwrap();
+                    }
+                }
+                if args.starts_with(&["stash", "apply"]) {
+                    put_back.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            };
+
+            let (outcome, _) = logged(plant, switch_to(&repo, "feat")).await;
+            let AutostashOutcome::ReapplyConflicted {
+                stderr,
+                conflicted: true,
+                stash_sha,
+                ..
+            } = &outcome
+            else {
+                panic!("expected a conflict: {outcome:?}");
+            };
+            assert!(!stderr.contains(UNTRACKED_NOT_RESTORED), "{stderr}");
+            let id = rev(&repo, "refs/stash").await;
+            assert_eq!(stash_sha, &(!removed).then_some(id.clone()), "{outcome:?}");
+            // The names are the repository's, whatever folder the app has open.
+            let folder = dir.path().join("other").to_string_lossy().into_owned();
+            assert_eq!(untracked_are_back(&folder, &id).await, !removed);
+        }
     }
 
-    /// The index can't be read as a tree, which says nothing about what is staged: git's own
-    /// error is the reason given.
+    /// Another program's lock that is gone by the second try costs nothing where the staged
+    /// versions are read or written: `lock_at` counts the runs of that step.
     #[tokio::test]
-    async fn an_unreadable_index_is_not_called_other_staged_changes() {
+    async fn a_passing_index_lock_costs_no_staged_version() {
+        for (step, lock_at, runs) in [
+            (&["write-tree"][..], 0, 3),
+            (&["write-tree"][..], 1, 3),
+            (&["read-tree"][..], 0, 2),
+        ] {
+            let (dir, repo) = setup_mixed_fork("index-lock-passes").await;
+            let before = mixed_state(&repo).await;
+            let lock = dir.path().join(".git").join("index.lock");
+            let ran = std::sync::atomic::AtomicUsize::new(0);
+            let plant = move |args: &[&str]| {
+                if !args.starts_with(step) {
+                    return;
+                }
+                let run = ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if run == lock_at {
+                    std::fs::write(&lock, "").unwrap();
+                } else if run == lock_at + 1 {
+                    std::fs::remove_file(&lock).unwrap();
+                }
+            };
+            let (outcome, spawned) = logged(plant, switch_to(&repo, "feat")).await;
+            assert_in_full(&outcome);
+            assert_mixed_back(&repo, &before, &outcome).await;
+            let steps = spawned
+                .iter()
+                .filter(|argv| argv.len() >= step.len() && argv[..step.len()] == *step);
+            assert_eq!(steps.count(), runs, "{step:?} {lock_at}");
+        }
+    }
+
+    /// A second run could find the files back already, leave them staged and drop the stash.
+    #[tokio::test]
+    async fn a_put_back_that_meets_an_index_lock_runs_once() {
+        for staged in [true, false] {
+            let (dir, repo) = setup_with_feat("index-lock-once").await;
+            write(dir.path(), "b.txt", "mine\n");
+            if staged {
+                git(&repo, &["add", "b.txt"]).await;
+            }
+            let lock = dir.path().join(".git").join("index.lock");
+            let planted = lock.clone();
+            let plant = move |args: &[&str]| {
+                if args.starts_with(&["stash", "apply"]) {
+                    std::fs::write(&planted, "").unwrap();
+                }
+            };
+            let (outcome, spawned) = logged(plant, switch_to(&repo, "feat")).await;
+            std::fs::remove_file(&lock).expect("the lock was planted");
+            assert!(
+                matches!(outcome, AutostashOutcome::ReapplyConflicted { .. }),
+                "{outcome:?}"
+            );
+            assert_eq!(put_backs(&spawned).len(), 1);
+            let kept = git(&repo, &["show", "refs/stash:b.txt"]).await;
+            assert_eq!(kept, "mine\n", "{staged}");
+        }
+    }
+
+    /// Something staged by another program while the changes go back is not ours to replace:
+    /// a new file as the apply starts, or a tracked one or one of our own new files once it is
+    /// done.
+    #[tokio::test]
+    async fn a_file_staged_during_the_put_back_stays_staged() {
+        for (step, skipped, file, status) in [
+            (
+                &["stash", "apply"][..],
+                0,
+                "other.txt",
+                " D gone.txt\n M mm.txt\nA  new.txt\nA  other.txt\n?? loose.txt\n",
+            ),
+            (
+                &["write-tree"][..],
+                1,
+                "b.txt",
+                "M  b.txt\n D gone.txt\n M mm.txt\nA  new.txt\n?? loose.txt\n",
+            ),
+            (
+                &["write-tree"][..],
+                1,
+                "new.txt",
+                " D gone.txt\n M mm.txt\nA  new.txt\n?? loose.txt\n",
+            ),
+        ] {
+            let (dir, repo) = setup_mixed_fork("staged-meanwhile").await;
+            let (at, root) = (repo.clone(), dir.path().to_path_buf());
+            let ran = std::sync::atomic::AtomicUsize::new(0);
+            let plant = move |args: &[&str]| {
+                if args.starts_with(step)
+                    && ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == skipped
+                {
+                    write(&root, file, "theirs\n");
+                    git_outside(&at, &["add", file]);
+                }
+            };
+            let (outcome, spawned) = logged(plant, switch_to(&repo, "feat")).await;
+            assert_eq!(without_staging(&outcome), STAGING_NOT_TRIED, "{file}");
+            assert!(
+                spawned.iter().all(|argv| argv[0] != "read-tree"),
+                "{spawned:?}"
+            );
+            // As the apply left it: the new file staged, the other changes not.
+            assert_eq!(git(&repo, &["status", "--porcelain"]).await, status);
+            if file != "new.txt" {
+                assert_eq!(git(&repo, &["show", ":new.txt"]).await, "new\n");
+            }
+            assert_eq!(git(&repo, &["show", &format!(":{file}")]).await, "theirs\n");
+            assert_eq!(read(dir.path(), "mm.txt"), "worktree\n");
+            assert_kept_staged(&repo, "mm.txt", "staged\n").await;
+            assert_kept_staged(&repo, "new.txt", "new\n").await;
+        }
+    }
+
+    /// The apply merges the branch's edit into a renamed file before it stages it, so what it
+    /// stages is neither the entry's version nor the staged one to come.
+    #[tokio::test]
+    async fn a_renamed_file_the_branch_changed_gets_both_versions_back() {
+        let (dir, repo) = setup_repo("renamed-and-changed").await;
+        write(dir.path(), "f.txt", &nine("1", "3", "9"));
+        commit_all(&repo, "nine").await;
+        git(&repo, &["switch", "-qc", "feat"]).await;
+        write(dir.path(), "f.txt", &nine("theirs", "3", "9"));
+        commit_all(&repo, "feat").await;
+        git(&repo, &["switch", "-q", "main"]).await;
+        git(&repo, &["mv", "f.txt", "g.txt"]).await;
+        write(dir.path(), "g.txt", &nine("1", "3", "work"));
+
+        let outcome = switch_to(&repo, "feat").await;
+        assert_in_full(&outcome);
+        assert_eq!(
+            git(&repo, &["show", ":g.txt"]).await,
+            nine("theirs", "3", "9")
+        );
+        assert_eq!(read(dir.path(), "g.txt"), nine("theirs", "3", "work"));
+        let status = git(&repo, &["status", "--porcelain"]).await;
+        assert_eq!(status, "RM f.txt -> g.txt\n");
+        assert!(stash_list(&repo).await.is_empty());
+    }
+
+    /// Another program opens a merge once the changes are back. Its result is what is staged,
+    /// so ours would go into its commit.
+    #[tokio::test]
+    async fn a_merge_opened_during_the_put_back_is_kept() {
+        let (dir, repo) = setup_nine("merge-meanwhile", &nine("1", "theirs", "9")).await;
+        let tree = rev(&repo, "HEAD^{tree}").await;
+        let other = git(&repo, &["commit-tree", &tree, "-m", "other"]).await;
+        git(&repo, &["branch", "other", other.trim()]).await;
+        let at = repo.clone();
+        let ran = std::sync::atomic::AtomicUsize::new(0);
+        let plant = move |args: &[&str]| {
+            if args[0] == "write-tree" && ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            {
+                let merge = ["merge", "-q", "--no-commit", "--strategy=ours"];
+                let args = [&merge[..], &["--allow-unrelated-histories", "other"]].concat();
+                git_outside(&at, &args);
+            }
+        };
+        let (outcome, _) = logged(plant, switch_to(&repo, "feat")).await;
+        assert_eq!(without_staging(&outcome), STAGING_NOT_TRIED);
+        assert!(crate::git::ops::op_state(&repo).await.unwrap().merging);
+        assert_index_is_head(&repo).await;
+        assert_eq!(read(dir.path(), "f.txt"), nine("staged", "theirs", "work"));
+        assert_kept_staged(&repo, "f.txt", &nine("staged", "3", "9")).await;
+    }
+
+    /// git's diffs leave out a submodule under `submodule.<name>.ignore=all`, and a commit
+    /// another program staged for one is still not ours to replace.
+    #[tokio::test]
+    async fn an_ignored_submodule_staged_during_the_put_back_stays_staged() {
+        let (dir, repo) = setup_repo("ignored-meanwhile").await;
+        let (_lib_dir, lib) = setup_repo("ignored-meanwhile-lib").await;
+        git(&repo, &["submodule", "--quiet", "add", &lib, "lib"]).await;
+        // Commits the staged submodule too.
+        commit_mixed_base(&repo).await;
+        git(&repo, &["branch", "feat"]).await;
+        git(&repo, &["config", "submodule.lib.ignore", "all"]).await;
+        let sub = dir.path().join("lib").to_string_lossy().into_owned();
+        configure(&sub).await;
+        git(&sub, &["commit", "-q", "--allow-empty", "-m", "two"]).await;
+        let two = rev(&sub, "HEAD").await;
+        edit_mixed(&repo).await;
+
+        let (at, entry) = (repo.clone(), format!("160000,{two},lib"));
+        let applied = std::sync::atomic::AtomicBool::new(false);
+        let plant = move |args: &[&str]| {
+            if args.starts_with(&["stash", "apply"]) {
+                applied.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else if args[0] == "write-tree" && applied.load(std::sync::atomic::Ordering::SeqCst) {
+                git_outside(&at, &["update-index", "--cacheinfo", &entry]);
+            }
+        };
+        let (outcome, _) = logged(plant, switch_to(&repo, "feat")).await;
+        assert_eq!(without_staging(&outcome), STAGING_NOT_TRIED);
+        assert_eq!(rev(&repo, ":lib").await, two);
+        assert_kept_staged(&repo, "mm.txt", "staged\n").await;
+    }
+
+    /// Another program stages a file no staged version touches in the last moment, once also
+    /// while its own lock makes the first try fail: both are staged in the end.
+    #[tokio::test]
+    async fn a_file_staged_right_before_the_staged_versions_stays_beside_them() {
+        for locked in [false, true] {
+            let (dir, repo) = setup_mixed_fork("staged-last-moment").await;
+            let before = mixed_state(&repo).await;
+            let (at, root) = (repo.clone(), dir.path().to_path_buf());
+            let lock = root.join(".git").join("index.lock");
+            let ran = std::sync::atomic::AtomicUsize::new(0);
+            let plant = move |args: &[&str]| {
+                if args[0] != "read-tree" {
+                    return;
+                }
+                let run = ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if locked && run == 0 {
+                    std::fs::write(&lock, "").unwrap();
+                    return;
+                }
+                if locked {
+                    std::fs::remove_file(&lock).unwrap();
+                }
+                write(&root, "other.txt", "theirs\n");
+                git_outside(&at, &["add", "other.txt"]);
+            };
+            let (outcome, spawned) = logged(plant, switch_to(&repo, "feat")).await;
+            assert_in_full(&outcome);
+            let writes = spawned.iter().filter(|argv| argv[0] == "read-tree");
+            assert_eq!(writes.count(), if locked { 2 } else { 1 });
+            assert_eq!(git(&repo, &["show", ":other.txt"]).await, "theirs\n");
+            assert_eq!(mixed_state(&repo).await[1..], before[1..], "{locked}");
+            assert!(stash_list(&repo).await.is_empty());
+        }
+    }
+
+    /// Another program stages a file that has a staged version of ours in the last moment:
+    /// git refuses, so theirs stays and ours stays in the stash.
+    #[tokio::test]
+    async fn the_same_file_staged_right_before_the_staged_versions_keeps_the_stash() {
+        let (dir, repo) = setup_mixed_fork("same-last-moment").await;
+        let at = repo.clone();
+        let plant = move |args: &[&str]| {
+            if args[0] == "read-tree" {
+                git_outside(&at, &["add", "mm.txt"]);
+            }
+        };
+        let (outcome, _) = logged(plant, switch_to(&repo, "feat")).await;
+        let stderr = without_staging(&outcome);
+        assert_eq!(stderr.lines().next(), Some(STAGING_NOT_WRITTEN));
+        assert!(stderr.contains("'mm.txt' would be overwritten"), "{stderr}");
+        assert_eq!(
+            git(&repo, &["status", "--porcelain"]).await,
+            " D gone.txt\nM  mm.txt\nA  new.txt\n?? loose.txt\n"
+        );
+        assert_eq!(git(&repo, &["show", ":mm.txt"]).await, "worktree\n");
+        assert_eq!(read(dir.path(), "mm.txt"), "worktree\n");
+        assert_kept_staged(&repo, "mm.txt", "staged\n").await;
+    }
+
+    /// A lock on the index says nothing about what is staged: git's own error is the reason
+    /// given.
+    #[tokio::test]
+    async fn a_locked_index_is_not_called_other_staged_changes() {
         let (dir, repo) = setup_mixed_fork("write-tree-fails").await;
         let lock = dir.path().join(".git").join("index.lock");
         let plant = move |args: &[&str]| {
@@ -5028,13 +5680,7 @@ mod tests {
                 assert_eq!(stderr.lines().next(), Some(STAGING_NOT_WRITTEN));
                 assert!(stderr.contains("index.lock"), "{stderr}");
             } else {
-                let AutostashOutcome::OpFailedStashKept {
-                    stderr,
-                    in_progress: false,
-                } = &outcome
-                else {
-                    panic!("expected the stash kept: {outcome:?}");
-                };
+                let stderr = kept_after_failure(&outcome);
                 // The files are back, so the pop the toast suggests is refused: the reason
                 // follows the operation's own error.
                 let (op, why) = stderr
@@ -5057,7 +5703,7 @@ mod tests {
         for moment in [["stash", "apply"], ["stash", "list"]] {
             let (dir, repo) = setup_mixed_fork("raced-stash").await;
             let before = mixed_state(&repo).await;
-            assert!(autostash_push(&repo).await.unwrap());
+            let own = push_own(&repo).await;
             let other = push_stash(dir.path(), &repo, "other\n").await;
             git(&repo, &["stash", "drop"]).await;
             let op = run_git_raw(Some(&repo), &["switch", "feat"], TEST_GIT_HANG_GUARD).await;
@@ -5068,7 +5714,8 @@ mod tests {
                     git_outside(&at, &["stash", "store", "-m", "other", &id]);
                 }
             };
-            let (outcome, _) = logged(plant, settle(&repo, "merge", true, true, op)).await;
+            let put_back = settle(&repo, "merge", Some(Ok(own)), true, op);
+            let (outcome, _) = logged(plant, put_back).await;
             assert_in_full(&outcome.unwrap());
             assert_eq!(mixed_state(&repo).await, before, "{moment:?}");
             assert_eq!(stash_shas(&repo).await, [other], "{moment:?}");
@@ -5100,6 +5747,7 @@ mod tests {
         assert_in_full(&outcome);
         assert_mixed_back(&repo, &before, &outcome).await;
         assert_eq!(git(&repo, &["ls-files", "-t"]).await, tags);
+        assert_eq!(git(&repo, &["show", ":in/f.txt"]).await, "staged\n");
         assert!(!dir.path().join("out").join("f.txt").exists());
     }
 
@@ -5159,16 +5807,10 @@ mod tests {
         crate::test_exec::write_executable(&hooks.join("post-checkout"), "#!/bin/sh\nexit 1\n");
 
         let (outcome, spawned) = logged(|_| {}, switch_to(&repo, "feat")).await;
-        assert!(
-            matches!(
-                outcome,
-                AutostashOutcome::OpFailedStashKept {
-                    in_progress: false,
-                    ..
-                }
-            ),
-            "{outcome:?}"
-        );
+        // A plain pop would lose the staged versions, so the payload says where they are.
+        let op =
+            kept_after_failure(&outcome).strip_suffix(&format!("\n{STAGING_CONFLICTS}\nf.txt"));
+        assert!(op.is_some_and(|op| op.contains("feat")), "{outcome:?}");
         assert_eq!(head_branch(&repo).await, "feat");
         assert_eq!(put_backs(&spawned), Vec::<Vec<String>>::new());
         assert_eq!(read(dir.path(), "f.txt"), theirs);
@@ -5183,34 +5825,231 @@ mod tests {
         for (word, failed) in [("HEAD", false), ("nope", true)] {
             let args = ["rev-parse", "--verify", word];
             let op = run_git_raw(Some(&repo), &args, TEST_GIT_HANG_GUARD).await;
-            let (outcome, spawned) = logged(|_| {}, settle(&repo, "merge", true, true, op)).await;
+            let own = Some(Ok("1".repeat(40)));
+            let (outcome, spawned) = logged(|_| {}, settle(&repo, "merge", own, true, op)).await;
             let outcome = outcome.unwrap();
-            if failed {
-                let AutostashOutcome::OpFailedStashKept {
+            let text = if failed {
+                kept_after_failure(&outcome)
+            } else {
+                let AutostashOutcome::ReapplyConflicted {
                     stderr,
-                    in_progress: false,
+                    conflicted: false,
+                    stash_sha: None,
+                    holds_staged: false,
                 } = &outcome
                 else {
-                    panic!("expected the stash reported kept: {outcome:?}");
+                    panic!("expected nothing put back: {outcome:?}");
                 };
-                let op = stderr.strip_suffix(&format!("\n{STASH_ENTRY_GONE}"));
-                assert!(op.is_some_and(|op| op.contains("fatal")), "{stderr}");
+                stderr
+            };
+            assert!(text.contains(&format!("\n{STASH_NOT_LISTED}\n")), "{text}");
+            assert_eq!(put_backs(&spawned), Vec::<Vec<String>>::new());
+        }
+    }
+
+    // ---- the stash list is shared -------------------------------------------
+
+    /// A linked worktree on a commit of its own, so its stashes have another base.
+    async fn setup_sibling(repo: &str) -> (tempfile::TempDir, String) {
+        let parent = temp("sibling");
+        let sibling = parent.path().join("wt").to_string_lossy().into_owned();
+        git(repo, &["worktree", "add", "-q", "-b", "side", &sibling]).await;
+        git(&sibling, &["commit", "-q", "--allow-empty", "-m", "side"]).await;
+        (parent, sibling)
+    }
+
+    fn stash_in(sibling: &str) {
+        write(std::path::Path::new(sibling), "b.txt", "sibling\n");
+        git_outside(sibling, &["stash", "push", "-q"]);
+    }
+
+    #[tokio::test]
+    async fn a_stash_of_a_sibling_worktree_is_left_alone() {
+        for staged in [true, false] {
+            for (step, target) in [("switch", "feat"), ("merge", "feat"), ("switch", "nope")] {
+                let (dir, repo) = if staged {
+                    setup_mixed_fork("sibling-stash").await
+                } else {
+                    setup_with_feat("sibling-stash").await
+                };
+                write(dir.path(), "b.txt", "mine\n");
+                let (_parent, sibling) = setup_sibling(&repo).await;
+                let status = git(&repo, &["status", "--porcelain=v1", "-z"]).await;
+                let index = index_but_a(&repo).await;
+
+                let plant = move |args: &[&str]| {
+                    if args[0] == step {
+                        stash_in(&sibling);
+                    }
+                };
+                let state = AppState::default();
+                let run = async {
+                    match step {
+                        "merge" => git_merge_autostash_core(&state, repo.clone(), target.into())
+                            .await
+                            .unwrap(),
+                        _ => switch_to(&repo, target).await,
+                    }
+                };
+                let (outcome, _) = logged(plant, run).await;
+                if target == "nope" {
+                    assert_restored(&outcome);
+                } else {
+                    assert_in_full(&outcome);
+                }
+                let row = format!("{staged} {step} {target}");
+                let after = git(&repo, &["status", "--porcelain=v1", "-z"]).await;
+                assert_eq!(after, status, "{row}");
+                assert_eq!(index_but_a(&repo).await, index, "{row}");
+                assert_eq!(read(dir.path(), "b.txt"), "mine\n", "{row}");
+                assert_eq!(stash_shas(&repo).await.len(), 1, "{row}");
+                let kept = git(&repo, &["show", "refs/stash:b.txt"]).await;
+                assert_eq!(kept, "sibling\n", "{row}");
+            }
+        }
+    }
+
+    /// The banner can drop only the entry on top, which is the sibling's.
+    #[tokio::test]
+    async fn a_conflict_under_a_siblings_stash_offers_no_drop() {
+        let (_dir, repo) = setup_nine("sibling-conflict", &nine("theirs", "3", "9")).await;
+        let (_parent, sibling) = setup_sibling(&repo).await;
+        let plant = move |args: &[&str]| {
+            if args[0] == "switch" {
+                stash_in(&sibling);
+            }
+        };
+        let (outcome, _) = logged(plant, switch_to(&repo, "feat")).await;
+        assert!(
+            matches!(
+                outcome,
+                AutostashOutcome::ReapplyConflicted {
+                    conflicted: true,
+                    stash_sha: None,
+                    holds_staged: true,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert!(!stderr_of(&outcome).contains(STASH_NOT_LISTED));
+        assert_eq!(stash_shas(&repo).await.len(), 2);
+        assert_eq!(git(&repo, &["show", "stash@{0}:b.txt"]).await, "sibling\n");
+        let ours = git(&repo, &["show", "stash@{1}^2:f.txt"]).await;
+        assert_eq!(ours, nine("staged", "3", "9"));
+    }
+
+    #[tokio::test]
+    async fn an_entry_dropped_by_another_program_still_comes_back() {
+        for staged in [true, false] {
+            let (dir, repo) = setup_mixed_fork("dropped-meanwhile").await;
+            if !staged {
+                git(&repo, &["reset", "-q"]).await;
+            }
+            let status = git(&repo, &["status", "--porcelain=v1", "-z"]).await;
+            let at = repo.clone();
+            let plant = move |args: &[&str]| {
+                if args[0] == "switch" {
+                    git_outside(&at, &["stash", "drop", "-q"]);
+                }
+            };
+            let (outcome, _) = logged(plant, switch_to(&repo, "feat")).await;
+            assert_in_full(&outcome);
+            let after = git(&repo, &["status", "--porcelain=v1", "-z"]).await;
+            assert_eq!(after, status, "{staged}");
+            assert_eq!(read(dir.path(), "mm.txt"), "worktree\n");
+            assert!(stash_list(&repo).await.is_empty(), "{staged}");
+        }
+    }
+
+    /// Kept means listed: an entry another program dropped is stored back under its message,
+    /// after a conflict and after a refused switch whose staged versions can't go back.
+    #[tokio::test]
+    async fn an_entry_dropped_by_another_program_is_listed_again_when_kept() {
+        for target in ["feat", "nope"] {
+            let (dir, repo) = setup_nine("dropped-kept", &nine("theirs", "3", "9")).await;
+            let work = read(dir.path(), "f.txt");
+            git(&repo, &["stash", "push", "-q", "-m", "older"]).await;
+            let older = rev(&repo, "refs/stash").await;
+            git(&repo, &["stash", "apply", "-q", "--index"]).await;
+            assert_eq!(read(dir.path(), "f.txt"), work);
+            let on = git(&repo, &["log", "-1", "--format=%h %s"]).await;
+
+            let (at, root) = (repo.clone(), dir.path().to_path_buf());
+            let plant = move |args: &[&str]| {
+                if args[0] != "switch" {
+                    return;
+                }
+                git_outside(&at, &["stash", "drop", "-q"]);
+                if target == "nope" {
+                    write(&root, "b.txt", "theirs\n");
+                    git_outside(&at, &["add", "b.txt"]);
+                }
+            };
+            let (outcome, spawned) = logged(plant, switch_to(&repo, target)).await;
+            if target == "nope" {
+                let text = kept_after_failure(&outcome);
+                assert!(text.ends_with(STAGING_NOT_TRIED), "{text}");
+                assert_eq!(put_backs(&spawned), Vec::<Vec<String>>::new());
             } else {
                 assert!(
                     matches!(
                         outcome,
                         AutostashOutcome::ReapplyConflicted {
-                            conflicted: false,
-                            stash_sha: None,
-                            holds_staged: false,
+                            conflicted: true,
+                            holds_staged: true,
                             ..
                         }
                     ),
                     "{outcome:?}"
                 );
-                assert_eq!(stderr_of(&outcome), STASH_ENTRY_GONE);
+                assert_eq!(stderr_of(&outcome).lines().last(), Some(STAGED_IN_STASH));
+            }
+            let listed = git(&repo, &["stash", "list", "--format=%gs"]).await;
+            let listed: Vec<&str> = listed.lines().collect();
+            let ours = format!("WIP on main: {}", on.trim());
+            assert_eq!(listed, [ours.as_str(), "On main: older"], "{target}");
+            assert_eq!(rev(&repo, "stash@{1}").await, older);
+            let kept = git(&repo, &["show", "refs/stash^2:f.txt"]).await;
+            assert_eq!(kept, nine("staged", "3", "9"), "{target}");
+        }
+    }
+
+    /// Another worktree stashes between our push and the read of its id: which entry is ours
+    /// isn't known then, so nothing is put back and both stay.
+    #[tokio::test]
+    async fn a_stash_pushed_before_ours_is_known_is_never_put_back() {
+        for target in ["feat", "nope"] {
+            let (dir, repo) = setup_mixed_fork("pushed-before-read").await;
+            let (_parent, sibling) = setup_sibling(&repo).await;
+            let plant = move |args: &[&str]| {
+                if args.starts_with(&["rev-parse", "refs/stash"]) {
+                    stash_in(&sibling);
+                }
+            };
+            let (outcome, spawned) = logged(plant, switch_to(&repo, target)).await;
+            let why = format!("{STASH_NOT_IDENTIFIED}\n{STASHED_MEANWHILE}");
+            if target == "nope" {
+                let text = kept_after_failure(&outcome);
+                let op = text.strip_suffix(&format!("\n{why}"));
+                assert!(op.is_some_and(|op| op.contains("nope")), "{text}");
+            } else {
+                let AutostashOutcome::ReapplyConflicted {
+                    stderr,
+                    conflicted: false,
+                    stash_sha: None,
+                    holds_staged: false,
+                } = &outcome
+                else {
+                    panic!("expected nothing put back: {outcome:?}");
+                };
+                assert_eq!(stderr, &why);
             }
             assert_eq!(put_backs(&spawned), Vec::<Vec<String>>::new());
+            assert_eq!(read(dir.path(), "mm.txt"), "committed\n");
+            assert_eq!(stash_shas(&repo).await.len(), 2);
+            let ours = git(&repo, &["show", "stash@{1}^2:mm.txt"]).await;
+            assert_eq!(ours, "staged\n");
         }
     }
 
@@ -5355,9 +6194,9 @@ mod tests {
     async fn a_put_back_timed_out_over_conflicts_names_no_backup() {
         let theirs = nine("theirs", "3", "9");
         let (_dir, repo) = setup_nine("timeout-conflict", &theirs).await;
-        assert!(autostash_push(&repo).await.unwrap());
+        let id = push_own(&repo).await;
         git(&repo, &["switch", "-q", "feat"]).await;
-        let entry = top_entry(&repo).await.unwrap();
+        let entry = read_entry(&repo, &id).await.unwrap();
         let args = ["stash", "apply", "--no-index", &entry.id];
         let applied = run_git_raw(Some(&repo), &args, TEST_GIT_HANG_GUARD).await;
         assert_eq!(applied.unwrap().code, 1);
@@ -5420,16 +6259,12 @@ mod tests {
             }
         };
         let (outcome, spawned) = logged(plant, switch_to(&repo, "nope")).await;
-        assert!(
-            matches!(
-                outcome,
-                AutostashOutcome::OpFailedStashKept {
-                    in_progress: false,
-                    ..
-                }
-            ),
-            "{outcome:?}"
-        );
+        let (op, why) = kept_after_failure(&outcome)
+            .split_once('\n')
+            .expect("both reasons");
+        assert!(op.contains("nope"), "{outcome:?}");
+        assert!(why.contains("mm.txt"), "{outcome:?}");
+        assert_eq!(why.lines().last(), Some(STAGED_IN_STASH));
         assert_eq!(read(dir.path(), "mm.txt"), "planted\n");
         assert_kept_staged(&repo, "mm.txt", "staged\n").await;
         assert_applied_once(&spawned, &rev(&repo, "refs/stash").await);
@@ -5440,29 +6275,23 @@ mod tests {
     async fn a_failed_operation_keeps_the_stash_when_the_index_is_taken() {
         let (dir, repo) = setup_repo("index-taken").await;
         stage_mixed(&repo).await;
-        assert!(autostash_push(&repo).await.unwrap());
+        let own = push_own(&repo).await;
         write(dir.path(), "b.txt", "theirs\n");
         git(&repo, &["add", "b.txt"]).await;
         let op = run_git_raw(Some(&repo), &["switch", "nope"], TEST_GIT_HANG_GUARD).await;
 
-        let (outcome, spawned) = logged(|_| {}, settle(&repo, "merge", true, true, op)).await;
-        assert!(
-            matches!(
-                outcome,
-                Ok(AutostashOutcome::OpFailedStashKept {
-                    in_progress: false,
-                    ..
-                })
-            ),
-            "{outcome:?}"
-        );
+        let put_back = settle(&repo, "merge", Some(Ok(own)), true, op);
+        let (outcome, spawned) = logged(|_| {}, put_back).await;
+        let outcome = outcome.unwrap();
+        let op = kept_after_failure(&outcome).strip_suffix(&format!("\n{STAGING_NOT_TRIED}"));
+        assert!(op.is_some_and(|op| op.contains("nope")), "{outcome:?}");
         assert_eq!(put_backs(&spawned), Vec::<Vec<String>>::new());
         assert_eq!(git(&repo, &["status", "--porcelain"]).await, "M  b.txt\n");
         assert_eq!(stash_list(&repo).await.lines().count(), 1);
     }
 
     #[tokio::test]
-    async fn a_put_back_with_nothing_staged_is_one_read_and_a_pop() {
+    async fn a_put_back_with_nothing_staged_names_the_entry_by_id() {
         let (dir, repo) = setup_with_feat("nothing-staged").await;
         write(dir.path(), "b.txt", "mine\n");
         let (outcome, spawned) = logged(|_| {}, switch_to(&repo, "feat")).await;
@@ -5471,14 +6300,18 @@ mod tests {
             .iter()
             .position(|argv| argv[0] == "switch")
             .expect("the switch ran");
-        let [tip, trees, pop] = &spawned[switched + 1..] else {
-            panic!("expected two reads and the pop: {spawned:?}");
+        let [trees, apply, slot, list, drop] = &spawned[switched + 1..] else {
+            panic!("expected a read, the apply and the drop: {spawned:?}");
         };
-        assert_eq!(tip, &["rev-parse", "--verify", "--quiet", "refs/stash"]);
-        assert_eq!(trees.len(), 4, "{trees:?}");
-        assert!(trees[1].ends_with("^1^{tree}"), "{trees:?}");
-        assert!(trees[2].ends_with("^2^{tree}"), "{trees:?}");
-        assert_eq!(pop, &["stash", "pop", "--no-index"]);
+        let id = trees[1].strip_suffix("^1^{tree}").expect("the entry's id");
+        assert!(is_full_object_id(id), "{trees:?}");
+        let (index, head) = (format!("{id}^2^{{tree}}"), "HEAD^{tree}");
+        assert_eq!(trees[2..], [index.as_str(), head]);
+        assert_eq!(apply, &["stash", "apply", "--no-index", id]);
+        for read in [slot, list] {
+            assert_eq!(read[..2], ["stash", "list"]);
+        }
+        assert_eq!(drop, &["stash", "drop", "stash@{0}"]);
     }
 
     /// git never stashes a submodule's checkout, only the commit staged for it.
@@ -5538,12 +6371,6 @@ mod tests {
     /// the staged commit has to come back all the same.
     #[tokio::test]
     async fn an_ignored_submodule_keeps_its_staged_commit() {
-        async fn index_but_a(repo: &str) -> Vec<String> {
-            let index = git(repo, &["ls-files", "-s"]).await;
-            let kept = index.lines().filter(|line| !line.ends_with("\ta.txt"));
-            kept.map(String::from).collect()
-        }
-
         for target in ["nope", "feat"] {
             let (dir, repo) = setup_repo("ignored-submodule").await;
             let (_lib_dir, lib) = setup_repo("ignored-submodule-lib").await;
@@ -5591,19 +6418,23 @@ mod tests {
                 STAGING_NOT_TRIED,
                 STAGING_CONFLICTS,
                 STAGING_NOT_MERGED,
-                STAGING_MERGE_REASON,
+                NO_REASON,
                 STAGING_NOT_WRITTEN,
                 STAGED_IN_STASH,
-                STASH_ENTRY_GONE,
+                STASH_NOT_IDENTIFIED,
+                STASHED_MEANWHILE,
+                STASH_NOT_LISTED,
             ],
             [
                 "The staged versions of your changes were left in the stash, because other changes are already staged or a merge or another operation is still open.",
                 "The staged versions of your changes conflict with the new commits and were left in the stash.",
                 "Git couldn't merge the staged versions of your changes, so they were left in the stash.",
-                "The likely reason is a merge driver or another merge setting in your Git config or attributes.",
+                "Git gave no reason.",
                 "Git couldn't stage your changes again, so their staged versions were left in the stash.",
                 "The stash holds what you had staged.",
-                "The stash entry with your changes is gone: another program removed it while this ran.\nLook for it under Lost stashes in Recover lost work.",
+                "GitDesktop couldn't tell which entry in the stash list holds your changes, so it didn't put them back.",
+                "Another program stashed something at the same moment.",
+                "Your changes are no longer in the stash list, and Git couldn't store them there again. Look for them under Lost stashes in Recover lost work.",
             ]
         );
         assert!(STAGING_NOT_TRIED.len() > 140);
@@ -6032,7 +6863,7 @@ mod tests {
         let stashed = autostash_push(&repo)
             .await
             .expect("the reserved name is excluded instead of failing the push");
-        assert!(stashed, "the tracked change was stashed");
+        assert!(stashed.is_some(), "the tracked change was stashed");
         assert_eq!(
             read(dir.path(), "a.txt"),
             "v0\n",
@@ -6044,8 +6875,7 @@ mod tests {
             "the reserved-name file stays put"
         );
 
-        let pop = autostash_pop(&repo).await.expect("pop runs");
-        assert_eq!(pop.code, 0, "{}", pop.full_failure_text());
+        git(&repo, &["stash", "pop"]).await;
         assert_eq!(read(dir.path(), "a.txt"), "dirty\n", "the work came back");
 
         // The temp dir's cleanup walks plain paths and cannot reach this one.
@@ -6065,7 +6895,10 @@ mod tests {
         std::fs::write(&nul, b"x\n").expect("verbatim write");
 
         let stashed = autostash_push(&repo).await.expect("no refusal here");
-        assert!(!stashed, "nothing to stash, so the compound runs unstashed");
+        assert!(
+            stashed.is_none(),
+            "nothing to stash, so the compound runs unstashed"
+        );
         assert!(stash_list(&repo).await.is_empty());
 
         std::fs::remove_file(&nul).expect("verbatim unlink");
