@@ -62,6 +62,7 @@ import {
   STASH_DROP_MOVED,
   stashDropRestoreFailed,
 } from "./stash-drop-copy";
+import { toastLostStash } from "./useStashReapplyRecovery";
 
 /** The finish control's label, per op. */
 const OP_LABELS: Record<RepoOp, string> = {
@@ -472,17 +473,7 @@ export function ConflictBanner({
         toastStashGone();
         break;
       case "restoreFailed":
-        toast.error(stashDropRestoreFailed(outcome.droppedSha), {
-          // The only place the lost entry's sha appears: it stays until closed.
-          duration: Infinity,
-          action: {
-            label: "Recover",
-            onClick: (event) => {
-              event.currentTarget.blur();
-              dispatchAction("recover-lost-work");
-            },
-          },
-        });
+        toastLostStash(stashDropRestoreFailed(outcome.droppedSha));
         break;
       default:
         // No return: an unknown kind still runs the retire-and-rescue tail.

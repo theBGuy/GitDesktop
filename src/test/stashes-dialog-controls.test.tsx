@@ -1,8 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Toaster, toast } from "sonner";
 import {
   afterAll,
+  afterEach,
   beforeAll,
   beforeEach,
   describe,
@@ -26,6 +28,7 @@ import {
   gitStatus,
 } from "@/lib/git/api";
 import type { OrphanedStash, RepoStatus, StashEntry } from "@/lib/git/types";
+import { HotkeyAction } from "@/lib/hotkeys/HotkeyAction";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
@@ -58,6 +61,8 @@ const SHA_B = "b1b2c3d4e5f60718293a4b5c6d7e8f9011223344";
 const ORPHAN_KEY = ["repo", REPO, "orphaned-stashes"];
 
 Element.prototype.scrollIntoView ??= () => undefined;
+// sonner captures the pointer on any press in a toast.
+Element.prototype.setPointerCapture ??= () => undefined;
 beforeAll(() => {
   useUiStore.setState({ repoPath: REPO });
 });
@@ -184,6 +189,70 @@ describe("View stashes: the stash list", () => {
       expect(description(button)).toBe("Dropping a stash…");
     }
   });
+});
+
+describe("a drop that took another stash and couldn't store it back", () => {
+  const recoverLostWork = vi.fn();
+  const LOST = `c1b2c3d${"4".repeat(33)}`;
+  const TEXT =
+    "The stash list changed — a different stash (c1b2c3d) was dropped and couldn't be restored. Recover it under View stashes → Recoverable.";
+  afterEach(() => act(() => void toast.dismiss()));
+
+  /** The dialog after that drop, with the app's toasts beside it. */
+  async function dropAnother() {
+    vi.mocked(gitDropStashBySha).mockResolvedValueOnce({
+      kind: "restoreFailed",
+      droppedSha: LOST,
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const ui = (dialog: "open" | "closed" | "gone") => (
+      <QueryClientProvider client={client}>
+        <HotkeyAction id="recover-lost-work" run={recoverLostWork} />
+        <Toaster />
+        {dialog !== "gone" && (
+          <StashesDialog
+            repoPath={REPO}
+            open={dialog === "open"}
+            onOpenChange={() => undefined}
+          />
+        )}
+      </QueryClientProvider>
+    );
+    const { rerender } = render(ui("open"));
+    const user = userEvent.setup();
+    await waitFor(() => expect(stashRow(SHA_A)).toBeTruthy());
+    await user.click(screen.getByRole("button", { name: "Drop stash@{0}" }));
+    await user.click(await screen.findByRole("button", { name: "Drop stash" }));
+    expect(await screen.findByText(TEXT)).toBeTruthy();
+    return { user, show: (dialog: "closed" | "gone") => rerender(ui(dialog)) };
+  }
+  // Behind the open dialog, which hides the page from roles.
+  const recover = () =>
+    screen.getByRole("button", { name: "Recover", hidden: true });
+  const recoverable = () =>
+    screen.queryByRole("button", { name: "Recoverable", pressed: true });
+
+  it("shows Recoverable in the open dialog on Recover", async () => {
+    const { user } = await dropAnother();
+    expect(recoverable()).toBeNull();
+    await user.click(recover());
+    await waitFor(() => expect(recoverable()).toBeTruthy());
+    expect(lostPane()).toBeTruthy();
+    expect(recoverLostWork).not.toHaveBeenCalled();
+  });
+
+  it.each(["closed", "gone"] as const)(
+    "opens the recovery on Recover once the dialog is %s",
+    async (dialog) => {
+      const { user, show } = await dropAnother();
+      show(dialog);
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await user.click(recover());
+      expect(recoverLostWork).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 describe("Recover lost work: lost stashes", () => {

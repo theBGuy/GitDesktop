@@ -21,7 +21,7 @@
 use tauri::State;
 
 use crate::error::{AppError, AppResult};
-use crate::git::autostash::{stashed_compound, AutostashOutcome};
+use crate::git::autostash::{lost_stash_text, stashed_compound, AutostashOutcome};
 use crate::git::history::validate_hash;
 use crate::git::ignored_guard::{self, ignored_files_in_the_way};
 use crate::git::ops::MergeMessageFile;
@@ -391,8 +391,9 @@ async fn update_submodules(repo: &str, step: &str, recurse: bool) -> AppResult<(
 /// `ReapplyConflicted` and `ReappliedWithoutStaging` are the outcomes the user MUST still
 /// see: each names a retained stash, which no `AppError` from a submodule checkout would
 /// tell them about, so the step's failure is appended to its detail instead of
-/// replacing it. Every other landed outcome carries nothing the error does not, so
-/// there the failure IS the result and is never swallowed.
+/// replacing it. Every other landed outcome carries nothing the error does not, except
+/// an entry lost from the stash list, which the error then names; so there the failure IS
+/// the result and is never swallowed.
 ///
 /// The `ReapplyConflicted` arm is defensive rather than common: with the index left
 /// unmerged by the conflicted reapply, `git submodule update` skips the submodules it would
@@ -416,25 +417,42 @@ fn fold_submodule_failure(
             conflicted,
             stash_sha,
             holds_staged,
+            lost_stash,
         }) => Ok(AutostashOutcome::ReapplyConflicted {
             stderr: format!("{stderr}\n{failure}"),
             conflicted,
             stash_sha,
             holds_staged,
+            lost_stash,
         }),
-        Ok(AutostashOutcome::ReappliedWithoutStaging { stderr }) => {
+        Ok(AutostashOutcome::ReappliedWithoutStaging { stderr, lost_stash }) => {
             Ok(AutostashOutcome::ReappliedWithoutStaging {
                 stderr: format!("{stderr}\n{failure}"),
+                lost_stash,
             })
         }
-        // The landed outcomes that carry nothing the error does not, so the failure IS
-        // the result. `StashedOnly` is landed too and belongs here even though neither
-        // caller can produce it (both settle with `reapply: true`) — listing it keeps
-        // the arm about what the outcome MEANS, not about which callers exist.
+        // The landed outcomes that carry nothing else, so the failure IS the result.
+        // `StashedOnly` is landed too and belongs here even though neither caller can
+        // produce it (both settle with `reapply: true`) — listing it keeps the arms about
+        // what the outcome MEANS, not about which callers exist.
         Ok(
-            AutostashOutcome::Reapplied
-            | AutostashOutcome::NothingStashed
-            | AutostashOutcome::StashedOnly,
+            AutostashOutcome::Reapplied {
+                lost_stash: Some(id),
+            }
+            | AutostashOutcome::StashedOnly {
+                lost_stash: Some(id),
+            },
+        ) => {
+            let stderr = format!("{failure}\n{}", lost_stash_text(&id));
+            Err(match failure {
+                AppError::Git { code, .. } => AppError::Git { code, stderr },
+                _ => AppError::Command(stderr),
+            })
+        }
+        Ok(
+            AutostashOutcome::NothingStashed
+            | AutostashOutcome::Reapplied { lost_stash: None }
+            | AutostashOutcome::StashedOnly { lost_stash: None },
         ) => Err(failure),
         // Not landed: both carry the stderr naming a retained stash or a paused
         // rebase, which no submodule error would tell the user about. Unreachable
@@ -2947,7 +2965,7 @@ async fn begin_drop_journal(
 fn settled_journal_error(result: &AppResult<AutostashOutcome>) -> Option<String> {
     match result {
         Err(err) => Some(err.to_string()),
-        Ok(AutostashOutcome::OpFailedRestored { stderr })
+        Ok(AutostashOutcome::OpFailedRestored { stderr, .. })
         | Ok(AutostashOutcome::OpFailedStashKept { stderr, .. }) => Some(stderr.clone()),
         Ok(_) => None,
     }
@@ -4827,7 +4845,8 @@ mod tests {
         );
         assert_eq!(
             settled_journal_error(&Ok(AutostashOutcome::OpFailedRestored {
-                stderr: "restored".into()
+                stderr: "restored".into(),
+                lost_stash: None,
             }))
             .as_deref(),
             Some("restored")
@@ -4835,7 +4854,10 @@ mod tests {
         assert_eq!(
             settled_journal_error(&Ok(AutostashOutcome::OpFailedStashKept {
                 stderr: "kept".into(),
-                in_progress: true
+                in_progress: true,
+                holds_staged: false,
+                restored: false,
+                lost_stash: None,
             }))
             .as_deref(),
             Some("kept")
@@ -4846,11 +4868,12 @@ mod tests {
                 conflicted: true,
                 stash_sha: None,
                 holds_staged: false,
+                lost_stash: None,
             })),
             None
         );
         assert_eq!(
-            settled_journal_error(&Ok(AutostashOutcome::Reapplied)),
+            settled_journal_error(&Ok(AutostashOutcome::Reapplied { lost_stash: None })),
             None
         );
         assert_eq!(
@@ -4868,28 +4891,40 @@ mod tests {
     fn settled_paused_is_only_a_rebase_left_in_progress() {
         assert!(settled_paused(&Ok(AutostashOutcome::OpFailedStashKept {
             stderr: "conflict".into(),
-            in_progress: true
+            in_progress: true,
+            holds_staged: false,
+            restored: false,
+            lost_stash: None,
         })));
         assert!(
             !settled_paused(&Ok(AutostashOutcome::OpFailedStashKept {
                 stderr: "the restore-pop failed".into(),
-                in_progress: false
+                in_progress: false,
+                holds_staged: false,
+                restored: false,
+                lost_stash: None,
             })),
             "the op is over — nothing is waiting on the user"
         );
         // No other settled shape is a pause, failed or landed.
         assert!(!settled_paused(&Ok(AutostashOutcome::OpFailedRestored {
-            stderr: "restored".into()
+            stderr: "restored".into(),
+            lost_stash: None,
         })));
         assert!(!settled_paused(&Ok(AutostashOutcome::ReapplyConflicted {
             stderr: "pop".into(),
             conflicted: true,
             stash_sha: None,
             holds_staged: false,
+            lost_stash: None,
         })));
-        assert!(!settled_paused(&Ok(AutostashOutcome::Reapplied)));
+        assert!(!settled_paused(&Ok(AutostashOutcome::Reapplied {
+            lost_stash: None
+        })));
         assert!(!settled_paused(&Ok(AutostashOutcome::NothingStashed)));
-        assert!(!settled_paused(&Ok(AutostashOutcome::StashedOnly)));
+        assert!(!settled_paused(&Ok(AutostashOutcome::StashedOnly {
+            lost_stash: None
+        })));
         assert!(!settled_paused(&Err(AppError::Command("boom".into()))));
     }
 
@@ -5801,7 +5836,7 @@ mod tests {
         .await
         .expect("the compound settles");
         assert!(
-            matches!(outcome, AutostashOutcome::Reapplied),
+            matches!(outcome, AutostashOutcome::Reapplied { .. }),
             "{outcome:?}"
         );
         assert_eq!(log_subjects(&clone).await, vec!["teammate rewrite", "base"]);
@@ -7499,7 +7534,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(outcome, Guarded::Done(AutostashOutcome::Reapplied)),
+            matches!(outcome, Guarded::Done(AutostashOutcome::Reapplied { .. })),
             "the guard ran the pull and put everything back"
         );
         assert_eq!(
@@ -7531,6 +7566,7 @@ mod tests {
                 conflicted: true,
                 stash_sha: Some(BACKUP.into()),
                 holds_staged: true,
+                lost_stash: Some(BACKUP.into()),
             }),
             Err(boom()),
         )
@@ -7540,6 +7576,7 @@ mod tests {
             conflicted,
             stash_sha,
             holds_staged,
+            lost_stash,
         } = folded
         else {
             panic!("the outcome must keep its variant");
@@ -7549,37 +7586,60 @@ mod tests {
         // drop the backup-stash marker for exactly those compounds.
         assert_eq!(stash_sha.as_deref(), Some(BACKUP), "and the backup's sha");
         assert!(holds_staged, "and that it holds staged versions");
+        assert_eq!(lost_stash.as_deref(), Some(BACKUP), "and the lost entry");
         assert!(stderr.contains("pop conflicted on a.txt"), "{stderr}");
         assert!(stderr.contains("submodule brk exploded"), "{stderr}");
 
         let folded = fold_submodule_failure(
             Ok(AutostashOutcome::ReappliedWithoutStaging {
                 stderr: "a.txt was left unstaged".into(),
+                lost_stash: Some(BACKUP.into()),
             }),
             Err(boom()),
         )
         .expect("the kept stash is still reported");
-        let AutostashOutcome::ReappliedWithoutStaging { stderr } = folded else {
+        let AutostashOutcome::ReappliedWithoutStaging { stderr, lost_stash } = folded else {
             panic!("the outcome must keep its variant");
         };
+        assert_eq!(lost_stash.as_deref(), Some(BACKUP));
         assert!(stderr.contains("a.txt was left unstaged"), "{stderr}");
         assert!(stderr.contains("submodule brk exploded"), "{stderr}");
 
         // An outcome carrying nothing the error does not: the failure IS the result,
         // so it can never be swallowed.
         for outcome in [
-            AutostashOutcome::Reapplied,
+            AutostashOutcome::Reapplied { lost_stash: None },
+            AutostashOutcome::StashedOnly { lost_stash: None },
             AutostashOutcome::NothingStashed,
         ] {
             let err = fold_submodule_failure(Ok(outcome), Err(boom()))
                 .expect_err("a failure with nothing to preserve is never swallowed");
-            assert!(err.to_string().contains("submodule brk exploded"), "{err}");
+            assert_eq!(err.to_string(), "submodule brk exploded");
+        }
+        // Nor is an entry that left the stash list, which nothing else would tell of.
+        let lost_stash = Some(BACKUP.to_string());
+        for outcome in [
+            AutostashOutcome::Reapplied {
+                lost_stash: lost_stash.clone(),
+            },
+            AutostashOutcome::StashedOnly { lost_stash },
+        ] {
+            let failure = AppError::Git {
+                code: 7,
+                stderr: "submodule brk exploded\n".into(),
+            };
+            let err = fold_submodule_failure(Ok(outcome), Err(failure)).unwrap_err();
+            assert!(matches!(err, AppError::Git { code: 7, .. }), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                "submodule brk exploded\nA stash (0123456) is no longer in the stash list and couldn't be put back there. Recover it under View stashes → Recoverable."
+            );
         }
 
         // A clean step changes nothing.
         assert!(matches!(
-            fold_submodule_failure(Ok(AutostashOutcome::Reapplied), Ok(())),
-            Ok(AutostashOutcome::Reapplied)
+            fold_submodule_failure(Ok(AutostashOutcome::Reapplied { lost_stash: None }), Ok(())),
+            Ok(AutostashOutcome::Reapplied { .. })
         ));
     }
 

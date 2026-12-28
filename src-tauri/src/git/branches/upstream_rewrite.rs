@@ -820,7 +820,7 @@ async fn git_at_least(min: (u32, u32)) -> bool {
 
 /// This git's major and minor, read once; `None`, read as too old, when git can't report them.
 /// A failed read is retried by the next call.
-async fn installed_git() -> Option<(u32, u32)> {
+pub(crate) async fn installed_git() -> Option<(u32, u32)> {
     static VERSION: tokio::sync::OnceCell<Option<(u32, u32)>> = tokio::sync::OnceCell::const_new();
     let read = VERSION
         .get_or_try_init(|| async {

@@ -24,7 +24,10 @@ import {
   reserveRepoOpenOrder,
   useOpenWorktree,
 } from "@/features/repository/useOpenRepoByPath";
-import { reportAutostashOutcome } from "@/features/repository/useStashReapplyRecovery";
+import {
+  reportAutostashOutcome,
+  reportLostStash,
+} from "@/features/repository/useStashReapplyRecovery";
 import { refuseWhileLeaving } from "@/features/repository/WorktreesDialog";
 import { announceApp } from "@/lib/app-announce";
 import { clipTitleFromText } from "@/lib/clip-title";
@@ -481,13 +484,14 @@ function Asked({
       );
       const { name } = target;
       const { live, away } = landedIn(repoPath);
-      if (outcome.kind === "opFailedRestored" && !live)
+      if (outcome.kind === "opFailedRestored" && !live) {
         // The one outcome whose own report has no place for the repository.
         toastErrorWithNote(
           outcome.stderr,
           noteWithOrigin(repoPath, "Your changes are back where they were."),
         );
-      else
+        reportLostStash(outcome, repoPath);
+      } else
         reportAutostashOutcome(
           outcome,
           {

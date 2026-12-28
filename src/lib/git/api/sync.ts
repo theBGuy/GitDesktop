@@ -59,22 +59,27 @@ export const gitPull = async (repoPath: string, mode: PullMode = "ffOnly") => {
 /**
  * What a stash → run → reapply compound did. Each command below stashes
  * (including untracked files), runs its operation, then puts its own stash entry
- * back — reporting which
- * of those steps landed rather than collapsing to a bare success/failure, so
- * the UI can say where the user's changes ended up.
+ * back — reporting which of those steps landed rather than collapsing to a bare
+ * success/failure, so the UI can say where the user's changes ended up.
  *
  * `stderr` on the failure variants is the underlying git output; the stash is
  * retained in every variant that names it, and is the user's safety net.
+ *
+ * `lostStash` is the full object id of an entry that left the stash list and
+ * couldn't be stored back; absent when none did. On `reapplied` and
+ * `opFailedRestored` it is one that this operation didn't make: another
+ * worktree's or program's, or an older one of the user's. On every other variant
+ * it is the operation's own, so the stash that variant names is not in the list.
  */
 export type AutostashOutcome =
   /** Tree was clean at stash time; the operation ran plainly. */
   | { kind: "nothingStashed" }
   /** Switch with `reapply: false` — stash kept deliberately, nothing put back. */
-  | { kind: "stashedOnly" }
+  | { kind: "stashedOnly"; lostStash?: string }
   /** stash → run → reapply, all clean. */
-  | { kind: "reapplied" }
+  | { kind: "reapplied"; lostStash?: string }
   /** The changes are back, but their staged versions are only in the kept stash. */
-  | { kind: "reappliedWithoutStaging"; stderr: string }
+  | { kind: "reappliedWithoutStaging"; stderr: string; lostStash?: string }
   /** The operation succeeded but the put-back failed; the stash is kept.
    *  `conflicted` = it left unmerged paths to resolve; false = nothing to
    *  resolve, though the tracked changes can be back. `stashSha` = the kept
@@ -88,13 +93,23 @@ export type AutostashOutcome =
       conflicted: boolean;
       stashSha: string | null;
       holdsStaged: boolean;
+      lostStash?: string;
     }
   /** The operation failed cleanly and the changes were restored. */
-  | { kind: "opFailedRestored"; stderr: string }
+  | { kind: "opFailedRestored"; stderr: string; lostStash?: string }
   /** The operation failed and the stash is kept. `inProgress` = it left
    *  in-progress state, so ConflictBanner offers Continue/Abort; false = the
-   *  changes couldn't be put back in full, and there is no banner. */
-  | { kind: "opFailedStashKept"; stderr: string; inProgress: boolean };
+   *  changes couldn't be put back in full, and there is no banner.
+   *  `holdsStaged` as above. `restored` = the working files are back and only
+   *  the staged versions stayed in the stash. */
+  | {
+      kind: "opFailedStashKept";
+      stderr: string;
+      inProgress: boolean;
+      holdsStaged: boolean;
+      restored: boolean;
+      lostStash?: string;
+    };
 
 /** Whether the operation inside a compound succeeded: a failed one resolves with
  *  its outcome rather than rejecting. */

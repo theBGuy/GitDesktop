@@ -138,6 +138,7 @@ import {
   stashRowKey,
   stashRowReactKeys,
 } from "./stash-pick";
+import { toastLostStash } from "./useStashReapplyRecovery";
 
 /** Which source the left list is drawn from. */
 type StashesView = "stashes" | "recoverable";
@@ -363,17 +364,9 @@ export function StashesDialog({
         toast.info(STASH_DROP_GONE.dialog);
         break;
       case "restoreFailed":
-        toast.error(stashDropRestoreFailed(outcome.droppedSha), {
-          // The only place the lost entry's sha appears: it stays until closed.
-          duration: Infinity,
-          action: {
-            label: "Recover",
-            onClick: (event) => {
-              event.currentTarget.blur();
-              if (openNow.current && mounted.current) setView("recoverable");
-              else dispatchAction("recover-lost-work");
-            },
-          },
+        toastLostStash(stashDropRestoreFailed(outcome.droppedSha), () => {
+          if (openNow.current && mounted.current) setView("recoverable");
+          else dispatchAction("recover-lost-work");
         });
         break;
       default: {

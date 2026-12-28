@@ -2086,6 +2086,37 @@ describe("the repository changed", () => {
       "In widgets · Your changes are back where they were.",
     );
   });
+
+  it.each<[string, () => void, string]>([
+    ["still there", () => undefined, ""],
+    ["left", away, "In widgets · "],
+  ])(
+    "says that a stash was lost while one was put back: %s",
+    async (_n, change, origin) => {
+      outcome = {
+        kind: "opFailedRestored",
+        stderr: "fatal: broken",
+        lostStash: "0123456789abcdef0123456789abcdef01234567",
+      };
+      await askedAboutChanges();
+      const switched = hold("git_switch_autostash");
+      await press("Stash and switch");
+      act(change);
+      await switched();
+      expect(
+        error.mock.calls.map((call: [string, { description?: string }?]) => [
+          call[0],
+          call[1]?.description,
+        ]),
+      ).toEqual([
+        ["broken", `${origin}Your changes are back where they were.`],
+        [
+          `${origin}A stash (0123456) is no longer in the stash list and couldn't be put back there. Recover it under View stashes → Recoverable.`,
+          undefined,
+        ],
+      ]);
+    },
+  );
 });
 
 describe("focus after it closed", () => {

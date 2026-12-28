@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
-import { toast } from "sonner";
+import { Toaster, toast } from "sonner";
 import {
   afterAll,
   afterEach,
@@ -28,6 +28,7 @@ import {
 } from "@/lib/git/api";
 import { opStateOptions } from "@/lib/git/queries";
 import type { OpContinueOutcome, RepoOp } from "@/lib/git/types";
+import { HotkeyAction } from "@/lib/hotkeys/HotkeyAction";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -1009,6 +1010,33 @@ describe("focus work that outlives a repository switch", () => {
     await outlast();
     if (where === "away") expect(document.body).toHaveFocus();
     else expect(await dropButton()).toHaveFocus();
+  });
+
+  it("a drop that took another stash names it, and Recover opens the recovery", async () => {
+    // sonner captures the pointer on any press in a toast.
+    Element.prototype.setPointerCapture ??= () => undefined;
+    const recoverLostWork = vi.fn();
+    vi.mocked(gitDropStashBySha).mockResolvedValue({
+      kind: "restoreFailed",
+      droppedSha: NEXT_PICK,
+    });
+    const { user } = await askToDrop();
+    render(
+      <>
+        <HotkeyAction id="recover-lost-work" run={recoverLostWork} />
+        <Toaster />
+      </>,
+    );
+    await user.click(screen.getByRole("button", { name: "Drop stash" }));
+    expect(
+      await screen.findByText(
+        "The stash list changed — a different stash (bcdef01) was dropped and couldn't be restored. Recover it under View stashes → Recoverable.",
+      ),
+    ).toBeInTheDocument();
+    await promptGone();
+    expect(recoverLostWork).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Recover" }));
+    expect(recoverLostWork).toHaveBeenCalledTimes(1);
   });
 
   // The confirmed offer moved on, so its focus is placed outright. Control: drop

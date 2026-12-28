@@ -2031,9 +2031,10 @@ also holds what you had staged. Once every conflict is resolved, the banner offe
 **View stashes**; the command palette offers both too. There's no offer when GitDesktop
 can't be sure that everything came back, for example because an untracked file was in the
 way: the stash may then hold the only copy. The offer lasts until you switch repositories
-or restart, until a newer stash is left on top of the backup, or until you apply a stash
-yourself; the stash itself stays in **View stashes** either way. If some can't go back
-(say the pull brought in a file with the same name), all of them stay safely in the stash.
+or restart, or until you apply a stash or leave a newer one on top in GitDesktop. If
+another program leaves one there, **Drop backup stash…** drops nothing and says that the
+list changed; the backup stays in **View stashes** either way. If some can't go back (say
+the pull brought in a file with the same name), all of them stay safely in the stash.
 The same recovery covers **Update from upstream**, updating the branch you're on from
 another branch, **merging** a branch into the one you're on, and **rebasing** (the branch
 menu's **Rebase** and **Change base…** alike). A **squash**, **no-fast-forward**, or

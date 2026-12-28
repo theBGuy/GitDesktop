@@ -420,11 +420,11 @@ async fn range_ends(repo: &str, from: &str, to: Option<&str>) -> AppResult<Range
     Ok(RangeEnds { from, to, index })
 }
 
-/// The pins every read through a [`PrivateIndex`] leads with. Writing an index, a
+/// The pins every git run on an index file of our own leads with. Writing an index, a
 /// refreshed one included, runs the repository's `post-index-change` hook, and a split one
 /// writes its shared half into the repository. `diff.autoRefreshIndex` off would list a
 /// touched binary file that didn't change.
-const INDEX_PINS: [&str; 6] = [
+pub(crate) const INDEX_PINS: [&str; 6] = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
