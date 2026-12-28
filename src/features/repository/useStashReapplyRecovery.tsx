@@ -91,6 +91,14 @@ export function reportAutostashOutcome(
       useStashReapplyMarker.getState().clearFor(context.repoPath);
       if (copy.stashedOnly) toast.success(copy.stashedOnly);
       return;
+    case "reappliedWithoutStaging":
+      // The kept stash sits on top of any earlier backup, as above.
+      useStashReapplyMarker.getState().clearFor(context.repoPath);
+      toast(
+        `${copy.operation} finished — your changes are back, but their staged versions couldn't be restored. They're kept in the stash.`,
+        { duration: 8000, action: stderrAction(outcome.stderr) },
+      );
+      return;
     case "reapplyConflicted":
       // The banner names the cause and later offers the backup. Only a conflicted
       // pop leaves files to resolve, and only a measured sha can target the drop;
@@ -103,6 +111,7 @@ export function reportAutostashOutcome(
         useStashReapplyMarker.getState().record({
           repoPath: context.repoPath,
           stashSha: outcome.stashSha,
+          holdsStaged: outcome.holdsStaged,
           operationLabel: context.operationLabel,
           detail: context.detail,
           detailPreposition: context.detailPreposition,
@@ -115,8 +124,8 @@ export function reportAutostashOutcome(
       // back on their own. Only a conflicted pop leaves anything to resolve.
       toast(
         outcome.conflicted
-          ? `${copy.operation} finished — reapplying your changes hit conflicts. Fix them in the changes list; your stash is kept as a backup.`
-          : `${copy.operation} finished — your changes couldn't be reapplied automatically. They're kept in the stash.`,
+          ? `${copy.operation} finished — reapplying your changes hit conflicts. Fix them in the changes list; your stash is kept as a backup${outcome.holdsStaged ? " and still holds what you had staged" : ""}.`
+          : `${copy.operation} finished — your changes couldn't all be put back. They're kept in the stash.`,
         { duration: 8000, action: stderrAction(outcome.stderr) },
       );
       return;

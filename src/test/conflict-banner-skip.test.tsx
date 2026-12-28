@@ -943,6 +943,7 @@ describe("focus work that outlives a repository switch", () => {
     useStashReapplyMarker.getState().record({
       repoPath,
       stashSha: SHA,
+      holdsStaged: false,
       operationLabel: "pull",
       recordedAt: 0,
     });

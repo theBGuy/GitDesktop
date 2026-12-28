@@ -189,12 +189,14 @@ describe.each(AUTOSTASH_ROUTES)("$command $mode result", ({ command, run }) => {
     [{ kind: "opFailedStashKept", stderr: "e", inProgress: true }, false],
     [{ kind: "nothingStashed" }, true],
     [{ kind: "reapplied" }, true],
+    [{ kind: "reappliedWithoutStaging", stderr: "e" }, true],
     [
       {
         kind: "reapplyConflicted",
         stderr: "e",
         conflicted: true,
         stashSha: null,
+        holdsStaged: false,
       },
       true,
     ],

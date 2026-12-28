@@ -72,22 +72,27 @@ export type AutostashOutcome =
   | { kind: "stashedOnly" }
   /** stash → run → pop, all clean. */
   | { kind: "reapplied" }
-  /** The operation succeeded but the pop failed; the stash is kept.
-   *  `conflicted` = the pop left unmerged paths to resolve, rather than
-   *  refusing outright. `stashSha` = the kept backup entry's full object id;
-   *  null unless the pop left conflicts and `refs/stash` read the same id before
-   *  and after it. */
+  /** The changes are back, but their staged versions are only in the kept stash. */
+  | { kind: "reappliedWithoutStaging"; stderr: string }
+  /** The operation succeeded but the put-back failed; the stash is kept.
+   *  `conflicted` = it left unmerged paths to resolve; false = nothing to
+   *  resolve, though the tracked changes can be back. `stashSha` = the kept
+   *  backup entry's full object id; null unless the put-back left conflicts,
+   *  brought every untracked file back, and `refs/stash` read the same id before
+   *  and after it. `holdsStaged` = the entry holds versions that were staged,
+   *  whether or not `stashSha` names it; false when it couldn't be read. */
   | {
       kind: "reapplyConflicted";
       stderr: string;
       conflicted: boolean;
       stashSha: string | null;
+      holdsStaged: boolean;
     }
   /** The operation failed cleanly and the changes were restored. */
   | { kind: "opFailedRestored"; stderr: string }
   /** The operation failed and the stash is kept. `inProgress` = it left
    *  in-progress state, so ConflictBanner offers Continue/Abort; false = the
-   *  restore-pop failed instead, and there is no banner. */
+   *  changes couldn't be put back instead, and there is no banner. */
   | { kind: "opFailedStashKept"; stderr: string; inProgress: boolean };
 
 /** Whether the operation inside a compound succeeded: a failed one resolves with

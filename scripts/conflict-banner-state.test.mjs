@@ -29,6 +29,7 @@ const T = 1_000;
 const marker = (over = {}) => ({
   repoPath: REPO,
   stashSha: "0cb34f6aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  holdsStaged: false,
   operationLabel: "update",
   detail: "master",
   recordedAt: T,
@@ -79,6 +80,27 @@ test("resolved copy and its announcement", () => {
     },
     clearMarker: false,
   });
+});
+
+test("resolved copy says where the staged versions are; conflicted copy doesn't change", () => {
+  const staged = { marker: marker({ holdsStaged: true }) };
+  assert.deepEqual(
+    deriveStashBannerState(args({ ...staged, conflictedCount: 0 })),
+    {
+      state: {
+        kind: "resolved",
+        lead: "Reapplying your stashed changes · all conflicts resolved",
+        tail: "The backup stash still holds what you had staged. Drop it if your changes look right, or keep it in View stashes.",
+        announcement:
+          "All conflicts resolved. The backup stash still holds what you had staged. Drop it if your changes look right, or keep it in View stashes.",
+      },
+      clearMarker: false,
+    },
+  );
+  assert.deepEqual(
+    deriveStashBannerState(args(staged)),
+    deriveStashBannerState(args()),
+  );
 });
 
 test("every op-phrase variant the copy lists", () => {
