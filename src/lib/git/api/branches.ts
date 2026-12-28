@@ -18,8 +18,18 @@ export const gitBranches = (repoPath: string) =>
 export const gitRemoteBranches = (repoPath: string) =>
   invoke<RemoteBranch[]>("git_remote_branches", { repoPath });
 
-export const gitCheckoutBranch = (repoPath: string, name: string) =>
-  invoke<void>("git_checkout_branch", { repoPath, name });
+/** `noGuess` refuses a name that is no local branch. Without it git makes that branch from
+ *  the one remote that has the name. */
+export const gitCheckoutBranch = (
+  repoPath: string,
+  name: string,
+  { noGuess = false }: { noGuess?: boolean } = {},
+) =>
+  invoke<void>("git_checkout_branch", {
+    repoPath,
+    name,
+    ...(noGuess ? { noGuess } : {}),
+  });
 
 export const gitCheckoutRemoteBranch = (
   repoPath: string,

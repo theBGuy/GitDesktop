@@ -83,10 +83,14 @@ export function useRemoteBranches(repo: string, enabled = true) {
   });
 }
 
-export function useCheckoutBranch(repo: string) {
+/** `noGuess`: see `gitCheckoutBranch`. */
+export function useCheckoutBranch(repo: string, opts?: { noGuess: boolean }) {
   return useRepoMutation(
     repo,
-    (name: string) => api.gitCheckoutBranch(repo, name),
+    (name: string) =>
+      opts
+        ? api.gitCheckoutBranch(repo, name, opts)
+        : api.gitCheckoutBranch(repo, name),
     {
       // Local branch write — never park it offline.
       networkMode: "always",

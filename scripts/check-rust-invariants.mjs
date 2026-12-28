@@ -391,11 +391,6 @@ const SYNC_COMMAND_ALLOWLIST = [
     rationale: "reads a handful of small template files from the repo dir",
   },
   {
-    file: "launch.rs",
-    fn: "take_launch_request",
-    rationale: "empties one in-memory slot behind a mutex",
-  },
-  {
     file: "pty.rs",
     fn: "pty_write",
     rationale: "writes to an in-memory PTY handle behind a mutex",

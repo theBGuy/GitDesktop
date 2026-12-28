@@ -12,6 +12,17 @@ import { unmockedCommands } from "./setup";
 // A reset that returns the draft to clean unmounts the Save/Discard footer in
 // the same commit, and the screen's footer-hide effect then sends lost focus to
 // the rail. The Keyboard section's own landing has to claim focus first.
+vi.mock("@/lib/git/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/api")>()),
+  // General, the panel Settings opens on, reads it.
+  githubLinksStatus: vi.fn(async () => ({
+    state: "off",
+    handler: null,
+    remedy: null,
+    warning: null,
+    note: null,
+  })),
+}));
 vi.mock("@/lib/settings/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/settings/api")>()),
   loadSettings: vi.fn(),

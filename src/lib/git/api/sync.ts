@@ -133,17 +133,21 @@ export const gitRebaseOntoAutostash = (
     oldBase,
   });
 
+/** `noGuess` as in `gitCheckoutBranch`, asked before anything is stashed. It is about a
+ *  local branch, so it goes with a null `remote` alone. */
 export const gitSwitchAutostash = (
   repoPath: string,
   name: string,
   remote: string | null,
   reapply: boolean,
+  { noGuess = false }: { noGuess?: boolean } = {},
 ) =>
   invoke<AutostashOutcome>("git_switch_autostash", {
     repoPath,
     name,
     remote,
     reapply,
+    ...(noGuess && remote === null ? { noGuess } : {}),
   });
 
 /** One commit a rebase pull would rewrite away (mirrors the Rust
