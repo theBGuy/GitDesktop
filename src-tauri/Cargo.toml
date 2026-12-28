@@ -100,7 +100,7 @@ winreg = { version = "0.56", features = ["transactions"] }
 # launcher's handle flags and foreground right (terminal_launcher.rs), turning a junction
 # into a folder and back (git/junctions.rs), and asking the shell who opens a kind of link
 # (github_links.rs).
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Security_Authorization",
