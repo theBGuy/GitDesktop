@@ -545,8 +545,8 @@ function undoMidOpOf(
  *  also ignores the case of other letters (É, é) differs by build. */
 const foldCase = (q: string) => q.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
-/** `hashes` in `commits`' order. One the loaded pages don't hold is older than every
- *  loaded one, so it sorts last. */
+/** `hashes` in `commits`' order. One the loaded pages don't hold has no known place, so
+ *  it sorts last. */
 function inLogOrder(
   hashes: readonly string[],
   commits: CommitSummary[],
@@ -562,8 +562,10 @@ function togglePick(
   hash: string,
   commits: CommitSummary[],
 ): string[] {
-  if (picks.includes(hash)) return picks.filter((h) => h !== hash);
-  return inLogOrder([...picks, hash], commits);
+  const next = picks.includes(hash)
+    ? picks.filter((h) => h !== hash)
+    : [...picks, hash];
+  return inLogOrder(next, commits);
 }
 
 /** Whether `rows`, the rows shown, leave none out between the first and the last of
@@ -586,26 +588,32 @@ function picksUnbroken(
   });
 }
 
-/** Drops the picks `gone` names. The ones left can have become neighbors, so
- *  `unbroken` may turn true here, never false. With none dropped it isn't judged
- *  again: a filter may hide by now the row that was left out. */
+/** `picks` in `commits`' order, their gap closed when no other row is between them: the
+ *  same object when neither changes, or while `commits` doesn't hold them all. Judged over
+ *  the whole loaded log, never the rows shown: a filter may hide the row left out. */
+function judgedAgain(
+  picks: CommitPicks,
+  commits: CommitSummary[],
+): CommitPicks {
+  const loaded = new Set(commits.map((c) => c.hash));
+  if (!picks.hashes.every((h) => loaded.has(h))) return picks;
+  const hashes = inLogOrder(picks.hashes, commits);
+  const unbroken = picks.unbroken || picksUnbroken(hashes, commits, commits);
+  return unbroken === picks.unbroken &&
+    hashes.every((h, i) => h === picks.hashes[i])
+    ? picks
+    : { ...picks, hashes, unbroken };
+}
+
+/** Drops the picks `gone` names, and judges the ones left by {@link judgedAgain}. */
 function prunePicks(
   repoPath: string,
   gone: (hash: string) => boolean,
   commits: CommitSummary[],
-  rows: CommitSummary[],
 ) {
   useUiStore.getState().updateCommitPicks(repoPath, (picks) => {
     const left = picksWithout(picks, gone);
-    if (
-      left === null ||
-      left.unbroken ||
-      left.hashes.length === picks.hashes.length
-    )
-      return left;
-    return picksUnbroken(left.hashes, commits, rows)
-      ? { ...left, unbroken: true }
-      : left;
+    return left && judgedAgain(left, commits);
   });
 }
 
@@ -1103,16 +1111,9 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
       log.hasNextPage,
     );
     prunedFor.current = { commits, slid, repoPath, visit };
-    if (gone.size > 0)
-      prunePicks(repoPath, (h) => gone.has(h), commits, visibleCommits);
-  }, [
-    commits,
-    visibleCommits,
-    log.hasNextPage,
-    repoPath,
-    visit,
-    updateCommitPicks,
-  ]);
+    // With none gone too: the answer can hold a pick the last one didn't.
+    prunePicks(repoPath, (h) => gone.has(h), commits);
+  }, [commits, log.hasNextPage, repoPath, visit, updateCommitPicks]);
   // A commit Edit dates rewrote takes focus on its row: the dialog's close
   // lands it when the row is already rendered, else this does once the
   // refetched log shows it. Armed only by a change that closed the dialog,
@@ -1500,19 +1501,15 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
     // another repo's draft. The toast stays: the undo happened regardless.
     if (useUiStore.getState().repoPath === repoPath) {
       setCommitDraft(details.subject, details.body);
-      setRepoTab("changes");
       // The picks keep no gone commit, nor an anchor a Shift range would extend
       // from, also while the store holds another commit.
-      prunePicks(
-        repoPath,
-        (h) => h === lastCommit.hash,
-        commits,
-        visibleCommits,
-      );
+      prunePicks(repoPath, (h) => h === lastCommit.hash, commits);
       // A prune, never a pick: that bumps and strands a pending amend's landing.
       if (useUiStore.getState().selectedCommitHash === lastCommit.hash) {
         clearSelectedCommit();
       }
+      // After the prune: the stop this leaves names the commit Back shows.
+      setRepoTab("changes");
     }
     toast.success(
       `Undid ${lastCommit.hash.slice(0, 7)}${landedIn(undoIn).away} — changes are staged again`,
@@ -2707,7 +2704,7 @@ export function HistoryPanel({ repoPath }: { repoPath: string }) {
             ? { repo: repoPath, hash: newHash }
             : null;
           // The old id is gone: picks the landing didn't rename drop it.
-          prunePicks(repoPath, (h) => h === oldHash, commits, visibleCommits);
+          prunePicks(repoPath, (h) => h === oldHash, commits);
         }}
       />
 

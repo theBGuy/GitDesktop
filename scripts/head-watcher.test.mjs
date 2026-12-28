@@ -300,15 +300,38 @@ function checkClearSelectedCommit(ui) {
     return ["clearSelectedCommit does more than one set"];
   const fields = entries(written).map((e) => e.replace(/\s+/g, " "));
   // The commit reveal marker belongs to the selection, so the prune drops it too,
-  // and of the picks it drops the cleared commit alone.
+  // and of the picks it drops the cleared commit alone. The picks' own fields come
+  // last, since the one left of several overrides the null.
   const expected = [
-    "commitPicks: s.commitPicks && picksWithout(s.commitPicks, (h) => h === s.selectedCommitHash)",
-    "pendingCommitReveal: null",
     "selectedCommitHash: null",
+    "pendingCommitReveal: null",
+    "...picksPrunedTo( s, s.commitPicks && picksWithout(s.commitPicks, (h) => h === s.selectedCommitHash), )",
   ];
-  return fields.sort().join("\n") === expected.join("\n")
-    ? []
-    : [`clearSelectedCommit writes [${fields}], not the selection's prune`];
+  const problems =
+    fields.join("\n") === expected.join("\n")
+      ? []
+      : [`clearSelectedCommit writes [${fields}], not the selection's prune`];
+  const helper = blockAfter(ui, "function picksPrunedTo(", "{", "> {").text;
+  const returns = [...helper.matchAll(/return \{/g)].map((m) =>
+    entries(balanced(helper, m.index + m[0].length - 1)).join(", "),
+  );
+  const patches = [
+    "commitPicks: left",
+    "commitPicks: kept",
+    "commitPicks: kept, selectedCommitHash: lastOne, pendingCommitReveal: null",
+  ];
+  if (
+    !helper.includes(
+      "const kept = { ...left, anchor: left.anchor ?? lastOne };",
+    )
+  )
+    problems.push("picksPrunedTo keeps other picks than the ones left");
+  if (
+    returns.join("\n") !== patches.join("\n") ||
+    helper.match(/\breturn\b/g)?.length !== patches.length
+  )
+    problems.push(`picksPrunedTo returns [${returns.join(" | ")}]`);
+  return problems;
 }
 
 /** The one string constant `src` declares after `lead`. Fails on a backslash:
@@ -1124,7 +1147,7 @@ test("undo prunes the undone commit's selection without bumping", () => {
   // Cut the picks' prune out of the live-repo guard and paste it after.
   const undoAt = panel.indexOf("async function undoLast()");
   const from = panel.indexOf("prunePicks(", undoAt);
-  const endMark = "visibleCommits,\n      );";
+  const endMark = "commits);";
   const to = panel.indexOf(endMark, from) + endMark.length;
   assert.ok(
     undoAt >= 0 && from > undoAt && to > from,
@@ -1166,7 +1189,7 @@ test("undo prunes the undone commit's selection without bumping", () => {
     "control: the prune bumps the epoch",
   );
   const drop = setter.match(
-    /commitPicks:\s*s\.commitPicks[^;]*?s\.selectedCommitHash\),/,
+    /\.\.\.picksPrunedTo\([^;]*?s\.selectedCommitHash\),\s*\),/,
   );
   assert.ok(drop, "control premise: the drop is present");
   assert.notDeepEqual(
@@ -1174,6 +1197,43 @@ test("undo prunes the undone commit's selection without bumping", () => {
     [],
     "control: the prune drops every pick",
   );
+  assert.notDeepEqual(
+    checkClearSelectedCommit(
+      inSetter(
+        "pendingCommitReveal: null,",
+        "pendingCommitReveal: s.pendingCommitReveal,",
+      ),
+    ),
+    [],
+    "control: the prune keeps the reveal",
+  );
+  const helperAt = ui.indexOf("function picksPrunedTo(");
+  const helperEnd = ui.indexOf("function picksRenamed(", helperAt);
+  assert.ok(helperAt >= 0 && helperEnd > helperAt, "control premise: helper");
+  const inHelper = (snippet, replacement) =>
+    ui.slice(0, helperAt) +
+    mutate(ui.slice(helperAt, helperEnd), snippet, replacement) +
+    ui.slice(helperEnd);
+  for (const [snippet, replacement, name] of [
+    [
+      "pendingCommitReveal: null,",
+      "pendingCommitReveal: null, interactionEpoch: s.interactionEpoch + 1,",
+      "the picks' prune bumps the epoch",
+    ],
+    ["pendingCommitReveal: null,", "", "the picks' prune keeps the reveal"],
+    ["selectedCommitHash: lastOne,", "", "the last pick isn't shown"],
+    [
+      "return { commitPicks: left };",
+      "return { commitPicks: null };",
+      "the picks' prune drops every pick",
+    ],
+    ["{ ...left,", "{ hashes: [], unbroken: true,", "the last pick is dropped"],
+  ])
+    assert.notDeepEqual(
+      checkClearSelectedCommit(inHelper(snippet, replacement)),
+      [],
+      `control: ${name}`,
+    );
 });
 
 test("amend and undo ask before replacing the commit box's message", () => {

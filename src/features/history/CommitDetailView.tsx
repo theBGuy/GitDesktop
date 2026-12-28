@@ -138,7 +138,6 @@ import { useRepoVisitKey, useRepoVisitReset } from "@/lib/stores/repo-visit";
 import { type HistoryDatesHold, useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
 import { parseableDate } from "@/lib/time";
-import { useLatestRef } from "@/lib/use-latest-ref";
 import { cn, PLACEHOLDER_FADE } from "@/lib/utils";
 import {
   AMEND_HOLD_HINT,
@@ -500,18 +499,16 @@ export function CommitDetailView({
   const checkoutCommit = useCheckoutCommit(repoPath);
   const revertCommit = useRevertCommit(repoPath);
   const cherryPick = useCherryPick(repoPath);
-  // Read live, for the merge route's post-read staleness check.
-  const liveHash = useLatestRef(hash);
-  const liveRepo = useLatestRef(repoPath);
-  // Whether the view is on screen as itself: a hidden tab and an unmount clear it
-  // too, which a latest-value ref would miss.
-  const onScreen = useRef(false);
+  // One stay of this commit on screen as itself, compared by identity: another
+  // commit, a hold, a hidden tab or an unmount ends it, and coming back starts a
+  // new one.
+  const stay = useRef<{ repoPath: string; hash: string } | null>(null);
   useLayoutEffect(() => {
-    onScreen.current = interactive;
+    stay.current = interactive ? { repoPath, hash } : null;
     return () => {
-      onScreen.current = false;
+      stay.current = null;
     };
-  }, [interactive]);
+  }, [interactive, repoPath, hash]);
   // A merge commit's revert or cherry-pick, awaiting its mainline parent.
   const [mergePick, setMergePick] = useState<
     (MergePickTarget & { repo: string }) | null
@@ -801,12 +798,12 @@ export function CommitDetailView({
   // This view's commit carries no merge flag, so the parents are read on demand:
   // a merge opens the mainline-parent dialog, anything else gets the plain
   // confirm. A failed read takes the plain confirm too, since ordinary commits
-  // never needed it and a merge then meets git's own error. A commit or repo that
-  // changed during the read, or a view no longer on screen as itself, runs
-  // nothing; the user re-invokes on what is.
+  // never needed it and a merge then meets git's own error. Once the user left the
+  // commit during the read, nothing runs, back on it or not.
   async function routeMergeCommit(op: MergeParentOp): Promise<MergeRoute> {
     const askedIn = repoPath;
     const askedFor = hash;
+    const askedDuring = stay.current;
     let parents: CommitParent[] | null;
     try {
       parents = await queryClient.fetchQuery(
@@ -815,12 +812,7 @@ export function CommitDetailView({
     } catch {
       parents = null;
     }
-    if (
-      !onScreen.current ||
-      liveRepo.current !== askedIn ||
-      liveHash.current !== askedFor
-    )
-      return "stale";
+    if (askedDuring === null || stay.current !== askedDuring) return "stale";
     if (parents === null || parents.length < 2) return "plain";
     setMergePick({ hash: askedFor, op, repo: askedIn });
     return "dialog";

@@ -41,8 +41,9 @@ export type CommitRange =
       /** Selected, but not in the diff: the newest doesn't contain it, or `from`
        *  already does. */
       leftOut: CommitGroup;
-      /** The authors of the commits in the diff, newest commit's first; may be cut at `authorTotal`. */
+      /** The first few authors of the commits in the diff, newest commit's first. */
       authors: { name: string; email: string }[];
+      /** Every distinct author in the diff. */
       authorTotal: number;
     };
 

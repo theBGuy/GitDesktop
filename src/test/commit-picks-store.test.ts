@@ -114,18 +114,48 @@ describe("a commit set from outside", () => {
 });
 
 describe("clearSelectedCommit", () => {
-  it.each<[string, CommitPicks | null, CommitPicks | null]>([
-    ["the others", picksOf(["a", "b", "c"], "b"), picksOf(["b", "c"], "b")],
-    ["only an anchor", picksOf(["a"], "b"), picksOf([], "b")],
-    ["nothing", picksOf(["a"]), null],
-    ["no picks as they were", null, null],
-  ])("leaves %s", (_, before, after) => {
+  it.each<[string, CommitPicks | null, CommitPicks | null, string | null]>([
+    [
+      "the others",
+      picksOf(["a", "b", "c"], "b"),
+      picksOf(["b", "c"], "b"),
+      null,
+    ],
+    [
+      "the last one, which it shows",
+      picksOf(["a", "b"], "b"),
+      picksOf(["b"], "b"),
+      "b",
+    ],
+    [
+      "the last one, its anchor when that was the one cleared",
+      picksOf(["a", "b"], "a"),
+      picksOf(["b"], "b"),
+      "b",
+    ],
+    ["one that wasn't of several", picksOf(["b"]), picksOf(["b"]), null],
+    [
+      "one it doesn't touch without an anchor",
+      picksOf(["b"], null),
+      picksOf(["b"], null),
+      null,
+    ],
+    [
+      "one alone, its anchor when that was the one cleared",
+      picksOf(["b"], "a"),
+      picksOf(["b"], "b"),
+      null,
+    ],
+    ["only an anchor", picksOf(["a"], "b"), picksOf([], "b"), null],
+    ["nothing", picksOf(["a"]), null, null],
+    ["no picks as they were", null, null, null],
+  ])("leaves %s", (_, before, after, shown) => {
     st().openCommit("a");
     useUiStore.setState({ commitPicks: before });
     const epoch = st().interactionEpoch;
     st().clearSelectedCommit();
     expect(st()).toMatchObject({
-      selectedCommitHash: null,
+      selectedCommitHash: shown,
       pendingCommitReveal: null,
       interactionEpoch: epoch,
     });
@@ -302,6 +332,89 @@ describe("updateCommitPicks", () => {
     st().updateCommitPicks(A, () => null);
     expect(st().commitPicks).toBeNull();
     expect(st().interactionEpoch).toBe(epoch);
+  });
+
+  /** Shows `shown` under `before` and drops the commits `gone`, with a reveal owed. */
+  function drop(before: CommitPicks, shown: string | null, ...gone: string[]) {
+    useUiStore.setState({
+      selectedCommitHash: shown,
+      commitPicks: before,
+      pendingCommitReveal: "owed",
+    });
+    const epoch = st().interactionEpoch;
+    const seen = statesDuring(() =>
+      st().updateCommitPicks(A, (p) =>
+        picksWithout(p, (h) => gone.includes(h)),
+      ),
+    );
+    expect(st().interactionEpoch).toBe(epoch);
+    return seen;
+  }
+
+  it.each([
+    ["the commit shown", "a"],
+    ["no commit shown", null],
+    ["another commit shown", "z"],
+  ])("shows the last one left of several, with %s before", (_, shown) => {
+    const seen = drop(picksOf(["a", "b", "c"], "b", false), shown, "a", "c");
+    expect(st()).toMatchObject({
+      selectedCommitHash: "b",
+      pendingCommitReveal: null,
+    });
+    // No listener saw the picks without their commit.
+    for (const s of seen) {
+      expect(s.commitPicks?.hashes).toEqual(["b"]);
+      expect(s.selectedCommitHash).toBe("b");
+    }
+    expect(seen).not.toEqual([]);
+  });
+
+  it.each<[string, string, string, string]>([
+    ["takes the anchor that left", "c", "a", "b"],
+    ["takes it when it is already shown", "c", "b", "b"],
+    ["leaves an anchor that is no pick", "z", "a", "z"],
+  ])("the last one left of several %s", (_, anchor, shown, after) => {
+    drop(picksOf(["a", "b", "c"], anchor, false), shown, "a", "c");
+    expect(st().commitPicks).toEqual(picksOf(["b"], after, false));
+  });
+
+  it("gives several left no anchor", () => {
+    drop(picksOf(["a", "b", "c"], "a"), "b", "a");
+    expect(st().commitPicks).toEqual(picksOf(["b", "c"], null));
+  });
+
+  it("gives one alone all along the anchor that left, and one it doesn't touch none", () => {
+    drop(picksOf(["b"], "z"), "b", "z");
+    expect(st().commitPicks).toEqual(picksOf(["b"], "b"));
+    const alone = picksOf(["b"], null);
+    drop(alone, "b", "z");
+    expect(st().commitPicks).toBe(alone);
+  });
+
+  it.each<[string, CommitPicks, string[]]>([
+    ["leaves the one already shown", picksOf(["a", "b"]), ["b"]],
+    ["leaves several", picksOf(["a", "b", "c"]), ["a"]],
+    ["leaves none", picksOf(["b", "c"], "a"), ["b", "c"]],
+    ["leaves nothing at all", picksOf(["b", "c"]), ["b", "c"]],
+    ["drops only the anchor", picksOf(["b"], "c"), ["c"]],
+  ])("keeps the commit shown and its reveal when it %s", (_, before, gone) => {
+    drop(before, "a", ...gone);
+    expect(st()).toMatchObject({
+      selectedCommitHash: "a",
+      pendingCommitReveal: "owed",
+    });
+  });
+
+  it("adds no Back stop for the commit it comes to show", () => {
+    st().openCommit("a");
+    st().pickCommits("a", picksOf(["a", "b"]));
+    const stops = () =>
+      st().navHistory.segments.flatMap((seg) =>
+        seg.entries.map((e) => [e.tab, e.selection.selectedCommitHash]),
+      );
+    const before = stops();
+    st().updateCommitPicks(A, (p) => picksWithout(p, (h) => h === "a"));
+    expect(stops()).toEqual([...before.slice(0, -1), ["history", "b"]]);
   });
 
   it("notifies of nothing for another repository, no picks or the same object", () => {

@@ -480,12 +480,78 @@ describe("a new log answer", () => {
     await relog(client, 4, 8);
     expectPicks([12, 16], 16, 16, false);
     await relog(client, 4, 8, 16);
-    expect(st().commitPicks).toEqual({
-      hashes: hashes(12),
-      anchor: null,
-      unbroken: true,
-    });
+    expectPicks([12], 12, 12);
     expect(st().interactionEpoch).toBe(epoch);
+  });
+
+  it("shows the pick left when the shown one of two goes", async () => {
+    const { client } = await renderPanel();
+    click(5);
+    await toggle(2);
+    expectPicks([2, 5], 2, 2, false);
+    await relog(client, 2);
+    expectPicks([5], 5, 5);
+    expect(marked()).toEqual(hashes(5));
+  });
+
+  it.each([
+    ["Shift+click", () => shift(8), [5, 6, 7, 8]],
+    ["Shift+Down", () => arrow("ArrowDown", true), [5, 6]],
+  ])("ranges from the one pick it left with %s", async (_, step, picked) => {
+    const { client } = await renderPanel();
+    click(5);
+    await toggle(2);
+    await relog(client, 2);
+    step();
+    expectPicks(picked, 5, picked[picked.length - 1]);
+  });
+
+  it.each([
+    ["Shift+click", () => shift(8), [5, 6, 7, 8]],
+    ["Shift+Down", () => arrow("ArrowDown", true), [5, 6]],
+  ])(
+    "ranges from the one pick with %s once a commit taken out of the picks goes",
+    async (_, step, picked) => {
+      const { client } = await renderPanel();
+      click(5);
+      await toggle(2);
+      await toggle(2);
+      expectPicks([5], 2, 5);
+      await relog(client, 2);
+      expectPicks([5], 5, 5);
+      step();
+      expectPicks(picked, 5, picked[picked.length - 1]);
+    },
+  );
+
+  it("leaves neighbors picked under a filter unbroken", async () => {
+    const { client } = await renderPanel();
+    type("keep");
+    click(2);
+    await toggle(4);
+    const picks = st().commitPicks;
+    expect(picks?.unbroken).toBe(true);
+    await relog(client, 6);
+    expect(st().commitPicks).toBe(picks);
+  });
+
+  it("keeps the gap that a filter hides when it drops a pick and loads another", async () => {
+    const { client } = await renderPanel();
+    act(() =>
+      st().pickCommits(hashOf(1), {
+        hashes: hashes(1, 199, 201),
+        anchor: hashOf(1),
+        unbroken: false,
+      }),
+    );
+    type("drop");
+    await waitFor(() => expect(row(0)).toBeNull());
+    await relog(client, 1, 3);
+    expect(st().commitPicks).toEqual({
+      hashes: hashes(199, 201),
+      anchor: null,
+      unbroken: false,
+    });
   });
 
   it("leaves a gap that a filter hides by now, when it lists every pick", async () => {
@@ -539,6 +605,52 @@ describe("a new log answer", () => {
     act(() => st().pickCommits(hashOf(199), picks));
     return picks;
   }
+
+  /** Picks commits `at`, given in the order the log on screen allows. */
+  function pickStored(...at: number[]) {
+    const picks = { hashes: hashes(...at), anchor: null, unbroken: false };
+    act(() => st().pickCommits(hashOf(at[0]), picks));
+    return picks;
+  }
+
+  it("puts a pick it lists above the others first, and closes a gap that isn't there", async () => {
+    const { client } = await renderPanel();
+    pickStored(0, 901);
+    await answerWith(client, [onTop[0], ...history(A)]);
+    expect(st().commitPicks).toEqual({
+      hashes: hashes(901, 0),
+      anchor: null,
+      unbroken: true,
+    });
+  });
+
+  it("keeps the gap to a pick it lists above the others with a row between", async () => {
+    const { client } = await renderPanel();
+    pickStored(0, 901);
+    await answerWith(client, [onTop[0], onTop[1], ...history(A)]);
+    expect(st().commitPicks).toEqual({
+      hashes: hashes(901, 0),
+      anchor: null,
+      unbroken: false,
+    });
+  });
+
+  it("changes nothing while it lacks a pick, whose place a click then still finds", async () => {
+    const { client } = await renderPanel();
+    const picks = pickStored(0, 2, 901, 250);
+    await answerWith(client, [onTop[0], ...history(A)]);
+    expect(st().commitPicks).toBe(picks);
+    await toggle(2);
+    expectPicks([901, 0, 250], 2, 2, false);
+  });
+
+  it("a click that takes one of three out puts the two left in its order", async () => {
+    const { client } = await renderPanel();
+    await answerWith(client, [onTop[0], ...history(A)]);
+    pickStored(0, 2, 901);
+    await toggle(2);
+    expectPicks([901, 0], 2, 2, true);
+  });
 
   it("keeps the picks that new commits on top push off the loaded pages", async () => {
     const { client } = await renderPanel();
@@ -605,15 +717,71 @@ describe("a new log answer", () => {
     expect(st().commitPicks).toBe(picks);
   });
 
+  /** Loads the second page, the last one. */
+  async function loadRest() {
+    press(/^Load more \(200 loaded\)/);
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /^Load more/ })).toBeNull(),
+    );
+  }
+
   it("prunes nothing for Load more", async () => {
     await renderPanel();
     click(4);
     await toggle(8);
     const picks = st().commitPicks;
-    press(/^Load more \(200 loaded\)/);
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: /^Load more/ })).toBeNull(),
-    );
+    await loadRest();
+    expect(st().commitPicks).toBe(picks);
+  });
+
+  /** Picks commits `a` and `b` as a Ctrl+click on `a` leaves them while `b` is past
+   *  the loaded page. */
+  function pickAcrossPage(a: number, b: number) {
+    const picks = { hashes: hashes(a, b), anchor: hashOf(a), unbroken: false };
+    act(() => st().pickCommits(hashOf(a), picks));
+    return picks;
+  }
+
+  it("closes the gap to a pick past the loaded page once it is loaded beside the others", async () => {
+    await renderPanel();
+    await pickBeyondLoaded(200);
+    // The filter brings the last loaded row into the few that are drawn.
+    type(hashOf(199));
+    await waitFor(() => expect(row(199)).not.toBeNull());
+    await toggle(199);
+    expectPicks([199, 200], 199, 199, false);
+    type("");
+    const epoch = st().interactionEpoch;
+    await loadRest();
+    expectPicks([199, 200], 199, 199, true);
+    expect(st().interactionEpoch).toBe(epoch);
+  });
+
+  it("keeps the gap to one with a row left out before it", async () => {
+    await renderPanel();
+    const picks = pickAcrossPage(199, 201);
+    await loadRest();
+    expect(st().commitPicks).toBe(picks);
+  });
+
+  it("keeps the gap to one while a filter hides the row left out", async () => {
+    await renderPanel();
+    type("keep");
+    await waitFor(() => expect(row(3)).toBeNull());
+    const picks = pickAcrossPage(198, 200);
+    await loadRest();
+    expect(st().commitPicks).toBe(picks);
+  });
+
+  it("keeps a gap between commits the new repository's log doesn't hold", async () => {
+    await renderPanel();
+    const picks = { hashes: hashes(4, 5), anchor: hashOf(4), unbroken: false };
+    act(() => {
+      st().openRepo({ root: B, name: "b" });
+      st().setRepoTab("history");
+      st().pickCommits(hashOf(4), picks);
+    });
+    await waitFor(() => expect(rowEl(hashOf(0, B))).not.toBeNull());
     expect(st().commitPicks).toBe(picks);
   });
 });
@@ -698,13 +866,75 @@ describe("undo of a picked HEAD", () => {
     await renderPanel();
     click(1);
     await toggle(0);
+    const epoch = st().interactionEpoch;
     await undoHead();
+    expectPicks([1], 1, 1);
+    // The move to Changes, and nothing for the prune.
+    expect(st().interactionEpoch).toBe(epoch + 1);
+  });
+
+  it.each([
+    ["Shift+click", () => shift(3), [1, 2, 3]],
+    ["Shift+Down", () => arrow("ArrowDown", true), [1, 2]],
+  ])("leaves its parent to range from with %s", async (_, step, picked) => {
+    fourUnpushed();
+    await renderPanel();
+    click(1);
+    await toggle(0);
+    await undoHead();
+    act(() => st().setRepoTab("history"));
+    step();
+    expectPicks(picked, 1, picked[picked.length - 1]);
+  });
+
+  it.each([
+    ["Shift+click", () => shift(3), [1, 2, 3]],
+    ["Shift+Down", () => arrow("ArrowDown", true), [1, 2]],
+  ])(
+    "leaves its parent to range from with %s when it was taken out of the picks",
+    async (_, step, picked) => {
+      fourUnpushed();
+      await renderPanel();
+      click(1);
+      await toggle(0);
+      await toggle(0);
+      expectPicks([1], 0, 1);
+      await undoHead();
+      expectPicks([1], 1, 1);
+      act(() => st().setRepoTab("history"));
+      step();
+      expectPicks(picked, 1, picked[picked.length - 1]);
+    },
+  );
+
+  /** Undoes HEAD and steps Back, having left one stop behind for Changes. */
+  async function undoAndGoBack() {
+    const stops = () => st().navHistory.segments.flatMap((s) => s.entries);
+    const before = stops().length;
+    await undoHead();
+    expect(stops()).toHaveLength(before + 1);
+    act(() => st().goBack());
+    expect(st().repoTab).toBe("history");
+  }
+
+  it("leaves Back its parent, still picked", async () => {
+    fourUnpushed();
+    await renderPanel();
+    click(1);
+    await toggle(0);
+    await undoAndGoBack();
+    expectPicks([1], 1, 1);
+    expect(marked()).toEqual(hashes(1));
+  });
+
+  it("leaves Back no commit when it was the only pick", async () => {
+    fourUnpushed();
+    await renderPanel();
+    click(0);
+    await undoAndGoBack();
     expect(st().selectedCommitHash).toBeNull();
-    expect(st().commitPicks).toEqual({
-      hashes: hashes(1),
-      anchor: null,
-      unbroken: true,
-    });
+    expect(st().commitPicks).toBeNull();
+    expect(marked()).toEqual([]);
   });
 
   it("leaves two neighbors unbroken", async () => {

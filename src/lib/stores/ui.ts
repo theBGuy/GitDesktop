@@ -93,13 +93,16 @@ export type HistoryDatesHold = "multi-select" | "search";
 
 /** The rows picked in History's list, beside `selectedCommitHash`, the one it shows alone. */
 export interface CommitPicks {
-  /** Full ids in the list's order, newest first. Empty when no row is picked but a Shift
-   *  step still has an anchor. */
+  /** Full ids, newest first: in the loaded log's order as of the last pick, or of a later
+   *  answer that held them all, any it didn't hold last. Empty when no row is picked but a
+   *  Shift step still has an anchor. */
   hashes: readonly string[];
   /** The row a Shift step extends from. */
   anchor: string | null;
-  /** No shown row between the first and the last pick is left out, as last checked by a pick
-   *  or a prune. A check over several with one the loaded log doesn't hold says false. */
+  /** No row shown between the first and the last was left out when they were picked;
+   *  a pick over several with one the loaded log doesn't hold stores false. A prune or a
+   *  new log answer only turns it true: once the log holds them all with no other row
+   *  between. */
   unbroken: boolean;
 }
 
@@ -116,6 +119,30 @@ export function picksWithout(
     return picks;
   if (hashes.length === 0 && anchor === null) return null;
   return { hashes, anchor, unbroken: picks.unbroken };
+}
+
+/** What a prune that leaves `left` of the picks writes. Never the epoch: a prune is no
+ *  user action. The last one of several becomes the commit shown, or the list would
+ *  highlight a commit the pane doesn't show. A lone pick the prune changed always has an
+ *  anchor, itself when none is left, or a Shift step would have no start. */
+function picksPrunedTo(
+  s: Pick<UiState, "selectedCommitHash" | "commitPicks">,
+  left: CommitPicks | null,
+): Partial<
+  Pick<UiState, "selectedCommitHash" | "commitPicks" | "pendingCommitReveal">
+> {
+  const lastOne =
+    left?.hashes.length === 1 && left !== s.commitPicks ? left.hashes[0] : null;
+  if (left === null || lastOne === null) return { commitPicks: left };
+  const kept = { ...left, anchor: left.anchor ?? lastOne };
+  const ofSeveral = (s.commitPicks?.hashes.length ?? 0) > 1;
+  if (!ofSeveral || lastOne === s.selectedCommitHash)
+    return { commitPicks: kept };
+  return {
+    commitPicks: kept,
+    selectedCommitHash: lastOne,
+    pendingCommitReveal: null,
+  };
 }
 
 /** `picks` with `from`'s place taken by `to`, the commit a rewrite made of it: the
@@ -1293,15 +1320,16 @@ export interface UiState {
   pickCommits: (hash: string, picks: CommitPicks) => void;
   /** Change the picks as a prune or a continuation, never as the user's pick: a no-op
    *  while `repoPath` isn't the live repository or nothing is picked, silent when `next`
-   *  returns the same object, and never a bump of {@link UiState.interactionEpoch}. */
+   *  returns the same object, and never a bump of {@link UiState.interactionEpoch}. The
+   *  last one left of several becomes the commit shown. */
   updateCommitPicks: (
     repoPath: string,
     next: (picks: CommitPicks) => CommitPicks | null,
   ) => void;
   /** Drop the History selection, and its commit from the picks, because it left this
-   *  branch's history (an undo removed it), not because the user chose to. A prune, so
-   *  it never bumps {@link UiState.interactionEpoch}: a pending amend landing must not
-   *  strand. */
+   *  branch's history (an undo removed it), not because the user chose to. The last one
+   *  left of several picks becomes the commit shown. A prune, so it never bumps
+   *  {@link UiState.interactionEpoch}: a pending amend landing must not strand. */
   clearSelectedCommit: () => void;
   /** Consumes {@link UiState.pendingCommitReveal}, only while it still names `hash`, so
    *  an older reveal never clears a newer open's. Never bumps the epoch. */
@@ -2779,15 +2807,17 @@ export const useUiStore = create<UiState>()((set, get) => {
       const s = get();
       if (s.repoPath !== repoPath || s.commitPicks === null) return;
       const picks = next(s.commitPicks);
-      if (picks !== s.commitPicks) set({ commitPicks: picks });
+      if (picks !== s.commitPicks) set(picksPrunedTo(s, picks));
     },
     clearSelectedCommit: () =>
       set((s) => ({
         selectedCommitHash: null,
-        commitPicks:
-          s.commitPicks &&
-          picksWithout(s.commitPicks, (h) => h === s.selectedCommitHash),
         pendingCommitReveal: null,
+        ...picksPrunedTo(
+          s,
+          s.commitPicks &&
+            picksWithout(s.commitPicks, (h) => h === s.selectedCommitHash),
+        ),
       })),
     settleCommitReveal: (hash) => {
       if (get().pendingCommitReveal === hash)

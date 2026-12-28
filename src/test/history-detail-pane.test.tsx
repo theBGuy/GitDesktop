@@ -298,6 +298,8 @@ interface Shown {
   picks?: CommitPicks | null;
   repo?: string;
   active?: boolean;
+  /** Read at the mount alone. */
+  strict?: boolean;
 }
 
 let client: QueryClient;
@@ -311,7 +313,7 @@ function mount(first: Shown) {
       <Palette />
     </QueryClientProvider>
   );
-  const utils = render(view(first));
+  const utils = render(view(first), { reactStrictMode: first.strict });
   return {
     ...utils,
     show: (next: Shown) => {
@@ -663,6 +665,83 @@ describe("one range after another", () => {
   });
 });
 
+describe("a painted range read again", () => {
+  const refresh = () =>
+    act(() => void client.invalidateQueries({ queryKey: ["repo", REPO] }));
+  const PARENT = oid("77");
+  /** What the pane shows for the first two rows from `from`. */
+  const from = (id: string) => `2 commits | ${pathOf(id, A)}`;
+
+  it("takes the new answer's place once its files are in, with no loading between", async () => {
+    answer = (ids) => rangeOf(ids, { from: "" });
+    const pane = await mountOn(A);
+    const picks = run(0, 1);
+    pane.show({ hash: B, picks });
+    await tick(REST);
+    await flush();
+    expect(painted()).toBe(from(""));
+    watch();
+    const list = deferred<RangeFile[]>();
+    rangeFiles = (start, to) =>
+      start === "" ? [rangeFile(pathOf(start, to))] : list.promise;
+    answer = (ids) => rangeOf(ids, { from: PARENT });
+    refresh();
+    await tick(1000);
+    expect(gitRangeFiles).toHaveBeenLastCalledWith(REPO, PARENT, A);
+    expect(frames).toEqual([from("")]);
+    await act(async () => list.resolve([rangeFile(pathOf(PARENT, A))]));
+    await flush();
+    await tick(1000);
+    expect(frames).toEqual([from(""), from(PARENT)]);
+  });
+
+  it("goes from unrelated to a range, and back over the commit", async () => {
+    answer = () => ({ kind: "unrelated" });
+    const pane = await mountOn(B);
+    pane.show({ hash: B, picks: run(0, 1) });
+    await tick(REST);
+    await flush();
+    const unrelated = `${UNRELATED(2)} | ${ONE(B)}`;
+    expect(painted()).toBe(unrelated);
+    watch();
+    answer = (ids) => rangeOf(ids);
+    refresh();
+    await tick(1000);
+    expect(frames).toEqual([unrelated, MANY([A, B])]);
+    answer = () => ({ kind: "unrelated" });
+    refresh();
+    await tick(1000);
+    expect(painted()).toBe(unrelated);
+    expect(announced()).toBe(UNRELATED(2));
+  });
+
+  it("keeps the old answer when the read fails", async () => {
+    await mountOnRange(0, 1);
+    answer = () => Promise.reject(new Error("no"));
+    refresh();
+    await tick(1000);
+    expect(reads().range).toBe(1);
+    expect(frames).toEqual([MANY([A, B])]);
+  });
+
+  it("never lands on newer picks that wait for theirs", async () => {
+    const pane = await mountOnRange(0, 1);
+    const late = deferred<CommitRange>();
+    answer = (ids) => (ids.length === 2 ? late.promise : rangeOf(ids));
+    refresh();
+    await tick(50);
+    pane.show({ hash: C, picks: run(0, 2) });
+    await act(async () => late.resolve(rangeOf([A, B], { from: PARENT })));
+    await tick(REST);
+    await flush();
+    expect(frames).toEqual([
+      MANY([A, B]),
+      `held | ${MANY([A, B])}`,
+      MANY([A, B, C]),
+    ]);
+  });
+});
+
 describe("picks with no single diff", () => {
   it("shows gaps at once, over the commit picked last", async () => {
     const pane = await mountOn(B);
@@ -854,6 +933,63 @@ describe("the commit view under a range", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
     },
   );
+
+  const AWAY: [string, Shown][] = [
+    ["a range", { hash: B, picks: run(0, 1) }],
+    ["another tab", { hash: A, active: false }],
+    ["another commit", { hash: B }],
+  ];
+  it.each(
+    AWAY.flatMap(([place, away]) =>
+      ["Revert changes in commit", "Cherry-pick commit"].flatMap((name) =>
+        [1, 2].map((parents) => ({ place, away, name, parents })),
+      ),
+    ),
+  )(
+    "drops $name after a stay in $place that ends before its $parents parent(s) are read",
+    async ({ away, name, parents: count }) => {
+      const parents = deferred<CommitParent[]>();
+      vi.mocked(gitCommitParents).mockReturnValue(parents.promise);
+      const pane = await mountOn(A);
+      fireEvent.click(screen.getByRole("button", { name: "Commit actions" }));
+      await tick(200);
+      fireEvent.click(screen.getByRole("menuitem", { name }));
+      await flush();
+      expect(gitCommitParents).toHaveBeenCalledTimes(1);
+      pane.show(away);
+      await act(() => vi.advanceTimersByTimeAsync(REST + 50));
+      pane.show({ hash: A });
+      await flush();
+      expect(painted()).toBe(ONE(A));
+      await act(async () =>
+        parents.resolve(
+          [B, C].slice(0, count).map((hash) => ({ hash, subject: "parent" })),
+        ),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(50));
+      expect(useConfirm.getState().request).toBeNull();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    },
+  );
+
+  it("asks when only a refresh drew the commit again before its parents were read", async () => {
+    const parents = deferred<CommitParent[]>();
+    vi.mocked(gitCommitParents).mockReturnValue(parents.promise);
+    const pane = await mountOn(A, { strict: true });
+    fireEvent.click(screen.getByRole("button", { name: "Commit actions" }));
+    await tick(200);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Revert changes in commit" }),
+    );
+    await flush();
+    pane.show({ hash: A, picks: { hashes: [A], anchor: A, unbroken: true } });
+    act(() => void client.invalidateQueries({ queryKey: ["repo", REPO] }));
+    await flush();
+    await act(async () => parents.resolve([{ hash: B, subject: "parent" }]));
+    await act(() => vi.advanceTimersByTimeAsync(50));
+    expect(useConfirm.getState().request).not.toBeNull();
+    act(() => useConfirm.getState().answer(false));
+  });
 
   it("offers no View commit action while it is held, or hidden under a range", async () => {
     const pane = await mountOn(A);
@@ -1544,6 +1680,26 @@ describe("what a screen reader hears", () => {
     pane.show({ hash: D, picks: run(1, 3) });
     await tick(1000);
     expect(changes).toEqual(["3 commits", "", "3 commits"]);
+    observer.disconnect();
+  });
+
+  it("says a range that changed under the same picks once, and nothing between", async () => {
+    await mountOnRange(0, 1);
+    const changes: (string | undefined)[] = [];
+    const observer = new MutationObserver(() => changes.push(announced()));
+    observer.observe(
+      host().querySelector(':scope > [role="status"]') as HTMLElement,
+      { childList: true, characterData: true, subtree: true },
+    );
+    answer = (ids) =>
+      rangeOf(ids, { from: oid("77"), notSelected: group([E]) });
+    for (let i = 0; i < 2; i++) {
+      act(() => void client.invalidateQueries({ queryKey: ["repo", REPO] }));
+      await tick(1000);
+    }
+    expect(changes).toEqual([
+      `3 commits. Also in this diff, not selected: ${E.slice(0, 7)} subject e5`,
+    ]);
     observer.disconnect();
   });
 

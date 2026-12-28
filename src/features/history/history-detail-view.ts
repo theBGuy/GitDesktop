@@ -16,9 +16,9 @@ export interface PickedCommits {
   unbroken: boolean;
   /** When the user stopped picking, on the monotonic clock; null until then. */
   restedAt: number | null;
-  /** What they come to, once it can be painted. Kept: a later re-read never takes
-   *  the view back off the screen. For fixed ids only a change to the history
-   *  itself, such as deepening a shallow clone, could change it. */
+  /** What they come to, as last read, once it could be painted: the view stays up
+   *  through a later re-read. For fixed ids only a change to the history itself,
+   *  such as deepening a shallow clone, brings another answer to take its place. */
   answer: CommitRange | null;
 }
 
@@ -165,7 +165,7 @@ function viewText(view: PaneView): string {
 
 /** What this render's reads have answered. */
 export interface PaneReads {
-  /** What the picks come to, once it can be painted. */
+  /** What the followed picks come to, never others, once it can be painted. */
   answer: CommitRange | null;
   /** The picks' read failed with nothing loaded. */
   failed: boolean;
@@ -195,8 +195,12 @@ export function settlePane(
   hash: string | null,
   reads: PaneReads,
 ): PaneStep {
+  // The read's answer is the same object from one render to the next until a new
+  // read lands, so this settles in one step.
   const picked =
-    before.picked !== null && before.picked.answer === null && reads.answer
+    before.picked !== null &&
+    reads.answer !== null &&
+    reads.answer !== before.picked.answer
       ? { ...before.picked, answer: reads.answer }
       : before.picked;
   const state = picked === before.picked ? before : { ...before, picked };
