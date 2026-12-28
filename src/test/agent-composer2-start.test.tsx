@@ -3,6 +3,8 @@ import { act, screen, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+  Access,
+  Agent,
   NewSession,
   Permission,
   Snapshot,
@@ -41,7 +43,7 @@ import {
   session,
   unable,
 } from "./fixtures/agent/composer-sessions";
-import { fake } from "./fixtures/agent/store-harness";
+import { channelOf, fake, settle } from "./fixtures/agent/store-harness";
 import { REPO } from "./fixtures/agent/summaries";
 import { unmockedCommands } from "./setup";
 
@@ -643,6 +645,29 @@ describe("changing a session", () => {
     expect(await changed(["model"])).toEqual(["a", { model: "opus" }]);
     expect(sent("configureSession")).toHaveLength(1);
     expect(screen.getByText(MARK)).toBeVisible();
+
+    await user.click(button(/^Agent and model/));
+    const input = await screen.findByRole("combobox", { name: "Agent model" });
+    expect(input).toHaveValue("opus");
+    await user.clear(input);
+    expect(sent("configureSession")).toHaveLength(1);
+    await user.keyboard("{Escape}{Escape}");
+    await act(flush);
+    expect(sent("configureSession").slice(1)).toEqual([["a", { model: "" }]]);
+    await changed([]);
+    expect(screen.queryByText(MARK)).toBeNull();
+  });
+
+  it("no model, once, when it was cleared before its box closes", async () => {
+    const { user } = await drawComposer([busy({ model: "opus" })]);
+    await user.click(button(/^Agent and model/));
+    const input = await screen.findByRole("combobox", { name: "Agent model" });
+    expect(input).toHaveValue("opus");
+    await user.clear(input);
+    expect(sent("configureSession")).toEqual([]);
+    await user.keyboard("{Escape}{Escape}");
+    await act(flush);
+    expect(sent("configureSession")).toEqual([["a", { model: "" }]]);
   });
 
   it("the effort", async () => {
@@ -751,8 +776,33 @@ describe("changing a session", () => {
       ]);
     });
 
+    it("stands beside the kind of research and the agent's button at once", async () => {
+      await drawComposer([research]);
+      await waits("researchStyle", "mcpServers");
+      expect(marked()).toEqual([
+        button(/^Kind of research/),
+        button(/^Agent and model/),
+      ]);
+      await waits("mcpServers");
+      expect(marked()).toEqual([button(/^Agent and model/)]);
+      await waits();
+      expect(marks()).toEqual([]);
+    });
+
     it("stands beside no permission of a session that only reads", async () => {
       await drawComposer([{ ...research, nextTurn: ["permission"] }]);
+      expect(marks()).toEqual([]);
+    });
+
+    it("stays with its session while another one is shown", async () => {
+      await drawComposer([busy(), session("b")]);
+      await waits("permission");
+      expect(marked()).toEqual([button(/^Permission/)]);
+      await show(session("b"));
+      expect(marks()).toEqual([]);
+      await show(busy());
+      expect(marked()).toEqual([button(/^Permission/)]);
+      await waits();
       expect(marks()).toEqual([]);
     });
 
@@ -770,6 +820,131 @@ describe("changing a session", () => {
       const next = { ...running("t2"), permission: "askAll" as const };
       await happens("a", { kind: "turnStarted", turn: next });
       expect(marked()).toEqual([button(/^Permission/)]);
+    });
+
+    /** The controls in their order on the page: the fields each one's mark speaks for, the
+     *  levels it is there at, and the field that hides its mark while it waits itself. */
+    const CONTROLS: {
+      name: string;
+      fields: string[];
+      levels: Access[];
+      hiddenBy?: string;
+    }[] = [
+      {
+        name: "What the agent may do",
+        fields: ["access"],
+        levels: ["research", "plan", "edit"],
+      },
+      {
+        name: "Kind of research",
+        fields: ["researchStyle"],
+        levels: ["research"],
+      },
+      {
+        name: "Agent and model",
+        fields: ["model", "effort", "mcpServers"],
+        levels: ["research", "plan", "edit"],
+        hiddenBy: "agent",
+      },
+      { name: "Permission", fields: ["permission"], levels: ["edit"] },
+    ];
+    const FIELDS = [
+      "agent",
+      "model",
+      "effort",
+      "permission",
+      "researchStyle",
+      "access",
+      "mcpServers",
+    ];
+    const SUBSETS = FIELDS.reduce<string[][]>(
+      (all, field) => [...all, ...all.map((one) => [...one, field])],
+      [[]],
+    );
+    const due = (level: Access, waiting: string[]) =>
+      CONTROLS.filter(
+        ({ fields, levels, hiddenBy }) =>
+          levels.includes(level) &&
+          fields.some((one) => waiting.includes(one)) &&
+          !waiting.some((one) => one === hiddenBy),
+      ).map(({ name }) => name);
+    /** `marked`, by name. It asks for no roles: a walk reads it hundreds of times. */
+    const markedNames = () =>
+      marks().map((mark) => {
+        const label = [...document.querySelectorAll("button")]
+          .findLast(
+            (one) =>
+              one.compareDocumentPosition(mark) &
+              Node.DOCUMENT_POSITION_FOLLOWING,
+          )
+          ?.getAttribute("aria-label");
+        return CONTROLS.find(({ name }) => label?.startsWith(name))?.name;
+      });
+    /** `waits` without its pause for popups and queries, which no list needs. */
+    const nowWaits = (nextTurn: string[]) =>
+      act(async () => {
+        channelOf("a").emit({ kind: "nextTurnChanged", nextTurn });
+        await settle();
+      });
+    const toLevel = (access: Access) =>
+      happens("a", { kind: "sessionPatched", patch: { access } });
+
+    it.each(["research", "plan", "edit"] as const)(
+      "stands where it should for every list there can be, at %s",
+      async (level) => {
+        await drawComposer([busy({ access: level })]);
+        for (const { name, levels } of CONTROLS)
+          expect(noButton(new RegExp(`^${name}`)), name).toBe(
+            !levels.includes(level),
+          );
+        for (const waiting of [...SUBSETS, ...SUBSETS.toReversed()]) {
+          await nowWaits(waiting);
+          expect(markedNames(), `${level}: [${waiting.join(", ")}]`).toEqual(
+            due(level, waiting),
+          );
+        }
+      },
+      // 256 lists take over a second here, and a busy runner is several times slower.
+      30_000,
+    );
+
+    it("follows the level, there and back, without a new list", async () => {
+      await drawComposer([busy()]);
+      const waiting = ["permission", "researchStyle"];
+      await waits(...waiting);
+      const walk: [Access, string[]][] = [
+        ["edit", ["Permission"]],
+        ["plan", []],
+        ["research", ["Kind of research"]],
+        ["plan", []],
+        ["edit", ["Permission"]],
+      ];
+      for (const [level, names] of walk) {
+        await toLevel(level);
+        expect(markedNames(), `${level}: [${waiting.join(", ")}]`).toEqual(
+          names,
+        );
+      }
+    });
+
+    it("is back once the agent is, while its model still waits", async () => {
+      const toAgent = (agent: Agent) =>
+        happens("a", { kind: "sessionPatched", patch: { agent } });
+      const taken = /Codex takes over when Claude has finished/;
+      await drawComposer([busy()]);
+      await waits("model");
+      expect(marked()).toEqual([button(/^Agent and model/)]);
+      // The record is a moment ahead of the list, each way.
+      await toAgent("codex");
+      expect(marks()).toEqual([]);
+      await waits("agent", "model");
+      expect(marks()).toEqual([]);
+      expect(notice()).toMatch(taken);
+      await toAgent("claude");
+      expect(marks()).toEqual([]);
+      await waits("model");
+      expect(marked()).toEqual([button(/^Agent and model/)]);
+      expect(notice()).not.toMatch(taken);
     });
   });
 

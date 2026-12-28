@@ -291,6 +291,35 @@ describe("the note under the box", () => {
     expect(note()).toBeNull();
   });
 
+  it("leaves the permission its own mark, also when the old agent is picked again", async () => {
+    const { user } = await drawComposer([
+      session("a", { phase: "running", turns: [running("t1")] }),
+    ]);
+    // Throws when there is more than one.
+    const markStands = () => {
+      const mark = screen.getByText("from the next turn");
+      const place = button(/^Permission/).compareDocumentPosition(mark);
+      expect(place & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    };
+    await pickAgent(user, "Codex");
+    await happens("a", { kind: "sessionPatched", patch: { agent: "codex" } });
+    const nextTurn = ["agent", "model", "effort", "permission"];
+    await happens("a", { kind: "nextTurnChanged", nextTurn });
+    expect(note()).toMatch(/^Codex takes over when Claude has finished/);
+    markStands();
+    await answer("configureSession", { now: [], nextTurn });
+    await user.keyboard("{Escape}");
+    await act(flush);
+    await pickAgent(user, "Claude");
+    await happens(
+      "a",
+      { kind: "sessionPatched", patch: { agent: "claude" } },
+      { kind: "nextTurnChanged", nextTurn: ["permission"] },
+    );
+    expect(note()).toBeNull();
+    markStands();
+  });
+
   it("reads out one sentence at a time", async () => {
     await drawComposer([busy()]);
     const line = screen.getByText(/takes over when/).closest("[role=status]");

@@ -607,6 +607,8 @@ impl<H: Host> Actor<H> {
         let id = turn.id.clone();
         let asked = turn.asked && turn.end.is_none() && !turn.stopping;
         turn.heard &= !asked;
+        // The driver gives the new conversation the instructions it holds, which are this turn's.
+        self.handed = self.turn_record(&id).map(mode_of);
         self.note(&id, "fresh", reason)?;
         // The driver holds the prompt until it gets the conversation with it.
         if asked {

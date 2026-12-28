@@ -4398,6 +4398,10 @@ fn fake_cli() {
                     std::process::exit(3)
                 }
                 "wait" => open = Some(uuid),
+                "blocked" => say(result(
+                    json!({ "num_turns": 0, "terminal_reason": null, "result": "Blocked by a hook",
+                    "user_message_uuids": [uuid] }),
+                )),
                 "background" => {
                     let output = std::env::var(OUTPUT).unwrap();
                     say(assistant("m", bash("t", "x")));
@@ -5774,8 +5778,8 @@ async fn going_back_continues_on_a_copy() {
     assert_eq!(texts(&given), ["Hello"]);
 }
 
-/// The engine compares nothing: it hands over what a changed session needs, and the driver
-/// must not take it for something Claude still knows.
+/// After going back, the driver sends what the next turn brings, also when it is the text it
+/// gave last.
 #[tokio::test]
 async fn going_back_forgets_which_instructions_were_given() {
     let mut fake = Fake::open("cli", Permission::AskAll, None).await;
@@ -5810,7 +5814,7 @@ async fn a_cancelled_message_takes_its_instructions_back() {
         fake.answered().await;
     }
 
-    // What never fitted the command line comes back with what the next turn brings.
+    // What never fitted the command line gives way to what the next turn brings.
     let request = OpenRequest {
         instructions: long.clone(),
         ..fake_request("cli", &settings, None)
@@ -5821,7 +5825,58 @@ async fn a_cancelled_message_takes_its_instructions_back() {
     fake.answered().await;
     fake.turn("Hello", Some("Be brief.")).await.unwrap();
     let given = fake.answered().await.0;
-    assert_eq!(texts(&given), [long.as_str(), "Be brief.", "Hello"]);
+    assert_eq!(texts(&given), ["Be brief.", "Hello"]);
+}
+
+impl Fake {
+    /// Sends one that a hook of the user's own blocks, so Claude never reads it.
+    async fn blocked(&mut self, instructions: Option<&str>) {
+        self.turn("blocked", instructions).await.unwrap();
+        let (_, events) = self.answered().await;
+        let Some(DriverEvent::TurnDone { outcome, error, .. }) = events.last() else {
+            panic!("{events:?}")
+        };
+        let ended = (*outcome, error.as_deref());
+        assert_eq!(ended, (Outcome::Failed, Some("Blocked by a hook")));
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_message_takes_its_instructions_back() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    fake.ask("Hello").await;
+    fake.blocked(Some("Be brief.")).await;
+    for given in [&["Be brief.", "Again"][..], &["Again"]] {
+        fake.turn("Again", Some("Be brief.")).await.unwrap();
+        assert_eq!(texts(&fake.answered().await.0), given);
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_message_takes_a_long_opening_back() {
+    let long = "x".repeat(16_001);
+    let request = OpenRequest {
+        instructions: long.clone(),
+        ..fake_request("cli", &fake_settings(Permission::AskAll), None)
+    };
+    let mut fake = Fake::from(request).await;
+    fake.blocked(None).await;
+    for given in [&[long.as_str(), "Again"][..], &["Again"]] {
+        assert_eq!(texts(&fake.ask("Again").await), given);
+    }
+}
+
+#[tokio::test]
+async fn the_last_instructions_given_replace_those_of_cancelled_messages() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    fake.ask("Hello").await;
+    for given in ["Be brief.", "Be exact."] {
+        fake.turn("queued", Some(given)).await.unwrap();
+        fake.claude.interrupt().await.unwrap();
+        fake.answered().await;
+    }
+    fake.turn("Again", Some("Be brief.")).await.unwrap();
+    assert_eq!(texts(&fake.answered().await.0), ["Be brief.", "Again"]);
 }
 
 /// Too large for a block, so Claude is told its path and reads it itself.

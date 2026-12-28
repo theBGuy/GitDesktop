@@ -530,41 +530,39 @@ async fn a_turn_that_edits_freely_keeps_the_guarded_places() {
         server.asked("thread/start")[0]["config"]["permissions"],
         profile
     );
-    let mut turns = 0;
-    let mut turn = async |settings: &TurnSettings| {
-        turns += 1;
+    let turn = async |codex: &mut Codex, server: &mut Server, settings: &TurnSettings| {
         codex.start_turn(prompt(settings.clone())).await.unwrap();
         server.until("nativeTurn").await;
-        let started = server.asked("turn/start").pop().unwrap();
-        server.say(
-            "turn/completed",
-            ended(&format!("turn-{turns}"), "completed"),
-        );
+        let mut asked = server.asked("turn/start");
+        let id = format!("turn-{}", asked.len());
+        server.say("turn/completed", ended(&id, "completed"));
         server.until("turnDone").await;
+        let started = asked.pop().unwrap();
         (
             started["permissions"].clone(),
             started["sandboxPolicy"]["type"].clone(),
         )
     };
     let kept = (json!("gitdesktop"), Value::Null);
-    assert_eq!(turn(&freely).await, kept);
+    let workspace = (Value::Null, json!("workspaceWrite"));
+    for _ in 0..2 {
+        assert_eq!(turn(&mut codex, &mut server, &freely).await, kept);
+    }
     let ask = with(Access::Edit, Permission::AskAll);
-    let full = with(Access::Edit, Permission::Full);
-    assert_eq!(turn(&ask).await, (Value::Null, json!("workspaceWrite")));
-    assert_eq!(turn(&full).await, (Value::Null, json!("dangerFullAccess")));
-    assert_eq!(turn(&freely).await, kept);
+    let (mut asking, mut other) = open(ask.clone(), |_| None).await;
+    assert_eq!(turn(&mut asking, &mut other, &ask).await, workspace);
     std::fs::remove_dir(folder.path().join(".husky")).unwrap();
     // Gone since the look: named, it would come back as a folder.
-    assert_eq!(turn(&freely).await, (Value::Null, json!("workspaceWrite")));
+    assert_eq!(turn(&mut codex, &mut server, &freely).await, workspace);
     // The next turn's own look finds that out, and the others stay kept on a new connection.
     let mut fewer = with(Access::Edit, Permission::EditFreely);
     fewer.kept = guarded_and_there(folder.path()).await;
     assert_eq!(codex.configure(&fewer).await.unwrap(), Applied::Reopen);
     // It only matters to a turn that has the profile. A look that failed says nothing, but the
     // place is gone all the same.
-    let mut asks = fewer.clone();
-    asks.permission = Permission::AskAll;
-    assert_eq!(codex.configure(&asks).await.unwrap(), Applied::NextTurn);
+    let mut looser = fewer.clone();
+    looser.permission = Permission::Full;
+    assert_eq!(codex.configure(&looser).await.unwrap(), Applied::NextTurn);
     let mut unsure = fewer.clone();
     unsure.kept = Kept {
         names: Vec::new(),
@@ -580,6 +578,10 @@ async fn a_turn_that_edits_freely_keeps_the_guarded_places() {
     same.kept = guarded_and_there(folder.path()).await;
     assert_ne!(same.kept, freely.kept);
     assert_eq!(codex.configure(&same).await.unwrap(), Applied::NextTurn);
+    // The thread still names the profile, and this turn has none.
+    let full = with(Access::Edit, Permission::Full);
+    let open_to_all = (Value::Null, json!("dangerFullAccess"));
+    assert_eq!(turn(&mut codex, &mut server, &full).await, open_to_all);
 
     let plan = with(Access::Plan, Permission::EditFreely);
     let (_codex, server) = open(plan, |_| None).await;
@@ -1825,24 +1827,28 @@ async fn when_a_change_of_settings_applies() {
     }
 }
 
-/// Codex leaves a subagent the policy it was started with, also when it gets work again after it
-/// was done. Only the connection's end takes that away.
+/// Codex leaves a subagent, and a turn that it began by itself, the policy they started with. Only
+/// the connection's end takes that away, so a stricter one never follows on the same connection.
 #[tokio::test]
-async fn a_stricter_level_waits_for_no_subagent() {
+async fn a_stricter_level_gets_a_connection_of_its_own() {
     let (full, asks) = (Permission::Full, Permission::AskAll);
+    let freely = Permission::EditFreely;
     let (next, reopen) = (Applied::NextTurn, Applied::Reopen);
     let (none, runs, done) = (None, Some(true), Some(false));
-    // The subagent, if there is one, and what the change answers in the turn, and once it is
-    // over. Within the turn one can still start, so the stricter level is asked for again.
-    for (from, to, subagent, during, after) in [
-        (full, asks, runs, reopen, reopen),
-        (full, Permission::EditFreely, runs, reopen, reopen),
-        (Permission::EditFreely, asks, runs, reopen, reopen),
-        (full, asks, done, reopen, reopen),
-        (full, asks, none, reopen, next),
-        (asks, full, runs, next, next),
-        (asks, full, done, next, next),
-        (asks, asks, runs, next, next),
+    // The subagent, if there is one, and what the change answers, in the turn as well as once it
+    // is over.
+    for (from, to, subagent, applied) in [
+        (full, asks, runs, reopen),
+        (full, freely, runs, reopen),
+        (freely, asks, runs, reopen),
+        (full, asks, done, reopen),
+        (full, asks, none, reopen),
+        (full, freely, none, reopen),
+        (freely, asks, none, reopen),
+        (asks, full, runs, next),
+        (asks, full, done, next),
+        (asks, full, none, next),
+        (asks, asks, runs, next),
     ] {
         let case = format!("{from:?} to {to:?}, runs {subagent:?}");
         let (mut codex, mut server) = open(at(from), |_| None).await;
@@ -1858,16 +1864,76 @@ async fn a_stricter_level_waits_for_no_subagent() {
         }
         server.so_far().await;
         let answer = codex.configure(&at(to)).await.unwrap();
-        assert_eq!(answer, during, "{case}");
+        assert_eq!(answer, applied, "{case}");
         server.say("turn/completed", ended("turn-1", "completed"));
         server.so_far().await;
         let answer = codex.configure(&at(to)).await.unwrap();
-        assert_eq!(answer, after, "{case}");
+        assert_eq!(answer, applied, "{case}");
         let started = codex.start_turn(prompt(at(to))).await;
-        assert_eq!(started.is_err(), after == reopen, "{case}");
+        assert_eq!(started.is_err(), applied == reopen, "{case}");
         let turns = server.asked("turn/start").len();
-        assert_eq!(turns, if after == reopen { 1 } else { 2 }, "{case}");
+        assert_eq!(turns, if applied == reopen { 1 } else { 2 }, "{case}");
     }
+}
+
+/// Whatever came before it. After a refused start nobody knows whether Codex took its policy.
+#[tokio::test]
+async fn a_stricter_start_never_goes_out() {
+    let (asks, full) = (at(Permission::AskAll), at(Permission::Full));
+    for (opened_at, before) in [
+        (&full, "nothing"),
+        (&full, "a turn"),
+        (&full, "a refused start"),
+        (&full, "a turn of its own"),
+        (&asks, "a looser turn"),
+        (&asks, "a refused looser start"),
+    ] {
+        let refuses = move |message: &Value| {
+            let is_refused = message["method"] == "turn/start" && before.contains("refused");
+            is_refused.then(|| refused(message, "busy"))
+        };
+        let (mut codex, mut server) = open(opened_at.clone(), refuses).await;
+        let turn = match before {
+            "nothing" => None,
+            "a turn of its own" => {
+                let own = json!({ "threadId": "thread-1", "turn": { "id": "own-1" } });
+                server.say("turn/started", own);
+                Some("own-1")
+            }
+            _ => {
+                let started = codex.start_turn(prompt(full.clone())).await;
+                assert_eq!(started.is_err(), before.contains("refused"), "{before}");
+                started.is_ok().then_some("turn-1")
+            }
+        };
+        if let Some(turn) = turn {
+            server.say("turn/completed", ended(turn, "completed"));
+        }
+        server.so_far().await;
+        let sent = server.asked("turn/start").len();
+        let answer = codex.configure(&asks).await.unwrap();
+        assert_eq!(answer, Applied::Reopen, "{before}");
+        let started = codex.start_turn(prompt(asks.clone())).await;
+        let why = started.unwrap_err().to_string();
+        assert!(why.contains("need a new connection to Codex"), "{why}");
+        assert_eq!(server.asked("turn/start").len(), sent, "{before}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_start_goes_out_again_on_the_same_connection() {
+    let mut attempts = 0;
+    let first_fails = move |message: &Value| {
+        attempts += usize::from(message["method"] == "turn/start");
+        (message["method"] == "turn/start" && attempts == 1).then(|| refused(message, "busy"))
+    };
+    let asks = at(Permission::AskAll);
+    let (mut codex, server) = open(asks.clone(), first_fails).await;
+    assert!(codex.start_turn(prompt(asks.clone())).await.is_err());
+    let answer = codex.configure(&asks).await.unwrap();
+    assert_eq!(answer, Applied::NextTurn);
+    codex.start_turn(prompt(asks)).await.unwrap();
+    assert_eq!(server.asked("turn/start").len(), 2);
 }
 
 // ----------------------------------------------------------------- replies

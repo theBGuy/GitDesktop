@@ -85,14 +85,13 @@ pub(super) struct Others {
     /// The request the user answered with "for this session". `Actor::allowed` holds it as well,
     /// which keeps an actor that would forget it from ending.
     always: Option<String>,
-    /// A request for it came up in this turn.
-    was_shown: bool,
+    /// The requests for it that came up in this turn, by their ids. Whether each said that the
+    /// other agent can open web pages.
+    shown: HashMap<String, bool>,
     started: usize,
     /// Calls of this turn that the user said no to and that still have to come back.
     declined: usize,
     working: Vec<Working>,
-    /// What of access and permission changed since the driver got the turn, in that turn.
-    moved: (Option<Access>, Option<Permission>),
     /// Who waits for the end of the turn this session was made for.
     waiting: Vec<Answering<First>>,
 }
@@ -149,7 +148,7 @@ pub(super) enum OthersCommand {
 }
 
 impl Handle {
-    /// The turn a call that has just come belongs to.
+    /// The turn that runs as a call comes in. The call itself names none.
     pub(in crate::live) async fn turn_that_asks(&self) -> AppResult<Option<String>> {
         self.ask(|answer| Command::Others(OthersCommand::Turn { answer }))
             .await
@@ -266,17 +265,11 @@ impl Others {
         self.always = None;
     }
 
-    /// A turn begins with what the record says, or the connection, and with nothing asked. The
-    /// end of the last one can have been lost with the log.
+    /// A turn begins, and nothing was asked in it yet. The end of the last one can have been lost
+    /// with the log.
     pub(super) fn begins(&mut self) {
-        self.moved = (None, None);
-        (self.was_shown, self.started, self.declined) = (false, 0, 0);
-    }
-
-    /// The running turn has this change since now.
-    pub(super) fn moved_by(&mut self, change: &SessionPatch) {
-        self.moved.0 = change.access.or(self.moved.0);
-        self.moved.1 = change.permission.or(self.moved.1);
+        self.shown.clear();
+        (self.started, self.declined) = (0, 0);
     }
 
     /// Whether a rule of ours answers this request without the user; `None` = it isn't about us.
@@ -365,20 +358,23 @@ impl<H: Host> Actor<H> {
 
     // ------------------------------------------------------------- the user's yes
 
-    /// The level the turn asks others at: the one it runs at now. Nobody asked for a turn that
-    /// the CLI began, so there a stricter one that waits counts at once.
-    fn level(&self, turn_id: &str) -> Option<(Access, Permission)> {
-        let turn = self.turn_record(turn_id)?;
-        let (access, permission) = self.others.moved;
-        let runs = (
-            access.unwrap_or(turn.access),
-            permission.unwrap_or(turn.permission),
-        );
+    /// The level the turn asks others at: the one it runs at now, as far as that is sure, and
+    /// whether it is; `None` = it isn't the one that runs. Until the start of our message is
+    /// answered, the CLI may have begun the one that asks, so nothing is sure. Nobody asked for
+    /// a turn that the CLI began, so there a stricter level that waits counts at once.
+    fn level(&self, turn_id: &str) -> Option<((Access, Permission), bool)> {
+        let turn = self.turn.as_ref().filter(|turn| turn.id == turn_id)?;
+        if !turn.sent {
+            return Some(((Access::Plan, Permission::AskAll), false));
+        }
+        let told = self.call.as_ref().and_then(|call| call.tells);
+        let (runs, is_sure) = turn.has.sure_level(told);
         let record = &self.session.record;
-        Some(match turn.trigger {
+        let level = match self.turn_record(turn_id)?.trigger {
             Trigger::Agent => allowed_by_both(runs, (record.access, record.permission)),
             _ => runs,
-        })
+        };
+        Some((level, is_sure))
     }
 
     /// Says on a request for another agent what the user allows with it.
@@ -386,10 +382,13 @@ impl<H: Host> Actor<H> {
         if !self.others.is_ours || !is_call(request, ASK) {
             return;
         }
-        self.others.was_shown |= self.is_current(turn_id);
         let asked = Asking::of_card(request);
         let agent = asked.as_ref().map(|asking| asking.agent);
         let web = self.has_web(turn_id);
+        if self.is_current(turn_id) {
+            let id = request.id().unwrap_or_default();
+            self.others.shown.insert(id.to_string(), web);
+        }
         if let Request::Approval(card) = request {
             card.title = asks_text::title(self.agent, agent);
             card.why = asks_text::why(agent, web);
@@ -427,7 +426,7 @@ impl<H: Host> Actor<H> {
 
     fn has_web(&self, turn_id: &str) -> bool {
         let level = self.level(turn_id);
-        level.is_some_and(|(access, _)| access == Access::Research)
+        level.is_some_and(|((access, _), _)| access == Access::Research)
     }
 
     /// Keeps a yes to such a request. One for a turn that is over is for nothing.
@@ -453,7 +452,8 @@ impl<H: Host> Actor<H> {
             }
             _ => return,
         }
-        let web = turn_of(request).is_some_and(|turn_id| self.has_web(turn_id));
+        // What the user read, and not what the turn has by now.
+        let web = self.others.shown.get(id) == Some(&true);
         if let Some(asking) = Asking::of_card(request) {
             self.others
                 .yeses
@@ -475,7 +475,7 @@ impl<H: Host> Actor<H> {
     ) -> AppResult<Result<Start, String>> {
         let refused = |why: &str| Ok(Err(why.to_string()));
         let runs = self.turn_that_asks() == Some(turn_id.clone());
-        let Some((access, permission)) = self.level(&turn_id).filter(|_| runs) else {
+        let Some(((access, permission), is_known)) = self.level(&turn_id).filter(|_| runs) else {
             return refused(asks_text::NO_TURN);
         };
         if !self.others.is_ours {
@@ -490,14 +490,15 @@ impl<H: Host> Actor<H> {
         // A stricter level the user picked may be in force although nobody confirmed it, and the
         // turn still says the one before.
         let unconfirmed = Hold::Unsure { permission: true };
-        let is_sure = self.applied.as_ref().is_none_or(|a| a.hold != unconfirmed);
+        let is_confirmed = self.applied.as_ref().is_none_or(|a| a.hold != unconfirmed);
+        let is_sure = is_known && is_confirmed;
         let decides_itself = is_sure
             && access == Access::Edit
             && matches!(permission, Permission::Auto | Permission::Full);
         // Used up also where none is needed, or it would be left for a second one later.
         let yes = self.others.take_yes(&asking);
         if yes.is_none() && !decides_itself && !self.others.is_allowed_always() {
-            return match self.others.was_shown || !is_sure {
+            return match !self.others.shown.is_empty() || !is_sure {
                 true => refused(asks_text::NOT_ALLOWED),
                 false => refused(&asks_text::never_asked(self.agent)),
             };
@@ -542,7 +543,8 @@ impl<H: Host> Actor<H> {
     /// The turn is over: whoever it asked stops, and what the user allowed in it counts no more.
     pub(super) fn end_others(&mut self) -> AppResult<()> {
         self.others.yeses.clear();
-        (self.others.was_shown, self.others.started) = (false, 0);
+        self.others.shown.clear();
+        self.others.started = 0;
         self.stop_others()
     }
 

@@ -91,6 +91,12 @@ impl Rig {
     async fn last_level(&self) -> Permission {
         self.look().await.turns.last().unwrap().permission
     }
+
+    /// How many connections were opened.
+    fn opens(&self) -> usize {
+        let names = self.script.names();
+        names.iter().filter(|name| **name == "open").count()
+    }
 }
 
 fn names(live: ConfigureResult) -> (Vec<String>, Vec<String>) {
@@ -99,7 +105,8 @@ fn names(live: ConfigureResult) -> (Vec<String>, Vec<String>) {
 
 #[derive(Debug, Clone, Copy)]
 enum Step {
-    /// The user picks a level, and the driver says this of it.
+    /// The user picks a level, and the driver says this of it. `REOPEN` it says again when the
+    /// next message starts, unless another `Pick` came by then.
     Pick(Applied, &'static str),
     /// The driver gives no answer.
     Fails(&'static str),
@@ -127,6 +134,7 @@ async fn after(case: &str, steps: &[Step]) {
     rig.started("one").await;
     rig.heard().await;
     rig.marks(NONE).await;
+    let mut reopens = false;
     for (at, step) in steps.iter().enumerate() {
         let case = format!("{case}, step {at}: {step:?}");
         match *step {
@@ -136,7 +144,10 @@ async fn after(case: &str, steps: &[Step]) {
                 if applied != NOW {
                     assert!(told.now.is_empty(), "{case}");
                 }
-                rig.script.set_applied(NEXT);
+                reopens = applied == REOPEN;
+                if !reopens {
+                    rig.script.set_applied(NEXT);
+                }
             }
             Fails(level) => {
                 rig.script.fail("configure", "no answer");
@@ -146,7 +157,10 @@ async fn after(case: &str, steps: &[Step]) {
             }
             Send | SendUnheard => {
                 rig.page.phase(Phase::Idle).await;
+                let opens = rig.opens() + usize::from(std::mem::take(&mut reopens));
                 rig.started("on").await;
+                assert_eq!(rig.opens(), opens, "{case}: connections");
+                rig.script.set_applied(NEXT);
                 if matches!(step, Send) {
                     rig.heard().await;
                 }
@@ -950,6 +964,21 @@ async fn another_agent_waits_with_its_model_and_effort() {
     assert_eq!(rig.found_marks().await, NONE);
 }
 
+/// The change to the other model may have arrived all the same.
+#[tokio::test]
+async fn a_model_that_nobody_confirmed_stays_marked_on_the_way_back_from_another_agent() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("one").await;
+    rig.script.set_applied(PART);
+    rig.configure(json!({ "model": "m2" })).await.unwrap();
+    rig.marks(&["model"]).await;
+    rig.configure(json!({ "agent": "codex" })).await.unwrap();
+    rig.marks(&["agent", "model", "effort"]).await;
+    let back = json!({ "agent": "claude", "model": "m", "effort": "high" });
+    rig.configure(back).await.unwrap();
+    rig.marks(&["model"]).await;
+}
+
 /// The one that is on its way was overtaken by a pick for another agent.
 #[tokio::test]
 async fn a_late_answer_is_about_what_was_told_and_not_about_the_record() {
@@ -1079,6 +1108,18 @@ async fn a_connection_that_closes_ends_every_change_on_its_way() {
     rig.script.set_applied(NEXT);
     rig.configure(to("full")).await.unwrap();
     rig.marks(LEVEL).await;
+
+    // Whichever of the two were, it would hide the mark of its own level.
+    stopped.script.hold("configure");
+    stopped.script.set_applied(NEXT);
+    for (ended, level) in [(2, "full"), (3, "askAll")] {
+        stopped.started("on").await;
+        stopped.marks(NONE).await;
+        stopped.script.release("configure");
+        stopped.configure(to(level)).await.unwrap();
+        stopped.marks(LEVEL).await;
+        stopped.finish(ended).await;
+    }
 }
 
 /// The disk refuses what the driver said before its answer, so that is never looked at.
@@ -1113,6 +1154,59 @@ async fn a_change_whose_answer_got_lost_hides_no_mark_later() {
     rig.script.release("configure");
     rig.configure(to("full")).await.unwrap();
     rig.marks(LEVEL).await;
+}
+
+/// Keeps the log from being written once a turn has ended.
+#[cfg(windows)]
+struct LocksLog(Arc<std::fs::File>);
+
+#[cfg(windows)]
+impl Page for LocksLog {
+    fn send(&self, json: String) -> bool {
+        let event: Value = serde_json::from_str(&json).unwrap();
+        if event["kind"] == "turnEnded" {
+            self.0.lock().unwrap();
+        }
+        true
+    }
+}
+
+/// The end of a stopped turn is written, the start of the next one isn't. Nothing comes
+/// after that, since there is no connection that would have to close.
+#[cfg(windows)]
+#[tokio::test]
+async fn no_mark_is_left_when_the_next_turn_cant_be_written() {
+    let rig = Rig::new(PLAN).await;
+    let file = std::fs::File::open(rig.root.path().join("s1").join("log.jsonl")).unwrap();
+    let file = Arc::new(file);
+    let locks = Box::new(LocksLog(Arc::clone(&file)));
+    rig.handle.open(7, locks).await.unwrap();
+    rig.script.hold("open");
+    rig.send_and_forget("one");
+    rig.script.called("open", 1).await;
+    rig.configure(json!({ "mcpServers": ["linear"] }))
+        .await
+        .unwrap();
+    rig.told_last(&["mcpServers"]).await;
+    // Neither waits, so the message is there before the opening ends.
+    let next = rig.handle.send(plain_prompt("two"), Delivery::Auto, None);
+    let (stopped, next) = tokio::join!(rig.handle.stop(), next);
+    stopped.unwrap();
+    assert_eq!(next.unwrap(), Sent::Queued);
+    let failed = |event: &SessionEvent| match event {
+        SessionEvent::PhaseChanged { detail, .. } => {
+            (detail.as_deref() == Some("logFailed")).then_some(())
+        }
+        _ => None,
+    };
+    rig.page.see("the reason", 1, failed).await;
+    let told = rig.page.told_marks();
+    file.unlock().unwrap();
+    assert_eq!(told, [vec!["mcpServers".to_string()], vec![]]);
+    let logged = rig.logged();
+    assert_eq!(logged.turns.len(), 1, "the next one never began");
+    assert_eq!(logged.turns[0].outcome, Some(Outcome::Stopped));
+    assert_eq!(logged.queue.len(), 1);
 }
 
 /// Between two turns a mark is about one that the CLI begins by itself.
@@ -1277,7 +1371,38 @@ async fn the_tool_servers_wait_for_a_turn_that_was_prepared_with_them() {
     assert!(rig.page.told_marks().is_empty());
 }
 
-/// What a turn that was taken back asked for is in force between two turns.
+/// The preparation begins with a copy of the record, once the last turn's work is saved.
+#[tokio::test]
+async fn a_tool_ticked_while_a_message_is_prepared_is_marked_at_once() {
+    let servers = |ids: &[&str]| json!({ "mcpServers": ids });
+    let rig = Rig::new(EDIT).await;
+    let refused = none(NoCheckpoint::Refused, Some("no"));
+    rig.host
+        .world(|world| world.checkpoints.push_back(refused.into()));
+    rig.started("one").await;
+    rig.finish(1).await;
+    let saving = rig.gate_checkpoints();
+    let preparing = rig.prepared_slowly().await;
+    rig.send_and_forget("two");
+    rig.checkpoints_begun(2).await;
+    rig.configure(servers(&["a"])).await.unwrap();
+    rig.marks(NONE).await;
+    saving.add_permits(9);
+    rig.page.checkpointed(2).await;
+    rig.marks(NONE).await;
+    rig.configure(servers(&["a", "b"])).await.unwrap();
+    rig.marks(&["mcpServers"]).await;
+    preparing.add_permits(9);
+    rig.asked(2).await;
+    rig.marks(&["mcpServers"]).await;
+    rig.heard().await;
+    rig.finish(2).await;
+    rig.marks(&["mcpServers"]).await;
+    rig.started("three").await;
+    rig.marks(NONE).await;
+}
+
+/// A start that failed has told the connection its servers all the same.
 #[tokio::test]
 async fn the_connection_has_the_servers_it_was_told_of() {
     let rig = Rig::new(EDIT).await;
@@ -1330,6 +1455,312 @@ async fn a_research_style_reaches_the_agent_after_a_turn_of_its_own() {
     };
     let expected = "From now on: Research instructions";
     assert_eq!(instructions.as_deref(), Some(expected));
+    let brainstorm = (Access::Research, Some(ResearchStyle::Brainstorm));
+    assert_eq!(rig.host.world(|world| world.switched_to), Some(brainstorm));
+}
+
+/// What the agent is told of its instructions with a message, when each of `picks` was made after
+/// a first turn at Plan.
+async fn instructed_after(picks: &[Value]) -> Option<String> {
+    let rig = Rig::new(PLAN).await;
+    rig.started("one").await;
+    let (id, replaces) = ("c1".to_string(), false);
+    rig.emit(DriverEvent::NativeId { id, replaces }).await;
+    rig.heard().await;
+    rig.finish(1).await;
+    for pick in picks {
+        rig.configure(pick.clone()).await.unwrap();
+    }
+    rig.started("two").await;
+    match rig.script.called("startTurn", 2).await {
+        Call::StartTurn { instructions, .. } => instructions,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_look_at_research_and_back_tells_the_agent_nothing() {
+    let picks = [json!({ "access": "research" }), json!({ "access": "plan" })];
+    assert_eq!(instructed_after(&picks).await, None);
+}
+
+#[tokio::test]
+async fn a_style_picked_on_a_look_at_research_tells_the_agent_nothing() {
+    let picks = [
+        json!({ "access": "research" }),
+        json!({ "researchStyle": "deep" }),
+        json!({ "access": "plan" }),
+    ];
+    assert_eq!(instructed_after(&picks).await, None);
+}
+
+#[tokio::test]
+async fn research_after_a_plan_brings_its_instructions() {
+    let told = instructed_after(&[json!({ "access": "research" })]).await;
+    let expected = "From now on: Research instructions";
+    assert_eq!(told.as_deref(), Some(expected));
+}
+
+/// What becomes of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Message {
+    Read,
+    /// The user stops it before the agent says anything.
+    Unread,
+    /// Its start fails.
+    Refused,
+}
+use Message::*;
+
+/// What happens between two messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Between {
+    Nothing,
+    /// The connection is closed.
+    Closed,
+    /// GitDesktop is closed and started again.
+    Restarted,
+}
+use Between::*;
+
+impl Rig {
+    async fn close(&self) {
+        self.host.fire(Timer::IdleClose).await;
+        self.let_go().await;
+    }
+
+    /// Whether a message sent after `pick` brings instructions. Those it was prepared with are the
+    /// pick's own either way.
+    /// Another level takes a new connection, as with every driver of today.
+    async fn is_instructed(&self, pick: &Value, becomes: Message) -> bool {
+        let is_level = json!(self.logged().record.access) != pick["access"];
+        self.script.set_applied(match is_level {
+            true => Applied::Reopen,
+            false => Applied::Now,
+        });
+        self.configure(pick.clone()).await.unwrap();
+        let count = |name| self.script.names().iter().filter(|n| **n == name).count() + 1;
+        let (starts, stops) = (count("startTurn"), count("interrupt"));
+        let ends = self.page.count("turnEnded") + 1;
+        if becomes == Refused {
+            self.script.fail("startTurn", "no");
+            self.send_and_forget("message");
+        } else {
+            self.started("message").await;
+        }
+        let call = self.script.called("startTurn", starts).await;
+        let Call::StartTurn { instructions, .. } = call else {
+            unreachable!()
+        };
+        if becomes != Refused {
+            let (id, replaces) = ("c1".to_string(), false);
+            self.emit(DriverEvent::NativeId { id, replaces }).await;
+        }
+        let expected = match becomes {
+            Read => {
+                let native_id = new_id();
+                self.emit(DriverEvent::NativeTurn { native_id }).await;
+                self.emit(turn_done(Outcome::Done)).await;
+                Outcome::Done
+            }
+            Unread => {
+                self.handle.stop().await.unwrap();
+                self.script.called("interrupt", stops).await;
+                self.emit(turn_done(Outcome::Stopped)).await;
+                Outcome::Stopped
+            }
+            Refused => Outcome::Failed,
+        };
+        assert_eq!(self.page.ended(ends).await.0, expected);
+        self.page.phase(Phase::Idle).await;
+        self.script.mend("startTurn");
+        let is_the_pick = |asked: Option<(Access, Option<ResearchStyle>)>, what: &str| {
+            let (access, style) = asked.unwrap();
+            assert_eq!(json!(access), pick["access"], "{what}");
+            // A session that plans keeps the style it had.
+            if access == Access::Research {
+                assert_eq!(json!(style), pick["researchStyle"], "{what}");
+            }
+        };
+        let prepared = self.host.world(|world| world.instructed_for.take());
+        is_the_pick(prepared, "prepared for");
+        if instructions.is_some() {
+            let switched = self.host.world(|world| world.switched_to.take());
+            is_the_pick(switched, "switched to");
+        }
+        instructions.is_some()
+    }
+}
+
+/// Whether each of `turns`, sent after its pick, brings instructions.
+async fn who_is_instructed(between: Between, turns: &[(Value, Message)]) -> Vec<bool> {
+    let mut rig = Rig::new(PLAN).await;
+    let (mut brings, mut opened) = (Vec::new(), 1);
+    for (at, (pick, becomes)) in turns.iter().enumerate() {
+        if at > 0 {
+            match between {
+                Nothing => {}
+                Closed => rig.close().await,
+                Restarted => {
+                    rig.handle.shutdown().await;
+                    rig = Rig::over(rig.root, rig.script).await;
+                }
+            }
+            let is_level = turns[at - 1].0["access"] != pick["access"];
+            opened += usize::from(between != Nothing || is_level);
+        }
+        brings.push(rig.is_instructed(pick, *becomes).await);
+    }
+    assert_eq!(rig.opens(), opened, "{:?}", rig.script.names());
+    brings
+}
+
+fn research(style: &str) -> Value {
+    json!({ "access": "research", "researchStyle": style })
+}
+
+/// The driver, or the conversation, still holds the instructions of the message nobody read.
+#[tokio::test]
+async fn going_back_after_an_unread_message_brings_the_instructions_again() {
+    let plan = || json!({ "access": "plan" });
+    for (had, other) in [
+        (plan(), research("deep")),
+        (research("deep"), research("brainstorm")),
+        (research("deep"), plan()),
+    ] {
+        for lost in [Unread, Refused] {
+            let turns = [
+                (had.clone(), Read),
+                (other.clone(), lost),
+                (had.clone(), Read),
+                (had.clone(), Read),
+            ];
+            for between in [Nothing, Closed, Restarted] {
+                let brings = who_is_instructed(between, &turns).await;
+                let case = format!("{other} {lost:?} {between:?}");
+                assert_eq!(brings, [false, true, true, false], "{case}");
+            }
+        }
+    }
+}
+
+/// The connection was opened with the first pick, and no turn tells that.
+#[tokio::test]
+async fn another_pick_after_an_unread_first_message_brings_its_instructions() {
+    for (between, lost) in [
+        (Nothing, Unread),
+        (Nothing, Refused),
+        (Closed, Unread),
+        (Restarted, Unread),
+    ] {
+        let turns = [(research("deep"), lost), (research("brainstorm"), Read)];
+        let brings = who_is_instructed(between, &turns).await;
+        assert_eq!(brings, [false, true], "{between:?} {lost:?}");
+    }
+}
+
+/// Its agent has read nothing, so nobody knows what it holds.
+#[tokio::test]
+async fn a_conversation_that_failed_to_open_is_instructed_with_its_first_message() {
+    let rig = Rig::new(PLAN).await;
+    let (id, replaces) = ("c1".to_string(), false);
+    let named = DriverEvent::NativeId { id, replaces };
+    rig.script.during("open", vec![named]);
+    rig.script.fail("open", "it can't start");
+    rig.send_and_forget("one");
+    assert_eq!(rig.page.ended(1).await.0, Outcome::Failed);
+    rig.page.phase(Phase::Idle).await;
+    rig.script.during("open", Vec::new());
+    rig.script.mend("open");
+    let plan = json!({ "access": "plan" });
+    assert!(rig.is_instructed(&plan, Read).await);
+    assert!(!rig.is_instructed(&plan, Read).await);
+}
+
+/// The agent went back on a connection of its own, and what its driver still owed went with it.
+#[tokio::test]
+async fn going_back_past_another_style_brings_the_instructions_again() {
+    let rig = Rig::new(PLAN).await;
+    rig.script.set_rewinds(true);
+    assert!(!rig.is_instructed(&research("deep"), Read).await);
+    assert!(rig.is_instructed(&research("brainstorm"), Read).await);
+    let first = rig.logged().turns[0].id.clone();
+    rig.handle.rewind(Some(first.clone()), false).await.unwrap();
+    let conversation = rig.logged().record.conversations[&Agent::Claude].clone();
+    assert_eq!(conversation.native_id.as_deref(), Some("c1"));
+    assert_eq!(conversation.last_turn_id, Some(first));
+    assert!(rig.is_instructed(&research("deep"), Read).await);
+    assert!(!rig.is_instructed(&research("deep"), Read).await);
+}
+
+/// The driver was opened with them, and gives them to the conversation that it had to begin.
+#[tokio::test]
+async fn a_conversation_that_starts_over_gets_the_instructions_once() {
+    let rig = Rig::new(PLAN).await;
+    assert!(!rig.is_instructed(&research("deep"), Read).await);
+    assert!(rig.is_instructed(&research("brainstorm"), Unread).await);
+    rig.close().await;
+    let reason = "gone".to_string();
+    let (id, replaces) = ("c2".to_string(), true);
+    let news = [
+        DriverEvent::Fresh { reason },
+        DriverEvent::NativeId { id, replaces },
+    ];
+    rig.script.during("open", news.into());
+    assert!(!rig.is_instructed(&research("deep"), Read).await);
+}
+
+/// Nobody can tell whether the driver took them before it refused the message.
+#[tokio::test]
+async fn instructions_that_came_with_a_refused_message_come_again() {
+    let turns = [
+        (research("deep"), Unread),
+        (research("brainstorm"), Refused),
+        (research("brainstorm"), Read),
+        (research("brainstorm"), Read),
+    ];
+    let brings = who_is_instructed(Nothing, &turns).await;
+    assert_eq!(brings, [false, true, true, false]);
+}
+
+#[tokio::test]
+async fn the_same_pick_after_an_unread_message_repeats_nothing() {
+    for lost in [Unread, Refused] {
+        let deep = |becomes| (research("deep"), becomes);
+        let brings = who_is_instructed(Nothing, &[deep(lost), deep(lost), deep(Read)]).await;
+        assert_eq!(brings, [false; 3], "the first {lost:?}");
+        for between in [Nothing, Closed, Restarted] {
+            let brings = who_is_instructed(between, &[deep(Read), deep(lost), deep(Read)]).await;
+            assert_eq!(brings, [false; 3], "a later one {lost:?} {between:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_connection_after_a_message_that_was_read_repeats_nothing() {
+    for between in [Closed, Restarted] {
+        let turns = [(); 3].map(|()| (research("deep"), Read));
+        let brings = who_is_instructed(between, &turns).await;
+        assert_eq!(brings, [false; 3], "{between:?}");
+    }
+}
+
+/// The page shows both choices, so both say that they wait.
+#[tokio::test]
+async fn a_style_that_came_with_research_waits_with_it() {
+    let rig = Rig::new(PLAN).await;
+    rig.started("one").await;
+    rig.heard().await;
+    rig.script.set_applied(Applied::NextTurn);
+    rig.configure(json!({ "access": "research" }))
+        .await
+        .unwrap();
+    rig.marks(&["researchStyle", "access"]).await;
+    rig.finish(1).await;
+    rig.started("two").await;
+    rig.marks(NONE).await;
+    let turn = rig.logged().turns.pop().unwrap();
+    assert_eq!(turn.research_style, Some(ResearchStyle::Brainstorm));
 }
 
 #[tokio::test]

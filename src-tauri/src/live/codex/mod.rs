@@ -224,13 +224,7 @@ impl Codex {
     pub async fn configure(&mut self, next: &TurnSettings) -> AppResult<Applied> {
         let live = self.live()?;
         let policy = settings::policy(next)?;
-        // The running turn can still start a subagent, so a stricter policy is asked for again
-        // when the next turn starts.
-        let may_outlive =
-            |mapper: &Mapper| mapper.running_turn().is_some() && mapper.tightens(&policy);
-        let reopens = live.kept.is_outdated(next)
-            || live.needs_reopen(next, &policy)
-            || live.client.read(may_outlive);
+        let reopens = live.kept.is_outdated(next) || live.needs_reopen(next, &policy);
         // Never now, not between two turns either: only `turn/start` tells Codex.
         Ok(if reopens {
             Applied::Reopen
@@ -440,14 +434,13 @@ impl Live {
     }
 
     /// The servers, web search and hooks are the thread's config, which no turn can change. A
-    /// subagent keeps its policy, and one that is done can be given work again. The price of the
-    /// new connection: this one's background commands end with it.
+    /// subagent and a turn of Codex's own keep the policy they began with, so a stricter one needs
+    /// a new connection. Its price: this one's background commands end with it.
     fn needs_reopen(&self, next: &TurnSettings, policy: &Policy) -> bool {
-        let is_kept = |mapper: &Mapper| mapper.tightens(policy) && mapper.has_subagent();
         self.servers != next.mcp
             || self.access != next.access
             || self.reviewer != policy.reviewer
-            || self.client.read(is_kept)
+            || self.client.read(|mapper| mapper.tightens(policy))
     }
 
     fn running_turn(&self) -> AppResult<String> {

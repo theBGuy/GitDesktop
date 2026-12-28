@@ -87,10 +87,10 @@ struct Live {
     models: Value,
     /// Instructions Claude still has to get: too long for the command line, or lost with a
     /// message that was cancelled.
-    pending_instructions: Vec<String>,
+    pending_instructions: Option<String>,
     last_instructions: Option<String>,
     /// The last message that carried instructions, and which.
-    carrier: Option<(String, Vec<String>)>,
+    carrier: Option<(String, String)>,
 }
 
 /// Why a change of settings stopped on its way.
@@ -509,9 +509,9 @@ impl Claude {
         }
         // A resumed conversation already holds its instructions.
         let (pending_instructions, last_instructions) = match (fresh, appended.is_some()) {
-            (true, true) => (Vec::new(), instructions),
-            (true, false) => (instructions.into_iter().collect(), None),
-            (false, _) => (Vec::new(), None),
+            (true, true) => (None, instructions),
+            (true, false) => (instructions, None),
+            (false, _) => (None, None),
         };
         let live = Live {
             wire,
@@ -679,8 +679,8 @@ impl Live {
         let given = instructions
             .filter(|text| !text.trim().is_empty())
             .filter(|text| self.last_instructions.as_ref() != Some(text));
-        let mut instructions = self.pending_instructions.clone();
-        instructions.extend(given.filter(|text| !self.pending_instructions.contains(text)));
+        // What the engine gives is always the whole text, so nothing of an earlier one is missing.
+        let instructions = given.or_else(|| self.pending_instructions.clone());
         let mut content: Vec<Value> = instructions
             .iter()
             .map(|text| protocol::text_block(text))
@@ -706,10 +706,10 @@ impl Live {
             self.wire.mapper().abandon_turn();
             return Err(e);
         }
-        if let Some(last) = instructions.last() {
-            self.last_instructions = Some(last.clone());
-            self.pending_instructions.clear();
-            self.carrier = Some((uuid, instructions));
+        if let Some(sent) = instructions {
+            self.last_instructions = Some(sent.clone());
+            self.pending_instructions = None;
+            self.carrier = Some((uuid, sent));
         }
         Ok(())
     }
@@ -720,7 +720,7 @@ impl Live {
         let lost = self.carrier.take_if(|(uuid, _)| mapper.was_cancelled(uuid));
         drop(mapper);
         if let Some((_, instructions)) = lost {
-            self.pending_instructions = instructions;
+            self.pending_instructions = Some(instructions);
             self.last_instructions = None;
         }
     }

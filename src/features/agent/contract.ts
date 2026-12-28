@@ -730,9 +730,9 @@ export interface Snapshot {
   meter?: Meter;
   capabilities: Capabilities;
   heldElsewhere: boolean;
-  /** The settings, by their patch names, that the running turn doesn't surely have as the
-   *  record says them. Between two turns: one that the agent would begin by itself; none
-   *  without a connection that stays open. */
+  /** The settings, by patch name, that the running turn doesn't surely have as the record says;
+   *  between two turns, one the agent would begin by itself while its connection stays open. One
+   *  whose change is on its way to the agent isn't added until that is answered. */
   nextTurn: string[];
   seq: number;
 }

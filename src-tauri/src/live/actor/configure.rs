@@ -27,6 +27,11 @@ impl Marks {
         marked.map(|(name, _)| name.to_string()).collect()
     }
 
+    fn has(self, field: &str) -> bool {
+        let mut fields = NEXT_TURN.iter().zip(self.0);
+        fields.any(|(name, is_marked)| is_marked && *name == field)
+    }
+
     fn add(&mut self, more: Self) {
         for (mark, other) in self.0.iter_mut().zip(more.0) {
             *mark |= other;
@@ -43,7 +48,8 @@ pub(super) struct Has {
     access: Access,
     permission: Permission,
     research_style: Option<ResearchStyle>,
-    /// The record's ids. `None` = it isn't prepared yet, and gets what the record has by then.
+    /// The record's ids, as they were when its preparation began. `None` = that is still to come,
+    /// and it gets what the record has by then.
     pub(super) mcp_servers: Option<Vec<String>>,
     /// What may be something else by now: a change or a start that nobody confirmed was about it.
     may_differ: Marks,
@@ -69,6 +75,30 @@ impl Has {
         turn.effort.clone_from(&self.effort);
         (turn.access, turn.permission) = (self.access, self.permission);
         turn.research_style = self.research_style;
+    }
+
+    /// Access and permission, and whether both are sure. One counts as the least there is when it
+    /// may be something else by now, or when the agent is just being `told` something else.
+    pub(super) fn sure_level(
+        &self,
+        told: Option<(Access, Permission)>,
+    ) -> ((Access, Permission), bool) {
+        let (access, permission) = told.unwrap_or((self.access, self.permission));
+        let has_access = access == self.access && !self.may_differ.has("access");
+        let has_permission = permission == self.permission && !self.may_differ.has("permission");
+        let level = (
+            if has_access {
+                self.access
+            } else {
+                Access::Plan
+            },
+            if has_permission {
+                self.permission
+            } else {
+                Permission::AskAll
+            },
+        );
+        (level, has_access && has_permission)
     }
 
     /// The driver says that these are in force.
@@ -312,7 +342,8 @@ impl<H: Host> Actor<H> {
         marks
     }
 
-    /// Runs after every event of the driver.
+    /// Runs whenever the actor settles, after commands and finished calls too and not only after
+    /// the driver's events, and once the log has failed.
     pub(super) fn show_marks(&mut self) {
         let marks = self.marks_now();
         if marks != self.marks {
@@ -331,6 +362,14 @@ impl<H: Host> Actor<H> {
             patch.effort.get_or_insert_default();
         }
         let key = self.key_after(&patch);
+        let names_it = patch.access.is_some() || patch.research_style.is_some();
+        if names_it && key.1 == Access::Research && Role::of(record) == Role::Session {
+            // Its instructions need a style, and the page shows this one where none was picked.
+            let style = patch.research_style.unwrap_or(record.research_style);
+            if style.is_none() {
+                patch.research_style = Some(Some(ResearchStyle::Brainstorm));
+            }
+        }
         if key.1 == Access::Edit {
             if record.workspace.path.is_empty() {
                 return Err(use_start_editing());

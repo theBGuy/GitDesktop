@@ -194,11 +194,6 @@ impl Mapper {
         sent.is_some_and(|sent| next.is_stricter_than(sent))
     }
 
-    /// Whether this connection started any, one that is done included.
-    pub fn has_subagent(&self) -> bool {
-        !self.subagents.is_empty()
-    }
-
     /// Set once Codex says that it doesn't hold to the policy sent. Nothing it sends counts from
     /// then on.
     pub fn contradiction(&self) -> Option<Contradiction> {
@@ -231,8 +226,8 @@ impl Mapper {
         self.release();
     }
 
-    /// Our `turn/start` got no reply. A turn that began meanwhile is the one it started, and
-    /// its id is returned.
+    /// Our `turn/start` got no reply. A turn that began meanwhile is taken for the one it started,
+    /// and its id is returned.
     pub fn unanswered(&mut self) -> Option<String> {
         let began = self.held.iter().find_map(|held| turn_of(&held["params"]));
         let began = began.map(str::to_string);

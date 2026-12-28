@@ -1825,9 +1825,9 @@ pub struct Snapshot {
     pub meter: Option<Meter>,
     pub capabilities: Capabilities,
     pub held_elsewhere: bool,
-    /// The settings, by their patch names and always in one order, that the running turn doesn't
-    /// surely have as the record says them. Between two turns: one that the agent would begin by
-    /// itself; none without a connection that stays open.
+    /// The settings, by patch name and in one order, that the running turn doesn't surely have as
+    /// the record says; between two turns, one the agent would begin by itself while its connection
+    /// stays open. One whose change is on its way to the agent isn't added until that is answered.
     pub next_turn: Vec<String>,
     pub seq: u64,
 }

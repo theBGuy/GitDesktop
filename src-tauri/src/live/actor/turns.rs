@@ -352,6 +352,13 @@ impl<H: Host> Actor<H> {
                 return;
             };
             let future = self.work_on(&job);
+            if let (Job::Prepare { turn_id }, Some(turn)) = (&job, &mut self.turn) {
+                if turn.id == *turn_id {
+                    // The job has a copy of the record, so a later pick is for the next turn.
+                    let servers = self.session.record.mcp_servers.clone();
+                    turn.has.mcp_servers = Some(servers);
+                }
+            }
             self.work = future.map(|future| Work {
                 job,
                 missed: false,
@@ -470,7 +477,6 @@ impl<H: Host> Actor<H> {
                 match (ready, &mut self.turn) {
                     (Ok(ready), Some(turn)) => {
                         let (keeps, cwd) = (ready.keeps_memory, ready.settings.cwd.clone());
-                        turn.has.mcp_servers = Some(ready.servers.clone());
                         turn.ready = Some(ready);
                         self.bring_memory(&turn_id, keeps, &cwd)?;
                         self.connect()
@@ -676,7 +682,7 @@ impl<H: Host> Actor<H> {
         };
         if self.connected() {
             // A change on its way can still leave the driver with other settings, or unsure. Behind
-            // it these are asked for, and nothing comes between their answer and the start.
+            // it these are asked for, and no other settings come between their answer and the start.
             let is_quiet = self.call.is_none() && self.asks.is_empty();
             let mut applied = self.applied.iter();
             if is_quiet && applied.any(|applied| applied.is_surely(&ready.settings)) {
@@ -706,7 +712,10 @@ impl<H: Host> Actor<H> {
             .turn
             .as_ref()
             .and_then(|turn| self.turn_record(&turn.id));
-        self.agent = running.map_or(self.session.record.agent, |turn| turn.agent);
+        let agent = running.map_or(self.session.record.agent, |turn| turn.agent);
+        // A driver that resumes gives the agent no instructions, so it goes on by those it has.
+        let opened_for = running.filter(|turn| !self.may_have_others(&conversation, turn));
+        (self.agent, self.handed) = (agent, opened_for.map(mode_of));
         self.known_for = (self.agent, ready.settings.access);
         if let Some(turn) = &mut self.turn {
             turn.reuses = false;
@@ -742,8 +751,27 @@ impl<H: Host> Actor<H> {
         self.call = Some(CallInFlight {
             cancel: Some(cancel),
             closing: false,
+            tells: None,
             future,
         });
+    }
+
+    /// Whether a turn after the last one `conversation` read may have left it other instructions
+    /// than those for `running`: also one whose message never arrived, and one that is hidden. Yes
+    /// once it has begun without reading any. `start` compares the last one read itself.
+    fn may_have_others(&self, conversation: &Conversation, running: &Turn) -> bool {
+        if conversation.native_id.is_none() {
+            return false;
+        }
+        let Some(last) = &conversation.last_turn_id else {
+            return true;
+        };
+        let turns = self.session.turns.iter().rev();
+        let mut later = turns.take_while(|turn| turn.id != *last);
+        later.any(|turn| {
+            let is_ours = turn.agent == running.agent && turn.trigger != Trigger::Agent;
+            is_ours && mode_of(turn) != mode_of(running)
+        })
     }
 
     /// Hands the turn to the driver, with what its agent hasn't been told.
@@ -788,7 +816,11 @@ impl<H: Host> Actor<H> {
         let current = running.map_or((record.access, record.research_style), |turn| {
             (turn.access, turn.research_style)
         });
-        let switched = last_told.is_some_and(|last| (last.access, last.research_style) != current);
+        // A driver can keep the instructions of a message nobody read, so the last turn told isn't
+        // enough to go by.
+        let now = mode(current.0, current.1);
+        let switched =
+            self.handed != Some(now) || last_told.is_some_and(|last| mode_of(last) != now);
         let instructions = switched.then(|| {
             self.host
                 .switched(current.0, current.1, &ready.instructions)
@@ -1221,6 +1253,15 @@ fn guarded_words(files: &[String]) -> String {
         "This turn changed files that can start programs on your computer: {}{more}.",
         shown.join(", ")
     )
+}
+
+/// Only the instructions of Research depend on the style, which stays on the record.
+fn mode(access: Access, style: Option<ResearchStyle>) -> Mode {
+    (access, style.filter(|_| access == Access::Research))
+}
+
+pub(super) fn mode_of(turn: &Turn) -> Mode {
+    mode(turn.access, turn.research_style)
 }
 
 /// False only for a turn that is known to have ended before its agent heard of it.

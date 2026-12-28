@@ -108,8 +108,11 @@ impl<H: Host> Actor<H> {
                 self.give_up(next);
                 continue;
             };
-            if let (Some(turn), Ask::Start { .. }) = (&mut self.turn, &next) {
-                turn.on_its_way = true;
+            if let Ask::Start { turn_id, .. } = &next {
+                self.handed = self.turn_record(turn_id).map(mode_of);
+                if let Some(turn) = &mut self.turn {
+                    turn.on_its_way = true;
+                }
             }
             self.steering = match &next {
                 Ask::Steer {
@@ -119,10 +122,18 @@ impl<H: Host> Actor<H> {
                 } => Some(id.clone()),
                 _ => None,
             };
+            let tells = match &next {
+                Ask::Start { input, .. } => Some(&input.settings),
+                Ask::Configure { settings, .. } => Some(settings),
+                Ask::Adjust { settings, .. } => settings.as_ref(),
+                _ => None,
+            };
+            let tells = tells.map(|settings| (settings.access, settings.permission));
             let (cancel, cancelled) = oneshot::channel();
             self.call = Some(CallInFlight {
                 cancel: Some(cancel),
                 closing: false,
+                tells,
                 future: Box::pin(ask(connection, next, cancelled)),
             });
             return;
@@ -164,8 +175,9 @@ impl<H: Host> Actor<H> {
         }
     }
 
-    /// Every `Ask::Adjust` ends here. Says since when its change holds: now, or from the next
-    /// turn on. `has_it` = the driver has it for now, or had it already for whatever comes next.
+    /// Every `Ask::Adjust` ends here, unless the log fails before its answer is looked at. Says
+    /// whether its change holds now or from the next turn on. `has_it` = the driver has it for
+    /// now, or had it already for whatever comes next.
     fn adjusted(&mut self, ask: Ask, has_it: bool) {
         if let Ask::Adjust {
             change,
@@ -232,6 +244,7 @@ impl<H: Host> Actor<H> {
             self.call = Some(CallInFlight {
                 cancel: None,
                 closing: true,
+                tells: None,
                 future: Box::pin(async move {
                     close(connection).await;
                     Finished::Closed { ask: None }
@@ -263,7 +276,7 @@ impl<H: Host> Actor<H> {
             }
             Finished::Opened { result: Err(e), .. } => {
                 self.drain()?;
-                (self.events, self.cli_has) = (None, None);
+                (self.events, self.cli_has, self.handed) = (None, None, None);
                 self.forget_launch();
                 self.finish(End::failed(e))
             }
@@ -368,6 +381,9 @@ impl<H: Host> Actor<H> {
                 // Whatever the reason, the next turn hears its settings again. Taken for known,
                 // they would lead every one of them to the same refusal.
                 self.may_differ(&input.settings);
+                if input.instructions.is_some() {
+                    self.handed = None;
+                }
                 if self.is_current(&turn_id) {
                     return self.finish(End::failed(e));
                 }
@@ -386,8 +402,9 @@ impl<H: Host> Actor<H> {
                 },
                 result,
             ) => {
-                // The CLI's own turn may have taken the place of the one this was for. That one
-                // goes on as it is, and ours says its settings again when it comes up.
+                // The CLI's own turn may have taken the place of the one this was for. Its record
+                // stays as it is, but what is answered `Now` reaches it, and what fails may have.
+                // Ours says its settings again when it comes up.
                 let is_for_it = self.is_current(&turn_id);
                 match result {
                     // The last two answer no change.
@@ -430,7 +447,6 @@ impl<H: Host> Actor<H> {
             (ask @ Ask::Adjust { .. }, result) => {
                 let Ask::Adjust {
                     settings: Some(settings),
-                    change,
                     ..
                 } = &ask
                 else {
@@ -440,10 +456,6 @@ impl<H: Host> Actor<H> {
                 };
                 let now = match result {
                     Ok(Said::Applied(Applied::Now)) => {
-                        // One that isn't with its agent yet is started with its own level.
-                        if self.turn.as_ref().is_some_and(|turn| turn.asked) {
-                            self.others.moved_by(change);
-                        }
                         self.in_force(settings);
                         self.applies(settings.clone());
                         true
@@ -452,8 +464,8 @@ impl<H: Host> Actor<H> {
                         self.applies(settings.clone());
                         false
                     }
-                    // The turn goes on as it is; the next one starts on a new connection. The
-                    // last two answer no change.
+                    // The turn goes on as it is. The next start asks again, and opens a new
+                    // connection if it is still needed then. The last two answer no change.
                     Ok(Said::Applied(Applied::Reopen) | Said::Nothing | Said::Forked(_)) => false,
                     Ok(Said::Applied(Applied::InPart)) | Err(_) => {
                         self.may_differ(settings);
@@ -562,7 +574,7 @@ impl<H: Host> Actor<H> {
         self.forget_launch();
         self.connection = None;
         self.others.has_no_connection();
-        (self.applied, self.cli_has) = (None, None);
+        (self.applied, self.cli_has, self.handed) = (None, None, None);
         // The answer to one is lost when the log fails before it is looked at.
         self.changing.clear();
         self.events = None;

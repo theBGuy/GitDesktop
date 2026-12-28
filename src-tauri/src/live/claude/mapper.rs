@@ -181,7 +181,8 @@ pub struct Mapper {
     steers: Vec<Steer>,
     interrupts: HashSet<String>,
     interrupted: bool,
-    /// Our last message that an interrupt took out of the CLI's queue: Claude never read it.
+    /// Our last message that Claude never read: an interrupt took it out of the CLI's queue, or
+    /// a hook blocked it.
     cancelled: Option<String>,
     /// That ended our turn. A turn of the CLI's own that ran in front of it still says its
     /// last words, and they belong to nobody.
@@ -759,6 +760,9 @@ impl Mapper {
         let aborted = matches!(reason, Some("aborted_streaming" | "aborted_tools"));
         // A hook of the user's own blocked the message.
         let blocked = turns == Some(0) && uuids.is_some() && reason.is_none();
+        if let (true, Turn::Ours(uuid)) = (blocked, &self.turn) {
+            self.cancelled = Some(uuid.clone());
+        }
         let (outcome, error) = if aborted && self.interrupted {
             (Outcome::Stopped, None)
         } else if aborted {

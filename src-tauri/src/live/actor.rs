@@ -68,8 +68,8 @@ use requests::{
     answer_prompt, as_native, closed, declines, effect, is_blocking, native_id, summary, turn_of,
     Allowed,
 };
-use turns::prepare;
 pub(super) use turns::was_asked;
+use turns::{mode_of, prepare};
 
 /// How long a driver may take to close before its connection is dropped, which ends the
 /// process anyway.
@@ -817,6 +817,7 @@ pub(crate) fn spawn<H: Host>(
         agent: Agent::Unknown,
         applied: None,
         cli_has: None,
+        handed: None,
         changing: Vec::new(),
         marks: Marks::default(),
         events: None,
@@ -1041,6 +1042,9 @@ struct CallInFlight {
     /// Gives the call up and closes the connection.
     cancel: Option<oneshot::Sender<()>>,
     closing: bool,
+    /// The access and permission it tells the agent. Until it is over, nobody knows whether they
+    /// are in force already.
+    tells: Option<(Access, Permission)>,
     future: Pending<Finished>,
 }
 
@@ -1308,6 +1312,9 @@ impl Running {
     }
 }
 
+/// What decides which instructions an agent gets: its level, and at Research the style.
+type Mode = (Access, Option<ResearchStyle>);
+
 /// The settings the connection's driver was last known to have. It reads as them.
 struct Known {
     settings: TurnSettings,
@@ -1406,6 +1413,10 @@ struct Actor<H> {
     /// What a turn has that the CLI begins by itself. There from when a connection begins to open
     /// until it is closed.
     cli_has: Option<Has>,
+    /// What the instructions were for that the open connection was opened for, or was last handed
+    /// with a start. `None` = no connection, or nobody knows which ones its agent has: a resumed
+    /// conversation is given none, and a refused start may have kept them from it.
+    handed: Option<Mode>,
     /// The changes whose `Ask::Adjust` has no answer yet, in order.
     changing: Vec<Arc<SessionPatch>>,
     /// What the pages were last told by `NextTurnChanged`.
@@ -1872,6 +1883,17 @@ impl<H: Host> Actor<H> {
         let read = read
             .map_err(|e| AppError::Command(format!("The session's log couldn't be read: {e}")))?;
         let read = read?.ok_or_else(unknown_session)?;
+        // What was allowed for the whole session ends with another agent's turn, also when the
+        // first agent has had one since. So every turn that was missed counts, not only the last.
+        let last = self.session.turns.last().map(|turn| turn.agent);
+        let is_anothers = |(_, event): &(u64, SessionEvent)| match event {
+            SessionEvent::TurnStarted { turn } => last.is_some_and(|agent| agent != turn.agent),
+            _ => false,
+        };
+        if read.missed.iter().any(is_anothers) {
+            self.allowed.clear();
+            self.others.forget_always();
+        }
         self.session = read.session;
         self.news = true;
         self.unlogged.clear();
@@ -1990,6 +2012,9 @@ impl<H: Host> Actor<H> {
         self.since = None;
         self.shown = (Phase::Idle, Some("logFailed".into()));
         self.show_shown_phase();
+        // Nothing comes after this that tells them when settling is what failed and no connection
+        // closes.
+        self.show_marks();
     }
 
     fn snapshot(&self) -> Snapshot {

@@ -15,6 +15,7 @@ mod saved;
 mod steers;
 
 use super::super::fake::{self, Call, Script, HANG_GUARD};
+use super::super::prompts::instructions_for;
 use super::*;
 
 /// Waits for `found`, looking again after every change.
@@ -78,6 +79,12 @@ struct World {
     ended: Vec<(String, usize)>,
     hides_ai: bool,
     settings_read: usize,
+    /// The instructions are the app's own.
+    real_instructions: bool,
+    /// What instructions were last asked for.
+    instructed_for: Option<(Access, Option<ResearchStyle>)>,
+    /// What the agent was last told it switched to.
+    switched_to: Option<(Access, Option<ResearchStyle>)>,
     settings_gate: Option<Arc<Semaphore>>,
     /// Whoever takes a folder away.
     lends: Option<watch::Sender<LentFolders>>,
@@ -155,14 +162,26 @@ impl Host for TestHost {
     async fn instructions(
         &self,
         access: Access,
-        _style: Option<ResearchStyle>,
-        _agent: Agent,
-        _workspace: WorkspaceMode,
-        _repo_path: &Path,
+        style: Option<ResearchStyle>,
+        agent: Agent,
+        workspace: WorkspaceMode,
+        repo_path: &Path,
         role: Role,
     ) -> AppResult<String> {
-        let gate = self.world.lock().unwrap().prepare_gate.clone();
+        let gate = self.world(|world| {
+            world.instructed_for = Some((access, style));
+            world.prepare_gate.clone()
+        });
         pass(gate).await;
+        if self.world.lock().unwrap().real_instructions {
+            let text = instructions_for(access, style, agent, workspace, repo_path, role).await;
+            // A test has no settings to read. They are looked up last, so all before that is real.
+            let has_no_settings =
+                |e: &AppError| e.to_string().contains("Couldn't read your settings");
+            if !text.as_ref().is_err_and(has_no_settings) {
+                return text;
+            }
+        }
         let role = match role {
             Role::Session => "",
             Role::SideChat => " side",
@@ -171,7 +190,8 @@ impl Host for TestHost {
         Ok(format!("{access:?}{role} instructions"))
     }
 
-    fn switched(&self, _: Access, _: Option<ResearchStyle>, instructions: &str) -> String {
+    fn switched(&self, access: Access, style: Option<ResearchStyle>, instructions: &str) -> String {
+        self.world(|world| world.switched_to = Some((access, style)));
         format!("From now on: {instructions}")
     }
 

@@ -32,6 +32,24 @@ impl Rig {
             other => panic!("{other:?}"),
         }
     }
+
+    /// Lets the session go, and another window has a turn there with each of `agents`.
+    /// Codex has its conversation under the id given.
+    pub(super) async fn had_elsewhere(&self, codex: &str, agents: &[Agent]) {
+        self.name_conversation(Agent::Codex, codex).await;
+        for agent in agents {
+            let patch = SessionPatch {
+                agent: Some(*agent),
+                ..SessionPatch::default()
+            };
+            self.write_as_another(SessionEvent::SessionPatched { patch })
+                .await;
+            let mut turn = self.logged().turns.pop().unwrap();
+            (turn.id, turn.index, turn.agent) = (new_id(), turn.index + 1, *agent);
+            self.write_as_another(SessionEvent::TurnStarted { turn })
+                .await;
+        }
+    }
 }
 
 // ------------------------------------------------------------- settings
@@ -1409,6 +1427,113 @@ async fn a_message_after_a_change_of_agent_waits_for_the_new_one() {
     assert_eq!(rig.logged().turns.last().unwrap().agent, Agent::Codex);
 }
 
+// ------------------------------------------------------------- the style of research
+
+#[tokio::test]
+async fn a_session_that_begins_to_research_has_a_style() {
+    let (brainstorm, deep) = (Some(ResearchStyle::Brainstorm), Some(ResearchStyle::Deep));
+    let side = json!([{ "type": "sideOf", "sessionId": "p" }]);
+    let asked = json!([{ "type": "sideOf", "sessionId": "p", "byAgent": true }]);
+    let research = json!({ "access": "research" });
+    let with_codex = json!({ "access": "research", "agent": "codex" });
+    let with_deep = json!({ "access": "research", "researchStyle": "deep" });
+    let with_none = json!({ "access": "research", "researchStyle": null });
+    for (links, had, change, expected) in [
+        (json!([]), None, &research, brainstorm),
+        (json!([]), deep, &research, deep),
+        (json!([]), None, &with_deep, deep),
+        (json!([]), None, &with_none, brainstorm),
+        (json!([]), None, &with_codex, brainstorm),
+        (json!([]), None, &json!({ "access": "edit" }), None),
+        (json!([]), None, &json!({ "model": "m2" }), None),
+        (side, None, &research, None),
+        (asked, None, &research, None),
+    ] {
+        let case = format!("{links} {had:?} {change}");
+        // Only a session without a folder of its own is one beside another.
+        let shape = if links == json!([]) { EDIT } else { PLAN };
+        let rig = Rig::new(shape).await;
+        let patch = SessionPatch {
+            links: Some(serde_json::from_value(links).unwrap()),
+            research_style: Some(had),
+            ..SessionPatch::default()
+        };
+        rig.write_as_another(SessionEvent::SessionPatched { patch })
+            .await;
+        rig.configure(change.clone()).await.unwrap();
+        assert_eq!(rig.logged().record.research_style, expected, "{case}");
+        rig.configure(json!({ "access": "plan" })).await.unwrap();
+        assert_eq!(
+            rig.logged().record.research_style,
+            expected,
+            "{case}, and back"
+        );
+    }
+}
+
+/// Whatever a change says of the style, a session at Research keeps one. One that says nothing of
+/// it, or of the access, leaves it alone.
+#[tokio::test]
+async fn a_style_is_taken_away_only_where_none_is_needed() {
+    let (brainstorm, deep) = (Some(ResearchStyle::Brainstorm), Some(ResearchStyle::Deep));
+    let gone = json!({ "researchStyle": null });
+    for (access, had, change, expected) in [
+        (Access::Research, deep, &gone, brainstorm),
+        (Access::Plan, deep, &gone, None),
+        (Access::Research, None, &json!({ "model": "m2" }), None),
+        (Access::Research, None, &json!({ "title": "Mine" }), None),
+    ] {
+        let rig = Rig::new(PLAN).await;
+        let patch = SessionPatch {
+            access: Some(access),
+            research_style: Some(had),
+            ..SessionPatch::default()
+        };
+        rig.write_as_another(SessionEvent::SessionPatched { patch })
+            .await;
+        rig.configure(change.clone()).await.unwrap();
+        let style = rig.logged().record.research_style;
+        assert_eq!(style, expected, "{access:?} {had:?} {change}");
+    }
+}
+
+/// With the app's own instructions, which need a style.
+#[tokio::test]
+async fn a_session_that_begins_to_research_goes_on() {
+    for (shape, has_begun) in [(PLAN, false), (PLAN, true), (EDIT, true)] {
+        let rig = Rig::new(shape).await;
+        rig.host.world(|world| world.real_instructions = true);
+        if has_begun {
+            rig.started("one").await;
+            rig.finish(1).await;
+        }
+        rig.configure(json!({ "access": "research" }))
+            .await
+            .unwrap();
+        let turns = rig.logged().turns.len();
+        rig.send("look it up").await;
+        let reached = until(&rig.page.changed, "the turn", || {
+            let events = rig.page.events();
+            let mut ends = events.iter().filter_map(|(_, event)| match event {
+                SessionEvent::TurnEnded { error, .. } => Some(error.clone()),
+                _ => None,
+            });
+            let phases = rig.page.phases();
+            let ran = phases.iter().filter(|p| **p == Phase::Running).count();
+            match ends.nth(turns) {
+                Some(error) => Some(Err(error)),
+                None => (ran > turns).then_some(Ok(())),
+            }
+        });
+        assert_eq!(
+            reached.await,
+            Ok(()),
+            "{:?}, begun: {has_begun}",
+            shape.access
+        );
+    }
+}
+
 // ------------------------------------------------------------- allowed for the session
 
 fn asks(id: &str, command: &str, cwd: Option<&str>) -> DriverEvent {
@@ -1525,6 +1650,79 @@ async fn another_agent_asks_again() {
     codex.called("startTurn", 1).await;
     codex.emit(asks("r2", "npm test", None)).await;
     rig.page.phase(Phase::Waiting).await;
+}
+
+/// A session at rest after a turn in which "npm test" was allowed for all of it.
+async fn allowed_npm_test() -> Rig {
+    let rig = Rig::new(EDIT).await;
+    let turn = rig.started("go").await;
+    rig.emit(asks("r1", "npm test", None)).await;
+    rig.page.phase(Phase::Waiting).await;
+    let all = Reply::Approve {
+        option_id: "all".into(),
+    };
+    rig.handle.reply(format!("{turn}/r1"), all).await.unwrap();
+    rig.finish(1).await;
+    rig
+}
+
+const NO: Reply = Reply::Decline { feedback: None };
+
+/// Asks for "npm test" again, and the user declines. What the agent hears first: that, or a yes
+/// from what was allowed. The agent's answers are counted from the first of its connections.
+async fn first_reply(rig: &Rig, script: &Script, times: usize) -> Reply {
+    script.emit(asks("r2", "npm test", None)).await;
+    let opened = |event: &SessionEvent| match event {
+        SessionEvent::RequestOpened { request } => request.id().map(str::to_string),
+        _ => None,
+    };
+    let id = rig.page.see("the request", 2, opened).await;
+    // Refused where it was answered already.
+    let _ = rig.handle.reply(id, NO).await;
+    match script.called("reply", times).await {
+        Call::Reply { reply, .. } => reply,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_agent_picked_in_another_window_asks_again() {
+    for (id, opens) in [("codex-e1", false), ("codex-e2", true)] {
+        let rig = allowed_npm_test().await;
+        let codex = Script::register(id);
+        rig.had_elsewhere(id, &[Agent::Codex]).await;
+        if opens {
+            // It reads the log as well, before the next message does.
+            let page = Box::new(TestPage::new());
+            rig.handle.open(5, page).await.unwrap();
+        }
+        rig.send("on").await;
+        codex.called("startTurn", 1).await;
+        let first = first_reply(&rig, &codex, 1).await;
+        assert_eq!(first, NO, "nobody was asked, opened before: {opens}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_that_had_another_after_it_in_another_window_asks_again() {
+    let rig = allowed_npm_test().await;
+    rig.had_elsewhere("codex-e3", &[Agent::Codex, Agent::Claude])
+        .await;
+    rig.started("on").await;
+    let first = first_reply(&rig, &rig.script, 2).await;
+    assert_eq!(first, NO, "nobody was asked");
+}
+
+#[tokio::test]
+async fn what_is_allowed_for_the_session_outlives_its_agents_turns_in_another_window() {
+    let rig = allowed_npm_test().await;
+    rig.had_elsewhere("codex-e4", &[Agent::Claude, Agent::Claude])
+        .await;
+    rig.started("on").await;
+    let yes = Reply::Approve {
+        option_id: "yes".into(),
+    };
+    assert_eq!(first_reply(&rig, &rig.script, 2).await, yes);
 }
 
 // ------------------------------------------------------------- one item, and going on
