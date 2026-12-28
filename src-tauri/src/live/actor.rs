@@ -1256,8 +1256,8 @@ struct Running {
     sent: bool,
     /// The agent has said or done something in it, so it has read the message.
     heard: bool,
-    /// How far the agent had been told before this turn, once `heard` moved that on.
-    told_before: Option<String>,
+    /// What the agent had been told before this turn, once `heard` moved that on.
+    told_before: Option<turns::ToldBefore>,
     /// Nobody sent it: the goal asks for it, and it goes with the goal.
     by_goal: bool,
     /// It was to run on a connection that was open already. When that one turns out to be dead,

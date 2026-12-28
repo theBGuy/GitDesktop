@@ -821,6 +821,7 @@ impl Mapper {
         (usage, cost_usd): (Option<Usage>, Option<f64>),
         out: &mut Mapped,
     ) {
+        let unread = matches!(&self.turn, Turn::Ours(uuid) if self.was_cancelled(uuid));
         self.turn = Turn::Idle;
         self.interrupted = false;
         self.block = None;
@@ -838,7 +839,7 @@ impl Mapper {
             usage,
             cost_usd,
             held_steers: self.steers.iter().map(|s| s.item_id.clone()).collect(),
-            unread: false,
+            unread,
         });
     }
 

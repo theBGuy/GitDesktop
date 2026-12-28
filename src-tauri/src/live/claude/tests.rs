@@ -799,7 +799,7 @@ fn a_message_the_interrupt_took_back_ends_stopped_at_once() {
         [
             json!({ "kind": "requestGone", "requestId": "r" }),
             json!({ "kind": "turnDone", "outcome": "stopped", "error": null, "usage": null,
-                "costUsd": null, "heldSteers": [] })
+                "costUsd": null, "heldSteers": [], "unread": true })
         ]
     );
     assert!(played.mapper.is_idle() && played.mapper.was_cancelled("u1"));
@@ -5069,7 +5069,7 @@ async fn a_level_goes_back_when_its_rules_dont_go() {
 async fn a_stricter_level_whose_rules_are_refused_is_no_error() {
     for (kind, model, applied, once_more) in [
         ("no-rules", "", Applied::Reopen, Applied::Reopen),
-        ("no-rules", "small", Applied::InPart, Applied::Reopen),
+        ("no-rules", "small", Applied::InPart, Applied::InPart),
         ("unheard-rules", "", Applied::InPart, Applied::InPart),
     ] {
         let mut fake = Fake::open(kind, Permission::Auto, None).await;
@@ -5083,7 +5083,7 @@ async fn a_stricter_level_whose_rules_are_refused_is_no_error() {
         let again = fake.change(&manual).await.unwrap();
         assert_eq!(again, once_more, "{kind} {model}");
         fake.settings.model = model.into();
-        if kind == "unheard-rules" {
+        if once_more == Applied::InPart {
             fake.is_given_up().await;
         } else {
             fake.ask("Hello").await;
@@ -5764,6 +5764,7 @@ async fn a_change_that_stops_after_its_model_leaves_auto_in_doubt() {
         ("mute-effort", "low", Auto, &["default", "low"]),
         ("mute-auto", "", Auto, &["default", "auto"]),
         ("unheard-rules", "", AskAll, &["default", "rules"]),
+        ("no-rules", "", AskAll, &["default", "rules"]),
         // The rules stay: at Manual they may be all that still asks.
         ("drifts-loose", "", AskAll, &["default", "rules", "default"]),
         ("mute-manual", "", AskAll, &["default", "rules", "default"]),
@@ -5942,6 +5943,7 @@ impl Fake {
         };
         let ended = (*outcome, error.as_deref());
         assert_eq!(ended, (Outcome::Failed, Some(BLOCKED)));
+        assert_eq!(wire(&events).last().unwrap()["unread"], true);
         // The engine takes either for a sign that the message was read.
         let is_read = |event: &DriverEvent| {
             matches!(

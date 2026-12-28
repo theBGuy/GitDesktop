@@ -5189,7 +5189,10 @@ report what its subagents do. Claude starts them only at Edit.
 installed for a second opinion. The other one reads files, changes nothing and answers in
 the same turn; it is stopped when that turn ends, and its provider sees what it reads.
 With Codex, rules you have set can still let a command run. You allow each start on a
-card, once or for the session, except when the turn runs at **Auto** or **Never asks**.
+card, once or for the session. At Edit with **Auto** or **Never asks** an agent can
+start one by itself, as long as GitDesktop is certain that the turn runs at that level.
+If the agent began the turn by itself, your current pick must also be Edit with **Auto**
+or **Never asks**.
 
 - A session can have two such questions open at once and four in a turn, with four at
   once in the whole app. Each has 15 minutes.

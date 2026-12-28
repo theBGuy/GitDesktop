@@ -7,6 +7,13 @@ use super::*;
 use crate::live::names;
 use crate::live::places::{from_folder, guarded_and_there, Kept};
 
+/// What hearing a turn moves on, as it was before.
+#[derive(Default)]
+pub(super) struct ToldBefore {
+    last_turn_id: Option<String>,
+    cli_had: Option<Has>,
+}
+
 /// Nothing of what the turn did is left to save.
 fn is_settled(checkpoint: &Checkpoint) -> bool {
     matches!(
@@ -1083,9 +1090,13 @@ impl<H: Host> Actor<H> {
         // above all. A driver that can't tell leaves it at a turn that was cut short before the
         // agent said anything.
         if unread {
-            let before = turn.told_before.take();
+            let before = turn.told_before.take().unwrap_or_default();
             if turn.heard {
-                self.patch_conversation(self.agent, |c| c.last_turn_id = before)?;
+                self.patch_conversation(self.agent, |c| c.last_turn_id = before.last_turn_id)?;
+                // Its other settings went to the driver ahead of it and are in force.
+                if let (Some(has), Some(had)) = (&mut self.cli_has, &before.cli_had) {
+                    has.takes_style_of(had);
+                }
             }
         } else if turn.heard || (turn.sent && matches!(outcome, Outcome::Done | Outcome::Declined))
         {
@@ -1180,13 +1191,16 @@ impl<H: Host> Actor<H> {
 
     /// The agent has said or done something in the running turn.
     pub(super) fn hear(&mut self) -> AppResult<()> {
-        let conversation = self.session.record.conversations.get(&self.agent);
-        let before = conversation.and_then(|c| c.last_turn_id.clone());
         let running = self.turn.as_mut().filter(|turn| turn.takes_events());
         let Some(turn) = running.filter(|turn| !turn.heard) else {
             return Ok(());
         };
-        (turn.heard, turn.told_before) = (true, before);
+        let conversation = self.session.record.conversations.get(&self.agent);
+        let before = ToldBefore {
+            last_turn_id: conversation.and_then(|c| c.last_turn_id.clone()),
+            cli_had: self.cli_has.clone(),
+        };
+        (turn.heard, turn.told_before) = (true, Some(before));
         let (id, has) = (turn.id.clone(), turn.has.clone());
         self.brings(&id, has);
         self.told(&id)

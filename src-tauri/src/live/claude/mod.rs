@@ -1001,10 +1001,6 @@ impl Live {
                 Step::AskAbout(rules) => {
                     let failed = "Claude Code didn't change what it asks about";
                     let answer = self.ask_about(rules.clone(), limit).await;
-                    if matches!(answer, Err(Unanswered::Refused(_))) {
-                        // The process stays in use after it, also with another model.
-                        self.doubt = None;
-                    }
                     answer.map_err(|e| Stuck::Rules(e.into_error(failed)))?;
                 }
             }

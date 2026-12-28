@@ -145,6 +145,22 @@ impl Rig {
         self.page.phase(Phase::Idle).await;
     }
 
+    /// The user stops the turn, and its driver says that the agent never got the message.
+    async fn stops_given_back(&self, times: usize) {
+        self.handle.stop().await.unwrap();
+        self.emit(DriverEvent::TurnDone {
+            outcome: Outcome::Stopped,
+            error: None,
+            usage: None,
+            cost_usd: None,
+            held_steers: Vec::new(),
+            unread: true,
+        })
+        .await;
+        self.page.ended(times).await;
+        self.page.phase(Phase::Idle).await;
+    }
+
     /// Whether the `times`th message brings instructions, and what the last ones were for.
     async fn brings(&self, times: usize) -> (bool, Option<(Access, Option<ResearchStyle>)>) {
         let call = self.script.called("startTurn", times).await;
@@ -1047,6 +1063,36 @@ async fn a_model_that_nobody_confirmed_stays_marked_on_the_way_back_from_another
     rig.marks(&["model"]).await;
 }
 
+/// Its answer says nothing of a turn that isn't with its agent yet, so what differs from that one
+/// is marked at once.
+#[tokio::test]
+async fn a_change_on_its_way_hides_nothing_of_a_turn_that_is_prepared() {
+    let rig = Rig::new(EDIT).await;
+    rig.started("one").await;
+    rig.finish(1).await;
+    rig.script.hold("configure");
+    let first = rig.change(to("full"));
+    rig.configured(1).await;
+    for agent in ["codex", "claude"] {
+        let patch = json!({ "agent": agent, "model": "m", "effort": "high",
+            "permission": "editFreely" });
+        rig.configure(patch).await.unwrap();
+    }
+    let gate = rig.prepared_slowly().await;
+    rig.send_and_forget("two");
+    rig.page.phase(Phase::Starting).await;
+    rig.marks(NONE).await;
+    rig.configure(to("full")).await.unwrap();
+    rig.marks(LEVEL).await;
+    rig.script.release("configure");
+    first.await.unwrap();
+    rig.marks(LEVEL).await;
+    gate.add_permits(9);
+    rig.script.release("configure");
+    rig.asked(2).await;
+    rig.marks(LEVEL).await;
+}
+
 /// The one that is on its way was overtaken by a pick for another agent.
 #[tokio::test]
 async fn a_late_answer_is_about_what_was_told_and_not_about_the_record() {
@@ -1664,6 +1710,78 @@ async fn a_conversation_that_starts_over_has_the_style_of_its_turn() {
     rig.started("two").await;
     rig.stops_unread(2).await;
     rig.marks(NONE).await;
+}
+
+/// Also one that nobody was sure of, because the start that brought it was refused.
+#[tokio::test]
+async fn a_conversation_that_starts_over_has_its_style_for_sure() {
+    let marked: &[&str] = &["researchStyle"];
+    let rig = Rig::of(Agent::Claude, RESEARCH).await;
+    rig.configure(research("deep")).await.unwrap();
+    rig.reads_one_and_closes().await;
+    rig.configure(research("brainstorm")).await.unwrap();
+    rig.script.fail("startTurn", "no answer");
+    rig.send_and_forget("two");
+    assert_eq!(rig.page.ended(2).await.0, Outcome::Failed);
+    rig.page.phase(Phase::Idle).await;
+    rig.script.mend("startTurn");
+    rig.marks(marked).await;
+    rig.started("three").await;
+    let reason = "gone".to_string();
+    rig.emit(DriverEvent::Fresh { reason }).await;
+    rig.asked(4).await;
+    rig.stops_unread(3).await;
+    rig.marks(NONE).await;
+}
+
+/// A request that names no item counts as the running turn's, so the message looks read.
+#[tokio::test]
+async fn a_style_that_came_with_a_message_given_back_unread_is_marked_and_comes_again() {
+    let marked: &[&str] = &["researchStyle"];
+    let rig = Rig::of(Agent::Claude, RESEARCH).await;
+    rig.configure(research("deep")).await.unwrap();
+    rig.reads_one_and_closes().await;
+    rig.configure(research("brainstorm")).await.unwrap();
+    rig.started("two").await;
+    rig.emit(approval("r", None)).await;
+    rig.look().await;
+    rig.stops_given_back(2).await;
+    rig.marks(marked).await;
+    rig.close().await;
+    rig.started("three").await;
+    let Call::StartTurn { text, .. } = rig.script.called("startTurn", 3).await else {
+        unreachable!()
+    };
+    assert_eq!(text, "[two] three");
+    let brainstorm = (Access::Research, Some(ResearchStyle::Brainstorm));
+    assert_eq!(rig.brings(3).await, (true, Some(brainstorm)));
+    rig.marks(NONE).await;
+}
+
+/// What nobody was sure of before such a message, nobody is after it. Its other settings went to
+/// the driver ahead of it.
+#[tokio::test]
+async fn a_message_given_back_unread_takes_back_its_style_alone() {
+    let marked: &[&str] = &["researchStyle"];
+    let rig = Rig::of(Agent::Claude, RESEARCH).await;
+    rig.configure(research("deep")).await.unwrap();
+    rig.reads_one_and_closes().await;
+    rig.configure(research("brainstorm")).await.unwrap();
+    rig.script.fail("startTurn", "no answer");
+    rig.send_and_forget("two");
+    assert_eq!(rig.page.ended(2).await.0, Outcome::Failed);
+    rig.page.phase(Phase::Idle).await;
+    rig.script.mend("startTurn");
+    rig.script.set_applied(NEXT);
+    rig.configure(json!({ "model": "m2" })).await.unwrap();
+    rig.marks(&["model", "researchStyle"]).await;
+    rig.started("three").await;
+    rig.emit(approval("r", None)).await;
+    rig.look().await;
+    rig.stops_given_back(3).await;
+    rig.marks(marked).await;
+    rig.configure(research("deep")).await.unwrap();
+    rig.marks(marked).await;
 }
 
 #[tokio::test]

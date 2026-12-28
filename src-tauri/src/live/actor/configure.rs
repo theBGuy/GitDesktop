@@ -48,6 +48,12 @@ impl Marks {
         Self::place(field).is_some_and(|at| self.0[at])
     }
 
+    fn clear(&mut self, field: &str) {
+        if let Some(at) = Self::place(field) {
+            self.0[at] = false;
+        }
+    }
+
     fn add(&mut self, more: Self) {
         for (mark, other) in self.0.iter_mut().zip(more.0) {
             *mark |= other;
@@ -152,6 +158,20 @@ impl Has {
         ]));
     }
 
+    /// The agent was given the instructions of `style`, whatever nobody was sure of before.
+    pub(super) fn surely_takes_style(&mut self, style: Option<ResearchStyle>) {
+        self.research_style = style;
+        self.may_differ.clear("researchStyle");
+    }
+
+    /// Takes the style of `other`, with the doubt there was about it.
+    pub(super) fn takes_style_of(&mut self, other: &Self) {
+        self.surely_takes_style(other.research_style);
+        if other.may_differ.has("researchStyle") {
+            self.may_have_another("researchStyle");
+        }
+    }
+
     pub(super) fn may_have_another(&mut self, field: &str) {
         self.may_differ.add(Marks::of([(field, true)]));
     }
@@ -161,7 +181,9 @@ impl Has {
         // Their order means nothing: a tick set again puts its server last.
         let servers = self.mcp_servers.as_ref().is_some_and(|has| {
             let next = &record.mcp_servers;
-            has.iter().any(|id| !next.contains(id)) || next.iter().any(|id| !has.contains(id))
+            has != next
+                && (has.iter().any(|id| !next.contains(id))
+                    || next.iter().any(|id| !has.contains(id)))
         });
         let mut marks = Marks::of([
             ("agent", self.agent != record.agent),
@@ -365,10 +387,13 @@ impl<H: Host> Actor<H> {
 
     /// What `differs_now`, without what is only new because its change is still on its way: the
     /// answer decides that. A field that the record has something else for by now waits for none,
-    /// and what is picked for another agent never goes to this driver.
+    /// what is picked for another agent never goes to this driver, and no answer decides anything
+    /// for a turn that isn't with its agent yet.
     fn marks_now(&self) -> Marks {
         let mut marks = self.differs_now();
-        if self.changing.is_empty() || self.agent != self.session.record.agent {
+        let is_prepared = self.turn.as_ref().is_some_and(|turn| !turn.asked);
+        let is_for_another = self.agent != self.session.record.agent;
+        if self.changing.is_empty() || is_for_another || is_prepared {
             return marks;
         }
         let record = Has::of(&self.session.record);

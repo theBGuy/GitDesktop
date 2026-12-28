@@ -450,8 +450,8 @@ async fn a_stricter_level_that_isnt_confirmed_needs_a_yes() {
         if fails {
             rig.script.fail("configure", "no answer");
         }
-        // Which model it has says nothing of the level. Nobody knows which, so the mark stays when
-        // the first one is picked again.
+        // At Never asks, unlike at Auto, the model says nothing of the level. Nobody knows which one
+        // it has, so the mark stays when the first one is picked again.
         for model in ["m2", "m"] {
             rig.configure(json!({ "model": model })).await.unwrap();
             rig.marks(&["model"]).await;
@@ -1478,9 +1478,9 @@ async fn only_a_yes_counts_while_the_start_waits_for_another_call() {
     }
 }
 
-/// Which model it has says nothing of the level.
+/// At Auto it doesn't: Claude can leave that with its model.
 #[tokio::test]
-async fn a_model_on_its_way_leaves_the_level_sure() {
+async fn a_model_on_its_way_leaves_never_asks_sure() {
     let (rig, _) = Rig::with_ours(EDIT).await;
     rig.configure(json!({ "permission": "full" }))
         .await
