@@ -7158,13 +7158,17 @@ mod tests {
             write(dir.path(), "b.txt", "mine\n");
             let state = AppState::default();
             let merge = merge_autostash(&state, repo.clone(), "feat".into(), into);
-            let (outcome, log) = spawn_logged(merge).await;
+            let (outcome, mut log) = spawn_logged(merge).await;
             assert!(
                 matches!(outcome, Ok(AutostashOutcome::Reapplied)),
                 "{into:?}: {outcome:?}"
             );
             assert_eq!(rev(&repo, "refs/heads/main").await, feat, "{into:?}");
             assert_eq!(read(dir.path(), "b.txt"), "mine\n", "{into:?}");
+            // The put-back names its entry by id, which differs from run to run.
+            let entry = put_backs(&log)[0].last().unwrap().clone();
+            let args = log.iter_mut().flatten();
+            args.for_each(|arg| *arg = arg.replace(&entry, "<entry>"));
             runs.push(log);
         }
         let looks = |log: &[Vec<String>]| -> Vec<usize> {
