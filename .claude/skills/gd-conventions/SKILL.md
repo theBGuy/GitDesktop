@@ -635,6 +635,12 @@ chords).
   `presentError(e).summary` from `@/lib/error-summary`, never a raw
   `errorMessage(e)`, which keeps the Rust error-kind lead (`invalid argument: …`)
   and every line of a multi-line message.
+- An error shown under a field that takes the focus is revealed together with
+  it. `landFocus` reveals the field alone, so in a short window (640 by 600 is
+  the smallest) the text below it can stay out of sight: after the landing, call
+  `revealFocusLanding` (`src/components/confirm-swap-focus.tsx`) on the element
+  that holds both. The author name in `src/features/welcome/CreateRepoDialog.tsx`
+  is the reference.
 - An error whose cause the user can put right in Settings names it as `fix` in
   `presentError`; a toast about that one error and its `ErrorDialog` then offer
   Open Settings, one about several errors doesn't (`composedErrorPresentation`
