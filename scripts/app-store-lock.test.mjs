@@ -2,10 +2,11 @@
 //
 // Heuristics: after ts-mask removes comments, strings, regexes, and JSX text,
 // store writes are tracked `store`-receiver `set/delete/save/clear/reset` calls
-// plus direct `foldIdentityKey` calls; named helper functions are followed through
-// direct call sites, and a lock callback is the arrow argument body or expression
-// up to withAppStoreLock's closing parenthesis. Static scanning deliberately does
-// not reason about dead branches or positional conditional saves/reloads.
+// plus direct `foldIdentityKey` and `moveToIdentityKey` calls; named helper
+// functions are followed through direct call sites, and a lock callback is the
+// arrow argument body or expression up to withAppStoreLock's closing parenthesis.
+// Static scanning deliberately does not reason about dead branches or positional
+// conditional saves/reloads.
 //
 // The scanner deliberately does not resolve cross-module write helpers, method
 // references (`keys.forEach(store.delete)`), `.bind()` calls, or computed members.
@@ -85,7 +86,8 @@ const STORE_RELOAD_PATTERN = new RegExp(
   `(?<![\\w$.])store(?:\\s+as\\s+[^;,)]+)?\\s*\\)*\\s*(?:\\?\\.|!\\.|\\.)\\s*reload\\s*\\(`,
   "g",
 );
-const FOLD_PATTERN = /\bfoldIdentityKey\s*(?:<[^>]*>)?\s*\(/g;
+const FOLD_PATTERN =
+  /\b(?:foldIdentityKey|moveToIdentityKey)\s*(?:<[^>]*>)?\s*\(/g;
 const LOCKED_CALLBACK_SHAPES =
   /\b(?:setTimeout|queueMicrotask)\s*\(|\.\s*(?:then|on)\s*\(/g;
 const LOADER_IMPORT_SOURCES = [
@@ -441,7 +443,7 @@ function scanSource(source, file = "fixture.ts") {
     (match) =>
       !functions.some(
         (fn) =>
-          fn.name === "foldIdentityKey" &&
+          ["foldIdentityKey", "moveToIdentityKey"].includes(fn.name) &&
           match.index >= fn.nameIndex &&
           match.index < fn.open,
       ),
@@ -553,9 +555,13 @@ function scanSource(source, file = "fixture.ts") {
   )
     structuralFailures.push("exported loader call results are unsupported");
   if (
-    /\bimport\s*\{[\s\S]*\bfoldIdentityKey\s+as\s+[A-Za-z_$][\w$]*/.test(masked)
+    /\bimport\s*\{[\s\S]*\b(?:foldIdentityKey|moveToIdentityKey)\s+as\s+[A-Za-z_$][\w$]*/.test(
+      masked,
+    )
   )
-    structuralFailures.push("aliased import of foldIdentityKey is unsupported");
+    structuralFailures.push(
+      "aliased import of foldIdentityKey or moveToIdentityKey is unsupported",
+    );
   if (identity.failures.length) structuralFailures.push(...identity.failures);
   writes.sort((a, b) => a.index - b.index);
   let unawaited;
@@ -1356,15 +1362,18 @@ const fake = "store.set('string', 1)";`,
     ),
   );
 
-  const foldOutside = scanSource(
-    'const getStore = memoizedStoreLoader("fixture.json");\nasync function keyFor() { return foldIdentityKey(store, "tag", "repo", "id", merge); }',
-    "src/lib/jira/store.ts",
-  );
-  assert.ok(
-    foldOutside.failures.some((failure) =>
-      /outside a withAppStoreLock/.test(failure.message),
-    ),
-  );
+  for (const fold of ["foldIdentityKey", "moveToIdentityKey"]) {
+    const foldOutside = scanSource(
+      `const getStore = memoizedStoreLoader("fixture.json");\nasync function keyFor() { return ${fold}(store, "repo", "id", merge); }`,
+      "src/lib/jira/store.ts",
+    );
+    assert.ok(
+      foldOutside.failures.some((failure) =>
+        /outside a withAppStoreLock/.test(failure.message),
+      ),
+      fold,
+    );
+  }
 
   const foldBeforeReload = scanSource(
     'const getStore = memoizedStoreLoader("fixture.json");\nasync function save() { const store = await getStore(); await withAppStoreLock("fixture.json", async () => { await foldIdentityKey(store, "tag", "repo", "id", merge); await store.reload(); await store.save(); }); }',
@@ -1685,14 +1694,17 @@ const fake = "store.set('string', 1)";`,
     /inside \.\s*then|inside \.then/,
   );
 
-  const foldAlias = scanSource(
-    'import { memoizedStoreLoader } from "@/lib/plugin-store"; import { foldIdentityKey as fold } from "@/lib/git/repo-identity"; const getStore = memoizedStoreLoader("fixture.json"); async function save() { const store = await getStore(); await withAppStoreLock("fixture.json", async () => { await store.reload(); await fold(store, "x", a, b, merge); await store.save(); }); }',
-    "src/lib/jira/store.ts",
-  );
-  assert.match(
-    foldAlias.failures.map((failure) => failure.message).join("\n"),
-    /aliased import of foldIdentityKey/,
-  );
+  for (const name of ["foldIdentityKey", "moveToIdentityKey"]) {
+    const foldAlias = scanSource(
+      `import { memoizedStoreLoader } from "@/lib/plugin-store"; import { ${name} as fold } from "@/lib/git/repo-identity"; const getStore = memoizedStoreLoader("fixture.json"); async function save() { const store = await getStore(); await withAppStoreLock("fixture.json", async () => { await store.reload(); await fold(store, a, b, merge); await store.save(); }); }`,
+      "src/lib/jira/store.ts",
+    );
+    assert.match(
+      foldAlias.failures.map((failure) => failure.message).join("\n"),
+      /aliased import of foldIdentityKey or moveToIdentityKey/,
+      name,
+    );
+  }
 
   const unawaitedSave = scanSource(
     'import { memoizedStoreLoader } from "@/lib/plugin-store"; import { withAppStoreLock } from "@/lib/app-store-lock"; const getStore = memoizedStoreLoader("fixture.json"); async function save() { const store = await getStore(); await withAppStoreLock("fixture.json", async () => { await store.reload(); await store.set("x", 1); void store.save(); }); }',

@@ -2755,12 +2755,34 @@ one grep away on the named symbol. Grows via Conventions-sync.
   missing or empty file as success without touching memory, so the failed
   values would stay; the raw one rejects there and the helper falls back to
   its pre-write snapshot instead. And the relocate migration's reloads
-  (`src/lib/repo-data-migration.ts`): re-homing runs outside the feature
-  modules' write queues and writes back unconditionally, so the tolerant
-  reload's tolerate-or-rethrow decision isn't the guard it needs. Every opener
+  (`src/lib/repo-data-migration.ts`): re-homing writes back unconditionally,
+  so the tolerant reload's tolerate-or-rethrow decision isn't the guard it
+  needs. Of the stores walked there, only the two in `SAVED_WHOLE` also move in
+  their own module's queue, on the store that module has open;
+  `scripts.json` and `repo-tabs.json` move elsewhere, in theirs. Every opener
   passes `storeLoadOptions(file)`: autosave is off unless the file is in
   `AUTOSAVE_STORES`, so each write force-saves or its file joins that list
   (pinned by `scripts/plugin-store-rollback.test.mjs`).
+  `local-prs.json` and `local-issues.json` (`SAVED_WHOLE`) are saved whole:
+  `save()` runs the `app_store_save` command, which replaces the file only once
+  the new version is complete. Every opener passes its store through
+  `savedWhole`, the relocate migration included: the plugin's own save beside a
+  replacing one would fill a file nobody sees. Rust has the same list and refuses
+  any other store, and one that was closed since: change both lists and the
+  command's arguments together (`scripts/stores-saved-whole.test.mjs`).
+  `savedWhole` also marks the store (`isSavedWhole`), and `writeWithRollback`
+  never saves a marked one after a failed write: the file is as the last whole save
+  left it (a write that first moves an old key saves twice), and memory goes back to
+  the file or, if that can't be read, to what it held before, approvals included.
+  Memory may stand in for a lost `local-prs.json`, an approval in it never does.
+  The page's write over an empty or missing file drops them first
+  (`dropApprovals` in `src/lib/pulls/local.ts`) and always saves, also when it
+  changes nothing; the Rust repair drops them itself. An operation that rejects,
+  sets a damaged file aside or drops approvals over a lost one re-reads every
+  `["local-prs"]` list by itself; a plain re-read of a whole file re-reads none.
+  `listLocalPrs` and `listLocalIssues` read in the same queue as the writes, so a
+  list never shows a change whose save can still be refused, and nothing that runs
+  in that queue may wait for a list.
 - **Plugin-store writes take the cross-process lock** — a store a second app
   instance (or the MCP server) can write wraps its read-modify-write in
   `withAppStoreLock` (`src/lib/app-store-lock.ts`): identity/git resolution
@@ -2847,7 +2869,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   remount: a consumer gating on `data !== undefined` must treat the error as
   settled (fall back to the raw path, the key the swallowing `repoIdentity` and
   the disk loaders use) or its gate never opens. A store's WRITER takes
-  `repoIdentityStrict` unless its reads heal through a `foldIdentityKey` fold:
+  `repoIdentityStrict` unless its reads heal through a `foldIdentityKey` fold
+  (once per session; the two local-record stores move the raw key on every write,
+  through `moveToIdentityKey`):
   swallowing in a fold-less writer mints a record no healed read consults (the
   exemplar is `conversation-filters/store.ts`); loaders may still swallow, since
   a defaults read costs one session, never a strand. `pnpm run checks` fails the
@@ -3544,7 +3568,11 @@ one grep away on the named symbol. Grows via Conventions-sync.
   memory whose save hasn't run at the quit is lost. A damaged store file is
   moved to `<name>.damaged` and replaced in one step, by the guard or by the
   `app_store_set_aside` command; the page never saves after it. Both run under
-  one mutex, so code under it never waits for the main thread. While
+  one mutex, so code under it never waits for the main thread. A repair of
+  `local-prs.json` leaves the approvals out. The stores in `SAVED_WHOLE` are
+  never saved by the plugin, but for a `load` that lands after the guard is done
+  (that module's Known limits): the page's save and the repair write a new file
+  and rename it over the old one, each store under a mutex of its own. While
   settings.json holds `"unchecked": true`, its defaults are nobody's choice: a
   Rust reader that decides what an MCP recipe may show AI, or what agents may
   start by themselves, refuses or reads the switch as off, whatever is stored.

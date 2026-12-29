@@ -407,6 +407,7 @@ pub fn run() {
             store_lock_commands::app_store_lock_acquire,
             store_lock_commands::app_store_lock_release,
             app_data_stores::app_store_set_aside,
+            app_data_stores::app_store_save,
             automation_claims::claim_automation_run,
             automation_claims::release_automation_claim,
             automation_claims::touch_automation_claim,

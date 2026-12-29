@@ -109,13 +109,15 @@ export async function repoIdentity(repoPath: string): Promise<string> {
     return await repoIdentityStrict(repoPath);
   } catch {
     // Unaged, unlike the query reader's bounded grace, because the two non-refusing
-    // surfaces lose differently. Here a fallback REDIRECTS a write: a raw-path
-    // record is one that healed reads never consult once an identity-keyed record
-    // exists, and foldIdentityKey's once-per-session guard won't migrate it — the
-    // write is lost with nothing on screen. A reader running out of grace only
-    // renders an error body, which is visible and self-corrects. So a path resolved
-    // once never answers the raw path again; the TTL still heals a reused path
-    // within its window whenever git is answering at all.
+    // surfaces lose differently. Here a fallback REDIRECTS a write: no other
+    // checkout reads a raw-path record, nor do some healed reads (branch rules, the
+    // Jira link) once an identity-keyed one exists. The local pull requests and issues,
+    // the deleted branches and the commit options move it on their next write; in the
+    // other stores foldIdentityKey's once-per-session guard can leave it there, or
+    // nothing moves it, and nothing on screen says so. A reader running out of grace
+    // only renders an error body, which is visible and self-corrects. So a path
+    // resolved once never answers the raw path again; the TTL still heals a reused
+    // path within its window whenever git is answering at all.
     return peekRepoIdentity(repoPath) ?? repoPath;
   }
 }
@@ -144,9 +146,34 @@ export function mergeById<T extends { id: string }>(
 // rather than each redoing it. A rejected fold is dropped from the map so a later
 // call retries. Keyed `tag::repoPath` (a printable separator — never an invisible
 // sentinel, which git treats as a binary file). Deliberately NOT expired alongside
-// the identity memo: a path holds at most one legacy record, so a guard that
-// outlives a path changing hands only skips a fold with nothing left to move.
-const folds = new Map<string, Promise<void>>();
+// the identity memo: a guard that outlives a path changing hands only skips records
+// that came back under the raw path, and a store whose writes must find those calls
+// moveToIdentityKey instead.
+const folds = new Map<string, Promise<string>>();
+
+/** Moves the records stored under the raw checkout path into `id`, as
+ *  {@link foldIdentityKey} does but on every call: an old key can come back after a move,
+ *  from a rollback or another window's write. For the local pull requests and issues, whose
+ *  lists merge that key on every read: a record that is back under it shows, so it must stay
+ *  changeable. The caller holds the store's queue and lock. */
+export async function moveToIdentityKey<T>(
+  store: Store,
+  repoPath: string,
+  id: string,
+  merge: (identityVal: T | undefined, legacyVal: T) => T,
+): Promise<string> {
+  // Fallback fired (git unresolved): the raw path IS the key, so there's no
+  // distinct legacy entry to fold.
+  if (id === repoPath) return id;
+  const legacy = await store.get<T>(repoPath);
+  if (legacy != null) {
+    const current = await store.get<T>(id);
+    await store.set(id, merge(current, legacy));
+    await store.delete(repoPath);
+    await store.save();
+  }
+  return id;
+}
 
 /** Once per session, fold any record still stored under the raw checkout path
  *  (pre-identity-keying) into `id` — the identity the caller already resolved with
@@ -165,23 +192,13 @@ export async function foldIdentityKey<T>(
   id: string,
   merge: (identityVal: T | undefined, legacyVal: T) => T,
 ): Promise<string> {
-  // Fallback fired (git unresolved): the raw path IS the key, so there's no
-  // distinct legacy entry to fold.
   if (id === repoPath) return id;
   const guard = `${tag}::${repoPath}`;
   // Register the fold synchronously (before the first await) so two concurrent
   // callers share one fold + one save. On failure, drop it so a later call retries.
   let fold = folds.get(guard);
   if (!fold) {
-    fold = (async () => {
-      const legacy = await store.get<T>(repoPath);
-      if (legacy != null) {
-        const current = await store.get<T>(id);
-        await store.set(id, merge(current, legacy));
-        await store.delete(repoPath);
-        await store.save();
-      }
-    })().catch((e) => {
+    fold = moveToIdentityKey(store, repoPath, id, merge).catch((e) => {
       folds.delete(guard);
       throw e;
     });

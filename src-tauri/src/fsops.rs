@@ -71,12 +71,25 @@ fn sweep_stale_temps(dir: &Path, file_name: &str) {
 ///
 /// `std::fs::rename` replaces an existing destination on every platform (on Windows via
 /// `MoveFileEx` + `MOVEFILE_REPLACE_EXISTING`). On IO failure (target locked,
-/// permissions) the temp file is removed rather than leaked.
+/// permissions, a full disk) the temp file is removed, best effort: one that another program
+/// holds stays for a later write's sweep.
 pub fn atomic_write(path: &Path, contents: &[u8]) -> AppResult<()> {
     let dir = path.parent().ok_or_else(|| {
         AppError::Command(format!("path {} has no parent directory", path.display()))
     })?;
     std::fs::create_dir_all(dir)?;
+    replace_file(dir, path, |temp| std::fs::write(temp, contents))?;
+    Ok(())
+}
+
+/// Lets `write` fill a new temp file in `dir`, the folder of `path`, and renames it over `path`.
+/// Where either fails, the temp file goes at once, with whatever part of it was written. That is
+/// best effort: on Windows a scanner can hold it, and then a later sweep takes it.
+fn replace_file(
+    dir: &Path,
+    path: &Path,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -85,21 +98,73 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> AppResult<()> {
     // adding our own, so a sensitive dir like a repo root doesn't accumulate strays.
     sweep_stale_temps(dir, &file_name);
     let tmp = dir.join(temp_name(&file_name, "tmp"));
-    std::fs::write(&tmp, contents)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    let done = write(&tmp).and_then(|()| std::fs::rename(&tmp, path));
+    done.inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-        return Err(AppError::Io(e));
-    }
-    Ok(())
+    })
 }
 
-/// Waits before each new try of a file operation another program briefly blocks, and the
-/// errors that say so (access denied, sharing violation): git for Windows' own figures
-/// (compat/mingw.c `retry_ask_yes_no`, `is_file_in_use_error`).
+/// [`atomic_write`] that keeps two things a write into the old file would keep: a `path` that is
+/// a link stays one, and its target is replaced; and on Unix the new file has the old one's mode
+/// before it has the name. A link to nothing is an error. Nothing is flushed to the disk.
+pub(crate) fn atomic_overwrite(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let path = end_of_links(path)?;
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    replace_file(dir, &path, |temp| write_like(&path, temp, contents))
+}
+
+/// Where a write to `path` lands: `path` itself, or the file a link leads to. Only the system
+/// follows a link, and one to nothing is its error: where a `..` in a target leads differs
+/// between systems once a folder on the way is a link too. A look that fails is an error, or a
+/// link it didn't see would be replaced itself.
+fn end_of_links(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(file) if file.is_symlink() => std::fs::canonicalize(path),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(path.into()),
+    }
+}
+
+/// Creates `temp` with `contents`, on Unix with the mode of `old` when that exists, set before
+/// the first byte is written. The group of `old` isn't kept. A mode that can't be read is an
+/// error, since the file could be open to more users without it.
+fn write_like(old: &Path, temp: &Path, contents: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    match std::fs::metadata(old) {
+        Ok(old) => {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            let mut file = options
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(temp)?;
+            // Where it fails, the file stays the owner's alone.
+            let _ = file.set_permissions(old.permissions());
+            return file.write_all(contents);
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        Err(_) => {}
+    }
+    #[cfg(not(unix))]
+    let _ = old;
+    std::fs::write(temp, contents)
+}
+
+/// Waits before each new try of a file operation another program briefly blocks: git for
+/// Windows' own figures (compat/mingw.c `retry_ask_yes_no`).
 #[cfg(windows)]
 const HELD_OPEN_WAITS_MS: [u64; 5] = [0, 1, 10, 20, 40];
-#[cfg(windows)]
-const HELD_OPEN_ERRORS: [i32; 2] = [5, 32];
+
+/// Whether `error` says that another program has the file open: on Windows access denied or a
+/// sharing violation (git's compat/mingw.c `is_file_in_use_error`), never on other systems.
+pub(crate) fn is_held_open(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+}
 
 /// Runs `op`, and on Windows again while another program has the file open; the last try's
 /// error is the result. The waits hold no thread.
@@ -110,10 +175,7 @@ where
     #[cfg(windows)]
     for wait in HELD_OPEN_WAITS_MS {
         match op().await {
-            Err(e)
-                if e.raw_os_error()
-                    .is_some_and(|code| HELD_OPEN_ERRORS.contains(&code)) =>
-            {
+            Err(e) if is_held_open(&e) => {
                 tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
             }
             done => return done,
@@ -2389,6 +2451,221 @@ mod tests {
         assert!(!ours.exists(), "an old leftover of ours goes");
         assert!(fresh.exists(), "one another writer may still use stays");
         assert!(backup.exists(), "another program's file stays");
+    }
+
+    #[test]
+    fn an_overwrite_makes_its_folder_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("app");
+        let target = folder.join("x.json");
+        for contents in ["first", "", "second"] {
+            atomic_overwrite(&target, contents.as_bytes()).unwrap();
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), contents);
+            assert_eq!(names_in(&folder), ["x.json"]);
+        }
+        // A rename never replaces a folder that holds something.
+        atomic_overwrite(&folder, b"new").unwrap_err();
+        assert_eq!(names_in(dir.path()), ["app"]);
+        assert_eq!(names_in(&folder), ["x.json"]);
+    }
+
+    /// The body of both writes: the disk fills up after a part is written.
+    #[test]
+    fn a_write_that_fails_half_way_leaves_no_temp_file_and_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("x.json");
+        std::fs::write(&target, "old").unwrap();
+        let failed = replace_file(dir.path(), &target, |temp| {
+            std::fs::write(temp, "a part").unwrap();
+            assert_eq!(names_in(dir.path()).len(), 2);
+            Err(std::io::ErrorKind::StorageFull.into())
+        });
+        assert_eq!(failed.unwrap_err().kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(names_in(dir.path()), ["x.json"]);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+    }
+
+    /// Through links whose target is given from their own folder.
+    #[test]
+    fn an_overwrite_goes_to_the_target_of_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let (first, second) = (dir.path().join("first"), elsewhere.join("second"));
+        if !file_link(&Path::new("elsewhere").join("second"), &first)
+            || !file_link(Path::new("target"), &second)
+        {
+            return;
+        }
+        std::fs::write(elsewhere.join("target"), "old").unwrap();
+        for contents in ["new", "newer"] {
+            atomic_overwrite(&first, contents.as_bytes()).unwrap();
+            for link in [&first, &second] {
+                assert!(link.symlink_metadata().unwrap().is_symlink(), "{link:?}");
+            }
+            let target = std::fs::read_to_string(elsewhere.join("target")).unwrap();
+            assert_eq!(target, contents);
+            assert_eq!(names_in(dir.path()), ["elsewhere", "first"]);
+            assert_eq!(names_in(&elsewhere), ["second", "target"]);
+        }
+        atomic_write(&first, b"its own").unwrap();
+        assert!(first.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "newer");
+    }
+
+    /// A link to nothing, to a folder that isn't there, and to another such link.
+    #[test]
+    fn an_overwrite_makes_nothing_for_a_link_to_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let links = ["alone", "far", "first"].map(|name| dir.path().join(name));
+        let targets = ["gone", "no-folder/gone", "alone"];
+        for (link, target) in links.iter().zip(targets) {
+            let target = target.replace('/', std::path::MAIN_SEPARATOR_STR);
+            if !file_link(Path::new(&target), link) {
+                return;
+            }
+        }
+        for link in &links {
+            let refused = atomic_overwrite(link, b"new").unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::NotFound, "{link:?}");
+            assert!(refused.raw_os_error().is_some(), "{refused}");
+            assert!(link.symlink_metadata().unwrap().is_symlink(), "{link:?}");
+            assert_eq!(names_in(dir.path()), ["alone", "far", "first"]);
+        }
+    }
+
+    /// The link's own folder is reached through another link, and its target lies above that
+    /// folder. The systems differ on where that is, so both places have a file: the one that a
+    /// read finds is written.
+    #[test]
+    fn an_overwrite_lands_where_a_read_the_same_way_finds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, way) = (dir.path().join("real"), dir.path().join("way"));
+        std::fs::create_dir_all(real.join("app")).unwrap();
+        #[cfg(windows)]
+        crate::test_junction::make_junction(&way, &real.join("app"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(real.join("app"), &way).unwrap();
+        if !file_link(
+            &Path::new("..").join("x.json"),
+            &real.join("app").join("x.json"),
+        ) {
+            return;
+        }
+        let places = [real.join("x.json"), dir.path().join("x.json")];
+        for place in &places {
+            std::fs::write(place, "old").unwrap();
+        }
+        let stored = way.join("x.json");
+        for contents in ["new", "newer"] {
+            atomic_overwrite(&stored, contents.as_bytes()).unwrap();
+            assert_eq!(std::fs::read_to_string(&stored).unwrap(), contents);
+            let mut texts = places
+                .each_ref()
+                .map(|at| std::fs::read_to_string(at).unwrap());
+            texts.sort();
+            assert_eq!(texts, [contents, "old"]);
+            assert!(stored.symlink_metadata().unwrap().is_symlink());
+            assert_eq!(names_in(dir.path()), ["real", "way", "x.json"]);
+            assert_eq!(names_in(&real), ["app", "x.json"]);
+            assert_eq!(names_in(&way), ["x.json"]);
+        }
+    }
+
+    /// A folder without search rights hides what is in it, but not that it is there.
+    #[cfg(unix)]
+    #[test]
+    fn an_overwrite_takes_only_not_found_for_not_there() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: takes no argument and can't fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root may search every folder");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        let (link, old) = (closed.join("link"), closed.join("old"));
+        std::fs::write(&old, "old").unwrap();
+        assert!(file_link(Path::new("old"), &link));
+        let temp = dir.path().join("temp");
+        let set = |mode| std::fs::set_permissions(&closed, PermissionsExt::from_mode(mode));
+        set(0o600).unwrap();
+        let (end, written) = (end_of_links(&link), write_like(&old, &temp, b"new"));
+        set(0o700).unwrap();
+        for refused in [end.unwrap_err(), written.unwrap_err()] {
+            assert_eq!(refused.raw_os_error(), Some(libc::EACCES), "{refused}");
+        }
+        assert_eq!(names_in(dir.path()), ["closed"]);
+
+        let gone = closed.join("gone");
+        assert_eq!(end_of_links(&gone).unwrap(), gone);
+        write_like(&gone, &temp, b"new").unwrap();
+        assert_eq!(std::fs::read(&temp).unwrap(), b"new");
+    }
+
+    /// Windows answers what a file is whoever holds it, so the look refuses no save by itself.
+    #[cfg(windows)]
+    #[test]
+    fn the_look_for_a_link_works_while_the_file_is_held_alone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (file, link) = (dir.path().join("x.json"), dir.path().join("link"));
+        std::fs::write(&file, "old").unwrap();
+        let has_link = file_link(Path::new("x.json"), &link);
+        let mut options = std::fs::OpenOptions::new();
+        let held = options.read(true).write(true).share_mode(0).open(&file);
+        let held = held.unwrap();
+        assert_eq!(std::fs::read(&file).unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(end_of_links(&file).unwrap(), file);
+        if has_link {
+            let end = end_of_links(&link).unwrap();
+            assert_eq!(end, std::fs::canonicalize(&file).unwrap());
+        }
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_itself_is_an_error_for_an_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("x.json");
+        assert!(file_link(Path::new("x.json"), &link));
+        atomic_overwrite(&link, b"new").unwrap_err();
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(names_in(dir.path()), ["x.json"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_an_overwrite_keeps_the_old_files_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let (new, old) = (dir.path().join("new"), dir.path().join("old"));
+        std::fs::write(&new, "").unwrap();
+        for kept in [0o600, 0o640, 0o604, 0o666] {
+            std::fs::write(&old, "old").unwrap();
+            std::fs::set_permissions(&old, PermissionsExt::from_mode(kept)).unwrap();
+            atomic_overwrite(&old, b"new").unwrap();
+            assert_eq!(mode(&old), kept, "{kept:o}");
+            atomic_write(&old, b"new").unwrap();
+            assert_eq!(mode(&old), mode(&new), "{kept:o}");
+        }
+        std::fs::remove_file(&old).unwrap();
+        atomic_overwrite(&old, b"new").unwrap();
+        assert_eq!(mode(&old), mode(&new), "nobody closed it to others");
+    }
+
+    #[test]
+    fn a_file_is_held_open_only_by_windows_two_errors() {
+        for code in [0, 2, 5, 13, 28, 32, 33, 112] {
+            let error = std::io::Error::from_raw_os_error(code);
+            let is_one = cfg!(windows) && [5, 32].contains(&code);
+            assert_eq!(is_held_open(&error), is_one, "{code}");
+        }
+        assert!(!is_held_open(&std::io::Error::other("x")));
+        assert!(!is_held_open(&std::io::ErrorKind::PermissionDenied.into()));
     }
 
     #[test]

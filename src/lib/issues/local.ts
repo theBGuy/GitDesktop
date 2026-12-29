@@ -1,7 +1,8 @@
 import { withAppStoreLock } from "@/lib/app-store-lock";
 import {
-  foldIdentityKey,
   mergeById,
+  moveToIdentityKey,
+  peekRepoIdentity,
   repoIdentity,
 } from "@/lib/git/repo-identity";
 import {
@@ -38,9 +39,10 @@ export interface LocalIssue {
 const STORE_FILE = "local-issues.json";
 const getStore = memoizedStoreLoader(STORE_FILE);
 
-// Serialize every read-modify-write on this store (and the reload) through one in-process
-// queue — mirrors the local-PR store. Without it two overlapping mutations each reload the
-// SAME disk snapshot before either saves, and the later write drops the earlier one's change.
+// Serialize every read-modify-write on this store (the lists and the reload too) through one
+// in-process queue — mirrors the local-PR store. Without it two overlapping mutations each
+// reload the SAME disk snapshot before either saves, and the later write drops the earlier
+// one's change.
 // writeAll force-saves (autosave is off for this store) so each reload sees a current one.
 // Each mutation also takes the cross-instance store lock against out-of-process writers.
 let opChain: Promise<unknown> = Promise.resolve();
@@ -49,6 +51,14 @@ function serialize<T>(op: () => Promise<T>): Promise<T> {
   // Keep the queue alive whether `op` fulfilled or rejected; callers still get `run`.
   opChain = run.catch(() => undefined);
   return run;
+}
+
+/** Runs a relocate's move of this store's records in the queue, as `queueLocalPrMove` in
+ *  `@/lib/pulls/local` does, on the same terms. */
+export function queueLocalIssueMove(
+  move: (store: Awaited<ReturnType<typeof getStore>>) => Promise<void>,
+): Promise<void> {
+  return serialize(async () => move(await getStore()));
 }
 
 async function reloadRaw(): Promise<void> {
@@ -63,29 +73,28 @@ const withLabels = (i: LocalIssue): LocalIssue => ({
 /** Keyed by the repo's worktree-stable identity (not its checkout path) so issues
  *  are shared across the main checkout and every worktree. This read-only path
  *  merges in any records still under a legacy checkout-path key (folded on the
- *  next mutation), so a worktree-created issue shows up right away. */
+ *  next mutation), so a worktree-created issue shows up right away. Read between two
+ *  operations and by the newest identity, as `listLocalPrs` is, so it never shows a change
+ *  that isn't saved. */
 export async function listLocalIssues(repo: string): Promise<LocalIssue[]> {
-  const store = await getStore();
-  const id = await repoIdentity(repo);
-  const primary = (await store.get<LocalIssue[]>(id)) ?? [];
-  const legacy =
-    id === repo ? [] : ((await store.get<LocalIssue[]>(repo)) ?? []);
-  // Tolerate issues saved before the labels field existed.
-  return mergeById(primary, legacy).map(withLabels);
+  const identity = await repoIdentity(repo);
+  return serialize(async () => {
+    const store = await getStore();
+    const id = peekRepoIdentity(repo) ?? identity;
+    const primary = (await store.get<LocalIssue[]>(id)) ?? [];
+    const legacy =
+      id === repo ? [] : ((await store.get<LocalIssue[]>(repo)) ?? []);
+    // Tolerate issues saved before the labels field existed.
+    return mergeById(primary, legacy).map(withLabels);
+  });
 }
 
 /** Identity store key for `repo` (`identity` resolved before the store lock), folding
- *  any legacy checkout-path records onto it once. Call under the lock after
- *  `reloadRaw`. */
+ *  any legacy checkout-path records onto it, on every write as the local-PR store does.
+ *  Call under the lock after `reloadRaw`. */
 async function keyFor(repo: string, identity: string): Promise<string> {
   const store = await getStore();
-  return foldIdentityKey<LocalIssue[]>(
-    store,
-    "local-issues",
-    repo,
-    identity,
-    mergeById,
-  );
+  return moveToIdentityKey<LocalIssue[]>(store, repo, identity, mergeById);
 }
 
 async function readByKey(key: string): Promise<LocalIssue[]> {
@@ -140,7 +149,8 @@ export async function createLocalIssue(
 
 /** Apply `mutate` to the FRESH on-disk record for `id`, then persist — mirrors
  *  updateLocalPr so both local-entity stores share one reconcile-before-mutate shape.
- *  Throws if the issue no longer exists. */
+ *  A `mutate` that returns the very record it was given writes no record change, though
+ *  records still under an old key are moved. Throws if the issue no longer exists. */
 export async function updateLocalIssue(
   repo: string,
   id: string,
@@ -159,10 +169,12 @@ export async function updateLocalIssue(
           throw new Error(
             `no local issue with id ${id} — it may have been deleted or belong to a different repository`,
           );
+        const updated = mutate(all[idx]);
+        if (updated === all[idx]) return updated;
         const next = [...all];
-        next[idx] = mutate(all[idx]);
+        next[idx] = updated;
         await writeAll(key, next);
-        return next[idx];
+        return updated;
       });
     });
   });

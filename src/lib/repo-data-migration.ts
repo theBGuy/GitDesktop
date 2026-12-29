@@ -1,12 +1,16 @@
 import { load } from "@tauri-apps/plugin-store";
 import { withAppStoreLock } from "@/lib/app-store-lock";
 import { peekRepoIdentity, repoIdentity } from "@/lib/git/repo-identity";
+import { queueLocalIssueMove } from "@/lib/issues/local";
 import {
   isDamagedStore,
+  isSavedWhole,
   nothingToPreserve,
+  savedWhole,
   storeLoadOptions,
 } from "@/lib/plugin-store";
 import { writeWithRollback } from "@/lib/plugin-store-rollback";
+import { queueLocalPrMove } from "@/lib/pulls/local";
 import { norm } from "@/lib/repo-key";
 import {
   getRepoTabs,
@@ -62,19 +66,35 @@ import { COLD_START, storeName } from "@/lib/test-mode";
 // notifications.json (transient), analytics / agent-numbers / jira-field-maps
 // (not per-repo).
 //
-// Accepted residuals: this runs outside the feature modules' in-process write queues
-// (each file's section holds the cross-instance store lock, so only same-process
-// peers can interleave between its reload() and save()); and a store that throws
-// twice orphans its old-key data permanently — nothing retries on reopen,
-// and the stores' own later folds and moves only re-home the CURRENT checkout's
-// raw-path key, never the departed `<oldPath>/.git` key.
+// Accepted residuals: of the stores walked here, only local-prs.json and
+// local-issues.json move in their own module's queue, which holds every open, list, re-read
+// and write of this window. The others hold just the store lock, which a re-read of this
+// window can go without: one that lands between the reload and the save puts the file's
+// values back in memory, and the file can keep its old key, so values that only that key
+// holds stay where the new location doesn't look. (An open that is still going re-reads only
+// a memory that it has just found without values.)
+// A write of this window that got no lock can do more. One that read the new key before the
+// move and saves its own value under it after the move replaces what was moved. One that
+// re-reads between the first set and the delete, and saves between the delete and the second
+// set, leaves the file with neither key if our own save is then refused. That set comes only
+// when something that moved is gone by then: it overwrites what one saves between the read
+// ahead of it and itself, and brings back a moved record that one has just deleted.
+// A store that throws twice, or once over a missing, empty or damaged file, keeps its
+// values under the old key, and so does every store that hasn't moved yet when the app
+// quits in the middle. Nothing retries: the recents row names the new place by then, so
+// the relocate isn't offered again, and the stores' own later folds and moves only
+// re-home the CURRENT checkout's raw-path key, never the departed `<oldPath>/.git` key.
 
 /** Load through `storeLoadOptions`: the plugin keeps one instance per file and the
  *  first opener fixes its options, so this load must not arm autosave on a
- *  force-saving store. */
-function loadStore(file: string) {
-  return load(storeName(file), storeLoadOptions(file));
+ *  force-saving store. Through `savedWhole`, since every save of a store has to go one way.
+ *  A store with a queue comes from its module instead: each `load` is one more that can reach
+ *  the plugin after the quit guard has closed the store. */
+async function loadStore(file: string) {
+  return savedWhole(file, await load(storeName(file), storeLoadOptions(file)));
 }
+
+type OpenedStore = Awaited<ReturnType<typeof loadStore>>;
 
 /** How a store's per-repo values combine when both the old and new keys hold data. */
 type MergeClass = "id-merge" | "inner-key" | "keep-new";
@@ -83,6 +103,9 @@ type MergeClass = "id-merge" | "inner-key" | "keep-new";
 interface IdentityStore {
   file: string;
   merge: MergeClass;
+  /** Runs the migration in the queue of the module that owns the store, on the store that has
+   *  open. It must not wait for that queue again from inside. Absent: it runs beside it. */
+  queue?: (move: (store: OpenedStore) => Promise<void>) => Promise<void>;
   /** For nested layouts (automations.json), the top-level key holding the config
    *  object, plus how to read/write the per-repo `Record<repoKey, V>` within it. */
   nested?: {
@@ -94,8 +117,8 @@ interface IdentityStore {
 }
 
 const IDENTITY_STORES: IdentityStore[] = [
-  { file: "local-prs.json", merge: "id-merge" },
-  { file: "local-issues.json", merge: "id-merge" },
+  { file: "local-prs.json", merge: "id-merge", queue: queueLocalPrMove },
+  { file: "local-issues.json", merge: "id-merge", queue: queueLocalIssueMove },
   { file: "pr-reviews.json", merge: "id-merge" },
   { file: "automation-results.json", merge: "id-merge" },
   // The reserved "global-markers" key is not a repo key, and the walk below only
@@ -227,6 +250,14 @@ function combine(
   return newVal !== undefined ? newVal : oldVals[0];
 }
 
+/** Whether `combine` has put something of the old values into `now`: it never takes anything out
+ *  of that, so more entries say so. */
+function broughtBack(now: unknown, combined: unknown): boolean {
+  if (now === undefined) return combined !== undefined;
+  const count = (value: unknown) => Object.keys(value ?? {}).length;
+  return count(combined) > count(now);
+}
+
 /** Longer than the pause a store's opener makes before its last read of a held file. */
 const SECOND_TRY_MS = 300;
 
@@ -244,9 +275,11 @@ async function attempt(migrate: Migration, failed: Migration[]): Promise<void> {
   }
 }
 
-/** The second round, after one pause for all: opening the repository waits for it. The
- *  plugin shares one store per file, so an opener that can't read it closes ours too; this
- *  try loads it afresh. Each try reads the disk first, so a half-done one is no matter. */
+/** The second round, after one pause for all: opening the repository waits for it. A held file
+ *  of the two queued stores that their module hasn't opened adds the pause of a new open, in
+ *  either round. The plugin shares one store per file, so an opener that can't read it closes
+ *  ours too; this try opens it afresh. Each try reads the disk first, so a half-done one is no
+ *  matter. */
 async function attemptAgain(failed: Migration[]): Promise<void> {
   if (failed.length === 0) return;
   await new Promise((resolve) => setTimeout(resolve, SECOND_TRY_MS));
@@ -269,19 +302,28 @@ async function migrateIdentityStore(
   oldPath: string,
   newKey: string,
 ): Promise<void> {
-  const store = await loadStore(desc.file);
-  await withAppStoreLock(desc.file, () =>
-    migrateIdentityStoreLocked(store, desc, oldPath, newKey),
+  if (!desc.queue) {
+    const store = await loadStore(desc.file);
+    return withAppStoreLock(desc.file, () =>
+      migrateIdentityStoreLocked(store, desc, oldPath, newKey),
+    );
+  }
+  return desc.queue((store) =>
+    withAppStoreLock(desc.file, () =>
+      migrateIdentityStoreLocked(store, desc, oldPath, newKey),
+    ),
   );
 }
 
 async function migrateIdentityStoreLocked(
-  store: Awaited<ReturnType<typeof loadStore>>,
+  store: OpenedStore,
   desc: IdentityStore,
   oldPath: string,
   newKey: string,
 ): Promise<void> {
-  await store.reload();
+  // A plain reload keeps the keys the file lacks, so a whole key that another window moved or
+  // folded away would come back from memory, its approvals included.
+  await store.reload({ ignoreDefaults: isSavedWhole(desc.file) });
   return writeWithRollback(store, async () => {
     if (desc.nested) {
       const { configKey, getMap } = desc.nested;
@@ -307,8 +349,18 @@ async function migrateIdentityStoreLocked(
     );
     const newVal = await store.get<unknown>(newKey);
     const combined = combine(desc.merge, newVal, oldVals);
+    // The first set keeps memory from ever being empty: a module whose open looks at it just then
+    // would read the old file back over the move (`readAtOpen` in plugin-store.ts). The second
+    // is for a re-read that undid it, without the lock: it brings back what moved. With all of that
+    // there, another write's value can be newer than ours, so there is no second set.
     if (combined !== undefined) await store.set(newKey, combined);
     for (const k of oldKeys) await store.delete(k);
+    // With keep-new, a value under the new key already means that nothing moved.
+    const moved =
+      desc.merge === "keep-new" && newVal !== undefined ? [] : oldVals;
+    const now = await store.get<unknown>(newKey);
+    const restored = combine(desc.merge, now, moved);
+    if (broughtBack(now, restored)) await store.set(newKey, restored);
     await store.save();
   });
 }

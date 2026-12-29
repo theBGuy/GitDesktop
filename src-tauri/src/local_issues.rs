@@ -1,16 +1,16 @@
 //! Local-issue storage core for the MCP server's write/read tools.
 //!
 //! **Local issues are GitDesktop's own app-data issue tracker** — no forge or remote
-//! writes are involved (they are NOT GitHub/GitLab issues). The GUI persists them via
-//! the Tauri Store plugin (`src/lib/issues/local.ts`); this module is the headless
-//! mirror the MCP server (which has NO `AppHandle`) uses to read/modify the SAME file.
+//! writes are involved (they are NOT GitHub/GitLab issues). The GUI holds them in a Tauri
+//! Store plugin store that it saves through `app_store_save` (`src/lib/issues/local.ts`);
+//! this module is the headless mirror the MCP server uses to read/modify the SAME file.
 //! It is a direct parallel of [`crate::local_prs`] — see that module for the full
 //! storage-dir / Value-round-trip / statelessness contract, which applies identically
 //! here (only the store filename and the record shape differ).
 //!
 //! ## Storage-dir mirroring contract
 //!
-//! The frontend loads the store as `load("local-issues.json", { autoSave: true })`;
+//! The frontend loads the store as `load("local-issues.json", { autoSave: false })`;
 //! `tauri-plugin-store` v2 resolves the relative path against `BaseDirectory::AppData`
 //! (`dirs::data_dir()/<identifier>`), and our identifier is `com.thebguy.gitdesktop`.
 //! So the file is:
@@ -34,7 +34,7 @@
 //!
 //! ## Statelessness
 //!
-//! The GUI holds this store in memory (`autoSave`), so every call here does a FRESH
+//! The GUI holds this store in memory, so every call here does a FRESH
 //! read → modify → atomic write. We never cache across calls.
 //!
 //! ## Concurrency

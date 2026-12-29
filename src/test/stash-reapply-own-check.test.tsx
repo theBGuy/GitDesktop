@@ -171,7 +171,7 @@ describe("a stash-and-reapply request with a check of its own", () => {
       await press(CONFIRM);
       await waitFor(() => expect(recovery.pending).toBe(false));
       expect(started()).toBe(0);
-      expect(screen.queryByRole("dialog")).toBeNull();
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       if (kind === "false") expect(toastError).not.toHaveBeenCalled();
       else expect(vi.mocked(toastError).mock.calls).toEqual([[unread]]);
       // The next request is served as usual.
@@ -213,7 +213,8 @@ describe("a stash-and-reapply request with a check of its own", () => {
       await user.keyboard(key);
       await settle();
       expect(mayStillRun).toHaveBeenCalledTimes(1);
-      expect(screen.queryByRole("dialog") !== null).toBe(open);
+      if (open) expect(screen.getByRole("dialog")).toBeInTheDocument();
+      else await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       await act(async () => answer.resolve(true));
       await settle();
       expect(gitMergeAutostash).toHaveBeenCalledTimes(open ? 1 : 0);

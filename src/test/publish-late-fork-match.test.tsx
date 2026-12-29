@@ -43,6 +43,7 @@ import type {
   RemoteBranch,
 } from "@/lib/git/types";
 import { listUserWorktrees } from "@/lib/git/worktree";
+import { listLocalPrs } from "@/lib/pulls/local";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -110,6 +111,10 @@ vi.mock("@/features/repository/publish-confirm", async (importOriginal) => {
 
 const REPO = "C:/repos/late";
 const OTHER_REPO = "C:/repos/late-other";
+vi.mock("@/lib/pulls/local", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/pulls/local")>()),
+  listLocalPrs: vi.fn(),
+}));
 vi.mock("@/lib/git/repo-identity", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/repo-identity")>()),
   peekRepoIdentity: (path: string) => `${path}/.git`,
@@ -224,6 +229,7 @@ beforeEach(() => {
   vi.mocked(readRepoBranchRules).mockResolvedValue(null);
   vi.mocked(getSecret).mockResolvedValue(null);
   vi.mocked(forgeStatus).mockImplementation(() => new Promise(() => undefined));
+  vi.mocked(listLocalPrs).mockResolvedValue([]);
   vi.mocked(listUserWorktrees).mockResolvedValue([]);
   vi.mocked(gitRemoteUrl).mockResolvedValue(URL_);
   vi.mocked(gitRemotePushUrl).mockResolvedValue(URL_);

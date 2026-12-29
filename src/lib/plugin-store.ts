@@ -1,11 +1,12 @@
 import { load, type Store } from "@tauri-apps/plugin-store";
+import type { RollbackableStore } from "@/lib/plugin-store-rollback";
 import { type AppError, invoke } from "@/lib/tauri/invoke";
 import { storeName } from "@/lib/test-mode";
 
 // The two mechanics every `@tauri-apps/plugin-store`-backed app-data store shares:
 // opening its file once per session, and re-reading it before a read-modify-write.
 // Nothing here writes a store: what replaces a damaged file is written by the Rust step
-// that moves it aside.
+// that moves it aside, and savedWhole only decides which command a store's own save runs.
 
 /** Stores whose writes `set` without a `save()` by design, persisted by the
  *  plugin's ~100 ms autosave debounce. Every other store's writes force-save
@@ -15,6 +16,32 @@ const AUTOSAVE_STORES: ReadonlySet<string> = new Set([
   "analytics.json",
   "notifications.json",
 ]);
+
+/** Stores whose file is replaced only once its new version is complete, by their bare names.
+ *  Rust keeps the same list, `SAVED_WHOLE` in `src-tauri/src/app_data_stores.rs`, and saves no
+ *  other store that way: change both. Neither may be autosaved, which is the plugin's save. */
+const SAVED_WHOLE: ReadonlySet<string> = new Set([
+  "local-prs.json",
+  "local-issues.json",
+]);
+
+export const isSavedWhole = (file: string): boolean => SAVED_WHOLE.has(file);
+
+/** `store`, opened from `file` (its bare name), with the save that file takes and the mark a
+ *  rollback goes by. Every opener passes its store through here: beside a save that replaces the
+ *  file, the plugin's own would go on filling the one it replaced. The object stays the same,
+ *  since it is a key here. */
+export function savedWhole(file: string, store: Store): Store {
+  if (!isSavedWhole(file)) return store;
+  return Object.assign(store, {
+    isSavedWhole: true,
+    save: () =>
+      invoke<void>("app_store_save", {
+        store: storeName(file),
+        rid: store.rid,
+      }),
+  } satisfies Partial<RollbackableStore>);
+}
 
 /** Stores whose file says so when its values were lost, by their bare names: defaults are
  *  a danger there, so an empty file counts as a loss like a damaged one. */
@@ -60,7 +87,10 @@ export function memoizedStoreLoader(
 ): () => Promise<Store> {
   let opened: Promise<Store> | null = null;
   const open = async () => {
-    const store = await load(storeName(file), storeLoadOptions(file));
+    const store = savedWhole(
+      file,
+      await load(storeName(file), storeLoadOptions(file)),
+    );
     openedAs.set(store, { file, name: storeName(file) });
     try {
       const read = await readAtOpen(store);
@@ -84,16 +114,20 @@ export function memoizedStoreLoader(
 /** How the open found the file: an answer, or why it still couldn't be read. */
 export type StoreOpenRead = { found: StoreFile } | { cause: unknown };
 
-/** Another instance's save empties the file before it fills it, and a scanner or a backup
+/** Another instance's save can empty the file before it fills it, and a scanner or a backup
  *  can hold it for a moment. */
 const SAVE_PAUSE_MS = 150;
 
 async function readAtOpen(store: Store): Promise<StoreOpenRead> {
-  if ((await store.length().catch(() => 0)) > 0)
-    return { found: withOwedLoss(store, "read") };
+  const isFilled = async () => (await store.length().catch(() => 0)) > 0;
+  if (await isFilled()) return { found: withOwedLoss(store, "read") };
   const first = await reloadToleratingEmptyStore(store).catch(() => null);
   if (first !== null && first !== "empty") return { found: first };
   await new Promise((resolve) => setTimeout(resolve, SAVE_PAUSE_MS));
+  // Another opener or a relocate can have filled the memory meanwhile, and a re-read could drop
+  // what the move has staged. Where a loss is marked, a failed step can have left only the mark.
+  if (!MARKS_LOSS.has(openedAs.get(store)?.file ?? "") && (await isFilled()))
+    return { found: withOwedLoss(store, "read") };
   try {
     return { found: await reloadToleratingEmptyStore(store) };
   } catch (cause) {
@@ -196,7 +230,8 @@ export const isDamagedStore = (e: unknown): boolean =>
  *  memory again. "set-aside": the file was damaged, or a store that marks a loss had an empty
  *  one or only a kept copy, and memory now holds what the file does. That can be nothing, a
  *  newer save of another instance, or this run's own values beside a kept file that may be newer.
- *  Whether anything was lost, only the mark in the file tells. */
+ *  Whether anything was lost, only the mark in the file tells. Where the step saved memory over
+ *  `local-prs.json`, memory and file have lost every approval. */
 export type StoreFile =
   "read" | "missing" | "empty" | "set-aside" | "rewritten";
 
