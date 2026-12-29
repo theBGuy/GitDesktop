@@ -1,0 +1,239 @@
+name: mac-probe
+
+# A temporary measurement, removed before this pull request is ready: what the
+# test build waits for on GitHub's Macs (memory or the processor), and what it
+# takes without the second copy of the app's crate that `cargo nextest run`
+# compiles for `main`, a test program that holds no tests.
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/mac-probe.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # rust-cache puts the job's id in its key, so it has to be rust-tests.yml's.
+  test:
+    name: mac probe (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: today, then library tests only
+            builds: today library
+          - name: library tests only, then no tests
+            builds: library none
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # The settings and the cache below are the macOS test jobs' own.
+      - name: Trim macOS debug info
+        run: |
+          echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+
+      - name: Restore the test jobs' build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: macos-26
+          save-if: false
+
+      - name: Stub frontend dist
+        run: mkdir -p dist && echo '<!doctype html>' > dist/index.html
+
+      # A second attempt runs the two builds in the other order, so that going
+      # first can be told from being slow.
+      - name: Build and watch
+        env:
+          BUILDS: ${{ matrix.builds }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          cat > "$RUNNER_TEMP/probe.py" <<'EOF'
+          import json, math, os, re, resource, subprocess, threading, time
+
+          MANIFEST = "src-tauri/Cargo.toml"
+          FORMS = {"today": [], "library": ["--lib"], "none": ["--bin", "gitdesktop"]}
+          EVERY = 10
+          MB = 1 << 20
+          UNIT = {"B": 1, "K": 1 << 10, "M": MB, "G": 1 << 30}
+
+
+          def out(*cmd):
+              try:
+                  return subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout
+              except (OSError, subprocess.TimeoutExpired) as err:
+                  return f"({err})"
+
+
+          # A counter this system doesn't print reads as nan, never as zero.
+          def memory():
+              text = out("vm_stat")
+              page = re.search(r"page size of (\d+)", text)
+              size = int(page[1]) / MB if page else math.nan
+              rows = {k.strip('"'): int(v) * size for k, v in re.findall(r"^(.+?):\s+(\d+)\.", text, re.M)}
+              swap = re.search(r"used = ([\d.]+)M", out("sysctl", "vm.swapusage"))
+              names = {
+                  "free": "Pages free",
+                  "wired": "Pages wired down",
+                  "squeezed": "Pages stored in compressor",
+                  "squeezer": "Pages occupied by compressor",
+                  "undone": "Decompressions",
+                  "in": "Swapins",
+                  "out": "Swapouts",
+                  "read": "Pageins",
+              }
+              now = {short: rows.get(name, math.nan) for short, name in names.items()}
+              now["swap"] = float(swap[1]) if swap else math.nan
+              return now
+
+
+          def seconds(clock):
+              total = 0.0
+              for part in clock.split(":"):
+                  total = total * 60 + float(part)
+              return total
+
+
+          # Our crate's compilers: pid -> which copy, memory held, processor time.
+          def compilers():
+              found = {}
+              for line in out("ps", "-axww", "-o", "pid=,rss=,utime=,time=,args=").splitlines():
+                  part = line.split(None, 4)
+                  if len(part) == 5 and "--crate-name gitdesktop_lib " in part[4]:
+                      copy = "with tests" if " --test " in f"{part[4]} " else "without tests"
+                      found[int(part[0])] = [copy, int(part[1]) / 1024, seconds(part[2]), seconds(part[3])]
+              return found
+
+
+          # A process's whole memory, squeezed and swapped pages included, and the squeezed part.
+          def footprints():
+              found = {}
+              for line in out("top", "-l", "1", "-o", "mem", "-stats", "pid,mem,cmprs,command").splitlines():
+                  m = re.match(r"\s*(\d+)\S*\s+([\d.]+)([BKMG])\S*\s+([\d.]+)([BKMG])\S*\s+(.+?)\s*$", line)
+                  if m:
+                      found[int(m[1])] = (float(m[2]) * UNIT[m[3]] / MB, float(m[4]) * UNIT[m[5]] / MB, m[6])
+              return found
+
+
+          # The last line covers the time iostat waited: user, system, idle, and the disks' MB/s.
+          def processor():
+              text = out("iostat", "-w", str(EVERY - 1), "-c", "2").strip().splitlines()
+              try:
+                  cells = [float(cell) for cell in text[-1].split()]
+                  return cells[-6:-3] + [sum(cells[2:-6:3])]
+              except (IndexError, ValueError):
+                  return [math.nan] * 4
+
+
+          def watch(done, seen):
+              start, before = time.monotonic(), memory()
+              while not done.is_set():
+                  try:
+                      user, system, idle, disk = processor()
+                      now, ours, sizes = memory(), compilers(), footprints()
+                      level = out("sysctl", "-n", "kern.memorystatus_vm_pressure_level").strip()
+                      text = []
+                      for pid, (copy, rss, used_user, used) in ours.items():
+                          whole, squeezed, _ = sizes.get(pid, (math.nan, math.nan, ""))
+                          last = seen["ours"].setdefault(pid, {"copy": copy, "first": time.monotonic() - start, "whole": math.nan})
+                          last.update(last=time.monotonic() - start, user=used_user, used=used)
+                          last["whole"] = whole if math.isnan(last["whole"]) else max(last["whole"], whole)
+                          text.append(f"{copy}: whole {whole:.0f} squeezed {squeezed:.0f} resident {rss:.0f} cpu {used:.0f}s")
+                      if not ours and sizes:
+                          pid = max(sizes, key=lambda p: sizes[p][0])
+                          text.append(f"largest: {sizes[pid][2]} {sizes[pid][0]:.0f}")
+                      seen["rows"].append((user, system, idle, disk, now["swap"], now["squeezed"]))
+                      print(
+                          f"S {time.monotonic() - start:5.0f}s cpu {user:3.0f}/{system:3.0f}/{idle:3.0f}"
+                          f" swap {now['swap']:6.0f} out+{now['out'] - before['out']:.0f} in+{now['in'] - before['in']:.0f}"
+                          f" undone+{now['undone'] - before['undone']:.0f} squeezed {now['squeezed']:.0f} in {now['squeezer']:.0f}"
+                          f" wired {now['wired']:.0f} free {now['free']:.0f} disk {disk:.0f}/s level {level} | " + " | ".join(text)
+                      )
+                      before = now
+                  except Exception as err:
+                      print(f"S failed: {err!r}")
+                      time.sleep(EVERY)
+
+
+          # One processor, all of them at once, and the disk. The same work each time.
+          def fixed_job(label):
+              loop = ["python3", "-c", "x = 0\nfor i in range(20_000_000): x += i * i"]
+              took = []
+              for count in (1, os.cpu_count()):
+                  start = time.monotonic()
+                  for child in [subprocess.Popen(loop) for _ in range(count)]:
+                      child.wait()
+                  took.append(time.monotonic() - start)
+              start, block = time.monotonic(), os.urandom(8 * MB)
+              with open("fixed-job.bin", "wb") as file:
+                  for _ in range(128):
+                      file.write(block)
+                  file.flush()
+                  os.fsync(file.fileno())
+              took.append(time.monotonic() - start)
+              os.remove("fixed-job.bin")
+              print(f"FIXED {label}: one loop {took[0]:.1f}s, {os.cpu_count()} loops {took[1]:.1f}s, 1 GB to disk {took[2]:.1f}s")
+
+
+          def units():
+              with open("src-tauri/target/cargo-timings/cargo-timing.html") as file:
+                  data = re.search(r"UNIT_DATA = (\[.*?\n?\]);", file.read(), re.S)
+              for unit in json.loads(data[1]) if data else []:
+                  if unit["name"] == "gitdesktop" or unit["duration"] > 20:
+                      yield f"{unit['name']}{unit['target']} from {unit['start']:.0f}s for {unit['duration']:.0f}s"
+
+
+          def build(form):
+              subprocess.run(["cargo", "clean", "-p", "gitdesktop", "--manifest-path", MANIFEST], check=True)
+              command = ["cargo", "test", "--manifest-path", MANIFEST, "--no-run", "--timings", *FORMS[form]]
+              print(f"::group::BUILD {form}: {' '.join(command)}")
+              done, seen = threading.Event(), {"ours": {}, "rows": []}
+              watcher = threading.Thread(target=watch, args=(done, seen))
+              was, spent, start = memory(), resource.getrusage(resource.RUSAGE_CHILDREN), time.monotonic()
+              watcher.start()
+              code = subprocess.run(command).returncode
+              took = time.monotonic() - start
+              now, end = memory(), resource.getrusage(resource.RUSAGE_CHILDREN)
+              done.set()
+              watcher.join()
+              print("::endgroup::")
+              rows = seen["rows"]
+              mean = [sum(row[i] for row in rows) / max(len(rows), 1) for i in range(4)]
+              print(f"RESULT {form}: exit {code}, {took:.0f}s ({took / 60:.1f} min)")
+              print(f"  processor: user {mean[0]:.0f}% system {mean[1]:.0f}% idle {mean[2]:.0f}%, disk {mean[3]:.0f} MB/s on average")
+              print(f"  swap: most in use {max((row[4] for row in rows), default=math.nan):.0f} MB, written {now['out'] - was['out']:.0f} MB, read back {now['in'] - was['in']:.0f} MB")
+              print(f"  squeezed: most {max((row[5] for row in rows), default=math.nan):.0f} MB, opened again {now['undone'] - was['undone']:.0f} MB, read from files {now['read'] - was['read']:.0f} MB")
+              print(f"  children: user {end.ru_utime - spent.ru_utime:.0f}s system {end.ru_stime - spent.ru_stime:.0f}s, major faults {end.ru_majflt - spent.ru_majflt}")
+              for one in seen["ours"].values():
+                  print(f"  compiler {one['copy']}: seen from {one['first']:.0f}s to {one['last']:.0f}s, most memory {one['whole']:.0f} MB, processor {one['used']:.0f}s ({one['user']:.0f}s user)")
+              for line in units() if code == 0 else []:
+                  print(f"  unit {line}")
+              return code
+
+
+          print(out("sysctl", "hw.memsize", "hw.ncpu", "machdep.cpu.brand_string", "vm.swapusage"), out("sw_vers"), out("vm_stat"), sep="\n")
+          forms = os.environ["BUILDS"].split()
+          if int(os.environ["ATTEMPT"]) % 2 == 0:
+              forms.reverse()
+          fixed_job("before")
+          codes = []
+          for form in forms:
+              codes.append(build(form))
+              fixed_job(f"after {form}")
+          raise SystemExit(max(codes))
+          EOF
+          python3 -u "$RUNNER_TEMP/probe.py"
