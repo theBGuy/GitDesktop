@@ -11,11 +11,17 @@
 //! tool call.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::error::{AppError, AppResult};
+
+/// How long a tool server in a container may take to start. An `npx` server first installs
+/// itself, anew in each conversation, and the agents' own limit of about 30 s would stop it
+/// in the middle.
+pub(crate) const CONTAINER_TOOL_START: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -478,7 +484,11 @@ fn escape_config_braces(json: &str) -> String {
 /// 1.x's `enabled: true`; `codemode: false` keeps server tools as direct `<server>_<tool>`
 /// calls instead of routing them through the `execute` tool. Every in-string `{` is
 /// escaped (`escape_config_braces`), so the text must be written as returned.
-pub fn build_opencode2_config(specs: &[McpServerSpec]) -> AppResult<String> {
+/// `start_limit` is how long each server may take to start; `None` leaves opencode's own.
+pub fn build_opencode2_config(
+    specs: &[McpServerSpec],
+    start_limit: Option<Duration>,
+) -> AppResult<String> {
     let mut servers = Map::new();
     for spec in specs {
         let entry = if spec.is_stdio() {
@@ -502,7 +512,13 @@ pub fn build_opencode2_config(specs: &[McpServerSpec]) -> AppResult<String> {
         };
         servers.insert(spec.name.clone(), entry);
     }
-    let doc = json!({ "mcp": { "servers": servers } });
+    let mut mcp = Map::new();
+    if let Some(limit) = start_limit {
+        let startup = limit.as_millis() as u64;
+        mcp.insert("timeout".into(), json!({ "startup": startup }));
+    }
+    mcp.insert("servers".into(), Value::Object(servers));
+    let doc = json!({ "mcp": mcp });
     let text = serde_json::to_string_pretty(&doc)
         .map_err(|e| AppError::Command(format!("serialize mcp config: {e}")))?;
     Ok(escape_config_braces(&text))
@@ -535,7 +551,7 @@ pub fn write_opencode2_config(
     if specs.is_empty() {
         return Ok(None);
     }
-    let body = build_opencode2_config(specs)?;
+    let body = build_opencode2_config(specs, None)?;
     write_session_text(app, session_id, "opencode.json", &body).map(Some)
 }
 
@@ -621,6 +637,11 @@ pub fn build_codex_config(specs: &[McpServerSpec]) -> AppResult<String> {
         out.push_str(&format!("command = {}\n", toml_basic_string(&spec.command)));
         let args: Vec<String> = spec.args.iter().map(|a| toml_basic_string(a)).collect();
         out.push_str(&format!("args = [{}]\n", args.join(", ")));
+        // Ahead of the env table: a line below that header would be an env entry.
+        out.push_str(&format!(
+            "startup_timeout_sec = {}\n",
+            CONTAINER_TOOL_START.as_secs()
+        ));
         let env = resolve_entries(spec)?;
         if !env.is_empty() {
             out.push_str(&format!("\n[mcp_servers.{}.env]\n", spec.name));
@@ -1237,7 +1258,7 @@ mod tests {
     // --- opencode 2.x config -------------------------------------------------
 
     fn parse2(specs: &[McpServerSpec]) -> (String, Value) {
-        let text = build_opencode2_config(specs).unwrap();
+        let text = build_opencode2_config(specs, None).unwrap();
         let value = serde_json::from_str(&text).unwrap();
         (text, value)
     }
@@ -1329,6 +1350,95 @@ mod tests {
             assert_eq!(servers[n]["type"], "local", "{n}");
             assert_eq!(servers[n]["disabled"], false, "{n}");
         }
+    }
+
+    #[test]
+    fn opencode2_takes_a_start_limit_beside_the_servers() {
+        let specs = [stdio("timeout"), http("remote")];
+        let (_, plain) = parse2(&specs);
+        let text = build_opencode2_config(&specs, Some(CONTAINER_TOOL_START)).unwrap();
+        let limited: Value = serde_json::from_str(&text).unwrap();
+        let servers = &plain["mcp"]["servers"];
+        assert_eq!(servers["timeout"]["type"], "local");
+        assert_eq!(
+            limited,
+            json!({ "mcp": { "timeout": { "startup": 120_000 }, "servers": servers } })
+        );
+    }
+
+    #[test]
+    fn opencode2_without_a_start_limit_holds_the_servers_alone() {
+        let entry = json!({
+            "type": "local",
+            "command": ["npx", "-y", "@modelcontextprotocol/server-everything"],
+            "environment": { "TOKEN": "plain" },
+            "disabled": false,
+            "codemode": false,
+        });
+        let alone = json!({ "mcp": { "servers": { "everything": entry } } });
+        let (text, _) = parse2(&[stdio("everything")]);
+        assert_eq!(text, serde_json::to_string_pretty(&alone).unwrap());
+    }
+
+    #[test]
+    fn only_a_containers_opencode2_document_takes_the_start_limit() {
+        use crate::source_scan::{first_failing, flips, open_text, spliced, Scan};
+        const ONE: &str = "one document";
+        const LIMIT: &str = "the caller's own start limit";
+        const CONTAINER: &str = "Some(crate::mcp::CONTAINER_TOOL_START)";
+        let (mcp, agent) = (include_str!("mcp.rs"), include_str!("agent.rs"));
+        for (file, source, caller, own, other) in [
+            ("mcp.rs", mcp, "write_opencode2_config", "None", CONTAINER),
+            (
+                "agent.rs",
+                agent,
+                "opencode2_container_session",
+                CONTAINER,
+                "None",
+            ),
+        ] {
+            let check = |scan: &Scan| {
+                let calls = scan.reach("build_opencode2_config");
+                let limited = calls
+                    .iter()
+                    .all(|call| call.arg(1).is_some_and(|arg| arg.is(own)));
+                first_failing(&[(calls.len() == 1, ONE), (limited, LIMIT)])
+            };
+            let scan = Scan::of_fn(file, source, caller);
+            assert_eq!(check(&scan), Ok(()), "{caller}");
+            let call = scan.calls("build_opencode2_config").expect_one();
+            let at = call.arg(1).expect("the start limit").at();
+            let mutant = spliced(&open_text(&scan), at, other);
+            flips(&check, &scan, &mutant, "the other caller's limit", LIMIT);
+        }
+    }
+
+    /// The lines of one table of a TOML text, up to the next header.
+    fn toml_table<'a>(text: &'a str, header: &str) -> Vec<&'a str> {
+        let mut lines = text.lines().skip_while(|line| *line != header);
+        assert_eq!(lines.next(), Some(header), "{text}");
+        lines
+            .take_while(|line| !line.starts_with('['))
+            .filter(|line| !line.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn codex_servers_each_carry_the_start_limit_in_their_own_table() {
+        let bare = McpServerSpec {
+            env: vec![],
+            ..stdio("bare")
+        };
+        let text = build_codex_config(&[stdio("first"), bare]).unwrap();
+        let server = [
+            r#"command = "npx""#,
+            r#"args = ["-y", "@modelcontextprotocol/server-everything"]"#,
+            "startup_timeout_sec = 120",
+        ];
+        assert_eq!(toml_table(&text, "[mcp_servers.first]"), server);
+        assert_eq!(toml_table(&text, "[mcp_servers.bare]"), server);
+        let env = toml_table(&text, "[mcp_servers.first.env]");
+        assert_eq!(env, [r#"TOKEN = "plain""#]);
     }
 
     fn hostile_stdio() -> McpServerSpec {

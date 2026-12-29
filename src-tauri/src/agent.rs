@@ -5639,6 +5639,16 @@ fn opencode_session_env(
     env
 }
 
+/// What tells a container's Claude how long its tool servers may take to start. Codex and
+/// opencode read the limit from their config file, and Copilot waits long enough by itself.
+fn tool_start_env(kind: AgentKind, has_servers: bool) -> Vec<(&'static str, String)> {
+    if kind != AgentKind::Claude || !has_servers {
+        return Vec::new();
+    }
+    let limit = crate::mcp::CONTAINER_TOOL_START.as_millis();
+    vec![("MCP_TIMEOUT", limit.to_string())]
+}
+
 /// App effort level → opencode `--variant` (provider-specific reasoning effort).
 /// opencode documents `minimal` / `high` / `max`; "medium" / "" use the model's
 /// default (omit).
@@ -7904,7 +7914,7 @@ pub(crate) async fn agent_session(
         // in-container (the worktree only carries project skills). None if absent.
         let skills = crate::agent_sandbox::global_skills_dir();
         // Persistent npm cache so an npx MCP server downloads once, not every turn.
-        let npm_cache = crate::agent_sandbox::npm_cache_dir(&app);
+        let npm_cache = crate::agent_sandbox::npm_cache_dir(&app, &session_id).await;
         // opencode reads its MCP config from `OPENCODE_CONFIG` (no flag) — point it at the
         // file mounted in the home. Other agents read their dotdir file implicitly.
         let container_env: Vec<(&str, String)> = if kind == AgentKind::Opencode {
@@ -7919,7 +7929,7 @@ pub(crate) async fn agent_session(
                 &OpencodeReadMirror::default(),
             )
         } else {
-            Vec::new()
+            tool_start_env(kind, !mcp_specs.is_empty())
         };
         // Use the repo's per-repo custom image when it's built, else the managed base.
         let image = crate::agent_sandbox::resolve_session_image(&runtime, &worktree_path).await;
@@ -8295,8 +8305,9 @@ async fn opencode2_host_session(
 /// base image's label, so a repository's derived image (`.gitdesktop/agent.Dockerfile`)
 /// can still replace the opencode binary after it passed. A home opencode has never run in
 /// first receives the host's opencode 2 sign-ins, one attempt per home. A Plan or
-/// Research turn is read back in its own probe container, with the run's mounts, env and
-/// working directory, and the lock document reaches both containers by name.
+/// Research turn is read back in its own probe container, with the run's mounts except the
+/// npm cache, its env and its working directory, and the lock document reaches both
+/// containers by name.
 /// `stdin_text` is the 1.x arm's prompt, the system prompt already prepended unless the
 /// turn asked to resume.
 #[allow(clippy::too_many_arguments)]
@@ -8387,7 +8398,10 @@ async fn opencode2_container_session(
         if mcp_specs.is_empty() {
             let _ = std::fs::remove_file(&config_file);
         } else {
-            let body = crate::mcp::build_opencode2_config(mcp_specs)?;
+            let body = crate::mcp::build_opencode2_config(
+                mcp_specs,
+                Some(crate::mcp::CONTAINER_TOOL_START),
+            )?;
             write_owner_only(&config_file, body.as_bytes())
                 .await
                 .map_err(|e| tools_not_put_in(&e))?;
@@ -8395,7 +8409,7 @@ async fn opencode2_container_session(
     }
     let image = crate::agent_sandbox::resolve_session_image(&runtime, &worktree_path).await;
     let skills = crate::agent_sandbox::global_skills_dir();
-    let npm_cache = crate::agent_sandbox::npm_cache_dir(&app);
+    let npm_cache = crate::agent_sandbox::npm_cache_dir(&app, &session_id).await;
     let name = crate::agent_sandbox::container_name(&session_id);
     let probe_name = crate::agent_sandbox::probe_container_name(&session_id);
     let notify: &Notify = &cancel;
@@ -8486,7 +8500,8 @@ async fn opencode2_container_session(
             probe_container,
             image_tag,
             skills_src,
-            npm_cache_src,
+            // No npm cache: this container ends within seconds and would cut an install off.
+            None,
             &container_env,
             &[crate::opencode2::CONTENT_ENV],
             &plan.args,
@@ -20786,6 +20801,48 @@ opencode/x-preview-f-free
         );
     }
 
+    #[test]
+    fn only_claude_with_tool_servers_is_told_the_start_limit_by_its_env() {
+        let limit = vec![("MCP_TIMEOUT", "120000".to_string())];
+        assert_eq!(tool_start_env(AgentKind::Claude, true), limit);
+        assert!(tool_start_env(AgentKind::Claude, false).is_empty());
+        for kind in [AgentKind::Codex, AgentKind::Copilot, AgentKind::Opencode] {
+            for has_servers in [true, false] {
+                assert!(tool_start_env(kind, has_servers).is_empty(), "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_container_turns_env_carries_the_start_limit_and_a_host_turns_does_not() {
+        use crate::source_scan::{first_failing, flips, open_text, Kind, Scan};
+        const ONE: &str = "one start limit";
+        const ENV: &str = "the start limit is the container's env";
+        const CALL: &str = "tool_start_env(kind, !mcp_specs.is_empty())";
+        let check = |scan: &Scan| {
+            let lets = scan.nodes().kind(Kind::Local);
+            let env = lets
+                .iter()
+                .find(|stmt| stmt.src().starts_with("let container_env:"));
+            let calls = scan.reach("tool_start_env");
+            let inside = env.is_some_and(|env| {
+                let (env, call) = (env.at(), calls.first().map(|call| call.at()));
+                call.is_some_and(|call| env.start < call.start && call.end < env.end)
+            });
+            let own = calls.iter().all(|call| call.is(CALL));
+            first_failing(&[(calls.len() == 1, ONE), (inside && own, ENV)])
+        };
+        let scan = Scan::of_fn("agent.rs", include_str!("agent.rs"), "agent_session");
+        assert_eq!(check(&scan), Ok(()));
+        let text = open_text(&scan);
+        let without = text.replacen(CALL, "Vec::new()", 1);
+        flips(&check, &scan, &without, "no start limit", ONE);
+        let always = text.replacen(CALL, "tool_start_env(kind, true)", 1);
+        flips(&check, &scan, &always, "without servers too", ENV);
+        let host = without.replacen("limits.env(kind)", CALL, 1);
+        flips(&check, &scan, &host, "on the host", ENV);
+    }
+
     const CONTAINER_WAIT: &str = "letSome(_container_hold)=wait_for_session_container(&state,&session_id,&cancel.notify).awaitelse{returnOk(None);};";
     /// Under the hold: a previous turn's container could change `.git` after the check.
     const FOLDER_CHECK: &str =
@@ -20798,7 +20855,8 @@ opencode/x-preview-f-free
 
     /// A container turn takes the session gate once, after the `..` refusal and before
     /// the opencode dispatch and the home seeding, bound to a name so it is held until
-    /// agent_session returns; the host part never takes it.
+    /// agent_session returns; the host part never takes it. The npm cache is made ready only
+    /// once a leftover container was told to go.
     #[test]
     fn container_turns_wait_for_the_session_container() {
         let body = stripped_fn_body(
@@ -20818,6 +20876,9 @@ opencode/x-preview-f-free
         const CHECK_HELD: &str = "the folder's check between the wait and the dispatch";
         const ONE_REMOVAL: &str = "one removal of a leftover container";
         const REMOVED_HELD: &str = "the removal between the wait and the folder's check";
+        const CACHE_AFTER: &str = "the npm cache after the leftover's removal";
+        const CACHE: &str =
+            "letnpm_cache=crate::agent_sandbox::npm_cache_dir(&app,&session_id).await;";
         let pinned = |b: &str| {
             let Some(at) = b.find(CONTAINER_WAIT) else {
                 return Err(WAIT.to_string());
@@ -20849,6 +20910,11 @@ opencode/x-preview-f-free
                         .is_some_and(|gone| at < gone && b.find(FOLDER_CHECK) > Some(gone)),
                     REMOVED_HELD,
                 ),
+                (
+                    b.find("npm_cache_dir(")
+                        .is_some_and(|cache| b.find(LEFTOVER_REMOVAL) < Some(cache)),
+                    CACHE_AFTER,
+                ),
             ])
         };
         assert_eq!(pinned(&body), Ok(()), "{body}");
@@ -20866,6 +20932,12 @@ opencode/x-preview-f-free
             let moved = left.replacen(anchor, &format!("{LEFTOVER_REMOVAL}{anchor}"), 1);
             fails_on(pinned(&moved), REMOVED_HELD, &moved);
         }
+        let early = body.replacen(CACHE, "", 1).replacen(
+            LEFTOVER_REMOVAL,
+            &format!("{CACHE}{LEFTOVER_REMOVAL}"),
+            1,
+        );
+        fails_on(pinned(&early), CACHE_AFTER, &early);
         let seed = "lethome=crate::agent_sandbox::seed_session_home(";
         let host = "letbinary=matchopencode_v1_binary";
         assert!(body.contains(seed) && body.contains(host));

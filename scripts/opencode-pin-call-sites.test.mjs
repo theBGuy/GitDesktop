@@ -2161,7 +2161,7 @@ test("P15: pinned parameters, env vectors and self_names admit no ordinary edit"
   const OPENS_HOST_ENV = `    ${HOST_ENV}`;
   const OPENS_CONTAINER_ENV = `        ${CONTAINER_ENV}`;
   const REVIEW_ENV_LET = `    let extra_env = ${REVIEW_CALL};`;
-  const CONTAINER_ENV_LET = `${CONTAINER_CALL}\n        } else {\n            Vec::new()\n        };`;
+  const CONTAINER_ENV_LET = `${CONTAINER_CALL}\n        } else {\n            tool_start_env(kind, !mcp_specs.is_empty())\n        };`;
   const HOST_ENV_LET = `${HOST_CALL}\n    } else {\n        limits.env(kind)\n    };`;
   const twice = (fn, name, saw) =>
     `${fn} must use ${name} exactly twice (its let, its spawn argument), saw ${saw}`;
