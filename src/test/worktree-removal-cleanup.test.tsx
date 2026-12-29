@@ -1789,6 +1789,13 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
     locked: true,
     lockReason: "",
   };
+  const UNLISTED: WorktreeRemoveRefusal = {
+    locked: null,
+    lockReason: null,
+    dirty: null,
+    submodules: null,
+    leftover: "files",
+  };
   /** Each certain read, in git's check order (locked, submodules, dirty), with
    *  the refusal git answers it with. */
   const CERTAIN: [string, WorktreeRemoveRefusal, (path: string) => string][] = [
@@ -1821,6 +1828,7 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
       { locked: false, lockReason: null, dirty: true, submodules: true },
       () => SUBMODULES_TEXT,
     ],
+    ["a folder with files that git doesn't list", UNLISTED, DIRTY_TEXT],
   ];
   const listen = (path: string) => {
     const handlers = { onSuccess: vi.fn(), onError: vi.fn() };
@@ -2038,6 +2046,16 @@ describe("an unforced removal git is certain to refuse never runs git and stops 
     [
       "a dirty read",
       () => h.refusal.mockResolvedValueOnce(DIRTY),
+      (p) => {
+        h.refusal.mockResolvedValueOnce(NO_REFUSAL);
+        vi.mocked(removeWorktree).mockRejectedValueOnce(
+          gitRefusal(DIRTY_TEXT(p)),
+        );
+      },
+    ],
+    [
+      "a folder with files that git doesn't list",
+      () => h.refusal.mockResolvedValueOnce(UNLISTED),
       (p) => {
         h.refusal.mockResolvedValueOnce(NO_REFUSAL);
         vi.mocked(removeWorktree).mockRejectedValueOnce(

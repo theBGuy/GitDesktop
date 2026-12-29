@@ -473,32 +473,128 @@ pub(crate) async fn prune_worktrees_locked(state: &AppState, repo_path: &str) ->
     prune_worktrees(repo_path).await
 }
 
-/// Clears the records of the app's own checkouts at `paths` whose folders are gone, each by its
-/// path, and no other worktree's. Never a prune: that takes every unlocked one whose folder is
-/// missing, a user's on an unplugged drive too, and one of two records of a single folder. A
-/// record with something still at its path stays, which is also what keeps a user's record when
-/// one of `paths` became a link to that worktree: a link that leads somewhere is never gone. A
-/// list that can't be read is an error. It takes no lock itself; [`clear_own_records_locked`]
-/// does.
-pub(crate) async fn clear_own_records(repo_path: &str, paths: &[&str]) -> AppResult<()> {
-    let own: Vec<String> = paths.iter().map(|path| spelled_out(path)).collect();
-    let mut first_error = None;
-    for record in list_worktree_records(repo_path).await? {
-        let is_own = record.prunable.is_some() && own.contains(&spelled_out(&record.path));
-        if !is_own || !crate::git::container_worktree::is_gone(Path::new(&record.path)) {
-            continue;
-        }
-        let error = match force_remove_worktree(repo_path, &record.path).await {
-            Ok(out) if out.code == 0 => None,
-            Ok(out) => Some(AppError::Git {
-                code: out.code,
-                stderr: out.full_failure_text(),
-            }),
-            Err(error) => Some(error),
+/// What git's own data says of some worktrees, by [`entries_naming`].
+pub(crate) struct Entries {
+    /// Each folder in `<common>/worktrees` whose record names one of them, and the place that it
+    /// names.
+    named: Vec<(PathBuf, PathBuf)>,
+    /// Where a place without a drive was taken from.
+    base: PathBuf,
+    /// Git has one of those locked, as it does while an add is still filling the folder.
+    pub(crate) is_locked: bool,
+    /// A record there couldn't be read, so it can name one of them.
+    pub(crate) is_in_doubt: bool,
+}
+
+/// Looks for the worktrees at `paths` in git's own data. Never through git's list, which looks at
+/// every worktree's place: one on a share that is gone can take half a minute. For that reason
+/// only a place with the last name of one of `paths` is resolved here.
+pub(crate) async fn entries_naming(repo_path: &str, paths: &[&str]) -> AppResult<Entries> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let common = crate::git::junctions::common_dir(repo_path).await?;
+    let base = PathBuf::from(repo_path);
+    let paths: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
+    let looking = tokio::task::spawn_blocking(move || {
+        let mut found = Entries {
+            named: Vec::new(),
+            base,
+            is_locked: false,
+            is_in_doubt: false,
         };
-        first_error = first_error.or(error);
+        // Resolved, since a record can be relative to it. Not every drive can resolve a path.
+        let common = std::fs::canonicalize(&common).unwrap_or(common);
+        let held = match std::fs::read_dir(common.join("worktrees")) {
+            Err(e) if e.kind() == NotFound => return Ok(found),
+            held => held?,
+        };
+        for entry in held {
+            let entry = entry?.path();
+            let folder = match crate::git::junctions::recorded_folder(&entry, &found.base) {
+                Ok(Some(folder)) => folder,
+                Ok(None) => continue,
+                // Without a record it is no worktree to git either.
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => continue,
+                Err(_) => {
+                    found.is_in_doubt = true;
+                    continue;
+                }
+            };
+            let there = folder.to_string_lossy();
+            let is_named = |path: &String| ends_alike(path, &there) && is_one_place(path, &there);
+            if paths.iter().any(is_named) {
+                found.is_locked |= is_entry_locked(&entry);
+                found.named.push((entry, folder));
+            }
+        }
+        Ok::<_, AppError>(found)
+    });
+    looking.await.map_err(std::io::Error::other)?
+}
+
+/// Whether git has the worktree of `entry` locked. In doubt it has.
+fn is_entry_locked(entry: &Path) -> bool {
+    !crate::git::container_worktree::is_gone(&entry.join("locked"))
+}
+
+/// Clears the records of the app's own checkouts at `paths` whose folders are gone, each by
+/// deleting its folder in `<common>/worktrees`, as a prune does. It never touches a checkout: `git
+/// worktree remove` also deletes one that is back by then. Never a prune: that takes every
+/// unlocked record whose folder is missing, a user's on an unplugged drive too. A locked record
+/// stays, and so does one with something at its place, a link included. A failure is the answer
+/// once all were tried. It takes no lock itself; [`clear_own_records_locked`] does.
+pub(crate) async fn clear_own_records(repo_path: &str, paths: &[&str]) -> AppResult<()> {
+    delete_entries(entries_naming(repo_path, paths).await?).await
+}
+
+/// The delete of [`clear_own_records`]. What was found is asked again right before each try: the
+/// folder can be back, and git gives the name of a dropped record to the next worktree, so the
+/// record there can be another one's.
+async fn delete_entries(found: Entries) -> AppResult<()> {
+    let deleting = tokio::task::spawn_blocking(move || {
+        let mut first_error = Ok(());
+        for (entry, folder) in found.named {
+            let was_tried = std::cell::Cell::new(false);
+            let may_go = || {
+                let is_same = match crate::git::junctions::recorded_folder(&entry, &found.base) {
+                    Ok(there) => there.as_ref() == Some(&folder),
+                    // A try that stopped halfway can have taken the record already.
+                    Err(e) => was_tried.get() && e.kind() == std::io::ErrorKind::NotFound,
+                };
+                let is_gone = || crate::git::container_worktree::is_gone(&folder);
+                was_tried.set(is_same && !is_entry_locked(&entry) && is_gone());
+                was_tried.get()
+            };
+            let deleted = crate::git::junctions::delete_entry(&entry, may_go).map_err(|e| {
+                let entry = strip_verbatim(&entry.to_string_lossy());
+                AppError::Command(format!("Can't delete Git's record at {entry}: {e}"))
+            });
+            first_error = first_error.and(deleted);
+        }
+        first_error
+    });
+    deleting.await.map_err(std::io::Error::other)?
+}
+
+/// Whether two paths end in the same name, in any letter case. On Windows a name with a `~` can be
+/// the short form of any other, so it counts as the same.
+fn ends_alike(a: &str, b: &str) -> bool {
+    let name = |path: &str| {
+        let name = Path::new(path).file_name()?;
+        Some(name.to_string_lossy().to_lowercase())
+    };
+    let names = [name(a), name(b)];
+    let is_short = |name: &Option<String>| name.as_ref().is_some_and(|name| name.contains('~'));
+    names[0] == names[1] || (cfg!(windows) && names.iter().any(is_short))
+}
+
+/// Whether two paths name one place. Letter case counts off Windows, where it can tell two
+/// folders apart.
+fn is_one_place(a: &str, b: &str) -> bool {
+    use crate::git::container_worktree::resolved;
+    match cfg!(windows) {
+        true => spelled_out(a) == spelled_out(b),
+        false => resolved(Path::new(a)) == resolved(Path::new(b)),
     }
-    first_error.map_or(Ok(()), Err)
 }
 
 /// [`clear_own_records`] under the worktree-admin domain, as [`prune_worktrees_locked`] takes it.
@@ -1228,8 +1324,9 @@ fn may_change(folder: &Path) -> bool {
 
 /// `remove_worktree` for a caller that answers for the files in the folder: its last look runs
 /// once the removal holds the lock, which other removals can keep for minutes, and its error
-/// ends the call. Without a pin, `InvalidArgument` out of here is always the refusal of
-/// [`refuse_nested`]: a Discard and the page tell it by its kind alone.
+/// ends the call. With `answered` and without a pin, `InvalidArgument` out of here is always the
+/// refusal of [`refuse_nested`]: a Discard tells it by its kind alone. Without `answered` it can
+/// also be the refusal of a folder that [`holds_checkout`]. Force overrides neither.
 pub(crate) async fn remove_worktree_after(
     state: &AppState,
     repo_path: &str,
@@ -1276,6 +1373,7 @@ pub(crate) async fn remove_worktree_after(
     // Before a caller's last look, which can already delete files.
     refuse_nested(repo_path, path).await?;
     let mut leaves_rest = false;
+    let is_answered = answered.is_some();
     if let Some(answered) = answered {
         leaves_rest = answered.leaves_rest;
         answered.last_look.await?;
@@ -1385,9 +1483,20 @@ pub(crate) async fn remove_worktree_after(
         // Deleting a whole checkout runs for minutes on a large tree; keep it off the
         // async worker thread.
         let target = path.to_string();
-        let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(target))
+        let removed = tokio::task::spawn_blocking(move || {
+            // Another checkout can stand at the old path of a worktree that was moved or removed.
+            let is_anothers = !is_answered && holds_checkout(Path::new(&target));
+            (!is_anothers).then(|| std::fs::remove_dir_all(target))
+        });
+        let removed = removed
             .await
             .map_err(|e| AppError::Command(format!("Worktree removal task failed: {e}")))?;
+        let Some(removed) = removed else {
+            return Err(AppError::InvalidArgument(format!(
+                "Nothing was removed: {path} now holds a Git checkout that this repository \
+                 doesn't list as a worktree."
+            )));
+        };
         match removed {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1459,8 +1568,9 @@ pub(crate) async fn force_remove_worktree(repo_path: &str, path: &str) -> AppRes
 
 /// Which of git's own unforced `git worktree remove` refusals hold for a linked
 /// worktree, one axis each. `None` means that axis couldn't be read, which callers
-/// treat as doubt: a refusal is certain only when some axis is `Some(true)`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// treat as doubt: a refusal is certain only when some axis is `Some(true)`, or when
+/// `leftover` holds files, over which the page asks before it deletes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeRemoveRefusal {
     /// The worktree's admin dir holds a `locked` file.
@@ -1560,12 +1670,47 @@ pub enum Leftover {
     Files,
 }
 
+/// Whether `folder` is a real folder whose own `.git` leads to a Git folder that is there. What
+/// can't be read counts as there. The one of a worktree that git took off its list is gone, or in
+/// part when that delete failed. Never for a container session's folder: the agent writes its
+/// `.git`, and looking up a network path signs this computer in to its server.
+fn holds_checkout(folder: &Path) -> bool {
+    use crate::git::submodule::{absent, gitfile_place, MAX_GITFILE};
+    let is_link = || folder.symlink_metadata().is_ok_and(|meta| !meta.is_dir());
+    if crate::git::container_worktree::is_container(folder) || is_link() {
+        return false;
+    }
+    let dot_git = folder.join(".git");
+    let text = match std::fs::metadata(&dot_git) {
+        Ok(meta) if meta.is_dir() => return is_git_folder(&dot_git),
+        // Reading a pipe would never end.
+        Ok(meta) if !meta.is_file() => return false,
+        Ok(_) => crate::hooks::read_if_regular(&dot_git, Some(MAX_GITFILE)),
+        Err(e) => Err(e),
+    };
+    match text {
+        Ok(text) => text
+            .and_then(|text| gitfile_place(folder, &text))
+            .is_some_and(|place| is_git_folder(&place)),
+        Err(e) => !absent(&e),
+    }
+}
+
+/// Whether `place` has what git asks of a Git folder: `HEAD`, and its own objects or the way to
+/// the repository's. A delete of a worktree's that stopped halfway can leave the folder itself.
+fn is_git_folder(place: &Path) -> bool {
+    let has = |name: &str| !crate::git::container_worktree::is_gone(&place.join(name));
+    has("HEAD") && (has("commondir") || has("objects"))
+}
+
 /// The [`Leftover`] at `path`: a real folder holding no live `.git`, which git lists as
 /// no worktree of `repo_path`. `None` on any doubt.
 async fn removal_leftover(repo_path: &str, path: &str) -> Option<Leftover> {
     let folder = Path::new(path);
     if !std::fs::symlink_metadata(folder).ok()?.is_dir()
-        || crate::git::ops::resolve_git_admin_dir(folder).is_some_and(|admin| admin.exists())
+        // Its record speaks for a container session's folder.
+        || crate::git::ops::resolve_git_admin_dir(folder).is_some_and(|admin| is_git_folder(&admin))
+        || holds_checkout(folder)
         || worktree_is_registered(repo_path, path).await
     {
         return None;
@@ -1598,25 +1743,25 @@ pub async fn git_worktree_nested_refusal(
 }
 
 /// [`read_remove_refusal`], with a folder its removal left behind answered as a
-/// [`Leftover`] instead of the error git gives there.
+/// [`Leftover`] instead of the error git gives there, or of the doubt where another worktree
+/// is around it.
 pub(crate) async fn worktree_remove_refusal(
     repo_path: &str,
     path: &str,
 ) -> AppResult<WorktreeRemoveRefusal> {
     let read = read_remove_refusal(repo_path, path, DEFAULT_TIMEOUT).await;
     let read = read.map(|(axes, _)| axes);
-    if read.is_err() {
-        if let Some(leftover) = removal_leftover(repo_path, path).await {
-            return Ok(WorktreeRemoveRefusal {
-                locked: None,
-                lock_reason: None,
-                dirty: None,
-                submodules: None,
-                leftover: Some(leftover),
-            });
-        }
+    let doubt = WorktreeRemoveRefusal::default();
+    if read.as_ref().is_ok_and(|axes| *axes != doubt) {
+        return read;
     }
-    read
+    match removal_leftover(repo_path, path).await {
+        Some(leftover) => Ok(WorktreeRemoveRefusal {
+            leftover: Some(leftover),
+            ..doubt
+        }),
+        None => read,
+    }
 }
 
 /// The body of `git_worktree_remove_refusal`: git 2.51.1's `remove_worktree` checks
@@ -1650,20 +1795,11 @@ async fn read_remove_refusal(
     // git removes only the worktree `gitdir` registers, and reads both index axes there,
     // never at a per-worktree `core.worktree`. Any other `path` (a subdirectory, or a copy
     // whose `.git` names this admin dir) is doubt on every axis: git refuses it as no
-    // worktree, and `remove_worktree`'s fallback, comparing paths as this does
-    // (`worktree_is_registered`), then deletes the folder.
+    // worktree. `remove_worktree`'s fallback, comparing paths as this does
+    // (`worktree_is_registered`), then deletes the subdirectory and refuses the copy.
     let wt = match registered_path(admin) {
         Some(wt) if canonical_wt_path(&wt) == canonical_wt_path(path) => wt,
-        _ => {
-            let doubt = WorktreeRemoveRefusal {
-                locked: None,
-                lock_reason: None,
-                dirty: None,
-                submodules: None,
-                leftover: None,
-            };
-            return Ok((doubt, None));
-        }
+        _ => return Ok((WorktreeRemoveRefusal::default(), None)),
     };
     // git's `file_exists` is an lstat; its reason read follows a symlink.
     let lock_file = admin.join("locked");
@@ -4783,6 +4919,12 @@ detached
     /// other clears nobody's record: neither its own beside the folder nor a user's.
     #[tokio::test]
     async fn a_folder_that_cant_be_deleted_costs_a_user_no_record_without_a_branch() {
+        // Root ignores directory permissions, so the read-only trick can't block the delete.
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         for is_new in [false, true] {
             let (base, repo) = setup_repo("held-take-back").await;
             let user = add_beside(&base, &repo, "user").await;
@@ -8307,6 +8449,212 @@ detached
         assert!(base.path().join("half").join("a.txt").exists());
     }
 
+    fn link_folder(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        crate::test_junction::make_junction(link, target);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// Runs `work`, and gives each git call that it made beside its answer.
+    async fn with_calls<T>(work: impl Future<Output = T>) -> (T, Vec<String>) {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = log.clone();
+        let hook = std::sync::Arc::new(move |args: &[&str]| {
+            sink.lock().unwrap().push(args.join(" "));
+        });
+        let answer = crate::git::runner::GIT_SPAWN_LOG.scope(hook, work).await;
+        let calls = log.lock().unwrap().clone();
+        (answer, calls)
+    }
+
+    /// Git's list would look at every worktree's place, a share's that is gone too.
+    #[tokio::test]
+    async fn clearing_own_records_asks_git_for_no_list() {
+        let (base, repo) = setup_repo("own-record-calls").await;
+        let gone = add_beside(&base, &repo, "gone").await;
+        std::fs::remove_dir_all(&gone).unwrap();
+        let gone_s = gone.to_string_lossy().into_owned();
+        let own = [gone_s.as_str()];
+        let (cleared, calls) = with_calls(clear_own_records(&repo, &own)).await;
+        cleared.unwrap();
+        assert_eq!(calls, ["rev-parse --git-common-dir"]);
+        assert!(!lists_beside(&repo, "gone").await);
+    }
+
+    #[test]
+    fn a_name_that_can_be_a_short_one_ends_alike_on_windows() {
+        let long = "C:/x/gd-resolve-0123456789ab";
+        assert!(ends_alike(long, "D:/y/GD-Resolve-0123456789AB"));
+        assert!(!ends_alike(long, "C:/x/gd-resolve-ba9876543210"));
+        for (a, b) in [(long, "C:/x/GD-RES~1"), ("C:/x/GD-RES~1", long)] {
+            assert_eq!(ends_alike(a, b), cfg!(windows), "{a} {b}");
+        }
+        assert!(!ends_alike("C:/x~1/a", "C:/x~1/b"), "the folder above");
+    }
+
+    /// Between the look and the delete.
+    #[tokio::test]
+    async fn a_folder_that_comes_back_after_the_look_keeps_its_record() {
+        let (base, repo) = setup_repo("own-record-late").await;
+        let own = add_beside(&base, &repo, "own").await;
+        let away = base.path().join("away");
+        std::fs::rename(&own, &away).unwrap();
+        let own_s = own.to_string_lossy().into_owned();
+        let found = entries_naming(&repo, &[&own_s]).await.unwrap();
+        assert_eq!(found.named.len(), 1, "the premise");
+        std::fs::rename(&away, &own).unwrap();
+        delete_entries(found).await.unwrap();
+        assert!(lists_beside(&repo, "own").await, "its record went");
+        run(&own_s, &["status"]).await;
+    }
+
+    /// Git gives the name of a dropped record to the next worktree with that last name.
+    #[tokio::test]
+    async fn a_record_that_is_another_worktrees_by_the_delete_stays() {
+        let (base, repo) = setup_repo("own-record-reused").await;
+        let own = add_beside(&base, &repo, "one/own").await;
+        std::fs::remove_dir_all(&own).unwrap();
+        let own_s = own.to_string_lossy().into_owned();
+        let found = entries_naming(&repo, &[&own_s]).await.unwrap();
+        let entry = Path::new(&repo).join(".git/worktrees/own");
+        prune_worktrees(&repo).await.unwrap();
+        assert!(!entry.exists(), "the premise");
+        let other = add_beside(&base, &repo, "two/own").await;
+        assert!(entry.exists(), "the premise: the name is used again");
+        delete_entries(found).await.unwrap();
+        assert!(lists_beside(&repo, "two/own").await, "the other one's went");
+        run(&other.to_string_lossy(), &["status"]).await;
+    }
+
+    /// A program that holds a file of the record stops the delete halfway, after the part that
+    /// says whose it is.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_record_that_cant_be_deleted_whole_is_an_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (base, repo) = setup_repo("own-record-held").await;
+        let own = add_beside(&base, &repo, "own").await;
+        std::fs::remove_dir_all(&own).unwrap();
+        let entry = Path::new(&repo).join(".git/worktrees/own");
+        let mut options = std::fs::OpenOptions::new();
+        // Others may read and write, but not delete.
+        options.read(true).share_mode(3);
+        let held = options.open(entry.join("HEAD")).unwrap();
+        let own_s = own.to_string_lossy().into_owned();
+        let cleared = clear_own_records(&repo, &[&own_s]).await;
+        assert!(!entry.join("gitdir").exists(), "the premise");
+        assert!(cleared.is_err(), "it said that all went");
+        drop(held);
+    }
+
+    /// Whatever a folder that is back before the look holds, it and its record stay.
+    #[tokio::test]
+    async fn a_folder_that_comes_back_before_the_look_is_kept() {
+        for case in ["clean", "changed", "ignored"] {
+            let (base, repo) = setup_repo(&format!("own-record-back-{case}")).await;
+            let own = add_beside(&base, &repo, "own").await;
+            std::fs::write(exclude_file(&repo), "*.log\n").unwrap();
+            match case {
+                "changed" => std::fs::write(own.join("a.txt"), "resolved\n").unwrap(),
+                "ignored" => std::fs::write(own.join("b.log"), "made here\n").unwrap(),
+                _ => {}
+            }
+            let away = base.path().join("away");
+            std::fs::rename(&own, &away).unwrap();
+            let (from, to) = (away.clone(), own.clone());
+            let hook = std::sync::Arc::new(move |_: &[&str]| {
+                if from.exists() {
+                    std::fs::rename(&from, &to).unwrap();
+                }
+            });
+            let own_s = own.to_string_lossy().into_owned();
+            let paths = [own_s.as_str()];
+            let clearing = clear_own_records(&repo, &paths);
+            let cleared = crate::git::runner::GIT_SPAWN_LOG
+                .scope(hook, clearing)
+                .await;
+            assert!(cleared.is_ok(), "{case}: {cleared:?}");
+            assert!(lists_beside(&repo, "own").await, "{case}: its record went");
+            let read = |name: &str| std::fs::read_to_string(own.join(name)).ok();
+            assert!(read("a.txt").is_some(), "{case}: the folder went");
+            if case == "changed" {
+                assert_eq!(read("a.txt").as_deref(), Some("resolved\n"));
+            }
+            assert_eq!(read("b.log").is_some(), case == "ignored", "{case}");
+            run(&own_s, &["status"]).await;
+        }
+    }
+
+    /// The link goes, and what it leads to stays, whether the entry is one or holds one.
+    #[tokio::test]
+    async fn clearing_an_own_record_deletes_a_link_and_not_what_it_leads_to() {
+        for is_entry in [true, false] {
+            let (base, repo) = setup_repo(&format!("own-record-entry-{is_entry}")).await;
+            let gone = add_beside(&base, &repo, "gone").await;
+            std::fs::remove_dir_all(&gone).unwrap();
+            let entry = Path::new(&repo).join(".git/worktrees/gone");
+            let behind = base.path().join("behind");
+            let link = match is_entry {
+                true => {
+                    std::fs::rename(&entry, &behind).unwrap();
+                    entry.clone()
+                }
+                false => {
+                    std::fs::create_dir(&behind).unwrap();
+                    entry.join("link")
+                }
+            };
+            std::fs::write(behind.join("mine.txt"), "mine\n").unwrap();
+            link_folder(&link, &behind);
+            assert!(lists_beside(&repo, "gone").await, "the premise");
+
+            let gone_s = gone.to_string_lossy().into_owned();
+            clear_own_records(&repo, &[&gone_s]).await.unwrap();
+            assert!(behind.join("mine.txt").exists(), "is the entry: {is_entry}");
+            assert_eq!(behind.join("HEAD").exists(), is_entry, "all of it stays");
+            assert!(
+                entry.symlink_metadata().is_err(),
+                "is the entry: {is_entry}"
+            );
+            assert!(!lists_beside(&repo, "gone").await);
+        }
+    }
+
+    /// The user's lock, or the one that git holds while an add still fills the folder.
+    #[tokio::test]
+    async fn clearing_own_records_keeps_a_locked_one() {
+        let (base, repo) = setup_repo("own-record-locked").await;
+        let own = add_beside(&base, &repo, "own").await;
+        let own_s = own.to_string_lossy().into_owned();
+        run(&repo, &["worktree", "lock", &own_s]).await;
+        std::fs::remove_dir_all(&own).unwrap();
+        clear_own_records(&repo, &[&own_s]).await.unwrap();
+        assert!(lists_beside(&repo, "own").await, "a locked one went");
+        run(&repo, &["worktree", "unlock", &own_s]).await;
+        clear_own_records(&repo, &[&own_s]).await.unwrap();
+        assert!(!lists_beside(&repo, "own").await, "control");
+    }
+
+    /// Two folders where letter case counts, so two records.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_own_record_is_told_from_one_under_another_letter_case() {
+        let (base, repo) = setup_repo("own-record-case").await;
+        for parent in ["Root", "root"] {
+            std::fs::create_dir(base.path().join(parent)).unwrap();
+            let gone = add_beside(&base, &repo, &format!("{parent}/gone")).await;
+            std::fs::remove_dir_all(&gone).unwrap();
+        }
+        let own = base.path().join("root/gone").to_string_lossy().into_owned();
+        clear_own_records(&repo, &[&own]).await.unwrap();
+        // Not `lists_beside`, which folds letter case.
+        let listed = run(&repo, &TEST_PLAIN_LISTING_ARGV).await;
+        let lists = |end: &str| listed.lines().any(|line| line.ends_with(end));
+        assert!(lists("/Root/gone"), "the other one went: {listed}");
+        assert!(!lists("/root/gone"), "{listed}");
+    }
+
     /// The missing folder itself can't be resolved, its parent can.
     #[tokio::test]
     async fn an_own_record_is_found_through_a_linked_parent_folder() {
@@ -8327,28 +8675,38 @@ detached
     }
 
     /// An own path that became a link to a user's half-removed worktree doesn't make that
-    /// record the app's.
+    /// record the app's. Under another last name it isn't picked. Under the same one the link
+    /// resolves to it, so it is, and only the look for a missing folder keeps it.
     #[tokio::test]
     async fn a_link_at_an_own_path_doesnt_lend_it_the_users_record() {
-        let (base, repo) = setup_repo("own-record-link").await;
-        let user = add_beside(&base, &repo, "user").await;
-        std::fs::remove_file(user.join(".git")).unwrap();
-        let own = add_beside(&base, &repo, "own").await;
-        std::fs::remove_dir_all(&own).unwrap();
-        #[cfg(windows)]
-        crate::test_junction::make_junction(&own, &user);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&user, &own).unwrap();
-        let own_s = own.to_string_lossy().into_owned();
-        // Git refuses to remove either record, so a try at one shows as an error.
-        let cleared = clear_own_records(&repo, &[&own_s]).await;
-        assert!(cleared.is_ok(), "it tried a record: {cleared:?}");
-        assert!(lists_beside(&repo, "user").await, "the user's went");
-        assert!(user.join("a.txt").exists());
+        for (users, is_picked) in [("mine/own", true), ("user", false)] {
+            let (base, repo) = setup_repo("own-record-link").await;
+            let user = add_beside(&base, &repo, users).await;
+            std::fs::remove_file(user.join(".git")).unwrap();
+            let own = add_beside(&base, &repo, "app/own").await;
+            std::fs::remove_dir_all(&own).unwrap();
+            #[cfg(windows)]
+            crate::test_junction::make_junction(&own, &user);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&user, &own).unwrap();
+            let own_s = own.to_string_lossy().into_owned();
+            let found = entries_naming(&repo, &[&own_s]).await.unwrap().named;
+            let picks = |name: &str| found.iter().any(|(_, folder)| folder.ends_with(name));
+            assert!(picks("app/own"), "{found:?}");
+            assert_eq!(picks(users), is_picked, "{found:?}");
+
+            clear_own_records(&repo, &[&own_s]).await.unwrap();
+            assert!(lists_beside(&repo, users).await, "{users} went");
+            assert!(
+                lists_beside(&repo, "app/own").await,
+                "a link is something there"
+            );
+            assert!(user.join("a.txt").exists());
+        }
     }
 
     #[tokio::test]
-    async fn clearing_own_records_waits_for_the_admin_domain_and_needs_the_list() {
+    async fn clearing_own_records_waits_for_the_admin_domain_and_needs_gits_data() {
         let (base, repo) = setup_repo("own-record-lock").await;
         let gone = add_beside(&base, &repo, "gone").await;
         std::fs::remove_dir_all(&gone).unwrap();
@@ -8368,6 +8726,13 @@ detached
         let no_repo = tempfile::tempdir().unwrap();
         let no_repo = no_repo.path().to_string_lossy().into_owned();
         assert!(clear_own_records(&no_repo, &own).await.is_err());
+        // Without the folder of the records there is nothing to clear. One that can't be listed
+        // is no such answer.
+        let records = Path::new(&repo).join(".git/worktrees");
+        std::fs::remove_dir_all(&records).ok();
+        clear_own_records(&repo, &own).await.unwrap();
+        std::fs::write(&records, "").unwrap();
+        assert!(clear_own_records(&repo, &own).await.is_err());
     }
 
     /// A passive read (`prune` false) answers what the pruning read answers, with
@@ -10858,6 +11223,94 @@ detached
         }
     }
 
+    /// The read of a folder that is no worktree any more.
+    fn left(leftover: Leftover) -> WorktreeRemoveRefusal {
+        WorktreeRemoveRefusal {
+            leftover: Some(leftover),
+            ..WorktreeRemoveRefusal::default()
+        }
+    }
+
+    /// The removal of `path`, which holds a checkout that `repo` doesn't list, refuses.
+    async fn assert_kept(repo: &str, path: &str, branch: Option<&str>, force: bool) {
+        let (state, branch) = (AppState::default(), branch.map(str::to_owned));
+        let removed = remove_worktree(&state, repo, path, branch, force, None).await;
+        let words = format!(
+            "Nothing was removed: {path} now holds a Git checkout that this repository doesn't \
+             list as a worktree."
+        );
+        match removed {
+            Err(AppError::InvalidArgument(said)) => assert_eq!(said, words),
+            other => panic!("forced: {force}: {other:?}"),
+        }
+    }
+
+    /// A clone, or a worktree of another repository, where the removed worktree was.
+    #[tokio::test]
+    async fn a_removal_keeps_another_checkout_at_the_old_path() {
+        for is_clone in [true, false] {
+            let (_base, repo, wt) = refusal_fixture("anothers").await;
+            let (_other, other, _) = refusal_fixture("anothers-own").await;
+            run(&repo, &["worktree", "remove", &wt]).await;
+            match is_clone {
+                true => run(&other, &["clone", "-q", ".", &wt]).await,
+                false => run(&other, &["worktree", "add", "-q", "--detach", &wt]).await,
+            };
+            let unsaved = Path::new(&wt).join("unsaved.txt");
+            std::fs::write(&unsaved, "u\n").unwrap();
+            let before = run(&wt, &["status", "--porcelain", "--branch"]).await;
+            for force in [false, true] {
+                assert_kept(&repo, &wt, Some("anothers"), force).await;
+                let after = run(&wt, &["status", "--porcelain", "--branch"]).await;
+                assert_eq!(after, before, "clone: {is_clone}, forced: {force}");
+                assert!(unsaved.exists() && Path::new(&wt).join("a.txt").exists());
+                run(&repo, &["rev-parse", "--verify", "refs/heads/anothers"]).await;
+            }
+
+            // The caller answers for the folder.
+            let answered = Answered {
+                last_look: Box::pin(async { Ok(()) }),
+                leaves_rest: false,
+            };
+            let state = AppState::default();
+            remove_worktree_after(&state, &repo, &wt, None, true, None, Some(answered))
+                .await
+                .unwrap();
+            assert!(!Path::new(&wt).exists(), "clone: {is_clone}");
+        }
+    }
+
+    /// The worktree's own folder still goes once git let go of it, also when git's delete of its
+    /// data stopped halfway.
+    #[tokio::test]
+    async fn a_worktree_without_its_record_is_still_removed() {
+        for is_half in [false, true] {
+            let (base, repo, wt) = refusal_fixture("unlisted").await;
+            std::fs::write(Path::new(&wt).join("a.txt"), "changed\n").unwrap();
+            let admin = admin_dir(&wt).await;
+            if is_half {
+                for name in ["commondir", "gitdir"] {
+                    std::fs::remove_file(admin.join(name)).unwrap();
+                }
+            } else {
+                // A prune while its drive was away.
+                let away = base.path().join("away");
+                std::fs::rename(&wt, &away).unwrap();
+                run(&repo, &["worktree", "prune"]).await;
+                std::fs::rename(&away, &wt).unwrap();
+            }
+            assert_eq!(admin.exists(), is_half);
+            assert!(Path::new(&wt).join(".git").exists());
+            let read = worktree_remove_refusal(&repo, &wt).await.unwrap();
+            assert_eq!(read, left(Leftover::Files), "{is_half}");
+            let state = AppState::default();
+            remove_worktree(&state, &repo, &wt, None, true, None)
+                .await
+                .unwrap_or_else(|e| panic!("{is_half}: {e}"));
+            assert!(!Path::new(&wt).exists(), "{is_half}");
+        }
+    }
+
     /// A lock read with `reason` and both index axes clean.
     fn locked_with(reason: &str) -> WorktreeRemoveRefusal {
         WorktreeRemoveRefusal {
@@ -11242,14 +11695,7 @@ detached
             }
 
             let got = worktree_remove_refusal(&repo, &wt).await.unwrap();
-            let doubt = refusal(None, None, None);
-            assert_eq!(
-                got,
-                WorktreeRemoveRefusal {
-                    leftover: Some(want),
-                    ..doubt
-                }
-            );
+            assert_eq!(got, left(want));
             let json = serde_json::to_value(&got).unwrap();
             assert_eq!(
                 json["leftover"],
@@ -11288,9 +11734,9 @@ detached
 
     /// A subdirectory is no worktree git removes, though the worktree around it refuses
     /// (a dirty file and a populated submodule): git refuses the subdirectory as no
-    /// worktree, which leaves `remove_worktree` to delete it, so its read is doubt.
+    /// worktree, which leaves `remove_worktree` to delete it, so its files are told.
     #[tokio::test]
-    async fn refusal_from_a_subdirectory_reads_doubt() {
+    async fn refusal_from_a_subdirectory_reads_its_files() {
         let (_base, repo, wt) = refusal_fixture("refusal-subdir").await;
         let deep = Path::new(&wt).join("deep");
         std::fs::create_dir(&deep).unwrap();
@@ -11303,7 +11749,12 @@ detached
         let got = worktree_remove_refusal(&repo, &deep)
             .await
             .expect("inside a linked worktree");
-        assert_eq!(got, refusal(None, None, None));
+        assert_eq!(got, left(Leftover::Files));
+        let empty = Path::new(&wt).join("empty/folder");
+        std::fs::create_dir_all(&empty).unwrap();
+        let empty = empty.parent().unwrap().to_string_lossy().into_owned();
+        let got = worktree_remove_refusal(&repo, &empty).await.unwrap();
+        assert_eq!(got, left(Leftover::Empty));
         assert_ne!(git_remove_exit(&repo, &deep).await, 0, "git refuses it");
         assert!(
             Path::new(&deep).join("d.txt").exists(),
@@ -11318,7 +11769,7 @@ detached
 
     /// A copy of a worktree folder whose `.git` names the original's admin dir: git
     /// registers only the original, which is dirty, so reading it for the copy would
-    /// read certain where git refuses the copy as no worktree and the fallback deletes it.
+    /// read certain where git refuses the copy as no worktree, and so does the fallback.
     #[tokio::test]
     async fn refusal_of_a_copied_worktree_reads_doubt() {
         let (base, repo, wt) = refusal_fixture("refusal-copy").await;
@@ -11353,6 +11804,10 @@ detached
             !worktree_is_registered(&repo, &copy).await,
             "the fallback runs"
         );
+        for force in [false, true] {
+            assert_kept(&repo, &copy, None, force).await;
+            assert!(Path::new(&copy).join("a.txt").exists(), "{force}");
+        }
         // The original still reads certain.
         assert_refusal(&repo, &wt, refusal(F, T, F)).await;
     }

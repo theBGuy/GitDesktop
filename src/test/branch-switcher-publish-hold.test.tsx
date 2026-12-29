@@ -534,6 +534,9 @@ describe("a current-branch delete that a publish overtakes", () => {
     const { user, startPublish } = renderSwitcher();
     let answer: (() => void) | null = null;
     await screen.findByRole("button", { name: /^feat/ });
+    // The menu's own reads answer, so the one held is the delete's.
+    await openList(user);
+    await user.keyboard("{Escape}");
     vi.mocked(listUserWorktrees).mockImplementation(
       () =>
         new Promise((resolve) => {

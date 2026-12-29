@@ -149,10 +149,11 @@ export const removeWorktree = async (
   };
 };
 
-/** Mirrors `WorktreeRemoveRefusal` in `src-tauri/src/git/worktree.rs`, without its
- *  `leftover`: then every axis is null, which reads as doubt. Each axis is one of
- *  git's own unforced `worktree remove` refusals; null means that axis couldn't be read. A refusal is certain only when some axis is `true`. git's
- *  `validate_worktree` check, between the lock and submodules, has no axis. */
+/** Mirrors `WorktreeRemoveRefusal` in `src-tauri/src/git/worktree.rs`. Each axis is
+ *  one of git's own unforced `worktree remove` refusals; null means that axis
+ *  couldn't be read. A refusal is certain only when some axis is `true`, or over a
+ *  `leftover` with files, which the app refuses by itself. git's `validate_worktree`
+ *  check, between the lock and submodules, has no axis. */
 export interface WorktreeRemoveRefusal {
   locked: boolean | null;
   /** What git prints after "lock reason: " ("" for a lock without one); null
@@ -160,11 +161,16 @@ export interface WorktreeRemoveRefusal {
   lockReason: string | null;
   dirty: boolean | null;
   submodules: boolean | null;
+  /** What a folder that git lists as no worktree holds; absent for a listed one.
+   *  Every axis is then null. */
+  leftover?: "empty" | "files";
 }
 
 /** Reads whether git's unforced `worktree remove`, run against `repoPath`, would
- *  refuse the linked worktree at `path` (its own folder). Rejects when `path` is
- *  no linked worktree, or is one of another repository. */
+ *  refuse the linked worktree at `path` (its own folder). A folder there without a
+ *  record answers with `leftover`, and a copied worktree folder, whose `.git` names
+ *  this repository's record, with every axis null. Anything else that is no linked
+ *  worktree of this repository rejects. */
 export const worktreeRemoveRefusal = (repoPath: string, path: string) =>
   invoke<WorktreeRemoveRefusal>("git_worktree_remove_refusal", {
     repoPath,
@@ -217,13 +223,17 @@ export const isUncommittedRefusal = (refusal: AppError): boolean =>
  *  axis refuses, or when an axis git checks first couldn't be read, since git may
  *  refuse there in other words. A locked axis also needs the read's `lockReason`
  *  (never the list's, which before git 2.36 is the plain listing's quoted text);
- *  without it the refusal is null. */
+ *  without it the refusal is null. A folder with files that git doesn't list answers
+ *  as a dirty one: git can't check it, and the backend's removal deletes it whole. */
 export function worktreeRemoveRefusalError(
   path: string,
   refusal: WorktreeRemoveRefusal,
 ): AppError | null {
   const { lockReason } = refusal;
   const refused = (text: string): AppError => gitError(`${text}\n`, 128);
+  const uncommitted = () =>
+    refused(`fatal: '${path}' ${UNCOMMITTED}, use --force to delete it`);
+  if (refusal.leftover === "files") return uncommitted();
   if (refusal.locked !== false)
     return refusal.locked === true && lockReason !== null
       ? refused(
@@ -238,9 +248,7 @@ export function worktreeRemoveRefusalError(
           "fatal: working trees containing submodules cannot be moved or removed",
         )
       : null;
-  return refusal.dirty === true
-    ? refused(`fatal: '${path}' ${UNCOMMITTED}, use --force to delete it`)
-    : null;
+  return refusal.dirty === true ? uncommitted() : null;
 }
 
 /** Prunes stale worktree admin entries (e.g. after a crash). */

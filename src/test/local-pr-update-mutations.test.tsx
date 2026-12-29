@@ -27,6 +27,7 @@ import {
   type LocalPrUpdateOutcome,
 } from "@/lib/git/api";
 import {
+  cleanedUserWorktreesOptions,
   conflictPreviewKey,
   LOCAL_PR_WRITES_KEY,
   type LocalPrUpdateDiscardVars,
@@ -449,6 +450,31 @@ describe("the cleanup of missing worktrees before a local PR write", () => {
       });
       expect(command()).toHaveBeenCalledTimes(1);
       expect(got).toMatchObject(result);
+    },
+  );
+
+  it.each(ROWS)(
+    "$name joins a running one, then sends its own",
+    async ({ start, command, answer }) => {
+      const running = deferred<UserWorktree[]>();
+      vi.mocked(listUserWorktrees).mockReturnValueOnce(running.promise);
+      vi.mocked(listUserWorktrees).mockResolvedValue([]);
+      command().mockResolvedValue(answer);
+      const run = await start();
+      let settled!: Promise<unknown>;
+      act(() => {
+        void qc.prefetchQuery(cleanedUserWorktreesOptions(REPO));
+        settled = run();
+      });
+      await act(() => new Promise((r) => setTimeout(r, 20)));
+      expect(listUserWorktrees).toHaveBeenCalledTimes(1);
+      expect(command()).not.toHaveBeenCalled();
+      await act(async () => {
+        running.resolve([]);
+        await settled;
+      });
+      expect(listUserWorktrees).toHaveBeenCalledTimes(2);
+      expect(command()).toHaveBeenCalledTimes(1);
     },
   );
 

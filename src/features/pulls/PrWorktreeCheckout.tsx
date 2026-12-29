@@ -52,6 +52,7 @@ import {
 } from "@/lib/git/api";
 import { normPath } from "@/lib/git/path";
 import {
+  clearMissingWorktrees,
   ghAccountsOptions,
   type PendingPrWrite,
   PR_WRITES_KEY,
@@ -62,7 +63,6 @@ import {
   resolveCheckoutRoute,
   useCheckoutPrWorktree,
   useUserWorktrees,
-  useWorktreeCleanup,
 } from "@/lib/git/queries";
 import type { ForgeProvider, RemoteLens } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
@@ -364,8 +364,6 @@ export function PrWorktreeCheckout({
 
   // `data` only: a pending or failed read shows the create form, never a claim.
   const rowsRead = useUserWorktrees(repoPath, menuOpen || popoverOpen);
-  // The checkout needs the PR's branch free of a worktree whose folder is gone.
-  useWorktreeCleanup(repoPath, menuOpen || popoverOpen);
   const rows = rowsRead.data;
   // Null until the rows name the main checkout: a default guessed before then
   // could nest the new worktree inside a linked one.
@@ -561,6 +559,13 @@ export function PrWorktreeCheckout({
       // A forced retry that meets a FRESH divergence asks again over the fresh
       // payload; nothing ever retries without an answer.
       for (;;) {
+        // Per write, an update's and a forced retry's too, and ahead of every
+        // check below, so the wait makes none of them older.
+        await clearMissingWorktrees(queryClient, p.repoPath);
+        if (!stillOn(p)) {
+          if (force) leftBeforeReset(p);
+          return;
+        }
         // Either route fetches, so a write pressed offline would park and fire
         // when the connection returns; checked after every await, the confirm's too.
         if (refuseWhileOffline()) return;
@@ -636,10 +641,11 @@ export function PrWorktreeCheckout({
 
   /** A fresh worktree-list read; undefined when it fails. It bypasses the
    *  cache, since a query fetch would join one already in flight, which can
-   *  have read the heads before local work moved them. */
+   *  have read the heads before local work moved them. It only looks: it also
+   *  runs after the checkout, when the view may be gone. */
   async function readRows(p: Pin): Promise<UserWorktree[] | undefined> {
     try {
-      return await listUserWorktrees(p.repoPath, { prune: true });
+      return await listUserWorktrees(p.repoPath, { prune: false });
     } catch {
       return undefined;
     }

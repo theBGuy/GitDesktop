@@ -1654,8 +1654,9 @@ async fn is_persistent_review_path(repo_path: &str, path: &str) -> bool {
 }
 
 /// Re-points an existing persistent review worktree at `sha`. `false` when it is
-/// absent, is no longer a worktree, holds a junction that leads out of it, the forcing
-/// checkout failed, or the tree could not be cleaned — the caller then rebuilds it.
+/// absent, has lost its `.git`, is no longer a worktree, holds a junction that leads
+/// out of it, the forcing checkout failed, or the tree could not be cleaned — the
+/// caller then rebuilds it.
 ///
 /// The checkout runs UNCONDITIONALLY, even when HEAD already names `sha`: only a
 /// forcing checkout restores a tracked file a previous run left modified, and a
@@ -1664,7 +1665,10 @@ async fn is_persistent_review_path(repo_path: &str, path: &str) -> bool {
 /// a branch if HEAD ever ended up attached here, while a detaching checkout cannot
 /// move a ref.
 async fn reuse_persistent_review_worktree(repo_path: &str, path_str: &str, sha: &str) -> bool {
-    if !std::path::Path::new(path_str).exists() {
+    let path = std::path::Path::new(path_str);
+    // Without its own `.git`, git would answer for a checkout around the folder, and the
+    // forcing checkout and the clean below would run in that one.
+    if !path.exists() || crate::git::container_worktree::is_gone(&path.join(".git")) {
         return false;
     }
     let git_dir = run_git_raw(Some(path_str), &["rev-parse", "--git-dir"], DEFAULT_TIMEOUT).await;
@@ -2006,7 +2010,8 @@ async fn git_remove_worktree_core(
         }
         tokio::time::sleep(std::time::Duration::from_millis(75)).await;
     }
-    // Last: only a record whose folder is gone goes. The domain is held above, or given up on.
+    // Last: only a record whose folder is gone goes. The domain is held above, or given up on:
+    // this mint's name is its own, so no other git run works on the record that is deleted.
     let _ = crate::git::worktree::clear_own_records(&repo_path, &[&worktree_path]).await;
     drop(admin);
     Ok(())
@@ -3972,6 +3977,43 @@ mod tests {
         git_remove_worktree_core(&state, repo, second)
             .await
             .unwrap();
+    }
+
+    /// A user's checkout can lie around the app's data folder, as one of the home folder does.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_review_checkout_that_lost_its_git_leaves_the_checkout_around_it_alone() {
+        let (_base, repo, sha1, sha2) = seed_review_repo("review-inside").await;
+        let top = std::path::Path::new(&repo);
+        let root = top.join("data/worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let first = git_review_worktree_core(&state, repo.clone(), sha1);
+        let first = first.await.unwrap().unwrap();
+        git_remove_worktree_core(&state, repo.clone(), first.clone())
+            .await
+            .unwrap();
+
+        std::fs::remove_file(std::path::Path::new(&first).join(".git")).unwrap();
+        std::fs::write(top.join("seed.txt"), "the user's\n").unwrap();
+        std::fs::write(top.join("new.txt"), "the user's\n").unwrap();
+        let head = ["log", "-1", "--format=%H %D"];
+        let before = run(&repo, &head).await;
+        let again = git_review_worktree_core(&state, repo.clone(), sha2.clone());
+        let again = again.await.unwrap().unwrap();
+        assert_eq!(run(&repo, &head).await, before);
+        for file in ["seed.txt", "new.txt"] {
+            let text = std::fs::read_to_string(top.join(file)).unwrap();
+            assert_eq!(text, "the user's\n", "{file}");
+        }
+        assert_eq!(again, first);
+        assert!(is_registered_worktree(&repo, &again).await);
+        let made = std::path::Path::new(&again);
+        assert!(made.join(".git").is_file() && made.join("two.txt").is_file());
+        assert_eq!(run(&again, &["rev-parse", "HEAD"]).await.trim(), sha2);
+        assert_eq!(run(&again, &["status", "--porcelain"]).await, "");
     }
 
     /// The commit under review can be anybody's, and `core.hooksPath` can name a folder in it.

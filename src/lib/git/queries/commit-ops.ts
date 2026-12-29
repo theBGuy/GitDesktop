@@ -1,4 +1,8 @@
-import { type MutationCache, useQuery } from "@tanstack/react-query";
+import {
+  type MutationCache,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useCallback } from "react";
 import * as api from "../api";
 import type { CommitDate, RewriteStep } from "../types";
@@ -152,6 +156,7 @@ export function useCommitParents(repo: string, hash: string | null) {
 }
 
 export function useCherryPickOnto(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
     async (args: {
@@ -159,7 +164,7 @@ export function useCherryPickOnto(repo: string) {
       targetBranch: string;
       mainline?: number;
     }) => {
-      await clearMissingWorktrees(repo);
+      await clearMissingWorktrees(queryClient, repo);
       return api.gitCherryPickOnto(
         repo,
         args.hashes,

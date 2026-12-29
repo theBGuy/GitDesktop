@@ -415,8 +415,8 @@ fn read_manifest(json_path: &Path) -> Option<UpdateManifest> {
 }
 
 /// Whether `path` names an update's throwaway checkout — its basename starts with
-/// `gd-update-`. Modeled on `ops::is_resolve_worktree_path`: the basename is the
-/// reliable signal, since porcelain may print a normalized leading path.
+/// `gd-update-`. The basename is the reliable signal, since porcelain may print a normalized
+/// leading path.
 fn is_update_worktree_path(path: &str) -> bool {
     Path::new(path)
         .file_name()

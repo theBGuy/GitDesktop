@@ -493,9 +493,10 @@ export async function nestedWorktreeRefusal(
 /** The refusal an unforced removal, run against `repoPath`, is CERTAIN to answer
  *  the linked worktree at `path` with: {@link nestedWorktreeRefusal} first, since
  *  the backend looks before git runs, then git's own, built from the backend's
- *  read of git's lock, submodule and status checks; null on doubt (a failed read,
- *  another repository's worktree included, or an axis git checks first that
- *  couldn't be read, a lock's reason included). Never rejects. */
+ *  read of git's lock, submodule and status checks. A folder with files that git
+ *  doesn't list answers as a dirty one, also after a removal that failed halfway.
+ *  Null on doubt (a failed read, another repository's worktree included, or an axis
+ *  git checks first that couldn't be read, a lock's reason included). Never rejects. */
 export async function certainRemoveRefusal(
   repoPath: string,
   path: string,
@@ -623,7 +624,7 @@ async function removeWorktreeFreeingBranch(
   } catch (e) {
     // Every `invalidArgument` rethrows: the remove path raises that kind only for
     // its own checks (a malformed or branchless pin, another worktree inside the
-    // folder), which a retry repeats.
+    // folder, another checkout in its place), which a retry repeats.
     // git's Windows "Invalid argument" delete failure is a transient folder hold
     // that arrives as kind `git`, so the message match below still retries it.
     if (isAppError(e) && e.kind === "invalidArgument") throw e;

@@ -352,7 +352,7 @@ export function useMergeLocalPr(repo: string, recordKey?: readonly unknown[]) {
     repo,
     async (args: LocalPrMergeVars): Promise<LocalPrMergeResult> => {
       await resolveSweeps.settled();
-      await clearMissingWorktrees(repo);
+      await clearMissingWorktrees(queryClient, repo);
       const reread = async () => {
         if (recordKey)
           await queryClient
@@ -546,7 +546,7 @@ export function useFinishLocalPrMerge(
       opId: string | null;
       journalRepo: string | null;
     }): Promise<api.LocalPrMergeOutcome & { recordFailure: RecordFailure }> => {
-      await clearMissingWorktrees(repo);
+      await clearMissingWorktrees(queryClient, repo);
       const outcome = await api.gitFinishLocalPrMerge(
         repo,
         args.base,
@@ -997,7 +997,7 @@ export function useStartLocalPrUpdate(
       // A sweep mid-run holds a keep-list read before this start: it would remove
       // the new worktree or close its entry.
       await resolveSweeps.settled();
-      await clearMissingWorktrees(repo);
+      await clearMissingWorktrees(queryClient, repo);
       const relist = () =>
         queryClient
           .invalidateQueries({ queryKey: recordKey })
@@ -1115,7 +1115,7 @@ export function useFinishLocalPrUpdate(
     async (
       vars: LocalPrUpdateFinishVars,
     ): Promise<LocalPrUpdateFinishResult> => {
-      await clearMissingWorktrees(repo);
+      await clearMissingWorktrees(queryClient, repo);
       const outcome = await api.gitFinishLocalPrUpdate(
         repo,
         vars.base,

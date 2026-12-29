@@ -41,7 +41,9 @@ describe("user worktree query options", () => {
   it("skips the prune for the shared options and the peek, and keeps it for the cleaned ones", async () => {
     await userWorktreesOptions(REPO).queryFn();
     await userWorktreesPeekOptions(REPO).queryFn();
-    await cleanedUserWorktreesOptions(REPO).queryFn();
+    await cleanedUserWorktreesOptions(REPO).queryFn({
+      client: new QueryClient(),
+    });
     expect(vi.mocked(invoke).mock.calls).toStrictEqual([
       [COMMAND, { repoPath: REPO, prune: false }],
       [COMMAND, { repoPath: REPO, prune: false }],

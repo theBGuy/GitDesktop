@@ -102,6 +102,7 @@ import {
   cleanedUserWorktreesOptions,
   forgeFeatureReady,
   headerDetectionFor,
+  isWorktreeCleanupDue,
   type ListedBranchTips,
   nextPushLatch,
   publishHoldsBranch,
@@ -151,6 +152,7 @@ import {
   useUserWorktrees,
   useWebRemotes,
   useWorktreeCleanup,
+  worktreeCleanupSettled,
 } from "@/lib/git/queries";
 import { isSessionBranchName } from "@/lib/git/ref-name";
 import type {
@@ -754,6 +756,11 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // as empty, so every protection check reads not-blocked — the delete surfaces
   // hold on this rather than acting on that stand-in.
   const rulesSettling = useEffectiveBranchRulesSettling(repoPath);
+  // The same two, readable after an await: a rule can land during a delete's wait.
+  const rulesRef = useRef({ config: rulesConfig, isSettling: rulesSettling });
+  useLayoutEffect(() => {
+    rulesRef.current = { config: rulesConfig, isSettling: rulesSettling };
+  });
   const amendingHash = useUiStore((s) => s.amendingHash);
   const openSettings = useUiStore((s) => s.openSettings);
   const aiEnabled = useAiEnabled();
@@ -1261,9 +1268,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // dialog is open: that dialog's archive and delete exclusions read this map,
   // and the cleanup hotkey closes the menu on its way to it.
   const userWorktrees = useUserWorktrees(repoPath, open || cleanupOpen);
-  // Both surfaces act on branches, and git counts a missing worktree's branch
-  // as in use until its record is cleaned up.
-  const cleaningWorktrees = useWorktreeCleanup(repoPath, open || cleanupOpen);
+  // One call each, since each surface opens on its own.
+  useWorktreeCleanup(repoPath, open);
+  useWorktreeCleanup(repoPath, cleanupOpen);
   const activeNorm = normPath(repoPath);
   const worktreeByBranch = useMemo(() => {
     const map = new Map<string, string>();
@@ -1336,7 +1343,8 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // is the user's visible input, and the switch can land mid-keystroke. A delete
   // confirm closes too: back in its repo the tips read re-mints, and its pin would
   // no longer be the commit read when it opened. So do the Rename and Create
-  // dialogs, whose typed name would otherwise act in the new repo.
+  // dialogs, whose typed name would otherwise act in the new repo, and the dialogs
+  // that name a worktree: a removal of one the new repo doesn't list deletes its folder.
   const [orderRepo, setOrderRepo] = useState(repoPath);
   if (orderRepo !== repoPath) {
     setOrderRepo(repoPath);
@@ -1348,6 +1356,10 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     setDeleteSessionRepo(null);
     setRenameTarget(null);
     setCreateOpen(false);
+    setRemoveWorktreeTarget(null);
+    setRenameWorktreeTarget(null);
+    setLockWorktreeTarget(null);
+    setPromoteTarget(null);
   }
   const snapshotOrder = () =>
     setFrozenOrder(
@@ -1787,9 +1799,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     // react-query serves the previous data through a refetch and every worktree
     // mutation invalidates this key. (The header's always-on observer keeps the
     // key warm under the hook's 30s staleTime, so a miss inside that window is
-    // trusted; git's own checkout refusal backstops it.) The menu's cleanup in
-    // flight waits too, since git refuses a missing worktree's branch until it
-    // is done. Routed through `fetchQuery` on the cleanup's key so a click
+    // trusted; git's own checkout refusal backstops it.) A cleanup that is due
+    // or running waits too, since git refuses a missing worktree's branch until
+    // it is done. Routed through `fetchQuery` on the cleanup's key so a click
     // during it JOINS it instead of racing it. A failed lookup falls through to
     // the ordinary checkout, where git refuses with its own message. Local rows
     // only: a remote-only row's name has no local branch by construction, so no
@@ -1797,24 +1809,23 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     if (
       remote === null &&
       !wtPath &&
-      (cleaningWorktrees ||
+      (isWorktreeCleanupDue(queryClient, repoPath) ||
         (!userWorktrees.isError &&
           (userWorktrees.data === undefined || userWorktrees.isFetching)))
     ) {
       // A watermark, not a claim: the lookup usually ends in a plain checkout,
       // and a claim here would retire a pending repo open on every cold click.
       const noNewerOpen = repoOpenWatermark();
+      const { repoVisit } = useUiStore.getState();
       try {
         // Shared options, not a second spelling: this key's `networkMode:
         // "always"` is what keeps an offline read from PARKING forever, and a
         // parked fetch would hang this await with the popover already closed —
-        // no navigation, no checkout, no toast. `retry: false` drops the
-        // client's one retry plus backoff when this call STARTS the fetch; a
-        // call that joins one already in flight inherits that fetch's options.
-        const wts = await queryClient.fetchQuery({
-          ...cleanedUserWorktreesOptions(repoPath),
-          retry: false,
-        });
+        // no navigation, no checkout, no toast. Nor does it retry, so a failed
+        // lookup falls through at once.
+        const wts = await queryClient.fetchQuery(
+          cleanedUserWorktreesOptions(repoPath),
+        );
         resolvedHere = wts.find(
           (w) => w.branch === name && normPath(w.path) !== activeNorm,
         );
@@ -1836,14 +1847,14 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         (wtPath !== undefined && !noNewerOpen())
       )
         return;
-      if (
-        refuseIfSwitched(
-          repoPath,
-          "no branch was checked out",
-          "before the switch started",
-        )
-      )
+      const outcome = "no branch was checked out";
+      const when = "before the switch started";
+      if (refuseIfSwitched(repoPath, outcome, when)) return;
+      // Away and back: the same path, but the user has left the click behind.
+      if (live.repoVisit !== repoVisit) {
+        notifyRepoChanged(repoPath, outcome, when);
         return;
+      }
     }
     if (wtPath) {
       // Its folder is on its way out — opening it would land the app in a
@@ -2026,20 +2037,23 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       closeDelete();
       return;
     }
-    // The guard below reads not-blocked from the stand-in config while the rules
-    // are still loading, so it would pass vacuously — refuse instead of deleting
-    // a branch a settled rule protects.
-    if (rulesSettling) {
-      toast.error("Branch rules are still loading — try again in a moment");
-      closeDelete();
-      return;
-    }
-    // Belt-and-suspenders: the menu items are already disabled for protected
-    // branches, but guard here too in case a rule changed under an open dialog.
-    if (isDeletionBlocked(rulesConfig, deleteTarget)) {
-      toast.error(
-        `${deleteTarget} is protected from deletion by a branch rule`,
-      );
+    // The menu items are already disabled for protected branches, but a rule can
+    // change under an open dialog. While the rules still load, the stand-in config
+    // reads not-blocked, so that refuses as well.
+    const refusedByRules = () => {
+      if (rulesRef.current.isSettling) {
+        toast.error("Branch rules are still loading — try again in a moment");
+        return true;
+      }
+      if (isDeletionBlocked(rulesRef.current.config, deleteTarget)) {
+        toast.error(
+          `${deleteTarget} is protected from deletion by a branch rule`,
+        );
+        return true;
+      }
+      return false;
+    };
+    if (refusedByRules()) {
       closeDelete();
       return;
     }
@@ -2057,6 +2071,32 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
       return;
     }
     const expectedTip = deletePin.tip;
+    // Nothing has been written yet at either wait, so the delete is refused
+    // whole, and the `.finally` clearTarget closes the confirm.
+    const refusedAfterWait = () => {
+      // A mutate past an await builds from the observer's CURRENT options, so the
+      // checkout and delete would act on whichever repo is live now.
+      const outcome = "nothing was deleted";
+      const when = "before the delete started";
+      if (refuseIfSwitched(deleteIn, outcome, when)) return true;
+      // A close during the wait cancels every step not yet started; one a switch
+      // caused says so in the switch's words, even after a return.
+      if (deleteSessionRef.current !== session) {
+        if (session.switched) notifyRepoChanged(deleteIn, outcome, when);
+        else toast.info(deleteDismissed(deleteTarget));
+        return true;
+      }
+      if (refusedByRules() || refuseWhileRowPushes(deleteTarget)) return true;
+      if (publishHoldsTarget() && refuseWhilePublishing(queryClient, repoPath))
+        return true;
+      // Between freeing its branch and checking it out, a promote leaves that
+      // branch in no checkout, so git would let it be deleted from under it.
+      if (promotionBlocksCheckout(repoPath)) {
+        toast.info(PROMOTION_BLOCKS_CHECKOUT);
+        return true;
+      }
+      return false;
+    };
     // Set at the first await: nothing above it can interleave with a press.
     deleteRunningRef.current = true;
     setDeleteRunning(true);
@@ -2065,56 +2105,36 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     let switchedTo: string | undefined;
     await (async () => {
       try {
-        // Between freeing its branch and checking it out, a promote leaves that
-        // branch in no checkout, so git would let it be deleted from under it.
-        if (promotionBlocksCheckout(repoPath)) {
-          toast.info(PROMOTION_BLOCKS_CHECKOUT);
-          return;
-        }
         // The branch a current-branch delete checks out first. Every step past
         // that checkout runs only once it landed, so a refusal there names it.
         let fallback: string | undefined;
+        // Git refuses a missing worktree's branch until its record is gone, and
+        // the read below cleans up nothing while another cleanup runs.
+        await worktreeCleanupSettled(queryClient, repoPath);
+        if (refusedAfterWait()) return;
+        // Occupancy too, read FRESH: `worktreeByBranch` only observes its query
+        // while the popover or cleanup dialog is open, and even a warm cache
+        // (the header keeps one now) can be stale for a guard this destructive.
+        let occupied: Set<string>;
+        try {
+          const wts = await queryClient.fetchQuery({
+            ...cleanedUserWorktreesOptions(repoPath),
+            staleTime: 0,
+          });
+          occupied = new Set(
+            wts
+              .filter(
+                (w) => w.branch && normPath(w.path) !== normPath(repoPath),
+              )
+              .map((w) => w.branch),
+          );
+        } catch {
+          occupied = new Set(worktreeByBranch.keys());
+        }
+        if (refusedAfterWait()) return;
         // git refuses to delete the checked-out branch: move off it first — onto a
         // branch not already occupied by another worktree (that checkout fails too).
         if (deleteTarget === currentName) {
-          // Fetch occupancy FRESH: `worktreeByBranch` only observes its query
-          // while the popover or cleanup dialog is open, and even a warm cache
-          // (the header keeps one now) can be stale for a guard this destructive.
-          let occupied: Set<string>;
-          try {
-            const wts = await listUserWorktrees(repoPath, { prune: true });
-            occupied = new Set(
-              wts
-                .filter(
-                  (w) => w.branch && normPath(w.path) !== normPath(repoPath),
-                )
-                .map((w) => w.branch),
-            );
-          } catch {
-            occupied = new Set(worktreeByBranch.keys());
-          }
-          // A mutate past an await builds from the observer's CURRENT options, so
-          // the checkout and delete below would act on whichever repo is live now;
-          // a switch during the lookup refuses instead.
-          const readOutcome = "nothing was deleted";
-          const readWhen = "before the delete started";
-          if (refuseIfSwitched(deleteIn, readOutcome, readWhen)) return;
-          // A close during the read cancels every step not yet started; one a
-          // switch caused says so in the switch's words, even after a return.
-          if (deleteSessionRef.current !== session) {
-            if (session.switched)
-              notifyRepoChanged(deleteIn, readOutcome, readWhen);
-            else toast.info(deleteDismissed(deleteTarget));
-            return;
-          }
-          // Inside the try, so the `.finally` clearTarget closes the confirm on
-          // this refusal; the one before the try leaves it open.
-          if (refuseWhileRowPushes(deleteTarget)) return;
-          if (
-            publishHoldsTarget() &&
-            refuseWhilePublishing(queryClient, repoPath)
-          )
-            return;
           const free = (b: string | null | undefined): b is string =>
             Boolean(b) && b !== deleteTarget && !occupied.has(b as string);
           if (free(defaultName)) {
@@ -2128,12 +2148,6 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
               "Can't switch off this branch — every other branch is checked out in a worktree.",
             );
             clearTarget();
-            return;
-          }
-          // Below the occupancy await, so a promote that started meanwhile counts;
-          // nothing has been written yet, so the delete is refused whole.
-          if (promotionBlocksCheckout(repoPath)) {
-            toast.info(PROMOTION_BLOCKS_CHECKOUT);
             return;
           }
           await checkout.mutateAsync(fallback);
@@ -6069,14 +6083,23 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         key={renameWorktreeTarget?.path ?? "no-rename"}
         repoPath={repoPath}
         worktree={renameWorktreeTarget}
-        onClose={() => setRenameWorktreeTarget(null)}
+        onClose={() =>
+          // Its own target alone, since a write can end after a switch.
+          setRenameWorktreeTarget((cur) =>
+            cur === renameWorktreeTarget ? null : cur,
+          )
+        }
       />
 
       <LockWorktreeDialog
         key={lockWorktreeTarget?.path ?? "no-lock"}
         repoPath={repoPath}
         worktree={lockWorktreeTarget}
-        onClose={() => setLockWorktreeTarget(null)}
+        onClose={() =>
+          setLockWorktreeTarget((cur) =>
+            cur === lockWorktreeTarget ? null : cur,
+          )
+        }
       />
     </>
   );

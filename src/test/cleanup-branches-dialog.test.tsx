@@ -52,9 +52,12 @@ import {
   gitSetBranchArchived,
   gitStatus,
 } from "@/lib/git/api";
-import { refuseWhilePushRuns } from "@/lib/git/queries";
+import {
+  cleanedUserWorktreesOptions,
+  refuseWhilePushRuns,
+} from "@/lib/git/queries";
 import type { Branch, FileEntry, RepoStatus } from "@/lib/git/types";
-import { listWorktrees } from "@/lib/git/worktree";
+import { listUserWorktrees, listWorktrees } from "@/lib/git/worktree";
 import type { TaskDef } from "@/lib/scripts/types";
 import {
   type ActiveRun,
@@ -121,6 +124,8 @@ vi.mock("@/lib/stores/worktree-removal", async (importOriginal) => {
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
   listWorktrees: vi.fn(),
+  // The batch's own cleanup, ahead of its first row.
+  listUserWorktrees: vi.fn(async () => []),
 }));
 vi.mock("sonner", () => ({
   toast: {
@@ -5301,6 +5306,66 @@ describe("Delete pins each branch to the tip this list read", () => {
       expect(gitDeleteBranch).toHaveBeenCalledTimes(3);
       expect(toast.info).not.toHaveBeenCalled();
     });
+  });
+
+  /** Confirms a delete of `name` while the cleanup of missing worktrees runs. */
+  async function deleteDuringCleanup(repo: string, name: string) {
+    const cleanup = deferred<[]>();
+    vi.mocked(gitDeleteBranch).mockImplementation(deletedAtPin);
+    const view = renderDialog({
+      repoPath: repo,
+      branches: [branch(name, OLD)],
+    });
+    await enterDelete(view.user);
+    await landRest([name], "clean");
+    await waitFor(() => expect(isChecked(name)).toBe(true));
+    void view.client.prefetchQuery({
+      ...cleanedUserWorktreesOptions(repo),
+      queryFn: () => cleanup.promise,
+    });
+    await confirmDelete(view.user);
+    await act(() => new Promise<void>((r) => setTimeout(r, 30)));
+    expect(gitDeleteBranch).not.toHaveBeenCalled();
+    return cleanup;
+  }
+
+  it.each(["lands", "fails"] as const)(
+    "sends a delete pressed during the worktree cleanup once it %s",
+    async (end) => {
+      const repo = `C:/repos/k-cleaning-${end}`;
+      const cleanup = await deleteDuringCleanup(repo, "kc-1");
+      await act(async () => {
+        if (end === "lands") cleanup.resolve([]);
+        else cleanup.reject(new Error("prune failed"));
+      });
+      await waitFor(() =>
+        expect(gitDeleteBranch).toHaveBeenCalledWith(
+          repo,
+          "kc-1",
+          tipFor("kc-1"),
+        ),
+      );
+    },
+  );
+
+  it("sends no delete when a promote starts during the batch's own worktree cleanup", async () => {
+    const repo = "C:/repos/k-cleaning-pr";
+    const own = deferred<[]>();
+    vi.mocked(listUserWorktrees).mockImplementation(async (_repo, { prune }) =>
+      prune ? own.promise : [],
+    );
+    onTestFinished(() => {
+      vi.mocked(listUserWorktrees).mockImplementation(async () => []);
+    });
+    const earlier = await deleteDuringCleanup(repo, "kc-2");
+    await act(async () => earlier.resolve([]));
+    await waitFor(() =>
+      expect(listUserWorktrees).toHaveBeenCalledWith(repo, { prune: true }),
+    );
+    promote.on = true;
+    await act(async () => own.resolve([]));
+    await waitFor(() => expect(toast.info).toHaveBeenCalled());
+    expect(gitDeleteBranch).not.toHaveBeenCalled();
   });
 
   it("names the batch's repository on its Restore toast after a switch", async () => {

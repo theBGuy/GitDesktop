@@ -21,7 +21,10 @@ import { useLaunchRequests } from "@/features/launch/useLaunchRequests";
 import { claimRepoOpen } from "@/features/repository/useOpenRepoByPath";
 import { announceApp } from "@/lib/app-announce";
 import type { LaunchRequest, LinkedPath, LinkRequest } from "@/lib/git/api";
-import { branchesOptions } from "@/lib/git/queries";
+import {
+  branchesOptions,
+  cleanedUserWorktreesOptions,
+} from "@/lib/git/queries";
 import type { RemoteLens, RepoOrigin } from "@/lib/git/types";
 import type { UserWorktree } from "@/lib/git/worktree";
 import { LEAVE_PROMPT_ATTR } from "@/lib/hotkeys/open-modal";
@@ -1092,6 +1095,51 @@ describe("Switch", () => {
     await isOver();
     expect(cleaning()).toHaveLength(1);
     expect(ran("git_checkout_branch")).toHaveLength(1);
+  });
+
+  describe("over a cleanup from before the press", () => {
+    const cleaning = () =>
+      ran("git_worktree_list_user").filter(([, args]) => !("prune" in args));
+    /** Pressed while that cleanup runs; the result ends it. */
+    async function pressedOver() {
+      await asked();
+      let land: (rows: []) => void = () => undefined;
+      const before = new Promise<[]>((resolve) => {
+        land = resolve;
+      });
+      void client.prefetchQuery({
+        ...cleanedUserWorktreesOptions(WIDGETS),
+        queryFn: () => before,
+      });
+      await press("Switch");
+      expect(cleaning()).toEqual([]);
+      expect(ran("git_checkout_branch")).toEqual([]);
+      return () => act(async () => land([]));
+    }
+
+    it("waits for it, then sends its own", async () => {
+      const land = await pressedOver();
+      await land();
+      await isOver();
+      expect(cleaning()).toHaveLength(1);
+      expect(ran("git_checkout_branch")).toHaveLength(1);
+    });
+
+    it.each<[string, () => Promise<unknown>]>([
+      ["Stay", () => press("Stay on main")],
+      [
+        "a repository switch",
+        async () => act(() => st().openRepo({ root: ALPHA, name: "alpha" })),
+      ],
+    ])("sends none after %s", async (_name, leave) => {
+      const land = await pressedOver();
+      await leave();
+      await isOver();
+      await land();
+      await flush();
+      expect(cleaning()).toEqual([]);
+      expect(wrote()).toEqual([]);
+    });
   });
 
   it("is held while a commit is being amended", async () => {

@@ -59,6 +59,7 @@ import { FULL_OID_RE } from "@/lib/git/oid";
 import { normPath } from "@/lib/git/path";
 import {
   type ContentCheckOffReason,
+  clearMissingWorktrees,
   refuseWhileBranchPushes,
   refuseWhilePushRuns,
   repoKeys,
@@ -1846,6 +1847,8 @@ export function CleanupBranchesDialog({
     });
     setProgress({ done: 0, total: names.length });
     let processed = names.length;
+    // Ahead of every check below, so the wait makes none of them older.
+    if (mode === "delete") await clearMissingWorktrees(queryClient, repoPath);
     for (let i = 0; i < names.length; i++) {
       // A push can start mid-batch: stop before the next branch, keeping the
       // dialog and the unprocessed selection.

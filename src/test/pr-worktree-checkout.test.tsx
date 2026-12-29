@@ -288,18 +288,97 @@ describe("the cleanup of missing worktrees", () => {
   const cleaning = () =>
     vi.mocked(listUserWorktrees).mock.calls.filter(([, o]) => o.prune);
 
-  it("runs once as the menu opens, and the popover after it reuses it", async () => {
+  const READS = [
+    ["menu", async ({ user }: ReturnType<typeof setup>) => openFromMenu(user)],
+    [
+      "palette",
+      async (_: ReturnType<typeof setup>, open?: () => void) => {
+        act(() => open?.());
+        await waitFor(() => expect(document.activeElement).toBe(folder()));
+      },
+    ],
+  ] as const;
+
+  it.each(READS)("doesn't run as the %s opens the form", async (_, open) => {
     vi.mocked(listUserWorktrees).mockClear();
+    const apiRef = createRef<PrWorktreeCheckoutHandle>();
+    await open(setup({ apiRef }), () => apiRef.current?.openFromPalette());
+    await waitFor(() => expect(listUserWorktrees).toHaveBeenCalled());
+    await act(() => new Promise<void>((r) => setTimeout(r, 30)));
+    expect(cleaning()).toEqual([]);
+  });
+
+  /** Holds every pruning read until the returned function ends the latest. */
+  function holdCleaning(rows: UserWorktree[]) {
+    let clean: () => void = () => undefined;
+    vi.mocked(listUserWorktrees)
+      .mockClear()
+      .mockImplementation(async (_repo, opts) => {
+        if (opts.prune)
+          await new Promise<void>((resolve) => {
+            clean = resolve;
+          });
+        return rows;
+      });
+    return async () => {
+      await act(() => new Promise<void>((r) => setTimeout(r, 30)));
+      clean();
+      await act(() => new Promise<void>((r) => setTimeout(r, 30)));
+    };
+  }
+
+  it("runs ahead of a checkout and of its forced retry, and a success only looks", async () => {
     const { user } = setup();
-    await act(async () => undefined);
-    expect(listUserWorktrees).not.toHaveBeenCalled();
-    await user.click(caret());
-    await screen.findByRole("menuitem", { name: /Check out in a worktree/ });
-    await waitFor(() => expect(cleaning()).toEqual([[REPO, { prune: true }]]));
-    await user.keyboard("{Escape}");
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     await openFromMenu(user);
+    const clean = holdCleaning([worktree({})]);
+    vi.mocked(ghPrCheckoutWorktree).mockRejectedValueOnce(diverged());
+    await user.click(screen.getByRole("button", { name: "Check out" }));
+    await act(() => new Promise<void>((r) => setTimeout(r, 30)));
     expect(cleaning()).toHaveLength(1);
+    expect(ghPrCheckoutWorktree).not.toHaveBeenCalled();
+    await clean();
+    expect(ghPrCheckoutWorktree).toHaveBeenCalledTimes(1);
+    await user.click(
+      await screen.findByRole("button", { name: "Discard 1 commit and reset" }),
+    );
+    await waitFor(() => expect(cleaning()).toHaveLength(2));
+    expect(ghPrCheckoutWorktree).toHaveBeenCalledTimes(1);
+    await clean();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalled());
+    expect(ghPrCheckoutWorktree).toHaveBeenCalledTimes(2);
+    expect(cleaning()).toHaveLength(2);
+    expect(vi.mocked(listUserWorktrees).mock.lastCall).toEqual([
+      REPO,
+      { prune: false },
+    ]);
+  });
+
+  it("runs ahead of an update, whose folder can be gone by the press", async () => {
+    vi.mocked(listUserWorktrees).mockResolvedValue([
+      worktree({}),
+      worktree({ path: REVIEW_TREE, branch: "feat/x", isMain: false }),
+    ]);
+    const { user } = setup();
+    await openLoadedFromMenu(user);
+    const update = await screen.findByRole("button", { name: "Update to PR" });
+    const clean = holdCleaning([worktree({})]);
+    await user.click(update);
+    await waitFor(() => expect(cleaning()).toHaveLength(1));
+    expect(ghPrCheckoutWorktree).not.toHaveBeenCalled();
+    await clean();
+    await waitFor(() => expect(toastSuccess).toHaveBeenCalled());
+    expect(ghPrCheckoutWorktree).toHaveBeenCalledTimes(1);
+  });
+
+  it("a pull request left while it runs is never checked out", async () => {
+    const { user } = setup();
+    await openFromMenu(user);
+    const clean = holdCleaning([worktree({})]);
+    await user.click(screen.getByRole("button", { name: "Check out" }));
+    act(() => useUiStore.setState({ selectedPr: { kind: "remote", id: "8" } }));
+    await clean();
+    expect(cleaning()).toHaveLength(1);
+    expect(ghPrCheckoutWorktree).not.toHaveBeenCalled();
   });
 });
 
@@ -813,8 +892,8 @@ describe("PR split checkout edges", () => {
       ];
       let hold = false;
       const waiting: ((r: UserWorktree[]) => void)[] = [];
-      vi.mocked(listUserWorktrees).mockImplementation(() =>
-        hold
+      vi.mocked(listUserWorktrees).mockImplementation((_repo, opts) =>
+        hold && !opts.prune
           ? new Promise((res) => {
               waiting.push(res);
             })
@@ -956,8 +1035,8 @@ describe("PR split checkout edges", () => {
     ];
     let hold = false;
     const waiting: ((r: UserWorktree[]) => void)[] = [];
-    vi.mocked(listUserWorktrees).mockImplementation(() =>
-      hold
+    vi.mocked(listUserWorktrees).mockImplementation((_repo, opts) =>
+      hold && !opts.prune
         ? new Promise((res) => {
             waiting.push(res);
           })

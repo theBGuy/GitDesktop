@@ -1,4 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
+import {
+  type QueryClient,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 import { releaseFolder } from "@/features/terminal/session-shells";
 import { REPO_SHELL_GC_TIME } from "@/lib/query-cache-times";
 import {
@@ -30,18 +35,50 @@ export function userWorktreesOptions(repo: string) {
   };
 }
 
+/** The cleaning queries whose last answer a write overtook. Beside the cache, since a
+ *  read that succeeds clears the stale mark that the write left on it. */
+const overtakenCleanups = new WeakSet<object>();
+
 /** The same list read with the backend's cleanup of missing worktrees first: git
- *  counts a missing worktree's branch as in use. Only for a surface or a press
- *  that acts on branches or worktrees. Filed under {@link worktreeKey} so every
- *  invalidation of the list reaches it. */
+ *  counts a missing worktree's branch as in use. Only imperative fetches take it,
+ *  from a surface's opening or a press: an observer would prune on any refetch,
+ *  on a timer or a refocus. Filed under {@link worktreeKey} so every invalidation
+ *  of the list marks it stale. Its answer becomes the visible list, unless that
+ *  list changed meanwhile. A look that began before it can put a dropped row back
+ *  until the list's next read; removing that row still asks
+ *  (`certainRemoveRefusal`). An opening and a branch row's checkout may reuse one
+ *  under 30 s old; a write never does: see {@link clearMissingWorktrees}. */
 export function cleanedUserWorktreesOptions(repo: string) {
   return {
     queryKey: [...worktreeKey(repo), "cleaned"] as const,
-    queryFn: () => listUserWorktrees(repo, { prune: true }),
+    queryFn: async ({ client }: { client: QueryClient }) => {
+      const queryKey = worktreeKey(repo);
+      const cleanup = findCleanup(client, repo);
+      // This read answers for every write so far, so only a later one marks it.
+      cleanup?.setState({ isInvalidated: false });
+      const landed = () => client.getQueryState(queryKey)?.dataUpdateCount ?? 0;
+      const before = landed();
+      const rows = await listUserWorktrees(repo, { prune: true });
+      if (cleanup?.state.isInvalidated) overtakenCleanups.add(cleanup);
+      else if (cleanup) overtakenCleanups.delete(cleanup);
+      // A look that landed, or a write that marked the list stale, can know more than
+      // these rows, so the list reads again instead. `exact` spares the cleaned key.
+      if (landed() !== before || client.getQueryState(queryKey)?.isInvalidated)
+        void client.invalidateQueries({ queryKey, exact: true });
+      else client.setQueryData(queryKey, rows);
+      return rows;
+    },
     networkMode: "always" as const,
+    // A retry waits while the window is hidden and would prune on its return.
+    retry: false,
     gcTime: REPO_SHELL_GC_TIME,
   };
 }
+
+const findCleanup = (client: QueryClient, repo: string) =>
+  client
+    .getQueryCache()
+    .find({ queryKey: cleanedUserWorktreesOptions(repo).queryKey });
 
 /** How old a worktree list the hooks (and the shell warm-up) may serve. Never in
  *  {@link userWorktreesOptions} or {@link cleanedUserWorktreesOptions}: the reopen
@@ -52,9 +89,8 @@ export const USER_WORKTREES_STALE_TIME = 30_000;
 /** The repo's user-facing worktrees (session worktrees filtered out by the
  *  backend). `enabled` gates the fetch to the surface asking for it — the
  *  manager, the branch switcher and its cleanup dialog, the branch pickers;
- *  the repo header reads it ungated for the worktree subtitle. A missing
- *  worktree is never a row, though git may still count its branch as in use:
- *  a surface that acts on branches runs {@link useWorktreeCleanup} beside it. */
+ *  the repo header reads it ungated for the worktree subtitle. It never cleans
+ *  up; {@link useWorktreeCleanup} does, as a surface opens. */
 export function useUserWorktrees(repo: string, enabled = true) {
   return useQuery({
     ...userWorktreesOptions(repo),
@@ -68,22 +104,77 @@ export function useUserWorktrees(repo: string, enabled = true) {
   });
 }
 
-/** Runs {@link cleanedUserWorktreesOptions} while a surface that acts on branches
- *  or worktrees is open; true while that read runs. The surface's rows stay on
- *  {@link useUserWorktrees}, which lists the same worktrees either way. */
-export function useWorktreeCleanup(repo: string, enabled = true): boolean {
-  return useQuery({
-    ...cleanedUserWorktreesOptions(repo),
-    enabled: enabled && Boolean(repo),
-    staleTime: USER_WORKTREES_STALE_TIME,
-  }).isFetching;
+/** Runs {@link cleanedUserWorktreesOptions} once as a surface that acts on
+ *  branches or worktrees opens (`enabled`), when {@link isWorktreeCleanupDue}. It
+ *  only keeps the surface's first press quick: a write cleans
+ *  up itself. A repository that a switch landed under the open surface was opened
+ *  by nobody, so nothing runs for it until the surface closes. */
+export function useWorktreeCleanup(repo: string, enabled = true): void {
+  const queryClient = useQueryClient();
+  // A ref, since an `<Activity>` show replays the effect over an open surface.
+  const openingHandled = useRef(false);
+  useEffect(() => {
+    if (!enabled) openingHandled.current = false;
+    // An empty path is no opening: the first repository to arrive is.
+    else if (repo && !openingHandled.current) {
+      openingHandled.current = true;
+      if (isWorktreeCleanupDue(queryClient, repo))
+        void queryClient.prefetchQuery({
+          ...cleanedUserWorktreesOptions(repo),
+          staleTime: 0,
+        });
+    }
+  }, [queryClient, repo, enabled]);
 }
 
-/** The cleanup right before a write that needs a branch free. Never rejects:
- *  git's own refusal of the write still names what is in the way. */
-export async function clearMissingWorktrees(repo: string): Promise<void> {
+/** Whether an opening sends a cleanup and a row click waits for one: none has
+ *  succeeded within 30 s with no write since it was sent, or one is running. */
+export function isWorktreeCleanupDue(
+  queryClient: QueryClient,
+  repo: string,
+): boolean {
+  const query = findCleanup(queryClient, repo);
+  return (
+    query === undefined ||
+    query.state.fetchStatus !== "idle" ||
+    query.state.status !== "success" ||
+    query.isStaleByTime(USER_WORKTREES_STALE_TIME) ||
+    overtakenCleanups.has(query)
+  );
+}
+
+/** The cleanup right before a write that needs a missing worktree's branch or
+ *  folder free, however fresh the last one is: one that began after this call, which
+ *  writes started together share. Never rejects: git's own refusal of the write
+ *  still names what is in the way. */
+export async function clearMissingWorktrees(
+  queryClient: QueryClient,
+  repo: string,
+): Promise<void> {
+  await worktreeCleanupSettled(queryClient, repo);
   try {
-    await listUserWorktrees(repo, { prune: true });
+    await queryClient.fetchQuery({
+      ...cleanedUserWorktreesOptions(repo),
+      staleTime: 0,
+    });
+  } catch {
+    // The write that follows answers for itself.
+  }
+}
+
+/** Joins a cleanup this window is running, and starts none: the backend skips a
+ *  prune while another holds its lock. Never rejects. For a caller that checks
+ *  between this and its own pruning read, as the branch delete does. */
+export async function worktreeCleanupSettled(
+  queryClient: QueryClient,
+  repo: string,
+): Promise<void> {
+  const options = cleanedUserWorktreesOptions(repo);
+  const state = queryClient.getQueryState(options.queryKey);
+  if (state?.fetchStatus !== "fetching") return;
+  try {
+    // Always stale, so it joins the running read over a cached answer.
+    await queryClient.fetchQuery({ ...options, staleTime: 0 });
   } catch {
     // The write that follows answers for itself.
   }
@@ -160,21 +251,24 @@ export function useUserWorktreesPeek(repo: string, enabled = true) {
 /** Creates a user worktree. Invalidates the worktree list, branches and their
  *  divergence (a new branch may have been created). */
 export function useAddUserWorktree(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (args: {
+    async (args: {
       path: string;
       branch: string;
       newBranch: boolean;
       baseRef?: string;
-    }) =>
-      addUserWorktree(
+    }) => {
+      await clearMissingWorktrees(queryClient, repo);
+      return addUserWorktree(
         repo,
         args.path,
         args.branch,
         args.newBranch,
         args.baseRef,
-      ),
+      );
+    },
     {
       invalidate: [
         worktreeKey(repo),
@@ -191,9 +285,12 @@ export function useAddUserWorktree(repo: string) {
  *  first, since a live process holds the folder; a refused move still leaves it
  *  stopped. The forget keys on the OLD path, where those runs were recorded. */
 export function useMoveUserWorktree(repo: string) {
+  const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
     async (args: { from: string; to: string }) => {
+      // Ahead of the release, so nothing is stopped while this waits.
+      await clearMissingWorktrees(queryClient, repo);
       const release = await releaseFolder(args.from);
       try {
         await moveUserWorktree(repo, args.from, args.to);

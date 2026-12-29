@@ -9,7 +9,8 @@
 //! The same goes for git's own data of a worktree, the folder in `<common>/worktrees` whose
 //! `gitdir` record names it, but there for every junction, one that leads inside too. Before a
 //! prune, [`crate::git::worktree::prune_worktrees`] deletes the links in the entries that git is
-//! about to delete, for good: nothing of an entry is left to put one back into.
+//! about to delete, for good: nothing of an entry is left to put one back into. The record that
+//! [`crate::git::worktree::clear_own_records`] clears is deleted by us, with [`delete_entry`].
 //!
 //! Not covered:
 //! - An app that quits or is ended meanwhile leaves folders in place of links. The note in each
@@ -49,7 +50,11 @@ use crate::git::submodule::place_in;
 use crate::git::worktree::{recorded_path, strip_verbatim};
 
 #[cfg(not(windows))]
+pub(super) use elsewhere::delete_entry;
+#[cfg(not(windows))]
 pub(crate) use elsewhere::{leads_to_a_clone, Removal};
+#[cfg(windows)]
+pub(super) use on_windows::delete_entry;
 #[cfg(windows)]
 pub(crate) use on_windows::{delete_links_of_entries, leads_to_a_clone, Removal};
 
@@ -115,6 +120,27 @@ mod elsewhere {
 
     use crate::error::AppResult;
     use crate::git::runner::GitOutput;
+
+    /// Deletes `entry`, one in `<common>/worktrees`, while `may_go`: a link as a link, itself
+    /// and any in it. One that is gone is done.
+    pub(in crate::git) fn delete_entry(
+        entry: &Path,
+        may_go: impl Fn() -> bool,
+    ) -> std::io::Result<()> {
+        if !may_go() {
+            return Ok(());
+        }
+        let deleted = entry
+            .symlink_metadata()
+            .and_then(|there| match there.is_dir() {
+                true => std::fs::remove_dir_all(entry),
+                false => std::fs::remove_file(entry),
+            });
+        match deleted {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
 
     /// Git itself refuses a submodule whose folder is a link here, before it moves anything.
     pub(crate) fn leads_to_a_clone(_folder: &Path) -> bool {
@@ -662,6 +688,23 @@ mod on_windows {
             "Can't prune worktrees: GitDesktop couldn't look for links in {at} ({e}). Git pruned \
              nothing."
         ))
+    }
+
+    /// Deletes `entry`, one in `<common>/worktrees`, while `may_go`, asked again before each try:
+    /// a link as a link, itself and any in it. One that is gone is done.
+    pub(in crate::git) fn delete_entry(entry: &Path, may_go: impl Fn() -> bool) -> io::Result<()> {
+        patiently(|| {
+            if !may_go() {
+                return Ok(());
+            }
+            if is_link(entry) {
+                return delete_link(entry);
+            }
+            match std::fs::remove_dir_all(entry) {
+                Err(e) if !is_gone(entry) => Err(e),
+                _ => Ok(()),
+            }
+        })
     }
 
     /// Deletes the link at `link`, a read-only one too. One that is gone is done.
