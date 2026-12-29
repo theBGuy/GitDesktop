@@ -3,6 +3,7 @@
 use super::requests::allow_once;
 use super::*;
 use crate::live::artifacts;
+use crate::live::driver::opened_without;
 
 impl<H: Host> Actor<H> {
     pub(super) fn driver_event(&mut self, event: DriverEvent) -> AppResult<()> {
@@ -607,11 +608,17 @@ impl<H: Host> Actor<H> {
         let id = turn.id.clone();
         let asked = turn.asked && turn.end.is_none() && !turn.stopping;
         turn.heard &= !asked;
+        // Only while it opens: a message that has gone out brings the rest.
+        let opening = turn.ready.as_ref().filter(|_| !turn.asked);
+        let without = opening.map(|ready| opened_without(self.agent, &ready.settings, false));
         // The driver gives the new conversation the instructions it holds, which are this turn's.
         self.handed = self.turn_record(&id).map(mode_of);
         let style = self.turn_record(&id).map(|turn| turn.research_style);
         if let (Some(has), Some(style)) = (&mut self.cli_has, style) {
             has.surely_takes_style(style);
+            if let Some(without) = &without {
+                has.was_opened_without(without);
+            }
         }
         self.note(&id, "fresh", reason)?;
         // The driver holds the prompt until it gets the conversation with it.

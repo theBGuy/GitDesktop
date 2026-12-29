@@ -1613,7 +1613,11 @@ async fn a_turn_of_the_clis_own_before_a_message_hides_no_instructions() {
         let has = (turn.trigger, turn.research_style);
         let deep = Some(ResearchStyle::Deep);
         assert_eq!(has, (Trigger::Agent, deep), "{agent:?}");
-        rig.marks(&["researchStyle"]).await;
+        let marks: &[&str] = match agent {
+            Agent::Codex => &["effort", "researchStyle"],
+            _ => &["researchStyle"],
+        };
+        rig.marks(marks).await;
         rig.opens_at_last().await;
         rig.emit(turn_done(Outcome::Done)).await;
         let brainstorm = (Access::Research, Some(ResearchStyle::Brainstorm));
@@ -2176,6 +2180,210 @@ async fn a_model_and_an_effort_wait_as_a_level_does() {
         rig.started("sent after").await;
         rig.marks(NONE).await;
     }
+}
+
+/// The CLI's own turn is over before the connection is open, so the message is prepared once more
+/// while that still opens.
+#[tokio::test]
+async fn a_message_prepared_while_its_connection_opens_is_started_once() {
+    for applied in [NEXT, REOPEN] {
+        let rig = Rig::of(Agent::Codex, EDIT).await;
+        rig.reads_one_and_closes().await;
+        rig.script.set_applied(applied);
+        rig.overtaken_while_it_opens().await;
+        rig.emit(turn_done(Outcome::Done)).await;
+        let begun = |event: &SessionEvent| match event {
+            SessionEvent::TurnStarted { turn } if turn.prompt.text == "two" => {
+                Some(turn.id.clone())
+            }
+            _ => None,
+        };
+        let two = rig.page.see("the message again", 2, begun).await;
+        let prepared = |event: &SessionEvent| match event {
+            SessionEvent::TurnPatched {
+                turn_id,
+                before: Some(_),
+                ..
+            } => (*turn_id == two).then_some(()),
+            _ => None,
+        };
+        rig.page.see("its preparation", 1, prepared).await;
+        assert_eq!(rig.script.names().last(), Some(&"open"));
+
+        rig.opens_at_last().await;
+        if applied == REOPEN {
+            rig.script.release("open");
+            rig.script.called("open", 3).await;
+        }
+        rig.asked(2).await;
+        rig.heard().await;
+        let ends = rig.page.count("turnEnded") + 1;
+        rig.emit(turn_done(Outcome::Done)).await;
+        let done = (Outcome::Done, None);
+        assert_eq!(rig.page.ended(ends).await, done, "{applied:?}");
+        rig.page.phase(Phase::Idle).await;
+        assert_eq!(sent_texts(&rig).len(), 2, "{applied:?}");
+    }
+}
+
+/// Codex opens a conversation without what its first message brings, and a turn that it begins
+/// before that one may have something else.
+#[tokio::test]
+async fn a_turn_codex_begins_first_may_lack_what_the_message_brings() {
+    for (model, effort, is_resumed, marks) in [
+        ("m", "high", true, &["effort", "access"][..]),
+        ("", "high", true, &["model", "effort", "access"]),
+        ("", "", true, &["model", "effort", "access"]),
+        ("m", "high", false, &["effort", "access"]),
+        ("", "", false, &["access"]),
+    ] {
+        for is_refused in [false, true] {
+            let case = format!("{model:?} {effort:?} {is_resumed} {is_refused}");
+            let rig = Rig::of(Agent::Codex, EDIT).await;
+            let picked = json!({ "model": model, "effort": effort });
+            rig.configure(picked).await.unwrap();
+            if is_resumed {
+                rig.reads_one_and_closes().await;
+            }
+            let nth = usize::from(is_resumed) + 1;
+            rig.script.hold("open");
+            rig.send_and_forget("on");
+            rig.script.called("open", nth).await;
+            rig.marks(NONE).await;
+            rig.emit(cli_turn(None)).await;
+            rig.look().await;
+            assert_eq!(rig.found_marks().await, marks, "{case}");
+            rig.opens_at_last().await;
+            rig.look().await;
+            assert_eq!(rig.found_marks().await, marks, "{case}: open");
+            if is_refused {
+                rig.script.fail("startTurn", "no");
+            }
+            rig.emit(turn_done(Outcome::Done)).await;
+            rig.asked(nth).await;
+            if is_refused {
+                assert_eq!(rig.page.ended(nth + 2).await.0, Outcome::Failed, "{case}");
+                rig.page.phase(Phase::Idle).await;
+                rig.look().await;
+                assert_eq!(rig.found_marks().await, marks, "{case}: refused");
+                rig.script.mend("startTurn");
+                rig.started("again").await;
+            }
+            rig.heard().await;
+            rig.look().await;
+            assert_eq!(rig.found_marks().await, NONE, "{case}: heard");
+            rig.emit(turn_done(Outcome::Done)).await;
+            rig.page.phase(Phase::Idle).await;
+            rig.emit(cli_turn(None)).await;
+            rig.look().await;
+            assert_eq!(rig.found_marks().await, NONE, "{case}: its next");
+        }
+    }
+}
+
+/// Codex has lost the conversation, and the one it opens instead has no earlier turn to keep a model
+/// or an effort from.
+#[tokio::test]
+async fn a_conversation_that_starts_over_lacks_what_a_new_one_does() {
+    let rig = Rig::of(Agent::Codex, EDIT).await;
+    let picked = json!({ "model": "", "effort": "" });
+    rig.configure(picked).await.unwrap();
+    rig.reads_one_and_closes().await;
+    let reason = "gone".to_string();
+    let (id, replaces) = ("c2".to_string(), true);
+    let news = [
+        DriverEvent::Fresh { reason },
+        DriverEvent::NativeId { id, replaces },
+    ];
+    rig.script.during("open", news.into());
+    rig.script.fail("startTurn", "no");
+    rig.send_and_forget("two");
+    assert_eq!(rig.page.ended(2).await.0, Outcome::Failed);
+    rig.page.phase(Phase::Idle).await;
+    rig.marks(&["access"]).await;
+}
+
+/// The message of every start so far.
+fn sent_texts(rig: &Rig) -> Vec<String> {
+    let calls = rig.script.calls().into_iter();
+    let texts = calls.filter_map(|call| match call {
+        Call::StartTurn { text, .. } => Some(text),
+        _ => None,
+    });
+    texts.collect()
+}
+
+/// Codex's driver ends the process of a start that got no answer, and says so with the same words:
+/// the engine can hear of either first.
+#[tokio::test]
+async fn a_message_whose_start_got_no_answer_is_told_once_more() {
+    let words = "it didn't answer in time.";
+    for is_exit_first in [false, true] {
+        let rig = Rig::of(Agent::Codex, EDIT).await;
+        rig.started("one").await;
+        let (id, replaces) = ("c1".to_string(), false);
+        rig.emit(DriverEvent::NativeId { id, replaces }).await;
+        rig.finish(1).await;
+        rig.script.hold("startTurn");
+        rig.script.fail("startTurn", words);
+        rig.send_and_forget("two");
+        rig.asked(2).await;
+        assert_eq!(rig.later("later").await, Sent::Queued);
+        if is_exit_first {
+            rig.emit(exited(words)).await;
+        } else {
+            rig.script.release("startTurn");
+        }
+        let failed = (Outcome::Failed, Some(words.to_string()));
+        assert_eq!(rig.page.ended(2).await, failed, "{is_exit_first}");
+        if !is_exit_first {
+            rig.emit(exited(words)).await;
+        }
+        rig.script.called("close", 1).await;
+        rig.page.phase(Phase::Idle).await;
+        let logged = rig.logged();
+        assert_eq!(logged.paused, Some(Paused::Failed), "{is_exit_first}");
+        assert_eq!(logged.queue[0].prompt.text, "later");
+        assert_eq!(sent_texts(&rig), ["one", "two"], "{is_exit_first}");
+
+        rig.script.mend("startTurn");
+        rig.script.release("startTurn");
+        rig.started("three").await;
+        let texts = sent_texts(&rig);
+        assert_eq!(texts[2..], ["[two] three"], "{is_exit_first}");
+        rig.heard().await;
+        rig.emit(turn_done(Outcome::Done)).await;
+        assert_eq!(rig.page.ended(3).await.0, Outcome::Done);
+    }
+}
+
+/// The driver refuses it while the CLI's own turn runs, and once more when nothing runs.
+#[tokio::test]
+async fn a_message_refused_beside_the_clis_turn_goes_out_after_it_and_not_again() {
+    let rig = Rig::of(Agent::Codex, EDIT).await;
+    rig.started("one").await;
+    let (id, replaces) = ("c1".to_string(), false);
+    rig.emit(DriverEvent::NativeId { id, replaces }).await;
+    rig.finish(1).await;
+    rig.script.hold("startTurn");
+    rig.script.fail("startTurn", "a turn is running");
+    rig.send_and_forget("two");
+    rig.asked(2).await;
+    rig.emit(cli_turn(None)).await;
+    rig.script.release("startTurn");
+    rig.look().await;
+    assert_eq!(rig.logged().queue[0].prompt.text, "two");
+    assert_eq!(sent_texts(&rig), ["one", "two"]);
+
+    let ended = rig.page.count("turnEnded");
+    rig.emit(turn_done(Outcome::Done)).await;
+    rig.asked(3).await;
+    rig.script.release("startTurn");
+    assert_eq!(rig.page.ended(ended + 2).await.0, Outcome::Failed);
+    rig.page.phase(Phase::Idle).await;
+    rig.look().await;
+    assert!(rig.logged().queue.is_empty());
+    assert_eq!(sent_texts(&rig), ["one", "two", "two"]);
 }
 
 #[cfg(debug_assertions)]

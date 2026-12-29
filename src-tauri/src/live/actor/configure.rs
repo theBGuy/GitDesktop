@@ -1,6 +1,7 @@
 //! Changes to a session's settings.
 
 use super::*;
+use crate::live::driver::OpenedWithout;
 use crate::live::goal;
 
 /// What the next turn is started with. Everything else in a patch is about the record alone.
@@ -70,9 +71,9 @@ pub(super) struct Has {
     pub(super) access: Access,
     permission: Permission,
     pub(super) research_style: Option<ResearchStyle>,
-    /// The conversation was opened with less than `access`, which comes with the first message. A
-    /// turn that the CLI began before that one goes on with less.
-    pub(super) access_comes: bool,
+    /// What the conversation was opened without, which comes with the first message. A turn that the
+    /// CLI began before that one goes on without it.
+    comes: Marks,
     /// The record's ids, as they were when its preparation began. `None` = that is still to come,
     /// and it gets what the record has by then.
     pub(super) mcp_servers: Option<Vec<String>>,
@@ -89,7 +90,7 @@ impl Has {
             access: record.access,
             permission: record.permission,
             research_style: record.research_style,
-            access_comes: false,
+            comes: Marks::default(),
             mcp_servers: None,
             may_differ: Marks::default(),
         }
@@ -105,9 +106,25 @@ impl Has {
 
     /// What may be something else, for whatever reason.
     fn unsure(&self) -> Marks {
-        let mut marks = Marks::of([("access", self.access_comes)]);
+        let mut marks = self.comes;
         marks.add(self.may_differ);
         marks
+    }
+
+    pub(super) fn was_opened_without(&mut self, without: &OpenedWithout) {
+        self.comes = Marks::of([
+            ("model", without.model),
+            ("effort", without.effort),
+            ("access", without.access),
+        ]);
+    }
+
+    pub(super) fn got_the_rest(&mut self) {
+        self.comes = Marks::default();
+    }
+
+    pub(super) fn access_comes(&self) -> bool {
+        self.comes.has("access")
     }
 
     /// Whether it is at Auto and is being told another model.

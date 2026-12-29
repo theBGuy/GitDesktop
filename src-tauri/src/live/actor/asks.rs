@@ -13,6 +13,7 @@ use super::*;
 use crate::live::asks_text::{self, TASK_CHARS};
 use crate::live::contract::{AsksAgent, ToolKind, AGENTS_ID};
 use crate::live::door::SERVER_NAME;
+use crate::live::driver::can_leave_auto_with_its_model;
 use crate::live::import::title_from;
 use crate::live::one_shot::name_of;
 
@@ -380,12 +381,12 @@ impl<H: Host> Actor<H> {
         self.call.as_ref()?.tells.as_ref()
     }
 
-    /// Claude is being told another model, with which it can leave Auto (`changes` in its driver
-    /// asks for that again). Whether it has is known once the call is over.
+    /// The agent is being told another model, with which it can leave Auto. Whether it has is known
+    /// once the call is over.
     fn may_lose_auto(&self) -> bool {
         let has = self.turn.as_ref().map(|turn| &turn.has);
         let tells = has.zip(self.tells());
-        self.agent == Agent::Claude
+        can_leave_auto_with_its_model(self.agent)
             && tells.is_some_and(|(has, tells)| has.changes_model_at_auto(tells))
     }
 
@@ -508,9 +509,9 @@ impl<H: Host> Actor<H> {
             && access == Access::Edit
             && matches!(permission, Permission::Auto | Permission::Full);
         let may_lose_auto = decides_itself && self.may_lose_auto();
-        // Codex's driver can name a turn that Codex began before our first message after the answer
-        // to that. So until ours is heard, the one that asks may be that one, which has less.
-        let access_comes = self.cli_has.as_ref().is_some_and(|has| has.access_comes);
+        // Codex can report a turn that it began before our first message after it has answered that
+        // one. So until ours is heard, the one that asks may be that one, which has less.
+        let access_comes = self.cli_has.as_ref().is_some_and(Has::access_comes);
         // Used up also where none is needed, or it would be left for a second one later.
         let yes = self.others.take_yes(&asking);
         let is_allowed = yes.is_some() || self.others.is_allowed_always();

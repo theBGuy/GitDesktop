@@ -1599,7 +1599,7 @@ async fn a_turn_codex_begins_before_the_first_message_needs_a_yes() {
         rig.overtaken_while_it_opens().await;
         rig.opens_at_last().await;
         if agent == Agent::Codex {
-            rig.marks(&["access"]).await;
+            rig.marks(&["effort", "access"]).await;
             let no = asks_text::NOT_ALLOWED;
             assert_eq!(rig.refused(Agent::Codex, "X").await, no);
             rig.answer("r1", "X", "yes").await.unwrap();
@@ -1621,6 +1621,18 @@ async fn a_turn_codex_begins_before_the_first_message_needs_a_yes() {
     }
 }
 
+/// The one-shot runner finds out only when it has the message, which has brought the level by then.
+#[tokio::test]
+async fn a_conversation_that_starts_over_under_a_message_needs_no_yes() {
+    let rig = Rig::resting(Agent::Codex).await;
+    rig.started("two").await;
+    rig.heard().await;
+    let reason = "gone".to_string();
+    rig.emit(DriverEvent::Fresh { reason }).await;
+    rig.asked(3).await;
+    assert!(rig.call(Agent::Codex, "X").await.is_ok());
+}
+
 /// Whatever becomes of the message that Codex gets meanwhile.
 #[tokio::test]
 async fn a_turn_codex_began_read_only_stays_so_to_its_end() {
@@ -1633,7 +1645,7 @@ async fn a_turn_codex_began_read_only_stays_so_to_its_end() {
         rig.send_and_forget("two");
         rig.asked(2).await;
         rig.emit(cli_turn(None)).await;
-        rig.marks(&["access"]).await;
+        rig.marks(&["effort", "access"]).await;
         rig.script.release("startTurn");
         if is_taken {
             let is_behind = |event: &SessionEvent| match event {
@@ -1642,7 +1654,7 @@ async fn a_turn_codex_began_read_only_stays_so_to_its_end() {
             };
             rig.page.see("ours behind it", 2, is_behind).await;
         }
-        rig.marks(&["access"]).await;
+        rig.marks(&["effort", "access"]).await;
         let no = asks_text::NOT_ALLOWED;
         assert_eq!(rig.refused(Agent::Codex, "X").await, no, "{is_taken}");
         if !is_taken {
@@ -1651,9 +1663,9 @@ async fn a_turn_codex_began_read_only_stays_so_to_its_end() {
             rig.emit(turn_done(Outcome::Done)).await;
             assert_eq!(rig.page.ended(4).await.0, Outcome::Failed);
             rig.page.phase(Phase::Idle).await;
-            rig.marks(&["access"]).await;
+            rig.marks(&["effort", "access"]).await;
             rig.emit(cli_turn(None)).await;
-            rig.marks(&["access"]).await;
+            rig.marks(&["effort", "access"]).await;
             assert_eq!(rig.refused(Agent::Codex, "Y").await, no);
         }
     }
@@ -1670,9 +1682,9 @@ async fn a_turn_codex_began_read_only_is_marked_when_it_is_named_late() {
     let no = asks_text::NOT_ALLOWED;
     assert_eq!(rig.refused(Agent::Codex, "W").await, no);
     rig.emit(cli_turn(None)).await;
-    rig.marks(&["access"]).await;
+    rig.marks(&["effort", "access"]).await;
     rig.heard().await;
-    rig.marks(&["access"]).await;
+    rig.marks(&["effort", "access"]).await;
     assert_eq!(rig.refused(Agent::Codex, "X").await, no);
     rig.emit(turn_done(Outcome::Done)).await;
     rig.page.ended(3).await;

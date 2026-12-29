@@ -67,6 +67,29 @@ pub struct OpenRequest {
     pub app: Option<tauri::AppHandle>,
 }
 
+/// What a conversation is opened without, whatever its settings say: it comes with the first
+/// message, and a turn that the CLI begins before that one may have something else.
+#[derive(Default)]
+pub struct OpenedWithout {
+    pub model: bool,
+    pub effort: bool,
+    pub access: bool,
+}
+
+/// By agent, since the engine asks while there is no connection yet.
+pub fn opened_without(agent: Agent, settings: &TurnSettings, is_resumed: bool) -> OpenedWithout {
+    match agent {
+        Agent::Codex => super::codex::opened_without(settings, is_resumed),
+        _ => OpenedWithout::default(),
+    }
+}
+
+/// Whether another model can take the agent out of Auto (`changes` in Claude's driver asks for
+/// that again).
+pub fn can_leave_auto_with_its_model(agent: Agent) -> bool {
+    agent == Agent::Claude
+}
+
 /// Compared whole to tell whether a change needs the driver at all.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnSettings {

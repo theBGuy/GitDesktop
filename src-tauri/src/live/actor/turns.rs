@@ -4,6 +4,7 @@ use super::fork::{parent_turns_at, turns_until};
 use super::goal::subject_of;
 use super::steers::tell;
 use super::*;
+use crate::live::driver::opened_without;
 use crate::live::names;
 use crate::live::places::{from_folder, guarded_and_there, Kept};
 
@@ -732,8 +733,8 @@ impl<H: Host> Actor<H> {
             // Taken now: the CLI can begin a turn of its own before it is open.
             let mut has = turn.has.clone();
             has.research_style = style.unwrap_or(has.research_style);
-            // Codex opens every conversation read-only (`thread_params` in its driver).
-            has.access_comes = agent == Agent::Codex && has.access == Access::Edit;
+            let is_resumed = conversation.native_id.is_some();
+            has.was_opened_without(&opened_without(agent, &ready.settings, is_resumed));
             self.cli_has = Some(has);
         }
         self.events = Some(events);
@@ -1105,7 +1106,7 @@ impl<H: Host> Actor<H> {
         }
         if let (Some(has), true) = (&mut self.cli_has, turn.sent && !turn.heard) {
             // The agent had begun on it by then, so it has what came with it.
-            has.access_comes = false;
+            has.got_the_rest();
         }
 
         if matches!(outcome, Outcome::Failed | Outcome::Interrupted) {

@@ -205,8 +205,8 @@ impl Mapper {
         self.contradiction = Some(contradiction);
     }
 
-    /// Call before `turn/start` is sent, then `accepted` or `refused` once it is answered, or
-    /// `unanswered` when nothing came.
+    /// Call before `turn/start` is sent, then `accepted` or `refused` once it is answered. Without
+    /// an answer nothing that waits is ever reported.
     pub fn starting(&mut self, access: Access, permission: Permission) {
         self.starting = true;
         self.stopped = false;
@@ -224,18 +224,6 @@ impl Mapper {
 
     pub fn refused(&mut self) {
         self.release();
-    }
-
-    /// Our `turn/start` got no reply. A turn that began meanwhile is taken for the one it started,
-    /// and its id is returned.
-    pub fn unanswered(&mut self) -> Option<String> {
-        let began = self.held.iter().find_map(|held| turn_of(&held["params"]));
-        let began = began.map(str::to_string);
-        match &began {
-            Some(turn) => self.accepted(turn),
-            None => self.refused(),
-        }
-        began
     }
 
     fn release(&mut self) {

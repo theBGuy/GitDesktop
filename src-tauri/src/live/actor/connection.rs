@@ -359,6 +359,14 @@ impl<H: Host> Actor<H> {
             self.close_connection();
             return self.finish(End::failed(error));
         }
+        // The answer to this starts the message. Started now it would count as asked, and after a
+        // `Reopen` only an unasked one is sent again.
+        let mut waiting = self.asks.iter();
+        if waiting
+            .any(|ask| matches!(ask, Ask::Configure { turn_id, .. } if self.is_current(turn_id)))
+        {
+            return Ok(());
+        }
         self.start()
     }
 
