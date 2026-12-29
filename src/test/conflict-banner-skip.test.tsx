@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
-import { toast } from "sonner";
+import { Toaster, toast } from "sonner";
 import {
   afterAll,
   afterEach,
@@ -28,6 +28,7 @@ import {
 } from "@/lib/git/api";
 import { opStateOptions } from "@/lib/git/queries";
 import type { OpContinueOutcome, RepoOp } from "@/lib/git/types";
+import { HotkeyAction } from "@/lib/hotkeys/HotkeyAction";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { settingsKeys } from "@/lib/settings/queries";
 import { useConfirm } from "@/lib/stores/confirm";
@@ -94,6 +95,8 @@ afterEach(() => {
   success.mockRestore();
   warning.mockRestore();
   act(() => {
+    // sonner would hand these to the next case's Toaster.
+    toast.dismiss();
     useConfirm.getState().answer(false);
     useUiStore.setState(useUiStore.getInitialState(), true);
   });
@@ -943,6 +946,7 @@ describe("focus work that outlives a repository switch", () => {
     useStashReapplyMarker.getState().record({
       repoPath,
       stashSha: SHA,
+      holdsStaged: false,
       operationLabel: "pull",
       recordedAt: 0,
     });
@@ -1009,6 +1013,77 @@ describe("focus work that outlives a repository switch", () => {
     if (where === "away") expect(document.body).toHaveFocus();
     else expect(await dropButton()).toHaveFocus();
   });
+
+  it("a drop that took another stash names it, and Recover opens the recovery", async () => {
+    // sonner captures the pointer on any press in a toast.
+    Element.prototype.setPointerCapture ??= () => undefined;
+    const recoverLostWork = vi.fn();
+    vi.mocked(gitDropStashBySha).mockResolvedValue({
+      kind: "restoreFailed",
+      droppedSha: NEXT_PICK,
+    });
+    const { user } = await askToDrop();
+    render(
+      <>
+        <HotkeyAction id="recover-lost-work" run={recoverLostWork} />
+        <Toaster />
+      </>,
+    );
+    await user.click(screen.getByRole("button", { name: "Drop stash" }));
+    expect(
+      await screen.findByText(
+        "The stash list changed — a different stash (bcdef01) was dropped and couldn't be restored. Recover it under View stashes → Recoverable.",
+      ),
+    ).toBeInTheDocument();
+    await promptGone();
+    expect(recoverLostWork).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Recover" }));
+    expect(recoverLostWork).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["before", "after"])(
+    "Recover opens no other repository's recovery when the user left %s the drop settled",
+    async (left) => {
+      Element.prototype.setPointerCapture ??= () => undefined;
+      const recoverLostWork = vi.fn();
+      let settle!: () => void;
+      vi.mocked(gitDropStashBySha).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            settle = () =>
+              resolve({ kind: "restoreFailed", droppedSha: NEXT_PICK });
+          }),
+      );
+      const { user, show } = await askToDrop();
+      render(
+        <>
+          <HotkeyAction id="recover-lost-work" run={recoverLostWork} />
+          <Toaster />
+        </>,
+      );
+      await user.click(screen.getByRole("button", { name: "Drop stash" }));
+      await promptGone();
+      if (left === "before") show(REPO_B);
+      await act(async () => settle());
+      const text = `${left === "before" ? "In repo-a · " : ""}The stash list changed — a different stash (bcdef01) was dropped and couldn't be restored. Recover it under View stashes → Recoverable.`;
+      expect(await screen.findByText(text)).toBeInTheDocument();
+      if (left === "after") show(REPO_B);
+
+      await user.click(screen.getByRole("button", { name: "Recover" }));
+      expect(recoverLostWork).not.toHaveBeenCalled();
+      expect(info).toHaveBeenLastCalledWith(
+        "Waiting in repo-a — switch back to see it.",
+      );
+      // Outlasts sonner's exit, which a press that closes the toast starts.
+      await act(() => new Promise((done) => setTimeout(done, 400)));
+      expect(screen.getByText(text)).toBeInTheDocument();
+
+      show(REPO);
+      await user.click(screen.getByRole("button", { name: "Recover" }));
+      expect(recoverLostWork).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(screen.queryByText(text)).toBeNull());
+    },
+  );
 
   // The confirmed offer moved on, so its focus is placed outright. Control: drop
   // that placement's repository check; red: the away row.

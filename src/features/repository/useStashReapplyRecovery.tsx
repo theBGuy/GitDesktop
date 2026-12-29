@@ -18,10 +18,15 @@ import {
   useRebaseOntoAutostash,
 } from "@/lib/git/queries";
 import type { Branch, RebasePin } from "@/lib/git/types";
+import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { refuseWhileOffline } from "@/lib/offline-writes";
-import { toastErrorFrom } from "@/lib/origin-toast";
+import { noteWithOrigin, toastErrorFrom } from "@/lib/origin-toast";
 import { useSaveSettings, useSettings } from "@/lib/settings/queries";
-import { notifyRepoChanged } from "@/lib/stores/notifications";
+import {
+  landedIn,
+  notifyRepoChanged,
+  repoNameFromPath,
+} from "@/lib/stores/notifications";
 import { useStashReapplyMarker } from "@/lib/stores/stash-reapply-marker";
 import { useUiStore } from "@/lib/stores/ui";
 import { promotionBlocksCheckout } from "@/lib/stores/worktree-removal";
@@ -31,6 +36,7 @@ import {
   StashReapplyDialog,
   type StashReapplyTarget,
 } from "./StashReapplyDialog";
+import { stashLost } from "./stash-drop-copy";
 
 /** Sentence-initial form of an operation word ("pull" → "Pull"). */
 const capitalize = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
@@ -53,6 +59,9 @@ export interface AutostashCopy {
    *  when the surface can say something more specific than the generic default
    *  (e.g. naming the branch a switch failed to reach). */
   stashKept?: string;
+  /** Every text here, `operation` included, says which repository it is about once
+   *  the user has left it, so no toast names it again. */
+  namesRepository?: true;
 }
 
 /** Where the compound ran and how to name it — the marker's raw material. */
@@ -71,40 +80,167 @@ function stderrAction(stderr: string) {
   return errorToastAction(presentError(stderr));
 }
 
+function openLostWork() {
+  dispatchAction("recover-lost-work");
+}
+
+/** The error toast for a stash that left `repoPath`'s list and couldn't be stored
+ *  back. It can outlast the visit there, and `recover` only reaches the repository
+ *  on screen, so away from it Recover says where the stash is and stays. */
+export function toastLostStash(
+  message: string,
+  repoPath: string,
+  recover: () => void = openLostWork,
+) {
+  toast.error(noteWithOrigin(repoPath, message), {
+    // The only place the lost entry's sha appears: it stays until closed.
+    duration: Infinity,
+    action: {
+      label: "Recover",
+      onClick: (event) => {
+        // Blur first so sonner's focus restore runs before the dialog opens,
+        // not after (it would pull focus back out of it).
+        event.currentTarget.blur();
+        if (landedIn(repoPath).live) {
+          recover();
+          return;
+        }
+        event.preventDefault();
+        toast.info(
+          `Waiting in ${repoNameFromPath(repoPath)} — switch back to see it.`,
+        );
+      },
+    },
+  });
+}
+
+/** Shows the entry `outcome` lost, if any, after the outcome's own toast. */
+function reportLostStash(outcome: AutostashOutcome, repoPath: string) {
+  if (outcome.kind === "nothingStashed" || !outcome.lostStash) return;
+  toastLostStash(stashLost(outcome.lostStash), repoPath);
+}
+
+/** How a failure line says that the stash is kept. A caller's own `stashKept` ends
+ *  in it too, so that it can be left out when the entry is lost or unidentified. */
+const POP_ADVICE =
+  " — your changes are safely stashed; pop them when you're ready.";
+/** Only for an entry known to be the user's own: "the stash" reads as the one on top. */
+const KEPT_IN_STASH = " They're kept in the stash.";
+/** What follows "your" when the entry on top may be somebody else's: no line then
+ *  tells the user to pop. */
+const UNIDENTIFIED =
+  "changes are in the stash list, but GitDesktop couldn't tell which stash is yours. Check the list before you pop one.";
+
+/** The line for an operation that landed and a put-back that didn't. */
+function reapplyConflictedText(
+  outcome: Extract<AutostashOutcome, { kind: "reapplyConflicted" }>,
+  operation: string,
+): string {
+  const lost = Boolean(outcome.lostStash);
+  if (outcome.unidentified && !lost)
+    return `${operation} finished — your ${UNIDENTIFIED}`;
+  if (!outcome.conflicted)
+    return `${operation} finished — your changes couldn't all be put back.${lost ? "" : KEPT_IN_STASH}`;
+  const conflicts = `${operation} finished — reapplying your changes hit conflicts. Fix them in the changes list`;
+  if (lost) return `${conflicts}.`;
+  // Without a sha the stash can hold the only copy of a file, and "as a backup"
+  // would invite the user to drop it.
+  const backup = outcome.stashSha === null ? "" : " as a backup";
+  return `${conflicts}; your stash is kept${backup}${outcome.holdsStaged ? " and still holds what you had staged" : ""}.`;
+}
+
+/** The line for an operation that failed with the stash kept. An entry that left
+ *  the list can't be popped, so nothing then says that it is kept. */
+function stashKeptText(
+  outcome: Extract<AutostashOutcome, { kind: "opFailedStashKept" }>,
+  { operation, stashKept }: AutostashCopy,
+): string {
+  const lost = Boolean(outcome.lostStash);
+  if (outcome.restored)
+    return `${operation} didn't finish — your changes are back, but their staged versions couldn't be restored.${lost ? "" : KEPT_IN_STASH}`;
+  const staged = outcome.holdsStaged
+    ? " Popping them doesn't bring back what you had staged."
+    : "";
+  if (outcome.inProgress) {
+    const paused = `${operation} hit conflicts — continue or abort in the banner.`;
+    if (lost) return paused;
+    return outcome.unidentified
+      ? `${paused} Your ${UNIDENTIFIED}`
+      : `${paused} Your changes are safely stashed; pop them after.${staged}`;
+  }
+  const generic = `${operation} didn't finish${POP_ADVICE}`;
+  const text = stashKept ?? generic;
+  if (!lost && !outcome.unidentified) return `${text}${staged}`;
+  const known = text.endsWith(POP_ADVICE) ? text : generic;
+  const lead = known.slice(0, -POP_ADVICE.length);
+  return lost ? `${lead}.` : `${lead} — your ${UNIDENTIFIED}`;
+}
+
 /**
  * Terminal feedback for a stash → run → reapply compound. Toasts only: the
  * durable state (conflicted entries, the conflict banner, the stash box) shows
- * itself once the invalidation lands.
+ * itself once the invalidation lands. A lost entry gets a toast of its own after
+ * the usual one, whoever's it was.
  */
 export function reportAutostashOutcome(
   outcome: AutostashOutcome,
   copy: AutostashCopy,
   context: AutostashContext,
 ) {
+  toastOutcome(outcome, copy, context);
+  reportLostStash(outcome, context.repoPath);
+}
+
+function toastOutcome(
+  outcome: AutostashOutcome,
+  copy: AutostashCopy,
+  context: AutostashContext,
+) {
+  // Every text but `opFailedRestored`'s note is the caller's copy or holds its
+  // operation, so only that note always needs the name from here.
+  const say = (text: string) =>
+    copy.namesRepository ? text : noteWithOrigin(context.repoPath, text);
   switch (outcome.kind) {
     case "reapplied":
-      toast.success(copy.reapplied);
+      toast.success(say(copy.reapplied));
       return;
     case "nothingStashed":
-      toast.success(copy.plain);
+      toast.success(say(copy.plain));
       return;
     case "stashedOnly":
       // A new stash sits on top of any earlier backup, so its offer is stale.
       useStashReapplyMarker.getState().clearFor(context.repoPath);
-      if (copy.stashedOnly) toast.success(copy.stashedOnly);
+      // `stashedOnly` says how to get the stash back, which a lost one can't be.
+      if (outcome.lostStash) toast.success(say(copy.plain));
+      else if (outcome.unidentified)
+        toast(say(`${copy.plain} Your ${UNIDENTIFIED}`), { duration: 8000 });
+      else if (copy.stashedOnly) toast.success(say(copy.stashedOnly));
+      return;
+    case "reappliedWithoutStaging":
+      // The kept stash sits on top of any earlier backup, as above.
+      useStashReapplyMarker.getState().clearFor(context.repoPath);
+      toast(
+        say(
+          `${copy.operation} finished — your changes are back, but their staged versions couldn't be restored.${outcome.lostStash ? "" : KEPT_IN_STASH}`,
+        ),
+        { duration: 8000, action: stderrAction(outcome.stderr) },
+      );
       return;
     case "reapplyConflicted":
       // The banner names the cause and later offers the backup. Only a conflicted
-      // pop leaves files to resolve, and only a measured sha can target the drop;
-      // otherwise an earlier marker would describe this reapply, so it retires.
+      // put-back leaves files to resolve, and only a measured sha still in the list
+      // can target the drop; otherwise an earlier marker would describe this
+      // reapply, so it retires.
       if (
         outcome.conflicted &&
         outcome.stashSha !== null &&
+        !outcome.lostStash &&
         useUiStore.getState().repoPath === context.repoPath
       ) {
         useStashReapplyMarker.getState().record({
           repoPath: context.repoPath,
           stashSha: outcome.stashSha,
+          holdsStaged: outcome.holdsStaged,
           operationLabel: context.operationLabel,
           detail: context.detail,
           detailPreposition: context.detailPreposition,
@@ -114,28 +250,26 @@ export function reportAutostashOutcome(
         useStashReapplyMarker.getState().clearFor(context.repoPath);
       }
       // Not success-styled: the operation landed, but the changes did not come
-      // back on their own. Only a conflicted pop leaves anything to resolve.
-      toast(
-        outcome.conflicted
-          ? `${copy.operation} finished — reapplying your changes hit conflicts. Fix them in the changes list; your stash is kept as a backup.`
-          : `${copy.operation} finished — your changes couldn't be reapplied automatically. They're kept in the stash.`,
-        { duration: 8000, action: stderrAction(outcome.stderr) },
-      );
+      // back on their own. Only a conflicted put-back leaves anything to resolve.
+      toast(say(reapplyConflictedText(outcome, copy.operation)), {
+        duration: 8000,
+        action: stderrAction(outcome.stderr),
+      });
       return;
     case "opFailedStashKept":
       useStashReapplyMarker.getState().clearFor(context.repoPath);
-      toast(
-        outcome.inProgress
-          ? `${copy.operation} hit conflicts — continue or abort in the banner. Your changes are safely stashed; pop them after.`
-          : (copy.stashKept ??
-              `${copy.operation} didn't finish — your changes are safely stashed; pop them when you're ready.`),
-        { duration: 8000, action: stderrAction(outcome.stderr) },
-      );
+      toast(say(stashKeptText(outcome, copy)), {
+        duration: 8000,
+        action: stderrAction(outcome.stderr),
+      });
       return;
     case "opFailedRestored":
       toastErrorWithNote(
         outcome.stderr,
-        "Your changes are back where they were.",
+        noteWithOrigin(
+          context.repoPath,
+          "Your changes are back where they were.",
+        ),
       );
       return;
   }

@@ -47,7 +47,7 @@ import type { UserWorktree } from "@/lib/git/worktree";
 import { sameOpenCheckout } from "@/lib/git/worktree-default-path";
 import { anyOpenModal } from "@/lib/hotkeys/open-modal";
 import { remoteStillNames } from "@/lib/local-landing/resolve";
-import { noteWithOrigin, toastErrorFrom } from "@/lib/origin-toast";
+import { toastErrorFrom } from "@/lib/origin-toast";
 import { useSaveSettingsPatch, useSettings } from "@/lib/settings/queries";
 import {
   landedIn,
@@ -59,7 +59,7 @@ import {
   promotionBlocksCheckout,
   useWorktreeRemovalStore,
 } from "@/lib/stores/worktree-removal";
-import { toastComposedError, toastErrorWithNote } from "@/lib/toast";
+import { toastComposedError } from "@/lib/toast";
 import { useRetained } from "@/lib/use-retained";
 import { cn } from "@/lib/utils";
 import { isStrayOutsidePress, useEarlyPress } from "./early-press";
@@ -480,30 +480,24 @@ function Asked({
         switchAutostash({ ...target, reapply }),
       );
       const { name } = target;
-      const { live, away } = landedIn(repoPath);
-      if (outcome.kind === "opFailedRestored" && !live)
-        // The one outcome whose own report has no place for the repository.
-        toastErrorWithNote(
-          outcome.stderr,
-          noteWithOrigin(repoPath, "Your changes are back where they were."),
-        );
-      else
-        reportAutostashOutcome(
-          outcome,
-          {
-            operation: `Switch${away}`,
-            reapplied: `Stashed, switched to ${name}${away}, and reapplied your changes.`,
-            stashedOnly: `Stashed changes and switched to ${name}${away} — "Pop latest stash" restores them`,
-            plain: `Switched to ${name}${away}.`,
-            stashKept: `Couldn't switch to ${name}${away} — your changes are safely stashed; pop them when you're ready.`,
-          },
-          {
-            repoPath,
-            operationLabel: "switch",
-            detail: name,
-            detailPreposition: "to",
-          },
-        );
+      const { away } = landedIn(repoPath);
+      reportAutostashOutcome(
+        outcome,
+        {
+          namesRepository: true,
+          operation: `Switch${away}`,
+          reapplied: `Stashed, switched to ${name}${away}, and reapplied your changes.`,
+          stashedOnly: `Stashed changes and switched to ${name}${away} — "Pop latest stash" restores them`,
+          plain: `Switched to ${name}${away}.`,
+          stashKept: `Couldn't switch to ${name}${away} — your changes are safely stashed; pop them when you're ready.`,
+        },
+        {
+          repoPath,
+          operationLabel: "switch",
+          detail: name,
+          detailPreposition: "to",
+        },
+      );
     } catch (e) {
       toastErrorFrom(repoPath, e);
     }

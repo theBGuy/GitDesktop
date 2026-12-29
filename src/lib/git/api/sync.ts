@@ -58,37 +58,66 @@ export const gitPull = async (repoPath: string, mode: PullMode = "ffOnly") => {
 
 /**
  * What a stash → run → reapply compound did. Each command below stashes
- * (including untracked files), runs its operation, then pops — reporting which
- * of those steps landed rather than collapsing to a bare success/failure, so
- * the UI can say where the user's changes ended up.
+ * (including untracked files), runs its operation, then puts its own stash entry
+ * back — reporting which of those steps landed rather than collapsing to a bare
+ * success/failure, so the UI can say where the user's changes ended up.
  *
  * `stderr` on the failure variants is the underlying git output; the stash is
  * retained in every variant that names it, and is the user's safety net.
+ *
+ * `lostStash` is the full object id of an entry that left the stash list and
+ * couldn't be stored back; absent when none did. On `reapplied` and
+ * `opFailedRestored` it is one that this operation didn't make: another
+ * worktree's or program's, or an older one of the user's. On every other variant
+ * it is the operation's own, so the stash that variant names is not in the list.
+ *
+ * `unidentified` (on `stashedOnly`, `reapplyConflicted` and `opFailedStashKept`)
+ * = the app couldn't tell which entry is its own, and the one on top can be another
+ * worktree's: no text may tell the user to pop one or say that "the stash" holds
+ * their changes. Never true together with `lostStash` or `conflicted`.
  */
 export type AutostashOutcome =
   /** Tree was clean at stash time; the operation ran plainly. */
   | { kind: "nothingStashed" }
-  /** Switch with `reapply: false` — stash kept deliberately, no pop attempted. */
-  | { kind: "stashedOnly" }
-  /** stash → run → pop, all clean. */
-  | { kind: "reapplied" }
-  /** The operation succeeded but the pop failed; the stash is kept.
-   *  `conflicted` = the pop left unmerged paths to resolve, rather than
-   *  refusing outright. `stashSha` = the kept backup entry's full object id;
-   *  null unless the pop left conflicts and `refs/stash` read the same id before
-   *  and after it. */
+  /** Switch with `reapply: false` — stash kept deliberately, nothing put back. */
+  | { kind: "stashedOnly"; unidentified: boolean; lostStash?: string }
+  /** stash → run → reapply, all clean. */
+  | { kind: "reapplied"; lostStash?: string }
+  /** The changes are back, but their staged versions are only in the kept stash. */
+  | { kind: "reappliedWithoutStaging"; stderr: string; lostStash?: string }
+  /** The operation succeeded but the put-back failed, or wasn't tried because the
+   *  entry is `unidentified`; the stash is kept.
+   *  `conflicted` = it left unmerged paths to resolve; false = nothing to
+   *  resolve, though the tracked changes can be back. `stashSha` = the kept
+   *  backup entry's full object id; null unless the put-back left conflicts,
+   *  brought every untracked file back, and the entry is on top of the list
+   *  afterwards. `holdsStaged` = the entry holds versions that were staged,
+   *  whether or not `stashSha` names it; false when it couldn't be read. */
   | {
       kind: "reapplyConflicted";
       stderr: string;
       conflicted: boolean;
       stashSha: string | null;
+      holdsStaged: boolean;
+      unidentified: boolean;
+      lostStash?: string;
     }
   /** The operation failed cleanly and the changes were restored. */
-  | { kind: "opFailedRestored"; stderr: string }
+  | { kind: "opFailedRestored"; stderr: string; lostStash?: string }
   /** The operation failed and the stash is kept. `inProgress` = it left
    *  in-progress state, so ConflictBanner offers Continue/Abort; false = the
-   *  restore-pop failed instead, and there is no banner. */
-  | { kind: "opFailedStashKept"; stderr: string; inProgress: boolean };
+   *  changes couldn't be put back in full, and there is no banner.
+   *  `holdsStaged` as above. `restored` = the working files are back and only
+   *  the staged versions stayed in the stash. */
+  | {
+      kind: "opFailedStashKept";
+      stderr: string;
+      inProgress: boolean;
+      holdsStaged: boolean;
+      restored: boolean;
+      unidentified: boolean;
+      lostStash?: string;
+    };
 
 /** Whether the operation inside a compound succeeded: a failed one resolves with
  *  its outcome rather than rejecting. */

@@ -8,6 +8,8 @@ export interface StashReapplyMarker {
   repoPath: string;
   /** Full hex object id of the kept backup stash entry (40, or 64 in SHA-256 repos). */
   stashSha: string;
+  /** The backup holds versions that were staged. */
+  holdsStaged: boolean;
   /** Lower-case operation word ("pull", "update", "merge", "rebase", "switch"). */
   operationLabel: string;
   /** Optional target phrase, e.g. "master", "origin/main", "feature/x". */
