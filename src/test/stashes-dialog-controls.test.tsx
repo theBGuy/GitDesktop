@@ -196,24 +196,30 @@ describe("a drop that took another stash and couldn't store it back", () => {
   const LOST = `c1b2c3d${"4".repeat(33)}`;
   const TEXT =
     "The stash list changed — a different stash (c1b2c3d) was dropped and couldn't be restored. Recover it under View stashes → Recoverable.";
-  afterEach(() => act(() => void toast.dismiss()));
+  const REPO_B = "C:/repos/other";
+  const WAITING = "Waiting in stashes — switch back to see it.";
+  afterEach(() =>
+    act(() => {
+      toast.dismiss();
+      useUiStore.setState({ repoPath: REPO });
+    }),
+  );
 
-  /** The dialog after that drop, with the app's toasts beside it. */
-  async function dropAnother() {
-    vi.mocked(gitDropStashBySha).mockResolvedValueOnce({
-      kind: "restoreFailed",
-      droppedSha: LOST,
-    });
+  type DialogState = "open" | "closed" | "gone";
+  /** The dialog on that drop, still running, with the app's toasts beside it. */
+  async function startDrop() {
+    const write = deferred<Awaited<ReturnType<typeof gitDropStashBySha>>>();
+    vi.mocked(gitDropStashBySha).mockReturnValueOnce(write.promise);
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    const ui = (dialog: "open" | "closed" | "gone") => (
+    const ui = (dialog: DialogState, repo = REPO) => (
       <QueryClientProvider client={client}>
         <HotkeyAction id="recover-lost-work" run={recoverLostWork} />
         <Toaster />
         {dialog !== "gone" && (
           <StashesDialog
-            repoPath={REPO}
+            repoPath={repo}
             open={dialog === "open"}
             onOpenChange={() => undefined}
           />
@@ -225,9 +231,28 @@ describe("a drop that took another stash and couldn't store it back", () => {
     await waitFor(() => expect(stashRow(SHA_A)).toBeTruthy());
     await user.click(screen.getByRole("button", { name: "Drop stash@{0}" }));
     await user.click(await screen.findByRole("button", { name: "Drop stash" }));
-    expect(await screen.findByText(TEXT)).toBeTruthy();
-    return { user, show: (dialog: "closed" | "gone") => rerender(ui(dialog)) };
+    await waitFor(() => expect(gitDropStashBySha).toHaveBeenCalledTimes(1));
+    return {
+      user,
+      settle: () =>
+        act(async () =>
+          write.settle({ kind: "restoreFailed", droppedSha: LOST }),
+        ),
+      show: (dialog: DialogState, repo = REPO) => {
+        act(() => useUiStore.setState({ repoPath: repo }));
+        rerender(ui(dialog, repo));
+      },
+    };
   }
+  async function dropAnother() {
+    const { settle, ...rest } = await startDrop();
+    await settle();
+    expect(await screen.findByText(TEXT)).toBeTruthy();
+    return rest;
+  }
+  /** Outlasts sonner's exit, which a press that closes the toast starts. */
+  const outlastExit = () =>
+    act(() => new Promise((done) => setTimeout(done, 400)));
   // Behind the open dialog, which hides the page from roles.
   const recover = () =>
     screen.getByRole("button", { name: "Recover", hidden: true });
@@ -253,6 +278,40 @@ describe("a drop that took another stash and couldn't store it back", () => {
       expect(recoverLostWork).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each(["open", "closed"] as const)(
+    "opens no other repository's recovery on Recover, the dialog %s",
+    async (dialog) => {
+      const { user, show } = await dropAnother();
+      show(dialog, REPO_B);
+      if (dialog === "closed")
+        await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await user.click(recover());
+      expect(await screen.findByText(WAITING)).toBeTruthy();
+      expect(recoverLostWork).not.toHaveBeenCalled();
+      expect(recoverable()).toBeNull();
+      await outlastExit();
+      expect(screen.getByText(TEXT)).toBeTruthy();
+
+      show(dialog);
+      await user.click(recover());
+      if (dialog === "open")
+        await waitFor(() => expect(recoverable()).toBeTruthy());
+      expect(recoverLostWork).toHaveBeenCalledTimes(dialog === "open" ? 0 : 1);
+      await waitFor(() => expect(screen.queryByText(TEXT)).toBeNull());
+    },
+  );
+
+  it("names the drop's repository when it settles after a switch", async () => {
+    const { settle, show, user } = await startDrop();
+    show("open", REPO_B);
+    await settle();
+    expect(await screen.findByText(`In stashes · ${TEXT}`)).toBeTruthy();
+    await user.click(recover());
+    expect(await screen.findByText(WAITING)).toBeTruthy();
+    expect(recoverable()).toBeNull();
+    expect(recoverLostWork).not.toHaveBeenCalled();
+  });
 });
 
 describe("Recover lost work: lost stashes", () => {

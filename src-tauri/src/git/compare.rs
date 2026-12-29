@@ -433,10 +433,11 @@ pub(crate) const INDEX_PINS: [&str; 6] = [
     "diff.autoRefreshIndex=true",
 ];
 
-/// Index files of our own, for reads that repeat while an agent works in the folder:
-/// `git diff` refreshes the index it reads under `index.lock`, whatever
-/// `GIT_OPTIONAL_LOCKS` says, so on the live one a poll could fail the agent's `git add`.
-struct PrivateIndex {
+/// Index files of our own, for a run that must leave the live one alone, and for reads that
+/// repeat while an agent works in the folder: `git diff` refreshes the index it reads under
+/// `index.lock`, whatever `GIT_OPTIONAL_LOCKS` says, so on the live one a poll could fail the
+/// agent's `git add`.
+pub(crate) struct PrivateIndex {
     dir: tempfile::TempDir,
     path: String,
 }
@@ -444,14 +445,23 @@ struct PrivateIndex {
 #[cfg(test)]
 thread_local! {
     /// How many of this thread's next index copies fail.
-    static INDEX_COPY_FAULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static INDEX_COPY_FAULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl PrivateIndex {
     /// Copies the index at `real`. A repository without one yet copies nothing, which git
     /// reads as empty. A failed copy is tried once more, then an error: never a read of
     /// the live index.
-    async fn copy(real: &str) -> AppResult<Self> {
+    pub(crate) async fn copy(real: &str) -> AppResult<Self> {
+        Self::copied(real.into(), true).await
+    }
+
+    /// [`copy`](Self::copy) of an index that has to be there: a missing one is an error.
+    pub(crate) async fn copy_existing(real: std::path::PathBuf) -> AppResult<Self> {
+        Self::copied(real, false).await
+    }
+
+    async fn copied(real: std::path::PathBuf, may_be_missing: bool) -> AppResult<Self> {
         let mut tried = false;
         loop {
             #[cfg(test)]
@@ -462,12 +472,12 @@ impl PrivateIndex {
             });
             #[cfg(not(test))]
             let fault = false;
-            let source = std::path::PathBuf::from(real);
+            let source = real.clone();
             let copied = tauri::async_runtime::spawn_blocking(move || {
                 if fault {
                     return Err(std::io::Error::other("index copy fault"));
                 }
-                copy_index(&source)
+                copy_index(&source, may_be_missing)
             })
             .await
             .unwrap_or_else(|e| Err(std::io::Error::other(e)));
@@ -478,7 +488,7 @@ impl PrivateIndex {
                 }
                 Err(e) if tried => {
                     return Err(AppError::Command(format!(
-                        "couldn't copy the repository's index to compare the working tree: {e}"
+                        "couldn't copy the repository's index: {e}"
                     )))
                 }
                 Err(_) => {
@@ -489,7 +499,7 @@ impl PrivateIndex {
         }
     }
 
-    fn env(&self) -> (&'static str, &str) {
+    pub(crate) fn env(&self) -> (&'static str, &str) {
         ("GIT_INDEX_FILE", &self.path)
     }
 
@@ -518,11 +528,11 @@ type OldEntries = std::collections::BTreeMap<String, (String, String)>;
 /// Copies the index file into a private folder of its own. Opened once: on Windows a
 /// handle of `File::open` lets git replace the real file meanwhile. The mtime comes
 /// along, since git compares entries with it to tell which ones it must re-read.
-fn copy_index(real: &std::path::Path) -> std::io::Result<tempfile::TempDir> {
+fn copy_index(real: &std::path::Path, may_be_missing: bool) -> std::io::Result<tempfile::TempDir> {
     let dir = crate::agent_sandbox::private_temp_dir("gd-range-index-")?;
     let mut source = match std::fs::File::open(real) {
         Ok(source) => source,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(dir),
+        Err(e) if may_be_missing && e.kind() == std::io::ErrorKind::NotFound => return Ok(dir),
         Err(e) => return Err(e),
     };
     let modified = source.metadata()?.modified()?;
@@ -6757,8 +6767,7 @@ mod tests {
         r.write("a.txt", "b\n");
         INDEX_COPY_FAULTS.with(|left| left.set(1));
         assert_eq!(r.rows(&first, None).await, ["modified a.txt +1 -1"]);
-        let want = "couldn't copy the repository's index to compare the working tree: index copy \
-                    fault";
+        let want = "couldn't copy the repository's index: index copy fault";
         INDEX_COPY_FAULTS.with(|left| left.set(2));
         let list = git_range_files(r.repo.clone(), first.clone(), None).await;
         assert!(

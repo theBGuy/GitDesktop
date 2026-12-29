@@ -2665,7 +2665,7 @@ mod tests {
     }
 
     /// Pins today's behaviour: the autostash core stashes the untracked file, the merge
-    /// adds the origin's, and the pop can't restore it: the outcome reports a reapply that
+    /// adds the origin's, and the put-back can't restore it: the outcome reports a reapply that
     /// left no conflict, and the user's bytes stay in the kept stash entry's untracked tree.
     #[tokio::test]
     async fn an_autostash_merge_pull_over_an_untracked_file_keeps_it_in_the_stash() {

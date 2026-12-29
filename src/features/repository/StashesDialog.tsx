@@ -364,7 +364,7 @@ export function StashesDialog({
         toast.info(STASH_DROP_GONE.dialog);
         break;
       case "restoreFailed":
-        toastLostStash(stashDropRestoreFailed(outcome.droppedSha), () => {
+        toastLostStash(stashDropRestoreFailed(outcome.droppedSha), repo, () => {
           if (openNow.current && mounted.current) setView("recoverable");
           else dispatchAction("recover-lost-work");
         });

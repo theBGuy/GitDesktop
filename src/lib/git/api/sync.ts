@@ -70,17 +70,23 @@ export const gitPull = async (repoPath: string, mode: PullMode = "ffOnly") => {
  * `opFailedRestored` it is one that this operation didn't make: another
  * worktree's or program's, or an older one of the user's. On every other variant
  * it is the operation's own, so the stash that variant names is not in the list.
+ *
+ * `unidentified` (on `stashedOnly`, `reapplyConflicted` and `opFailedStashKept`)
+ * = the app couldn't tell which entry is its own, and the one on top can be another
+ * worktree's: no text may tell the user to pop one or say that "the stash" holds
+ * their changes. Never true together with `lostStash` or `conflicted`.
  */
 export type AutostashOutcome =
   /** Tree was clean at stash time; the operation ran plainly. */
   | { kind: "nothingStashed" }
   /** Switch with `reapply: false` — stash kept deliberately, nothing put back. */
-  | { kind: "stashedOnly"; lostStash?: string }
+  | { kind: "stashedOnly"; unidentified: boolean; lostStash?: string }
   /** stash → run → reapply, all clean. */
   | { kind: "reapplied"; lostStash?: string }
   /** The changes are back, but their staged versions are only in the kept stash. */
   | { kind: "reappliedWithoutStaging"; stderr: string; lostStash?: string }
-  /** The operation succeeded but the put-back failed; the stash is kept.
+  /** The operation succeeded but the put-back failed, or wasn't tried because the
+   *  entry is `unidentified`; the stash is kept.
    *  `conflicted` = it left unmerged paths to resolve; false = nothing to
    *  resolve, though the tracked changes can be back. `stashSha` = the kept
    *  backup entry's full object id; null unless the put-back left conflicts,
@@ -93,6 +99,7 @@ export type AutostashOutcome =
       conflicted: boolean;
       stashSha: string | null;
       holdsStaged: boolean;
+      unidentified: boolean;
       lostStash?: string;
     }
   /** The operation failed cleanly and the changes were restored. */
@@ -108,6 +115,7 @@ export type AutostashOutcome =
       inProgress: boolean;
       holdsStaged: boolean;
       restored: boolean;
+      unidentified: boolean;
       lostStash?: string;
     };
 

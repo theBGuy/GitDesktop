@@ -473,7 +473,7 @@ export function ConflictBanner({
         toastStashGone();
         break;
       case "restoreFailed":
-        toastLostStash(stashDropRestoreFailed(outcome.droppedSha));
+        toastLostStash(stashDropRestoreFailed(outcome.droppedSha), repoPath);
         break;
       default:
         // No return: an unknown kind still runs the retire-and-rescue tail.

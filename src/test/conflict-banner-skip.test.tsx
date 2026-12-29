@@ -95,6 +95,8 @@ afterEach(() => {
   success.mockRestore();
   warning.mockRestore();
   act(() => {
+    // sonner would hand these to the next case's Toaster.
+    toast.dismiss();
     useConfirm.getState().answer(false);
     useUiStore.setState(useUiStore.getInitialState(), true);
   });
@@ -1038,6 +1040,50 @@ describe("focus work that outlives a repository switch", () => {
     await user.click(screen.getByRole("button", { name: "Recover" }));
     expect(recoverLostWork).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["before", "after"])(
+    "Recover opens no other repository's recovery when the user left %s the drop settled",
+    async (left) => {
+      Element.prototype.setPointerCapture ??= () => undefined;
+      const recoverLostWork = vi.fn();
+      let settle!: () => void;
+      vi.mocked(gitDropStashBySha).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            settle = () =>
+              resolve({ kind: "restoreFailed", droppedSha: NEXT_PICK });
+          }),
+      );
+      const { user, show } = await askToDrop();
+      render(
+        <>
+          <HotkeyAction id="recover-lost-work" run={recoverLostWork} />
+          <Toaster />
+        </>,
+      );
+      await user.click(screen.getByRole("button", { name: "Drop stash" }));
+      await promptGone();
+      if (left === "before") show(REPO_B);
+      await act(async () => settle());
+      const text = `${left === "before" ? "In repo-a · " : ""}The stash list changed — a different stash (bcdef01) was dropped and couldn't be restored. Recover it under View stashes → Recoverable.`;
+      expect(await screen.findByText(text)).toBeInTheDocument();
+      if (left === "after") show(REPO_B);
+
+      await user.click(screen.getByRole("button", { name: "Recover" }));
+      expect(recoverLostWork).not.toHaveBeenCalled();
+      expect(info).toHaveBeenLastCalledWith(
+        "Waiting in repo-a — switch back to see it.",
+      );
+      // Outlasts sonner's exit, which a press that closes the toast starts.
+      await act(() => new Promise((done) => setTimeout(done, 400)));
+      expect(screen.getByText(text)).toBeInTheDocument();
+
+      show(REPO);
+      await user.click(screen.getByRole("button", { name: "Recover" }));
+      expect(recoverLostWork).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(screen.queryByText(text)).toBeNull());
+    },
+  );
 
   // The confirmed offer moved on, so its focus is placed outright. Control: drop
   // that placement's repository check; red: the away row.

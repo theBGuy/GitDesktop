@@ -2025,16 +2025,17 @@ the pull runs, then they come back on top of it, with what you had staged still 
 If what you staged conflicts with the new commits while the rest goes back cleanly, your
 changes come back without it: a message says so, and the stash is kept with the staged
 versions in it. If reapplying them hits conflicts, the banner in **Changes** says so, the
-conflicted files appear there to resolve as usual, and the stash is kept as a backup that
-also holds what you had staged. Once every conflict is resolved, the banner offers
-**Drop backup stash…**, which asks first, or **Keep it**, which leaves the stash in
-**View stashes**; the command palette offers both too. There's no offer when GitDesktop
-can't be sure that everything came back, for example because an untracked file was in the
-way: the stash may then hold the only copy. The offer lasts until you switch repositories
-or restart, or until you apply a stash or leave a newer one on top in GitDesktop. If
-another program leaves one there, **Drop backup stash…** drops nothing and says that the
-list changed; the backup stays in **View stashes** either way. If some can't go back (say
-the pull brought in a file with the same name), all of them stay safely in the stash.
+conflicted files appear there to resolve as usual, your other changes come back unstaged,
+and the stash is kept as a backup that also holds what you had staged. Once every conflict
+is resolved, the banner offers **Drop backup stash…**, which asks first, or **Keep it**,
+which leaves the stash in **View stashes**; the command palette offers both too. There's
+no offer when GitDesktop can't be sure that everything came back, for example because an
+untracked file was in the way: the stash may then hold the only copy. The offer lasts
+until you switch repositories or restart, or until you apply a stash or leave a newer one
+on top in GitDesktop. If another program leaves one there, **Drop backup stash…** drops
+nothing and says that the list changed; the backup stays in **View stashes** either way.
+If some can't go back (say the pull brought in a file with the same name), all of them
+stay safely in the stash.
 The same recovery covers **Update from upstream**, updating the branch you're on from
 another branch, **merging** a branch into the one you're on, and **rebasing** (the branch
 menu's **Rebase** and **Change base…** alike). A **squash**, **no-fast-forward**, or
