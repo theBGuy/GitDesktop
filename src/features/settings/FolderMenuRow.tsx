@@ -64,8 +64,8 @@ type MenuPlatform = Exclude<Platform, "mac">;
 
 const COPY: Record<MenuPlatform, Record<"off" | "on" | "check", string>> = {
   windows: {
-    off: "Adds Open in GitDesktop to the menu you get when you right-click a folder in File Explorer, or the empty space inside one. On Windows 11, it's under Show more options.",
-    on: "Right-click a folder in File Explorer, or the empty space inside one, and choose Open in GitDesktop. On Windows 11, it's under Show more options.",
+    off: "Adds Open in GitDesktop to the menu you get when you right-click a folder or drive in File Explorer, or the empty space inside one. On Windows 11, it's under Show more options.",
+    on: "Right-click a folder or drive in File Explorer, or the empty space inside one, and choose Open in GitDesktop. On Windows 11, it's under Show more options.",
     check: "Open in GitDesktop is in your folder menus",
   },
   // Thunar has no entry for the empty space inside a folder. The entry is written for

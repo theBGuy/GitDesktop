@@ -179,11 +179,15 @@ mod platform {
 
     /// The entry on a folder. Our installer reads its command by this name.
     pub(super) const ON_A_FOLDER: &str = r"Directory\shell\GitDesktop.FolderMenu";
+    /// The entry on a drive. On a drive in Explorer's tree, the empty space's entry shows too,
+    /// and a click there gives Explorer's own error: this one of the same name replaces it.
+    pub(super) const ON_A_DRIVE: &str = r"Drive\shell\GitDesktop.FolderMenu";
     /// The entry on the empty space inside a folder.
     pub(super) const INSIDE_A_FOLDER: &str = r"Directory\Background\shell\GitDesktop.FolderMenu";
-    const TREES: [&str; 2] = [ON_A_FOLDER, INSIDE_A_FOLDER];
+    /// In the order they are written: the drive's stands before the one it has to replace.
+    pub(super) const TREES: [&str; 3] = [ON_A_FOLDER, ON_A_DRIVE, INSIDE_A_FOLDER];
 
-    /// The `&` marks the access key: no entry of Windows' own uses K in either menu.
+    /// The `&` marks the access key: no entry of Windows' own uses K in any of these menus.
     const TEXT: &str = "Open in GitDes&ktop";
     const MULTI_SELECT: &str = "MultiSelectModel";
 
@@ -312,7 +316,7 @@ mod platform {
         /// Another copy's entry stays while that copy may still exist. This writes over what is
         /// there: with a removal first, a failed write would turn the entries off, and no later
         /// start could tell. An entry that can't be read stops this, since it may be another
-        /// copy's. One whose command isn't of our shape changes only when the other one's
+        /// copy's. One whose command isn't of our shape changes only when another one's
         /// program is gone.
         pub(super) fn refresh(&self) {
             let named = TREES.iter().map(|tree| self.starts(tree));
@@ -333,7 +337,7 @@ mod platform {
 
         /// Another copy's entry stays while that copy may still exist, and so does one that can't
         /// be read. One whose command isn't of our shape goes along with one that does go: its
-        /// key has our name, and the program that made both is about to be removed.
+        /// key has our name, and the program that made them is about to be removed.
         pub(super) fn take_out(&self) {
             let trees = TREES.map(|tree| (tree, self.starts(tree)));
             let goes = |program: &PathBuf| self.is_ours_or_gone(program);
@@ -358,16 +362,17 @@ mod platform {
             })
         }
 
-        /// Tries both, whatever becomes of the first. The keys above ours stay, also when empty:
-        /// other apps' entries live there.
+        /// Tries all of them, whatever becomes of the others, and reports the first failure. The
+        /// keys above ours stay, also when empty: other apps' entries live there.
         fn remove(&self) -> AppResult<()> {
-            let [first, second] = TREES.map(|tree| self.change(Change::Remove { tree }));
-            first.and(second)
+            let removed = TREES.map(|tree| self.change(Change::Remove { tree }));
+            removed.into_iter().collect()
         }
 
         fn found(&self) -> AppResult<Found> {
-            let [on, inside] = TREES.map(|tree| self.read(tree, |_| Ok(())));
-            if (on?, inside?) == (None, None) {
+            let there = TREES.iter().map(|tree| self.read(tree, |_| Ok(())));
+            let there = there.collect::<AppResult<Vec<_>>>()?;
+            if there.iter().all(Option::is_none) {
                 return Ok(Found::Nothing);
             }
             let command = self.text(&command_key(ON_A_FOLDER), "")?;
@@ -382,16 +387,15 @@ mod platform {
                     return Ok(Found::Partial);
                 }
             }
-            for (key, name) in [
+            for tree in TREES {
                 // Windows would start this in place of the command.
-                (command_key(ON_A_FOLDER), "DelegateExecute"),
-                (command_key(INSIDE_A_FOLDER), "DelegateExecute"),
-                // This would hide the entry: see `entries`.
-                (INSIDE_A_FOLDER.to_owned(), MULTI_SELECT),
-            ] {
-                if self.value(&key, name)?.is_some() {
+                if self.value(&command_key(tree), "DelegateExecute")?.is_some() {
                     return Ok(Found::Partial);
                 }
+            }
+            // This would hide the entry: see `entries`.
+            if self.value(INSIDE_A_FOLDER, MULTI_SELECT)?.is_some() {
+                return Ok(Found::Partial);
             }
             Ok(Found::Whole { program })
         }
@@ -476,16 +480,16 @@ mod platform {
     }
 
     /// What follows the program in a command. `%V` is the one placeholder that Explorer fills in
-    /// at both places. It stays last: a drive's `C:\` ends in a backslash, which swallows the
-    /// closing quote.
+    /// on a folder, on a drive and on the empty space. It stays last: a drive's `C:\` ends in a
+    /// backslash, which swallows the closing quote.
     fn rest_of_command() -> String {
         format!(r#"" {FROM_FOLDER_MENU} "%V""#)
     }
 
-    /// Both entries in the order they are written, or why `program` can't be in one.
+    /// All entries in the order they are written, or why `program` can't be in one.
     pub(super) fn entries(program: &Path) -> Result<Vec<Entry>, &'static str> {
         let program = spelled(program)?;
-        let both = TREES.into_iter().flat_map(|tree| {
+        let all = TREES.into_iter().flat_map(|tree| {
             let entry = |name, text: &str| Entry {
                 key: tree.to_owned(),
                 name,
@@ -500,9 +504,9 @@ mod platform {
                 // more than 260 characters starts nothing at all.
                 entry("NoWorkingDirectory", ""),
             ];
-            if tree == ON_A_FOLDER {
-                // Hides the entry while several folders are selected. On the empty space, where
-                // nothing is selected, the entry would never show.
+            if tree != INSIDE_A_FOLDER {
+                // Hides the entry while several folders or drives are selected. On the empty
+                // space, where nothing is selected, the entry would never show.
                 entries.push(entry(MULTI_SELECT, "Single"));
             }
             entries.push(Entry {
@@ -512,7 +516,7 @@ mod platform {
             });
             entries
         });
-        Ok(both.collect())
+        Ok(all.collect())
     }
 
     /// The program in a command of exactly the shape [`entries`] writes.
@@ -1185,7 +1189,7 @@ mod tests {
 mod windows_tests {
     use super::platform::{
         command_key, entries, own_program, root, Change, Setup, CANT_HOLD, HAS_PERCENT,
-        INSIDE_A_FOLDER, NOT_KEPT, ON_A_FOLDER,
+        INSIDE_A_FOLDER, NOT_KEPT, ON_A_DRIVE, ON_A_FOLDER, TREES,
     };
     use super::*;
     use crate::source_scan::{first_failing, flips, open_text, prepended, Scan};
@@ -1376,12 +1380,12 @@ mod windows_tests {
         Lost,
     }
 
-    /// Lists every write in order, and lets the one that a test names go wrong.
+    /// Lists every write in order, and lets those that a test names go wrong.
     #[derive(Default)]
     pub(super) struct Watch {
         seen: RefCell<Vec<String>>,
-        /// The write at this place in the list goes wrong.
-        write: Cell<Option<(usize, Fate)>>,
+        /// The writes at these places in the list go wrong.
+        writes: RefCell<Vec<(usize, Fate)>>,
         reads: Cell<usize>,
         /// The read at this place goes wrong.
         read: Cell<Option<(usize, ErrorKind)>>,
@@ -1396,7 +1400,8 @@ mod windows_tests {
                 Change::Set { key, name, .. } => format!("set {key} [{name}]"),
                 Change::Remove { tree } => format!("remove {tree}"),
             });
-            let (_, fate) = self.write.get().filter(|(wrong, _)| *wrong == at)?;
+            let writes = self.writes.borrow();
+            let (_, fate) = writes.iter().find(|(wrong, _)| *wrong == at)?;
             let failed = |kind: ErrorKind| Err(change_failed(&kind.into()));
             Some(match fate {
                 Fate::Refused => failed(ErrorKind::PermissionDenied),
@@ -1416,7 +1421,7 @@ mod windows_tests {
         fn clear(&self) {
             self.seen.borrow_mut().clear();
             self.reads.set(0);
-            self.write.set(None);
+            self.writes.borrow_mut().clear();
             self.read.set(None);
         }
     }
@@ -1434,8 +1439,9 @@ mod windows_tests {
         }
     }
 
-    const NEIGHBOURS: [&str; 2] = [
+    const NEIGHBOURS: [&str; 3] = [
         r"Directory\shell\Other",
+        r"Drive\shell\Other",
         r"Directory\Background\shell\Other",
     ];
 
@@ -1502,13 +1508,23 @@ mod windows_tests {
             self.key(key).set_raw_value(name, &value).unwrap();
         }
 
-        /// Makes both entries start `program`.
+        /// Makes all entries start `program`.
         fn starts(&self, program: &Path) {
-            for entry in entries(program).unwrap() {
-                self.put_text(&entry.key, entry.name, &entry.text);
+            for tree in TREES {
+                self.starts_from(tree, program);
             }
         }
 
+        /// Makes the one entry in `tree` start `program`.
+        fn starts_from(&self, tree: &str, program: &Path) {
+            for entry in entries(program).unwrap() {
+                if entry.key.starts_with(tree) {
+                    self.put_text(&entry.key, entry.name, &entry.text);
+                }
+            }
+        }
+
+        /// Everything below the root, so a key in an unexpected place shows too.
         fn dump(&self) -> Vec<Value> {
             fn walk(key: &RegKey, at: &str, into: &mut Vec<Value>) {
                 into.push((at.to_owned(), String::new(), None, String::new()));
@@ -1523,7 +1539,12 @@ mod windows_tests {
                 }
             }
             let mut values = Vec::new();
-            walk(&self.key("Directory"), "Directory", &mut values);
+            let root = RegKey::predef(HKEY_CURRENT_USER)
+                .open_subkey(&self.setup.root)
+                .unwrap();
+            for name in root.enum_keys().map(Result::unwrap) {
+                walk(&root.open_subkey(&name).unwrap(), &name, &mut values);
+            }
             values.sort_by_key(|value| (value.0.clone(), value.2.is_some(), value.1.clone()));
             values
         }
@@ -1580,7 +1601,7 @@ mod windows_tests {
     /// A state that a press can find: its name, and what makes it.
     type Before = (&'static str, fn(&Place));
 
-    const BEFORES: [Before; 6] = [
+    const BEFORES: [Before; 7] = [
         ("nothing", |_| {}),
         ("ours", |place| place.starts(&place.setup.program)),
         ("another copy's", |place| {
@@ -1592,11 +1613,17 @@ mod windows_tests {
         ("half an entry", |place| {
             place.put_text(INSIDE_A_FOLDER, "Icon", "old");
         }),
+        ("all but the drive's", |place| {
+            place.starts(&place.setup.program);
+            place.remove_key(ON_A_DRIVE);
+        }),
         ("stale values and keys", |place| {
             place.starts(&place.setup.program);
             place.put_text(INSIDE_A_FOLDER, "MultiSelectModel", "Single");
-            place.put_text(&command_key(ON_A_FOLDER), "DelegateExecute", "{x}");
-            place.put_text(&format!(r"{ON_A_FOLDER}\shell\more"), "", "old");
+            for tree in TREES {
+                place.put_text(&command_key(tree), "DelegateExecute", "{x}");
+                place.put_text(&format!(r"{tree}\shell\more"), "", "old");
+            }
         }),
     ];
 
@@ -1615,7 +1642,14 @@ mod windows_tests {
             let command = format!(r#""{program}" --from-folder-menu "%V""#);
             let icon = format!("{program},0");
             let folder = r"Directory\shell\GitDesktop.FolderMenu";
+            let drive = r"Drive\shell\GitDesktop.FolderMenu";
             let empty_space = r"Directory\Background\shell\GitDesktop.FolderMenu";
+            let selectable = [
+                ("", "Open in GitDes&ktop"),
+                ("Icon", &icon),
+                ("MultiSelectModel", "Single"),
+                ("NoWorkingDirectory", ""),
+            ];
             let mut want = Vec::new();
             for (key, values) in [
                 (
@@ -1627,16 +1661,10 @@ mod windows_tests {
                     ][..],
                 ),
                 (format!(r"{empty_space}\command"), &[("", &command)]),
-                (
-                    folder.to_owned(),
-                    &[
-                        ("", "Open in GitDes&ktop"),
-                        ("Icon", &icon),
-                        ("MultiSelectModel", "Single"),
-                        ("NoWorkingDirectory", ""),
-                    ],
-                ),
+                (folder.to_owned(), &selectable),
                 (format!(r"{folder}\command"), &[("", &command)]),
+                (drive.to_owned(), &selectable),
+                (format!(r"{drive}\command"), &[("", &command)]),
             ] {
                 want.push((key.clone(), String::new(), None, String::new()));
                 for (name, text) in values {
@@ -1644,6 +1672,8 @@ mod windows_tests {
                     want.push((key.clone(), name, Some(REG_SZ), text));
                 }
             }
+            let texts = want.iter().filter(|value| value.2.is_some());
+            assert_eq!(texts.count(), 14);
             assert_eq!(place.ours(), want, "{before}");
             assert_eq!(place.others(), others, "{before}");
             assert_eq!(place.setup.status().unwrap(), FolderMenuStatus::on(None));
@@ -1677,6 +1707,8 @@ mod windows_tests {
                 r"Directory\Background",
                 r"Directory\Background\shell",
                 r"Directory\shell",
+                "Drive",
+                r"Drive\shell",
             ]
         );
     }
@@ -1685,7 +1717,7 @@ mod windows_tests {
     fn an_entry_with_any_value_missing_or_changed_is_not_whole() {
         let place = place().turned_on();
         let whole = entries(&place.setup.program).unwrap();
-        assert_eq!(whole.len(), 9);
+        assert_eq!(whole.len(), 14);
         let status = || place.setup.status().unwrap();
         for entry in &whole {
             let (key, name, text) = (entry.key.as_str(), entry.name, entry.text.as_str());
@@ -1699,17 +1731,15 @@ mod windows_tests {
             place.put_text(key, name, text);
             assert_eq!(status(), FolderMenuStatus::on(None), "{what} back");
         }
-        for (key, name) in [
-            (command_key(ON_A_FOLDER), "DelegateExecute"),
-            (command_key(INSIDE_A_FOLDER), "DelegateExecute"),
-            (INSIDE_A_FOLDER.to_owned(), "MultiSelectModel"),
-        ] {
+        let never = TREES.map(|tree| (command_key(tree), "DelegateExecute"));
+        let hides = (INSIDE_A_FOLDER.to_owned(), "MultiSelectModel");
+        for (key, name) in never.into_iter().chain([hides]) {
             place.put_text(&key, name, "");
             assert_eq!(status(), not_whole(), "{key} [{name}]");
             place.key(&key).delete_value(name).unwrap();
             assert_eq!(status(), FolderMenuStatus::on(None));
         }
-        for tree in [ON_A_FOLDER, INSIDE_A_FOLDER] {
+        for tree in TREES {
             for key in [command_key(tree), tree.to_owned()] {
                 place.remove_key(&key);
                 assert_eq!(status(), not_whole(), "{key}");
@@ -1717,18 +1747,19 @@ mod windows_tests {
                 assert_eq!(status(), FolderMenuStatus::on(None));
             }
         }
-        // Each is whole, but they start two programs.
-        let copy = entries(&place.another_copy()).unwrap();
-        let inside = |entry: &&platform::Entry| entry.key.starts_with(INSIDE_A_FOLDER);
-        for entry in copy.iter().filter(inside) {
-            place.put_text(&entry.key, entry.name, &entry.text);
+        for tree in TREES {
+            place.starts_from(tree, &place.another_copy());
+            assert_eq!(status(), not_whole(), "{tree} starts another program");
+            place.starts_from(tree, &place.setup.program);
+            assert_eq!(status(), FolderMenuStatus::on(None));
         }
-        assert_eq!(status(), not_whole());
 
         // A key with nothing in it is ours all the same.
-        let place = self::place();
-        place.key(INSIDE_A_FOLDER);
-        assert_eq!(place.setup.status().unwrap(), not_whole());
+        for tree in TREES {
+            let place = self::place();
+            place.key(tree);
+            assert_eq!(place.setup.status().unwrap(), not_whole(), "{tree}");
+        }
     }
 
     #[test]
@@ -1762,7 +1793,7 @@ mod windows_tests {
             let place = if is_on { place().turned_on() } else { place() };
             place.setup.status().unwrap();
             let reads = place.setup.watch.reads.get();
-            assert!(reads >= 2);
+            assert!(reads >= TREES.len());
             for at in 0..reads {
                 for (kind, says) in [
                     (ErrorKind::PermissionDenied, "Windows refused the request."),
@@ -1791,7 +1822,15 @@ mod windows_tests {
             place.setup.turn_on().unwrap();
             place.seen()
         };
-        assert_eq!(writes.len(), 11, "{writes:?}");
+        assert_eq!(writes.len(), 17, "{writes:?}");
+        // Cut off at any point, no drive in the tree shows an entry that gives an error.
+        let first = |tree: &str| {
+            let of_tree = |write: &String| write.starts_with(&format!("set {tree} "));
+            writes.iter().position(of_tree).unwrap()
+        };
+        let last_of_drive = format!("set {} []", command_key(ON_A_DRIVE));
+        let whole_drive = writes.iter().position(|write| *write == last_of_drive);
+        assert!(whole_drive.unwrap() < first(INSIDE_A_FOLDER));
         for (before, prepare) in BEFORES {
             for (at, write) in writes.iter().enumerate() {
                 for (fate, says) in [
@@ -1806,7 +1845,7 @@ mod windows_tests {
                     let place = place();
                     let others = place.others();
                     prepare(&place);
-                    place.setup.watch.write.set(Some((at, fate)));
+                    place.setup.watch.writes.replace(vec![(at, fate)]);
                     let what = format!("{before}, {write}, {fate:?}");
                     assert_eq!(message(place.setup.turn_on()), says, "{what}");
                     assert!(place.ours().is_empty(), "{what}");
@@ -1822,14 +1861,29 @@ mod windows_tests {
     }
 
     #[test]
-    fn a_press_to_turn_off_tries_both_and_says_what_failed() {
-        for (at, stays) in [(0, ON_A_FOLDER), (1, INSIDE_A_FOLDER)] {
+    fn a_press_to_turn_off_tries_all_and_reports_the_first_failure() {
+        for (at, stays) in TREES.into_iter().enumerate() {
             let place = place().turned_on();
-            place.setup.watch.write.set(Some((at, Fate::Refused)));
+            place.setup.watch.writes.replace(vec![(at, Fate::Refused)]);
             assert_eq!(message(place.setup.turn_off()), REFUSED);
             let ours = place.ours();
-            assert!(!ours.is_empty());
+            assert!(!ours.is_empty(), "{stays}");
             assert!(ours.iter().all(|value| value.0.starts_with(stays)));
+        }
+        for (at, goes) in TREES.into_iter().enumerate() {
+            for (first, second, says) in [
+                (Fate::Refused, Fate::Broken, REFUSED),
+                (Fate::Broken, Fate::Refused, BROKEN),
+            ] {
+                let place = place().turned_on();
+                let stay = (0..TREES.len()).filter(|other| *other != at);
+                let fates = stay.zip([first, second]).collect();
+                place.setup.watch.writes.replace(fates);
+                assert_eq!(message(place.setup.turn_off()), says, "{goes}");
+                assert_eq!(place.seen(), TREES.map(|tree| format!("remove {tree}")));
+                let stays = |value: &Value| !value.0.starts_with(goes);
+                assert!(place.ours().iter().all(stays), "{goes}");
+            }
         }
     }
 
@@ -1850,25 +1904,37 @@ mod windows_tests {
             assert!(place.seen().is_empty(), "{kept:?}");
         }
 
-        // One of the two may be another copy's.
-        place.starts(&place.another_copy());
-        let gone = entries(&place.gone()).unwrap().pop().unwrap();
-        place.put_text(&gone.key, gone.name, &gone.text);
-        place.setup.refresh();
-        assert!(place.seen().is_empty());
+        // One of them may be another copy's.
+        for tree in TREES {
+            for (one, others) in [
+                (place.another_copy(), place.gone()),
+                (place.gone(), place.another_copy()),
+            ] {
+                place.starts(&others);
+                place.starts_from(tree, &one);
+                place.setup.refresh();
+                assert!(place.seen().is_empty(), "{tree}, {one:?}");
+            }
+            // One that is gone beside ours is repaired.
+            place.starts(&place.setup.program);
+            place.starts_from(tree, &place.gone());
+            place.setup.refresh();
+            assert_eq!(place.dump(), whole, "{tree}");
+            place.setup.watch.clear();
+        }
 
         let place = self::place();
         place.setup.refresh();
         assert!(place.seen().is_empty(), "never added by itself");
     }
 
-    /// Such an entry names nobody, so only the other one can say that a program is gone.
+    /// Such an entry names nobody, so only another one can say that a program is gone.
     #[test]
     fn a_start_replaces_a_command_of_another_shape_only_beside_one_that_is_gone() {
         let place = place().turned_on();
         let whole = place.dump();
-        for tree in [ON_A_FOLDER, INSIDE_A_FOLDER] {
-            for (program, writes) in [(place.setup.program.clone(), 0), (place.gone(), 9)] {
+        for tree in TREES {
+            for (program, writes) in [(place.setup.program.clone(), 0), (place.gone(), 14)] {
                 place.starts(&program);
                 let command = format!(r#""{}" "%V""#, place.gone().display());
                 place.put_text(&command_key(tree), "", &command);
@@ -1882,13 +1948,10 @@ mod windows_tests {
 
     #[test]
     fn a_start_changes_nothing_while_an_entry_cant_be_read() {
-        for (at, tree) in [ON_A_FOLDER, INSIDE_A_FOLDER].into_iter().enumerate() {
+        for (at, tree) in TREES.into_iter().enumerate() {
             let place = place();
             place.starts(&place.gone());
-            let copy = entries(&place.another_copy()).unwrap();
-            for entry in copy.iter().filter(|entry| entry.key.starts_with(tree)) {
-                place.put_text(&entry.key, entry.name, &entry.text);
-            }
+            place.starts_from(tree, &place.another_copy());
             let before = place.dump();
             for kind in [ErrorKind::PermissionDenied, ErrorKind::Other] {
                 place.setup.watch.clear();
@@ -1902,11 +1965,11 @@ mod windows_tests {
 
     #[test]
     fn a_repair_that_fails_leaves_the_entry_for_the_next_start() {
-        for at in 0..9 {
+        for at in 0..14 {
             let place = place();
             place.starts(&place.gone());
             let parts = place.ours().len();
-            place.setup.watch.write.set(Some((at, Fate::Refused)));
+            place.setup.watch.writes.replace(vec![(at, Fate::Refused)]);
             place.setup.refresh();
             assert_eq!(place.seen().len(), at + 1);
             assert_eq!(place.ours().len(), parts, "write {at}");
@@ -1934,39 +1997,57 @@ mod windows_tests {
             assert!(place.seen().is_empty(), "{program:?}");
         }
 
-        // One of the two is another copy's, and only that one stays.
-        let ours = entries(&place.setup.program).unwrap().pop().unwrap();
-        place.put_text(&ours.key, ours.name, &ours.text);
-        place.setup.take_out();
-        assert_eq!(place.seen(), [format!("remove {INSIDE_A_FOLDER}")]);
-
-        // Half an entry goes with ours.
-        place.starts(&place.setup.program);
-        place.remove_key(&command_key(INSIDE_A_FOLDER));
-        place.setup.take_out();
-        assert!(place.ours().is_empty());
-
-        // Nothing there says whose this is.
-        place.put_text(INSIDE_A_FOLDER, "Icon", "old");
-        place.setup.watch.clear();
-        place.setup.take_out();
-        assert!(place.seen().is_empty());
-
-        // A command of another shape goes with one of ours, and stays beside another copy's.
-        for (program, goes) in [(place.setup.program.clone(), 2), (place.another_copy(), 0)] {
-            place.starts(&program);
-            let command = format!(r#""{}" "%V""#, program.display());
-            place.put_text(&command_key(INSIDE_A_FOLDER), "", &command);
+        for tree in TREES {
+            // One of them is another copy's, and only that one stays.
+            place.starts(&place.setup.program);
+            place.starts_from(tree, &place.another_copy());
             place.setup.watch.clear();
             place.setup.take_out();
-            assert_eq!(place.seen().len(), goes, "{program:?}");
+            assert_eq!(place.seen(), removals_but(tree));
+
+            // Only one is ours, and only that one goes.
+            place.starts(&place.another_copy());
+            place.starts_from(tree, &place.setup.program);
+            place.setup.watch.clear();
+            place.setup.take_out();
+            assert_eq!(place.seen(), [format!("remove {tree}")]);
+
+            // Half an entry goes with ours.
+            place.starts(&place.setup.program);
+            place.remove_key(&command_key(tree));
+            place.setup.take_out();
+            assert!(place.ours().is_empty(), "{tree}");
+
+            // Nothing there says whose this is.
+            place.put_text(tree, "Icon", "old");
+            place.setup.watch.clear();
+            place.setup.take_out();
+            assert!(place.seen().is_empty(), "{tree}");
+
+            // A command of another shape goes with one of ours, and stays beside another copy's.
+            for (program, goes) in [
+                (place.setup.program.clone(), TREES.len()),
+                (place.another_copy(), 0),
+            ] {
+                place.starts(&program);
+                let command = format!(r#""{}" "%V""#, program.display());
+                place.put_text(&command_key(tree), "", &command);
+                place.setup.watch.clear();
+                place.setup.take_out();
+                assert_eq!(place.seen().len(), goes, "{tree}, {program:?}");
+            }
         }
     }
 
+    /// The removal of every tree but `kept`, as [`Watch`] lists them.
+    fn removals_but(kept: &str) -> Vec<String> {
+        let others = TREES.into_iter().filter(|tree| *tree != kept);
+        others.map(|tree| format!("remove {tree}")).collect()
+    }
+
     #[test]
-    fn an_uninstall_leaves_an_entry_it_cant_read_and_judges_the_other_by_itself() {
-        let trees = [ON_A_FOLDER, INSIDE_A_FOLDER];
-        for (at, other) in [(0, INSIDE_A_FOLDER), (1, ON_A_FOLDER)] {
+    fn an_uninstall_leaves_an_entry_it_cant_read_and_judges_the_others_by_themselves() {
+        for (at, tree) in TREES.into_iter().enumerate() {
             for kind in [ErrorKind::PermissionDenied, ErrorKind::Other] {
                 let place = place();
                 let take_out = || {
@@ -1977,17 +2058,19 @@ mod windows_tests {
                 };
                 for program in [place.setup.program.clone(), place.gone()] {
                     place.starts(&program);
-                    assert_eq!(take_out(), [format!("remove {other}")], "{program:?}");
+                    assert_eq!(take_out(), removals_but(tree), "{program:?}");
                     let ours = place.ours();
                     assert!(!ours.is_empty());
-                    assert!(ours.iter().all(|value| value.0.starts_with(trees[at])));
+                    assert!(ours.iter().all(|value| value.0.starts_with(tree)));
                 }
                 place.starts(&place.another_copy());
-                assert!(take_out().is_empty(), "{other}");
-                // The one that can't be read says nothing about this one.
+                assert!(take_out().is_empty(), "{tree}");
+                // The one that can't be read says nothing about these.
                 place.starts(&place.setup.program);
-                place.put_text(&command_key(other), "", "old");
-                assert!(take_out().is_empty(), "{other}");
+                for other in TREES.into_iter().filter(|other| *other != tree) {
+                    place.put_text(&command_key(other), "", "old");
+                }
+                assert!(take_out().is_empty(), "{tree}");
             }
         }
     }

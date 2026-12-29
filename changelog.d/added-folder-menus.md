@@ -3,7 +3,7 @@
   Windows and Linux it's off until you press **Turn on** beside **"Open in
   GitDesktop" in folder menus** in **Settings → General**, with no admin rights, and
   on Windows the last page of the .exe installer has a box for it too. File Explorer
-  and Dolphin also show it for the empty space inside a folder. Windows 11 has it
-  under **Show more options**, and Thunar under **Send To**. If the folder isn't a
-  repository yet, GitDesktop offers to make it one. On Windows, uninstalling
-  GitDesktop takes the entry out.
+  and Dolphin also show it for the empty space inside a folder, and File Explorer
+  shows it on drives. Windows 11 has it under **Show more options**, and Thunar
+  under **Send To**. If the folder isn't a repository yet, GitDesktop offers to make
+  it one. On Windows, uninstalling GitDesktop takes the entry out.
