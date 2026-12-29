@@ -19,25 +19,42 @@ export const worktreeKey = (repo: string) =>
  *  options than the hook: a local `git worktree list` read, and react-query's
  *  default "online" mode parks the fetch whenever the OS reports no connection —
  *  a parked query is neither loading nor errored, so a consumer awaiting one
- *  waits forever. */
+ *  waits forever. It asks for no cleanup, since opening a repository runs it and
+ *  a prune would forget a worktree on an unplugged drive for good. */
 export function userWorktreesOptions(repo: string) {
   return {
     queryKey: worktreeKey(repo),
-    queryFn: () => listUserWorktrees(repo),
+    queryFn: () => listUserWorktrees(repo, { prune: false }),
     networkMode: "always" as const,
     gcTime: REPO_SHELL_GC_TIME,
   };
 }
 
-/** How old a worktree list the hook (and the shell warm-up) may serve. Never in
- *  {@link userWorktreesOptions}: the switcher's imperative fetchQuery spreads the
- *  OPTIONS and must keep fetch-always semantics for its checkout-redirect guard. */
+/** The same list read with the backend's cleanup of missing worktrees first: git
+ *  counts a missing worktree's branch as in use. Only for a surface or a press
+ *  that acts on branches or worktrees. Filed under {@link worktreeKey} so every
+ *  invalidation of the list reaches it. */
+export function cleanedUserWorktreesOptions(repo: string) {
+  return {
+    queryKey: [...worktreeKey(repo), "cleaned"] as const,
+    queryFn: () => listUserWorktrees(repo, { prune: true }),
+    networkMode: "always" as const,
+    gcTime: REPO_SHELL_GC_TIME,
+  };
+}
+
+/** How old a worktree list the hooks (and the shell warm-up) may serve. Never in
+ *  {@link userWorktreesOptions} or {@link cleanedUserWorktreesOptions}: the reopen
+ *  redirect and the branch menu's switch spread those into an imperative
+ *  fetchQuery that must always fetch. */
 export const USER_WORKTREES_STALE_TIME = 30_000;
 
 /** The repo's user-facing worktrees (session worktrees filtered out by the
  *  backend). `enabled` gates the fetch to the surface asking for it — the
  *  manager, the branch switcher and its cleanup dialog, the branch pickers;
- *  the repo header reads it ungated for the worktree subtitle. */
+ *  the repo header reads it ungated for the worktree subtitle. A missing
+ *  worktree is never a row, though git may still count its branch as in use:
+ *  a surface that acts on branches runs {@link useWorktreeCleanup} beside it. */
 export function useUserWorktrees(repo: string, enabled = true) {
   return useQuery({
     ...userWorktreesOptions(repo),
@@ -51,7 +68,28 @@ export function useUserWorktrees(repo: string, enabled = true) {
   });
 }
 
-/** How many no-prune reads may run at once: a recents list paints a hint per
+/** Runs {@link cleanedUserWorktreesOptions} while a surface that acts on branches
+ *  or worktrees is open; true while that read runs. The surface's rows stay on
+ *  {@link useUserWorktrees}, which lists the same worktrees either way. */
+export function useWorktreeCleanup(repo: string, enabled = true): boolean {
+  return useQuery({
+    ...cleanedUserWorktreesOptions(repo),
+    enabled: enabled && Boolean(repo),
+    staleTime: USER_WORKTREES_STALE_TIME,
+  }).isFetching;
+}
+
+/** The cleanup right before a write that needs a branch free. Never rejects:
+ *  git's own refusal of the write still names what is in the way. */
+export async function clearMissingWorktrees(repo: string): Promise<void> {
+  try {
+    await listUserWorktrees(repo, { prune: true });
+  } catch {
+    // The write that follows answers for itself.
+  }
+}
+
+/** How many peek reads may run at once: a recents list paints a hint per
  *  remembered row and each read spawns `git worktree list`, so many such rows
  *  must not burst. */
 const PEEK_READ_CONCURRENCY = 3;
@@ -85,18 +123,17 @@ async function withPeekReadSlot<T>(
   }
 }
 
-/** The same list read WITHOUT the backend's prune-first, for surfaces that only
- *  paint (a recents row hint): rendering must never unlink an unlocked worktree
- *  on a disconnected drive. Keyed under {@link worktreeKey} so every invalidation
- *  of the pruned list reaches it too; git still flags a deleted worktree
- *  prunable, and the backend filters it out of this read as well. While a read
- *  is queued for a slot: an explicit `cancelQueries`, or an invalidate's
- *  `cancelRefetch` over a query that already has data (a data-less fetch is
- *  deduped instead), skips its spawn when the slot arrives, while its observers
- *  merely unmounting fires no abort, so that alone never skips it. A read that
- *  waited reads the signal at slot arrival, so if its observers leave while it
- *  runs, react-query reverts the fetch and discards the result. A read started
- *  at once never reads the signal, so an unmount never discards its spawn. */
+/** The same read as {@link userWorktreesOptions} behind the limiter above, for a
+ *  surface that paints many repositories at once (a recents row hint). Keyed
+ *  under {@link worktreeKey} so every invalidation of the list reaches it too.
+ *  While a read is queued for a slot: an explicit `cancelQueries`, or an
+ *  invalidate's `cancelRefetch` over a query that already has data (a data-less
+ *  fetch is deduped instead), skips its spawn when the slot arrives, while its
+ *  observers merely unmounting fires no abort, so that alone never skips it. A
+ *  read that waited reads the signal at slot arrival, so if its observers leave
+ *  while it runs, react-query reverts the fetch and discards the result. A read
+ *  started at once never reads the signal, so an unmount never discards its
+ *  spawn. */
 export function userWorktreesPeekOptions(repo: string) {
   return {
     queryKey: [...worktreeKey(repo), "no-prune"] as const,

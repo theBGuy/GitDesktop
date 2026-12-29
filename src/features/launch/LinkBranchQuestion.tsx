@@ -33,12 +33,12 @@ import { focusIsLost, isRendered } from "@/lib/focus-lost";
 import { gitFetchRemote, gitStatus } from "@/lib/git/api";
 import {
   branchesOptions,
+  cleanedUserWorktreesOptions,
   remoteBranchesOptions,
   repoKeys,
   repoStatusOptions,
   useCheckoutBranch,
   useCheckoutRemoteBranch,
-  userWorktreesOptions,
   useSwitchAutostash,
 } from "@/lib/git/queries";
 import { isLocalRepoQuery } from "@/lib/git/queries/local-query-filter";
@@ -333,7 +333,7 @@ function Asked({
           retry: false,
         }),
         queryClient.fetchQuery({
-          ...userWorktreesOptions(repoPath),
+          ...cleanedUserWorktreesOptions(repoPath),
           staleTime: 0,
           retry: false,
         }),

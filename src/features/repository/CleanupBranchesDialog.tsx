@@ -208,8 +208,9 @@ export type WorktreeCheckState = "pending" | "failed" | "checked";
  *  pending: nothing will resolve it on its own, so the list must paint with the
  *  caveat instead of waiting out the session. `userWorktreesOptions` sets
  *  `networkMode: "always"` for that local git read, and every caller spreads it
- *  (the hook, the switcher's imperative `fetchQuery`, the repo-open warm-up),
- *  which should keep that arm unreachable; this is the net for one that doesn't.
+ *  (the hook, the reopen redirect, the last-checkout record, the repo-open
+ *  warm-up), which should keep that arm unreachable; this is the net for one
+ *  that doesn't.
  *
  *  Placeholder data is a stand-in for another key's rows, never an answer about
  *  this repo, so it reads as pending. That query sets no placeholder today; this

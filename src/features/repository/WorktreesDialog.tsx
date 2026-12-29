@@ -59,6 +59,7 @@ import {
   useRepoStatus,
   useUnlockUserWorktree,
   useUserWorktrees,
+  useWorktreeCleanup,
 } from "@/lib/git/queries";
 import { isSessionBranchName } from "@/lib/git/ref-name";
 import type { UserWorktree } from "@/lib/git/worktree";
@@ -148,6 +149,7 @@ function WorktreeList({
   onClose: () => void;
 }) {
   const worktrees = useUserWorktrees(repoPath, open);
+  useWorktreeCleanup(repoPath, open);
   const openWorktree = useOpenWorktree();
   const unlock = useUnlockUserWorktree(repoPath);
   const repair = useRepairWorktrees(repoPath);
@@ -846,6 +848,8 @@ function CreateWorktree({
   onCreated: () => void;
 }) {
   const worktrees = useUserWorktrees(repoPath);
+  // git refuses to add a worktree on a branch a missing one still holds.
+  useWorktreeCleanup(repoPath);
   const branchesQuery = useBranches(repoPath);
   const status = useRepoStatus(repoPath);
   const add = useAddUserWorktree(repoPath);

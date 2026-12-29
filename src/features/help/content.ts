@@ -1866,7 +1866,10 @@ sits in the collapsed "Archived" section, and filter text can hide the rest.
 - **Rename** a worktree to move its folder to a new name in place; its branch is unchanged.
 - **Lock** a worktree (with an optional reason) so it won't be pruned, renamed, or
   removed: renaming needs an unlock first, and deleting asks for a forced confirmation.
-  Useful for one on a removable or network drive; **Unlock** to undo.
+  Useful for one on a removable or network drive; **Unlock** to undo. While that drive
+  is away, opening the repository keeps an unlocked worktree too, but opening the branch
+  menu or **Worktrees…**, or an action that needs a branch free, makes GitDesktop forget
+  it for good.
 - **Delete** a worktree to remove its folder; its branch is kept. The dialog offers to
   **archive that branch after the worktree is removed**, so a branch you're finished with
   drops into the "Archived" section on its own (offered whenever the worktree is on a

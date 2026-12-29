@@ -42,16 +42,18 @@ export interface UserWorktree {
 }
 
 /** Lists the repo's *user* worktrees for the worktree manager — every checkout
- *  except the agent-session ones, which are app-internal and protected. The
- *  backend prunes stale entries first; `prune: false` skips that for a passive
- *  read. Only that case sends the key: every other call sends `{ repoPath }`. */
+ *  except the agent-session ones, which are app-internal and protected.
+ *  `prune: true` first removes the records of worktrees whose folder is missing,
+ *  one on an unplugged drive included, so only a surface or a press that acts on
+ *  branches or worktrees passes it. Required, so a passive read can't prune by
+ *  omission. Only `false` is sent: the backend prunes without the key. */
 export const listUserWorktrees = (
   repoPath: string,
-  opts?: { prune?: boolean },
+  { prune }: { prune: boolean },
 ) =>
   invoke<UserWorktree[]>(
     "git_worktree_list_user",
-    opts?.prune === false ? { repoPath, prune: false } : { repoPath },
+    prune ? { repoPath } : { repoPath, prune: false },
   );
 
 /** Creates a user worktree at `path`. `newBranch` branches a fresh `branch` off

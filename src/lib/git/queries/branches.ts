@@ -35,6 +35,7 @@ import {
 export type { RemoteRenameVars };
 
 import { repoStatusOptions } from "./status";
+import { clearMissingWorktrees } from "./worktrees";
 
 /** Shared by the hook and the shell warm-up, so the branch menu's local list is
  *  cached before the menu first opens. */
@@ -606,8 +607,10 @@ export function useUpdateBranchFrom(repo: string) {
   const queryClient = useQueryClient();
   return useRepoMutation(
     repo,
-    (args: { branch: string; base: string }) =>
-      api.gitUpdateBranchFrom(repo, args.branch, args.base),
+    async (args: { branch: string; base: string }) => {
+      await clearMissingWorktrees(repo);
+      return api.gitUpdateBranchFrom(repo, args.branch, args.base);
+    },
     {
       // Local branch write — never park it offline.
       networkMode: "always",

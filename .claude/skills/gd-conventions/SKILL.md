@@ -2284,6 +2284,13 @@ one grep away on the named symbol. Grows via Conventions-sync.
 - **Invalidation keys** — cache invalidation goes through the shared key
   builders in `src/lib/git/queries/`; a hand-built key or raw-path key
   silently fails to co-invalidate siblings.
+- **Missing worktrees** — git counts the branch of a worktree whose folder is
+  missing as in use, until its record is pruned. A passive list read never
+  prunes, since that forgets a worktree on an unplugged drive for good;
+  `listUserWorktrees` makes every caller choose (`prune`). A surface that acts
+  on branches or worktrees runs `useWorktreeCleanup` beside `useUserWorktrees`,
+  and a mutation that needs another branch free awaits
+  `clearMissingWorktrees(repo)` ahead of its own checks.
 - **View-diff whitespace mode** — a view-diff fetch (working tree, commit,
   compare, stash, session) reads `useHideWhitespace()`, keys on it last, and
   fetches through `readViewDiff` (`src/lib/git/whitespace-diff.ts`), which
@@ -3718,7 +3725,9 @@ one grep away on the named symbol. Grows via Conventions-sync.
   temporary worktree goes through `git::worktree::force_remove_worktree`, and
   every prune through `prune_worktrees` beside it, which takes no lock itself
   (`prune_worktrees_locked` does) and first deletes, for good, the links in the
-  entries that git is about to prune. While a junction out of a submodule's
+  entries that git is about to prune. The teardown of the app's own merge and
+  review checkouts clears its record with `clear_own_records`, never a prune.
+  While a junction out of a submodule's
   folder is in place, at the folder or anywhere in it, Remove runs no git call
   that absorbs (`absorbgitdirs`, `deinit`, `git rm` without `--cached`, a dry
   run too): git would follow it and move a repository of the user's. Such a

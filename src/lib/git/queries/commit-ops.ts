@@ -4,6 +4,7 @@ import * as api from "../api";
 import type { CommitDate, RewriteStep } from "../types";
 import { repoKeys } from "./core";
 import { useMutationCacheSnapshot, useRepoMutation } from "./internal";
+import { clearMissingWorktrees } from "./worktrees";
 
 /** Moves the CURRENT branch to `hash` and keeps the working tree (mixed). The
  *  backend refuses unless HEAD is still `expectedHead` on `expectedBranch`, the
@@ -153,13 +154,19 @@ export function useCommitParents(repo: string, hash: string | null) {
 export function useCherryPickOnto(repo: string) {
   return useRepoMutation(
     repo,
-    (args: { hashes: string[]; targetBranch: string; mainline?: number }) =>
-      api.gitCherryPickOnto(
+    async (args: {
+      hashes: string[];
+      targetBranch: string;
+      mainline?: number;
+    }) => {
+      await clearMissingWorktrees(repo);
+      return api.gitCherryPickOnto(
         repo,
         args.hashes,
         args.targetBranch,
         args.mainline,
-      ),
+      );
+    },
     {
       identity: ["cherry-pick-onto", repo],
       // Local history write — never park it offline.

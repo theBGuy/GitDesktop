@@ -44,9 +44,11 @@ import {
   gitStashCount,
   gitStatus,
   readRepoBranchRules,
+  validateRepo,
 } from "@/lib/git/api";
 import type { Branch, BranchHead, KeepLocalHookStatus } from "@/lib/git/types";
 import { listUserWorktrees } from "@/lib/git/worktree";
+import { dispatchAction } from "@/lib/hotkeys/hotkeys";
 import { loadSettings } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useUiStore } from "@/lib/stores/ui";
@@ -70,6 +72,8 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   forgeStatus: vi.fn(),
   getSecret: vi.fn(),
   gitKeepLocalHookStatus: vi.fn(),
+  // Clean up branches' content check, which these cases never need answered.
+  gitContentCheckBase: vi.fn(() => new Promise(() => undefined)),
   // The delete, and the reads and writes a Restore makes.
   gitCheckoutBranch: vi.fn(),
   gitDeleteBranch: vi.fn(),
@@ -78,7 +82,18 @@ vi.mock("@/lib/git/api", async (importOriginal) => ({
   gitFindCommitsByPrefix: vi.fn(),
   gitSetBranchKeepLocal: vi.fn(),
   gitCreateBranch: vi.fn(),
+  // A pick of a branch another folder holds opens that folder.
+  validateRepo: vi.fn(),
 }));
+vi.mock(
+  "@/features/repository/repo-shell-prefetch",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/features/repository/repo-shell-prefetch")
+    >()),
+    warmRepoShell: vi.fn(async () => undefined),
+  }),
+);
 vi.mock("@/lib/git/worktree", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
   listUserWorktrees: vi.fn(),
@@ -337,6 +352,144 @@ const recorded = () =>
     string,
     DeletedBranchEntry[],
   ];
+
+describe("the branch menu's cleanup of missing worktrees", () => {
+  type Rows = Awaited<ReturnType<typeof listUserWorktrees>>;
+  // `gone` is held by a worktree whose folder is away: a branch, never a row.
+  const ROWS: Rows = [
+    {
+      path: REPO,
+      branch: "main",
+      head: TIP,
+      isMain: true,
+      isDetached: false,
+      isLocked: false,
+      lockReason: "",
+      lastActivityMs: null,
+    },
+  ];
+  /** The reads that clean up first, and those that only look. */
+  const cleaning = () =>
+    vi.mocked(listUserWorktrees).mock.calls.filter(([, o]) => o.prune);
+  const looking = () =>
+    vi.mocked(listUserWorktrees).mock.calls.filter(([, o]) => !o.prune);
+  const tick = () => act(() => new Promise<void>((r) => setTimeout(r, 30)));
+
+  beforeEach(() => {
+    reads.branches = [
+      trackedRow("main", { isCurrent: true }),
+      branchRow({ name: "gone" }),
+    ];
+    vi.mocked(listUserWorktrees).mockResolvedValue(ROWS);
+  });
+
+  async function openMenu(user: User) {
+    await user.click(await screen.findByRole("button", { name: /^main/ }));
+    await screen.findByPlaceholderText("Filter branches");
+  }
+
+  it("runs once as the menu opens, and not on a reopen within 30 s", async () => {
+    const { user } = renderSwitcher();
+    await tick();
+    expect(listUserWorktrees).not.toHaveBeenCalled();
+    await openMenu(user);
+    await waitFor(() => expect(cleaning()).toEqual([[REPO, { prune: true }]]));
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByPlaceholderText("Filter branches")).toBeNull(),
+    );
+    await openMenu(user);
+    await tick();
+    expect(cleaning()).toHaveLength(1);
+  });
+
+  it("runs once as Clean up branches opens", async () => {
+    renderSwitcher();
+    await tick();
+    act(() => {
+      dispatchAction("cleanup-branches");
+    });
+    await screen.findByRole("dialog");
+    await waitFor(() => expect(cleaning()).toEqual([[REPO, { prune: true }]]));
+  });
+
+  type Settle = (held: ReturnType<typeof deferred<Rows>>) => void;
+  it.each<[string, Settle, boolean]>([
+    ["lands", (held) => held.resolve(ROWS), false],
+    ["fails", (held) => held.reject(new Error("prune failed")), false],
+    ["lands beside a failed list", (held) => held.resolve(ROWS), true],
+  ])(
+    "a branch picked while it runs is checked out once it %s",
+    async (_name, settle, rowsFail) => {
+      const held = deferred<Rows>();
+      vi.mocked(listUserWorktrees).mockImplementation(async (_repo, opts) => {
+        if (opts.prune) return held.promise;
+        if (rowsFail) throw new Error("list failed");
+        return ROWS;
+      });
+      const { user } = renderSwitcher();
+      await openMenu(user);
+      await waitFor(() => expect(looking()).toHaveLength(1));
+      await tick();
+      await user.click(await rowButton("gone"));
+      await tick();
+      expect(gitCheckoutBranch).not.toHaveBeenCalled();
+      await act(async () => settle(held));
+      await waitFor(() =>
+        expect(gitCheckoutBranch).toHaveBeenCalledWith(REPO, "gone"),
+      );
+      await tick();
+      expect(gitCheckoutBranch).toHaveBeenCalledTimes(1);
+      // The click joined the menu's own read.
+      expect(cleaning()).toHaveLength(1);
+    },
+  );
+
+  it("a branch picked while it runs opens the folder its answer names", async () => {
+    const holder = { root: "C:/repos/keep-gone", name: "keep-gone" };
+    const { openRepo } = useUiStore.getState();
+    onTestFinished(() => useUiStore.setState({ openRepo }));
+    const opened = vi.fn();
+    useUiStore.setState({ openRepo: opened });
+    vi.mocked(validateRepo).mockResolvedValue(holder);
+    const held = deferred<Rows>();
+    vi.mocked(listUserWorktrees).mockImplementation(async (_repo, opts) =>
+      opts.prune ? held.promise : ROWS,
+    );
+    const { user } = renderSwitcher();
+    await openMenu(user);
+    await waitFor(() => expect(looking()).toHaveLength(1));
+    await tick();
+    await user.click(await rowButton("gone"));
+    await tick();
+    expect(opened).not.toHaveBeenCalled();
+    await act(async () =>
+      held.resolve([
+        ...ROWS,
+        { ...ROWS[0], path: holder.root, branch: "gone", isMain: false },
+      ]),
+    );
+    await waitFor(() => expect(opened).toHaveBeenCalledTimes(1));
+    expect(opened.mock.calls[0][0]).toBe(holder);
+    expect(vi.mocked(validateRepo).mock.calls).toEqual([[holder.root]]);
+    await tick();
+    expect(gitCheckoutBranch).not.toHaveBeenCalled();
+  });
+
+  it.each(["open-main-workspace", "promote-worktree-to-main"] as const)(
+    "%s only looks",
+    async (action) => {
+      renderSwitcher();
+      await tick();
+      act(() => {
+        dispatchAction(action);
+      });
+      await waitFor(() => expect(info).toHaveBeenCalled());
+      expect(looking()).toEqual([[REPO, { prune: false }]]);
+      expect(listUserWorktrees).toHaveBeenCalledTimes(1);
+    },
+  );
+});
 
 describe("deleting a branch from the branch menu", () => {
   it("pins the delete to the tip its confirm read, records the tip and offers Restore for 15 s", async () => {

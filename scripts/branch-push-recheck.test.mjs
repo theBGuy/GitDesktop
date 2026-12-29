@@ -115,7 +115,7 @@ const PINS = [
       "if (refuseWhileRowPushes(deleteTarget)) return;",
       "try {",
       "promotionBlocksCheckout(repoPath)",
-      "await listUserWorktrees(repoPath)",
+      "await listUserWorktrees(repoPath, { prune: true })",
       '"before the delete started"',
       "if (refuseWhileRowPushes(deleteTarget)) return;",
       "promotionBlocksCheckout(repoPath)",

@@ -99,6 +99,7 @@ import {
   branchPushLabel,
   branchRewriteStatusOptions,
   carriesAllLocalCommits,
+  cleanedUserWorktreesOptions,
   forgeFeatureReady,
   headerDetectionFor,
   type ListedBranchTips,
@@ -139,7 +140,6 @@ import {
   useRemoteBranches,
   useRemotes,
   useRepoStatus,
-  userWorktreesOptions,
   useSetBranchArchived,
   useSetBranchKeepLocal,
   useStashAll,
@@ -150,6 +150,7 @@ import {
   useUpdateBranchFrom,
   useUserWorktrees,
   useWebRemotes,
+  useWorktreeCleanup,
 } from "@/lib/git/queries";
 import { isSessionBranchName } from "@/lib/git/ref-name";
 import type {
@@ -1260,6 +1261,9 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   // dialog is open: that dialog's archive and delete exclusions read this map,
   // and the cleanup hotkey closes the menu on its way to it.
   const userWorktrees = useUserWorktrees(repoPath, open || cleanupOpen);
+  // Both surfaces act on branches, and git counts a missing worktree's branch
+  // as in use until its record is cleaned up.
+  const cleaningWorktrees = useWorktreeCleanup(repoPath, open || cleanupOpen);
   const activeNorm = normPath(repoPath);
   const worktreeByBranch = useMemo(() => {
     const map = new Map<string, string>();
@@ -1783,18 +1787,19 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
     // react-query serves the previous data through a refetch and every worktree
     // mutation invalidates this key. (The header's always-on observer keeps the
     // key warm under the hook's 30s staleTime, so a miss inside that window is
-    // trusted; git's own checkout refusal backstops it.) Routed through
-    // `fetchQuery` on that same key so a click during the refetch JOINS it
-    // instead of racing it with a second `git worktree list`. A failed lookup
-    // falls through to the ordinary checkout, where git refuses with its own
-    // message. Local rows only: a remote-only row's name has no local branch
-    // by construction, so no worktree can hold it and the lookup would only
-    // add a subprocess.
+    // trusted; git's own checkout refusal backstops it.) The menu's cleanup in
+    // flight waits too, since git refuses a missing worktree's branch until it
+    // is done. Routed through `fetchQuery` on the cleanup's key so a click
+    // during it JOINS it instead of racing it. A failed lookup falls through to
+    // the ordinary checkout, where git refuses with its own message. Local rows
+    // only: a remote-only row's name has no local branch by construction, so no
+    // worktree can hold it and the lookup would only add a subprocess.
     if (
       remote === null &&
       !wtPath &&
-      !userWorktrees.isError &&
-      (userWorktrees.data === undefined || userWorktrees.isFetching)
+      (cleaningWorktrees ||
+        (!userWorktrees.isError &&
+          (userWorktrees.data === undefined || userWorktrees.isFetching)))
     ) {
       // A watermark, not a claim: the lookup usually ends in a plain checkout,
       // and a claim here would retire a pending repo open on every cold click.
@@ -1807,7 +1812,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
         // client's one retry plus backoff when this call STARTS the fetch; a
         // call that joins one already in flight inherits that fetch's options.
         const wts = await queryClient.fetchQuery({
-          ...userWorktreesOptions(repoPath),
+          ...cleanedUserWorktreesOptions(repoPath),
           retry: false,
         });
         resolvedHere = wts.find(
@@ -2077,7 +2082,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
           // (the header keeps one now) can be stale for a guard this destructive.
           let occupied: Set<string>;
           try {
-            const wts = await listUserWorktrees(repoPath);
+            const wts = await listUserWorktrees(repoPath, { prune: true });
             occupied = new Set(
               wts
                 .filter(
@@ -4093,17 +4098,18 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   useHotkeyAction("operation-history", () => setOpHistoryOpen(true));
   useHotkeyAction("discard-all", () => setDiscardAllIn(repoPath), hasChanges);
   // Cross-worktree navigation (palette-only). They can fire while the popover is
-  // closed, so they fetch the worktree list fresh rather than read the open-gated
-  // `userWorktrees` cache, then re-check the live repo before acting: after a
-  // repo switch the answer would navigate to (or offer to promote) a worktree of
-  // the repo the user just left. `useOpenWorktree`'s own guard can't see this
-  // window — it captures the live repo when CALLED, already after this await.
+  // closed, so they fetch the worktree list fresh (without the cleanup, since
+  // they only look) rather than read the open-gated `userWorktrees` cache, then
+  // re-check the live repo before acting: after a repo switch the answer would
+  // navigate to (or offer to promote) a worktree of the repo the user just left.
+  // `useOpenWorktree`'s own guard can't see this window — it captures the live
+  // repo when CALLED, already after this await.
   useHotkeyAction("open-main-workspace", async () => {
     setOpen(false);
     // A watermark, not a claim: the lookup may end without an open.
     const noNewerOpen = repoOpenWatermark();
     try {
-      const wts = await listUserWorktrees(repoPath);
+      const wts = await listUserWorktrees(repoPath, { prune: false });
       if (useUiStore.getState().repoPath !== repoPath) return;
       if (!noNewerOpen()) return;
       const main = wts.find((w) => w.isMain);
@@ -4123,7 +4129,7 @@ export function BranchSwitcher({ repoPath }: { repoPath: string }) {
   useHotkeyAction("promote-worktree-to-main", async () => {
     setOpen(false);
     try {
-      const wts = await listUserWorktrees(repoPath);
+      const wts = await listUserWorktrees(repoPath, { prune: false });
       if (useUiStore.getState().repoPath !== repoPath) return;
       const here = wts.find((w) => normPath(w.path) === normPath(repoPath));
       const notLinked =

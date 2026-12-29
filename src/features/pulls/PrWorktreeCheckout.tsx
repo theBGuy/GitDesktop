@@ -62,6 +62,7 @@ import {
   resolveCheckoutRoute,
   useCheckoutPrWorktree,
   useUserWorktrees,
+  useWorktreeCleanup,
 } from "@/lib/git/queries";
 import type { ForgeProvider, RemoteLens } from "@/lib/git/types";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
@@ -363,6 +364,8 @@ export function PrWorktreeCheckout({
 
   // `data` only: a pending or failed read shows the create form, never a claim.
   const rowsRead = useUserWorktrees(repoPath, menuOpen || popoverOpen);
+  // The checkout needs the PR's branch free of a worktree whose folder is gone.
+  useWorktreeCleanup(repoPath, menuOpen || popoverOpen);
   const rows = rowsRead.data;
   // Null until the rows name the main checkout: a default guessed before then
   // could nest the new worktree inside a linked one.
@@ -636,7 +639,7 @@ export function PrWorktreeCheckout({
    *  have read the heads before local work moved them. */
   async function readRows(p: Pin): Promise<UserWorktree[] | undefined> {
     try {
-      return await listUserWorktrees(p.repoPath);
+      return await listUserWorktrees(p.repoPath, { prune: true });
     } catch {
       return undefined;
     }

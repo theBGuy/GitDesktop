@@ -1077,6 +1077,23 @@ describe("Switch", () => {
     expect(said(error)).toEqual([]);
   });
 
+  it("clears missing worktrees at the press, ahead of the checkout", async () => {
+    await asked();
+    const cleaning = () =>
+      ran("git_worktree_list_user").filter(([, args]) => !("prune" in args));
+    expect(cleaning()).toEqual([]);
+    const land = hold("git_worktree_list_user");
+    await press("Switch");
+    expect(cleaning()).toEqual([
+      ["git_worktree_list_user", { repoPath: WIDGETS }],
+    ]);
+    expect(ran("git_checkout_branch")).toEqual([]);
+    await land();
+    await isOver();
+    expect(cleaning()).toHaveLength(1);
+    expect(ran("git_checkout_branch")).toHaveLength(1);
+  });
+
   it("is held while a commit is being amended", async () => {
     await asked();
     act(() => useUiStore.setState({ amendingHash: OID }));

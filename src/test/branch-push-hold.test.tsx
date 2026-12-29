@@ -31,6 +31,11 @@ import { repoIdentityQueryOptions } from "@/lib/git/repo-identity-query";
 import { useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
+// The cleanup of missing worktrees ahead of a write that needs a branch free.
+vi.mock("@/lib/git/worktree", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/git/worktree")>()),
+  listUserWorktrees: vi.fn(async () => []),
+}));
 vi.mock("@/lib/git/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/git/api")>()),
   gitPush: vi.fn(() => new Promise(() => undefined)),

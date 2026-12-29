@@ -335,6 +335,13 @@ const SEQUENTIAL_COMPOUND = [
     reason:
       "the fetch feeds the merge sequentially (merge needs the fetched upstream ref); the default online mode parks the whole operation offline, which is right — neither arm should run without a connection",
   },
+  {
+    file: "src/lib/git/queries/pr-actions.ts",
+    hook: "useCheckoutPr",
+    callees: ["clearMissingWorktrees", "api.nativePrCheckout"],
+    reason:
+      "the cleanup only readies the checkout that follows (git refuses a branch a missing worktree still holds); the default online mode parks both offline, which is right, since the checkout fetches the pull request",
+  },
 ];
 
 /** One row per file; pending wave triage rows are pruned at integration, and any

@@ -8,6 +8,7 @@ import {
   composePickedPath,
   isAbsolutePath,
 } from "@/features/repository/worktree-paths";
+import { cleanedUserWorktreesOptions } from "@/lib/git/queries";
 import { listUserWorktrees, type UserWorktree } from "@/lib/git/worktree";
 import {
   deriveDefaultWorktreePath,
@@ -90,6 +91,47 @@ function shownText(el: Element | null): string {
   for (const sr of copy.querySelectorAll(".sr-only")) sr.remove();
   return copy.textContent ?? "";
 }
+
+describe("the cleanup of missing worktrees", () => {
+  const cleaning = () =>
+    vi.mocked(listUserWorktrees).mock.calls.filter(([, o]) => o.prune);
+  const CLEANS = [REPO, { prune: true }];
+
+  it("runs as the manager opens, and as its form opens over an older one", async () => {
+    vi.mocked(listUserWorktrees).mockClear();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const dialog = (open: boolean) => (
+      <QueryClientProvider client={client}>
+        <WorktreesDialog
+          repoPath={REPO}
+          open={open}
+          onOpenChange={() => undefined}
+        />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(dialog(false));
+    expect(listUserWorktrees).not.toHaveBeenCalled();
+    rerender(dialog(true));
+    const add = await screen.findByRole("button", { name: "Add worktree" });
+    await waitFor(() => expect(cleaning()).toEqual([CLEANS]));
+    const { queryKey } = cleanedUserWorktreesOptions(REPO);
+    await waitFor(() => expect(client.getQueryData(queryKey)).toEqual([MAIN]));
+    client.setQueryData(queryKey, [MAIN], { updatedAt: Date.now() - 31_000 });
+    fireEvent.click(add);
+    await screen.findByLabelText("Branch name");
+    await waitFor(() => expect(cleaning()).toEqual([CLEANS, CLEANS]));
+  });
+
+  it("doesn't run again for a form opened right after", async () => {
+    vi.mocked(listUserWorktrees).mockClear();
+    await openCreate();
+    await waitFor(() => expect(cleaning()).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(cleaning()).toHaveLength(1);
+  });
+});
 
 describe("WorktreesDialog folder Browse", () => {
   it("derives the in-repo path exactly as the shared helper does", async () => {

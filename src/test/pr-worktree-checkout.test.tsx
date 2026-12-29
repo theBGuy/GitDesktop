@@ -284,6 +284,25 @@ beforeEach(() => {
 
 afterAll(() => expect(unmockedCommands).toEqual([]));
 
+describe("the cleanup of missing worktrees", () => {
+  const cleaning = () =>
+    vi.mocked(listUserWorktrees).mock.calls.filter(([, o]) => o.prune);
+
+  it("runs once as the menu opens, and the popover after it reuses it", async () => {
+    vi.mocked(listUserWorktrees).mockClear();
+    const { user } = setup();
+    await act(async () => undefined);
+    expect(listUserWorktrees).not.toHaveBeenCalled();
+    await user.click(caret());
+    await screen.findByRole("menuitem", { name: /Check out in a worktree/ });
+    await waitFor(() => expect(cleaning()).toEqual([[REPO, { prune: true }]]));
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await openFromMenu(user);
+    expect(cleaning()).toHaveLength(1);
+  });
+});
+
 describe("PR split checkout", () => {
   it("renders both halves, and the plain half checks out once", async () => {
     const { user } = setup();
@@ -846,15 +865,17 @@ describe("PR split checkout edges", () => {
     await user.click(update);
     await waitFor(() => expect(waiting.length).toBeGreaterThan(0));
     // The harness's plain half carries no hold of its own, so only the
-    // worktree run's fire-time read of the shared checkout kind can see it.
+    // worktree run's fire-time read of the shared checkout kind can see it. It
+    // runs from the press on: its own cleanup read is the second one waiting.
     fireEvent.click(
       screen.getByRole("button", { name: "Checkout", hidden: true }),
     );
-    await waitFor(() => expect(nativePrCheckout).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(waiting).toHaveLength(2));
     await act(async () => {
       for (const answer of waiting) answer(rows);
     });
     await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(nativePrCheckout).toHaveBeenCalledTimes(1);
     expect(ghPrCheckoutWorktree).not.toHaveBeenCalled();
     await act(async () => finishPlain?.());
   });

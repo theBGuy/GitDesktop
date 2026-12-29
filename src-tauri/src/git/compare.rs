@@ -1703,7 +1703,9 @@ async fn reuse_persistent_review_worktree(repo_path: &str, path_str: &str, sha: 
 
 /// Tears down an unusable persistent review worktree so a fresh `worktree add` can
 /// take its path. The unguarded delete is last and narrow — only a path that still
-/// exists AND is exactly this repo's persistent review dir.
+/// exists AND is exactly this repo's persistent review dir. Of the records git keeps, only
+/// this path's is cleared: a review an automation starts must not forget a user's worktree
+/// whose folder is missing.
 async fn demolish_persistent_review_worktree(repo_path: &str, path: &std::path::Path) {
     let path_str = path.to_string_lossy().into_owned();
     let _ = crate::git::worktree::force_remove_worktree(repo_path, &path_str).await;
@@ -1711,15 +1713,15 @@ async fn demolish_persistent_review_worktree(repo_path: &str, path: &std::path::
         // Blocking I/O over a whole checkout, kept off the async workers.
         let _ = tokio::fs::remove_dir_all(path).await;
     }
-    // Last: git keeps the registration of a worktree that is still there.
-    let _ = crate::git::worktree::prune_worktrees(repo_path).await;
+    // Last: only a record whose folder is gone goes. The caller holds the domain.
+    let _ = crate::git::worktree::clear_own_records(repo_path, &[&path_str]).await;
 }
 
 /// Brings this repo's persistent review worktree to `sha`, rebuilding it when it is
 /// missing or unusable. `false` ⇒ the caller falls back to an ephemeral mint.
 ///
-/// Only the rebuild takes the worktree-admin domain — `worktree add`/`remove`/`prune`
-/// write the shared registry a branch update also writes. The re-point above stays
+/// Only the rebuild takes the worktree-admin domain — `worktree add`/`remove` write the
+/// shared registry a branch update also writes. The re-point above stays
 /// outside it: `checkout` in our own detached checkout is working-tree work on a tree
 /// nothing else owns. A busy domain answers `false` rather than queueing, so a review
 /// never waits behind a multi-minute removal.
@@ -1945,7 +1947,8 @@ fn is_review_worktree_temp_path(path: &std::path::Path) -> bool {
 /// Releases the review workspace `git_review_worktree` handed out. The persistent
 /// per-repo worktree is only unclaimed — its checkout and registration stay in place
 /// for the next review to re-point — while an ephemeral mint is removed and its
-/// administrative entry pruned. Best-effort and idempotent; any other path is refused.
+/// administrative entry cleared, nobody else's. Best-effort and idempotent; any other path
+/// is refused.
 #[tauri::command]
 pub async fn git_remove_worktree(
     state: State<'_, AppState>,
@@ -2003,8 +2006,8 @@ async fn git_remove_worktree_core(
         }
         tokio::time::sleep(std::time::Duration::from_millis(75)).await;
     }
-    // Last: git keeps the registration of a worktree that is still there.
-    let _ = crate::git::worktree::prune_worktrees(&repo_path).await;
+    // Last: only a record whose folder is gone goes. The domain is held above, or given up on.
+    let _ = crate::git::worktree::clear_own_records(&repo_path, &[&worktree_path]).await;
     drop(admin);
     Ok(())
 }
@@ -2103,9 +2106,9 @@ fn review_sweep_deleting(dir: &std::path::Path) {
 /// `.git` at all) answers neither probe. A live workspace answers from index/HEAD
 /// first, and a mid-review checkout is spared by its claim regardless.
 ///
-/// No git runs here: the source repo's stale registration is cleaned by its own
-/// `prune_worktrees_if_free`, the same division every other app-data checkout uses.
-/// Returns how many were reclaimed.
+/// No git runs here: the source repo's stale registration goes with the next review's rebuild
+/// ([`demolish_persistent_review_worktree`]) or the next `prune_worktrees_if_free`, whichever
+/// comes first. Returns how many were reclaimed.
 fn sweep_stale_persistent_reviews_in(
     worktrees_root: &std::path::Path,
     now_ms: i64,
@@ -4749,6 +4752,93 @@ mod tests {
         assert!(!super::is_review_worktree_temp_path(
             &temp.join("sub").join("gd-review-abc123-42")
         ));
+    }
+
+    /// Reviews clear their own checkouts' records alone, so an automation's review doesn't
+    /// forget a user's worktree on a drive that is away.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn reviews_keep_the_record_of_a_users_missing_worktree() {
+        let (base, repo, sha1, sha2) = seed_review_repo("review-user-away").await;
+        let root = base.path().join("worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let _serialized = test_root_lock();
+        let _override = TestRootOverride::set(&root);
+        let state = AppState::default();
+        let (user, away) = (base.path().join("users"), base.path().join("away"));
+        let user_s = user.to_string_lossy().into_owned();
+        run(&repo, &["worktree", "add", "--detach", &user_s, &sha1]).await;
+        // Resolved while it is there, as git lists it.
+        let user_key = crate::git::worktree::canonical_wt_path(&user_s);
+        std::fs::rename(&user, &away).unwrap();
+        let assert_kept = |case: &'static str| {
+            let (repo, user, away) = (&repo, &user, &away);
+            let (user_s, user_key) = (&user_s, &user_key);
+            async move {
+                assert!(
+                    is_registered_worktree(repo, user_key).await,
+                    "{case}: the user's record is kept"
+                );
+                std::fs::rename(away, user).unwrap();
+                run(user_s, &["status"]).await;
+                std::fs::rename(user, away).unwrap();
+            }
+        };
+        let review = |sha: &String| git_review_worktree_core(&state, repo.clone(), sha.clone());
+        let release = |path: &String| git_remove_worktree_core(&state, repo.clone(), path.clone());
+
+        let first = review(&sha1).await.unwrap().expect("a review worktree");
+        assert_eq!(
+            std::path::Path::new(&first),
+            root.join(PERSISTENT_REVIEW_DIR)
+        );
+        assert_kept("the first review").await;
+        release(&first).await.unwrap();
+
+        std::fs::remove_file(std::path::Path::new(&first).join(".git")).unwrap();
+        let rebuilt = review(&sha1).await.unwrap().expect("a review worktree");
+        assert_eq!(rebuilt, first, "rebuilt in place");
+        assert!(is_registered_worktree(&repo, &first).await);
+        assert_kept("a rebuild over an unusable one").await;
+        release(&first).await.unwrap();
+
+        let later = now_epoch_ms() + 2 * PERSISTENT_REVIEW_MAX_IDLE_MS;
+        // A git that another test is just starting can hold a copy of the claim for a moment.
+        let mut swept = 0;
+        for _ in 0..500 {
+            swept = sweep_stale_persistent_reviews_in(base.path(), later).unwrap();
+            if swept > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(swept, 1);
+        assert!(!std::path::Path::new(&first).exists());
+        let rebuilt = review(&sha1).await.unwrap().expect("a review worktree");
+        assert_eq!(rebuilt, first, "rebuilt over the stale record");
+        assert!(is_registered_worktree(&repo, &first).await);
+        assert_kept("a rebuild after the startup sweep").await;
+
+        // Git refuses to remove one that lost its `.git`, so there the release does it alone.
+        for (is_half, case) in [
+            (false, "the release of a temp mint"),
+            (true, "the release of a temp mint without its .git"),
+        ] {
+            let mint = review(&sha2).await.unwrap().expect("a temp mint");
+            assert!(is_review_worktree_temp_path(std::path::Path::new(&mint)));
+            let name = mint.replace('\\', "/");
+            let name = name.rsplit('/').next().unwrap();
+            if is_half {
+                std::fs::remove_file(std::path::Path::new(&mint).join(".git")).unwrap();
+            }
+            let listing = || run(&repo, &crate::git::worktree::TEST_PLAIN_LISTING_ARGV);
+            assert!(listing().await.contains(name), "{case}: the premise");
+            release(&mint).await.unwrap();
+            assert!(!std::path::Path::new(&mint).exists(), "{case}: left");
+            assert!(!listing().await.contains(name), "{case}: its record");
+            assert_kept(case).await;
+        }
+        release(&first).await.unwrap();
     }
 
     /// Past its release arms the command force-removes only its own temp mint shape: a
