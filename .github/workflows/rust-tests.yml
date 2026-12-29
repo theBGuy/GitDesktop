@@ -162,11 +162,10 @@ jobs:
       # the others; that cross-platform coverage is the whole point.
       fail-fast: false
       # `shards` is the system's total, on each of its shard rows: a total
-      # above the rows present would drop tests without a red. The unsharded
-      # Linux rows run plain `cargo test`, the only run of the doctests.
-      # One macOS shard runs on Intel, which the release ships too: that runner
-      # has 14 GB of memory and the Apple silicon one 7, while compiling the
-      # library's tests takes 12.5 (measured on Linux with 3 cores).
+      # above the rows present would drop tests without a red. Two images for
+      # one system's shards could too, since nextest deals each shard out of
+      # its own build's list of tests. The unsharded Linux rows run plain
+      # `cargo test`, the only run of the doctests.
       # `cache` marks the one row per platform that saves its build cache.
       matrix:
         include:
@@ -191,10 +190,9 @@ jobs:
             shard: 1
             shards: 2
             cache: true
-          - platform: macos-15-intel
+          - platform: macos-26
             shard: 2
             shards: 2
-            cache: true
           - platform: ubuntu-24.04
             unsharded: true
             clippy: true

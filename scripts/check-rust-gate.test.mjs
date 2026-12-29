@@ -1781,12 +1781,11 @@ test("runCli records no identity without RUNNER_TEMP or a writable evidence dir"
 });
 
 // --- P-pins: the workflow's fail-open wiring, its rustfmt step (P11) and its
-// matrix rows (P12, and P13, which also reads the crate's sources). They check
-// this repository's own workflows and apt script as written (block-mapping
-// steps, plain or simply quoted scalars, one `set` command per
-// `;`/`&&`/`||`/`|` segment) as drift pins, not a YAML or shell parser: a
-// missing or duplicated job, step id or key, or a shape outside that subset,
-// fails loudly, and the remedy is the house spelling.
+// matrix rows (P12). They check this repository's own workflows and apt script
+// as written (block-mapping steps, plain or simply quoted scalars, one `set`
+// command per `;`/`&&`/`||`/`|` segment) as drift pins, not a YAML or shell
+// parser: a missing or duplicated job, step id or key, or a shape outside that
+// subset, fails loudly, and the remedy is the house spelling.
 
 const readRepoText = (path) =>
   readFileSync(
@@ -2287,6 +2286,7 @@ function swapRe(text, pattern, to) {
   return text.replace(pattern, () => to);
 }
 const SETUP_NODE_USES = /uses: actions\/setup-node@\S*/;
+const RUST_CACHE_USES = /uses: Swatinem\/rust-cache@\S*/;
 /** `text` with `edit` applied to job `name`'s block alone. */
 function inJob(text, name, edit) {
   const start = text.indexOf(`\n  ${name}:\n`);
@@ -3221,7 +3221,7 @@ const MATRIX_ROWS = [
   "windows-2025: shard=4 shards=4",
   "windows-2025: launcher clippy cache",
   "macos-26: shard=1 shards=2 cache",
-  "macos-15-intel: shard=2 shards=2 cache",
+  "macos-26: shard=2 shards=2",
   "ubuntu-24.04: unsharded clippy cache",
   "ubuntu-26.04: unsharded clippy cache fmt",
   "ubuntu-26.04 aarch64-apple-darwin: clippy",
@@ -3284,17 +3284,18 @@ function pinMatrixRows(text, expected = MATRIX_ROWS) {
     expected,
     "matrix rows",
   );
-  // An edit to both the rows and the list could still miscount. By system,
-  // since the macOS shards run on two images.
-  const systemOf = (row) => row.get("platform").split("-")[0];
-  for (const system of new Set(rows.map(systemOf))) {
+  // An edit to both the rows and the list could still miscount, or put one
+  // system's shards on two images. nextest deals a shard out of its own build's
+  // list of tests, and two images can build different lists, so each image
+  // carries a whole set of shards.
+  for (const platform of new Set(rows.map((row) => row.get("platform")))) {
     const own = rows.filter(
-      (row) => systemOf(row) === system && row.has("shard"),
+      (row) => row.get("platform") === platform && row.has("shard"),
     );
     assert.deepEqual(
       own.map((row) => `${row.get("shard")}/${row.get("shards")}`),
       own.map((_, i) => `${i + 1}/${own.length}`),
-      `shards of ${system}`,
+      `shards of ${platform}`,
     );
   }
   const job = jobOf(text, "test");
@@ -3393,6 +3394,9 @@ function pinMatrixRows(text, expected = MATRIX_ROWS) {
 
 test("P12 no matrix row drops tests, a lint or a cache", () => {
   pinMatrixRows(WORKFLOW);
+  pinMatrixRows(
+    swapRe(WORKFLOW, RUST_CACHE_USES, "uses: Swatinem/rust-cache@v99"),
+  );
   const edit = (from, to) => swap(WORKFLOW, from, to);
   /** The whole text of the one row starting with these lines. */
   const row = (...lines) => {
@@ -3410,13 +3414,13 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       "name: lint (windows-2025, and git's launcher)",
     ),
     shard("macos-26", 1),
-    shard("macos-15-intel", 2),
+    shard("macos-26", 2),
     row("platform: ubuntu-24.04"),
     row("platform: ubuntu-26.04", "unsharded: true"),
     row("platform: ubuntu-26.04", "name: lint (macOS code, on ubuntu-26.04)"),
   ];
   assert.equal(new Set(all).size, MATRIX_ROWS.length, "rows under control");
-  const [one, two, , four, lint, mac] = all;
+  const [one, two, , four, lint, mac, macTwo] = all;
   const CACHE = "            cache: true\n";
   const LAUNCHER = "            launcher: true\n";
   // One key moved between rows, or a row of its own added.
@@ -3465,7 +3469,10 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       /^cache if/,
     ],
     [edit("        if: ${{ !matrix.target }}\n", ""), /^cache\b/],
-    [edit("Swatinem/rust-cache@v2", "actions/cache@v5"), /^cache uses/],
+    [
+      swapRe(WORKFLOW, RUST_CACHE_USES, "uses: actions/cache@v5"),
+      /^cache uses/,
+    ],
     [edit('"./src-tauri -> target"', '"./ -> target"'), /^cache workspaces/],
     [
       edit(
@@ -3559,7 +3566,11 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       String(pattern),
     );
   }
-  // A miscount in the workflow and the list alike is still refused.
+  // Edited in the workflow and the list alike, both are still refused.
+  const splitMacs = edit(
+    macTwo,
+    swap(macTwo, "platform: macos-26", "platform: macos-15-intel"),
+  );
   const miscounted = [1, 2, 3, 4].reduce(
     (text, n) =>
       swap(
@@ -3569,61 +3580,20 @@ test("P12 no matrix row drops tests, a lint or a cache", () => {
       ),
     WORKFLOW,
   );
-  const list = MATRIX_ROWS.map((text) => text.replace("shards=4", "shards=5"));
-  assert.throws(
-    () => pinMatrixRows(miscounted, list),
-    (err) => /^shards of windows/.test(err.message),
-  );
-});
-
-const ARCH_CFG = /\btarget_(?:arch|endian|feature|has_atomic|pointer_width)\b/;
-
-/** nextest deals the shards out from each build's own list of tests. Shards of
- *  one system on different images may build for different architectures, so a
- *  test that only one of them has would be skipped, or would shift which tests
- *  the other one runs. `sources` holds each file's name and text. */
-function pinOneTestList(text, sources) {
-  const images = new Map();
-  for (const row of matrixRows(text).filter((row) => row.has("shard"))) {
-    const platform = row.get("platform");
-    const system = platform.split("-")[0];
-    images.set(system, (images.get(system) ?? new Set()).add(platform));
-  }
-  if ([...images.values()].every((set) => set.size === 1)) return;
-  assert.deepEqual(
-    sources.filter(([, source]) => ARCH_CFG.test(source)).map(([name]) => name),
-    [],
-    "architecture-dependent code needs a system's shards on one runner image",
-  );
-}
-
-test("P13 shards on different images build the same list of tests", () => {
-  const dir = fileURLToPath(new URL("../src-tauri/", import.meta.url));
-  const files = readdirSync(join(dir, "src"), { recursive: true })
-    .filter((file) => file.endsWith(".rs"))
-    .map((file) => join("src", file));
-  assert.ok(files.length > 100, `${files.length} source files`);
-  const sources = [...files, "build.rs"].map((file) => [
-    file,
-    readFileSync(join(dir, file), "utf8"),
-  ]);
-  pinOneTestList(WORKFLOW, sources);
-  const planted = (cfg) => [...sources, ["planted.rs", `#[cfg(${cfg})]`]];
-  const oneImage = swap(
-    WORKFLOW,
-    "platform: macos-15-intel\n",
-    "platform: macos-26\n",
-  );
-  for (const cfg of [
-    'target_arch = "aarch64"',
-    'all(test, target_pointer_width = "64")',
+  for (const [broken, from, to, pattern] of [
+    [miscounted, "shards=4", "shards=5", /^shards of windows-2025/],
+    [
+      splitMacs,
+      "macos-26: shard=2",
+      "macos-15-intel: shard=2",
+      /^shards of macos-26/,
+    ],
   ]) {
+    const list = MATRIX_ROWS.map((text) => text.replace(from, to));
     assert.throws(
-      () => pinOneTestList(WORKFLOW, planted(cfg)),
-      /architecture-dependent code/,
-      cfg,
+      () => pinMatrixRows(broken, list),
+      (err) => pattern.test(err.message),
+      String(pattern),
     );
-    pinOneTestList(oneImage, planted(cfg));
   }
-  pinOneTestList(WORKFLOW, planted('target_os = "macos"'));
 });
