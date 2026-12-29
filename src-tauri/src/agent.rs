@@ -20856,8 +20856,7 @@ opencode/x-preview-f-free
 
     /// A container turn takes the session gate once, after the `..` refusal and before
     /// the opencode dispatch and the home seeding, bound to a name so it is held until
-    /// agent_session returns; the host part never takes it. The npm cache is made ready only
-    /// once a leftover container was told to go.
+    /// agent_session returns; the host part never takes it.
     #[test]
     fn container_turns_wait_for_the_session_container() {
         let body = stripped_fn_body(
@@ -20877,9 +20876,6 @@ opencode/x-preview-f-free
         const CHECK_HELD: &str = "the folder's check between the wait and the dispatch";
         const ONE_REMOVAL: &str = "one removal of a leftover container";
         const REMOVED_HELD: &str = "the removal between the wait and the folder's check";
-        const CACHE_AFTER: &str = "the npm cache after the leftover's removal";
-        const CACHE: &str =
-            "letnpm_cache=crate::agent_sandbox::npm_cache_dir(&app,&session_id).await;";
         let pinned = |b: &str| {
             let Some(at) = b.find(CONTAINER_WAIT) else {
                 return Err(WAIT.to_string());
@@ -20911,11 +20907,6 @@ opencode/x-preview-f-free
                         .is_some_and(|gone| at < gone && b.find(FOLDER_CHECK) > Some(gone)),
                     REMOVED_HELD,
                 ),
-                (
-                    b.find("npm_cache_dir(")
-                        .is_some_and(|cache| b.find(LEFTOVER_REMOVAL) < Some(cache)),
-                    CACHE_AFTER,
-                ),
             ])
         };
         assert_eq!(pinned(&body), Ok(()), "{body}");
@@ -20933,12 +20924,6 @@ opencode/x-preview-f-free
             let moved = left.replacen(anchor, &format!("{LEFTOVER_REMOVAL}{anchor}"), 1);
             fails_on(pinned(&moved), REMOVED_HELD, &moved);
         }
-        let early = body.replacen(CACHE, "", 1).replacen(
-            LEFTOVER_REMOVAL,
-            &format!("{CACHE}{LEFTOVER_REMOVAL}"),
-            1,
-        );
-        fails_on(pinned(&early), CACHE_AFTER, &early);
         let seed = "lethome=crate::agent_sandbox::seed_session_home(";
         let host = "letbinary=matchopencode_v1_binary";
         assert!(body.contains(seed) && body.contains(host));
