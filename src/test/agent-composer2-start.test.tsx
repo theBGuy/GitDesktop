@@ -1,25 +1,17 @@
 import "./fixtures/agent/composer-mocks";
 import { QueryClientProvider } from "@tanstack/react-query";
-import {
-  act,
-  cleanup,
-  render,
-  screen,
-  waitFor,
-  within,
-} from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { type UserEvent } from "@testing-library/user-event";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { WorkspacePick } from "@/features/agent/composer/Workspace";
 import type {
+  Access,
+  Agent,
   NewSession,
-  PageEvent,
   Permission,
-  Trigger,
-  Turn,
+  Snapshot,
 } from "@/features/agent/contract";
 import { AGENTS_ID } from "@/features/agent/contract";
-import { useAgentStore } from "@/features/agent/store";
 import { useContainerStatus } from "@/lib/ai/sandbox-queries";
 import type { AppSettings } from "@/lib/settings/api";
 import { useUiStore } from "@/lib/stores/ui";
@@ -53,7 +45,7 @@ import {
   session,
   unable,
 } from "./fixtures/agent/composer-sessions";
-import { callsOf, fake } from "./fixtures/agent/store-harness";
+import { channelOf, fake, settle } from "./fixtures/agent/store-harness";
 import { REPO } from "./fixtures/agent/summaries";
 import { holdExitAnimations } from "./hold-exit-animations";
 import { unmockedCommands } from "./setup";
@@ -693,9 +685,12 @@ describe("changing a session", () => {
       kind: "sessionPatched",
       patch: sent("configureSession").at(-1)?.[1] as object,
     });
-  /** What changed, and whether its control says it waits. */
+  const waits = (...nextTurn: string[]) =>
+    happens("a", { kind: "nextTurnChanged", nextTurn });
+  /** What was sent, once the engine has said which of it waits. */
   async function changed(nextTurn: string[]) {
     await isRecorded();
+    await waits(...nextTurn);
     await answer("configureSession", { now: [], nextTurn });
     return sent("configureSession").at(-1);
   }
@@ -708,22 +703,6 @@ describe("changing a session", () => {
       { permission: "full" },
     ]);
     expect(screen.getByText(MARK)).toBeVisible();
-  });
-
-  it("still waits when the session is opened again, until its next turn", async () => {
-    const { user } = await drawComposer([busy(), session("b")]);
-    await pickIn(user, "Permission: Accept edits", /Never asks/);
-    await changed(["permission"]);
-    await show(session("b"));
-    expect(screen.queryByText(MARK)).toBeNull();
-    cleanup();
-    await drawComposer([busy()]);
-    expect(screen.getByText(MARK)).toBeVisible();
-    await happens("a", {
-      kind: "turnStarted",
-      turn: { ...running("t2"), permission: "full" },
-    });
-    expect(screen.queryByText(MARK)).toBeNull();
   });
 
   it("the agent", async () => {
@@ -807,6 +786,29 @@ describe("changing a session", () => {
     expect(await changed(["model"])).toEqual(["a", { model: "opus" }]);
     expect(sent("configureSession")).toHaveLength(1);
     expect(screen.getByText(MARK)).toBeVisible();
+
+    await user.click(button(/^Agent and model/));
+    const input = await screen.findByRole("combobox", { name: "Agent model" });
+    expect(input).toHaveValue("opus");
+    await user.clear(input);
+    expect(sent("configureSession")).toHaveLength(1);
+    await user.keyboard("{Escape}{Escape}");
+    await act(flush);
+    expect(sent("configureSession").slice(1)).toEqual([["a", { model: "" }]]);
+    await changed([]);
+    expect(screen.queryByText(MARK)).toBeNull();
+  });
+
+  it("no model, once, when it was cleared before its box closes", async () => {
+    const { user } = await drawComposer([busy({ model: "opus" })]);
+    await user.click(button(/^Agent and model/));
+    const input = await screen.findByRole("combobox", { name: "Agent model" });
+    expect(input).toHaveValue("opus");
+    await user.clear(input);
+    expect(sent("configureSession")).toEqual([]);
+    await user.keyboard("{Escape}{Escape}");
+    await act(flush);
+    expect(sent("configureSession")).toEqual([["a", { model: "" }]]);
   });
 
   it("the effort", async () => {
@@ -871,630 +873,219 @@ describe("changing a session", () => {
     expect(edit).toHaveTextContent("Edit (still working)");
   });
 
-  it("loses the mark once the next turn starts", async () => {
-    const { user } = await drawComposer([busy()]);
-    await pickIn(user, "Permission: Accept edits", /Never asks/);
-    await changed(["permission"]);
-    await happens("a", {
-      kind: "turnStarted",
-      turn: { ...running("t2"), permission: "full" },
-    });
-    expect(screen.queryByText(MARK)).toBeNull();
-  });
-
-  it.each<[string, Permission, number]>([
-    ["marks what waits for the one after", "editFreely", 1],
-    ["marks nothing that turn has already", "full", 0],
-  ])(
-    "a turn that starts before the answer comes: %s",
-    async (_, permission, marks) => {
-      const { user } = await drawComposer([busy()]);
-      await pickIn(user, "Permission: Accept edits", /Never asks/);
-      await happens("a", {
-        kind: "turnStarted",
-        turn: { ...running("t2"), permission },
-      });
-      await changed(["permission"]);
-      expect(screen.queryAllByText(MARK)).toHaveLength(marks);
-    },
-  );
-
   describe("the mark", () => {
-    const MANUAL = { permission: "askAll" } as const;
-    /** A number = how many marks stand there then. */
-    type Step =
-      | number
-      | PageEvent
-      | (() => PageEvent)
-      | [
-          "now" | "nextTurn" | "unsure",
-          "Manual" | "Accept edits" | "Never asks",
-        ];
-    /** One of the user's has what the session's record holds, unless `has` says what its
-     *  message was sent with. */
-    const begins =
-      (
-        id: string,
-        trigger: Trigger = "user",
-        has: Partial<Turn> = trigger === "agent" ? MANUAL : {},
-      ) =>
-      (): PageEvent => {
-        const { model, effort, permission } =
-          useAgentStore.getState().open.a.record;
-        const at = { model, effort, permission, ...has };
-        return {
-          kind: "turnStarted",
-          turn: { ...running(id), trigger, ...at },
-        };
-      };
-    const ends = (turnId: string): PageEvent => ({
-      kind: "turnEnded",
-      turnId,
-      outcome: "done",
-    });
-    /** In a session whose turn started at Manual. */
-    async function after(steps: Step[]) {
-      const { user } = await drawComposer([busy({ permission: "auto" }, [])]);
-      await happens("a", begins("t1", "user", MANUAL)());
-      for (const step of steps) {
-        if (typeof step === "number") {
-          expect(marks()).toBe(step);
-          continue;
-        }
-        if (!Array.isArray(step)) {
-          await happens("a", typeof step === "function" ? step() : step);
-          continue;
-        }
-        const [when, label] = step;
-        await pickIn(user, /^Permission: /, new RegExp(`^${label}`));
-        await isRecorded();
-        await answer("configureSession", {
-          now: [],
-          nextTurn: [],
-          [when === "unsure" ? "nextTurn" : when]: ["permission"],
-          ...(when === "unsure" && { unsure: true }),
-        });
-      }
-      return user;
-    }
-    /** Picks a level whose answer takes long, and hands back a way to give it. */
-    async function pickSlowly(user: UserEvent, label: string) {
-      await pickIn(user, /^Permission: /, new RegExp(`^${label}`));
-      await isRecorded();
-      const call = callsOf("configureSession").at(-1);
-      return (told: object) =>
-        act(async () => {
-          await call?.resolve({ now: [], nextTurn: [], ...told });
-          await flush();
-        });
-    }
-    const marks = () => screen.queryAllByText(MARK).length;
-    /** It runs once the agent's own turn ends, at the level from before. */
-    const waitsBehind: Step[] = [
-      ends("t1"),
-      begins("t2", "agent"),
-      begins("t3", "user", MANUAL),
-    ];
-    /** Whether the last mark stands beside the permission's control. */
-    const isPermissions = () =>
-      screen
-        .getAllByText(MARK)
-        .at(-1)
-        ?.compareDocumentPosition(button(/^Permission: /)) ===
-      Node.DOCUMENT_POSITION_PRECEDING;
-    const pickEffort = async (user: UserEvent, name: string) => {
-      await user.click(button(/^Agent and model/));
-      await user.click(
-        await screen.findByRole("combobox", { name: "Reasoning effort" }),
+    const marks = () => screen.queryAllByText(MARK);
+    /** The control each mark stands behind. */
+    const marked = () =>
+      marks().map((mark) =>
+        screen
+          .getAllByRole("button")
+          .findLast(
+            (one) =>
+              one.compareDocumentPosition(mark) &
+              Node.DOCUMENT_POSITION_FOLLOWING,
+          ),
       );
-      await user.click(await screen.findByRole("option", { name }));
-      await act(flush);
-      await changed(["effort"]);
-      await user.keyboard("{Escape}");
-      await act(flush);
-    };
+    const research = { ...researchSession("a"), phase: "running" as const };
 
-    it.each<[string, Step[], number]>([
-      [
-        "stands through the turns the agent begins itself",
-        [["nextTurn", "Never asks"], begins("t2", "agent"), ends("t2")],
-        1,
-      ],
-      [
-        "stands through the second of them",
-        [
-          ["nextTurn", "Never asks"],
-          begins("t2", "agent"),
-          ends("t2"),
-          begins("t3", "agent"),
-        ],
-        1,
-      ],
-      [
-        "stands though such a turn's record holds what waits",
-        [
-          ["nextTurn", "Never asks"],
-          begins("t2", "agent", { permission: "full" }),
-          ["nextTurn", "Manual"],
-          ["nextTurn", "Never asks"],
-        ],
-        1,
-      ],
-      [
-        "comes for a pick made during such a turn, and stands after it",
-        [
-          ends("t1"),
-          begins("t2", "agent"),
-          ["nextTurn", "Never asks"],
-          ends("t2"),
-          begins("t3", "agent"),
-        ],
-        1,
-      ],
-      [
-        "of such a pick goes with the user's next turn",
-        [
-          ends("t1"),
-          begins("t2", "agent"),
-          ["nextTurn", "Never asks"],
-          ends("t2"),
-          1,
-          begins("t3"),
-        ],
-        0,
-      ],
-      [
-        "stands while the user's turn waits behind the agent's own",
-        [["nextTurn", "Never asks"], begins("t2", "agent"), begins("t3")],
-        1,
-      ],
-      [
-        "goes once that turn's time comes",
-        [
-          ["nextTurn", "Never asks"],
-          begins("t2", "agent"),
-          begins("t3"),
-          1,
-          ends("t2"),
-        ],
-        0,
-      ],
-      [
-        "comes back when the user's turn never ran",
-        [
-          ["nextTurn", "Never asks"],
-          begins("t2"),
-          { kind: "rewound", toTurnId: "t1", restoredFiles: false },
-          begins("t3", "agent"),
-        ],
-        1,
-      ],
-      [
-        "comes for the level the turn started at, after another came into force",
-        [
-          ["now", "Never asks"],
-          ["nextTurn", "Manual"],
-        ],
-        1,
-      ],
-      [
-        "comes for no level that came into force since the turn started",
-        [
-          ["now", "Never asks"],
-          ["nextTurn", "Manual"],
-          1,
-          ["nextTurn", "Never asks"],
-        ],
-        0,
-      ],
-      [
-        "forgets what came into force once another turn began",
-        [
-          ["now", "Never asks"],
-          ["nextTurn", "Manual"],
-          begins("t2"),
-          ["nextTurn", "Never asks"],
-        ],
-        1,
-      ],
-      [
-        "counts what came into force in the agent's own turn",
-        [begins("t2", "agent"), ["now", "Never asks"], ["nextTurn", "Manual"]],
-        1,
-      ],
-      [
-        "comes in the agent's own turn, which can have more than the page heard of",
-        [begins("t2", "agent", { permission: "full" }), ["nextTurn", "Manual"]],
-        1,
-      ],
-      [
-        "goes when the pick is taken back",
-        [["nextTurn", "Never asks"], 1, ["nextTurn", "Manual"]],
-        0,
-      ],
-      [
-        "stands when a pick is taken back that can be in force in part",
-        [
-          ["unsure", "Never asks"],
-          ["nextTurn", "Manual"],
-        ],
-        1,
-      ],
-      [
-        "stands when the way back can be in force in part",
-        [
-          ["nextTurn", "Never asks"],
-          ["unsure", "Manual"],
-        ],
-        1,
-      ],
-      [
-        "stands through every later pick of that turn",
-        [
-          ["unsure", "Never asks"],
-          ["nextTurn", "Manual"],
-          ["nextTurn", "Never asks"],
-          ["nextTurn", "Manual"],
-        ],
-        1,
-      ],
-      [
-        "goes, after such a pick, with the user's next turn, which is sure again",
-        [
-          ["unsure", "Never asks"],
-          begins("t2"),
-          ["nextTurn", "Manual"],
-          1,
-          ["nextTurn", "Never asks"],
-        ],
-        0,
-      ],
-      [
-        "goes, after such a pick, when a later one is in force at once",
-        [["unsure", "Never asks"], 1, ["now", "Manual"]],
-        0,
-      ],
-      [
-        "goes when a later change is in force at once",
-        [["nextTurn", "Never asks"], 1, ["now", "Manual"]],
-        0,
-      ],
-      [
-        "comes for a change made between two turns",
-        [ends("t1"), ["nextTurn", "Never asks"]],
-        1,
-      ],
-      [
-        "of such a change stands through the agent's own turn",
-        [ends("t1"), ["nextTurn", "Never asks"], begins("t2", "agent")],
-        1,
-      ],
-      [
-        "of such a change goes with the user's next turn",
-        [ends("t1"), ["nextTurn", "Never asks"], 1, begins("t2")],
-        0,
-      ],
-      [
-        "stands through a turn whose message was sent before the pick",
-        [...waitsBehind, ["nextTurn", "Never asks"], ends("t2")],
-        1,
-      ],
-      [
-        "goes with the one after that",
-        [
-          ...waitsBehind,
-          ["nextTurn", "Never asks"],
-          ends("t2"),
-          ends("t3"),
-          1,
-          begins("t4"),
-        ],
-        0,
-      ],
-      [
-        "stands though that turn is recorded only after the pick",
-        [
-          ends("t1"),
-          begins("t2", "agent"),
-          ["nextTurn", "Never asks"],
-          begins("t3", "user", MANUAL),
-          ends("t2"),
-        ],
-        1,
-      ],
-      [
-        "goes with the one after that too",
-        [
-          ends("t1"),
-          begins("t2", "agent"),
-          ["nextTurn", "Never asks"],
-          begins("t3", "user", MANUAL),
-          ends("t2"),
-          ends("t3"),
-          1,
-          begins("t4"),
-        ],
-        0,
-      ],
-      [
-        "goes when the pick is taken back while such a turn runs",
-        [
-          ...waitsBehind,
-          ["nextTurn", "Never asks"],
-          ends("t2"),
-          1,
-          ["nextTurn", "Manual"],
-        ],
-        0,
-      ],
-      [
-        "stands when another level is picked while such a turn runs",
-        [
-          ...waitsBehind,
-          ["nextTurn", "Never asks"],
-          ends("t2"),
-          ["nextTurn", "Accept edits"],
-        ],
-        1,
-      ],
-      [
-        "of that level goes with the user's next turn",
-        [
-          ...waitsBehind,
-          ["nextTurn", "Never asks"],
-          ends("t2"),
-          ["nextTurn", "Accept edits"],
-          ends("t3"),
-          1,
-          begins("t4"),
-        ],
-        0,
-      ],
-      [
-        "stands after the way back between two turns, when neither change is sure",
-        [ends("t1"), ["unsure", "Never asks"], ["unsure", "Manual"]],
-        1,
-      ],
-      [
-        "stands then through the agent's own turn",
-        [
-          ends("t1"),
-          ["unsure", "Never asks"],
-          ["unsure", "Manual"],
-          begins("t2", "agent"),
-          ends("t2"),
-        ],
-        1,
-      ],
-      [
-        "goes then with the user's next turn",
-        [
-          ends("t1"),
-          ["unsure", "Never asks"],
-          ["unsure", "Manual"],
-          begins("t2", "agent"),
-          ends("t2"),
-          1,
-          begins("t3"),
-        ],
-        0,
-      ],
-    ])("%s", async (_, steps, expected) => {
-      await after(steps);
-      expect(marks()).toBe(expected);
-    });
-
-    it.each<[string, object, number]>([
-      ["goes", {}, 0],
-      ["stands, once a change can be in force in part,", { unsure: true }, 1],
-    ])("%s when the model is set back", async (_, unsure, expected) => {
-      const { user } = await drawComposer([busy()]);
-      const type = async (keys: string, patch: object, answered: object) => {
-        await user.click(button(/^Agent and model/));
-        const input = await screen.findByRole("combobox", {
-          name: "Agent model",
-        });
-        await user.clear(input);
-        if (keys) await user.type(input, keys);
-        await user.keyboard("{Escape}{Escape}");
-        await act(flush);
-        expect(sent("configureSession").at(-1)).toEqual(["a", patch]);
-        await happens("a", { kind: "sessionPatched", patch });
-        const told = { now: [], nextTurn: ["model"], ...answered };
-        await answer("configureSession", told);
-      };
-      await type("opus", { model: "opus" }, unsure);
-      expect(marks()).toBe(1);
-      await type("", { model: "" }, {});
-      expect(marks()).toBe(expected);
-      await happens("a", begins("t2")());
-      expect(marks()).toBe(0);
-    });
-
-    it("of a model stands through a turn whose message was sent before", async () => {
-      const { user } = await drawComposer([busy()]);
-      await happens("a", ends("t1"), begins("t2", "agent")());
-      await user.click(button(/^Agent and model/));
-      const input = await screen.findByRole("combobox", {
-        name: "Agent model",
-      });
-      await user.type(input, "opus");
-      await user.keyboard("{Escape}{Escape}");
-      await act(flush);
-      expect(await changed(["model"])).toEqual(["a", { model: "opus" }]);
-      await happens("a", begins("t3", "user", { model: "" })(), ends("t2"));
-      expect(marks()).toBe(1);
-      await happens("a", ends("t3"), begins("t4")());
-      expect(marks()).toBe(0);
-    });
-
-    it("stands only for what the turn that began doesn't have", async () => {
-      const { user } = await drawComposer([busy()]);
-      await happens("a", ends("t1"), begins("t2", "agent")());
-      await pickEffort(user, "High");
-      await pickIn(user, /^Permission: /, /^Never asks/);
-      await changed(["permission"]);
-      expect(marks()).toBe(2);
-      await happens("a", begins("t3", "user", MANUAL)(), ends("t2"));
-      expect(marks()).toBe(1);
-      expect(isPermissions()).toBe(true);
-      // Another pick leaves the one that waits, and doesn't bring the other back.
-      await pickIn(user, /^What the agent may do/, /^Plan/);
-      await changed([]);
-      await pickIn(user, /^What the agent may do/, /^Edit/);
-      await changed([]);
-      expect(marks()).toBe(1);
-      expect(isPermissions()).toBe(true);
-      await pickEffort(user, "Low");
-      expect(marks()).toBe(2);
-      await happens("a", ends("t3"), begins("t4")());
-      expect(marks()).toBe(0);
-    });
-
-    it.each(["Manual", "Accept edits"])(
-      "stands after a late answer about a level that %s was picked over",
-      async (stricter) => {
-        // Its turn started at Accept edits.
-        const { user } = await drawComposer([busy()]);
-        const answerLate = await pickSlowly(user, "Never asks");
-        const nextTurn = ["agent", "model", "effort"];
-        await pickAgent(user, "Codex");
-        await changed(nextTurn);
-        await user.keyboard("{Escape}");
-        await act(flush);
-        await pickIn(user, /^Permission: /, new RegExp(`^${stricter}`));
-        await changed(["permission"]);
-        await answerLate({ now: ["permission"] });
-        expect(marks()).toBe(1);
-        await pickAgent(user, "Claude");
-        await changed(nextTurn);
-        // Nothing is sure about that turn any more, so the way back ends no mark: not the
-        // agent's, and not the permission's below.
-        expect(marks()).toBe(2);
-        expect(isPermissions()).toBe(true);
-        await user.keyboard("{Escape}");
-        await act(flush);
-        await pickIn(user, /^Permission: /, /^Never asks/);
-        await changed(["permission"]);
-        expect(marks()).toBe(2);
-        await happens("a", begins("t2")());
-        expect(marks()).toBe(0);
+    it.each<[string, Snapshot, RegExp]>([
+      ["access", busy(), /^What the agent may do/],
+      ["researchStyle", research, /^Kind of research/],
+      ["model", busy(), /^Agent and model/],
+      ["effort", busy(), /^Agent and model/],
+      ["mcpServers", busy(), /^Agent and model/],
+      ["permission", busy(), /^Permission/],
+    ])(
+      "stands beside the control of %s while the engine says it waits",
+      async (field, open, control) => {
+        await drawComposer([{ ...open, nextTurn: [field] }]);
+        expect(marked()).toEqual([button(control)]);
+        await waits();
+        expect(marks()).toEqual([]);
+        await waits(field);
+        expect(marked()).toEqual([button(control)]);
       },
     );
 
-    it("comes for a level whose late answer is from before the turn that runs", async () => {
-      const { user } = await drawComposer([busy()]);
-      await happens("a", ends("t1"));
-      const answerLate = await pickSlowly(user, "Manual");
-      await pickIn(user, /^Permission: /, /^Never asks/);
-      await changed(["permission"]);
-      await happens("a", begins("t2")());
-      expect(marks()).toBe(0);
-      await answerLate({ now: ["permission"] });
-      await pickIn(user, /^Permission: /, /^Manual/);
-      await changed(["permission"]);
-      expect(marks()).toBe(1);
-      await happens("a", ends("t2"), begins("t3")());
-      expect(marks()).toBe(0);
-    });
-
-    it("of a newer pick stands after a late answer that the older one waits", async () => {
-      const user = await after([]);
-      // The level the running turn started at.
-      const answerLate = await pickSlowly(user, "Manual");
-      await pickIn(user, /^Permission: /, /^Never asks/);
-      await changed(["permission"]);
-      expect(marks()).toBe(1);
-      await answerLate({ nextTurn: ["permission"] });
-      expect(marks()).toBe(1);
-      await happens("a", begins("t2")());
-      expect(marks()).toBe(0);
-    });
-
-    it.each<[string, object, number]>([
-      ["goes", {}, 0],
-      ["stands, once a change can be in force in part,", { unsure: true }, 1],
-    ])("%s when the agent is set back", async (_, unsure, expected) => {
-      const works = { ...running("t1"), model: "opus", effort: "high" };
-      const { user } = await drawComposer([
-        busy({ model: "opus", effort: "high" }, [works]),
-      ]);
-      await pickAgent(user, "Codex");
-      const codex = { agent: "codex", model: "", effort: "" } as const;
-      await happens("a", { kind: "sessionPatched", patch: codex });
-      const nextTurn = ["agent", "model", "effort"];
-      await answer("configureSession", { now: [], nextTurn, ...unsure });
-      await user.keyboard("{Escape}");
-      await act(flush);
-      await pickAgent(user, "Claude");
-      const claude = {
-        agent: "claude",
-        model: "opus",
-        effort: "high",
-      } as const;
-      expect(sent("configureSession").at(-1)).toEqual(["a", claude]);
-      await happens("a", { kind: "sessionPatched", patch: claude });
-      await answer("configureSession", { now: [], nextTurn });
-      expect(marks()).toBe(expected);
-    });
-
-    it.each<Trigger>([
-      "user",
-      "queue",
-      "continue",
-      "goal",
-      "schedule",
-      "asked",
-      "unknown",
-    ])("goes with a turn begun by: %s", async (trigger) => {
-      await after([["nextTurn", "Never asks"]]);
-      expect(marks()).toBe(1);
-      await happens("a", begins("t2", trigger)());
-      expect(marks()).toBe(0);
-    });
-
-    it("stands after the session was opened again during the agent's own turn", async () => {
-      await after([["nextTurn", "Never asks"]]);
-      cleanup();
-      await happens("a", ends("t1"), begins("t2", "agent")());
+    it("stands once for the agent's own button, beside each other one", async () => {
       await drawComposer([busy()]);
-      expect(marks()).toBe(1);
-      await happens("a", ends("t2"), begins("t3")());
-      expect(marks()).toBe(0);
+      await waits("model", "effort", "permission", "access", "mcpServers");
+      expect(marked()).toEqual([
+        button(/^What the agent may do/),
+        button(/^Agent and model/),
+        button(/^Permission/),
+      ]);
     });
 
-    it("of the tools and of the kind of research stands as long", async () => {
-      const { user } = await drawComposer([
-        { ...researchSession("a"), phase: "running" },
+    it("stands beside the kind of research and the agent's button at once", async () => {
+      await drawComposer([research]);
+      await waits("researchStyle", "mcpServers");
+      expect(marked()).toEqual([
+        button(/^Kind of research/),
+        button(/^Agent and model/),
       ]);
-      await pickIn(user, "Kind of research: Deep research", "Brainstorm");
-      await changed(["researchStyle"]);
-      await user.click(button(/^Agent and model/));
-      const dialog = await screen.findByRole("dialog");
-      await user.click(
-        within(dialog).getByRole("checkbox", { name: "browser" }),
-      );
-      await changed(["mcpServers"]);
-      expect(marks()).toBe(2);
-      // Its record has the research of the session, not what it runs with.
-      const own = { ...running("t2"), researchStyle: "brainstorm" as const };
-      await happens("a", {
-        kind: "turnStarted",
-        turn: { ...own, trigger: "agent" },
+      await waits("mcpServers");
+      expect(marked()).toEqual([button(/^Agent and model/)]);
+      await waits();
+      expect(marks()).toEqual([]);
+    });
+
+    it("stands beside no permission of a session that only reads", async () => {
+      await drawComposer([{ ...research, nextTurn: ["permission"] }]);
+      expect(marks()).toEqual([]);
+    });
+
+    it("stays with its session while another one is shown", async () => {
+      await drawComposer([busy(), session("b")]);
+      await waits("permission");
+      expect(marked()).toEqual([button(/^Permission/)]);
+      await show(session("b"));
+      expect(marks()).toEqual([]);
+      await show(busy());
+      expect(marked()).toEqual([button(/^Permission/)]);
+      await waits();
+      expect(marks()).toEqual([]);
+    });
+
+    it("neither comes nor goes with a change's answer, or with a turn", async () => {
+      const { user } = await drawComposer([busy()]);
+      await pickIn(user, "Permission: Accept edits", /Never asks/);
+      await isRecorded();
+      const told = ["permission"];
+      await answer("configureSession", { now: [], nextTurn: told });
+      expect(marks()).toEqual([]);
+      await waits(...told);
+      await pickIn(user, "Permission: Never asks", /Manual/);
+      await isRecorded();
+      await answer("configureSession", { now: told, nextTurn: [] });
+      const next = { ...running("t2"), permission: "askAll" as const };
+      await happens("a", { kind: "turnStarted", turn: next });
+      expect(marked()).toEqual([button(/^Permission/)]);
+    });
+
+    /** The controls in their order on the page: the fields each one's mark speaks for, the
+     *  levels it is there at, and the field that hides its mark while it waits itself. */
+    const CONTROLS: {
+      name: string;
+      fields: string[];
+      levels: Access[];
+      hiddenBy?: string;
+    }[] = [
+      {
+        name: "What the agent may do",
+        fields: ["access"],
+        levels: ["research", "plan", "edit"],
+      },
+      {
+        name: "Kind of research",
+        fields: ["researchStyle"],
+        levels: ["research"],
+      },
+      {
+        name: "Agent and model",
+        fields: ["model", "effort", "mcpServers"],
+        levels: ["research", "plan", "edit"],
+        hiddenBy: "agent",
+      },
+      { name: "Permission", fields: ["permission"], levels: ["edit"] },
+    ];
+    const FIELDS = [
+      "agent",
+      "model",
+      "effort",
+      "permission",
+      "researchStyle",
+      "access",
+      "mcpServers",
+    ];
+    const SUBSETS = FIELDS.reduce<string[][]>(
+      (all, field) => [...all, ...all.map((one) => [...one, field])],
+      [[]],
+    );
+    const due = (level: Access, waiting: string[]) =>
+      CONTROLS.filter(
+        ({ fields, levels, hiddenBy }) =>
+          levels.includes(level) &&
+          fields.some((one) => waiting.includes(one)) &&
+          !waiting.some((one) => one === hiddenBy),
+      ).map(({ name }) => name);
+    /** `marked`, by name. It asks for no roles: a walk reads it hundreds of times. */
+    const markedNames = () =>
+      marks().map((mark) => {
+        const label = [...document.querySelectorAll("button")]
+          .findLast(
+            (one) =>
+              one.compareDocumentPosition(mark) &
+              Node.DOCUMENT_POSITION_FOLLOWING,
+          )
+          ?.getAttribute("aria-label");
+        return CONTROLS.find(({ name }) => label?.startsWith(name))?.name;
       });
-      expect(marks()).toBe(2);
-      // No turn says which tools it has, so theirs goes with any of the user's.
-      const { researchStyle: _, ...without } = own;
-      await happens("a", ends("t2"), {
-        kind: "turnStarted",
-        turn: { ...without, id: "t3" },
+    /** `waits` without its pause for popups and queries, which no list needs. */
+    const nowWaits = (nextTurn: string[]) =>
+      act(async () => {
+        channelOf("a").emit({ kind: "nextTurnChanged", nextTurn });
+        await settle();
       });
-      expect(marks()).toBe(1);
-      await happens("a", ends("t3"), {
-        kind: "turnStarted",
-        turn: { ...own, id: "t4" },
-      });
-      expect(marks()).toBe(0);
+    const toLevel = (access: Access) =>
+      happens("a", { kind: "sessionPatched", patch: { access } });
+
+    it.each(["research", "plan", "edit"] as const)(
+      "stands where it should for every list there can be, at %s",
+      async (level) => {
+        await drawComposer([busy({ access: level })]);
+        for (const { name, levels } of CONTROLS)
+          expect(noButton(new RegExp(`^${name}`)), name).toBe(
+            !levels.includes(level),
+          );
+        for (const waiting of [...SUBSETS, ...SUBSETS.toReversed()]) {
+          await nowWaits(waiting);
+          expect(markedNames(), `${level}: [${waiting.join(", ")}]`).toEqual(
+            due(level, waiting),
+          );
+        }
+      },
+      // 256 lists take over a second here, and a busy runner is several times slower.
+      30_000,
+    );
+
+    it("follows the level, there and back, without a new list", async () => {
+      await drawComposer([busy()]);
+      const waiting = ["permission", "researchStyle"];
+      await waits(...waiting);
+      const walk: [Access, string[]][] = [
+        ["edit", ["Permission"]],
+        ["plan", []],
+        ["research", ["Kind of research"]],
+        ["plan", []],
+        ["edit", ["Permission"]],
+      ];
+      for (const [level, names] of walk) {
+        await toLevel(level);
+        expect(markedNames(), `${level}: [${waiting.join(", ")}]`).toEqual(
+          names,
+        );
+      }
+    });
+
+    it("is back once the agent is, while its model still waits", async () => {
+      const toAgent = (agent: Agent) =>
+        happens("a", { kind: "sessionPatched", patch: { agent } });
+      const taken = /Codex takes over when Claude has finished/;
+      await drawComposer([busy()]);
+      await waits("model");
+      expect(marked()).toEqual([button(/^Agent and model/)]);
+      // The record is a moment ahead of the list, each way.
+      await toAgent("codex");
+      expect(marks()).toEqual([]);
+      await waits("agent", "model");
+      expect(marks()).toEqual([]);
+      expect(notice()).toMatch(taken);
+      await toAgent("claude");
+      expect(marks()).toEqual([]);
+      await waits("model");
+      expect(marked()).toEqual([button(/^Agent and model/)]);
+      expect(notice()).not.toMatch(taken);
     });
   });
 

@@ -799,7 +799,7 @@ fn a_message_the_interrupt_took_back_ends_stopped_at_once() {
         [
             json!({ "kind": "requestGone", "requestId": "r" }),
             json!({ "kind": "turnDone", "outcome": "stopped", "error": null, "usage": null,
-                "costUsd": null, "heldSteers": [] })
+                "costUsd": null, "heldSteers": [], "unread": true })
         ]
     );
     assert!(played.mapper.is_idle() && played.mapper.was_cancelled("u1"));
@@ -4310,6 +4310,10 @@ const VERSION: &str = "GD_TEST_CLAUDE_VERSION";
 /// The folder where it leaves word of being asked and of its end, and waits for `go`.
 const LOOK: &str = "GD_TEST_CLAUDE_LOOK";
 
+/// What it says of a message that a hook of the user's own blocked.
+const BLOCKED: &str =
+    "UserPromptSubmit operation blocked by hook:\nNot this one\n\nOriginal prompt: blocked";
+
 /// A stand-in for the CLI: this binary, run again with Claude's flags behind a `--`. It
 /// answers every message with what it was given: its flags, the control requests it heard,
 /// and the message's blocks.
@@ -4382,10 +4386,22 @@ fn fake_cli() {
                 continue;
             }
             say(init());
+            let text = content.as_array().unwrap().last().unwrap()["text"].clone();
+            if text == "blocked" {
+                // As measured with Claude Code 2.1.354 and a `UserPromptSubmit` hook.
+                say(
+                    json!({ "type": "system", "subtype": "informational", "level": "warning",
+                    "content": BLOCKED, "prevent_continuation": true }),
+                );
+                say(result(
+                    json!({ "num_turns": 0, "terminal_reason": null, "result": BLOCKED,
+                    "user_message_uuids": [uuid] }),
+                ));
+                continue;
+            }
             let mut requesting = requesting();
             requesting["user_message_uuids"] = json!([uuid]);
             say(requesting);
-            let text = content.as_array().unwrap().last().unwrap()["text"].clone();
             let given = json!({ "args": args, "heard": heard, "content": content });
             say(
                 json!({ "type": "assistant", "uuid": "last", "message": { "id": uuid,
@@ -4475,7 +4491,8 @@ fn fake_cli() {
                     "unlisted" => Value::Null,
                     "loses-auto" | "keeps-auto" | "refuses-auto" => json!([
                         { "value": "default", "supportsAutoMode": true },
-                        { "value": "other", "supportsAutoMode": true }]),
+                        { "value": "other", "supportsAutoMode": true },
+                        { "value": "none", "supportsAutoMode": true }]),
                     _ => json!([{ "value": "default", "supportsAutoMode": true },
                         { "value": "small", "supportsAutoMode": false }]),
                 },
@@ -4523,6 +4540,11 @@ fn fake_cli() {
             }
             "apply_flag_settings"
                 if kind == "mute-effort" && request["settings"]["effortLevel"].is_string() => {}
+            "apply_flag_settings"
+                if kind == "refuses-effort" && request["settings"]["effortLevel"].is_string() =>
+            {
+                refuse("Unknown effort")
+            }
             "set_permission_mode"
                 if ["no-edits", "stuck", "mute-auto-no-edits"].contains(&kind.as_str())
                     && request["mode"] == "acceptEdits" =>
@@ -5047,7 +5069,7 @@ async fn a_level_goes_back_when_its_rules_dont_go() {
 async fn a_stricter_level_whose_rules_are_refused_is_no_error() {
     for (kind, model, applied, once_more) in [
         ("no-rules", "", Applied::Reopen, Applied::Reopen),
-        ("no-rules", "small", Applied::InPart, Applied::Reopen),
+        ("no-rules", "small", Applied::InPart, Applied::InPart),
         ("unheard-rules", "", Applied::InPart, Applied::InPart),
     ] {
         let mut fake = Fake::open(kind, Permission::Auto, None).await;
@@ -5061,7 +5083,7 @@ async fn a_stricter_level_whose_rules_are_refused_is_no_error() {
         let again = fake.change(&manual).await.unwrap();
         assert_eq!(again, once_more, "{kind} {model}");
         fake.settings.model = model.into();
-        if kind == "unheard-rules" {
+        if once_more == Applied::InPart {
             fake.is_given_up().await;
         } else {
             fake.ask("Hello").await;
@@ -5684,6 +5706,93 @@ async fn a_refused_auto_with_no_mode_reported_counts_as_manual() {
     );
 }
 
+/// Claude can leave Auto with its model, so the engine asks after a change of that. An effort
+/// says nothing of the permission.
+#[tokio::test]
+async fn a_model_change_says_whether_auto_may_be_lost() {
+    use Permission::{Auto, Full};
+    let lacks = Some("Claude Code can't run this session at “Auto”.");
+    let mute = Some("Claude Code didn't switch the model: Claude Code didn't answer.");
+    let refused = Some("Claude Code didn't switch the model: Model 'none' not found");
+    let effort = Some("Claude Code didn't change the effort: Claude Code didn't answer.");
+    for (kind, start, (model, level), error, is_unsure) in [
+        ("refuses-auto", Auto, ("other", ""), lacks, true),
+        // The same model by its other name, which still goes out.
+        ("mute-model", Auto, ("default", ""), mute, true),
+        ("mute-model", Full, ("default", ""), mute, false),
+        ("mute-effort", Auto, ("", "low"), effort, false),
+        ("keeps-auto", Auto, ("none", ""), refused, false),
+        // Never sent.
+        ("cli", Auto, ("small", ""), lacks, false),
+        ("keeps-auto", Auto, ("other", ""), None, false),
+    ] {
+        let mut fake = Fake::open(kind, start, None).await;
+        assert!(!fake.claude.is_unsure_of_permission(), "{kind}");
+        let next = TurnSettings {
+            model: model.into(),
+            effort: level.into(),
+            ..fake.settings.clone()
+        };
+        let failed = fake.change(&next).await.err().map(|e| e.to_string());
+        assert_eq!(failed.as_deref(), error, "{kind} {start:?} {model}");
+        let says = fake.claude.is_unsure_of_permission();
+        assert_eq!(says, is_unsure, "{kind} {start:?} {model}");
+    }
+
+    // A session that plans has no Auto to lose, and gets no message about its permission.
+    let plan = TurnSettings {
+        access: Access::Plan,
+        ..fake_settings(Auto)
+    };
+    let mut fake = Fake::from(fake_request("cli", &plan, None)).await;
+    let small = TurnSettings {
+        model: "small".into(),
+        ..plan
+    };
+    assert_eq!(fake.change(&small).await.unwrap(), Applied::Now);
+    assert_eq!(fake.live().doubt, None);
+}
+
+/// Claude took the model, which goes out first, so whatever ends the change after it can leave
+/// Claude at Manual.
+#[tokio::test]
+async fn a_change_that_stops_after_its_model_leaves_auto_in_doubt() {
+    use Permission::{AskAll, Auto};
+    // Each is told the same model by its other name, "default", which is also Manual's.
+    for (kind, effort, permission, heard) in [
+        ("refuses-effort", "low", Auto, &["default", "low"][..]),
+        ("mute-effort", "low", Auto, &["default", "low"]),
+        ("mute-auto", "", Auto, &["default", "auto"]),
+        ("unheard-rules", "", AskAll, &["default", "rules"]),
+        ("no-rules", "", AskAll, &["default", "rules"]),
+        // The rules stay: at Manual they may be all that still asks.
+        ("drifts-loose", "", AskAll, &["default", "rules", "default"]),
+        ("mute-manual", "", AskAll, &["default", "rules", "default"]),
+    ] {
+        let mut fake = Fake::open(kind, Auto, None).await;
+        let before = fake.settings.clone();
+        let next = TurnSettings {
+            model: "default".into(),
+            effort: effort.into(),
+            permission,
+            ..before.clone()
+        };
+        let changed = fake.change(&next).await;
+        assert!(!matches!(changed, Ok(Applied::Now)), "{kind}");
+        assert!(fake.claude.is_unsure_of_permission(), "{kind}");
+        let without_effort = TurnSettings {
+            model: next.model.clone(),
+            ..before.clone()
+        };
+        for back in [without_effort, before] {
+            let again = fake.change(&back).await.unwrap();
+            assert_eq!(again, Applied::Reopen, "{kind} {:?}", back.model);
+        }
+        assert!(fake.claude.is_unsure_of_permission(), "{kind}");
+        assert_eq!(fake.overheard().await, heard, "{kind}: nothing after it");
+    }
+}
+
 /// Only a new process ends a doubt, so a change that goes through may leave none.
 #[tokio::test]
 async fn a_model_that_keeps_auto_leaves_no_doubt() {
@@ -5774,8 +5883,8 @@ async fn going_back_continues_on_a_copy() {
     assert_eq!(texts(&given), ["Hello"]);
 }
 
-/// The engine compares nothing: it hands over what a changed session needs, and the driver
-/// must not take it for something Claude still knows.
+/// After going back, the driver sends what the next turn brings, also when it is the text it
+/// gave last.
 #[tokio::test]
 async fn going_back_forgets_which_instructions_were_given() {
     let mut fake = Fake::open("cli", Permission::AskAll, None).await;
@@ -5810,7 +5919,7 @@ async fn a_cancelled_message_takes_its_instructions_back() {
         fake.answered().await;
     }
 
-    // What never fitted the command line comes back with what the next turn brings.
+    // What never fitted the command line gives way to what the next turn brings.
     let request = OpenRequest {
         instructions: long.clone(),
         ..fake_request("cli", &settings, None)
@@ -5821,7 +5930,67 @@ async fn a_cancelled_message_takes_its_instructions_back() {
     fake.answered().await;
     fake.turn("Hello", Some("Be brief.")).await.unwrap();
     let given = fake.answered().await.0;
-    assert_eq!(texts(&given), [long.as_str(), "Be brief.", "Hello"]);
+    assert_eq!(texts(&given), ["Be brief.", "Hello"]);
+}
+
+impl Fake {
+    /// Sends one that a hook of the user's own blocks, so Claude never reads it.
+    async fn blocked(&mut self, instructions: Option<&str>) {
+        self.turn("blocked", instructions).await.unwrap();
+        let (_, events) = self.answered().await;
+        let Some(DriverEvent::TurnDone { outcome, error, .. }) = events.last() else {
+            panic!("{events:?}")
+        };
+        let ended = (*outcome, error.as_deref());
+        assert_eq!(ended, (Outcome::Failed, Some(BLOCKED)));
+        assert_eq!(wire(&events).last().unwrap()["unread"], true);
+        // The engine takes either for a sign that the message was read.
+        let is_read = |event: &DriverEvent| {
+            matches!(
+                event,
+                DriverEvent::Item { .. } | DriverEvent::NativeTurn { .. }
+            )
+        };
+        assert!(!events.iter().any(is_read), "{events:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_message_takes_its_instructions_back() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    fake.ask("Hello").await;
+    fake.blocked(Some("Be brief.")).await;
+    for given in [&["Be brief.", "Again"][..], &["Again"]] {
+        fake.turn("Again", Some("Be brief.")).await.unwrap();
+        assert_eq!(texts(&fake.answered().await.0), given);
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_message_takes_a_long_opening_back() {
+    let long = "x".repeat(16_001);
+    let request = OpenRequest {
+        instructions: long.clone(),
+        ..fake_request("cli", &fake_settings(Permission::AskAll), None)
+    };
+    let mut fake = Fake::from(request).await;
+    fake.blocked(None).await;
+    for given in [&[long.as_str(), "Again"][..], &["Again"]] {
+        assert_eq!(texts(&fake.ask("Again").await), given);
+    }
+}
+
+#[tokio::test]
+async fn the_last_instructions_given_replace_those_of_cancelled_messages() {
+    let mut fake = Fake::open("cli", Permission::AskAll, None).await;
+    fake.ask("Hello").await;
+    for given in ["Be brief.", "Be exact."] {
+        fake.turn("queued", Some(given)).await.unwrap();
+        fake.claude.interrupt().await.unwrap();
+        fake.answered().await;
+    }
+    fake.turn("Again", Some("Be brief.")).await.unwrap();
+    assert_eq!(texts(&fake.answered().await.0), ["Be brief.", "Again"]);
 }
 
 /// Too large for a block, so Claude is told its path and reads it itself.

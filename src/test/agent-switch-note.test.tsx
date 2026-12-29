@@ -9,6 +9,7 @@ import type {
   Agent,
   Conversation,
   Isolation,
+  PageEvent,
   SessionRecord,
   Snapshot,
 } from "@/features/agent/contract";
@@ -272,10 +273,8 @@ describe("the note under the box", () => {
     ]);
     await pickAgent(user, "Codex");
     await happens("a", { kind: "sessionPatched", patch: { agent: "codex" } });
-    await answer("configureSession", {
-      now: [],
-      nextTurn: ["agent", "model", "effort"],
-    });
+    const nextTurn = ["agent", "model", "effort"];
+    await happens("a", { kind: "nextTurnChanged", nextTurn });
     expect(note()).toMatch(/^Codex takes over when Claude has finished/);
     expect(screen.queryByText("from the next turn")).toBeNull();
     await happens(
@@ -284,11 +283,41 @@ describe("the note under the box", () => {
       { kind: "phaseChanged", phase: "idle" },
     );
     expect(note()).toMatch(/^Your next message goes to Codex/);
-    await happens("a", {
-      kind: "turnStarted",
-      turn: { ...running("t2"), agent: "codex" },
-    });
+    await happens(
+      "a",
+      { kind: "turnStarted", turn: { ...running("t2"), agent: "codex" } },
+      { kind: "nextTurnChanged", nextTurn: [] },
+    );
     expect(note()).toBeNull();
+  });
+
+  it("leaves the permission its own mark, also when the old agent is picked again", async () => {
+    const { user } = await drawComposer([
+      session("a", { phase: "running", turns: [running("t1")] }),
+    ]);
+    // Throws when there is more than one.
+    const markStands = () => {
+      const mark = screen.getByText("from the next turn");
+      const place = button(/^Permission/).compareDocumentPosition(mark);
+      expect(place & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    };
+    await pickAgent(user, "Codex");
+    await happens("a", { kind: "sessionPatched", patch: { agent: "codex" } });
+    const nextTurn = ["agent", "model", "effort", "permission"];
+    await happens("a", { kind: "nextTurnChanged", nextTurn });
+    expect(note()).toMatch(/^Codex takes over when Claude has finished/);
+    markStands();
+    await answer("configureSession", { now: [], nextTurn });
+    await user.keyboard("{Escape}");
+    await act(flush);
+    await pickAgent(user, "Claude");
+    await happens(
+      "a",
+      { kind: "sessionPatched", patch: { agent: "claude" } },
+      { kind: "nextTurnChanged", nextTurn: ["permission"] },
+    );
+    expect(note()).toBeNull();
+    markStands();
   });
 
   it("reads out one sentence at a time", async () => {
@@ -547,17 +576,24 @@ describe("going back to an agent", () => {
     expect(sent("configureSession")).toEqual([["a", { agent: "copilot" }]]);
   });
 
-  it("marks nothing as waiting that the running turn has", async () => {
+  it("says nothing once the agent that works is picked again", async () => {
     const works = { ...running("t1"), model: "opus", effort: "high" };
-    const { user } = await drawComposer([busy({ turns: [works] })]);
+    const nextTurn = ["agent", "model", "effort"];
+    const { user } = await drawComposer([busy({ turns: [works], nextTurn })]);
+    expect(note()).toMatch(/^Codex takes over when Claude has finished/);
     await pickAgent(user, "Claude");
-    await happens("a", { kind: "sessionPatched", patch: { agent: "claude" } });
-    await answer("configureSession", {
-      now: [],
-      nextTurn: ["agent", "model", "effort"],
-    });
-    expect(note()).toBeNull();
-    expect(screen.queryByText("from the next turn")).toBeNull();
+    expect(sent("configureSession")).toEqual([
+      ["a", { agent: "claude", model: "opus", effort: "high" }],
+    ]);
+    // The page can draw between the two.
+    for (const event of [
+      { kind: "sessionPatched", patch: { agent: "claude" } },
+      { kind: "nextTurnChanged", nextTurn: [] },
+    ] satisfies PageEvent[]) {
+      await happens("a", event);
+      expect(note()).toBeNull();
+      expect(screen.queryByText("from the next turn")).toBeNull();
+    }
   });
 
   it("brings them to a plan it starts to edit from", async () => {

@@ -379,6 +379,32 @@ async fn instructions_too_long_for_an_entry_go_in_front() {
 }
 
 #[tokio::test]
+async fn later_instructions_replace_those_of_a_refused_prompt() {
+    // As an entry, and in front of the message.
+    for fits in [true, false] {
+        let rig = Rig::new().await;
+        if !fits {
+            rig.fake.always(ENTRY, refused(413));
+        }
+        let mut opened = rig.open().await;
+        let with = |text: &str, instructions: &str| TurnInput {
+            instructions: Some(instructions.into()),
+            ..rig.input(text)
+        };
+        rig.fake.once(PROMPT, refused(500));
+        let taken = opened.driver.start_turn(with("a", "Be brief.")).await;
+        assert!(taken.is_err());
+        let next = with("b", "Be exact.");
+        opened.driver.start_turn(next).await.unwrap();
+        let told = ["Be brief.", "Be exact."].map(|text| json!({ "value": text }));
+        assert_eq!(rig.fake.bodies(ENTRY), told);
+        let text = if fits { "b" } else { "Be exact.\n\nb" };
+        assert_eq!(rig.fake.bodies(PROMPT)[1]["text"], text);
+        ended(opened).await;
+    }
+}
+
+#[tokio::test]
 async fn a_prompt_that_isnt_taken_leaves_the_driver_idle() {
     for answer in [refused(500), Answer::Cut] {
         let rig = Rig::new().await;

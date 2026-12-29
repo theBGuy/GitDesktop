@@ -31,6 +31,8 @@ pub(super) const BAD_CALL: &str = "GitDesktop doesn't understand this call.";
 pub(crate) const TOO_MANY_CALLS: &str =
     "Too many of your calls are still waiting for an answer. Wait for one of them first.";
 pub(super) const NOT_ALLOWED: &str = "The user hasn't allowed this in GitDesktop.";
+pub(super) const MODEL_CHANGES: &str =
+    "The user is changing this session's model. Try again in a moment.";
 pub(super) const TWO_AT_WORK: &str = "Two agents you asked are still working. Wait for one first.";
 pub(super) const FOUR_AT_WORK: &str =
     "Four agents that sessions asked are still working. Try again when one of them has ended.";
@@ -257,6 +259,7 @@ mod tests {
             TASK_TOO_LONG,
             TOO_MANY_CALLS,
             NOT_ALLOWED,
+            MODEL_CHANGES,
             TWO_AT_WORK,
             FOUR_THIS_TURN,
             NO_TURN,

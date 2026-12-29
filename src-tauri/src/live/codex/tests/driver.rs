@@ -530,41 +530,39 @@ async fn a_turn_that_edits_freely_keeps_the_guarded_places() {
         server.asked("thread/start")[0]["config"]["permissions"],
         profile
     );
-    let mut turns = 0;
-    let mut turn = async |settings: &TurnSettings| {
-        turns += 1;
+    let turn = async |codex: &mut Codex, server: &mut Server, settings: &TurnSettings| {
         codex.start_turn(prompt(settings.clone())).await.unwrap();
         server.until("nativeTurn").await;
-        let started = server.asked("turn/start").pop().unwrap();
-        server.say(
-            "turn/completed",
-            ended(&format!("turn-{turns}"), "completed"),
-        );
+        let mut asked = server.asked("turn/start");
+        let id = format!("turn-{}", asked.len());
+        server.say("turn/completed", ended(&id, "completed"));
         server.until("turnDone").await;
+        let started = asked.pop().unwrap();
         (
             started["permissions"].clone(),
             started["sandboxPolicy"]["type"].clone(),
         )
     };
     let kept = (json!("gitdesktop"), Value::Null);
-    assert_eq!(turn(&freely).await, kept);
+    let workspace = (Value::Null, json!("workspaceWrite"));
+    for _ in 0..2 {
+        assert_eq!(turn(&mut codex, &mut server, &freely).await, kept);
+    }
     let ask = with(Access::Edit, Permission::AskAll);
-    let full = with(Access::Edit, Permission::Full);
-    assert_eq!(turn(&ask).await, (Value::Null, json!("workspaceWrite")));
-    assert_eq!(turn(&full).await, (Value::Null, json!("dangerFullAccess")));
-    assert_eq!(turn(&freely).await, kept);
+    let (mut asking, mut other) = open(ask.clone(), |_| None).await;
+    assert_eq!(turn(&mut asking, &mut other, &ask).await, workspace);
     std::fs::remove_dir(folder.path().join(".husky")).unwrap();
     // Gone since the look: named, it would come back as a folder.
-    assert_eq!(turn(&freely).await, (Value::Null, json!("workspaceWrite")));
+    assert_eq!(turn(&mut codex, &mut server, &freely).await, workspace);
     // The next turn's own look finds that out, and the others stay kept on a new connection.
     let mut fewer = with(Access::Edit, Permission::EditFreely);
     fewer.kept = guarded_and_there(folder.path()).await;
     assert_eq!(codex.configure(&fewer).await.unwrap(), Applied::Reopen);
     // It only matters to a turn that has the profile. A look that failed says nothing, but the
     // place is gone all the same.
-    let mut asks = fewer.clone();
-    asks.permission = Permission::AskAll;
-    assert_eq!(codex.configure(&asks).await.unwrap(), Applied::Now);
+    let mut looser = fewer.clone();
+    looser.permission = Permission::Full;
+    assert_eq!(codex.configure(&looser).await.unwrap(), Applied::NextTurn);
     let mut unsure = fewer.clone();
     unsure.kept = Kept {
         names: Vec::new(),
@@ -573,13 +571,17 @@ async fn a_turn_that_edits_freely_keeps_the_guarded_places() {
     };
     assert_eq!(codex.configure(&unsure).await.unwrap(), Applied::Reopen);
     std::fs::create_dir(folder.path().join(".husky")).unwrap();
-    assert_eq!(codex.configure(&unsure).await.unwrap(), Applied::Now);
+    assert_eq!(codex.configure(&unsure).await.unwrap(), Applied::NextTurn);
     // What Codex keeps by itself is no difference.
     std::fs::create_dir(folder.path().join(".agents")).unwrap();
     let mut same = freely.clone();
     same.kept = guarded_and_there(folder.path()).await;
     assert_ne!(same.kept, freely.kept);
-    assert_eq!(codex.configure(&same).await.unwrap(), Applied::Now);
+    assert_eq!(codex.configure(&same).await.unwrap(), Applied::NextTurn);
+    // The thread still names the profile, and this turn has none.
+    let full = with(Access::Edit, Permission::Full);
+    let open_to_all = (Value::Null, json!("dangerFullAccess"));
+    assert_eq!(turn(&mut codex, &mut server, &full).await, open_to_all);
 
     let plan = with(Access::Plan, Permission::EditFreely);
     let (_codex, server) = open(plan, |_| None).await;
@@ -1263,25 +1265,32 @@ async fn an_answer_past_the_limit_counts_while_the_start_waits_its_turn() {
     tokio::time::sleep(SOON).await;
     waits_on(&mut call).await;
 
+    // Room for the one that waited, then for what the answer led to.
     server.next().await;
     blocked.await;
+    server.next().await;
     let started = tokio::time::timeout(AT_ONCE, call).await;
     assert_eq!(started.expect("its answer is there"), Ok(turn));
     assert!(!client.is_ended());
 }
 
-/// What Codex told of its turn without answering counts, also when the process is gone before
-/// the start has its turn to report.
+const ENDED_START: &str = "Codex couldn't start the turn: its process has ended.";
+
+/// A start without an answer is never taken for accepted, whatever Codex told of a turn before it
+/// ended by itself. The engine takes the turn for over with the error, so that waits for the end,
+/// also when the start's limit passes meanwhile.
 #[tokio::test]
-async fn a_process_that_ends_by_itself_leaves_a_waiting_start_the_turn_that_began() {
+async fn a_process_that_ends_by_itself_fails_a_waiting_start_whatever_began() {
     let in_turn = |mut params: Value| {
         params["threadId"] = json!("thread-1");
         params["turnId"] = json!("turn-7");
         params
     };
     let answer = json!({ "type": "agentMessage", "id": "m7", "text": "Done." });
-    for began in [true, false] {
-        let (client, mut server, sink, _never) = slow_to_end();
+    let cases = [(true, SOON), (false, SOON), (true, HANG_GUARD)];
+    for (began, limit) in cases {
+        let case = format!("{began} {limit:?}");
+        let (client, mut server, sink, may_end) = slow_to_end();
         if began {
             let started = json!({ "threadId": "thread-1", "turn": { "id": "turn-7" } });
             server.say("turn/started", started);
@@ -1291,27 +1300,26 @@ async fn a_process_that_ends_by_itself_leaves_a_waiting_start_the_turn_that_bega
         }
         server.fill(&sink).await;
         let blocked = sent(client.with(|mapper| mapper.say("m", "Full.".into()))).await;
-        let mut call = sent(client.call("turn/start", json!({}), SOON, Means::Turn)).await;
+        let mut call = sent(client.call("turn/start", json!({}), limit, Means::Turn)).await;
         waits_on(&mut call).await;
         server.end();
         server.is_ending().await;
         assert!(client.is_ended());
 
+        // From here on the start could give up.
         server.next().await;
         blocked.await;
-        let start = tokio::time::timeout(AT_ONCE, call);
-        if !began {
-            let start = start.await.expect("nothing answers it now");
-            assert_eq!(start, Err(CallError::Ended));
-            continue;
-        }
-        let (start, seen) = tokio::join!(start, server.until("turnDone"));
-        let turn = json!({ "turn": { "id": "turn-7" } });
-        assert_eq!(start.expect("its turn is known"), Ok(turn));
-        assert_eq!(of_kind(&seen, "nativeTurn")[0]["nativeId"], "turn-7");
-        let last = of_kind(&seen, "item").pop().unwrap();
-        assert_eq!(last["item"]["text"], "Done.");
-        assert_eq!(seen.last().unwrap()["outcome"], "done");
+        waits_on(&mut call).await;
+        may_end.notify_one();
+        let start = tokio::time::timeout(AT_ONCE, call).await;
+        assert_eq!(start.expect("it is gone"), Err(CallError::Ended), "{case}");
+        // The filler and what was blocked are notes.
+        let mut seen = server.until("exited").await;
+        // The engine can hear of the exit first.
+        assert_eq!(seen.pop().unwrap()["stderrTail"], ENDED_START, "{case}");
+        seen.retain(|event| event["kind"] != "note");
+        assert_eq!(seen, NOTHING, "{case}");
+        assert_eq!(*server.at_once.lock().unwrap(), Some(false), "{case}");
     }
 }
 
@@ -1767,7 +1775,8 @@ async fn when_a_change_of_settings_applies() {
         permission,
         ..start.clone()
     };
-    let cases = |idle: Applied| {
+    let next_turn = Applied::NextTurn;
+    let cases = || {
         let mut moved = start.clone();
         moved.cwd = PathBuf::from("/work/other");
         moved.model = "other".into();
@@ -1778,9 +1787,9 @@ async fn when_a_change_of_settings_applies() {
             ..start.clone()
         };
         [
-            (start.clone(), idle),
-            (moved, idle),
-            (with(Access::Edit, Permission::Full), idle),
+            (start.clone(), next_turn),
+            (moved, next_turn),
+            (with(Access::Edit, Permission::Full), next_turn),
             // Each has its own web search and hooks.
             (with(Access::Plan, Permission::Full), Applied::Reopen),
             (with(Access::Research, Permission::Full), Applied::Reopen),
@@ -1790,7 +1799,8 @@ async fn when_a_change_of_settings_applies() {
             (with(Access::Edit, Permission::Auto), Applied::Reopen),
         ]
     };
-    for (n, (next, applied)) in cases(Applied::Now).into_iter().enumerate() {
+    // Between two turns no less: Codex hears of a change with the turn that starts.
+    for (n, (next, applied)) in cases().into_iter().enumerate() {
         assert_eq!(codex.configure(&next).await.unwrap(), applied, "{n}");
         // A turn on the old servers would be a silent mistake.
         if applied == Applied::Reopen {
@@ -1804,7 +1814,7 @@ async fn when_a_change_of_settings_applies() {
         assert!(codex.configure(&refused).await.is_err());
     }
     codex.start_turn(prompt(start.clone())).await.unwrap();
-    for (n, (next, applied)) in cases(Applied::NextTurn).into_iter().enumerate() {
+    for (n, (next, applied)) in cases().into_iter().enumerate() {
         assert_eq!(codex.configure(&next).await.unwrap(), applied, "{n}");
     }
 
@@ -1819,30 +1829,32 @@ async fn when_a_change_of_settings_applies() {
             assert_eq!(codex.configure(&next).await.unwrap(), Applied::Reopen);
             assert!(codex.start_turn(prompt(next)).await.is_err());
         }
-        let same = codex.configure(&auto).await.unwrap();
-        assert_eq!(same == Applied::NextTurn, running);
-        assert_ne!(same, Applied::Reopen);
+        assert_eq!(codex.configure(&auto).await.unwrap(), Applied::NextTurn);
     }
 }
 
-/// Codex leaves a subagent the policy it was started with, also when it gets work again after it
-/// was done. Only the connection's end takes that away.
+/// Codex leaves a subagent, and a turn that it began by itself, the policy they started with. Only
+/// the connection's end takes that away, so a stricter one never follows on the same connection.
 #[tokio::test]
-async fn a_stricter_level_waits_for_no_subagent() {
+async fn a_stricter_level_gets_a_connection_of_its_own() {
     let (full, asks) = (Permission::Full, Permission::AskAll);
-    let (now, next, reopen) = (Applied::Now, Applied::NextTurn, Applied::Reopen);
+    let freely = Permission::EditFreely;
+    let (next, reopen) = (Applied::NextTurn, Applied::Reopen);
     let (none, runs, done) = (None, Some(true), Some(false));
-    // The subagent, if there is one, and what the change answers in the turn, and once it is
-    // over. Within the turn one can still start, so the stricter level is asked for again.
-    for (from, to, subagent, during, after) in [
-        (full, asks, runs, reopen, reopen),
-        (full, Permission::EditFreely, runs, reopen, reopen),
-        (Permission::EditFreely, asks, runs, reopen, reopen),
-        (full, asks, done, reopen, reopen),
-        (full, asks, none, reopen, now),
-        (asks, full, runs, next, now),
-        (asks, full, done, next, now),
-        (asks, asks, runs, next, now),
+    // The subagent, if there is one, and what the change answers, in the turn as well as once it
+    // is over.
+    for (from, to, subagent, applied) in [
+        (full, asks, runs, reopen),
+        (full, freely, runs, reopen),
+        (freely, asks, runs, reopen),
+        (full, asks, done, reopen),
+        (full, asks, none, reopen),
+        (full, freely, none, reopen),
+        (freely, asks, none, reopen),
+        (asks, full, runs, next),
+        (asks, full, done, next),
+        (asks, full, none, next),
+        (asks, asks, runs, next),
     ] {
         let case = format!("{from:?} to {to:?}, runs {subagent:?}");
         let (mut codex, mut server) = open(at(from), |_| None).await;
@@ -1858,16 +1870,76 @@ async fn a_stricter_level_waits_for_no_subagent() {
         }
         server.so_far().await;
         let answer = codex.configure(&at(to)).await.unwrap();
-        assert_eq!(answer, during, "{case}");
+        assert_eq!(answer, applied, "{case}");
         server.say("turn/completed", ended("turn-1", "completed"));
         server.so_far().await;
         let answer = codex.configure(&at(to)).await.unwrap();
-        assert_eq!(answer, after, "{case}");
+        assert_eq!(answer, applied, "{case}");
         let started = codex.start_turn(prompt(at(to))).await;
-        assert_eq!(started.is_err(), after == reopen, "{case}");
+        assert_eq!(started.is_err(), applied == reopen, "{case}");
         let turns = server.asked("turn/start").len();
-        assert_eq!(turns, if after == reopen { 1 } else { 2 }, "{case}");
+        assert_eq!(turns, if applied == reopen { 1 } else { 2 }, "{case}");
     }
+}
+
+/// Whatever came before it. After a refused start nobody knows whether Codex took its policy.
+#[tokio::test]
+async fn a_stricter_start_never_goes_out() {
+    let (asks, full) = (at(Permission::AskAll), at(Permission::Full));
+    for (opened_at, before) in [
+        (&full, "nothing"),
+        (&full, "a turn"),
+        (&full, "a refused start"),
+        (&full, "a turn of its own"),
+        (&asks, "a looser turn"),
+        (&asks, "a refused looser start"),
+    ] {
+        let refuses = move |message: &Value| {
+            let is_refused = message["method"] == "turn/start" && before.contains("refused");
+            is_refused.then(|| refused(message, "busy"))
+        };
+        let (mut codex, mut server) = open(opened_at.clone(), refuses).await;
+        let turn = match before {
+            "nothing" => None,
+            "a turn of its own" => {
+                let own = json!({ "threadId": "thread-1", "turn": { "id": "own-1" } });
+                server.say("turn/started", own);
+                Some("own-1")
+            }
+            _ => {
+                let started = codex.start_turn(prompt(full.clone())).await;
+                assert_eq!(started.is_err(), before.contains("refused"), "{before}");
+                started.is_ok().then_some("turn-1")
+            }
+        };
+        if let Some(turn) = turn {
+            server.say("turn/completed", ended(turn, "completed"));
+        }
+        server.so_far().await;
+        let sent = server.asked("turn/start").len();
+        let answer = codex.configure(&asks).await.unwrap();
+        assert_eq!(answer, Applied::Reopen, "{before}");
+        let started = codex.start_turn(prompt(asks.clone())).await;
+        let why = started.unwrap_err().to_string();
+        assert!(why.contains("need a new connection to Codex"), "{why}");
+        assert_eq!(server.asked("turn/start").len(), sent, "{before}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_start_goes_out_again_on_the_same_connection() {
+    let mut attempts = 0;
+    let first_fails = move |message: &Value| {
+        attempts += usize::from(message["method"] == "turn/start");
+        (message["method"] == "turn/start" && attempts == 1).then(|| refused(message, "busy"))
+    };
+    let asks = at(Permission::AskAll);
+    let (mut codex, server) = open(asks.clone(), first_fails).await;
+    assert!(codex.start_turn(prompt(asks.clone())).await.is_err());
+    let answer = codex.configure(&asks).await.unwrap();
+    assert_eq!(answer, Applied::NextTurn);
+    codex.start_turn(prompt(asks)).await.unwrap();
+    assert_eq!(server.asked("turn/start").len(), 2);
 }
 
 // ----------------------------------------------------------------- replies
@@ -2235,22 +2307,148 @@ async fn a_call_gives_up_in_time_and_a_late_answer_changes_nothing() {
     assert!(!client.is_ended());
 }
 
-/// The reply was lost, and what it would have named is there.
+const UNANSWERED: &str = "Codex couldn't start the turn: it didn't answer in time.";
+
+/// Codex answers a start right after it has made the turn, so what ran beside the silence isn't
+/// taken for ours.
 #[tokio::test]
-async fn a_turn_that_began_while_ours_was_unanswered_is_ours() {
-    let (client, _reader, mut server) = unanswered();
+async fn a_turn_that_began_while_ours_was_unanswered_isnt_taken_for_ours() {
+    let (client, mut server, _sink, may_end) = slow_to_end();
     let started = json!({ "threadId": "thread-1", "turn": { "id": "turn-7" } });
     server.say("turn/started", started);
+    let asks = json!({
+        "id": 9, "method": "item/commandExecution/requestApproval",
+        "params": { "threadId": "thread-1", "turnId": "turn-7", "itemId": "i", "command": "x" },
+    });
+    server.print(&asks.to_string());
     assert_eq!(server.so_far().await, NOTHING, "it waits for the reply");
-    let reply = client.call("turn/start", json!({}), SOON, Means::Turn);
-    assert_eq!(reply.await, Ok(json!({ "turn": { "id": "turn-7" } })));
-    server.print("{\"id\":1,\"result\":{\"turn\":{\"id\":\"turn-7\"}}}");
-    assert_eq!(
-        server.so_far().await,
-        [json!({ "kind": "nativeTurn", "nativeId": "turn-7" })],
-        "it isn't reported as Codex's own"
-    );
-    assert!(!client.is_ended());
+    let mut call = sent(client.call("turn/start", json!({}), SOON, Means::Turn)).await;
+    tokio::select! {
+        biased;
+        early = &mut call => panic!("its process still runs: {early:?}"),
+        () = server.is_ending() => {}
+    }
+    assert_eq!(*server.at_once.lock().unwrap(), Some(true));
+    assert!(client.is_ended(), "nothing more is sent");
+    waits_on(&mut call).await;
+
+    may_end.notify_one();
+    let late = tokio::time::timeout(AT_ONCE, call).await;
+    assert_eq!(late.expect("it is gone"), Err(CallError::TimedOut));
+    let seen = server.until("exited").await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    // The engine can hear of the exit first.
+    assert_eq!(seen[0]["stderrTail"], UNANSWERED);
+    assert!(server.events.try_recv().is_err());
+    assert_eq!(server.methods(), ["turn/start"]);
+    let answers = server.sent.lock().unwrap().len() - 1;
+    assert_eq!(answers, 0, "nobody was asked");
+}
+
+/// The reader has the answer in hand, but the start was ahead of it.
+#[tokio::test]
+async fn an_answer_counts_no_more_once_the_end_is_decided() {
+    let (client, mut server, sink, may_end) = slow_to_end();
+    server.fill(&sink).await;
+    let blocked = sent(client.with(|mapper| mapper.say("m", "Full.".into()))).await;
+    let mut call = sent(client.call("turn/start", json!({}), SOON, Means::Turn)).await;
+    waits_on(&mut call).await;
+    let answer = json!({ "id": 1, "result": { "turn": { "id": "turn-7" } } });
+    server.print(&answer.to_string());
+    // Time for the reader to wait behind the start.
+    tokio::time::sleep(SOON).await;
+
+    server.next().await;
+    blocked.await;
+    waits_on(&mut call).await;
+    may_end.notify_one();
+    let late = tokio::time::timeout(AT_ONCE, call).await;
+    assert_eq!(late.expect("it is gone"), Err(CallError::TimedOut));
+    let seen = server.until("exited").await;
+    assert!(of_kind(&seen, "nativeTurn").is_empty(), "{seen:?}");
+}
+
+/// The engine takes what it was sent before a call returns ahead of the answer.
+#[tokio::test]
+async fn what_waited_for_an_answer_is_reported_ahead_of_it() {
+    let turn = json!({ "turn": { "id": "turn-8" } });
+    let refusal = CallError::Refused {
+        message: "busy".into(),
+    };
+    for (answer, expected) in [
+        (json!({ "id": 1, "result": turn }), Ok(turn)),
+        (
+            json!({ "id": 1, "error": { "message": "busy" } }),
+            Err(refusal),
+        ),
+    ] {
+        let (client, mut server, sink, _never) = slow_to_end();
+        let started = json!({ "threadId": "thread-1", "turn": { "id": "turn-7" } });
+        server.say("turn/started", started);
+        assert_eq!(server.so_far().await, NOTHING, "it waits for the reply");
+        server.fill(&sink).await;
+        let mut call = sent(client.call("turn/start", json!({}), HANG_GUARD, Means::Turn)).await;
+        server.print(&answer.to_string());
+        let is_taken_in = async {
+            while client.read(|mapper| mapper.running_turn().is_none()) {
+                tokio::task::yield_now().await;
+            }
+        };
+        let taken_in = tokio::time::timeout(HANG_GUARD, is_taken_in).await;
+        taken_in.expect("the reader takes the answer in");
+        // It has no room yet for what Codex began.
+        let early = tokio::time::timeout(Duration::ZERO, &mut call).await;
+        assert!(early.is_err(), "ahead of its events: {early:?}");
+
+        let room = ["turnStarted", "nativeTurn"];
+        for _ in room {
+            server.next().await;
+        }
+        let answered = tokio::time::timeout(HANG_GUARD, call).await;
+        assert_eq!(answered.expect("nothing holds it up"), expected);
+        let mut seen = Vec::new();
+        while let Ok(event) = server.events.try_recv() {
+            seen.push(wire(&event));
+        }
+        let last = seen.split_off(seen.len() - room.len());
+        let kinds = last.iter().map(|event| event["kind"].as_str().unwrap());
+        assert_eq!(kinds.collect::<Vec<_>>(), room);
+        assert_eq!(last[1]["nativeId"], "turn-7");
+    }
+}
+
+/// Codex began it just before the start went out. The engine can end it with the words of the
+/// exit, and they mustn't be about the start.
+#[tokio::test]
+async fn an_exit_beside_a_waiting_start_has_its_own_words_while_a_turn_runs() {
+    for gives_up in [false, true] {
+        let (client, mut server, _sink, may_end) = slow_to_end();
+        let own = json!({ "threadId": "thread-1", "turn": { "id": "own-1" } });
+        let begins = |mapper: &mut Mapper| {
+            mapper.refused();
+            mapper.handle(json!({ "method": "turn/started", "params": own }));
+            mapper.starting(Access::Edit, Permission::AskAll);
+        };
+        client.with(begins).await;
+        let (limit, error) = match gives_up {
+            true => (SOON, CallError::TimedOut),
+            false => (HANG_GUARD, CallError::Ended),
+        };
+        let mut call = sent(client.call("turn/start", json!({}), limit, Means::Turn)).await;
+        if !gives_up {
+            server.end();
+        }
+        tokio::select! {
+            biased;
+            early = &mut call => panic!("its process still runs: {early:?}"),
+            () = server.is_ending() => {}
+        }
+        may_end.notify_one();
+        assert_eq!(call.await, Err(error));
+        let seen = server.until("exited").await;
+        let said = seen.last().unwrap()["stderrTail"].as_str().unwrap();
+        assert!(said.ends_with("the end hush-hush"), "{gives_up}: {said}");
+    }
 }
 
 /// Nobody can tell whether it runs, so the process that may run it goes.
@@ -2261,6 +2459,7 @@ async fn an_unanswered_turn_nobody_saw_ends_the_connection() {
         .call("turn/start", json!({}), SOON, Means::Turn)
         .await;
     assert_eq!(late, Err(CallError::TimedOut));
+    assert_eq!(*server.at_once.lock().unwrap(), Some(true), "it is gone");
     assert!(client.is_ended(), "nothing more is sent");
     let after = client
         .call("x", json!({}), HANG_GUARD, Means::Nothing)
@@ -2514,6 +2713,40 @@ async fn a_close_after_another_reviewer_gives_the_process_no_time() {
     // Not as a line: the reader would end the process itself.
     live.client.with(|mapper| mapper.handle(other)).await;
     assert!(live.client.contradiction().is_some());
+
+    // It is looked at once, and doesn't get to wait.
+    let _ = tokio::time::timeout(Duration::ZERO, codex.close()).await;
+    let exit = process.handle().wait(HANG_GUARD).await;
+    assert!(exit.is_some(), "it still runs");
+    remove_when_free(dir);
+}
+
+/// The engine takes the turn for over, and Codex may still work in it.
+#[tokio::test]
+async fn a_close_after_a_start_gave_up_gives_the_process_no_time() {
+    use crate::proc_tree::test_support::remove_when_free;
+    let dir = tempfile::Builder::new()
+        .prefix("gd-live-codex-")
+        .tempdir()
+        .unwrap();
+    // It doesn't answer the start for longer than this test waits.
+    let busy = match cfg!(windows) {
+        true => "ping -n 300 127.0.0.1 >nul",
+        false => "sleep 300",
+    };
+    let mut request = open_request(editing());
+    request.launch = real_launch(dir.path(), busy.into());
+    let (sink, _events) = DriverSink::channel();
+    let opened = tokio::time::timeout(HANG_GUARD, Codex::open(request, sink)).await;
+    let (codex, _) = opened.expect("open returns").unwrap();
+    let live = codex.0.as_ref().unwrap();
+    // Held on to, so that only the close can end it.
+    let (process, client) = (live.process.clone().unwrap(), live.client.clone());
+    let call = sent(client.call("turn/start", json!({}), SOON, Means::Turn)).await;
+    tokio::time::sleep(SOON * 2).await;
+    // Nothing else runs from here to the close, or the reader would end the process itself.
+    let _call = sent(call).await;
+    assert!(client.is_ended(), "it has given up");
 
     // It is looked at once, and doesn't get to wait.
     let _ = tokio::time::timeout(Duration::ZERO, codex.close()).await;

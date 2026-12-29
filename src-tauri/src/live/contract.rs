@@ -1363,6 +1363,11 @@ pub enum SessionEvent {
         capabilities: Capabilities,
         held_elsewhere: bool,
     },
+    /// Page only.
+    NextTurnChanged {
+        /// `Snapshot::next_turn`.
+        next_turn: Vec<String>,
+    },
     TurnStarted {
         turn: Turn,
     },
@@ -1440,6 +1445,7 @@ impl SessionEvent {
             self,
             Self::PhaseChanged { .. }
                 | Self::ConnectionChanged { .. }
+                | Self::NextTurnChanged { .. }
                 | Self::ItemDelta { .. }
                 | Self::Unknown
         )
@@ -1668,10 +1674,6 @@ pub struct ConfigurePatch {
 pub struct ConfigureResult {
     pub now: Vec<String>,
     pub next_turn: Vec<String>,
-    /// Set while nobody can say what settings the connection has: a change or a start failed, or
-    /// a change was taken only in part.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unsure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1823,6 +1825,10 @@ pub struct Snapshot {
     pub meter: Option<Meter>,
     pub capabilities: Capabilities,
     pub held_elsewhere: bool,
+    /// The settings, by patch name and in one order, that the running turn doesn't surely have as
+    /// the record says; between two turns, one the agent would begin by itself while its connection
+    /// stays open. One whose change is on its way to the agent isn't added until that is answered.
+    pub next_turn: Vec<String>,
     pub seq: u64,
 }
 
@@ -2377,6 +2383,7 @@ mod tests {
             json!({
                 "kind": "connectionChanged", "capabilities": capabilities(), "heldElsewhere": true,
             }),
+            json!({ "kind": "nextTurnChanged", "nextTurn": ["model"] }),
             json!({ "kind": "turnStarted", "turn": full_turn() }),
             json!({ "kind": "turnPatched", "turnId": "t", "nativeId": "n", "before": "b" }),
             json!({ "kind": "itemUpserted", "turnId": "t", "item": items()[2] }),
@@ -2615,7 +2622,7 @@ mod tests {
         round_trips::<Capabilities>(&capabilities());
         let snapshot = json!({
             "record": bare_record(), "turns": [], "requests": [], "queue": [], "phase": "idle",
-            "capabilities": capabilities(), "heldElsewhere": false, "seq": 1,
+            "capabilities": capabilities(), "heldElsewhere": false, "nextTurn": [], "seq": 1,
         });
         round_trips::<Snapshot>(&snapshot);
         let mut full = snapshot;
@@ -2628,9 +2635,7 @@ mod tests {
         with_goal["goal"] = json!(true);
         round_trips::<NewSession>(&with_goal);
         round_trips::<NewSchedule>(&json!({ "input": new_session(), "when": whens()[0] }));
-        let mut told = json!({ "now": ["title"], "nextTurn": ["mcpServers"] });
-        round_trips::<ConfigureResult>(&told);
-        told["unsure"] = json!(true);
+        let told = json!({ "now": ["title"], "nextTurn": ["mcpServers"] });
         round_trips::<ConfigureResult>(&told);
         round_trips::<ForkInput>(&json!({
             "id": "s", "turnId": "t", "as": "side", "access": "plan",

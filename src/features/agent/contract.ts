@@ -526,6 +526,8 @@ export type SessionEvent =
       capabilities: Capabilities;
       heldElsewhere: boolean;
     }
+  /** Page only. */
+  | { kind: "nextTurnChanged"; nextTurn: string[] }
   | { kind: "turnStarted"; turn: Turn }
   /** An absent field is unchanged. */
   | { kind: "turnPatched"; turnId: string; nativeId?: string; before?: string }
@@ -561,6 +563,7 @@ export type SessionEvent =
 const PAGE_ONLY: ReadonlySet<SessionEvent["kind"]> = new Set([
   "phaseChanged",
   "connectionChanged",
+  "nextTurnChanged",
   "itemDelta",
 ]);
 
@@ -645,9 +648,6 @@ export type QueueOp =
 export interface ConfigureResult {
   now: string[];
   nextTurn: string[];
-  /** A change failed or was taken only in part, so nobody can say what the agent runs with,
-   *  between two turns too. Absent = no. */
-  unsure?: boolean;
 }
 
 export type SummaryEvent =
@@ -730,6 +730,10 @@ export interface Snapshot {
   meter?: Meter;
   capabilities: Capabilities;
   heldElsewhere: boolean;
+  /** The settings, by patch name, that the running turn doesn't surely have as the record says;
+   *  between two turns, one the agent would begin by itself while its connection stays open. One
+   *  whose change is on its way to the agent isn't added until that is answered. */
+  nextTurn: string[];
   seq: number;
 }
 

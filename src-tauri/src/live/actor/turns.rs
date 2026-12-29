@@ -4,8 +4,16 @@ use super::fork::{parent_turns_at, turns_until};
 use super::goal::subject_of;
 use super::steers::tell;
 use super::*;
+use crate::live::driver::opened_without;
 use crate::live::names;
 use crate::live::places::{from_folder, guarded_and_there, Kept};
+
+/// What hearing a turn moves on, as it was before.
+#[derive(Default)]
+pub(super) struct ToldBefore {
+    last_turn_id: Option<String>,
+    cli_had: Option<Has>,
+}
 
 /// Nothing of what the turn did is left to save.
 fn is_settled(checkpoint: &Checkpoint) -> bool {
@@ -82,7 +90,8 @@ impl<H: Host> Actor<H> {
         if let Err(e) = self.record(SessionEvent::TurnStarted { turn }) {
             return Err(tell(answer, e));
         }
-        let mut running = Running::new(id.clone(), prompt);
+        let has = Has::of(&self.session.record);
+        let mut running = Running::new(id.clone(), prompt, has);
         (running.sent_at, running.answer) = (sent_at, answer);
         self.renamed = false;
         self.others.begins();
@@ -351,6 +360,13 @@ impl<H: Host> Actor<H> {
                 return;
             };
             let future = self.work_on(&job);
+            if let (Job::Prepare { turn_id }, Some(turn)) = (&job, &mut self.turn) {
+                if turn.id == *turn_id {
+                    // The job has a copy of the record, so a later pick is for the next turn.
+                    let servers = self.session.record.mcp_servers.clone();
+                    turn.has.mcp_servers = Some(servers);
+                }
+            }
             self.work = future.map(|future| Work {
                 job,
                 missed: false,
@@ -674,7 +690,7 @@ impl<H: Host> Actor<H> {
         };
         if self.connected() {
             // A change on its way can still leave the driver with other settings, or unsure. Behind
-            // it these are asked for, and nothing comes between their answer and the start.
+            // it these are asked for, and no other settings come between their answer and the start.
             let is_quiet = self.call.is_none() && self.asks.is_empty();
             let mut applied = self.applied.iter();
             if is_quiet && applied.any(|applied| applied.is_surely(&ready.settings)) {
@@ -683,6 +699,7 @@ impl<H: Host> Actor<H> {
             self.asks.push_back(Ask::Configure {
                 turn_id: turn.id.clone(),
                 settings: ready.settings.clone(),
+                servers: ready.servers.clone(),
             });
         } else if !self.is_closing() {
             let turn_id = turn.id.clone();
@@ -703,10 +720,22 @@ impl<H: Host> Actor<H> {
             .turn
             .as_ref()
             .and_then(|turn| self.turn_record(&turn.id));
-        self.agent = running.map_or(self.session.record.agent, |turn| turn.agent);
+        let agent = running.map_or(self.session.record.agent, |turn| turn.agent);
+        // A driver that resumes gives the agent no instructions, so it goes on by those it has.
+        let goes_by = self.goes_by(&conversation, agent);
+        let opened_for = running.filter(|turn| !self.may_have_others(&conversation, turn));
+        let handed = opened_for.map(|turn| mode_of(goes_by.unwrap_or(turn)));
+        let style = goes_by.map(|turn| turn.research_style);
+        (self.agent, self.handed) = (agent, handed);
         self.known_for = (self.agent, ready.settings.access);
         if let Some(turn) = &mut self.turn {
             turn.reuses = false;
+            // Taken now: the CLI can begin a turn of its own before it is open.
+            let mut has = turn.has.clone();
+            has.research_style = style.unwrap_or(has.research_style);
+            let is_resumed = conversation.native_id.is_some();
+            has.was_opened_without(&opened_without(agent, &ready.settings, is_resumed));
+            self.cli_has = Some(has);
         }
         self.events = Some(events);
         self.seen.clear();
@@ -737,8 +766,38 @@ impl<H: Host> Actor<H> {
         self.call = Some(CallInFlight {
             cancel: Some(cancel),
             closing: false,
+            tells: None,
             future,
         });
+    }
+
+    /// The turn whose instructions a resumed conversation has: the last one of ours that it read.
+    /// A turn the CLI began by itself brought none, whatever its record says.
+    fn goes_by(&self, conversation: &Conversation, agent: Agent) -> Option<&Turn> {
+        conversation.native_id.as_ref()?;
+        let last = conversation.last_turn_id.as_ref()?;
+        let at = self.session.turns.iter().position(|t| t.id == *last)?;
+        let read = &self.session.turns[..=at];
+        let is_ours = |t: &&Turn| !t.hidden && t.trigger != Trigger::Agent && t.agent == agent;
+        read.iter().rfind(is_ours).or(read.last())
+    }
+
+    /// Whether a turn after the last one `conversation` read may have left it other instructions
+    /// than those for `running`: also one whose message never arrived, and one that is hidden. Yes
+    /// once it has begun without reading any. `start` compares the last one read itself.
+    fn may_have_others(&self, conversation: &Conversation, running: &Turn) -> bool {
+        if conversation.native_id.is_none() {
+            return false;
+        }
+        let Some(last) = &conversation.last_turn_id else {
+            return true;
+        };
+        let turns = self.session.turns.iter().rev();
+        let mut later = turns.take_while(|turn| turn.id != *last);
+        later.any(|turn| {
+            let is_ours = turn.agent == running.agent && turn.trigger != Trigger::Agent;
+            is_ours && mode_of(turn) != mode_of(running)
+        })
     }
 
     /// Hands the turn to the driver, with what its agent hasn't been told.
@@ -783,7 +842,11 @@ impl<H: Host> Actor<H> {
         let current = running.map_or((record.access, record.research_style), |turn| {
             (turn.access, turn.research_style)
         });
-        let switched = last_told.is_some_and(|last| (last.access, last.research_style) != current);
+        // A driver can keep the instructions of a message nobody read, so the last turn told isn't
+        // enough to go by.
+        let now = mode(current.0, current.1);
+        let switched =
+            self.handed != Some(now) || last_told.is_some_and(|last| mode_of(last) != now);
         let instructions = switched.then(|| {
             self.host
                 .switched(current.0, current.1, &ready.instructions)
@@ -849,6 +912,7 @@ impl<H: Host> Actor<H> {
                 prompt: turn.prompt.clone(),
                 sent_at: turn.sent_at,
                 by_goal: turn.by_goal,
+                has: turn.has.clone(),
             });
         }
         self.log_unlogged()?;
@@ -875,6 +939,7 @@ impl<H: Host> Actor<H> {
             prompt,
             sent_at,
             by_goal,
+            has,
         } = undecided;
         let Some(sent) = self.turn_record(&id).cloned() else {
             return Ok(());
@@ -908,7 +973,7 @@ impl<H: Host> Actor<H> {
         if is_queued {
             self.unqueue(&new)?;
         }
-        let mut running = Running::new(new, prompt);
+        let mut running = Running::new(new, prompt, has);
         (running.asked, running.sent, running.by_goal) = (true, true, by_goal);
         running.sent_at = sent_at;
         if self.turn.is_some() {
@@ -1026,13 +1091,22 @@ impl<H: Host> Actor<H> {
         // above all. A driver that can't tell leaves it at a turn that was cut short before the
         // agent said anything.
         if unread {
-            let before = turn.told_before.take();
+            let before = turn.told_before.take().unwrap_or_default();
             if turn.heard {
-                self.patch_conversation(self.agent, |c| c.last_turn_id = before)?;
+                self.patch_conversation(self.agent, |c| c.last_turn_id = before.last_turn_id)?;
+                // Its other settings went to the driver ahead of it and are in force.
+                if let (Some(has), Some(had)) = (&mut self.cli_has, &before.cli_had) {
+                    has.takes_style_of(had);
+                }
             }
         } else if turn.heard || (turn.sent && matches!(outcome, Outcome::Done | Outcome::Declined))
         {
+            self.brings(&turn.id, turn.has);
             self.told(&turn.id)?;
+        }
+        if let (Some(has), true) = (&mut self.cli_has, turn.sent && !turn.heard) {
+            // The agent had begun on it by then, so it has what came with it.
+            has.got_the_rest();
         }
 
         if matches!(outcome, Outcome::Failed | Outcome::Interrupted) {
@@ -1118,15 +1192,28 @@ impl<H: Host> Actor<H> {
 
     /// The agent has said or done something in the running turn.
     pub(super) fn hear(&mut self) -> AppResult<()> {
-        let conversation = self.session.record.conversations.get(&self.agent);
-        let before = conversation.and_then(|c| c.last_turn_id.clone());
         let running = self.turn.as_mut().filter(|turn| turn.takes_events());
         let Some(turn) = running.filter(|turn| !turn.heard) else {
             return Ok(());
         };
-        (turn.heard, turn.told_before) = (true, before);
-        let id = turn.id.clone();
+        let conversation = self.session.record.conversations.get(&self.agent);
+        let before = ToldBefore {
+            last_turn_id: conversation.and_then(|c| c.last_turn_id.clone()),
+            cli_had: self.cli_has.clone(),
+        };
+        (turn.heard, turn.told_before) = (true, Some(before));
+        let (id, has) = (turn.id.clone(), turn.has.clone());
+        self.brings(&id, has);
         self.told(&id)
+    }
+
+    /// The agent works on what a turn of ours was sent with, so its CLI begins the next one with
+    /// that too. A turn of the CLI's own brings nothing.
+    fn brings(&mut self, turn_id: &str, has: Has) {
+        let turn = self.turn_record(turn_id);
+        if self.cli_has.is_some() && turn.is_some_and(|turn| turn.trigger != Trigger::Agent) {
+            self.cli_has = Some(has);
+        }
     }
 
     /// The agent has this turn in its own memory, and what ours told it of the ones before.
@@ -1205,6 +1292,15 @@ fn guarded_words(files: &[String]) -> String {
     )
 }
 
+/// Only the instructions of Research depend on the style, which stays on the record.
+fn mode(access: Access, style: Option<ResearchStyle>) -> Mode {
+    (access, style.filter(|_| access == Access::Research))
+}
+
+pub(super) fn mode_of(turn: &Turn) -> Mode {
+    mode(turn.access, turn.research_style)
+}
+
 /// False only for a turn that is known to have ended before its agent heard of it.
 pub(in crate::live) fn was_asked(turn: &Turn) -> bool {
     !matches!(&turn.checkpoint, Some(Checkpoint::None { detail: Some(detail), .. })
@@ -1262,6 +1358,7 @@ pub(super) async fn prepare<H: Host>(
     };
     Ok(Ready {
         settings,
+        servers: record.mcp_servers.clone(),
         instructions,
         keeps_memory,
         parent_turns,

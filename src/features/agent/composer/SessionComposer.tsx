@@ -61,7 +61,6 @@ import { Meaning } from "./Meaning";
 import { MessageBox } from "./MessageBox";
 import { ContextMeter } from "./Meter";
 import { type ReferenceKind, useComposerMentions } from "./mention-source";
-import { noteNextTurn, useNextTurn } from "./next-turn";
 import { usePlaceHold } from "./no-commit";
 import { LooserLine, PermissionPick } from "./Permission";
 import { PlanBar } from "./PlanBar";
@@ -125,19 +124,13 @@ const NEEDS_WORDS = {
     "An answer needs words. What you attached stays here for your next message.",
 } as const;
 
-/** Sends a change of the session's settings, and keeps which ones wait until a
- *  turn that has them starts. */
+/** Sends a change of the session's settings, and says which ones wait. The engine alone
+ *  knows that. */
 function useConfigure(sessionId: string, session: ComposerSession | undefined) {
-  const waits = useNextTurn(sessionId, session);
   return {
     waits: (...fields: (keyof ConfigurePatch)[]) =>
-      fields.some((one) => waits.includes(one)),
-    change: async (patch: ConfigurePatch) => {
-      const result = await configure(sessionId, patch);
-      // A turn can have started while the answer was on its way.
-      const now = useAgentStore.getState().open[sessionId] ?? session;
-      if (result && now) noteNextTurn(sessionId, now, patch, result);
-    },
+      fields.some((one) => session?.nextTurn.includes(one)),
+    change: (patch: ConfigurePatch) => configure(sessionId, patch),
   };
 }
 
@@ -873,7 +866,11 @@ export function SessionComposer({
                   </LabeledGroup>
                 ) : null}
               </AgentModelPick>
-              <NextTurn when={!isSwitched && waits(...AGENT_FIELDS)} />
+              {/* As long as the agent itself waits, what waits with it is another agent's. After
+                  a switch back, the record says so a moment before the engine's list does. */}
+              <NextTurn
+                when={!isSwitched && !waits("agent") && waits(...AGENT_FIELDS)}
+              />
               <PermissionPick
                 agent={record.agent}
                 isolation={record.isolation}
