@@ -280,12 +280,15 @@ export function CommitDetailView({
   // Batch-resolve commit-author avatars (GitHub-only; deduped by react-query).
   useCommitAuthorAvatarIndex(repoPath);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  // Reset the manual selection when a different commit is shown — a render
-  // -time state adjustment, not an effect.
+  const [actionsOpen, setActionsOpen] = useState(false);
+  // Another commit drops the file picked by hand and closes the actions menu,
+  // whose items act on the commit shown now: in render, not an effect, or they
+  // would be live for a frame on a commit the menu wasn't opened on.
   const [lastHash, setLastHash] = useState(hash);
   if (hash !== lastHash) {
     setLastHash(hash);
     setSelectedPath(null);
+    setActionsOpen(false);
   }
   const orderedFiles = useFileListOrder(files.data ?? []);
   const foldHidden = useFoldHidden(
@@ -457,8 +460,11 @@ export function CommitDetailView({
   // palette action, which owns the editable set, and only for the commit
   // History has selected.
   const [editDates, setEditDates] = useState<EditDatesTarget | null>(null);
-  // The dialog belongs to the repository visit it opened in.
-  useRepoVisitReset(repoPath, () => setEditDates(null));
+  // The dialog and the actions menu belong to the repository visit they opened in.
+  useRepoVisitReset(repoPath, () => {
+    setEditDates(null);
+    setActionsOpen(false);
+  });
   const visitKey = useRepoVisitKey(repoPath);
   const viewOnHost = useViewOnHost(repoPath);
   // A hidden tab's view unregisters, so the entry opens the commit on screen.
@@ -480,7 +486,6 @@ export function CommitDetailView({
   // row does. Fetched only while the actions menu is open; otherwise it serves
   // whatever the cache holds. A pending or failed read holds nothing (the
   // dialog still refuses).
-  const [actionsOpen, setActionsOpen] = useState(false);
   const opState = useQuery({
     ...opStateOptions(repoPath),
     enabled: actionsOpen,
@@ -1040,6 +1045,11 @@ export function CommitDetailView({
                   className="min-w-56"
                   align="end"
                   finalFocus={interactive ? undefined : landOutside}
+                  // The menu keeps focus while it fades out, and by then its
+                  // items can name another commit: a press there runs none.
+                  onClickCapture={(e) => {
+                    if (!actionsOpen) e.stopPropagation();
+                  }}
                 >
                   <DropdownMenuItem
                     className={MENU_HELD_ROW_CLASS}

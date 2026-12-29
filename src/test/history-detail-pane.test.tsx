@@ -38,10 +38,12 @@ import type {
   RangeFile,
   RepoStatus,
 } from "@/lib/git/types";
-import { useAvailableActions } from "@/lib/hotkeys/hotkeys";
+import { useAvailableActions, useHotkeysListener } from "@/lib/hotkeys/hotkeys";
+import { useNavHistoryActions } from "@/lib/hotkeys/nav-history-actions";
 import { loadSettings, saveSettingsMerged } from "@/lib/settings/api";
 import { DEFAULT_SETTINGS } from "@/lib/settings/heal";
 import { useConfirm } from "@/lib/stores/confirm";
+import { __resetNavHistoryForTests } from "@/lib/stores/nav-history";
 import { type CommitPicks, picksWithout, useUiStore } from "@/lib/stores/ui";
 import { unmockedCommands } from "./setup";
 
@@ -831,6 +833,89 @@ describe("a painted range read again", () => {
     });
   });
 
+  /** Painted, hidden, its read dropped from the cache, and shown to a failing one. */
+  async function mountEvicted(first: () => CommitRange, on: string) {
+    const pane = await mountPainted(first, on);
+    const picks = run(0, 1);
+    pane.show({ hash: B, picks, active: false });
+    client.removeQueries({
+      queryKey: commitRangeOptions(REPO, picks.hashes).queryKey,
+    });
+    pane.show({ hash: B, picks });
+    expect(notices()).toEqual([]);
+    await tick(1000);
+    expect(reads().range).toBe(1);
+    return pane;
+  }
+
+  it.each(PAINTS)(
+    "keeps %s with one notice when the read left the cache while hidden",
+    async (_, noun, first, on) => {
+      await mountEvicted(first, on);
+      expect(frames).toEqual([on]);
+      expect(notices()).toEqual([stale(noun)]);
+      expect(retries()).toHaveLength(1);
+    },
+  );
+
+  const [, , unrelated, overB] = PAINTS[1];
+
+  it.each([
+    ["the line again", unrelated, overB],
+    ["a range", () => rangeOf([A, B]), MANY([A, B])],
+  ])(
+    "reads again on Retry for a read that left the cache: %s",
+    async (_, next, on) => {
+      await mountEvicted(unrelated, overB);
+      const region = visible('[role="status"]').find(
+        (el) => el.textContent === stale("selection"),
+      );
+      const late = deferred<CommitRange>();
+      answer = () => late.promise;
+      const [retry] = retries();
+      act(() => retry.focus());
+      fireEvent.click(retry);
+      await tick(1000);
+      expect(reads().range).toBe(2);
+      expect(notices()).toEqual([]);
+      expect(retries()).toEqual([]);
+      expect(painted()).toBe(overB);
+      expect(region?.isConnected).toBe(true);
+      await act(async () => late.reject(new Error("no")));
+      await flush();
+      // Announced: the text arrived in a region that was already there.
+      expect(region?.textContent).toBe(stale("selection"));
+
+      answer = next;
+      fireEvent.click(retries()[0]);
+      await tick(1000);
+      expect(reads().range).toBe(3);
+      expect(painted()).toBe(on);
+      expect(notices()).toEqual([]);
+      expect(retries()).toEqual([]);
+      expect(host().contains(document.activeElement)).toBe(true);
+    },
+  );
+
+  it.each([
+    ["one commit", { hash: B, picks: null }, ONE(B)],
+    ["a gaps line", { hash: B, picks: gapped(B, D) }, `${GAPS(2)} | ${ONE(B)}`],
+  ])(
+    "takes the notice off for %s, whatever the picks' read does",
+    async (_, next, on) => {
+      const pane = await mountEvicted(unrelated, overB);
+      expect(notices()).toHaveLength(1);
+      pane.show(next);
+      expect(painted()).toBe(on);
+      expect(notices()).toEqual([]);
+      refresh();
+      await tick(1000);
+      expect(painted()).toBe(on);
+      expect(notices()).toEqual([]);
+      expect(retries()).toEqual([]);
+    },
+  );
+
   it("gives one notice when the range and its files both fail, and Retry reads both", async () => {
     await mountPainted(...(PAINTS[0].slice(2) as [() => CommitRange, string]));
     rangeFiles = () => Promise.reject(new Error("no"));
@@ -1366,6 +1451,163 @@ describe("the commit's actions menu", () => {
     expect(trigger()).toHaveAttribute("aria-expanded", "false");
     expect(menu()).toBeNull();
     expect(document.activeElement).toBe(viewHost());
+  });
+
+  const lone = (hash: string): CommitPicks => ({
+    hashes: [hash],
+    anchor: hash,
+    unbroken: true,
+  });
+  /** The pane on the real store's selection, with the app's keys and Back. */
+  function LivePane() {
+    useHotkeysListener();
+    useNavHistoryActions();
+    const hash = useUiStore((s) => s.selectedCommitHash);
+    const picks = useUiStore((s) => s.commitPicks);
+    return <HistoryDetailPane repoPath={REPO} hash={hash} picks={picks} />;
+  }
+  async function mountLive(hash: string) {
+    __resetNavHistoryForTests();
+    useUiStore.setState(useUiStore.getInitialState(), true);
+    const { openRepo, openCommit } = useUiStore.getState();
+    openRepo({ root: REPO, name: "repo" });
+    openCommit(hash);
+    render(
+      <QueryClientProvider client={client}>
+        <button type="button">a row in the list</button>
+        <LivePane />
+      </QueryClientProvider>,
+    );
+    await flush();
+  }
+  /** Closed in the commit that changed the view: the popup itself only fades. */
+  const expectClosed = () =>
+    expect(trigger()).toHaveAttribute("aria-expanded", "false");
+  /** Opened again, the menu asks about `hash`. */
+  async function expectActsOn(hash: string) {
+    await openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Checkout commit" }));
+    await tick(300);
+    expect(useConfirm.getState().request?.title).toBe(
+      `Check out commit ${hash.slice(0, 7)}?`,
+    );
+    act(() => useConfirm.getState().answer(false));
+  }
+
+  it.each([
+    ["is cached", true],
+    ["is slow to load", false],
+  ])(
+    "closes when an outside change takes its commit and the pick left %s",
+    async (_, cached) => {
+      await mountLive(cached ? C : A);
+      const { openCommit, pickCommits, updateCommitPicks } =
+        useUiStore.getState();
+      act(() => openCommit(A));
+      const slow = deferred<void>();
+      if (!cached) detailsGate[C] = slow.promise;
+      act(() => pickCommits(A, gapped(A, C)));
+      await tick(300);
+      await openMenu();
+      act(() =>
+        updateCommitPicks(REPO, (picks) =>
+          picksWithout(picks, (hash) => hash === A),
+        ),
+      );
+      expect(useUiStore.getState().selectedCommitHash).toBe(C);
+      expectClosed();
+      await tick(300);
+      expect(menu()).toBeNull();
+      expect(document.activeElement).toBe(trigger());
+      await act(async () => slow.resolve());
+      await tick(300);
+      expect(painted()).toBe(ONE(C));
+      expect(menu()).toBeNull();
+      expect(document.activeElement).toBe(trigger());
+      expect(useConfirm.getState().request).toBeNull();
+      await expectActsOn(C);
+    },
+  );
+
+  it("closes on Go back and Go forward by key, and never reopens on the commit it was opened on", async () => {
+    await mountLive(A);
+    act(() => useUiStore.getState().openCommit(B));
+    await tick(300);
+    const chord = async (key: string, to: string) => {
+      fireEvent.keyDown(document.activeElement ?? document.body, {
+        key,
+        code: key,
+        altKey: true,
+      });
+      expect(useUiStore.getState().selectedCommitHash).toBe(to);
+      expectClosed();
+      await tick(300);
+      expect(painted()).toBe(ONE(to));
+      expect(menu()).toBeNull();
+      expect(document.activeElement).toBe(trigger());
+    };
+    await openMenu();
+    await chord("ArrowLeft", A);
+    await chord("ArrowRight", B);
+    await openMenu();
+    await chord("ArrowLeft", A);
+    await openMenu();
+    await chord("ArrowRight", B);
+    await expectActsOn(B);
+  });
+
+  it.each(["Enter", " "])(
+    "runs no item for %j pressed as it closes over another commit",
+    async (key) => {
+      const pane = await mountOn(A);
+      await openMenu();
+      const item = screen.getByRole("menuitem", { name: "Checkout commit" });
+      act(() => item.focus());
+      pane.show({ hash: C, picks: lone(C) });
+      expectClosed();
+      expect(item.isConnected).toBe(true);
+      fireEvent.keyDown(item, { key });
+      fireEvent.keyUp(item, { key });
+      await tick(300);
+      expect(menu()).toBeNull();
+      expect(useConfirm.getState().request).toBeNull();
+    },
+  );
+
+  it("closes over another commit without taking focus the user moved", async () => {
+    const pane = await mountOn(A);
+    await openMenu();
+    const row = screen.getByText("a row in the list");
+    act(() => row.focus());
+    pane.show({ hash: C, picks: lone(C) });
+    expectClosed();
+    await tick(300);
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(row);
+    pane.show({ hash: A, picks: lone(A) });
+    await tick(300);
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(row);
+  });
+
+  it.each([
+    ["the same folder", REPO],
+    ["another folder that holds it too", OTHER_REPO],
+  ])("closes over the same commit in a new visit to %s", async (_, repo) => {
+    const pane = await mountOn(A, { repo });
+    pane.show({ hash: A });
+    await tick(300);
+    await openMenu();
+    act(() => {
+      useUiStore.setState((s) => ({ repoVisit: s.repoVisit + 1 }));
+      pane.show({ hash: A, repo });
+    });
+    expect(painted()).toBe(ONE(A));
+    expectClosed();
+    await tick(300);
+    expect(menu()).toBeNull();
+    expect(document.activeElement).toBe(trigger());
+    await expectActsOn(A);
   });
 });
 

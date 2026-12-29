@@ -1930,8 +1930,8 @@ one grep away on the named symbol. Grows via Conventions-sync.
   The Rust side holds the same line (`url_if_set` in forge/web_links.rs: a remote
   has no URL only when git exits 2, no such remote, or prints the remote's own
   name; any other failure is an Err).
-- **Diff file menus** — a commit's, a run of commits' read as one diff, a
-  comparison's or a pull request's file list wraps its rows in `FileRowActions`
+- **Diff file menus** — the file list of a commit, a run of commits read as one
+  diff, a comparison or a pull request wraps its rows in `FileRowActions`
   (`src/features/history/FileRowActions.tsx`). Its **In your working tree**
   group shows only with both props: `workingTree`, true only while the diff
   belongs to the branch checked out here (for a pull request the `checkedOut`

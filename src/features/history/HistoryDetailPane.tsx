@@ -164,20 +164,20 @@ export function HistoryDetailPane({
     picks === leftover ? null : picks,
   );
   const { held, loading, failure, read } = pane;
-  const { view, commitHash, round, announced } = pane.state;
+  const { picked, view, commitHash, round, announced } = pane.state;
   const isPanelActive = usePanelActive();
   const paint = paintOf(pane);
   const showsCommit = paint === "commit";
   const note = (view?.kind === "commit" ? view : loading)?.note ?? null;
-  // Over a commit the answer was "unrelated". A held view's own read is gone: this
-  // one is for the newer picks. Mounted under every commit view, since a live region
-  // announces only text that arrives after it.
+  // Judged by the answer on screen, which outlasts the read's own data. A held
+  // view's own read is gone: this one is for the newer picks. Mounted under every
+  // commit view, since a live region announces only text that arrives after it.
   const readNotice = (
     <SelectionReadNotice
       failed={
         !held &&
         view?.kind === "commit" &&
-        read.data !== undefined &&
+        picked?.answer?.kind === "unrelated" &&
         refreshFailed(read)
       }
       onRetry={() => void read.refetch()}
